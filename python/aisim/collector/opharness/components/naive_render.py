@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""One naive render through the generator's own API, for probe_driver.render_golden.
+
+The driver runs this file in the generator's environment (AIS_GENERATOR_PYTHON, with
+AIS_GENERATOR_SRC on PYTHONPATH), not its own. The render is the one the legacy
+``aiconfigurator cli generate`` command made: aisim.generator.api.generate_naive_config
+sizes the smallest parallelism that holds the model (aisim.generator.naive) and renders
+the release's templates for one deployment target, into a new directory under
+``--save-dir``. The override flags are the generator's own
+(add_generator_override_arguments), so targets.yaml cli_extra_args pass through as written.
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+
+from aisim.generator.api import (
+    add_generator_override_arguments,
+    generate_naive_config,
+    load_generator_overrides_from_args,
+)
+from aisim_core.sdk.common import DefaultHFModels
+from aisim_core.sdk.utils import get_model_config_from_model_path
+
+
+def model_path(value: str) -> str:
+    """The check the legacy command made on ``--model-path``, kept so a campaign probes the
+    same runs: a Hub repo without a bundled config renders only when the performance model's
+    parser reads its config. The naive path alone would also size an architecture that parser
+    rejects, from the raw config (naive._estimate_model_weight_bytes)."""
+    if os.path.isdir(value) or value in DefaultHFModels:
+        return value
+    try:
+        get_model_config_from_model_path(value)
+    except Exception as exc:
+        raise argparse.ArgumentTypeError(f"{value!r} has no config the performance model reads: {exc}") from exc
+    return value
+
+
+def main(argv: list[str] | None = None) -> None:
+    # The driver reads the generator's warnings from this output (probe_driver.golden_facts_status).
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(filename)s:%(lineno)d %(message)s")
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--model-path", type=model_path, required=True, help="Hub repo id or a local model directory")
+    ap.add_argument("--total-gpus", type=int, required=True)
+    ap.add_argument("--system", required=True)
+    ap.add_argument("--backend", required=True)
+    ap.add_argument("--deployment-target", required=True)
+    ap.add_argument("--save-dir", required=True, help="the artifacts land in a new directory under this one")
+    add_generator_override_arguments(ap)
+    args = ap.parse_args(argv)
+    result = generate_naive_config(
+        model_path=args.model_path,
+        total_gpus=args.total_gpus,
+        system=args.system,
+        backend=args.backend,
+        output_dir=args.save_dir,
+        generated_config_version=args.generated_config_version,
+        generator_dynamo_version=args.generator_dynamo_version,
+        generator_overrides=load_generator_overrides_from_args(args),
+        deployment_target=args.deployment_target,
+    )
+    print(result["output_dir"])
+
+
+if __name__ == "__main__":
+    main()

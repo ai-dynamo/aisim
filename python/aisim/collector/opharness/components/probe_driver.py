@@ -3,9 +3,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Serving probes: given a generator-rendered config, what does the framework deploy?
 
-A campaign is one system. targets.yaml (the roster overlay) -> golden `cli generate`
-renders for that system -> one ``probe.serving`` shard per run for the collection
-pipeline -> the job's raws -> records. A campaign lives in
+A campaign is one system. targets.yaml (the roster overlay) -> golden naive renders for that
+system (the generator's API, through naive_render.py) -> one ``probe.serving`` shard per run
+for the collection pipeline -> the job's raws -> records. A campaign lives in
 ``<workspace>/campaigns/<name>/`` on the control machine and is never committed:
 
   --plan --system S                     print the runs (--backends, --only, --full, --isl, --version)
@@ -52,9 +52,10 @@ WORK = "{BUNDLE}"
 OUT = "{OUT}"
 
 GOLDEN_TARGET = {"sglang": "dynamo-python", "vllm": "fpm", "trtllm": "dynamo-python"}
-# The golden renderer is THIS repository's generator, run through its console script from an
-# environment that has the native runtime built (uv sync). AIS_GENERATOR_CLI overrides it.
-GEN_CLI = Path(os.environ.get("AIS_GENERATOR_CLI") or ROOT / "venv_ais" / "bin" / "aiconfigurator")
+# The golden renderer is THIS repository's generator: naive_render.py calls its API, run by the
+# interpreter of an environment that has the native runtime built (uv sync).
+# AIS_GENERATOR_PYTHON overrides that interpreter.
+GEN_PYTHON = Path(os.environ.get("AIS_GENERATOR_PYTHON") or ROOT / "venv_ais" / "bin" / "python")
 
 
 def campaign_dir(name: str) -> Path:
@@ -100,14 +101,14 @@ _RENDERED: dict[str, tuple[Path | None, dict, str | None]] = {}
 
 
 def render_golden(run: dict, cdir: Path) -> Path | None:
-    """Invoke the REAL user-facing generator command for the run's system and keep its
-    artifacts untouched under ``<campaign>/golden/``; every probe-side adaptation happens
-    later as a recorded post-process. Per-checkpoint extra args (targets.yaml
-    cli_extra_args) are spliced into the command."""
+    """Render the run's system through the generator's own naive path (naive_render.py: the
+    API call the legacy ``cli generate`` command made) and keep its artifacts untouched under
+    ``<campaign>/golden/``; every probe-side adaptation happens later as a recorded
+    post-process. Per-checkpoint extra args (targets.yaml cli_extra_args) are spliced into
+    the command."""
     cmd = [
-        str(GEN_CLI),
-        "cli",
-        "generate",
+        str(GEN_PYTHON),
+        str(_HERE / "naive_render.py"),
         "--model-path",
         run["repo"],
         "--total-gpus",
@@ -1194,6 +1195,8 @@ def main() -> None:
         return
     if not args.url_base:
         ap.error("--emit-shards needs --url-base (the share the job fetches the bundles from)")
+    if os.environ.get("AIS_GENERATOR_CLI"):  # ignoring it would render in another environment than the one named
+        ap.error("AIS_GENERATOR_CLI is no longer read: set AIS_GENERATOR_PYTHON to that environment's interpreter")
     ROOT.mkdir(parents=True, exist_ok=True)
     emit_shards(runs, cdir, args.url_base.rstrip("/"), upload=not args.no_upload)
 
