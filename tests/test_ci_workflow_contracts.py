@@ -1034,6 +1034,23 @@ def test_runner_canary_checks_both_production_architectures_with_step_home() -> 
     assert "container" not in shared  # Shared admission does not permit container pods.
 
 
+def test_prediction_collection_uses_hosted_workspace_and_ref_gate() -> None:
+    jobs = _workflow("prediction-regression-gate.yml")["jobs"]
+    collect = jobs["collect"]
+    # The internal runner canary is irrelevant after the hosted-runner migration.
+    assert "canary" not in jobs
+    assert collect["needs"] == "refs"
+    assert collect["runs-on"] == "ubuntu-24.04"
+    assert "container" not in collect
+    assert "HOME" not in collect.get("env", {})
+    # Default success() stops snapshots if comparison-ref resolution fails.
+    assert "if" not in collect
+    assert not collect.get("continue-on-error")
+    assert jobs["report"]["needs"] == "collect"
+    failure = next(step for step in jobs["report"]["steps"] if step.get("if") == "needs.collect.result != 'success'")
+    assert "exit 1" in failure["run"]
+
+
 def test_workflow_runner_selectors_match_registered_pools_and_runbook() -> None:
     labels = yaml.safe_load((REPOSITORY_ROOT / ".github/actionlint.yaml").read_text())["self-hosted-runner"]["labels"]
     for name in ("prod-aisim-default-amd64-v1", "prod-aisim-default-arm64-v1", "dynamo-cpu-4gi-amd64"):
@@ -5248,7 +5265,7 @@ def test_nightly_provenance_and_checksums_pass_real_accuracy_consumer(tmp_path, 
         "GH_EVENT_NAME": event,
         "GH_SERVER_URL": "https://github.com",
         "RUST_TOOLCHAIN": "1.98.0",
-        "UV_VERSION": "0.12.6",
+        "UV_VERSION": "0.13.10",
         "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
         "GITHUB_OUTPUT": str(tmp_path / "output"),
         "EXPECTED_SHA": "a" * 40,
@@ -5463,6 +5480,12 @@ def test_current_release_tools_stamp_and_validate_historical_manifests(
             .replace(f'version = "{current_version}"', f'version = "{base_version}"')
         )
     core_manifest = tmp_path / "crates/core/Cargo.toml"
+    if base_version != current_version:
+        # Release branches through 0.14.0 declare the cdylib that main dropped, and
+        # nightly builds them with main's tools.
+        text = re.sub(r"(?m)^crate-type = .*\n", "", core_manifest.read_text())
+        core_manifest.write_text(text.replace("[lib]\n", '[lib]\ncrate-type = ["rlib", "cdylib"]\n', 1))
+        assert tomllib.loads(core_manifest.read_text())["lib"]["crate-type"] == ["rlib", "cdylib"]
     if not inherit_version:
         core_manifest.write_text(
             core_manifest.read_text().replace("version.workspace = true", f'version = "{base_version}"')
@@ -6017,6 +6040,15 @@ def test_release_manifest_discovery_rejects_unknown_tool_only_manifests(tmp_path
         release_artifacts.check_manifests()
 
 
+def test_core_crate_builds_only_as_an_rlib():
+    # Any other crate type makes Cargo finish this crate's whole compile before it
+    # starts a dependent such as Dynamo. maturin adds the wheel's cdylib on its own
+    # command line. The release validator also builds release branches, which keep
+    # their cdylib, so this rule lives here and not in check_manifests.
+    lib = tomllib.loads((REPOSITORY_ROOT / "crates/core/Cargo.toml").read_text()).get("lib", {})
+    assert set(lib.get("crate-type", ["lib"])) <= {"lib", "rlib"}
+
+
 @pytest.mark.parametrize("package", ["aisim", "aisimulate"])
 def test_wheel_identity_rejects_missing_and_mixed_product_builds(tmp_path, package):
     from scripts.release.package_identity import single_wheel
@@ -6136,3 +6168,82 @@ def test_standalone_composition_steps_install_the_download_transport():
     for run in composing:
         before = run.split("compose_systems_root.py")[0]
         assert re.search(r"pip install[^\n]*\bhuggingface_hub\b", before), run
+
+
+def _normalized(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _locked_versions() -> dict[str, set[str]]:
+    """Versions of each package in python/aisim/uv.lock, by normalized name."""
+    lock = tomllib.loads((REPOSITORY_ROOT / "python/aisim/uv.lock").read_text())
+    versions: dict[str, set[str]] = {}
+    for package in lock["package"]:
+        if "version" in package:
+            versions.setdefault(_normalized(package["name"]), set()).add(package["version"])
+    return versions
+
+
+def test_application_tests_install_the_locked_versions():
+    """Each application leg installs the wheel with uv.lock versions and checks them after the data prefetch."""
+    steps = _workflow("ci.yml")["jobs"]["application-tests"]["steps"]
+    install = next(step for step in steps if step.get("id") == "install")["run"]
+    assert "uv export --project python/aisim --locked --no-emit-project --all-extras" in install
+    assert 'uv pip install --system "${wheels[0]}[dev,learned]" --constraints "${constraints}"' in install
+    assert 'echo "AISIM_LOCK_CONSTRAINTS=${constraints}" >> "${GITHUB_ENV}"' in install
+    labels = [step.get("name") or step.get("uses") for step in steps]
+    check = labels.index("Check installed versions against uv.lock")
+    assert labels.index("./.github/actions/prefetch-op-latency-data") < check
+    assert check < labels.index("Run repository and package contracts")
+    assert steps[check]["run"] == 'python scripts/ci/check_locked_versions.py "${AISIM_LOCK_CONSTRAINTS}"'
+    contracts = steps[labels.index("Run repository and package contracts")]["run"].splitlines()
+    assert contracts[0].endswith(
+        '--group scripts/pyproject.toml:e2e-accuracy --constraints "${AISIM_LOCK_CONSTRAINTS}"'
+    )
+    assert contracts[1:3] == [
+        'python scripts/ci/check_locked_versions.py "${AISIM_LOCK_CONSTRAINTS}"',
+        "python -m pip check",
+    ]
+
+
+def test_workflow_pins_of_locked_packages_match_uv_lock():
+    """A hand-written install pin of a package that AISim locks names the locked version."""
+    locked = _locked_versions()
+    paths = [
+        *sorted(WORKFLOW_ROOT.glob("*.yml")),
+        *sorted(ACTION_ROOT.glob("*/action.yml")),
+        *sorted((REPOSITORY_ROOT / ".github" / "mirror").glob("*.yml")),
+    ]
+    checked, drift = 0, []
+    for path in paths:
+        for line in path.read_text().replace("\\\n", " ").splitlines():
+            if "pip install" not in line:
+                continue
+            for name, version in re.findall(r"([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s'\"]+)", line):
+                allowed = locked.get(_normalized(name))
+                if allowed is None:
+                    continue
+                checked += 1
+                if version not in allowed:
+                    where = path.relative_to(REPOSITORY_ROOT)
+                    drift.append(f"{where}: {name}=={version}; uv.lock has {sorted(allowed)}")
+    assert checked
+    assert not drift, drift
+
+
+def test_script_group_pins_of_locked_packages_match_uv_lock():
+    """A script group pin of a package that AISim locks names the locked version, so both resolve together."""
+    locked = _locked_versions()
+    groups = tomllib.loads((REPOSITORY_ROOT / "scripts" / "pyproject.toml").read_text())["dependency-groups"]
+    checked, drift = 0, []
+    for group, requirements in groups.items():
+        for requirement in requirements:
+            pin = re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s,;]+)", str(requirement))
+            allowed = locked.get(_normalized(pin.group(1))) if pin else None
+            if allowed is None:
+                continue
+            checked += 1
+            if pin.group(2) not in allowed:
+                drift.append(f"{group}: {requirement}; uv.lock has {sorted(allowed)}")
+    assert checked
+    assert not drift, drift

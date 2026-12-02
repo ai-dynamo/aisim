@@ -602,7 +602,7 @@ impl SglangCore {
                     .prompt_len()
                     .saturating_add(
                         request
-                            .max_output_tokens
+                            .budget_max_output_tokens
                             .min(self.config.clip_max_new_tokens),
                     )
                     .saturating_sub(retractable_tokens)
@@ -635,7 +635,7 @@ impl SglangCore {
                     .saturating_sub(prefix_tokens)
                     .saturating_add(
                         request
-                            .max_output_tokens
+                            .budget_max_output_tokens
                             .min(self.config.clip_max_new_tokens),
                     )
                     .saturating_sub(retractable_tokens),
@@ -783,22 +783,32 @@ impl SglangCore {
 
     fn build_request(&self, request: DirectRequest) -> SglangRequest {
         let prompt_len = request.tokens.len();
-        let max_output_tokens = request
-            .effective_max_output_tokens()
-            .min(self.config.max_request_len().saturating_sub(prompt_len + 1))
+        let limit = self
+            .config
+            .max_request_len()
+            .saturating_sub(prompt_len + 1)
             .min(self.config.total_kv_tokens.saturating_sub(
                 super::config::ceil_to_block(prompt_len, self.config.block_size)
                     + self.config.block_size
                     + 1,
             ));
+        let max_output_tokens = request.effective_max_output_tokens().min(limit);
+        // With an exact output plan, `max_output_tokens` on the request is the requested maximum.
+        let budget_max_output_tokens = request.max_output_tokens.min(limit).max(max_output_tokens);
         let output_storage_hint = self.config.output_storage_hint(
             request.tokens.len(),
             max_output_tokens,
             request.output_token_ids.is_some(),
         );
-        let mut request = SglangRequest::new(request, self.config.block_size, output_storage_hint);
+        let mut request = SglangRequest::new_with_prefix_caching(
+            request,
+            self.config.block_size,
+            output_storage_hint,
+            self.config.enable_prefix_caching,
+        );
         // Admission, retraction and speculative decode all consume this budget.
         request.max_output_tokens = max_output_tokens;
+        request.budget_max_output_tokens = budget_max_output_tokens;
         request
     }
 
@@ -1116,16 +1126,32 @@ impl SglangCore {
     ) -> MockerMetrics {
         let preactivation_destinations =
             self.pending_destinations.len() + self.destination_holds.len();
-        MockerMetrics::from_parts(
-            self.dp_rank,
-            self.active_kv_blocks(),
-            self.config.total_kv_tokens.div_ceil(self.config.block_size) as u64,
-            self.running.len() as u64,
-            (self.waiting.len() + self.prebuilt_ready.len() + preactivation_destinations) as u64,
-            0,
-            sglang_cache_hit_tokens,
-            sglang_cache_total_tokens,
-        )
+        MockerMetrics {
+            sglang_token_usage: self.token_usage(),
+            ..MockerMetrics::from_parts(
+                self.dp_rank,
+                self.active_kv_blocks(),
+                self.config.total_kv_tokens.div_ceil(self.config.block_size) as u64,
+                self.running.len() as u64,
+                (self.waiting.len() + self.prebuilt_ready.len() + preactivation_destinations)
+                    as u64,
+                0,
+                sglang_cache_hit_tokens,
+                sglang_cache_total_tokens,
+            )
+        }
+    }
+
+    /// Full-pool usage as SGLang's pool-stats observer computes it: evictable
+    /// radix-cache tokens count as free, in tokens rather than pages.
+    fn token_usage(&self) -> f64 {
+        let cache = self.kv_manager.cache();
+        let total = cache.total_tokens();
+        if total == 0 {
+            return 0.0;
+        }
+        let free = cache.available_tokens() + cache.evictable_size;
+        total.saturating_sub(free) as f64 / total as f64
     }
 
     #[cfg(test)]

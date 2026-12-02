@@ -70,7 +70,8 @@ pub(crate) use grouped::GroupedKvPool;
 pub(crate) use grouped_prefix::{AdmissionLimits, GroupedPrefixRules, VllmRuleVersion};
 pub(crate) use grouped_transfer::GroupedTransferRules;
 pub(crate) use sglang_backend::SglangKvManager;
-pub(crate) use vllm_backend::{BlockRequestLease, PrefixHashMemo, StatePrefillConfig};
+pub(crate) use state_cache_manager::StateAlignRules;
+pub(crate) use vllm_backend::{BlockRequestLease, PrefixHashMemo};
 
 #[cfg(test)]
 pub(crate) use vllm_backend::{apply_mtp_prefix_recompute, apply_prefix_recompute};
