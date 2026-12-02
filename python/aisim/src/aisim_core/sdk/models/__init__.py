@@ -169,6 +169,37 @@ def _apply_forward_model_fpm(model: BaseModel, backend_name: str = "vllm") -> Ba
     return model
 
 
+def _reject_unmodeled_mxfp8(raw_config: dict, model_config: config.ModelConfig, backend_name: str, database) -> None:
+    """Refuse fp8_block timing for a plain MXFP8 checkpoint outside the SM100 family.
+
+    fp8_block times FP8 tensor cores. vLLM 0.32.0 runs MXFP8 MoE on those
+    tensor cores only on SM100-family GPUs (FLASHINFER_TRTLLM and DEEPGEMM
+    check is_device_capability_family(100)); elsewhere it falls back to
+    weight-only kernels with BF16 activations, logged on H100 as Marlin
+    (vllm/vllm-openai:minimax-m3) and Humming (0.32.0). Other backends have no
+    verified MXFP8 mapping off SM100. A system without an SM version (b60) is
+    refused too; without a database the GPU is unknown and nothing is checked.
+    """
+    fp8_block = {model_config.gemm_quant_mode, model_config.moe_quant_mode} & {
+        common.GEMMQuantMode.fp8_block,
+        common.MoEQuantMode.fp8_block,
+    }
+    if raw_config.get("quant_algo") != "mxfp8" or database is None or not fp8_block:
+        return
+    sm = database.system_spec.get("gpu", {}).get("sm_version")
+    if sm is not None and sm // 10 == 10:
+        return
+    if sm is None:
+        where, served = "a GPU without an SM version", "no MXFP8 kernel mapping is verified"
+    elif backend_name == "vllm":
+        where, served = f"SM{sm}", "vLLM serves it with weight-only kernels (BF16 activations)"
+    else:
+        where, served = f"SM{sm}", f"{backend_name} has no verified MXFP8 kernel mapping"
+    raise InvalidEngineConfigurationError(
+        f"a plain MXFP8 checkpoint is timed with the fp8_block profile only on SM100-family GPUs; on {where}, {served}"
+    )
+
+
 def get_model(
     model_path: str,
     model_config: config.ModelConfig,
@@ -233,6 +264,7 @@ def get_model(
         model_config.gemm_quant_mode is not None if gemm_explicit is None else gemm_explicit
     )
     _apply_model_quant_defaults(model_config, raw_config, architecture, backend_name)
+    _reject_unmodeled_mxfp8(raw_config, model_config, backend_name, database)
     # vLLM (nvfp4_ds_mla) and TRT-LLM store FP4 MLA caches in their own layouts, which nvfp4 doesn't model.
     language = raw_config.get(common.MULTIMODAL_TEXT_CONFIG_KEY.get(architecture)) or raw_config
     if model_config.kvcache_quant_mode == common.KVCacheQuantMode.nvfp4 and (
