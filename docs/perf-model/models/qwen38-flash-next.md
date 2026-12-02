@@ -629,14 +629,12 @@ are resident.
   across `nextn` or TP/EP sizes, as a Sweeper ranking makes, favours the
   unmeasured configuration: B200 TP1 at 8 requests adds about 980 us per
   decode iteration at `nextn` 3 and nothing at `nextn` 2.
-- A decode iteration cell is looked up by system, TP/EP size and `nextn`
-  only; the lookup does not check the GDN verify lane, the SSM state dtype
-  or the KV dtype its captures ran with (H200 TP2/EP2 ReplaySSM, H200
-  TP4/EP4 FlashInfer, H200 FP32 state, Blackwell BF16 state, B300 TP1 FP8
-  KV), and the state-commit part depends on the lane. A deployment on
-  another lane or dtype reads the cell's terms with only the cell's range
-  note. Keying the cell on its lane waits until the scored configurations
-  carry serving's lane flags.
+- A decode iteration cell is keyed by system, TP/EP size, `nextn`, GDN verify
+  lane and state dtype, so a configuration must declare the lane it serves
+  (`linear_attention_replayssm_spec`, `linear_attention_verify_backend`):
+  without it the resolved lane may have no cell, and the iteration prices
+  no term (noted `not measured`). The KV dtype the captures ran with (B300
+  TP1 FP8) is not part of the key.
 - At one request the forward passes already price above SGLang's timers
   (verify +2.6..+4.3 %, draft +0.9..+5.5 % on the held-out seed), which the
   missing work between the timers used to hide. With the decode iteration
