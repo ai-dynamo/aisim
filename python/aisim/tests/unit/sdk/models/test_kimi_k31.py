@@ -51,6 +51,25 @@ def _model_config(**overrides):
     return config.ModelConfig(tp_size=8, moe_tp_size=1, moe_ep_size=8, **overrides)
 
 
+@pytest.mark.parametrize("architecture", ["KimiK3ForConditionalGeneration", ARCHITECTURE])
+@pytest.mark.parametrize("pp_size", [2, 3, 4, 8])
+def test_kimi_rank_memory_requires_pipeline_stage_geometry(tmp_path, k31_config, architecture, pp_size):
+    k31_config["architectures"] = [architecture]
+    if architecture == "KimiK3ForConditionalGeneration":
+        k31_config["text_config"].pop("dsa_config")
+    model = get_model(_write_checkpoint(tmp_path, k31_config), _model_config(pp_size=pp_size), "sglang")
+    # Whole-decoder geometry remains 24 latent layers of 512 + 64 elements.
+    # Its 93 layers do not identify an equal resident token/state layout per stage.
+    assert model.get_kvcache_elements_per_token() == 24 * (512 + 64)
+    for query in (
+        model.get_kvcache_rank_bytes_per_token,
+        lambda: model.get_kvcache_rank_bytes_per_sequence(128),
+        lambda: model.get_kvcache_rank_batch_capacity(1 << 30, 8),
+    ):
+        with pytest.raises(ValueError, match="requires the resident attention layers on each stage"):
+            query()
+
+
 def _specs(model, phase):
     return json.loads(engine._ops_json(getattr(model, f"{phase}_ops")))
 

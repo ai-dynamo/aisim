@@ -2218,31 +2218,43 @@ def test_every_linear_attention_hybrid_is_covered_by_the_kv_oracle():
     } <= set(_linear_attention_hybrids())
 
 
+@pytest.fixture
+def hybrid_checkpoint(tmp_path, name):
+    from aisim_core.sdk.utils import _load_pre_downloaded_hf_config, _load_pre_downloaded_hf_quant_config
+
+    # The oracle reads bundled declarations, including configs outside DefaultHFModels.
+    # Price that exact checkpoint locally instead of querying a mutable Hugging Face main.
+    model = _write_config(tmp_path, _load_pre_downloaded_hf_config(name))
+    if (sidecar := _load_pre_downloaded_hf_quant_config(name)) is not None:
+        (tmp_path / "hf_quant_config.json").write_text(json.dumps(sidecar))
+    return model
+
+
 @pytest.mark.parametrize("backend", ["sglang", "vllm"])
 @pytest.mark.parametrize(("kv_mode", "element_bytes"), [("bfloat16", 2), ("fp8", 1)])
 @pytest.mark.parametrize("tp_size", [1, 2, 4, 8])
 @pytest.mark.parametrize("name", _linear_attention_hybrids())
 def test_linear_attention_hybrids_price_kv_for_their_full_attention_layers_only(
-    name, tp_size, kv_mode, element_bytes, backend
+    name, tp_size, kv_mode, element_bytes, backend, hybrid_checkpoint
 ):
     from aisim.capacity import estimate_kv_bytes_per_token
 
     assert estimate_kv_bytes_per_token(
-        name, tp_size=tp_size, pp_size=1, backend=backend, kvcache_quant_mode=kv_mode
+        hybrid_checkpoint, tp_size=tp_size, pp_size=1, backend=backend, kvcache_quant_mode=kv_mode
     ) == _sglang_hybrid_pool_bytes(name, tp_size, element_bytes)
 
 
 @pytest.mark.parametrize("pp_size", [2, 3, 4, 8])
 @pytest.mark.parametrize("name", _linear_attention_hybrids())
-def test_linear_attention_hybrids_price_one_pipeline_stage_or_refuse_an_uneven_one(name, pp_size):
+def test_linear_attention_hybrids_price_one_pipeline_stage_or_refuse_an_uneven_one(name, pp_size, hybrid_checkpoint):
     from aisim.capacity import estimate_kv_bytes_per_token
 
     expected = _sglang_hybrid_pool_bytes(name, 1, 2, pp_size=pp_size)
     if expected is None:
         with pytest.raises(ValueError, match="requires the resident attention layers on each stage"):
-            estimate_kv_bytes_per_token(name, tp_size=1, pp_size=pp_size, backend="sglang")
+            estimate_kv_bytes_per_token(hybrid_checkpoint, tp_size=1, pp_size=pp_size, backend="sglang")
     else:
-        assert estimate_kv_bytes_per_token(name, tp_size=1, pp_size=pp_size, backend="sglang") == expected
+        assert estimate_kv_bytes_per_token(hybrid_checkpoint, tp_size=1, pp_size=pp_size, backend="sglang") == expected
 
 
 def test_pipeline_stage_pricing_has_hand_derived_anchors():
@@ -2272,10 +2284,10 @@ def test_pipeline_stage_pricing_has_hand_derived_anchors():
         ("moonshotai/Kimi-K3", 24 * (512 + 64) * 2),
     ],
 )
-def test_linear_attention_hybrid_rates_match_the_hand_derived_values(name, per_token_bytes):
+def test_linear_attention_hybrid_rates_match_the_hand_derived_values(name, per_token_bytes, hybrid_checkpoint):
     from aisim.capacity import estimate_kv_bytes_per_token
 
-    assert estimate_kv_bytes_per_token(name, tp_size=1, pp_size=1, backend="sglang") == per_token_bytes
+    assert estimate_kv_bytes_per_token(hybrid_checkpoint, tp_size=1, pp_size=1, backend="sglang") == per_token_bytes
 
 
 @pytest.mark.parametrize("tp_size", [1, 4])

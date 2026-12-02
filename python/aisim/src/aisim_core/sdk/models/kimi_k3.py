@@ -941,9 +941,11 @@ class KimiK3Model(BaseModel):
 
     def get_kvcache_rank_bytes_per_token(self) -> float:
         """Token-linear latent/indexer KV only; KDA state is per request."""
+        self._require_rank_cache_layout()
         return self._paged_cache_bytes_per_token() / self._cp_kv_memory_divisor()
 
     def get_kvcache_rank_batch_capacity(self, kv_budget_bytes: float, max_batch_size: int) -> int:
+        self._require_rank_cache_layout()
         state_budget = max_batch_size * self._kda_state_bytes_per_request()
         token_budget = float(kv_budget_bytes) - state_budget
         if token_budget <= 0:
@@ -951,3 +953,7 @@ class KimiK3Model(BaseModel):
         return self.get_kvcache_batch_capacity(
             token_budget * self._cp_kv_memory_divisor() + state_budget, max_batch_size
         )
+
+    def _require_rank_cache_layout(self) -> None:
+        if self.config.pp_size != 1:
+            raise ValueError("per-rank pipeline KV sizing requires the resident attention layers on each stage")

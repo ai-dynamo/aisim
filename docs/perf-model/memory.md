@@ -53,6 +53,10 @@ token-linear bytes on one rank. Capacity reserves the model's KDA state for
 state is not charged again for every token. Decode context parallelism, when
 supported, partitions only the token KV, leaving each rank's recurrent state
 whole. K3.1 does not currently support decode context parallelism.
+Kimi rank-memory queries require `pp_size=1`: a pipeline query needs the
+resident token and recurrent-state layers of each stage, which these queries
+do not currently receive. Whole-decoder bytes must not be used as rank-local
+bytes for a pipeline deployment.
 
 For K3.1 FP8 KV at PP=1, the selected attention backend determines the token geometry:
 24 DSA layers use 18,912 bytes per token per rank with `flashmla`, or 16,992
