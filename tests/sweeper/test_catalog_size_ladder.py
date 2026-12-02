@@ -152,6 +152,7 @@ def test_probe_errors_stop_sizing(
         '{"views":[]}',
         '{"views":{"top_n":["missing"]}}',
         '{"candidates":[{"candidate_id":"a","used_gpus":0}],"views":{"top_n":["a"]}}',
+        '{"candidates":[{"candidate_id":"a","used_gpus":1,"status":"infeasible"}],"views":{"top_n":["a"]}}',
     ],
 )
 def test_unusable_recommendation_stops_sizing(ladder, monkeypatch, sizing_config, tmp_path, capsys, payload):

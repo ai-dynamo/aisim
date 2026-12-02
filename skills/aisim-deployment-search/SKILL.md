@@ -131,8 +131,13 @@ parallel shapes whose KV cache cannot hold one such sequence. Keep
 For a mode comparison, use template B: one search per GPU type with
 `engine.mode.choices: [aggregated, disaggregated]` and all three worker
 roles. Hold traffic, backend choices and budget constant across modes.
-For an end-to-end limit, set `evaluation.sla.e2e_ms` alone. For a
-goodput goal, select `goodput` or `goodput_per_gpu` and set
+For an end-to-end-only limit, set `evaluation.sla.e2e_ms` alone. If the
+user also requires TTFT or TPOT, keep all of their bounds in the report.
+AISim 0.14.0 accepts E2E and token-latency SLAs in separate runs. Hold
+the candidate and workload fixed when reporting separate results. Leave
+joint compliance unverified unless a single run's per-request records
+show which requests met all the requested bounds.
+For a goodput goal, select `goodput` or `goodput_per_gpu` and set
 `optimization.strict_sla: true`. This checks aggregate latency; step 4
 verifies a promise about **every** request.
 

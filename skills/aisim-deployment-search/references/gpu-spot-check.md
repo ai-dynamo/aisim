@@ -140,8 +140,9 @@ aiperf profile --model "$MODEL" --url "$ENDPOINT" --endpoint-type chat \
 For a trace simulated at fixed concurrency, replace `--fixed-schedule`
 with `--no-fixed-schedule --concurrency "$C"`. For Poisson or constant-rate
 arrivals, replace it with `--no-fixed-schedule --request-rate "$R"` and
-`--arrival-pattern poisson` or `--arrival-pattern constant`. Keep the trace
-file and sequential sampling in both cases. Rate-based runs reproduce
+`--arrival-pattern poisson` or `--arrival-pattern constant`. In both
+non-fixed-schedule commands add `--dataset-sampling-strategy sequential`
+to replay the trace rows in order. Rate-based runs reproduce
 the arrival distribution. Check the recorded request counts, token lengths
 and timing against the simulation before comparing latency. If the client
 cannot reproduce the selected trace format, time scaling, prefix reuse or
