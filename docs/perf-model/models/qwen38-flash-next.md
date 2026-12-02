@@ -422,11 +422,12 @@ the exposed share are in
 [`benchmarks/evidence/qwen38-prefill-host-floor/`](../../../benchmarks/evidence/qwen38-prefill-host-floor/README.md).
 
 These launch counts were captured without `--cuda-graph-backend-prefill`,
-which SGLang v0.5.23 resolves to `breakable` on CUDA; nsys shows graph
-launches in every prefill forward. The deployment's
-[`engine.cuda_graph_backend_prefill`](../../replay/engine/README.md#prefill-cuda-graph-backend)
-selects the table. `breakable` reads the table above. `disabled` (also set
-by `--disable-cuda-graph` or `--disable-prefill-cuda-graph`) reads an eager
+which SGLang v0.5.23 resolved to `breakable` for these deployments; nsys
+shows graph launches in every prefill forward. The deployment's
+[`engine.cuda_graph_backend_prefill`](../../replay/engine/README.md#prefill-cuda-graph-backend),
+set only to the backend the deployment resolved to, selects the table.
+`breakable` reads the table above. `disabled` (also set by
+`--disable-cuda-graph` or `--disable-prefill-cuda-graph`) reads an eager
 table, measured with `--cuda-graph-backend-prefill disabled` on the same
 launch-cost harness. It has one row, B200 TP1: 2,971 launches below 128 new
 tokens and 3,008 at or above, at 40.0 us per launch (FPM walls 151.2, 120.4
