@@ -2209,14 +2209,14 @@ def _glm_trace_prefill_history(
     return any(all(start <= prefix for start, prefix in zip(state, prefixes, strict=True)) for state in positions)
 
 
-def _glm_prefill_partitions_fit(
+def _glm_prefill_partition_error(
     steps: list[tuple[list[list[int]], list[set[int]], float]],
     prompts: list[int],
     requests: list[tuple[int, int]] | None = None,
-) -> bool:
-    """At each token offset a request can contribute at most one chunk across all recorded forwards."""
+) -> str | None:
+    """Check distinct prompts at each offset and their lengths across continuing chunks."""
     if len(steps) <= 1:
-        return True
+        return None
     population = Counter(prompts)
     maximum = len(prompts) * _glm_population_variance(prompts)
     # Flow conservation fixes how many requests started at each offset, including initial cache hits.
@@ -2259,7 +2259,7 @@ def _glm_prefill_partitions_fit(
         return _glm_common_lengths(possible) if possible else Counter(), possible
 
     if any(measured(i)[1] == set() for i in seed_limits):
-        return False
+        return "GLM rejected prefill variances cannot match the recorded cached prefixes"
 
     def fits(active: dict[int, set[int]]) -> bool:
         if sum(map(len, active.values())) > len(prompts):
@@ -2302,7 +2302,7 @@ def _glm_prefill_partitions_fit(
     active: dict[int, set[int]] = {}
     for offset in sorted(starts.keys() | ends.keys()):
         if len(active) > 1 and not fits(active):
-            return False
+            return "GLM rejected prefill variances require the same prompt twice at one offset"
         # Half-open chunk intervals allow a request to resume exactly at its previous end.
         for i, slot in ends.get(offset, ()):
             active[i].remove(slot)
@@ -2310,7 +2310,9 @@ def _glm_prefill_partitions_fit(
                 del active[i]
         for i, slot in starts.get(offset, ()):
             active.setdefault(i, set()).add(slot)
-    return _glm_continuing_prefill_variances_fit(steps, initial, measured)
+    if not _glm_continuing_prefill_variances_fit(steps, initial, measured):
+        return "GLM rejected prefill variances contradict the prompt lengths of continuing chunks"
+    return None
 
 
 def _glm_decode_slots_after(
@@ -2726,6 +2728,9 @@ def _validate_glm_rejected_outputs(
             if any(value < 0 for value in available_contexts.values()):
                 raise ValueError(f"GLM rejected decode contexts contradict the remaining request steps: {path}")
         else:
+            # _glm_start_repetition sets max_tokens=1 for prefill. Each request finishes with its first sampled token.
+            if decodes:
+                raise ValueError(f"GLM discarded one-token prefill contains decode requests: {path}")
             choices = lengths_by_chunk[index]
             possible = Counter(p for group in choices for p in group) & population
             variance = scheduled["var_prefill_length"]
@@ -2805,8 +2810,8 @@ def _validate_glm_rejected_outputs(
             or (len(indices) > 1 or any(start < 0 for start in indices))
         ):
             raise ValueError(f"GLM rejected prefill forward contradicts its dispatch: {path}")
-        if not _glm_prefill_partitions_fit(prefill_steps, prompts, requests):
-            raise ValueError(f"GLM rejected prefill variances require the same prompt twice at one offset: {path}")
+        if error := _glm_prefill_partition_error(prefill_steps, prompts, requests):
+            raise ValueError(f"{error}: {path}")
         if requests is not None and not _glm_prefill_history_fits(prefill_steps, requests):
             raise ValueError(f"GLM rejected prefill variances cannot match one chunk history per request: {path}")
         return indices or {None}
