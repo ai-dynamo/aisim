@@ -201,6 +201,9 @@ count, for example `--require-all-requests 320` for 320 requests. The
 summarizer checks every feasible candidate in `recommendation.json` for
 `goodput_completed_requests == completed_requests == num_requests == 320`
 before ranking. A missing total request count cannot establish this guarantee.
+For `pareto`, it recomputes the non-dominated set among qualifying candidates
+using their recorded objective vectors and lists it by the last objective,
+ascending. Single-objective runs keep score ordering.
 If none qualify, report that result for this sample. A mean of 2.5 seconds
 can hide a 4-second request under a 3-second limit. For a mean-only SLA,
 use the ordinary summary.
@@ -223,7 +226,8 @@ holds the load. If the user cares about latency too, say so and offer a
 ### 5. Predict the selected configuration
 
 Use the chosen row's `config_file` under the search output directory.
-If it is null, export that row by candidate ID. For example, for an
+Check that the file exists; if the path is null or the file is absent,
+export that row by candidate ID. For example, for an
 every-request deadline on 320 requests:
 
 ```bash

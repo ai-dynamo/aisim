@@ -26,6 +26,18 @@ import sys
 from pathlib import Path
 
 REJECTED_SHOWN = 10
+# Scalar objective directions in the skill's pinned AISim 0.14.0 release.
+PARETO_MAXIMIZE = {
+    "throughput": True,
+    "throughput_per_gpu": True,
+    "throughput_per_user": True,
+    "goodput": True,
+    "goodput_per_gpu": True,
+    "ttft": False,
+    "e2e_latency": False,
+    "min_gpus": False,
+}
+DEFAULT_PARETO_OBJECTIVES = ["throughput_per_gpu", "throughput_per_user"]
 
 
 def _num(value):
@@ -158,6 +170,58 @@ def validate_result(result) -> None:
         raise ValueError("top_n and pareto_front cannot both be populated")
 
 
+def rank_eligible(result: dict, candidates: list[dict]) -> list[dict]:
+    """Recompute the frontier from recorded vectors after request-count filtering."""
+    goal = result
+    for key in ("provenance", "config", "goal"):
+        goal = goal.get(key, {})
+        if not isinstance(goal, dict):
+            raise ValueError("Pareto goal metadata must be an object")
+    is_pareto = (
+        goal.get("target") == "pareto"
+        or bool(result["views"].get("pareto_front"))
+        or any(c.get("objectives") is not None for c in result["candidates"])
+    )
+    if not is_pareto:
+        return sorted(candidates, key=lambda c: c["score"], reverse=True)
+    if goal.get("target") != "pareto":
+        raise ValueError("Pareto filtering requires provenance.config.goal with target 'pareto'")
+    objectives = goal.get("pareto_objectives")
+    if objectives is None:
+        objectives = DEFAULT_PARETO_OBJECTIVES
+    if (
+        not isinstance(objectives, list)
+        or len(objectives) < 2
+        or any(not isinstance(name, str) or name not in PARETO_MAXIMIZE for name in objectives)
+        or len(set(objectives)) != len(objectives)
+    ):
+        raise ValueError("Pareto objectives must be distinct scalar targets supported by AISim 0.14.0")
+    points = []
+    for candidate in candidates:
+        values = candidate.get("objectives")
+        if not isinstance(values, dict) or any(_num(values.get(name)) is None for name in objectives):
+            raise ValueError(f"{candidate['candidate_id']}: Pareto filtering requires finite recorded objective values")
+        # Normalize only for dominance and tie-breaking, never recompute performance.
+        vector = tuple(values[name] if PARETO_MAXIMIZE[name] else -values[name] for name in objectives)
+        points.append((candidate, vector))
+    frontier = [
+        (candidate, vector)
+        for candidate, vector in points
+        if not any(other != vector and all(a >= b for a, b in zip(other, vector, strict=True)) for _, other in points)
+    ]
+    # The producer traces the last objective from low to high. Preserve its
+    # deterministic tie-breaks over the other objectives, GPU count and config.
+    frontier.sort(
+        key=lambda point: (
+            point[0]["objectives"][objectives[-1]],
+            tuple(-value for value in point[1][:-1]),
+            point[0]["used_gpus"],
+            json.dumps(point[0]["config"], sort_keys=True, separators=(",", ":")),
+        )
+    )
+    return [candidate for candidate, _ in frontier]
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("output_dir")
@@ -240,7 +304,11 @@ def main() -> int:
     else:
         # The original top-N may omit the best candidate that meets the per-request SLA.
         view_name = "all_requests_meet_sla"
-        selected = [result_row(c) for c in sorted(eligible, key=lambda c: c["score"], reverse=True)]
+        try:
+            selected = [result_row(c) for c in rank_eligible(d, eligible)]
+        except ValueError as exc:
+            print(f"error: cannot rank eligible candidates: {exc}", file=sys.stderr)
+            return 2
     shown = selected[: a.top]
     feasible_unselected = len(feasible) - len(selected)
     rejected = [c for c in cands if c.get("status") != "feasible"]

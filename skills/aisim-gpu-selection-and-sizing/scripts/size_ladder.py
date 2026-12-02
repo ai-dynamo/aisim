@@ -412,8 +412,9 @@ def main() -> int:
                 found = e
                 break
             if e["status"] not in ("infeasible", "infeasible_partial_coverage", "no_shape_fits_budget"):
-                report["warnings"].append(f"refinement stopped at budget {budget}: {e['status']} {e['detail']}")
-                break
+                report["stopped"] = f"{e['status']} at budget {budget} during refinement: {e['detail']}"
+                print(json.dumps(report, indent=2))
+                return 2 if e["status"] == "config_error" else 3
 
     report["answer"] = {
         "statement": "smallest qualifying configuration found in the tested search space",

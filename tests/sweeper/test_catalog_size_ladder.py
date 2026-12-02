@@ -191,7 +191,12 @@ def test_valid_override_and_one_gpu_fit_failure_can_proceed(
         out = Path(cmd[cmd.index("--output-dir") + 1])
         out.mkdir()
         (out / "recommendation.json").write_text(
-            json.dumps({"views": {"top_n": ["pick"]}, "candidates": [{"candidate_id": "pick", "used_gpus": 1}]})
+            json.dumps(
+                {
+                    "views": {"top_n": ["pick"]},
+                    "candidates": [{"candidate_id": "pick", "used_gpus": 1, "status": "feasible"}],
+                }
+            )
         )
         return 0, "", ""
 
@@ -258,6 +263,64 @@ def test_retry_above_rejected_two_gpu_answer(ladder, monkeypatch, sizing_config,
     report = json.loads(capsys.readouterr().out)
     assert budgets == [3]
     assert report["answer"]["used_gpus"] == 3
+
+
+@pytest.mark.parametrize(
+    ("outcome", "expected_exit", "status"),
+    [
+        ("malformed", 3, "evaluation_error"),
+        ("invalid-selection", 3, "evaluation_error"),
+        ("timeout", 3, "timeout"),
+        ("resource", 3, "resource_error"),
+        ("config", 2, "config_error"),
+        ("qualified", 0, "qualified"),
+        ("infeasible", 0, "infeasible"),
+    ],
+)
+def test_refinement_after_qualifying_ladder_result(
+    ladder, monkeypatch, sizing_config, tmp_path, capsys, outcome, expected_exit, status
+):
+    budgets = []
+
+    def fake_run(cmd, timeout):
+        if cmd[1] == "predict":
+            return 0, "", ""
+        budget = int(
+            next(arg.split("=", 1)[1] for arg in cmd if arg.startswith("optimization.constraints.max_candidate_gpus="))
+        )
+        budgets.append(budget)
+        out = Path(cmd[cmd.index("--output-dir") + 1])
+        out.mkdir()
+        if budget in (1, 2) or (budget == 3 and outcome == "infeasible"):
+            result = {"candidates": [{"status": "infeasible", "reason_category": "sla_constraint"}]}
+            (out / "recommendation.json").write_text(json.dumps(result))
+            return 1, "", "no feasible candidates"
+        if budget == 3:
+            if outcome == "malformed":
+                (out / "recommendation.json").write_text("{")
+                return 0, "", ""
+            if outcome in ("timeout", "resource", "config"):
+                return {"timeout": None, "resource": 3, "config": 2}[outcome], "", outcome
+        result = {
+            "views": {"top_n": ["pick"]},
+            "candidates": [{"candidate_id": "pick", "used_gpus": budget, "status": "feasible"}],
+        }
+        if budget == 3 and outcome == "invalid-selection":
+            result["candidates"][0]["status"] = "infeasible"
+        (out / "recommendation.json").write_text(json.dumps(result))
+        return 0, "", ""
+
+    monkeypatch.setattr(ladder, "run", fake_run)
+    assert invoke(ladder, monkeypatch, sizing_config, tmp_path) == expected_exit
+    report = json.loads(capsys.readouterr().out)
+    assert budgets == [1, 2, 4, 3]
+    assert [step["status"] for step in report["steps"]] == ["infeasible", "infeasible", "qualified", status]
+    if expected_exit:
+        assert report["answer"] is None
+        assert f"{status} at budget 3" in report["stopped"]
+    else:
+        assert report["answer"]["used_gpus"] == (3 if outcome == "qualified" else 4)
+        assert "stopped" not in report
 
 
 @pytest.mark.parametrize(("goodput_share", "expected"), [(18 / 20, "pass"), (0.95, "fail")])

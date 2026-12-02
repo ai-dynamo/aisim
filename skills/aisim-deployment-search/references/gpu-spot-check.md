@@ -125,7 +125,11 @@ Set `N` to the simulated request count. Use the same prefix of the trace
 if the simulation stopped early.
 
 For recorded timestamps at their original speed (`trace_timestamps` with
-`speedup: 1`), run the following on the approved endpoint. Set `MODEL`,
+`speedup: 1`), AISim subtracts the earliest trace timestamp, so the first
+arrival is at time zero. Match that origin with
+`--fixed-schedule-auto-offset`; otherwise a trace starting at 3,600,000 ms
+would leave the endpoint idle for an hour. Run the following on the
+approved endpoint. Set `MODEL`,
 `ENDPOINT`, `TOKENIZER`, `TRACE` and `BENCH_OUT` to the served model,
 endpoint URL, tokenizer path, matched trace file and fresh output directory.
 
@@ -133,13 +137,13 @@ endpoint URL, tokenizer path, matched trace file and fresh output directory.
 aiperf profile --model "$MODEL" --url "$ENDPOINT" --endpoint-type chat \
   --streaming --tokenizer "$TOKENIZER" --input-file "$TRACE" \
   --custom-dataset-type mooncake_trace --isl-block-size "$BLOCK_SIZE" \
-  --fixed-schedule --request-count "$N" \
+  --fixed-schedule --fixed-schedule-auto-offset --request-count "$N" \
   --extra-inputs ignore_eos:true --artifact-dir "$BENCH_OUT"
 ```
 
-For a trace simulated at fixed concurrency, replace `--fixed-schedule`
+For a trace simulated at fixed concurrency, replace both fixed-schedule flags
 with `--no-fixed-schedule --concurrency "$C"`. For Poisson or constant-rate
-arrivals, replace it with `--no-fixed-schedule --request-rate "$R"` and
+arrivals, replace them with `--no-fixed-schedule --request-rate "$R"` and
 `--arrival-pattern poisson` or `--arrival-pattern constant`. In both
 non-fixed-schedule commands add `--dataset-sampling-strategy sequential`
 to replay the trace rows in order. Rate-based runs reproduce

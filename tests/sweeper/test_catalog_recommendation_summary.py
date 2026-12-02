@@ -209,7 +209,8 @@ def test_summary_reads_recorded_native_0140(summarizer, monkeypatch, tmp_path, c
         assert "sla_ok=-" in output
 
 
-def test_all_requests_selects_and_exports_recorded_sweep(summarizer, monkeypatch, tmp_path, capsys):
+@pytest.mark.parametrize("rank", [1, 2])
+def test_all_requests_selects_and_exports_recorded_sweep(summarizer, monkeypatch, tmp_path, capsys, rank):
     # Consume unmodified output from the recorded native sweep, including its
     # request counts; hand-built metrics would not catch a producer mismatch.
     output_dir = EVIDENCE / "native-0.14.0/ladder/ladder-b1"
@@ -222,7 +223,9 @@ def test_all_requests_selects_and_exports_recorded_sweep(summarizer, monkeypatch
     assert result["summary"]["feasible_without_required_counts"] == 0
     assert result["best_per_mode"]["agg"]["candidate_id"] == result["selected"][0]["candidate_id"]
     # The archive retains only the original top-ranked YAML, alongside the full ledger.
-    selected = next(row for row in result["selected"] if row["rank"] == 1)
+    selected = next(row for row in result["selected"] if row["rank"] == rank)
+    original_yaml = output_dir / selected["config_file"]
+    assert original_yaml.is_file() is (rank == 1)
     candidate = next(c for c in ledger["candidates"] if c["candidate_id"] == selected["candidate_id"])
     for key in ("num_requests", "completed_requests", "goodput_completed_requests"):
         assert candidate["metrics"][key] == required
@@ -237,7 +240,84 @@ def test_all_requests_selects_and_exports_recorded_sweep(summarizer, monkeypatch
     )
     exported = yaml.safe_load(dest.read_text())
     assert exported == candidate["prediction_config"]
-    assert exported == yaml.safe_load((output_dir / selected["config_file"]).read_text())
+    if original_yaml.is_file():
+        assert exported == yaml.safe_load(original_yaml.read_text())
+
+
+@pytest.mark.parametrize("first_compliant", [True, False])
+@pytest.mark.parametrize("minimize_latency", [False, True])
+def test_all_requests_recomputes_pareto_front(
+    summarizer, artifact, monkeypatch, tmp_path, capsys, first_compliant, minimize_latency
+):
+    from aisim.sweeper.config import Candidate
+    from aisim.sweeper.score import pareto_front
+
+    ledger = artifact["recommendation"]
+    template = ledger["candidates"][0]
+    objectives = ["throughput_per_gpu", "ttft" if minimize_latency else "throughput_per_user"]
+    rows = []
+    # B dominates A; C trades throughput for interactivity. If B has one late
+    # request, A becomes non-dominated in the eligible pool.
+    for cid, throughput, interactivity, latency in (("B", 10, 1, 100), ("A", 9, 0.5, 200), ("C", 8, 5, 50)):
+        candidate = copy.deepcopy(template)
+        candidate.update(
+            candidate_id=cid,
+            score=throughput,
+            objectives=dict(zip(objectives, (throughput, latency if minimize_latency else interactivity), strict=True)),
+        )
+        candidate["metrics"].update(
+            num_requests=2,
+            completed_requests=2,
+            goodput_completed_requests=1 if cid == "B" and not first_compliant else 2,
+        )
+        rows.append(candidate)
+    original_front = ["C", "B"] if minimize_latency else ["B", "C"]
+    ledger.update(
+        candidates=rows,
+        views={"pareto_front": original_front},
+        provenance={
+            "config": {"goal": {"target": "pareto", "pareto_objectives": objectives if minimize_latency else None}}
+        },
+    )
+    assert invoke(summarizer, monkeypatch, tmp_path, ledger, "--require-all-requests", "2", "--top", "2", "--json") == 0
+    result = json.loads(capsys.readouterr().out)
+    winner = "B" if first_compliant else "A"
+    expected = ["C", winner] if minimize_latency else [winner, "C"]
+    assert [row["candidate_id"] for row in result["selected"]] == expected
+    assert result["summary"]["selected_total"] == 2
+    # Check the real producer's dominance and ordering using these same raw
+    # vectors; the expected frontier above is independently specified.
+    pool = [
+        Candidate(**{key: c[key] for key in ("config", "used_gpus", "score", "metrics", "objectives")})
+        for c in rows
+        if c["metrics"]["goodput_completed_requests"] == 2
+    ]
+    front = pareto_front(pool, [OptimizationTarget(target) for target in objectives])
+    assert [c.objectives for c in front] == [
+        next(c["objectives"] for c in rows if c["candidate_id"] == cid) for cid in expected
+    ]
+
+
+@pytest.mark.parametrize("bad_data", ["missing-vector", "invalid-vector", "unknown-objective", "missing-goal"])
+def test_all_requests_rejects_unqualified_pareto_data(summarizer, artifact, monkeypatch, tmp_path, capsys, bad_data):
+    ledger = artifact["recommendation"]
+    candidate = ledger["candidates"][0]
+    candidate["metrics"].update(num_requests=2, completed_requests=2, goodput_completed_requests=2)
+    candidate["objectives"] = {"throughput_per_gpu": 10, "throughput_per_user": 1}
+    ledger["views"] = {"pareto_front": [candidate["candidate_id"]]}
+    ledger["provenance"] = {"config": {"goal": {"target": "pareto"}}}
+    if bad_data == "missing-vector":
+        candidate.pop("objectives")
+    elif bad_data == "invalid-vector":
+        candidate["objectives"]["throughput_per_user"] = float("nan")
+    elif bad_data == "unknown-objective":
+        ledger["provenance"]["config"]["goal"]["pareto_objectives"] = ["throughput_per_gpu", "unknown"]
+    else:
+        ledger.pop("provenance")
+    assert invoke(summarizer, monkeypatch, tmp_path, ledger, "--require-all-requests", "2", "--json") == 2
+    output = capsys.readouterr()
+    assert "Pareto" in output.err
+    assert not output.out
 
 
 def test_all_requests_ranks_full_ledger_and_keeps_original_yaml(summarizer, artifact, monkeypatch, tmp_path, capsys):
