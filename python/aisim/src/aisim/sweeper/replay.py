@@ -476,6 +476,7 @@ class RunnerCapabilities:
     supports_tokenization: bool = False
     supports_detokenization: bool = False
     supports_scheduler_launch: bool = False
+    supports_sglang_overlap_first_token: bool = False
     supports_deferred_encoder_overlay: bool = False
     supports_mtp_host_offload: bool = False
 
@@ -733,6 +734,13 @@ class RunnerCapabilities:
                 raise ValueError("runner does not support scheduler.launch; use --stack engine")
             if spec.execution_mode != "offline":
                 raise ValueError("scheduler.launch requires offline replay")
+        agg_sglang = agg_rank.get("sglang") if isinstance(agg_rank, Mapping) else None
+        if isinstance(agg_sglang, Mapping) and agg_sglang.get("overlap_first_token") is not None:
+            # Only offline replay releases the first tokens an SGLang rank holds past its pass.
+            if not self.supports_sglang_overlap_first_token:
+                raise ValueError("runner does not support scheduler.overlap_first_token; use --stack engine")
+            if spec.execution_mode != "offline":
+                raise ValueError("scheduler.overlap_first_token requires offline replay")
         if deployment.encoder is not None and deployment.deployment_mode not in {"agg", "disagg"}:
             raise ValueError("encoder pools support only agg/disagg language deployments; AFD is unsupported")
         if deployment.encoder is not None:

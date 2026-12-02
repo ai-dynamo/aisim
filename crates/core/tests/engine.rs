@@ -13,8 +13,8 @@ use aisim_core::engine::generalized::{EngineIdentity, SameTimestampRetry, Schedu
 use aisim_core::engine::{
     Backend, Command, EncoderShape, Engine, EngineConfig, EngineFactory, FrontendConfig,
     FrontendStage, ImageSpec, IterationMs, NativeHostOffloadConfig, PassCompletionEffects,
-    RankWork, Request, SglangConfig, SglangHiCacheConfig, SglangHiCacheWritePolicy, TimingModel,
-    TimingModelConfig, VisionShape,
+    RankWork, Request, SglangConfig, SglangHiCacheConfig, SglangHiCacheWritePolicy,
+    SglangOverlapFirstTokenConfig, TimingModel, TimingModelConfig, VisionShape,
 };
 use aisim_core::replay::{
     AggregatedRoundRobinPlacement, EncoderSpec, NoEngineEvents, NoReplayMetadata,
@@ -1242,6 +1242,103 @@ fn sglang_recv_interval_replay_receives_and_completes_every_arrival() {
     assert_eq!(admitted(&skipped, "late"), Some(12.0));
     assert_eq!(admitted(&every, "idle"), Some(40.0));
     assert_eq!(admitted(&skipped, "idle"), Some(40.0));
+}
+
+// Independently authored sequences for SGLang v0.5.23's overlap-loop result
+// processing (`event_loop_overlap`, `is_disable_overlap_for_batch`), see
+// https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/managers/scheduler.py#L2061-L2156
+// No upstream implementation or tests are copied.
+fn sglang_overlap_replay(
+    overlap: Option<SglangOverlapFirstTokenConfig>,
+    dp_size: u32,
+) -> ReplaySpec {
+    let mut config = engine_config(TimingModelConfig::Fixed {
+        prefill_ms: 100.0,
+        decode_ms: 10.0,
+    });
+    config.dp_size = dp_size;
+    config.rank.backend = Backend::Sglang;
+    config.rank.sglang.overlap_first_token = overlap;
+    let mut replay = spec(config);
+    replay.requests = vec![
+        request("a", 0.0, 4, 3),
+        request("b", 50.0, 4, 2),
+        request("idle", 400.0, 4, 1),
+    ];
+    replay
+}
+
+#[test]
+fn sglang_overlap_replay_releases_first_tokens_after_the_next_batch_runs() {
+    // `a` prefills over 0..100 and `b` over 100..200. With the overlap loop,
+    // `a`'s first token waits for `b`'s prefill forward; `b`'s follows the
+    // decode launched at 200. `idle` finishes with its first token and
+    // nothing runs next, so an empty iteration processes it.
+    let first_token = |report: &ReplayReport, id: &str| {
+        let record = report
+            .per_request
+            .iter()
+            .find(|request| request.request_id.as_deref() == Some(id))
+            .unwrap();
+        assert_eq!(
+            record.ttft_ms,
+            record
+                .first_token_ms
+                .map(|first_ms| first_ms - record.arrival_time_ms)
+        );
+        assert!(record.last_token_ms >= record.first_token_ms);
+        record.first_token_ms.unwrap()
+    };
+    let overlap = |result_processing_ms, disable_consecutive_prefill_overlap| {
+        Some(SglangOverlapFirstTokenConfig {
+            result_processing_ms,
+            disable_consecutive_prefill_overlap,
+        })
+    };
+    let unset = run_canonical_engine_replay(sglang_overlap_replay(None, 1));
+    let on = run_canonical_engine_replay(sglang_overlap_replay(overlap(4.0, false), 1));
+    let off = run_canonical_engine_replay(sglang_overlap_replay(overlap(4.0, true), 1));
+    assert_deterministic(
+        &on,
+        &run_canonical_engine_replay(sglang_overlap_replay(overlap(4.0, false), 1)),
+    );
+    for report in [&unset, &on, &off] {
+        assert_eq!(report.request_counts.completed_requests, 3);
+        assert_eq!(report.request_counts.total_output_tokens, 6);
+        assert_eq!(report.per_request.len(), 3);
+    }
+    for (report, expected) in [
+        (&unset, [100.0, 200.0, 500.0]),
+        (&on, [204.0, 204.0, 504.0]),
+        (&off, [104.0, 204.0, 504.0]),
+    ] {
+        assert_eq!(
+            ["a", "b", "idle"].map(|id| first_token(report, id)),
+            expected
+        );
+    }
+    // Decode tokens keep their pass ends.
+    for report in [&unset, &on, &off] {
+        let last = |id: &str| {
+            report
+                .per_request
+                .iter()
+                .find(|request| request.request_id.as_deref() == Some(id))
+                .unwrap()
+                .last_token_ms
+        };
+        assert_eq!(last("a"), Some(220.0));
+        assert_eq!(last("b"), Some(210.0));
+    }
+}
+
+#[test]
+fn sglang_overlap_replay_rejects_attention_dp() {
+    let replay = sglang_overlap_replay(Some(SglangOverlapFirstTokenConfig::default()), 2);
+    assert_eq!(
+        run_engine_replay(replay).unwrap_err(),
+        ReplayError::InvalidSpec("sglang.overlap_first_token requires dp_size=1".to_string())
+    );
 }
 
 #[test]

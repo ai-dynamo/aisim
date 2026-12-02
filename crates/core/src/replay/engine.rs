@@ -215,6 +215,13 @@ impl ReplayEngineConfig {
                             .to_string(),
                     ));
                 }
+                // Attention-DP ranks would release first tokens on one
+                // group-wide overlap decision, which is not modeled.
+                if self.rank.sglang.overlap_first_token.is_some() && self.dp_size != 1 {
+                    return Err(ReplayError::InvalidSpec(
+                        "sglang.overlap_first_token requires dp_size=1".to_string(),
+                    ));
+                }
             }
             ReplayTopology::Disaggregated { .. } => {
                 let [prefill, decode] =

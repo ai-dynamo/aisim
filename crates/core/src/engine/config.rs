@@ -423,6 +423,37 @@ pub struct SglangConfig {
         skip_serializing_if = "is_default_scheduler_recv_interval"
     )]
     pub scheduler_recv_interval: usize,
+    /// When an aggregated worker's overlap loop releases a finishing prefill's
+    /// first tokens. Unset releases them when the prefill's pass ends, as
+    /// before; see [`SglangOverlapFirstTokenConfig`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overlap_first_token: Option<SglangOverlapFirstTokenConfig>,
+}
+
+/// First-token release of SGLang's overlap scheduler loop
+/// (`event_loop_overlap`, v0.5.23 `scheduler.py:2061-2134`).
+///
+/// The loop processes a batch's result, which sends a finishing prefill's
+/// first token, after it has run the next batch. Running a decode returns
+/// once it is launched; running a prefill returns once its forward ends. A
+/// prefill's first tokens therefore leave `result_processing_ms` after the
+/// next pass starts, or after the next pass's forward ends when that pass is a
+/// prefill too. With `disable_consecutive_prefill_overlap`, a prefill followed
+/// by a prefill has its result processed before the next one runs
+/// (`scheduler.py:2096-2097`, `2136-2156`). Later outputs wait behind held
+/// first tokens, as the loop processes results in order. A rank holds them
+/// until the driver releases them through
+/// `GeneralizedMockerEngine::take_due_emissions`, as offline aggregated
+/// replay does with one attention-DP rank; other drivers must leave this unset.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SglangOverlapFirstTokenConfig {
+    /// Measured time from the moment the next batch is run (a decode's
+    /// launch, a prefill's forward end) to the first token's release, in ms.
+    /// Unset is zero.
+    pub result_processing_ms: f64,
+    /// `SGLANG_DISABLE_CONSECUTIVE_PREFILL_OVERLAP` (SGLang default: false).
+    pub disable_consecutive_prefill_overlap: bool,
 }
 
 const fn default_reserved_decode_tokens() -> usize {
@@ -461,6 +492,7 @@ impl Default for SglangConfig {
             swa_prefix_tails: None,
             scheduler_select_time_ms: 0.0,
             scheduler_recv_interval: default_scheduler_recv_interval(),
+            overlap_first_token: None,
         }
     }
 }
@@ -474,6 +506,12 @@ impl SglangConfig {
         ensure!(
             self.scheduler_recv_interval > 0,
             "sglang.scheduler_recv_interval must be positive"
+        );
+        ensure!(
+            self.overlap_first_token.is_none_or(|overlap| {
+                overlap.result_processing_ms.is_finite() && overlap.result_processing_ms >= 0.0
+            }),
+            "sglang.overlap_first_token.result_processing_ms must be finite and non-negative"
         );
         ensure!(
             self.max_prefill_tokens > 0,
@@ -2115,6 +2153,31 @@ impl EngineConfig {
                     )),
             "sglang.scheduler_recv_interval is unsupported for AFD"
         );
+        if self.sglang.overlap_first_token.is_some() {
+            ensure!(
+                self.backend == Backend::Sglang,
+                "sglang.overlap_first_token is supported only for backend=sglang"
+            );
+            ensure!(
+                self.worker_type == WorkerType::Aggregated,
+                "sglang.overlap_first_token is supported only on aggregated workers"
+            );
+            // The host loop already defers each forward's outputs by one
+            // iteration, and a non-overlapped worker has no deferred results.
+            ensure!(
+                !self.sglang.host_loop && self.sglang.scheduler_select_time_ms == 0.0,
+                "sglang.overlap_first_token requires host_loop=false and scheduler_select_time_ms=0"
+            );
+            ensure!(
+                self.afd.is_none()
+                    && !matches!(
+                        &self.timing_model,
+                        TimingModelConfig::External { provider, .. }
+                            if matches!(provider.as_str(), "afd" | "aic-afd")
+                    ),
+                "sglang.overlap_first_token is unsupported for AFD"
+            );
+        }
         ensure!(
             self.sglang.swa_prefix_tails.is_none() || self.backend == Backend::Sglang,
             "sglang.swa_prefix_tails is supported only for backend=sglang"
@@ -4470,6 +4533,111 @@ mod tests {
         };
         external.sglang.scheduler_recv_interval = 10;
         external.validate().unwrap();
+    }
+
+    #[test]
+    fn sglang_overlap_first_token_is_opt_in_and_validates() {
+        let legacy = serde_json::json!({"backend": "sglang", "sglang": {}});
+        let config: EngineConfig = serde_json::from_value(legacy).unwrap();
+        assert_eq!(config.sglang.overlap_first_token, None);
+        let encoded = serde_json::to_value(&config).unwrap();
+        assert!(encoded["sglang"].get("overlap_first_token").is_none());
+
+        // An empty block models SGLang's defaults: overlap on, no processing time.
+        let empty = serde_json::json!({"backend": "sglang", "sglang": {"overlap_first_token": {}}});
+        let empty: EngineConfig = serde_json::from_value(empty).unwrap();
+        assert_eq!(
+            empty.sglang.overlap_first_token,
+            Some(SglangOverlapFirstTokenConfig {
+                result_processing_ms: 0.0,
+                disable_consecutive_prefill_overlap: false,
+            })
+        );
+        empty.validate().unwrap();
+        let set = serde_json::json!({"backend": "sglang", "sglang": {"overlap_first_token": {
+            "result_processing_ms": 5.2,
+            "disable_consecutive_prefill_overlap": true,
+        }}});
+        let set: EngineConfig = serde_json::from_value(set).unwrap();
+        set.validate().unwrap();
+        let decoded: EngineConfig =
+            serde_json::from_value(serde_json::to_value(&set).unwrap()).unwrap();
+        assert_eq!(decoded.sglang, set.sglang);
+        let unknown =
+            serde_json::json!({"backend": "sglang", "sglang": {"overlap_first_token": {"ms": 1}}});
+        assert!(serde_json::from_value::<EngineConfig>(unknown).is_err());
+
+        for invalid in [-1.0, f64::NAN, f64::INFINITY] {
+            let mut config = empty.clone();
+            config.sglang.overlap_first_token = Some(SglangOverlapFirstTokenConfig {
+                result_processing_ms: invalid,
+                disable_consecutive_prefill_overlap: false,
+            });
+            let error = config.validate().unwrap_err().to_string();
+            assert!(
+                error.contains("result_processing_ms must be finite and non-negative"),
+                "{error}"
+            );
+        }
+
+        let overlap = empty.sglang.overlap_first_token;
+        let with = |mut config: EngineConfig| {
+            config.validate().unwrap();
+            config.sglang.overlap_first_token = overlap;
+            config.validate().unwrap_err().to_string()
+        };
+        for (error, message) in [
+            (
+                with(EngineConfig::for_backend(Backend::Vllm)),
+                "supported only for backend=sglang",
+            ),
+            (
+                with(EngineConfig {
+                    worker_type: WorkerType::Prefill,
+                    ..EngineConfig::for_backend(Backend::Sglang)
+                }),
+                "supported only on aggregated workers",
+            ),
+            (
+                with(EngineConfig {
+                    worker_type: WorkerType::Decode,
+                    ..EngineConfig::for_backend(Backend::Sglang)
+                }),
+                "supported only on aggregated workers",
+            ),
+            (
+                with(EngineConfig {
+                    sglang: SglangConfig {
+                        host_loop: true,
+                        ..SglangConfig::default()
+                    },
+                    ..EngineConfig::for_backend(Backend::Sglang)
+                }),
+                "requires host_loop=false and scheduler_select_time_ms=0",
+            ),
+            (
+                with(EngineConfig {
+                    sglang: SglangConfig {
+                        scheduler_select_time_ms: 1.0,
+                        ..SglangConfig::default()
+                    },
+                    ..EngineConfig::for_backend(Backend::Sglang)
+                }),
+                "requires host_loop=false and scheduler_select_time_ms=0",
+            ),
+            (
+                with(EngineConfig {
+                    timing_model: TimingModelConfig::External {
+                        provider: "aic-afd".to_string(),
+                        config: serde_json::Value::Null,
+                    },
+                    ..EngineConfig::for_backend(Backend::Sglang)
+                }),
+                "sglang.overlap_first_token is unsupported for AFD",
+            ),
+        ] {
+            assert!(error.contains(message), "{error}");
+        }
     }
 
     #[test]

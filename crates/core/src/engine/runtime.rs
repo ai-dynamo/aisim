@@ -96,9 +96,9 @@ impl EngineFactory {
     }
 
     /// Whether ranks built by this factory can hold outputs past their pass
-    /// (vLLM `launch`).
+    /// (vLLM `launch`, SGLang `overlap_first_token`).
     pub(crate) fn can_hold_outputs(&self) -> bool {
-        self.config.launch.is_some()
+        self.config.launch.is_some() || self.config.sglang.overlap_first_token.is_some()
     }
 
     /// Build one scheduler/KV/timing rank with an explicit identity.

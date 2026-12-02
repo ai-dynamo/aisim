@@ -92,6 +92,8 @@ def validate_afd_worker(worker):
         raise ValueError("scheduler.scheduler_select_time_ms is unsupported for AFD")
     if scheduler is not None and getattr(scheduler, "scheduler_recv_interval", 1) != 1:
         raise ValueError("scheduler.scheduler_recv_interval is unsupported for AFD")
+    if scheduler is not None and getattr(scheduler, "overlap_first_token", None) is not None:
+        raise ValueError("scheduler.overlap_first_token is unsupported for AFD")
     if scheduler is not None and (
         getattr(scheduler, "prefill_schedule_interval", 1) != 1
         or getattr(scheduler, "async_scheduling", None) is not None
