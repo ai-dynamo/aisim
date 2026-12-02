@@ -666,14 +666,15 @@ type MtpIterationCell = (&'static str, u32, u32, [(f64, f64); 3], f64, (u32, u32
 ///   show at that rate.
 ///
 /// Against the profiler-free FPM (wall minus device time, median per batch, every
-/// batch with 50 steps or more of the cells' AgentX captures) the cells price
-/// -2.5..+5.0 % inside their measured ranges except H200 TP2/EP2 (-1.2..+10.9 %,
-/// +10.9 % at batch 13), and -6.0..+9.7 % outside them except H200 TP2/EP2
-/// (-2.5..+18.8 %). H200 TP2/EP2's FPM steps up by about 100 us between batches
-/// 6 and 7, so in its c8, c12 and c16 captures the cell prices +10.4..+18.8 %
-/// (+50..+108 us per iteration) above it at batches 1-6, where about 80 % of the
-/// c12 decode steps run, and +11.3 / +10.5 % (+139 / +140 us) at batches 18 / 20;
-/// its c1 capture is within -2.5..+4.5 % at batches 1-2.
+/// batch with 50 steps or more of the cells' AgentX captures served on the cell's
+/// GDN verify lane and state dtype) the cells price -2.5..+5.0 % inside their
+/// measured ranges except H200 TP2/EP2 (-1.2..+10.9 %, +10.9 % at batch 13), and
+/// -6.0..+9.7 % outside them except H200 TP2/EP2 (+0.1..+18.8 %). H200 TP2/EP2's
+/// FPM steps up by about 100 us between batches 6 and 7, so in its c8, c12 and
+/// c16 captures the cell prices +10.4..+18.8 % (+50..+108 us per iteration) above
+/// it at batches 1-6, where about 80 % of the c12 decode steps run, and +11.3 /
+/// +10.5 % (+139 / +140 us) at batches 18 / 20. Its c1 capture (447793) serves on
+/// the FlashInfer lane, another deployment, and is left out.
 ///
 /// Captures (nsys unless noted): B200 TP1 jobs 3100201 / 3102470, B200 TP2/EP1
 /// 3119225, B300 TP1 1744000 / 1746959, B300 TP4/EP4 1744001 / 1744469, GB300 TP1
@@ -806,8 +807,15 @@ const MTP_ITERATION_IDLE_FROM_FPM: [(&str, u32, u32); 1] = [("gb300", 4, 4)];
 pub const MTP_ITERATION_IDLE_FROM_FPM_LABEL: &str =
     "host idle from the FPM wall minus the traced kernels";
 
-/// Label of an iteration term without a measured cell.
-pub const MTP_ITERATION_NOT_MEASURED: &str = "not measured";
+/// Label of an iteration term whose system, TP/EP size, SGLang version or
+/// `nextn` has no measured cell.
+pub const MTP_ITERATION_NOT_MEASURED: &str =
+    "not measured for this system, TP/EP size, SGLang version or nextn; no term";
+
+/// Label of an iteration term whose deployment has a measured cell on another
+/// GDN verify lane or state dtype.
+pub const MTP_ITERATION_LANE_NOT_MEASURED: &str =
+    "not measured on this GDN verify lane / state dtype; no term";
 
 impl Qwen38MtpIterationOp {
     pub fn validate(&self) -> Result<(), AicError> {
@@ -902,15 +910,28 @@ impl Qwen38MtpIterationOp {
         Some(format!("measured at {requests}; extrapolated elsewhere"))
     }
 
-    /// `not measured` without a cell; for a derived part of a cell, its
-    /// derivation (a kernel part's per-request part borrowed from B300, a host
-    /// idle from the FPM); else none. SOL prices no term and has no label.
+    /// Why there is no term without a cell (another lane or dtype of a
+    /// measured deployment, or no measured deployment); for a derived part of a
+    /// cell, its derivation (a kernel part's per-request part borrowed from
+    /// B300, a host idle from the FPM); else none. SOL prices no term and has
+    /// no label.
     pub fn pricing_label(&self, db: &PerfDatabase) -> Option<&'static str> {
         if matches!(db.database_mode, DatabaseMode::Sol | DatabaseMode::SolFull) {
             return None;
         }
         let Some((system, tp, ep, ..)) = self.cell(db) else {
-            return Some(MTP_ITERATION_NOT_MEASURED);
+            let deployment = (db.system.as_str(), self.tp_size, self.moe_ep_size);
+            let measured_elsewhere = db.backend == "sglang"
+                && db.version == "0.5.23"
+                && self.nextn == 3
+                && MTP_ITERATION_LANE
+                    .iter()
+                    .any(|(cell, ..)| *cell == deployment);
+            return Some(if measured_elsewhere {
+                MTP_ITERATION_LANE_NOT_MEASURED
+            } else {
+                MTP_ITERATION_NOT_MEASURED
+            });
         };
         let key = (*system, *tp, *ep);
         if self.part == "host_idle" {
@@ -1960,7 +1981,10 @@ pub(crate) mod tests {
             for part in MTP_ITERATION_PARTS {
                 let op = with("b300_sxm", inputs.clone(), part);
                 assert_eq!(op.query(&b300, 32).unwrap().latency_ms, 0.0, "{inputs:?}");
-                assert_eq!(op.pricing_label(&b300), Some(MTP_ITERATION_NOT_MEASURED));
+                assert_eq!(
+                    op.pricing_label(&b300),
+                    Some("not measured on this GDN verify lane / state dtype; no term")
+                );
                 assert_eq!(op.range_label(&b300), None);
             }
         }
@@ -1996,7 +2020,12 @@ pub(crate) mod tests {
             // Another nextn or TP size: no cell, no term, labelled not measured.
             for op in [iteration(part, 1, 1, 1), iteration(part, 4, 1, 3)] {
                 assert_eq!(op.query(&db, 32).unwrap().latency_ms, 0.0);
-                assert_eq!(op.pricing_label(&db), Some(MTP_ITERATION_NOT_MEASURED));
+                assert_eq!(
+                    op.pricing_label(&db),
+                    Some(
+                        "not measured for this system, TP/EP size, SGLang version or nextn; no term"
+                    )
+                );
             }
         }
         // Another SGLang version.
@@ -2013,6 +2042,54 @@ pub(crate) mod tests {
         assert_eq!(op.query(&sol, 8).unwrap().latency_ms, 0.0);
         assert_eq!(op.pricing_label(&sol), None);
         assert_eq!(op.range_label(&sol), None);
+    }
+
+    /// What a deployment that declares no GDN lane flag resolves to: only B200
+    /// with a BF16 state lands on a measured cell. B300 and GB300 need
+    /// `linear_attention_replayssm_spec`, H200 TP2/EP2 too, and H200 TP4/EP4
+    /// `linear_attention_decode_backend: flashinfer` (SGLang v0.5.23 defaults).
+    #[test]
+    fn undeclared_gdn_lane_configs_resolve_to_the_sglang_defaults() {
+        let undeclared = |dtype: &str| GdnVerifyLaneInputs {
+            mamba_ssm_dtype: dtype.into(),
+            linear_attention_decode_backend: None,
+            linear_attention_verify_backend: None,
+            linear_attention_replayssm_spec: false,
+            linear_attention_prefill_backend: None,
+            head_k_dim: 128,
+            head_v_dim: 128,
+        };
+        for (system, tp, ep, dtype, lane, priced) in [
+            (
+                "b200_sxm",
+                1,
+                1,
+                "bfloat16",
+                GdnVerifyLane::FlashInfer,
+                true,
+            ),
+            ("b200_sxm", 1, 1, "float32", GdnVerifyLane::Triton, false),
+            (
+                "b300_sxm",
+                1,
+                1,
+                "bfloat16",
+                GdnVerifyLane::FlashInfer,
+                false,
+            ),
+            ("gb300", 1, 1, "bfloat16", GdnVerifyLane::FlashInfer, false),
+            ("h200_sxm", 2, 2, "float32", GdnVerifyLane::Triton, false),
+            ("h200_sxm", 4, 4, "float32", GdnVerifyLane::Triton, false),
+        ] {
+            let (_root, db) = system_db(system, "0.5.23");
+            let mut op = iteration_on(system, "sampling", tp, ep, 3);
+            op.gdn_verify_lane = Some(undeclared(dtype));
+            assert_eq!(op.verify_lane(&db), Some(lane), "{system} TP{tp} {dtype}");
+            assert_eq!(op.cell(&db).is_some(), priced, "{system} TP{tp} {dtype}");
+            if !priced {
+                assert_eq!(op.pricing_label(&db), Some(MTP_ITERATION_LANE_NOT_MEASURED));
+            }
+        }
     }
 
     #[test]

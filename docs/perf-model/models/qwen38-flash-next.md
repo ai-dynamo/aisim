@@ -254,15 +254,25 @@ request is 540 us on the FlashInfer lane against 475-477 us on ReplaySSM. A
 deployment that serves with `--enable-linear-replayssm-spec` must set
 `linear_attention_replayssm_spec: true` (and any explicit decode or verify
 lane) for its cell to apply; otherwise its terms are 0 and noted
-`not measured`.
+`not measured on this GDN verify lane / state dtype; no term`. A deployment
+that declares no GDN lane flag resolves to SGLang v0.5.23's defaults:
+
+| Configuration without lane flags | Resolves to | Cell |
+| --- | --- | --- |
+| B200, BF16 state | FlashInfer | yes |
+| B200, FP32 state (also when the checkpoint declares no state dtype) | Triton | no |
+| B300 or GB300, BF16 state | FlashInfer | no: needs `linear_attention_replayssm_spec: true` |
+| H200 TP2/EP2, FP32 state | Triton | no: needs `linear_attention_replayssm_spec: true` |
+| H200 TP4/EP4, FP32 state | Triton | no: needs `linear_attention_decode_backend: flashinfer` |
 
 Outside its measured requests a cell is **extrapolated** linearly; batches
 past the largest CUDA-graph size or the captured concurrency do not fail.
 Against the profiler-free FPM wall minus device time (median per batch, every
-batch with 50 or more steps of each cell's AgentX captures) the sum of the
+batch with 50 or more steps of each cell's AgentX captures served on the cell's
+lane and state dtype) the sum of the
 four terms is within -2.5..+5.0 % inside the measured requests (H200 TP2/EP2
 -1.2..+10.9 %, +10.9 % at 13 requests) and within -6.0..+9.7 % when
-extrapolated, except H200 TP2/EP2 (-2.5..+18.8 %): its FPM steps up by about
+extrapolated, except H200 TP2/EP2 (+0.1..+18.8 %): its FPM steps up by about
 100 us between 6 and 7 requests, so in the c8, c12 and c16 captures the cell
 prices +10.4..+18.8 % (+50..+108 us per iteration) above it at 1-6 requests
 and +11.3 / +10.5 % (+139 / +140 us) at 18 / 20 requests (see
@@ -280,9 +290,10 @@ the per-request part averages over: the sampling kernels step up by about
 95 us between 14 and 15 requests and again between 16 and 17.
 
 Every other system, TP/EP size, GDN verify lane, state dtype, SGLang version
-or `nextn` has no such term
-(0 ms) and the prediction provenance notes each `iteration_*` operation as
-`not measured`. The GB300 kernel parts are noted "per-request part from B300
+or `nextn` has no such term (0 ms), and the prediction provenance notes each
+`iteration_*` operation with why: `not measured on this GDN verify lane / state
+dtype; no term` for a measured system and TP/EP size, else `not measured for
+this system, TP/EP size, SGLang version or nextn; no term`. The GB300 kernel parts are noted "per-request part from B300
 (same SM103 kernels)" and the GB300 TP4/EP4 host idle "host idle from the FPM
 wall minus the traced kernels".
 Under SOL the terms are 0. The agg estimator's composed mixed steps price
@@ -639,17 +650,25 @@ are resident.
   `linear_attention_decode_backend: flashinfer` and the Blackwell cells a
   BF16 state. The KV dtype the captures ran with (B300 TP1 FP8) is not part
   of the key.
-- At one request the forward passes already price above SGLang's timers
-  (verify +2.6..+4.3 %, draft +0.9..+5.5 % on the held-out seed), which the
-  missing work between the timers used to hide. With the decode iteration
-  terms the iteration bias at one request moves from -3.4 / -1.8 / -1.3 % to
-  +2.4 / +3.2 / +4.0 % (B300 TP1, H200 TP2/EP2, H200 TP4/EP4), which the
-  end-to-end TPOT at one request shows as an overshoot.
+- At one request the forward passes already price above SGLang's timers,
+  which the missing work between the timers used to hide. On the held-out
+  seed with step configurations that declare the serving lane flags, B300
+  TP1 at one request prices verify +3.3 % and draft +5.5 % and H200 TP4/EP4
+  verify +4.3 % and draft +2.6 %; with the decode iteration terms their
+  iteration bias is +2.9 % and +4.0 % (-3.4 and -1.3 % without the terms,
+  scored before the lane flags were declared), which the end-to-end TPOT at
+  one request shows as an overshoot. H200 TP2/EP2 at one request serves on
+  the FlashInfer lane, has no measured cell and so no term; its iteration bias
+  stays at -1.8 %.
 - End to end, on 26 InferenceX AgentX serving points of SGLang 0.5.23, the
-  decode iteration terms bring TPOT within its gate at 15 points by the
+  decode iteration terms brought TPOT within its gate at 15 points by the
   end-to-end check (13 without them) and at 19 by the quantile check (16
-  without them); records: aisim-infx-cache
-  `87155e82e05ca640e28b800b4966375a2f59c675`.
+  without them; records: aisim-infx-cache
+  `87155e82e05ca640e28b800b4966375a2f59c675`). That was scored before the terms
+  were keyed by the GDN verify lane, with configurations that do not declare
+  the serving lane flags; the baseline with the lane flags declared, at the
+  lane-keyed terms, is aisim-infx-cache
+  `e066585fe47abe8da871052b2dde4f699233518e`.
 - Known MTP verify offsets the graph terms do not absorb
   ([`mhc-offsets/`](../../../benchmarks/evidence/qwen38-mtp-graph/mhc-offsets/README.md)):
   - mHC is priced below serving's mHC time on H200 (pass-weighted -578 us

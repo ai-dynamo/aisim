@@ -5238,7 +5238,12 @@ pub(crate) mod tests {
         assert_eq!(
             notes,
             crate::operators::qwen38::MTP_ITERATION_PARTS
-                .map(|part| format!("iteration_{part}: not measured"))
+                .map(|part| {
+                    format!(
+                        "iteration_{part}: not measured for this system, TP/EP size, \
+                         SGLang version or nextn; no term"
+                    )
+                })
                 .to_vec()
         );
         assert_eq!(tp4.decode_step_latency(8, 4096, 2, 1.0).unwrap(), {
