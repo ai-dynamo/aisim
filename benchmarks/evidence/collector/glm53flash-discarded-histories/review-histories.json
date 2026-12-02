@@ -25,6 +25,21 @@
     {"id":"third-copy-missing","scenario":"three-pairs","prefill_length_variances":[0,0,0,0,0,0,0,0,0,0,0,0,0,511.55555555555554],"expected":"reject","explanation":"Zero variance around all three different request pairs requires three distinct prompts of the same length. Two copies of each length cannot supply them. Three 64-token copies give six labelled arrangements."},
     {"id":"third-copy-present","scenario":"three-pairs-three-copies","prefill_length_variances":[0,0,0,0,0,0,0,0,0,0,0,0,0,636],"expected":"accept","explanation":"Zero variance around all three different request pairs requires three distinct prompts of the same length. Two copies of each length cannot supply them. Three 64-token copies give six labelled arrangements."}
   ],
+  "continuation_diagnostic": {
+    "previous": "reject-71741eaa7b22",
+    "current": "reject-dc93bbd0953c",
+    "explanation": "The per-forward variances require a continuing request to change its prompt length. Earlier collectors reported a shortage of distinct prompts at one offset.",
+    "cases": [
+      "32-forced-2-2388-340-340-2388-1364",
+      "later-160-256-256",
+      "parked-0-unique-9-4096-256-9216-4096-5312",
+      "parked-2176-unique-9-4096-256-9216-4096-5312",
+      "single-slot-256-256",
+      "split-and-rejoin-0-unique-9-4096-0-0-256-9216-5312",
+      "split-and-rejoin-2176-unique-9-4096-0-0-256-9216-5312"
+    ]
+  },
+  "original_inputs_sha256": "e3e9b5bc3bef2f1b7489d18b18a3054b14e4e627f55149f9f237e69154c50e15",
   "measured_inputs_sha256": "c39636da3a3e49515bdbbb8fa11df7836c846ce31ba1e428abdb5e2dab07f4a2",
   "reference_cases": {
     "32-forced-0-2388-340-2388-2388-1364": "row-51d7f55b7b4c",
@@ -244,6 +259,7 @@
   },
   "outcomes": {
     "reject-60385649559a": {"reject":"GLM rejected prefill variances cannot match one chunk history per request"},
+    "reject-dc93bbd0953c": {"reject":"GLM rejected prefill variances contradict the prompt lengths of continuing chunks"},
     "reject-71741eaa7b22": {"reject":"GLM rejected prefill variances require the same prompt twice at one offset"},
     "row-12b9c1dce585": {"columns":52,"latency_ms":10.1,"row_sha256":"12b9c1dce585fd23be841bf3174436462c3acc9ce2d05859c7af3cafc8d39e84"},
     "row-269461c4eb22": {"columns":52,"latency_ms":10.1,"row_sha256":"269461c4eb220660643f1608ffae18cd084b54552d9cd8e30f2c86964434e13c"},

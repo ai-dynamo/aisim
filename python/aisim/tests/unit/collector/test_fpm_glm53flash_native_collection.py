@@ -55,6 +55,7 @@ GLM_MODEL = "zai-org/GLM-5.3-Flash"
 PLAN_SHA256 = "plan-sha"
 ATTEMPT_ID = "a1"
 EVIDENCE_FILE = "benchmark.repetitions.jsonl"
+DECODE_READ_ORDER_ERROR = "GLM rejected decode variance or context contradicts the recorded scheduler steps"
 # The producer files that the collector ships and the launch mounts. The producer records their digests.
 PRODUCER_DIR = Path(native_artifact.__file__).parent / "runtime" / "glm53flash"
 
@@ -1293,7 +1294,7 @@ def test_glm_unseeded_decode_checks_every_prompt_rotation(tmp_path, batch, chang
     )
 
 
-def _check_discarded_cold_prefill(tmp_path, prompts, chunks, variances, error, *, publish=False):
+def _check_discarded_cold_prefill(tmp_path, prompts, chunks, variances, error, *, publish=False, decode_read=None):
     cell = glm_cell("prefill")
     point = {
         **PREFILL_COLD,
@@ -1327,6 +1328,9 @@ def _check_discarded_cold_prefill(tmp_path, prompts, chunks, variances, error, *
                 sum_prefill_tokens=count,
                 var_prefill_length=variance,
             )
+            if decode_read is not None and index == decode_read[0]:
+                fpm["scheduled_requests"].update(num_decode_requests=1, sum_decode_kv_tokens=decode_read[1])
+                count += 1
             sample = fpm["benchmark_sample"]
             sample.update(sample_index=index, forward_index=index)
             sample["timing"].update(start_monotonic=float(index), end_monotonic=index + fpm["wall_time"])
@@ -1337,6 +1341,26 @@ def _check_discarded_cold_prefill(tmp_path, prompts, chunks, variances, error, *
         record["rejected_repetitions"] = [dropped]
 
     _check_altered_repetition(tmp_path, cell, payload, artifact, insert_discard, error, publish=publish)
+
+
+@pytest.mark.parametrize(("forwards", "decode_step"), [(2, None), (2, 0), (2, 1), (3, None), (3, 1), (3, 2)])
+def test_discarded_one_token_prefill_never_schedules_decode(tmp_path, forwards, decode_step):
+    if forwards == 2:
+        prompts, chunks, variances = [64, 64], [[[0, 64]], [[0, 64]]], [0, 0]
+    else:
+        # A 192-token request continues alongside a new 64-token request each time.
+        prompts = [192, 64, 64, 64]
+        chunks = [[[i * 64, 64], [0, 64]] for i in range(forwards)]
+        variances = [4096] * forwards
+    _check_discarded_cold_prefill(
+        tmp_path,
+        prompts,
+        chunks,
+        variances,
+        "discarded one-token prefill contains decode requests" if decode_step is not None else None,
+        publish=True,
+        decode_read=(decode_step, 64) if decode_step is not None else None,
+    )
 
 
 @pytest.mark.parametrize("variance", [32 / 3, (32 / 3) * (1 - 1e-10), 1])
@@ -1435,7 +1459,12 @@ def test_discarded_prefill_disjoint_pairs_share_the_recorded_prompt_counts(tmp_p
 
 @pytest.mark.parametrize("padding", [0, 16])
 @pytest.mark.parametrize(
-    ("first_variance", "variance", "error"), [(256, 256, "variance"), (256, 0, None), (0, 256, None)]
+    ("first_variance", "variance", "error"),
+    [
+        (256, 256, "prefill variances contradict the prompt lengths of continuing chunks"),
+        (256, 0, None),
+        (0, 256, None),
+    ],
 )
 def test_discarded_prefill_continues_only_requests_still_open_in_the_earlier_forward(
     tmp_path, padding, first_variance, variance, error
@@ -2020,8 +2049,11 @@ def test_discarded_prefill_checks_equivalent_prior_forwards_once(monkeypatch, va
         return compare(current, choices, parents, previous)
 
     monkeypatch.setattr(native_artifact, "_glm_prefill_origins_fit", count_prior_forwards)
-    assert native_artifact._glm_prefill_partitions_fit(
-        list(zip(chunks, choices, variances, strict=True)), prompts, requests
+    assert (
+        native_artifact._glm_prefill_partition_error(
+            list(zip(chunks, choices, variances, strict=True)), prompts, requests
+        )
+        is None
     )
     assert checked <= len(chunks) // 2 - 1
 
@@ -2057,8 +2089,11 @@ def test_seeded_singleton_forwards_use_recorded_origins(monkeypatch):
         return route_count(parents, available, destinations)
 
     monkeypatch.setattr(native_artifact, "_glm_prefill_route_count", count_distinct_routes)
-    assert native_artifact._glm_prefill_partitions_fit(
-        list(zip(chunks, choices, [0] * len(chunks), strict=True)), prompts, requests
+    assert (
+        native_artifact._glm_prefill_partition_error(
+            list(zip(chunks, choices, [0] * len(chunks), strict=True)), prompts, requests
+        )
+        is None
     )
 
 
@@ -2077,9 +2112,12 @@ def test_discarded_prefill_binds_a_partial_continuation_to_its_cached_start():
     chunks = [[[0, 2176]], pair, [[0, 2176]], pair, [[2208, p - 2208] for p in prompts]]
     choices = native_artifact._glm_chunk_prompt_lengths(chunks, prompts, requests)
     # At most one cold request can reach the first pair of departures at the cached offset.
-    for first, second, valid in [(256, 1024, True), (1024, 256, False)]:
+    for first, second, expected in [
+        (256, 1024, None),
+        (1024, 256, "GLM rejected prefill variances cannot match the recorded cached prefixes"),
+    ]:
         steps = list(zip(chunks, choices, [0, first, 0, second, statistics.pvariance(prompts)], strict=True))
-        assert native_artifact._glm_prefill_partitions_fit(steps, prompts, requests) is valid
+        assert native_artifact._glm_prefill_partition_error(steps, prompts, requests) == expected
 
 
 def test_discarded_prefill_bounds_variance_for_large_anonymous_subsets():
@@ -2122,9 +2160,9 @@ def test_discarded_prefill_partitions_only_forwards_covering_the_same_offset():
 
     first = [forward(0, 32, 1024), forward(4, 36, 1024)]
     # Two disjoint pairs differing by 64 can leave a third pair differing by 32, but never by 64.
-    assert native_artifact._glm_prefill_partitions_fit([*first, forward(8, 40, 256)], prompts)
-    assert not native_artifact._glm_prefill_partitions_fit([*first, forward(8, 40, 1024)], prompts)
-    assert native_artifact._glm_prefill_partitions_fit([*first, forward(32, 40, 1024)], prompts)
+    assert native_artifact._glm_prefill_partition_error([*first, forward(8, 40, 256)], prompts) is None
+    assert native_artifact._glm_prefill_partition_error([*first, forward(8, 40, 1024)], prompts)
+    assert native_artifact._glm_prefill_partition_error([*first, forward(32, 40, 1024)], prompts) is None
 
 
 def test_large_disjoint_prefill_partition_cannot_repeat_its_only_eligible_pair():
@@ -2132,10 +2170,13 @@ def test_large_disjoint_prefill_partition_cannot_repeat_its_only_eligible_pair()
     pair = [set(prompts)] * 2
     chunks = [[0, 32]] * 2
     first = (chunks, pair, statistics.pvariance([prompts[0], prompts[-1]]))
-    assert native_artifact._glm_prefill_partitions_fit(
-        [first, (chunks, pair, statistics.pvariance(prompts[1:3]))], prompts
+    assert (
+        native_artifact._glm_prefill_partition_error(
+            [first, (chunks, pair, statistics.pvariance(prompts[1:3]))], prompts
+        )
+        is None
     )
-    assert not native_artifact._glm_prefill_partitions_fit([first, first], prompts)
+    assert native_artifact._glm_prefill_partition_error([first, first], prompts)
 
 
 @pytest.mark.parametrize("targets, valid", [([256, 288, 320, 352], False), ([256, 256, 352, 352], True)])
@@ -2143,7 +2184,11 @@ def test_discarded_prefill_matches_only_the_chunks_covering_an_offset(targets, v
     pair = [set(targets)] * 2
     first = ([[0, 32], [0, 32], [64, 64]], [*pair, {512}], statistics.pvariance([256, 352, 512]))
     second = ([[0, 32], [0, 32], [64, 96]], [*pair, {640}], statistics.pvariance([256, 352, 640]))
-    assert native_artifact._glm_prefill_partitions_fit([first, second], [*targets, 512, 640]) is valid
+    error = native_artifact._glm_prefill_partition_error([first, second], [*targets, 512, 640])
+    if valid:
+        assert error is None
+    else:
+        assert error
 
 
 def test_discarded_prefill_includes_all_endpoints_that_a_dispatch_exhausts():
@@ -2439,7 +2484,7 @@ def test_discarded_decode_accounts_for_the_first_mixed_read(tmp_path, reads, val
             "recorded 4 native FPMs, expected 2",
         )
 
-    _check_altered_repetition(tmp_path, cell, payload, artifact, prepare, None if valid else "decode")
+    _check_altered_repetition(tmp_path, cell, payload, artifact, prepare, None if valid else DECODE_READ_ORDER_ERROR)
 
 
 @pytest.mark.parametrize("second_read_after_mixed", [False, True])
@@ -2464,7 +2509,9 @@ def test_discarded_decode_shares_earlier_mixed_reads_between_distinct_prompts(tm
         pure = {2: (5, 0), second: (9, 0), 5: (12, 0), 6: (13, 0)}
         _discard_decode_steps(record, chunks, [12, 5, 1, *middle, 1, 1], pure, "recorded 4 native FPMs, expected 2")
 
-    _check_altered_repetition(tmp_path, cell, payload, artifact, prepare, None if second_read_after_mixed else "decode")
+    _check_altered_repetition(
+        tmp_path, cell, payload, artifact, prepare, None if second_read_after_mixed else DECODE_READ_ORDER_ERROR
+    )
 
 
 @pytest.mark.parametrize("eight_read_first", [False, True])
@@ -2512,7 +2559,13 @@ def test_discarded_decode_requires_distinct_earlier_reads_before_publication(
         _discard_decode_steps(record, chunks, counts, measured, f"recorded {len(measured)} native FPMs, expected 2")
 
     _check_altered_repetition(
-        tmp_path, cell, payload, artifact, prepare, None if seventh_after_mixed else "decode", publish=True
+        tmp_path,
+        cell,
+        payload,
+        artifact,
+        prepare,
+        None if seventh_after_mixed else DECODE_READ_ORDER_ERROR,
+        publish=True,
     )
 
 
@@ -2555,7 +2608,7 @@ def test_discarded_decode_preserves_the_order_of_independent_requests(tmp_path, 
         reads = [part for group in (large[::2], large[1::2]) for part in (group, [v + 1 for v in group])]
         reads.extend(small_reads)
         prompts = short + large
-    _check_pure_decode_reads(tmp_path, prompts, reads, None if valid else "decode")
+    _check_pure_decode_reads(tmp_path, prompts, reads, None if valid else DECODE_READ_ORDER_ERROR)
 
 
 def _check_pure_decode_order(tmp_path, eight_read_first, padding=(), padding_first=False, shift=0):
@@ -2566,7 +2619,7 @@ def _check_pure_decode_order(tmp_path, eight_read_first, padding=(), padding_fir
     if padding:
         unrelated = [tuple(p + age for p in padding[i : i + 6]) for age in (0, 1) for i in range(0, len(padding), 6)]
         reads = unrelated + reads if padding_first else reads + unrelated
-    _check_pure_decode_reads(tmp_path, prompts, reads, None if eight_read_first else "decode")
+    _check_pure_decode_reads(tmp_path, prompts, reads, None if eight_read_first else DECODE_READ_ORDER_ERROR)
 
 
 def _check_pure_decode_reads(tmp_path, prompts, reads, error=None):
@@ -2617,7 +2670,14 @@ def test_discarded_decode_finishes_its_last_request_after_earlier_mixed_work(tmp
             "recorded 3 native FPMs, expected 2",
         )
 
-    _check_altered_repetition(tmp_path, cell, payload, artifact, prepare, None if terminal == 6 else "decode")
+    _check_altered_repetition(
+        tmp_path,
+        cell,
+        payload,
+        artifact,
+        prepare,
+        None if terminal == 6 else "forwards or chunks contradict their dispatches",
+    )
 
 
 @pytest.mark.parametrize("continues", [False, True])
@@ -2664,7 +2724,14 @@ def test_discarded_decode_reserves_one_of_two_arrivals_for_its_next_chunk(tmp_pa
             counts.append(len(step))
         _discard_decode_steps(record, chunks, counts, visible, f"recorded {len(visible)} native FPMs, expected 2")
 
-    _check_altered_repetition(tmp_path, cell, payload, artifact, prepare, "decode" if early_reads == 2 else None)
+    _check_altered_repetition(
+        tmp_path,
+        cell,
+        payload,
+        artifact,
+        prepare,
+        "forwards or chunks contradict their dispatches" if early_reads == 2 else None,
+    )
 
 
 @pytest.mark.parametrize("phase", ["prefill", "decode"])
@@ -3404,8 +3471,10 @@ def _check_altered_repetition(tmp_path, cell, payload, artifact, change, expecte
             assert rows == pq.read_table(table).to_pylist()
             assert len(rows[0]) == 52 and rows[0]["latency_ms"] == 10.1
     else:
-        with pytest.raises(ValueError, match=expected):
+        with pytest.raises(ValueError) as exc:
             database.aggregate_cell(_glm_plan(), cell, tmp_path, expected_attempt_id=ATTEMPT_ID)
+        diagnostic = str(exc.value).partition(f": {tmp_path}")[0]
+        assert re.search(expected, diagnostic), diagnostic
 
 
 def _swap_the_row_digests(payload: dict, _sidecar: Path) -> None:

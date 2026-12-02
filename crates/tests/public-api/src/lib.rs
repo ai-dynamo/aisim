@@ -237,13 +237,14 @@ mod tests {
         // v26: attention / MLA / DSA ops gained tail-appended decode-CP dcp_size.
         // v29: EngineSpec carries the optional vision section (SGLang VL host loop).
         // v30: append native AFD communication ops and source-ordered pool plan.
-        // v31: append the Qwen3.8 QSA/PLE/HC module ops, the prefill host
+        // v31: DsaModuleOp carries the physical attention backend identity.
+        // v32: append the Qwen3.8 QSA/PLE/HC module ops, the prefill host
         //     floor, the MTP graph term and the TokenSwitch token-count
         //     branch; GdnOp gained the
         //     tail-appended SGLang linear_attention_backend lane and the
         //     verify-phase draft_tokens and verify, ReplaySSM and prefill
         //     lane selectors.
-        assert_eq!(ENGINE_SPEC_SCHEMA_VERSION, 31);
+        assert_eq!(ENGINE_SPEC_SCHEMA_VERSION, 32);
         assert_eq!(FPM_VERSION, 1);
         assert_eq!(ForwardPassMetrics::default().version, FPM_VERSION);
     }

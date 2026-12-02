@@ -225,7 +225,7 @@ pub enum Op {
     /// AFD A-side cross-EP local HBM reduce-add (Python `AFDCombine`).
     AfdCombine(AfdCombineOp),
     /// Qwen3.8-Flash-Next QSA full-attention layer (`self_attention` module,
-    /// excluding the TP all-reduce). Appended; schema 31.
+    /// excluding the TP all-reduce). Appended; schema 32.
     Qwen38Qsa(crate::operators::qwen38::Qwen38QsaOp),
     /// Qwen3.8-Flash-Next PLE forward on gathered n-gram rows. Appended.
     Qwen38Ple(crate::operators::qwen38::Qwen38PleOp),
@@ -239,7 +239,7 @@ pub enum Op {
     Qwen38MtpGraph(crate::operators::qwen38::Qwen38MtpGraphOp),
     /// One unit of work whose runtime implementation depends on the forward's
     /// token count: `at_most` up to `max_tokens` tokens, the sequential `above`
-    /// ops past it. Appended in the unreleased schema 31.
+    /// ops past it. Appended in the unreleased schema 32.
     TokenSwitch(TokenSwitchOp),
 }
 

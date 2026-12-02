@@ -433,7 +433,7 @@ explicit exception and its workflow contract test.
 | Rust feature modes | Supported feature builds/tests, including embedded Python and replay benchmarks |
 | Cargo Deny | Workspace dependency license and banned-package policy on both architectures |
 | Application wheels and tests | One prebuilt test wheel per architecture (its own `application_test_wheel` component), installed into the application shards below; wheel verification and release-artifact contracts reuse it |
-| Python compatibility | Cross-package contracts and dependency checks on Python 3.11 and 3.13; application shards use Python 3.12 |
+| Python compatibility | Cross-package contracts, dependency checks, and Vizier sampler tests on Python 3.11, 3.12, 3.13, and 3.14; application shards use Python 3.12 |
 | Engine Golden Regression | Engine-step and compiled-engine parity suites, plus frozen native numerical checks |
 | Platform Wheels | Build, repair, install, and exercise Linux x86-64/ARM64 and macOS ARM64 wheels |
 | Collector Data | Data-tree invariants (`check_collector_data.py` R1-R7) and the backend-facts registry; the cross-backend sanity scan is informational |
@@ -910,6 +910,8 @@ The repository's canonical name is `ai-dynamo/aisim`, the product name is AISim,
 Serialized schema identifiers and v1 field names, historical measurements and release distribution identities, immutable upstream source citations, Hugging Face dataset identifiers, and Artifactory repository names remain compatibility/provenance contracts. This source rename does not migrate those external assets. Retained accuracy snapshots may record either GitHub repository URL.
 
 Dedicated runner selectors use the deployed `prod-aisim-default-amd64-v1` and `prod-aisim-default-arm64-v1` labels. [Velonix #882](https://github.com/ai-dynamo/velonix/pull/882) registered the replacement pools, and [AISim #861](https://github.com/ai-dynamo/aisim/pull/861) updated the workflow consumers. The shared pool remains `dynamo-cpu-4gi-amd64`. Keep selectors and `.github/actionlint.yaml` aligned with registered pools; do not restore retired labels on active branches. The `runner-canary.yml` workflow checks exact source, architecture, writable `HOME`, and dedicated `/scratch`. Its production matrix declares `HOME: /__w/aisim/aisim` at job level so steps retain that value even when container setup supplies `/github/home`.
+
+Prediction regression collection uses GitHub-hosted runners and their default writable workspace and `HOME`. It waits for comparison-ref resolution and does not depend on the internal runner canary.
 
 ### Approved hash namespace change
 

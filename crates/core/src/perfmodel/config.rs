@@ -134,11 +134,14 @@ pub const ENGINE_CONFIG_SCHEMA_VERSION: u32 = 1;
 // - 30 (AFD): append four communication variants and the typed source-ordered
 //   pool execution plan; P2P fabric selectors and independent F-node width
 //   are part of the same positional wire-format change.
-// - 31 (Qwen3.8-Flash-Next): append the Qwen38Qsa, Qwen38Ple and Qwen38Hc
+// - 31 (Kimi K3.1 DSA): DsaModuleOp carries an optional explicit sparse
+//   attention backend/cache layout at its tail. JSON defaults preserve legacy
+//   operators; positional bincode payloads from v30 must be rejected.
+// - 32 (Qwen3.8-Flash-Next): append the Qwen38Qsa, Qwen38Ple and Qwen38Hc
 //   module variants, the Qwen38PrefillHost eager-prefill host floor, the
 //   Qwen38MtpGraph MTP and target-verify graph term (variant 55) and the
 //   TokenSwitch token-count branch (variant 56). The
-//   same unreleased schema also gives `GdnOp` a
+//   same schema also gives `GdnOp` a
 //   tail-appended `linear_attention_backend` and, for the SGLang MTP
 //   target-verify phase, `draft_tokens`, `linear_attention_verify_backend`,
 //   `linear_attention_replayssm_spec` and `linear_attention_prefill_backend`
@@ -148,7 +151,7 @@ pub const ENGINE_CONFIG_SCHEMA_VERSION: u32 = 1;
 //   `linear_attention_decode_backend`, `linear_attention_verify_backend` and
 //   `linear_attention_replayssm_spec` selectors for identity (JSON inside the
 //   bincode wire, so their serde defaults also read older payloads).
-pub const ENGINE_SPEC_SCHEMA_VERSION: u32 = 31;
+pub const ENGINE_SPEC_SCHEMA_VERSION: u32 = 32;
 
 /// Static engine identity and setup information carried by an
 /// [`crate::perfmodel::engine::spec::EngineSpec`].

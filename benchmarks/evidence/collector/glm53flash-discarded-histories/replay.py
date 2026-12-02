@@ -114,6 +114,11 @@ def outcomes_digest(rows):
     return digest(json.dumps(rows, sort_keys=True, separators=(",", ":")).encode())
 
 
+def original_inputs_digest(manifest):
+    cases = [{k: v for k, v in case.items() if k not in ("base", "source", "wheel")} for case in manifest["cases"]]
+    return outcomes_digest({"scenarios": manifest["scenarios"], "cases": cases})
+
+
 def historical_outcomes(controls, role):
     before = controls["history"][role]
     rows = {name: controls["outcomes"][key] for name, key in before["review_cases"].items()}
@@ -122,10 +127,24 @@ def historical_outcomes(controls, role):
     return rows
 
 
-def golden_diff(controls, runs, reference):
+def current_outcome(controls, case_id, historical):
+    change = controls["continuation_diagnostic"]
+    if case_id in change["cases"]:
+        if historical != controls["outcomes"][change["previous"]]:
+            raise ValueError(f"{case_id} lacks the recorded historical continuation rejection")
+        return controls["outcomes"][change["current"]]
+    return historical
+
+
+def golden_diff(manifest, controls, runs, reference):
     """Compare every original result to the measured reference and show the later review traces separately."""
     history = controls["history"]
+    original_digest = original_inputs_digest(manifest)
+    if original_digest != controls["original_inputs_sha256"]:
+        raise ValueError("original inputs differ from the historical reference")
     for role, run in runs.items():
+        if run.get("original_inputs_sha256") != original_digest:
+            raise ValueError(f"{role} report does not measure the original inputs")
         if run.get("review_inputs_sha256") != controls["measured_inputs_sha256"]:
             raise ValueError(f"{role} report does not measure these review histories")
     original = {name: controls["outcomes"][key] for name, key in controls["reference_cases"].items()}
@@ -139,8 +158,15 @@ def golden_diff(controls, runs, reference):
 
     changes = []
     for name, before in sorted(original.items()):
+        expected = current_outcome(controls, name, before)
+        if expected != before and expected != current[name]:
+            raise ValueError(f"original case {name} differs from its recorded continuation rejection")
         if before != current[name]:
-            explanation = controls.get("original_case_explanations", {}).get(name)
+            explanation = (
+                controls["continuation_diagnostic"]["explanation"]
+                if before != expected
+                else controls.get("original_case_explanations", {}).get(name)
+            )
             if not explanation:
                 raise ValueError(f"changed original case {name} needs an explanation")
             changes.append(
@@ -165,10 +191,12 @@ def golden_diff(controls, runs, reference):
     for case in controls["cases"]:
         name = case["id"]
         observed = runs["source"]["review_cases"][name]
-        check_case_outcome("source", case, observed, historical["corrected"][name])
+        before = historical["corrected"][name]
+        expected = current_outcome(controls, name, before)
+        check_case_outcome("source", case, observed, expected)
         if case["expected"] == "accept" and observed != historical["base"][name]:
             raise ValueError(f"review case {name} changed its retained timing row")
-        if observed != historical["corrected"][name]:
+        if observed != expected:
             raise ValueError(f"review case {name} differs from the measured corrected result")
         cases.append(
             {
@@ -176,6 +204,14 @@ def golden_diff(controls, runs, reference):
                 "expected": case["expected"],
                 "explanation": case["explanation"],
                 **{role: reference(historical[role][name]) for role in ("reference", "public")},
+                **(
+                    {
+                        "corrected": reference(before),
+                        "diagnostic_change": controls["continuation_diagnostic"]["explanation"],
+                    }
+                    if before != expected
+                    else {}
+                ),
                 **{role: reference(run["review_cases"][name]) for role, run in runs.items()},
             }
         )
@@ -183,6 +219,7 @@ def golden_diff(controls, runs, reference):
         "reference_commit": history["reference"]["commit"],
         "public_commit": history["public"]["commit"],
         "original_cases": len(original),
+        "original_inputs_sha256": original_digest,
         "changed_cases": changes,
         "review_cases": cases,
     }
@@ -198,7 +235,7 @@ def record_cases(inputs, fixtures, database, label, oracle, recorded):
                 if oracle(scene, case["prefill_length_variances"]) != (case["expected"] == "accept"):
                     raise ValueError(f"independent request assignment disagrees for {case['id']}")
                 result = publish(root, fixtures, database, template, case, root / f"output-{index}")
-                if label not in ("reference", "public"):
+                if label not in ("reference", "public", "corrected"):
                     check_case_outcome(label, case, result, recorded[case["id"]])
                 rows[case["id"]] = result
     return rows
@@ -624,8 +661,9 @@ def check_case_outcome(label, case, result, recorded=None):
             controls = review_inputs()
             references = controls["reference_cases"] | controls["history"]["corrected"]["review_cases"]
             recorded = controls["outcomes"].get(references.get(case["id"]))
-            if recorded is None and result in controls["outcomes"].values():
-                return
+            if recorded is None:
+                raise ValueError(f"{label} case {case['id']} has no recorded rejection")
+            recorded = current_outcome(controls, case["id"], recorded)
         if result != recorded:
             raise ValueError(f"{label} case {case['id']} expected recorded rejection {recorded}, observed {result}")
 
@@ -671,10 +709,8 @@ def assemble(manifest, files, output, controls=None):
                 )
             ):
                 raise ValueError(f"invalid {role} aggregate_cell result for archive {rank}")
-        if cells["base"] != manifest["outcomes"][archive["aggregate_cell"]["base"]]:
-            raise ValueError(f"base aggregate_cell differs from the recorded result for archive {rank}")
-        if cells["source"] != cells["wheel"]:
-            raise ValueError(f"source and wheel aggregate_cell results differ for archive {rank}")
+            if cell != manifest["outcomes"][archive["aggregate_cell"][role]]:
+                raise ValueError(f"{role} aggregate_cell differs from the recorded result for archive {rank}")
         archive["aggregate_cell"] = {role: reference(cell) for role, cell in cells.items()}
         # Every role reads the same sealed rank and sidecar. Their benchmark IDs, phases and
         # upper medians are fixed by those input bytes, including when regenerating the comparison.
@@ -701,7 +737,7 @@ def assemble(manifest, files, output, controls=None):
                 points[i][label + "_seconds"] = seconds
         archive["points"] = list(points.values())
     if controls is not None:
-        manifest["golden_diff"] = golden_diff(controls, runs, reference)
+        manifest["golden_diff"] = golden_diff(manifest, controls, runs, reference)
     manifest["outcomes"] = dict(sorted(outcomes.items()))
     # One line per case or scenario keeps changes easy to inspect.
     content = []
@@ -776,9 +812,13 @@ def record_replay(args, inputs):
         installed=args.installed,
         wheel_file=args.wheel_file,
     )
+    controls = review_inputs()
+    result["original_inputs_sha256"] = original_inputs_digest(inputs)
+    if args.compare and result["original_inputs_sha256"] != controls["original_inputs_sha256"]:
+        raise ValueError("original inputs differ from the historical reference")
     history = args.compare in ("reference", "public", "corrected")
     if history:
-        historical = review_inputs()["history"][args.compare]
+        historical = controls["history"][args.compare]
         revision = subprocess.check_output(["git", "-C", args.checkout, "rev-parse", "HEAD"], text=True).strip()
         if revision != historical["commit"]:
             raise ValueError(f"{args.compare} checkout differs from the recorded historical Git commit")
@@ -802,11 +842,10 @@ def record_replay(args, inputs):
     if args.compare and not history:
         for case in inputs["cases"]:
             assert result["cases"][case["id"]] == inputs["outcomes"][case[label]], (case["id"], label)
-    controls = review_inputs()
     result["review_inputs_sha256"] = controls["measured_inputs_sha256"]
-    result["review_cases"] = record_cases(
-        controls, fixtures, database, label, review_oracle, historical_outcomes(controls, "corrected")
-    )
+    previous = historical_outcomes(controls, "corrected")
+    recorded_review = {name: current_outcome(controls, name, row) for name, row in previous.items()}
+    result["review_cases"] = record_cases(controls, fixtures, database, label, review_oracle, recorded_review)
     if history:
         if outcomes_digest(result["cases"]) != historical["cases_sha256"]:
             raise ValueError(f"{label} original cases differ from the historical run")

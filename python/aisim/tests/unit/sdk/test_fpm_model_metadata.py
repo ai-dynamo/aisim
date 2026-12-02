@@ -100,6 +100,7 @@ _WRAPPER_KEYS = {
     "Glm5NextForConditionalGeneration": "text_config",
     "KimiK25ForConditionalGeneration": "text_config",
     "KimiK3ForConditionalGeneration": "text_config",
+    "KimiK31ForConditionalGeneration": "text_config",
     "Llama4ForConditionalGeneration": "text_config",
     "MiniMaxM3SparseForConditionalGeneration": "text_config",
     "Mistral3ForConditionalGeneration": "text_config",

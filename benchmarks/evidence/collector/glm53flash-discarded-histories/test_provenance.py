@@ -7,9 +7,11 @@ import os
 import py_compile
 import subprocess
 import sys
+from importlib import import_module
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import replay
@@ -26,32 +28,70 @@ def manifest():
     } | {"release_wheel_sha256": digest(b"release wheel")}
 
 
-def test_scheduler_snapshot_excludes_timestamp_valid_bytecode(tmp_path, monkeypatch):
-    v1 = tmp_path / "vllm/v1"
-    v1.mkdir(parents=True)
-    request = v1 / "request.py"
-    request.write_bytes(b"length = 64\n")
-    stamp = request.stat().st_mtime_ns
-    py_compile.compile(str(request), doraise=True, invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)
-    request.write_bytes(b"length = 96\n")
-    os.utime(request, ns=(stamp, stamp))
+@pytest.mark.parametrize(
+    ("member", "name"),
+    [
+        ("vllm/v1/request.py", "vllm.v1.request"),
+        ("vllm/config/scheduler.py", "vllm.config.scheduler"),
+    ],
+)
+def test_scheduler_snapshot_excludes_timestamp_valid_bytecode(tmp_path, monkeypatch, member, name):
+    checkout = tmp_path / "source"
+    files = [
+        checkout / relative
+        for relative in (
+            "vllm/config/__init__.py",
+            "vllm/config/scheduler.py",
+            "vllm/v1/request.py",
+            "vllm/v1/kv_cache_interface.py",
+            "vllm/v1/outputs.py",
+        )
+    ]
+    for path in files:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    (checkout / "vllm/__init__.py").touch()
+    (checkout / "vllm/v1/__init__.py").touch()
+    source = checkout / member
+    source.write_bytes(b"length = 64\n")
+    stamp = source.stat().st_mtime_ns
+    py_compile.compile(
+        str(source),
+        doraise=True,
+        invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP,
+    )
+    source.write_bytes(b"length = 96\n")
+    os.utime(source, ns=(stamp, stamp))
 
     def imported_length(path):
-        spec = spec_from_file_location("request", path)
+        spec = spec_from_file_location("fixture", path)
         module = module_from_spec(spec)
         spec.loader.exec_module(module)
         return module.length
 
-    assert imported_length(request) == 64
-    (v1 / "kv_cache_interface.py").touch()
-    (v1 / "outputs.py").touch()
+    assert imported_length(source) == 64
     pin = hashlib.sha256()
-    for path in sorted(v1.glob("*.py")):
-        pin.update(path.relative_to(tmp_path).as_posix().encode() + b"\0" + hashlib.sha256(path.read_bytes()).digest())
+    for path in sorted(files):
+        pin.update(path.relative_to(checkout).as_posix().encode() + b"\0" + hashlib.sha256(path.read_bytes()).digest())
     monkeypatch.setattr(scheduler_prefill, "SCHEDULER_CACHE_SOURCES_SHA256", pin.hexdigest())
-    pinned = scheduler_prefill.snapshot_scheduler_sources(tmp_path, tmp_path / "snapshot")
-    request.write_bytes(b"length = 32\n")
-    assert imported_length(pinned["vllm.v1.request"]) == 96
+
+    def load_verified_module(pinned):
+        module = import_module(name)
+        assert Path(module.__file__) == pinned[name]
+        return module.length
+
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setattr(scheduler_prefill, "run_scheduler", load_verified_module)
+    with patch.dict(sys.modules):
+        for module in list(sys.modules):
+            if module == "vllm" or module.startswith("vllm."):
+                del sys.modules[module]
+        assert scheduler_prefill.generate(checkout) == 96
+        with pytest.raises(ValueError, match="from outside the verified vLLM snapshot"):
+            scheduler_prefill.generate(checkout)
+    source.write_bytes(b"length = 32\n")
+    with pytest.raises(ValueError, match="expected the vLLM"):
+        scheduler_prefill.snapshot_scheduler_sources(checkout, tmp_path / "changed")
 
 
 @pytest.mark.parametrize("installed", [False, True])
@@ -77,7 +117,10 @@ def test_replay_imports_writer_and_validator_from_source_with_stale_bytecode(tmp
         "PYTHONPATH": os.pathsep.join(map(str, (package, Path(replay.__file__).parent))),
     }
     plain = "from collector.fpm_forward import database, native_artifact; print(database.limit, native_artifact.limit)"
-    assert subprocess.check_output([sys.executable, "-B", "-c", plain], env=env, text=True).strip() == "11 11"
+    assert (
+        subprocess.check_output([sys.executable, "-B", "-c", plain], cwd=tmp_path, env=env, text=True).strip()
+        == "11 11"
+    )
     observe = """
 import replay
 def observe(package, database, validator, **kwargs):
@@ -89,7 +132,7 @@ replay.main()
     args = [sys.executable, "-B", "-c", observe, "--checkout", str(tmp_path)]
     if installed:
         args.append("--installed")
-    assert subprocess.check_output(args, env=env, text=True).strip() == "10 10"
+    assert subprocess.check_output(args, cwd=tmp_path, env=env, text=True).strip() == "10 10"
 
 
 def test_source_report_cannot_replace_the_wheel_run(tmp_path, manifest):
@@ -171,6 +214,15 @@ def test_assemble_checks_each_recorded_case_outcome(tmp_path, manifest, role, ex
         with pytest.raises(ValueError, match=f"{role} case control expected {expected}"):
             assemble(manifest, files, output)
         assert not output.exists()
+
+
+@pytest.mark.parametrize("role", ["source", "wheel"])
+def test_unrecorded_control_cannot_borrow_another_rejection(role):
+    case = {"id": "unrecorded-prompt-ownership", "expected": "reject"}
+    borrowed = {"reject": "GLM rejected prefill variances require the same prompt twice at one offset"}
+    assert borrowed in replay.review_inputs()["outcomes"].values()
+    with pytest.raises(ValueError, match="unrecorded-prompt-ownership has no recorded rejection"):
+        replay.check_case_outcome(role, case, borrowed)
 
 
 @pytest.mark.parametrize("installed", [False, True])
@@ -370,10 +422,12 @@ def _archive_reports(tmp_path, manifest):
     ("roles", "cell", "error"),
     [
         (("base",), {"rows": 1}, "base aggregate_cell"),
-        (("source",), {"rows": 1}, "source and wheel"),
-        (("wheel",), {"rows": 1}, "source and wheel"),
+        (("source",), {"rows": 1}, "^source aggregate_cell"),
+        (("wheel",), {"rows": 1}, "^wheel aggregate_cell"),
         (("source", "wheel"), {"rows": True}, "invalid source"),
-        (("source", "wheel"), {"rows": 1}, None),
+        (("source", "wheel"), {"rows": 1}, "^source aggregate_cell"),
+        (("source", "wheel"), {"reject": "different producer failure"}, "^source aggregate_cell"),
+        ((), None, None),
     ],
 )
 def test_assemble_checks_archived_publication_results(tmp_path, manifest, roles, cell, error):
@@ -394,8 +448,7 @@ def test_assemble_checks_archived_publication_results(tmp_path, manifest, roles,
         result = json.loads(output.read_bytes())
         cells = result["archives"][0]["aggregate_cell"]
         assert result["outcomes"][cells["base"]] == original
-        assert cells["source"] == cells["wheel"] == "rows-1"
-        assert result["outcomes"]["rows-1"] == cell
+        assert result["outcomes"][cells["source"]] == result["outcomes"][cells["wheel"]] == original
 
 
 @pytest.mark.parametrize("role", ["base", "source", "wheel", "reference"])
@@ -471,6 +524,10 @@ def test_review_histories_have_the_labelled_request_assignment(case):
     [
         ("", ""),
         ("different-inputs", "does not measure"),
+        ("changed-original-variances", "original inputs differ from the historical reference"),
+        ("changed-original-scenario", "original inputs differ from the historical reference"),
+        ("different-original-report", "wheel report does not measure the original inputs"),
+        ("missing-original-report", "base report does not measure the original inputs"),
         ("missing-wheel-case", "missing, repeated or unexpected"),
         ("wrong-original-base", "original cases differ from the measured base"),
         ("wrong-old-result", "historical base"),
@@ -480,6 +537,8 @@ def test_review_histories_have_the_labelled_request_assignment(case):
         ("invented-variance-rejection", "expected recorded rejection"),
         ("altered-valid-row", "changed its retained timing row"),
         ("unexplained-original-change", "needs an explanation"),
+        ("stale-original-diagnostic", "differs from its recorded continuation rejection"),
+        ("stale-review-diagnostic", "expected recorded rejection"),
     ],
 )
 def test_golden_diff_binds_measured_results_and_labels(fault, error):
@@ -488,12 +547,15 @@ def test_golden_diff_binds_measured_results_and_labels(fault, error):
     manifest = json.loads(Path(replay.__file__).with_name("comparison.json").read_bytes())
     original_base = {case["id"]: manifest["outcomes"][case["base"]] for case in manifest["cases"]}
     before = replay.historical_outcomes(controls, "base")
-    after = replay.historical_outcomes(controls, "corrected")
+    older = replay.historical_outcomes(controls, "corrected")
+    after = {name: replay.current_outcome(controls, name, row) for name, row in older.items()}
+    current = {name: replay.current_outcome(controls, name, row) for name, row in original.items()}
     runs = {
         role: {
-            "cases": (original_base if role == "base" else original).copy(),
+            "cases": (original_base if role == "base" else current).copy(),
             "review_cases": rows.copy(),
             "review_inputs_sha256": controls["measured_inputs_sha256"],
+            "original_inputs_sha256": controls["original_inputs_sha256"],
         }
         for role, rows in (("base", before), ("source", after), ("wheel", after))
     }
@@ -501,6 +563,16 @@ def test_golden_diff_binds_measured_results_and_labels(fault, error):
     feasible = "third-copy-present"
     if fault == "different-inputs":
         runs["source"]["review_inputs_sha256"] = "0" * 64
+    elif fault == "changed-original-variances":
+        case = manifest["cases"][0]
+        case["prefill_length_variances"] = manifest["cases"][1]["prefill_length_variances"]
+        assert replay.oracle(manifest["scenarios"][case["scenario"]], case["prefill_length_variances"])
+    elif fault == "changed-original-scenario":
+        manifest["scenarios"]["parked-0-unique"]["seeds"][0] = 16
+    elif fault == "different-original-report":
+        runs["wheel"]["original_inputs_sha256"] = "0" * 64
+    elif fault == "missing-original-report":
+        del runs["base"]["original_inputs_sha256"]
     elif fault == "missing-wheel-case":
         del runs["wheel"]["review_cases"][impossible]
     elif fault == "wrong-original-base":
@@ -522,13 +594,24 @@ def test_golden_diff_binds_measured_results_and_labels(fault, error):
                 rows[feasible] = {**before[feasible], "row_sha256": "0" * 64}
             elif fault == "unexplained-original-change":
                 runs[role]["cases"][next(iter(original))] = {"reject": "changed"}
+            elif fault == "stale-original-diagnostic":
+                name = next(name for name in original if current[name] != original[name])
+                runs[role]["cases"][name] = original[name]
+            elif fault == "stale-review-diagnostic":
+                rows["single-slot-256-256"] = older["single-slot-256-256"]
 
     if error:
         with pytest.raises(ValueError, match=error):
-            replay.golden_diff(controls, runs, lambda row: row)
+            replay.golden_diff(manifest, controls, runs, lambda row: row)
     else:
-        report = replay.golden_diff(controls, runs, lambda row: row)
-        assert report["original_cases"] == 112 and report["changed_cases"] == []
+        report = replay.golden_diff(manifest, controls, runs, lambda row: row)
+        assert report["original_cases"] == 112
+        changes = report["changed_cases"]
+        assert len(changes) == 5
+        assert all(c["reference"] == original[c["id"]] and c["source"] == current[c["id"]] for c in changes)
+        revised = [row for row in report["review_cases"] if "diagnostic_change" in row]
+        assert {row["id"] for row in revised} == {"single-slot-256-256", "later-160-256-256"}
+        assert all(row["corrected"] == older[row["id"]] and row["source"] == after[row["id"]] for row in revised)
         assert len(report["review_cases"]) == 15
         entry = next(row for row in report["review_cases"] if row["id"] == impossible)
         assert "row_sha256" in entry["public"]

@@ -528,6 +528,7 @@ pub(crate) mod tests {
             full_frac: 1.0,
             attn_projection_quant_modes: None,
             dcp_size: 2,
+            attention_backend: Some("flashmla".into()),
         }
     }
 
@@ -997,7 +998,7 @@ pub(crate) mod tests {
                 f_moe_ep_size: 4,
                 comm_quant_mode: CommQuantMode::Half,
             }),
-            // Appended AFTER AfdCombine (schema 31): Qwen3.8-Flash-Next modules.
+            // Appended AFTER AfdCombine (schema 32): Qwen3.8-Flash-Next modules.
             OpSpec::Qwen38Qsa(crate::operators::qwen38::tests::qsa(false)),
             OpSpec::Qwen38Ple(crate::operators::qwen38::tests::ple("pinned")),
             OpSpec::Qwen38Hc(crate::operators::qwen38::tests::hc("combine_and_normalize")),
@@ -1013,7 +1014,7 @@ pub(crate) mod tests {
                 nextn: 3,
                 fallback_kernels: 26,
             }),
-            // Appended AFTER Qwen38MtpGraph (schema 31): the token-count switch.
+            // Appended AFTER Qwen38MtpGraph (schema 32): the token-count switch.
             OpSpec::TokenSwitch(token_switch()),
         ];
 
@@ -1227,7 +1228,7 @@ pub(crate) mod tests {
             vec![51, 52, 53, 54, 55],
             "Qwen3.8 appended indices moved"
         );
-        // The token-count switch appends after them, in the same schema 31.
+        // The token-count switch appends after them, in the same schema 32.
         assert_eq!(
             index_of(&all_op_variants()[56]),
             56,
@@ -1370,7 +1371,7 @@ pub(crate) mod tests {
 
     #[test]
     fn linear_attention_lanes_round_trip_in_engine_config_and_gdn_op() {
-        // Schema 31 carries the engine-wide SGLang lane selectors on
+        // Schema 32 carries the engine-wide SGLang lane selectors on
         // EngineConfig and each GDN op's lane positionally; both wire forms
         // must keep explicit lanes and the unset default distinct.
         let mut config = sample_engine_config();
@@ -1396,7 +1397,7 @@ pub(crate) mod tests {
             vec![OpSpec::Gdn(context)],
             vec![OpSpec::Gdn(decode), OpSpec::Gdn(verify)],
         );
-        assert_eq!(spec.schema_version, 31);
+        assert_eq!(spec.schema_version, 32);
         let decoded = EngineSpec::from_bincode(&spec.to_bincode().unwrap()).unwrap();
         assert_eq!(decoded, spec);
         let json: EngineSpec =
@@ -1670,7 +1671,7 @@ pub(crate) mod tests {
     fn from_bincode_rejects_v13_gdn_producer_at_the_version_gate() {
         let mut legacy_gdn = gdn();
         legacy_gdn.mamba_ssm_dtype.clear();
-        // The schema-31 lane and verify fields are later tail fields; their
+        // The schema-32 lane and verify fields are later tail fields; their
         // defaults keep the payload ending in zero bytes.
         legacy_gdn.linear_attention_backend = None;
         legacy_gdn.draft_tokens = 0;
@@ -1970,13 +1971,13 @@ pub(crate) mod tests {
         let start = bytes.windows(op.len()).position(|x| x == op).unwrap();
         // The baseline v27 P2P op has neither span Option tag nor force-scale-out bool.
         bytes.drain(start + op.len() - 2..start + op.len());
-        for version in [27_u32, 28, 29, 30, 32] {
+        for version in [27_u32, 28, 29, 30, 31, ENGINE_SPEC_SCHEMA_VERSION + 1] {
             bytes[..4].copy_from_slice(&version.to_le_bytes());
             assert!(matches!(
                 EngineSpec::from_bincode(&bytes),
                 Err(AicError::UnsupportedSchemaVersion {
                     got,
-                    expected: 31,
+                    expected: ENGINE_SPEC_SCHEMA_VERSION,
                     ..
                 }) if got == version
             ));
