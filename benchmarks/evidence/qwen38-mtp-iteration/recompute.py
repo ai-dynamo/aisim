@@ -5,7 +5,7 @@
 Prints, per system and TP/EP size, the fixed part and the per-request part of each verify_post kernel type
 (sampling, GDN state commit, other eager kernels), the in-span host idle and the measured batch range, as the
 ``MTP_ITERATION_US`` rows of ``crates/core/src/perfmodel/operators/qwen38.rs``; then the model against the
-profiler-free FPM (wall - device) at every batch the FPM captures hold.
+profiler-free FPM (wall - device) at every batch the FPM captures of the cell's GDN verify lane and state dtype hold.
 
 Method (README.md): buckets are batch sizes (running requests) with at least ``N_MIN`` traced iterations. Per kernel
 type the per-request part is the median over the buckets above the smallest one of the slope from the smallest
@@ -36,10 +36,16 @@ def load():
     with open(HERE / "buckets.csv", newline="") as f:
         for r in csv.DictReader(f):
             buckets[(r["system"], int(r["tp"]), int(r["ep"]))][int(r["bs"])] = r
+    # The GDN verify lane and state dtype each cell served with (its traces); an FPM capture served on another lane or
+    # dtype is another deployment, which the cell does not price, so it is left out.
+    lanes = {cell: {(r["gdn_verify_lane"], r["ssm_dtype"]) for r in rows.values()} for cell, rows in buckets.items()}
+    assert all(len(lane) == 1 for lane in lanes.values()), lanes
     fpm = defaultdict(lambda: defaultdict(dict))
     with open(HERE / "fpm_bybs.csv", newline="") as f:
         for r in csv.DictReader(f):
-            fpm[(r["system"], int(r["tp"]), int(r["ep"]))][r["capture"]][int(r["bs"])] = r
+            cell = (r["system"], int(r["tp"]), int(r["ep"]))
+            if (r["gdn_verify_lane"], r["ssm_dtype"]) in lanes[cell]:
+                fpm[cell][r["capture"]][int(r["bs"])] = r
     return buckets, fpm
 
 

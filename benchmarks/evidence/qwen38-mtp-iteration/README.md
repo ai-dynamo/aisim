@@ -11,8 +11,8 @@ windows (draft decode graph, target verify, draft-extend graph), and the GPU idl
 
 | File | Content |
 | --- | --- |
-| `buckets.csv` | One row per traced (cell, running requests) bucket: iterations, the mean summed kernel time of each kind, the kernel union, the median idle, the median traced wall minus windows, and the time between iterations. |
-| `fpm_bybs.csv` | One row per (cell, profiler-free FPM capture, running requests) with 50 or more decode steps: the median and mean of `wall_time` minus the timed device time, and the median host emission period minus the wall. |
+| `buckets.csv` | One row per traced (cell, running requests) bucket, with the GDN verify lane and state dtype the cell served with: iterations, the mean summed kernel time of each kind, the kernel union, the median idle, the median traced wall minus windows, and the time between iterations. |
+| `fpm_bybs.csv` | One row per (cell, profiler-free FPM capture, running requests) with 50 or more decode steps, tagged with the capture's served GDN verify lane and state dtype (from its point's server arguments; a capture served on another lane is left out): the median and mean of `wall_time` minus the timed device time, and the median host emission period minus the wall. |
 | `recompute.py` | Derives the table from the two CSVs and prints it, then the model against every FPM row. |
 
 `python3 recompute.py` prints the rows of `MTP_ITERATION_US`. The unit test
@@ -33,7 +33,7 @@ checkpoint, EP size and KV dtype. The same captures give the MTP graph terms
 | `b300_sxm` | 4 / 4 | 1744001, 1744469 | nsys | 1-2 | 447141 s42 c2, 447140 s42 c1 |
 | `gb300` | 1 / 1 | 2513385 | CUPTI (torch profiler) | 1-2 | 447622 s42 c8 and c1, 447618 s42 c20 |
 | `gb300` | 4 / 4 | 2514194 | CUPTI (torch profiler) | 1 | 447623 s7 c3 (flag-free recapture), 447623 s42 c3 |
-| `h200_sxm` | 2 / 2 | 6671089, 6676519 | nsys | 7-14 | 447790 s42 c12, 447794 s42 c8, 447792 s42 c16, 447793 s42 c1 |
+| `h200_sxm` | 2 / 2 | 6671089, 6676519 | nsys | 7-14 | 447790 s42 c12, 447794 s42 c8, 447792 s42 c16 (447793 s42 c1 served on FlashInfer: left out) |
 | `h200_sxm` | 4 / 4 | 6727601 | nsys | 7-10 | 447796 s42 c8, 447795 s42 c1 |
 
 The FPM step captures run without a profiler on the same deployments. Their first row per cell is the trace's own
@@ -115,7 +115,7 @@ Then per cell:
 - each cell is keyed by its system, TP/EP size, GDN verify lane and GDN state dtype, the lane and dtype the source
   jobs served with (table above; `MTP_ITERATION_LANE` in the code): B200 FlashInfer BF16, B300 and GB300 ReplaySSM
   BF16, H200 TP2/EP2 ReplaySSM FP32, H200 TP4/EP4 FlashInfer FP32. The state commit is lane-specific, and the other
-  parts cannot be shown lane-independent: the H200 TP2/EP2 c1 capture (447793) serves on the FlashInfer lane and its
+  parts cannot be shown lane-independent: the H200 TP2/EP2 c1 point (447793) serves on the FlashInfer lane and its
   FPM wall minus device time at one request is 540 us against 475-477 us on ReplaySSM (c8, c12, c16);
 - a cell with one bucket (GB300) takes the per-request parts of the B300 row at the same TP/EP size, labelled
   "per-request part from B300 (same SM103 kernels)" (the same ReplaySSM commit and sampling kernels), and its fixed
@@ -143,15 +143,15 @@ prints it (it also prints every batch; the unit test keeps this table equal to i
 | b300_sxm TP4/EP4 | +0.9..+2.8 % | +2.9 % (3) |
 | gb300 TP1/EP1 | +4.8..+5.0 % | +0.5..+9.7 % (1, 3-6) |
 | gb300 TP4/EP4 | -0.8..-0.4 % | - |
-| h200_sxm TP2/EP2 | -1.2..+10.9 % | -2.5..+18.8 % (1-6, 15-20) |
+| h200_sxm TP2/EP2 | -1.2..+10.9 % | +0.1..+18.8 % (1-6, 15-20) |
 | h200_sxm TP4/EP4 | -0.3..+2.9 % | -5.7..+9.1 % (1-6) |
 
 H200 TP2/EP2 is the outlier. Its FPM rises by about 41 us per request at 1-6 requests and steps up by about 100 us
 between 6 and 7, so in the c8, c12 and c16 captures the 7-14 request line prices +10.4..+18.8 % of wall minus device
 (+50..+108 us per iteration) above it at 1-6 requests, where about 80 % of the c12 decode steps run (54,458 of 67,944
 steps at batches with 50 or more). Inside the measured range it reaches +10.9 % (+110 us) at 13 requests (c12), and
-extrapolated +11.3 / +10.5 % (+139 / +140 us) at 18 / 20 requests (c16). The c1 capture is within -2.5..+4.5 % at
-1-2 requests.
+extrapolated +11.3 / +10.5 % (+139 / +140 us) at 18 / 20 requests (c16). The c1 capture (447793) serves on the
+FlashInfer lane, another deployment, and is left out of the comparison and of the values.
 
 B300 TP1 is measured at 9-12 requests (nsys) and extrapolated elsewhere. A CUPTI capture of B300 TP1 c24 (point 447136,
 job 1789062, 18 windows, 1,382 decode iterations at 2-29 requests) was run to validate it over 1-24 requests against
@@ -185,24 +185,29 @@ Every forward-pass prediction is identical (295,973 and 207,185 forward rows). B
 bias moves from -3.1 to +2.9 % at 1-4 requests, -6.2 to +0.5 % at 5-8 and -13.2 to -6.0 % at 9-12 (the QSA indexer
 switch past 9 requests is outside these terms).
 
-At one request (c1, same scorer and seed) the forward passes already over-price, so the iteration now does too:
+These scores ran at the commit before the lane key, with the step timing configurations of that build, which
+declared the H200 decode lane but not the ReplaySSM flags.
 
-| Point | Verify bias | Draft bias | Iteration decode bias before | After |
-| --- | --- | --- | --- | --- |
-| B300 TP1 c1 (447135) | +2.64 % | +5.51 % | -3.37 % | +2.38 % |
-| H200 TP2/EP2 c1 (447793) | +3.50 % | +0.87 % | -1.77 % | +3.16 % |
-| H200 TP4/EP4 c1 (447795) | +4.27 % | +2.59 % | -1.26 % | +4.02 % |
+With the lane key the step timing configurations declare each point's serving GDN lane flags: B300 and GB300
+`linear_attention_replayssm_spec: true` and `linear_attention_verify_backend: triton`, H200 TP2/EP2 c8-c16
+`linear_attention_replayssm_spec: true`, H200 TP2/EP2 c1 and TP4/EP4 `linear_attention_decode_backend: flashinfer`
+(every point also `linear_attention_prefill_backend: flashinfer`). Scored on them (seed 7, all 18 step points,
+records aisim-data-internal `803c4c3a`), the cells whose lane matches keep their terms (iteration decode B300 TP1 c12
+2.84 %, H200 TP2/EP2 c12 2.95 %), and the GDN verify ops price the served lane, so the verify scores move from the
+table above (B300 TP1 c12 3.43 %, H200 TP2/EP2 c12 3.15 %).
 
-Before these terms the missing work between the forward timers cancelled that forward-pass bias; with it priced, the
-iteration over-prices by about the forward passes' bias, which is the overshoot the end-to-end c1 TPOT shows.
+At one request the forward passes already over-price, so the iteration now does too (same records):
 
-These scores use the step timing configurations as they were, which do not declare the serving GDN lane flags, so
-with the lane key the B300, GB300 and H200 TP2/EP2 points resolve to a lane their cells were not measured on and price
-no term. With timing configurations that carry each point's serving flags (seed 7, all 18 step points, records
-aisim-data-internal `803c4c3a`), the cells whose lane matches keep their terms (iteration decode B300 TP1 c12 2.84 %,
-H200 TP2/EP2 c12 2.95 %), and H200 TP2/EP2 c1, served on FlashInfer, prices none. The flags also move the GDN verify
-ops onto the served lane, so those configurations' verify scores differ from the tables above (B300 TP1 c12 3.43 %,
-H200 TP2/EP2 c12 3.15 %).
+| Point | Verify bias | Draft bias | Iteration decode bias |
+| --- | --- | --- | --- |
+| B300 TP1 c1 (447135) | +3.28 % | +5.51 % | +2.88 % |
+| H200 TP4/EP4 c1 (447795) | +4.27 % | +2.59 % | +4.02 % |
+| H200 TP2/EP2 c1 (447793), FlashInfer lane: no cell, no term | +3.50 % | +0.87 % | -1.77 % |
+
+Before these terms the missing work between the forward timers cancelled that forward-pass bias (iteration -3.37 %
+at B300 TP1 c1 and -1.26 % at H200 TP4/EP4 c1, scored before the lane flags were declared); with it priced, the
+iteration over-prices by about the forward passes' bias, which is the overshoot the end-to-end c1 TPOT shows. H200
+TP2/EP2 c1 has no measured cell on its lane, so its iteration bias is unchanged.
 
 ## Not priced
 
