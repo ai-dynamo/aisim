@@ -1706,9 +1706,11 @@ def log_perf(
 
 
 # Measured-value columns in a perf row. Everything else is the row's identity
-# (shape/config/kernel) key. log_perf writes exactly these metrics — the timed
-# ``latency`` plus the optional ``power``/``power_limit`` from power_stats.
-PERF_METRIC_COLUMNS = ("latency", "power", "power_limit")
+# (shape/config/kernel) key. log_perf writes the timed ``latency`` plus the optional
+# ``power``/``power_limit`` from power_stats; qwen38_module_perf's QSA verify rows also
+# carry the indexer and top-k kernel times of the call (``indexer_latency``,
+# ``topk_latency``; collector/sglang/collect_qwen38_module.py), which no other table names.
+PERF_METRIC_COLUMNS = ("latency", "power", "power_limit", "indexer_latency", "topk_latency")
 
 
 @dataclass(frozen=True)
@@ -2728,6 +2730,9 @@ def _prepare_perf_file(
         else:
             old_table, merge_target = _read_attested_parquet(parquet_path, pq=pq, locked_root=locked_root)
             table, merged_existing, new_rows = _merge_perf_rows(table, old_table, parquet_path, pa=pa, pc=pc_compute)
+    if parquet_path.name == _QWEN38_PERF_PARQUET:
+        # A table without a merge too: its sub-time columns are float64 even when no row measured one.
+        table = _qwen38_sub_time_columns(table, pa=pa)
     table = _normalize_power_metrics(table, pa=pa, pc=pc_compute)
 
     temporary = perf_preparation_path(parquet_path)
@@ -3475,6 +3480,28 @@ def _backfill_qwen38_query_tokens(table, *, pa):
     return table.append_column(_QWEN38_QUERY_TOKENS_COLUMN, pa.array(values, type=table.schema.field("x").type))
 
 
+# SGLang qwen38_module_perf QSA verify rows carry the indexer and top-k kernel times of the
+# timed call since the columns were added (collector/sglang/collect_qwen38_module.py
+# _latency_columns); every other row leaves them empty, and tables written before them hold
+# none. Both are measurements (PERF_METRIC_COLUMNS).
+_QWEN38_PERF_PARQUET = "qwen38_module_perf.parquet"
+_QWEN38_SUB_TIME_COLUMNS = ("indexer_latency", "topk_latency")
+
+
+def _qwen38_sub_time_columns(table, *, pa):
+    """Give a qwen38_module_perf table both sub-time columns as float64, null where no sub-time
+    was measured: a table written before the columns gets them all null, and a staging file
+    whose rows all left them empty (which pyarrow.csv infers as the null type) gets the type a
+    measured column has. Nulls stay nulls: unlike power, a sub-time has no 0.0 sentinel."""
+    for name in _QWEN38_SUB_TIME_COLUMNS:
+        if name not in table.column_names:
+            table = table.append_column(name, pa.nulls(table.num_rows, type=pa.float64()))
+            continue
+        index = table.schema.get_field_index(name)
+        table = table.set_column(index, name, table.column(index).cast(pa.float64()))
+    return table
+
+
 def _merge_perf_rows(new_table, old_table, parquet_path: Path, *, pa, pc):
     """Merge freshly-collected rows into an existing perf parquet, keeping the
     newest row per identity key. Returns ``(table, merged_existing,
@@ -3513,11 +3540,16 @@ def _merge_perf_rows(new_table, old_table, parquet_path: Path, *, pa, pc):
 
     # seq_len (query tokens per request) is identity on qwen38_module_perf; a table from
     # before the column gets it by the absence rule instead of being overwritten.
-    if parquet_path.name == "qwen38_module_perf.parquet" and (
-        _QWEN38_QUERY_TOKENS_COLUMN in old_table.column_names
-    ) != (_QWEN38_QUERY_TOKENS_COLUMN in new_table.column_names):
+    if parquet_path.name == _QWEN38_PERF_PARQUET and (_QWEN38_QUERY_TOKENS_COLUMN in old_table.column_names) != (
+        _QWEN38_QUERY_TOKENS_COLUMN in new_table.column_names
+    ):
         old_table = _backfill_qwen38_query_tokens(old_table, pa=pa)
         new_table = _backfill_qwen38_query_tokens(new_table, pa=pa)
+    # The QSA verify sub-times are measurements; a side without them (a table written before
+    # the columns) gets them null instead of failing the schema comparison below.
+    if parquet_path.name == _QWEN38_PERF_PARQUET:
+        old_table = _qwen38_sub_time_columns(old_table, pa=pa)
+        new_table = _qwen38_sub_time_columns(new_table, pa=pa)
 
     # Compare (name, type) pairs for IDENTITY columns only: matching names
     # with drifted types would otherwise be concatenated and silently rewrite
