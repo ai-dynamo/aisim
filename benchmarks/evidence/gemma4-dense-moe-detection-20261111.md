@@ -12,26 +12,17 @@ available in this checkout; these tables remain historical author-reported
 results, not verification of the current head. No GPU was run, and no
 performance data was added, re-collected, or re-fitted.
 
-The current code head is `efca79f69`. It contains the omitted-MoE-pair
-rejection, the single-dimension fallback resolution, the pre-database width
-gate, the FPE generator guard and the hardware-fact/AFD pins described below, on
-top of `0faa4f402e2b3fe6ab302921d08c39572941ac8a`, which merges `main` at
-`29104f537634779690aa6721b93b39c4204d13cb`. The commits after `0faa4f402`
-change code as well as this document: `372f2e7c2` adds the fallback resolution
-and the generator guard, `98ebca229` applies the omitted-pair rejection,
-`c543294ee` adds the hardware-fact and preflight pins, `474614019` adds the
-search-space AFD pin, `0c331e377` keeps a dense checkpoint's omitted MoE width at
-`1`, `59344e5df` resolves an omitted pair at attention width one,
-`2a126f94e` pins the routed rejection on the capacity bridge, `64b4f53d9`
-states the width rule in the legacy CLI help, `5a3fea421` resolves the width-one
-omission in `ModelConfig` too, `3943df8c4` states and pins the configuration
-adapter's stricter MoE-width rule, and `8a9eb51d2` publishes that rule in the
-packaged JSON schema, and `efca79f69` marks `KvCacheEstimateError::BadConfig`
-terminal for external consumers in the Rust docs. `baa7d698c` corrects the
-fallback-eligibility list in `docs/perf-model/memory.md`, and every commit after
-`8a9eb51d2` changes only documentation or doc comments.
+The current code head is `0f061a6c2`, the rebase of this branch onto
+`origin/main` `18306eeff`. It contains the omitted-MoE-pair rejection, the
+single-dimension fallback resolution, the pre-database width gate, the FPE
+generator guard and the hardware-fact/AFD pins described below. The branch was
+rebased after earlier review rounds, so short SHAs in the sections that follow
+label pre-rebase commits and no longer resolve in this checkout; they are kept
+as history for the change each one made. The rebase also carries main's new
+Gemma 4 KV-rate and wrapper-parity tests adjusted to pass an explicit MoE width
+(the omitted pair is now the rejected form), and no new merge commit remains.
 See [Current head and verification](#current-head-and-verification)
-for the verification at that SHA. The pre-rebase head was
+for the verification at the current SHA. Before that rebase the head was
 `8f3a62e0fde729cf74db0b6b3551608338b367dd`, based on
 `0809faae9e543487dcf2142dc6afe2427a42f9bd`, where the classifier fix was
 `7d97aac50`, `ad2bb0b68` added the embedded bridge tests, and `a584153b9` added
@@ -58,56 +49,36 @@ feasible/infeasible status are meaningful.
 
 ## Current head and verification
 
-`0faa4f402e2b3fe6ab302921d08c39572941ac8a` is the reviewed commit and keeps
-the historical verification results recorded for it. The current code head is
-`5a3fea421`: `372f2e7c2` adds the single-dimension fallback resolution, the
-pre-database width gate and the FPE generator guard, `98ebca229` applies the
-config contract's omitted-MoE-pair rejection, `c543294ee` adds the
-hardware-fact and preflight pins, `474614019` adds the search-space AFD pin,
-`0c331e377` keeps a dense checkpoint's omitted MoE width at `1`, `59344e5df`
-resolves an omitted pair at attention width one, `2a126f94e` pins the routed
-rejection on the capacity bridge, `64b4f53d9` states the width rule in the
-legacy CLI help, `5a3fea421` resolves the width-one omission in
-`ModelConfig`, `3943df8c4` states and pins the configuration adapter's stricter
-MoE-width rule, and `8a9eb51d2` publishes it in the packaged JSON schema.
-`baa7d698c` changes only `memory.md`, `efca79f69` changes only Rust doc
-comments, and every commit after `8a9eb51d2` changes only documentation
-(`memory.md`, the Rust doc comments and this document). Everything sits on
-three merges of `main` on top of the reviewed
-commits. `bf527e451` merges `main` at
-`24d06d418db0ec4aee309e0e24770958c8fdea19` and reconciles one consumer with
-this branch: because the dense gate now raises
-`InvalidEngineConfigurationError` (a `ValueError`) instead of an
-`AssertionError`, `fpe_support_matrix.classify_failure` matches the anchored
-diagnostic as `ValueError`, with `test_fpe_support_matrix.py` updated to
-match. `d65e5b396` then aligned the sentinel workflow-contract test.
-`f9d44bcdc` merges `main` at `1e321d584`, whose #976 had already adopted those
-same sentinel assertions, so the merge keeps main's version of
-`tests/test_ci_workflow_contracts.py` and the branch's own workflow edit
-reduces to the single `AIC_REQUIRE_DENSE_GEMMA4_BRIDGE=1` line.
-`86dcd4796` merges `main` at `29104f537`, which moves the op-latency tables to
-the pinned Hugging Face dataset (#857) and enforces human commit authorship
-(#1008). That merge is required, not cosmetic: the base branch's Fast CI
-workflow now runs `scripts/ci/test_op_latency_handoff.py`, a file that only
-exists after #857, so the workflow on the previous merge ref aborted with
-`ERROR: file or directory not found` before running any contract test. Below
-the merges are the reviewed commits: `d4faab7fd` (classifier fix), `13ca8aa81`
-(this document), `45d70db42` (embedded bridge tests), `c63cd7668`
-(request-wide fallback regression and the CI enforcement flag), `31800b398`
-(non-integer expert metadata), `d0075f9bb` (host budget pin) and `b761646c0`
-(the Rust error mapping described next).
+The current code head is `0f061a6c2`, the rebase of this branch directly onto
+`origin/main` `18306eeff`; no merge commit remains. The pre-rebase history
+included three merges of `main` (`24d06d418`, `1e321d584` and `29104f537`),
+and the earlier reviewed merge was `0faa4f402`; those SHAs are historical
+labels as described at the top of this document. The change set they carried
+is unchanged: the single-dimension fallback resolution, the pre-database width
+gate, the FPE generator guard, the config contract's omitted-MoE-pair
+rejection, the hardware-fact and preflight pins, the search-space AFD pin, the
+dense checkpoint's omitted-width rule, the width-one resolution in
+`ModelConfig` and the estimator, the routed-rejection bridge pin, the legacy
+CLI help text, the configuration adapter's stricter MoE-width rule and its
+packaged JSON schema, and the terminal `KvCacheEstimateError::BadConfig`
+contract. One earlier merge reconciled the dense gate's
+`InvalidEngineConfigurationError` (a `ValueError`) with
+`fpe_support_matrix.classify_failure` and `test_fpe_support_matrix.py`; a later
+main already carried the sentinel workflow-contract assertions, and the
+branch's workflow edit remains the single `AIC_REQUIRE_DENSE_GEMMA4_BRIDGE=1`
+line. Main's moves to the pinned op-latency dataset (#857) and human commit
+authorship (#1008) are now part of the rebase base.
 
-Relative to `main` at `29104f537` the branch changes 38 files
-(`git diff --name-only 29104f537 HEAD | wc -l`, this document included).
-The branch's own edits are the reviewed commits above; the first merge also
-carries main's `5b6a8aca3` FPM-schema changes in
-`crates/core/src/perfmodel/fpm/model.rs` and
-`python/aisim/src/aisim_core/sdk/memory/kv_cache.py`, which combine with the
-branch hunks in those files. Two differences from the pre-rebase
-`8f3a62e0` blobs remain and are explained: the bridge test
-(`Python::with_gil` to `Python::attach`, required by main's pyo3 0.30.1 move in
-`ff726a1ca`) and `.github/workflows/ci.yml` (the single added
-`AIC_REQUIRE_DENSE_GEMMA4_BRIDGE=1` line). `b761646c0` additionally changes
+Relative to `main` at `18306eeff` the branch changes 38 files
+(`git diff --name-only 18306eeff HEAD | wc -l`, this document included). The
+rebase reapplied the branch hunks on top of main's current contents in every
+file, including `crates/core/src/perfmodel/fpm/model.rs` and
+`python/aisim/src/aisim_core/sdk/memory/kv_cache.py`, so no merge commit or
+merge-carried diff remains. Two deliberate differences from the pre-rebase
+`8f3a62e0` blobs remain: the bridge test (`Python::with_gil` to
+`Python::attach`, required by main's pyo3 0.30.1 move) and
+`.github/workflows/ci.yml` (the single added
+`AIC_REQUIRE_DENSE_GEMMA4_BRIDGE=1` line). The Rust error mapping also changes
 `crates/core/src/perfmodel/memory.rs` and asserts the mapped variant in the
 bridge test.
 
@@ -264,15 +235,17 @@ keeps a well-formed dense checkpoint fallback-eligible.
 
 ### Verification at the current head
 
-Local runs at `5a3fea421` through `8a9eb51d2` on macOS arm64, Python 3.13.18,
-with the native extension rebuilt from `5a3fea421`'s tree (later commits change
-only Python and documentation) (`maturin build --release --locked`,
-the `pyproject.toml`
-`extension-module,jemalloc` features, and the wheel's
-`aisim/_runtime.abi3.so` on `PYTHONPATH`) so the interpreter and extension agree on
-`ENGINE_SPEC_SCHEMA_VERSION` (30 in this tree and on `main`; an extension built
-from another branch with 31 fails unrelated `perfmodel::py` tests). The Rust
-suite also needs the composed systems root that #857 introduced:
+Local runs at `0f061a6c2`, after rebasing the branch onto `origin/main`
+`18306eeff`, on macOS arm64, Python 3.13.18. The native extension was rebuilt
+from this tree with `maturin develop` and the `pyproject.toml`
+`extension-module,jemalloc` features, and the resulting
+`aisim/_runtime.abi3.so` was put on `PYTHONPATH`, so the interpreter and
+extension agree on `ENGINE_SPEC_SCHEMA_VERSION` (30 in this tree and on
+`main`; an extension built from another branch with 31 fails unrelated
+`perfmodel::py` tests). The rebase also brought main's newer Gemma 4
+KV-rate and wrapper-parity tests, which now pass an explicit MoE width
+because the omitted pair this branch rejects is the form those tests had
+used. The Rust suite also needs the composed systems root that #857 introduced:
 `python scripts/ci/compose_systems_root.py` prints it, and
 `AICONFIGURATOR_SYSTEMS_PATH` must name it, as Full CI's
 `prefetch-op-latency-data` action does. Without that variable the op-latency
@@ -286,15 +259,15 @@ minutes.
 
 | Verification | Tested commit | Result |
 | --- | --- | --- |
-| Targeted pytest selection (the twelve paths in the command below; includes the ambiguous-omitted-pair, width-one, producer-trace and single-dimension tests, the pre-database-gate tests, the hardware-fact and AFD pins, and the FPE generator guard) | `5a3fea421`, then `3943df8c4` | 1,244 passed at each, 0 failed |
-| Full CLI unit suite (`python/aisim/tests/unit/cli`), covering the updated `--moe-*-size` help text and the width-one CLI path | `5a3fea421` | 480 passed, 0 failed |
-| Configuration-adapter suite (`python/aisim/tests/unit/sdk/config_adapter`), including the packaged-schema drift check, the one-sided MoE-width rejection and the schema-level pair guard | `3943df8c4`, then `8a9eb51d2` | 145 passed, then 151 passed, 0 failed |
-| `cargo test -p aisim-core --features embed-python --lib perfmodel::` (covers `memory.rs` and the `fpm/model.rs` fallback policy test) | `372f2e7c2` | 1,476 passed, 0 failed, 1 ignored |
-| `AIC_REQUIRE_DENSE_GEMMA4_BRIDGE=1 cargo test -p aisim-core --features embed-python --test perfmodel_dense_gemma4_bridge` | `372f2e7c2`, then `2a126f94e` | 5 passed; no skips at `372f2e7c2`, 6 passed at `2a126f94e` (adds the routed omitted-pair `BadConfig` pin) |
-| `cargo fmt --all -- --check` / `cargo fmt --check -p aisim-core` | `372f2e7c2`, then `2a126f94e` | clean |
+| Targeted pytest selection (the twelve paths in the command below; includes the ambiguous-omitted-pair, width-one, producer-trace and single-dimension tests, the pre-database-gate tests, the hardware-fact and AFD pins, and the FPE generator guard) | `0f061a6c2` | 1,999 passed, 0 failed |
+| Full CLI unit suite (`python/aisim/tests/unit/cli`), covering the updated `--moe-*-size` help text and the width-one CLI path | `0f061a6c2` | 480 passed, 0 failed |
+| Configuration-adapter suite (`python/aisim/tests/unit/sdk/config_adapter`), including the packaged-schema drift check, the one-sided MoE-width rejection and the schema-level pair guard | `0f061a6c2` | 151 passed, 0 failed |
+| `cargo test -p aisim-core --features embed-python --lib perfmodel::` (covers `memory.rs` and the `fpm/model.rs` fallback policy test) | `0f061a6c2` | 1,484 passed, 0 failed, 1 ignored |
+| `AIC_REQUIRE_DENSE_GEMMA4_BRIDGE=1 cargo test -p aisim-core --features embed-python --test perfmodel_dense_gemma4_bridge` | `0f061a6c2` | 6 passed; no skips |
+| `cargo fmt --all -- --check` / `cargo fmt --check -p aisim-core` | `0f061a6c2` | clean |
 
 The pytest row is this command, run from the repository root at
-`3943df8c4`:
+`0f061a6c2`:
 
 ```
 VIRTUAL_ENV=python/aisim/.venv PYTHONPATH=python/aisim/src \
@@ -316,15 +289,14 @@ VIRTUAL_ENV=python/aisim/.venv PYTHONPATH=python/aisim/src \
 The separate 2026-11-18 run below is a different, nine-path selection and is
 kept as historical context for its own SHA.
 
-The perf-model lib total is higher than the 1,460 recorded at `b761646c0`
-because main added tests. These are local results. The commits after
-`372f2e7c2` change Python behavior, tests and this document; they do not touch
-Rust, so the Rust rows stay bound to `372f2e7c2`. **No Full CI run exists for
+The perf-model lib total is higher than the 1,476 recorded at `372f2e7c2`
+because main added tests during the rebase. These are local results. The only
+commit after `0f061a6c2` updates this document. **No Full CI run exists for
 this branch**; admission remains with the maintainer.
 
 ### Support-matrix artifacts at the current head
 
-Neither the rebase nor the three merges of `main` change the stale-row
+The rebase onto current `main` does not change the stale-row
 position, and this branch does not introduce those rows. [Support-matrix artifacts](#support-matrix-artifacts)
 below holds the per-file counts and the constraint that blocks regeneration:
 the 103 op-level FPE rows and the ten retired-version `FAIL` rows are
@@ -334,7 +306,7 @@ contract and runs a same-source FPE campaign, the matrices do **not** agree
 with the classifier for those 113 rows; this PR neither fixes nor worsens
 them.
 
-`372f2e7c2` guards the generator instead of inventing an artifact state.
+The generator guard in this branch refuses to invent an artifact state.
 `tests/unit/support_matrix/test_fpe_support_matrix_dense_gemma4.py` takes the
 combinations the op-level FPE matrix still enumerates for
 `nvidia/Gemma-4-31B-IT-NVFP4`, asks the generator what it would plan for each,
@@ -748,7 +720,7 @@ retirement contract (including the other retired-version rows), run a complete
 same-source FPE campaign, and extend the FPE guard to the regenerated or
 explicitly non-current rows. A row-level guard over these unchanged artifacts
 would fail today on `main` too, and an allowlist or skipped assertion would hide
-the remaining requirement, so `372f2e7c2` guards the generator's current output
+the remaining requirement, so this branch guards the generator's current output
 instead (guard 4 below) and leaves the row-level assertion to the re-run. This
 PR therefore documents the disagreement instead of claiming the matrices are
 current.
@@ -758,10 +730,12 @@ current.
 Four checks keep the classification and the rejection from regressing.
 
 1. `tests/unit/support_matrix/test_support_matrix_dense_gemma4.py` fails when a
-   row the CLI generator still enumerates records the dense rejection for a
-   checkpoint the classifier calls dense, and also fails if the dense checkpoint
-   drops out of the matrix entirely (so the first check cannot pass vacuously).
-   It reports the ten rows above before the regeneration and passes after it.
+   currently enumerated row records the dense rejection for a checkpoint the
+   classifier calls dense, and also fails if the dense checkpoint drops out of
+   the current enumeration entirely (so the first check cannot pass vacuously).
+   The ten retired-version rows above fall outside
+   `SupportMatrix().generate_combinations()`, so this guard stays on the
+   generator's current output and does not widen to those historical rows.
 
 2. `tests/unit/support_matrix/test_fpe_support_matrix_dense_gemma4.py` is the
    op-level counterpart at the generator boundary. For every combination the
