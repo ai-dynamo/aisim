@@ -1872,6 +1872,14 @@ impl Engine {
         serde_json::to_value(modes).expect("string map")
     }
 
+    pub(crate) fn validate_decode_prefill_timing(&self) -> Result<(), AicError> {
+        self.check_profile_phase(true)
+            .and_then(|()| self.validate_forward_pass_readiness(crate::ForwardPassWorkerType::Prefill))
+            .map_err(|reason| AicError::InvalidEngineConfig(format!(
+                "warm grouped decode can recompute a prompt suffix and requires prefill and decode timing on the destination. Supply matching destination data or turn off decode prefix caching: {reason}"
+            )))
+    }
+
     pub(crate) fn validate_forward_pass_readiness(
         &self,
         worker_type: crate::ForwardPassWorkerType,
