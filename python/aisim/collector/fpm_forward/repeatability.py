@@ -26,6 +26,7 @@ from . import planner
 from .capabilities import ModelCapabilityProfile, ResolvedDTypeProfile
 from .config import FPMCollectionOptions
 from .execution_evidence import _deployment_hashes, file_evidence, inspect_execution_evidence
+from .glm53flash_points import GLM_SMOKE_MANIFEST
 from .measurement_evidence import compare_measurements, extract_measurement_evidence
 from .memory_admission import DTypeMemoryEstimate, TopologyMemoryDecision
 from .model_capability import ResolvedModelConfig
@@ -91,6 +92,11 @@ def load_repeatability_source(source_campaign_dir: str | Path) -> FPMCollectionP
     path = Path(source_campaign_dir).expanduser().resolve() / "collection-plan.json"
     saved = json.loads(path.read_text())
     validate_saved_plan(saved)
+    if saved["backend"] != "vllm":
+        # The comparison reads Dynamo's vLLM measurement and execution evidence, which no other producer writes.
+        raise ValueError(
+            f"repeatability validation supports only vLLM campaigns; the source has backend {saved['backend']!r}"
+        )
     if saved["schema_version"] != 11:
         raise ValueError(
             "repeatability execution requires a schema-v11 source campaign; historical data stays readable"
@@ -329,14 +335,30 @@ def freeze_repeatability_plan(
         entry = checkpoint.get("cells", {}).get(cell.cell_id, {})
         if entry.get("status") != "passed" or not entry.get("attempt_id"):
             raise ValueError(f"repeatability requires a passed source cell: {cell.cell_id}")
+        smoke = entry.get("smoke_manifest") == GLM_SMOKE_MANIFEST
+        if smoke and comparison_mode == "full_grid":
+            # A full_grid sample keeps the options of the source and runs without smoke, so it stages the whole list
+            # and can never measure exactly the frozen coordinates of the subset.
+            raise ValueError(
+                f"repeatability source cell {cell.cell_id}: a smoke collection measured a subset of its point list, "
+                "and a full_grid repeatability run stages the full list: use --repeatability-comparison-mode "
+                "bounded, or a formal collection as the source"
+            )
         cell_dir = root / "cells" / cell.cell_id
         collection = validate_native_collection(
             cell,
             cell_dir / "raw",
             expected_plan_sha256=source_plan.sha256,
             expected_attempt_id=entry["attempt_id"],
+            deployment=source_plan.deployment_profile(cell),
         )
-        _validate_points_receipts(source_plan, cell, cell_dir / "raw", entry["attempt_id"])
+        _validate_points_receipts(
+            source_plan,
+            cell,
+            cell_dir / "raw",
+            entry["attempt_id"],
+            smoke=smoke,
+        )
         selected = _select_points(
             collection, max_points_per_cell if comparison_mode == "bounded" else None, cell_id=cell.cell_id
         )
@@ -490,6 +512,7 @@ def _sample_evidence(plan: FPMCollectionPlan, selected: dict[str, Any], director
         root / "raw",
         expected_plan_sha256=plan.sha256,
         expected_attempt_id=entry["attempt_id"],
+        deployment=plan.deployment_profile(cell),
     )
     _validate_points_receipts(plan, cell, root / "raw", entry["attempt_id"])
     canonical = select_native_measurements(collection, cell_id=cell.cell_id)

@@ -433,7 +433,8 @@ unavailable. See [FPM power](../perf-model/power.md).
 └── afd-qualification.json         # only for AFD
 ```
 
-- `prediction.json` preserves the selected runner's existing full prediction report.
+- `prediction.json` preserves the selected runner's existing full prediction report. It is
+  indented JSON; with `--capture-per-request`, each `per_request` row is on one compact line.
 - `requests.jsonl` contains one record per request when explicitly enabled. SGLang workers with
   `host_loop` add `scheduler_received_ms`, `selected_ms` and `prefill_complete_ms` to each
   record; a worker with `frontend` or `host_profile` also adds `frontend_ready_ms`, and a native
@@ -515,6 +516,8 @@ already removed by then.
 
 `--format table` prints a concise human-readable summary. `--format json` prints the same summary as
 one JSON value for shell automation. Durable artifact formats do not change with this option.
+The summary, on standard output and in the `summary` detail section, does not repeat the
+`per_request` rows of `--capture-per-request`; read them from `requests.jsonl` or `prediction.json`.
 
 Prediction JSON without `--detail` on standard output is a summary object. SGLang workers with
 `host_loop` add the mean time to first token split by stage: `mean_frontend_ms`,
@@ -928,7 +931,7 @@ Check KV capacity against request lengths, context limits, and traffic stop limi
 | Symptom | What to check | Example fix |
 |---|---|---|
 | `aisim: command not found` | The environment containing AISim must be active. | From the tutorial directory, run `source .venv/bin/activate`, then `python -m pip show aisim`. |
-| Installation reports an unsupported Python version | AISim requires Python 3.11–3.13. | Check `python3 --version` and create the environment with a supported interpreter. |
+| Installation reports an unsupported Python version | AISim requires Python 3.11–3.14. | Check `python3 --version` and create the environment with a supported interpreter. |
 | Configuration or trace file cannot be found | Check the path and the directory where you ran the command. | Run from the directory containing `prediction.yaml`, or use absolute paths. |
 | Output directory is not empty | The directory holds results, files AISim did not write, or diagnostics without a failed-run report. Leftovers from a failed run are reused automatically. | Add `--output-dir ./another-prediction`, or `--overwrite` to replace known outputs. |
 | Stack or config adapter is unavailable | Use the Python environment containing the selected integration. `router` and `planner` are Dynamo-owned sections. | Install a matched pair from the [installation guide](../getting-started/installation.md#optional-dynamo-integration) and use `--stack dynamo`. |

@@ -803,14 +803,22 @@ jobs:
             echo "::error::expected exactly one application test wheel, found ${#wheels[@]}"
             exit 1
           fi
-          python -m pip install uv
-          python -m uv pip install --system "${wheels[0]}[dev,learned]"
+          python -m pip install uv==0.13.10
+          # Tests use the versions in python/aisim/uv.lock. --locked fails when the lock is stale.
+          constraints="${RUNNER_TEMP}/aisim-lock-constraints.txt"
+          python -m uv export --project python/aisim --locked --no-emit-project --all-extras \
+            --no-hashes --no-header --no-annotate --output-file "${constraints}"
+          python -m uv pip install --system "${wheels[0]}[dev,learned]" --constraints "${constraints}"
           echo "AISIM_TEST_WHEEL=${GITHUB_WORKSPACE}/${wheels[0]}" >> "${GITHUB_ENV}"
+          echo "AISIM_LOCK_CONSTRAINTS=${constraints}" >> "${GITHUB_ENV}"
       - uses: ./.github/actions/prefetch-op-latency-data
+      - name: Check installed versions against uv.lock
+        run: python scripts/ci/check_locked_versions.py "${AISIM_LOCK_CONSTRAINTS}"
       - name: Run repository and package contracts
         if: matrix.shard.suite == 'contracts'
         run: |
-          python -m uv pip install --system "${AISIM_TEST_WHEEL}[dev]" --group scripts/pyproject.toml:ci --group scripts/pyproject.toml:fpm-accuracy --group scripts/pyproject.toml:e2e-accuracy
+          python -m uv pip install --system "${AISIM_TEST_WHEEL}[dev]" --group scripts/pyproject.toml:ci --group scripts/pyproject.toml:fpm-accuracy --group scripts/pyproject.toml:e2e-accuracy --constraints "${AISIM_LOCK_CONSTRAINTS}"
+          python scripts/ci/check_locked_versions.py "${AISIM_LOCK_CONSTRAINTS}"
           python -m pip check
           python scripts/ci/check_application_test_inventory.py --output application-test-inventory.json
           python -m pytest -q \
@@ -984,7 +992,7 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
         with:
           python-version: "3.12"
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: ci-*-inventories
           merge-multiple: true
@@ -1016,7 +1024,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.13"]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -1035,6 +1043,10 @@ jobs:
         run: >-
           python -m pytest -q
           python/aisim/tests/cross_package
+      - name: Test the Vizier Bayesian sampler
+        run: >-
+          python -m pytest -q
+          tests/sweeper/test_sampler.py tests/sweeper/test_quiet.py
 
   engine-golden-regression:
     name: Engine Golden Regression
