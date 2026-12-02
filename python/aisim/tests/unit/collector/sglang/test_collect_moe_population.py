@@ -897,6 +897,97 @@ def test_zipf_points_draw_five_routings_from_the_points_own_generator():
     assert calls == [("generator", 32)] + [("zipf", (32, 512, 10, 2, 1.04, "gen32"))] * 5
 
 
+class _StubTensor:
+    """What the zipf path does with torch tensors, recorded instead of computed."""
+
+    def __init__(self, array=None):
+        self.array = array
+
+    def numpy(self):
+        return self.array
+
+    def sum(self, _dim):
+        return self
+
+    def bfloat16(self):
+        return self
+
+    def to(self, **kwargs):
+        return ("logits", kwargs)
+
+
+def _stub_torch(monkeypatch, calls):
+    """A torch stand-in that records every generator the zipf routing creates and every draw
+    it takes from one, in order, with the draw's dtype and device."""
+    import sys
+    import types
+
+    import numpy as np
+
+    rng = np.random.default_rng(0)
+    torch = types.ModuleType("torch")
+    torch.float32, torch.float64 = "float32", "float64"
+
+    class Generator:
+        def __init__(self, device):
+            self.id = sum(1 for call in calls if call[0] == "Generator")
+            calls.append(("Generator", self.id, device))
+
+        def manual_seed(self, seed):
+            calls.append(("manual_seed", self.id, seed))
+            return self
+
+    def randperm(n, *, generator, device):
+        calls.append(("randperm", generator.id, n, device))
+        return _StubTensor(rng.permutation(n))
+
+    def rand(*shape, generator, dtype, device):
+        calls.append(("rand", generator.id, shape, dtype, device))
+        return _StubTensor(rng.random(shape))
+
+    torch.Generator, torch.randperm, torch.rand = Generator, randperm, rand
+    torch.from_numpy = _StubTensor
+    functional = types.ModuleType("torch.nn.functional")
+    functional.one_hot = lambda ids, num_classes: _StubTensor(ids.array)
+    functional.softmax = lambda tensor, dim: tensor
+    torch.nn = types.ModuleType("torch.nn")
+    torch.nn.functional = functional
+    for name, module in (("torch", torch), ("torch.nn", torch.nn), ("torch.nn.functional", functional)):
+        monkeypatch.setitem(sys.modules, name, module)
+    return torch
+
+
+@pytest.mark.parametrize("num_tokens", [4, 32])
+def test_zipf_points_draw_the_order_then_float64_uniforms_from_one_generator(monkeypatch, num_tokens):
+    """The draw sequence behind the zipf rows, through the real helper.zipf_logits /
+    zipf_topk_ids / zipf_routing_generator with torch stubbed (CI has no torch): a token point
+    seeds one CPU generator with ZIPF_ROUTING_SEED + tokens and takes 5 draws from it, each
+    the expert order (randperm) and then float64 uniforms (rand), both on the CPU.
+    test_helper_zipf_routing.py pins what the numpy core makes of those draws."""
+    from collector import helper
+
+    calls = []
+    torch = _stub_torch(monkeypatch, calls)
+    router_logits = _load_functions(
+        "_router_logits",
+        namespace={
+            "torch": torch,
+            "zipf_logits": helper.zipf_logits,
+            "zipf_routing_generator": helper.zipf_routing_generator,
+        },
+    )["_router_logits"]
+    point = {"num_experts": 512, "topk": 10, "moe_ep_size": 4, "power_law_alpha": 1.04, "device": "cuda:0"}
+    logits = router_logits("zipf", num_tokens=num_tokens, **point)
+
+    assert logits == [("logits", {"device": "cuda:0", "dtype": "float32"})] * 5
+    draw = [("randperm", 0, 512, "cpu"), ("rand", 0, (num_tokens, 512), "float64", "cpu")]
+    assert calls == [
+        ("Generator", 0, "cpu"),
+        ("manual_seed", 0, helper.ZIPF_ROUTING_SEED + num_tokens),
+        *draw * 5,
+    ]
+
+
 @pytest.mark.parametrize("distributed", ["uniform", "random", "power_law_1.2", "zipf_1.04"])
 def test_an_unknown_routing_raises_instead_of_timing_another_input(distributed):
     with pytest.raises(ValueError, match="Unsupported SGLang MoE routing distribution"):
