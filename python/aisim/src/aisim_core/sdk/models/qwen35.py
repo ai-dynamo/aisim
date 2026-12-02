@@ -697,11 +697,7 @@ class Qwen35Model(BaseModel):
         shared_expert_gemm_q = self._shared_expert_gemm_quant_mode
         kvcache_q = self.config.kvcache_quant_mode
         moe_q = self.config.moe_quant_mode
-        workload_dist = (
-            self.config.workload_distribution + "_1.2"
-            if self.config.workload_distribution == "power_law"
-            else self.config.workload_distribution
-        )
+        workload_dist = self._generation_moe_distribution()
         counts = self._count_layer_types()
 
         nk = cfg.linear_num_key_heads
@@ -846,6 +842,16 @@ class Qwen35Model(BaseModel):
                 ops.GEMM("generation_logits_gemm", 1 * sf, self._vocab_size // tp, h, common.GEMMQuantMode.bfloat16),
                 ops.P2P("generation_p2p", (pp - 1) * sf, h, pp),
             ]
+        )
+
+    def _generation_moe_distribution(self) -> str:
+        """Routing distribution of the decoder layers' MoE in the generation
+        phase: the collector's default ``power_law_1.2`` unless the config
+        names another."""
+        return (
+            self.config.workload_distribution + "_1.2"
+            if self.config.workload_distribution == "power_law"
+            else self.config.workload_distribution
         )
 
     def _ffn_generation_ops(

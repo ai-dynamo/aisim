@@ -7,7 +7,8 @@ Execution boundaries follow sgl-project/sglang v0.5.23
 ``srt/models/qwen4_exp.py``, ``srt/models/qwen4_exp_mtp.py``,
 ``srt/layers/hyperconnection.py`` and ``srt/layers/attention/qsa/``.
 
-Relative to Qwen3.5 (whose GDN and MoE blocks are reused unchanged):
+Relative to Qwen3.5 (whose GDN and MoE blocks are reused, the MoE of the MTP
+target-verify forward with its own routing, ``VERIFY_MOE_DISTRIBUTION``):
 
 * full-attention layers are QSA modules (projections, indexer, sparse GQA
   attention, output gate) priced by ``qwen38_module_perf``;
@@ -38,6 +39,15 @@ from aisim_core.sdk.models.base import register_model
 from aisim_core.sdk.models.helpers import _mixed_precision_layer_algo, quant_exclude_patterns
 from aisim_core.sdk.models.qwen35 import Qwen35Model
 from aisim_core.sdk.utils import _get_language_quantization_config
+
+# Routing of the decoder layers' MoE in the MTP target-verify forward: Zipf
+# with s = 1.04, fitted to SGLang 0.5.23 serving's distinct experts per EP rank,
+# which no power-law exponent of the collector reaches
+# (benchmarks/evidence/qwen38-moe-zipf-routing/). Like the power-law rows, its
+# rows time the busiest EP rank (rank 0), the rank that bounds the layer, so no
+# imbalance factor applies on top. Prefill, plain decode and the MTP layer's
+# own MoE keep the power law; serving's recorder did not cover the MTP layer.
+VERIFY_MOE_DISTRIBUTION = "zipf_1.04"
 
 # Framework kernels of one draft extend that no priced module covers. SGLang
 # replays the draft extend as one CUDA graph (eagle_draft_extend_cuda_graph_runner.py
@@ -238,6 +248,15 @@ class Qwen38FlashModel(Qwen35Model):
     @property
     def activation_hidden_size(self) -> int:
         return self.extra_params.hc_count * self._hidden_size
+
+    def _generation_moe_distribution(self) -> str:
+        """With MTP every generation forward verifies ``nextn + 1`` tokens per
+        request; its decoder-layer MoE reads the verify routing in place of
+        the default power law. A distribution the config names explicitly is
+        kept, and the Rust lookup admits no other rows for ``zipf_1.04``."""
+        if self._nextn and self.config.workload_distribution == "power_law":
+            return VERIFY_MOE_DISTRIBUTION
+        return super()._generation_moe_distribution()
 
     # ------------------------------------------------------------------
     # Module ops

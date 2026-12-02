@@ -7,14 +7,18 @@ vendored; these tests write a synthetic config with the published geometry.
 """
 
 import json
+import os
 from collections import Counter
 
+import pyarrow.parquet as pq
 import pytest
 
-from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel, common
+import aisim_core._native as core
+from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel, common, engine
 from aisim_core.sdk.config import ModelConfig
 from aisim_core.sdk.models import get_model
 from aisim_core.sdk.models.qwen38_flash import Qwen38FlashModel, ple_table_rows
+from aisim_core.sdk.operations.base import resolve_op_data_path
 from aisim_core.sdk.perf_database import get_database_view
 from aisim_core.sdk.rust_engine_step import estimate_mixed_step_breakdown_with_rust
 
@@ -246,8 +250,9 @@ def test_mtp_draft_graphs_price_their_framework_kernels(checkpoint, nextn, kerne
     the system's constant latency (3 us in b200_sxm.yaml) at every batch, and nothing
     under SOL. Only the decode round runs them: the draft extend's (without draft
     decodes, nextn 1, SGLang skips the 18 that capture the top-k rows) and 8 per draft
-    decode (nextn - 1 of them)."""
-    path = checkpoint()
+    decode (nextn - 1 of them). The served Blackwell checkpoint has the verify
+    MoE's zipf_1.04 rows at B200 TP2."""
+    path = checkpoint(quant=NVFP4_NVIDIA_QUANT)
     model = build(path, tp=2, nextn=nextn)
     (glue,) = [s for s in _kinds(model.generation_ops, "Elementwise") if s["name"] == "draft_mtp_extend_glue"]
     assert glue["scale_factor"] == kernels
@@ -295,13 +300,13 @@ def test_mtp_draft_graphs_price_their_framework_kernels(checkpoint, nextn, kerne
         estimator.close()
 
 
-@pytest.mark.parametrize(("tp", "host_ms"), [(1, 1511 * 20.7e-3), (2, 1632 * 22.7e-3), (4, 0.0)])
+@pytest.mark.parametrize(("tp", "host_ms"), [(1, 1511 * 20.7e-3), (2, 1632 * 22.7e-3)])
 def test_prefill_host_floor_combines_with_the_gpu_time(checkpoint, tp, host_ms):
     """SGLang's eager prefill is host-bound when short: the last context op is a host
-    floor H (launches x host time per launch, measured for b200_sxm TP1 and TP2, not TP4),
+    floor H (launches x host time per launch, measured for b200_sxm TP1 and TP2),
     and the step is max(G + 0.162 H, H) of the other ops' time G. Only MTP
     prefills carry it (the launch counts were measured with MTP on)."""
-    path = checkpoint()
+    path = checkpoint(quant=NVFP4_NVIDIA_QUANT)
     model = build(path, tp=tp, nextn=3)
     assert json.loads(model.context_ops[-1]._spec_json()) == {
         "Qwen38PrefillHost": {"name": "context_host_launch", "tp_size": tp, "moe_ep_size": 1}
@@ -372,7 +377,7 @@ def test_composed_prefill_floor_follows_the_chunk_tokens_per_request(checkpoint,
     requests (ctx > isl: 96 new tokens per request, below the 128-token switch although
     the step has 192) take the floor at min(ctx, isl - prefix) new tokens per request;
     decode work never changes the share, even when the prefill is host-bound."""
-    model = build(checkpoint(), tp=tp, nextn=3)
+    model = build(checkpoint(quant=NVFP4_NVIDIA_QUANT), tp=tp, nextn=3)
     database = get_database_view("b200_sxm", "sglang", "0.5.23", database_mode="HYBRID")
     shares = []
     for gen in (0, 3):
@@ -390,7 +395,7 @@ def test_forward_pass_mixed_rank_prices_no_floor(checkpoint):
     """SGLang MTP never schedules a rank that mixes prefill and decode, so the forward-pass
     estimator prices none there (the agg estimator's composed steps do)."""
     config = ForwardPassPerfModelConfig(
-        model=checkpoint(),
+        model=checkpoint(quant=NVFP4_NVIDIA_QUANT),
         system="b200_sxm",
         backend="sglang",
         backend_version="0.5.23",
@@ -427,7 +432,7 @@ def test_forward_pass_mixed_rank_prices_no_floor(checkpoint):
 @pytest.mark.parametrize(("tokens", "launches"), [(127, 1511), (128, 1695)])
 def test_prefill_host_floor_switches_launch_count_at_128_new_tokens(checkpoint, tokens, launches):
     config = ForwardPassPerfModelConfig(
-        model=checkpoint(),
+        model=checkpoint(quant=NVFP4_NVIDIA_QUANT),
         system="b200_sxm",
         backend="sglang",
         backend_version="0.5.23",
@@ -671,3 +676,190 @@ def test_ple_gather_is_all_reduced_under_tensor_parallelism(checkpoint):
     assert not [op for op in build(path, tp=1).context_ops if op._name == "context_ple_2_ar"]
     (ar,) = [op for op in build(path, tp=2).context_ops if op._name == "context_ple_2_ar"]
     assert json.loads(ar._spec_json())["CustomAllReduce"]["tp_size"] == 2
+
+
+# ---------------------------------------------------------------------------
+# MoE routing of the MTP target-verify forward
+# ---------------------------------------------------------------------------
+
+
+def _moe_specs(ops):
+    """Every MoE op spec, including those nested in overlaps and token scales."""
+    found = []
+
+    def walk(node):
+        if isinstance(node, dict):
+            if isinstance(node.get("Moe"), dict):
+                found.append(node["Moe"])
+                return
+            for child in node.values():
+                walk(child)
+        elif isinstance(node, list):
+            for child in node:
+                walk(child)
+
+    walk(_specs(ops))
+    return found
+
+
+@pytest.mark.parametrize("nextn", [0, 1, 3])
+def test_only_the_mtp_verify_moe_reads_the_zipf_routing(checkpoint, nextn):
+    """With MTP every decode forward verifies nextn + 1 tokens per request; the
+    decoder layers' MoE there reads zipf_1.04. The prefill, plain decode and the
+    MTP layer's own MoE (draft prefill, extend and decodes) keep power_law_1.2."""
+    model = build(checkpoint(), tp=2, ep=2, nextn=nextn)
+    generation = {moe["name"]: moe["workload_distribution"] for moe in _moe_specs(model.generation_ops)}
+    context = {moe["name"]: moe["workload_distribution"] for moe in _moe_specs(model.context_ops)}
+    target = {name: generation.pop(name) for name in ("generation_gdn_moe", "generation_full_moe")}
+    assert set(target.values()) == {"zipf_1.04" if nextn else "power_law_1.2"}
+    expected_draft = {"draft_mtp_extend_moe"} if nextn else set()
+    if nextn > 1:
+        expected_draft.add("draft_mtp_decode_moe")
+    assert generation == dict.fromkeys(expected_draft, "power_law_1.2")
+    assert set(context.values()) == {"power_law_1.2"}
+    assert ("draft_mtp_prefill_moe" in context) == bool(nextn)
+    # A distribution named explicitly on the model config is kept.
+    explicit = build(checkpoint(name="explicit"), tp=2, ep=2, nextn=nextn, workload_distribution="uniform")
+    assert {moe["workload_distribution"] for moe in _moe_specs(explicit.generation_ops)} == {"uniform"}
+
+
+def _moe_row_ms(database, quant, distribution, moe_tp, moe_ep, tokens):
+    """The collected per-layer latency of one Qwen3.8 MoE row, read straight
+    from the system's moe_perf.parquet (not through the engine)."""
+    root = os.path.join(database.systems_root, database.system_spec["data_dir"])
+    rows = pq.read_table(resolve_op_data_path(root, "sglang", "0.5.23", "moe_perf.parquet")).to_pylist()
+    key = {
+        "moe_dtype": quant,
+        "distribution": distribution,
+        "moe_tp_size": moe_tp,
+        "moe_ep_size": moe_ep,
+        "num_tokens": tokens,
+        "hidden_size": 2560,
+        "inter_size": 640,
+        "topk": 10,
+        "num_experts": 512,
+    }
+    (latency,) = {row["latency"] for row in rows if all(row[k] == v for k, v in key.items())}
+    return latency
+
+
+def _per_layer(database, moe, tokens, *, context):
+    """One layer of ``moe`` (a spec from the model graph) through the engine:
+    ``(latency_ms, source)``."""
+    op = core.op_from_spec_json(json.dumps({"Moe": dict(moe, scale_factor=1.0)}))
+    batch, seq = (1, tokens) if context else (tokens, 1)
+    result = engine._evaluate_single_op(database, op, is_context=context, batch_size=batch, s=seq, x=tokens)
+    return float(result), result.source
+
+
+@pytest.mark.parametrize(
+    ("system", "quant", "moe_quant", "mtp_quant", "tp", "ep"),
+    [
+        ("h200_sxm", FP8_QUANT, "fp8_block", "fp8_block", 2, 2),
+        ("h200_sxm", FP8_QUANT, "fp8_block", "fp8_block", 4, 4),
+        # B200 has BF16 but no block-FP8 rows for the MTP experts.
+        ("b200_sxm", NVFP4_RADIX_QUANT, "nvfp4", "bfloat16", 2, 1),
+        ("gb300", NVFP4_NVIDIA_QUANT, "nvfp4", "fp8_block", 4, 4),
+    ],
+)
+@pytest.mark.parametrize("database_mode", ["HYBRID", "SILICON"])
+def test_verify_moe_prices_the_zipf_rows_and_other_moe_the_power_law_rows(
+    checkpoint, system, quant, moe_quant, mtp_quant, tp, ep, database_mode
+):
+    """Each MoE site equals its collected row: the verify MoE the zipf_1.04 row
+    at the verify tokens (batch 8, nextn 3: 32), every other site the
+    power_law_1.2 row the pricing read before (draft extend at 32 tokens, a draft
+    decode and a plain decode at batch 8, prefill at 1024 tokens). Both kinds of
+    rows time the busiest EP rank on rank 0; no imbalance factor applies on top."""
+    path = checkpoint(quant=quant)
+    moe_tp = tp // ep
+    database = get_database_view(system, "sglang", "0.5.23", database_mode=database_mode)
+    model = build(path, tp=tp, ep=ep, nextn=3)
+    sites = {moe["name"]: moe for moe in _moe_specs([*model.context_ops, *model.generation_ops])}
+    plain = build(path, tp=tp, ep=ep, nextn=0)
+    (decode,) = [moe for moe in _moe_specs(plain.generation_ops) if moe["name"] == "generation_gdn_moe"]
+    sites["plain_decode_moe"] = decode
+    expected = {
+        "generation_gdn_moe": (32, False, moe_quant, "zipf_1.04"),
+        "generation_full_moe": (32, False, moe_quant, "zipf_1.04"),
+        "draft_mtp_extend_moe": (32, False, mtp_quant, "power_law_1.2"),
+        "draft_mtp_decode_moe": (8, False, mtp_quant, "power_law_1.2"),
+        "plain_decode_moe": (8, False, moe_quant, "power_law_1.2"),
+        "context_gdn_moe": (1024, True, moe_quant, "power_law_1.2"),
+        "draft_mtp_prefill_moe": (1024, True, mtp_quant, "power_law_1.2"),
+    }
+    for name, (tokens, context, row_quant, distribution) in expected.items():
+        moe = sites[name]
+        assert (moe["quant_mode"], moe["workload_distribution"]) == (row_quant, distribution), name
+        row = _moe_row_ms(database, row_quant, distribution, moe_tp, ep, tokens)
+        assert _per_layer(database, moe, tokens, context=context) == (pytest.approx(row, rel=1e-12), "silicon"), name
+
+
+def _forward_pass_config(path, system, tp, ep, nextn, database_mode, worker_type="aggregated"):
+    return ForwardPassPerfModelConfig(
+        model=path,
+        system=system,
+        backend="sglang",
+        backend_version="0.5.23",
+        worker_type=worker_type,
+        tp=tp,
+        moe_tp_size=tp // ep,
+        moe_ep_size=ep,
+        nextn=nextn,
+        database_mode=database_mode,
+        estimation_mode="op_level",
+        fallback_policy="deny",
+    )
+
+
+@pytest.mark.parametrize(
+    ("database_mode", "system", "quant", "tp", "missing"),
+    [
+        # No zipf rows at moe_tp 4 on B200.
+        ("HYBRID", "b200_sxm", NVFP4_NVIDIA_QUANT, 4, r'"nvfp4".*moe_tp_size: 4, moe_ep_size: 1'),
+        # No block-FP8 zipf rows on Blackwell (the FP8 checkpoint is served on H200).
+        ("HYBRID", "gb300", FP8_QUANT, 1, r'"fp8_block".*moe_tp_size: 1, moe_ep_size: 1'),
+        ("SILICON", "gb300", FP8_QUANT, 1, r'"fp8_block".*moe_tp_size: 1, moe_ep_size: 1'),
+    ],
+)
+def test_verify_moe_without_zipf_rows_is_not_ready(checkpoint, database_mode, system, quant, tp, missing):
+    """A layout without zipf_1.04 rows makes an MTP decode-capable worker not
+    ready, naming the distribution, precision and layout, instead of pricing the
+    verify MoE from the power-law rows or an estimate. The prefill and a decode
+    without MTP do not read those rows."""
+    path = checkpoint(quant=quant)
+    with pytest.raises(Exception, match=r"routing distribution zipf_1\.04 .*" + missing):
+        RustForwardPassPerfModel.best_available(_forward_pass_config(path, system, tp, 1, 3, database_mode)).close()
+    for nextn, worker_type in ((3, "prefill"), (0, "aggregated")):
+        config = _forward_pass_config(path, system, tp, 1, nextn, database_mode, worker_type)
+        RustForwardPassPerfModel.best_available(config).close()
+
+
+def test_unmeasured_prefill_host_floor_is_zero(checkpoint):
+    """B200 TP4 has no measured launch count, so its MTP prefill gets no floor."""
+    path = checkpoint(quant=NVFP4_NVIDIA_QUANT)
+    model = build(path, tp=4, nextn=3)
+    assert json.loads(model.context_ops[-1]._spec_json()) == {
+        "Qwen38PrefillHost": {"name": "context_host_launch", "tp_size": 4, "moe_ep_size": 1}
+    }
+    config = _forward_pass_config(path, "b200_sxm", 4, 1, 3, "HYBRID", "prefill")
+    estimator = RustForwardPassPerfModel.best_available(config)
+    try:
+        step = {
+            "version": 1,
+            "scheduled_requests": {
+                "num_prefill_requests": 1,
+                "sum_prefill_tokens": 64,
+                "var_prefill_length": 0.0,
+                "sum_prefill_kv_tokens": 0,
+                "num_decode_requests": 0,
+                "sum_decode_kv_tokens": 0,
+                "var_decode_kv_tokens": 0.0,
+            },
+        }
+        detail = estimator.estimate_forward_pass_detailed([step])
+        operations = detail["ranks"][detail["max_rank"]]["operations"]
+        assert operations[-1]["name"] == "context_host_launch"
+        assert operations[-1]["latency_ms"] == 0.0
+    finally:
+        estimator.close()
