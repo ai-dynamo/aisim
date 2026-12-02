@@ -374,18 +374,18 @@ def test_mtp_draft_graphs_price_their_framework_kernels(
     checkpoint, nextn, kernels, extend_ms, decode_ms, database_mode
 ):
     """Each replay of an MTP draft graph prices its framework kernels and idle gaps once:
-    on SGLang 0.5.23 at nextn 3 an nsys-measured per-SKU time (B200 TP2 takes the
-    measured B200 TP1 cell: 67.7 us per draft extend, 94.9 us per draft decode graph);
-    otherwise its kernel count at the system's constant latency (3 us in b200_sxm.yaml).
+    on SGLang 0.5.23 at nextn 3 an nsys-measured per-SKU and per-TP time (B200 TP1: 67.7 us
+    per draft extend, 94.9 us per draft decode graph); otherwise, and for a TP without its own
+    cell, its kernel count at the system's constant latency (3 us in b200_sxm.yaml).
     Without draft decodes (nextn 1) SGLang skips the 18 top-k capture kernels and there
     is no draft decode graph. Nothing under SOL."""
     path = checkpoint(quant=NVFP4_NVIDIA_QUANT)
-    model = build(path, tp=2, nextn=nextn)
+    model = build(path, tp=1, nextn=nextn)
     (glue,) = [s for s in _kinds(model.generation_ops, "Qwen38MtpGraph") if s["name"] == "draft_mtp_extend_glue"]
     assert glue == {
         "name": "draft_mtp_extend_glue",
         "graph": "draft_extend",
-        "tp_size": 2,
+        "tp_size": 1,
         "nextn": nextn,
         "fallback_kernels": kernels,
     }
@@ -394,7 +394,7 @@ def test_mtp_draft_graphs_price_their_framework_kernels(
     assert [s["fallback_kernels"] for s in decode_glue] == expected
     assert all(s["graph"] == "draft_decode" for s in decode_glue)
     assert not any("glue" in op._name for op in model.context_ops)
-    assert not any("glue" in op._name for op in build(checkpoint(name="plain"), tp=2, nextn=0).generation_ops)
+    assert not any("glue" in op._name for op in build(checkpoint(name="plain"), tp=1, nextn=0).generation_ops)
     if database_mode == "SOL":
         extend_ms = decode_ms = 0.0
     config = ForwardPassPerfModelConfig(
@@ -403,8 +403,8 @@ def test_mtp_draft_graphs_price_their_framework_kernels(
         backend="sglang",
         backend_version="0.5.23",
         worker_type="aggregated",
-        tp=2,
-        moe_tp_size=2,
+        tp=1,
+        moe_tp_size=1,
         moe_ep_size=1,
         nextn=nextn,
         database_mode=database_mode,

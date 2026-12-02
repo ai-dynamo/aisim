@@ -373,14 +373,17 @@ impl Qwen38QsaOp {
 /// `(system, tp_size, rows_lo, rows_hi, base_us, per_row_us)`; jobs: B200 TP1
 /// 3100201 + 3102470 (rows 3-9), GB300 TP1 2484192 (rows 2), B300 TP1 1744000 +
 /// 1746959 (rows 9-12), B300 TP4/EP4 1744469 (rows 1), H200 TP2/EP2 6671089 +
-/// 6676519 (rows 7-14). The collector cannot time this call on its own: it runs
-/// only inside the draft worker, on the selection the draft extend captured.
-const DRAFT_QSA_ATTENTION_US: [(&str, u32, u32, u32, f64, f64); 5] = [
+/// 6676519 (rows 7-14), H200 TP4/EP4 6727601 (rows 7-10). The collector cannot
+/// time this call on its own: it runs only inside the draft worker, on the
+/// selection the draft extend captured. A system and TP without a cell reads the
+/// target decode rows at the indexer budget instead.
+const DRAFT_QSA_ATTENTION_US: [(&str, u32, u32, u32, f64, f64); 6] = [
     ("b200_sxm", 1, 3, 9, 14.02, 1.268),
     ("b300_sxm", 1, 9, 12, 8.14, 1.809),
     ("b300_sxm", 4, 1, 1, 12.86, 0.0),
     ("gb300", 1, 2, 2, 16.47, 0.0),
     ("h200_sxm", 2, 7, 14, 47.23, 1.035),
+    ("h200_sxm", 4, 7, 10, 45.66, 1.194),
 ];
 
 /// The framework kernels and idle time of one replay of an MTP draft CUDA graph
@@ -408,18 +411,22 @@ pub struct Qwen38MtpGraphOp {
 /// embedding, two pre-fusion norms and the shared merge at 3 us each, per
 /// forward), as medians over the seed-42 nsys passes of SGLang v0.5.23 serving.
 /// Exclusive time gives each instant to one kernel (critical stream first) and
-/// idle is the rest of the window, so the parts are disjoint. TP>1 cells use
-/// batch-1 passes (B300 TP4/EP4, rank skew under nsys inflates the rest); H200
-/// TP2/EP2 has none and uses all passes. Passes whose window exceeds 1.5x the
-/// median of their batch are left out. Jobs as for [`DRAFT_QSA_ATTENTION_US`]. A
-/// system without its TP uses its nearest measured TP: B300 TP1 and TP4/EP4
-/// agree within 6 % (draft) and 10 % (draft extend).
-const MTP_GRAPH_US: [(&str, u32, f64, f64); 5] = [
+/// idle is the rest of the window, so the parts are disjoint. Kernels inside a
+/// MoE block (between its first and last MoE kernel: the TopK-path elementwise
+/// kernels and sort on H200, the trtllm-gen activation on Blackwell) belong to the
+/// MoE op, whose collector row times them, and are not counted here. TP>1 cells
+/// use batch-1 passes (B300 TP4/EP4, rank skew under nsys inflates the rest);
+/// H200 TP2/EP2 and TP4/EP4 have none and use all passes. Passes whose window
+/// exceeds 1.5x the median of their batch are left out. Jobs as for
+/// [`DRAFT_QSA_ATTENTION_US`]. Only the measured system and TP read a cell;
+/// another TP counts its kernels.
+const MTP_GRAPH_US: [(&str, u32, f64, f64); 6] = [
     ("b200_sxm", 1, 67.7, 94.9),
-    ("b300_sxm", 1, 81.9, 111.7),
-    ("b300_sxm", 4, 90.5, 105.8),
-    ("gb300", 1, 65.9, 77.4),
-    ("h200_sxm", 2, 102.5, 139.6),
+    ("b300_sxm", 1, 78.2, 105.1),
+    ("b300_sxm", 4, 85.5, 101.5),
+    ("gb300", 1, 63.8, 72.9),
+    ("h200_sxm", 2, 92.7, 128.0),
+    ("h200_sxm", 4, 99.8, 138.3),
 ];
 
 impl Qwen38MtpGraphOp {
@@ -440,8 +447,7 @@ impl Qwen38MtpGraphOp {
         }
         MTP_GRAPH_US
             .iter()
-            .filter(|(system, ..)| *system == db.system)
-            .min_by_key(|(_, tp, ..)| (tp.abs_diff(self.tp_size), *tp))
+            .find(|(system, tp, ..)| *system == db.system && *tp == self.tp_size)
             .map(|&(_, _, extend, decode)| {
                 if self.graph == "draft_extend" {
                     extend
@@ -1091,8 +1097,8 @@ pub(crate) mod tests {
         let us = |op: Qwen38MtpGraphOp| op.query(&db).unwrap().latency_ms * 1000.0;
         assert!((us(mtp_graph("draft_extend", 1, 3)) - 67.7).abs() < 1e-9);
         assert!((us(mtp_graph("draft_decode", 1, 3)) - 94.9).abs() < 1e-9);
-        // B200 TP2 takes the nearest measured TP of its system.
-        assert!((us(mtp_graph("draft_extend", 2, 3)) - 67.7).abs() < 1e-9);
+        // B200 TP2 has no cell: it counts its kernels at 3 us.
+        assert!((us(mtp_graph("draft_extend", 2, 3)) - 26.0 * 3.0).abs() < 1e-9);
         // Measured at nextn 3 only: other depths keep the kernel count at 3 us.
         assert!((us(mtp_graph("draft_extend", 1, 1)) - 26.0 * 3.0).abs() < 1e-9);
         let (_other, v24) = b200_db("0.5.24");

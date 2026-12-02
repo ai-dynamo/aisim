@@ -92,11 +92,11 @@ constants, not table rows (seed-42 AgentX nsys of SGLang serving):
 - **Framework kernels and idle gaps**, per replay of the draft-extend graph
   and of the draft-decode graph: the exclusive time of the kernels no module
   op covers plus the idle time inside the graph window, minus the model's own
-  small ops of that kind. Measured at `nextn` 3; another `nextn`, another
-  SGLang version or an unmeasured GPU counts the framework kernels instead (26
-  per draft extend, 8 at `nextn` 1 when SGLang skips the top-k capture, 8 per
-  draft decode) at `mem_empirical_constant_latency`. A GPU uses its nearest
-  measured TP size.
+  small ops of that kind. Kernels inside a MoE block belong to the MoE op and
+  are not counted. Measured at `nextn` 3; another `nextn`, another SGLang
+  version or an unmeasured GPU or TP size counts the framework kernels instead
+  (26 per draft extend, 8 at `nextn` 1 when SGLang skips the top-k capture, 8
+  per draft decode) at `mem_empirical_constant_latency`.
 - **The draft decode's QSA call apart from its projection GEMMs** (sparse
   attention over the captured selection, K/V preparation, Q/K norm with RoPE,
   output gate, draft-graph QSA metadata), per decode and layer, linear in the
@@ -110,10 +110,11 @@ constants, not table rows (seed-42 AgentX nsys of SGLang serving):
 | System | TP | Draft extend graph (us) | Draft decode graph (us, both decodes) | Draft QSA attention (us per decode: base + per request, requests) |
 | --- | --- | --- | --- | --- |
 | `b200_sxm` | 1 | 67.7 | 94.9 | 14.02 + 1.268 r, 3-9 |
-| `b300_sxm` | 1 | 81.9 | 111.7 | 8.14 + 1.809 r, 9-12 |
-| `b300_sxm` | 4 | 90.5 | 105.8 | 12.86, 1 |
-| `gb300` | 1 | 65.9 | 77.4 | 16.47, 2 |
-| `h200_sxm` | 2 | 102.5 | 139.6 | 47.23 + 1.035 r, 7-14 |
+| `b300_sxm` | 1 | 78.2 | 105.1 | 8.14 + 1.809 r, 9-12 |
+| `b300_sxm` | 4 | 85.5 | 101.5 | 12.86, 1 |
+| `gb300` | 1 | 63.8 | 72.9 | 16.47, 2 |
+| `h200_sxm` | 2 | 92.7 | 128.0 | 47.23 + 1.035 r, 7-14 |
+| `h200_sxm` | 4 | 99.8 | 138.3 | 45.66 + 1.194 r, 7-10 |
 
 Both are reported with source `estimated`.
 
