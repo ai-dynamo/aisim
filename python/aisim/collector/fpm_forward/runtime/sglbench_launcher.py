@@ -468,8 +468,9 @@ DEFAULT_DATASET_CACHE_DIR = "/tmp/fpm_datasets"
 # dataset and its digest are constants of this file, so they belong to the pin, as does what AISim's run script
 # sets by itself. Any other dataset, cache directory, digest or content word must be given through
 # ``K8sConfig.extra_env`` of the collection, which AISim hashes into the plan with the other generator
-# overrides (collector/fpm_forward/planner.py). A value that reaches the pod in any other way is outside the
-# plan; the launcher cannot tell where a variable came from, so this is a rule for whoever sets one.
+# overrides (collector/fpm_forward/planner.py). The collector's run.sh clears inherited content selection
+# before applying the plan's exports, leaving the empty default when none declares it. For the dataset
+# variables the launcher cannot tell where a value came from, so their provenance remains the setter's rule.
 #
 # Dynamo's ``DYN_BENCH_POOL_TAG`` draws the windows of its flat text pool again, and its two giant-KV variables
 # repeat a decode step. Neither construction exists here, so each is refused when it is set.

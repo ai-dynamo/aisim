@@ -7,7 +7,8 @@ The Generator owns the resource Pod and the hardware facts of a cell, and its FP
 only. An SGLang cell adapts four files from the vLLM FPM render of the same cell:
 
 - ``run.sh``: the one ``engine_command=(...)`` line becomes the command of ``runtime/sglbench_launcher.py``,
-  token by token through the closed table ``_TRANSLATION``. Every other line stays.
+  token by token through the closed table ``_TRANSLATION``. An initial empty content selection clears any
+  inherited value before the plan's environment exports. Every other line stays.
 - ``k8s_deploy.yaml``: the container's ``workingDir`` is removed. It names the examples folder of the Dynamo
   vLLM image, which a stock SGLang image does not have.
 - ``collector-runtime-env.sh``: one more line switches the gate (``runtime/fpm_exec.sh``) to its mode without
@@ -19,10 +20,11 @@ only. An SGLang cell adapts four files from the vLLM FPM render of the same cell
 Whatever cannot be translated refuses the cell with a ``ValueError`` that names what was found. Nothing is
 passed on untranslated. A value of the two real-state switches or of the content variable that the inputs of
 the cell or its rendered ``run.sh`` hold, and that the launcher would refuse in the pod, refuses the cell in
-the same way, before a pod is scheduled. Two cases stay with the launcher: a value that reaches the pod in
-another way, for example from the image, and the seeded content word for a model that the plan does not take
-for an MoE model. A cell that is refused after the render keeps the vLLM files in its directory; the runner
-fails the cell before it stages anything.
+the same way, before a pod is scheduled. The content selection comes only from the plan's exports or the
+empty default. Two cases stay with the launcher: a real-state switch that reaches the pod in another way,
+for example from the image, and the seeded content word for a model that the plan does not take for an MoE
+model. A cell that is refused after the render keeps the vLLM files in its directory; the runner fails the
+cell before it stages anything.
 
 Where the flag names come from
     The launcher's own flags are those ``runtime/sglbench_launcher.py`` declares (``_build_parser``). Every
@@ -640,7 +642,7 @@ def _require_known_array_lines(lines: list[str], command_line: int) -> None:
 
 
 def _sglang_run_script(run_script: str, *, is_moe: bool) -> str:
-    """``run.sh`` with its one ``engine_command=(...)`` line translated and every other line as it was.
+    """``run.sh`` with the command translated and inherited content selection cleared before plan exports.
 
     ``is_moe`` says whether the model of the plan has expert layers; the content variable is tested with it.
     """
@@ -692,6 +694,9 @@ def _sglang_run_script(run_script: str, *, is_moe: bool) -> str:
     if content_words:
         _check_content_word(_shell_word(content_words[-1]), FPM_RUN_SCRIPT_FILENAME, is_moe=is_moe)
     lines[found[0]] = f"{_COMMAND_LINE_START}{shlex.join(_translate_command(tokens))})"
+    # The empty default leaves selection to the model, without reading an image's inherited value.
+    # Keep the shebang first and apply this before the exports of the hashed deployment inputs.
+    lines.insert(1, f"export {_CONTENT_VARIABLE}=''")
     return "\n".join(lines)
 
 

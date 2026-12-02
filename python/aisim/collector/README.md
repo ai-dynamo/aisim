@@ -979,10 +979,12 @@ pod is scheduled. The launcher makes the same test in the pod and exits with
 status 64. Only that test catches `random` for a model that the plan does not
 take for an MoE model and the launcher does: the launcher counts a truthy
 value of any of six expert keys of the model config (`EXPERT_KEYS` in
-`runtime/sglbench_compat.py`), the plan only an expert count above 1. Only
-that test also sees a value that reaches the pod in another way than the
-cell's inputs, for example from the image. Three more variables name the
-dataset. They have the meaning they have in Dynamo's vLLM self-benchmark, with
+`runtime/sglbench_compat.py`), the plan only an expert count above 1. When
+invoked directly, the launcher also checks a value supplied outside a
+collection's inputs, for example by its image. A collector cell instead
+clears inherited content selection before applying the plan's exports.
+Three more variables name the dataset. They have the meaning they have in
+Dynamo's vLLM self-benchmark, with
 two differences: an empty value counts as unset, and the hash of a local path
 is compared too.
 
@@ -1129,7 +1131,12 @@ part of the pin, as is the scratch folder `run.sh` chooses by itself. Every
 other dataset, cache folder, hash or content value must be given through
 `K8sConfig.extra_env`: the plan hash covers that input, so a changed value is a
 new campaign. A variable set in the image or in any other way is outside the
-plan.
+plan. The SGLang cell's `run.sh` clears an inherited
+`DYN_BENCH_PREFILL_CONTENT` before applying the plan's environment exports.
+Without a declared content value the launcher therefore uses automatic
+selection: seeded token ids for a dense model and dataset text for a model
+with expert layers. An explicit content value in `K8sConfig.extra_env` is
+preserved.
 
 The unit tests cover this path without a GPU: the plan, the command of each
 cell, and the validation and publication of result files whose times were

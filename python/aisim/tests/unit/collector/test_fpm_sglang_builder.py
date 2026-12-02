@@ -153,7 +153,9 @@ OTHER_ATTENTION_DP_SPELLINGS = {"--attention-data-parallel-size", "--enable-dp-a
 # ---------------------------------------------------------------------------------------------------------------
 
 
-def _sglang_plan(tmp_path: Path, monkeypatch, model: str, config: dict, **options) -> FPMCollectionPlan:
+def _sglang_plan(
+    tmp_path: Path, monkeypatch, model: str, config: dict, *, generator_overrides=None, **options
+) -> FPMCollectionPlan:
     """A vLLM plan of a FAKE model on one node, turned into an SGLang plan.
 
     The defaults are what an SGLang plan has: the runtime graph policy, under which the vLLM command holds no
@@ -186,6 +188,7 @@ def _sglang_plan(tmp_path: Path, monkeypatch, model: str, config: dict, **option
         options=FPMCollectionOptions.from_args(argparse.Namespace(**arguments)),
         collector_config={"aic_database_version": "0.5.22"},
         model_config_path=str(config_dir),
+        generator_overrides=generator_overrides,
     )
     return dataclasses.replace(vllm_plan, backend="sglang")
 
@@ -480,7 +483,7 @@ def test_dep_cell_asks_the_gate_for_two_rank_files_and_the_pod_for_two_gpus(tmp_
 
 
 @pytest.mark.parametrize("phase", ["prefill", "decode"])
-def test_only_the_command_line_of_run_script_changes(tmp_path, monkeypatch, phase):
+def test_run_script_changes_only_the_command_and_content_default(tmp_path, monkeypatch, phase):
     plan = _plan(tmp_path, monkeypatch)
     cell = _cell(plan, phase)
     _render_vllm(plan, cell, tmp_path / "vllm")
@@ -500,6 +503,8 @@ def test_only_the_command_line_of_run_script_changes(tmp_path, monkeypatch, phas
         ]
     )
     vllm_lines, sglang_lines = vllm["run.sh"].split("\n"), sglang["run.sh"].split("\n")
+    # The only added line follows the shebang, before any plan-owned environment export.
+    assert sglang_lines.pop(1) == "export DYN_BENCH_PREFILL_CONTENT=''"
     changed = [index for index, pair in enumerate(zip(vllm_lines, sglang_lines, strict=True)) if pair[0] != pair[1]]
     assert len(changed) == 1
     assert vllm_lines[changed[0]].startswith(f"{COMMAND_LINE_START}python3 -m dynamo.vllm ")
