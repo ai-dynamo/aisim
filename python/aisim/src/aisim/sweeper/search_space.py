@@ -560,7 +560,7 @@ def _union_scheduler_ranges(ranges: list[range]) -> tuple[int, int] | IntegerRan
     return IntegerRangeUnion(tuple(merged))
 
 
-def _fpm_scheduler_domains(space, mode, candidates, max_seq_len=None):
+def _fpm_scheduler_domains(space, mode, candidates, max_seq_len=None, *, pinned=False):
     """Intersect each selected deployment's measured scheduler settings or declared limits with the search domain."""
     from aisim.fpm_profile import load_fpm_profile
 
@@ -568,6 +568,9 @@ def _fpm_scheduler_domains(space, mode, candidates, max_seq_len=None):
         return [(space, candidates, {})]
     profile = load_fpm_profile(space.fpm_profile)
     roles = ("agg",) if mode == "agg" else ("prefill", "decode")
+
+    class ContextMismatch(NoViableParallelConfig):
+        pass
 
     @cache
     def limits(role, shape):
@@ -585,6 +588,17 @@ def _fpm_scheduler_domains(space, mode, candidates, max_seq_len=None):
         )
         resources = deployment.resources
         measured = resources.runtime_memory is not None
+        context = (
+            (None if role == "agg" else getattr(space, f"{role}_context_length"))
+            or max_seq_len
+            or space.context_length
+            or profile.context_length
+        )
+        if measured and context > resources.runtime_memory.max_model_len:
+            raise ContextMismatch(
+                f"{role} topology {shape} runtime memory max_model_len={resources.runtime_memory.max_model_len} "
+                f"does not cover requested context_length={context}"
+            )
         token_limit = resources.max_num_tokens
         memory_name = f"{role}_gpu_memory_utilization"
         capacity_fraction = None
@@ -648,11 +662,18 @@ def _fpm_scheduler_domains(space, mode, candidates, max_seq_len=None):
         return (*scheduler, (memory_name, resources.runtime_memory.gpu_memory_utilization, True))
 
     groups = {}
+    context_mismatch = None
     for candidate in candidates:
-        settings = tuple(item for role in roles for item in limits(role, _parallel_role(candidate, role).shape))
+        try:
+            settings = tuple(item for role in roles for item in limits(role, _parallel_role(candidate, role).shape))
+        except ContextMismatch as error:
+            if pinned:
+                raise
+            context_mismatch = str(error)
+            continue
         groups.setdefault(settings, []).append(candidate)
     result = []
-    mismatch = None
+    mismatch = context_mismatch
     for settings, topologies in groups.items():
         updates = {}
         ranges = dict(space.engine_integer_log_ranges)
@@ -1064,7 +1085,9 @@ def enumerate_branches(
             continue
         candidate_configs = profile_configs if profile_configs is not None else pinned
         try:
-            scheduler_domains = _fpm_scheduler_domains(ss, deployment_mode, candidate_configs, max_seq_len)
+            scheduler_domains = _fpm_scheduler_domains(
+                ss, deployment_mode, candidate_configs, max_seq_len, pinned=pinned is not None
+            )
         except NoViableParallelConfig as error:
             if len(deployment_modes) == 1 or pinned is not None or custom_by_role:
                 raise

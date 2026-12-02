@@ -834,6 +834,18 @@ raise with the launch's own message instead. The Rust equivalent is
 
 ### Engine replay timing
 
+The low-level native replay schema accepts external timing providers through
+each rank's `timing_model` block:
+
+| Native field | Default | Behavior |
+| --- | --- | --- |
+| `timing_model.config` with `type: external` | `{}` | Provider configuration. Grouped replay with `provider: ais` or `aic` requires a JSON object, including with an injected timing implementation. |
+
+Omitting `config` preserves the provider defaults, and an empty object is valid.
+Grouped `ais` and `aic` validation rejects arrays, scalars and explicit `null`
+before resolving the profile identity. The public `predict` schema uses
+`engine.workers.<role>.timing` and the [unified perf-model input](#unified-perf-model-input).
+
 Engine replay prices each forward pass of a worker with one
 `estimate_forward_pass_time_ms()` query, or `estimate_forward_pass_detailed()`
 when it needs rank evidence, holding one `ForwardPassMetrics` per attention-DP

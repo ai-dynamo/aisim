@@ -4924,7 +4924,6 @@ type ObservationRow<'a> = (&'a str, Option<&'a str>, Option<&'a str>, u64);
 #[pyclass(frozen)]
 struct GroupedPdObservation {
     identity: crate::perfmodel::fpm::NixlIdentity,
-    kv_cache_dtype: Option<String>,
     recorded_version: Option<String>,
 }
 
@@ -4977,7 +4976,6 @@ impl GroupedPdObservation {
             )?;
             Ok::<_, crate::AicError>(Self {
                 identity,
-                kv_cache_dtype: row.map(|r| r.0.to_owned()),
                 recorded_version: row.and_then(|r| r.2).map(str::to_owned),
             })
         };
@@ -4985,7 +4983,8 @@ impl GroupedPdObservation {
     }
 
     fn requirement(&self, decode: &Self) -> Option<String> {
-        if matches!((&self.kv_cache_dtype, &decode.kv_cache_dtype), (Some(a), Some(b)) if a != b) {
+        if matches!((&self.identity.physical_kv_dtype, &decode.identity.physical_kv_dtype), (Some(a), Some(b)) if a != b)
+        {
             return Some("matching kv_cache_dtype".to_owned());
         }
         if matches!((&self.identity.attention_backend, &decode.identity.attention_backend), (Some(a), Some(b)) if a != b)

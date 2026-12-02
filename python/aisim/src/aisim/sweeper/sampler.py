@@ -163,12 +163,14 @@ def _add_integer_parameters(root, vz, branch, decoders):
     for knob, bounds in branch.integer_ranges.items():
         scale = vz.ScaleType.LOG if knob in branch.log_integer_ranges else vz.ScaleType.LINEAR
         decoders[knob] = lambda value: round(float(value))
-        if not isinstance(bounds, IntegerRangeUnion):
+        if not isinstance(bounds, IntegerRangeUnion) and bounds[1] - bounds[0] + 1 <= _MAX_DISCRETE_UNION_SIZE:
             minimum, maximum = bounds
             root.add_int_param(knob, min_value=minimum, max_value=maximum, default_value=minimum, scale_type=scale)
-        elif len(bounds) <= _MAX_DISCRETE_UNION_SIZE:
+        elif isinstance(bounds, IntegerRangeUnion) and len(bounds) <= _MAX_DISCRETE_UNION_SIZE:
             root.add_discrete_param(knob, feasible_values=list(bounds), scale_type=scale)
         else:
+            if not isinstance(bounds, IntegerRangeUnion):
+                bounds = IntegerRangeUnion((range(bounds[0], bounds[1] + 1),))
             # Vizier enumerates integer ranges. A unit interval represents the feasible
             # integer bins without giving the two endpoints of a gap any of its mass.
             root.add_float_param(knob, min_value=0.0, max_value=1.0, default_value=0.0)

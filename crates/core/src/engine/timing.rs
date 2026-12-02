@@ -1221,9 +1221,13 @@ pub enum TimingModelConfig {
     External {
         #[serde(deserialize_with = "deserialize_timing_provider")]
         provider: String,
-        #[serde(default)]
+        #[serde(default = "empty_external_timing_config")]
         config: Value,
     },
+}
+
+fn empty_external_timing_config() -> Value {
+    Value::Object(Default::default())
 }
 
 /// One homogeneous group of images in a vision-encoder batch.

@@ -595,6 +595,9 @@ pub(crate) struct Worker {
     transfer_widths: Option<transfer_widths::Evidence>,
     #[serde(skip_serializing_if = "Option::is_none")]
     packed_mla_members: Option<BTreeMap<String, (u64, u64)>>,
+    // All measured members share one packed storage row. Older receipts omit its group count.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    packed_mla_group_count: Option<usize>,
     tp_rank: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     dp_rank: Option<u64>,
@@ -691,6 +694,14 @@ impl Worker {
     }
 
     fn observed(rank: &Value, architecture: Option<&str>) -> Result<Self, AicError> {
+        Self::observed_with_version(rank, architecture, None)
+    }
+
+    fn observed_with_version(
+        rank: &Value,
+        architecture: Option<&str>,
+        version: Option<&str>,
+    ) -> Result<Self, AicError> {
         let config = &rank["resolved_config"];
         let groups = rank.pointer("/cache/groups").and_then(Value::as_array);
         // Only an entirely identified ordinary attention stack establishes non-MLA operation.
@@ -783,7 +794,7 @@ impl Worker {
         }
 
         let physical = if groups.is_some() {
-            layout::from_strides(rank, &mut metadata.layer_heads)?
+            layout::from_strides_with_version(rank, &mut metadata.layer_heads, version)?
         } else {
             None
         };
@@ -1059,6 +1070,15 @@ impl Worker {
             }
             self.packed_mla_members = Some(members.clone());
         }
+        if let Some(count) = other.packed_mla_group_count {
+            if self
+                .packed_mla_group_count
+                .is_some_and(|ours| ours != count)
+            {
+                return Err(conflict("packed MLA transfer groups"));
+            }
+            self.packed_mla_group_count = Some(count);
+        }
         if let Some(widths) = &other.transfer_widths {
             self.transfer_widths = Some(match &self.transfer_widths {
                 Some(ours) if ours != widths => transfer_widths::Evidence::Contradictory,
@@ -1095,6 +1115,12 @@ impl Worker {
         self.requires_hma |= other.requires_hma;
         self.requires_gpu_buffer |= other.requires_gpu_buffer;
         self.single_head_mla |= other.single_head_mla;
+        if let Some(resolved) = self.registration_layout() {
+            self.kv_cache_layout = Some(match &self.kv_cache_layout {
+                Some(saved) => saved.intersect(&resolved)?,
+                None => resolved,
+            });
+        }
         Ok(())
     }
 
@@ -1660,14 +1686,14 @@ impl NixlIdentity {
             }
         }
         for row in records.filter(|r| r["kind"] != "scheduler") {
-            let mut worker = Worker::observed(row, architecture)?;
-            if source.is_some() && !previous_layouts {
-                worker.transfer_widths = transfer_widths::observed(row);
-            }
             let engine = engine(row);
             let measured = runtime_version(row).or_else(|| formal_version(row));
             let executor = engine.and_then(|id| versions.get(&id)?.as_deref());
             let installed = measured.or(executor.filter(|_| !previous_layouts));
+            let mut worker = Worker::observed_with_version(row, architecture, installed)?;
+            if source.is_some() && !previous_layouts {
+                worker.transfer_widths = transfer_widths::observed(row);
+            }
             worker.runtime_version = installed.map(str::to_owned);
             if let Some(layout) = pools.get(&pool(row)).and_then(|p| p.layout(capture(row))) {
                 if worker
@@ -1753,6 +1779,23 @@ impl NixlIdentity {
                     if worker.single_head_mla {
                         worker.packed_mla_members =
                             layout::packed_mla_members(row, layout::possible_gpu(&worker));
+                        if worker
+                            .packed_mla_members
+                            .as_ref()
+                            .is_some_and(|m| !m.is_empty())
+                        {
+                            worker.packed_mla_group_count =
+                                row["cache"]["groups"].as_array().map(|groups| {
+                                    groups
+                                        .iter()
+                                        .filter(|g| {
+                                            g["layer_names"]
+                                                .as_array()
+                                                .is_some_and(|n| !n.is_empty())
+                                        })
+                                        .count()
+                                });
+                        }
                     }
                 }
                 worker
@@ -3511,7 +3554,7 @@ impl NixlIdentity {
                 .workers
                 .iter()
                 .any(|w| w.packed_mla_members.is_some()))
-            && incompatible(&|p, d| layout::packed_members_conflict(p, d, layouts, push))
+            && incompatible(&|p, d| layout::packed_members_conflict(p, d, layouts, layouts, push))
         {
             return Some(("packed MLA member pages", "prefill".into(), "decode".into()));
         }
@@ -3640,6 +3683,7 @@ impl NixlIdentity {
                 version,
                 no_repack,
                 layouts,
+                push,
             )
         {
             return Some((
@@ -6572,6 +6616,72 @@ mod tests {
         record["resolved_config"]["kv_transfer_config"]["kv_buffer_device"] = json!("cuda");
         let mut gpu = Worker::observed(&record, None).unwrap();
         assert!(gpu.combine(&cpu).is_err());
+    }
+
+    #[test]
+    fn merged_worker_settings_narrow_the_registration_layout() {
+        let mut row = json!({"kind":"worker","phase":"prefill","dp_rank":0,"tp_rank":0,
+            "raw_cache_config":{"kv_cache_layout":"LBNHC"}});
+        let mut merged = Worker::observed(&row, None).unwrap();
+        assert_eq!(merged.kv_cache_layout.as_ref().unwrap().names().len(), 2);
+        row.as_object_mut().unwrap().remove("raw_cache_config");
+        row["resolved_config"] = json!({"model_config":{"use_mla":false},
+            "kv_transfer_config":{"kv_buffer_device":"cpu","enable_permute_local_kv":true}});
+        merged
+            .combine(&Worker::observed(&row, None).unwrap())
+            .unwrap();
+        assert_eq!(merged.kv_cache_layout, Layouts::named("LBHNC"));
+        let decode = Worker::observed(
+            &json!({"kind":"worker","phase":"decode",
+            "raw_cache_config":{"kv_cache_layout":"LBNHC"},
+            "resolved_config":{"model_config":{"use_mla":false},
+                "kv_transfer_config":{"kv_buffer_device":"cuda","enable_permute_local_kv":false}}}),
+            None,
+        )
+        .unwrap();
+        assert!(merged.excludes_layout(&decode, Some("0.33.0"), false));
+    }
+
+    #[test]
+    fn inherited_executor_version_preserves_tensor_view_layout_conflicts() {
+        let first = json!({"kind":"worker","phase":"prefill","tp_rank":0,"dp_rank":0,
+            "configuration":"tp2","attempt_id":"attempt","bundle_sha256":"bundle",
+            "runtime":{"version":"0.33.0"}, "raw_cache_config":{"kv_cache_layout":"LBNHC"}});
+        let spec = json!({"spec_type":"vllm.v1.kv_cache_interface.FullAttentionSpec",
+            "page_size_bytes":128,"block_size_tokens":16,"tokens_per_state":1});
+        let second = json!({"kind":"worker","phase":"prefill","tp_rank":1,"dp_rank":0,
+            "configuration":"tp2","attempt_id":"attempt","bundle_sha256":"bundle",
+            "schema_version":roster::INDEXED_SCHEMA,
+            "cache":{"num_blocks":4,"allocated_cache_bytes":512,"available_cache_bytes":512,
+                "groups":[{"kind":"attention","layer_names":["a"],"layer_specs":{"a":spec},
+                    "block_size_tokens":16,"spec_page_size_bytes":128}],
+                "model_runner":{"kernel_block_sizes":[16]},
+                "storages":[{"storage_id":"s","pointer":4096,"device":"cuda:0","size_bytes":512}],
+                "tensor_allocations":[{"storage_id":"s","layers":["a"],"layer_stride":512,"size":512,
+                    "host_resident":false,"offset":0,"block_stride":128}],
+                "layer_tensors":{"a":[{"storage_id":"s","storage_offset_bytes":0,"element_size_bytes":1,
+                    "kernel_block_size_tokens":16,"kernel_block_stride":0,
+                    "block_axis":0,"shape":[4,2,16,4],"stride_bytes":[128,64,4,1]}]}}});
+        let archive =
+            |second| json!({"artifacts":[{"evidence":first},{"evidence":second}]}).to_string();
+        let error = NixlIdentity::observed(None, &archive(second.clone()), Some(2), Some(2), None)
+            .err()
+            .unwrap();
+        assert!(
+            error.to_string().contains("kv_cache_layout conflicts"),
+            "{error}"
+        );
+        // A different executor or capture cannot donate the block-first probe writer version.
+        for (field, value) in [
+            ("dp_rank", json!(1)),
+            ("configuration", json!("other")),
+            ("attempt_id", json!("other")),
+            ("bundle_sha256", json!("other")),
+        ] {
+            let mut unrelated = second.clone();
+            unrelated[field] = value;
+            NixlIdentity::observed(None, &archive(unrelated), Some(4), Some(2), None).unwrap();
+        }
     }
 
     #[test]

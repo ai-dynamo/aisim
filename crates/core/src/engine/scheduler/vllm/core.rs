@@ -244,6 +244,18 @@ struct ScheduledWork {
     sequence_len: usize,
 }
 
+impl ScheduledWork {
+    fn prefill_timing_tokens(&self) -> usize {
+        if self.native_mtp {
+            self.total_tokens
+        } else {
+            // A sampled grouped prompt chunk also prices its final position as decode.
+            self.prompt_tokens
+                .saturating_sub(usize::from(self.decode_query))
+        }
+    }
+}
+
 // Every pass writes one entry per scheduled request and reads it back several
 // times: keep feature-specific plans out of it.
 #[cfg(test)]
@@ -4284,11 +4296,7 @@ impl VllmCore {
                     // Native MTP computes its whole query, padding included,
                     // as the batch totals and compute_fpm count it.
                     .map(|work| {
-                        let tokens = if work.native_mtp {
-                            work.total_tokens
-                        } else {
-                            work.prompt_tokens
-                        };
+                        let tokens = work.prefill_timing_tokens();
                         (tokens, work.prefix_tokens, work.prompt_len)
                     })
                     .collect(),
@@ -5029,14 +5037,8 @@ impl VllmCore {
                 *token_budget += undone.total_tokens;
                 if undone.price_prefill {
                     *batch_count = batch_count.saturating_sub(1);
-                    *batch_total_isl = batch_total_isl.saturating_sub(
-                        undone.prefix_tokens
-                            + if undone.native_mtp {
-                                undone.total_tokens
-                            } else {
-                                undone.prompt_tokens
-                            },
-                    );
+                    *batch_total_isl = batch_total_isl
+                        .saturating_sub(undone.prefix_tokens + undone.prefill_timing_tokens());
                     *batch_total_prefix = batch_total_prefix.saturating_sub(undone.prefix_tokens);
                 }
             }
@@ -5104,10 +5106,9 @@ impl VllmCore {
             && self.kv_manager.grouped_transfer().is_some();
         let decode_query = !terminal_after_schedule
             && (prompt_tokens == 0 || grouped_decode && actual_computed_after == sequence_len);
-        let price_prefill = prompt_tokens > 0
+        let price_prefill = prompt_tokens > usize::from(decode_query)
             && (self.args.worker_type != WorkerType::Decode
                 || grouped_decode
-                    && !decode_query
                     && self.state.requests.get(&uuid).is_some_and(|request| {
                         request.is_decode_handoff && request.num_preemptions == 0
                     }));
@@ -5144,7 +5145,7 @@ impl VllmCore {
                 + if mtp.is_some() {
                     tokens_used
                 } else {
-                    prompt_tokens
+                    prompt_tokens - usize::from(decode_query)
                 };
             *batch_total_prefix += prompt_before;
         }

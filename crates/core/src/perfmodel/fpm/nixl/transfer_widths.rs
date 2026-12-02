@@ -64,13 +64,16 @@ struct Region {
 
 fn worker(cache: &Value, groups: &[Value]) -> Option<Evidence> {
     let split = &cache["nixl_transfer"];
-    if split["conv_state_layout"] != "DS" || split.get("error").is_some() {
+    if split["conv_state_layout"] != "DS" {
         return None;
     }
     let mut sources = split.get("source_files")?.clone();
     sources.sort_all_objects();
     if format!("{:x}", Sha256::digest(sources.to_string())) != SOURCE_DIGEST {
         return None;
+    }
+    if split.get("error").is_some() {
+        return Some(Evidence::Contradictory);
     }
     let [storage] = cache["storages"].as_array()?.as_slice() else {
         return None;

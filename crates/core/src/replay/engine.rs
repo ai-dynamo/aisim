@@ -181,6 +181,10 @@ impl ReplayRoleConfig {
         if !matches!(provider.as_str(), "aic" | "ais") {
             return empty();
         }
+        ensure!(
+            config.is_object(),
+            "grouped timing config must be an object"
+        );
         // Duration may be supplied by the caller, bypassing the ordinary timing descriptor reader.
         for (name, legacy) in [
             ("gemm_quant_mode", "gemm_dtype"),

@@ -284,12 +284,13 @@ pub(super) fn engines_routable(
     version: Option<&str>,
     no_repack: bool,
     layouts: u8,
+    push: bool,
 ) -> bool {
     if ![prefill, decode].iter().any(|r| {
         r.engines
             .iter()
             .flat_map(|e| e.workers.values())
-            .any(Worker::has_layout)
+            .any(|w| w.has_layout() || w.packed_mla_members.is_some())
     }) {
         return true;
     }
@@ -318,20 +319,51 @@ pub(super) fn engines_routable(
         .map(|e| e.layouts & layouts)
         .collect::<Vec<_>>();
     // Cache the six hardware choices once, including the unknown choice at an unmeasured rank.
-    let options: Vec<Vec<[[u8; 6]; 6]>> = ranks
+    let workers: Vec<Vec<&Worker>> = ranks
         .into_iter()
         .map(|rank| {
             engines
                 .iter()
-                .map(|e| {
-                    let worker = e.workers.get(&rank).unwrap_or(&unknown_worker);
-                    std::array::from_fn(|gpu| transfer(worker, gpu, version, no_repack))
-                })
+                .map(|e| e.workers.get(&rank).unwrap_or(&unknown_worker))
                 .collect()
         })
         .collect();
+    let options: Vec<Vec<[[u8; 6]; 6]>> = workers
+        .iter()
+        .map(|rank| {
+            rank.iter()
+                .map(|worker| std::array::from_fn(|gpu| transfer(worker, gpu, version, no_repack)))
+                .collect()
+        })
+        .collect();
+    let check_packed = workers.iter().any(|rank| {
+        rank[..senders_count]
+            .iter()
+            .any(|w| w.packed_mla_members.is_some())
+            && rank[senders_count..]
+                .iter()
+                .any(|w| w.packed_mla_members.is_some())
+    });
     let fits = |domains: &[u8]| {
-        options.iter().all(|choices| {
+        options.iter().zip(&workers).all(|(choices, workers)| {
+            // Use the same engine-wide physical choices for both routing and member pages.
+            // A worker's unconstrained layout alone can otherwise hide a packed mismatch.
+            if check_packed {
+                for p in (0..senders_count).filter(|&p| workers[p].packed_mla_members.is_some()) {
+                    for d in (senders_count..workers.len())
+                        .filter(|&d| workers[d].packed_mla_members.is_some())
+                    {
+                        let (prefill, decode, p_layouts, d_layouts) = if push {
+                            (workers[d], workers[p], domains[d], domains[p])
+                        } else {
+                            (workers[p], workers[d], domains[p], domains[d])
+                        };
+                        if packed_members_conflict(prefill, decode, p_layouts, d_layouts, push) {
+                            return false;
+                        }
+                    }
+                }
+            }
             let mut senders = Vec::new();
             let mut receivers = Vec::new();
             for (index, (gpus, domain)) in choices.iter().zip(domains).enumerate() {
@@ -345,8 +377,9 @@ pub(super) fn engines_routable(
             routes_fit(&senders, &receivers)
         })
     };
-    // A single TP row has no second worker to constrain the same engine's physical layout.
-    if options.len() == 1 {
+    // Without member constraints, a single TP row has no second worker to
+    // constrain the same engine's physical layout. Keep its compact route test.
+    if options.len() == 1 && !check_packed {
         return fits(&domains);
     }
     fn choose(domains: &mut [u8], fits: &impl Fn(&[u8]) -> bool) -> bool {
@@ -1018,7 +1051,8 @@ pub(super) fn packed_mla_members(
 pub(super) fn packed_members_conflict(
     prefill: &Worker,
     decode: &Worker,
-    layouts: u8,
+    prefill_layouts: u8,
+    decode_layouts: u8,
     push: bool,
 ) -> bool {
     let (Some(packed_p), Some(packed_d)) =
@@ -1027,8 +1061,8 @@ pub(super) fn packed_members_conflict(
         return false;
     };
     let (p, d) = (
-        possible_gpu(prefill) & layouts,
-        possible_gpu(decode) & layouts,
+        possible_gpu(prefill) & prefill_layouts,
+        possible_gpu(decode) & decode_layouts,
     );
     if p == 0 || d == 0 {
         return false; // The layout admission check reports this conflict.
@@ -1053,7 +1087,12 @@ pub(super) fn packed_members_conflict(
                 packed_d
             };
             // Pull receives on decode. Push checks both roles.
-            if p == d || d.is_empty() && (!push || p.is_empty()) {
+            // Pull can split a remote whole row into local per-layer regions only
+            // when that row belongs to one transfer group (v0.33 base_worker.py).
+            let splittable = prefill
+                .packed_mla_group_count
+                .is_none_or(|count| count <= 1);
+            if p == d || d.is_empty() && (!push && splittable || p.is_empty()) {
                 return false;
             }
         }
@@ -1180,16 +1219,26 @@ fn disjoint_layers(rank: &Value) -> Option<BTreeSet<String>> {
     (!by_name.is_empty() && by_name.len() == placed.len()).then_some(placed)
 }
 
-pub(super) fn from_strides(
+#[cfg(test)]
+fn from_strides(
     rank: &Value,
     heads: &mut BTreeMap<String, HeadGeometry>,
+) -> Result<Option<Layouts>, AicError> {
+    from_strides_with_version(rank, heads, None)
+}
+
+pub(super) fn from_strides_with_version(
+    rank: &Value,
+    heads: &mut BTreeMap<String, HeadGeometry>,
+    version: Option<&str>,
 ) -> Result<Option<Layouts>, AicError> {
     if rank["schema_version"] != super::roster::INDEXED_SCHEMA
         && !super::roster::has_measured_worker_pool(rank)
     {
         return Ok(None);
     }
-    let block_first = block_first_probe(rank);
+    let block_first = block_first_probe(rank)
+        || version.is_some_and(|v| matches!(v.split('+').next(), Some("0.31.0" | "0.33.0")));
     let cache = &rank["cache"];
     // A separate state allocation can have four axes with different meanings.
     let attention_layers = cache["groups"].as_array().map(|groups| {

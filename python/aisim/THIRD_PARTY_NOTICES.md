@@ -865,6 +865,11 @@ attention and Mamba mixer names follow `vllm/model_executor/models/nemotron_h.py
 GPU page registration and shared addresses follow `register_kv_caches` in
 `vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py`. The singleton latent KV head follows
 `vllm/model_executor/layers/attention/mla_attention.py` at those revisions.
+The packed MLA row checks in `crates/core/src/perfmodel/fpm/nixl/layout.rs`
+and their regressions in `tests/test_fpm_grouped_workflow.py` also adapt
+`_split_remote_packed_rows` at the v0.33.0 revision above: a packed row shared
+by several transfer groups cannot be split into per-layer receive regions.
+These Rust checks and Python tests are modified adaptations.
 
 - https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_scheduler.py
 - https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py

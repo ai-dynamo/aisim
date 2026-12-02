@@ -30,6 +30,8 @@ use super::request::RequestKvState;
 struct CapturedDecodeQueries(
     Mutex<Vec<(usize, usize, usize)>>,
     Mutex<Vec<(usize, usize, usize)>>,
+    // Optional hand-derived price: 1 ms per new prompt token and 2 ms per decode query.
+    bool,
 );
 
 impl crate::engine::TimingModel for CapturedDecodeQueries {
@@ -47,7 +49,7 @@ impl crate::engine::TimingModel for CapturedDecodeQueries {
             .lock()
             .unwrap()
             .push((batch_size, new_tokens, prefix_tokens));
-        Ok(0.0)
+        Ok(if self.2 { new_tokens as f64 } else { 0.0 })
     }
 
     fn predict_decode_ms(
@@ -61,7 +63,7 @@ impl crate::engine::TimingModel for CapturedDecodeQueries {
             .lock()
             .unwrap()
             .push((active_tokens, mean_context, token_bound));
-        Ok(0.0)
+        Ok(if self.2 { 2.0 } else { 0.0 })
     }
 }
 
@@ -10929,6 +10931,14 @@ fn grouped_divergent_no_read_hit_recomputes_from_the_common_state() {
             let mut args = one_token_load_core(version, 16, 8, 1).args;
             args.max_num_batched_tokens = Some(budget);
             let mut core = VllmCore::new(args);
+            let captured = Arc::new(CapturedDecodeQueries(
+                Mutex::default(),
+                Mutex::default(),
+                true,
+            ));
+            core.args.perf_model = Arc::new(PerfModel::External {
+                timing: captured.clone(),
+            });
             let tokens: Vec<u32> = (0..65).collect();
             for end in [16, 32, 48, 64] {
                 seed_destination_page(&mut core, 0, end, &tokens, 16);
@@ -10979,6 +10989,7 @@ fn grouped_divergent_no_read_hit_recomputes_from_the_common_state() {
             let mut trace = TraceCollector::default();
             let mut now = 0.0;
             let mut recomputed = 0;
+            let mut first_sample = None;
             for pass_index in 0..8 {
                 let pass = core.execute_pass(&mut trace, now);
                 if pass_index == 0 && budget == 16 {
@@ -10989,6 +11000,9 @@ fn grouped_divergent_no_read_hit_recomputes_from_the_common_state() {
                 }
                 core.complete_engine_boundary(pass.end_ms);
                 now = pass.end_ms;
+                if !pass.output_signals.is_empty() && first_sample.is_none() {
+                    first_sample = Some(now);
+                }
                 recomputed += pass.fpm.unwrap().sum_prefill_tokens + core.sampled_prompt_tokens;
                 if !core.state.requests.contains_key(&Uuid::from_u128(30000)) {
                     break;
@@ -11001,6 +11015,23 @@ fn grouped_divergent_no_read_hit_recomputes_from_the_common_state() {
             .unwrap();
             assert!(core.is_drained());
             assert_eq!(recomputed, 33);
+            // 32 new prompt positions at 1 ms each plus one 2 ms decode pass.
+            assert_eq!(first_sample, Some(34.0), "{version}/{budget}");
+            assert_eq!(now, 36.0, "{version}/{budget}");
+            // Positions 32..64 cost 32 prefill tokens; position 64 is the one
+            // decode query that samples the first output. A larger chunk must
+            // not erase those 32 positions from the timing provider's input.
+            let expected = if budget == 16 {
+                vec![(1, 16, 32), (1, 16, 48)]
+            } else {
+                vec![(1, 32, 32)]
+            };
+            assert_eq!(*captured.1.lock().unwrap(), expected, "{version}/{budget}");
+            assert_eq!(
+                *captured.0.lock().unwrap(),
+                vec![(65, 65, 65), (66, 66, 66)],
+                "{version}/{budget}"
+            );
             assert_eq!(block_pool(&core).active_blocks(), 0);
         }
     }

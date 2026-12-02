@@ -353,6 +353,8 @@ def test_packed_mla_handoff_compares_observed_member_pages(compact):
         compression=1,
         names=("a", "b"),
         connector="NixlConnector",
+        group_count=1,
+        tp_layouts=None,
     ):
         spec = {
             "spec_type": "vllm.v1.kv_cache_interface.MLAAttentionSpec",
@@ -386,6 +388,17 @@ def test_packed_mla_handoff_compares_observed_member_pages(compact):
         }
         if incomplete:
             del views["b"][0]["kernel_block_stride"]
+        groups = (
+            [group]
+            if group_count == 1
+            else [{**group, "layer_names": [name], "layer_specs": {name: group["layer_specs"][name]}} for name in names]
+        )
+        if group_count > 1:
+            # Distinct compression specs make these separate transfer groups,
+            # while both still occupy 64-byte members in the shared row.
+            groups[1]["tokens_per_state"] = 4
+            groups[1]["layer_specs"][names[1]]["tokens_per_state"] = 4
+            views[names[1]][0].update(shape=[4, 4, 16], stride_bytes=[256, 16, 1])
         rank = {
             "kind": "worker",
             "phase": phase,
@@ -398,16 +411,28 @@ def test_packed_mla_handoff_compares_observed_member_pages(compact):
                 "kv_transfer_config": {"kv_connector": connector, "kv_buffer_device": "cuda"},
             },
             "cache": {
-                "groups": [group],
+                "groups": groups,
                 "num_blocks": 4,
-                "model_runner": {"kernel_block_sizes": [16]},
+                "model_runner": {"kernel_block_sizes": [16] * len(groups)},
                 "storages": [{"storage_id": "s0", "size_bytes": 1024, "device": "cuda:0"}],
                 "layer_tensors": views,
             },
         }
         if layout is not None:
             rank["cache"]["kv_cache_layout"] = layout
-        evidence = {"artifacts": [{"evidence": rank}]}
+        ranks = [rank]
+        if tp_layouts is not None:
+            ranks = []
+            for tp_rank, tp_layout in enumerate(tp_layouts):
+                worker = deepcopy(rank)
+                worker["tp_rank"] = tp_rank
+                worker["cache"].pop("kv_cache_layout", None)
+                if tp_layout is not None:
+                    worker["cache"]["kv_cache_layout"] = tp_layout
+                if tp_rank:
+                    worker["cache"]["layer_tensors"]["b"][0]["storage_offset_bytes"] = 64
+                ranks.append(worker)
+        evidence = {"artifacts": [{"evidence": worker} for worker in ranks]}
         if compact:
             workers = json.loads(_runtime.nixl_worker_observations(json.dumps(evidence)))
             if not incomplete and pp == 1 and version == "0.33.0" and layout in ("BLHNC", None):
@@ -416,8 +441,12 @@ def test_packed_mla_handoff_compares_observed_member_pages(compact):
                 assert workers[0]["packed_mla_members"] == {}
             else:
                 assert "packed_mla_members" not in workers[0]
+            if workers[0].get("packed_mla_members"):
+                assert workers[0]["packed_mla_group_count"] == len(groups)
             evidence = {"worker_observations": workers}
-        return _runtime.GroupedPdObservation(phase, (json.dumps(evidence), None, "auto"))
+        return _runtime.GroupedPdObservation(
+            phase, (json.dumps(evidence), None, "auto"), tp_size=len(ranks) if tp_layouts is not None else None
+        )
 
     sender = role("prefill", 64)
     assert sender.requirement(role("decode", 64)) is None
@@ -432,6 +461,15 @@ def test_packed_mla_handoff_compares_observed_member_pages(compact):
     assert "packed MLA member pages" in role("prefill", 64, names=("a",)).requirement(role("decode", 64, names=("b",)))
     assert "packed MLA member pages" in role("prefill", 64, layout="LBNHC").requirement(role("decode", 64))
     assert sender.requirement(role("decode", 64, layout="LBNHC")) is None
+    multi_group = role("prefill", 64, group_count=2)
+    assert "packed MLA member pages" in multi_group.requirement(role("decode", 64, layout="LBNHC"))
+    assert multi_group.requirement(role("decode", 64, group_count=2)) is None
+    # Rank 0 alone permits layer-first decoding, but rank 1 fixes block-first
+    # for the entire TP2 engine. Its choice must also compare rank 0's pages.
+    tp2_sender = role("prefill", 64, tp_layouts=("BLHNC", "BLHNC"))
+    assert tp2_sender.requirement(role("decode", 64, tp_layouts=(None, "BLHNC"))) is None
+    assert tp2_sender.requirement(role("decode", 128, tp_layouts=(None, "BLHNC"))) is not None
+    assert tp2_sender.requirement(role("decode", 128, tp_layouts=(None, "LBNHC"))) is None
     for prefill_layout, decode_layout in (("LBNHC", "BLHNC"), ("BLHNC", "LBNHC")):
         prefill = role("prefill", 64, layout=prefill_layout, connector="NixlPushConnector")
         decode = role("decode", 64, layout=decode_layout, connector="NixlPushConnector")
@@ -4022,6 +4060,17 @@ def test_grouped_pd_compares_cache_dtype_aliases_only_on_an_observed_checked_con
         assert "kv_cache_dtype" in sender.requirement(role("decode", "fp8_e5m2", checked))
 
 
+def test_selected_grouped_rows_accept_equivalent_physical_dtype_aliases():
+    from aisim import _runtime
+
+    def role(phase, dtype):
+        return _runtime.GroupedPdObservation(phase, ("{}", None, "auto"), row=(dtype, None, "0.33.0", 1), tp_size=1)
+
+    assert role("prefill", "bf16").requirement(role("decode", "bfloat16")) is None
+    assert role("prefill", "bfloat16").requirement(role("decode", "bf16")) is None
+    assert "kv_cache_dtype" in role("prefill", "fp8").requirement(role("decode", "bfloat16"))
+
+
 @pytest.mark.parametrize(
     "field,initial,changed",
     [
@@ -7256,6 +7305,52 @@ def _materialize_grouped_suggestion(space, suggestion):
         unroll_sample(search_space=space, selection=suggestion.selection, parallel_config=suggestion.parallel_config),
         backend_version=space.requested_backend_version("vllm"),
     )
+
+
+def test_measured_context_filters_only_incompatible_unpinned_topologies(grouped_case):
+    from aisim.sweeper.config import SmartSearchConfig
+    from aisim.sweeper.sampler import RandomBranchSampler
+    from aisim.sweeper.search_space import enumerate_branches
+
+    original, root = grouped_case
+    profile = _with_transfer_markers(_with_prefix_evidence(original))
+    for deployment in profile["deployments"]:
+        deployment["resources"]["runtime_memory"]["max_model_len"] = 256 if deployment["tp"] == 2 else 512
+    raw = {**_pd_search(profile, root), "context_length": 512}
+    workload = Workload(isl=32, osl=2, request_count=1, concurrency=1)
+    config = SmartSearchConfig(search_space=raw, workload=workload)
+    (branch,) = enumerate_branches(config, max_seq_len=512)
+    assert {pair.prefill.shape.tp for pair in branch.parallel_configs} == {1}
+    (suggestion,) = RandomBranchSampler(branch, seed=42).suggest(1)
+    deployment = _materialize_grouped_suggestion(config.search_space, suggestion)
+    assert deployment.prefill_engine_args["max_model_len"] == 512
+    assert deployment.decode_engine_args["max_model_len"] == 512
+
+    compatible = {"tp": 1, "attention_dp": 2, "moe_tp": 1, "moe_ep": 2}
+    for selection in (
+        {"parallel_configs_by_mode": {"disagg": [{"prefill": compatible, "decode": compatible}]}},
+        # A prefill pin still permits filtering incompatible automatic decode choices.
+        {"parallel_custom_configs_by_mode": {"disagg": {"prefill": [compatible]}}},
+    ):
+        (selected,) = enumerate_branches(
+            SmartSearchConfig(search_space={**raw, **selection}, workload=workload), max_seq_len=512
+        )
+        assert {pair.decode.shape.tp for pair in selected.parallel_configs} == {1}
+
+    # An exact user pin reports the mismatch instead of disappearing from the domain.
+    pin = {"tp": 2, "attention_dp": 1, "moe_tp": 2, "moe_ep": 1}
+    with pytest.raises(ValueError, match="max_model_len=256.*context_length=512"):
+        enumerate_branches(
+            SmartSearchConfig(
+                search_space={**raw, "parallel_configs_by_mode": {"disagg": [{"prefill": pin, "decode": pin}]}},
+                workload=workload,
+            ),
+            max_seq_len=512,
+        )
+    for item in profile["deployments"]:
+        item["resources"]["runtime_memory"]["max_model_len"] = 256
+    with pytest.raises(ValueError, match="max_model_len=256.*context_length=512"):
+        enumerate_branches(SmartSearchConfig(search_space=raw, workload=workload), max_seq_len=512)
 
 
 def test_measured_scheduler_tuples_follow_the_sampled_topology(grouped_case):
