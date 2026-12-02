@@ -76,6 +76,7 @@ CONSUMED_ARGS = frozenset(
         "speculative_num_steps",
         "speculative_eagle_topk",
         "speculative_num_draft_tokens",
+        "enable_linear_replayssm_spec",
     }
 )
 # The dtype the worker allocated its KV pools with (torch name) -> the engine's KV precision. Only these are mapped.
@@ -84,6 +85,7 @@ PREFILL_GRAPH_BACKENDS = frozenset({"breakable", "full", "disabled"})
 PREFILL_GRAPH_DEFAULT = "SGLang v0.5.23 CUDA default (cuda_graph_config.py:119-123)"
 RECV_INTERVAL_DEFAULT = "SGLang default (arg_groups/fields/schedule.py:204-207)"
 PREFILL_DECODE_INTERVAL_DEFAULT = "no recipe flag: the interval is disabled"
+VERIFY_BACKEND_DEFAULT = "no recipe flag: the verify lane is unset (SGLang default)"
 KV_ARG_DTYPES = {"bfloat16": "bfloat16", "fp8_e4m3": "float8_e4m3fn"}
 HICACHE_WRITE_POLICIES = frozenset({"write_through", "write_through_selective", "write_back"})
 # The worker's host pools (KV, Mamba state, indexer) must add up to the configured host size within this fraction.
@@ -499,6 +501,30 @@ def prefill_decode_interval(recipe):
     return value, "recipe prefill-decode-interval"
 
 
+def linear_attention_verify_backend(recipe):
+    """The SGLang GDN verify backend a recipe sets (``--linear-attn-verify-backend``), and where the value comes from.
+
+    A recipe without the flag leaves the lane unset, so the replay keeps SGLang's default for it.
+    """
+    value = recipe.get("linear-attn-verify-backend")
+    if value is None:
+        return None, VERIFY_BACKEND_DEFAULT
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"Unsupported linear-attn-verify-backend {value!r}: expected a backend name")
+    return value, "recipe linear-attn-verify-backend"
+
+
+def linear_attention_replayssm_spec(args):
+    """Whether the worker ran ``--enable-linear-replayssm-spec``, from the resolved server settings.
+
+    The resolved flag is a boolean; a manifest that does not record it ran with SGLang's default (off).
+    """
+    value = args.get("enable_linear_replayssm_spec", False)
+    if type(value) is not bool:
+        raise ValueError("The resolved enable_linear_replayssm_spec must be a boolean")
+    return value
+
+
 def not_modeled(workload):
     """Resolved server settings no mapping consumes, with their values, for the report."""
     effective = workload["server"]["effective"]
@@ -624,6 +650,8 @@ def replay_config(
         "estimator_config": {"correction": {"enabled": False}},
         "context_length": context_length,
         "cuda_graph_backend_prefill": prefill_graph_backend(server["args"])[0],
+        "linear_attention_replayssm_spec": linear_attention_replayssm_spec(args),
+        "linear_attention_verify_backend": linear_attention_verify_backend(server["args"])[0],
         # The silicon's KV precision is explicit: AISim would otherwise infer FP8 for every quantized checkpoint.
         "kvcache_quant_mode": KV_DTYPE_MODES[server["effective"]["kv_cache"]["allocated_dtype"]],
         "nextn": 0,
@@ -902,6 +930,12 @@ def run_point(
         ),
         "scheduler_recv_interval": dict(
             zip(("value", "source"), scheduler_recv_interval(point["workload"]["server"]["args"]), strict=True)
+        ),
+        "linear_attention_replayssm_spec": linear_attention_replayssm_spec(
+            point["workload"]["server"]["effective"]["server_args"]
+        ),
+        "linear_attention_verify_backend": dict(
+            zip(("value", "source"), linear_attention_verify_backend(point["workload"]["server"]["args"]), strict=True)
         ),
         "prefill_decode_interval": dict(
             zip(("value", "source"), prefill_decode_interval(point["workload"]["server"]["args"]), strict=True)

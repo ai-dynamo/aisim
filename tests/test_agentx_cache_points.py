@@ -303,6 +303,7 @@ def test_replay_config_maps_the_resolved_settings(tmp_path):
     assert engine["context_length"] == 262144
     assert engine["nextn"] == 3 and engine["nextn_accepted"] == pytest.approx(1.32)
     assert engine["cuda_graph_backend_prefill"] == "breakable"
+    assert engine["linear_attention_replayssm_spec"] is False and engine["linear_attention_verify_backend"] is None
     worker = engine["workers"]["aggregated"]
     assert worker["parallelism"] == {"tensor": 2, "moe_tensor": 1, "moe_expert": 2, "attention_data": 1, "replicas": 1}
     assert worker["kv_cache"] == {
@@ -394,7 +395,15 @@ def test_cache_point_nested_play_uses_agentx_spawn_and_join_timing(tmp_path, cli
     raw = config(cache.load_point(root, "900001"), corpus_path=root / cache.CORPUS_FILE, model="Qwen/Qwen3-0.6B")
     # Isolate the traffic consumer from performance data and model downloads.
     raw["engine"]["workers"]["aggregated"]["timing"] = {"type": "fixed", "prefill_ms": 100, "decode_ms": 100}
-    for field in ("estimation_mode", "estimator_config", "kvcache_quant_mode", "systems_paths", "cuda_graph_backend_prefill"):
+    for field in (
+        "estimation_mode",
+        "estimator_config",
+        "kvcache_quant_mode",
+        "systems_paths",
+        "cuda_graph_backend_prefill",
+        "linear_attention_replayssm_spec",
+        "linear_attention_verify_backend",
+    ):
         raw["engine"].pop(field)  # Performance-model controls do not apply to fixed timing.
     if client is not None:
         raw["traffic"]["source"]["client"] = client
@@ -492,6 +501,8 @@ def test_replay_config_follows_the_reviewed_glm_policy_for_the_same_facts(tmp_pa
     assert actual["engine"].pop("kvcache_quant_mode") == "bfloat16"
     # The recipe names no prefill graph backend, so the mapping states SGLang's default; the legacy bundle has no field.
     assert actual["engine"].pop("cuda_graph_backend_prefill") == "breakable"
+    assert actual["engine"].pop("linear_attention_replayssm_spec") is False
+    assert actual["engine"].pop("linear_attention_verify_backend") is None
     assert actual["engine"]["workers"]["aggregated"]["scheduler"].pop("scheduler_recv_interval") == 1
     assert actual["engine"]["workers"]["aggregated"]["scheduler"].pop("prefill_decode_interval") == 0
     # Cache points select the measured client instead of the legacy bundle's default.
@@ -634,6 +645,42 @@ def test_the_prefill_decode_interval_follows_the_recipe_and_names_its_source(tmp
 def test_an_invalid_prefill_decode_interval_is_refused(value):
     with pytest.raises(ValueError, match="prefill-decode-interval"):
         cache.prefill_decode_interval({"prefill-decode-interval": value})
+
+
+@pytest.mark.parametrize(
+    ("recipe", "value", "source"),
+    [
+        ({}, None, cache.VERIFY_BACKEND_DEFAULT),
+        ({"linear-attn-verify-backend": "triton"}, "triton", "recipe linear-attn-verify-backend"),
+        ({"linear-attn-verify-backend": "flashinfer"}, "flashinfer", "recipe linear-attn-verify-backend"),
+    ],
+)
+def test_the_gdn_verify_backend_follows_the_recipe_and_names_its_source(tmp_path, recipe, value, source):
+    assert cache.linear_attention_verify_backend(recipe) == (value, source)
+    point = loaded(tmp_path)
+    args = {k: v for k, v in point["workload"]["server"]["args"].items() if k != "linear-attn-verify-backend"}
+    point["workload"]["server"]["args"] = {**args, **recipe}
+    assert config(point)["engine"]["linear_attention_verify_backend"] == value
+
+
+@pytest.mark.parametrize("value", ["", "  ", 3, True, ["triton"]])
+def test_an_invalid_gdn_verify_backend_is_refused(value):
+    with pytest.raises(ValueError, match="linear-attn-verify-backend"):
+        cache.linear_attention_verify_backend({"linear-attn-verify-backend": value})
+
+
+@pytest.mark.parametrize(("resolved", "expected"), [({}, False), ({"enable_linear_replayssm_spec": False}, False), ({"enable_linear_replayssm_spec": True}, True)])
+def test_the_replayssm_spec_flag_follows_the_resolved_server_settings(tmp_path, resolved, expected):
+    assert cache.linear_attention_replayssm_spec(resolved) is expected
+    point = loaded(tmp_path)
+    point["workload"]["server"]["effective"]["server_args"].update(resolved)
+    assert config(point)["engine"]["linear_attention_replayssm_spec"] is expected
+
+
+@pytest.mark.parametrize("value", ["true", 1, 0, None])
+def test_a_non_boolean_replayssm_spec_flag_is_refused(value):
+    with pytest.raises(ValueError, match="enable_linear_replayssm_spec"):
+        cache.linear_attention_replayssm_spec({"enable_linear_replayssm_spec": value})
 
 
 def test_a_hicache_point_maps_the_host_kv_pool_the_worker_allocated(tmp_path):
@@ -1052,6 +1099,8 @@ def test_run_point_replays_scores_and_writes_a_result(tmp_path, monkeypatch):
     assert result["prefill_graph_backend"] == {"value": "breakable", "source": cache.PREFILL_GRAPH_DEFAULT}
     assert result["scheduler_recv_interval"] == {"value": 1, "source": cache.RECV_INTERVAL_DEFAULT}
     assert result["prefill_decode_interval"] == {"value": 0, "source": cache.PREFILL_DECODE_INTERVAL_DEFAULT}
+    assert result["linear_attention_replayssm_spec"] is False
+    assert result["linear_attention_verify_backend"] == {"value": None, "source": cache.VERIFY_BACKEND_DEFAULT}
     assert result["pins"]["cache"] == {
         "repository": cache.CACHE_REPO,
         "revision": REVISION,
