@@ -2620,7 +2620,8 @@ mod tests {
                 let message = missing.expect_err("no zipf rows at moe_ep 4").to_string();
                 assert!(
                     message.contains("routing distribution zipf_1.04")
-                        && message.contains("moe_ep_size: 4"),
+                        && message.contains("moe_ep_size: 4")
+                        && message.contains("unsupported until zipf_1.04 rows are collected"),
                     "{mode:?}: {message}"
                 );
             } else {

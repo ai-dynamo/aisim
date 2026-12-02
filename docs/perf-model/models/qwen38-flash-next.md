@@ -225,15 +225,16 @@ per-iteration query has one rank.
 
 **Missing rows.** `zipf_1.04` is read only from its own rows at the exact
 precision, shape and `moe_tp`/`moe_ep` layout: no `uniform` fallback, no other
-distribution or shape, no estimate. Under `SILICON` and `HYBRID` a missing
-slice is an error that names the distribution and the layout, and the
-forward-pass model reports a decode or aggregated worker not ready at
-construction. That applies to every layout outside the table above, for
-example B200 TP4 or the FP8 checkpoint on Blackwell. To price such a layout,
-set `workload_distribution` on the model configuration explicitly (for
-example `power_law_1.2`), which every MoE then reads. `SOL` is unchanged: the
-distribution does not enter the MoE roofline. `EMPIRICAL` estimates from the
-utilization of the `zipf_1.04` rows.
+distribution or shape, no estimate. Every layout outside the table above is
+therefore unsupported for MTP decode and aggregated workers until `zipf_1.04`
+rows are collected for it: for example B200 TP4, H200 without expert
+parallelism (`moe_ep` 1) and the FP8 checkpoint on Blackwell. Under `SILICON`
+and `HYBRID` the forward-pass model reports such a worker not ready at
+construction, with an error that names the missing slice (precision,
+distribution, shape and layout) and says the layout is unsupported until those
+rows are collected. A prefill worker and a decode without MTP do not read
+these rows. `SOL` is unchanged: the distribution does not enter the MoE
+roofline. `EMPIRICAL` estimates from the utilization of the `zipf_1.04` rows.
 
 ## GDN input projections
 

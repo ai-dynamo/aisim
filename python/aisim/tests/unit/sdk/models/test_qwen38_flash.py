@@ -1002,11 +1002,13 @@ def _forward_pass_config(path, system, tp, ep, nextn, database_mode, worker_type
 )
 def test_verify_moe_without_zipf_rows_is_not_ready(checkpoint, database_mode, system, quant, tp, missing):
     """A layout without zipf_1.04 rows makes an MTP decode-capable worker not
-    ready, naming the distribution, precision and layout, instead of pricing the
-    verify MoE from the power-law rows or an estimate. The prefill and a decode
-    without MTP do not read those rows."""
+    ready, naming the distribution, precision and layout and calling the layout
+    unsupported until those rows are collected, instead of pricing the verify MoE
+    from the power-law rows or an estimate. The prefill and a decode without MTP
+    do not read those rows."""
     path = checkpoint(quant=quant)
-    with pytest.raises(Exception, match=r"routing distribution zipf_1\.04 .*" + missing):
+    unsupported = r".*unsupported until zipf_1\.04 rows are collected"
+    with pytest.raises(Exception, match=r"routing distribution zipf_1\.04 .*" + missing + unsupported):
         RustForwardPassPerfModel.best_available(_forward_pass_config(path, system, tp, 1, 3, database_mode)).close()
     for nextn, worker_type in ((3, "prefill"), (0, "aggregated")):
         config = _forward_pass_config(path, system, tp, 1, nextn, database_mode, worker_type)
