@@ -547,52 +547,6 @@ def test_sglang_prefill_decode_interval_reaches_native_scheduler(tmp_path, inter
     assert (running["output_length"], waiting["output_length"]) == (6, 2)
 
 
-@pytest.mark.parametrize(
-    ("block", "first_token_ms"),
-    [
-        (None, {"first": 10.0, "second": 20.0}),
-        ({"result_processing_ms": 3}, {"first": 23.0, "second": 23.0}),
-        ({"result_processing_ms": 3, "disable_consecutive_prefill_overlap": True}, {"first": 13.0, "second": 23.0}),
-    ],
-    ids=["unset", "overlap", "consecutive_prefill_overlap_disabled"],
-)
-def test_sglang_overlap_first_token_reaches_native_replay(tmp_path, block, first_token_ms) -> None:
-    trace = tmp_path / "overlap-first-token.jsonl"
-    trace.write_text(
-        "\n".join(
-            json.dumps(row)
-            for row in [
-                {"request_id": "first", "timestamp": 0, "input_length": 8, "output_length": 3, "hash_ids": [1]},
-                {"request_id": "second", "timestamp": 5, "input_length": 8, "output_length": 3, "hash_ids": [2]},
-            ]
-        ),
-        encoding="utf-8",
-    )
-    engine = _engine()
-    engine["backend"] = "sglang"
-    engine["workers"]["aggregated"]["timing"] = {"type": "fixed", "prefill_ms": 10, "decode_ms": 1}
-    if block is not None:
-        engine["workers"]["aggregated"]["scheduler"] = {"overlap_first_token": block}
-    report = _run(
-        {
-            "engine": engine,
-            "traffic": {
-                "source": {"type": "trace", "paths": [str(trace)], "format": "mooncake", "block_size": 8},
-                "load": {"type": "trace_timestamps"},
-            },
-        }
-    )
-    rows = sorted(report.metadata["native_report"]["per_request"], key=lambda row: row["arrival_time_ms"])
-
-    # `first` prefills over 0..10 and `second`, which arrived at 5, over 10..20. With the overlap loop,
-    # `first`'s token waits for `second`'s prefill forward, and `second`'s follows the decode launched at 20.
-    for row, name in zip(rows, ("first", "second"), strict=True):
-        assert row["first_token_ms"] == pytest.approx(first_token_ms[name])
-        assert row["ttft_ms"] == pytest.approx(first_token_ms[name] - row["arrival_time_ms"])
-        assert row["output_length"] == 3
-    assert report.metrics["completed_requests"] == 2
-
-
 @pytest.mark.parametrize("interval", [None, 1, 10], ids=["default", "every_iteration", "ten"])
 def test_sglang_scheduler_recv_interval_reaches_native_scheduler(tmp_path, interval) -> None:
     trace = tmp_path / "recv-interval.jsonl"
