@@ -96,6 +96,7 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 from collector.helper import (
+    TRACE_CHILD_DIR_ENV,
     PhaseClock,
     benchmark_with_power,
     get_sm_version,
@@ -820,8 +821,8 @@ def _qsa_sub_kernel_times(trace_events, calls: int, device: int | None) -> tuple
             durations["top-k"].append(float(event["dur"]))
     if not kernels:
         raise RuntimeError(
-            "the QSA sub-time profile recorded no CUDA kernel: the torch profiler's CUPTI kernel tracing is "
-            "unavailable (Nsight Systems, also a CUPTI client, conflicts with it); time verify rows without nsys"
+            "the QSA sub-time profile recorded no CUDA kernel: the torch profiler's CUPTI kernel tracing "
+            "returned no kernel activity in this process, so the indexer and top-k times cannot be measured"
         )
     for part, values in durations.items():
         if len(values) != calls:
@@ -833,8 +834,24 @@ def _qsa_sub_kernel_times(trace_events, calls: int, device: int | None) -> tuple
     return sum(durations["indexer"]) / calls / 1e3, sum(durations["top-k"]) / calls / 1e3
 
 
-def _profile_qsa_sub_times(kernel_func, *, use_graph: bool) -> tuple[float, float]:
-    """The indexer and top-k kernel times (ms) of one QSA call: (indexer, top-k).
+def _sub_time_profile_blocked() -> str | None:
+    """Why the sub-time profile cannot run in this process, or None when it can. Under
+    probe.trace_case (TRACE_CHILD_DIR_ENV) the measurement child already runs inside a torch
+    profiler (probes/_traced_child.py), and a second one raises "Profiler is already
+    enabled"; trace_case discards the child's rows."""
+    if os.environ.get(TRACE_CHILD_DIR_ENV):
+        return f"{TRACE_CHILD_DIR_ENV} is set (probe.trace_case)"
+    profiler_enabled = getattr(getattr(torch, "autograd", None), "_profiler_enabled", None)
+    if profiler_enabled is not None and profiler_enabled():
+        return "a torch profiler is already active"
+    return None
+
+
+def _profile_qsa_sub_times(kernel_func, *, use_graph: bool) -> tuple[float, float] | None:
+    """The indexer and top-k kernel times (ms) of one QSA call: (indexer, top-k), or None
+    when another profiler already runs in this process (_sub_time_profile_blocked): that
+    run's rows are discarded, and only then does _latency_columns take a verify row
+    without sub-times.
 
     Measured on the built layer, inputs and metadata the whole-call latency was timed on,
     in the same execution mode: the caller runs this inside the same
@@ -851,11 +868,15 @@ def _profile_qsa_sub_times(kernel_func, *, use_graph: bool) -> tuple[float, floa
     difference.
 
     The profile replays a second capture of the call, not benchmark_with_power's
-    graph, which that helper owns. Nsight Systems also traces through CUPTI, and the
-    two conflict (SGLang's own kernel benchmark, utils/bench_utils.py bench_kineto,
-    skips its profiler under nsys): a profile that records no kernel fails the point
-    (_qsa_sub_kernel_times), after the whole call was timed and, under nsys, traced.
+    graph, which that helper owns. A profile that records no kernel fails the point
+    (_qsa_sub_kernel_times), after the whole call was timed. One possible cause is
+    another CUPTI client: SGLang's own kernel benchmark (utils/bench_utils.py
+    bench_kineto) skips its profiler under Nsight Systems for that reason.
     """
+    blocked = _sub_time_profile_blocked()
+    if blocked is not None:
+        print(f"  [qwen38] QSA verify sub-times not profiled: {blocked}; this run's rows carry none")
+        return None
     from torch.profiler import ProfilerActivity, profile
 
     graph = None
@@ -1419,7 +1440,9 @@ def _latency_columns(component: str, phase: str, latency_ms: float, sub_times) -
     The rest of a verify call is ``latency - indexer_latency - topk_latency`` of the
     persisted values, so the three parts add up to ``latency`` by construction. The two
     kernels run inside the call, so their sum cannot exceed it; a row where it does
-    timed something other than its call and is refused.
+    timed something other than its call and is refused. A verify row without sub-times
+    is refused too, except in a run under another profiler (probe.trace_case), which
+    cannot profile them and whose rows are discarded (_sub_time_profile_blocked).
     """
     columns = {"latency": f"{latency_ms:.4f}"}
     if (component, phase) != ("qsa", "verify"):
@@ -1427,6 +1450,9 @@ def _latency_columns(component: str, phase: str, latency_ms: float, sub_times) -
             raise ValueError(f"only QSA verify rows carry indexer and top-k sub-times, not {component} {phase}")
         return {**columns, "indexer_latency": "", "topk_latency": ""}
     if sub_times is None:
+        if _sub_time_profile_blocked() is not None:
+            # A run under another profiler (probe.trace_case), whose rows are discarded.
+            return {**columns, "indexer_latency": "", "topk_latency": ""}
         raise ValueError("a QSA verify row carries its indexer and top-k sub-times")
     indexer, topk = (f"{float(value):.4f}" for value in sub_times)
     if Decimal(indexer) <= 0 or Decimal(topk) <= 0 or Decimal(indexer) + Decimal(topk) > Decimal(columns["latency"]):
