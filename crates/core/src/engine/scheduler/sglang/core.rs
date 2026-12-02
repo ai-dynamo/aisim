@@ -1116,7 +1116,7 @@ impl SglangCore {
         }
     }
 
-    /// `overlap_first_token`: SGLang's `process_batch_result` skips a request
+    /// `overlap_output_release`: SGLang's `process_batch_result` skips a request
     /// that `retract_decode` marked before it processed the previous batch's
     /// result (v0.5.23 `batch_result_processor.py:345`, `1023`), so the tokens that
     /// batch sampled for it are neither streamed nor kept. The rank held them;

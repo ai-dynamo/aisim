@@ -154,7 +154,7 @@ class PassLaunchConfig(StrictModel):
     eager_queue_fraction: Annotated[float, Field(strict=True, ge=0, lt=1, allow_inf_nan=False)]
 
 
-class SglangOverlapFirstTokenConfig(StrictModel):
+class SglangOverlapOutputReleaseConfig(StrictModel):
     """When SGLang's overlap loop releases each pass's outputs, measured on the deployment."""
 
     result_processing_ms: NonNegativeFloat = Field(
@@ -229,7 +229,7 @@ class SchedulerPredictionConfig(StrictModel):
             "and disable_eagle_block_drop=true."
         ),
     )
-    overlap_first_token: SglangOverlapFirstTokenConfig | None = Field(
+    overlap_output_release: SglangOverlapOutputReleaseConfig | None = Field(
         default=None,
         description=(
             "SGLang aggregated workers with MTP only: release each pass's outputs, first tokens included, when the "
@@ -1369,7 +1369,7 @@ class EnginePredictionConfig(EstimatorPolicyConfig):
         _validate_backend_block_sizes(backends={self.backend}, modes={self.mode}, workers=self.workers)
         _validate_prediction_scheduler_backend(self)
         _validate_prediction_launch(self)
-        _validate_prediction_overlap_first_token(self)
+        _validate_prediction_overlap_output_release(self)
         _validate_prediction_host(self)
         _validate_speculation(self, modes={self.mode}, backends={self.backend})
         return self
@@ -1963,7 +1963,7 @@ def _validate_prediction_scheduler_backend(engine: EnginePredictionConfig) -> No
             ("scheduler_recv_interval", "sglang", 1),
             ("async_scheduling", "vllm", None),
             ("launch", "vllm", None),
-            ("overlap_first_token", "sglang", None),
+            ("overlap_output_release", "sglang", None),
             ("load_balance_method", "sglang", "round_robin"),
         ):
             if engine.backend != backend and getattr(worker.scheduler, field) != default:
@@ -1986,25 +1986,28 @@ def _validate_prediction_scheduler_backend(engine: EnginePredictionConfig) -> No
             )
 
 
-def _validate_prediction_overlap_first_token(engine: EnginePredictionConfig) -> None:
-    """`scheduler.overlap_first_token` holds an aggregated SGLang rank's outputs past their pass."""
+def _validate_prediction_overlap_output_release(engine: EnginePredictionConfig) -> None:
+    """`scheduler.overlap_output_release` holds an aggregated SGLang rank's outputs past their pass."""
     for role in ("prefill", "decode"):
         worker = getattr(engine.workers, role)
-        if worker is not None and not is_afd_worker(worker) and worker.scheduler.overlap_first_token is not None:
-            raise ValueError(f"workers.{role}.scheduler.overlap_first_token is supported only on aggregated workers")
+        if worker is not None and not is_afd_worker(worker) and worker.scheduler.overlap_output_release is not None:
+            raise ValueError(f"workers.{role}.scheduler.overlap_output_release is supported only on aggregated workers")
     worker = engine.workers.aggregated
-    if worker is None or is_afd_worker(worker) or worker.scheduler.overlap_first_token is None:
+    if worker is None or is_afd_worker(worker) or worker.scheduler.overlap_output_release is None:
         return
     if getattr(worker, "host_loop", False) or worker.scheduler.scheduler_select_time_ms:
         raise ValueError(
-            "workers.aggregated.scheduler.overlap_first_token requires host_loop=false and scheduler_select_time_ms=0"
+            "workers.aggregated.scheduler.overlap_output_release requires host_loop=false and "
+            "scheduler_select_time_ms=0"
         )
     if worker.parallelism.attention_data != 1:
-        raise ValueError("workers.aggregated.scheduler.overlap_first_token requires attention_data=1")
+        raise ValueError("workers.aggregated.scheduler.overlap_output_release requires attention_data=1")
     # A prefill's blocking run_batch was measured only with MTP; SGLang's non-speculative overlap path launches a
     # prefill without waiting for it.
     if not engine.nextn:
-        raise ValueError("workers.aggregated.scheduler.overlap_first_token requires MTP speculative decoding (nextn)")
+        raise ValueError(
+            "workers.aggregated.scheduler.overlap_output_release requires MTP speculative decoding (nextn)"
+        )
 
 
 def _validate_prediction_launch(engine: EnginePredictionConfig) -> None:
