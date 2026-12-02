@@ -401,19 +401,19 @@ const DRAFT_QSA_ATTENTION_UNMEASURED: [(DraftQsaCell, &str); 1] = [(
     "unmeasured: GB300 TP1 + B300 TP>1 delta (none measurable)",
 )];
 
-/// The framework kernels and idle time of one replay of an MTP draft CUDA graph
-/// that no module op covers: the draft extend's (capture of its QSA top-k rows
-/// for the draft decodes, logits row gathers and softcap, copies) or one replay
-/// of the draft decode graph, which runs all `nextn - 1` draft decodes (their
-/// selection lookup on the side stream, top-1 sampling, copies). An
-/// nsys-measured per-SKU op constant: for SGLang 0.5.23 at `nextn` 3 it prices
-/// the graph's framework time and its idle gaps; otherwise it falls back to
-/// `fallback_kernels` at the system's memory-op constant.
+/// The framework kernels and idle time of one replay of an MTP CUDA graph that no
+/// module op covers: the draft extend's (capture of its QSA top-k rows for the
+/// draft decodes, logits row gathers and softcap, copies), one replay of the draft
+/// decode graph, which runs all `nextn - 1` draft decodes (their selection lookup
+/// on the side stream, top-1 sampling, copies), or one replay of the target-verify
+/// graph (graph `verify`). An nsys-measured per-SKU op constant: for SGLang 0.5.23
+/// at `nextn` 3 it prices the graph's framework time and its idle gaps; otherwise
+/// it falls back to `fallback_kernels` at the system's memory-op constant.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Qwen38MtpGraphOp {
     pub name: String,
-    /// `draft_extend` or `draft_decode`.
+    /// `draft_extend`, `draft_decode` or `verify`.
     pub graph: String,
     pub tp_size: u32,
     pub nextn: u32,
@@ -459,11 +459,42 @@ const MTP_GRAPH_UNMEASURED: [(MtpGraphCell, &str); 1] = [(
     "unmeasured: GB300 TP1 + B300 TP>1 delta",
 )];
 
+/// `(system, tp_size, us)`: per replay of the MTP target-verify CUDA graph, the
+/// exclusive time of the framework kernels no module op covers (nsys family
+/// `other`) plus the idle time inside the graph window, minus the model's own ops of
+/// that family in the verify forward (embedding, norms, about 150 us), as the
+/// pass-weighted median over the seed-42 AgentX nsys passes of SGLang v0.5.23
+/// serving; an nsys-measured per-SKU op constant, same method as [`MTP_GRAPH_US`]
+/// (MoE-block kernels belong to the MoE op and are left out). Nearly flat in batch
+/// within each cell: B200 TP1 277-291 us at rows 3-6 but 407-430 at rows 7-9 (those
+/// passes all come from a quiesced capture; open), B200 TP2/EP1 283-297 (rows 2-4),
+/// GB300 TP1 rows 2, B300 TP1 454-467 (rows 9-12), B300 TP4/EP4 rows 1, H200 TP2/EP2
+/// 922-936 (rows 7-14), H200 TP4/EP4 985-1010 (rows 7-10). Jobs as for
+/// [`DRAFT_QSA_ATTENTION_US`].
+const VERIFY_GRAPH_US: [(&str, u32, f64); 7] = [
+    ("b200_sxm", 1, 291.3),
+    ("b200_sxm", 2, 290.3),
+    ("b300_sxm", 1, 453.8),
+    ("b300_sxm", 4, 258.9),
+    ("gb300", 1, 267.1),
+    ("h200_sxm", 2, 926.9),
+    ("h200_sxm", 4, 1008.2),
+];
+
+/// Verify-graph cells without a capture. GB300 TP4/EP4 takes the GB300 TP1 cell: the
+/// B300 TP1-to-TP4 difference cannot be used, because its two cells were measured at
+/// different batch sizes (rows 9-12 against rows 1).
+const VERIFY_GRAPH_UNMEASURED: [((&str, u32, f64), &str); 1] =
+    [(("gb300", 4, 267.1), "unmeasured: GB300 TP1")];
+
 impl Qwen38MtpGraphOp {
     pub fn validate(&self) -> Result<(), AicError> {
-        if !matches!(self.graph.as_str(), "draft_extend" | "draft_decode") {
+        if !matches!(
+            self.graph.as_str(),
+            "draft_extend" | "draft_decode" | "verify"
+        ) {
             return Err(config_error(format!(
-                "MTP graph {:?} is neither draft_extend nor draft_decode",
+                "MTP graph {:?} is not draft_extend, draft_decode or verify",
                 self.graph
             )));
         }
@@ -474,6 +505,13 @@ impl Qwen38MtpGraphOp {
     fn measured_us(&self, db: &PerfDatabase) -> Option<f64> {
         if db.backend != "sglang" || db.version != "0.5.23" || self.nextn != 3 {
             return None;
+        }
+        if self.graph == "verify" {
+            return VERIFY_GRAPH_US
+                .iter()
+                .chain(VERIFY_GRAPH_UNMEASURED.iter().map(|(cell, _)| cell))
+                .find(|(system, tp, _)| *system == db.system && *tp == self.tp_size)
+                .map(|&(_, _, us)| us);
         }
         MTP_GRAPH_US
             .iter()
@@ -1134,7 +1172,12 @@ pub(crate) mod tests {
                 .latency_ms,
             0.0
         );
-        assert!(mtp_graph("verify", 1, 3).query(&db).is_err());
+        // The target-verify graph: measured cell, or nothing where unmeasured.
+        assert!((us(mtp_graph("verify", 1, 3)) - 291.3).abs() < 1e-9);
+        let mut verify_tp4 = mtp_graph("verify", 4, 3);
+        verify_tp4.fallback_kernels = 0;
+        assert_eq!(verify_tp4.query(&db).unwrap().latency_ms, 0.0);
+        assert!(mtp_graph("prefill", 1, 3).query(&db).is_err());
     }
 
     #[test]
@@ -1160,6 +1203,15 @@ pub(crate) mod tests {
             derived("gb300", 4),
             (g1.0 + b4.0 - b1.0, g1.1 + b4.1 - b1.1)
         ));
+        let verify = |tp: u32| {
+            VERIFY_GRAPH_US
+                .iter()
+                .chain(VERIFY_GRAPH_UNMEASURED.iter().map(|(c, _)| c))
+                .find(|c| c.0 == "gb300" && c.1 == tp)
+                .unwrap()
+                .2
+        };
+        assert_eq!(verify(4), verify(1));
         let gb300_tp1 = DRAFT_QSA_ATTENTION_US
             .iter()
             .find(|c| c.0 == "gb300" && c.1 == 1)

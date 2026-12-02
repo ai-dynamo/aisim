@@ -460,7 +460,7 @@ class Qwen38FlashModel(Qwen35Model):
 
     @staticmethod
     def _mtp_graph(name: str, graph: str, tp: int, nextn: int, fallback_kernels: int):
-        """One replay of an MTP draft graph's framework kernels and idle gaps."""
+        """One replay of an MTP draft or target-verify graph's framework kernels and idle gaps."""
         return _native(
             "Qwen38MtpGraph", name=name, graph=graph, tp_size=tp, nextn=nextn, fallback_kernels=fallback_kernels
         )
@@ -494,6 +494,10 @@ class Qwen38FlashModel(Qwen35Model):
         super()._build_generation_ops()
         self.generation_ops = self._qwen38_ops("generation", self.generation_ops)
         if self._nextn:
+            # The target-verify CUDA graph's framework kernels and idle gaps, once per
+            # verify forward (nsys-measured per SKU and TP; no fallback kernels).
+            tp = self.config.tp_size
+            self.generation_ops.append(self._mtp_graph("generation_verify_graph", "verify", tp, int(self._nextn), 0))
             self.generation_ops.extend(self._mtp_generation_ops())
 
     # ------------------------------------------------------------------
