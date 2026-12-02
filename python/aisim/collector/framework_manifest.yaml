@@ -78,12 +78,26 @@ frameworks:
     # their version key; re-collect them from main at c540ff90a. Moving the
     # lane to 0.5.21 needs the GLM attention runner, KDA, mHC and GEMM ports,
     # then a re-collection.
-    # Qwen3.8-Flash-Next (Qwen4ExpForConditionalGeneration) has no model pin:
-    # its QSA route shares the `msa` module with MiniMax-M3, whose family pin is
-    # 0.5.23, and one release per collector file means the Qwen run moves with
-    # the family (pin-consolidation rule). The accepted C3.3/C3.4 tables were
-    # collected on 0.5.21 and stay under that version key.
-    models: {}
+    models:
+      # Qwen3.8-Flash-Next (Qwen4ExpForConditionalGeneration) deliberately has
+      # no entry here: its QSA route shares the `msa` module with MiniMax-M3,
+      # whose family pin is 0.5.23, and one release per collector file means the
+      # Qwen run moves with the family (pin-consolidation rule). The accepted
+      # C3.3/C3.4 tables were collected on 0.5.21 and stay under that version key.
+      # Official cookbook day-zero image. Package METADATA and the image's
+      # .k31-source-commit marker attest the exact runtime below. The model's
+      # initial plan activates only the two native K31 DSA operations.
+      "moonshotai/Kimi-K3.1-Pro":
+        version: "0.0.0.dev1+g41208373c.d20261104"
+        # Audited package METADATA differs between the two platform children;
+        # both have the same source marker and native DSA source-file hashes.
+        # These are exact build identities, not interchangeable version ranges.
+        platform_versions:
+          x86_64: "0.0.0.dev1+g41208373c.d20261104"
+          aarch64: "0.0.0.dev1+ge79de62d2.d20261104"
+        source_commit: "afcd7d6b487a9cbe73e25941971b4cc107e6f9ae"
+        images:
+          default: "lmsysorg/sglang:dev-kimi-k31-pro@sha256:67fc77d1cbe67de27ca54d874c82757a4844743fea899ea7d0df547e30c2c391"
   trtllm:
     source_repo: "https://github.com/NVIDIA/TensorRT-LLM.git"
     # H20/sm90 upgrade audit (benchmarks/evidence/collector/op-probe-2026-10/findings.yaml
@@ -153,6 +167,14 @@ frameworks:
       sparse_attention: *vllm_0320_runtime
       msa: *vllm_0320_runtime
       mhc: *vllm_0320_runtime
+    # kda family pin RETIRED: the family ran on the
+    # kimi-k3 preview image (0.1.dev19262) while the consumer's fused-decode
+    # pricing did not match 0.27's packed-decode serving path.
+    # On 0.30.0 the opharness framework-mode probe of Kimi-K3 runs the fused
+    # decode kernel (kda_decode_fusion_many_heads_kernel) and FlashKDA prefill
+    # (opharness findings vllm_0300_upgrade_2026_09_27), and the kda collector
+    # follows 0.30's is_flashkda_supported contract — so kda resolves to the
+    # default 0.30.0 like every other vllm op.
       # mla / mla_bmm family pins (0.27.0) were folded into the 0.29.0
       # default per the pin-consolidation rule: pins BELOW the
       # target version upgrade with it; the kda preview pin (an odd dev-build

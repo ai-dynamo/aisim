@@ -297,10 +297,11 @@ it through `__getnewargs_ex__`, and the Qwen4-Exp model builder passes
 
 Because that field sits between `scale_factor` and `num_heads` on the positional
 bincode wire, `ENGINE_SPEC_SCHEMA_VERSION` moved 29 → 30 in the original
-campaign branch, which landed as 30 → 31 on this tree (AFD already owned 30);
-the changelog is in both `crates/core/src/perfmodel/config.rs` and
-`aisim_core/sdk/engine.py`. The serde default covers JSON only: a schema-30
-bincode payload is rejected instead of being misparsed.
+campaign branch, landed as 30 → 31 on this tree (AFD already owned 30), and is
+31 → 32 after `main` took 31 for Kimi K3.1's DSA layout; the changelog is in both
+`crates/core/src/perfmodel/config.rs` and `aisim_core/sdk/engine.py`. The serde
+default covers JSON only: a schema-31 bincode payload is rejected instead of
+being misparsed.
 
 ## Consumer queries
 
