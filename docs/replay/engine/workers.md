@@ -62,6 +62,7 @@ engine:
 | `workers.<role>.scheduler.min_free_slots_delay` | Unset | predict only | SGLang only (`--min-free-slots-delay`). Non-negative integer: while requests run and no prefill chunk is in flight, admit no new request until this many running-request slots are free. Capped at `max_sequences`; `0` or `1` disables it. Rejected on a disaggregated `decode` worker and on AFD workers. See [SGLang prefill admission controls](#sglang-prefill-admission-controls). |
 | `workers.<role>.scheduler.prefill_max_requests` | Unset (no limit) | predict only | SGLang only (`--prefill-max-requests`). Positive integer: the most requests in one prefill batch, a continuing chunk included. Rejected on a disaggregated `decode` worker and on AFD workers. See [SGLang prefill admission controls](#sglang-prefill-admission-controls). |
 | `workers.<role>.scheduler.prefill_delayer` | Unset (off) | predict only | SGLang only (`--enable-prefill-delayer`), with `attention_data: 1`. `{max_delay_passes, queue_min_ratio, max_delay_ms}`, defaulting to SGLang's `30`, unset and unset (5000 ms): hold a pass's new admissions while slots or the waiting queue are short. Rejected on a disaggregated `decode` worker and on AFD workers. See [SGLang prefill admission controls](#sglang-prefill-admission-controls). |
+| `workers.<role>.scheduler.schedule_policy` | Unset (`fcfs`, SGLang's default) | predict only | SGLang only (`--schedule-policy`). `fcfs` or `shortest_prefill_first`; requires `kv_cache.prefix_caching` and is rejected on a disaggregated `decode` worker and on AFD workers. See [SGLang shortest-prefill-first](#sglang-shortest-prefill-first). |
 | `workers.aggregated.scheduler.overlap_output_release` | Unset | predict only | SGLang only, on aggregated workers with MTP (`nextn` above 0), `host_loop: false`, `scheduler_select_time_ms: 0` and `attention_data: 1`, and `--stack engine`. MTP is required because a prefill's blocking `run_batch` was measured only with it. `{result_processing_ms, decode_result_processing_ms, disable_consecutive_prefill_overlap}`: each pass's outputs, first tokens included, leave when SGLang's overlap loop processes its result, after the next batch has run, and a finished request keeps its slot and KV until the next batch is formed. Unset releases them at their pass end. The processing times are measured on the deployment: `result_processing_ms` defaults to `0` and `decode_result_processing_ms` to `result_processing_ms`; `disable_consecutive_prefill_overlap` defaults to `false`, as in SGLang. See [SGLang overlap-loop output release](#sglang-overlap-output-release). |
 | `workers.decode.scheduler.load_balance_method` | `round_robin` | predict only | SGLang PD decode only (`--load-balance-method`). `total_tokens` places a request on the attention-DP rank with the smallest scheduler token budget; `round_robin` takes ranks in turn. |
 | `workers.<role>.scheduler.async_scheduling` | On except with ngram drafts or MTP + G2 without a recurrent state cache | predict only | vLLM only. Boolean. Both exceptions require synchronous scheduling. See [vLLM async scheduling](#vllm-async-scheduling). |
@@ -822,6 +823,61 @@ and
 [`schedule_policy.py:1398-1454`](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/managers/schedule_policy.py#L1398-L1454),
 and the defaults in
 [`schedule.py:232-285`](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/arg_groups/fields/schedule.py#L232-L285).
+
+<a id="sglang-shortest-prefill-first"></a>
+
+### SGLang shortest-prefill-first
+
+`schedule_policy: shortest_prefill_first` mirrors SGLang's
+`--schedule-policy shortest-prefill-first`. Unset or `fcfs` serves the waiting
+queue first come, first served, SGLang's default. Aggregated and prefill workers
+accept it with `kv_cache.prefix_caching` (SGLang refuses the policy without a
+radix cache); `workers.decode` in disaggregated mode and AFD workers reject it.
+
+```yaml
+engine:
+  backend: sglang
+  workers:
+    aggregated:
+      scheduler: {schedule_policy: shortest_prefill_first}
+```
+
+Before each admission, replay sorts the waiting queue by three keys, in order:
+
+1. A request whose first 32 tokens repeat another waiting request's, while it
+   has at most 32 tokens cached, goes after all others, as for LPM.
+2. Fewer uncached prefill tokens go first: the prompt and any tokens already
+   generated (a retracted request) minus the radix-cache match, device and
+   host, at least one.
+3. The earlier first entry into the waiting queue goes first. A retracted
+   request keeps its original entry.
+
+There is no aging: under load, a request with a long uncached prompt waits
+behind every shorter one, so median TTFT falls and the tail rises compared with
+`fcfs`. Unlike LPM, the order does not fall back to arrival order on a long
+queue.
+
+While a prompt is prefilled in chunks, the policy also changes the chunk:
+
+- **Room for shorter requests.** The continuing chunk leaves room in the
+  pass's chunk budget (`chunked_prefill_size`) for the shortest waiting
+  requests whose uncached tokens are fewer than the chunk's remainder. It
+  reserves their page-rounded tokens in queue order, stops at the first that
+  does not fit beside at least one page of the chunk, and runs the chunk in
+  the rest of the budget. The reservation ignores free request slots, as
+  SGLang does, so the chunk shrinks even when the short requests cannot be
+  admitted.
+- **One unfinished chunk.** While a chunk stays unfinished after the pass, a
+  request that would itself need chunking ends the pass's admissions.
+
+Behavior follows SGLang v0.5.23
+[`schedule_policy.py`](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/managers/schedule_policy.py):
+the sort at
+[`:398-416`](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/managers/schedule_policy.py#L398-L416),
+the chunk cap at
+[`:418-438`](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/managers/schedule_policy.py#L418-L438)
+and the single-chunk rule at
+[`:1646-1652`](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/managers/schedule_policy.py#L1646-L1652).
 
 <a id="sglang-overlap-output-release"></a>
 <a id="sglang-overlap-first-token"></a>

@@ -30,6 +30,7 @@ pub enum SchedulePolicy {
     #[default]
     Fifo,
     Lpm,
+    ShortestPrefillFirst,
 }
 
 pub(super) struct SglangConfig {
@@ -125,6 +126,7 @@ impl SglangConfig {
         };
         let schedule_policy = match policy_str {
             Some("lpm") => SchedulePolicy::Lpm,
+            Some("shortest-prefill-first") => SchedulePolicy::ShortestPrefillFirst,
             Some("fifo") | Some("fcfs") | None => SchedulePolicy::Fifo,
             Some(other) => {
                 tracing::warn!(

@@ -88,3 +88,8 @@ first tokens included, until its overlap loop would process the pass's result,
 after the next batch has run. The rank releases them through the same
 `take_due_emissions` path as vLLM `launch`; unset keeps them at the pass end.
 See [SGLang overlap-loop output release](../../docs/replay/engine/workers.md#sglang-overlap-output-release).
+`SglangConfig::schedule_policy` `shortest_prefill_first` models SGLang's
+`--schedule-policy shortest-prefill-first`: the waiting queue is sorted every
+pass by uncached prefill tokens and a continuing chunk is capped to leave room
+for shorter requests; the default `fifo` keeps arrival order. See
+[SGLang shortest-prefill-first](../../docs/replay/engine/workers.md#sglang-shortest-prefill-first).

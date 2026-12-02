@@ -585,6 +585,50 @@ def test_sglang_min_free_slots_delay_reaches_native_scheduler(tmp_path, min_free
     assert report.metrics["completed_requests"] == 3
 
 
+@pytest.mark.parametrize("policy", [None, "fcfs", "shortest_prefill_first"])
+def test_sglang_shortest_prefill_first_reaches_native_scheduler(tmp_path, policy) -> None:
+    trace = tmp_path / "schedule-policy.jsonl"
+    trace.write_text(
+        "\n".join(
+            json.dumps(row)
+            for row in [
+                {"request_id": "running", "timestamp": 0, "input_length": 8, "output_length": 10, "hash_ids": [1]},
+                {
+                    "request_id": "long",
+                    "timestamp": 0.4,
+                    "input_length": 64,
+                    "output_length": 2,
+                    "hash_ids": list(range(10, 18)),
+                },
+                {"request_id": "short", "timestamp": 0.6, "input_length": 8, "output_length": 2, "hash_ids": [20]},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    engine = _engine()
+    engine["backend"] = "sglang"
+    engine["workers"]["aggregated"]["scheduler"] = {"max_sequences": 1}
+    if policy is not None:
+        engine["workers"]["aggregated"]["scheduler"]["schedule_policy"] = policy
+    report = _run(
+        {
+            "engine": engine,
+            "traffic": {
+                "source": {"type": "trace", "paths": [str(trace)], "format": "mooncake", "block_size": 8},
+                "load": {"type": "trace_timestamps"},
+            },
+        }
+    )
+    rows = sorted(report.metadata["native_report"]["per_request"], key=lambda row: row["arrival_time_ms"])
+    long, short = rows[1], rows[2]
+
+    # One slot: the first request runs until 10 ms while the other two wait. Arrival order
+    # admits the long prompt next; shortest-prefill-first admits the 8 uncached tokens first.
+    assert (long["arrival_time_ms"], short["arrival_time_ms"]) == (pytest.approx(0.4), pytest.approx(0.6))
+    assert (short["first_admit_ms"] < long["first_admit_ms"]) == (policy == "shortest_prefill_first")
+    assert report.metrics["completed_requests"] == 3
+
+
 @pytest.mark.parametrize("interval", [None, 1, 10], ids=["default", "every_iteration", "ten"])
 def test_sglang_scheduler_recv_interval_reaches_native_scheduler(tmp_path, interval) -> None:
     trace = tmp_path / "recv-interval.jsonl"
