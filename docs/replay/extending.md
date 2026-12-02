@@ -96,8 +96,10 @@ in the internal-work hooks below.
 The remaining methods have defaults. A scheduler that models transfers reports
 their end through `next_internal_deadline_ms` and advances them in
 `process_internal_work`. The replay asks every rank with a custom scheduler for
-that deadline at each timestamp, whether or not the scheduler ever has one. One that takes part in P/D implements
-`apply_handoff_command`; the default rejects the commands.
+that deadline at each timestamp, whether or not the scheduler ever has one.
+P/D handoff commands reach `apply_handoff_command`, whose default rejects
+them. Only aggregated replay has been run with a supplied scheduler so far;
+P/D with one is not yet verified.
 [`scheduler_interface.rs`](../../crates/core/tests/scheduler_interface.rs) holds
 a complete FIFO example.
 
