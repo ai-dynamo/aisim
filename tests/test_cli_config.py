@@ -633,6 +633,26 @@ def test_prediction_sglang_mamba_cache_round_trips_to_the_native_rank() -> None:
     assert "mamba_cache" not in prediction_to_replay_spec(absent).backend_deployment.agg_engine_args["sglang"]
 
 
+def test_documented_sglang_mamba_cache_example_validates_and_lowers(monkeypatch) -> None:
+    text = (Path(__file__).resolve().parents[1] / "docs/replay/engine/kv-cache.md").read_text(encoding="utf-8")
+    section = text.split("### SGLang hybrid prefix states", 1)[1]
+    example = yaml.safe_load(section.split("```yaml\n", 1)[1].split("```", 1)[0])
+    engine = {**_engine(), **example["engine"]}
+    worker = engine["workers"]["aggregated"]
+    worker["timing"] = {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0}
+    worker["kv_cache"]["capacity"] = {"type": "fixed", "blocks": 64}
+    prediction = CorePredictionConfig.model_validate({"engine": engine})
+    # Validate lowering without downloading the example's model metadata.
+    monkeypatch.setattr("aisim.compiler.estimate_kv_bytes_per_token", lambda *_args, **_kwargs: 256)
+    sglang = prediction_to_replay_spec(prediction).backend_deployment.agg_engine_args["sglang"]
+    assert sglang["mamba_cache"] == {
+        "prefill_checkpoint_interval": 64,
+        "decode_checkpoint_interval": 256,
+        **example["engine"]["workers"]["aggregated"]["kv_cache"]["mamba_cache"],
+    }
+    assert sglang["hicache"]["write_policy"] == "write_back"
+
+
 @pytest.mark.parametrize(
     "update, message",
     [

@@ -558,7 +558,7 @@ impl SglangConfig {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SglangMambaStrategy {
-    /// A running request holds a working slot and two tracking slots.
+    /// A running request holds a working slot and two tracking slots (overlap scheduling on).
     #[default]
     ExtraBuffer,
     /// A running request holds a working slot and one tracking slot, and takes a second one
@@ -611,7 +611,9 @@ const fn default_mamba_decode_interval() -> usize {
 
 impl SglangMambaCacheConfig {
     /// Slots a running request holds: its working state and its tracking states
-    /// (SGLang `get_mamba_tracking_slots` with overlap scheduling).
+    /// (SGLang `get_mamba_tracking_slots`). `extra_buffer` counts two tracking slots, which
+    /// assumes overlap scheduling, SGLang's default: the configuration cannot tell that a
+    /// deployment ran `--disable-overlap-schedule`, which holds one.
     pub fn active_request_states(&self) -> usize {
         match self.strategy {
             SglangMambaStrategy::ExtraBuffer => 3,

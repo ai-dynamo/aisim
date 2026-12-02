@@ -1337,6 +1337,10 @@ impl RadixCache {
             // rerank its next tail after each Belady eviction instead of discarding the edge.
             let eviction_pages = if self.belady.is_some() {
                 1
+            } else if self.mamba.is_some() {
+                // A hybrid leaf's state is valid only at its end, so it goes whole, as SGLang
+                // evicts leaves (`_delete_unbacked_device_leaf`).
+                victim_pages
             } else {
                 remaining.div_ceil(self.page_size).min(victim_pages)
             };
@@ -1455,11 +1459,15 @@ mod tests {
         assert_ne!(tail, endpoint);
         cache.mark_mamba_checkpoint(tail);
         assert_eq!(cache.mamba_checkpoint_count(), 3);
-        cache.evict(1); // Partial eviction clears token 10's checkpoint.
+        // A hybrid leaf is evicted whole, never truncated: one token frees the two-token tail.
+        assert_eq!(cache.evict(1).0, 2);
         assert_eq!(cache.mamba_checkpoint_count(), 2);
-        cache.evict(1); // Removing the unmarked remainder must not decrement again.
-        assert_eq!(cache.mamba_checkpoint_count(), 2);
-        cache.evict(4); // Removing the marked token-8 endpoint leaves token 4.
+        assert_eq!(
+            cache.mamba_prefix_match(&cache.page_hashes(&extended)),
+            (8, 8)
+        );
+        // Removing the marked token-8 endpoint leaves token 4.
+        assert_eq!(cache.evict(1).0, 4);
         assert_eq!(cache.mamba_checkpoint_count(), 1);
         assert_eq!(
             cache.mamba_prefix_match(&cache.page_hashes(&tokens)),
