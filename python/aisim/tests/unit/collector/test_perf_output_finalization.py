@@ -909,7 +909,10 @@ def test_qwen38_merge_backfills_the_query_tokens_of_rows_written_before_the_colu
         _QWEN38_UNTYPED + "k,qsa,context,1,4096,1024,1.0\nk,qsa,generation,8,0,4096,2.0\nk,ple,generation,8,0,1,3.0\n"
     )
     [parquet] = finalize_perf_files([perf])
-    perf.write_text(_QWEN38_TYPED + "k,qsa,generation,8,0,4096,1,20.0\nv,qsa,verify,8,16380,16384,4,30.0\n")
+    # Verify rows carry their indexer and top-k sub-times.
+    perf.write_text(
+        _QWEN38_SUB_TIMED + "k,qsa,generation,8,0,4096,1,20.0,,\nv,qsa,verify,8,16380,16384,4,30.0,9.0,4.0\n"
+    )
     finalize_perf_files([perf])
 
     assert _qwen38_rows(parquet) == {
@@ -922,7 +925,7 @@ def test_qwen38_merge_backfills_the_query_tokens_of_rows_written_before_the_colu
 
 def test_qwen38_merge_backfills_untyped_new_rows_into_a_typed_table(tmp_path):
     perf = tmp_path / "qwen38_module_perf.txt"
-    perf.write_text(_QWEN38_TYPED + "v,qsa,verify,8,16380,16384,4,1.0\n")
+    perf.write_text(_QWEN38_SUB_TIMED + "v,qsa,verify,8,16380,16384,4,1.0,0.3,0.1\n")
     [parquet] = finalize_perf_files([perf])
     perf.write_text(_QWEN38_UNTYPED + "k,qsa,context,1,0,512,2.0\n")
     finalize_perf_files([perf])
@@ -957,20 +960,26 @@ def _qwen38_sub_times(parquet):
     return rows
 
 
+def _qwen38_table_before_sub_times(parquet, rows):
+    """A qwen38_module_perf parquet as tables were written before the sub-time columns:
+    rows are (kernel_source, component, phase, batch_size, prefix, x, seq_len, latency)."""
+    names = _QWEN38_TYPED.strip().split(",")
+    pq.write_table(pa.table({name: [row[i] for row in rows] for i, name in enumerate(names)}), parquet)
+
+
 def test_qwen38_merge_gives_rows_written_before_the_sub_times_null_ones(tmp_path):
     """A table from before the QSA verify sub-times keeps every row, its rows reading no
     sub-time (null, not 0.0); a new row replaces only the old row of its own key."""
     perf = tmp_path / "qwen38_module_perf.txt"
-    perf.write_text(
-        _QWEN38_TYPED
-        + "k,qsa,context,1,4096,1024,1024,1.0\nk,qsa,generation,8,0,4096,1,2.0\nv,qsa,verify,8,16380,16384,4,3.0\n"
+    parquet = tmp_path / "qwen38_module_perf.parquet"
+    _qwen38_table_before_sub_times(
+        parquet, [("k", "qsa", "context", 1, 4096, 1024, 1024, 1.0), ("k", "qsa", "generation", 8, 0, 4096, 1, 2.0)]
     )
-    [parquet] = finalize_perf_files([perf])
     perf.write_text(
         _QWEN38_SUB_TIMED + "k,qsa,generation,8,0,4096,1,20.0,,\n"
         "v,qsa,verify,8,16380,16384,4,30.0,9.0,4.0\nv,qsa,verify,10,16380,16384,4,40.0,12.0,5.0\n"
     )
-    finalize_perf_files([perf])
+    assert finalize_perf_files([perf]) == [parquet]
 
     assert _qwen38_sub_times(parquet) == {
         ("qsa", "context", 1, 1024): (1.0, None, None),
@@ -978,6 +987,31 @@ def test_qwen38_merge_gives_rows_written_before_the_sub_times_null_ones(tmp_path
         ("qsa", "verify", 8, 16384): (30.0, 9.0, 4.0),
         ("qsa", "verify", 10, 16384): (40.0, 12.0, 5.0),
     }
+
+
+@pytest.mark.parametrize("missing", ["indexer", "topk", "both"])
+def test_qwen38_finalization_refuses_a_verify_row_without_its_sub_times(tmp_path, missing):
+    """A QSA verify row carries both sub-times; one without them is malformed in a staging
+    file, and in a table written before the columns (which held only smoke rows)."""
+    indexer, topk = {"indexer": ("", "4.0"), "topk": ("9.0", ""), "both": ("", "")}[missing]
+    perf = tmp_path / "qwen38_module_perf.txt"
+    perf.write_text(
+        _QWEN38_SUB_TIMED + f"k,qsa,generation,8,0,4096,1,2.0,,\nv,qsa,verify,8,16380,16384,4,30.0,{indexer},{topk}\n"
+    )
+    name = "indexer_latency" if missing != "topk" else "topk_latency"
+    with pytest.raises(ValueError, match=f"1 verify row\\(s\\) without {name}"):
+        finalize_perf_files([perf])
+    assert not (tmp_path / "qwen38_module_perf.parquet").exists()
+
+
+def test_qwen38_merge_refuses_an_old_verify_row_without_sub_times(tmp_path):
+    parquet = tmp_path / "qwen38_module_perf.parquet"
+    _qwen38_table_before_sub_times(parquet, [("v", "qsa", "verify", 10, 16380, 16384, 4, 3.0)])
+    perf = tmp_path / "qwen38_module_perf.txt"
+    perf.write_text(_QWEN38_SUB_TIMED + "v,qsa,verify,8,16380,16384,4,30.0,9.0,4.0\n")
+    with pytest.raises(ValueError, match="1 verify row\\(s\\) without indexer_latency"):
+        finalize_perf_files([perf])
+    assert pq.read_table(parquet).column_names == _QWEN38_TYPED.strip().split(",")
 
 
 def test_qwen38_sub_times_are_measurements_not_identity(tmp_path):

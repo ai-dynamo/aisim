@@ -3492,13 +3492,25 @@ def _qwen38_sub_time_columns(table, *, pa):
     """Give a qwen38_module_perf table both sub-time columns as float64, null where no sub-time
     was measured: a table written before the columns gets them all null, and a staging file
     whose rows all left them empty (which pyarrow.csv infers as the null type) gets the type a
-    measured column has. Nulls stay nulls: unlike power, a sub-time has no 0.0 sentinel."""
+    measured column has. Nulls stay nulls: unlike power, a sub-time has no 0.0 sentinel.
+
+    A QSA verify row always carries both sub-times (the collector refuses one without them),
+    so a verify row with a null sub-time is malformed and fails loudly, as an untyped verify
+    row does in _backfill_qwen38_query_tokens."""
+    phases = table.column("phase").to_pylist() if "phase" in table.column_names else [None] * table.num_rows
     for name in _QWEN38_SUB_TIME_COLUMNS:
         if name not in table.column_names:
             table = table.append_column(name, pa.nulls(table.num_rows, type=pa.float64()))
-            continue
-        index = table.schema.get_field_index(name)
-        table = table.set_column(index, name, table.column(index).cast(pa.float64()))
+        else:
+            index = table.schema.get_field_index(name)
+            table = table.set_column(index, name, table.column(index).cast(pa.float64()))
+        values = table.column(name).to_pylist()
+        missing = sum(1 for phase, value in zip(phases, values, strict=True) if phase == "verify" and value is None)
+        if missing:
+            raise ValueError(
+                f"qwen38_module_perf has {missing} verify row(s) without {name}: a QSA verify row carries "
+                "its indexer and top-k sub-times"
+            )
     return table
 
 
