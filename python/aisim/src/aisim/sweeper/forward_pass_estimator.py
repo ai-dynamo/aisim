@@ -206,7 +206,14 @@ class ForwardPassEstimatorResolver:
             fields.update(snapshot.saved_spellings(fields))
         return ForwardPassPerfModelConfig(**fields)
 
-    def _resolve(self, request: ForwardPassPerfModelConfig, role: str) -> ForwardPassEstimatorSpec:
+    def _resolve(
+        self,
+        request: ForwardPassPerfModelConfig,
+        role: str,
+        *,
+        warm_decode: bool = False,
+        max_model_len: int | None = None,
+    ) -> ForwardPassEstimatorSpec:
         # Bind an external file before caching so identical relative spellings
         # from different working directories cannot reuse another pair.
         interpolation = request.estimator_config.get("fpm_interpolation", {})
@@ -222,12 +229,20 @@ class ForwardPassEstimatorResolver:
                 from aisim_core.sdk.fpm_profile import _require_forward_pass_profile_memory
 
                 _require_forward_pass_profile_memory(request_payload)
-            cache_key = json.dumps(request_payload, sort_keys=True)
+            cache_key = json.dumps((request_payload, warm_decode, max_model_len), sort_keys=True)
             cached = self._resolved.get(cache_key)
             if cached is not None:
                 return deepcopy(cached)
             model = RustForwardPassPerfModel.best_available(request)
             diagnostics = model.diagnostics()
+            if (
+                warm_decode
+                and request_payload.get("fpm_profile") is not None
+                and diagnostics.get("readiness") == "ready"
+            ):
+                model.validate_warm_decode_timing(
+                    max_model_len=max_model_len or request_payload["fpm_profile"]["context_length"]
+                )
         except Exception as exc:
             raise ForwardPassEstimatorResolutionError(
                 "Core cannot construct the exact forward-pass estimator for "
@@ -301,7 +316,14 @@ class ForwardPassEstimatorResolver:
             role for role in roles if ("aggregated" if role == "agg" else role) not in sample.get("afd_roles", {})
         )
         resolved = {
-            role: self._resolve(self._request(sample, role), role)
+            role: self._resolve(
+                self._request(sample, role),
+                role,
+                warm_decode=role == "decode" and bool(sample.get("decode_enable_prefix_caching")),
+                max_model_len=sample.get("decode_context_length") or sample.get("context_length")
+                if role == "decode"
+                else None,
+            )
             for role in roles
             if sample.get(f"{role}_timing_model") is None
         }

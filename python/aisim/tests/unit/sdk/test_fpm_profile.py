@@ -922,9 +922,9 @@ def test_grouped_profile_memory_keeps_byte_budget_and_context_bound(grouped_prof
     assert result["total_kv_size_tokens"] is None
     assert result["kv_size_per_token_bytes"] is None
     assert result["tolerance_adjusted"]["total_kv_size_tokens"] is None
-    # Full: four pages * 32B; local: <=four aligned pages *16B;
-    # conv: <=six pages spanning retained history plus the 16-token chunk *8B.
-    assert result["request_peak_cache_bytes"] == 240
+    # Full: four pages * 32B. A window group counts vLLM's startup count with two batches of 16 tokens:
+    # local cdiv(min(31 + 32, 64), 16) + 1 = 5 pages * 16B; conv cdiv(min(3 + 32, 64), 4) + 1 = 10 pages * 8B.
+    assert result["request_peak_cache_bytes"] == 288
     assert result["cache_groups"] == grouped_profile["deployments"][0]["resources"]["cache_groups"]
     assert result["memory_breakdown"]["cuda_graph_reserved_bytes"] == 20
     with pytest.raises(ValueError, match="context_length"):
@@ -1299,11 +1299,11 @@ def test_runtime_linear_memory_uses_observation_and_canonical_budget(runtime_pro
 
 
 def test_runtime_grouped_memory_keeps_layout_and_transient_pages(grouped_profile, runtime_profile, profile_memory):
-    # Reuse the hand-derived 240-byte per-request grouped footprint above.
+    # Reuse the hand-derived 288-byte per-request grouped footprint above.
     runtime_profile["deployments"][0]["resources"]["max_num_tokens"] = 16
     result = profile_memory(max_num_tokens=16, context_length=64)
     assert result["total_kv_size_bytes"] == 600
-    assert result["request_peak_cache_bytes"] == 240
+    assert result["request_peak_cache_bytes"] == 288
     assert result["memory_breakdown"] is None
     assert result["total_kv_size_tokens"] is None
     assert result["cache_groups"] == grouped_profile["deployments"][0]["resources"]["cache_groups"]
@@ -1438,6 +1438,61 @@ def test_runtime_memory_records_the_vllm_version_of_its_evidence(runtime_profile
             load_fpm_profile(_with_evidence(runtime_profile, runtime_framework_version=text))
     with pytest.raises(ValidationError):
         load_fpm_profile(_with_evidence(runtime_profile, runtime_framework_version=33))
+
+
+def test_runtime_memory_model_dtype_is_optional_and_nonblank(runtime_profile):
+    from jsonschema import Draft202012Validator
+
+    from aisim import _runtime
+    from aisim_core.fpm_profile import FpmRuntimeMemoryProfile
+
+    assert "model_dtype" not in _saved_runtime_memory(runtime_profile)
+    schema = Draft202012Validator(FpmRuntimeMemoryProfile.model_json_schema())
+    raw_memory = _saved_runtime_memory(runtime_profile)
+    assert schema.is_valid(raw_memory)
+    for value in (None, " TORCH.BF16 ", "\u0085fp64\u202f", "double", "torch.bfloat16"):
+        assert schema.is_valid({**raw_memory, "model_dtype": value})
+    for value in ("auto", "unknown", "float7", "\x1cBF16\x1c"):
+        assert not schema.is_valid({**raw_memory, "model_dtype": value})
+    control = _with_evidence(runtime_profile, model_dtype="\x1cBF16\x1c")
+    with pytest.raises(ValueError, match="unsupported initialized model_dtype"):
+        load_fpm_profile(control)
+    with pytest.raises(ValueError, match="unsupported initialized model_dtype"):
+        _normalize(_request(control))
+    observed = _with_evidence(runtime_profile, model_dtype=" TORCH.BF16 ")
+    assert _saved_runtime_memory(observed)["model_dtype"] == " TORCH.BF16 "
+    for profile, expected in ((runtime_profile, None), (observed, " TORCH.BF16 ")):
+        normalized = _normalize(_request(profile))["fpm_profile"]
+        memory = normalized["deployments"][0]["resources"]["runtime_memory"]
+        assert ("model_dtype" in memory, memory.get("model_dtype")) == (expected is not None, expected)
+    for ambiguous in ("auto", "unknown", " TORCH.AUTO "):
+        raw = {"runtime_settings": {"model_config": {"dtype": ambiguous}}}
+        with pytest.raises(ValueError, match="concrete dtype"):
+            _runtime.observed_model_dtype(json.dumps(raw))
+        archived = {"cell_observations": [{"runtime_memory": {"model_dtype": ambiguous}}]}
+        with pytest.raises(ValueError, match="concrete dtype"):
+            _runtime.observed_model_dtype(json.dumps(archived))
+        profile = _with_evidence(runtime_profile, model_dtype=ambiguous)
+        with pytest.raises(ValueError, match="concrete dtype"):
+            load_fpm_profile(profile)
+        with pytest.raises(ValueError, match="concrete dtype"):
+            _normalize(_request(profile))
+
+    for config in ({"model_config": {}}, {"model_config": {"dtype": None}}):
+        assert _runtime.observed_model_dtype(json.dumps({"runtime_settings": config})) is None
+        worker = {"kind": "worker", "resolved_config": config}
+        assert _runtime.observed_model_dtype(json.dumps({"artifacts": [{"evidence": worker}]})) is None
+    for malformed in (False, 123, [], {}):
+        config = {"model_config": {"dtype": malformed}}
+        worker = {"kind": "worker", "resolved_config": config}
+        for raw in ({"runtime_settings": config}, {"artifacts": [{"evidence": worker}]}):
+            with pytest.raises(ValueError, match="model_dtype"):
+                _runtime.observed_model_dtype(json.dumps(raw))
+
+    for blank in ("", " ", "torch.", " TORCH. "):
+        with pytest.raises(ValidationError) as error:
+            load_fpm_profile(_with_evidence(runtime_profile, model_dtype=blank))
+        assert [item["loc"][-1] for item in error.value.errors()] == ["model_dtype"]
 
 
 @pytest.mark.parametrize(
@@ -1726,7 +1781,7 @@ def test_grouped_budget_canonical_identity_and_bounds(grouped_profile):
     }
     estimate = RustForwardPassPerfModel.estimate_cache_budget(config, budget)
     assert estimate["total_kv_size_bytes"] == 600
-    assert estimate["request_peak_cache_bytes"] == 192  # 4*32 + 3*16 + 2*8.
+    assert estimate["request_peak_cache_bytes"] == 216  # 4*32 + 4*16 + 3*8.
     config["system"] = "another_gpu"
     with pytest.raises(ValueError, match="matching FPM deployment"):
         RustForwardPassPerfModel.estimate_cache_budget(config, budget)
@@ -1777,6 +1832,7 @@ def test_profile_block_budget_preserves_resource_provenance(profile_dict, profil
         ({"max_num_tokens": True}, "positive integer"),
         ({"fmha_quant_mode": "bfloat16"}, "identity conflict"),
         ({"attention_backend": "different"}, "identity conflict"),
+        ({"moe_kernel_source": "pinned_source"}, "do not support moe_kernel_source"),
         # Prefill CP is a supported knob; a profile without that cell fails loud.
         ({"cp_size": 2}, "no matching FPM deployment profile"),
         ({"nextn": 1}, "nextn must be 0"),
@@ -2710,3 +2766,34 @@ def test_profile_rejects_unsupported_fpm_options_at_canonical_and_compile_bounda
             fpm_interpolation="direct",
             fpm_options=options,
         )
+
+
+@pytest.mark.parametrize("dcp", [1, 4])
+def test_linear_profile_memory_requires_recorded_dcp1(profile_memory, dcp):
+    if dcp == 1:
+        assert profile_memory(dcp_size=dcp)["total_kv_size_tokens"] == 60
+    else:
+        with pytest.raises(ValueError, match="FPM linear profile capacity is recorded at DCP1"):
+            profile_memory(dcp_size=dcp)
+
+
+@pytest.mark.parametrize("profile_backend", ["flashmla", "trtllm_mla"])
+@pytest.mark.parametrize("override", [None, "match", "conflict"])
+def test_profile_memory_wire_attention_identity(profile_dict, native_profile_config, profile_backend, override):
+    from aisim_core.sdk.fpm_profile import _quantization_from_engine_config
+
+    profile_dict["deployments"][0]["attention_backend"] = profile_backend
+    compile_config, _ = native_profile_config
+    wire = compile_config()
+    supplied = "trtllm_mla" if profile_backend == "flashmla" else "flashmla"
+    if override == "conflict":
+        wire["extra"]["attention_backend"] = supplied
+        with pytest.raises(ValueError, match="identity conflict: attention_backend"):
+            _quantization_from_engine_config(json.dumps(wire))
+    else:
+        if override is None:
+            wire["extra"].pop("attention_backend", None)
+        else:
+            assert wire["extra"]["attention_backend"] == profile_backend
+        modes = _quantization_from_engine_config(json.dumps(wire))
+        assert modes["kvcache_quant_mode"] == profile_dict["deployments"][0]["kv_cache_dtype"]

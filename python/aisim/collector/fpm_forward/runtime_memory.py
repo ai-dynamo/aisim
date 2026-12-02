@@ -11,6 +11,7 @@ import json
 import math
 import re
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -558,6 +559,36 @@ def _scheduler_copy(group: dict[str, Any]) -> dict[str, Any]:
     return expected
 
 
+def _recorded_token_state(value: object) -> bool:
+    if type(value) is int:
+        # JSON numbers in detached archives retain signed 64-bit or unsigned 64-bit integers.
+        return -(1 << 63) <= value < 1 << 64
+    if not isinstance(value, str):
+        return False
+    # The observer writes str(Fraction), never a decimal or an exponent. Check its grammar
+    # before conversion so the work is bounded by the digits actually present in the archive.
+    match = re.fullmatch(r"(0|-?[1-9][0-9]*)(?:/([1-9][0-9]*))?", value)
+    if match is None:
+        return False
+    numerator, denominator = match.groups()
+    if denominator is None:
+        return True
+    return numerator != "0" and denominator != "1" and math.gcd(int(Decimal(numerator)), int(Decimal(denominator))) == 1
+
+
+def _kernel_state_count(tokens: int | str, kernel: int) -> int:
+    """Read a validated token-state value using the vLLM 0.33 kernel-state rule."""
+    if type(tokens) is int:
+        return kernel // tokens if tokens > 0 else 1
+    if tokens == "0" or tokens.startswith("-"):
+        return 1
+    numerator, _, denominator = tokens.partition("/")
+    if not denominator:
+        # A longer canonical positive integer exceeds the kernel without a bigint conversion.
+        return 0 if len(numerator) > len(str(kernel)) else kernel // int(numerator)
+    return kernel * int(Decimal(denominator)) // int(Decimal(numerator))
+
+
 def _spec_classes(group: dict[str, Any], names: list[str], hybrid: bool) -> list[str]:
     """The spec class of every layer of a group: the inner classes of a uniform group, else its own.
 
@@ -578,7 +609,7 @@ def _spec_classes(group: dict[str, Any], names: list[str], hybrid: bool) -> list
             or (not uniform and item.get("spec_type") != spec)
             # Every attention spec has a token state, 1 by default, and a MambaSpec has -1 (kv_cache_interface.py:569,
             # :1104). Without one the abstract property raises (:250-252). The observer records a fraction as a string.
-            or (hybrid and item.get("tokens_per_state") is None)
+            or (hybrid and not _recorded_token_state(item.get("tokens_per_state")))
             # An MLAAttentionSpec always has a role (:737, the roles at :196-198).
             or (
                 hybrid

@@ -645,6 +645,84 @@ def test_fast_prerequisite_waits_with_a_bounded_timeout(status):
     assert now[0] == 20
 
 
+@pytest.mark.parametrize("status", ["queued", "in_progress", "completed"])
+def test_fast_prerequisite_waits_for_job_metadata_after_run_completion(status):
+    now = [0]
+    job_reads = []
+
+    def api(endpoint):
+        if "/jobs?" in endpoint:
+            assert "/attempts/1/" in endpoint
+            jobs = _fast_jobs()
+            if not job_reads:
+                jobs[0].update(status=status, conclusion=None)
+            job_reads.append(endpoint)
+            return [{"jobs": jobs}]
+        return [{"workflow_runs": [_fast_run()]}]
+
+    def sleep(seconds):
+        now[0] += seconds
+
+    assert _require_fast(api, timeout=20, interval=15, clock=lambda: now[0], sleep=sleep) == _fast_run()
+    assert len(job_reads) == 2
+    assert now[0] == 15
+
+
+@pytest.mark.parametrize("status", ["queued", "in_progress", "completed"])
+def test_fast_prerequisite_never_accepts_persistently_incomplete_job_metadata(status):
+    now = [0]
+    jobs = _fast_jobs()
+    jobs[0].update(status=status, conclusion=None)
+
+    def api(endpoint):
+        return [{"jobs": jobs}] if "/jobs?" in endpoint else [{"workflow_runs": [_fast_run()]}]
+
+    def sleep(seconds):
+        now[0] += seconds
+
+    with pytest.raises(GateError, match="No complete Fast CI evidence.*within 20s"):
+        _require_fast(api, timeout=20, interval=15, clock=lambda: now[0], sleep=sleep)
+    assert now[0] == 20
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"head_sha": "b" * 40},
+        *({"conclusion": result} for result in ["failure", "cancelled", "skipped", "neutral", "timed_out"]),
+    ],
+)
+def test_fast_prerequisite_does_not_retry_invalid_job_evidence(override):
+    jobs = _fast_jobs()
+    jobs[0].update(override)
+
+    def api(endpoint):
+        return [{"jobs": jobs}] if "/jobs?" in endpoint else [{"workflow_runs": [_fast_run()]}]
+
+    def sleep(_):
+        pytest.fail("Invalid job evidence must fail immediately")
+
+    with pytest.raises(GateError, match="wrong-commit job"):
+        _require_fast(api, sleep=sleep)
+
+
+def test_fast_prerequisite_checks_for_a_new_failed_attempt_while_job_metadata_is_pending():
+    reads = []
+
+    def api(endpoint):
+        if "/jobs?" in endpoint:
+            jobs = _fast_jobs()
+            jobs[0].update(status="in_progress", conclusion=None)
+            return [{"jobs": jobs}]
+        run = _fast_run() if not reads else _fast_run(run_attempt=2, conclusion="failure")
+        reads.append(endpoint)
+        return [{"workflow_runs": [run]}]
+
+    with pytest.raises(GateError, match="Latest Fast CI run 10 finished with failure"):
+        _require_fast(api, sleep=lambda _: None)
+    assert len(reads) == 2
+
+
 def test_fast_prerequisite_rechecks_a_rerun_started_during_job_inspection():
     reads = [0]
 
@@ -1032,6 +1110,23 @@ def test_runner_canary_checks_both_production_architectures_with_step_home() -> 
     shared = workflow["jobs"]["shared"]
     assert shared["runs-on"] == "dynamo-cpu-4gi-amd64"
     assert "container" not in shared  # Shared admission does not permit container pods.
+
+
+def test_prediction_collection_uses_hosted_workspace_and_ref_gate() -> None:
+    jobs = _workflow("prediction-regression-gate.yml")["jobs"]
+    collect = jobs["collect"]
+    # The internal runner canary is irrelevant after the hosted-runner migration.
+    assert "canary" not in jobs
+    assert collect["needs"] == "refs"
+    assert collect["runs-on"] == "ubuntu-24.04"
+    assert "container" not in collect
+    assert "HOME" not in collect.get("env", {})
+    # Default success() stops snapshots if comparison-ref resolution fails.
+    assert "if" not in collect
+    assert not collect.get("continue-on-error")
+    assert jobs["report"]["needs"] == "collect"
+    failure = next(step for step in jobs["report"]["steps"] if step.get("if") == "needs.collect.result != 'success'")
+    assert "exit 1" in failure["run"]
 
 
 def test_workflow_runner_selectors_match_registered_pools_and_runbook() -> None:
@@ -5463,6 +5558,12 @@ def test_current_release_tools_stamp_and_validate_historical_manifests(
             .replace(f'version = "{current_version}"', f'version = "{base_version}"')
         )
     core_manifest = tmp_path / "crates/core/Cargo.toml"
+    if base_version != current_version:
+        # Release branches through 0.14.0 declare the cdylib that main dropped, and
+        # nightly builds them with main's tools.
+        text = re.sub(r"(?m)^crate-type = .*\n", "", core_manifest.read_text())
+        core_manifest.write_text(text.replace("[lib]\n", '[lib]\ncrate-type = ["rlib", "cdylib"]\n', 1))
+        assert tomllib.loads(core_manifest.read_text())["lib"]["crate-type"] == ["rlib", "cdylib"]
     if not inherit_version:
         core_manifest.write_text(
             core_manifest.read_text().replace("version.workspace = true", f'version = "{base_version}"')
@@ -6015,6 +6116,15 @@ def test_release_manifest_discovery_rejects_unknown_tool_only_manifests(tmp_path
     target.write_text("[dependency-groups]\nci = []\n")
     with pytest.raises(AssertionError, match="missing project name"):
         release_artifacts.check_manifests()
+
+
+def test_core_crate_builds_only_as_an_rlib():
+    # Any other crate type makes Cargo finish this crate's whole compile before it
+    # starts a dependent such as Dynamo. maturin adds the wheel's cdylib on its own
+    # command line. The release validator also builds release branches, which keep
+    # their cdylib, so this rule lives here and not in check_manifests.
+    lib = tomllib.loads((REPOSITORY_ROOT / "crates/core/Cargo.toml").read_text()).get("lib", {})
+    assert set(lib.get("crate-type", ["lib"])) <= {"lib", "rlib"}
 
 
 @pytest.mark.parametrize("package", ["aisim", "aisimulate"])

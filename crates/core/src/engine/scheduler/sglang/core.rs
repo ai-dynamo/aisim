@@ -400,6 +400,7 @@ impl SglangCore {
         allow_destination_admission: bool,
         now_ms: Option<f64>,
     ) -> anyhow::Result<SchedulerCommandEffects> {
+        command.ensure_handoff_role(self.config.worker_type)?;
         match command {
             SchedulerCommand::Submit(mut request) => {
                 let uuid = request.uuid.unwrap_or_else(Uuid::new_v4);
@@ -800,7 +801,12 @@ impl SglangCore {
             max_output_tokens,
             request.output_token_ids.is_some(),
         );
-        let mut request = SglangRequest::new(request, self.config.block_size, output_storage_hint);
+        let mut request = SglangRequest::new_with_prefix_caching(
+            request,
+            self.config.block_size,
+            output_storage_hint,
+            self.config.enable_prefix_caching,
+        );
         // Admission, retraction and speculative decode all consume this budget.
         request.max_output_tokens = max_output_tokens;
         request.budget_max_output_tokens = budget_max_output_tokens;

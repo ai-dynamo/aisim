@@ -3984,6 +3984,10 @@ mod destination_lifecycle {
                     ..
                 }]
             ));
+            let (_, hash_capacity) = core
+                .request_storage_capacities(Uuid::from_u128(request_id))
+                .unwrap();
+            assert_eq!(hash_capacity, 0);
             core.apply_command(SchedulerCommand::ActivateDestination { handoff_id })
                 .unwrap();
             now_ms = execute(&mut core, now_ms).end_ms;

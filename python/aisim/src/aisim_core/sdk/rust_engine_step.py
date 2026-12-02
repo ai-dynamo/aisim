@@ -728,6 +728,18 @@ class RustForwardPassPerfModel:
         """
         return json.loads(self._inner.save_state_snapshot(os.fspath(path), include_perf_db))
 
+    def validate_warm_decode_timing(
+        self,
+        cache_groups: list[dict[str, Any]] | None = None,
+        *,
+        max_model_len: int | None = None,
+        prefix_match_unit: int | None = None,
+    ) -> None:
+        """Require destination prefill support when a warm grouped cache can resume at a shorter state prefix."""
+        self._inner.validate_warm_decode_timing(
+            None if cache_groups is None else json.dumps(cache_groups), max_model_len, prefix_match_unit
+        )
+
     def readiness_report(self) -> dict[str, Any]:
         """Return per-store estimation and correction readiness for every estimator kind.
 

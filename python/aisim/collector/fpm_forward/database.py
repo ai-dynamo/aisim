@@ -29,6 +29,8 @@ from .native_artifact import (
     GLM_TIMING_BOUNDARY,
     NativeCollection,
     _rank_artifacts,
+    plan_is_moe,
+    plan_points_source,
     select_native_measurements,
     validate_native_collection,
 )
@@ -259,6 +261,9 @@ def aggregate_cell(
         cell_dir / "raw",
         expected_plan_sha256=plan.sha256,
         expected_attempt_id=expected_attempt_id,
+        expected_backend=plan.backend,
+        expected_moe=plan_is_moe(plan),
+        expected_points=plan_points_source(plan),
         deployment=deployment or plan_deployment,
     )
     if collection.execution_mode == "native_graph_policy":

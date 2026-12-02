@@ -52,8 +52,9 @@ engine:
 | `workers.<role>.parallelism.moe_tensor` | `1` | Searched | MoE tensor parallelism. Repartitions the worker's GPUs and does not add GPUs. |
 | `workers.<role>.parallelism.moe_expert` | `1` | Searched | MoE expert parallelism. Repartitions the worker's GPUs and does not add GPUs. |
 | `workers.<role>.parallelism.prefill_context` | Unset (1) | predict only | Prefill context parallelism (vLLM `-pcp`, SGLang `--attn-cp-size`). Adds GPUs. |
-| `workers.<role>.parallelism.decode_context` | Unset (1) | predict only | Decode context parallelism (vLLM `-dcp`, SGLang `--dcp-size`). Must divide `tensor`; adds no GPUs. |
-| `workers.<role>.scheduler.max_batched_tokens` | `8192` | Prefill and aggregated: `{choices: [8192, 16384, 32768]}`; decode: fixed | Positive. Token budget for one scheduler pass: per attention-DP rank on vLLM, the worker's launch value on SGLang. See [SGLang note](#batch-limits). |
+| `workers.<role>.parallelism.decode_context` | Unset (1) | predict only | Decode context parallelism (vLLM `-dcp`, SGLang `--dcp-size`). Must divide `tensor`; adds no GPUs. Auto scalar KV sizing divides rank-local bytes by DCP, within the model's KV replication limit. |
+| `workers.<role>.scheduler.max_batched_tokens` | `8192` | Prefill and aggregated: `{choices: [8192, 16384, 32768]}`; decode: fixed | Positive. Token budget for one scheduler pass: per attention-DP rank on vLLM, the worker's launch value on SGLang. Also the per-rank SGLang prefill ceiling when an explicit chunk is set. See [SGLang note](#batch-limits). |
+| `workers.<role>.scheduler.chunked_prefill_size` | Unset (backend default) | Fixed, choices, or integer range | SGLang only. Positive worker-wide prefill chunk budget, divided by `attention_data` inside replay. See [Batch limits](#batch-limits). |
 | `workers.<role>.scheduler.max_sequences` | `256`; `1` for `prefill` | Prefill: `{choices: [1, 2, 4, 8, 16, 32, 64, 128, 256]}`; others: `{choices: [256, 512, 1024]}` | Positive. Maximum running requests on one attention-DP rank. |
 | `workers.<role>.scheduler.prefill_schedule_interval` | `1` | predict only | vLLM only. See [vLLM prefill schedule interval](#vllm-prefill-schedule-interval). |
 | `workers.<role>.scheduler.prefill_decode_interval` | `0` | predict only | SGLang only. See [SGLang prefill/decode interval](#sglang-prefilldecode-interval). |
@@ -159,7 +160,10 @@ disaggregated prefill worker. Engine replay rejects pipeline parallelism
 greater than one on every other role before capacity estimation. GPU-hours sum each
 role's worker-seconds times this count, divided by 3600. Aggregated workers use
 the `decode_gpus_per_worker` and `decode_worker_seconds` report fields. Neither
-DCP nor MoE EP adds another multiplier.
+DCP nor MoE EP adds another multiplier. Auto scalar KV sizing uses
+rank-local token stripes under DCP and checks that the width does not exceed
+the KV-head replication available under TP. It does not shard distinct KV
+heads. Explicit byte rates remain the caller's rank-local values.
 
 [AFD+PD](analytical.md#afd) replays its ordinary companion through the same
 native engine, so the companion also requires `pipeline: 1` and uses the
@@ -220,13 +224,40 @@ the note below). A prefill role defaults
 to `max_sequences: 1`, so each prefill rank runs one request at a time unless
 you raise it.
 
-> **SGLang note.** On a disaggregated `prefill` or an `aggregated` worker,
-> `max_batched_tokens` is the worker's `chunked_prefill_size`
-> (`--chunked-prefill-size`), as SGLang launches it, rounded down to a
-> multiple of `block_size` (at least one block). With attention DP, SGLang
-> splits that launch value across the ranks, so each rank chunks at the
-> rounded value divided by `attention_data`. A decode worker keeps SGLang's
-> 8192-token default.
+> **SGLang note.** Set `scheduler.chunked_prefill_size` to control the prefill
+> chunk budget independently of `max_batched_tokens`. This is a **worker-wide**
+> budget: replay divides it by `attention_data` once. For example, 8192 with
+> two attention-DP ranks gives each rank a 4096-token chunk budget.
+> Each rank must receive at least one KV block. With an explicit chunk,
+> `max_batched_tokens` also sets the per-rank prefill admission ceiling
+> (`--max-prefill-tokens`), consistently in replay and generated deployments.
+> If omitted, aggregated and disaggregated prefill workers use
+> `max_batched_tokens` rounded down to a whole KV block (at least one block).
+> A decode worker keeps SGLang's 8192-token default.
+
+AFD workers configure their chunk window through `afd.chunked_prefill_size`.
+
+Predict takes a positive integer. Recommend also accepts `choices` or an
+integer `range` (linear or logarithmic), independently for each worker role.
+For example, this recommendation fragment searches the prefill worker's chunk
+size while retaining the decode worker's default:
+
+```yaml
+engine:
+  backend: sglang
+  workers:
+    prefill:
+      scheduler:
+        chunked_prefill_size:
+          choices: [4096, 8192, 16384]
+```
+
+The saved candidate prediction config contains the selected integer, so
+replaying it uses the same chunk budget. Explicit chunk settings require
+`backend: sglang`; they cannot be combined with a search over other backends.
+Chunks must satisfy replay's KV block-size alignment. Deployment artifact
+generation additionally requires multiples of 64; it rejects other explicit
+chunks instead of silently rounding the evaluated budget.
 
 <a id="pipeline-parallel-sglang-prefill"></a>
 
@@ -348,9 +379,13 @@ keeps decode steps balanced across DP ranks. It has an effect only when
 data parallelism, and it gives a dense DP rank its own cadence; see vLLM
 v0.33.0 [`scheduler.py:396-425`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/sched/scheduler.py#L396-L425)
 and [`:780-791`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/sched/scheduler.py#L780-L791).
-Replay does not model that. A grouped FPM cache with prefix caching on vLLM
-0.33.0 refuses an interval above 1. Where replay accepts the interval, it
-applies it only for `attention_data` above 1.
+Replay does not model that. A grouped FPM cache on vLLM 0.33.0 refuses an
+interval above 1 with prefix caching. A grouped prefill or decode rank on vLLM
+0.33.0 refuses it with prefix caching on or off. Both refusals also apply with
+`attention_data` above 1, where vLLM 0.33.0 leaves the cadence of a MoE model
+to its DP engine core, as replay models it. The validation of a rank does not
+see the attention DP size. Where replay accepts the interval, it applies it
+only for `attention_data` above 1.
 
 ```yaml
 engine:
@@ -438,16 +473,38 @@ which requests can be preempted:
   no forward-pass snapshot, as Dynamo's vLLM recorder skips empty batches. The
   engine protocol still reports an all-zero `forward_pass_metrics` for it, which
   a consumer that mirrors that recorder skips.
+- vLLM frees the blocks that a running request no longer needs, such as a
+  previous state block or the blocks below a sliding window, on the processed
+  token count, which leaves out the tokens of the pass in flight. A block
+  skipped on that basis in pass k is freed when pass k+2 is formed if the
+  request runs in it. See
+  [KV cache](kv-cache.md#other-cache-modes). Replay does this on an aggregated
+  worker with a grouped cache, except, with prefix caching on, in the
+  layouts that the known differences in
+  [KV cache](kv-cache.md#other-cache-modes) name: there it
+  frees such a block when pass k+1 is formed, one pass earlier than vLLM. A
+  prefill or decode worker with a grouped cache retires blocks by processed
+  token count when pass k+2 is formed. For a hit inside a state block on an
+  async grouped decode worker, replay releases the copy source at the end of
+  the scheduling pass that takes the copy. A [state cache](kv-cache.md#state-cache)
+  frees a previous state copy when pass k+1 is formed on every worker.
 - With a CPU tier (`kv_cache.host_offload`), vLLM does not free the blocks of a
   request that the pass in flight runs until that pass ends, so it does not
   preempt that request. A running request that needs its blocks waits for the
   next pass instead.
 
 vLLM defers the same frees for a P/D connector that consumes KV (`kv_role`
-`kv_consumer` or `kv_both`). Replay does not model a P/D connector's role, so
-it applies the second rule only with a CPU tier. These rules follow `Scheduler`
-in vLLM
-[v0.30.0](https://github.com/vllm-project/vllm/blob/ced6857afa0ea7b2e3f0846a62e1394e90f15607/vllm/v1/core/sched/scheduler.py),
+`kv_consumer` or `kv_both`). Replay does not model a P/D connector's role. It
+applies the third rule with a CPU tier. On a prefill or decode worker with a
+grouped cache it also does not preempt a request that the pass in flight
+runs, whatever the role of the connector, so also where vLLM runs a prefill
+worker as `kv_producer` and has no such rule (see
+[KV cache](kv-cache.md#other-cache-modes)). A prefill or decode worker with a
+linear cache and no CPU tier can preempt such a request. These rules follow
+`Scheduler` and
+`KVCacheManager.allocate_slots` in vLLM
+[v0.30.0](https://github.com/vllm-project/vllm/blob/ced6857afa0ea7b2e3f0846a62e1394e90f15607/vllm/v1/core/sched/scheduler.py)
+([`kv_cache_manager.py`](https://github.com/vllm-project/vllm/blob/ced6857afa0ea7b2e3f0846a62e1394e90f15607/vllm/v1/core/kv_cache_manager.py)),
 the first release that stops the allocation instead of preempting such a
 request.
 
