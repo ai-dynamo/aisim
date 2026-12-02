@@ -39,6 +39,9 @@ MEASUREMENT_COLUMNS = frozenset(
         "latency",
         "power",
         "power_limit",
+        # qwen38_module_perf QSA verify sub-times (collector/helper.py PERF_METRIC_COLUMNS).
+        "indexer_latency",
+        "topk_latency",
         "energy",
         "avg_ms",
         "dispatch_avg_t_us",

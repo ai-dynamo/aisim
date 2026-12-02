@@ -49,6 +49,18 @@ Rows carry measurement_scope=local_compute: one rank's work, no collective, and
 draft width in the same column): x for context rows, 1 for generation rows, q_len for
 verify rows. A table written before the column reads x (context) and 1 (generation).
 
+Verify rows also carry two sub-times of the timed call, in milliseconds per call like
+``latency``: ``indexer_latency``, the indexer's TileLang decode MQA scoring kernel
+(``kernel_kernel``), and ``topk_latency``, its block top-k (``fast_topk_kernel``)
+(_profile_qsa_sub_times). The rest of the call is ``latency - indexer_latency -
+topk_latency``, so the three parts add up to the row's ``latency`` by construction, and
+the collector refuses a row whose two sub-times exceed it (_latency_columns). In the
+call the indexer follows the batch's longest request while the rest follows its mean
+context, so a consumer can price each part at its own context. Every other row leaves
+both columns empty; finalization stores them as float64 measurements (not identity),
+null where unmeasured, and gives a table written before them null columns when it
+merges (helper._qwen38_sub_time_columns).
+
 Not collected: the MTP draft's QSA decode (role mtp_draft), which reuses the
 draft-extend's top-k and skips the indexer (qwen4_exp.py:1863-1882). That path runs
 only when the QSA backend holds the speculative worker's shared-index state
@@ -66,12 +78,15 @@ plan's own rows).
 
 import argparse
 import gc
+import json
 import os
 import subprocess
 import sys
+import tempfile
 import traceback
 from array import array
 from contextlib import nullcontext
+from decimal import Decimal
 from importlib.metadata import version as get_version
 
 import torch
@@ -763,6 +778,114 @@ def _indexer_overlap(layer, num_tokens: int, capture_mode: bool) -> bool:
     )
 
 
+# The verify call's indexer and top-k kernels, as CUPTI names them. The indexer scores the
+# query rows with the TileLang decode MQA kernel, whose prim_func ``kernel``
+# (qsa/mqa.py:306-383) compiles to ``kernel_kernel``, launched by tilelang_qsa_mqa_decode
+# (:614-628) through qsa_mqa_decode (:662-683) from QSAIndexer.select_decode_tokens
+# (qsa/qsa_indexer.py:556-563), which _forward_impl calls for target verify (:775-788).
+# The block top-k (block_topk 512, qsa_indexer.py:549-555) is the JIT fast_topk
+# (qsa_indexer.py:567-574; kernels/ops/attention/fast_topk.py:38-70), whose
+# FastTopKKernel::run launches sglang::fast_topk_detail::fast_topk_kernel<512, PDL>
+# (kernels/jit/csrc/elementwise/fast_topk.cuh:214-245). The profiler demangles the
+# template; the mangled form is matched too.
+_QSA_INDEXER_KERNEL = "kernel_kernel"
+_QSA_TOPK_KERNEL_TAGS = ("fast_topk_detail::fast_topk_kernel", "16fast_topk_detail16fast_topk_kernel")
+# Replays of the call the sub-time profile averages, after its warm-up replays (the
+# whole-call latency averages benchmark_with_power's 10 timed runs).
+_SUB_TIME_WARMUPS = 3
+_SUB_TIME_REPLAYS = 10
+
+
+def _qsa_sub_kernel_times(trace_events, calls: int, device: int | None) -> tuple[float, float]:
+    """Mean indexer and top-k kernel time (ms) per call, from the chrome-trace events of a
+    torch-profiler run of ``calls`` QSA calls on ``device``.
+
+    Each call launches the indexer kernel and the top-k kernel exactly once
+    (_QSA_INDEXER_KERNEL, _QSA_TOPK_KERNEL_TAGS); any other count means the names do
+    not identify the call's kernels, and the sub-times are refused.
+    """
+    durations: dict[str, list[float]] = {"indexer": [], "top-k": []}
+    kernels = 0
+    for event in trace_events:
+        if event.get("cat") != "kernel":
+            continue
+        args = event.get("args") or {}
+        if device is not None and args.get("device") is not None and int(args["device"]) != device:
+            continue
+        kernels += 1
+        name = str(event.get("name", ""))
+        if name == _QSA_INDEXER_KERNEL:
+            durations["indexer"].append(float(event["dur"]))
+        elif any(tag in name for tag in _QSA_TOPK_KERNEL_TAGS):
+            durations["top-k"].append(float(event["dur"]))
+    if not kernels:
+        raise RuntimeError(
+            "the QSA sub-time profile recorded no CUDA kernel: the torch profiler's CUPTI kernel tracing is "
+            "unavailable (Nsight Systems, also a CUPTI client, conflicts with it); time verify rows without nsys"
+        )
+    for part, values in durations.items():
+        if len(values) != calls:
+            raise RuntimeError(
+                f"the QSA sub-time profile recorded {len(values)} {part} kernels over {calls} calls, "
+                "not one per call; the kernel names do not identify the call's indexer and top-k"
+            )
+    # Chrome-trace durations are microseconds.
+    return sum(durations["indexer"]) / calls / 1e3, sum(durations["top-k"]) / calls / 1e3
+
+
+def _profile_qsa_sub_times(kernel_func, *, use_graph: bool) -> tuple[float, float]:
+    """The indexer and top-k kernel times (ms) of one QSA call: (indexer, top-k).
+
+    Measured on the built layer, inputs and metadata the whole-call latency was timed on,
+    in the same execution mode: the caller runs this inside the same
+    model_capture_mode(), and the call is captured into its own CUDA graph exactly as
+    benchmark_with_power captures it (eagerly when that ran eagerly). After warm-up
+    replays, the torch profiler (CUPTI kernel records) runs _SUB_TIME_REPLAYS replays,
+    and each sub-time is the mean duration of its kernel per call
+    (_qsa_sub_kernel_times). The kernels run where serving runs them: with the
+    indexer overlap (qwen4_exp.py:1912-1947) the indexer chain runs on the layer's
+    alternate stream beside qkv_proj and the q/k norm and RoPE, so a duration includes
+    any contention with that overlap, as in serving's graph. The overlap also means a
+    sub-time is on the call's critical path only while the alternate-stream chain is the
+    longer one; the rest of the call (latency minus both sub-times) absorbs the
+    difference.
+
+    The profile replays a second capture of the call, not benchmark_with_power's
+    graph, which that helper owns. Nsight Systems also traces through CUPTI, and the
+    two conflict (SGLang's own kernel benchmark, utils/bench_utils.py bench_kineto,
+    skips its profiler under nsys): a profile that records no kernel fails the point
+    (_qsa_sub_kernel_times), after the whole call was timed and, under nsys, traced.
+    """
+    from torch.profiler import ProfilerActivity, profile
+
+    graph = None
+    run = kernel_func
+    if use_graph:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            kernel_func()
+        run = graph.replay
+    try:
+        for _ in range(_SUB_TIME_WARMUPS):
+            run()
+        torch.cuda.synchronize()
+        with profile(activities=[ProfilerActivity.CUDA]) as profiler:
+            for _ in range(_SUB_TIME_REPLAYS):
+                run()
+            torch.cuda.synchronize()
+        fd, path = tempfile.mkstemp(prefix="qwen38-qsa-sub-times-", suffix=".json")
+        os.close(fd)
+        try:
+            profiler.export_chrome_trace(path)
+            with open(path) as trace:
+                events = json.load(trace).get("traceEvents", [])
+        finally:
+            os.unlink(path)
+    finally:
+        del graph, run
+    return _qsa_sub_kernel_times(events, _SUB_TIME_REPLAYS, torch.cuda.current_device())
+
+
 # ═══════════════════════════════════════════════════════════════════════
 # QSA points
 # ═══════════════════════════════════════════════════════════════════════
@@ -1014,7 +1137,8 @@ def _decode_graphs_enabled(model_runner) -> bool:
 
 
 def _run_qsa_verify_point(model_runner, layer, config, batch_size, prefix, x, target_tp_size, graph_state, *, device):
-    """Time one QSA target-verify point; returns (latency_ms, power_stats, kernel_source, used_cuda_graph).
+    """Time one QSA target-verify point; returns (latency_ms, power_stats, kernel_source, used_cuda_graph,
+    (indexer_ms, topk_ms)).
 
     Each request caches ``prefix`` = x - q_len tokens (written by the layer's own
     prefill, see _fill_qsa_history) and verifies q_len draft tokens (_verify_forward_batch),
@@ -1037,7 +1161,9 @@ def _run_qsa_verify_point(model_runner, layer, config, batch_size, prefix, x, ta
     (is_read=False, verify_mask.py:57-81); this non-speculative runner allocates none.
 
     The kernel source names the sparse-attention kernel, the indexer overlap and the
-    CTAs per query row of the indexer's decode MQA kernel (_QsaKernelSpy).
+    CTAs per query row of the indexer's decode MQA kernel (_QsaKernelSpy). After the
+    whole call is timed, the indexer and top-k kernel times of the same call are
+    profiled in the same capture mode (_profile_qsa_sub_times).
 
     Deviation (every SM): serving pads a verify batch to the next batch of the
     deployment's captured verify graph list (DecodeCudaGraphRunner.load_batch,
@@ -1108,11 +1234,13 @@ def _run_qsa_verify_point(model_runner, layer, config, batch_size, prefix, x, ta
                 use_cuda_graph=use_graph,
             ) as results:
                 pass
-        clock.mark("bench")
+            clock.mark("bench")
+            sub_times = _profile_qsa_sub_times(kernel_func, use_graph=use_graph)
+        clock.mark("sub_times")
         overlap = _indexer_overlap(layer, batch_size * q_len, capture_mode=use_graph)
         source = f"sglang_qsa_verify[{spy.label()}{',indexer_overlap' if overlap else ''},{spy.ctas_label()}]"
         used_graph = bool(results.get("used_cuda_graph", use_graph))
-        return results["latency_ms"], results["power_stats"], source, used_graph
+        return results["latency_ms"], results["power_stats"], source, used_graph, sub_times
     finally:
         model_runner.req_to_token_pool.clear()
         model_runner.token_to_kv_pool_allocator.clear()
@@ -1283,6 +1411,32 @@ def _query_tokens_per_request(phase: str, prefix: int, x: int) -> int:
     raise ValueError(f"unknown qwen38_module phase {phase!r}")
 
 
+def _latency_columns(component: str, phase: str, latency_ms: float, sub_times) -> dict[str, str]:
+    """A row's measured columns as persisted: ``latency`` and, on a QSA verify row, the
+    ``indexer_latency`` and ``topk_latency`` of the same call (ms, 4 decimals); every
+    other row leaves the two sub-times empty.
+
+    The rest of a verify call is ``latency - indexer_latency - topk_latency`` of the
+    persisted values, so the three parts add up to ``latency`` by construction. The two
+    kernels run inside the call, so their sum cannot exceed it; a row where it does
+    timed something other than its call and is refused.
+    """
+    columns = {"latency": f"{latency_ms:.4f}"}
+    if (component, phase) != ("qsa", "verify"):
+        if sub_times is not None:
+            raise ValueError(f"only QSA verify rows carry indexer and top-k sub-times, not {component} {phase}")
+        return {**columns, "indexer_latency": "", "topk_latency": ""}
+    if sub_times is None:
+        raise ValueError("a QSA verify row carries its indexer and top-k sub-times")
+    indexer, topk = (f"{float(value):.4f}" for value in sub_times)
+    if Decimal(indexer) <= 0 or Decimal(topk) <= 0 or Decimal(indexer) + Decimal(topk) > Decimal(columns["latency"]):
+        raise RuntimeError(
+            f"QSA verify sub-times do not fit the call: indexer {indexer} ms + top-k {topk} ms against "
+            f"the whole call's {columns['latency']} ms; refusing the row"
+        )
+    return {**columns, "indexer_latency": indexer, "topk_latency": topk}
+
+
 def _log_row(
     *,
     perf_filename: str,
@@ -1303,8 +1457,10 @@ def _log_row(
     kernel_source: str,
     device_name: str,
     power_stats,
+    sub_times: tuple[float, float] | None = None,
 ):
     qsa = component == "qsa"
+    measured = _latency_columns(component, phase, latency_ms, sub_times)
     if not log_perf(
         item_list=[
             {
@@ -1332,7 +1488,7 @@ def _log_row(
                 "seq_len": _query_tokens_per_request(phase, prefix, x),
                 "used_cuda_graph": bool(used_cuda_graph),
                 "measurement_scope": MEASUREMENT_SCOPE,
-                "latency": f"{latency_ms:.4f}",
+                **measured,
             }
         ],
         framework="SGLang",
@@ -1516,13 +1672,14 @@ def run_qwen38_module(
         for i, (b, p, x) in enumerate(runnable):
             label = f"b={b}, prefix={p}, x={x}"
             print(f"[{i + 1}/{len(runnable)}] {component} {phase} {label}")
+            sub_times = None
             try:
                 if component == "qsa" and is_prefill:
                     latency, power, source, used_graph = _run_qsa_context_point(
                         model_runner, layer, config, b, p, x, device=device
                     )
                 elif component == "qsa" and is_verify:
-                    latency, power, source, used_graph = _run_qsa_verify_point(
+                    latency, power, source, used_graph, sub_times = _run_qsa_verify_point(
                         model_runner, layer, config, b, p, x, tp_size, graph_state, device=device
                     )
                 elif component == "qsa":
@@ -1552,8 +1709,10 @@ def run_qwen38_module(
                     kernel_source=source,
                     device_name=device_name,
                     power_stats=power,
+                    sub_times=sub_times,
                 )
-                print(f"  {label}: {latency:.4f} ms [{source}] graph={used_graph}")
+                parts = "" if sub_times is None else f" (indexer {sub_times[0]:.4f}, top-k {sub_times[1]:.4f})"
+                print(f"  {label}: {latency:.4f} ms{parts} [{source}] graph={used_graph}")
                 ok += 1
             except PerfLogWriteError:
                 raise

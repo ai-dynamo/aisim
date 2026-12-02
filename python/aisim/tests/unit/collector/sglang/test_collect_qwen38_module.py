@@ -4,9 +4,12 @@
 """The SGLang Qwen3.8-Flash-Next module collector: plan rows, TP emulation, the
 qwen38_module_perf row schema, and refusals before allocation."""
 
+import contextlib
 import importlib.util
+import json
 import sys
 import types
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -61,6 +64,8 @@ ROW_COLUMNS = [
     "used_cuda_graph",
     "measurement_scope",
     "latency",
+    "indexer_latency",
+    "topk_latency",
 ]
 
 
@@ -153,6 +158,7 @@ def test_rows_carry_the_contract_columns(monkeypatch, component, phase, prefix, 
     monkeypatch.setattr(mod, "get_version", lambda _pkg: "0.5.23")
     monkeypatch.setattr(mod, "log_perf", lambda **kwargs: logged.append(kwargs) or True)
     qsa = component == "qsa"
+    verify = phase == "verify"
     mod._log_row(
         perf_filename="/tmp/qwen38_module_perf.txt",
         model_path=FP8,
@@ -172,10 +178,14 @@ def test_rows_carry_the_contract_columns(monkeypatch, component, phase, prefix, 
         kernel_source="k",
         device_name="GPU",
         power_stats=None,
+        sub_times=(0.12, 0.03) if verify else None,
     )
     (call,) = logged
     (row,) = call["item_list"]
     assert list(row) == ROW_COLUMNS
+    # Only verify rows carry the indexer and top-k sub-times; the others leave them empty.
+    expected = ("0.1200", "0.0300") if verify else ("", "")
+    assert (row["latency"], row["indexer_latency"], row["topk_latency"]) == ("0.5000", *expected)
     assert call["op_name"] == "qwen38_module"
     assert row["architecture"] == "Qwen4ExpForConditionalGeneration"
     assert row["measurement_scope"] == "local_compute"
@@ -259,6 +269,159 @@ def test_the_spy_records_the_cta_level_the_mqa_kernel_receives(monkeypatch):
     assert spy.label() == "trtllm_sparse" and spy.ctas == []
 
 
+# --- QSA verify sub-times ---------------------------------------------------------
+
+TOPK_KERNEL = "void sglang::fast_topk_detail::fast_topk_kernel<512, true>(sglang::fast_topk_detail::FastTopKParams)"
+
+
+def _call_kernels(indexer_us, topk_us, *, device=0):
+    """The chrome-trace kernel events of one verify call: the indexer and top-k kernels among
+    the call's other kernels (projections, sparse attention), as the torch profiler exports them."""
+    return [
+        {"cat": "kernel", "name": "nvjet_gemm_qkv", "dur": 21.0, "args": {"device": device}},
+        {"cat": "kernel", "name": "kernel_kernel", "dur": indexer_us, "args": {"device": device}},
+        {"cat": "kernel", "name": TOPK_KERNEL, "dur": topk_us, "args": {"device": device}},
+        {"cat": "kernel", "name": "_sparse_gqa_fwd_kernel", "dur": 40.0, "args": {"device": device}},
+        {"cat": "cuda_runtime", "name": "cudaGraphLaunch", "dur": 5.0, "args": {}},
+    ]
+
+
+def test_sub_kernel_times_average_the_indexer_and_topk_kernels_per_call(monkeypatch):
+    mod = _import_module(monkeypatch)
+    events = [*_call_kernels(50.0, 13.0), *_call_kernels(52.0, 15.0), *_call_kernels(51.0, 14.0)]
+    # A kernel of another device is not the call's; the mangled top-k name is the same kernel.
+    events.append({"cat": "kernel", "name": "kernel_kernel", "dur": 900.0, "args": {"device": 1}})
+    indexer, topk = mod._qsa_sub_kernel_times(events, 3, 0)
+    assert (indexer, topk) == pytest.approx((0.051, 0.014))
+    mangled = [
+        {**event, "name": "_ZN6sglang16fast_topk_detail16fast_topk_kernelILi512ELb1EEEvNS0_14FastTopKParamsE"}
+        if event["name"] == TOPK_KERNEL
+        else event
+        for event in _call_kernels(50.0, 13.0)
+    ]
+    assert mod._qsa_sub_kernel_times(mangled, 1, 0) == pytest.approx((0.050, 0.013))
+
+
+def test_sub_kernel_times_refuse_a_trace_whose_names_do_not_identify_one_kernel_per_call(monkeypatch):
+    mod = _import_module(monkeypatch)
+    # Two TileLang kernels per call (another kernel_kernel) cannot be told apart by name.
+    doubled = [*_call_kernels(50.0, 13.0), {"cat": "kernel", "name": "kernel_kernel", "dur": 9.0, "args": {}}]
+    with pytest.raises(RuntimeError, match="recorded 2 indexer kernels over 1 calls"):
+        mod._qsa_sub_kernel_times(doubled, 1, 0)
+    no_topk = [event for event in _call_kernels(50.0, 13.0) if event["name"] != TOPK_KERNEL]
+    with pytest.raises(RuntimeError, match="recorded 0 top-k kernels over 1 calls"):
+        mod._qsa_sub_kernel_times(no_topk, 1, 0)
+    # Under Nsight Systems the profiler sees no kernel at all.
+    with pytest.raises(RuntimeError, match="recorded no CUDA kernel"):
+        mod._qsa_sub_kernel_times([{"cat": "cuda_runtime", "name": "cudaGraphLaunch", "dur": 5.0}], 1, 0)
+
+
+def _fake_gpu(monkeypatch, mod, kernels_per_call):
+    """Stand-ins for torch.profiler and CUDA graphs: the QSA call, captured once, replays its
+    body; every run of it while the profiler is active adds that call's kernels to the trace
+    the profiler exports."""
+    state = {"profiling": False, "capturing": False, "events": [], "captures": 0, "runs": 0}
+
+    def kernel_func():
+        if state["capturing"]:
+            state["body"] = kernel_func
+            return
+        state["runs"] += 1
+        if state["profiling"]:
+            state["events"].extend(kernels_per_call())
+
+    class Graph:
+        def replay(self):
+            state["body"]()
+
+    @contextlib.contextmanager
+    def capture(_graph):
+        state["captures"] += 1
+        state["capturing"] = True
+        try:
+            yield
+        finally:
+            state["capturing"] = False
+
+    class Profile:
+        def __init__(self, activities):
+            assert activities == ["cuda"]
+
+        def __enter__(self):
+            state["profiling"] = True
+            return self
+
+        def __exit__(self, *exc):
+            state["profiling"] = False
+            return False
+
+        def export_chrome_trace(self, path):
+            Path(path).write_text(json.dumps({"traceEvents": state["events"]}))
+
+    profiler = types.ModuleType("torch.profiler")
+    profiler.ProfilerActivity = types.SimpleNamespace(CUDA="cuda")
+    profiler.profile = Profile
+    monkeypatch.setitem(sys.modules, "torch.profiler", profiler)
+    for name, value in (
+        ("CUDAGraph", Graph),
+        ("graph", capture),
+        ("synchronize", lambda: None),
+        ("current_device", lambda: 0),
+    ):
+        monkeypatch.setattr(mod.torch.cuda, name, value, raising=False)
+    return state, kernel_func
+
+
+def test_verify_sub_times_and_the_rest_add_up_to_the_whole_call(monkeypatch):
+    """The timing path with the GPU mocked: the call is captured once, warmed up, profiled over
+    _SUB_TIME_REPLAYS replays, and its row's indexer, top-k and rest add up to its latency."""
+    mod = _import_module(monkeypatch)
+    state, kernel_func = _fake_gpu(monkeypatch, mod, lambda: _call_kernels(50.9, 13.9))
+    sub_times = mod._profile_qsa_sub_times(kernel_func, use_graph=True)
+    assert state["captures"] == 1
+    assert state["runs"] == mod._SUB_TIME_WARMUPS + mod._SUB_TIME_REPLAYS
+    assert sub_times == pytest.approx((0.0509, 0.0139))
+
+    columns = mod._latency_columns("qsa", "verify", 0.1582, sub_times)
+    whole, indexer, topk = (Decimal(columns[name]) for name in ("latency", "indexer_latency", "topk_latency"))
+    rest = whole - indexer - topk
+    assert (indexer, topk, rest) == (Decimal("0.0509"), Decimal("0.0139"), Decimal("0.0934"))
+    assert indexer + topk + rest == whole
+
+    # Eagerly (decode graphs disabled) the call runs as itself, uncaptured.
+    state.update(events=[], captures=0, runs=0)
+    assert mod._profile_qsa_sub_times(kernel_func, use_graph=False) == pytest.approx((0.0509, 0.0139))
+    assert (state["captures"], state["runs"]) == (0, mod._SUB_TIME_WARMUPS + mod._SUB_TIME_REPLAYS)
+
+
+@pytest.mark.parametrize(
+    ("latency", "sub_times"),
+    [
+        (0.0600, (0.0509, 0.0139)),  # the two kernels exceed the call they ran in
+        (0.1582, (0.0, 0.0139)),  # an indexer that rounds to no time
+    ],
+)
+def test_a_verify_row_whose_sub_times_do_not_fit_the_call_is_refused(monkeypatch, latency, sub_times):
+    mod = _import_module(monkeypatch)
+    with pytest.raises(RuntimeError, match="do not fit the call"):
+        mod._latency_columns("qsa", "verify", latency, sub_times)
+    # Exactly the whole call still fits: the rest is then zero.
+    assert mod._latency_columns("qsa", "verify", 0.0648, (0.0509, 0.0139))["latency"] == "0.0648"
+
+
+def test_sub_times_belong_to_qsa_verify_rows_only(monkeypatch):
+    mod = _import_module(monkeypatch)
+    with pytest.raises(ValueError, match="carries its indexer and top-k sub-times"):
+        mod._latency_columns("qsa", "verify", 0.1582, None)
+    with pytest.raises(ValueError, match="only QSA verify rows carry"):
+        mod._latency_columns("qsa", "generation", 0.1582, (0.05, 0.01))
+    assert mod._latency_columns("ple", "context", 0.02, None) == {
+        "latency": "0.0200",
+        "indexer_latency": "",
+        "topk_latency": "",
+    }
+
+
 def _runner(monkeypatch, *, device_chunk=8192):
     mod = _import_module(monkeypatch)
     timed = {"points": [], "rows": []}
@@ -277,6 +440,8 @@ def _runner(monkeypatch, *, device_chunk=8192):
         "_run_qsa_context_point",
         lambda _runner, _layer, _config, b, p, x, **_kw: timed["points"].append((b, p, x)) or (1.0, None, "k", False),
     )
+    # The module's own _log_row stays reachable for a test that persists through it.
+    timed["log_row"] = mod._log_row
     monkeypatch.setattr(mod, "_log_row", lambda **kwargs: timed["rows"].append(kwargs))
     monkeypatch.setattr(mod.gc, "collect", lambda: None)
     return mod, timed
@@ -312,7 +477,7 @@ def test_verify_points_beyond_the_kv_pool_are_refused_with_a_classified_reason(m
         mod,
         "_run_qsa_verify_point",
         lambda _runner, _layer, _config, b, p, x, tp, _state, **_kw: timed["points"].append((b, p, x, tp))
-        or (1.0, None, "k", True),
+        or (1.0, None, "k", True, (0.3, 0.1)),
     )
     with pytest.raises(RuntimeError, match=r"^FIXME\(kernel-limit\): 1/2 point\(s\) refused.*does not fit"):
         mod.run_qwen38_module(
@@ -328,13 +493,45 @@ def test_verify_points_beyond_the_kv_pool_are_refused_with_a_classified_reason(m
             0,
         )
     assert timed["points"] == [(16, 16380, 16384, 2)]
-    assert [(row["phase"], row["batch_size"], row["prefix"], row["x"]) for row in timed["rows"]] == [
-        ("verify", 16, 16380, 16384)
+    assert [(row["phase"], row["batch_size"], row["prefix"], row["x"], row["sub_times"]) for row in timed["rows"]] == [
+        ("verify", 16, 16380, 16384, (0.3, 0.1))
     ]
     args, _kwargs = timed["load"]
     # The pool is sized for x slots per request (x - q_len cached plus q_len drafts), whole
     # 64-token pages, plus 5 % slack; at most 16 running requests.
     assert args[5] == 16 * 262144 + 16 * 262144 // 20 and args[6] == 16
+
+
+def test_a_verify_point_whose_sub_times_exceed_its_call_is_recorded_and_not_persisted(monkeypatch):
+    mod, timed = _runner(monkeypatch)
+    persisted = []
+    monkeypatch.setattr(mod, "_log_row", timed["log_row"])
+    monkeypatch.setattr(mod, "get_version", lambda _pkg: "0.5.23")
+    monkeypatch.setattr(mod, "log_perf", lambda **kwargs: persisted.extend(kwargs["item_list"]) or True)
+    monkeypatch.setattr(mod, "_resolve_perf_path", lambda _out: "/tmp/qwen38_module_perf.txt")
+    # Batch 8 profiles sub-times inside its call; batch 10's sum exceeds its call.
+    sub_times = {8: (0.0509, 0.0139), 10: (0.2, 0.1)}
+    monkeypatch.setattr(
+        mod,
+        "_run_qsa_verify_point",
+        lambda _runner, _layer, _config, b, p, x, tp, _state, **_kw: (0.1582, None, "k", True, sub_times[b]),
+    )
+    with pytest.raises(RuntimeError, match=r"(?s)failed strict completeness: ok=1 error=1.*do not fit the call"):
+        mod.run_qwen38_module(
+            "qsa",
+            "verify",
+            "target",
+            1,
+            "fp8",
+            "bfloat16",
+            "none",
+            FP8,
+            [[8, 16380, 16384], [10, 16380, 16384]],
+            0,
+        )
+    assert [(row["batch_size"], row["latency"], row["indexer_latency"], row["topk_latency"]) for row in persisted] == [
+        (8, "0.1582", "0.0509", "0.0139")
+    ]
 
 
 @pytest.mark.parametrize(
