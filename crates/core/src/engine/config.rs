@@ -429,7 +429,8 @@ const fn default_reserved_decode_tokens() -> usize {
     512
 }
 
-/// SGLang v0.5.23 `ScheduleArgs.scheduler_recv_interval` default.
+/// SGLang v0.5.23 default of `scheduler_recv_interval`
+/// (`arg_groups/fields/schedule.py:204-207`).
 const fn default_scheduler_recv_interval() -> usize {
     1
 }
@@ -2103,6 +2104,16 @@ impl EngineConfig {
             self.worker_type != WorkerType::Decode
                 || self.sglang.scheduler_recv_interval == default_scheduler_recv_interval(),
             "sglang.scheduler_recv_interval is not modeled on a decode rank; transferred requests are not received through the request socket"
+        );
+        ensure!(
+            self.sglang.scheduler_recv_interval == default_scheduler_recv_interval()
+                || (self.afd.is_none()
+                    && !matches!(
+                        &self.timing_model,
+                        TimingModelConfig::External { provider, .. }
+                            if matches!(provider.as_str(), "afd" | "aic-afd")
+                    )),
+            "sglang.scheduler_recv_interval is unsupported for AFD"
         );
         ensure!(
             self.sglang.swa_prefix_tails.is_none() || self.backend == Backend::Sglang,
@@ -4412,6 +4423,23 @@ mod tests {
 
         for (mut unsupported, message) in [
             (
+                EngineConfig {
+                    afd: Some(Arc::new(sample_afd_config())),
+                    ..EngineConfig::for_backend(Backend::Sglang)
+                },
+                "sglang.scheduler_recv_interval is unsupported for AFD",
+            ),
+            (
+                EngineConfig {
+                    timing_model: TimingModelConfig::External {
+                        provider: "aic-afd".to_string(),
+                        config: serde_json::json!({}),
+                    },
+                    ..EngineConfig::for_backend(Backend::Sglang)
+                },
+                "sglang.scheduler_recv_interval is unsupported for AFD",
+            ),
+            (
                 EngineConfig::for_backend(Backend::Vllm),
                 "sglang.scheduler_recv_interval is supported only for backend=sglang",
             ),
@@ -4432,6 +4460,16 @@ mod tests {
             let error = unsupported.validate().unwrap_err().to_string();
             assert!(error.contains(message), "{error}");
         }
+        // Another external provider keeps the scheduler's receive model.
+        let mut external = EngineConfig {
+            timing_model: TimingModelConfig::External {
+                provider: "aic".to_string(),
+                config: serde_json::json!({}),
+            },
+            ..EngineConfig::for_backend(Backend::Sglang)
+        };
+        external.sglang.scheduler_recv_interval = 10;
+        external.validate().unwrap();
     }
 
     #[test]

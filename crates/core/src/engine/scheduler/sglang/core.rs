@@ -25,9 +25,9 @@
 //! (`_should_defer_prefill`, `_arm_prefill_decode_interval`, `get_next_batch_to_run`).
 //! This countdown and group feedback integration are independently implemented.
 //!
-//! The optional receive skipper (`--scheduler-recv-interval`) follows SGLang v0.5.23
-//! (`297e54fd105e974cdf401e5b4d20253a22c16f90`); see `recv_skipper.rs` and
-//! THIRD_PARTY_NOTICES.md.
+//! The optional receive skipper (`recv_skipper.rs`) gates the receive at the top of
+//! each pass, as SGLang v0.5.23's `request_receiver.py:92-94` does at the top of each
+//! loop iteration (`scheduler.py:2026-2058`, `2061-2134`).
 
 use rustc_hash::FxHashSet;
 use std::collections::VecDeque;
@@ -112,6 +112,9 @@ pub(crate) struct SglangCore {
     /// Requests in the scheduler socket that no iteration has read yet. The
     /// host loop keeps them in its inbox instead.
     unreceived: VecDeque<SglangRequest>,
+    /// The last shared pass boundary. A pass that starts later follows idle
+    /// virtual time.
+    last_boundary_ms: Option<f64>,
     /// Prefill-rank requests whose extend finished under the host loop but whose
     /// result the scheduler has not observed yet (`disagg_prefill_inflight_queue`):
     /// they leave the batch at once and are handed off when the next iteration
@@ -349,6 +352,7 @@ impl SglangCore {
             frontend,
             recv_skipper,
             unreceived: VecDeque::new(),
+            last_boundary_ms: None,
             inflight_source: Vec::new(),
             last_forward_ms: None,
             pipeline_stage_free_ms: Vec::new(),
@@ -784,6 +788,7 @@ impl SglangCore {
     }
 
     pub(crate) fn complete_engine_boundary(&mut self, now_ms: f64) {
+        self.last_boundary_ms = Some(now_ms);
         if self.kv_manager.complete_host_boundary(now_ms) {
             self.batch_is_full = false;
             self.bump_capacity_generation();
@@ -1076,19 +1081,34 @@ impl SglangCore {
                     .all(|request| request.materialized_tokens == 0))
     }
 
-    pub(crate) fn prepare_group_pass(&mut self, wave_step: u64) {
+    pub(crate) fn prepare_group_pass(&mut self, wave_step: u64, now_ms: f64) {
         // The engine resets the wave only after every rank drains. A local
         // idle rank must retain its ratio while a peer is still busy.
         if wave_step == 0 {
             self.new_token_ratio = self.config.init_new_token_ratio;
-            // The whole group drained: its loops spun without a batch since.
+            // No rank had work to run: the group's loops spun to a receive.
             if let Some(skipper) = &mut self.recv_skipper {
                 skipper.spin_idle();
             }
         }
+        // Every rank, idle or not, so the group keeps one count.
+        self.resume_after_idle_time(now_ms);
         self.group_pass_prepared = true;
         self.prefill_in_pass = false;
         self.model_work_in_pass = false;
+    }
+
+    /// A pass that starts after its predecessor's boundary follows virtual
+    /// time in which no rank could run: SGLang's loops spun without a batch,
+    /// at no modeled cost, and one of those iterations read the socket.
+    fn resume_after_idle_time(&mut self, now_ms: f64) {
+        if self
+            .last_boundary_ms
+            .is_some_and(|boundary_ms| now_ms > boundary_ms)
+            && let Some(skipper) = &mut self.recv_skipper
+        {
+            skipper.spin_idle();
+        }
     }
 
     /// Duration of the last resolved forward, excluding preselection waits.
@@ -1475,6 +1495,9 @@ impl SglangCore {
         }
         let capacity_generation_before = self.capacity_generation;
         let grouped = std::mem::take(&mut self.group_pass_prepared);
+        if !grouped {
+            self.resume_after_idle_time(now_ms);
+        }
         let defer_prefill = self.prefill_rounds_remaining > 0;
         let remaining_after_round = self.prefill_rounds_remaining.saturating_sub(1);
         let new_token_ratio_before = self.new_token_ratio;
@@ -2013,6 +2036,16 @@ impl SglangCore {
             assert_eq!(self.active_request_ids, self.indexed_request_ids());
         }
 
+        // Without a batch the loop iterates again at once. If no peer rank
+        // keeps the group busy, these zero-time iterations count toward the
+        // receive one by one, and either one of them reads the socket or one
+        // finds queued work to run first. Counted before this round's own
+        // weight is added, below or by the group.
+        let unread_rounds = self
+            .recv_skipper
+            .as_ref()
+            .filter(|_| !self.model_work_in_pass && self.has_unreceived())
+            .map(RecvSkipper::idle_iterations_before_receive);
         debug_assert_sglang_scheduler_state(&self.waiting, &self.running, self.config.block_size);
         if !grouped {
             // Standalone core callers have a one-rank synchronization domain.
@@ -2074,21 +2107,24 @@ impl SglangCore {
             // The forward's end is set when it is priced; `now_ms` holds its place.
             end_ms: now_ms,
             end_without_selection_ms: None,
-            same_timestamp_retry: if defer_prefill {
-                crate::engine::generalized::SameTimestampRetry::Countdown {
-                    remaining: remaining_after_round,
+            same_timestamp_retry: match (
+                defer_prefill.then_some(remaining_after_round),
+                unread_rounds,
+            ) {
+                // Both countdowns advance once per round, so their maximum
+                // strictly decreases until a round makes progress.
+                (Some(deferred), Some(unread)) => {
+                    crate::engine::generalized::SameTimestampRetry::Countdown {
+                        remaining: deferred.max(unread),
+                    }
                 }
-            } else if self.new_token_ratio != new_token_ratio_before {
-                crate::engine::generalized::SameTimestampRetry::Retry
-            } else if self.recv_skipper.is_some()
-                && !self.model_work_in_pass
-                && self.has_unreceived()
-            {
-                // Without a batch the loop re-polls at once, so the next pass
-                // reads the socket unless a peer rank keeps the group busy.
-                crate::engine::generalized::SameTimestampRetry::Retry
-            } else {
-                crate::engine::generalized::SameTimestampRetry::Exhausted
+                (Some(remaining), None) | (None, Some(remaining)) => {
+                    crate::engine::generalized::SameTimestampRetry::Countdown { remaining }
+                }
+                (None, None) if self.new_token_ratio != new_token_ratio_before => {
+                    crate::engine::generalized::SameTimestampRetry::Retry
+                }
+                (None, None) => crate::engine::generalized::SameTimestampRetry::Exhausted,
             },
             #[cfg(test)]
             completed_requests: output_signals

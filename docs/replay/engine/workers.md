@@ -711,23 +711,31 @@ decode steps than with `N = 1`, `(N - 1) / 2` on average. With attention DP,
 every rank weighs the group's synchronized batch, so a rank without work
 still waits for its peers' decode iterations.
 
-An iteration without a batch does not block while a request waits:
+An iteration without a batch counts 1 like a decode. When the worker has
+nothing to run, SGLang repeats such iterations without blocking:
 `--sleep-on-idle` is off by default, and when on, its socket poll returns at
-once. These iterations run only CPU housekeeping, which replay prices at zero
-time, like every round without model work. Replay therefore reads arrivals
-at once after an iteration with no batch on any rank, or when the whole
-worker has drained. A request still unread when the last batch finishes is
-read by the next, zero-time iteration at the same instant.
+once. They run only CPU housekeeping, which replay prices at zero time, like
+every round without model work:
+
+- After the whole worker drains, or after virtual time passes with no rank
+  able to run, those iterations have already read the socket, so the next
+  pass reads arrivals at once.
+- At the same instant, replay runs them one by one, each counting 1. A
+  request still unread when the last batch finishes is read within `N`
+  zero-time iterations of that instant. Requests already queued, such as a
+  prompt waiting for KV, or the end of a prefill/decode-interval block can
+  form a batch first; the empty iterations before it still count 1 each.
 
 Each request is received once. A cancellation removes a request that has not
 been read, as for one still waiting; it owns no KV and produces no output.
 
 Not modeled: the receive delay of a disaggregated decode worker, which also
 reads each request through the skipper before it preallocates KV; the delay
-of an abort for a running request, which SGLang also reads through the
-socket while replay applies it at once; the CPU time of idle iterations; and
-weights changed with the `SGLANG_SCHEDULER_RECV_SKIPPER_WEIGHT_*` environment
-variables. Behavior follows SGLang v0.5.23
+of an abort for a received request, which SGLang also reads through the
+socket (a waiting request can even be prefilled first) while replay applies
+it at once; the CPU time of idle iterations; and weights changed with the
+`SGLANG_SCHEDULER_RECV_SKIPPER_WEIGHT_*` environment variables. Behavior
+follows SGLang v0.5.23
 [`recv_skipper.py`](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/managers/scheduler_components/recv_skipper.py),
 its call in
 [`request_receiver.py:92-94`](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/managers/scheduler_components/request_receiver.py#L92-L94),
