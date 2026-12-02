@@ -2532,7 +2532,8 @@ impl Engine {
     /// // Pass 3 — decode attention (only when gen_tokens > 0):
     /// //   run_static(batch=gen, isl=isl+osl//2, osl=2, mode=static_gen)
     /// //   -> one step at s = isl + osl//2 + 1 with the (nextn+1) batch
-    /// //   take ONLY "generation_attention"
+    /// //   take ONLY "generation_attention", the `draft_` ops and the
+    /// //   Qwen3.8 MTP graph terms (one replay each per verify forward)
     /// ```
     ///
     /// Note the Python conventions this deliberately preserves (they differed
@@ -2856,7 +2857,14 @@ impl Engine {
             // isl_pass3 = isl + osl//2 and a single step (osl=2, i=0).
             let s = isl + osl / 2 + 1;
             for op in &self.generation_ops {
-                if !op.is_generation_attention() && !op.name().starts_with("draft_") {
+                // Decode attention, the draft ops and the MTP graph terms run
+                // once per verify forward. The target-verify graph term
+                // (`generation_verify_graph`) carries no `draft_` prefix, so
+                // it is selected by variant, like the draft graph terms.
+                if !op.is_generation_attention()
+                    && !op.name().starts_with("draft_")
+                    && !op.is_mtp_graph()
+                {
                     continue;
                 }
                 // The draft's TokenScale maps this verification-width
