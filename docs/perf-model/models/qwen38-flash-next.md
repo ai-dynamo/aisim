@@ -110,6 +110,7 @@ constants, not table rows (seed-42 AgentX nsys of SGLang serving):
 | System | TP | Draft extend graph (us) | Draft decode graph (us, both decodes) | Draft QSA attention (us per decode: base + per request, requests) |
 | --- | --- | --- | --- | --- |
 | `b200_sxm` | 1 | 67.7 | 94.9 | 14.02 + 1.268 r, 3-9 |
+| `b200_sxm` | 2 | 64.1 | 86.2 | 15.73 + 0.192 r, 2-4 |
 | `b300_sxm` | 1 | 78.2 | 105.1 | 8.14 + 1.809 r, 9-12 |
 | `b300_sxm` | 4 | 85.5 | 101.5 | 12.86, 1 |
 | `gb300` | 1 | 63.8 | 72.9 | 16.47, 2 |
@@ -118,8 +119,6 @@ constants, not table rows (seed-42 AgentX nsys of SGLang serving):
 
 Cells not in the table are unmeasured, and each is labelled in the code:
 
-- B200 TP2 reads the B200 TP1 graph terms (borrowed from TP1, unmeasured) and
-  the target decode rows for its draft QSA call.
 - GB300 TP4 (the nsys capture hangs on GB300) takes the GB300 TP1 graph terms
   plus the TP>1 increment measured on B300 (TP4 minus TP1: +7.3 us per draft
   extend graph, -3.6 us per draft decode graph), so 71.1 and 69.3 us, and the
