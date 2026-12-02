@@ -5,6 +5,7 @@
 // Source: https://github.com/sgl-project/sglang/tree/94602c9c2b7cbdb8efd5c52802dac6a1c180089e
 // HiCache residency adapts SGLang v0.5.22 (baa9befa381511cd4d56f83980951e5a45fffc6d); see THIRD_PARTY_NOTICES.md.
 // SWA prefix reuse adapts v0.5.21 (e00930c5489053f26d86b179cee0d087f846acbb); see THIRD_PARTY_NOTICES.md.
+// Hybrid recurrent states adapt SGLang v0.5.23 (297e54fd105e974cdf401e5b4d20253a22c16f90); see THIRD_PARTY_NOTICES.md.
 
 //! Radix-tree KV cache for SGLang engine simulation.
 //!
@@ -21,8 +22,10 @@ use std::collections::BTreeSet;
 use std::time::Instant;
 
 mod hicache;
+mod mamba;
 use hicache::HostNodes;
 pub(crate) use hicache::HostPrefixMatch;
+use mamba::MambaStates;
 
 new_key_type! {
     /// Stable identifier for a tree node inside the [`RadixCache`].
@@ -186,8 +189,6 @@ pub struct TreeNode {
     /// Bumped whenever this edge's tail changes in place (leaf extension or partial eviction),
     /// so a [`PrefixMatchHint`] ending at this node is not reused across such a change.
     edge_version: u64,
-    /// Recurrent state exists at this exact endpoint; a split never inherits it.
-    mamba_checkpoint: bool,
 }
 
 /// Where a read-only prefix match fully matched its deepest node, so the same page hashes can be
@@ -203,7 +204,8 @@ pub(crate) struct PrefixMatchHint {
 pub struct RadixCache {
     nodes: SlotMap<NodeId, TreeNode>,
     root: NodeId,
-    mamba_checkpoints: usize,
+    /// Hybrid recurrent states at node endpoints; a split never moves one.
+    mamba: Option<MambaStates>,
     pub page_pool: PagePool,
     page_size: usize,
     #[cfg(test)]
@@ -266,12 +268,11 @@ impl RadixCache {
             lock_ref: 0,
             last_access_time: Instant::now(),
             edge_version: 0,
-            mamba_checkpoint: false,
         });
         Self {
             nodes,
             root,
-            mamba_checkpoints: 0,
+            mamba: None,
             page_pool: PagePool::new(total_tokens, page_size),
             page_size,
             #[cfg(test)]
@@ -535,7 +536,7 @@ impl RadixCache {
         (self.nodes[id].last_access_time, id)
     }
 
-    fn is_evictable_leaf(&self, id: NodeId) -> bool {
+    pub(crate) fn is_evictable_leaf(&self, id: NodeId) -> bool {
         id != self.root
             && !self.nodes[id].value.is_empty()
             && self.nodes[id].lock_ref == 0
@@ -762,44 +763,6 @@ impl RadixCache {
         #[cfg(test)]
         self.debug_assert_evictable_index();
         (matched_pages * self.page_size, current)
-    }
-
-    /// Hybrid reuse needs KV and recurrent state at the same endpoint. Return the
-    /// checkpoint-qualified prefix and the ordinary KV branch position separately.
-    pub(crate) fn mamba_prefix_match(&self, page_keys: &[LocalBlockHash]) -> (usize, usize) {
-        let mut current = self.root;
-        let mut pages = 0;
-        let mut checkpoint_pages = 0;
-        while pages < page_keys.len() {
-            let Some(&child) = self.nodes[current].children.get(&page_keys[pages]) else {
-                break;
-            };
-            let node = &self.nodes[child];
-            if node.value.is_empty() {
-                break;
-            }
-            let common = Self::key_match(&node.key, &page_keys[pages..]);
-            pages += common;
-            if common != node.key.len() {
-                break;
-            }
-            current = child;
-            if node.mamba_checkpoint {
-                checkpoint_pages = pages;
-            }
-        }
-        (checkpoint_pages * self.page_size, pages * self.page_size)
-    }
-
-    pub(crate) fn mark_mamba_checkpoint(&mut self, node: NodeId) {
-        if node != self.root && !self.nodes[node].mamba_checkpoint {
-            self.nodes[node].mamba_checkpoint = true;
-            self.mamba_checkpoints += 1;
-        }
-    }
-
-    pub(crate) fn mamba_checkpoint_count(&self) -> usize {
-        self.mamba_checkpoints
     }
 
     /// Read-only prefix match length (does not mutate timestamps or split nodes).
@@ -1032,7 +995,7 @@ impl RadixCache {
                 && self.hicache.is_none()
                 && !self.is_swa_boundary(current)
                 && self.nodes[current].children.is_empty()
-                && !self.nodes[current].mamba_checkpoint
+                && !self.has_device_mamba_state(current)
                 && (self.nodes[current].lock_ref == 0
                     || (allow_locked_tail_extension
                         && current == start_node
@@ -1120,11 +1083,15 @@ impl RadixCache {
     /// [`Self::insert_page_hash_suffix`]). Pages beyond the reservation still grow amortized. The
     /// leaf gives unused room back when it gains a child or its last holder unlocks it.
     pub(crate) fn reserve_leaf_extension(&mut self, node: NodeId, pages: usize) {
-        if node == self.root || self.hicache.is_some() || self.is_swa_boundary(node) {
+        if node == self.root
+            || self.hicache.is_some()
+            || self.is_swa_boundary(node)
+            || self.has_device_mamba_state(node)
+        {
             return;
         }
         let edge = &mut self.nodes[node];
-        if !edge.mamba_checkpoint && edge.children.is_empty() && edge.lock_ref <= 1 {
+        if edge.children.is_empty() && edge.lock_ref <= 1 {
             // Exact: doubling a long leaf for a short turn only gets shrunk back at unlock.
             edge.key.reserve_exact(pages);
             edge.value.reserve_exact(pages);
@@ -1194,7 +1161,6 @@ impl RadixCache {
             lock_ref,
             last_access_time: accessed,
             edge_version: 0,
-            mamba_checkpoint: false,
         };
         let inter_id = self.nodes.insert(intermediate);
         if let Some(host) = &mut self.hicache
@@ -1236,7 +1202,6 @@ impl RadixCache {
             lock_ref: 0,
             last_access_time: now,
             edge_version: 0,
-            mamba_checkpoint: false,
         };
         let ck = key[0];
         let new_id = self.nodes.insert(new_node);
@@ -1272,6 +1237,7 @@ impl RadixCache {
     }
 
     fn inc_lock_ref_impl(&mut self, node_id: NodeId, terminal_unindexed: bool) {
+        self.lock_mamba_state(node_id);
         let mut current = Some(node_id);
         let mut is_terminal = true;
         while let Some(id) = current {
@@ -1298,6 +1264,9 @@ impl RadixCache {
     }
 
     pub fn dec_lock_ref(&mut self, node_id: NodeId) {
+        if self.nodes[node_id].lock_ref > 0 {
+            self.unlock_mamba_state(node_id);
+        }
         let mut current = Some(node_id);
         while let Some(id) = current {
             if id == self.root {
@@ -1381,10 +1350,6 @@ impl RadixCache {
                 let victim_node = &mut nodes[victim_id];
                 victim_node.key.truncate(split_pos);
                 victim_node.edge_version += 1;
-                if victim_node.mamba_checkpoint {
-                    self.mamba_checkpoints -= 1;
-                    victim_node.mamba_checkpoint = false;
-                }
                 let evicted_values = &victim_node.value[split_pos..];
                 if let Some(belady) = &mut self.belady {
                     for page in evicted_values {
@@ -1398,6 +1363,8 @@ impl RadixCache {
                 self.evictable_size -= eviction_len;
                 evicted += eviction_len;
                 self.forget_swa_boundary(victim_id);
+                // The edge's end moved, so the state at its old end is gone.
+                self.forget_mamba_node(victim_id);
                 self.insert_evictable_leaf(victim_id);
                 continue;
             }
@@ -1406,9 +1373,7 @@ impl RadixCache {
                 .nodes
                 .remove(victim_id)
                 .expect("evictable leaf disappeared before removal");
-            if victim_node.mamba_checkpoint {
-                self.mamba_checkpoints -= 1;
-            }
+            self.forget_mamba_node(victim_id);
             self.forget_swa_boundary(victim_id);
             let tokens = victim_node.key.len() * self.page_size;
             let parent_id = victim_node.parent;
@@ -1458,6 +1423,7 @@ mod tests {
     #[test]
     fn mamba_checkpoints_survive_splits_but_not_endpoint_eviction() {
         let mut cache = RadixCache::new(32, 1);
+        cache.enable_mamba_states();
         let tokens: Vec<u32> = (0..8).collect();
         let pages = cache.page_pool.allocate(tokens.len()).unwrap();
         let endpoint = cache.insert(&tokens, &pages);
@@ -1940,6 +1906,7 @@ mod tests {
     #[test]
     fn mamba_checkpoint_does_not_reserve_unusable_tail_capacity() {
         let mut cache = RadixCache::new(32, 1);
+        cache.enable_mamba_states();
         let tokens: Vec<u32> = (0..4).collect();
         let mut pages = cache.page_pool.allocate(tokens.len()).unwrap();
         let tail = cache.insert(&tokens, &pages);

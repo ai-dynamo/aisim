@@ -4,6 +4,7 @@
 // Modified behavioral adaptation of SGLang v0.5.22; see THIRD_PARTY_NOTICES.md.
 // Source: https://github.com/sgl-project/sglang/tree/baa9befa381511cd4d56f83980951e5a45fffc6d
 // SWA prefix reuse adapts v0.5.21 (e00930c5489053f26d86b179cee0d087f846acbb); see THIRD_PARTY_NOTICES.md.
+// Hybrid recurrent states adapt SGLang v0.5.23 (297e54fd105e974cdf401e5b4d20253a22c16f90); see THIRD_PARTY_NOTICES.md.
 
 use super::{KvPageId, LocalBlockHash, NodeId, RadixCache, compute_next_seq_hash};
 use crate::engine::host_offload::{
@@ -45,6 +46,8 @@ pub(super) struct HiCache {
     write_policy: SglangHiCacheWritePolicy,
     host_blocks: usize,
     pass_load_end_ms: f64,
+    /// Host slots of the hierarchical Mamba state pool, when the model has one.
+    mamba_host_states: Option<usize>,
 }
 
 impl HiCache {
@@ -76,7 +79,12 @@ impl HiCache {
             write_policy: config.write_policy,
             host_blocks: config.num_host_blocks,
             pass_load_end_ms: 0.0,
+            mamba_host_states: None,
         }
+    }
+
+    pub(super) fn enable_mamba_host_states(&mut self, slots: usize) {
+        self.mamba_host_states = Some(slots);
     }
 
     /// SWA pages that stay valid given `device_pages` of device SWA room. SGLang sizes the
@@ -221,6 +229,68 @@ impl HiCache {
             };
             cache.begin_host_backup(blocks.node, &[blocks.node], transfer_id.get());
             self.backups.insert(transfer_id, blocks.node);
+            // The backup copies the node's recurrent state too (`BACKUP_HOST`).
+            if cache.has_device_mamba_state(blocks.node)
+                && !cache.has_mamba_host_state(blocks.node)
+                && self.reserve_mamba_host_state(cache, owner)
+            {
+                cache.set_mamba_host_state(blocks.node);
+            }
+        }
+    }
+
+    /// Free a host state slot (SGLang `MambaComponent.drive_host_eviction`): the least recently
+    /// demoted host-only state goes; a host leaf goes whole, KV included. Without a candidate
+    /// the backup carries no state.
+    fn reserve_mamba_host_state(&mut self, cache: &mut RadixCache, owner: Uuid) -> bool {
+        let Some(slots) = self.mamba_host_states else {
+            return false;
+        };
+        while cache.mamba_host_state_count() >= slots {
+            let Some(victim) = cache.mamba_host_victim() else {
+                return false;
+            };
+            if cache.is_host_candidate(victim) {
+                self.release_host_node(cache, victim, owner);
+                cache.remove_host_leaf(victim);
+            } else {
+                cache.drop_mamba_host_state(victim);
+            }
+        }
+        true
+    }
+
+    /// Back `node` up now and wait for every outstanding backup, as write-back eviction does.
+    fn backup_and_drain(&mut self, cache: &mut RadixCache, node: NodeId, owner: Uuid) {
+        self.backup(cache, node, owner, None);
+        let now_ms = self.tier.get_mut().unwrap().current_time_ms();
+        self.complete_boundary(cache, now_ms);
+        while !self.backups.is_empty() {
+            let tier = self.tier.get_mut().unwrap();
+            let deadline = self
+                .backups
+                .keys()
+                .filter_map(|id| tier.transfer_deadline(*id))
+                .min_by(f64::total_cmp)
+                .expect("submitted backup has a deadline");
+            self.advance(cache, deadline);
+        }
+    }
+
+    /// Under write-back, an interior state leaves the device only after its node, KV and
+    /// state, is backed up (SGLang `InternalStateBackup`, `backup_node_for_write_back`).
+    pub(super) fn back_up_state_before_eviction(
+        &mut self,
+        cache: &mut RadixCache,
+        node: NodeId,
+        owner: Uuid,
+    ) {
+        if self.write_policy == SglangHiCacheWritePolicy::WriteBack
+            && !cache.has_mamba_host_state(node)
+            && cache.host_backup(node).is_none()
+            && !cache.node(node).value.is_empty()
+        {
+            self.backup_and_drain(cache, node, owner);
         }
     }
 
@@ -281,34 +351,35 @@ impl HiCache {
             let Some(node) = cache.device_eviction_candidate(&skipped) else {
                 break;
             };
+            match self.evict_leaf(cache, node, owner) {
+                Some(pages) => freed.extend(pages),
+                None => skipped.push(node),
+            }
+        }
+        (freed.len() * cache.page_size(), freed)
+    }
+
+    /// Evict one device leaf: demote it if backed up, else delete it. Under write-back an
+    /// unbacked leaf is backed up first; if that fails, its host-only subtree is dropped with
+    /// it, and `None` means the subtree is pinned and the leaf stays.
+    pub(super) fn evict_leaf(
+        &mut self,
+        cache: &mut RadixCache,
+        node: NodeId,
+        owner: Uuid,
+    ) -> Option<Vec<KvPageId>> {
+        if self.write_policy == SglangHiCacheWritePolicy::WriteBack {
             if cache.host_backup(node).is_none() {
-                self.backup(cache, node, owner, None);
-                let now_ms = self.tier.get_mut().unwrap().current_time_ms();
-                self.complete_boundary(cache, now_ms);
-                while !self.backups.is_empty() {
-                    let tier = self.tier.get_mut().unwrap();
-                    let deadline = self
-                        .backups
-                        .keys()
-                        .filter_map(|id| tier.transfer_deadline(*id))
-                        .min_by(f64::total_cmp)
-                        .expect("submitted backup has a deadline");
-                    self.advance(cache, deadline);
-                }
+                self.backup_and_drain(cache, node, owner);
             }
             if cache.host_backup(node).is_none() {
-                let Some(descendants) = cache.host_subtree_for_drop(node) else {
-                    skipped.push(node);
-                    continue;
-                };
-                for descendant in descendants {
+                for descendant in cache.host_subtree_for_drop(node)? {
                     self.release_host_node(cache, descendant, owner);
                     cache.remove_host_leaf(descendant);
                 }
             }
-            freed.extend(cache.evict_hicache_leaf(node));
         }
-        (freed.len() * cache.page_size(), freed)
+        Some(cache.evict_hicache_leaf(node))
     }
 
     /// Reclaim the complete selected shape before committing any of its host prefix.
