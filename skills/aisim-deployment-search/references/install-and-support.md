@@ -21,6 +21,8 @@ installation error; a missing wheel says nothing about model or GPU coverage.
 
 ## Migrating from `aisimulate` or `aiconfigurator`
 
+Use a fresh virtual environment for a shared installation. Run the migration
+commands below only in a dedicated environment the user wants to migrate.
 Both are former names of AISim. If `aiconfigurator` or `aiconfigurator-core` is
 installed, uninstall it too (`python3 -m pip uninstall -y aiconfigurator aiconfigurator-core`).
 

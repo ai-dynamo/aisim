@@ -105,8 +105,10 @@ Reuse the inputs the user supplied. Before starting a search, identify:
   per backend varies. GB200 and GB300 systems are modeled as 4 GPUs per
   node in an NVLink domain, so candidates above 4 GPUs span nodes.
 - GPU budget: the most GPUs a candidate may use.
-- Workload: input and output tokens, and fixed concurrency or a request
-  rate. Also the longest request the user needs, for `context_length`.
+- Workload: input and output tokens or the original trace, how requests
+  arrive, and the longest request for `context_length`. Record the stopping
+  rule. For an every-request target, establish the exact request count
+  from the supplied workload or agree on a sample size with the user.
 - Goal: `throughput_per_gpu`, `throughput`, `throughput_per_user`,
   `goodput`, `goodput_per_gpu` (needs an SLA), `ttft`, `e2e_latency` or
   `pareto`, plus any SLA (`ttft_ms`, `itl_ms`, or `e2e_ms`). `itl_ms` is
@@ -164,7 +166,9 @@ files behind. Exit codes:
   - the cap was above free RAM at start: lower the cap below free RAM or
     free enough host memory for that cap, then rerun.
 
-  Rerun into a new directory.
+  Check available host memory (on Linux, `MemAvailable` in `/proc/meminfo`)
+  and retry in a new directory only after correcting the reported cause.
+  If the same limit recurs, report it and the candidates that ran.
 
 The run log can include "Loading low-fidelity fallback rows" or "Sibling
 version ... excluded from implicit nearest-earlier fallback". They do not
@@ -244,6 +248,11 @@ aisim predict --stack "$pick_stack" \
   --output-dir "$pick_output"
 ```
 
+If prediction fails, quote its diagnostic and keep the selected YAML and
+output directory. Correct the reported input, integration, or resource
+problem before retrying. Proceed to a hardware spot-check only with a
+successful prediction for the chosen workload.
+
 The summary prints a `Timing (<role>): estimator=...; source=...;
 data_version=...` line per worker role; report it with the numbers. For a
 search result, keep the recommendation's stack. The numbered YAML files contain
@@ -261,10 +270,12 @@ render Dynamo launch scripts for a pick with `aisim.generator` (CPU, no
 approval needed), launch on the user's host or cluster, and benchmark with
 the same arrival process the simulation used:
 
-- concurrency workloads use the generated `bench_run.sh`, which is closed
-  loop;
-- request-rate workloads use the AIPerf request-rate command in the
-  reference.
+- For a trace, use its original per-request lengths and the selected load
+  policy. The reference covers Mooncake replay with recorded timestamps,
+  fixed concurrency, and request-rate load. Verify that replay is supported
+  before allocating GPUs.
+- For fixed-length synthetic traffic, use the AIPerf command matching the
+  selected concurrency or request rate and the simulated request count.
 
 Never apply a numbered `recommendations/*.yaml` file as a Kubernetes
 manifest.

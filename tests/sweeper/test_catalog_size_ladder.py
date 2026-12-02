@@ -120,7 +120,62 @@ def test_probe_timeout_stops_before_next_probe_or_recommend(
     assert report["stopped"] == "timeout during the coverage probe"
 
 
-def test_valid_override_and_one_gpu_fit_failure_can_proceed(ladder, monkeypatch, sizing_config, tmp_path, capsys):
+@pytest.mark.parametrize(
+    ("rc", "diagnostic", "expected_state", "expected_exit"),
+    [
+        (2, "invalid prediction config", "config_error", 2),
+        (1, "failed: unable to load model metadata", "evaluation_error", 3),
+    ],
+)
+def test_probe_errors_stop_sizing(
+    ladder, monkeypatch, sizing_config, tmp_path, capsys, rc, diagnostic, expected_state, expected_exit
+):
+    def fail_probe(cmd, timeout):
+        assert cmd[1] == "predict"
+        return rc, "", diagnostic
+
+    monkeypatch.setattr(ladder, "run", fail_probe)
+    assert invoke(ladder, monkeypatch, sizing_config, tmp_path) == expected_exit
+    report = json.loads(capsys.readouterr().out)
+    assert report["probe"] == {"vllm": {"state": expected_state, "message": diagnostic}}
+    assert report["steps"] == []
+    assert report["answer"] is None
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        None,
+        "{",
+        "[]",
+        '{"candidates":[null]}',
+        '{"views":[]}',
+        '{"views":{"top_n":["missing"]}}',
+        '{"candidates":[{"candidate_id":"a","used_gpus":0}],"views":{"top_n":["a"]}}',
+    ],
+)
+def test_unusable_recommendation_stops_sizing(ladder, monkeypatch, sizing_config, tmp_path, capsys, payload):
+    def run(cmd, timeout):
+        if cmd[1] == "recommend" and payload is not None:
+            out = Path(cmd[cmd.index("--output-dir") + 1])
+            out.mkdir()
+            (out / "recommendation.json").write_text(payload)
+        return 0, "", ""
+
+    monkeypatch.setattr(ladder, "run", run)
+    assert invoke(ladder, monkeypatch, sizing_config, tmp_path) == 3
+    report = json.loads(capsys.readouterr().out)
+    assert [step["status"] for step in report["steps"]] == ["evaluation_error"]
+    assert "recommendation.json" in report["steps"][0]["detail"]
+    assert report["answer"] is None
+
+
+@pytest.mark.parametrize(
+    "fit_error", ["model does not fit one GPU", "no KV budget: non-KV memory (123 bytes) meets/exceeds the limit"]
+)
+def test_valid_override_and_one_gpu_fit_failure_can_proceed(
+    ladder, monkeypatch, sizing_config, tmp_path, capsys, fit_error
+):
     # An override may repair the file's rate; validation must use the effective mapping.
     cfg = yaml.safe_load(sizing_config.read_text())
     cfg["traffic"]["load"]["requests_per_second"] = 0
@@ -130,7 +185,7 @@ def test_valid_override_and_one_gpu_fit_failure_can_proceed(ladder, monkeypatch,
     def fake_run(cmd, timeout):
         calls.append(cmd)
         if cmd[1] == "predict":
-            return 1, "", "model does not fit one GPU"
+            return 1, "", fit_error
         assert "traffic.load.requests_per_second=20" in cmd
         out = Path(cmd[cmd.index("--output-dir") + 1])
         out.mkdir()

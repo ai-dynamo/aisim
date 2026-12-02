@@ -111,19 +111,44 @@ already running and only NATS was started, the list contains only NATS.
   namespace, model cache and image in the generator overrides, and review
   `k8s_deploy.yaml` with the user before applying it.
 
-## 3. Benchmark a fixed-length workload with the same arrival process
+## 3. Benchmark the simulated workload
 
-This spot-check cannot validate trace workloads, including mixed-length
-traces using concurrency load. The manual commands below use one fixed
-ISL/OSL pair; they do not replay the trace's per-request lengths or arrival
-process.
+### Mooncake trace
 
-By default, a trace candidate gets no `bench_run.sh` or `k8s_bench.yaml`, and
-`sflow.yaml` has no benchmark task. Explicitly setting both `BenchConfig.isl`
-and `BenchConfig.osl` generates fixed-length benchmarks, not trace replay;
-those measurements do not validate the original trace prediction. Trace
-validation requires a separate replay procedure preserving the original
-per-request lengths and arrival process, which this guide does not provide.
+Before launching GPU workers, inspect the selected YAML and check
+`aiperf profile --help` on the benchmark host. The generator omits
+`bench_run.sh` for traces. AIPerf can read the original Mooncake JSONL,
+including each request's input length, output length, timestamp and prefix
+hashes. Use the same tokenizer, rows and order as the prediction. Set
+`BLOCK_SIZE` to the AISim trace block size in tokens (default 512).
+Set `N` to the simulated request count. Use the same prefix of the trace
+if the simulation stopped early.
+
+For recorded timestamps at their original speed (`trace_timestamps` with
+`speedup: 1`), run the following on the approved endpoint. Set `MODEL`,
+`ENDPOINT`, `TOKENIZER`, `TRACE` and `BENCH_OUT` to the served model,
+endpoint URL, tokenizer path, matched trace file and fresh output directory.
+
+```bash
+aiperf profile --model "$MODEL" --url "$ENDPOINT" --endpoint-type chat \
+  --streaming --tokenizer "$TOKENIZER" --input-file "$TRACE" \
+  --custom-dataset-type mooncake_trace --isl-block-size "$BLOCK_SIZE" \
+  --fixed-schedule --request-count "$N" \
+  --extra-inputs ignore_eos:true --artifact-dir "$BENCH_OUT"
+```
+
+For a trace simulated at fixed concurrency, replace `--fixed-schedule`
+with `--no-fixed-schedule --concurrency "$C"`. For Poisson or constant-rate
+arrivals, replace it with `--no-fixed-schedule --request-rate "$R"` and
+`--arrival-pattern poisson` or `--arrival-pattern constant`. Keep the trace
+file and sequential sampling in both cases. Rate-based runs reproduce
+the arrival distribution. Check the recorded request counts, token lengths
+and timing against the simulation before comparing latency. If the client
+cannot reproduce the selected trace format, time scaling, prefix reuse or
+load policy, report the simulation alone and explain the mismatch.
+[AIPerf Mooncake trace replay](https://github.com/ai-dynamo/aiperf/blob/v0.14.0/docs/benchmark-modes/trace-replay.md)
+
+### Fixed-length synthetic traffic
 
 The generated `bench_run.sh` runs AIPerf in closed loop and, by default,
 sweeps multiple concurrency points. Each point sends 20 requests per unit
@@ -171,7 +196,8 @@ comparing latency.
 - The simulation ran `--stack engine`, without Dynamo's frontend, router or
   planner; the measurement includes them. Report that as a limitation of
   the comparison.
-- Stop the serving processes or delete the deployment when done. Also stop
+- On completion, benchmark failure or interruption, stop the serving
+  processes or delete the deployment created for this run. Also stop
   discovery containers recorded in step 2, using `docker stop <container-id>`
   for each recorded ID. If the list is empty, skip discovery cleanup. Leave
   pre-existing running services, networks and volumes in place. Tell the

@@ -179,7 +179,9 @@ script once this skill pins a release that includes the fix. It:
    `min_goodput_rps`;
 2. probes coverage with a one-request prediction per backend, and stops
    with exit 4 if AISim has no timing data or does not model the
-   architecture;
+   architecture. A one-GPU KV-memory fit failure can proceed to the ladder.
+   For an invalid configuration or an unexplained probe error, quote the
+   diagnostic and stop before starting a larger search;
 3. runs `aisim recommend` at budgets 1, 2, 4, 8, 16, each in a fresh
    directory. It raises the budget only on genuine infeasibility: every
    evaluated candidate missed the SLA or load constraints, or no shape
