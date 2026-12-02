@@ -464,6 +464,46 @@ def test_headroom_parses_saved_consumer_fixture(
 
 
 @pytest.mark.parametrize(
+    "goodput_metrics",
+    [{}, {"goodput_output_throughput_tok_s": float("nan")}, {"goodput_output_throughput_tok_s": float("inf")}],
+    ids=["missing", "nan", "infinite"],
+)
+@pytest.mark.parametrize("latency", [100, 501], ids=["passing", "failing"])
+def test_headroom_unavailable_output_goodput_preserves_status(
+    headroom, consumer_fixture, monkeypatch, prediction_config, tmp_path, capsys, goodput_metrics, latency
+):
+    metrics = {**consumer_fixture["prediction_report"], "mean_ttft_ms": latency}
+
+    def predict(cmd, **kwargs):
+        return headroom.subprocess.CompletedProcess(cmd, 0, json.dumps(metrics), "")
+
+    monkeypatch.setattr(headroom.subprocess, "run", predict)
+    assert invoke_headroom(headroom, monkeypatch, prediction_config, tmp_path, "--steps", "1.0") == 0
+    finite_row = json.loads(capsys.readouterr().out)["rows"][0]
+    assert finite_row["status"] == ("pass" if latency == 100 else "fail")
+    assert finite_row["sla_compliant_output_tok_s"] == metrics["goodput_output_throughput_tok_s"]
+
+    metrics.pop("goodput_output_throughput_tok_s")
+    metrics.update(goodput_metrics)
+    assert (
+        invoke_headroom(
+            headroom,
+            monkeypatch,
+            prediction_config,
+            tmp_path,
+            "--steps",
+            "1.0",
+            "--workdir",
+            str(tmp_path / "unavailable"),
+        )
+        == 0
+    )
+    row = json.loads(capsys.readouterr().out)["rows"][0]
+    assert row["sla_compliant_output_tok_s"] is None
+    assert row["status"] == finite_row["status"]
+
+
+@pytest.mark.parametrize(
     ("changes", "passes"),
     [
         ({}, True),

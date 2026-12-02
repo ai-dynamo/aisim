@@ -223,7 +223,7 @@ def test_all_requests_ranks_full_ledger_and_keeps_original_yaml(summarizer, arti
         candidate = copy.deepcopy(template)
         candidate.update(candidate_id=cid, score=score)
         candidate["metrics"].update(
-            completed_requests=completed, goodput_completed_requests=compliant, mean_e2e_latency_ms=2500
+            num_requests=2, completed_requests=completed, goodput_completed_requests=compliant, mean_e2e_latency_ms=2500
         )
         rows.append(candidate)
     ledger.update(candidates=rows, views={"top_n": ["one-late", "qualified"]})
@@ -238,8 +238,82 @@ def test_all_requests_ranks_full_ledger_and_keeps_original_yaml(summarizer, arti
     ]
     assert result["best_per_mode"]["agg"]["candidate_id"] == "qualified"
     assert result["summary"]["feasible_without_required_counts"] == 3
+    assert invoke(summarizer, monkeypatch, tmp_path, ledger, "--require-all-requests", "2") == 0
+    text = capsys.readouterr().out
+    assert "2 of 5 feasible candidates completed all 2 requests within SLA" in text
+    assert "(absent from original view) candidate outside-view" in text
+    assert "not in selected view" not in text
     assert invoke(summarizer, monkeypatch, tmp_path, ledger, "--require-all-requests", "3", "--json") == 0
     assert json.loads(capsys.readouterr().out)["selected"] == []
+
+
+@pytest.mark.parametrize("request_metrics", [{}, {"num_requests": None}, {"num_requests": 120}])
+def test_all_requests_requires_matching_run_count(summarizer, artifact, monkeypatch, tmp_path, capsys, request_metrics):
+    ledger = artifact["recommendation"]
+    qualified = ledger["candidates"][0]
+    qualified["metrics"].update(num_requests=100, completed_requests=100, goodput_completed_requests=100)
+    unproven = copy.deepcopy(qualified)
+    unproven.update(candidate_id="unproven", score=qualified["score"] + 1)
+    unproven["metrics"].pop("num_requests")
+    unproven["metrics"].update(request_metrics)
+    ledger["candidates"].append(unproven)
+    ledger["views"]["top_n"].insert(0, "unproven")
+
+    assert (
+        invoke(summarizer, monkeypatch, tmp_path, ledger, "--require-all-requests", "100", "--best-per-mode", "--json")
+        == 0
+    )
+    result = json.loads(capsys.readouterr().out)
+    assert [r["candidate_id"] for r in result["selected"]] == [qualified["candidate_id"]]
+    assert result["best_per_mode"]["agg"]["candidate_id"] == qualified["candidate_id"]
+    assert result["selected"][0]["config_file"] == "recommendations/0002.yaml"
+
+    dest = tmp_path / "export.yaml"
+    assert (
+        invoke(
+            summarizer,
+            monkeypatch,
+            tmp_path,
+            ledger,
+            "--require-all-requests",
+            "100",
+            "--export",
+            "unproven",
+            "--to",
+            str(dest),
+        )
+        == 2
+    )
+    assert "does not have 100 proven SLA-compliant requests" in capsys.readouterr().err
+    assert not dest.exists()
+    assert (
+        invoke(
+            summarizer,
+            monkeypatch,
+            tmp_path,
+            ledger,
+            "--require-all-requests",
+            "100",
+            "--export",
+            qualified["candidate_id"],
+            "--to",
+            str(dest),
+        )
+        == 0
+    )
+    assert yaml.safe_load(dest.read_text()) == qualified["prediction_config"]
+
+
+@pytest.mark.parametrize("value", ["100", True, float("nan"), float("inf")])
+def test_invalid_request_count_rejects_summary_and_export(summarizer, artifact, monkeypatch, tmp_path, capsys, value):
+    ledger = artifact["recommendation"]
+    candidate = ledger["candidates"][0]
+    candidate["metrics"].update(num_requests=value, completed_requests=100, goodput_completed_requests=100)
+    dest = tmp_path / "export.yaml"
+    for args in (("--json", "--best-per-mode"), ("--export", candidate["candidate_id"], "--to", str(dest))):
+        assert invoke(summarizer, monkeypatch, tmp_path, ledger, "--require-all-requests", "100", *args) == 2
+        assert "metrics must contain finite numbers or null" in capsys.readouterr().err
+    assert not dest.exists()
 
 
 def test_ladder_classifies_recorded_native_0140():

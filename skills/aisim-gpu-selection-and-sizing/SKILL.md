@@ -104,13 +104,15 @@ Use the supplied values. Ask for missing decisions together before running the l
   target, set only `evaluation.sla: {e2e_ms: 3000}`; AISim supports it
   directly. Ask for TTFT/TPOT limits only if the user also needs separate
   limits. Evaluate those separately from the E2E-only configuration.
+  If the user requires a joint compliance share across E2E and TTFT/TPOT,
+  state that separate evaluations do not establish that joint share.
 - The capacity rule, stated as two numbers the user agrees to:
   - **required SLA-compliant throughput** (`min_goodput_rps`): requests per
     second that must finish within the per-request SLA. Do not pick it
     silently. Offer the planned rate as the default and explain why the
     measured value runs slightly below it on a finite run.
   - **required compliance share**: the share of all requests that must meet
-    the per-request SLA, for example 99%. It is checked in step 5.
+    that run's per-request SLA, for example 99%. It is checked in step 5.
 - If either capacity number is missing, propose values and wait for the
   user's choice. Supplying a request rate alone does not determine how
   many late requests the user accepts.
@@ -184,7 +186,9 @@ script once this skill pins a release that includes the fix. It:
    fits the budget. It stops on configuration, data, resource or
    evaluation errors;
 4. stops increasing the cap at the first qualifying budget, then tests
-   smaller untried budgets in ascending order. Use the refined
+   budgets above the last failing budget and below the qualifying result's
+   GPU count in ascending order, stopping at a qualifying result or an error.
+   It does not revisit untried budgets below the last failure. Use the refined
    `answer.used_gpus` and `answer.config_file` for step 5.
 
 It prints a JSON report with every step and an `answer`. Exit codes:
@@ -242,6 +246,10 @@ scan reports `pass`, `fail` or `unknown`:
   numbers;
 - it also reports completed and compliant counts, the arrival window and
   the run duration.
+
+For separate E2E and TTFT/TPOT evaluations, report each compliance share
+separately. If the user needs a joint share, mark it as unestablished; two
+99% shares can have only 98% joint compliance.
 
 Set `traffic.load`, `traffic.stop` and `evaluation.sla` in the prediction
 YAML before scanning. `--set` overrides of these sections, their children or
@@ -305,6 +313,8 @@ Then state:
 - the count is the smallest qualifying configuration found in the tested
   search space;
 - the SLA is checked on means;
+- separate E2E and TTFT/TPOT compliance shares do not establish a requested
+  joint compliance share;
 - the final choice should be measured on hardware with the same request
   rate and arrival pattern.
 

@@ -190,7 +190,8 @@ and say how many candidates were evaluated and rejected.
 If **every request** must meet a bound, pass the workload's full request
 count, for example `--require-all-requests 320` for 320 requests. The
 summarizer checks every feasible candidate in `recommendation.json` for
-`goodput_completed_requests == completed_requests == 320` before ranking.
+`goodput_completed_requests == completed_requests == num_requests == 320`
+before ranking. A missing total request count cannot establish this guarantee.
 If none qualify, report that result for this sample. A mean of 2.5 seconds
 can hide a 4-second request under a 3-second limit. For a mean-only SLA,
 use the ordinary summary.
@@ -225,16 +226,27 @@ Set `pick_yaml` to the selected or exported path (or the exact input YAML
 for a prediction-only request). Filtering can put a different candidate
 ahead of the one in `0001.yaml`.
 
+Set `pick_stack=engine` for the engine recommendations above and for supplied
+YAML without top-level `router` or `planner` sections. If supplied YAML has
+either section, set `pick_stack=dynamo` and use the matched Dynamo integration.
+If that integration is unavailable, report it and stop the prediction; keep
+the supplied sections intact.
+
+Use a fresh output directory for each pick and each run, including retries,
+so earlier results remain available. The command below creates a unique empty
+directory on each invocation:
+
 ```bash
-aisim predict --stack engine \
+pick_output=$(mktemp -d ./aisim-pick.XXXXXX)
+aisim predict --stack "$pick_stack" \
   --config "$pick_yaml" \
   --capture-per-request \
-  --output-dir ./aisim-pick
+  --output-dir "$pick_output"
 ```
 
 The summary prints a `Timing (<role>): estimator=...; source=...;
-data_version=...` line per worker role; report it with the numbers. Use the
-same `--stack` as the recommendation. The numbered YAML files contain
+data_version=...` line per worker role; report it with the numbers. For a
+search result, keep the recommendation's stack. The numbered YAML files contain
 absolute paths into the local AISim install (`systems_paths`), so re-run
 them on the same installation rather than copying them elsewhere.
 
@@ -261,8 +273,8 @@ manifest.
 
 Put predicted next to measured for each pick: output tokens per second per
 GPU, TTFT, per-request TPOT (AIPerf's per-request average ITL is AISim's
-TPOT), and completed requests. Say that the prediction used
-`--stack engine` while the hardware ran a full Dynamo deployment, so
+TPOT), and completed requests. Report the prediction's stack. For
+`--stack engine` against a full Dynamo deployment on hardware, explain that
 frontend and routing effects are only in the measurement. Name the pick
 that won on hardware. If the measured order differs from the predicted
 order, say so and keep the measured result.

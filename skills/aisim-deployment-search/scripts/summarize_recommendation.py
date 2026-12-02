@@ -88,7 +88,7 @@ def fmt(v, p=1):
 
 
 def line(r: dict) -> str:
-    head = f"#{r['rank']}" if r["rank"] is not None else "(not in selected view)"
+    head = f"#{r['rank']}" if r["rank"] is not None else "(absent from original view)"
     where = r["config_file"] or f"candidate {r['candidate_id']}"
     return (
         f"{head} {where} | {r['backend']} | {r['shape']} | gpus={r['used_gpus']} | score={fmt(r['score'])}"
@@ -204,6 +204,7 @@ def main() -> int:
             for c in feasible
             if c.get("metrics", {}).get("goodput_completed_requests") == a.require_all_requests
             and c["metrics"].get("completed_requests") == a.require_all_requests
+            and _num(c["metrics"].get("num_requests")) == a.require_all_requests
         ]
 
     if a.export:
