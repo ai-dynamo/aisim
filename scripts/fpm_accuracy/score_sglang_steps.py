@@ -277,6 +277,23 @@ def system_spec_sha256(timing_config):
     return digests.pop() if len(digests) == 1 else None
 
 
+def resolved_roots(timing_config):
+    """The directory each explicit ``systems_paths`` root names right now, or None when the roots are not explicit.
+
+    One entry per configured root: its real path (links followed, ``~`` expanded) or None when it does not exist. The
+    export reads the operation-data revision from these, which is what the scorer found, not from whatever a link
+    points at on the day of the export. Omitted roots and the ``default`` token are resolved by the SDK from its
+    environment and cannot be named here, so they give None, like ``system_spec_sha256``.
+    """
+    roots = timing_config.get("systems_paths")
+    if not roots or not isinstance(roots, list):
+        return None
+    if any(not isinstance(r, str) or r.strip().lower() == "default" for r in roots):
+        return None
+    expanded = [os.path.expanduser(r) for r in roots]
+    return [os.path.realpath(r) if os.path.exists(r) else None for r in expanded]
+
+
 def build_estimator(timing_config):
     """One estimator from the evaluated wheel; a reviewed collection pin may be absent from the query slots."""
     engine_step = runtime_module("aisim_core.sdk.rust_engine_step")
@@ -984,6 +1001,7 @@ def score(args):
         # and which it does not report, so the verdicts could describe the wrong model; refused before one is built
         raise ValueError("op-level scoring needs fallback_policy 'deny' in the timing configuration")
     width = speculation_depth(timing_config) + 1
+    systems_roots = resolved_roots(timing_config)  # the data the estimator is about to read, as it is now
     estimator = build_estimator(timing_config)
     if getattr(estimator, "dataset_revisions", None):
         spec_sha256 = None  # a data pin replaced the requested roots: the spec that was read is not the one named
@@ -1052,6 +1070,9 @@ def score(args):
             f"The shards or their manifests changed while they were scored ({replaced[:3] or 'the tree'}); "
             "try again once the build has finished"
         )
+    if resolved_roots(timing_config) != systems_roots:
+        # a link was retargeted or a root appeared or vanished: which operation data priced the steps is not known
+        raise ValueError(f"systems_paths {timing_config.get('systems_paths')} resolved differently while scoring")
     scorer_end = scorer_identity()
     if scorer_end != scorer_start:
         # the checkout was updated while scoring: which code priced the steps is not known, so no commit is attributed
@@ -1089,6 +1110,7 @@ def score(args):
             "model_local": model_local,
             "model_config_sha256": model_config_sha256,
             "system_spec_sha256": spec_sha256,
+            "systems_roots": systems_roots,
         },
         "runtime": {
             "estimator": type(estimator).__name__,

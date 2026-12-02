@@ -65,10 +65,13 @@ def _digest(value):
     ).hexdigest()
 
 
-NAME_ONLY = "systems_paths (name only)"
-# an aisim-data cache directory is a whole path component: ``[<owner>__]aisim-data-<40 hex>[-<12 hex>]``
+EXPORT_TIME = "systems_paths (export-time)"
+# an aisim-data cache directory is a whole path component: ``[<owner>__]aisim-data-<40 hex>[-<12 hex>]``; the hex is
+# matched in either case so that an upper-case revision is found and refused (the revision is lower-case hex)
 # the separator after it is only looked at, so an adjacent ``/aisim-data-<A>/aisim-data-<B>`` finds both
-OP_REVISION_IN_PATH = re.compile(r"(?:^|/)(?:[A-Za-z0-9_.-]+__)?aisim-data-([0-9a-f]{40})(?:-[0-9a-f]{12})?(?=/|$)")
+OP_REVISION_IN_PATH = re.compile(
+    r"(?:^|/)(?:[A-Za-z0-9_.-]+__)?aisim-data-([0-9a-fA-F]{40})(?:-[0-9a-fA-F]{12})?(?=/|$)"
+)
 
 
 def is_local_model(model, model_local=None):
@@ -108,7 +111,7 @@ def timing_config_pin(timing_config, model_config_sha256=None, model_local=None)
     return _digest(config)
 
 
-def check_op_revision(timing_config, op_revision, dataset_revisions=None):
+def check_op_revision(timing_config, op_revision, dataset_revisions=None, scored_roots=None):
     """Refuse an operation-data revision that the result contradicts.
 
     Two sources can name the data the estimator read: the timing configuration's systems path (a data cache directory
@@ -117,9 +120,14 @@ def check_op_revision(timing_config, op_revision, dataset_revisions=None):
     the runtime reports the resolved revision it is the only source compared (the paths were not read); otherwise the
     paths are checked. A result with neither (an explicit path that names no revision, no pin) cannot be checked: its
     ``op`` pin is asserted by the producer. Returns the sources that checked the pin (``systems_paths``, ``data pin``),
-    empty when it was only asserted. A configured root that is not on this machine cannot be read, so a revision in its
-    name is only a name: it still refuses a contradiction, but the source is ``systems_paths (name only)``
-    (``NAME_ONLY``), which is not verification of what the scorer read.
+    empty when it was only asserted.
+
+    ``scored_roots`` is what the scorer found at each configured root when it started (``inputs.systems_roots``: the
+    real path, or None for a root that did not exist). The revision is read from those, so a link that was retargeted
+    since is not what the result read, and the source is ``systems_paths``. A root the scorer did not record (a result
+    from before it did, a root that was absent at scoring time) is resolved here instead, at export time: that still
+    refuses a contradiction, but its source is ``systems_paths (export-time)`` (``EXPORT_TIME``), which does not verify
+    what the scorer read. A revision in upper case is refused: the revision is lower-case hex.
     """
     resolved = (dataset_revisions or {}).get("op-latency")
     if resolved is not None:
@@ -128,13 +136,29 @@ def check_op_revision(timing_config, op_revision, dataset_revisions=None):
                 f"The pinned operation data {op_revision} differs from the data the estimator resolved: {resolved}"
             )
         return ["data pin"]
+    configured = timing_config.get("systems_paths") or []
+    if scored_roots is not None and (
+        not isinstance(scored_roots, list)
+        or len(scored_roots) != len(configured)
+        or any(not (r is None or isinstance(r, str)) for r in scored_roots)
+    ):
+        raise ValueError(
+            f"inputs.systems_roots {scored_roots!r} does not match systems_paths {configured!r}; score it again"
+        )
+    # a root the scorer recorded is the directory it found; any other is resolved now: a root that exists is read where
+    # it really is (a link named after the revision can point anywhere), one that does not can only be read by its name
+    roots, recorded = [], []
+    for index, path in enumerate(configured):
+        found = scored_roots[index] if scored_roots else None
+        recorded.append(found is not None)
+        roots.append(found if found is not None else os.path.realpath(path) if os.path.exists(path) else str(path))
     # a ``..`` component can remove the component that names the revision (``/cache/aisim-data-<sha>/../other``), so a
     # path that has one names no revision: which directory it resolves to is not known from the string
-    # a root that exists is read where it really is (a link named after the revision can point anywhere); one that does
-    # not exist on this machine can only be read by its name
-    roots = [os.path.realpath(p) if os.path.exists(p) else str(p) for p in timing_config.get("systems_paths") or []]
     versioned = [p for p in roots if ".." not in Path(p).parts]
     named = {m for path in versioned for m in OP_REVISION_IN_PATH.findall(path)}
+    upper = sorted(m for m in named if m != m.lower())
+    if upper:
+        raise ValueError(f"systems_paths name the revision {upper} in upper case; the revision is lower-case hex")
     unversioned = [p for p in roots if p not in versioned or not OP_REVISION_IN_PATH.search(p)]
     if named and unversioned:
         # the estimator reads the first usable root, which may be one that names no revision
@@ -148,8 +172,8 @@ def check_op_revision(timing_config, op_revision, dataset_revisions=None):
         )
     if not named:
         return []
-    name_only = any(not os.path.exists(p) for p in versioned if OP_REVISION_IN_PATH.search(p))
-    return [NAME_ONLY if name_only else "systems_paths"]
+    bound = all(rec for path, rec in zip(roots, recorded, strict=True) if OP_REVISION_IN_PATH.search(path))
+    return ["systems_paths" if bound else EXPORT_TIME]
 
 
 def check_system_spec(timing_config, spec_path):
@@ -486,7 +510,12 @@ def _build_record(
             f"A result with estimation_mode {mode!r} cannot become an op_model_step record: "
             "its prediction identity pins operation data, so only op_level results qualify"
         )
-    op_checked = check_op_revision(timing_config, op_revision, (result.get("runtime") or {}).get("dataset_revisions"))
+    op_checked = check_op_revision(
+        timing_config,
+        op_revision,
+        (result.get("runtime") or {}).get("dataset_revisions"),
+        result["inputs"].get("systems_roots"),
+    )
     check_identity(timing_config, manifest["identity"])
     model_config_sha256 = result["inputs"].get("model_config_sha256")
     model_local = result["inputs"].get("model_local")
@@ -548,8 +577,8 @@ def _build_record(
         Assumption(
             name="op_data_revision_check",
             value=op_checked or "asserted by the producer",
-            # a revision that only a path name carries (a root this machine cannot read) is not a check of the data read
-            status="verified" if set(op_checked) - {NAME_ONLY} else "estimated",
+            # a root resolved only at export (not recorded when the scorer ran) does not verify the data that was read
+            status="verified" if set(op_checked) - {EXPORT_TIME} else "estimated",
             kind="calibration",
         ),
         Assumption(

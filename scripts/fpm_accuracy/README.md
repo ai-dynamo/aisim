@@ -319,7 +319,9 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   a directory, a relative path included; null digest for a hub id), the digest of the system spec the estimator resolves (`inputs.system_spec_sha256`: named only for explicit
   `systems_paths` when every root that holds `<system>.yaml` holds the same file, since the root that built the estimator
   is not reported; null when the roots differ, are omitted or `default` (the SDK resolves those from its environment or
-  default dataset), or a data pin replaced them) and the resolved shifted-step mode of
+  default dataset), or a data pin replaced them), the directory each explicit `systems_paths` root resolved to when scoring
+  started (`inputs.systems_roots`, one real path per root, null for a root that did not exist; null when the roots are
+  not explicit; a root that resolves differently by the end of the run is an error) and the resolved shifted-step mode of
   each shard
   (`inputs.drop_shifted`) next to `phase_ops`; `--min-steps` is `min_steps` in the result. `runtime.scorer` names the scorer
   file's SHA-256 and, in a git checkout, its commit and whether the file differed from it; `runtime.distribution` names the
@@ -343,11 +345,13 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   hardware check and the digest. When the scorer recorded none (a data pin replaced the roots, or the roots are not
   explicit) the record's `system_spec_check` assumption says `asserted by the producer`. The `op_data_revision_check` assumption says
   which source verified the operation-data pin (`systems_paths`, `data pin`) or `asserted by the producer`; a root with
-  a `..` component names no revision. A configured root that is not on the machine that exports (a cache path of the
-  scoring host) can only be read by its name: the writer still refuses a name that contradicts the pin, but records
-  `systems_paths (name only)` with status `estimated`, because a link of that name could have pointed at other data when
-  the scorer ran, and the scorer does not record the resolved roots. A root that exists is read where it points
-  (`systems_paths`, verified). A directory is named by a whole `[<owner>__]aisim-data-<40 hex>[-<12 hex>]` component, and a root with two components that name different revisions is refused as ambiguous. `--evaluator-revision` must equal the scorer commit the result recorded when that file was unmodified,
+  a `..` component names no revision. The revision is read from `inputs.systems_roots`, the directory the scorer
+  found, so a link that was retargeted after scoring does not change what the record says (a pin that names another
+  revision than the recorded directory is refused). A root the result did not record (a result scored before the field
+  existed, or a root that was absent when it was scored) can only be resolved at export: the writer still refuses a
+  name that contradicts the pin, but records `systems_paths (export-time)` with status `estimated`, because the link
+  could have pointed elsewhere when the scorer ran. A revision spelled in upper case is refused (the revision is
+  lower-case hex). A directory is named by a whole `[<owner>__]aisim-data-<40 hex>[-<12 hex>]` component, and a root with two components that name different revisions is refused as ambiguous. `--evaluator-revision` must equal the scorer commit the result recorded when that file was unmodified,
   otherwise `evaluator_revision_check` is a producer assertion, and `code_version_check` always records `--code-version`
   as asserted beside the distribution the result evaluated (a result scored before this evidence existed asserts both;
   score it again to verify). A result that names a model but has no `inputs.model_local` (it was scored before the scorer recorded it) must be scored again

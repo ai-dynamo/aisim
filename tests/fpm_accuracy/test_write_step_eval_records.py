@@ -516,25 +516,48 @@ def test_systems_paths_that_name_several_revisions_are_refused(tmp_path):
             writer.build_record(ROWS, result(*order), MANIFEST, **kwargs)
 
 
-def test_a_revision_that_only_a_path_name_carries_is_not_recorded_as_verified(tmp_path):
+def test_a_revision_is_verified_only_from_the_roots_the_scorer_recorded(tmp_path):
     kwargs = {**KWARGS, "work": tmp_path / "work"}
     read = tmp_path / f"ai-dynamo__aisim-data-{SHA}-0123456789ab"
     read.mkdir()  # a root this machine can read, where it points
+    named = f"/cache/ai-dynamo__aisim-data-{SHA}-0123456789ab"
 
-    def check(path):
+    def check(path, *roots):
         timing = {**RESULT["inputs"]["timing_config"], "systems_paths": [str(path)]}
-        record, _ = writer.build_record(
-            ROWS, {**RESULT, "inputs": {**RESULT["inputs"], "timing_config": timing}}, MANIFEST, **kwargs
-        )
+        inputs = {**RESULT["inputs"], "timing_config": timing, **({"systems_roots": roots[0]} if roots else {})}
+        record, _ = writer.build_record(ROWS, {**RESULT, "inputs": inputs}, MANIFEST, **kwargs)
         return next(a for a in record.assumptions if a.name == "op_data_revision_check")
 
-    on_disk = check(read)
-    assert (on_disk.value, on_disk.status) == (["systems_paths"], "verified")
-    by_name = check(f"/cache/ai-dynamo__aisim-data-{SHA}-0123456789ab")  # not on this machine: nothing was read
-    assert (by_name.value, by_name.status) == ([writer.NAME_ONLY], "estimated")
+    recorded = check(read, [str(read.resolve())])  # the scorer found this directory
+    assert (recorded.value, recorded.status) == (["systems_paths"], "verified")
+    on_another_host = check(named, [named])  # recorded on the scoring host, which this machine cannot see
+    assert (on_another_host.value, on_another_host.status) == (["systems_paths"], "verified")
+    for unbound in (check(read), check(read, [None]), check(named, [None])):  # not recorded, or absent when scored
+        assert (unbound.value, unbound.status) == ([writer.EXPORT_TIME], "estimated")
     other = "cd" * 20
     with pytest.raises(ValueError, match="differs from the data the result read"):  # a contradicting name is refused
         check(f"/cache/ai-dynamo__aisim-data-{other}-0123456789ab")
+    with pytest.raises(ValueError, match="differs from the data the result read"):
+        check(read, [f"/cache/ai-dynamo__aisim-data-{other}-0123456789ab"])  # what the scorer found wins over the link
+    for malformed in ([], [str(read), str(read)], "x", [3]):
+        with pytest.raises(ValueError, match="systems_roots"):
+            check(read, malformed)
+
+
+def test_a_root_retargeted_after_scoring_is_judged_by_what_the_scorer_found(tmp_path):
+    first = tmp_path / f"ai-dynamo__aisim-data-{SHA}-0123456789ab"
+    second = tmp_path / f"ai-dynamo__aisim-data-{'cd' * 20}-0123456789ab"
+    for directory in (first, second):
+        directory.mkdir()
+    link = tmp_path / "systems"
+    link.symlink_to(second)  # the link points at B on the day of the export
+    config = {"systems_paths": [str(link)]}
+    scored = [str(first.resolve())]  # and pointed at A when the scorer ran
+    assert writer.check_op_revision(config, SHA, None, scored) == ["systems_paths"]  # the pin A is what was read
+    with pytest.raises(ValueError, match="differs from the data the result read"):
+        writer.check_op_revision(config, "cd" * 20, None, scored)  # a pin of B, which the link names now, is refused
+    # a result that recorded nothing can only be judged by the link as it is now, which does not verify
+    assert writer.check_op_revision(config, "cd" * 20, None) == [writer.EXPORT_TIME]
 
 
 def test_the_op_pin_records_whether_a_source_checked_it(tmp_path):
@@ -548,7 +571,10 @@ def test_the_op_pin_records_whether_a_source_checked_it(tmp_path):
     assert (asserted.value, asserted.status) == ("asserted by the producer", "estimated")
     named = {**RESULT["inputs"]["timing_config"], "systems_paths": [f"/cache/ai-dynamo__aisim-data-{SHA}-0123456789ab"]}
     by_path = check({**RESULT, "inputs": {**RESULT["inputs"], "timing_config": named}})
-    assert (by_path.value, by_path.status) == ([writer.NAME_ONLY], "estimated")  # a root that is not on this machine
+    assert (by_path.value, by_path.status) == ([writer.EXPORT_TIME], "estimated")  # the scorer recorded no root
+    roots = named["systems_paths"]
+    recorded = check({**RESULT, "inputs": {**RESULT["inputs"], "timing_config": named, "systems_roots": roots}})
+    assert (recorded.value, recorded.status) == (["systems_paths"], "verified")
     by_pin = check({**RESULT, "runtime": {"dataset_revisions": {"op-latency": SHA}}})
     assert (by_pin.value, by_pin.status) == (["data pin"], "verified")
 
@@ -1009,11 +1035,12 @@ def test_a_linked_root_is_read_where_it_points(tmp_path):
     def checked(root):
         return writer.check_op_revision({"systems_paths": [str(root)]}, SHA)
 
-    assert checked(named) == ["systems_paths"]
+    assert checked(named) == [writer.EXPORT_TIME]  # resolved now, not recorded by the scorer
     assert checked(link) == []  # the estimator reads `elsewhere`, which names no revision: the pin is asserted
-    assert checked(f"/cache/ai-dynamo__aisim-data-{SHA}-0123456789ab") == [
-        writer.NAME_ONLY
-    ]  # a path not on this machine is only a name
+    assert checked(f"/cache/ai-dynamo__aisim-data-{SHA}-0123456789ab") == [writer.EXPORT_TIME]  # only a name
+    assert writer.check_op_revision({"systems_paths": [str(link)]}, SHA, None, [str(named.resolve())]) == [
+        "systems_paths"
+    ]  # the scorer found the real directory behind the link
 
 
 def test_exports_that_share_a_work_directory_do_not_read_each_others_parquet_files(tmp_path, monkeypatch):
@@ -1067,12 +1094,16 @@ def test_a_revision_is_named_only_by_a_whole_aisim_data_path_component():
     def named(path):
         return writer.check_op_revision({"systems_paths": [path]}, SHA)
 
-    assert named(f"/cache/ai-dynamo__aisim-data-{SHA}-0123456789ab") == [writer.NAME_ONLY]
-    assert named(f"/cache/aisim-data-{SHA}/systems") == [writer.NAME_ONLY]
+    assert named(f"/cache/ai-dynamo__aisim-data-{SHA}-0123456789ab") == [writer.EXPORT_TIME]
+    assert named(f"/cache/aisim-data-{SHA}/systems") == [writer.EXPORT_TIME]
     other = "cd" * 20  # two adjacent components: the separator after the first is not consumed, so the second is found
     with pytest.raises(ValueError, match="several operation-data revisions"):
         named(f"/cache/aisim-data-{SHA}/aisim-data-{other}/systems")
-    assert named(f"/cache/aisim-data-{SHA}/systems/aisim-data-{SHA}") == [writer.NAME_ONLY]  # the same revision twice
+    assert named(f"/cache/aisim-data-{SHA}/systems/aisim-data-{SHA}") == [writer.EXPORT_TIME]  # the same revision twice
+    with pytest.raises(ValueError, match="upper case"):  # the revision is lower-case hex: refused, not read as unnamed
+        named(f"/cache/aisim-data-{SHA.upper()}/systems")
+    with pytest.raises(ValueError, match="upper case"):
+        named(f"/cache/ai-dynamo__aisim-data-{SHA.upper()}-0123456789AB")
     for path in (
         f"/cache/experiments-aisim-data-{SHA}-notes/systems",  # a suffix after the revision
         f"/cache/aisim-data-{SHA}extra",

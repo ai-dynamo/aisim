@@ -2590,6 +2590,51 @@ def test_a_shard_replaced_before_it_is_read_is_refused_in_a_tree_without_a_manif
     assert json.loads(score_root(root, monkeypatch, config).read_text())["phases"]["decode"]["scored"] == 10
 
 
+def test_the_result_records_the_directory_each_systems_root_named_when_it_was_scored(tmp_path, monkeypatch):
+    real = tmp_path / "aisim-data-a"
+    real.mkdir()
+    link = tmp_path / "systems"
+    link.symlink_to(real)  # a root that is a link: the directory behind it is what the estimator reads
+    root = tmp_path / "root"
+    write_shard(root, 7, 8, "profiling", [fpm(decode=1, decode_kv=3)] * 3)
+    base = {"fallback_policy": "deny", "estimation_mode": "op_level", "nextn": 0}
+
+    def recorded(**extra):
+        return json.loads(score_root(root, monkeypatch, {**base, **extra}).read_text())["inputs"]["systems_roots"]
+
+    assert recorded(systems_paths=[str(link), str(tmp_path / "absent")]) == [str(real.resolve()), None]
+    assert scorer.resolved_roots({"systems_paths": ["~/no-such-aisim-data-root"]}) == [None]  # ``~`` is expanded
+    for roots in ([], ["default"], ["DEFAULT ", str(real)], "text", [3]):  # the SDK resolves those, not the scorer
+        assert recorded(systems_paths=roots) is None
+    assert recorded() is None  # no systems_paths at all
+
+
+def test_a_systems_root_that_resolves_differently_while_scoring_is_refused(tmp_path, monkeypatch):
+    first, second = tmp_path / "aisim-data-a", tmp_path / "aisim-data-b"
+    first.mkdir()
+    second.mkdir()
+    link = tmp_path / "systems"
+    link.symlink_to(first)
+    root = tmp_path / "root"
+    write_shard(root, 7, 8, "profiling", [fpm(decode=1, decode_kv=3)] * 3)
+    config = {"fallback_policy": "deny", "estimation_mode": "op_level", "nextn": 0, "systems_paths": [str(link)]}
+    real_parse = scorer.parse_shard
+
+    def retargets_the_link(data, name="the shard"):
+        parsed = real_parse(data, name)
+        link.unlink()
+        link.symlink_to(second)  # after the estimator was built: which data priced the steps is no longer known
+        return parsed
+
+    monkeypatch.setattr(scorer, "parse_shard", retargets_the_link)
+    with pytest.raises(ValueError, match="resolved differently while scoring"):
+        score_root(root, monkeypatch, config)
+    monkeypatch.setattr(scorer, "parse_shard", real_parse)
+    assert json.loads(score_root(root, monkeypatch, config).read_text())["inputs"]["systems_roots"] == [
+        str(second.resolve())
+    ]  # a link that stays put scores
+
+
 def test_a_scorer_that_changes_while_scoring_is_not_attributed_to_a_commit(tmp_path, monkeypatch):
     calls = []
 
