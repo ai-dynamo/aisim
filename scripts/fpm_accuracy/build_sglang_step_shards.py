@@ -11,7 +11,8 @@ with a non-positive ``wall_time`` is kept so the scorer reports it as invalid. E
 receive time. Shards are gzip files with no time or name in their header, so a rebuild is byte-identical. They and
 the manifest are staged outside ``step-capture/seed*`` and installed by hard link (the manifest first, so a scorer that
 looks mid-installation finds a listed shard missing and stops) only after every window has passed; if an installation
-fails the files this attempt installed are removed again, and an existing shard or manifest is never overwritten:
+fails or is interrupted the files this attempt linked are removed again, and an existing shard or manifest is never
+overwritten or removed:
 write each run to its own ``--out``, on a file system with hard links.
 
 ``--manifest`` lists every shard with its seed, concurrency, window, time range, record count and SHA-256, and
@@ -186,14 +187,20 @@ def build(run, out, manifest_path=None):
     root = out / "step-capture"
     root.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=".staging-", dir=root))
-    installed = []
+    attempted = []  # (staged file, target) of every install this attempt began, recorded before the link is made
     keep_staging = False
     try:
         with contextlib.ExitStack() as stack, (run / "fpm.jsonl").open(encoding="utf-8") as recording:
-            for line in recording:
+            for number, line in enumerate(recording, 1):
                 record = json.loads(line)
-                scheduled = record["fpm"].get("scheduled_requests") or {}
-                if not (scheduled.get("num_prefill_requests") or scheduled.get("num_decode_requests")):
+                scheduled = (record.get("fpm") or {}).get("scheduled_requests")
+                requests = [(scheduled or {}).get(key) for key in ("num_prefill_requests", "num_decode_requests")]
+                if not isinstance(scheduled, dict) or any(
+                    isinstance(n, bool) or not isinstance(n, int) or n < 0 for n in requests
+                ):
+                    # a row without its schedule is not an idle heartbeat: it must not vanish into the idle count
+                    raise ValueError(f"Line {number} of {run / 'fpm.jsonl'} has no valid scheduled_requests counts")
+                if not any(requests):
                     idle += 1  # idle heartbeat: no scheduled work
                     continue
                 t = record["received_unix_s"]
@@ -253,19 +260,30 @@ def build(run, out, manifest_path=None):
         installs = [(staged_manifest, Path(manifest_path))]
         installs += [(staging / (out / entry["path"]).relative_to(root), out / entry["path"]) for entry in entries]
         for source, target in installs:
+            attempted.append((source, target))  # before the link: an interrupt right after it must still be undone
             _install(source, target)
-            installed.append(target)
     except BaseException as error:
+        # until every link made by this attempt is gone the staging marker stays, even if the rollback is interrupted
+        keep_staging = True
         remaining = []
-        for target in reversed(installed):  # the shards first, the manifest (the first installed) last
+        for source, target in reversed(attempted):  # the shards first, the manifest (the first installed) last
             try:
-                target.unlink(missing_ok=True)
+                at_target = os.lstat(target)
+            except FileNotFoundError:
+                continue  # nothing is at the target
+            except OSError:
+                remaining.append(target)  # whether the link exists is not known
+                continue
+            try:
+                # only a link of this attempt's staged file is removed: a target another builder created is not ours
+                if os.path.samestat(os.lstat(source), at_target):
+                    target.unlink(missing_ok=True)
             except OSError:
                 remaining.append(target)
+        keep_staging = bool(remaining)
         if remaining:
             # shards that stay without their manifest would read as an unverified capture; the staging directory is the
             # marker that makes a scorer refuse the tree, so it stays until the files are removed by hand
-            keep_staging = True
             # the install error stays the error (its type and message), with the recovery steps attached to it
             error.add_note(
                 f"The rollback could not remove {[str(p) for p in remaining]}; the staging marker {staging} stays, so "

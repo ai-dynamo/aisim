@@ -219,22 +219,23 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
 - Shards are `step-capture/seed<S>/c<C>/{warmup,profiling}.jsonl.gz`. The builder takes each window from the
   AgentX client log of the tier and lists every shard with its SHA-256, and every window of every tier with its
   record count (`windows`; a warm-up window may hold none), in `step-capture/manifest-<run>.json`. The builder
-  fails on a tier directory without a client log, a tier without a finished profiling window, on two directories for one seed and concurrency,
+  fails on a record without valid `scheduled_requests` counts (it is not an idle heartbeat), on a tier directory without a client log, a tier without a finished profiling window, on two directories for one seed and concurrency,
   on a busy record without a finite receive time, and on a profiling window with no busy record, so the manifest never hides a
   missing tier. Shards and
   the manifest are staged outside `step-capture/seed*` and installed only after every window has
   passed; they are installed by hard link, which is atomic and never replaces an existing file (a file system without
   hard links is an error, since a copy could be seen half written), the manifest first so that a scorer which looks
-  mid-installation finds a listed shard missing and stops. If an installation fails the files this attempt installed
-  are removed (the shards first, the manifest last), so a failed build leaves nothing a scorer could find and the output path can be reused. If a removal itself fails, the `.staging*` directory stays (the scorer refuses a tree that has one) and the install error carries a note naming the files that remain: confirm that no builder is running and build into a fresh `--out`. Removing only the `.staging*` directory is not safe, since final links of the interrupted attempt can remain. `build()` and the command both install a manifest
+  mid-installation finds a listed shard missing and stops. If an installation fails or is interrupted (a `KeyboardInterrupt` after a link is made included: each install is recorded before its link) the files this attempt
+  linked are removed (the shards first, the manifest last; a file that is not a link of this attempt's staged file, such as another builder's, is never removed), so a failed build leaves nothing a scorer could find and the output path can be reused. If a removal itself fails, the `.staging*` directory stays (the scorer refuses a tree that has one) and the install error carries a note naming the files that remain: confirm that no builder is running and build into a fresh `--out`. Removing only the `.staging*` directory is not safe, since final links of the interrupted attempt can remain. `build()` and the command both install a manifest
   (by default `manifest-<run>.json`). A custom
   `--manifest` must be a `manifest*.json` directly under `<out>/step-capture`, where the scorer looks (elsewhere it
   would score the shards without checking a hash); `build()` refuses any other location with a `ValueError` before it
   publishes anything. A client log whose last warm-up and profiling markers come after its
   last `PhaseRecordsStats` (a retry that did not finish) has no finished window. Shards have no time or name in their
   gzip header, so a rebuild is byte-identical. Text is read and written as UTF-8. The scorer rejects a shard whose hash differs from its manifest
-  (checked on the bytes it prices, not only on a first read), a manifest that lists no step shard (each manifest is
-  checked on its own), several shard paths for one seed and concurrency (`seed7` and `seed07`), and a record whose
+  (checked on the bytes it prices, not only on a first read; in a tree without a manifest the digest of each selected
+  shard when it was listed is the reference, so a shard replaced before it is read is refused too), a manifest that
+  lists no step shard (each manifest is checked on its own), several shard paths for one seed and concurrency (`seed7` and `seed07`), and a record whose
   `version` is not 1; the rows are parsed from, and the recorded digest is computed over, the same bytes (the shard is read once more
   after the manifest check, and that second read is the one that is compared with the manifest). The hash and missing-file
   checks apply to the selected seeds and window. A shard directory with a `.staging*` directory beside it (a build that
@@ -243,7 +244,7 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   that holds a listed shard which appeared after the directory was listed, so a part of a build is never scored.
   `--seeds` (default: the held-out seed 7) names seeds that must each have a shard: a requested seed without one is an error, not a reported seed. Two
   shard paths with the same decompressed content (one capture copied under two tiers) are an error, so its steps are
-  not priced twice; `--out` and `--pairs-out` must be different files.
+  not priced twice; `--out` and `--pairs-out` must be different files, and neither may be a file the score reads (the timing configuration, the intervals file, any manifest or any shard of the tree: the same path, a symbolic link or a hard link of it); `merge --out` may not be one of its `--result` files. A shard record whose `num_prefill_requests` or `num_decode_requests` is missing or is not a non-negative integer is an error naming the line (a negative count would read as no work and leave without a row).
 - `score` options and defaults: `--seeds` 7, `--window` `profiling` (`warmup` for diagnosis), `--drop-shifted` `auto` (`auto` drops
   steps whose device time landed on an adjacent record when the shard's records carry device-time categories, `on` always,
   `off` never; the resolved mode of each shard is `inputs.drop_shifted`), `--min-steps` 30, `--gate` none (`measured, no
@@ -287,7 +288,7 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   at least one per prefill request). Only `estimation_mode` `op_level` and `fpm_learned` are scored (`auto`, unset, `fpm_interpolation` and `fpm_regression`
   may be selected or fallen back to by the runtime, which would read the packed query as counts). The native decoder
   reads `forward_model` as an alias of `estimation_mode`, so the scorer and the writer do too (`estimation_mode()`);
-  a configuration that sets both is an error. Operation-level scoring needs `fallback_policy` `deny` (with fallback allowed the runtime may select another
+  a configuration that sets both is an error. `fpm_learned` also needs `fallback_policy` `deny` (the native configuration refuses it otherwise; the scorer says so before it builds an estimator). Operation-level scoring needs `fallback_policy` `deny` (with fallback allowed the runtime may select another
   estimator that reads the packed query as counts, and it does not report which). A timing file that lists a key twice in one object is refused (a plain JSON decode would keep the last). A
   `device_time_s_by_category` that is not a mapping reads as no device times (the forward passes are `invalid`, or
   `dropped` when an interval covers the record). A configuration with `estimation_mode` `fpm_learned` is asked
@@ -342,7 +343,11 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   hardware check and the digest. When the scorer recorded none (a data pin replaced the roots, or the roots are not
   explicit) the record's `system_spec_check` assumption says `asserted by the producer`. The `op_data_revision_check` assumption says
   which source verified the operation-data pin (`systems_paths`, `data pin`) or `asserted by the producer`; a root with
-  a `..` component names no revision. `--evaluator-revision` must equal the scorer commit the result recorded when that file was unmodified,
+  a `..` component names no revision. A configured root that is not on the machine that exports (a cache path of the
+  scoring host) can only be read by its name: the writer still refuses a name that contradicts the pin, but records
+  `systems_paths (name only)` with status `estimated`, because a link of that name could have pointed at other data when
+  the scorer ran, and the scorer does not record the resolved roots. A root that exists is read where it points
+  (`systems_paths`, verified). A directory is named by a whole `[<owner>__]aisim-data-<40 hex>[-<12 hex>]` component. `--evaluator-revision` must equal the scorer commit the result recorded when that file was unmodified,
   otherwise `evaluator_revision_check` is a producer assertion, and `code_version_check` always records `--code-version`
   as asserted beside the distribution the result evaluated (a result scored before this evidence existed asserts both;
   score it again to verify). A result that names a model but has no `inputs.model_local` (it was scored before the scorer recorded it) must be scored again
@@ -362,7 +367,7 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
 - The writer takes only the per-cell result of `score` (schema `aisim.sglang-step-accuracy/v2` with `inputs`, `outputs`, `gates_percent`); the output of `merge` (it has `pooled_from`) pools several cells and is refused with a clear `ValueError`.
 - Writer options: `--pairs`, `--result`, `--manifest`, `--dataset-revision`, `--code-version`, `--op-latency-pin`,
   `--system-spec`, `--evaluator-revision`, `--root` and `--producer-name` are required; `--work` (default: a temporary
-  directory) holds the Parquet files while they are built; `--assumption NAME=TEXT` (repeatable, estimated calibration
+  directory) holds the Parquet files while they are built, each export in a subdirectory of its own that is removed afterwards; `--assumption NAME=TEXT` (repeatable, estimated calibration
   note; a value that is not `NAME=TEXT` stops the command); `--allow-diagnostic` writes a calibration-seed or warm-up
   record; `--assert-system-spec` exports a result whose scorer recorded no system spec digest (a data pin replaced the roots,
   or the roots were not explicit) with `--system-spec` as the producer's assertion, which the record's `system_spec_check`

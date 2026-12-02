@@ -73,10 +73,24 @@ DECODE_BINS = (1, 2, 4, 8, 16, 32, 64)
 PREFILL_BINS = (256, 1024, 4096, 8192, 16384)
 
 
+def request_counts(scheduled):
+    """``(prefill requests, decode requests)`` of a record's ``scheduled_requests``.
+
+    A count that is missing or is not a non-negative integer is an error: a negative one would otherwise read as no
+    work, so the record would leave the run without a row, an exclusion or an error.
+    """
+    counts = []
+    for key in ("num_prefill_requests", "num_decode_requests"):
+        value = scheduled.get(key) if isinstance(scheduled, dict) else None
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError(f"scheduled_requests.{key} must be a non-negative integer, got {value!r}")
+        counts.append(value)
+    return counts
+
+
 def classify(fpm):
     """``prefill``, ``decode`` or ``mixed`` for a busy iteration; ``None`` for an idle heartbeat."""
-    s = fpm["scheduled_requests"]
-    prefill, decode = s["num_prefill_requests"] > 0, s["num_decode_requests"] > 0
+    prefill, decode = (count > 0 for count in request_counts(fpm["scheduled_requests"]))
     if prefill and decode:
         return "mixed"
     return "prefill" if prefill else "decode" if decode else None
@@ -290,8 +304,9 @@ def parse_shard(data, name="the shard"):
     Records are the FPM dictionaries exactly as the recorder published them, in record order; the receive time (unix
     seconds) is the recorder's. A record that names a ``version`` other than the integer 1 (null included) is refused
     before anything is priced; one without the key is read as before. A line that holds no FPM record with
-    ``scheduled_requests`` is an error naming its 1-based line number (the builder writes only such lines), so a verdict
-    is never computed over fewer steps than the shard holds.
+    ``scheduled_requests`` is an error naming its 1-based line number (the builder writes only such lines), and so is
+    one whose request counts are not non-negative integers, so a verdict is never computed over fewer steps than the
+    shard holds.
     """
     records, times = [], []
     content = gzip.decompress(data)
@@ -302,6 +317,10 @@ def parse_shard(data, name="the shard"):
             raise ValueError(f"{name}: line {number} holds no FPM record with scheduled_requests")
         if "version" in fpm and (type(fpm["version"]) is not int or fpm["version"] != 1):
             raise ValueError(f"FPM record version {fpm['version']!r} is not supported (expected 1)")
+        try:
+            request_counts(fpm["scheduled_requests"])
+        except ValueError as error:
+            raise ValueError(f"{name}: line {number}: {error}") from None
         records.append(fpm)
         times.append(raw.get("received_unix_s"))
     return records, times, hashlib.sha256(data).hexdigest(), hashlib.sha256(content).hexdigest()
@@ -393,8 +412,9 @@ def _building(root):
 def shards(root, seeds, window, *, verify=True, digests=False):
     """``(seed, cell, path)`` for the shards of ``seeds`` under ``root``, hash-checked against its manifest.
 
-    With ``digests`` each item is ``(seed, cell, path, expected SHA-256 or None)``, so a caller that reads the bytes
-    again can compare what it read with what the manifest lists (None: no manifest, read unverified).
+    With ``digests`` each item is ``(seed, cell, path, expected SHA-256)``, so a caller that reads the bytes again can
+    compare what it read with what was checked: the manifest's digest, or, in a tree without a manifest (read
+    unverified), the digest of the file when it was enumerated, so a shard replaced before it is read is caught too.
 
     ``root`` is the directory holding ``step-capture/``. When any ``step-capture/manifest*.json`` (written by
     ``build_sglang_step_shards.py``) or ``aisim-manifest.json`` envelope exists, it must list the shards, every shard
@@ -434,7 +454,10 @@ def shards(root, seeds, window, *, verify=True, digests=False):
             raise ValueError(f"Step shard {relative} is not listed in any manifest")
         if verify and relative in expected and sha256_file(path) != expected[relative]:
             raise ValueError(f"Step shard checksum mismatch: {relative}")
-        found.append((int(match.group(1)), int(match.group(2)), path, expected.get(relative) if verify else None))
+        pinned = expected.get(relative) if verify else None
+        if verify and digests and pinned is None:
+            pinned = sha256_file(path)  # no manifest: the bytes as enumerated are the reference for the later read
+        found.append((int(match.group(1)), int(match.group(2)), path, pinned))
     names = [(seed, conc) for seed, conc, *_ in found]
     if len(set(names)) != len(names):
         # seed7 and seed07 (or c8 and c08) are one tier, and their rows would share case IDs
@@ -859,6 +882,20 @@ def _same_destination(first, second):
     return first.exists() and second.exists() and first.samefile(second)
 
 
+def refuse_output_over_input(outputs, inputs):
+    """Refuse an output that names one of the files being read (the same path, a link to it or a hard link of it).
+
+    ``outputs`` maps an option name to its path (None when not given); a result written over a shard, a manifest or the
+    timing file would replace the evidence it was computed from, and the command would still report success.
+    """
+    for option, destination in outputs.items():
+        if destination is None:
+            continue
+        for source in inputs:
+            if _same_destination(destination, source):
+                raise ValueError(f"{option} {destination} is one of the inputs ({source}); name another file")
+
+
 def positive_int(text):
     value = int(text)
     if value < 1:
@@ -912,6 +949,16 @@ def score(args):
     if args.pairs_out and _same_destination(args.out, args.pairs_out):
         # the result would overwrite the pairs file that its own digest names
         raise ValueError(f"--out and --pairs-out name the same file: {args.out}")
+    root = Path(args.shards)
+    refuse_output_over_input(
+        {"--out": args.out, "--pairs-out": args.pairs_out},
+        [
+            Path(args.timing_config),
+            *([Path(args.exclude_intervals)] if args.exclude_intervals else []),
+            *_manifest_paths(root),
+            *root.glob("step-capture/seed*/c*/*.jsonl.gz"),  # every shard of the tree, selected or not
+        ],
+    )
     # a local checkpoint is pinned by its config.json as it is when the estimator is built, not when a record is
     # written;
     # the SDK reads any existing directory as a checkpoint, a relative path included
@@ -929,6 +976,9 @@ def score(args):
         raise ValueError(f"estimation_mode must be 'op_level' or {LEARNED!r} to be scored, got {mode!r}")
     # the learned FPM reads captures as recorded; operation-level timing reads replay's query convention
     op_level = mode != LEARNED
+    if mode == LEARNED and timing_config.get("fallback_policy") != "deny":
+        # the native configuration refuses it too; said here, before an estimator is built
+        raise ValueError(f"{LEARNED!r} scoring needs fallback_policy 'deny' in the timing configuration")
     if op_level and timing_config.get("fallback_policy") != "deny":
         # with fallback allowed the runtime may select another estimator, which would read the packed query as counts
         # and which it does not report, so the verdicts could describe the wrong model; refused before one is built
@@ -964,7 +1014,7 @@ def score(args):
             path.read_bytes(), relative
         )  # one read: the rows are the bytes hashed
         if expected is not None and digest != expected:
-            raise ValueError(f"Step shard checksum mismatch: {relative}")  # replaced since the manifest was checked
+            raise ValueError(f"Step shard checksum mismatch: {relative}")  # replaced since it was listed or checked
         if content_owner.setdefault(content, relative) != relative:
             # the same capture under two tiers would be priced twice under different case IDs
             raise ValueError(
@@ -1074,6 +1124,7 @@ def merge(args):
     Inputs must be distinct cells that scored the same seeds and window; pooling the calibration seed or the
     warm-up window needs ``--allow-diagnostic`` so a diagnostic number is never taken for the held-out one.
     """
+    refuse_output_over_input({"--out": args.out}, args.result)
     results = [json.loads(Path(p).read_text(encoding="utf-8")) for p in args.result]
     stale = sorted({r.get("schema") for r in results} - {SCHEMA})
     if stale:

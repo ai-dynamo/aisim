@@ -5,6 +5,7 @@
 import gzip
 import hashlib
 import json
+from pathlib import Path
 
 import pytest
 
@@ -515,6 +516,27 @@ def test_systems_paths_that_name_several_revisions_are_refused(tmp_path):
             writer.build_record(ROWS, result(*order), MANIFEST, **kwargs)
 
 
+def test_a_revision_that_only_a_path_name_carries_is_not_recorded_as_verified(tmp_path):
+    kwargs = {**KWARGS, "work": tmp_path / "work"}
+    read = tmp_path / f"ai-dynamo__aisim-data-{SHA}-0123456789ab"
+    read.mkdir()  # a root this machine can read, where it points
+
+    def check(path):
+        timing = {**RESULT["inputs"]["timing_config"], "systems_paths": [str(path)]}
+        record, _ = writer.build_record(
+            ROWS, {**RESULT, "inputs": {**RESULT["inputs"], "timing_config": timing}}, MANIFEST, **kwargs
+        )
+        return next(a for a in record.assumptions if a.name == "op_data_revision_check")
+
+    on_disk = check(read)
+    assert (on_disk.value, on_disk.status) == (["systems_paths"], "verified")
+    by_name = check(f"/cache/ai-dynamo__aisim-data-{SHA}-0123456789ab")  # not on this machine: nothing was read
+    assert (by_name.value, by_name.status) == ([writer.NAME_ONLY], "estimated")
+    other = "cd" * 20
+    with pytest.raises(ValueError, match="differs from the data the result read"):  # a contradicting name is refused
+        check(f"/cache/ai-dynamo__aisim-data-{other}-0123456789ab")
+
+
 def test_the_op_pin_records_whether_a_source_checked_it(tmp_path):
     kwargs = {**KWARGS, "work": tmp_path / "work"}
 
@@ -526,7 +548,7 @@ def test_the_op_pin_records_whether_a_source_checked_it(tmp_path):
     assert (asserted.value, asserted.status) == ("asserted by the producer", "estimated")
     named = {**RESULT["inputs"]["timing_config"], "systems_paths": [f"/cache/ai-dynamo__aisim-data-{SHA}-0123456789ab"]}
     by_path = check({**RESULT, "inputs": {**RESULT["inputs"], "timing_config": named}})
-    assert (by_path.value, by_path.status) == (["systems_paths"], "verified")
+    assert (by_path.value, by_path.status) == ([writer.NAME_ONLY], "estimated")  # a root that is not on this machine
     by_pin = check({**RESULT, "runtime": {"dataset_revisions": {"op-latency": SHA}}})
     assert (by_pin.value, by_pin.status) == (["data pin"], "verified")
 
@@ -973,10 +995,7 @@ def test_the_writer_command_builds_its_parquet_files_in_the_work_directory(tmp_p
         "--root", str(tmp_path / "dataset"), "--work", str(work),
     ]  # fmt: skip
     assert writer.main(command) == 0
-    assert sorted(p.suffix for p in work.iterdir()) == [
-        ".parquet",
-        ".parquet",
-    ]  # the truth table and the per-case table
+    assert list(work.iterdir()) == []  # each export builds its Parquet files in a directory of its own, then removes it
 
 
 def test_a_linked_root_is_read_where_it_points(tmp_path):
@@ -993,5 +1012,43 @@ def test_a_linked_root_is_read_where_it_points(tmp_path):
     assert checked(named) == ["systems_paths"]
     assert checked(link) == []  # the estimator reads `elsewhere`, which names no revision: the pin is asserted
     assert checked(f"/cache/ai-dynamo__aisim-data-{SHA}-0123456789ab") == [
-        "systems_paths"
-    ]  # a path not on this machine
+        writer.NAME_ONLY
+    ]  # a path not on this machine is only a name
+
+
+def test_exports_that_share_a_work_directory_do_not_read_each_others_parquet_files(tmp_path, monkeypatch):
+    work = tmp_path / "shared"
+    other_rows = [row(0, "verify", 70.0, 7.5, accept=2.3), *ROWS[1:]]  # another truth table
+    real_write = writer.write_truth_table
+    nested = {}
+
+    def write_while_another_export_runs(path, truth):
+        artifact = real_write(path, truth)
+        if "started" not in nested:  # a second export into the same work directory, between this one's write and read
+            nested["started"] = True
+            nested["outcome"] = writer.build_record(other_rows, RESULT, MANIFEST, **{**KWARGS, "work": work})
+        return artifact
+
+    monkeypatch.setattr(writer, "write_truth_table", write_while_another_export_runs)
+    outer = writer.build_record(ROWS, RESULT, MANIFEST, **{**KWARGS, "work": work})
+    for name, (_, sidecars) in (("outer", outer), ("nested", nested["outcome"])):
+        assert len(sidecars) == 2, name
+        for path, content in sidecars.items():  # every sidecar is the file its name (its digest) says
+            assert hashlib.sha256(content).hexdigest() == Path(path).stem, (name, path)
+    assert list(outer[1]) != list(nested["outcome"][1])  # the two exports really differ
+    assert list(work.iterdir()) == []
+
+
+def test_a_revision_is_named_only_by_a_whole_aisim_data_path_component():
+    def named(path):
+        return writer.check_op_revision({"systems_paths": [path]}, SHA)
+
+    assert named(f"/cache/ai-dynamo__aisim-data-{SHA}-0123456789ab") == [writer.NAME_ONLY]
+    assert named(f"/cache/aisim-data-{SHA}/systems") == [writer.NAME_ONLY]
+    for path in (
+        f"/cache/experiments-aisim-data-{SHA}-notes/systems",  # a suffix after the revision
+        f"/cache/aisim-data-{SHA}extra",
+        f"/cache/not-ai-dynamo-aisim-data-{SHA}",  # a prefix before the name
+        f"/cache/aisim-data-{SHA[:-1]}/systems",  # not a whole revision
+    ):
+        assert named(path) == [], path

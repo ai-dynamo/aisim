@@ -6,6 +6,7 @@ import gzip
 import hashlib
 import json
 import math
+import os
 import shutil
 import subprocess
 import time
@@ -1532,10 +1533,10 @@ def test_only_an_explicit_op_level_or_learned_mode_is_scored(tmp_path, monkeypat
             attempt(f"mode-{mode}", config)
     assert not built  # refused before an estimator is built
     attempt("op", {"nextn": 0, "fallback_policy": "deny", "estimation_mode": "op_level"})
-    attempt("learned", {"nextn": 0, "fallback_policy": "allow", "estimation_mode": "fpm_learned"})
+    attempt("learned", {"nextn": 0, "fallback_policy": "deny", "estimation_mode": "fpm_learned"})
 
 
-def test_a_failed_publication_removes_the_shards_before_the_manifest(tmp_path, monkeypatch):
+def two_tier_run(tmp_path):
     run = tmp_path / "run"
     for name, text in {
         "c8-s7": CLIENT_LOG,
@@ -1553,6 +1554,11 @@ def test_a_failed_publication_removes_the_shards_before_the_manifest(tmp_path, m
             stream.write(
                 json.dumps({"sequence": index, "received_unix_s": t, "fpm": fpm(decode=1, decode_kv=2)}) + "\n"
             )
+    return run
+
+
+def test_a_failed_publication_removes_the_shards_before_the_manifest(tmp_path, monkeypatch):
+    run = two_tier_run(tmp_path)
     out = tmp_path / "out"
     manifest = out / "step-capture" / "manifest-run.json"
     real_link, linked, unlinked = builder.os.link, [], []
@@ -1582,6 +1588,65 @@ def test_a_failed_publication_removes_the_shards_before_the_manifest(tmp_path, m
     config = {"fallback_policy": "deny", "estimation_mode": "op_level", "nextn": 0}
     result = json.loads(score_root(out, monkeypatch, config).read_text())
     assert len(result["cells"]) == 2 and all(cell["scored"] >= 1 for cell in result["cells"])  # both tiers contribute
+
+
+def test_an_interrupt_after_a_link_leaves_no_shard_without_its_manifest_or_staging_marker(tmp_path, monkeypatch):
+    run = two_tier_run(tmp_path)
+    out = tmp_path / "out"
+    manifest = out / "step-capture" / "manifest-run.json"
+    real_link, links = builder.os.link, []
+
+    def interrupted_after_the_first_shard(source, target):
+        real_link(source, target)  # the link is made ...
+        links.append(Path(target).name)
+        if len(links) == 2:  # ... the manifest and the first shard are linked
+            raise KeyboardInterrupt  # ... and the interrupt lands before the build records the shard as installed
+        return None
+
+    monkeypatch.setattr(builder.os, "link", interrupted_after_the_first_shard)
+    with pytest.raises(KeyboardInterrupt):
+        builder.build(run, out, manifest)
+    assert len(links) == 2
+    assert not list(out.rglob("*.jsonl.gz")) and not manifest.exists()  # nothing a scorer could read as a capture
+    assert not list((out / "step-capture").glob(".staging*"))  # the rollback removed every link, so no marker is left
+    monkeypatch.undo()
+    assert len(builder.build(run, out, manifest)["shards"]) == 4  # the same output directory builds again
+
+
+def test_a_link_that_cannot_be_removed_keeps_the_staging_marker_and_a_foreign_file_is_left_alone(tmp_path, monkeypatch):
+    run = two_tier_run(tmp_path)
+    out = tmp_path / "out"
+    manifest = out / "step-capture" / "manifest-run.json"
+    foreign = out / "step-capture" / "seed7" / "c8" / "profiling.jsonl.gz"
+    foreign.parent.mkdir(parents=True)
+    foreign.write_bytes(b"another builder's shard")  # exists before this build: the install of it fails
+    with pytest.raises(FileExistsError):
+        builder.build(run, out, manifest)
+    assert foreign.read_bytes() == b"another builder's shard"  # not this attempt's link: never removed
+    assert not manifest.exists() and not list((out / "step-capture").glob(".staging*"))
+    real_unlink = Path.unlink
+
+    def refuses_a_shard(self, *args, **kwargs):
+        if self.name.endswith(".jsonl.gz") and ".staging" not in str(self):
+            raise PermissionError("read-only")
+        return real_unlink(self, *args, **kwargs)
+
+    foreign.unlink()
+    foreign.parent.rmdir()
+    real_link, links = builder.os.link, []
+
+    def third_fails(source, target):
+        links.append(target)
+        if len(links) == 3:
+            raise FileExistsError("another builder")
+        return real_link(source, target)
+
+    monkeypatch.setattr(builder.os, "link", third_fails)
+    monkeypatch.setattr(Path, "unlink", refuses_a_shard)
+    with pytest.raises(FileExistsError) as raised:
+        builder.build(run, out, manifest)
+    assert list((out / "step-capture").glob(".staging*"))  # a shard stayed: a scorer must refuse the tree
+    assert any("rollback could not remove" in note for note in raised.value.__notes__)
 
 
 def test_the_result_records_the_system_spec_digest(tmp_path, monkeypatch):
@@ -1659,7 +1724,11 @@ def test_a_scorer_never_scores_a_part_of_a_build_it_raced_with(tmp_path, monkeyp
     first = write_shard(tmp_path, 7, 8, "profiling", [fpm(decode=1, decode_kv=3)] * 40)
     late = tmp_path / "step-capture" / "seed7" / "c16" / "profiling.jsonl.gz"
     manifest = tmp_path / "step-capture" / "manifest-run.json"
-    late_bytes = gzip.compress(b'{"sequence": 0, "received_unix_s": 1.0, "fpm": {}}\n', mtime=0)
+    late_lines = (
+        json.dumps({"sequence": i, "received_unix_s": 100.0 + i, "fpm": fpm(decode=1, decode_kv=5)}) + "\n"
+        for i in range(40)
+    )  # a scoreable shard of its own: a valid FPM row that differs from the first shard's
+    late_bytes = gzip.compress("".join(late_lines).encode(), mtime=0)
     late_digest = hashlib.sha256(late_bytes).hexdigest()
     shards = [
         {"path": "step-capture/seed7/c8/profiling.jsonl.gz", "sha256": scorer.sha256_file(first)},
@@ -1683,6 +1752,10 @@ def test_a_scorer_never_scores_a_part_of_a_build_it_raced_with(tmp_path, monkeyp
         scorer.shards(tmp_path, {7}, "profiling")
     monkeypatch.setattr(scorer, "sha256_file", real_sha)
     assert len(scorer.shards(tmp_path, {7}, "profiling")) == 2  # the finished build is read whole
+    config = {"fallback_policy": "deny", "estimation_mode": "op_level", "nextn": 0}
+    result = json.loads(score_root(tmp_path, monkeypatch, config).read_text())
+    assert sorted(cell["conc"] for cell in result["cells"]) == [8, 16]
+    assert all(cell["scored"] >= 1 for cell in result["cells"])  # both tiers contribute
     # a manifest that appears after the scorer looked for one: the tree was not manifest-free
     late_manifest = tmp_path / "other"
     write_shard(late_manifest, 7, 8, "profiling", [fpm(decode=1, decode_kv=3)] * 40)
@@ -1859,8 +1932,14 @@ def test_op_level_scoring_needs_a_configuration_that_denies_fallback(tmp_path, m
             score_unchecked(name, {"nextn": 0, "estimation_mode": "op_level", **config})
     assert not built  # refused before an estimator is built
     score_unchecked("denied", {"nextn": 0, "fallback_policy": "deny", "estimation_mode": "op_level"})
-    # a learned estimator reads the capture as recorded, so there is no packed query to protect
-    score_unchecked("learned", {"nextn": 0, "estimation_mode": "fpm_learned", "fallback_policy": "allow"})
+    # a learned estimator reads the capture as recorded, but the native configuration accepts it only with fallback
+    # denied, so a configuration that allows fallback is refused before an estimator is built as well
+    built.clear()
+    for name, config in (("learned-allow", {"fallback_policy": "allow"}), ("learned-unset", {})):
+        with pytest.raises(ValueError, match="fpm_learned.*fallback_policy 'deny'"):
+            score_unchecked(name, {"nextn": 0, "estimation_mode": "fpm_learned", **config})
+    assert not built
+    score_unchecked("learned", {"nextn": 0, "estimation_mode": "fpm_learned", "fallback_policy": "deny"})
 
 
 def test_the_phase_ops_option_documents_its_iteration_prefix(capsys):
@@ -2100,6 +2179,73 @@ def test_the_result_never_overwrites_the_pairs_file_it_hashes(tmp_path, monkeypa
     score_root(root, monkeypatch, config, "--pairs-out", str(root / "pairs.jsonl.gz"), out=root / "result.json")
 
 
+def test_an_output_never_overwrites_a_file_the_score_was_computed_from(tmp_path, monkeypatch):
+    root = tmp_path / "root"
+    records = [fpm(decode=1, decode_kv=3)] * 3
+    profiling = write_shard(root, 7, 8, "profiling", records)
+    warmup = write_shard(root, 7, 8, "warmup", [fpm(decode=1, decode_kv=5)] * 3)  # a shard that is not selected
+    manifest = root / "step-capture" / "manifest-run.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "shards": [
+                    {"path": path.relative_to(root).as_posix(), "sha256": scorer.sha256_file(path)}
+                    for path in (profiling, warmup)
+                ]
+            }
+        )
+    )
+    intervals = root / "intervals.json"
+    intervals.write_text(json.dumps([{"start": 0.0, "end": 1.0, "reason": "test"}]))
+    hard = root / "hard.jsonl.gz"
+    os.link(profiling, hard)  # one file under two names
+    soft = root / "soft.json"
+    soft.symlink_to(manifest)
+    config = {"fallback_policy": "deny", "estimation_mode": "op_level", "nextn": 0}
+    timing = root / "timing.json"
+    guarded = [profiling, warmup, manifest, intervals, hard, soft]
+    before = {path: path.read_bytes() for path in guarded}
+    for destination in [*guarded, timing]:
+        for option in ("out", "pairs-out"):
+            command = ["--exclude-intervals", str(intervals)]
+            kwargs = {}
+            if option == "out":
+                kwargs["out"] = destination
+            else:
+                command += ["--pairs-out", str(destination)]
+            with pytest.raises(ValueError, match="is one of the inputs"):
+                score_root(root, monkeypatch, config, *command, **kwargs)
+    assert {path: path.read_bytes() for path in guarded} == before  # every input is as it was
+    assert json.loads(timing.read_text()) == config
+    result = score_root(
+        root, monkeypatch, config, "--exclude-intervals", str(intervals), "--pairs-out", str(root / "pairs.jsonl.gz")
+    )
+    assert json.loads(result.read_text())["cells"]  # distinct destinations score
+
+
+def test_a_merged_result_never_overwrites_one_of_the_results_it_pools(tmp_path):
+    results = []
+    for index in range(2):
+        path = tmp_path / f"cell{index}.json"
+        path.write_text(json.dumps({"label": f"cell{index}", "schema": scorer.SCHEMA}))
+        results.append(path)
+    with pytest.raises(ValueError, match="is one of the inputs"):
+        scorer.main(
+            [
+                "merge",
+                "--result",
+                str(results[0]),
+                "--result",
+                str(results[1]),
+                "--label",
+                "all",
+                "--out",
+                str(results[1]),
+            ]
+        )
+    assert json.loads(results[1].read_text())["label"] == "cell1"
+
+
 def test_an_overflowing_accept_length_mean_is_exported_as_null(tmp_path, monkeypatch):
     huge = [fpm(decode=1, decode_kv=3, spec_accept_lengths=[1e308, 1e308]) for _ in range(3)]
     assert scorer.spec_fields(huge[0])["accept_length"] is None  # each value is finite, their sum is not
@@ -2218,8 +2364,8 @@ def test_the_profiling_markers_are_those_of_a_real_agentx_log():
     # three unedited lines of a finished tier's benchmark.log (B300 TP1 c1, seed 7): the phase markers and stats line
     log = Path(__file__).parent / "fixtures" / "agentx_benchmark_excerpt.log"
     warm, start, end = builder.client_windows(log)
-    assert start == pytest.approx(1796108970.578412466)
-    assert end == pytest.approx(1796110179.000257934)
+    assert start == pytest.approx(1796108970.578412466, abs=1e-6)  # the default relative tolerance is ~1800 s here
+    assert end == pytest.approx(1796110179.000257934, abs=1e-6)
     assert start - warm == pytest.approx(7.548, abs=1e-6)  # 23:09:30.579 - 23:09:23.031 on the log's own clock
 
 
@@ -2414,6 +2560,36 @@ def test_a_tree_that_changes_while_its_shards_are_scored_is_refused(tmp_path, mo
     assert json.loads(score_root(root, monkeypatch, config).read_text())["phases"]["decode"]["scored"] == 5
 
 
+def test_a_shard_replaced_before_it_is_read_is_refused_in_a_tree_without_a_manifest(tmp_path, monkeypatch):
+    config = {"fallback_policy": "deny", "estimation_mode": "op_level", "nextn": 0}
+    root = tmp_path / "root"
+    first = write_shard(root, 7, 8, "profiling", [fpm(decode=1, decode_kv=3, wall_ms=10.0 + i) for i in range(5)])
+    second = write_shard(root, 7, 16, "profiling", [fpm(decode=1, decode_kv=3, wall_ms=20.0 + i) for i in range(5)])
+    assert not list((root / "step-capture").glob("manifest*.json"))  # nothing vouches for either shard
+    # the digest of each file as enumerated
+    assert {conc: digest for _, conc, _, digest in scorer.shards(root, {7}, "profiling", digests=True)} == {
+        8: scorer.sha256_file(first),
+        16: scorer.sha256_file(second),
+    }
+    real_parse, calls = scorer.parse_shard, []
+
+    def replaces_the_shard_read_next(data, name="the shard"):
+        parsed = real_parse(data, name)
+        if not calls:  # after one shard was read, before the other is: other bytes at the same path
+            unread = 16 if "/c8/" in name else 8
+            write_shard(root, 7, unread, "profiling", [fpm(decode=1, decode_kv=3, wall_ms=99.0 + i) for i in range(5)])
+        calls.append(name)
+        return parsed
+
+    monkeypatch.setattr(scorer, "parse_shard", replaces_the_shard_read_next)
+    with pytest.raises(ValueError, match=r"checksum mismatch: step-capture/seed7/c(8|16)/profiling\.jsonl\.gz"):
+        score_root(root, monkeypatch, config)
+    monkeypatch.setattr(scorer, "parse_shard", real_parse)
+    write_shard(root, 7, 8, "profiling", [fpm(decode=1, decode_kv=3, wall_ms=10.0 + i) for i in range(5)])
+    write_shard(root, 7, 16, "profiling", [fpm(decode=1, decode_kv=3, wall_ms=20.0 + i) for i in range(5)])
+    assert json.loads(score_root(root, monkeypatch, config).read_text())["phases"]["decode"]["scored"] == 10
+
+
 def test_a_scorer_that_changes_while_scoring_is_not_attributed_to_a_commit(tmp_path, monkeypatch):
     calls = []
 
@@ -2533,3 +2709,70 @@ def test_a_staging_directory_that_cannot_be_removed_is_reported(tmp_path, monkey
     with pytest.raises(FileExistsError) as failure:
         builder.build(make_run(tmp_path / "two", [(10.0, 1.0, True), (1500.0, 1.0, True)]), tmp_path / "out2")
     assert "could not be removed" in " ".join(failure.value.__notes__)
+
+
+def test_a_record_without_its_schedule_is_not_counted_as_an_idle_heartbeat(tmp_path):
+    run = make_run(tmp_path, [(10.0, 1.0, True), (1500.0, 1.0, True)])
+    lines = (run / "fpm.jsonl").read_text().splitlines()
+    schedule = {"num_prefill_requests": 0, "num_decode_requests": 0}
+    for malformed in (
+        {"sequence": 9, "received_unix_s": 1600.0, "fpm": {}},
+        {"sequence": 9, "received_unix_s": 1600.0, "fpm": {"scheduled_requests": {}}},
+        {"sequence": 9, "received_unix_s": 1600.0, "fpm": {"scheduled_requests": {"num_prefill_requests": 0}}},
+        {
+            "sequence": 9,
+            "received_unix_s": 1600.0,
+            "fpm": {"scheduled_requests": {**schedule, "num_decode_requests": -1}},
+        },
+        {"sequence": 9, "received_unix_s": 1600.0},
+    ):
+        (run / "fpm.jsonl").write_text("\n".join([*lines, json.dumps(malformed)]) + "\n")
+        with pytest.raises(ValueError, match="Line 3 of .*fpm.jsonl has no valid scheduled_requests counts"):
+            builder.build(run, tmp_path / "out")
+        assert not (tmp_path / "out" / "step-capture" / "seed7").exists()
+    idle = {"sequence": 9, "received_unix_s": 1600.0, "fpm": {"scheduled_requests": schedule}}
+    (run / "fpm.jsonl").write_text("\n".join([*lines, json.dumps(idle)]) + "\n")
+    assert builder.build(run, tmp_path / "out")["idle_records_dropped"] == 1  # a valid heartbeat is still dropped
+
+
+def test_request_counts_that_are_not_non_negative_integers_are_refused_not_read_as_no_work(tmp_path, monkeypatch):
+    good = fpm(decode=1, decode_kv=3)
+    schedule = good["scheduled_requests"]
+    for name, bad in {
+        "negative": {**schedule, "num_prefill_requests": 0, "num_decode_requests": -1},
+        "fractional": {**schedule, "num_decode_requests": 1.5},
+        "boolean": {**schedule, "num_decode_requests": True},
+        "text": {**schedule, "num_decode_requests": "2"},
+        "missing": {k: v for k, v in schedule.items() if k != "num_decode_requests"},
+        "null": {**schedule, "num_prefill_requests": None},
+    }.items():
+        root = tmp_path / name
+        write_shard(root, 7, 8, "profiling", [good, {**good, "scheduled_requests": bad}])
+        with pytest.raises(ValueError, match=r"line 2: scheduled_requests\.num_(prefill|decode)_requests must be"):
+            scorer.parse_shard((root / "step-capture/seed7/c8/profiling.jsonl.gz").read_bytes(), "profiling")
+        with pytest.raises(ValueError, match="non-negative integer"):
+            scorer.classify({**good, "scheduled_requests": bad})
+        with pytest.raises(ValueError, match="non-negative integer"):
+            score_root(root, monkeypatch, {"fallback_policy": "deny", "estimation_mode": "op_level", "nextn": 0})
+    idle = {**good, "scheduled_requests": {**schedule, "num_prefill_requests": 0, "num_decode_requests": 0}}
+    assert scorer.classify(idle) is None  # two zero counts stay an idle heartbeat
+
+
+def test_a_learned_configuration_needs_the_fallback_policy_the_native_configuration_requires(tmp_path, monkeypatch):
+    root = tmp_path / "root"
+    write_shard(root, 7, 8, "profiling", [fpm(decode=1, decode_kv=3)] * 3)
+    built = []
+    monkeypatch.setattr(scorer, "build_estimator", lambda cfg: built.append(cfg) or Ratio())
+    command = ["score", "--shards", str(root), "--timing-config", str(root / "timing.json"), "--cell", "c"]
+    for policy in ("allow", "regression", None):
+        config = {
+            "estimation_mode": scorer.LEARNED,
+            "nextn": 0,
+            **({} if policy is None else {"fallback_policy": policy}),
+        }
+        (root / "timing.json").write_text(json.dumps(config))
+        with pytest.raises(ValueError, match="fallback_policy 'deny'"):
+            scorer.main([*command, "--out", str(root / "r.json")])
+    assert built == []  # refused before an estimator was built
+    config = {"estimation_mode": scorer.LEARNED, "fallback_policy": "deny", "nextn": 0}
+    assert score_root(root, monkeypatch, config).is_file()

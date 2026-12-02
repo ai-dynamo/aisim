@@ -27,6 +27,8 @@ import json
 import math
 import os
 import re
+import shutil
+import tempfile
 import time
 from collections import Counter
 from pathlib import Path
@@ -61,7 +63,9 @@ def _digest(value):
     ).hexdigest()
 
 
-OP_REVISION_IN_PATH = re.compile(r"aisim-data-([0-9a-f]{40})")
+NAME_ONLY = "systems_paths (name only)"
+# an aisim-data cache directory is a whole path component: ``[<owner>__]aisim-data-<40 hex>[-<12 hex>]``
+OP_REVISION_IN_PATH = re.compile(r"(?:^|/)(?:[A-Za-z0-9_.-]+__)?aisim-data-([0-9a-f]{40})(?:-[0-9a-f]{12})?(?:/|$)")
 
 
 def is_local_model(model, model_local=None):
@@ -110,7 +114,9 @@ def check_op_revision(timing_config, op_revision, dataset_revisions=None):
     the runtime reports the resolved revision it is the only source compared (the paths were not read); otherwise the
     paths are checked. A result with neither (an explicit path that names no revision, no pin) cannot be checked: its
     ``op`` pin is asserted by the producer. Returns the sources that checked the pin (``systems_paths``, ``data pin``),
-    empty when it was only asserted.
+    empty when it was only asserted. A configured root that is not on this machine cannot be read, so a revision in its
+    name is only a name: it still refuses a contradiction, but the source is ``systems_paths (name only)``
+    (``NAME_ONLY``), which is not verification of what the scorer read.
     """
     resolved = (dataset_revisions or {}).get("op-latency")
     if resolved is not None:
@@ -137,7 +143,10 @@ def check_op_revision(timing_config, op_revision, dataset_revisions=None):
         raise ValueError(
             f"The pinned operation data {op_revision} differs from the data the result read: {sorted(named)}"
         )
-    return ["systems_paths"] if named else []
+    if not named:
+        return []
+    name_only = any(not os.path.exists(p) for p in versioned if OP_REVISION_IN_PATH.search(p))
+    return [NAME_ONLY if name_only else "systems_paths"]
 
 
 def check_system_spec(timing_config, spec_path):
@@ -350,7 +359,19 @@ def per_case_table(per_case, path):
     return data, len(per_case)
 
 
-def build_record(
+def build_record(rows, result, manifest, *, work, **kwargs):
+    """``(EvalRecord, sidecars)``; see ``_build_record``. The Parquet files are built in a directory of their own under
+    ``work`` that is removed afterwards, so exports that share a ``work`` directory cannot read each other's files."""
+    work = Path(work)
+    work.mkdir(parents=True, exist_ok=True)
+    scratch = Path(tempfile.mkdtemp(prefix="step-record-", dir=work))
+    try:
+        return _build_record(rows, result, manifest, work=scratch, **kwargs)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def _build_record(
     rows,
     result,
     manifest,
@@ -512,7 +533,8 @@ def build_record(
         Assumption(
             name="op_data_revision_check",
             value=op_checked or "asserted by the producer",
-            status="verified" if op_checked else "estimated",
+            # a revision that only a path name carries (a root this machine cannot read) is not a check of the data read
+            status="verified" if set(op_checked) - {NAME_ONLY} else "estimated",
             kind="calibration",
         ),
         Assumption(
