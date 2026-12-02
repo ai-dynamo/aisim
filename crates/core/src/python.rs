@@ -945,7 +945,7 @@ impl AicTimingModel {
         let Some(native) = model.native_engine() else {
             return Self::build_fitted(model);
         };
-        let pricing_notes = native.pricing_notes();
+        let pricing_notes = native.pricing_notes(worker_type);
         if vision {
             ensure!(
                 native.has_vision(),

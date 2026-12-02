@@ -1498,11 +1498,14 @@ impl Engine {
     /// Notes on prices this engine reads from data measured on another
     /// configuration, each `"<op>: <label>"`. The Qwen3.8-Flash-Next prefill
     /// host floor notes a prefill CUDA-graph backend priced from the breakable
-    /// table (see `Qwen38PrefillHostOp::pricing_label`). Empty when every
-    /// price matches the deployment.
-    pub fn pricing_notes(&self) -> Vec<String> {
+    /// table (see `Qwen38PrefillHostOp::pricing_label`). Only a `worker_type`
+    /// that runs prefill (aggregated or prefill) reads the context ops, so a
+    /// disaggregated decode role has none of their notes. Empty when every
+    /// price the role reads matches the deployment.
+    pub fn pricing_notes(&self, worker_type: ForwardPassWorkerType) -> Vec<String> {
         self.context_ops
             .iter()
+            .filter(|_| worker_type != ForwardPassWorkerType::Decode)
             .filter_map(|op| match op {
                 Op::Qwen38PrefillHost(floor) => floor
                     .pricing_label(&self.db)
@@ -4961,7 +4964,24 @@ pub(crate) mod tests {
             ),
         ] {
             let engine = build(spec(backend, backend)).unwrap();
-            assert_eq!(engine.pricing_notes(), notes, "{backend:?}");
+            for worker_type in [
+                ForwardPassWorkerType::Aggregated,
+                ForwardPassWorkerType::Prefill,
+            ] {
+                assert_eq!(
+                    engine.pricing_notes(worker_type),
+                    notes,
+                    "{backend:?} {worker_type:?}"
+                );
+            }
+            // A disaggregated decode role runs no prefill, so it reads no
+            // context op and has none of their notes.
+            assert!(
+                engine
+                    .pricing_notes(ForwardPassWorkerType::Decode)
+                    .is_empty(),
+                "{backend:?}"
+            );
         }
         // The floor must price the engine's backend.
         let err = build(spec(Some(Disabled), None)).err().unwrap();
@@ -4978,7 +4998,12 @@ pub(crate) mod tests {
         // An engine without a floor has no notes.
         let mut plain = spec(None, None);
         plain.context_ops.pop();
-        assert!(build(plain).unwrap().pricing_notes().is_empty());
+        assert!(
+            build(plain)
+                .unwrap()
+                .pricing_notes(ForwardPassWorkerType::Aggregated)
+                .is_empty()
+        );
     }
 
     fn fixture_engine_config(nextn: Option<u32>) -> EngineConfig {
