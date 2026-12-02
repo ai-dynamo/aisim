@@ -451,13 +451,6 @@ impl<'a> PackedRoster<'a> {
             w.tp_rank = Some((slot % tp) as u64);
             ranks.push(w);
         }
-        // Separate named observations can complete the same hardware coordinates.
-        ranks.extend(
-            self.observations
-                .iter()
-                .filter(|w| w.tp_rank.is_some() && w.dp_rank.is_some())
-                .cloned(),
-        );
         let mut deployment =
             Deployment::from_workers(&ranks, Some(self.workers.len() as u64), Some(tp as u64))
                 .ok()?;
@@ -467,6 +460,52 @@ impl<'a> PackedRoster<'a> {
         }
         Some(deployment)
     }
+}
+
+/// Supplemental observations can describe the same worker. Bind each to one permitted
+/// coordinate, keeping the merged facts and the common engine order for all later observations.
+fn place_observations(
+    roles: &mut [Deployment; 2],
+    observations: &[(usize, &Worker)],
+    fits: &impl Fn(&[Deployment; 2]) -> bool,
+) -> bool {
+    let Some((&(side, observation), later)) = observations.split_first() else {
+        return fits(roles);
+    };
+    for dp in 0..roles[side].engines.len() {
+        if observation.dp_rank.is_some_and(|d| d != dp as u64) {
+            continue;
+        }
+        let ranks = roles[side].engines[dp].workers.len() as u64;
+        for tp in 0..ranks {
+            if observation.tp_rank.is_some_and(|r| r != tp) {
+                continue;
+            }
+            let engine = &mut roles[side].engines[dp];
+            let worker = engine.workers.get_mut(&tp).expect("complete TP roster");
+            let mut combined = worker.clone();
+            if combined.combine(observation).is_err() {
+                continue;
+            }
+            let order = engine.layouts & possible_gpu(&combined);
+            if order == 0 {
+                continue;
+            }
+            if combined == *worker && order == engine.layouts {
+                // This slot already proves the observation. Other cells can still use it.
+                return place_observations(roles, later, fits);
+            }
+            let prior_worker = std::mem::replace(worker, combined);
+            let prior_order = std::mem::replace(&mut engine.layouts, order);
+            if place_observations(roles, later, fits) {
+                return true;
+            }
+            let engine = &mut roles[side].engines[dp];
+            engine.layouts = prior_order;
+            engine.workers.insert(tp, prior_worker);
+        }
+    }
+    false
 }
 
 /// Every DP replica of rank i must route to every peer replica at that rank.
@@ -543,15 +582,35 @@ pub(super) fn anonymous_packed_routable(
 ) -> bool {
     let [(p, _), (d, _)] = cells;
     if tp == 0
-        || [p, d]
-            .iter()
-            .any(|r| !r.len().is_multiple_of(tp) || !r.iter().any(has_packed_evidence))
-        || p.iter()
+        || cells.iter().any(|(r, observations)| {
+            r.is_empty()
+                || !r.len().is_multiple_of(tp)
+                || !observations.iter().any(has_packed_evidence)
+        })
+    {
+        return true;
+    }
+    let mut supplemental = Vec::new();
+    for (side, (roster, observations)) in cells.iter().enumerate() {
+        let recorded: BTreeSet<_> = roster.iter().collect();
+        supplemental.extend(
+            observations
+                .iter()
+                .filter(|w| {
+                    (w.phase.is_some() || (w.tp_rank.is_some() && w.dp_rank.is_some()))
+                        && !recorded.contains(w)
+                })
+                .map(|w| (side, w)),
+        );
+    }
+    if supplemental.is_empty()
+        && p.iter()
             .chain(d)
             .all(|w| w.tp_rank.is_some() && w.dp_rank.is_some())
     {
         return true;
     }
+    supplemental.sort_by_key(|(_, w)| (w.dp_rank.is_none(), w.tp_rank.is_none()));
     let mut roles = cells.map(|(r, observed)| PackedRoster::new(r, observed, tp, layouts));
     if roles.iter().any(|r| r.orders.contains(&0)) {
         return false;
@@ -568,8 +627,23 @@ pub(super) fn anonymous_packed_routable(
         let Some(d) = roles[1].assigned(tp) else {
             return false;
         };
-        let (remote, local) = if push { (&d, &p) } else { (&p, &d) };
-        engines_routable(remote, local, version, no_repack, layouts, push)
+        place_observations(&mut [p, d], &supplemental, &|[p, d]| {
+            if !supplemental.is_empty()
+                && p.engines.iter().any(|source| {
+                    d.engines.iter().any(|dest| {
+                        source.workers.iter().any(|(rank, w)| {
+                            dest.workers
+                                .get(rank)
+                                .is_some_and(|other| !backend(w, other))
+                        })
+                    })
+                })
+            {
+                return false;
+            }
+            let (remote, local) = if push { (d, p) } else { (p, d) };
+            engines_routable(remote, local, version, no_repack, layouts, push)
+        })
     };
     // Identical workers add no placement constraint. This also avoids enumerating a large
     // homogeneous historical roster merely because its coordinate columns were absent.

@@ -466,7 +466,7 @@ def test_packed_mla_handoff_compares_observed_member_pages(compact):
     assert role("prefill", 64, pp=2).requirement(role("decode", 128, pp=2)) is None
 
 
-def _packed_mla_worker_role(phase, placements, *, tp=2, dp_ranks=None, complete=True, marker=None):
+def _packed_mla_archive(phase, placements, *, dp_ranks=None, complete=True, markers=(), compact=False):
     from aisim import _runtime
 
     if dp_ranks is None:
@@ -499,12 +499,29 @@ def _packed_mla_worker_role(phase, placements, *, tp=2, dp_ranks=None, complete=
     }
     if not complete:
         archive = {"worker_observations": workers}
-    if marker is not None:
-        dp, layout = marker
-        row = {"kind": "worker", "phase": phase, "dp_rank": dp, "cache": {"kv_cache_layout": layout}}
-        archive = {"artifacts": [{"evidence": row}], "phases": {phase: archive}}
+    if markers:
+        rows = [
+            {"kind": "worker", "phase": phase, "dp_rank": dp, "tp_rank": rank, "cache": {"kv_cache_layout": layout}}
+            for dp, rank, layout in markers
+        ]
+        supplemental = (
+            {"worker_observations": json.loads(_runtime.nixl_worker_observations(json.dumps(rows)))}
+            if compact
+            else {"artifacts": [{"evidence": row} for row in rows]}
+        )
+        archive = {**supplemental, "phases": {phase: archive}}
+    return archive
+
+
+def _packed_mla_worker_role(phase, placements, *, tp=2, complete=True, **kwargs):
+    from aisim import _runtime
+
+    archive = _packed_mla_archive(phase, placements, complete=complete, **kwargs)
     return _runtime.GroupedPdObservation(
-        phase, (json.dumps(archive), None, "auto"), ("bfloat16", "0.33.0", None, len(workers) if complete else tp), tp
+        phase,
+        (json.dumps(archive), None, "auto"),
+        ("bfloat16", "0.33.0", None, len(placements) if complete else tp),
+        tp,
     )
 
 
@@ -536,13 +553,128 @@ def test_partial_packed_mla_captures_reject_only_a_known_same_rank_conflict(p_ra
     assert (source.requirement(dest) is None) == compatible
 
 
-def test_uniform_packed_mla_respects_each_named_engine_layout():
+def test_partial_tp_backends_require_a_conflict_on_every_possible_rank():
+    def role(phase, names):
+        return _packed_mla_worker_role(phase, [(rank, name, "BLHNC", 64) for rank, name in names], complete=False)
+
+    source = role("prefill", [(None, "FLASHMLA")])
+    assert source.requirement(role("decode", [(0, "TRITON_MLA")])) is None
+    assert source.requirement(role("decode", [(0, "TRITON_MLA"), (1, "FLASHMLA")])) is None
+    assert "attention_backend" in source.requirement(role("decode", [(0, "TRITON_MLA"), (1, "TRITON_MLA")]))
+    known = role("prefill", [(0, "FLASHMLA")])
+    assert "attention_backend" in known.requirement(role("decode", [(0, "TRITON_MLA")]))
+    assert known.requirement(role("decode", [(1, "TRITON_MLA")])) is None
+
+
+def test_partial_tp_transfer_layouts_check_only_guaranteed_peers():
+    from aisim import _runtime
+
+    def role(phase, observations):
+        rows = []
+        for rank, host in observations:
+            row = _packed_mla_archive(phase, [(rank, "FLASH_ATTN", "LBNHC", 64)])["worker_observations"][0]
+            del row["packed_mla_members"]
+            row.update(
+                use_mla=False,
+                single_head_mla=False,
+                host_buffer=host,
+                permit_permute=host,
+                kv_cache_layout="LBHNC" if host else "LBNHC",
+            )
+            rows.append(row)
+        return _runtime.GroupedPdObservation(
+            phase, (json.dumps({"worker_observations": rows}), None, "auto"), ("bfloat16", "0.33.0", None, 2), 2
+        )
+
+    # GPU layout is LBNHC on both ranks. Rank 0 registers permuted host buffers on
+    # both workers, and rank 1 registers the native GPU buffer at both ends.
+    full = [(0, True), (1, False)]
+    assert role("prefill", full).requirement(role("decode", full)) is None
+    assert role("prefill", [(None, True)]).requirement(role("decode", [(0, False)])) is None
+    assert role("prefill", [(0, True)]).requirement(role("decode", [(1, False)])) is None
+    assert "kv_cache_layout" in role("prefill", [(0, True)]).requirement(role("decode", [(0, False)]))
+
+
+@pytest.mark.parametrize(("dp", "tp"), [(0, 0), (0, None), (None, 0), (None, None)])
+@pytest.mark.parametrize("compact", [False, True])
+def test_uniform_packed_mla_respects_supplemental_worker_layouts(dp, tp, compact):
     source = _packed_mla_worker_role("prefill", [(None, "A", "BLHNC", 64)] * 2, dp_ranks=[None] * 2)
-    for offset, marker, compatible in ((128, "BLHNC", False), (128, "LBHNC", True), (64, "BLHNC", True)):
+    for offset, layout, compatible in ((128, "BLHNC", False), (128, "LBHNC", True), (64, "BLHNC", True)):
         dest = _packed_mla_worker_role(
-            "decode", [(None, "A", None, offset)] * 4, dp_ranks=[None] * 4, marker=(0, marker)
+            "decode", [(None, "A", None, offset)] * 4, dp_ranks=[None] * 4, markers=[(dp, tp, layout)], compact=compact
         )
         assert (source.requirement(dest) is None) == compatible
+
+
+@pytest.mark.parametrize("compact", [False, True])
+def test_supplemental_packed_mla_observations_share_a_single_placement(compact):
+    source = _packed_mla_worker_role("prefill", [(0, "A", "BLHNC", 64)], tp=1)
+
+    # Only DP1 has the sender's map and may therefore use block-first.
+    def matches(markers):
+        dest = _packed_mla_worker_role(
+            "decode", [(0, "A", None, 128), (0, "A", None, 64)], tp=1, dp_ranks=[0, 1], markers=markers, compact=compact
+        )
+        return source.requirement(dest) is None
+
+    block = (None, None, "BLHNC")
+    assert matches([block])
+    assert matches([(1, None, "LBHNC")])
+    assert not matches([block, (1, None, "LBHNC")])
+    assert matches([block, (0, None, "LBHNC")])
+    assert matches([block, (1, 0, "BLHNC")])
+
+
+@pytest.mark.parametrize("second_offset", [64, 128])
+def test_saved_compact_packed_mla_marker_constrains_smart_search(grouped_case, tmp_path, second_offset):
+    from aisim.sweeper.config import SmartSearchConfig
+    from aisim.sweeper.sampler import RandomBranchSampler
+    from aisim.sweeper.search_space import enumerate_branches
+
+    original, root = grouped_case
+    version = "0.33.0"
+    profile = _with_transfer_markers(_with_prefix_evidence(original, hash_block=16, version=version), version=version)
+    base = profile["deployments"][0]
+    base["resources"]["cache_groups"] = [
+        dict(
+            name="full",
+            kind="attention",
+            num_layers=2,
+            block_size_tokens=16,
+            page_size_bytes=128,
+            prefix_cacheable=True,
+            transfer_bytes_per_block=128,
+        )
+    ]
+    base["resources"]["runtime_memory"].update(max_model_len=128, kv_cache_bytes=3456)
+    tables = [dict(deepcopy(base), tp=1, dp=dp, moe_tp=1, moe_ep=dp) for dp in (1, 2)]
+    _write_timings(root, {**profile, "deployments": tables}, version=version)
+    evidence = (
+        _packed_mla_archive("prefill", [(0, "A", "BLHNC", 64)]),
+        _packed_mla_archive(
+            "decode",
+            [(None, "A", None, 128), (None, "A", None, second_offset)],
+            dp_ranks=[None, None],
+            markers=[(None, 0, "BLHNC")],
+            compact=True,
+        ),
+    )
+    for role, dep, observed in zip(("prefill", "decode"), tables, evidence, strict=True):
+        dep["worker_type"] = role
+        dep["resources"]["runtime_memory"]["provenance"] = json.dumps(observed)
+    profile["deployments"] = tables
+    saved = tmp_path / "grouped.json"
+    saved.write_text(json.dumps(profile))
+    search = {**_pd_search(json.loads(saved.read_bytes()), root), "context_length": 128, "gpu_budget": 3}
+    config = SmartSearchConfig(search_space=search, workload=Workload(isl=33, osl=2, concurrency=1, request_count=2))
+    if second_offset == 128:
+        with pytest.raises(ValueError, match="matching packed MLA member pages"):
+            enumerate_branches(config, max_seq_len=128)
+    else:
+        (branch,) = enumerate_branches(config, max_seq_len=128)
+        (sample,) = RandomBranchSampler(branch, seed=11).suggest(1)
+        engines = _materialize_grouped_suggestion(config.search_space, sample)
+        assert engines.prefill_engine_args and engines.decode_engine_args
 
 
 @pytest.mark.parametrize("reverse", [False, True])

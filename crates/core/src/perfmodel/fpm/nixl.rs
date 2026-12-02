@@ -3488,19 +3488,23 @@ impl NixlIdentity {
                 compared
             })
         }
-        let same_rank_conflict = |test: &dyn Fn(&Worker, &Worker) -> bool| {
-            self.workers.iter().any(|p| {
-                decode
-                    .workers
-                    .iter()
-                    .any(|d| p.tp_rank.is_some() && p.tp_rank == d.tp_rank && test(p, d))
-            })
-        };
-        let incompatible = |test: &dyn Fn(&Worker, &Worker) -> bool| {
-            same_rank_conflict(test)
-                || has_no_peer(&self.workers, &decode.workers, test)
-                || has_no_peer(&decode.workers, &self.workers, |d, p| test(p, d))
-        };
+        // Even an unmarked partial archive can name one mandatory conflicting peer at every TP rank.
+        fn all_ranks_exclude(
+            local: &[Worker],
+            peers: &[Worker],
+            tp: u64,
+            excludes: impl Fn(&Worker, &Worker) -> bool,
+        ) -> bool {
+            peers.len() as u64 >= tp
+                && local.iter().filter(|w| w.tp_rank.is_none()).any(|w| {
+                    peers
+                        .iter()
+                        .filter_map(|p| p.tp_rank.filter(|&r| r < tp && excludes(w, p)))
+                        .collect::<BTreeSet<_>>()
+                        .len() as u64
+                        == tp
+                })
+        }
         let push = mode == Some(TransferMode::Push);
         let prefill_tp = self.identified_tp_size();
         let decode_tp = decode.identified_tp_size();
@@ -3509,6 +3513,34 @@ impl NixlIdentity {
             _ => prefill_tp.or(decode_tp).filter(|&tp| tp > 0),
         };
         let tp = bound_tp.filter(|_| prefill_tp.is_some() && decode_tp.is_some());
+        let incompatible = |test: &dyn Fn(&Worker, &Worker) -> bool| {
+            let rank = |w: &Worker| w.tp_rank.or((bound_tp == Some(1)).then_some(0));
+            if self.workers.iter().any(|p| {
+                decode
+                    .workers
+                    .iter()
+                    .any(|d| rank(p).is_some() && rank(p) == rank(d) && test(p, d))
+            }) {
+                return true;
+            }
+            // At TP > 1 a partial capture may omit the true peer of an anonymous worker.
+            // A full peer roster can still prove that every possible placement conflicts.
+            if let Some(tp) = bound_tp.filter(|&t| t > 1) {
+                all_ranks_exclude(&self.workers, &decode.workers, tp, test)
+                    || all_ranks_exclude(&decode.workers, &self.workers, tp, |d, p| test(p, d))
+                    || decode
+                        .rosters
+                        .iter()
+                        .any(|r| has_no_peer(&self.workers, r, test))
+                    || self
+                        .rosters
+                        .iter()
+                        .any(|r| has_no_peer(&decode.workers, r, |d, p| test(p, d)))
+            } else {
+                has_no_peer(&self.workers, &decode.workers, test)
+                    || has_no_peer(&decode.workers, &self.workers, |d, p| test(p, d))
+            }
+        };
         if self
             .workers
             .iter()
@@ -3518,22 +3550,7 @@ impl NixlIdentity {
             let pages = |p: &Worker, d: &Worker| {
                 layout::packed_members_conflict(p, d, (layouts, layouts), push)
             };
-            // An incomplete multi-rank capture may omit the true peer of an anonymous
-            // worker. A named same-rank conflict or an exhausted full peer roster proves a mismatch.
-            let conflict = if bound_tp.is_some_and(|t| t > 1) {
-                same_rank_conflict(&pages)
-                    || decode
-                        .rosters
-                        .iter()
-                        .any(|r| has_no_peer(&self.workers, r, pages))
-                    || self
-                        .rosters
-                        .iter()
-                        .any(|r| has_no_peer(&decode.workers, r, |d, p| pages(p, d)))
-            } else {
-                incompatible(&pages)
-            };
-            if conflict {
+            if incompatible(&pages) {
                 return Some(("packed MLA member pages", "prefill".into(), "decode".into()));
             }
         }
