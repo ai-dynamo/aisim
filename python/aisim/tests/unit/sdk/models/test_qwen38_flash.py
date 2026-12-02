@@ -28,6 +28,9 @@ LAYERS = 48
 # PREFILL_HOST_EXPOSED and the b200_sxm rows of PREFILL_LAUNCH_COST in qwen38.rs.
 PREFILL_HOST_EXPOSED = 0.182
 B200_TP1_US = 20.4e-3
+# B200 TP1 eager prefill (``--cuda-graph-backend-prefill disabled``): launches below
+# and at or above 128 tokens, and ms per launch (Rust PREFILL_EAGER_LAUNCH_COST).
+B200_TP1_EAGER = (2971, 3008, 40.0e-3)
 B200_TP2_US = 25.0e-3
 
 
@@ -264,7 +267,8 @@ _H200_TP2_DECODE_FUSED_CONV = 0.0028332799673080446
 
 @pytest.mark.parametrize("nextn", [0, 3])
 def test_mtp_target_verify_prices_gdn_layers_from_the_verify_rows(checkpoint, nextn):
-    """H200 TP2/EP2 serves Qwen3.8 MTP with ReplaySSM verify and a float32 state (its MoE layout has the verify zipf rows). A decode
+    """H200 TP2/EP2 serves Qwen3.8 MTP with ReplaySSM verify and a float32 state (its MoE
+    layout has the verify zipf rows). A decode
     step of 8 requests verifies 32 tokens: each of the 36 GDN layers costs its verify
     rows (the ReplaySSM recurrence; the projection split and the conv update) instead
     of the single-token decode rows at batch 32, which a step without MTP keeps."""
@@ -609,22 +613,24 @@ def test_forward_pass_mixed_rank_prices_no_floor(checkpoint):
         estimator.close()
 
 
-# The labels of Rust ``Qwen38PrefillHostOp::pricing_label`` for a floor priced
-# from the breakable launch table.
+# The labels of Rust ``Qwen38PrefillHostOp::pricing_label`` on B200 TP1. Only a
+# value priced from a row measured for another backend is labelled; B200 TP1 has
+# a measured eager row, so ``disabled`` carries no label there.
 GRAPH_BACKEND_LABELS = {
     None: "prefill graph backend unknown; priced as breakable",
     "breakable": None,
     "full": "full prefill graph not measured; priced as breakable",
-    "disabled": "eager prefill not measured for this deployment",
+    "disabled": None,
 }
 
 
 @pytest.mark.parametrize("backend", list(GRAPH_BACKEND_LABELS))
-def test_prefill_graph_backend_reaches_the_floor_and_prices_breakable_until_measured(checkpoint, backend):
+def test_prefill_graph_backend_reaches_the_floor_and_prices_its_launch_row(checkpoint, backend):
     """The deployment's ``cuda_graph_backend_prefill`` reaches the floor op and the
-    engine identity. No eager or full-graph row is measured yet, so every value
-    prices the breakable launch table; any value other than ``breakable`` marks the
-    floor ``estimated``, and the provenance note names it (test_replay_*)."""
+    engine identity. On B200 TP1 ``disabled`` prices the measured eager row; every
+    other value prices the breakable launch table, and a value other than
+    ``breakable`` there marks the floor ``estimated`` with a provenance note
+    (test_replay_*)."""
     path = checkpoint(quant=NVFP4_NVIDIA_QUANT)
     model = build(path, tp=1, nextn=3, cuda_graph_backend_prefill=backend)
     (floor,) = _kinds(model.context_ops, "Qwen38PrefillHost")
@@ -682,7 +688,7 @@ def test_prefill_graph_backend_reaches_the_floor_and_prices_breakable_until_meas
         detail = estimator.estimate_forward_pass_detailed([step])
         operations = detail["ranks"][detail["max_rank"]]["operations"]
         gpu = sum(o["latency_ms"] for o in operations[:-1])
-        host_ms = 1511 * B200_TP1_US
+        host_ms = B200_TP1_EAGER[0] * B200_TP1_EAGER[2] if backend == "disabled" else 1511 * B200_TP1_US
         assert operations[-1]["name"] == "context_host_launch"
         assert operations[-1]["latency_ms"] == pytest.approx(max(gpu + PREFILL_HOST_EXPOSED * host_ms, host_ms) - gpu)
         labelled = GRAPH_BACKEND_LABELS[backend] is not None

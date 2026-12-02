@@ -389,7 +389,10 @@ price:
 
 - `breakable` reads the launch table measured with the breakable graph.
 - `disabled` reads its eager row when the deployment's system and TP/EP size
-  has one. No eager row is measured yet, so today it reads the breakable row.
+  has one: B200 TP1, measured at 2,971 launches below 128 new tokens and
+  3,008 at or above, 40.0 us each (about 120 ms per prefill, against 34.6 ms
+  with the breakable graph). Any other deployment reads the breakable row,
+  labelled.
 - `full` is not measured. A full prefill graph launches far fewer kernels
   than the breakable one, so the breakable price over-prices it. No current
   truth point or recipe uses `full`, so it is labelled rather than rejected;

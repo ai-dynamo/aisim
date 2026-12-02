@@ -963,10 +963,22 @@ const PREFILL_LAUNCH_COST: [LaunchCost; 8] = [
 /// `--cuda-graph-backend-prefill disabled` on the launch-cost harness: CUDA
 /// launch API calls per single-request prefill forward in nsys, and host us
 /// per launch as the median over the cell's single-request host-bound shapes,
-/// as for the breakable table. Empty until measured; a disabled deployment
-/// without a row is priced from the breakable row and labelled. An eager row
-/// keeps [`PREFILL_HOST_EXPOSED`], which was measured with the breakable graph.
-const PREFILL_EAGER_LAUNCH_COST: [LaunchCost; 0] = [];
+/// as for the breakable table. A disabled deployment without a row is priced
+/// from the breakable row and labelled. An eager row keeps
+/// [`PREFILL_HOST_EXPOSED`], which was measured with the breakable graph.
+///
+/// B200 TP1 (job 3126834, SGLang v0.5.23 release image, the 3113698 harness and
+/// point args plus `--cuda-graph-backend-prefill disabled`, single request,
+/// idle server): no cudaGraphLaunch in any extend forward; 2971 launches at 32
+/// tokens and 3008 at 128 and 512 (constant within each shape; the breakable
+/// forward's 1511 / 1695 launches with each graph launch counted as its 1,450
+/// replayed GPU rows would be 3040 / 3077). FPM walls 151.2 / 120.4 / 108.3 ms,
+/// all host-bound (GPU busy 4-11 % of the forward), so 50.9 / 40.0 / 36.0 us
+/// per launch and the median 40.0. The first rounds of the first two shapes
+/// ran slower (the second-half medians give 38.3 us); the rule fixed before
+/// the run takes all 40 timed forwards. Evidence: aisim-data-internal ae5802b4,
+/// `evidence/data/host/Qwen3.8-Flash-Next/b200_sxm/sglang/0.5.23/tp1/eager-prefill/`.
+const PREFILL_EAGER_LAUNCH_COST: [LaunchCost; 1] = [("b200_sxm", 1, 1, 2971, 3008, 40.0)];
 
 /// Label of a floor priced from the breakable row of a disabled deployment.
 pub const EAGER_PREFILL_NOT_MEASURED: &str = "eager prefill not measured for this deployment";
@@ -1479,17 +1491,23 @@ pub(crate) mod tests {
     #[test]
     fn unmeasured_prefill_graph_backends_price_breakable_and_say_so() {
         use PrefillCudaGraphBackend::{Breakable, Disabled, Full};
-        // No eager row is measured yet.
-        assert!(PREFILL_EAGER_LAUNCH_COST.is_empty());
+        // B200 TP2 has a breakable row and no eager row.
+        assert!(
+            PREFILL_EAGER_LAUNCH_COST
+                .iter()
+                .all(|row| !(row.0 == "b200_sxm" && row.1 == 2))
+        );
         let (_root, db) = b200_db("0.5.23");
-        let breakable = host(1).host_ms(&db, 4096);
+        let breakable = host(2).host_ms(&db, 4096);
+        assert!(breakable > 0.0);
         for (backend, label) in [
             (Some(Breakable), None),
             (Some(Disabled), Some(EAGER_PREFILL_NOT_MEASURED)),
             (Some(Full), Some(FULL_PREFILL_GRAPH_NOT_MEASURED)),
             (None, Some(PREFILL_GRAPH_BACKEND_UNKNOWN)),
         ] {
-            let op = with_backend(backend);
+            let mut op = with_backend(backend);
+            op.tp_size = 2;
             assert_eq!(op.host_ms(&db, 4096), breakable, "{backend:?}");
             assert_eq!(op.pricing_label(&db), label, "{backend:?}");
             let result = op.query(&db, 4096).unwrap();
@@ -1515,6 +1533,18 @@ pub(crate) mod tests {
         let mut tp4 = with_backend(None);
         tp4.tp_size = 4;
         assert_eq!(tp4.pricing_label(&db), None);
+    }
+
+    #[test]
+    fn b200_tp1_disabled_reads_the_measured_eager_row() {
+        let (_root, db) = b200_db("0.5.23");
+        let op = with_backend(Some(PrefillCudaGraphBackend::Disabled));
+        assert!((op.host_ms(&db, 32) - 2971.0 * 40.0 / 1000.0).abs() < 1e-9);
+        assert!((op.host_ms(&db, 4096) - 3008.0 * 40.0 / 1000.0).abs() < 1e-9);
+        assert_eq!(op.pricing_label(&db), None);
+        assert_eq!(op.query(&db, 4096).unwrap().source, Source::Empirical);
+        // The breakable row of the same deployment is unchanged.
+        assert!((host(1).host_ms(&db, 4096) - 1695.0 * 20.4 / 1000.0).abs() < 1e-9);
     }
 
     #[test]

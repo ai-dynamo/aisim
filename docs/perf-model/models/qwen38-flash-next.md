@@ -428,7 +428,14 @@ launches in every prefill forward. The deployment's
 selects the table. `breakable` reads the table above. `disabled` (also set
 by `--disable-cuda-graph` or `--disable-prefill-cuda-graph`) reads an eager
 table, measured with `--cuda-graph-backend-prefill disabled` on the same
-launch-cost harness; it has no rows yet, so `disabled` reads the table above.
+launch-cost harness. It has one row, B200 TP1: 2,971 launches below 128 new
+tokens and 3,008 at or above, at 40.0 us per launch (FPM walls 151.2, 120.4
+and 108.3 ms at 32, 128 and 512 tokens, all host-bound; no graph launch in
+any forward). That is about 120 ms per single-request prefill against 34.6 ms
+with the breakable graph: the eager forward makes about as many launches as
+the breakable one replays inside its graphs (3,077 at 128 tokens), but each
+costs about twice the host time. Other deployments with `disabled` read the
+table above, labelled.
 `full` is not measured and reads the table above, which over-prices it: a
 full prefill graph launches far fewer kernels. An unset backend reads the
 table above. Each value that reads the table above without being
