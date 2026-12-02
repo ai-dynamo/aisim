@@ -251,10 +251,12 @@ default root. A literal `default` (the default operation data) and explicit cust
 precedence over the environment variable.
 
 The compiled timing model of a prediction (`timing_model.config.systems_paths` in the replay specification)
-records the roots as you wrote them when a source is pinned through `AISIM_DATASET`, `AISIM_DATA_LOCAL` or
-`aisim init`. Unset roots become `[]` (or the `AICONFIGURATOR_SYSTEMS_PATH` root) and a literal `default` stays
-`default`, so construction resolves them against the pinned dataset. Without a pin, the roots are expanded to
-directories when the prediction is compiled, as before.
+keeps the request roots when a source is pinned through `AISIM_DATASET`, `AISIM_DATA_LOCAL` or `aisim init`, so
+construction applies the selection rules above. Unset roots become `[]` (or the `AICONFIGURATOR_SYSTEMS_PATH`
+root), a literal `default` stays `default`, and a relative root such as `./systems` is written as an absolute
+path, so a moved specification still names the original directory. A `default` written this way still selects
+the default operation data, not a source saved by `aisim init`. Without a pin, every root is expanded to a
+directory when the prediction is compiled, as before.
 
 An `op-latency` pin composes all matching operation families with the packaged system specs and support
 files into one systems root. That root replaces `systems_paths` for construction: a missing operation
