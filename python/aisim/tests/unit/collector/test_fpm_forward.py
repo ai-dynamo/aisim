@@ -362,6 +362,16 @@ def test_pure_tp_requires_explicit_model_runtime_capability():
         enumerate_fpm_topologies(backend="vllm", is_moe=True, options=options)
 
 
+@pytest.mark.parametrize(("allow_pure_tp", "layouts"), [(False, "TEP or DEP"), (True, "pure TP, TEP or DEP")])
+def test_plain_tp_for_a_moe_model_names_only_the_layouts_its_capability_admits(allow_pure_tp, layouts):
+    options = FPMCollectionOptions.from_args(_args(fpm_parallel_presets=["tp"]))
+
+    with pytest.raises(ValueError) as raised:
+        enumerate_fpm_topologies(backend="vllm", is_moe=True, options=options, allow_pure_tp=allow_pure_tp)
+
+    assert str(raised.value) == f"MoE models use {layouts}; plain TP is not an independent typical preset"
+
+
 @pytest.mark.parametrize("explicit", [False, True])
 def test_plan_contains_only_cell_matrix_and_native_point_contract(tmp_path, explicit):
     points_file = tmp_path / "points.json"

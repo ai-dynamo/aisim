@@ -295,6 +295,41 @@ even on a powered table.
 A static or disaggregated FPM run over a schema-6 or 7 table now reports
 `power_w: None` instead of `0.0`. Its latency is unchanged.
 
+### Try the published H200 profile
+
+One schema-8 table with measured power is published: Qwen/Qwen3-32B-FP8 on
+H200 SXM, TP2, vLLM 0.34.0. It is development data. Its watts have not been
+compared with measured GPU power end to end, so `fetch` needs
+`--allow-unqualified`.
+
+Fetch the profile. The command prints the local folder and the
+`systems_paths` line for it:
+
+```bash
+aisim perf-model fetch qwen3_32b_fpm h200_sxm-vllm-fp8-tp2 --allow-unqualified
+```
+
+Run the prediction from the repository root, with the printed folder in place
+of `FOLDER`:
+
+```bash
+aisim predict --stack engine -c examples/cli/fpm-power-predict.yaml \
+  --set 'engine.ais_perf_model.systems_paths=["FOLDER"]' \
+  --detail energy --output-dir ./fpm-power-prediction
+```
+
+**Expected:** the summary reports `power_w` 546.13 W per GPU and
+`power_coverage` 100%, and `--detail energy` adds the prefill and decode
+breakdown. The workload is 256 synthetic requests of 2,048 input and 256
+output tokens at concurrency 8. Adding `--set traffic.load.concurrency=1`
+gives 461.74 W, and `--set traffic.load.concurrency=32` gives 658.56 W.
+
+The example file names the table's exact identity under
+`workers.aggregated`: MoE TP 2, a `bfloat16` KV cache and attention backend
+`default`. With another value the run stops with `No FPM cell matches`. See
+[`perf-model fetch`](../reference/cli.md#perf-model-fetch) for the cache and
+offline options.
+
 ### Withheld or unsupported
 
 These report no numeric FPM watts in V1. Latency is unaffected.
@@ -310,16 +345,25 @@ These report no numeric FPM watts in V1. Latency is unaffected.
 | Schema-6 and 7 tables, including every table published before schema 8 | `power_w: null`. |
 | GLM-5.3-Flash native-median, SGLang native-FPM and native-CUDA (`model_step_cuda`) tables | Latency-only. V1 covers the vLLM self-benchmark only. |
 | DeepSeek-V4.1 real-KV and GLM-5.3-Flash prefix-seed adapter cells | Collected without a power window. |
+| SGLang self-benchmark cells (`--backend sglang`) | Collected without a power window; the launcher has none. |
 | Decode points of hybrid, sliding-window and Mamba KV-warmup shadow layouts | Power unavailable per point. |
 
 ### Collection requirement
 
-The FPM collector measures power by default. A power-measuring plan needs a
+The FPM collector measures power by default for vLLM plans
+(`--backend vllm`). A power-measuring plan needs a
 Dynamo image whose self-benchmark accepts `--benchmark-power-window-s`, and
 fails before model loading on an older image. Opt out with
 `--no-fpm-measure-power`, or `collection.measure_power: false` in guided
 onboarding; see the
 [onboarding guide](fpm-self-service/implementation.md#how-the-collection-grid-is-determined).
+
+An SGLang plan (`--backend sglang`) measures no power, because its launcher
+has no power window. The option is off by default for this backend,
+`--no-fpm-measure-power` changes nothing, and `--fpm-measure-power` is
+refused when the plan is made. The rows of an SGLang table carry no
+`power_w`; see the
+[collector README](../../python/aisim/collector/README.md).
 
 An archived latency-only campaign has power disabled, including when its
 saved plan predates the `measure_power` field. Guided readiness rejects it

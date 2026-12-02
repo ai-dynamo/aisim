@@ -19,7 +19,7 @@ REPORT_FILENAME = "fpm-readiness.json"
 def _cell_report(plan, cell, campaign: Path, entry: Any) -> dict[str, Any]:
     from collector.fpm_forward.database import aggregate_cell
     from collector.fpm_forward.execution_evidence import _effective_launch, file_evidence, inspect_execution_evidence
-    from collector.fpm_forward.native_artifact import _rank_artifacts, validate_native_collection
+    from collector.fpm_forward.native_artifact import _rank_artifacts, plan_is_moe, validate_native_collection
 
     directory = campaign / "cells" / cell.cell_id
     raw = directory / "raw"
@@ -79,7 +79,12 @@ def _cell_report(plan, cell, campaign: Path, entry: Any) -> dict[str, Any]:
         if not isinstance(attempt, str) or not attempt:
             raise ValueError("checkpoint has no current attempt identity; inspect existing artifacts before retrying")
         collection = validate_native_collection(
-            cell, raw, expected_plan_sha256=plan.sha256, expected_attempt_id=attempt
+            cell,
+            raw,
+            expected_plan_sha256=plan.sha256,
+            expected_attempt_id=attempt,
+            expected_backend=plan.backend,
+            expected_moe=plan_is_moe(plan),
         )
         result.update(
             native_regime_counts=dict(Counter(item.kv_seed_regime or "unreported" for item in collection.points)),
