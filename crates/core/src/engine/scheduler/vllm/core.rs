@@ -1810,7 +1810,9 @@ impl VllmCore {
             {
                 self.free_finished_if_idle(now_ms);
             }
-            if allow_destination_admission {
+            // Linear handoffs retry after a capacity change even during a pass.
+            // Grouped loads wait for the boundary to publish the pass's KV state.
+            if allow_destination_admission || self.kv_manager.grouped().is_none() {
                 effects
                     .lifecycle_events
                     .extend(self.retry_pending_destinations());

@@ -652,7 +652,7 @@ fn packed_counts_fit(
 /// Check packed PP1 handoffs whose complete rosters lost some coordinates. A rank in
 /// each DP engine must route to that TP rank in every peer engine under one GPU order.
 pub(super) fn anonymous_packed_routable(
-    cells: [(&[Worker], &[Worker]); 2],
+    roles: [&super::NixlIdentity; 2],
     tp: usize,
     layouts: u8,
     push: bool,
@@ -660,21 +660,23 @@ pub(super) fn anonymous_packed_routable(
     no_repack: bool,
     backend: &impl Fn(&Worker, &Worker) -> bool,
 ) -> bool {
-    let [(p, _), (d, _)] = cells;
     if tp == 0
-        || cells.iter().any(|(r, observations)| {
-            r.is_empty()
-                || !r.len().is_multiple_of(tp)
-                || !observations.iter().any(has_packed_evidence)
+        || roles.iter().any(|role| {
+            role.rosters.is_empty()
+                || role
+                    .rosters
+                    .iter()
+                    .any(|r| r.is_empty() || !r.len().is_multiple_of(tp))
+                || !role.workers.iter().any(has_packed_evidence)
         })
     {
         return true;
     }
     let mut supplemental = Vec::new();
-    for (side, (roster, observations)) in cells.iter().enumerate() {
-        let recorded: BTreeSet<_> = roster.iter().collect();
+    for (side, role) in roles.iter().enumerate() {
+        let recorded: BTreeSet<_> = role.rosters.iter().flatten().collect();
         supplemental.extend(
-            observations
+            role.workers
                 .iter()
                 .filter(|w| {
                     (w.phase.is_some() || (w.tp_rank.is_some() && w.dp_rank.is_some()))
@@ -684,17 +686,14 @@ pub(super) fn anonymous_packed_routable(
         );
     }
     if supplemental.is_empty()
-        && p.iter()
-            .chain(d)
+        && roles
+            .iter()
+            .flat_map(|role| role.rosters.iter().flatten())
             .all(|w| w.tp_rank.is_some() && w.dp_rank.is_some())
     {
         return true;
     }
     supplemental.sort_by_key(|(_, w)| (w.dp_rank.is_none(), w.tp_rank.is_none()));
-    let mut roles = cells.map(|(r, observed)| PackedRoster::new(r, observed, tp, layouts));
-    if roles.iter().any(|r| r.orders.contains(&0)) {
-        return false;
-    }
     let compatible = |p: &Worker, d: &Worker, a: u8, b: u8| {
         (p.tp_rank.is_none() || d.tp_rank.is_none() || p.tp_rank == d.tp_rank)
             && backend(p, d)
@@ -708,23 +707,46 @@ pub(super) fn anonymous_packed_routable(
             return false;
         };
         place_observations(&mut [p, d], &supplemental, &|[p, d]| {
-            if !supplemental.is_empty()
-                && p.engines.iter().any(|source| {
-                    d.engines.iter().any(|dest| {
-                        source.workers.iter().any(|(rank, w)| {
-                            dest.workers
-                                .get(rank)
-                                .is_some_and(|other| !backend(w, other))
-                        })
+            if p.engines.iter().any(|source| {
+                d.engines.iter().any(|dest| {
+                    source.workers.iter().any(|(rank, w)| {
+                        dest.workers
+                            .get(rank)
+                            .is_some_and(|other| !backend(w, other))
                     })
                 })
-            {
+            }) {
                 return false;
             }
             let (remote, local) = if push { (d, p) } else { (p, d) };
             engines_routable(remote, local, version, no_repack, layouts, push)
         })
     };
+    let [prefill, decode] = roles;
+    super::roster::handoff_workers_fit(&prefill.rosters, &|p| {
+        super::roster::handoff_workers_fit(&decode.rosters, &|d| {
+            place_packed_rosters(
+                [
+                    PackedRoster::new(p, &prefill.workers, tp, layouts),
+                    PackedRoster::new(d, &decode.workers, tp, layouts),
+                ],
+                tp,
+                &compatible,
+                &assignment_fits,
+            )
+        })
+    })
+}
+
+fn place_packed_rosters(
+    mut roles: [PackedRoster; 2],
+    tp: usize,
+    compatible: &impl Fn(&Worker, &Worker, u8, u8) -> bool,
+    assignment_fits: &impl Fn(&[PackedRoster; 2]) -> bool,
+) -> bool {
+    if roles.iter().any(|r| r.orders.contains(&0)) {
+        return false;
+    }
     // Identical workers add no placement constraint. This also avoids enumerating a large
     // homogeneous historical roster merely because its coordinate columns were absent.
     let anonymous = |w: &Worker| {
@@ -737,16 +759,13 @@ pub(super) fn anonymous_packed_routable(
         let first = anonymous(&rows[0]);
         rows.iter().skip(1).all(|w| anonymous(w) == first)
     };
-    if uniform(p) && uniform(d) {
-        if !backend(&p[0], &d[0]) {
-            return false;
-        }
+    if roles.iter().all(|role| uniform(role.workers)) {
         for role in &mut roles {
             role.slots.fill(Some(0));
         }
         return assignment_fits(&roles);
     }
-    if !packed_counts_fit(&roles, &compatible) {
+    if !packed_counts_fit(&roles, compatible) {
         return false;
     }
 

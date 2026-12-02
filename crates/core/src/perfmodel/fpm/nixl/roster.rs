@@ -2731,13 +2731,12 @@ pub(super) fn can_pair<L, R>(
 }
 
 /// Assign one worker from each complete cell to each physical slot, retaining all their
-/// common settings. The optional physical-layout constraint can depend on the slot's DP rank.
+/// common settings. A handoff also needs the merged workers to fit the remote deployment.
 fn assign_workers(
-    slots: &mut [Worker],
-    cells: &[Vec<Worker>],
-    allowed: &impl Fn(&Worker) -> bool,
+    mut cells: Vec<Vec<Worker>>,
+    handoff: Option<&dyn Fn(&[Worker]) -> bool>,
 ) -> bool {
-    fn join(a: &Worker, b: &Worker, allowed: &impl Fn(&Worker) -> bool) -> Option<Worker> {
+    fn join(a: &Worker, b: &Worker) -> Option<Worker> {
         if a.tp_rank.zip(b.tp_rank).is_some_and(|(x, y)| x != y)
             || a.dp_rank.zip(b.dp_rank).is_some_and(|(x, y)| x != y)
         {
@@ -2747,41 +2746,48 @@ fn assign_workers(
         worker.combine(b).ok()?;
         worker.tp_rank = a.tp_rank.or(b.tp_rank);
         worker.dp_rank = a.dp_rank.or(b.dp_rank);
-        allowed(&worker).then_some(worker)
+        (super::layout::possible_gpu(&worker) != 0).then_some(worker)
     }
     fn assign(
         slots: &mut [Worker],
         cells: &[Vec<Worker>],
         used: &mut [bool],
         i: usize,
-        allowed: &impl Fn(&Worker) -> bool,
+        first_slot: usize,
+        handoff: Option<&dyn Fn(&[Worker]) -> bool>,
     ) -> bool {
         let Some((cell, later)) = cells.split_first() else {
-            return true;
+            return handoff.is_none_or(|fits| fits(slots));
         };
         if cell.len() != slots.len() {
             return false;
         }
         if i == 0 {
-            if !can_pair(slots, cell, |a, b| join(a, b, allowed).is_some()) {
+            if !can_pair(slots, cell, |a, b| join(a, b).is_some()) {
                 return false;
             }
-            if later.is_empty() {
+            if later.is_empty() && handoff.is_none() {
                 return true;
             }
         }
         let Some(worker) = cell.get(i) else {
-            return assign(slots, later, &mut vec![false; slots.len()], 0, allowed);
+            return assign(slots, later, &mut vec![false; slots.len()], 0, 0, handoff);
         };
         let mut tried = BTreeSet::new();
-        for j in 0..slots.len() {
+        for j in first_slot..slots.len() {
             if used[j] || !tried.insert(slots[j].clone()) {
                 continue;
             }
-            if let Some(merged) = join(&slots[j], worker, allowed) {
+            if let Some(merged) = join(&slots[j], worker) {
                 let old = std::mem::replace(&mut slots[j], merged);
                 used[j] = true;
-                if assign(slots, cells, used, i + 1, allowed) {
+                // Swapping two identical rows yields the same merged deployment.
+                let next_slot = if cell.get(i + 1) == Some(worker) {
+                    j + 1
+                } else {
+                    0
+                };
+                if assign(slots, cells, used, i + 1, next_slot, handoff) {
                     return true;
                 }
                 slots[j] = old;
@@ -2790,22 +2796,30 @@ fn assign_workers(
         }
         false
     }
-    assign(slots, cells, &mut vec![false; slots.len()], 0, allowed)
+    for cell in &mut cells {
+        cell.sort_unstable();
+    }
+    cells.sort_unstable();
+    cells.dedup();
+    let Some(mut first) = cells.pop() else {
+        return true;
+    };
+    let mut used = vec![false; first.len()];
+    assign(&mut first, &cells, &mut used, 0, 0, handoff)
+}
+
+pub(super) fn handoff_workers_fit(
+    rosters: &[Vec<Worker>],
+    fits: &dyn Fn(&[Worker]) -> bool,
+) -> bool {
+    match rosters {
+        [] => true,
+        [one] => fits(one),
+        _ => assign_workers(rosters.to_vec(), Some(fits)),
+    }
 }
 
 pub(super) fn workers_fit(rosters: &[&[Worker]]) -> bool {
-    fn fit(mut cells: Vec<Vec<Worker>>) -> bool {
-        for cell in &mut cells {
-            cell.sort_unstable();
-        }
-        cells.sort_unstable();
-        cells.dedup();
-        let Some(mut first) = cells.pop() else {
-            return true;
-        };
-        assign_workers(&mut first, &cells, &|w| super::layout::possible_gpu(w) != 0)
-    }
-
     if rosters
         .iter()
         .flat_map(|r| r.iter())
@@ -2813,13 +2827,16 @@ pub(super) fn workers_fit(rosters: &[&[Worker]]) -> bool {
     {
         let ranks: BTreeSet<_> = rosters[0].iter().map(|w| w.tp_rank).collect();
         ranks.into_iter().all(|rank| {
-            fit(rosters
-                .iter()
-                .map(|r| r.iter().filter(|w| w.tp_rank == rank).cloned().collect())
-                .collect())
+            assign_workers(
+                rosters
+                    .iter()
+                    .map(|r| r.iter().filter(|w| w.tp_rank == rank).cloned().collect())
+                    .collect(),
+                None,
+            )
         })
     } else {
-        fit(rosters.iter().map(|r| r.to_vec()).collect())
+        assign_workers(rosters.iter().map(|r| r.to_vec()).collect(), None)
     }
 }
 

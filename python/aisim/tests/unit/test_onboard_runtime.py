@@ -4937,9 +4937,9 @@ def test_v2_worker_projection_preserves_older_draft_and_finalized_receipts(
 def test_prior_compact_pull_uses_the_registration_layout_supported_by_the_worker(registration):
     from aisim import _runtime
 
-    def observation(phase, gpu, *, host=False, permute=False, registered=registration):
+    def observation(phase, gpu, *, host=False, permute=False, registered=registration, tp_rank=None):
         row = {
-            "tp_rank": None,
+            "tp_rank": tp_rank,
             "phase": phase,
             "backends": [],
             "gpu_cache_layout": gpu,
@@ -4963,10 +4963,15 @@ def test_prior_compact_pull_uses_the_registration_layout_supported_by_the_worker
     assert sender.requirement(observation("decode", None)) is None
     assert sender.requirement(observation("decode", "LBNHC", host=True, permute=True, registered="LBHNC")) is None
     assert sender.requirement(observation("decode", "LBNHC", host=None, permute=True, registered="LBNHC")) is None
-    nhd_sender = observation("prefill", "LBNHC")
-    assert "kv_cache_layout" in nhd_sender.requirement(
-        observation("decode", "LBNHC", host=None, permute=True, registered="LBHNC")
-    )
+
+    def host_receiver(tp_rank=None):
+        return observation("decode", "LBNHC", host=None, permute=True, registered="LBHNC", tp_rank=tp_rank)
+
+    # A different TP rank can supply the receiver's host-permuted registration.
+    assert observation("prefill", "LBNHC").requirement(host_receiver()) is None
+    nhd_sender = observation("prefill", "LBNHC", tp_rank=0)
+    assert nhd_sender.requirement(host_receiver(1)) is None
+    assert "kv_cache_layout" in nhd_sender.requirement(host_receiver(0))
     with pytest.raises(ValueError, match="kv_cache_layout"):
         observation("decode", "LBNHC", registered="LBHNC")
 

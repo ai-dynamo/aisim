@@ -515,9 +515,9 @@ def _packed_mla_archive(phase, placements, *, dp_ranks=None, complete=True, mark
             "phase": phase,
             "tp_rank": rank,
             "dp_rank": dp,
-            "backends": [name.lower()],
-            "recorded_backend_sets": [[name]],
-            "backend_name_source": "declared",
+            "backends": [name.lower()] if name else [],
+            "recorded_backend_sets": [[name]] if name else [],
+            "backend_name_source": "declared" if name else None,
             "host_buffer": False,
             "permit_permute": None,
             "requires_hma": False,
@@ -527,7 +527,7 @@ def _packed_mla_archive(phase, placements, *, dp_ranks=None, complete=True, mark
             "gpu_cache_layout": layout,
             "transfer_mode": "pull",
             "runtime_version": "0.33.0",
-            "packed_mla_members": {"a": [0, 64], "b": [offset, 64]},
+            "packed_mla_members": {"a": [0, 64], "b": [offset, 64]} if offset is not None else None,
         }
         for dp, (rank, name, layout, offset) in zip(dp_ranks, placements, strict=True)
     ]
@@ -581,6 +581,30 @@ def test_packed_mla_worker_pairing_uses_the_same_layout_and_backend_on_each_tp_r
     uniform = _packed_mla_worker_role("prefill", [(None, "A", packed, 64), (None, "A", packed, 128)])
     assert uniform.requirement(_packed_mla_worker_role("decode", [(0, "A", None, 128), (1, "A", packed, 128)]))
     assert uniform.requirement(_packed_mla_worker_role("decode", [(0, "A", None, 128), (1, "A", None, 128)])) is None
+
+
+def test_packed_mla_keeps_distinct_workers_in_each_complete_capture():
+    from aisim import _runtime
+
+    def cell(backend, offset, complete=True):
+        rows = [(None, backend, "BLHNC", None), (None, None, "BLHNC", offset)]
+        archive = _packed_mla_archive("decode", rows, complete=complete)
+        return {"runtime_memory": {"provenance": json.dumps(archive)}}
+
+    def decode(*cells):
+        return _runtime.GroupedPdObservation(
+            "decode", (json.dumps({"cell_observations": cells}), None, "auto"), ("bfloat16", "0.33.0", None, 2), 2
+        )
+
+    source = _packed_mla_worker_role("prefill", [(None, None, "BLHNC", 64), (None, None, "BLHNC", 128)])
+    first, second = cell("FLASHMLA", 64), cell("TRITON_MLA", 64)
+    # Each complete capture puts its backend on the worker with the other map.
+    for cells in ((first, second), (second, first)):
+        assert "packed MLA member pages" in source.requirement(decode(*cells))
+    assert source.requirement(decode(first, first)) is None
+    assert source.requirement(decode(first, cell("TRITON_MLA", 128))) is None
+    # Rows in a partial capture can refer to the same physical worker.
+    assert source.requirement(decode(first, cell("TRITON_MLA", 64, complete=False))) is None
 
 
 @pytest.mark.parametrize(

@@ -3797,25 +3797,25 @@ impl NixlIdentity {
                 ));
             }
         }
+        if let Some(tp) = tp
+            && !layout::anonymous_packed_routable(
+                [self, decode],
+                tp as usize,
+                layouts,
+                push,
+                version,
+                no_repack,
+                &|a, b| !excludes_backend(a, b),
+            )
+        {
+            return Some((
+                "packed MLA member pages",
+                "prefill workers".into(),
+                "decode workers".into(),
+            ));
+        }
         for p in &self.rosters {
             for d in &decode.rosters {
-                if let Some(tp) = tp
-                    && !layout::anonymous_packed_routable(
-                        [(p, &self.workers), (d, &decode.workers)],
-                        tp as usize,
-                        layouts,
-                        push,
-                        version,
-                        no_repack,
-                        &|a, b| !excludes_backend(a, b),
-                    )
-                {
-                    return Some((
-                        "packed MLA member pages",
-                        "prefill workers".into(),
-                        "decode workers".into(),
-                    ));
-                }
                 // With unequal DP populations there is no one-to-one mapping of the full worker
                 // sets. Exact TP coordinates have already been checked above.
                 if p.len() != d.len() || p.iter().chain(d).all(|w| w.tp_rank.is_some()) {
