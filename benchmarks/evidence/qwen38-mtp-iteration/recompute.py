@@ -126,10 +126,15 @@ def main():
                 cells.append(f"{b}{star}:{(model_us(c, b) - median) / median * 100:+.1f}")
             print(f"  {cell[0]} TP{cell[1]}/EP{cell[2]} {capture}: " + " ".join(cells))
     print("\nPer cell, model - FPM median (%) over every FPM batch, inside and outside the measured batch range:")
-    print("| Cell | Inside the measured requests | Extrapolated |")
-    print("| --- | --- | --- |")
+    print("\n".join(residual_table(table, fpm)))
+
+
+def residual_table(table, fpm):
+    """The README's model-against-FPM table, one Markdown line each, cells sorted."""
+    lines = ["| Cell | Inside the measured requests | Extrapolated |", "| --- | --- | --- |"]
     for cell, (inside, outside) in sorted(residuals(table, fpm).items()):
-        print(f"| {cell[0]} TP{cell[1]}/EP{cell[2]} | {span(inside)} | {span(outside, with_batches=True)} |")
+        lines.append(f"| {cell[0]} TP{cell[1]}/EP{cell[2]} | {span(inside)} | {span(outside, with_batches=True)} |")
+    return lines
 
 
 def residuals(table, fpm):

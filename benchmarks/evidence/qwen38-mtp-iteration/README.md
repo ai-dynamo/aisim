@@ -54,9 +54,11 @@ whose SHA-256 follows; the x86 image `sglang-0523-f7876bef.sqsh` was imported pe
 (B200 and H200 `62f0fd38e55be75b7329f1166b520ed5d150c3ebeb5a96d8cda0559fbaefd43a`, B300
 `4cd44a66d8dfe1d1615f45831078becb936d780c220e91139d294c6aaa9bb128`); GB300 ran
 `sglang-0523-arm64-7f132b89.sqsh` (`cc01864b751bfd29873ebbfa8c9a95c09f73ad30883727e613a2a8e5246fa4a1`). Warm-up:
-each job started the server, ran the AgentX tier at seed 42 (1200 s; the client's own warm-up phase of 25-205 s
-precedes its profiling phase) and opened the capture window 300 s into the profiling phase (1789062: 30 s, then 18
-windows 50 s apart). "Quiesced" windows froze AgentX, drained the server and started on an idle GPU (the window then
+each job started the server, ran the AgentX tier at seed 42, configured for 1200 s (the client's own warm-up phase of
+25-205 s precedes its profiling phase), and opened the capture window 300 s into the profiling phase. The harness
+stopped the client and the server once the capture window closed, so most jobs ended before the tier did (2514194:
+684 s in all). 1789062 opened the first of its 18 windows 30 s into the profiling phase and the next ones 60-74 s apart
+(measured window starts: a 50 s gap after each window's capture and trace export). "Quiesced" windows froze AgentX, drained the server and started on an idle GPU (the window then
 opens with a prefill burst); "steady state" windows started under load. GPU time is the Slurm allocation: GPUs
 allocated times the elapsed wall (`sacct`). KV dtype, SSM state dtype and the GDN lane flags are the effective server
 arguments of each job (`auto` resolves to BF16 on these checkpoints); the verify lane follows from them as SGLang
@@ -78,7 +80,7 @@ resolves it.
 | 6727601 | H200 TP4/EP4 (447796 c8) | table | nsys | H200 x 4 | 15:48 | 3792 | 120 steps from 300 s, quiesced | x86 `62f0fd38` | auto (bfloat16) | float32 | flashinfer / unset / off: FlashInfer |
 | 3122874 | B200 TP1/EP1 (447675 c8) | tracer check | CUPTI | B200 x 1 | 12:04 | 724 | 120 steps from 300 s, steady state | x86 `62f0fd38` | auto (bfloat16) | bfloat16 | flashinfer / unset / off: FlashInfer |
 | 2484192 | GB300 TP1/EP1 (447622 c8) | tracer check | nsys | GB300 x 4 (1 used) | 24:55 | 5980 | 120 steps from 300 s, quiesced | arm64 `cc01864b` | bfloat16 | bfloat16 | flashinfer / triton / on: ReplaySSM |
-| 1789062 | B300 TP1/EP1 (447136 c24) | not used (rule 3) | CUPTI | B300 x 1 | 27:30 | 1650 | 18 x 80 steps from 30 s, steady state | x86 `4cd44a66` | fp8_e4m3 | bfloat16 | flashinfer / triton / on: ReplaySSM |
+| 1789062 | B300 TP1/EP1 (447136 c24) | not used (fails the FPM closure rule) | CUPTI | B300 x 1 | 27:30 | 1650 | 18 x 80 steps from 30 s, steady state | x86 `4cd44a66` | fp8_e4m3 | bfloat16 | flashinfer / triton / on: ReplaySSM |
 
 Total 37,484 GPU-s (10.4 GPU-h), of which the table's twelve jobs 29,130 GPU-s. The nsys jobs traced CUDA graphs node by
 node (`--cuda-graph-trace=node`) with the scheduler's step ranges as NVTX (an import hook); the CUPTI jobs used SGLang's
@@ -153,7 +155,9 @@ extrapolated +11.3 / +10.5 % (+139 / +140 us) at 18 / 20 requests (c16). The c1 
 
 B300 TP1 is measured at 9-12 requests (nsys) and extrapolated elsewhere. A CUPTI capture of B300 TP1 c24 (point 447136,
 job 1789062, 18 windows, 1,382 decode iterations at 2-29 requests) was run to validate it over 1-24 requests against
-rules fixed before the run. It agrees with the nsys row at 9 and 12 requests (kernels +3.2/+3.3 %, idle -2/-4 us) and
+rules fixed before the run (no hang; agreement with the nsys medians at 9-13 requests; closure: traced kernels plus
+idle within 5 % of the profiler-free FPM wall minus device time at every batch with 10 or more steps in both; the
+per-request scaling; flat idle). It agrees with the nsys row at 9 and 12 requests (kernels +3.2/+3.3 %, idle -2/-4 us) and
 its idle is flat (bucket medians 96-106 us), but its kernels plus idle lie +5.0..+8.6 % above the profiler-free FPM at
 3-7 requests (all kernel time), which fails the 5 % closure rule, so it does not replace the row. It also shows a
 known non-linearity the per-request part averages over: sampling steps up by about 95 us between 14 and 15 requests
@@ -191,6 +195,14 @@ At one request (c1, same scorer and seed) the forward passes already over-price,
 
 Before these terms the missing work between the forward timers cancelled that forward-pass bias; with it priced, the
 iteration over-prices by about the forward passes' bias, which is the overshoot the end-to-end c1 TPOT shows.
+
+These scores use the step timing configurations as they were, which do not declare the serving GDN lane flags, so
+with the lane key the B300, GB300 and H200 TP2/EP2 points resolve to a lane their cells were not measured on and price
+no term. With timing configurations that carry each point's serving flags (seed 7, all 18 step points, records
+aisim-data-internal `803c4c3a`), the cells whose lane matches keep their terms (iteration decode B300 TP1 c12 2.84 %,
+H200 TP2/EP2 c12 2.95 %), and H200 TP2/EP2 c1, served on FlashInfer, prices none. The flags also move the GDN verify
+ops onto the served lane, so those configurations' verify scores differ from the tables above (B300 TP1 c12 3.43 %,
+H200 TP2/EP2 c12 3.15 %).
 
 ## Not priced
 
