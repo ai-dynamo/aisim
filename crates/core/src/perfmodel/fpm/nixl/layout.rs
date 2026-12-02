@@ -135,6 +135,53 @@ pub(super) fn routable(
     routes_fit(&senders, &receivers)
 }
 
+/// A measured receiver must accept a registration from every sender engine even if
+/// its same-TP peer was omitted. The sender engine broadcasts its physical GPU order.
+/// The missing peer can still choose its own buffer and host permutation.
+pub(super) fn partial_receivers_fit(
+    roles: [(&[Worker], bool); 2],
+    version: Option<&str>,
+    no_repack: bool,
+    layouts: u8,
+) -> bool {
+    if !roles.iter().any(|(workers, _)| {
+        workers.iter().any(|w| {
+            w.phase.is_some() && w.has_layout() && (w.tp_rank.is_none() || w.dp_rank.is_none())
+        })
+    }) {
+        return true;
+    }
+    let engine = |w: &Worker, single: bool| w.dp_rank.or(single.then_some(0));
+    let known = roles.map(|(workers, single)| {
+        let mut orders = BTreeMap::new();
+        for w in workers.iter().filter(|w| w.phase.is_some()) {
+            if let Some(dp) = engine(w, single) {
+                *orders.entry(dp).or_insert(layouts) &= possible_gpu(w);
+            }
+        }
+        orders
+    });
+    let domain = |side: usize, w: &Worker| {
+        engine(w, roles[side].1)
+            .and_then(|dp| known[side].get(&dp).copied())
+            .unwrap_or_else(|| possible_gpu(w) & layouts)
+    };
+    let unknown = Worker::default();
+    let choices = |w: &Worker| std::array::from_fn(|gpu| transfer(w, gpu, version, no_repack));
+    let unmeasured = choices(&unknown);
+    let [(source, _), (dest, _)] = roles;
+    let senders: BTreeSet<_> = source
+        .iter()
+        .filter(|w| w.phase.is_some())
+        .map(|w| announced(&receive_options(&unmeasured, domain(0, w))))
+        .collect();
+    let senders: Vec<_> = senders.into_iter().collect();
+    dest.iter().filter(|w| w.phase.is_some()).all(|w| {
+        let receiver = receive_options(&choices(w), domain(1, w));
+        routes_fit(&senders, &[receiver])
+    })
+}
+
 fn mask(layout: Option<&Layouts>) -> u8 {
     layout.map_or(ALL, |values| {
         LAYOUTS.iter().enumerate().fold(0, |bits, (i, (name, _))| {
@@ -289,8 +336,7 @@ pub(super) fn engines_routable(
     if ![prefill, decode].iter().any(|r| {
         r.engines
             .iter()
-            .flat_map(|e| e.workers.values())
-            .any(Worker::has_layout)
+            .any(|e| e.layouts != ALL || e.workers.values().any(Worker::has_layout))
     }) {
         return true;
     }
@@ -462,6 +508,28 @@ impl<'a> PackedRoster<'a> {
     }
 }
 
+/// Once the engine chooses this order, does the worker already prove the layout
+/// observation for every allowed buffer device and host permutation?
+fn engine_proves_observation(worker: &Worker, combined: &Worker, orders: u8) -> bool {
+    if combined == worker {
+        return true;
+    }
+    let mut with_layouts = worker.clone();
+    with_layouts
+        .kv_cache_layout
+        .clone_from(&combined.kv_cache_layout);
+    with_layouts
+        .gpu_cache_layout
+        .clone_from(&combined.gpu_cache_layout);
+    if &with_layouts != combined {
+        return false;
+    }
+    let recorded = mask(combined.kv_cache_layout.as_ref());
+    (0..LAYOUTS.len())
+        .filter(|gpu| orders & (1 << gpu) != 0)
+        .all(|gpu| announced(&transfer(worker, gpu, None, false)) & !recorded == 0)
+}
+
 /// Supplemental observations can describe the same worker. Bind each to one permitted
 /// coordinate, keeping the merged facts and the common engine order for all later observations.
 fn place_observations(
@@ -476,6 +544,7 @@ fn place_observations(
         if observation.dp_rank.is_some_and(|d| d != dp as u64) {
             continue;
         }
+        let mut engine_orders_tried = BTreeSet::new();
         let ranks = roles[side].engines[dp].workers.len() as u64;
         for tp in 0..ranks {
             if observation.tp_rank.is_some_and(|r| r != tp) {
@@ -491,9 +560,20 @@ fn place_observations(
             if order == 0 {
                 continue;
             }
-            if combined == *worker && order == engine.layouts {
-                // This slot already proves the observation. Other cells can still use it.
-                return place_observations(roles, later, fits);
+            if engine_proves_observation(worker, &combined, order) {
+                // This observation constrains only the engine. Every equivalent TP slot
+                // yields the same state, including for observations that will be placed later.
+                if order == engine.layouts {
+                    return place_observations(roles, later, fits);
+                }
+                if engine_orders_tried.insert(order) {
+                    let prior = std::mem::replace(&mut engine.layouts, order);
+                    if place_observations(roles, later, fits) {
+                        return true;
+                    }
+                    roles[side].engines[dp].layouts = prior;
+                }
+                continue;
             }
             let prior_worker = std::mem::replace(worker, combined);
             let prior_order = std::mem::replace(&mut engine.layouts, order);
