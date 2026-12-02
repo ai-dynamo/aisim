@@ -247,7 +247,7 @@ impl<C: RankEngine> GeneralizedMockerEngine<C> {
         let mut started = Vec::with_capacity(self.ranks.len());
         let mut pending = Vec::with_capacity(self.ranks.len());
         for rank in &mut self.ranks {
-            rank.prepare_group_pass(wave_step, self.dp_size);
+            rank.prepare_group_pass(wave_step, self.dp_size, now_ms);
         }
         // Every ready rank commits its scheduling before any pricing: a
         // rank's batch never depends on its duration, while an attention-DP

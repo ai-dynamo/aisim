@@ -1929,6 +1929,37 @@ def test_sglang_prediction_lowers_measured_scheduler_selection_cost(mode):
         assert role_args["sglang"]["scheduler_select_time_ms"] == cost
 
 
+@pytest.mark.parametrize("mode", ["aggregated", "disaggregated"])
+@pytest.mark.parametrize("interval", [1, 10])
+def test_sglang_prediction_lowers_scheduler_recv_interval(mode, interval):
+    role = "aggregated" if mode == "aggregated" else "prefill"
+    workers = {
+        name: {
+            "kv_cache": {"capacity": {"type": "fixed", "blocks": 64}},
+            "timing": {"type": "fixed", "prefill_ms": 7, "decode_ms": 2},
+        }
+        for name in ([role] if mode == "aggregated" else ["prefill", "decode"])
+    }
+    workers[role]["scheduler"] = {"scheduler_recv_interval": interval}
+    config = CorePredictionConfig.model_validate(
+        {
+            "engine": {
+                "backend": "sglang",
+                "model": "synthetic",
+                "hardware": "h200_sxm",
+                "mode": mode,
+                "workers": workers,
+            }
+        }
+    )
+    deployment = prediction_to_replay_spec(config).backend_deployment
+    role_args = getattr(deployment, f"{'agg' if role == 'aggregated' else role}_engine_args")
+    # SGLang's default of 1 stays out of the native configuration.
+    assert role_args.get("sglang", {}).get("scheduler_recv_interval") == (None if interval == 1 else interval)
+    if mode == "disaggregated":
+        assert "scheduler_recv_interval" not in deployment.decode_engine_args.get("sglang", {})
+
+
 def test_sglang_pd_prefill_compiles_pipeline_stages():
     config = CorePredictionConfig.model_validate(
         {

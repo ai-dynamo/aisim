@@ -1352,11 +1352,11 @@ mod admission_v0522 {
     fn arrival_on_an_idle_rank_preserves_the_ratio_until_the_group_starts_a_new_wave() {
         let mut core = SglangCore::new(test_args(16, 4, 16));
         core.new_token_ratio = 0.3;
-        core.prepare_group_pass(5);
+        core.prepare_group_pass(5, 0.0);
         core.finish_group_pass(false, true);
         assert!(core.is_drained());
         core.receive(direct_request((0..8).collect(), 4));
-        core.prepare_group_pass(6);
+        core.prepare_group_pass(6, 0.0);
         let pass = core.execute_hidden_pass(0.0);
         core.finish_group_pass(true, true);
         assert_eq!(pass.admissions.len(), 1);
@@ -1368,7 +1368,7 @@ mod admission_v0522 {
         .unwrap();
         assert!(core.is_drained());
         core.receive(direct_request((20..28).collect(), 4));
-        core.prepare_group_pass(0);
+        core.prepare_group_pass(0, 0.0);
         assert_eq!(core.new_token_ratio, core.config.init_new_token_ratio);
     }
 
@@ -2181,9 +2181,9 @@ fn interval_idle_ratio_distinguishes_a_busy_peer_from_global_idle() {
     core.new_token_ratio = ratio_after_prior_decodes;
 
     // A peer's EXTEND arms this idle rank too.
-    core.prepare_group_pass(1);
+    core.prepare_group_pass(1, 0.0);
     core.finish_group_pass(true, true);
-    core.prepare_group_pass(2);
+    core.prepare_group_pass(2, 0.0);
     let pass = core.execute_hidden_pass(0.0);
     assert_eq!(pass.end_ms, 0.0);
     assert!(!core.model_work_in_pass());
@@ -2192,7 +2192,7 @@ fn interval_idle_ratio_distinguishes_a_busy_peer_from_global_idle() {
 
     // On the next round the whole group is idle: upstream on_idle resets the
     // ratio. This round must neither keep decaying it nor retain the old value.
-    core.prepare_group_pass(3);
+    core.prepare_group_pass(3, 0.0);
     core.execute_hidden_pass(0.0);
     core.finish_group_pass(false, false);
     assert_eq!(core.new_token_ratio, core.config.init_new_token_ratio);
@@ -8030,5 +8030,449 @@ mod token_usage_metric {
             core.mocker_metrics().sglang_token_usage,
             used as f64 / cache.total_tokens() as f64
         );
+    }
+}
+
+/// `--scheduler-recv-interval`. Independently authored scenarios for the
+/// behavior of SGLang v0.5.23 `SchedulerRecvSkipper` (`recv_skipper.py:58-70`)
+/// and its call in `request_receiver.py:92-94`; no upstream test is copied.
+mod recv_skipper_passes {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::engine::generalized::SameTimestampRetry;
+
+    /// A prefill forward takes 20 ms and a decode forward 4 ms.
+    struct FixedTiming;
+
+    impl crate::engine::TimingModel for FixedTiming {
+        fn predict_prefill_ms(&self, _: usize, _: usize, _: usize) -> anyhow::Result<f64> {
+            Ok(20.0)
+        }
+        fn predict_decode_ms(&self, _: usize, _: usize, _: usize, _: usize) -> anyhow::Result<f64> {
+            Ok(4.0)
+        }
+    }
+
+    fn core(interval: Option<usize>, host_loop: bool) -> SglangCore {
+        core_with(interval, host_loop, test_args(4096, 1, 8192))
+    }
+
+    fn core_with(interval: Option<usize>, host_loop: bool, mut args: MockEngineArgs) -> SglangCore {
+        let sglang = args.sglang.as_mut().unwrap();
+        sglang.host_loop = host_loop;
+        sglang.scheduler_recv_interval = interval;
+        args.perf_model = crate::engine::common::perf_model::PerfModel::External {
+            timing: Arc::new(FixedTiming),
+        }
+        .into();
+        SglangCore::new(args)
+    }
+
+    fn id(request: u128) -> Uuid {
+        Uuid::from_u128(request)
+    }
+
+    fn request(request: u128, outputs: usize) -> DirectRequest {
+        DirectRequest {
+            uuid: Some(id(request)),
+            ..direct_request((0..16).map(|t| t + 100 * request as u32).collect(), outputs)
+        }
+    }
+
+    /// Passes driven back to back from 0 ms; `arrivals` submits a request,
+    /// with its output count, right after the pass of that index.
+    struct Run {
+        passes: Vec<(f64, EnginePassResult)>,
+    }
+
+    impl Run {
+        fn drive(
+            core: &mut SglangCore,
+            arrivals: &HashMap<usize, (u128, usize)>,
+            max_passes: usize,
+        ) -> Self {
+            let mut now_ms = 0.0;
+            let mut passes = Vec::new();
+            for index in 0..max_passes {
+                if core.is_drained() && arrivals.keys().all(|&after| after < index) {
+                    break;
+                }
+                let pass = core.execute_hidden_pass(now_ms);
+                let started_ms = now_ms;
+                now_ms = pass.end_ms;
+                passes.push((started_ms, pass));
+                if let Some(&(arrival, outputs)) = arrivals.get(&index) {
+                    core.receive(request(arrival, outputs));
+                }
+            }
+            assert!(
+                core.is_drained(),
+                "the core drains within {max_passes} passes"
+            );
+            Self { passes }
+        }
+
+        /// The pass that admitted `request`.
+        fn admitted(&self, request: u128) -> Option<usize> {
+            self.passes.iter().position(|(_, pass)| {
+                pass.admissions
+                    .iter()
+                    .any(|admission| admission.uuid == id(request))
+            })
+        }
+
+        fn started_ms(&self, pass: usize) -> f64 {
+            self.passes[pass].0
+        }
+
+        /// Output tokens and terminal signals of `request`, in order.
+        fn signals(&self, request: u128) -> (usize, usize) {
+            self.passes
+                .iter()
+                .flat_map(|(_, pass)| &pass.output_signals)
+                .filter(|signal| signal.uuid == id(request))
+                .fold((0, 0), |(tokens, terminals), signal| {
+                    (
+                        tokens + usize::from(signal.token_id.is_some()),
+                        terminals + usize::from(signal.completed),
+                    )
+                })
+        }
+
+        /// When `request` received its terminal signal.
+        fn completed_ms(&self, request: u128) -> f64 {
+            self.passes
+                .iter()
+                .find(|(_, pass)| {
+                    pass.output_signals
+                        .iter()
+                        .any(|signal| signal.uuid == id(request) && signal.completed)
+                })
+                .map(|(_, pass)| pass.end_ms)
+                .expect("request completes")
+        }
+    }
+
+    #[rstest::rstest]
+    fn an_interval_of_one_reads_every_arrival_at_the_next_iteration(
+        #[values(false, true)] host_loop: bool,
+    ) {
+        // Request 3 arrives during the decode of pass 2. Reading every
+        // iteration admits each arrival at the next pass, at the times the
+        // scheduler had before the interval existed: prefills take 20 ms and
+        // decodes 4 ms, and the iteration that prefills an arrival runs no
+        // decode.
+        let arrivals = HashMap::from([(0, (2, 5)), (2, (3, 5))]);
+        let run = |interval| {
+            let mut core = core(interval, host_loop);
+            core.receive(request(1, 12));
+            Run::drive(&mut core, &arrivals, 64)
+        };
+        for interval in [None, Some(1)] {
+            let run = run(interval);
+            assert_eq!(
+                [1, 2, 3].map(|request| run.admitted(request)),
+                [Some(0), Some(1), Some(3)]
+            );
+            let started = [0, 1, 3].map(|pass| run.started_ms(pass));
+            if host_loop {
+                // An iteration selects before it waits for the forward in flight.
+                assert_eq!(started, [0.0, 0.0, 40.0]);
+            } else {
+                assert_eq!(started, [0.0, 20.0, 44.0]);
+            }
+            assert_eq!(run.signals(3), (5, 1));
+        }
+        // The same arrivals are sensitive to the interval: with 2, the
+        // decode of pass 2 counts 1 and request 3 waits one more iteration.
+        assert_eq!(run(Some(2)).admitted(3), Some(4));
+    }
+
+    #[rstest::rstest]
+    fn an_arrival_during_decode_waits_for_the_next_receiving_iteration(
+        #[values(false, true)] host_loop: bool,
+    ) {
+        // The prefill at pass 0 weighs 1000, so pass 1 receives. Each decode
+        // weighs 1: the count reaches 10 after pass 10, so pass 11 receives,
+        // then pass 21.
+        for (after, expected) in [(0, 1), (1, 11), (3, 11), (10, 11), (11, 21), (12, 21)] {
+            let arrivals = HashMap::from([(after, (2, 2))]);
+            let mut skipped = core(Some(10), host_loop);
+            skipped.receive(request(1, 40));
+            let run = Run::drive(&mut skipped, &arrivals, 64);
+            assert_eq!(
+                run.admitted(2),
+                Some(expected),
+                "arrival after pass {after}"
+            );
+            assert_eq!(run.signals(2), (2, 1));
+
+            let mut every = core(None, host_loop);
+            every.receive(request(1, 40));
+            let baseline = Run::drive(&mut every, &arrivals, 64);
+            assert_eq!(baseline.admitted(2), Some(after + 1));
+            if !host_loop {
+                // Each skipped iteration is one 4 ms decode forward.
+                assert_eq!(
+                    run.started_ms(expected) - baseline.started_ms(after + 1),
+                    4.0 * (expected - after - 1) as f64
+                );
+            }
+        }
+    }
+
+    #[rstest::rstest]
+    fn a_prefill_makes_the_next_iteration_receive(#[values(false, true)] host_loop: bool) {
+        // Request 2 is received by pass 11 and prefilled there, so pass 12
+        // receives request 3. Its prefill makes pass 13 receive; request 4
+        // arrives after that receive and waits for pass 23.
+        let arrivals = HashMap::from([(3, (2, 2)), (11, (3, 2)), (13, (4, 2))]);
+        let mut core = core(Some(10), host_loop);
+        core.receive(request(1, 40));
+        let run = Run::drive(&mut core, &arrivals, 64);
+        assert_eq!(
+            [2, 3, 4].map(|request| run.admitted(request)),
+            [Some(11), Some(12), Some(23)]
+        );
+    }
+
+    #[rstest::rstest]
+    fn an_idle_scheduler_reads_an_arrival_at_once(#[values(false, true)] host_loop: bool) {
+        let mut core = core(Some(10), host_loop);
+        core.receive(request(1, 3));
+        let first = Run::drive(&mut core, &HashMap::new(), 16);
+        let idle_from_ms = first.passes.last().unwrap().1.end_ms;
+        // Long after the core drained, the loop is spinning without a batch.
+        core.receive(request(2, 3));
+        let arrival_ms = idle_from_ms + 100.0;
+        let pass = core.execute_hidden_pass(arrival_ms);
+        assert_eq!(
+            pass.admissions
+                .iter()
+                .map(|admission| admission.uuid)
+                .collect::<Vec<_>>(),
+            vec![id(2)]
+        );
+    }
+
+    #[rstest::rstest]
+    fn an_unread_arrival_is_received_when_the_batch_drains(#[values(false, true)] host_loop: bool) {
+        // Request 2 arrives during request 1's second decode. Request 1
+        // finishes before the count reaches 10. The iterations without a
+        // batch that follow take no time and count one each until one reads
+        // the socket, at the instant request 1 finished.
+        let arrivals = HashMap::from([(1, (2, 3))]);
+        let mut core = core(Some(10), host_loop);
+        core.receive(request(1, 4));
+        let run = Run::drive(&mut core, &arrivals, 32);
+        let admitted = run.admitted(2).expect("request 2 is admitted");
+        let finished_ms = run.completed_ms(1);
+        assert_eq!(run.started_ms(admitted), finished_ms);
+        let spins = run
+            .passes
+            .iter()
+            .take(admitted)
+            .filter(|(started_ms, pass)| *started_ms == finished_ms && pass.end_ms == finished_ms)
+            .map(|(_, pass)| {
+                assert!(pass.admissions.is_empty());
+                assert_eq!(pass.fpm.as_ref().unwrap().num_decode_requests, 0);
+                match pass.same_timestamp_retry {
+                    SameTimestampRetry::Countdown { remaining } => remaining,
+                    other => panic!("an unread spin must count down, got {other:?}"),
+                }
+            })
+            .collect::<Vec<_>>();
+        // Strictly decreasing to the iteration that reads the socket.
+        assert!(!spins.is_empty());
+        assert_eq!(*spins.last().unwrap(), 0);
+        assert!(spins.windows(2).all(|pair| pair[1] + 1 == pair[0]));
+        assert_eq!(run.signals(1), (4, 1));
+        assert_eq!(run.signals(2), (3, 1));
+    }
+
+    fn sized(request: u128, prompt: u32, outputs: usize) -> DirectRequest {
+        DirectRequest {
+            uuid: Some(id(request)),
+            ..direct_request(
+                (0..prompt).map(|t| t + 1000 * request as u32).collect(),
+                outputs,
+            )
+        }
+    }
+
+    fn admissions(pass: &EnginePassResult) -> Vec<Uuid> {
+        pass.admissions
+            .iter()
+            .map(|admission| admission.uuid)
+            .collect()
+    }
+
+    #[rstest::rstest]
+    #[case(None, [vec![id(2), id(3)], vec![]])]
+    #[case(Some(10), [vec![id(2)], vec![id(3)]])]
+    fn an_iteration_without_a_batch_counts_once_when_queued_work_runs_next(
+        #[case] interval: Option<usize>,
+        #[case] expected: [Vec<Uuid>; 2],
+    ) {
+        // 64 KV tokens: request 2 (41 + 2) waits for request 1 (16 + 8) to
+        // finish. Request 3 arrives during the decode of pass 2. Pass 8 runs
+        // no batch because request 1's last row is in flight; it observes
+        // that forward and frees the KV, so pass 9 prefills the queued
+        // request 2. Pass 8 counted 1, so the count is 8 at pass 9, which
+        // does not read request 3; pass 9's prefill makes pass 10 read it.
+        let mut core = core_with(interval, true, test_args(64, 1, 8192));
+        core.receive(sized(1, 16, 8));
+        core.receive(sized(2, 41, 2));
+        let mut now_ms = 0.0;
+        let mut passes = Vec::new();
+        for index in 0..11 {
+            let pass = core.execute_hidden_pass(now_ms);
+            now_ms = pass.end_ms;
+            passes.push(pass);
+            if index == 2 {
+                core.receive(sized(3, 4, 2));
+            }
+        }
+        assert!(passes[8].admissions.is_empty());
+        assert_eq!(passes[8].fpm.as_ref().unwrap().num_decode_requests, 0);
+        assert!(
+            passes[8].end_ms > passes[7].end_ms,
+            "pass 8 waits for the GPU"
+        );
+        assert_eq!([admissions(&passes[9]), admissions(&passes[10])], expected);
+    }
+
+    #[rstest::rstest]
+    #[case(None, 4)]
+    #[case(Some(10), 8)]
+    fn prefill_decode_interval_rounds_without_a_batch_count_once_each(
+        #[case] interval: Option<usize>,
+        #[case] expected: usize,
+    ) {
+        // Request 1's 12-token prompt runs in 8-token chunks, and each chunk
+        // blocks prefill for the next three rounds, which have no decode to
+        // run. Pass 1 reads the socket after the first chunk; request 2
+        // arrives after it. Rounds 1-3 count one each, so pass 4, which
+        // prefills the second chunk, does not read request 2 either. Pass 5
+        // reads it, and it is prefilled after the next three blocked rounds.
+        // Reading every iteration lets it join the second chunk at pass 4.
+        let mut args = test_args(4096, 1, 8);
+        args.prefill_decode_interval = 3;
+        let mut core = core_with(interval, false, args);
+        core.receive(sized(1, 12, 1));
+        let arrivals = HashMap::from([(1, (2, 1))]);
+        let mut now_ms = 0.0;
+        let mut admitted = None;
+        for index in 0..16 {
+            let pass = core.execute_hidden_pass(now_ms);
+            now_ms = pass.end_ms;
+            if admissions(&pass).contains(&id(2)) {
+                admitted = Some(index);
+                break;
+            }
+            if let Some(&(request, outputs)) = arrivals.get(&index) {
+                core.receive(sized(request, 4, outputs));
+            }
+        }
+        assert_eq!(admitted, Some(expected));
+    }
+
+    #[test]
+    fn a_pass_after_idle_virtual_time_reads_at_once() {
+        // Request 2 arrives during a decode and would wait for the count. A
+        // pass that starts after the last boundary follows virtual time in
+        // which no rank could run; SGLang's loop spun through it and read
+        // the socket.
+        for gap_ms in [0.0, 1.0] {
+            let mut core = core(Some(10), false);
+            core.receive(request(1, 40));
+            let mut now_ms = 0.0;
+            for _ in 0..3 {
+                now_ms = core.execute_hidden_pass(now_ms).end_ms;
+            }
+            core.receive(request(2, 2));
+            let pass = core.execute_hidden_pass(now_ms + gap_ms);
+            assert_eq!(
+                admissions(&pass),
+                if gap_ms > 0.0 { vec![id(2)] } else { vec![] },
+                "gap of {gap_ms} ms"
+            );
+        }
+    }
+
+    #[test]
+    fn an_idle_dp_rank_counts_its_peers_rounds_and_reads_after_idle_time() {
+        // A rank without work is prepared and finished with every group
+        // round, so its count follows the peer's decodes.
+        let mut core = core(Some(10), false);
+        core.prepare_group_pass(1, 0.0);
+        core.finish_group_pass(true, true);
+        core.complete_engine_boundary(20.0);
+        for round in 0u32..3 {
+            let now_ms = 20.0 + 4.0 * f64::from(round);
+            core.prepare_group_pass(2 + u64::from(round), now_ms);
+            core.finish_group_pass(false, true);
+            core.complete_engine_boundary(now_ms + 4.0);
+        }
+        core.receive(request(2, 2));
+        let now_ms = 32.0;
+        core.prepare_group_pass(5, now_ms);
+        assert!(admissions(&core.execute_hidden_pass(now_ms)).is_empty());
+        core.finish_group_pass(false, true);
+        core.complete_engine_boundary(now_ms + 4.0);
+        // The group then sat idle: the next round reads it.
+        core.prepare_group_pass(6, now_ms + 10.0);
+        assert_eq!(
+            admissions(&core.execute_hidden_pass(now_ms + 10.0)),
+            vec![id(2)]
+        );
+    }
+
+    #[rstest::rstest]
+    fn cancelling_an_unread_arrival_retires_it_once_and_changes_nothing_else(
+        #[values(false, true)] host_loop: bool,
+    ) {
+        let trace = |cancelled: bool| {
+            let mut core = core(Some(10), host_loop);
+            core.receive(request(1, 8));
+            let mut now_ms = 0.0;
+            let mut passes = Vec::new();
+            for index in 0..32 {
+                if core.is_drained() {
+                    break;
+                }
+                let pass = core.execute_hidden_pass(now_ms);
+                now_ms = pass.end_ms;
+                passes.push(format!("{pass:?}"));
+                if cancelled && index == 2 {
+                    assert_eq!(core.receive(request(2, 4)), id(2));
+                    let effects = core
+                        .apply_command_effects(
+                            SchedulerCommand::CancelRequest { request_id: id(2) },
+                            true,
+                        )
+                        .unwrap();
+                    assert_eq!(effects.result, SchedulerCommandResult::Applied);
+                    assert_eq!(effects.retired_requests, vec![id(2)]);
+                    // A repeated cancel finds nothing to retire.
+                    let again = core
+                        .apply_command_effects(
+                            SchedulerCommand::CancelRequest { request_id: id(2) },
+                            true,
+                        )
+                        .unwrap();
+                    assert_eq!(again.result, SchedulerCommandResult::Noop);
+                    assert!(again.retired_requests.is_empty());
+                }
+            }
+            assert!(core.is_drained());
+            // The identifier is free again.
+            core.receive(request(2, 1));
+            passes
+        };
+        // The cancelled request never ran: every pass matches a run without it.
+        assert_eq!(trace(true), trace(false));
     }
 }

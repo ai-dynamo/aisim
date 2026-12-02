@@ -59,6 +59,7 @@ engine:
 | `workers.<role>.scheduler.prefill_schedule_interval` | `1` | predict only | vLLM only. See [vLLM prefill schedule interval](#vllm-prefill-schedule-interval). |
 | `workers.<role>.scheduler.prefill_decode_interval` | `0` | predict only | SGLang only. See [SGLang prefill/decode interval](#sglang-prefilldecode-interval). |
 | `workers.<role>.scheduler.scheduler_select_time_ms` | `0` | predict only | A positive cost requires the built-in engine, `backend: sglang`, `host_loop: false`, and no AFD on the worker. See [SGLang batch-selection cost](#sglang-batch-selection-cost). |
+| `workers.<role>.scheduler.scheduler_recv_interval` | `1` (SGLang's default) | predict only | SGLang only (`--scheduler-recv-interval`). Positive integer; `1` reads arrivals on every scheduler iteration. Rejected on a disaggregated `decode` worker and on AFD workers. See [SGLang receive interval](#sglang-receive-interval). |
 | `workers.decode.scheduler.load_balance_method` | `round_robin` | predict only | SGLang PD decode only (`--load-balance-method`). `total_tokens` places a request on the attention-DP rank with the smallest scheduler token budget; `round_robin` takes ranks in turn. |
 | `workers.<role>.scheduler.async_scheduling` | On except with ngram drafts or MTP + G2 without a recurrent state cache | predict only | vLLM only. Boolean. Both exceptions require synchronous scheduling. See [vLLM async scheduling](#vllm-async-scheduling). |
 | `workers.aggregated.scheduler.launch` | Unset | predict only | vLLM only, with async scheduling, on one-GPU workers (`tensor`, `pipeline`, `attention_data` and `prefill_context` of 1) and `--stack engine`. `{decode_ms, piecewise_ms, eager_ms, max_cudagraph_capture_size, eager_queue_fraction}`: CPU launch costs measured on the deployment. Outputs leave once the next pass is launched, and an arrival joins the first pass decided after it. With an `offloading_v0_32` or `simple_cpu_v0_32` CPU tier, a finished load waits for vLLM Model Runner V2 to check the connector; V1 CPU-tier timing is not covered. See [CPU-tier loads](#vllm-cpu-tier-loads) and [vLLM pass launch](#vllm-pass-launch). |
@@ -702,6 +703,75 @@ collective overhead, and idle sleeping. In speculative DP attention, SGLang can
 force a peer rank idle while another rank prefills; Replay still lets that peer
 decode in the same round. Behavior follows SGLang at commit
 [`20621aa`](https://github.com/sgl-project/sglang/blob/20621aa14bda7726a8a968f326198eac61717fef/python/sglang/srt/managers/scheduler.py#L1211).
+
+<a id="sglang-receive-interval"></a>
+
+### SGLang receive interval
+
+`scheduler_recv_interval: N` mirrors SGLang's `--scheduler-recv-interval`. Its
+default, `1`, is SGLang's default and reads new requests at the top of every
+scheduler iteration, as replay does without it. Above `1`, a request that
+arrives while the worker decodes stays in the scheduler's socket, invisible
+to scheduling, until an iteration reads it. Aggregated and prefill workers
+accept it; `workers.decode` in disaggregated mode and AFD workers reject it.
+
+```yaml
+engine:
+  mode: aggregated
+  model: nvidia/Kimi-K2.5-NVFP4
+  hardware: b200_sxm
+  backend: sglang
+  workers:
+    aggregated:
+      scheduler: {scheduler_recv_interval: 10}
+```
+
+Each iteration adds the weight of the previous iteration's batch to a counter.
+The iteration that brings the counter to `N` or above reads the socket and
+resets the counter to zero:
+
+| Previous iteration | Weight |
+| --- | --- |
+| Decode or speculative verify | 1 |
+| Prefill (EXTEND) | 1000 |
+| No batch | 1 |
+
+For `N` up to 1000, the iteration after a prefill always reads. During decode
+the worker reads every `N` iterations, so an arrival waits up to `N - 1` more
+decode steps than with `N = 1`, `(N - 1) / 2` on average. With attention DP,
+every rank weighs the group's synchronized batch, so a rank without work
+still waits for its peers' decode iterations.
+
+An iteration without a batch counts 1 like a decode. When the worker has
+nothing to run, SGLang repeats such iterations without blocking:
+`--sleep-on-idle` is off by default, and when on, its socket poll returns at
+once. They run only CPU housekeeping, which replay prices at zero time, like
+every round without model work:
+
+- After the whole worker drains, or after virtual time passes with no rank
+  able to run, those iterations have already read the socket, so the next
+  pass reads arrivals at once.
+- At the same instant, replay runs them one by one, each counting 1. A
+  request still unread when the last batch finishes is read within `N`
+  zero-time iterations of that instant. Requests already queued, such as a
+  prompt waiting for KV, or the end of a prefill/decode-interval block can
+  form a batch first; the empty iterations before it still count 1 each.
+
+Each request is received once. A cancellation removes a request that has not
+been read, as for one still waiting; it owns no KV and produces no output.
+
+Not modeled: the receive delay of a disaggregated decode worker, which also
+reads each request through the skipper before it preallocates KV; the delay
+of an abort for a received request, which SGLang also reads through the
+socket (a waiting request can even be prefilled first) while replay applies
+it at once; the CPU time of idle iterations; and weights changed with the
+`SGLANG_SCHEDULER_RECV_SKIPPER_WEIGHT_*` environment variables. Behavior
+follows SGLang v0.5.23
+[`recv_skipper.py`](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/managers/scheduler_components/recv_skipper.py),
+its call in
+[`request_receiver.py:92-94`](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/managers/scheduler_components/request_receiver.py#L92-L94),
+and the weights in
+[`environ.py:675-678`](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/environ.py#L675-L678).
 
 <a id="sglang-host-loop-frontend-and-vision"></a>
 

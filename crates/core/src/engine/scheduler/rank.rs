@@ -368,8 +368,9 @@ impl RankEngine for SchedulerRank {
         self.core.waiting_for_external_command()
     }
 
-    fn prepare_group_pass(&mut self, wave_step: u64, dp_size: std::num::NonZeroU32) {
-        self.core.prepare_group_pass(wave_step, dp_size.get());
+    fn prepare_group_pass(&mut self, wave_step: u64, dp_size: std::num::NonZeroU32, now_ms: f64) {
+        self.core
+            .prepare_group_pass(wave_step, dp_size.get(), now_ms);
     }
 
     fn prefill_in_pass(&self) -> bool {
@@ -722,6 +723,7 @@ fn core_args(config: &EngineConfig, timing: Arc<dyn TimingModel>) -> MockEngineA
             clip_max_new_tokens: Some(config.sglang.clip_max_new_tokens),
             schedule_conservativeness: Some(config.sglang.schedule_conservativeness),
             scheduler_select_time_ms: config.sglang.scheduler_select_time_ms,
+            scheduler_recv_interval: Some(config.sglang.scheduler_recv_interval),
             vlm_cache_bytes: Some(config.sglang.vlm_cache_bytes),
             host_loop: config.sglang.host_loop,
             disaggregation_decode_enable_radix_cache: config

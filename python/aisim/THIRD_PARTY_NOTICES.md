@@ -242,6 +242,26 @@ pinned repository's `LICENSE` and its full text is included here as `LICENSE`.
 Modified for AISim's synchronous leases, synthetic token IDs and fixed
 timing model. No upstream implementation or production request is vendored.
 
+## SGLang v0.5.23 scheduler receive skipper
+
+`crates/core/src/engine/scheduler/sglang/recv_skipper.rs` in this repository
+is translated and modified from SGLang v0.5.23 at immutable commit
+`297e54fd105e974cdf401e5b4d20253a22c16f90`: the receive counter, its
+threshold and reset, and the per-batch weights.
+
+Source: https://github.com/sgl-project/sglang/tree/297e54fd105e974cdf401e5b4d20253a22c16f90
+
+Original paths:
+`python/sglang/srt/managers/scheduler_components/recv_skipper.py`
+(`SchedulerRecvSkipper`) and `python/sglang/srt/environ.py`
+(`SGLANG_SCHEDULER_RECV_SKIPPER_WEIGHT_*` defaults).
+Copyright 2023-2026 SGLang Team. Apache-2.0; the license is at the pinned
+repository's `LICENSE` and its full text is included here as `LICENSE`.
+Modified for AISim's discrete-event passes: each receive is decided when the
+previous iteration ends, and iterations without a batch are priced at zero
+time. Files that only wire this module into the scheduler, configuration and
+documentation cite SGLang's behavior and copy no SGLang code.
+
 ## SGLang native FPM counter correction
 
 The following repository-root files derive from
