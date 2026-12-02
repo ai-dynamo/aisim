@@ -58,9 +58,9 @@ original arguments when using compatibility workflows. There is no automatic
 converter for AIC experiment files or a flag-compatible CLI rename.
 
 The `aiconfigurator` command will be removed in a later AISim release, after
-each workflow in the table below has a verified `aisim` replacement or a stated
-exclusion. No release is named yet. This section will name it before that
-release ships, and the command's own warning will repeat it.
+every remaining workflow has a verified replacement in the unified `aisim` CLI.
+No release is named yet. This section will name it before that release ships,
+and the command's own warning will repeat it.
 
 | AIC command | Implemented destination | Difference / boundary |
 | --- | --- | --- |
