@@ -795,6 +795,13 @@ impl SglangCore {
 
     pub(crate) fn complete_engine_boundary(&mut self, now_ms: f64) {
         self.last_boundary_ms = Some(now_ms);
+        // `hold_finishing_slots`: with no next batch to form, the loop's
+        // iteration without a batch processes the last result at once.
+        if !self.finishing.is_empty() && (!self.is_ready() || self.waiting_for_external_command()) {
+            for request in std::mem::take(&mut self.finishing) {
+                self.complete_source(request, 0.0);
+            }
+        }
         if self.kv_manager.complete_host_boundary(now_ms) {
             self.batch_is_full = false;
             self.bump_capacity_generation();
@@ -1529,18 +1536,6 @@ impl SglangCore {
         if !grouped {
             self.resume_after_idle_time(now_ms);
         }
-        // `hold_finishing_slots`: finished requests alone leave the core idle.
-        // If virtual time passed since their pass, an iteration without a
-        // batch has already processed its result and freed them.
-        if !self.finishing.is_empty()
-            && self
-                .last_boundary_ms
-                .is_some_and(|boundary_ms| now_ms > boundary_ms)
-        {
-            for request in std::mem::take(&mut self.finishing) {
-                self.complete_source(request, 0.0);
-            }
-        }
         let defer_prefill = self.prefill_rounds_remaining > 0;
         let remaining_after_round = self.prefill_rounds_remaining.saturating_sub(1);
         let new_token_ratio_before = self.new_token_ratio;
@@ -1596,7 +1591,8 @@ impl SglangCore {
         let mut admissions = self.promote_prebuilt_ready();
         let materialized_waiting = !self.prebuilt_ready.is_empty();
         apply_schedule_policy(&mut self.waiting, &self.kv_manager, &self.config);
-        if self.running.is_empty() {
+        // Finished requests still belong to SGLang's running batch here.
+        if self.running.is_empty() && self.finishing.is_empty() {
             self.batch_is_full = false;
         }
 
