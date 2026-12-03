@@ -506,6 +506,21 @@ fn a_supplied_scheduler_rejects_what_it_does_not_own() {
             .apply_command_effects(SchedulerCommand::new(0, handoff), 0.0)
             .is_err()
     );
+
+    // Belady ranks victims in the built-in KV manager.
+    let materialized = ReplayRequest {
+        input_token_ids: Some(vec![1; 4]),
+        ..request("a", 1)
+    };
+    let mut spec = replay_spec(vec![materialized]);
+    spec.engine["kv_eviction_policy"] = "belady".into();
+    let factory = ReplayEngineFactory::new()
+        .with_scheduler(|identity, timing| fifo(identity.dp_rank, timing, false));
+    let error = Replayer::new(spec, factory)
+        .and_then(|replayer| replayer.run())
+        .err()
+        .unwrap();
+    assert!(format!("{error:#}").contains("Belady policy"), "{error:#}");
 }
 
 /// Synthetic phase timing that exposes recorded wait through power evidence.

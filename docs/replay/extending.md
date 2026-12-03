@@ -113,9 +113,9 @@ While a pass of the worker is in flight the replay does not ask: a deadline
 that falls inside the pass is served when the pass completes.
 P/D handoff commands reach `apply_handoff_command`, whose default rejects
 them. A decode rank placed by load (`load_balance_method: total_tokens`)
-reports its tokens and requests through `decode_load`; that placement fails
-on a scheduler that keeps the default. Only aggregated replay has been run with a supplied scheduler so far;
-P/D with one is not yet verified.
+is asked for its tokens and requests through `decode_load`. Only aggregated
+replay has been run with a supplied scheduler so far; P/D with one, including
+that placement, is untested.
 [`scheduler_interface.rs`](../../crates/core/tests/scheduler_interface.rs) holds
 a complete FIFO example.
 
