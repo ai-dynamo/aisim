@@ -156,6 +156,10 @@ struct AgenticState {
     node_states: Vec<AgenticNodeState>,
     remaining_dependencies: Vec<usize>,
     authored_not_before_ms: Vec<f64>,
+    // The request has a sequence, spawn or join dependency, in the trace or in a snapshot's
+    // history. Its dispatch then follows that causal event, and a replay barrier only holds
+    // it back; with a replay barrier alone, the barrier is what dispatches it.
+    causal_dependency: Vec<bool>,
     ready_after_ms: Vec<f64>,
     dispatch_dependents: Vec<Vec<AgenticDependentEdge>>,
     completion_dependents: Vec<Vec<AgenticDependentEdge>>,
@@ -196,6 +200,7 @@ enum AgenticNodeState {
 struct AgenticDependentEdge {
     target_node: usize,
     delay_ms: f64,
+    relation: AgenticDependencyRelation,
 }
 
 /// Whether a request is released by pending work in its play rather than by a
@@ -1006,6 +1011,7 @@ impl WorkloadDriver {
             replacements_at_ms: (None, 0),
             tree_idle_since_ms: vec![None; play_count],
             global_idle_since_ms: None,
+            global_idle_cause_node: None,
             idle_scan: None,
             issued_requests: 0,
             successful_responses: 0,
@@ -1038,6 +1044,7 @@ impl WorkloadDriver {
         profile.replacements_at_ms = (None, 0);
         profile.last_advanced_ms = now_ms;
         profile.global_idle_since_ms = Some(now_ms);
+        profile.global_idle_cause_node = None;
         profile.tree_idle_since_ms.fill(Some(now_ms));
         Ok(())
     }
@@ -1161,7 +1168,7 @@ impl WorkloadDriver {
             }
         }
         // The pinned AgentX harness (agentx-harness 1.0.14, aiperf/timing/strategies/agentic_replay.py
-        // `enforce_system_idle_cap`, lines 523-570, calling aiperf/common/loop_scheduler.py
+        // `enforce_system_idle_cap`, lines 523-575, calling aiperf/common/loop_scheduler.py
         // `cap_pending_delay`, lines 369-430) commits the global shift when the system becomes idle:
         // it moves every pending timer so the earliest is at most the cap away
         // (`cap_pending_delay(cap - idle_elapsed)`), and the earliest then fires at idle start + cap
@@ -1324,6 +1331,7 @@ impl WorkloadDriver {
         state
             .authored_not_before_ms
             .extend(added.authored_not_before_ms);
+        state.causal_dependency.extend(added.causal_dependency);
         state.ready_after_ms.extend(added.ready_after_ms);
         state.dispatch_dependents.extend(added.dispatch_dependents);
         state
@@ -1357,6 +1365,54 @@ impl WorkloadDriver {
             unreachable!()
         };
         let profile = self.agentic_profile.as_ref().unwrap();
+        // At the instant the system turns idle, a due request that the replay barrier of the request
+        // that just ended releases was dispatched earlier by a sequence, spawn or join edge. The
+        // pinned harness (agentx-harness 1.0.14) retains any such turn that reaches dispatch while a
+        // recorded predecessor is incomplete: aiperf/timing/replay_dependencies.py `submit`, lines
+        // 243-273, keeps it in the root's pending map, and `complete`, lines 275-293, issues it on
+        // the last completion. All issue paths go through that gate (aiperf/credit/issuer.py, lines
+        // 312 and 543). The retained turn holds no timer, so `cap_pending_delay`
+        // (aiperf/common/loop_scheduler.py, lines 369-430) shifts the timers that remain and does
+        // not anchor on it. A credit return completes the child's join first (aiperf/credit/
+        // callback_handler.py, step 4b, `on_child_leaf_reached`, which issues the join turn through
+        // that gate), then marks the credit complete in the gate (`observe_credit_return`, which
+        // satisfies the barrier), and only then dispatches the next sequence turn and spawns
+        // children. So a join turn that the cause also releases is still retained, while a
+        // sequence or spawn turn that the cause releases finds its barrier satisfied and goes on
+        // the wire at this instant. Counted as pending: a request whose own timer has not fired, one
+        // that the cause releases through a sequence or spawn edge, one with only a replay barrier
+        // (without a spawn edge the driver cannot tell whether the cause was its spawn parent, which
+        // the harness would issue inline; AgentX loads give every child stream a spawn edge, so this
+        // comes only from other loaders and counting it is the conservative choice), and a due
+        // request released by another terminal.
+        let barrier_retained = (only_play.is_none()
+            && profile
+                .global_idle_since_ms
+                .is_some_and(|idle| now_ms <= idle + 1e-6))
+        .then_some(profile.global_idle_cause_node)
+        .flatten()
+        .map(|cause| {
+            let edges = &state.completion_dependents[cause];
+            let dispatched_by_cause: FxHashSet<usize> = edges
+                .iter()
+                .filter(|edge| {
+                    matches!(
+                        edge.relation,
+                        AgenticDependencyRelation::Sequence | AgenticDependencyRelation::Spawn
+                    )
+                })
+                .map(|edge| edge.target_node)
+                .collect();
+            edges
+                .iter()
+                .filter(|edge| edge.relation == AgenticDependencyRelation::ReplayBarrier)
+                .map(|edge| edge.target_node)
+                .filter(|target| {
+                    state.causal_dependency[*target] && !dispatched_by_cause.contains(target)
+                })
+                .collect::<FxHashSet<usize>>()
+        })
+        .unwrap_or_default();
         let pending = profile
             .active_plays
             .iter()
@@ -1364,7 +1420,9 @@ impl WorkloadDriver {
             .filter(|play| only_play.is_none_or(|only| *play == only))
             .flat_map(|play| state.plays[play].nodes.iter().copied())
             .filter_map(|index| match self.sessions[index].next_ready_at_ms {
-                Some(at) => Some((index, at)),
+                Some(at) => {
+                    (at > now_ms || !barrier_retained.contains(&index)).then_some((index, at))
+                }
                 // A blocked request's elapsed predecessor delays, such as a
                 // join's own replay deadline, are pending timers too.
                 None => (state.node_states[index] == AgenticNodeState::Blocked
@@ -2128,6 +2186,7 @@ impl WorkloadDriver {
         let mut identities = Vec::new();
         let mut remaining_dependencies = Vec::new();
         let mut authored_not_before_ms = Vec::new();
+        let mut causal_dependency = Vec::new();
         let mut dispatch_dependents = Vec::new();
         let mut completion_dependents = Vec::new();
         let mut node_to_play = Vec::new();
@@ -2180,6 +2239,7 @@ impl WorkloadDriver {
                     let edge = AgenticDependentEdge {
                         target_node: index,
                         delay_ms: dependency.delay_ms / speedup,
+                        relation: dependency.relation,
                     };
                     if !edge.delay_ms.is_finite() {
                         bail!("snapshot speedup overflows replay timing");
@@ -2233,6 +2293,10 @@ impl WorkloadDriver {
                 nodes.push(index);
                 remaining_dependencies.push(dependencies);
                 authored_not_before_ms.push(not_before_ms);
+                // Edges from history count too: the snapshot folds them into the remaining delay.
+                causal_dependency.push(source.dependencies.iter().any(|dependency| {
+                    dependency.relation != AgenticDependencyRelation::ReplayBarrier
+                }));
                 node_to_play.push(cohort);
             }
             if root_nodes.is_empty() {
@@ -2252,6 +2316,7 @@ impl WorkloadDriver {
             remaining_dependencies,
             ready_after_ms: authored_not_before_ms.clone(),
             authored_not_before_ms,
+            causal_dependency,
             dispatch_dependents,
             completion_dependents,
             node_to_play,
@@ -2483,6 +2548,7 @@ impl WorkloadDriver {
         let mut completion_dependents = vec![Vec::new(); trace.nodes.len()];
         let mut remaining_dependencies = Vec::with_capacity(trace.nodes.len());
         let mut authored_not_before_ms = Vec::with_capacity(trace.nodes.len());
+        let mut causal_dependency = Vec::with_capacity(trace.nodes.len());
         let mut sessions = Vec::with_capacity(trace.nodes.len());
         let mut output_rng = StdRng::seed_from_u64(SYNTHETIC_OUTPUT_SEED);
 
@@ -2494,6 +2560,7 @@ impl WorkloadDriver {
                 let edge = AgenticDependentEdge {
                     target_node: node_index,
                     delay_ms: dependency.delay_ms,
+                    relation: dependency.relation,
                 };
                 match dependency.trigger {
                     AgenticDependencyTrigger::Dispatch => {
@@ -2506,6 +2573,11 @@ impl WorkloadDriver {
             }
             remaining_dependencies.push(node.dependencies.len());
             authored_not_before_ms.push(node.not_before_ms);
+            causal_dependency.push(
+                node.dependencies.iter().any(|dependency| {
+                    dependency.relation != AgenticDependencyRelation::ReplayBarrier
+                }),
+            );
 
             let mut hash_ids = node.hash_ids;
             for hash_id in &mut hash_ids {
@@ -2602,6 +2674,7 @@ impl WorkloadDriver {
             remaining_dependencies,
             ready_after_ms: authored_not_before_ms.clone(),
             authored_not_before_ms,
+            causal_dependency,
             dispatch_dependents,
             completion_dependents,
             node_to_play,
@@ -3494,6 +3567,7 @@ impl WorkloadDriver {
             }
             if self.in_flight.is_empty() {
                 profile.global_idle_since_ms = Some(now_ms);
+                profile.global_idle_cause_node = Some(node_index);
             }
             if profile.start_ms.is_some() && status == ReplayTerminalStatus::Completed {
                 profile.successful_responses += 1;
@@ -6624,6 +6698,539 @@ mod tests {
         assert_eq!(woke[0].authored_request_id.as_deref(), Some("a-next"));
     }
 
+    // Shared fixture for the barrier-retained idle-cap tests. Tree "a": "a-root" ends at 1 s and
+    // "a-slow" stays on the wire; `hold` and `extra` are the rows under test. Tree "b": "b-next"
+    // follows "b-root" (done at 0.5 s) after 1000 s, so its own timer is at 1000.5 s. The global idle
+    // cap is 10 s and the tree cap is out of the way.
+    fn idle_commit_driver(
+        hold: super::super::AgenticMooncakeRow,
+        extra: Vec<super::super::AgenticMooncakeRow>,
+    ) -> (WorkloadDriver, FxHashMap<String, Uuid>) {
+        let mut b_next = profile_row("b-next", "b", 0.0);
+        b_next.dependencies = vec![dependency(
+            "b-root",
+            AgenticDependencyTrigger::Completion,
+            1_000_000.0,
+            AgenticDependencyRelation::Sequence,
+        )];
+        let mut rows = vec![
+            profile_row("a-root", "a", 0.0),
+            profile_row("a-slow", "a", 0.0),
+            hold,
+        ];
+        rows.extend(extra);
+        rows.extend([profile_row("b-root", "b", 0.0), b_next]);
+        let mut driver = profile_driver(
+            rows,
+            2,
+            AgenticProfileOptions {
+                duration_seconds: 5_000.0,
+                global_idle_cap_seconds: 10.0,
+                tree_idle_cap_seconds: 10_000.0,
+                ..Default::default()
+            },
+        );
+        let roots = driver
+            .pop_ready(0.0, 16)
+            .into_iter()
+            .map(|turn| (turn.authored_request_id.clone().unwrap(), turn.request_uuid))
+            .collect::<FxHashMap<_, _>>();
+        (driver, roots)
+    }
+
+    // "a-hold" follows "a-root" through `relation` and also waits for "a-slow" through a replay
+    // barrier.
+    fn barrier_held_turn(
+        relation: AgenticDependencyRelation,
+        delay_ms: f64,
+        session: &str,
+    ) -> super::super::AgenticMooncakeRow {
+        let mut hold = profile_row("a-hold", "a", 0.0);
+        hold.session_id = session.into();
+        hold.dependencies = vec![
+            dependency(
+                "a-root",
+                AgenticDependencyTrigger::Completion,
+                delay_ms,
+                relation,
+            ),
+            dependency(
+                "a-slow",
+                AgenticDependencyTrigger::Completion,
+                0.0,
+                AgenticDependencyRelation::ReplayBarrier,
+            ),
+        ];
+        hold
+    }
+
+    fn uuid_of(turns: &[ReadyTurn], id: &str) -> Uuid {
+        turns
+            .iter()
+            .find(|turn| turn.authored_request_id.as_deref() == Some(id))
+            .unwrap()
+            .request_uuid
+    }
+
+    fn woke(driver: &mut WorkloadDriver, at_ms: f64) -> Vec<String> {
+        driver
+            .pop_ready(at_ms, 16)
+            .into_iter()
+            .map(|turn| turn.authored_request_id.unwrap())
+            .collect()
+    }
+
+    #[rstest::rstest]
+    #[case::timed_sequence(AgenticDependencyRelation::Sequence, 2_000.0, "session-a")]
+    #[case::untimed_sequence(AgenticDependencyRelation::Sequence, 0.0, "session-a")]
+    #[case::spawn(AgenticDependencyRelation::Spawn, 2_000.0, "child")]
+    #[case::join(AgenticDependencyRelation::Join, 2_000.0, "child")]
+    fn profile_global_idle_commit_ignores_a_barrier_retained_turn(
+        #[case] relation: AgenticDependencyRelation,
+        #[case] delay_ms: f64,
+        #[case] session: &str,
+    ) {
+        // "a-hold" reached dispatch long before: its own delay (if any) ended at 3 s, and it waits
+        // for "a-slow" through a replay barrier. "a-slow" returning at 20 s turns the system idle
+        // and releases "a-hold" at once. The pinned harness retained that turn outside its
+        // scheduler (replay_dependencies.py `submit`/`complete`), whatever edge dispatched it, so
+        // the idle cap moves the remaining timers: tree "b" wakes at idle start + 10 s = 30 s, not
+        // at its own 1000.5 s. Counting the released turn as the earliest timer would leave
+        // "b-next" where it was.
+        let (mut driver, uuid) =
+            idle_commit_driver(barrier_held_turn(relation, delay_ms, session), Vec::new());
+        assert_eq!(uuid.len(), 3);
+        driver
+            .on_causal_terminal(uuid["b-root"], 500.0, ReplayTerminalStatus::Completed)
+            .unwrap();
+        driver
+            .on_causal_terminal(uuid["a-root"], 1_000.0, ReplayTerminalStatus::Completed)
+            .unwrap();
+        driver.advance_agentic_profile(1_000.0).unwrap();
+        // a-slow is still on the wire, so nothing is idle and nothing has moved.
+        assert!(woke(&mut driver, 19_999.0).is_empty());
+        driver
+            .on_causal_terminal(uuid["a-slow"], 20_000.0, ReplayTerminalStatus::Completed)
+            .unwrap();
+        // The engine settles the completion, advances the profile, then releases ready turns.
+        assert!(driver.advance_agentic_profile(20_000.0).unwrap());
+        assert_eq!(woke(&mut driver, 20_000.0), ["a-hold"]);
+        driver.advance_agentic_profile(30_000.0).unwrap();
+        assert_eq!(woke(&mut driver, 30_000.0), ["b-next"]);
+    }
+
+    #[test]
+    fn profile_global_idle_commit_counts_a_barrier_released_turn_whose_timer_has_not_fired() {
+        // "a-hold" follows "a-root" (done at 1 s) after 20 s, so its own timer is still pending at
+        // 21 s when "a-slow" returns at 10 s and the barrier releases it. The harness holds that
+        // timer, so it is the earliest one: the cap moves it and "b-next" together by 1 s, to 20 s
+        // and 999.5 s, and "b-next" does not wake.
+        let (mut driver, uuid) = idle_commit_driver(
+            barrier_held_turn(AgenticDependencyRelation::Sequence, 20_000.0, "session-a"),
+            Vec::new(),
+        );
+        driver
+            .on_causal_terminal(uuid["b-root"], 500.0, ReplayTerminalStatus::Completed)
+            .unwrap();
+        driver
+            .on_causal_terminal(uuid["a-root"], 1_000.0, ReplayTerminalStatus::Completed)
+            .unwrap();
+        driver
+            .on_causal_terminal(uuid["a-slow"], 10_000.0, ReplayTerminalStatus::Completed)
+            .unwrap();
+        assert!(driver.advance_agentic_profile(10_000.0).unwrap());
+        assert!(woke(&mut driver, 19_999.0).is_empty());
+        driver.advance_agentic_profile(20_000.0).unwrap();
+        assert_eq!(woke(&mut driver, 20_000.0), ["a-hold"]);
+        driver.advance_agentic_profile(30_000.0).unwrap();
+        assert!(woke(&mut driver, 30_000.0).is_empty());
+    }
+
+    #[test]
+    fn profile_global_idle_commit_counts_a_turn_that_only_the_barrier_dispatches() {
+        // "a-hold" has no sequence, spawn or join edge, only a replay barrier. Without a spawn edge
+        // the driver cannot tell that "a-slow" was its spawn parent (the harness would issue it
+        // inline), so it counts as the earliest timer when "a-slow" returns at 20 s: nothing
+        // shifts, and "b-next" stays at its own 1000.5 s. This pins the conservative choice for
+        // loaders that emit no spawn edge; AgentX loads always do.
+        let mut hold = profile_row("a-hold", "a", 0.0);
+        hold.session_id = "chain".into();
+        hold.dependencies = vec![dependency(
+            "a-slow",
+            AgenticDependencyTrigger::Completion,
+            0.0,
+            AgenticDependencyRelation::ReplayBarrier,
+        )];
+        let (mut driver, uuid) = idle_commit_driver(hold, Vec::new());
+        driver
+            .on_causal_terminal(uuid["b-root"], 500.0, ReplayTerminalStatus::Completed)
+            .unwrap();
+        driver
+            .on_causal_terminal(uuid["a-root"], 1_000.0, ReplayTerminalStatus::Completed)
+            .unwrap();
+        driver
+            .on_causal_terminal(uuid["a-slow"], 20_000.0, ReplayTerminalStatus::Completed)
+            .unwrap();
+        driver.advance_agentic_profile(20_000.0).unwrap();
+        assert!(
+            driver
+                .agentic_profile_report()
+                .unwrap()
+                .idle_shifts
+                .is_empty()
+        );
+        assert_eq!(woke(&mut driver, 20_000.0), ["a-hold"]);
+        driver.advance_agentic_profile(30_000.0).unwrap();
+        assert!(woke(&mut driver, 30_000.0).is_empty());
+    }
+
+    #[rstest::rstest]
+    #[case::sequence(AgenticDependencyRelation::Sequence, false)]
+    #[case::spawn(AgenticDependencyRelation::Spawn, false)]
+    #[case::join(AgenticDependencyRelation::Join, true)]
+    fn profile_global_idle_commit_and_a_turn_that_the_cause_also_releases(
+        #[case] relation: AgenticDependencyRelation,
+        #[case] retained: bool,
+    ) {
+        // "a-hold" is released by "a-slow" twice over: through `relation` and through a replay
+        // barrier, both with no delay. The harness completes a child's join before it marks the
+        // credit complete in the barrier gate, so a join turn is retained and the cap shifts "b-next"
+        // to 30 s. It dispatches a sequence turn or spawned child only after the gate is satisfied,
+        // so those go on the wire at 20 s: they count, nothing shifts, and "b-next" stays put.
+        let mut hold = barrier_held_turn(AgenticDependencyRelation::Sequence, 2_000.0, "session-a");
+        hold.dependencies.push(dependency(
+            "a-slow",
+            AgenticDependencyTrigger::Completion,
+            0.0,
+            relation,
+        ));
+        let (mut driver, uuid) = idle_commit_driver(hold, Vec::new());
+        driver
+            .on_causal_terminal(uuid["b-root"], 500.0, ReplayTerminalStatus::Completed)
+            .unwrap();
+        driver
+            .on_causal_terminal(uuid["a-root"], 1_000.0, ReplayTerminalStatus::Completed)
+            .unwrap();
+        driver
+            .on_causal_terminal(uuid["a-slow"], 20_000.0, ReplayTerminalStatus::Completed)
+            .unwrap();
+        assert_eq!(driver.advance_agentic_profile(20_000.0).unwrap(), retained);
+        assert_eq!(woke(&mut driver, 20_000.0), ["a-hold"]);
+        driver.advance_agentic_profile(30_000.0).unwrap();
+        assert_eq!(
+            woke(&mut driver, 30_000.0),
+            if retained { vec!["b-next"] } else { vec![] }
+        );
+    }
+
+    #[test]
+    fn profile_global_idle_commit_ignores_a_spawn_turn_dispatched_with_its_parent() {
+        // "a-hold" is a child spawned when "a-slow" was dispatched (a dispatch-triggered edge), so
+        // it reached the barrier gate at 0 s and has waited there for "a-slow" to complete.
+        let mut hold = profile_row("a-hold", "a", 0.0);
+        hold.session_id = "child".into();
+        hold.dependencies = vec![
+            dependency(
+                "a-slow",
+                AgenticDependencyTrigger::Dispatch,
+                0.0,
+                AgenticDependencyRelation::Spawn,
+            ),
+            dependency(
+                "a-slow",
+                AgenticDependencyTrigger::Completion,
+                0.0,
+                AgenticDependencyRelation::ReplayBarrier,
+            ),
+        ];
+        let (mut driver, uuid) = idle_commit_driver(hold, Vec::new());
+        driver
+            .on_causal_terminal(uuid["b-root"], 500.0, ReplayTerminalStatus::Completed)
+            .unwrap();
+        driver
+            .on_causal_terminal(uuid["a-root"], 1_000.0, ReplayTerminalStatus::Completed)
+            .unwrap();
+        driver
+            .on_causal_terminal(uuid["a-slow"], 20_000.0, ReplayTerminalStatus::Completed)
+            .unwrap();
+        assert!(driver.advance_agentic_profile(20_000.0).unwrap());
+        assert_eq!(woke(&mut driver, 20_000.0), ["a-hold"]);
+        driver.advance_agentic_profile(30_000.0).unwrap();
+        assert_eq!(woke(&mut driver, 30_000.0), ["b-next"]);
+    }
+
+    #[test]
+    fn profile_global_idle_commit_ignores_a_turn_waiting_on_two_barriers_when_the_cause_is_the_last()
+     {
+        // "a-hold" waits for "a-other" (back at 5 s) and "a-slow" (back at 20 s) through replay
+        // barriers. It stays blocked at 5 s; "a-slow" releases it at 20 s and is the cause.
+        let mut other = profile_row("a-other", "a", 0.0);
+        other.session_id = "session-other".into();
+        let mut hold = barrier_held_turn(AgenticDependencyRelation::Sequence, 2_000.0, "session-a");
+        hold.dependencies.push(dependency(
+            "a-other",
+            AgenticDependencyTrigger::Completion,
+            0.0,
+            AgenticDependencyRelation::ReplayBarrier,
+        ));
+        let (mut driver, uuid) = idle_commit_driver(hold, vec![other]);
+        driver
+            .on_causal_terminal(uuid["b-root"], 500.0, ReplayTerminalStatus::Completed)
+            .unwrap();
+        driver
+            .on_causal_terminal(uuid["a-root"], 1_000.0, ReplayTerminalStatus::Completed)
+            .unwrap();
+        driver
+            .on_causal_terminal(uuid["a-other"], 5_000.0, ReplayTerminalStatus::Completed)
+            .unwrap();
+        assert!(woke(&mut driver, 5_000.0).is_empty());
+        driver
+            .on_causal_terminal(uuid["a-slow"], 20_000.0, ReplayTerminalStatus::Completed)
+            .unwrap();
+        assert!(driver.advance_agentic_profile(20_000.0).unwrap());
+        assert_eq!(woke(&mut driver, 20_000.0), ["a-hold"]);
+        driver.advance_agentic_profile(30_000.0).unwrap();
+        assert_eq!(woke(&mut driver, 30_000.0), ["b-next"]);
+    }
+
+    #[test]
+    fn profile_global_idle_commit_ignores_a_barrier_retained_turn_of_a_replacement_play() {
+        // Play "a" is a single request; when it ends the lane takes the next corpus play "c", which
+        // the driver appends to its state vectors. "c-hold" there is a barrier-retained turn like the
+        // one above, so "c-slow" returning at 21 s moves "b-next" to 31 s.
+        let mut c_hold = profile_row("c-hold", "c", 0.0);
+        c_hold.dependencies = vec![
+            dependency(
+                "c-root",
+                AgenticDependencyTrigger::Completion,
+                2_000.0,
+                AgenticDependencyRelation::Sequence,
+            ),
+            dependency(
+                "c-slow",
+                AgenticDependencyTrigger::Completion,
+                0.0,
+                AgenticDependencyRelation::ReplayBarrier,
+            ),
+        ];
+        let mut b_next = profile_row("b-next", "b", 0.0);
+        b_next.dependencies = vec![dependency(
+            "b-root",
+            AgenticDependencyTrigger::Completion,
+            1_000_000.0,
+            AgenticDependencyRelation::Sequence,
+        )];
+        let rows = vec![
+            profile_row("a-root", "a", 0.0),
+            profile_row("b-root", "b", 0.0),
+            b_next,
+            profile_row("c-root", "c", 0.0),
+            profile_row("c-slow", "c", 0.0),
+            c_hold,
+        ];
+        let mut driver = profile_driver(
+            rows,
+            2,
+            AgenticProfileOptions {
+                duration_seconds: 5_000.0,
+                global_idle_cap_seconds: 10.0,
+                tree_idle_cap_seconds: 10_000.0,
+                ..Default::default()
+            },
+        );
+        let started = driver.pop_ready(0.0, 16);
+        driver
+            .on_causal_terminal(
+                uuid_of(&started, "b-root"),
+                500.0,
+                ReplayTerminalStatus::Completed,
+            )
+            .unwrap();
+        driver
+            .on_causal_terminal(
+                uuid_of(&started, "a-root"),
+                1_000.0,
+                ReplayTerminalStatus::Completed,
+            )
+            .unwrap();
+        driver.advance_agentic_profile(1_000.0).unwrap();
+        let refilled = driver.pop_ready(1_000.0, 16);
+        assert_eq!(refilled.len(), 2);
+        driver
+            .on_causal_terminal(
+                uuid_of(&refilled, "c-root"),
+                2_000.0,
+                ReplayTerminalStatus::Completed,
+            )
+            .unwrap();
+        driver
+            .on_causal_terminal(
+                uuid_of(&refilled, "c-slow"),
+                21_000.0,
+                ReplayTerminalStatus::Completed,
+            )
+            .unwrap();
+        assert!(driver.advance_agentic_profile(21_000.0).unwrap());
+        assert_eq!(woke(&mut driver, 21_000.0), ["c-hold"]);
+        driver.advance_agentic_profile(31_000.0).unwrap();
+        assert_eq!(woke(&mut driver, 31_000.0), ["b-next"]);
+    }
+
+    #[test]
+    fn profile_global_idle_commit_counts_a_turn_released_by_another_terminal_at_the_same_instant() {
+        // "a-other" and "a-slow" both return at 20 s; "a-other" is processed first and "a-slow"
+        // empties the in-flight set, so it is the idle cause. The barrier of "a-other" releases
+        // "a-hold", which the harness issues at once, so it is on the wire rather than retained:
+        // it still counts, nothing shifts, and "b-next" stays at its own time.
+        let mut other = profile_row("a-other", "a", 0.0);
+        other.session_id = "session-other".into();
+        let mut hold = barrier_held_turn(AgenticDependencyRelation::Sequence, 2_000.0, "session-a");
+        hold.dependencies[1].request_id = "a-other".into();
+        let (mut driver, uuid) = idle_commit_driver(hold, vec![other]);
+        assert_eq!(uuid.len(), 4);
+        driver
+            .on_causal_terminal(uuid["b-root"], 500.0, ReplayTerminalStatus::Completed)
+            .unwrap();
+        driver
+            .on_causal_terminal(uuid["a-root"], 1_000.0, ReplayTerminalStatus::Completed)
+            .unwrap();
+        driver
+            .on_causal_terminal(uuid["a-other"], 20_000.0, ReplayTerminalStatus::Completed)
+            .unwrap();
+        driver
+            .on_causal_terminal(uuid["a-slow"], 20_000.0, ReplayTerminalStatus::Completed)
+            .unwrap();
+        driver.advance_agentic_profile(20_000.0).unwrap();
+        assert!(
+            driver
+                .agentic_profile_report()
+                .unwrap()
+                .idle_shifts
+                .is_empty()
+        );
+        assert_eq!(woke(&mut driver, 20_000.0), ["a-hold"]);
+        driver.advance_agentic_profile(30_000.0).unwrap();
+        assert!(woke(&mut driver, 30_000.0).is_empty());
+    }
+
+    #[test]
+    fn profile_global_idle_commit_exempts_a_barrier_retained_turn_only_at_the_idle_instant() {
+        // The exemption belongs to the instant the system turns idle. Had the profile not been
+        // advanced then, a later advance sees "a-hold" due and unissued, counts it, and moves nothing.
+        let (mut driver, uuid) = idle_commit_driver(
+            barrier_held_turn(AgenticDependencyRelation::Sequence, 2_000.0, "session-a"),
+            Vec::new(),
+        );
+        driver
+            .on_causal_terminal(uuid["b-root"], 500.0, ReplayTerminalStatus::Completed)
+            .unwrap();
+        driver
+            .on_causal_terminal(uuid["a-root"], 1_000.0, ReplayTerminalStatus::Completed)
+            .unwrap();
+        driver
+            .on_causal_terminal(uuid["a-slow"], 20_000.0, ReplayTerminalStatus::Completed)
+            .unwrap();
+        driver.advance_agentic_profile(20_500.0).unwrap();
+        assert!(
+            driver
+                .agentic_profile_report()
+                .unwrap()
+                .idle_shifts
+                .is_empty()
+        );
+        assert_eq!(woke(&mut driver, 20_500.0), ["a-hold"]);
+        driver.advance_agentic_profile(30_500.0).unwrap();
+        assert!(woke(&mut driver, 30_500.0).is_empty());
+    }
+
+    #[test]
+    fn profile_global_idle_commit_ignores_a_barrier_retained_turn_after_a_cut() {
+        use AgenticDependencyRelation::{ReplayBarrier, Sequence};
+        use AgenticDependencyTrigger::Completion;
+        // The cut at 100 ms leaves "r-hist" (done at 50 ms) in history. "r-hold" follows it after
+        // 2 s, a delay the snapshot folds into its remaining delay, and waits for "r-slow" through
+        // a replay barrier. The snapshot keeps no edge from history, yet the harness retained the
+        // turn behind the barrier all the same, so the cap that "r-slow" returning at 20 s
+        // triggers moves "r-b1" to 30 s.
+        let mut hist = profile_row("r-hist", "play", 0.0);
+        hist.recorded_api_time_ms = Some(50.0);
+        let mut slow = profile_row("r-slow", "play", 100.0);
+        slow.session_id = "session-slow".into();
+        slow.recorded_api_time_ms = Some(40.0);
+        let mut hold = profile_row("r-hold", "play", 2_100.0);
+        hold.dependencies = vec![
+            dependency("r-hist", Completion, 2_000.0, Sequence),
+            dependency("r-slow", Completion, 0.0, ReplayBarrier),
+        ];
+        let mut b0 = profile_row("r-b0", "play", 100.0);
+        b0.session_id = "session-b".into();
+        b0.recorded_api_time_ms = Some(5.0);
+        let mut b1 = profile_row("r-b1", "play", 1_000_105.0);
+        b1.session_id = "session-b".into();
+        b1.dependencies = vec![dependency("r-b0", Completion, 1_000_000.0, Sequence)];
+        let mut driver = cut_driver(
+            vec![hist, slow, hold, b0, b1],
+            100.0,
+            Some(AgenticProfileOptions {
+                duration_seconds: 5_000.0,
+                global_idle_cap_seconds: 10.0,
+                tree_idle_cap_seconds: 10_000.0,
+                ..Default::default()
+            }),
+        );
+        let roots = driver
+            .pop_ready(0.0, 16)
+            .into_iter()
+            .map(|turn| (turn.authored_request_id.clone().unwrap(), turn.request_uuid))
+            .collect::<FxHashMap<_, _>>();
+        assert_eq!(roots.len(), 2);
+        complete(&mut driver, roots["r-b0"], 500.0);
+        complete(&mut driver, roots["r-slow"], 20_000.0);
+        assert!(driver.advance_agentic_profile(20_000.0).unwrap());
+        assert_eq!(woke(&mut driver, 20_000.0), ["r-hold"]);
+        driver.advance_agentic_profile(30_000.0).unwrap();
+        assert_eq!(woke(&mut driver, 30_000.0), ["r-b1"]);
+    }
+
+    #[rstest::rstest]
+    #[case::failed(ReplayTerminalStatus::Failed)]
+    #[case::canceled(ReplayTerminalStatus::Canceled)]
+    #[case::rejected(ReplayTerminalStatus::Rejected)]
+    fn profile_global_idle_commit_after_a_failed_cause_never_issues_its_retained_turn(
+        #[case] status: ReplayTerminalStatus,
+    ) {
+        // "a-slow" ends badly at 20 s, so tree "a" is skipped and "a-hold", which its barrier would
+        // have released, never issues and is no timer (this does not consult the exemption: a
+        // skipped turn is neither ready nor blocked). The lane refills with a fresh play at once,
+        // so the workload is not idle and nothing shifts: "b-next" stays at its own 1000.5 s.
+        let (mut driver, uuid) = idle_commit_driver(
+            barrier_held_turn(AgenticDependencyRelation::Sequence, 2_000.0, "session-a"),
+            Vec::new(),
+        );
+        driver
+            .on_causal_terminal(uuid["b-root"], 500.0, ReplayTerminalStatus::Completed)
+            .unwrap();
+        driver
+            .on_causal_terminal(uuid["a-root"], 1_000.0, ReplayTerminalStatus::Completed)
+            .unwrap();
+        driver
+            .on_causal_terminal(uuid["a-slow"], 20_000.0, status)
+            .unwrap();
+        driver.advance_agentic_profile(20_000.0).unwrap();
+        let mut refilled = woke(&mut driver, 20_000.0);
+        refilled.sort();
+        assert_eq!(refilled, ["a-root", "a-slow"]);
+        driver.advance_agentic_profile(30_000.0).unwrap();
+        assert!(woke(&mut driver, 30_000.0).is_empty());
+        assert!(
+            driver
+                .agentic_profile_report()
+                .unwrap()
+                .idle_shifts
+                .is_empty()
+        );
+    }
+
     #[test]
     fn profile_global_idle_commit_survives_a_request_return_and_never_moves_timers_later() {
         // Tree "a" finishes at 5 s with a timer 100 s out while tree "b" is still running; the
@@ -6682,7 +7289,11 @@ mod tests {
         assert_eq!(woke.len(), 1);
         assert_eq!(woke[0].authored_request_id.as_deref(), Some("b-next"));
         driver
-            .on_causal_terminal(woke[0].request_uuid, 14_000.0, ReplayTerminalStatus::Completed)
+            .on_causal_terminal(
+                woke[0].request_uuid,
+                14_000.0,
+                ReplayTerminalStatus::Completed,
+            )
             .unwrap();
         // The new idle window starts at 14 s: a-next (still at 105 s) shifts to 24 s, once.
         assert!(driver.advance_agentic_profile(14_000.0).unwrap());
@@ -6714,7 +7325,13 @@ mod tests {
             .unwrap();
         assert!(!driver.advance_agentic_profile(1.0).unwrap());
         assert_eq!(driver.next_ready_time_ms(), Some(5_001.0));
-        assert!(driver.agentic_profile_report().unwrap().idle_shifts.is_empty());
+        assert!(
+            driver
+                .agentic_profile_report()
+                .unwrap()
+                .idle_shifts
+                .is_empty()
+        );
         assert_eq!(driver.pop_ready(5_001.0, 1).len(), 1);
     }
 

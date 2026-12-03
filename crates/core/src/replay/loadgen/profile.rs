@@ -131,6 +131,8 @@ pub(super) struct AgenticProfileState {
     pub replacements_at_ms: (Option<f64>, usize),
     pub tree_idle_since_ms: Vec<Option<f64>>,
     pub global_idle_since_ms: Option<f64>,
+    /// The request whose completion turned the system idle, when it did (not at profile activation).
+    pub global_idle_cause_node: Option<usize>,
     pub idle_scan: Option<AgenticIdleScan>,
     pub issued_requests: usize,
     pub successful_responses: usize,
