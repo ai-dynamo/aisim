@@ -1051,6 +1051,43 @@ def test_run_process_restores_the_previous_sigterm_handler(tmp_path):
         signal.signal(signal.SIGTERM, original)
 
 
+def test_sigterm_during_finalization_reports_the_run_as_cancelled(tmp_path, monkeypatch):
+    import signal
+
+    import aisim.supervision as supervision
+
+    close = supervision.OwnedTree.close
+
+    def close_then_sigterm(self):
+        close(self)
+        # The worker already exited and the poll loop ended; the stop request lands during cleanup.
+        signal.raise_signal(signal.SIGTERM)
+
+    monkeypatch.setattr(supervision.OwnedTree, "close", close_then_sigterm)
+    previous = signal.getsignal(signal.SIGTERM)
+    result = _run_script(tmp_path, "pass")
+    assert result["status"] == "cancelled"
+    assert result["reason"] == "execution cancelled"
+    assert result["exit_code"] == 0
+    assert signal.getsignal(signal.SIGTERM) is previous
+
+
+def test_sigterm_during_finalization_keeps_a_timeout_status(tmp_path, monkeypatch):
+    import signal
+
+    import aisim.supervision as supervision
+
+    close = supervision.OwnedTree.close
+
+    def close_then_sigterm(self):
+        close(self)
+        signal.raise_signal(signal.SIGTERM)
+
+    monkeypatch.setattr(supervision.OwnedTree, "close", close_then_sigterm)
+    result = _run_script(tmp_path, "import time\ntime.sleep(30)\n", timeout=0.5)
+    assert result["status"] == "timed_out"
+
+
 def test_sdk_completes_real_recommendation_and_preserves_resource_evidence():
     from aisim.config import CoreRecommendationConfig
     from aisim.recommend import run_recommendation

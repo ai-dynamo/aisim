@@ -565,7 +565,7 @@ advertise leave existing artifacts intact, including a failed run's diagnostics,
 `--overwrite`. So does a resource refusal, timeout or
 interrupt while AISim asks an installed stack whether it supports a non-default warmup policy; such
 a run writes no resource reports. A signal-terminated support probe exits `130`, as does cancellation
-with Ctrl-C. Errors raised while importing an installed plugin or inside an
+with Ctrl-C or SIGTERM. Errors raised while importing an installed plugin or inside an
 adapter occur after the known outputs are removed.
 If the effective configuration changes during the warmup support check, including scalar types or
 adapter section order, the command exits `2` before cleanup;
@@ -957,7 +957,7 @@ Pass --allow-unqualified to fetch the profile anyway.
 | `2` | CLI syntax, YAML parsing, schema, domain, override, or unsupported-combination error. |
 | `3` | Resource refusal, including a partial recommendation containing resource-limited candidates. |
 | `124` | Supervisor initialization or shutdown timeout. |
-| `130` | Interrupted by the user. |
+| `130` | Interrupted by the user (Ctrl-C), or the supervisor received SIGTERM. |
 
 `perf-model` uses only `0`, `1`, `2` and `130`, with the meanings listed under
 [perf-model tools](#perf-model).
