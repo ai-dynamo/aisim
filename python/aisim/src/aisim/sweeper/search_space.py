@@ -26,6 +26,7 @@ from heapq import merge
 from typing import Any
 
 from aisim_core._native import validate_afd_attention_tp, validate_afd_routing_location
+from aisim_core.sdk.utils import get_model_config_from_model_path
 
 from .afd_parallel import (
     AFDInfeasible,
@@ -55,6 +56,35 @@ from .replay import RunnerCapabilities
 
 class RunnerIncompatibleError(NoViableParallelConfig):
     """No configured backend/topology pair is supported by the Replay runner."""
+
+
+# Checkpoint architectures whose decoder keeps per-request recurrent state. Native Replay
+# refuses a monolithic worker of these without state geometry; keep this set equal to
+# ``architecture_requires_state_cache`` in crates/core/src/python.rs.
+_STATE_CACHE_ARCHITECTURES = frozenset(
+    {"KimiK31ForConditionalGeneration", "KimiK3ForConditionalGeneration", "KimiLinearForCausalLM"}
+)
+
+
+def _request_state_reason(search_space, runner_capabilities: RunnerCapabilities | None) -> str | None:
+    """Why the runner would refuse every searched monolithic candidate of this model, or ``None``.
+
+    A runner that models per-request state caches needs the state geometry of a recurrent decoder.
+    A searched candidate cannot carry it (``kv_cache.state_cache`` is prediction-only), so only an
+    FPM memory profile can supply it, and the runner validates such a profile itself.
+    """
+    if runner_capabilities is None or not runner_capabilities.supports_state_cache:
+        return None
+    if search_space.fpm_profile is not None:
+        return None
+    architecture = get_model_config_from_model_path(search_space.model_name).get("architecture")
+    if architecture not in _STATE_CACHE_ARCHITECTURES:
+        return None
+    return (
+        f"{search_space.model_name} ({architecture}) keeps per-request recurrent state, and a search cannot size "
+        "the state cache that Replay requires for it. Predict one deployment with kv_cache.state_cache, or "
+        "search with an FPM memory profile that records per-request state"
+    )
 
 
 _ParallelConfig = ReplicaParallelConfig | DisaggParallelConfig | AFDTopology
@@ -1022,6 +1052,8 @@ def enumerate_branches(
     shared_context = max_seq_len if max_seq_len is not None else ss.context_length
     branches: list[BranchSpace] = []
     skipped: list[str] = []  # modes dropped because no backend was viable
+    request_state_modes: list[str] = []  # the skipped modes that only lack a state cache
+    request_state_reason: str | None = None
     skip_warnings: list[str] = []
     deployment_modes = tuple(dict.fromkeys(ss.deployment_mode))
     unique_backends = tuple(dict.fromkeys(ss.backend))
@@ -1064,6 +1096,13 @@ def enumerate_branches(
                 skip_warnings.append(f"smart-sweep: deployment_mode={deployment_mode!r} skipped — {exc}")
                 continue
             branches.append(branch)
+            continue
+        request_state_reason = _request_state_reason(ss, runner_capabilities)
+        if request_state_reason is not None:
+            # Every candidate of this mode would fail in Replay, whatever its shape or scheduler limits.
+            skip_warnings.append(f"smart-sweep: deployment_mode={deployment_mode!r} skipped — {request_state_reason}")
+            skipped.append(deployment_mode)
+            request_state_modes.append(deployment_mode)
             continue
         # Pinned configs (if any) are parsed once, then validated per backend; otherwise
         # each backend contributes its full enumerated menu.
@@ -1304,6 +1343,9 @@ def enumerate_branches(
             raise RunnerIncompatibleError(
                 f"no configured backend/topology is supported by the Replay runner; {runner_incompatibility_details}"
             )
+        if request_state_reason is not None and request_state_modes == skipped:
+            # One cause for every mode: report it alone instead of pointing at shapes or the GPU budget.
+            raise NoViableParallelConfig(request_state_reason)
         raise NoViableParallelConfig(
             f"no deployment_mode has a viable parallel config (skipped {skipped}); check "
             f"backends / model / hardware / gpu_budget={ss.gpu_budget}"

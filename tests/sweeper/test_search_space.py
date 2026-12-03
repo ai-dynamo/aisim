@@ -3,12 +3,15 @@
 
 """Backend branch enumeration and runner-capability filtering."""
 
+import json
+import re
 from pathlib import Path
 
 import pytest
 
 import aisim.sweeper as sweeper_api
 import aisim.sweeper.search_space as search_space_module
+from aisim.runner import EngineReplayRunnerFactory
 from aisim.sweeper.config import SmartSearchConfig
 from aisim.sweeper.deploy import build_backend_deployment
 from aisim.sweeper.kv_estimate import NoPerfDatabase, resolve_backend_version
@@ -25,7 +28,9 @@ from aisim.sweeper.search_space import (
     branch_knob_choices,
     enumerate_branches,
 )
+from aisim_core.sdk.utils import get_model_config_from_model_path
 
+KIMI_K3 = "moonshotai/Kimi-K3"
 TRACE = str(Path(__file__).parent / "data" / "mooncake_tiny.jsonl")
 
 _AGG_CFG = ReplicaParallelConfig(ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1), replicas=1)
@@ -952,6 +957,102 @@ def test_all_modes_infeasible_raises(monkeypatch):
 
     with pytest.raises(NoViableParallelConfig, match="no deployment_mode"):
         enumerate_branches(config)
+
+
+# The capabilities `aisim recommend` searches with: this runner models per-request state caches.
+_ENGINE_CAPABILITIES = EngineReplayRunnerFactory().capabilities()
+
+
+def _fail_if_shapes_are_enumerated(*args, **kwargs):
+    raise AssertionError("a recurrent-state model must be refused before its shapes are enumerated")
+
+
+def test_recurrent_state_model_is_refused_with_one_reason(monkeypatch):
+    monkeypatch.setattr("aisim.sweeper.search_space.parallel_configs_for", _fail_if_shapes_are_enumerated)
+    config = _config(
+        model_name=KIMI_K3,
+        hardware_sku="b200_sxm",
+        backend=["vllm"],
+        deployment_mode=["agg", "disagg"],
+        gpu_budget=32,
+    )
+
+    with pytest.raises(NoViableParallelConfig) as error:
+        enumerate_branches(config, runner_capabilities=_ENGINE_CAPABILITIES)
+
+    message = str(error.value)
+    assert message.startswith(f"{KIMI_K3} (KimiK3ForConditionalGeneration) keeps per-request recurrent state")
+    assert "kv_cache.state_cache" in message
+    assert "FPM memory profile" in message
+    # The shape and GPU-budget hint of the generic error would point at the wrong cause.
+    assert "no deployment_mode" not in message
+    assert "gpu_budget" not in message
+
+
+def test_recurrent_state_is_read_from_the_checkpoint_not_the_model_name(tmp_path):
+    checkpoint = tmp_path / "local-checkpoint"
+    checkpoint.mkdir()
+    (checkpoint / "config.json").write_text(json.dumps(get_model_config_from_model_path(KIMI_K3)["raw_config"]))
+    search_space = _config().search_space.model_copy(update={"model_name": str(checkpoint)})
+
+    reason = search_space_module._request_state_reason(search_space, _ENGINE_CAPABILITIES)
+
+    assert reason is not None
+    assert reason.startswith(f"{checkpoint} (KimiK3ForConditionalGeneration) keeps per-request recurrent state")
+
+
+@pytest.mark.parametrize(
+    ("overrides", "capabilities"),
+    [
+        pytest.param({"model_name": "deepseek-ai/DeepSeek-V3"}, _ENGINE_CAPABILITIES, id="attention-only-model"),
+        pytest.param({"model_name": "moonshotai/Kimi-K2.5"}, _ENGINE_CAPABILITIES, id="kimi-without-recurrent-state"),
+        # Replay checks that the profile records per-request state; the search must not refuse it first.
+        pytest.param(
+            {"model_name": KIMI_K3, "fpm_profile": {"architecture": "KimiK3ForConditionalGeneration"}},
+            _ENGINE_CAPABILITIES,
+            id="recurrent-model-with-fpm-profile",
+        ),
+        # A runner that does not model state caches keeps its own model checks.
+        pytest.param({"model_name": KIMI_K3}, RunnerCapabilities(), id="runner-without-state-cache"),
+        pytest.param({"model_name": KIMI_K3}, None, id="no-runner"),
+    ],
+)
+def test_search_without_a_state_cache_requirement_is_not_refused(overrides, capabilities):
+    search_space = _config().search_space.model_copy(update=overrides)
+
+    assert search_space_module._request_state_reason(search_space, capabilities) is None
+
+
+def test_recurrent_state_refusal_is_scoped_to_monolithic_modes(monkeypatch):
+    afd_branch = object()
+    monkeypatch.setattr(search_space_module, "_afd_roles_branch", lambda *args: afd_branch)
+    monkeypatch.setattr("aisim.sweeper.search_space.parallel_configs_for", _fail_if_shapes_are_enumerated)
+    config = _config(
+        model_name=KIMI_K3,
+        hardware_sku="b200_sxm",
+        backend=["sglang"],
+        deployment_mode=["agg", "disagg"],
+        gpu_budget=32,
+        afd_roles={"aggregated": {"type": "afd", "afd": {"a_batch_size": 16}}},
+    )
+
+    with pytest.warns(UserWarning, match=r"deployment_mode='disagg' skipped — .*per-request recurrent state"):
+        branches = enumerate_branches(config, runner_capabilities=_ENGINE_CAPABILITIES)
+
+    # The AFD mode keeps its own model and topology checks.
+    assert branches == [afd_branch]
+
+
+def test_recurrent_state_architectures_match_native_replay():
+    source = Path(__file__).resolve().parents[2] / "crates/core/src/python.rs"
+    if not source.is_file():
+        pytest.skip("requires the AISim source checkout, not only the wheel")
+    native = re.search(
+        r"fn architecture_requires_state_cache\(architecture: &str\) -> bool \{(.*?)\n\}", source.read_text(), re.S
+    )
+
+    assert native is not None
+    assert set(re.findall(r'"(\w+)"', native.group(1))) == search_space_module._STATE_CACHE_ARCHITECTURES
 
 
 def test_backend_without_perf_database_is_dropped(monkeypatch):

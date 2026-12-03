@@ -361,6 +361,10 @@ KV-feasible, supported by at least one selected backend, and accepted by the con
 runner. If every selected backend/topology pair is runner-incompatible, preflight raises
 `aisim.sweeper.RunnerIncompatibleError` with the rejected mode and backend names.
 
+Preflight also refuses monolithic workers of a model whose decoder keeps per-request recurrent
+state, such as Kimi K3, unless the search has an FPM memory profile. A searched candidate cannot
+carry the [state cache](../replay/engine/kv-cache.md#state-cache) that Replay requires for it.
+
 <a id="sampler-algorithm-override"></a>
 
 ## SDK: Sampler Algorithm Override
