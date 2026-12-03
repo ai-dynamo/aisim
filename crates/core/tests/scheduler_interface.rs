@@ -470,6 +470,36 @@ fn a_replay_advances_to_the_deadline_a_scheduler_reports() {
 }
 
 #[test]
+fn a_cancel_removes_the_request_from_the_supplied_scheduler() {
+    let mut engine = EngineFactory::new(engine_config())
+        .unwrap()
+        .with_scheduler(|identity, timing| fifo(identity.dp_rank, timing, false))
+        .build(EngineIdentity::new(0), NonZeroU32::MIN)
+        .unwrap();
+    let request_id = Uuid::from_u128(1);
+    let submit = Command::Submit(Request {
+        cache_salt: None,
+        request_id,
+        tokens: vec![1; 4],
+        max_output_tokens: 2,
+        output_token_ids: None,
+        session_id: None,
+        images: Vec::new(),
+        kv_hint: None,
+    });
+    let cancel = Command::CancelRequest {
+        request_id,
+        discard_pending_output: false,
+    };
+    for (command, drained) in [(submit, false), (cancel, true)] {
+        engine
+            .apply_command_effects(SchedulerCommand::new(0, command), 0.0)
+            .unwrap();
+        assert_eq!(engine.is_drained(), drained);
+    }
+}
+
+#[test]
 fn a_rank_reports_the_decode_load_of_its_scheduler() {
     let rank = EngineFactory::new(engine_config())
         .unwrap()
