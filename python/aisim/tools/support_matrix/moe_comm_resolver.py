@@ -8,17 +8,17 @@ from __future__ import annotations
 from collections.abc import Mapping, Set
 from typing import Any
 
-from aisim.sdk import common
-from aisim.sdk.config import ModelConfig
-from aisim.sdk.models import (
+from aisim_core.sdk import common
+from aisim_core.sdk.config import ModelConfig
+from aisim_core.sdk.models import (
     _architecture_to_model_family,
     _get_model_info,
     check_is_moe,
 )
-from aisim.sdk.models.blocks.moe import LARGE_EP_READY_FAMILIES, MoEBlockShape
-from aisim.sdk.models.helpers import _apply_model_quant_defaults
-from aisim.sdk.operations.moe_comm import MOE_A2A_BACKENDS, nodes_for
-from aisim.sdk.perf_database import PerfDataNotAvailableError
+from aisim_core.sdk.models.blocks.moe import LARGE_EP_READY_FAMILIES, MoEBlockShape
+from aisim_core.sdk.models.helpers import _apply_model_quant_defaults
+from aisim_core.sdk.operations.moe_comm import MOE_A2A_BACKENDS, nodes_for
+from aisim_core.sdk.perf_database import PerfDataNotAvailableError
 
 _DEEPEP_NODE1_FALLBACK_BACKENDS = frozenset(("deepep_ht", "deepep_ll", "trtllm_deepep_ht", "trtllm_deepep_ll"))
 
@@ -140,8 +140,8 @@ def resolve_model_config_moe_comm(
 
     cross_node = moe_ep_size > gpus_per_node
     if not cross_node and coverage_snapshot is None:
-        # Exact CLI estimates historically keep intra-node EP on the fused
-        # path. Task supplies its cached coverage snapshot and can still
+        # Without a coverage snapshot, intra-node EP stays on the fused path.
+        # MatrixTask supplies its cached coverage snapshot and can still
         # resolve an explicitly covered intra-node tuple.
         return None
     if moe_tp_size != 1:
@@ -214,8 +214,7 @@ def resolve_model_config_moe_comm(
                     # admitting a configuration that fails only at runtime.
                     continue
                 if backend_name == "trtllm" and int(model_config.attention_dp_size or 1) <= 1:
-                    # Keep parity with Task._resolve_moe_comm_backend: TRT-LLM
-                    # large EP requires attention DP. Do not return early;
+                    # TRT-LLM large EP requires attention DP. Do not return early;
                     # cross-node EP must reach the missing-coverage error.
                     continue
                 if (

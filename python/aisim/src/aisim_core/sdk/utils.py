@@ -200,7 +200,7 @@ def enumerate_parallel_config(
 ) -> list[list[int]]:
     """
     Enumerate parallel configurations based on parallel list.
-    This is a helper function for agg_pareto and disagg_pareto to define search space.
+    Callers use it to define the search space of one worker's topology.
 
     Args:
         num_gpu_list: list of number of gpus, this is used to filter out invalid parallel

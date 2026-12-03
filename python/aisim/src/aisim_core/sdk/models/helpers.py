@@ -393,7 +393,7 @@ def validate_modelopt_targets_only_gemm_mode(raw_config: dict, gemm_quant_mode: 
         return
     quant_dynamic = raw_config.get("quant_dynamic")
     # Non-Blackwell hardware runs the same NVFP4 checkpoint on the
-    # weight-only lane (resolve_nvfp4_for_system / Task quant resolution).
+    # weight-only lane (resolve_nvfp4_for_system).
     expected = common.GEMMQuantMode.nvfp4 if gemm_quant_mode == common.GEMMQuantMode.nvfp4_wo else gemm_quant_mode
     mismatched: dict[str, list[str]] = {}
     for key, _, path in _modelopt_decoder_targets(raw_config, targets):
@@ -427,8 +427,8 @@ def attention_op_keys(
     """(context_op, generation_op) support-matrix keys for a model family /
     backend / large-EP combination.
 
-    Single source of truth shared by ``task_v2.Task`` (resolve-time FMHA
-    fallback + validate) and the estimate-path FMHA guard
+    Single source of truth shared by the support-matrix task (resolve-time
+    FMHA fallback) and the estimate-path FMHA guard
     (:func:`resolve_context_fmha_by_data`). Every context op keys on fmha at
     the top level; every generation op keys on kv dtype.
     """
@@ -1100,10 +1100,10 @@ def _apply_model_quant_defaults(
     if applied:
         logger.debug("Using inferred quantization defaults: %s", ", ".join(applied))
 
-    # Legacy FMHA guards for direct get_model() callers that bypass Task /
+    # Legacy FMHA guards for direct get_model() callers that bypass the
     # estimate-path resolution.  They apply ONLY when fmha arrived unset (i.e.
     # this function inferred it from the checkpoint just above): a value that
-    # arrived already resolved is owned by Task._resolve_quant_modes or
+    # arrived already resolved is owned by the caller's own resolution or
     # resolve_context_fmha_by_data, whose data-driven decision must not be
     # overridden here.
     if fmha_was_unset:
@@ -1316,7 +1316,7 @@ def resolve_sglang_mla_compute(
 
     This is a runtime mapping, independent of performance-table availability.
     Explicit precision and whole-model FPM identities remain caller-owned.
-    Task supplies provenance when its config already contains inferred modes.
+    A caller whose config already contains inferred modes passes the provenance.
     """
     if fmha_quant_mode_explicit is None:
         fmha_quant_mode_explicit = model_config.fmha_quant_mode is not None
@@ -1382,7 +1382,7 @@ def resolve_trtllm_mla_compute(
     so an explicit bfloat16 is resolved to the precision it runs. An unset FMHA
     is left to the checkpoint inference, which already picks FP8 for an FP8 KV
     cache. Whole-model FPM identities remain caller-owned, and so is a bfloat16
-    a data-driven fallback chose (the Task's, or ``resolve_context_fmha_by_data``
+    a data-driven fallback chose (the caller's, or ``resolve_context_fmha_by_data``
     on the estimate path) because the reachable context table has no fp8 slice:
     resolving it to fp8 again would look up rows that do not exist
     (``_fmha_quant_mode_from_data``).
@@ -1417,11 +1417,10 @@ def resolve_context_fmha_by_data(
     *,
     is_context_role: bool,
 ) -> None:
-    """Data-driven context-FMHA guard for the estimate path (no Task involved).
+    """Data-driven context-FMHA guard for callers that build a model config directly.
 
     Must be called BEFORE ``get_model`` so the resolution lands before the
-    model (and its attention ops) are built. Mirrors the resolve-time fallback
-    in ``task_v2.Task._resolve_quant_modes``, driven by the perf DB's
+    model (and its attention ops) are built. It is driven by the perf DB's
     fmha-keyed context table instead of a hand-written architecture list:
 
     * Whole-model FPM: preserve explicit FMHA or promote checkpoint inference;

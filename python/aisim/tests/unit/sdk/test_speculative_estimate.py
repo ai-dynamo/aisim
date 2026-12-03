@@ -3,14 +3,14 @@
 # Includes changes adapted from:
 # https://github.com/ai-dynamo/aiconfigurator/blob/6290c161a354da5250c391bd43372b2e9c6f4a51/tests/unit/cli/test_estimate_speculative.py
 
-"""Speculative-block wiring of single-point estimates (agg/static paths).
+"""Speculative decoding in single-point estimates (agg/static paths).
 
 Uses Qwen3-8B model metadata and checked-in h100_sxm vLLM tables with the
-eagle3 scheme (chain k3) to exercise resolution, model construction, native
-cost estimation, and accepted-token projection together.
+eagle3 scheme (chain k3) to exercise scheme resolution, model construction,
+native draft cost estimation, and the accepted-token progress of an aggregated
+run together.
 
-The tests compose one estimate from ``aisim_core`` and ``aisim.sdk.speculative``
-(``speculative_estimate``).
+The tests compose one estimate from ``aisim_core`` (``speculative_estimate``).
 """
 
 from __future__ import annotations
@@ -25,7 +25,9 @@ from pathlib import Path
 
 import pytest
 
-from ..sdk.estimate_support import speculative_estimate
+from aisim_core.sdk.speculation import SpeculationConfig
+
+from .estimate_support import speculative_estimate
 
 pytestmark = pytest.mark.unit
 
@@ -42,12 +44,15 @@ EAGLE3_CONFIG = {
     "sliding_window": None,
     "use_sliding_window": False,
 }
-SPEC_BLOCK = {
-    "method": "eagle3",
-    "params": {"num_speculative_tokens": 3},
-    "draft_config": EAGLE3_CONFIG,
-    "accepted_tokens": 1.8,  # measured gsm8k chain E+1 = 2.80
-}
+ACCEPTED_TOKENS = 1.8  # measured gsm8k chain E+1 = 2.80
+
+
+def _eagle3(**params) -> SpeculationConfig:
+    return SpeculationConfig(
+        kind="eagle3", params=params or {"num_speculative_tokens": 3}, draft_config=dict(EAGLE3_CONFIG)
+    )
+
+
 COMMON = dict(
     model_path="Qwen/Qwen3-8B",
     system_name="h100_sxm",
@@ -145,7 +150,7 @@ def hybrid_warning_systems(tmp_path):
 
 
 @pytest.mark.parametrize("mode", ["static_gen", "agg"])
-def test_hybrid_warning_survives_cli_import_with_default_filters(hybrid_warning_systems, mode):
+def test_hybrid_warning_is_visible_with_default_filters(hybrid_warning_systems, mode):
     # A subprocess avoids pytest's warning filters and the modules that this session
     # already imported. The estimate imports its own modules before it builds the model.
     script = """
@@ -155,7 +160,10 @@ import sys
 sys.path.append(sys.argv[1])
 from estimate_support import speculative_estimate
 
+from aisim_core.sdk.speculation import SpeculationConfig
+
 args = json.loads(sys.argv[2])
+args["speculation"] = SpeculationConfig(**args["speculation"])
 summary = speculative_estimate(**args)
 costs = (summary.get_generation_latency_dict() if args["mode"] == "static_gen"
          else summary.get_per_ops_data()["mix_step"])
@@ -168,12 +176,17 @@ print(json.dumps({"tpot": summary.get_result_dict()["tpot"], "costs": costs}))
         args = dict(
             **{**COMMON, "osl": 2},
             mode=mode,
-            speculative=SPEC_BLOCK,
+            speculation={
+                "kind": "eagle3",
+                "params": {"num_speculative_tokens": 3},
+                "draft_config": EAGLE3_CONFIG,
+            },
+            accepted_tokens=ACCEPTED_TOKENS,
             forward_model=forward_model,
             systems_paths=str(hybrid_warning_systems),
         )
         result = subprocess.run(
-            [sys.executable, "-c", script, str(Path(__file__).parents[1] / "sdk"), json.dumps(args)],
+            [sys.executable, "-c", script, str(Path(__file__).parent), json.dumps(args)],
             capture_output=True,
             text=True,
             env=env,
@@ -190,31 +203,28 @@ print(json.dumps({"tpot": summary.get_result_dict()["tpot"], "costs": costs}))
     op_drafts = {name: cost for name, cost in timings["op_level"]["costs"].items() if name.startswith("draft_")}
     assert hybrid_drafts == pytest.approx(op_drafts)
     assert sum(hybrid_drafts.values()) > 0
-    # The warning preserves the synthetic target + native OP draft composition
-    # and the 2.8 accepted-token projection. Static summaries round to 3 decimals
-    # both before and after projection (at most 0.0005 / 2.8 + 0.0005 error).
+    # The warning preserves the synthetic target + native OP draft composition. An
+    # aggregated run commits 2.8 tokens per iteration; a static run prices one
+    # iteration. Summaries round to 3 decimals (at most 0.0005 error).
     target_key, target_ms = ("fpm_forward_decode", 10.0) if mode == "static_gen" else ("fpm_forward_prefill", 20.0)
+    progress = 1.0 if mode == "static_gen" else 1.0 + ACCEPTED_TOKENS
     assert hybrid["costs"][target_key] == pytest.approx(target_ms)
-    assert hybrid["tpot"] == pytest.approx((target_ms + sum(op_drafts.values())) / 2.8, abs=0.0005 / 2.8 + 0.0005)
+    assert hybrid["tpot"] == pytest.approx((target_ms + sum(op_drafts.values())) / progress, abs=0.0005)
 
 
 @pytest.mark.usefixtures("raw_data_coordinates")
-@pytest.mark.parametrize("consumer", ["task"])
-def test_aggregate_prices_different_draft_work_at_identical_verification_width(consumer):
-    from aisim.sdk.task_v2 import Task
+def test_aggregate_prices_different_draft_work_at_identical_verification_width():
     from aisim_core.sdk import common, models
     from aisim_core.sdk.config import ModelConfig
     from aisim_core.sdk.perf_database import get_database_view
     from aisim_core.sdk.rust_engine_step import _cached_engine_handle
-    from aisim_core.sdk.speculation import SpeculationConfig
 
     costs, tpots = [], []
     for tree in ([1, 1, 1], [3]):
-        block = {**SPEC_BLOCK, "params": {"tree_shape": tree}}
         args = {**COMMON, "isl": 4000, "osl": 64}
-        task_args = {key: value for key, value in args.items() if key != "batch_size"}
-        task = Task.from_yaml({"serving_mode": "agg", "speculative": block, **task_args})
-        tpots.append(task.run_single_agg(tp=1, batch_size=8, ctx_tokens=128)["tpot"])
+        tpots.append(
+            _tpot("agg", ctx_tokens=128, speculation=_eagle3(tree_shape=tree), accepted_tokens=ACCEPTED_TOKENS, **args)
+        )
         model = models.get_model(
             COMMON["model_path"],
             ModelConfig(
@@ -223,7 +233,7 @@ def test_aggregate_prices_different_draft_work_at_identical_verification_width(c
                 gemm_quant_mode=common.GEMMQuantMode.bfloat16,
                 kvcache_quant_mode=common.KVCacheQuantMode.bfloat16,
                 fmha_quant_mode=common.FMHAQuantMode.bfloat16,
-                speculation=SpeculationConfig(kind="eagle3", params={"tree_shape": tree}, draft_config=EAGLE3_CONFIG),
+                speculation=_eagle3(tree_shape=tree),
             ),
             "vllm",
         )
@@ -231,48 +241,26 @@ def test_aggregate_prices_different_draft_work_at_identical_verification_width(c
         indices = [i for i, op in enumerate(model.generation_ops) if op._name.startswith("draft_")]
         costs.append(sum(row[1] for row in handle.evaluate_generation_ops(indices, batch_size=28, s=4033)))
     # Target width, acceptance and prefill graph are equal; the measured
-    # native draft-query difference must reach the public aggregate TPOT.
+    # native draft-query difference must reach the aggregate TPOT.
     assert costs[0] > costs[1]
     assert tpots[0] > tpots[1]
     assert tpots[0] - tpots[1] == pytest.approx((costs[0] - costs[1]) / 2.8, rel=1e-10)
 
 
-class TestEstimateSpeculativeBlock:
-    @pytest.mark.usefixtures("raw_data_coordinates")
-    def test_agg_scheme_folds_acceptance(self):
-        baseline = _tpot("agg", **COMMON)
-        spec = _tpot("agg", speculative=SPEC_BLOCK, **COMMON)
-        # verify-width rounds cost more than an AR step but commit 2.8
-        # tokens: TPOT must land strictly between round/1 and baseline.
-        assert 0 < spec < baseline
-        # progress fold is 1 + accepted = 2.8: the speedup cannot exceed it.
-        assert baseline / spec < 2.8
-        # accepted_tokens must actually drive the projection: the same
-        # scheme at zero acceptance pays the verify round for one token
-        # per step and must be strictly slower.
-        zero = _tpot("agg", speculative={**SPEC_BLOCK, "accepted_tokens": 0.0}, **COMMON)
-        assert spec < zero
-
-    @pytest.mark.usefixtures("raw_data_coordinates")
-    def test_static_gen_scheme_projection(self):
-        baseline = _tpot("static_gen", **COMMON)
-        spec = _tpot("static_gen", speculative=SPEC_BLOCK, **COMMON)
-        assert 0 < spec < baseline
-
-    @pytest.mark.usefixtures("raw_data_coordinates")
-    def test_mtp_sugar_still_desugars_to_nextn(self):
-        # mtp inside the block must be EXACTLY the legacy pair: a wrong
-        # acceptance mapping or a silent AR fallback would still produce a
-        # positive tpot, so compare against the legacy nextn output.
-        explicit = _tpot(
-            "static_gen",
-            speculative={"method": "mtp", "params": {"depth": 1}, "accepted_tokens": 0.7},
-            **COMMON,
-        )
-        legacy = _tpot("static_gen", nextn=1, nextn_accepted=0.7, **COMMON)
-        baseline = _tpot("static_gen", **COMMON)
-        assert explicit == pytest.approx(legacy)
-        assert explicit != pytest.approx(baseline)  # not an AR fallback
+@pytest.mark.usefixtures("raw_data_coordinates")
+def test_agg_scheme_folds_acceptance():
+    baseline = _tpot("agg", **COMMON)
+    spec = _tpot("agg", speculation=_eagle3(), accepted_tokens=ACCEPTED_TOKENS, **COMMON)
+    # verify-width rounds cost more than an AR step but commit 2.8
+    # tokens: TPOT must land strictly between round/1 and baseline.
+    assert 0 < spec < baseline
+    # progress fold is 1 + accepted = 2.8: the speedup cannot exceed it.
+    assert baseline / spec < 2.8
+    # accepted_tokens must actually drive the scheduled progress: the same
+    # scheme at zero acceptance pays the verify round for one token
+    # per step and must be strictly slower.
+    zero = _tpot("agg", speculation=_eagle3(), accepted_tokens=0.0, **COMMON)
+    assert spec < zero
 
 
 @pytest.mark.usefixtures("raw_data_coordinates")
@@ -282,13 +270,18 @@ def test_aggregate_draft_model_prices_full_native_draft_work():
     tpots, draft_costs = [], []
     for draft_path in ("Qwen/Qwen3-0.6B", "Qwen/Qwen3-1.7B"):
         # A standalone draft model that proposes three tokens, of which 1.8 are accepted.
-        block = {
-            "method": "draft_model",
-            "params": {"num_speculative_tokens": 3},
-            "draft_model_path": draft_path,
-            "accepted_tokens": 1.8,
-        }
-        tpots.append(_tpot("agg", ctx_tokens=128, speculative=block, **{**COMMON, "isl": 4000, "osl": 64}))
+        scheme = SpeculationConfig(
+            kind="draft_model", params={"num_speculative_tokens": 3}, draft_model_path=draft_path
+        )
+        tpots.append(
+            _tpot(
+                "agg",
+                ctx_tokens=128,
+                speculation=scheme,
+                accepted_tokens=ACCEPTED_TOKENS,
+                **{**COMMON, "isl": 4000, "osl": 64},
+            )
+        )
         # Independent width-one checkpoint estimates: one full prefill
         # amortized over chunks, plus three forwards for seven decode requests.
         prefill = speculative_estimate(
