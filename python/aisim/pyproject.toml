@@ -179,7 +179,6 @@ include = [
     "src/aisim_core/data/host_cost_pin.json",
     "src/aisim_core/data/hf_model_manifest.json",
     "src/aisim_core/systems/*.yaml",
-    "src/aisim_core/systems/*.csv",
     "src/aisim_core/systems/**/*.csv",
     "src/aisim_core/systems/**/*.json",
     "src/aisim_core/systems/**/*.txt",

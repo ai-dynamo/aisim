@@ -226,4 +226,4 @@ reason = "AISim generates CODEOWNERS from .github/codeowners/areas.yaml."
 # Package consolidation moves entrypoints and removes redundant resource aliases.
 [[manual]]
 source = "src/aiconfigurator"
-reason = "Review application imports against the two canonical packages; only the maintained generator paths are mirrored above. The SDK, generator/module_bridge.py, cli package, main.py and deprecation.py have no AISim target because AISim retired the AIC SDK and aiconfigurator command, and redundant resource aliases are removed."
+reason = "Review application imports against the two canonical packages; only the maintained generator paths are mirrored above. The SDK, generator/module_bridge.py, cli package, main.py and deprecation.py have no AISim target because AISim retired the AIC SDK, its aliases of the core SDK and the aiconfigurator command; core SDK changes arrive through the aiconfigurator_core mirror, and a change to sdk/moe_comm_resolver.py is adapted by hand into python/aisim/tools/support_matrix/moe_comm_resolver.py. Redundant resource aliases are removed."

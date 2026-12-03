@@ -73,8 +73,7 @@ Wide-EP's implicit FlashInfer backend is outside the FA3 mapping.
 The raw three-argument `get_model()` API has no database version or system
 specification. External callers, including Dynamo's legacy estimator, must call
 the resolver with their database context before construction to adopt this mapping.
-It is exported by both `aisim_core.sdk.models` and the legacy
-`aisim.sdk.models` package.
+It is exported by `aisim_core.sdk.models`.
 `tests/unit/sdk/models/test_context_fmha_compat.py` checks the real constructed
 context-op identities through these callers, including `KVCacheEstimator.from_request()`,
 for inferred precision and explicit FP8 overrides.

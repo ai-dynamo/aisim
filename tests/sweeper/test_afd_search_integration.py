@@ -1244,7 +1244,7 @@ def test_available_memory_diagnostics_preserve_native_fit_status(mode, roles):
 def test_native_memory_gate_does_not_import_the_legacy_sdk_path(monkeypatch):
     import sys
 
-    # A None entry makes any import of the legacy alias fail.
+    # A None entry makes any import of the pre-relocation module name fail.
     monkeypatch.setitem(sys.modules, "aisim.sdk.afd_memory", None)
     raw = prediction("aggregated", ("aggregated",))
     raw["traffic"]["stop"]["requests"] = 1
@@ -1270,11 +1270,14 @@ def test_native_memory_gate_accepts_both_wheel_layouts(monkeypatch, legacy_only)
     import importlib
     import sys
 
-    # Keep the pre-relocation API available, as it is in an older wheel,
-    # or block it to prove a current wheel uses the canonical module.
-    importlib.import_module("aisim.sdk.afd_memory")
-    missing = "aisim.afd_memory" if legacy_only else "aisim.sdk.afd_memory"
-    monkeypatch.setitem(sys.modules, missing, None)
+    if legacy_only:
+        # A wheel from before the relocation has the memory API only under the old module name. This tree
+        # no longer ships that name, so the canonical module stands in for it, as the old alias did.
+        monkeypatch.setitem(sys.modules, "aisim.sdk.afd_memory", importlib.import_module("aisim.afd_memory"))
+        monkeypatch.setitem(sys.modules, "aisim.afd_memory", None)
+    else:
+        # Block the old name to prove a current wheel uses the canonical module.
+        monkeypatch.setitem(sys.modules, "aisim.sdk.afd_memory", None)
     report = (
         EngineReplayRunnerFactory()
         .create(0)
@@ -1294,11 +1297,13 @@ def test_native_memory_gate_accepts_both_wheel_layouts(monkeypatch, legacy_only)
     ids=["missing-dependency", "broken-module"],
 )
 def test_native_memory_gate_preserves_canonical_import_errors(monkeypatch, error):
-    import importlib
     import sys
+    import types
 
-    legacy = importlib.import_module("aisim.sdk.afd_memory")
-    monkeypatch.setattr(legacy, "check_afd_memory_fit", lambda **kwargs: pytest.fail("legacy fallback used"))
+    # Stand in for the old module name of an earlier wheel; the fallback must not reach it.
+    legacy = types.ModuleType("aisim.sdk.afd_memory")
+    legacy.check_afd_memory_fit = lambda **kwargs: pytest.fail("legacy fallback used")
+    monkeypatch.setitem(sys.modules, "aisim.sdk.afd_memory", legacy)
     monkeypatch.delitem(sys.modules, "aisim.afd_memory", raising=False)
 
     class BrokenMemoryModule:
