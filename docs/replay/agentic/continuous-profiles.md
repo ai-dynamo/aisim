@@ -78,11 +78,16 @@ of idleness and then advances that tree's timers so the earliest fires at once.
 The global guard acts when the client workload turns idle, as the AgentX harness
 does: it shifts every pending timer at that moment so the earliest fires one cap
 after the idle start. That shift stands if another tree's timer wakes first
-inside the window, and a timer already within the cap is not moved. A request that
-follows its predecessor after a recorded delay and that the replay barrier of the
-request that just ended releases at that moment is not a pending timer: its timer
-fired earlier and the harness retained the turn behind the barrier, so the
-shift moves the remaining timers instead. Requests queued
+inside the window, and a timer already within the cap is not moved. A due
+request that the replay barrier of the request that just ended releases at that
+moment, and that a sequence, spawn or join edge dispatched earlier, is not a
+pending timer. The harness retains any such turn while a recorded predecessor is
+incomplete, and it holds no timer for it, so the shift moves the remaining
+timers instead. These still count as pending: a request whose own timer has not
+fired, a request with only a replay barrier (the barrier dispatches it), a
+request that the same request also releases through a sequence, spawn or join
+edge, and a request that another request's barrier releases at the same instant.
+Requests queued
 for placement and requests between prefill and decode still count as outstanding.
 Pending timers include a blocked request's own delay once its predecessor
 completes, such as a joining turn's delay while its children are pending or a
