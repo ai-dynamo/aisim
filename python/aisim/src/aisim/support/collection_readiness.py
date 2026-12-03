@@ -16,11 +16,21 @@ from .schema import SupportRequest
 REPORT_FILENAME = "fpm-readiness.json"
 
 
-def _rank_observers_installed(plan, cell) -> bool:
-    """Whether the collector installed the worker and scheduler observers that write per-rank CPU records."""
-    from collector.fpm_forward.runner import _observe_runtime_execution, _observe_runtime_memory
+def _missing_cpu_records_are_optional(plan) -> bool:
+    """Waive absence only for a known unaudited vLLM runtime without instrumentation."""
+    from collector.fpm_forward.runtime.fpm_memory_observer import (
+        EXECUTION_SUPPORTED_VERSIONS,
+        MEMORY_SUPPORTED_VERSIONS,
+        audited_release,
+    )
 
-    return _observe_runtime_memory(plan, cell) or _observe_runtime_execution(plan, cell)
+    return (
+        plan.backend == "vllm"
+        and plan.runtime_instrumentation is None
+        and plan.runtime_backend_version is not None
+        and audited_release(plan.runtime_backend_version, (*MEMORY_SUPPORTED_VERSIONS, *EXECUTION_SUPPORTED_VERSIONS))
+        is None
+    )
 
 
 def _cell_report(plan, cell, campaign: Path, entry: Any) -> dict[str, Any]:
@@ -169,13 +179,12 @@ def _cell_report(plan, cell, campaign: Path, entry: Any) -> dict[str, Any]:
         cpu = result["execution"]["cpu_affinity"]
         if cpu["policy_required"]:
             missing_cpu = [f"CPU affinity: {message}" for message in cpu["missing_evidence"]]
-            # The worker and scheduler CPU records come from the runtime observers, which the collector installs
-            # only for an audited vLLM release. Without them the records cannot exist, so their absence is reported
-            # and does not block. A record that contradicts the CPU policy is a failure and still blocks above.
-            if _rank_observers_installed(plan, cell):
-                result["blockers"].extend(missing_cpu)
-            elif missing_cpu:
+            # Unaudited vLLM without instrumentation cannot emit rank CPU records. Keep other plans strict even
+            # when their cell-specific observer predicates are false. Contradictions still block above.
+            if missing_cpu and _missing_cpu_records_are_optional(plan):
                 result.setdefault("warnings", []).extend(missing_cpu)
+            else:
+                result["blockers"].extend(missing_cpu)
         if entry.get("cleanup_error"):
             result["blockers"].append(
                 "current attempt has unresolved resource cleanup; retain its cleanup error and inspect"

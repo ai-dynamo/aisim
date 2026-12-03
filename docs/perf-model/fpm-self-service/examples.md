@@ -1138,6 +1138,9 @@ not defaults for another model.
 Use a local checkpoint of `Qwen/Qwen3-32B-FP8` at revision
 `aa55da1ecc13d006e8b8e4f54579b1ea8c3db2df`, in a directory that the container
 mounts at the same path. The request then names the model by that path.
+Collection records this exact path as the table's `model_path`; F4 uses the
+same `FPM_MODEL` for prediction because table selection does not alias it to
+the Hugging Face model ID.
 
 ```bash
 export FPM_RUN=/absolute/new/path/qwen3-32b-h200-tp2
@@ -1245,12 +1248,16 @@ table instead, from the repository root:
 
 ```bash
 aisim predict --stack engine -c examples/cli/fpm-power-predict.yaml \
+  --set "engine.model=$FPM_MODEL" \
   --set "engine.ais_perf_model.systems_paths=[\"$FPM_COLLECTION/systems\"]" \
   --detail energy --output-dir "$FPM_RUN/fpm-power-prediction"
 ```
 
-**Expected:** the summary reports `power_w` and `power_coverage`. The published
-table in that folder gives 546.13 W per GPU at 100% coverage; a new collection
-gives its own measured values. These watts are development data until they are
+**Expected:** the summary reports `power_w` and `power_coverage` from the new
+collection under its local checkpoint identity. Its values can differ from the
+published profile's 546.13 W per GPU at 100% coverage. To use that profile with
+its `Qwen/Qwen3-32B-FP8` identity, follow the
+[published-profile instructions](../power.md#try-the-published-h200-profile).
+These watts are development data until they are
 compared with measured GPU power end to end; see
 [measured validation](../power.md#measured-validation).

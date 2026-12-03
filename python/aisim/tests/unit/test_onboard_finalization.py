@@ -578,18 +578,18 @@ def test_public_slurm_collect_to_finalize_preserves_frozen_deployment(tmp_path, 
 
 
 @pytest.mark.parametrize("launcher_cpus", [16, 8])
+@pytest.mark.parametrize("version", ["0.28.0", "0.34.0"])
 def test_slurm_readiness_without_rank_observers_reports_missing_cpu_records(
-    tmp_path, monkeypatch, capsys, launcher_cpus
+    tmp_path, monkeypatch, capsys, launcher_cpus, version
 ):
-    """A vLLM release with no rank observers: missing rank CPU records are reported, a short CPU pool still blocks."""
+    """Only an unaudited runtime may lack rank CPU records; a short CPU pool always blocks."""
     from collector.fpm_forward import runner
     from collector.fpm_forward.runtime import fpm_memory_observer as observer
 
     from .collector.test_fpm_cpu_affinity import _snapshot as cpu_snapshot
 
-    version = "0.34.0"
     audited = (*observer.MEMORY_SUPPORTED_VERSIONS, *observer.EXECUTION_SUPPORTED_VERSIONS)
-    assert observer.audited_release(version, audited) is None, "use a release the collector installs no observers for"
+    unaudited = observer.audited_release(version, audited) is None
     _request, root = _prepare_collection(tmp_path, framework_version=version)
     image = "registry.example/fpm@sha256:" + "a" * 64
 
@@ -610,9 +610,9 @@ def test_slurm_readiness_without_rank_observers_reports_missing_cpu_records(
                 patch.setattr(importlib.metadata, "version", lambda _name: version)
                 exec(command[2].replace("/results", str(raw)), {})
         else:
-            # The launcher always records its CPU pool. The worker and scheduler records come from the rank
-            # observers, which are not staged for this release, so the runtime writes none.
-            assert not list(raw.parent.parent.rglob("fpm_memory_worker.py"))
+            # The fake runtime writes only the launcher's CPU pool. Missing rank records are expected only
+            # when no observer is staged; otherwise their absence must block readiness.
+            assert bool(list(raw.parent.parent.rglob("fpm_memory_worker.py"))) is not unaudited
             cell = json.loads((raw.parent.parent / "cell.json").read_text())
             _write(raw / "benchmark.json", _native(cell["workload_kind"]))
             with monkeypatch.context() as patch:
@@ -652,7 +652,7 @@ def test_slurm_readiness_without_rank_observers_reports_missing_cpu_records(
         "CPU affinity: worker CPU observations missing for ranks [(0, 0, 0)]",
     ]
     pair = root / "systems/data/h200_sxm/vllm" / version / "fpm_forward_perf.parquet"
-    if launcher_cpus == 16:
+    if launcher_cpus == 16 and unaudited:
         assert smoke_status == 0 and report["ready_for_full_collection"] and report["blockers"] == []
         for item in cells:
             assert item["status"] == "ready" and item["blockers"] == []
@@ -665,12 +665,58 @@ def test_slurm_readiness_without_rank_observers_reports_missing_cpu_records(
         assert smoke_status == 1 and not report["ready_for_full_collection"]
         for item in cells:
             assert item["status"] == "blocked"
-            assert item["execution"]["cpu_affinity"]["status"] == "failed"
-            assert any("CPU affinity" in blocker and "requested" in blocker for blocker in item["blockers"])
+            if launcher_cpus == 8:
+                assert item["execution"]["cpu_affinity"]["status"] == "failed"
+                assert any("CPU affinity" in blocker and "requested" in blocker for blocker in item["blockers"])
+            if not unaudited:
+                assert all(message in item["blockers"] for message in missing)
+                assert not item.get("warnings")
         capsys.readouterr()
         assert cli.main(command) != 0
         assert "full collection requires usable prefill and decode readiness" in capsys.readouterr().err
         assert not pair.exists()
+
+
+def test_audited_execution_identity_cannot_opt_out_of_cpu_evidence(tmp_path):
+    """A validated GLM plan can install neither observer on an audited runtime."""
+    from collector.fpm_forward.runner import _observe_runtime_execution, _observe_runtime_memory
+
+    from aisim.support.collection_readiness import _missing_cpu_records_are_optional
+
+    from .collector.test_fpm_runtime_memory import _glm_plan
+
+    plan = _glm_plan(
+        tmp_path,
+        observed="0.33.0",
+        executor="slurm",
+        slurm_container_image="synthetic",
+        slurm_cpus_per_task=16,
+        slurm_cpu_bind="cores",
+    )
+    assert plan.runtime_instrumentation is None
+    for cell in plan.cells:
+        assert cell.execution_identity[0]
+        assert not _observe_runtime_memory(plan, cell)
+        assert not _observe_runtime_execution(plan, cell)
+    assert not _missing_cpu_records_are_optional(plan)
+
+
+@pytest.mark.parametrize(
+    "backend,version,instrumented",
+    [("sglang", "0.34.0", False), ("vllm", None, False), ("vllm", "0.34.0", True)],
+)
+def test_cpu_evidence_waiver_rejects_other_runtime_contracts(backend, version, instrumented):
+    from types import SimpleNamespace
+
+    from aisim.support.collection_readiness import _missing_cpu_records_are_optional
+
+    # Only the runtime contract is needed by this gate; a non-vLLM request is already rejected by onboarding.
+    plan = SimpleNamespace(
+        backend=backend,
+        runtime_backend_version=version,
+        runtime_instrumentation=object() if instrumented else None,
+    )
+    assert not _missing_cpu_records_are_optional(plan)
 
 
 @pytest.mark.parametrize(
