@@ -273,6 +273,36 @@ beside it. The expected generated SHA256 is
 These notices also apply to generated source copies; materialization alone does
 not qualify a runtime or captured labels.
 
+## TensorRT-LLM DeepSeek-V4.1 transfer check and serving settings
+
+The paths in this entry are relative to the repository root. The loop over the
+decode ranks' transfer summaries in
+`scripts/fpm_self_service/trtllm_pilot/check_handoff.py` is adapted and
+modified from `_deepseek_v41_handoff` in
+`tests/integration/defs/disaggregated/test_disaggregated.py` of NVIDIA
+TensorRT-LLM at tag `v1.4.0rc2`, commit
+`b96ba434e8a05e2ab52d2082bd8d70b1d844739b`:
+https://github.com/NVIDIA/TensorRT-LLM/blob/b96ba434e8a05e2ab52d2082bd8d70b1d844739b/tests/integration/defs/disaggregated/test_disaggregated.py#L3066-L3123
+
+The engine settings in
+`docs/perf-model/fpm-self-service/native-trtllm-setup.md`,
+`benchmarks/evidence/fpm_trtllm_agentx_bc_20261126/engine/aggregated.yaml` and
+`benchmarks/evidence/fpm_trtllm_agentx_bc_20261126/engine/pd.yaml` are adapted
+and modified from `model_kwargs` in
+`tests/integration/defs/deepseek_v41_serving.py` at the same commit:
+https://github.com/NVIDIA/TensorRT-LLM/blob/b96ba434e8a05e2ab52d2082bd8d70b1d844739b/tests/integration/defs/deepseek_v41_serving.py#L42-L75
+
+Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+Licensed under Apache-2.0; the full license is reproduced in `LICENSE`.
+Upstream license: https://github.com/NVIDIA/TensorRT-LLM/blob/b96ba434e8a05e2ab52d2082bd8d70b1d844739b/LICENSE
+The check keeps the upstream rank parsing and positive-size test. It adds the
+receipts of every request, file hashes and the link to the Dynamo request ID.
+The settings raise the context, batch and prefill limits, list more CUDA Graph
+batch sizes, turn prefix reuse on, set serial scheduling and per-iteration
+statistics, and leave out the fixture's MoE, sparse-attention and KV dtype
+settings. The two evidence files are kept byte for byte as the workers loaded
+them, so their source is recorded here and in the adjacent `README.md`.
+
 ## AIPerf AgentX snapshot oracle
 
 The reference sampling vectors and recycling contract in repository-root
