@@ -441,7 +441,7 @@ def _benchmark_mhc_kernel(
     its rows priced a verify forward's mHC 19-40 % below serving's nsys mHC time on
     B200 TP1/TP2 and B300 TP4 (the one-call rows: 8-22 % above on B200, 13 % below on
     B300 TP4), and it was reverted (benchmarks/evidence/qwen38-mhc-graph-calls/). The
-    Qwen3.8 rows now time chained calls (_time_chained_calls). Retire for DeepSeek-V4
+    Qwen3.8 rows now time chained calls (time_chained_calls). Retire for DeepSeek-V4
     the same way once a serving comparison exists for its mHC.
     """
 
@@ -465,15 +465,18 @@ def _benchmark_mhc_kernel(
     return bench_result
 
 
-# Chained calls captured per CUDA graph for the Qwen3.8 rows (_time_chained_calls).
+# Chained calls captured per CUDA graph for the Qwen3.8 rows (time_chained_calls).
 _CHAIN_CALLS = 32
 # Graph replays per row at most when power sampling stretches the timed loop
 # (helper.benchmark_with_power caps its runs the same way).
 _MAX_CHAIN_REPLAYS = 3000
 
 
-def _time_chained_calls(*, device: str, step, num_warmup: int, num_iterations: int) -> dict:
+def time_chained_calls(*, device: str, step, num_warmup: int, num_iterations: int) -> dict:
     """Median per-call time of ``_CHAIN_CALLS`` chained calls captured in one CUDA graph.
+
+    Shared by the Qwen3.8 mHC rows here and the GDN gated RMSNorm rows
+    (collect_qwen38_module._run_gdn_gated_norm_point).
 
     ``step()`` runs one call on the output of the call before it (it keeps that output
     as its state), so the graph holds the residual chain serving runs: call i reads
@@ -752,7 +755,7 @@ def run_mhc_module(
 #
 # A row times one call site (num_sites=1) as the median per-call time of
 # _CHAIN_CALLS calls chained in one CUDA graph, each on the previous call's output
-# (_qwen4exp_chain, _time_chained_calls). GatedResidual has no Sinkhorn iterations
+# (_qwen4exp_chain, time_chained_calls). GatedResidual has no Sinkhorn iterations
 # (sinkhorn_iters=0). Rows use the table's existing columns, keyed by architecture.
 QWEN4EXP_SGLANG_OPS = ("mix", "combine", "mix_prenormed", "combine_and_normalize")
 
@@ -949,7 +952,7 @@ def _run_qwen4exp_hc_module(
                 kernel_source = _qwen4exp_kernel_source(attn, op, num_tokens, hyper_input, block_output, ffn.hc_norm)
 
             def timed(chain_op: str) -> dict:
-                return _time_chained_calls(
+                return time_chained_calls(
                     device=device,
                     step=_qwen4exp_chain(attn, ffn, chain_op, hyper_input, block_output),
                     num_warmup=num_warmup,

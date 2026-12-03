@@ -2201,7 +2201,7 @@ def _sglang_mhc_rows(case: MhcCase, sm_version: int | None, runner: str | None) 
 
 # --- Qwen3.8-Flash-Next modules: qwen38_module (SGLang) -----------------------------
 
-_QWEN38_COMPONENTS = ("qsa", "qsa_indexer", "ple", "ple_gather")
+_QWEN38_COMPONENTS = ("qsa", "qsa_indexer", "ple", "ple_gather", "gdn_gated_norm")
 # A field a component does not have (the PLE rows' attention dtypes, the QSA rows' table dtype).
 _QWEN38_NONE = "none"
 
@@ -2209,15 +2209,16 @@ _QWEN38_NONE = "none"
 class Qwen38ModuleCase(NamedTuple):
     """One timed point of a Qwen3.8-Flash-Next module (one qwen38_module_perf row).
 
-    ``component`` is qsa, qsa_indexer, ple or ple_gather; ``role`` target. QSA context:
+    ``component`` is qsa, qsa_indexer, ple, ple_gather or gdn_gated_norm; ``role``
+    target. QSA context:
     each of ``batch_size`` requests extends ``x`` new tokens over ``prefix`` cached ones;
     QSA generation: one decode token per request at absolute KV length ``x`` (prefix 0);
     QSA verify (MTP target verify): each request verifies ``x - prefix`` draft tokens
     over ``prefix`` cached ones, so its last query token attends ``x`` KV entries.
     QSA indexer (generation): the indexer's score kernel on ``batch_size`` query rows,
     4 per request, one request at absolute KV length ``x`` and the others at ``prefix``.
-    PLE rows are token-major: context is one request of ``x`` tokens (batch 1,
-    prefix 0), generation is ``batch_size`` decode tokens (x 1, prefix 0).
+    PLE and GDN gated RMSNorm rows are token-major: context is one request of ``x``
+    tokens (batch 1, prefix 0), generation is ``batch_size`` query tokens (x 1, prefix 0).
     """
 
     component: str
@@ -2356,14 +2357,16 @@ def _expand_qwen38_module() -> list[Qwen38ModuleCase]:
     dtypes, without the decode KV-token budget.
     ``qsa_indexer`` runs every TP shard on each declared indexer dtype, as ``ple`` does:
     the indexer is replicated across attention TP (a ReplicatedLinear with unsharded
-    heads, layers/attention/qsa/qsa_indexer.py:81-87), so its score kernel's inputs are
+    heads, layers/attention/qsa/qsa_indexer.py:82-88), so its score kernel's inputs are
     the same on every rank and the TP size labels the row with the rank it times, as the
     QSA op's key reads it. Its declared KV-cache dtype is serving's and only labels the
     row: the kernel reads only the compressed index keys.
     ``ple`` runs every TP shard:
     the rank's PLE compute is replicated across attention TP, so each row times the
     same module, and the vocabulary-shard all-reduce stays out of the local-compute
-    scope. ``ple_gather`` runs TP 1 only: a TP>1 rank gathers from a vocabulary
+    scope. ``gdn_gated_norm`` runs every TP shard: the rank normalizes its own value
+    heads (linear_num_value_heads / TP). ``ple_gather`` runs TP 1 only: a TP>1 rank
+    gathers from a vocabulary
     shard that a single-GPU collector cannot build without fabricating its range
     (collector/sglang/collect_qwen38_module.py).
     """
@@ -2433,6 +2436,25 @@ def _expand_qwen38_module() -> list[Qwen38ModuleCase]:
                             )
                             for point in points
                         ]
+        for phase, points in (
+            ("context", [(1, 0, int(tokens)) for tokens in sweep["gdn_gated_norm_context_tokens"]]),
+            ("generation", [(int(tokens), 0, 1) for tokens in sweep["gdn_gated_norm_generation_tokens"]]),
+        ):
+            for tp in shards:
+                cases += [
+                    Qwen38ModuleCase(
+                        "gdn_gated_norm",
+                        phase,
+                        "target",
+                        tp,
+                        _QWEN38_NONE,
+                        _QWEN38_NONE,
+                        _QWEN38_NONE,
+                        *point,
+                        model_path,
+                    )
+                    for point in points
+                ]
     return cases
 
 

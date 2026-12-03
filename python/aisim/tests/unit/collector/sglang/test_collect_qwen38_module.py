@@ -1319,3 +1319,183 @@ def test_an_indexer_point_whose_call_runs_no_tilelang_kernel_fails_before_timing
     with pytest.raises(RuntimeError, match="ran no TileLang decode MQA kernel"):
         mod._run_qsa_indexer_point(CONFIG, 40, 2048, 8192, device="cuda:0")
     assert not [entry for entry in log if entry[0] in ("benchmark", "profile")]
+
+
+# --- GDN gated RMSNorm (component gdn_gated_norm) ---------------------------------
+
+GDN_CONFIG = {
+    **CONFIG,
+    "linear_num_key_heads": 4,
+    "linear_num_value_heads": 12,
+    "linear_key_head_dim": 8,
+    "linear_value_head_dim": 16,
+    "rms_norm_eps": 1e-6,
+    "output_gate_type": "sigmoid",
+}
+
+
+class _FakeTensor:
+    def __init__(self, name, shape, strides=None):
+        self.name, self.shape = name, tuple(shape)
+        self.strides = strides
+
+
+def _gated_norm_fakes(monkeypatch, mod):
+    """SGLang's RMSNormGated and prefill projection views, and the shared chained timer,
+    as recording fakes; returns the log they write."""
+    log = {"randn": [], "calls": [], "views": [], "timer": []}
+    count = iter(range(1, 1000))
+    mod.torch.bfloat16 = "bfloat16"
+    mod.torch.randn = lambda *shape, **kw: log["randn"].append((shape, kw)) or _FakeTensor(f"randn{next(count)}", shape)
+
+    class RMSNormGated:
+        def __init__(self, hidden_size, **kwargs):
+            log["init"] = (hidden_size, kwargs)
+            self.activation = kwargs.get("activation", "swish")
+
+        def __call__(self, x, z):
+            log["calls"].append((x.name, z))
+            return _FakeTensor(f"y{next(count)}", x.shape)
+
+    def views(mixed_qkvz, mixed_ba, heads_k, heads_v, head_k, head_v):
+        log["views"].append((mixed_qkvz.shape, mixed_ba.shape, heads_k, heads_v, head_k, head_v))
+        tokens, width = mixed_qkvz.shape
+        return None, _FakeTensor("z_view", (tokens, heads_v, head_v), (width, head_v, 1)), None, None
+
+    def timer(*, device, step, num_warmup, num_iterations):
+        log["timer"].append((device, num_warmup, num_iterations))
+        step()
+        step()
+        step.restart()
+        step()
+        return {"latency_ms": 0.0021, "power_stats": None, "used_cuda_graph": True}
+
+    gated = types.ModuleType("sglang.kernels.ops.attention.fla.layernorm_gated")
+    gated.RMSNorm = RMSNormGated
+    proj = types.ModuleType("sglang.kernels.ops.attention.triton_gdn_fused_proj")
+    proj.qwen3_5_gdn_prefill_projection_views = views
+    mhc = types.ModuleType("collector.sglang.collect_mhc_module")
+    mhc.time_chained_calls = timer
+    for name in ("sglang", "sglang.kernels", "sglang.kernels.ops", "sglang.kernels.ops.attention"):
+        monkeypatch.setitem(sys.modules, name, sys.modules.get(name) or types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, "sglang.kernels.ops.attention.fla", types.ModuleType("fla"))
+    monkeypatch.setitem(sys.modules, gated.__name__, gated)
+    monkeypatch.setitem(sys.modules, proj.__name__, proj)
+    monkeypatch.setitem(sys.modules, mhc.__name__, mhc)
+    return log
+
+
+@pytest.mark.parametrize(("tp_size", "heads_v", "heads_k"), [(1, 12, 4), (4, 3, 1)])
+def test_a_generation_gated_norm_row_chains_the_norm_on_a_contiguous_gate(monkeypatch, tp_size, heads_v, heads_k):
+    mod = _import_module(monkeypatch)
+    log = _gated_norm_fakes(monkeypatch, mod)
+    latency, power, source, used_graph = mod._run_gdn_gated_norm_point(
+        GDN_CONFIG, "generation", 8, tp_size, device="cuda:0"
+    )
+    # SGLang's construction (qwen3_5.py:507-518): one group of head_v_dim, norm before
+    # the sigmoid gate, in BF16 on the device.
+    assert log["init"] == (
+        16,
+        {
+            "eps": 1e-6,
+            "group_size": None,
+            "norm_before_gate": True,
+            "device": "cuda:0",
+            "dtype": "bfloat16",
+            "activation": "sigmoid",
+        },
+    )
+    # The rank's value heads are the rows: 8 tokens x heads_v, and a contiguous gate.
+    assert [shape for shape, _kw in log["randn"]] == [(8 * heads_v, 16), (8 * heads_v, 16)]
+    gate = log["calls"][0][1]
+    assert gate.name == "randn2" and gate.shape == (8 * heads_v, 16) and not log["views"]
+    # Each call reads the previous call's output; a restart reads the first input again.
+    assert [x for x, _z in log["calls"]] == ["randn1", "y3", "randn1"]
+    assert {z.name for _x, z in log["calls"]} == {"randn2"}
+    assert log["timer"] == [("cuda:0", 5, 20)]
+    assert (latency, power, used_graph) == (0.0021, None, True)
+    assert source == "sglang.layernorm_gated._layer_norm_fwd_1pass[z=contiguous,activation=sigmoid]"
+
+
+def test_a_context_gated_norm_row_reads_serving_strided_prefill_gate(monkeypatch):
+    mod = _import_module(monkeypatch)
+    log = _gated_norm_fakes(monkeypatch, mod)
+    *_timing, source, _used = mod._run_gdn_gated_norm_point(GDN_CONFIG, "context", 64, 2, device="cuda:0")
+    # TP 2: 2 key heads, 6 value heads; the projection is [q | k | v | z] and [b | a].
+    qkv_dim = 2 * 8 * 2 + 6 * 16
+    assert log["views"] == [((64, qkv_dim + 6 * 16), (64, 12), 2, 6, 8, 16)]
+    gate = log["calls"][0][1]
+    assert gate.name == "z_view" and gate.shape == (64, 6, 16) and gate.strides == (qkv_dim + 6 * 16, 16, 1)
+    assert source == "sglang.layernorm_gated._layer_norm_fwd_1pass[z=strided,activation=sigmoid]"
+
+
+def test_gated_norm_heads_must_shard_over_attention_tp(monkeypatch):
+    mod = _import_module(monkeypatch)
+    _gated_norm_fakes(monkeypatch, mod)
+    with pytest.raises(ValueError, match="do not shard over attention TP 8"):
+        mod._run_gdn_gated_norm_point(GDN_CONFIG, "generation", 8, 8, device="cuda:0")
+
+
+@pytest.mark.parametrize(
+    ("phase", "points", "match"),
+    [
+        ("context", [[2, 0, 64]], r"context points are \[1, 0, tokens\]"),
+        ("generation", [[8, 0, 2]], r"generation points are \[tokens, 0, 1\]"),
+        ("verify", [[8, 4, 8]], "context or generation rows"),
+    ],
+)
+def test_gated_norm_points_are_token_major(monkeypatch, phase, points, match):
+    mod = _import_module(monkeypatch)
+    with pytest.raises(ValueError, match=match):
+        mod._check_points("gdn_gated_norm", phase, points)
+
+
+def test_a_gated_norm_row_builds_no_module_and_logs_the_gdn_value_geometry(monkeypatch):
+    mod, timed = _runner(monkeypatch)
+    monkeypatch.setattr(mod, "_checked_text_config", lambda _path: dict(GDN_CONFIG))
+    calls = []
+    monkeypatch.setattr(
+        mod,
+        "_run_gdn_gated_norm_point",
+        lambda _config, phase, tokens, tp, **_kw: calls.append((phase, tokens, tp)) or (0.002, None, "k", True),
+    )
+    mod.run_qwen38_module(
+        "gdn_gated_norm", "generation", "target", 2, "none", "none", "none", FP8, [[1, 0, 1], [36, 0, 1]], 0
+    )
+    mod.run_qwen38_module("gdn_gated_norm", "context", "target", 1, "none", "none", "none", FP8, [[1, 0, 2048]], 0)
+    assert calls == [("generation", 1, 2), ("generation", 36, 2), ("context", 2048, 1)]
+    assert "load" not in timed
+    assert [(row["phase"], row["tp_size"], row["batch_size"], row["x"]) for row in timed["rows"]] == [
+        ("generation", 2, 1, 1),
+        ("generation", 2, 36, 1),
+        ("context", 1, 1, 2048),
+    ]
+
+    logged = []
+    monkeypatch.setattr(mod, "get_version", lambda _pkg: "0.5.23")
+    monkeypatch.setattr(mod, "log_perf", lambda **kwargs: logged.append(kwargs) or True)
+    timed["log_row"](
+        perf_filename="/tmp/qwen38_module_perf.txt",
+        model_path=FP8,
+        config=GDN_CONFIG,
+        component="gdn_gated_norm",
+        phase="generation",
+        role="target",
+        tp_size=2,
+        kv_cache_dtype="none",
+        indexer_dtype="none",
+        ple_table_dtype="none",
+        batch_size=36,
+        prefix=0,
+        x=1,
+        used_cuda_graph=True,
+        latency_ms=0.0021,
+        kernel_source="k",
+        device_name="GPU",
+        power_stats=None,
+    )
+    ((row,),) = [call["item_list"] for call in logged]
+    # The GDN value heads (global) and their head dim; no attention or indexer geometry.
+    assert [row[key] for key in ("num_heads", "num_kv_heads", "head_dim")] == [12, 0, 16]
+    assert [row[key] for key in ROW_COLUMNS[10:14]] == [0, 0, 0, 0]
+    assert (row["batch_size"], row["x"], row["seq_len"], row["latency"]) == (36, 1, 1, "0.0021")

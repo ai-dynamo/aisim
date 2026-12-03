@@ -284,7 +284,7 @@ def test_chained_calls_are_captured_once_and_timed_by_their_median_replay(monkey
         log.append("call")
 
     step.restart = lambda: log.append("restart")
-    result = module._time_chained_calls(device="cuda:0", step=step, num_warmup=1, num_iterations=3)
+    result = module.time_chained_calls(device="cuda:0", step=step, num_warmup=1, num_iterations=3)
 
     calls = module._CHAIN_CALLS
     assert calls >= 16
@@ -311,7 +311,7 @@ def test_mix_prenormed_row_is_the_mix_chain_minus_the_hc_norm_chain(monkeypatch,
     timings = {"mix": mix_ms, "hc_norm": norm_ms}
     monkeypatch.setattr(
         module,
-        "_time_chained_calls",
+        "time_chained_calls",
         lambda *, step, **_kw: {"latency_ms": timings[step], "power_stats": "p", "used_cuda_graph": True},
     )
     rows = []

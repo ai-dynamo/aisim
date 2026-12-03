@@ -765,3 +765,37 @@ def test_sglang_gdn_prefill_adds_explicit_flashinfer_where_the_default_is_triton
     context = [case for case in _qwen38_gdn(op_plan.cases) if case.phase == "context" and case.mamba_ssm_dtype == dtype]
     assert context
     assert {by_case[case] for case in context} == {dispatches}
+
+
+GATED_NORM_GENERATION = (1, 2, 3, 4, 6, 8, 9, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 56, 64, 80)
+GATED_NORM_GENERATION += (96, 128, 160, 192, 256, 320, 384, 448, 512)
+GATED_NORM_CONTEXT = (16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384)
+
+
+@pytest.mark.parametrize("sm", [90, 100, 103])
+def test_gdn_gated_norm_cases_are_token_major_at_every_tp_shard(sm):
+    """The GDN gated RMSNorm runs on the rank's value heads, so every TP shard is a key;
+    a generation row is query tokens up to 512, a context row one prefill up to 16384."""
+    cases = [case for case in _module_cases(sm) if case.component == "gdn_gated_norm"]
+    assert {(case.role, case.kv_cache_dtype, case.indexer_dtype, case.ple_table_dtype) for case in cases} == {
+        ("target", "none", "none", "none")
+    }
+    points: dict[tuple, list] = {}
+    for case in cases:
+        points.setdefault((case.phase, case.tp_size), []).append((case.batch_size, case.prefix, case.x))
+    assert set(points) == {(phase, tp) for phase in ("context", "generation") for tp in (1, 2, 4)}
+    for (phase, _tp), shape in points.items():
+        expected = (
+            [(1, 0, tokens) for tokens in GATED_NORM_CONTEXT]
+            if phase == "context"
+            else [(tokens, 0, 1) for tokens in GATED_NORM_GENERATION]
+        )
+        assert sorted(shape) == sorted(expected)
+
+
+def test_sglang_times_each_gated_norm_shard_and_phase_in_one_row():
+    rows = [row for row in plan("qwen38_module", "sglang", 100).rows if row[0] == "gdn_gated_norm"]
+    assert sorted((row[1], row[3]) for row in rows) == sorted(
+        (phase, tp) for phase in ("context", "generation") for tp in (1, 2, 4)
+    )
+    assert all(row[4:7] == ["none", "none", "none"] for row in rows)

@@ -151,6 +151,13 @@ common_case_values:
       - [2048, 131072]
       - [2048, 196608]
       - [2048, 262144]
+    # GDN gated RMSNorm (component gdn_gated_norm): SGLang's RMSNormGated on the GDN
+    # output and its gate, once per GDN layer (collector/sglang/collect_qwen38_module.py
+    # _run_gdn_gated_norm_point), token-major like PLE: a generation row is batch_size
+    # query tokens of a decode, verify or draft forward (verify widths are multiples
+    # of nextn + 1), a context row one prefill of x tokens.
+    gdn_gated_norm_generation_tokens: [1, 2, 3, 4, 6, 8, 9, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 56, 64, 80, 96, 128, 160, 192, 256, 320, 384, 448, 512]
+    gdn_gated_norm_context_tokens: [16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384]
     # PLE is priced token-major: a context row is one request of x new tokens,
     # a generation row is batch_size decode tokens.
     ple_context_tokens: [16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384]

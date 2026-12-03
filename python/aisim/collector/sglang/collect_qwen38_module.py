@@ -58,11 +58,17 @@ Components and measurement boundaries:
     ple_offload_embedding on for CUDA BF16 models, arg_groups/model_overrides/
     qwen4_exp.py:42-48). These rows are evidence for the overlap the consumer
     assumes, not a stage of the layer's critical path.
+  * ``gdn_gated_norm``: the GDN layer's gated RMSNorm on its attention output and
+    gate, SGLang's RMSNormGated (``_layer_norm_fwd_1pass``) built as
+    Qwen3_5GatedDeltaNet builds it, once per GDN layer, on the rank's value heads
+    (_run_gdn_gated_norm_point). No module is built. Token-major like PLE; the
+    kernel source names the gate layout (strided in prefill, contiguous elsewhere).
 
 Rows carry measurement_scope=local_compute: one rank's work, no collective, and
 ``seq_len``, the query tokens per request (gdn_perf and kda_perf carry the verify
 draft width in the same column): x for context rows, 1 for generation rows, q_len for
-verify rows, 4 for qsa_indexer rows. A table written before the column reads x
+verify rows, 4 for qsa_indexer rows (gdn_gated_norm rows: x for context, 1 for
+generation, as PLE). A table written before the column reads x
 (context) and 1 (generation).
 
 Verify rows also carry two sub-times of the timed call, in milliseconds per call like
@@ -1763,6 +1769,96 @@ def _run_ple_point(model_runner, ple, config, component, phase, batch_size, x, t
 # ═══════════════════════════════════════════════════════════════════════
 
 
+# ═══════════════════════════════════════════════════════════════════════
+# GDN gated RMSNorm points (component gdn_gated_norm)
+# ═══════════════════════════════════════════════════════════════════════
+
+
+def _gdn_rank_heads(config: dict, tp_size: int) -> tuple[int, int]:
+    """The (key, value) GDN heads one attention-TP rank holds: Qwen3_5GatedDeltaNet shards
+    both over the linear-attention TP group (models/qwen3_5.py:1028-1032, triton.cdiv on CUDA)."""
+    num_k, num_v = int(config["linear_num_key_heads"]), int(config["linear_num_value_heads"])
+    if num_k % tp_size or num_v % tp_size:
+        raise ValueError(f"GDN heads (key {num_k}, value {num_v}) do not shard over attention TP {tp_size}")
+    return num_k // tp_size, num_v // tp_size
+
+
+def _run_gdn_gated_norm_point(config: dict, phase: str, tokens: int, tp_size: int, *, device: str):
+    """Time the GDN layer's gated RMSNorm at ``tokens`` tokens on one TP rank.
+
+    Serving runs ``self.norm(core_attn_out, z)`` once per GDN layer
+    (models/qwen3_5.py:1105-1112), on the rank's value heads as rows: the attention
+    output [tokens * value heads, head dim] and its output gate z. ``self.norm`` is
+    layernorm_gated.RMSNorm(head_v_dim, eps=rms_norm_eps, group_size=None,
+    norm_before_gate=True, activation=output_gate_type) in the model dtype
+    (qwen3_5.py:507-518), which runs ``_layer_norm_fwd_1pass_kernel``. The gate's
+    layout follows serving's forward mode: a prefill (extend without speculation, on
+    CUDA, with this model's 3 value heads per key head among _GDN_FUSED_QKVZBA_RATIOS)
+    reads z as a strided view of the qkvz projection
+    (qwen3_5_gdn_prefill_projection_views, qwen3_5.py:1034-1052); decode, MTP verify
+    and draft runs read a contiguous z (the fused projection and Conv1D path or the
+    contiguous unpack). The FP8-output variant (``_fp8_tuple_input``, qwen3_5.py:316-331,
+    used at :1097-1104) is never taken on CUDA: it needs ROCm's aiter and a Quark W8A8
+    per-token scheme on out_proj.
+
+    The row is time_chained_calls' median per-call time of the norm chained on its own
+    output (call i normalizes call i-1's output under the same gate). Deviation (every
+    row, every SM): serving's input comes from the GDN kernel and its gate from the
+    projection, after the recurrent kernel's own traffic; here both stay in L2 across
+    the chain, so the rows likely read low, like the chained mHC rows (the deviation
+    note at collect_mhc_module.time_chained_calls). Context rows are captured calls
+    too: on CUDA serving runs prefill in its breakable CUDA graph by default
+    (model_executor/cuda_graph_config.py default_prefill_backend), where only the
+    linear attention itself runs eagerly (radix_linear_attention.py @eager_on_graph)
+    and the norm is captured with the segment after it; a prefill larger than the
+    captured sizes runs it eagerly. Retire by timing the norm inside a GDN layer's own
+    graph.
+    """
+    from collector.sglang.collect_mhc_module import time_chained_calls
+    from sglang.kernels.ops.attention.fla.layernorm_gated import RMSNorm as RMSNormGated
+    from sglang.kernels.ops.attention.triton_gdn_fused_proj import qwen3_5_gdn_prefill_projection_views
+
+    if phase not in ("context", "generation"):
+        raise ValueError(f"GDN gated RMSNorm rows are context or generation rows, not {phase!r}")
+    heads_k, heads_v = _gdn_rank_heads(config, tp_size)
+    head_k, head_v = int(config["linear_key_head_dim"]), int(config["linear_value_head_dim"])
+    gate = config.get("output_gate_type")
+    norm = RMSNormGated(
+        head_v,
+        eps=float(config["rms_norm_eps"]),
+        group_size=None,
+        norm_before_gate=True,
+        device=device,
+        dtype=torch.bfloat16,
+        **({"activation": gate} if gate is not None else {}),
+    )
+    rows = tokens * heads_v
+    first = torch.randn(rows, head_v, dtype=torch.bfloat16, device=device)
+    if phase == "context":
+        # The prefill projection [q | k | v | z] and [b | a] as serving splits them.
+        qkv_dim = heads_k * head_k * 2 + heads_v * head_v
+        mixed_qkvz = torch.randn(tokens, qkv_dim + heads_v * head_v, dtype=torch.bfloat16, device=device)
+        mixed_ba = torch.randn(tokens, 2 * heads_v, dtype=torch.bfloat16, device=device)
+        _qkv, z, _b, _a = qwen3_5_gdn_prefill_projection_views(mixed_qkvz, mixed_ba, heads_k, heads_v, head_k, head_v)
+        layout = "strided"
+    else:
+        z = torch.randn(rows, head_v, dtype=torch.bfloat16, device=device)
+        layout = "contiguous"
+    state = {"x": first}
+
+    def step():
+        state["x"] = norm(state["x"], z)
+        return state["x"]
+
+    def restart():
+        state["x"] = first
+
+    step.restart = restart
+    result = time_chained_calls(device=device, step=step, num_warmup=5, num_iterations=20)
+    source = f"sglang.layernorm_gated._layer_norm_fwd_1pass[z={layout},activation={norm.activation}]"
+    return float(result["latency_ms"]), result["power_stats"], source, bool(result["used_cuda_graph"])
+
+
 def _query_tokens_per_request(phase: str, prefix: int, x: int) -> int:
     """A row's ``seq_len``: query tokens per request, the column gdn_perf and kda_perf
     verify rows carry their draft width in. Context rows extend x new tokens, generation
@@ -1832,6 +1928,7 @@ def _log_row(
 ):
     qsa = component == "qsa"
     indexer = component in ("qsa", "qsa_indexer")
+    gated_norm = component == "gdn_gated_norm"
     measured = _latency_columns(component, phase, latency_ms, sub_times)
     query_rows = (
         QSA_INDEXER_ROWS_PER_REQUEST if component == "qsa_indexer" else _query_tokens_per_request(phase, prefix, x)
@@ -1846,10 +1943,19 @@ def _log_row(
                 "role": role,
                 "tp_size": tp_size,
                 "hidden_size": int(config["hidden_size"]),
-                # Global (unsharded) head counts; the rank holds num_heads / tp_size.
-                "num_heads": int(config["num_attention_heads"]) if qsa else 0,
+                # Global (unsharded) head counts; the rank holds num_heads / tp_size. A GDN
+                # gated RMSNorm row carries the GDN value heads and their head dim.
+                "num_heads": (
+                    int(config["num_attention_heads"])
+                    if qsa
+                    else int(config["linear_num_value_heads"])
+                    if gated_norm
+                    else 0
+                ),
                 "num_kv_heads": int(config["num_key_value_heads"]) if qsa else 0,
-                "head_dim": int(config["head_dim"]) if qsa else 0,
+                "head_dim": (
+                    int(config["head_dim"]) if qsa else int(config["linear_value_head_dim"]) if gated_norm else 0
+                ),
                 "indexer_n_heads": int(config["indexer_n_heads"]) if indexer else 0,
                 "indexer_head_dim": int(config["indexer_head_dim"]) if indexer else 0,
                 "indexer_budget": int(config["indexer_budget"]) if indexer else 0,
@@ -1894,6 +2000,9 @@ def _check_row_dtypes(component, kv_cache_dtype, indexer_dtype, ple_table_dtype)
     elif component in ("ple", "ple_gather"):
         if (kv_cache_dtype, indexer_dtype) != (_NONE, _NONE):
             raise ValueError("PLE rows carry no attention dtypes")
+    elif component == "gdn_gated_norm":
+        if (kv_cache_dtype, indexer_dtype, ple_table_dtype) != (_NONE, _NONE, _NONE):
+            raise ValueError("GDN gated RMSNorm rows carry no attention or PLE table dtypes")
     else:
         raise ValueError(f"unknown qwen38_module component {component!r}")
 
@@ -1901,7 +2010,15 @@ def _check_row_dtypes(component, kv_cache_dtype, indexer_dtype, ple_table_dtype)
 def _check_points(component: str, phase: str, shapes) -> None:
     """Points as op_plans._qwen38_qsa_points and _qwen38_indexer_points write them,
     [batch, prefix, x]; explicit points (main --points) are held to the same form."""
-    if component == "qsa_indexer":
+    if component == "gdn_gated_norm":
+        # Token-major like PLE: one prefill of x tokens, or batch_size query tokens.
+        if phase == "context" and any((b, p) != (1, 0) or x < 1 for (b, p, x) in shapes):
+            raise ValueError("GDN gated RMSNorm context points are [1, 0, tokens]")
+        if phase == "generation" and any(b < 1 or (p, x) != (0, 1) for (b, p, x) in shapes):
+            raise ValueError("GDN gated RMSNorm generation points are [tokens, 0, 1]")
+        if phase not in ("context", "generation"):
+            raise ValueError(f"GDN gated RMSNorm rows are context or generation rows, not {phase!r}")
+    elif component == "qsa_indexer":
         per_request = QSA_INDEXER_ROWS_PER_REQUEST
         if phase != "generation":
             raise ValueError(f"QSA indexer rows are generation rows, not {phase!r}")
@@ -1998,11 +2115,14 @@ def run_qwen38_module(
         max_running_requests = max(b for (b, _p, _x) in runnable)
     elif component == "qsa_indexer":
         # No module build: the kernel runs alone on synthetic inputs (_run_qsa_indexer_point).
-        # The indexer is replicated across attention TP (qsa_indexer.py:81-87), so every
+        # The indexer is replicated across attention TP (qsa_indexer.py:82-88), so every
         # rank runs these inputs; tp_size labels the row with the rank it times.
         context = int(config["max_position_embeddings"])
         if any(long > context for (_rows, _short, long) in shapes):
             raise ValueError(f"QSA indexer points need L_long <= the model's context length {context}")
+    elif component == "gdn_gated_norm":
+        # No module build: the norm runs alone on synthetic inputs (_run_gdn_gated_norm_point).
+        _gdn_rank_heads(config, tp_size)
     else:
         layer_id, overrides = _ple_overrides(config, component)
         if component == "ple_gather":
@@ -2034,6 +2154,8 @@ def run_qwen38_module(
         if component == "qsa_indexer":
             free_bytes = int(torch.cuda.mem_get_info(device)[0])
             refuse(shapes, refused, lambda s: _qsa_indexer_refusal(config, s, free_bytes))
+        elif component == "gdn_gated_norm":
+            pass
         else:
             model_runner = load_model_runner(
                 model_path,
@@ -2060,7 +2182,7 @@ def run_qwen38_module(
                     return over_kv_pool(request, page, capacity, counted_as_prefill)
 
                 refuse(shapes, refused, over_pool)
-        elif component != "qsa_indexer":
+        elif component not in ("qsa_indexer", "gdn_gated_norm"):
             if layer.ple is None:
                 raise RuntimeError(f"layer {layer_id} built no PLE")
             table_dtype = layer.ple.ple_embedding.ngram_embedding.weight.dtype
@@ -2092,6 +2214,10 @@ def run_qwen38_module(
                     )
                 elif component == "qsa_indexer":
                     latency, power, source, used_graph = _run_qsa_indexer_point(config, b, p, x, device=device)
+                elif component == "gdn_gated_norm":
+                    latency, power, source, used_graph = _run_gdn_gated_norm_point(
+                        config, phase, b if phase == "generation" else x, tp_size, device=device
+                    )
                 else:
                     latency, power, source, used_graph = _run_ple_point(
                         model_runner, layer.ple, config, component, phase, b, x, tp_size, device=device
@@ -2443,7 +2569,9 @@ def _run_points(row, gpu_id: int, output_path: str | None) -> None:
 
 def main():
     parser = argparse.ArgumentParser(description="Qwen3.8-Flash-Next QSA/PLE module collector for SGLang")
-    parser.add_argument("--component", choices=["qsa", "qsa_indexer", "ple", "ple_gather"], required=True)
+    parser.add_argument(
+        "--component", choices=["qsa", "qsa_indexer", "ple", "ple_gather", "gdn_gated_norm"], required=True
+    )
     parser.add_argument("--phase", choices=["context", "generation", "verify"], required=True)
     parser.add_argument(
         "--model",
