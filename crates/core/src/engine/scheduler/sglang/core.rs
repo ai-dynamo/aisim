@@ -54,7 +54,7 @@ use crate::engine::{
     modeled_duration_ms,
 };
 
-use super::admission::{PrefillDelayer, min_free_slots_delays};
+use super::admission::PrefillDelayer;
 use super::config::SglangConfig;
 use super::decode::{
     DecodeResult, DecodeShape, cache_materialized_prefix, cache_prefix_through,
@@ -64,7 +64,9 @@ use super::decode::{
 use super::frontend::FrontendRuntime;
 use super::host_loop::{ForwardOutputs, HostLoop};
 use super::policy::apply_schedule_policy;
-use super::prefill::{PrefillFpmItem, get_new_batch_prefill};
+use super::prefill::{
+    PrefillFpmItem, free_request_slots, get_new_batch_prefill, min_free_slots_hold,
+};
 use super::recv_skipper::{LoopBatch, RecvSkipper};
 use super::request::{SglangRequest, WaitingQueue};
 use super::vision::VisionCache;
@@ -1641,19 +1643,19 @@ impl SglangCore {
             && (self.waiting.has_continuation()
                 || (!self.batch_is_full
                     && !self.waiting.is_empty()
-                    && occupied_request_slots.is_some_and(|occupied| {
-                        let slots = self
-                            .config
-                            .max_running_requests
-                            .saturating_sub(self.running.len() + occupied);
+                    && free_request_slots(
+                        &self.config,
+                        self.running.len(),
+                        occupied_request_slots,
+                    )
+                    .is_some_and(|slots| {
                         slots > 0
-                            && !self.config.min_free_slots.is_some_and(|min_free_slots| {
-                                min_free_slots_delays(
-                                    min_free_slots,
-                                    self.running.len() + self.finishing.len(),
-                                    slots,
-                                )
-                            })
+                            && !min_free_slots_hold(
+                                &self.config,
+                                self.running.len() + self.finishing.len(),
+                                slots,
+                                false,
+                            )
                     })));
         let continuation_chunk_cap = if may_admit {
             apply_schedule_policy(&mut self.waiting, &self.kv_manager, &self.config)
