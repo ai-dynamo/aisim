@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import errno
+import fcntl
 import hashlib
 import json
 import math
@@ -98,6 +99,7 @@ def run(
     phase="decode",
     setup_cost=0.0,
     setups=None,
+    closes=None,
     shutdown=True,
     extra=None,
     stamps=None,
@@ -145,6 +147,8 @@ def run(
                 value = 1000
             return dict.fromkeys(uuids, value)
 
+        if closes is not None:
+            read.close = lambda: closes.append(observer_steps())
         return read
 
     class Executor(FakeExecutor):
@@ -566,6 +570,77 @@ class OsProxy:
         return getattr(os, name)
 
 
+def assert_publication_unlocked(pod):
+    (path,) = pod.glob("trtllm-*/publish.lock")
+    with path.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_hook_retries_the_same_final_rank_record(tmp_path, monkeypatch, rank, caplog):
+    plan, cell, cell_dir = _trtllm_fixture(tmp_path)
+    pod, executors, payloads, setups, closes = cell_dir / "raw" / "pod-0", [], [], [], []
+
+    def replace(source, target):
+        if Path(target).name == f"rank-{rank}.json":
+            payloads.append(Path(source).read_bytes())
+            if len(payloads) < 3:
+                assert not Path(target).exists()
+                (point,) = collect(plan, cell, cell_dir).points
+                assert point.power_w is None
+                raise OSError(errno.ENOSPC, "injected final record failure")
+        return os.replace(source, target)
+
+    proxy = OsProxy()
+    proxy.replace = replace
+    monkeypatch.setattr(observer, "os", proxy)
+    result = run(pod, monkeypatch, count=14, shutdown=False, executors=executors, setups=setups, closes=closes)
+    assert len(payloads) == 3
+    assert len(set(payloads)) == 1
+    assert len(closes) == 1
+    assert [event for event, _ in setups] == ["setup", "read", "read"]
+    assert "injected final record failure" in caplog.text
+    assert result["power"]["status"] == "measured"
+    state = executors[rank]._aisim_trtllm_observer
+    assert (state.scope / f"rank-{rank}.json").read_bytes() == payloads[0]
+    for executor in executors:
+        assert executor.shutdown() == "shutdown complete"
+    assert len(closes) == 1
+    (point,) = collect(plan, cell, cell_dir).points
+    assert point.power_w == pytest.approx(POWER_W)
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_hook_bounds_persistent_final_record_failures(tmp_path, monkeypatch, rank, caplog):
+    plan, cell, cell_dir = _trtllm_fixture(tmp_path)
+    pod, executors, failures, setups, closes = cell_dir / "raw" / "pod-0", [], [], [], []
+
+    def replace(source, target):
+        if Path(target).name == f"rank-{rank}.json":
+            failures.append(Path(source).read_bytes())
+            raise OSError(errno.ENOSPC, "injected persistent final record failure")
+        return os.replace(source, target)
+
+    proxy = OsProxy()
+    proxy.replace = replace
+    monkeypatch.setattr(observer, "os", proxy)
+    result = run(pod, monkeypatch, count=18, executors=executors, setups=setups, closes=closes)
+    assert len(failures) == observer.PUBLICATION_ATTEMPTS
+    assert len(set(failures)) == 1
+    assert [event for event, _ in setups] == ["setup", "read", "read"]
+    assert len(closes) == 1
+    assert "injected persistent final record failure" in caplog.text
+    state = executors[rank]._aisim_trtllm_observer
+    assert state.finished
+    assert not state.published
+    assert not (state.scope / f"rank-{rank}.json").exists()
+    reason = "rank_boundary_mismatch" if rank else "window_below_minimum"
+    assert result["power"] == observer.unavailable(reason)
+    (point,) = collect(plan, cell, cell_dir).points
+    assert point.power_w is None
+    assert point.rank_wall_times[0][1] == pytest.approx(0.21)
+
+
 @pytest.mark.parametrize("fault", ["rank.json", "provenance.json", "publication.json", "current"])
 @pytest.mark.parametrize("order", ["leader_first", "peer_first"])
 def test_hook_retries_publication_before_the_generation_switch(tmp_path, monkeypatch, fault, order, caplog):
@@ -592,7 +667,7 @@ def test_hook_retries_publication_before_the_generation_switch(tmp_path, monkeyp
     assert result["power"]["status"] == "measured"
     (point,) = collect(plan, cell, cell_dir).points
     assert point.power_w == pytest.approx(POWER_W)
-    assert not list(pod.glob("trtllm-*/publish.lock"))
+    assert_publication_unlocked(pod)
 
 
 @pytest.mark.parametrize("order", ["leader_first", "peer_first"])
@@ -620,7 +695,7 @@ def test_hook_bounds_persistent_publication_failures(tmp_path, monkeypatch, orde
     (point,) = collect(plan, cell, cell_dir).points
     assert point.power_w is None
     assert point.rank_wall_times[0][1] == pytest.approx(0.21)
-    assert not list(pod.glob("trtllm-*/publish.lock"))
+    assert_publication_unlocked(pod)
 
 
 @pytest.mark.parametrize("fault", ["diagnostic", "cleanup"])
@@ -657,15 +732,16 @@ def test_hook_keeps_a_committed_generation_after_io_failure(tmp_path, monkeypatc
     assert bool(list(pod.glob("trtllm-*/published.json"))) == (fault != "diagnostic")
     (point,) = collect(plan, cell, cell_dir).points
     assert point.power_w == pytest.approx(POWER_W)
-    assert not list(pod.glob("trtllm-*/publish.lock"))
+    assert_publication_unlocked(pod)
 
 
-def test_peer_does_not_treat_publication_ownership_as_completion(tmp_path, monkeypatch):
+@pytest.mark.parametrize("cleanup_failure", [False, True])
+def test_peer_does_not_treat_publication_ownership_as_completion(tmp_path, monkeypatch, cleanup_failure):
     plan, cell, cell_dir = _trtllm_fixture(tmp_path)
     pod, executors = cell_dir / "raw" / "pod-0", []
     # Finish both windows while retaining only the Pass-1 checkpoint.
     with monkeypatch.context() as deferred:
-        deferred.setattr(observer.Observer, "publish", lambda self, **kwargs: None)
+        deferred.setattr(observer.Observer, "try_publish", lambda self, **kwargs: None)
         run(pod, monkeypatch, count=14, shutdown=False, executors=executors)
     leader, peer = executors
     failures = []
@@ -680,16 +756,33 @@ def test_peer_does_not_treat_publication_ownership_as_completion(tmp_path, monke
             raise OSError(errno.ENOSPC, "injected owner failure")
         return os.replace(source, target)
 
-    with monkeypatch.context() as fault:
-        proxy = OsProxy()
-        proxy.replace = replace
-        fault.setattr(observer, "os", proxy)
-        assert leader._handle_responses() == ["response"]
-    assert len(failures) == observer.PUBLICATION_ATTEMPTS
-    assert not leader._aisim_trtllm_observer.published
-    assert not list(pod.glob("trtllm-*/publish.lock"))
-    assert peer._handle_responses() == ["response"]
-    assert peer._aisim_trtllm_observer.published
+    unlink = Path.unlink
+
+    def fail_lock_cleanup(path, *args, **kwargs):
+        if path.name == "publish.lock":
+            raise OSError(errno.ENOSPC, "injected lock cleanup failure")
+        return unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as cleanup:
+        if cleanup_failure:
+            cleanup.setattr(Path, "unlink", fail_lock_cleanup)
+        with monkeypatch.context() as fault:
+            proxy = OsProxy()
+            proxy.replace = replace
+            fault.setattr(observer, "os", proxy)
+            assert leader._handle_responses() == ["response"]
+        assert len(failures) == observer.PUBLICATION_ATTEMPTS
+        assert not leader._aisim_trtllm_observer.published
+        if cleanup_failure:
+            # A failed deletion after staging errors leaves the file behind.
+            # Ownership must already have been released by closing its descriptor.
+            (lock,) = pod.glob("trtllm-*/publish.lock")
+            with pytest.raises(OSError, match="injected lock cleanup failure"):
+                lock.unlink()
+        assert_publication_unlocked(pod)
+        assert peer._handle_responses() == ["response"]
+        assert peer._aisim_trtllm_observer.published
+    assert_publication_unlocked(pod)
     (point,) = collect(plan, cell, cell_dir).points
     assert point.power_w == pytest.approx(POWER_W)
 
