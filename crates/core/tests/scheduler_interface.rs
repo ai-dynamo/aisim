@@ -39,6 +39,8 @@ struct Fifo {
     timing: Arc<dyn TimingModel>,
     /// Takes no step before this time, as if a transfer ended then.
     held_until_ms: Option<f64>,
+    /// The batch size its prefill totals claim; one request is the truth.
+    claimed_prefill_batch: usize,
 }
 
 fn fifo(
@@ -53,6 +55,7 @@ fn fifo(
         shared_timing,
         timing,
         held_until_ms: None,
+        claimed_prefill_batch: 1,
     }))
 }
 
@@ -110,7 +113,7 @@ impl Scheduler for Fifo {
             if request.emitted == 0 {
                 work.prefill = Some(PrefillWork::new(
                     PrefillTotals {
-                        batch_size: 1,
+                        batch_size: self.claimed_prefill_batch,
                         new_tokens: request.input_tokens,
                         prefix_tokens: 0,
                     },
@@ -459,6 +462,7 @@ fn a_replay_advances_to_the_deadline_a_scheduler_reports() {
             shared_timing: false,
             timing,
             held_until_ms: Some(30.0),
+            claimed_prefill_batch: 1,
         }))
     });
 
@@ -675,6 +679,41 @@ fn a_self_priced_pass_with_a_non_finite_end_is_an_error() {
         .unwrap();
 
     assert!(engine.execute_pass(0.0).is_err());
+}
+
+#[test]
+fn work_whose_totals_disagree_with_its_requests_is_an_error() {
+    let mut engine = EngineFactory::new(engine_config())
+        .unwrap()
+        .with_scheduler(|identity, timing| {
+            Ok(Box::new(Fifo {
+                dp_rank: identity.dp_rank,
+                queue: VecDeque::new(),
+                scheduled_at_ms: None,
+                shared_timing: true,
+                timing,
+                held_until_ms: None,
+                claimed_prefill_batch: 2,
+            }))
+        })
+        .build(EngineIdentity::new(0), NonZeroU32::MIN)
+        .unwrap();
+    let submit = Command::Submit(Request {
+        cache_salt: None,
+        request_id: Uuid::from_u128(1),
+        tokens: vec![1; 4],
+        max_output_tokens: 1,
+        output_token_ids: None,
+        session_id: None,
+        images: Vec::new(),
+        kv_hint: None,
+    });
+    engine
+        .apply_command_effects(SchedulerCommand::new(0, submit), 0.0)
+        .unwrap();
+
+    let error = engine.execute_pass(0.0).err().unwrap();
+    assert!(format!("{error:#}").contains("disagree"), "{error:#}");
 }
 
 #[rstest::rstest]

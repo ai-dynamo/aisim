@@ -434,6 +434,47 @@ pub(crate) enum EngineCore {
     Custom(Box<dyn Scheduler>),
 }
 
+/// Reject work from a supplied scheduler whose totals disagree with its
+/// per-request shapes. Providers price the totals and report the shapes, so
+/// a mismatch would be priced in one mode and rejected in another.
+fn ensure_consistent_work(work: &RankWork) -> anyhow::Result<()> {
+    if let Some(prefill) = &work.prefill {
+        let (new, prefix) = prefill
+            .requests
+            .iter()
+            .fold((0, 0), |(new, prefix), request| {
+                (new + request.0, prefix + request.1)
+            });
+        anyhow::ensure!(
+            (prefill.requests.len(), new, prefix)
+                == (
+                    prefill.totals.batch_size,
+                    prefill.totals.new_tokens,
+                    prefill.totals.prefix_tokens
+                ),
+            "prefill work totals {:?} disagree with its {} requests ({new} new and {prefix} \
+             prefix tokens)",
+            prefill.totals,
+            prefill.requests.len()
+        );
+    }
+    if let Some(decode) = &work.decode {
+        let lengths: usize = decode.lengths.iter().sum();
+        anyhow::ensure!(
+            decode.lengths.len() == decode.batch_size
+                && decode.widths.len() == decode.batch_size
+                && lengths == decode.active_kv_tokens,
+            "decode work of {} requests and {} KV tokens disagrees with its {} lengths \
+             ({lengths} tokens) and {} widths",
+            decode.batch_size,
+            decode.active_kv_tokens,
+            decode.lengths.len(),
+            decode.widths.len()
+        );
+    }
+    Ok(())
+}
+
 impl EngineCore {
     pub(crate) fn prepare_group_pass(&mut self, wave_step: u64) {
         match self {
@@ -680,7 +721,11 @@ impl EngineCore {
     ) -> anyhow::Result<RankWork> {
         match self {
             Self::Vllm(core) => Scheduler::schedule(core, now_ms, throttle_prefills),
-            Self::Custom(core) => core.schedule(now_ms, throttle_prefills),
+            Self::Custom(core) => {
+                let work = core.schedule(now_ms, throttle_prefills)?;
+                ensure_consistent_work(&work)?;
+                Ok(work)
+            }
             Self::Sglang(core) => core.schedule_pass(None, now_ms),
         }
     }

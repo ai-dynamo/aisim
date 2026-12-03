@@ -78,6 +78,8 @@ ends. A scheduler therefore decides a pass and its outputs in `schedule`,
 receives the duration in `resolve_pass`, and releases what the pass finished in
 `update_from_output`. To use shared iteration pricing, populate the rank's
 `prefill` and/or `decode` with `PrefillWork::new` and `DecodeWork::new`.
+The pass fails when the totals of that work disagree with its per-request
+shapes.
 The timing provider receives the work of every rank in the attention-DP group
 and may return one `IterationMs` for the group. Every rank that scheduled in
 this pass then receives it in `resolve_pass`, including a rank that returned
