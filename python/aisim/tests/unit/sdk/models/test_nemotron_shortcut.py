@@ -13,7 +13,7 @@ import pytest
 
 from aisim_core.sdk import common, utils
 from aisim_core.sdk import config as sdk_config
-from aisim_core.sdk.memory import estimate_kv_cache
+from aisim_core.sdk.memory import KVCacheEstimator, estimate_kv_cache
 from aisim_core.sdk.models import check_is_moe, get_model
 from aisim_core.sdk.models.helpers import _infer_quant_modes_from_raw_config
 from aisim_core.sdk.models.nemotron_shortcut import CAPACITY_REFUSAL, OP_LEVEL_REFUSAL
@@ -49,6 +49,9 @@ def _text_config():
         "moe_shared_expert_intermediate_size": 32,
         "wide_residual_num_streams": 2,
         "tie_word_embeddings": False,
+        "wide_residual_learned_retention": True,
+        "moe_use_norm_before_up_proj": True,
+        "moe_shortcut_post_norm": False,
         # Sparse attention, so the attention layers carry the indexer.
         "index_topk": 2048,
     }
@@ -112,6 +115,9 @@ def test_full_attention_spelling_matches_attn():
         ({"gdp_head_dim": 0}, "gdp_head_dim must be a positive integer"),
         ({"index_head_dim": 64}, "128-dim indexer"),
         ({"tie_word_embeddings": None}, "must declare tie_word_embeddings"),
+        ({"wide_residual_learned_retention": None}, "must declare wide_residual_learned_retention"),
+        ({"moe_use_norm_before_up_proj": None}, "must declare moe_use_norm_before_up_proj"),
+        ({"moe_shortcut_post_norm": None}, "must declare moe_shortcut_post_norm"),
     ],
 )
 def test_invalid_config_is_refused(change, message):
@@ -212,6 +218,24 @@ def test_full_attention_has_no_indexer(tmp_path):
     assert _model(str(tmp_path)).get_resident_weights_bytes() == expected
 
 
+@pytest.mark.parametrize(
+    ("flag", "value", "delta"),
+    [
+        # One 64-wide BF16 norm after the shortcut read, on each of the two MoE layers.
+        ("moe_shortcut_post_norm", True, 2 * 64 * 2),
+        # No retention logit: two streams x BF16 fewer on each of the seven residual connections.
+        ("wide_residual_learned_retention", False, -7 * 2 * 2),
+        # No 16-wide BF16 latent norm before the up-projection, on each of the two MoE layers.
+        ("moe_use_norm_before_up_proj", False, -2 * 16 * 2),
+    ],
+)
+def test_optional_modules_follow_their_flags(tmp_path, flag, value, delta):
+    raw = _raw_config()
+    raw["text_config"][flag] = value
+    (tmp_path / "config.json").write_text(json.dumps(raw))
+    assert _model(str(tmp_path)).get_resident_weights_bytes() == 264_512 + delta
+
+
 def test_capacity_from_a_memory_budget_is_refused(model_path):
     # The attention K/V rate alone would spend the whole budget on tokens, with no GDP state or indexer keys.
     with pytest.raises(ValueError, match="requires runtime cache reservations"):
@@ -230,6 +254,32 @@ def test_capacity_from_a_memory_budget_is_refused(model_path):
             allow_naive_fallback=True,
         )
     assert CAPACITY_REFUSAL in str(error.value)
+
+
+@pytest.mark.parametrize("gdp_kind", ["linear_attention", "shortcut_moe_gdp"])
+def test_config_only_capacity_counts_either_gdp_kind_as_recurrent(tmp_path, monkeypatch, gdp_kind):
+    # When the model cannot be built, the config-only fallback must still see per-request GDP state.
+    raw = _raw_config()
+    raw["text_config"]["layer_types"] = [gdp_kind, "attn", "mlp"]
+    (tmp_path / "config.json").write_text(json.dumps(raw))
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("native model build unavailable")
+
+    monkeypatch.setattr(KVCacheEstimator, "from_request", unavailable)
+    with pytest.raises(ValueError, match="recurrent layers requires runtime state reservations"):
+        estimate_kv_cache(
+            str(tmp_path),
+            "h200_sxm",
+            "vllm",
+            "current",
+            max_num_tokens=8192,
+            max_batch_size=256,
+            memory_fraction_kind="of_total",
+            memory_fraction_value=0.9,
+            allow_naive_fallback=True,
+            gpu_memory_capacity_bytes_override=80 * 2**30,
+        )
 
 
 def test_tensor_parallel_shards_weights(model_path):
@@ -288,6 +338,20 @@ def test_mxfp8_experts_add_one_e8m0_scale_per_block(tmp_path):
 def test_excluded_mxfp8_experts_stay_bf16(tmp_path, expert_exclusions):
     model = _model(_mxfp8_model_path(tmp_path, _NON_EXPERT_EXCLUSIONS + expert_exclusions))
     assert model.get_resident_weights_bytes() == 264_512
+
+
+def test_mxfp8_sparse_attention_indexer_is_refused(tmp_path):
+    # vLLM quantizes the sparse-attention indexer unless excluded; only full attention has none.
+    exclusions = ["*mixer*", "*self_attn.?_proj", "*.mlp.*", "*latent_proj", "*shared_experts*"]
+    with pytest.raises(ValueError, match=r"model\.language_model\.layers\.2\.self_attn\.indexer\.q_proj"):
+        _model(_mxfp8_model_path(tmp_path, exclusions))
+    full = tmp_path / "full_attention"
+    full.mkdir()
+    raw = _raw_config()
+    del raw["text_config"]["index_topk"]
+    (full / "config.json").write_text(json.dumps(raw))
+    (full / "hf_quant_config.json").write_text((tmp_path / "hf_quant_config.json").read_text())
+    _model(str(full))
 
 
 def test_mxfp8_non_expert_linear_is_refused(tmp_path):
