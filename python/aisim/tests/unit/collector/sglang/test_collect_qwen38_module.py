@@ -1362,8 +1362,9 @@ def _gated_norm_fakes(monkeypatch, mod):
         tokens, width = mixed_qkvz.shape
         return None, _FakeTensor("z_view", (tokens, heads_v, head_v), (width, head_v, 1)), None, None
 
-    def timer(*, device, step, num_warmup, num_iterations):
+    def timer(*, device, step, num_warmup, num_iterations, stand_in=None):
         log["timer"].append((device, num_warmup, num_iterations))
+        log["stand_in"] = stand_in
         step()
         step()
         step.restart()
@@ -1376,6 +1377,7 @@ def _gated_norm_fakes(monkeypatch, mod):
     proj.qwen3_5_gdn_prefill_projection_views = views
     mhc = types.ModuleType("collector.sglang.collect_mhc_module")
     mhc.time_chained_calls = timer
+    mhc.l2_evicting_stand_in = lambda device: f"stand-in on {device}"
     for name in ("sglang", "sglang.kernels", "sglang.kernels.ops", "sglang.kernels.ops.attention"):
         monkeypatch.setitem(sys.modules, name, sys.modules.get(name) or types.ModuleType(name))
     monkeypatch.setitem(sys.modules, "sglang.kernels.ops.attention.fla", types.ModuleType("fla"))
@@ -1499,3 +1501,92 @@ def test_a_gated_norm_row_builds_no_module_and_logs_the_gdn_value_geometry(monke
     assert [row[key] for key in ("num_heads", "num_kv_heads", "head_dim")] == [12, 0, 16]
     assert [row[key] for key in ROW_COLUMNS[10:14]] == [0, 0, 0, 0]
     assert (row["batch_size"], row["x"], row["seq_len"], row["latency"]) == (36, 1, 1, "0.0021")
+
+
+def test_the_l2evict_timing_puts_the_stand_in_between_generation_calls_only(monkeypatch):
+    mod = _import_module(monkeypatch)
+    log = _gated_norm_fakes(monkeypatch, mod)
+    mod._run_gdn_gated_norm_point(GDN_CONFIG, "generation", 8, 1, device="cuda:0", timing="l2evict")
+    assert log["stand_in"] == "stand-in on cuda:0"
+    mod._run_gdn_gated_norm_point(GDN_CONFIG, "generation", 8, 1, device="cuda:0")
+    assert log["stand_in"] is None
+    with pytest.raises(ValueError, match="prefill rows stay chained"):
+        mod._run_gdn_gated_norm_point(GDN_CONFIG, "context", 64, 1, device="cuda:0", timing="l2evict")
+    with pytest.raises(ValueError, match="unknown gated-norm timing"):
+        mod._run_gdn_gated_norm_point(GDN_CONFIG, "generation", 8, 1, device="cuda:0", timing="eager")
+
+
+def test_a_points_run_records_its_timing_and_passes_it_to_the_gated_norm_rows(monkeypatch, tmp_path):
+    mod, timed = _runner(monkeypatch)
+    monkeypatch.setattr(mod, "_checked_text_config", lambda _path: dict(GDN_CONFIG))
+    monkeypatch.setattr(mod, "get_version", lambda _pkg: "0.5.23")
+    monkeypatch.setenv("AISIM_COLLECTOR_REF", "abc123")
+    calls = []
+    monkeypatch.setattr(
+        mod,
+        "_run_gdn_gated_norm_point",
+        lambda _config, phase, tokens, tp, **kw: calls.append((phase, tokens, tp, kw["timing"]))
+        or (0.002, None, "k", True),
+    )
+    monkeypatch.setattr(mod, "_stand_in_record", lambda device, timing: {"device": device, "timing": timing})
+    row = ["gdn_gated_norm", "generation", "target", 2, "none", "none", "none", FP8, [[8, 0, 1], [36, 0, 1]]]
+    mod._run_points(row, 0, str(tmp_path), "l2evict")
+    assert calls == [("generation", 8, 2, "l2evict"), ("generation", 36, 2, "l2evict")]
+    record = json.loads((tmp_path / mod.POINTS_RECORD).read_text())
+    assert (record["timing"], record["result"], record["row"][0]) == ("l2evict", "ok", "gdn_gated_norm")
+    assert record["stand_in"] == {"device": "cuda:0", "timing": "l2evict"}
+    # Another component has no l2evict timing.
+    with pytest.raises(ValueError, match="gdn_gated_norm rows only"):
+        mod.run_qwen38_module(
+            "qsa_indexer",
+            "generation",
+            "target",
+            1,
+            "fp8",
+            "bfloat16",
+            "none",
+            FP8,
+            [[40, 2048, 8192]],
+            0,
+            timing="l2evict",
+        )
+
+
+@pytest.mark.parametrize(
+    ("argv", "error"),
+    [
+        (["--component", "gdn_gated_norm", "--phase", "generation", "--timing", "l2evict"], "--points runs"),
+        (
+            ["--component", "gdn_gated_norm", "--phase", "context", "--points", "1,0,64", "--timing", "l2evict"],
+            "generation rows only",
+        ),
+        (["--component", "qsa", "--phase", "generation", "--points", "1,0,64", "--timing", "l2evict"], "rows only"),
+    ],
+)
+def test_the_cli_takes_the_l2evict_timing_for_gated_norm_generation_points_only(monkeypatch, capsys, argv, error):
+    mod = _import_module(monkeypatch)
+    monkeypatch.setattr(sys, "argv", ["collect_qwen38_module.py", *argv])
+    with pytest.raises(SystemExit):
+        mod.main()
+    assert error in capsys.readouterr().err
+
+
+def test_the_cli_runs_gated_norm_generation_points_with_the_l2evict_timing(monkeypatch):
+    mod = _import_module(monkeypatch)
+    runs = []
+    monkeypatch.setattr(
+        mod, "_run_points", lambda row, gpu_id, output, timing: runs.append((row, gpu_id, output, timing))
+    )
+    argv = ["--component", "gdn_gated_norm", "--phase", "generation", "--tp-size", "2", "--timing", "l2evict"]
+    argv += ["--points", "1,0,1", "36,0,1", "--output-path", "/tmp/gn", "--device", "cuda:1"]
+    monkeypatch.setattr(sys, "argv", ["collect_qwen38_module.py", *argv])
+    mod.main()
+    ((row, gpu_id, output, timing),) = runs
+    assert row[:8] == ["gdn_gated_norm", "generation", "target", 2, "none", "none", "none", FP8]
+    assert (row[8], gpu_id, output, timing) == ([[1, 0, 1], [36, 0, 1]], 1, "/tmp/gn", "l2evict")
+
+
+def test_gated_norm_rows_keep_their_microsecond_latency_and_others_four_decimals(monkeypatch):
+    mod = _import_module(monkeypatch)
+    assert mod._latency_columns("gdn_gated_norm", "generation", 0.00141234567, None)["latency"] == "0.00141234567"
+    assert mod._latency_columns("ple", "generation", 0.00141234567, None)["latency"] == "0.0014"

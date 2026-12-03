@@ -155,7 +155,9 @@ common_case_values:
     # GDN gated RMSNorm (component gdn_gated_norm, phases context and generation):
     # SGLang's RMSNormGated (_layer_norm_fwd_1pass) on the GDN output and its output
     # gate, once per GDN layer, timed per call with the chained-call method
-    # (collector/sglang/collect_qwen38_module.py _run_gdn_gated_norm_point). It runs
+    # (collector/sglang/collect_qwen38_module.py _run_gdn_gated_norm_point; the
+    # l2evict variant, with an L2-evicting stand-in between the calls, runs only from
+    # the module's CLI as a --points diagnosis, generation rows only). It runs
     # every TP shard of the model row on the rank's value heads. The row columns mean:
     # num_heads the GDN value heads (global; the rank holds num_heads / tp_size),
     # head_dim the value head dim, num_kv_heads and the indexer columns 0, and the

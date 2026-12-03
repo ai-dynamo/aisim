@@ -1774,6 +1774,11 @@ def _run_ple_point(model_runner, ple, config, component, phase, batch_size, x, t
 # ═══════════════════════════════════════════════════════════════════════
 
 
+# Timings of a gdn_gated_norm row (collect_mhc_module.CHAIN_TIMINGS): "chained", the
+# plan's, and "l2evict", run only from the CLI (--points --timing l2evict).
+GATED_NORM_TIMINGS = ("chained", "l2evict")
+
+
 def _gdn_rank_heads(config: dict, tp_size: int) -> tuple[int, int]:
     """The (key, value) GDN heads one attention-TP rank holds: Qwen3_5GatedDeltaNet shards
     both over the linear-attention TP group (models/qwen3_5.py:1028-1032, triton.cdiv on CUDA)."""
@@ -1783,8 +1788,12 @@ def _gdn_rank_heads(config: dict, tp_size: int) -> tuple[int, int]:
     return num_k // tp_size, num_v // tp_size
 
 
-def _run_gdn_gated_norm_point(config: dict, phase: str, tokens: int, tp_size: int, *, device: str):
-    """Time the GDN layer's gated RMSNorm at ``tokens`` tokens on one TP rank.
+def _run_gdn_gated_norm_point(
+    config: dict, phase: str, tokens: int, tp_size: int, *, device: str, timing: str = "chained"
+):
+    """Time the GDN layer's gated RMSNorm at ``tokens`` tokens on one TP rank, with
+    ``timing`` "chained" (variant A, the plan's) or "l2evict" (variant B, generation rows
+    only: time_chained_calls with the L2-evicting stand-in between the calls).
 
     Serving runs ``self.norm(core_attn_out, z)`` once per GDN layer
     (models/qwen3_5.py:1105-1112), on the rank's value heads as rows: the attention
@@ -1814,12 +1823,16 @@ def _run_gdn_gated_norm_point(config: dict, phase: str, tokens: int, tp_size: in
     captured sizes runs it eagerly. Retire by timing the norm inside a GDN layer's own
     graph.
     """
-    from collector.sglang.collect_mhc_module import time_chained_calls
+    from collector.sglang.collect_mhc_module import l2_evicting_stand_in, time_chained_calls
     from sglang.kernels.ops.attention.fla.layernorm_gated import RMSNorm as RMSNormGated
     from sglang.kernels.ops.attention.triton_gdn_fused_proj import qwen3_5_gdn_prefill_projection_views
 
     if phase not in ("context", "generation"):
         raise ValueError(f"GDN gated RMSNorm rows are context or generation rows, not {phase!r}")
+    if timing not in GATED_NORM_TIMINGS:
+        raise ValueError(f"unknown gated-norm timing {timing!r}; expected one of {GATED_NORM_TIMINGS}")
+    if timing == "l2evict" and phase != "generation":
+        raise ValueError("the l2evict timing times generation rows only; prefill rows stay chained")
     heads_k, heads_v = _gdn_rank_heads(config, tp_size)
     head_k, head_v = int(config["linear_key_head_dim"]), int(config["linear_value_head_dim"])
     gate = config.get("output_gate_type")
@@ -1854,7 +1867,8 @@ def _run_gdn_gated_norm_point(config: dict, phase: str, tokens: int, tp_size: in
         state["x"] = first
 
     step.restart = restart
-    result = time_chained_calls(device=device, step=step, num_warmup=5, num_iterations=20)
+    stand_in = l2_evicting_stand_in(device) if timing == "l2evict" else None
+    result = time_chained_calls(device=device, step=step, num_warmup=5, num_iterations=20, stand_in=stand_in)
     source = f"sglang.layernorm_gated._layer_norm_fwd_1pass[z={layout},activation={norm.activation}]"
     return float(result["latency_ms"]), result["power_stats"], source, bool(result["used_cuda_graph"])
 
@@ -1875,8 +1889,9 @@ def _query_tokens_per_request(phase: str, prefix: int, x: int) -> int:
 
 def _latency_columns(component: str, phase: str, latency_ms: float, sub_times) -> dict[str, str]:
     """A row's measured columns as persisted: ``latency`` and, on a QSA verify row, the
-    ``indexer_latency`` and ``topk_latency`` of the same call (ms, 4 decimals); every
-    other row leaves the two sub-times empty.
+    ``indexer_latency`` and ``topk_latency`` of the same call (ms, 4 decimals; a
+    gdn_gated_norm row's latency 9 significant digits); every other row leaves the two
+    sub-times empty.
 
     The rest of a verify call is ``latency - indexer_latency - topk_latency`` of the
     persisted values, so the three parts add up to ``latency`` by construction. The two
@@ -1885,7 +1900,9 @@ def _latency_columns(component: str, phase: str, latency_ms: float, sub_times) -
     is refused too, except in a run under another profiler (probe.trace_case), which
     cannot profile them and whose rows are discarded (_sub_time_profile_blocked).
     """
-    columns = {"latency": f"{latency_ms:.4f}"}
+    # A GDN gated RMSNorm call is 1-2 us, where 4 decimals of a millisecond step 5-7 %:
+    # its rows keep 9 significant digits.
+    columns = {"latency": f"{latency_ms:.9g}" if component == "gdn_gated_norm" else f"{latency_ms:.4f}"}
     if (component, phase) != ("qsa", "verify"):
         if sub_times is not None:
             raise ValueError(f"only QSA verify rows carry indexer and top-k sub-times, not {component} {phase}")
@@ -2075,13 +2092,17 @@ def run_qwen38_module(
     output_path: str | None = None,
     *,
     perf_basename: str = PERF_BASENAME,
+    timing: str = "chained",
 ):
     """Run one plan row's points on one module build — called inside a subprocess.
+    ``timing`` other than "chained" applies to gdn_gated_norm rows only (CLI --timing).
 
     ``points`` are the plan's [batch_size, prefix, x] points; the worker refuses a
     point the device cannot run, with its reason, and never re-derives the grid.
     """
     device = f"cuda:{gpu_id}"
+    if timing != "chained" and component != "gdn_gated_norm":
+        raise ValueError(f"timing {timing!r} applies to gdn_gated_norm rows only, not {component!r}")
     torch.cuda.set_device(device)
     _check_row_dtypes(component, kv_cache_dtype, indexer_dtype, ple_table_dtype)
     if role != "target":
@@ -2216,7 +2237,7 @@ def run_qwen38_module(
                     latency, power, source, used_graph = _run_qsa_indexer_point(config, b, p, x, device=device)
                 elif component == "gdn_gated_norm":
                     latency, power, source, used_graph = _run_gdn_gated_norm_point(
-                        config, phase, b if phase == "generation" else x, tp_size, device=device
+                        config, phase, b if phase == "generation" else x, tp_size, device=device, timing=timing
                     )
                 else:
                     latency, power, source, used_graph = _run_ple_point(
@@ -2526,7 +2547,14 @@ def _collect_rows(rows, output_path: str | None) -> int:
     return 0
 
 
-def _run_points(row, gpu_id: int, output_path: str | None) -> None:
+def _stand_in_record(device: str, timing: str) -> dict | None:
+    """The record's statement of a timing's stand-in (collect_mhc_module.stand_in_record)."""
+    from collector.sglang.collect_mhc_module import stand_in_record
+
+    return stand_in_record(device, timing)
+
+
+def _run_points(row, gpu_id: int, output_path: str | None, timing: str = "chained") -> None:
     """Time a row's explicit points on its build as a diagnosis, never a dataset.
 
     Explicit points are not plan cases, so collect.py cannot run them. As collect.py does for
@@ -2553,11 +2581,13 @@ def _run_points(row, gpu_id: int, output_path: str | None) -> None:
         "version": get_version("sglang"),
         "row": list(row[:8]),
         "points": [list(point) for point in row[8]],
+        "timing": timing,
+        "stand_in": None if timing == "chained" else _stand_in_record(f"cuda:{gpu_id}", timing),
         "result": "ok",
         "error": None,
     }
     try:
-        run_qwen38_module(*row, gpu_id, output_root, perf_basename=POINTS_ROWS)
+        run_qwen38_module(*row, gpu_id, output_root, perf_basename=POINTS_ROWS, timing=timing)
     except BaseException as error:
         record.update(result="failed", error=str(error))
         raise
@@ -2592,6 +2622,15 @@ def main():
             "qsa_indexer: ROWS,L_SHORT,L_LONG)"
         ),
     )
+    parser.add_argument(
+        "--timing",
+        choices=GATED_NORM_TIMINGS,
+        default="chained",
+        help=(
+            "--points runs of gdn_gated_norm generation rows only: chained calls (the plan's timing) or with "
+            "the L2-evicting stand-in between them (collect_mhc_module.time_chained_calls)"
+        ),
+    )
     parser.add_argument("--output-path", default=None)
     parser.add_argument(
         "--device",
@@ -2603,6 +2642,10 @@ def main():
         parser.error(
             "--device applies to --points runs; a collection runs on the GPUs CUDA_VISIBLE_DEVICES exposes (collect.py)"
         )
+    if args.timing != "chained" and (
+        args.points is None or (args.component, args.phase) != ("gdn_gated_norm", "generation")
+    ):
+        parser.error("--timing l2evict applies to --points runs of gdn_gated_norm generation rows only")
     rows = _cli_rows(plan("qwen38_module", "sglang", get_sm_version()).rows, args)
     if args.points is None:
         # A collection: collect.py runs the selected rows and writes their record.
@@ -2610,7 +2653,7 @@ def main():
     device = args.device or "cuda:0"
     gpu_id = int(device.split(":")[-1]) if ":" in device else 0
     (row,) = rows
-    _run_points(row, gpu_id, args.output_path)
+    _run_points(row, gpu_id, args.output_path, args.timing)
 
 
 if __name__ == "__main__":

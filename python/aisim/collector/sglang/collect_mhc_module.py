@@ -472,7 +472,70 @@ _CHAIN_CALLS = 32
 _MAX_CHAIN_REPLAYS = 3000
 
 
-def time_chained_calls(*, device: str, step, num_warmup: int, num_iterations: int) -> dict:
+# Timing variants of the chained calls: "chained" (variant A, what the plan runs) and
+# "l2evict" (variant B, the module CLIs only: the L2-evicting stand-in between calls).
+CHAIN_TIMINGS = ("chained", "l2evict")
+# The l2evict stand-in writes this many times the device's L2 between chained calls.
+_STAND_IN_L2_MULTIPLE = 2
+
+
+def l2_evicting_stand_in(device: str):
+    """The stand-in sublayer of the l2evict timing: one fill kernel (``zero_`` of a
+    uint8 buffer) writing _STAND_IN_L2_MULTIPLE times the device's L2 size, which leaves
+    the L2 holding the buffer's lines instead of the previous call's output and the
+    module's weights, as an attention or MoE sublayer between two serving calls does.
+    One definition for every op that times with it (the Qwen3.8 mHC and GDN gated
+    RMSNorm rows); it is not tuned per op."""
+    l2_bytes = int(torch.cuda.get_device_properties(torch.device(device)).L2_cache_size)
+    if l2_bytes <= 0:
+        raise RuntimeError(f"device {device} reports no L2 cache size")
+    buffer = torch.empty(_STAND_IN_L2_MULTIPLE * l2_bytes, dtype=torch.uint8, device=device)
+
+    def stand_in():
+        buffer.zero_()
+
+    stand_in.l2_bytes = l2_bytes
+    stand_in.nbytes = int(buffer.numel())
+    return stand_in
+
+
+def stand_in_record(device: str, timing: str) -> dict | None:
+    """What a CLI record states about a timing's stand-in: None for "chained"; for
+    "l2evict" the kind and size l2_evicting_stand_in uses on ``device``."""
+    if timing == "chained":
+        return None
+    if timing != "l2evict":
+        raise ValueError(f"unknown chained-call timing {timing!r}; expected one of {CHAIN_TIMINGS}")
+    l2_bytes = int(torch.cuda.get_device_properties(torch.device(device)).L2_cache_size)
+    return {"kind": "fill kernel (zero_ of uint8)", "bytes": _STAND_IN_L2_MULTIPLE * l2_bytes, "l2_bytes": l2_bytes}
+
+
+def _capture_chain(device_obj, call, restart, num_warmup: int):
+    """A CUDA graph holding _CHAIN_CALLS ``call()``s, captured after eager warmups (the
+    lazily compiled paths, JIT and torch.compile, run outside the capture) and
+    ``restart()``."""
+    with torch.no_grad():
+        for _ in range(max(num_warmup, 1)):
+            call()
+        torch.cuda.synchronize(device_obj)
+        restart()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            for _ in range(_CHAIN_CALLS):
+                call()
+        torch.cuda.synchronize(device_obj)
+    return graph
+
+
+def _timed_replay(graph):
+    start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    start.record()
+    graph.replay()
+    end.record()
+    return start, end
+
+
+def time_chained_calls(*, device: str, step, num_warmup: int, num_iterations: int, stand_in=None) -> dict:
     """Median per-call time of ``_CHAIN_CALLS`` chained calls captured in one CUDA graph.
 
     Shared by the Qwen3.8 mHC rows here and the GDN gated RMSNorm rows
@@ -480,74 +543,114 @@ def time_chained_calls(*, device: str, step, num_warmup: int, num_iterations: in
 
     ``step()`` runs one call on the output of the call before it (it keeps that output
     as its state), so the graph holds the residual chain serving runs: call i reads
-    call i-1's output and nothing else runs between them. ``step.restart()`` points the
-    chain back at its first input, which the chain keeps alive: the capture starts
-    there, so every replay reads that tensor first. The row is the median over timed
-    graph replays of replay time / _CHAIN_CALLS.
+    call i-1's output. ``step.restart()`` points the chain back at its first input,
+    which the chain keeps alive: the capture starts there, so every replay reads that
+    tensor first. Without ``stand_in`` (variant A, the plan's method) nothing runs
+    between the calls and the row is the median over timed graph replays of replay
+    time / _CHAIN_CALLS. With ``stand_in`` (variant B, l2_evicting_stand_in) one graph
+    runs it after every call and a second runs it alone _CHAIN_CALLS times; their
+    replays alternate, and the row is the median of the paired differences /
+    _CHAIN_CALLS, so a drift in the stand-in's time cancels within each pair. Both
+    medians are printed with the row. A median difference at or below zero raises: the
+    stand-in hid the call.
 
     Deviation (Qwen3.8 rows, every SM): serving runs each mHC call inside its decode
     and verify graphs, between the attention and MoE sublayers, on the residual stream
-    the previous call wrote. A row here chains _CHAIN_CALLS calls of its op the same
-    way but with no sublayer between them, so a sublayer's effect on the next call
+    the previous call wrote. A variant A row chains _CHAIN_CALLS calls of its op the
+    same way but with no sublayer between them, so a sublayer's effect on the next call
     (the L2 contents it leaves, its clocks) is not in the row. The rows likely read low:
     each call's input is the output the previous call just wrote and the module's
     weights (the mix projections, about 13 MB) are read 32 times in a row, so both stay
     in L2, where serving reads each layer's own weights after a sublayer has evicted
     them. On one stream the chain runs its kernels in the order independent calls did,
-    so this is the cache effect the reverted method had, not an overlap.
+    so this is the cache effect the reverted method had, not an overlap. Variant B puts
+    a stand-in sublayer between the calls: one fill kernel writing _STAND_IN_L2_MULTIPLE
+    times the device's L2 size, so each call reads its input and weights from DRAM. It
+    likely reads high where serving still finds the input in L2 (the gated norm reads
+    the output the GDN kernel just wrote; a mix the streams the previous combine just
+    wrote) and is right where a sublayer evicted it (a combine's residual stream, every
+    call's weights); it does not carry a sublayer's clocks or power. The subtraction
+    holds with programmatic dependent launch (the gated norm launches with it on SM90+):
+    the call waits for its predecessor before any load, and the fill kernel never
+    releases it early, so only the call's launch overlaps the fill's tail, as it
+    overlaps the kernel before it in serving. Variant B runs only through the module
+    CLIs (--timing l2evict), into files collect.py never finalizes, until its rows are
+    accepted.
     mix_prenormed rows are derived: the mix chain minus the hc_norm chain
-    (_run_qwen4exp_hc_module). The earlier methods: one call per graph timed
-    graph.replay()'s host cost below about 512 tokens, and 32 independent calls on one
-    input read 19-40 % below serving (_benchmark_mhc_kernel). Use the rows only after
-    they price a verify forward's mHC within the accepted band of serving's nsys mHC
-    time (benchmarks/evidence/qwen38-mtp-graph/mhc-offsets/compare.txt). Retire by
-    timing the calls inside a layer's own graph, sublayers included.
+    (_run_qwen4exp_hc_module), in either variant. The earlier methods: one call per
+    graph timed graph.replay()'s host cost below about 512 tokens, and 32 independent
+    calls on one input read 19-40 % below serving (_benchmark_mhc_kernel). Use the rows
+    only after they price a verify forward's mHC within the accepted band of serving's
+    nsys mHC time (benchmarks/evidence/qwen38-mtp-graph/mhc-offsets/compare.txt).
+    Retire by timing the calls inside a layer's own graph, sublayers included.
     """
     device_obj = torch.device(device)
     worker_heartbeat()
-    with torch.no_grad():
-        # Eager warmups run the lazily compiled paths (JIT, torch.compile) outside the capture.
-        for _ in range(max(num_warmup, 1)):
-            step()
-        torch.cuda.synchronize(device_obj)
-        step.restart()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            for _ in range(_CHAIN_CALLS):
-                step()
-        torch.cuda.synchronize(device_obj)
-    try:
-        estimate = (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
-        estimate[0].record()
-        for _ in range(max(num_warmup, 1)):
-            graph.replay()
-        estimate[1].record()
-        torch.cuda.synchronize(device_obj)
-        replay_ms = estimate[0].elapsed_time(estimate[1]) / max(num_warmup, 1)
-        with power_monitoring_only(device_obj) as monitor:
-            replays = num_iterations
-            if monitor is not None and replay_ms > 0:
-                # Sample power over at least COLLECTOR_POWER_MIN_DURATION, as the helper does.
-                seconds = float(os.environ.get("COLLECTOR_POWER_MIN_DURATION", "1.0"))
-                replays = min(max(replays, int(seconds * 1000.0 / replay_ms) + 1), _MAX_CHAIN_REPLAYS)
-            events = [
-                (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)) for _ in range(replays)
-            ]
-            for start, end in events:
-                start.record()
-                graph.replay()
-                end.record()
+    if stand_in is None:
+        graph = _capture_chain(device_obj, step, step.restart, num_warmup)
+        try:
+            estimate = [_timed_replay(graph) for _ in range(max(num_warmup, 1))]
             torch.cuda.synchronize(device_obj)
-            power_stats = monitor.stop_sampling() if monitor is not None else None
-        per_replay_ms = [start.elapsed_time(end) for start, end in events]
+            replay_ms = statistics.median(start.elapsed_time(end) for start, end in estimate)
+            with power_monitoring_only(device_obj) as monitor:
+                replays = num_iterations
+                if monitor is not None and replay_ms > 0:
+                    # Sample power over at least COLLECTOR_POWER_MIN_DURATION, as the helper does.
+                    seconds = float(os.environ.get("COLLECTOR_POWER_MIN_DURATION", "1.0"))
+                    replays = min(max(replays, int(seconds * 1000.0 / replay_ms) + 1), _MAX_CHAIN_REPLAYS)
+                events = [_timed_replay(graph) for _ in range(replays)]
+                torch.cuda.synchronize(device_obj)
+                power_stats = monitor.stop_sampling() if monitor is not None else None
+            per_replay_ms = [start.elapsed_time(end) for start, end in events]
+        finally:
+            graph.reset()
+            del graph
+            torch.cuda.empty_cache()
+        return {
+            "latency_ms": statistics.median(per_replay_ms) / _CHAIN_CALLS,
+            "power_stats": power_stats,
+            "used_cuda_graph": True,
+        }
+
+    def call_then_stand_in():
+        out = step()
+        stand_in()
+        return out
+
+    with_graph = _capture_chain(device_obj, call_then_stand_in, step.restart, num_warmup)
+    alone_graph = None
+    try:
+        alone_graph = _capture_chain(device_obj, stand_in, lambda: None, num_warmup)
+        for _ in range(max(num_warmup, 1)):
+            with_graph.replay()
+            alone_graph.replay()
+        pairs = [(_timed_replay(with_graph), _timed_replay(alone_graph)) for _ in range(num_iterations)]
+        torch.cuda.synchronize(device_obj)
+        with_ms = [start.elapsed_time(end) for (start, end), _alone in pairs]
+        alone_ms = [start.elapsed_time(end) for _with, (start, end) in pairs]
     finally:
-        graph.reset()
-        del graph
+        for graph in (with_graph, alone_graph):
+            if graph is not None:
+                graph.reset()
+        del with_graph, alone_graph
         torch.cuda.empty_cache()
+    difference_ms = statistics.median(
+        with_one - alone_one for with_one, alone_one in zip(with_ms, alone_ms, strict=True)
+    )
+    print(
+        f"[l2evict] per replay of {_CHAIN_CALLS} calls: with the stand-in {statistics.median(with_ms):.6f} ms, "
+        f"stand-in alone {statistics.median(alone_ms):.6f} ms, paired difference {difference_ms:.6f} ms"
+    )
+    if difference_ms <= 0:
+        raise RuntimeError(
+            f"l2evict: the chain with the stand-in is not slower than the stand-in alone "
+            f"(median paired difference {difference_ms:.6f} ms per replay)"
+        )
     return {
-        "latency_ms": statistics.median(per_replay_ms) / _CHAIN_CALLS,
-        "power_stats": power_stats,
+        "latency_ms": difference_ms / _CHAIN_CALLS,
+        "power_stats": None,
         "used_cuda_graph": True,
+        "stand_in_ms": statistics.median(alone_ms) / _CHAIN_CALLS,
     }
 
 
@@ -577,7 +680,9 @@ def _log_result(
                 "hc_mult": hc_mult,
                 "hidden_size": hidden_size,
                 "sinkhorn_iters": sinkhorn_iters,
-                "latency": f"{latency_ms:.4f}",
+                # A Qwen3.8 call is a few microseconds, where 4 decimals of a millisecond
+                # step several percent: those rows keep 9 significant digits.
+                "latency": f"{latency_ms:.9g}" if architecture == QWEN4EXP_ARCHITECTURE else f"{latency_ms:.4f}",
             }
         ],
         framework="SGLang",
@@ -751,7 +856,13 @@ def run_mhc_module(
 # rows, fused Triton mix up to 16 rows elsewhere, torch.compile beyond; split
 # combine up to 32 rows; the decode gate partials at exactly one row on SM10x);
 # the collector never picks one, and _qwen4exp_kernel_source names the branch the
-# module takes for the row count.
+# module takes for the row count. The per-call steps the chained Blackwell rows show
+# downward follow these branches: from 1 to 2 tokens the one-row decode gate
+# (hc_combine_gate on the gate stream, which a timed one-row mix waits for; the note
+# at _qwen4exp_chain) drops out, and from 24 to 25 tokens mix leaves hc_mix_splitk.
+# The step from 80 to 96 tokens is not a GatedResidual branch (the same kernel source
+# on both sides): inside the torch.compile mix, cuBLAS picks the GEMM tactics by row
+# count; unmeasured.
 #
 # A row times one call site (num_sites=1) as the median per-call time of
 # _CHAIN_CALLS calls chained in one CUDA graph, each on the previous call's output
@@ -916,8 +1027,11 @@ def _run_qwen4exp_hc_module(
     perf_filename: str | None,
     num_warmup: int = 5,
     num_iterations: int = 20,
+    timing: str = "chained",
+    num_tokens_cases: Sequence[int] | None = None,
 ) -> list[dict[str, float]]:
-    """Sweep the plan's token counts for one GatedResidual op (Qwen3.8-Flash-Next).
+    """Sweep the plan's token counts (or ``num_tokens_cases``) for one GatedResidual op
+    (Qwen3.8-Flash-Next), with ``timing`` one of CHAIN_TIMINGS (time_chained_calls).
 
     mix, combine and combine_and_normalize rows time their own chain. A
     mix_prenormed call writes no stream-shaped tensor for the next one to read, so
@@ -929,16 +1043,21 @@ def _run_qwen4exp_hc_module(
     _require_audited_runtime(QWEN4EXP_ARCHITECTURE, version)
     if op not in QWEN4EXP_SGLANG_OPS:
         raise ValueError(f"unsupported Qwen4-Exp hyper-connection op: {op}")
+    if timing not in CHAIN_TIMINGS:
+        raise ValueError(f"unknown chained-call timing {timing!r}; expected one of {CHAIN_TIMINGS}")
     device_obj = torch.device(device)
     torch.cuda.set_device(device_obj)
-    token_cases = [int(num_tokens) for num_tokens in _default_num_tokens(model_path)]
+    token_cases = [int(num_tokens) for num_tokens in (num_tokens_cases or _default_num_tokens(model_path))]
+    stand_in = l2_evicting_stand_in(device) if timing == "l2evict" else None
     attn, ffn = _qwen4exp_hyper_connections(model_path, device)
     hc_count, hidden_size = int(attn.hc_count), int(attn.hidden_size)
     device_name = torch.cuda.get_device_name(device)
     print(
         f"[mhc-collector] {QWEN4EXP_ARCHITECTURE} op={op}, hc_count={hc_count}, hidden_size={hidden_size}, "
         f"jit_mix={attn._jit_mix_ok}, jit_combine={attn._jit_combine_ok}, split_combine={attn._split_combine_ok}, "
-        f"decode_gate_stream={attn._gate_stream is not None}, chained_calls={_CHAIN_CALLS}"
+        f"decode_gate_stream={attn._gate_stream is not None}, chained_calls={_CHAIN_CALLS}, timing={timing}, "
+        "execution=cuda_graph (every row; time_chained_calls has no eager fallback)"
+        + (f", stand_in_bytes={stand_in.nbytes}, l2_bytes={stand_in.l2_bytes}" if stand_in is not None else "")
     )
     results: list[dict[str, float]] = []
     error_count = 0
@@ -957,6 +1076,7 @@ def _run_qwen4exp_hc_module(
                     step=_qwen4exp_chain(attn, ffn, chain_op, hyper_input, block_output),
                     num_warmup=num_warmup,
                     num_iterations=num_iterations,
+                    stand_in=stand_in,
                 )
 
             if op == "mix_prenormed":
@@ -996,6 +1116,7 @@ def _run_qwen4exp_hc_module(
             power_stats=power_stats,
             architecture=QWEN4EXP_ARCHITECTURE,
         )
+        print(f"  {op} num_tokens={num_tokens}: {latency_ms:.9g} ms, cuda_graph=True")
         results.append({"op": op, "num_tokens": num_tokens, "mean_ms": latency_ms, "used_cuda_graph": True})
         torch.cuda.empty_cache()
     summary = f"ok={len(results)} error={error_count} skip=0 total={len(results) + error_count}"
@@ -1045,11 +1166,91 @@ def run_mhc_module_worker(
     )
 
 
+# A Qwen3.8 CLI run's rows and record (collect.py never runs the l2evict timing). The
+# names are never *_perf.txt, so collect.py's finalization never takes them for a
+# table's staging; the record names the timing and its stand-in.
+QWEN4EXP_CLI_ROWS = "mhc_module_qwen38_cli.csv"
+QWEN4EXP_CLI_RECORD = "mhc_module_qwen38_cli.json"
+
+
+def _run_qwen4exp_cli(args) -> None:
+    """Time the Qwen3.8 GatedResidual ops from the CLI, with the timing it names, as a
+    diagnosis: rows in QWEN4EXP_CLI_ROWS and a record in QWEN4EXP_CLI_RECORD (collector
+    hash and reference, runtime, ops, token counts, timing, stand-in and L2 bytes, and
+    each op's outcome), in an output path without earlier results. Every op runs; the
+    run fails at the end if any op failed."""
+    from collector.provenance import collector_hash, collector_ref
+
+    repo_root = os.path.dirname(os.path.dirname(THIS_DIR))
+    output_root = os.path.abspath(args.output_path or os.getcwd())
+    os.makedirs(output_root, exist_ok=True)
+    earlier = sorted(
+        name
+        for name in os.listdir(output_root)
+        if name in (QWEN4EXP_CLI_ROWS, QWEN4EXP_CLI_RECORD) or name.endswith(("_perf.txt", ".parquet"))
+    )
+    if earlier:
+        raise SystemExit(f"{output_root} holds an earlier run's results ({', '.join(earlier)}); use another path")
+    ops = list(QWEN4EXP_SGLANG_OPS) if args.op == "all" else [args.op]
+    if any(op not in QWEN4EXP_SGLANG_OPS for op in ops):
+        raise SystemExit(f"Qwen4-Exp ops are {QWEN4EXP_SGLANG_OPS}, got {ops}")
+    tokens = _parse_int_list(args.num_tokens) if args.num_tokens else None
+    record = {
+        "diagnosis": "Qwen3.8 GatedResidual rows from the mHC module CLI; a diagnosis, never a table",
+        "rows": QWEN4EXP_CLI_ROWS,
+        "collector_hash": collector_hash(repo_root),
+        "collector_ref": collector_ref(repo_root),
+        "framework": "SGLang",
+        "version": get_version("sglang"),
+        "architecture": QWEN4EXP_ARCHITECTURE,
+        "model_path": args.model_path,
+        "timing": args.timing,
+        "chained_calls": _CHAIN_CALLS,
+        # time_chained_calls captures every row in a CUDA graph and has no eager fallback.
+        "execution_mode": "cuda_graph",
+        "stand_in": stand_in_record(args.device, args.timing),
+        "num_tokens": tokens,
+        "ops": {},
+    }
+    failed = []
+    try:
+        for op in ops:
+            try:
+                _run_qwen4exp_hc_module(
+                    op=op,
+                    model_path=args.model_path,
+                    device=args.device,
+                    output_path=output_root,
+                    perf_filename=QWEN4EXP_CLI_ROWS,
+                    num_warmup=args.num_warmup,
+                    num_iterations=args.num_iterations,
+                    timing=args.timing,
+                    num_tokens_cases=tokens,
+                )
+                record["ops"][op] = {"result": "ok", "error": None}
+            except Exception as error:
+                record["ops"][op] = {"result": "failed", "error": str(error)}
+                failed.append(op)
+    finally:
+        with open(os.path.join(output_root, QWEN4EXP_CLI_RECORD), "w") as handle:
+            json.dump(record, handle, indent=1)
+            handle.write("\n")
+    if failed:
+        raise SystemExit(f"Qwen4-Exp hyper-connection CLI run failed for {failed}; see {QWEN4EXP_CLI_RECORD}")
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Collect DeepSeek-V4 mHC module latency on SGLang.")
-    parser.add_argument("--model-path", default=DEFAULT_MODEL)
-    parser.add_argument("--op", choices=[*DSV4_SGLANG_OPS, "all"], default="all")
+    parser = argparse.ArgumentParser(description="Collect SGLang mHC module latency (DeepSeek-V4 or Qwen3.8).")
+    parser.add_argument("--architecture", choices=[DSV4_ARCHITECTURE, QWEN4EXP_ARCHITECTURE], default=DSV4_ARCHITECTURE)
+    parser.add_argument("--model-path", default=None, help=f"default {DEFAULT_MODEL} (DeepSeek-V4)")
+    parser.add_argument("--op", choices=[*DSV4_SGLANG_OPS, *QWEN4EXP_SGLANG_OPS, "all"], default="all")
     parser.add_argument("--num-tokens", default=None)
+    parser.add_argument(
+        "--timing",
+        choices=CHAIN_TIMINGS,
+        default="chained",
+        help="Qwen3.8 only: chained calls (the plan's timing) or with the L2-evicting stand-in between them",
+    )
     parser.add_argument("--num-warmup", type=int, default=5)
     parser.add_argument("--num-iterations", type=int, default=20)
     parser.add_argument("--device", default="cuda:0")
@@ -1057,10 +1258,19 @@ def main() -> None:
     parser.add_argument("--mem-fraction-static", type=float, default=0.5)
     args = parser.parse_args()
 
+    if args.architecture == QWEN4EXP_ARCHITECTURE:
+        if not args.model_path:
+            parser.error("a Qwen3.8 run names its checkpoint (--model-path)")
+        _run_qwen4exp_cli(args)
+        return
+    if args.timing != "chained":
+        parser.error("--timing applies to Qwen3.8 rows only")
+    if args.op != "all" and args.op not in DSV4_SGLANG_OPS:
+        parser.error(f"DeepSeek-V4 ops are {DSV4_SGLANG_OPS}")
     run_mhc_module(
         ops=list(DSV4_SGLANG_OPS) if args.op == "all" else [args.op],
         num_tokens_cases=_parse_int_list(args.num_tokens) if args.num_tokens else None,
-        model_path=args.model_path,
+        model_path=args.model_path or DEFAULT_MODEL,
         num_warmup=args.num_warmup,
         num_iterations=args.num_iterations,
         device=args.device,

@@ -6,6 +6,7 @@ architecture, the kernel identity of each row-count branch, graph-legal stream u
 and the chained-call timing (each call on the previous call's output)."""
 
 import importlib.util
+import json
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -292,6 +293,115 @@ def test_chained_calls_are_captured_once_and_timed_by_their_median_replay(monkey
     assert result == {"latency_ms": 64.0 / calls, "power_stats": None, "used_cuda_graph": True}
 
 
+def _fake_graph_timing(monkeypatch, module, log, replay_ms):
+    """Fake CUDA graphs and events: each graph logs its capture and replays; event pairs
+    read ``replay_ms`` in order (per graph: the warmup estimate, then the timed replays)."""
+    torch = sys.modules["torch"]
+    replays = iter(replay_ms)
+
+    class _Graph:
+        def replay(self):
+            log.append("replay")
+
+        def reset(self):
+            log.append("reset")
+
+    class _Capture:
+        def __init__(self, graph):
+            pass
+
+        def __enter__(self):
+            log.append("capture")
+
+        def __exit__(self, *_exc):
+            log.append("captured")
+
+    class _Event:
+        def __init__(self, enable_timing):
+            assert enable_timing
+
+        def record(self):
+            pass
+
+        def elapsed_time(self, _end):
+            return next(replays)
+
+    torch.device = lambda name: name
+    torch.cuda.CUDAGraph, torch.cuda.graph, torch.cuda.Event = _Graph, _Capture, _Event
+    monkeypatch.setattr(module, "worker_heartbeat", lambda: None)
+    monkeypatch.setattr(
+        module, "power_monitoring_only", lambda _device: pytest.fail("the l2evict timing samples no power")
+    )
+
+
+@pytest.mark.parametrize(("with_ms", "alone_ms"), [(96.0, 32.0), (32.0, 32.0)])
+def test_the_l2evict_timing_subtracts_the_stand_in_timed_alone(monkeypatch, capsys, with_ms, alone_ms):
+    """Variant B: the stand-in runs after every chained call; a second graph runs it alone
+    as many times; the row is the difference of the median replays per call."""
+    log = []
+    _install(monkeypatch, log)
+    module = _load(monkeypatch)
+    # Three timed pairs; the graphs' replays alternate. Each pair's difference is read in
+    # pair order: the with-stand-in replays first, then the stand-in-alone ones.
+    readings = [with_ms - 1, with_ms, with_ms + 1, alone_ms - 1, alone_ms, alone_ms + 1]
+    _fake_graph_timing(monkeypatch, module, log, readings)
+
+    def step():
+        log.append("call")
+
+    step.restart = lambda: log.append("restart")
+
+    def stand_in():
+        log.append("evict")
+
+    calls = module._CHAIN_CALLS
+    if with_ms <= alone_ms:
+        with pytest.raises(RuntimeError, match="not slower than the stand-in alone"):
+            module.time_chained_calls(device="cuda:0", step=step, num_warmup=1, num_iterations=3, stand_in=stand_in)
+        return
+    result = module.time_chained_calls(device="cuda:0", step=step, num_warmup=1, num_iterations=3, stand_in=stand_in)
+    assert log == [
+        *["call", "evict", "restart", "capture", *["call", "evict"] * calls, "captured"],
+        *["evict", "capture", *["evict"] * calls, "captured"],
+        *["replay", "replay"] * 4,
+        *["reset", "reset"],
+    ]
+    assert result == {
+        "latency_ms": (with_ms - alone_ms) / calls,
+        "power_stats": None,
+        "used_cuda_graph": True,
+        "stand_in_ms": alone_ms / calls,
+    }
+    assert f"stand-in alone {alone_ms:.6f} ms" in capsys.readouterr().out
+
+
+def test_the_stand_in_writes_twice_the_l2_in_one_memset(monkeypatch):
+    log = []
+    _install(monkeypatch, log)
+    module = _load(monkeypatch)
+    torch = sys.modules["torch"]
+    torch.uint8 = "uint8"
+    torch.device = lambda name: name
+    torch.cuda.get_device_properties = lambda _device: SimpleNamespace(L2_cache_size=50 * 2**20)
+
+    class _Buffer:
+        def __init__(self, size, dtype, device):
+            log.append(("empty", size, dtype, device))
+            self.size = size
+
+        def numel(self):
+            return self.size
+
+        def zero_(self):
+            log.append("zero_")
+
+    torch.empty = _Buffer
+    stand_in = module.l2_evicting_stand_in("cuda:0")
+    stand_in()
+    assert (stand_in.l2_bytes, stand_in.nbytes) == (50 * 2**20, 100 * 2**20)
+    assert log == [("empty", 100 * 2**20, "uint8", "cuda:0"), "zero_"]
+
+
 @pytest.mark.parametrize(("mix_ms", "norm_ms", "logged"), [(0.010, 0.004, 0.006), (0.004, 0.004, None)])
 def test_mix_prenormed_row_is_the_mix_chain_minus_the_hc_norm_chain(monkeypatch, mix_ms, norm_ms, logged):
     _install(monkeypatch, [])
@@ -352,3 +462,132 @@ def test_worker_routes_the_qwen4exp_architecture_to_the_gated_residual_sweep(mon
         }
     ]
     assert module._ARCHITECTURE_COMPAT[ARCH] == "sglang==0.5.23"
+
+
+@pytest.mark.parametrize("timing", ["chained", "l2evict"])
+def test_a_qwen38_sweep_times_every_chain_with_its_timings_stand_in(monkeypatch, timing):
+    """l2evict passes one stand-in to every chain the row times (mix_prenormed: the mix and
+    the hc_norm chains); chained passes none."""
+    _install(monkeypatch, [])
+    module = _load(monkeypatch)
+    torch = sys.modules["torch"]
+    torch.device = lambda name: name
+    torch.randn = lambda rows, _cols, **_kw: _Out("input", rows)
+    torch.cuda.set_device = lambda _device: None
+    torch.cuda.get_device_name = lambda _device: "B200"
+    monkeypatch.setattr(module, "get_version", lambda _package: "0.5.23")
+    monkeypatch.setattr(module, "_default_num_tokens", lambda _model: pytest.fail("explicit token counts given"))
+    attn = _gated_residual([], sm10x=True)
+    monkeypatch.setattr(
+        module, "_qwen4exp_hyper_connections", lambda _model, _device: (attn, SimpleNamespace(hc_norm=_Norm()))
+    )
+    monkeypatch.setattr(module, "_qwen4exp_kernel_source", lambda *_args: "k")
+    monkeypatch.setattr(module, "_qwen4exp_chain", lambda _attn, _ffn, op, *_tensors: op)
+    sentinel = SimpleNamespace(nbytes=2, l2_bytes=1)
+    monkeypatch.setattr(module, "l2_evicting_stand_in", lambda device: sentinel if device == "cuda:0" else None)
+    timed = []
+    monkeypatch.setattr(
+        module,
+        "time_chained_calls",
+        lambda *, step, stand_in, **_kw: timed.append((step, stand_in))
+        or {"latency_ms": {"mix": 0.010, "hc_norm": 0.004}[step], "power_stats": None, "used_cuda_graph": True},
+    )
+    monkeypatch.setattr(module, "_log_result", lambda **_kwargs: None)
+    module._run_qwen4exp_hc_module(
+        op="mix_prenormed",
+        model_path=FP8,
+        device="cuda:0",
+        output_path="/tmp",
+        perf_filename="rows.csv",
+        timing=timing,
+        num_tokens_cases=[4, 8],
+    )
+    stand_in = sentinel if timing == "l2evict" else None
+    assert timed == [("mix", stand_in), ("hc_norm", stand_in)] * 2
+    with pytest.raises(ValueError, match="unknown chained-call timing"):
+        module._run_qwen4exp_hc_module(
+            op="mix", model_path=FP8, device="cuda:0", output_path="/tmp", perf_filename="rows.csv", timing="eager"
+        )
+
+
+def test_the_cli_routes_qwen38_rows_to_its_own_files_and_keeps_deepseek_on_the_plan_timing(
+    monkeypatch, capsys, tmp_path
+):
+    _install(monkeypatch, [])
+    module = _load(monkeypatch)
+    torch = sys.modules["torch"]
+    torch.device = lambda name: name
+    torch.cuda.get_device_properties = lambda _device: SimpleNamespace(L2_cache_size=60 * 2**20)
+    monkeypatch.setattr(module, "get_version", lambda _package: "0.5.23")
+    provenance = ModuleType("collector.provenance")
+    provenance.collector_hash = lambda _root: "hash"
+    provenance.collector_ref = lambda _root: "ref"
+    monkeypatch.setitem(sys.modules, "collector.provenance", provenance)
+    swept = []
+
+    def sweep(**kwargs):
+        swept.append(kwargs)
+        if kwargs["op"] == "combine":
+            raise RuntimeError("one op failed")
+
+    monkeypatch.setattr(module, "_run_qwen4exp_hc_module", sweep)
+    argv = ["collect_mhc_module.py", "--architecture", ARCH, "--model-path", FP8, "--timing", "l2evict"]
+    argv += ["--num-tokens", "1,2,512", "--output-path", str(tmp_path)]
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit, match=r"failed for \['combine'\]"):
+        module.main()
+    # Every op runs, on the CLI's own rows file, with the timing and token counts given.
+    assert [kwargs["op"] for kwargs in swept] == list(module.QWEN4EXP_SGLANG_OPS)
+    assert {(kwargs["perf_filename"], kwargs["timing"], tuple(kwargs["num_tokens_cases"])) for kwargs in swept} == {
+        (module.QWEN4EXP_CLI_ROWS, "l2evict", (1, 2, 512))
+    }
+    assert not module.QWEN4EXP_CLI_ROWS.endswith("_perf.txt")
+    record = json.loads((tmp_path / module.QWEN4EXP_CLI_RECORD).read_text())
+    assert record["stand_in"] == {"kind": "fill kernel (zero_ of uint8)", "bytes": 120 * 2**20, "l2_bytes": 60 * 2**20}
+    assert (record["timing"], record["collector_ref"], record["ops"]["combine"]["result"]) == (
+        "l2evict",
+        "ref",
+        "failed",
+    )
+    # A second run refuses the path that holds the first one's results.
+    with pytest.raises(SystemExit, match="earlier run's results"):
+        module.main()
+
+    # DeepSeek-V4 rows have no l2evict timing, and keep the plan's one-call method.
+    monkeypatch.setattr(sys, "argv", ["collect_mhc_module.py", "--timing", "l2evict"])
+    with pytest.raises(SystemExit):
+        module.main()
+    assert "--timing applies to Qwen3.8 rows only" in capsys.readouterr().err
+    dsv4 = []
+    monkeypatch.setattr(module, "run_mhc_module", lambda **kwargs: dsv4.append(kwargs))
+    monkeypatch.setattr(sys, "argv", ["collect_mhc_module.py", "--op", "pre", "--num-tokens", "1,8"])
+    module.main()
+    ((kwargs,),) = [dsv4]
+    assert (kwargs["ops"], kwargs["num_tokens_cases"], kwargs["model_path"]) == (["pre"], [1, 8], module.DEFAULT_MODEL)
+
+
+@pytest.mark.parametrize(("architecture", "expected"), [(ARCH, "0.00141234567"), ("DeepseekV4ForCausalLM", "0.0014")])
+def test_qwen38_rows_keep_their_microsecond_latency(monkeypatch, architecture, expected):
+    """A Qwen3.8 mHC call is microseconds, where 4 decimals of a ms step several percent."""
+    _install(monkeypatch, [])
+    module = _load(monkeypatch)
+    logged = []
+    monkeypatch.setattr(module, "log_perf", lambda **kwargs: logged.append(kwargs) or True)
+    module._log_result(
+        output_path="/tmp",
+        perf_filename="rows.csv",
+        op="mix",
+        num_tokens=8,
+        num_sites=1,
+        hc_mult=4,
+        hidden_size=2560,
+        sinkhorn_iters=0,
+        latency_ms=0.00141234567,
+        version="0.5.23",
+        device_name="B200",
+        kernel_source="k",
+        power_stats=None,
+        architecture=architecture,
+    )
+    ((row,),) = [call["item_list"] for call in logged]
+    assert row["latency"] == expected
