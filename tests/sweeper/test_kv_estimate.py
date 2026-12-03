@@ -128,13 +128,87 @@ def test_feasible_shape_tokens_skips_and_logs_illegal_tp(monkeypatch, caplog):
 
     assert feasible == {tp8: 80000}
     assert (
-        "Skipped 1 parallel shape(s) that m cannot be split into (backend=trtllm): "
+        "Skipped 1 parallel shape(s) that m cannot be modelled as (backend=trtllm): "
         "tp=16 dp=1 moe_tp=1 moe_ep=16: num_heads 40 should be divisible by tp_size 16"
     ) in caplog.text
     assert (
         "Excluded 1 parallel shape(s) whose KV cache cannot hold one 25000-token sequence "
         "(context length; backend=trtllm): tp=2 dp=1 moe_tp=1 moe_ep=2"
     ) in caplog.text
+
+
+_GLM_DP_ATTENTION_REJECTION = (
+    "GLM-5.3-Flash requires TP1/2/4/8 attention with DP=PP=CP=1 and MoE TP x EP = TP; "
+    "data-parallel attention is not supported"
+)
+_DEEPSEEK_DP_ATTENTION_REJECTION = (
+    "DeepSeek-V4.1 text baseline requires attention_dp_size=1, pp_size=1 and cp_size=1; "
+    "DP Engram collectives and PP cache ownership need separate contracts"
+)
+
+
+def _reject_parallel_topology(reason):
+    # Mirrors a model builder rejecting the shape inside the estimator, wrapped
+    # by the memory estimator.
+    def reject(model_path, system, backend, *, tp_size, attention_dp_size, **kwargs):
+        if attention_dp_size > 1:
+            try:
+                raise NotImplementedError(reason)
+            except NotImplementedError as cause:
+                raise ValueError(
+                    "unsupported model/backend/GPU for KV-cache estimation: "
+                    f"model={model_path}, backend={backend}, gpu_sku={system}: {cause}"
+                ) from cause
+        return {"total_kv_size_tokens": tp_size * 1000000}
+
+    return reject
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [_GLM_DP_ATTENTION_REJECTION, _DEEPSEEK_DP_ATTENTION_REJECTION],
+    ids=["glm53flash", "deepseek_v41"],
+)
+def test_estimate_kv_tokens_flags_rejected_parallel_topology(monkeypatch, reason):
+    monkeypatch.setattr(kv_estimate_mod, "estimate_kv_cache", _reject_parallel_topology(reason))
+    with pytest.raises(IllegalParallelShape) as excinfo:
+        estimate_kv_tokens(ParallelShape(tp=1, dp=2, moe_tp=1, moe_ep=2), **_COMMON)
+    # The inner builder reason is kept, not the estimator's wrapper text.
+    assert str(excinfo.value) == reason
+
+
+def test_feasible_shape_tokens_keeps_tp_when_dp_attention_is_rejected(monkeypatch, caplog):
+    monkeypatch.setattr(
+        kv_estimate_mod,
+        "estimate_kv_cache",
+        _reject_parallel_topology(_GLM_DP_ATTENTION_REJECTION),
+    )
+    caplog.set_level("WARNING", logger="aisim.sweeper.kv_estimate")
+    dp2 = ParallelShape(tp=1, dp=2, moe_tp=1, moe_ep=2)
+    tp2 = ParallelShape(tp=2, dp=1, moe_tp=1, moe_ep=2)
+
+    feasible = feasible_shape_tokens([dp2, tp2], max_seq_len=1024, **_COMMON)
+
+    assert feasible == {tp2: 2000000}
+    assert "data-parallel attention is not supported" in caplog.text
+
+
+def test_estimate_kv_tokens_propagates_combination_level_rejection(monkeypatch):
+    # An unsupported backend is a property of the (model, backend) combination,
+    # not of a parallel shape, so it must not be skipped as IllegalParallelShape.
+    def reject_backend(model_path, system, backend, **kwargs):
+        try:
+            raise NotImplementedError("GLM-5.3-Flash currently supports vLLM and SGLang")
+        except NotImplementedError as cause:
+            raise ValueError(
+                "unsupported model/backend/GPU for KV-cache estimation: "
+                f"model={model_path}, backend={backend}, gpu_sku={system}: {cause}"
+            ) from cause
+
+    monkeypatch.setattr(kv_estimate_mod, "estimate_kv_cache", reject_backend)
+    with pytest.raises(ValueError, match="currently supports vLLM and SGLang") as excinfo:
+        estimate_kv_tokens(ParallelShape(tp=2, dp=1, moe_tp=1, moe_ep=2), **_COMMON)
+    assert not isinstance(excinfo.value, IllegalParallelShape)
 
 
 def test_feasible_shape_tokens_resolves_version_when_missing(monkeypatch):
