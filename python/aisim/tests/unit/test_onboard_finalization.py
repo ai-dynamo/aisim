@@ -200,7 +200,9 @@ def _memory(provenance, phase, model, revision):
     return worker, scheduler
 
 
-def _prepare_collection(tmp_path: Path, extra_init_args: tuple[str, ...] = ()) -> tuple[SupportRequest, Path]:
+def _prepare_collection(
+    tmp_path: Path, extra_init_args: tuple[str, ...] = (), framework_version: str = "0.27.0"
+) -> tuple[SupportRequest, Path]:
     source = tmp_path / "config.json"
     _write(
         source,
@@ -249,7 +251,7 @@ def _prepare_collection(tmp_path: Path, extra_init_args: tuple[str, ...] = ()) -
                 "--model-revision",
                 "synthetic-immutable-revision",
                 "--framework-version",
-                "0.27.0",
+                framework_version,
                 "--gpu",
                 "h200_sxm",
                 "--interconnect",
@@ -275,7 +277,7 @@ def _prepare_collection(tmp_path: Path, extra_init_args: tuple[str, ...] = ()) -
     )
     # The synthetic completed campaign below records this actual worker version.
     payload = yaml.safe_load(original.read_text())
-    payload["identity"]["runtime_framework_version"] = "0.27.0"
+    payload["identity"]["runtime_framework_version"] = framework_version
     original.write_text(yaml.safe_dump(payload))
     root = (tmp_path / "collection").resolve()
     assert cli.main(["onboard", "plan", "--config", str(original), "--output-dir", str(root)]) == 0
@@ -573,6 +575,102 @@ def test_public_slurm_collect_to_finalize_preserves_frozen_deployment(tmp_path, 
         resolved = SupportRequest.from_yaml(target / "request.yaml")
         assert resolved.profile_deployment().resources.runtime_memory.kv_cache_bytes == 899 * 1024
         check_plan(resolved, target)
+
+
+@pytest.mark.parametrize("launcher_cpus", [16, 8])
+def test_slurm_readiness_without_rank_observers_reports_missing_cpu_records(
+    tmp_path, monkeypatch, capsys, launcher_cpus
+):
+    """A vLLM release with no rank observers: missing rank CPU records are reported, a short CPU pool still blocks."""
+    from collector.fpm_forward import runner
+    from collector.fpm_forward.runtime import fpm_memory_observer as observer
+
+    from .collector.test_fpm_cpu_affinity import _snapshot as cpu_snapshot
+
+    version = "0.34.0"
+    audited = (*observer.MEMORY_SUPPORTED_VERSIONS, *observer.EXECUTION_SUPPORTED_VERSIONS)
+    assert observer.audited_release(version, audited) is None, "use a release the collector installs no observers for"
+    _request, root = _prepare_collection(tmp_path, framework_version=version)
+    image = "registry.example/fpm@sha256:" + "a" * 64
+
+    def cluster_command(args, **_kwargs):
+        if args[0] == "scontrol":
+            output = "JobId=1234 JobState=RUNNING NodeList=node-a" if "job" in args else "node-a"
+            return subprocess.CompletedProcess(args, 0, stdout=output, stderr="")
+        if args[0] == "squeue":
+            return subprocess.CompletedProcess(args, 0, stdout="1234.99|unrelated-job", stderr="")
+        mounts = next(value.split("=", 1)[1] for value in args if value.startswith("--container-mounts="))
+        raw = Path(next(value.rsplit(":", 1)[0] for value in mounts.split(",") if value.endswith(":/results")))
+        command = args[args.index("/usr/bin/env") + 6 :]
+        if command[:2] == ["bash", "-c"]:
+            command = command[4:]
+        if command[:2] == ["python3", "-c"]:
+            with monkeypatch.context() as patch:
+                patch.setattr(sys, "argv", ["-c", *command[3:]])
+                patch.setattr(importlib.metadata, "version", lambda _name: version)
+                exec(command[2].replace("/results", str(raw)), {})
+        else:
+            # The launcher always records its CPU pool. The worker and scheduler records come from the rank
+            # observers, which are not staged for this release, so the runtime writes none.
+            assert not list(raw.parent.parent.rglob("fpm_memory_worker.py"))
+            cell = json.loads((raw.parent.parent / "cell.json").read_text())
+            _write(raw / "benchmark.json", _native(cell["workload_kind"]))
+            with monkeypatch.context() as patch:
+                pool = list(range(launcher_cpus))
+                patch.setattr(observer, "cpu_affinity_snapshot", lambda: cpu_snapshot("node-a", 100, pool))
+                observer.observe_cpu(
+                    "launcher", directory=raw, requested_cpus_per_task=16, cpu_bind="cores", local_gpu_count=1
+                )
+        return subprocess.CompletedProcess(args, 0, stdout="synthetic Slurm runtime", stderr="")
+
+    monkeypatch.setenv("COLLECTOR_MODEL_PATH", "")
+    monkeypatch.setenv("SLURM_JOB_ID", "1234")
+    monkeypatch.setenv("SLURM_JOB_CPUS_PER_NODE", "16")
+    monkeypatch.setattr("collector.fpm_forward.slurm.shutil.which", lambda name: f"/fake/{name}")
+    monkeypatch.setattr(runner, "_run_command", cluster_command)
+    command = [
+        "onboard",
+        "collect-fpm",
+        "--config",
+        str(root / "request.yaml"),
+        "--output-dir",
+        str(root),
+        "--executor",
+        "slurm",
+        "--image",
+        image,
+        "--container-mount",
+        "/models:/models",
+        "--execute",
+    ]
+    smoke_status = cli.main([*command, "--smoke"])
+    report = json.loads((root / "fpm-readiness.json").read_text())
+    cells = report["selected_cells"]
+    assert {item["cell"]["workload_kind"] for item in cells} == {"prefill", "decode"}
+    missing = [
+        "CPU affinity: scheduler CPU observations missing for DP ranks [0]",
+        "CPU affinity: worker CPU observations missing for ranks [(0, 0, 0)]",
+    ]
+    pair = root / "systems/data/h200_sxm/vllm" / version / "fpm_forward_perf.parquet"
+    if launcher_cpus == 16:
+        assert smoke_status == 0 and report["ready_for_full_collection"] and report["blockers"] == []
+        for item in cells:
+            assert item["status"] == "ready" and item["blockers"] == []
+            assert item["warnings"] == missing
+            # The qualification itself stays incomplete: the records are absent, not waived.
+            assert item["execution"]["cpu_affinity"]["status"] == "incomplete"
+        assert cli.main(command) == 0
+        assert pair.is_file()
+    else:
+        assert smoke_status == 1 and not report["ready_for_full_collection"]
+        for item in cells:
+            assert item["status"] == "blocked"
+            assert item["execution"]["cpu_affinity"]["status"] == "failed"
+            assert any("CPU affinity" in blocker and "requested" in blocker for blocker in item["blockers"])
+        capsys.readouterr()
+        assert cli.main(command) != 0
+        assert "full collection requires usable prefill and decode readiness" in capsys.readouterr().err
+        assert not pair.exists()
 
 
 @pytest.mark.parametrize(

@@ -16,6 +16,13 @@ from .schema import SupportRequest
 REPORT_FILENAME = "fpm-readiness.json"
 
 
+def _rank_observers_installed(plan, cell) -> bool:
+    """Whether the collector installed the worker and scheduler observers that write per-rank CPU records."""
+    from collector.fpm_forward.runner import _observe_runtime_execution, _observe_runtime_memory
+
+    return _observe_runtime_memory(plan, cell) or _observe_runtime_execution(plan, cell)
+
+
 def _cell_report(plan, cell, campaign: Path, entry: Any) -> dict[str, Any]:
     from collector.fpm_forward.database import aggregate_cell
     from collector.fpm_forward.execution_evidence import _effective_launch, file_evidence, inspect_execution_evidence
@@ -161,7 +168,14 @@ def _cell_report(plan, cell, campaign: Path, entry: Any) -> dict[str, Any]:
             result["blockers"].extend(result["execution"]["failures"])
         cpu = result["execution"]["cpu_affinity"]
         if cpu["policy_required"]:
-            result["blockers"].extend(f"CPU affinity: {message}" for message in cpu["missing_evidence"])
+            missing_cpu = [f"CPU affinity: {message}" for message in cpu["missing_evidence"]]
+            # The worker and scheduler CPU records come from the runtime observers, which the collector installs
+            # only for an audited vLLM release. Without them the records cannot exist, so their absence is reported
+            # and does not block. A record that contradicts the CPU policy is a failure and still blocks above.
+            if _rank_observers_installed(plan, cell):
+                result["blockers"].extend(missing_cpu)
+            elif missing_cpu:
+                result.setdefault("warnings", []).extend(missing_cpu)
         if entry.get("cleanup_error"):
             result["blockers"].append(
                 "current attempt has unresolved resource cleanup; retain its cleanup error and inspect"
