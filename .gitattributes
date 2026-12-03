@@ -13,3 +13,6 @@ scripts/fpm_self_service/native_patches/sglang-native-five-fields.patch -whitesp
 # evidence READMEs cite these files' sha256.
 benchmarks/evidence/qwen38-qsa-verify-smoke/*.csv -whitespace
 benchmarks/evidence/qwen38-moe-zipf-routing/swap/*.txt -whitespace
+# A reverted change kept as evidence, byte-identical to `git show`; its blank context
+# lines end in the diff's leading space.
+benchmarks/evidence/qwen38-mhc-graph-calls/*.patch -whitespace
