@@ -13,9 +13,10 @@ import pytest
 
 from aisim_core.sdk import common, utils
 from aisim_core.sdk import config as sdk_config
+from aisim_core.sdk.memory import estimate_kv_cache
 from aisim_core.sdk.models import check_is_moe, get_model
 from aisim_core.sdk.models.helpers import _infer_quant_modes_from_raw_config
-from aisim_core.sdk.models.nemotron_shortcut import OP_LEVEL_REFUSAL
+from aisim_core.sdk.models.nemotron_shortcut import CAPACITY_REFUSAL, OP_LEVEL_REFUSAL
 from aisim_core.sdk.nemotron_shortcut import NemotronShortcutConfig
 
 pytestmark = pytest.mark.unit
@@ -47,6 +48,9 @@ def _text_config():
         "moe_latent_size": 16,
         "moe_shared_expert_intermediate_size": 32,
         "wide_residual_num_streams": 2,
+        "tie_word_embeddings": False,
+        # Sparse attention, so the attention layers carry the indexer.
+        "index_topk": 2048,
     }
 
 
@@ -107,6 +111,7 @@ def test_full_attention_spelling_matches_attn():
         ({"gdp_num_groups": 1}, "gdp_num_groups equal to gdp_num_heads"),
         ({"gdp_head_dim": 0}, "gdp_head_dim must be a positive integer"),
         ({"index_head_dim": 64}, "128-dim indexer"),
+        ({"tie_word_embeddings": None}, "must declare tie_word_embeddings"),
     ],
 )
 def test_invalid_config_is_refused(change, message):
@@ -116,7 +121,7 @@ def test_invalid_config_is_refused(change, message):
 
 @pytest.mark.parametrize("value", [0, None, ""])
 def test_unset_index_head_dim_uses_the_vllm_indexer_width(value):
-    # vLLM builds a 128-dim indexer whatever the checkpoint says; an unset width takes it.
+    # vLLM serves only a 128-dim indexer; an unset width takes it.
     assert NemotronShortcutConfig.from_text_config({**_text_config(), "index_head_dim": value}).index_head_dim == 128
 
 
@@ -161,7 +166,8 @@ def test_resident_weights_bytes_bf16_tp1(model_path):
     bf16, fp32, hidden, streams = 2, 4, 64, 2
     # Untied embedding and head: vocabulary 100 padded to 128 rows.
     embeddings = 2 * 128 * hidden * bf16
-    final = hidden * bf16 + streams * fp32
+    # Stream logits are BF16 parameters; only A_log, dt_bias and the router bias are FP32.
+    final = hidden * bf16 + streams * bf16
     # GDP: in_proj (102 rows), out_proj (value dim 16), conv (80 x 4), norm (16); A_log and dt_bias in FP32.
     gdp = (102 * hidden + hidden * 16 + 80 * 4 + 16) * bf16 + 2 * 2 * fp32
     # Attention: Q and O (64 x 64); one KV head (2 x 16 rows) and the 128-dim indexer Q/K (2 x 128 rows).
@@ -172,7 +178,7 @@ def test_resident_weights_bytes_bf16_tp1(model_path):
     # Latent projections, latent norm, router gate; FP32 router bias; shared expert; two input norms.
     moe_rest = (2 * 16 * hidden + 16 + 8 * hidden) * bf16 + 8 * fp32 + 2 * hidden * 32 * bf16 + 2 * hidden * bf16
     norm = hidden * bf16
-    dense_streams, moe_streams = 3 * streams * fp32, 7 * streams * fp32
+    dense_streams, moe_streams = 3 * streams * bf16, 7 * streams * bf16
     layers = [
         norm + gdp + dense_streams,  # linear_attention
         norm + gdp + experts + moe_rest + moe_streams,  # shortcut_moe_gdp
@@ -181,7 +187,7 @@ def test_resident_weights_bytes_bf16_tp1(model_path):
         norm + attention + experts + moe_rest + moe_streams,  # shortcut_moe_attn
     ]
     expected = embeddings + final + sum(layers)
-    assert expected == 264_608
+    assert expected == 264_512
     assert _model(model_path).get_resident_weights_bytes() == expected
 
 
@@ -190,9 +196,40 @@ def test_tied_embeddings_store_one_vocabulary_matrix(tmp_path):
     raw = _raw_config()
     raw["text_config"]["tie_word_embeddings"] = True
     (tmp_path / "config.json").write_text(json.dumps(raw))
-    expected = 264_608 - 128 * 64 * 2
-    assert expected == 248_224
+    expected = 264_512 - 128 * 64 * 2
+    assert expected == 248_128
     assert _model(str(tmp_path)).get_resident_weights_bytes() == expected
+
+
+def test_full_attention_has_no_indexer(tmp_path):
+    # Without index_topk vLLM builds full attention: no indexer Q/K (2 x 128 x 64 BF16) on either attention layer.
+    raw = _raw_config()
+    del raw["text_config"]["index_topk"]
+    raw["text_config"]["index_head_dim"] = 64  # unused without the indexer
+    (tmp_path / "config.json").write_text(json.dumps(raw))
+    expected = 264_512 - 2 * (2 * 128 * 64 * 2)
+    assert expected == 198_976
+    assert _model(str(tmp_path)).get_resident_weights_bytes() == expected
+
+
+def test_capacity_from_a_memory_budget_is_refused(model_path):
+    # The attention K/V rate alone would spend the whole budget on tokens, with no GDP state or indexer keys.
+    with pytest.raises(ValueError, match="requires runtime cache reservations"):
+        _model(model_path).get_kvcache_rank_batch_capacity(2**30, 256)
+    # The refusal is not replaced by the config-only fallback.
+    with pytest.raises(ValueError) as error:
+        estimate_kv_cache(
+            model_path,
+            "h200_sxm",
+            "vllm",
+            "current",
+            max_num_tokens=8192,
+            max_batch_size=256,
+            memory_fraction_kind="of_total",
+            memory_fraction_value=0.9,
+            allow_naive_fallback=True,
+        )
+    assert CAPACITY_REFUSAL in str(error.value)
 
 
 def test_tensor_parallel_shards_weights(model_path):
@@ -205,16 +242,16 @@ def test_tensor_parallel_shards_weights(model_path):
 def test_uneven_expert_parallelism_sizes_the_busiest_rank(model_path):
     # Eight experts over EP3 leave three on the busiest rank: 3 x 1024 elements per MoE layer, not 8 x 1024 // 3.
     bf16, per_expert, moe_layers = 2, 2 * 16 * 32, 2
-    expected = 264_608 - moe_layers * (8 - 3) * per_expert * bf16
-    assert expected == 244_128
+    expected = 264_512 - moe_layers * (8 - 3) * per_expert * bf16
+    assert expected == 244_032
     assert _model(model_path, moe_ep_size=3, attention_dp_size=3).get_resident_weights_bytes() == expected
 
 
 def test_uneven_moe_tensor_parallelism_sizes_the_busiest_rank(model_path):
     # MoE TP3 splits the 32 intermediate rows 11/11/10, so the busiest rank holds 11 rows of every expert.
     bf16, moe_layers = 2, 2
-    expected = 264_608 - moe_layers * 8 * 2 * 16 * (32 - 11) * bf16
-    assert expected == 243_104
+    expected = 264_512 - moe_layers * 8 * 2 * 16 * (32 - 11) * bf16
+    assert expected == 243_008
     assert _model(model_path, moe_tp_size=3, attention_dp_size=3).get_resident_weights_bytes() == expected
 
 
@@ -233,8 +270,8 @@ def test_mxfp8_experts_add_one_e8m0_scale_per_block(tmp_path):
     # Each MoE layer holds 8 x 1024 expert weights: one byte each plus one scale byte per 32, instead of two bytes.
     expert_weights, moe_layers = 8 * 2 * 16 * 32, 2
     mxfp8 = expert_weights + expert_weights // 32
-    expected = 264_608 - moe_layers * (expert_weights * 2 - mxfp8)
-    assert expected == 248_736
+    expected = 264_512 - moe_layers * (expert_weights * 2 - mxfp8)
+    assert expected == 248_640
     model = _model(_mxfp8_model_path(tmp_path, _NON_EXPERT_EXCLUSIONS))
     assert model.get_resident_weights_bytes() == expected
 
@@ -250,7 +287,7 @@ def test_mxfp8_experts_add_one_e8m0_scale_per_block(tmp_path):
 )
 def test_excluded_mxfp8_experts_stay_bf16(tmp_path, expert_exclusions):
     model = _model(_mxfp8_model_path(tmp_path, _NON_EXPERT_EXCLUSIONS + expert_exclusions))
-    assert model.get_resident_weights_bytes() == 264_608
+    assert model.get_resident_weights_bytes() == 264_512
 
 
 def test_mxfp8_non_expert_linear_is_refused(tmp_path):

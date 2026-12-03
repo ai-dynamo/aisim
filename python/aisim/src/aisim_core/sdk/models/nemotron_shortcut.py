@@ -30,6 +30,11 @@ OP_LEVEL_REFUSAL = (
     "Nemotron shortcut has no op-level graph (no gated delta product or one-KV-head sparse-attention operator data); "
     "time it with a fitted estimator: estimation_mode fpm_regression or fpm_learned"
 )
+CAPACITY_REFUSAL = (
+    "Nemotron shortcut token capacity requires runtime cache reservations: this model does not derive the GDP "
+    "state per request or, with sparse attention, the indexer keys per token; supply an fpm_profile with measured "
+    "resources, or for replay kv_cache.capacity.blocks, kv_cache.bytes_per_token and kv_cache.state_cache"
+)
 _LAYERS = "model.language_model.layers"
 _BF16 = 2
 _FP32 = 4
@@ -126,21 +131,27 @@ class NemotronShortcutModel(BaseModel):
         )
 
     def get_kvcache_elements_per_token(self) -> int:
-        # Attention KV only; GDP states and the indexer are sized by the state cache.
+        # Attention K/V only, without the indexer keys or the GDP state.
         kv_heads = max(1, self._num_kv_heads // self.config.tp_size)
         return self._shortcut.count(ATTENTION_LAYER_KINDS) * 2 * kv_heads * self._head_size
+
+    # Capacity from a byte budget needs the whole cache, which the config-only estimator also refuses here.
+    # BaseModel's batch and rank capacity both invert through this method.
+    def get_kvcache_max_tokens(self, kv_budget_bytes: float) -> int:
+        raise ValueError(CAPACITY_REFUSAL)
 
     def get_resident_weights_bytes(self) -> float:
         """Language-model weights on one rank, as vLLM shards and stores them.
 
-        Tensor parallelism shards the vocabulary, GDP mixers, attention Q/O,
-        dense MLPs and shared experts; the single KV head, the indexer, the
-        latent projections, router gates and norms are replicated; routed
+        Tensor parallelism shards the vocabulary, GDP mixers (with their gated
+        norm), attention Q/O and K/V heads (replicated below one per rank),
+        dense MLPs and shared experts; the sparse-attention indexer, latent
+        projections, router gates and the other norms are replicated; routed
         experts split over MoE TP x EP, sized for the EP rank holding the most
         experts. Routed experts are MXFP8 (one E8M0 scale
         byte per ``MXFP8_BLOCK_SIZE`` weights) unless the checkpoint excludes
-        that layer's experts; everything else is BF16. The vision tower is not
-        loaded (language-model-only), and MTP weights are not counted.
+        that layer's experts; A_log, dt_bias and the router bias are FP32;
+        everything else is BF16. Vision and MTP weights are not counted.
         """
         cfg = self._shortcut
         tp = self.config.tp_size
@@ -151,7 +162,7 @@ class NemotronShortcutModel(BaseModel):
         padded_vocab = -(-self._vocab_size // 64) * 64
         vocab_rows = -(-padded_vocab // tp)
         total = vocab_rows * hidden * _BF16 * (1 if cfg.tie_word_embeddings else 2)
-        total += hidden * _BF16 + streams * _FP32  # final norm, residual readout
+        total += hidden * _BF16 + streams * _BF16  # final norm, residual readout
         value_dim = cfg.gdp_num_heads * cfg.gdp_head_dim
         gdp = (
             (cfg.gdp_in_proj_rows * hidden + hidden * value_dim + cfg.gdp_conv_dim * cfg.gdp_conv_kernel + value_dim)
@@ -160,9 +171,10 @@ class NemotronShortcutModel(BaseModel):
             + 2 * cfg.gdp_num_heads * _FP32
         ) // tp
         q_dim = self._num_heads * self._head_size
+        indexer_rows = 2 * cfg.index_head_dim if cfg.sparse_attention else 0
         attention = (
             2 * q_dim * hidden * _BF16 // tp
-            + (2 * max(1, self._num_kv_heads // tp) * self._head_size + 2 * cfg.index_head_dim) * hidden * _BF16
+            + (2 * max(1, self._num_kv_heads // tp) * self._head_size + indexer_rows) * hidden * _BF16
         )
         mlp = 2 * hidden * self._inter_size * _BF16 // tp
         # Uneven EP or MoE-TP splits leave some ranks larger; memory feasibility is set by those.
@@ -186,7 +198,7 @@ class NemotronShortcutModel(BaseModel):
                 else:
                     total += expert_weights * _BF16
                 # Mixer and MoE residual connections plus the shortcut read.
-                total += moe_rest + 7 * streams * _FP32
+                total += moe_rest + 7 * streams * _BF16
             else:
-                total += 3 * streams * _FP32
+                total += 3 * streams * _BF16
         return float(total)
