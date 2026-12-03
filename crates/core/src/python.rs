@@ -10910,16 +10910,21 @@ mod tests {
             .collect();
         let layers: f64 = targets.iter().map(|qsa| qsa.scale_factor).sum();
         assert_eq!(layers, 13.0);
-        let idx = |l_long| {
+        // The other nine requests at the rest of the mean, L_rest =
+        // (10 * 8396 - 65536) / 9, against all ten at the mean.
+        let idx = |short, long| {
             engine
                 .database()
                 .qwen38
-                .query_qsa_indexer(targets[0], 40, 8396, l_long, Some(37))
+                .query_qsa_indexer(targets[0], 40, short, long, Some(37))
                 .unwrap()
                 .unwrap()
         };
-        let delta = idx(65536) - idx(8396);
-        assert!(delta > 0.0);
+        let delta = idx((10.0 * 8396.0 - 65536.0) / 9.0, 65536.0) - idx(8396.0, 8396.0);
+        // By hand: L_rest 2047.1 reads the 2048 curve at 65536 (0.050); the
+        // uniform 8396 lies 6348 / 30720 along the diagonal from 0.010 (2048,
+        // held at L_long 8192) to 0.030 (32768).
+        assert!((delta - (0.050 - (0.010 + 6348.0 / 30720.0 * 0.020))).abs() < 1e-12);
         assert!(
             (long - uniform - layers * delta).abs() < 1e-9,
             "long {long} uniform {uniform} delta {delta}"

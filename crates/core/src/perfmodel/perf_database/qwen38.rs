@@ -44,10 +44,12 @@
 //! `qsa_indexer` rows time that score kernel alone on synthetic keys, keyed
 //! like the target `qsa` decode rows but without the attention heads
 //! (`num_heads`, `num_kv_heads`, `head_dim`), which the kernel does not read
-//! and the rows record as 0. A file or key without them prices as before. They price how much one request with a
-//! longer context than the rest of the batch adds to the indexer
-//! (`Qwen38QsaOp`), read piecewise linearly in `R`, `L_short` and
-//! `L_long`, with the boundary value held outside the measured range.
+//! and the rows record as 0. A file or key without them prices as before.
+//! They price how much one request with a longer context than the rest of
+//! the batch adds to the indexer (`Qwen38QsaOp`), read piecewise linearly
+//! in `R` and over the triangular `(L_short, L_long)` grid
+//! (`indexer_triangle`), with the boundary value held outside the measured
+//! range.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -308,8 +310,9 @@ impl Qwen38ModuleTable {
 
     /// Per-call, per-layer latency in ms of the QSA indexer's decode score
     /// kernel at `rows` query rows, one request's 4 rows at absolute KV
-    /// length `long` and the others at `short`: piecewise linear in the
-    /// measured rows, `short` and `long`, holding the boundary value outside
+    /// length `long` and the others at `short` (at most `long`): piecewise
+    /// linear in the measured rows and over the triangular `(short, long)`
+    /// grid (`indexer_triangle`), holding the boundary value outside
     /// them. `cta_switch_rows` keeps the rows read on `rows`' side of the CTA
     /// switch, as in [`Self::query_qsa`]. `Ok(None)` when the op's key has
     /// no `qsa_indexer` rows.
@@ -317,18 +320,14 @@ impl Qwen38ModuleTable {
         &self,
         op: &Qwen38QsaOp,
         rows: u32,
-        short: u32,
-        long: u32,
+        short: f64,
+        long: f64,
         cta_switch_rows: Option<u32>,
     ) -> Result<Option<f64>, AicError> {
         let Some(batches) = self.grids()?.qsa_indexer.get(&QsaKey::of(op).indexer()) else {
             return Ok(None);
         };
-        let at_rows = |_: f64, shorts: &PrefixCurves| {
-            interpolate(shorts, f64::from(short), |_, longs| {
-                interpolate(longs, f64::from(long), |_, &latency| latency)
-            })
-        };
+        let at_rows = |_: f64, shorts: &PrefixCurves| indexer_triangle(shorts, short, long);
         let latency = match switch_side(batches, rows, cta_switch_rows) {
             Some(side) => interpolate_within(batches, side, f64::from(rows), at_rows),
             None => interpolate(batches, f64::from(rows), at_rows),
@@ -393,6 +392,47 @@ fn interpolate<T>(map: &BTreeMap<u32, T>, at: f64, value: impl Fn(f64, &T) -> f6
     let below = map.range(..=at.floor().max(0.0) as u32).next_back();
     let above = map.range(at.ceil().max(0.0) as u32..).next();
     blend(below, above, at, value)
+}
+
+/// One row count's indexer latency at `(short, long)` over its triangular
+/// grid of `L_short` curves, each measured only at `L_long >= L_short`.
+///
+/// `short` is clamped to at most `long`. Between the bracketing grid values
+/// `s0 <= short <= s1` it is linear in `L_short`, each curve read at `long`
+/// (piecewise linear, holding its end values). When `long < s1` the `s1`
+/// curve has no point at `long`: the upper end is then the uniform point
+/// `(long, long)`, read on the diagonal between `(s0, s0)` and `(s1, s1)`
+/// (each curve read at its own `L_short`, so a curve starting above it
+/// holds its first point). Both forms agree at `long = s1`. A uniform query between two grid values
+/// thus reads the diagonal. Holding the `s1` curve's first point instead (a
+/// triangle-edge hold) would price a uniform length between 32768 and 131072
+/// partly at `(131072, 131072)` and overstate it. Outside the grid's
+/// `L_short` range the nearest curve holds.
+fn indexer_triangle(shorts: &PrefixCurves, short: f64, long: f64) -> f64 {
+    let short = short.min(long);
+    let read = |curve: &Curve, at: f64| interpolate(curve, at, |_, &latency| latency);
+    let below = shorts.range(..=short.floor().max(0.0) as u32).next_back();
+    let above = shorts.range(short.ceil().max(0.0) as u32..).next();
+    match (below, above) {
+        (Some((&s0, low)), Some((&s1, high))) if s1 > s0 => {
+            let (s0, s1) = (f64::from(s0), f64::from(s1));
+            if long >= s1 {
+                let t = (short - s0) / (s1 - s0);
+                return (1.0 - t) * read(low, long) + t * read(high, long);
+            }
+            // s0 <= short <= long < s1.
+            let u = (long - s0) / (s1 - s0);
+            let uniform = (1.0 - u) * read(low, s0) + u * read(high, s1);
+            let t = if long > s0 {
+                (short - s0) / (long - s0)
+            } else {
+                0.0
+            };
+            (1.0 - t) * read(low, long) + t * uniform
+        }
+        (Some((_, curve)), _) | (None, Some((_, curve))) => read(curve, long),
+        (None, None) => f64::NAN,
+    }
 }
 
 /// The grid range on `batch`'s side of a CTA switch at `switch_rows` query
@@ -875,7 +915,9 @@ pub(crate) mod tests {
         let (_dir, plain) = table(&[decode_row(40, 0.2)]);
         assert!(!plain.covers_qsa_indexer(&op).unwrap());
         assert_eq!(
-            plain.query_qsa_indexer(&op, 40, 2048, 8192, None).unwrap(),
+            plain
+                .query_qsa_indexer(&op, 40, 2048.0, 8192.0, None)
+                .unwrap(),
             None
         );
 
@@ -891,9 +933,9 @@ pub(crate) mod tests {
             (48, 32768, 131072, 0.70),
         ]));
         assert!(table.covers_qsa_indexer(&op).unwrap());
-        let at = |rows, short, long| {
+        let at = |rows, short: u32, long: u32| {
             table
-                .query_qsa_indexer(&op, rows, short, long, None)
+                .query_qsa_indexer(&op, rows, f64::from(short), f64::from(long), None)
                 .unwrap()
                 .unwrap()
         };
@@ -907,6 +949,17 @@ pub(crate) mod tests {
         assert!(close(at(40, 17408, 32768), 0.25));
         // Linear in R: halfway from 40 to 48.
         assert!(close(at(44, 2048, 8192), 0.12));
+        // Below the next grid L_short (32768) its curve has no point at
+        // L_long: the triangle's upper end is the uniform point, on the
+        // diagonal from (2048, 2048) (held at L_long 8192: 0.10) to
+        // (32768, 32768) (0.30). A uniform 17408 lies halfway: 0.20, where
+        // holding (32768, 32768) would read 0.5 * 0.1375 + 0.5 * 0.30.
+        assert!(close(at(40, 17408, 17408), 0.20));
+        // Inside the triangle, halfway in L_short from the 2048 curve at
+        // 17408 (0.10 + 9216 / 24576 * 0.10 = 0.1375) to that diagonal point.
+        assert!(close(at(40, 9728, 17408), 0.16875));
+        // L_short above L_long reads the uniform point.
+        assert!(close(at(40, 32768, 17408), 0.20));
         // Outside the measured range each axis holds its boundary value.
         assert!(close(at(40, 2048, 2048), 0.10));
         assert!(close(at(40, 2048, 262144), 0.20));
@@ -918,7 +971,7 @@ pub(crate) mod tests {
         // 32-row control.
         let switched = |rows| {
             table
-                .query_qsa_indexer(&op, rows, 2048, 8192, Some(37))
+                .query_qsa_indexer(&op, rows, 2048.0, 8192.0, Some(37))
                 .unwrap()
                 .unwrap()
         };
@@ -930,7 +983,9 @@ pub(crate) mod tests {
         fp8.kv_cache_dtype = KvCacheQuantMode::Fp8;
         assert!(!table.covers_qsa_indexer(&fp8).unwrap());
         assert_eq!(
-            table.query_qsa_indexer(&fp8, 40, 2048, 8192, None).unwrap(),
+            table
+                .query_qsa_indexer(&fp8, 40, 2048.0, 8192.0, None)
+                .unwrap(),
             None
         );
         // The indexer rows do not change the QSA decode rows.

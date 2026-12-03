@@ -67,14 +67,47 @@ than its mean context. Optional `qsa_indexer` rows (phase `generation`, role
 With them, each target decode QSA op (verify, plain decode and the MTP draft
 extend, which runs the indexer) adds per layer
 
-`max(0, idx(R, L_mean, L_max) - idx(R, L_mean, L_mean))`
+`max(0, idx(R, L_rest, L_max) - idx(R, L_mean, L_mean))`, with
+`L_rest = max(0, (n * L_mean - L_max) / (n - 1))`
 
 when `R` is at or past the switch. `R` is the op's query rows (verify:
 requests times `nextn + 1`), `L_mean` the mean KV length the `qsa` rows are
-read at and `L_max` the longest decode request's. `idx` is piecewise linear in
-`R`, `L_short` and `L_long` over rows on the same side of the switch and holds
-the boundary value outside them. The term is 0 without these rows, below the
-switch and without per-request lengths. Those come from the
+read at, `L_max` the longest decode request's and `n = R / 4` the requests in
+the rows' layout. `idx` is piecewise linear in `R` over rows on the same side
+of the switch and over the triangular `(L_short, L_long)` grid, and holds the
+boundary value outside them: 37 to 39 rows read 40, more than 512 rows read
+512. The term is 0 without these rows, below the switch and without
+per-request lengths.
+
+Two choices keep the term from pricing what the `qsa` rows already price:
+
+- `L_rest` keeps the layout's mean at the batch's: the long request's excess
+  over the mean comes out of the other requests. Placing them at `L_mean`
+  would price that excess, `4 * (L_max - L_mean)` KV tokens over the long
+  request's rows, a second time: the `qsa` rows at the batch's mean already
+  include it.
+- Each grid `L_short` curve is measured only from `L_long = L_short` up. Where
+  the next grid `L_short` lies above the query's `L_long`, `idx` interpolates
+  toward the uniform point `(L_long, L_long)` on the diagonal between the two
+  grid values' uniform rows. It does not read that next curve's first point,
+  which would price a uniform length between 32768 and 131072 partly at
+  `(131072, 131072)` and understate the term.
+
+On a recorded B300 TP1 c24 verify step (24 requests, 96 query rows, mean past
+KV 81087, longest 253313) the published B300 rows give 0.1058 ms per layer.
+The term remains an approximation in these ways:
+
+- The rows time one request's 4 rows at `L_long` and every other row at one
+  `L_short`. A spread among the other requests, or several long ones, is
+  priced as that layout.
+- The op sees only query rows, so `n` is `R / 4`, the rows' 4 rows per
+  request (MTP verify at `nextn` 3, the measured deployment). Another verify
+  width or plain decode keeps the batch's mean over query rows, with the long
+  request's rows counted as 4.
+- Between grid points `idx` is piecewise linear. The kernel's 1-CTA-per-row
+  step from `4 * SMs` rows (592 on B300) is not modeled.
+
+The per-request lengths come from the
 `ForwardPassMetrics` lists `extend_lengths` and `past_kv_lengths` of a rank
 without prefill tokens, one entry per query row like the operation-level
 counters: a verify request's `nextn + 1` rows each at its length, one token
