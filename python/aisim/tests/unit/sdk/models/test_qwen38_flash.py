@@ -464,18 +464,18 @@ def test_mtp_draft_graphs_price_their_framework_kernels(
 
 def test_composed_mixed_step_prices_the_verify_graph_once(checkpoint):
     """The agg estimator's composed step with decode requests runs one target verify,
-    so it prices the verify graph term once (B200 TP1, nextn 3, below 3 requests:
-    277.4 us per replay)
-    beside the draft extend's (67.7 us) and draft decode graph's (94.9 us); a
-    prefill-only composed step prices none of them."""
+    so it prices the verify graph term once (B200 TP1, nextn 3, by batch: 277.4 us
+    per replay at 3 decode requests, 430.2 us at 8) beside the draft extend's (67.7
+    us) and draft decode graph's (94.9 us); a prefill-only composed step prices none
+    of them."""
     model = build(checkpoint(quant=NVFP4_NVIDIA_QUANT), tp=1, nextn=3)
     database = get_database_view("b200_sxm", "sglang", "0.5.23", database_mode="HYBRID")
-    graphs = {
-        "generation_verify_graph": 277.4e-3,
-        "draft_mtp_extend_glue": 67.7e-3,
-        "draft_mtp_decode_glue": 94.9e-3,
-    }
-    for gen in (3, 8):
+    for gen, verify_ms in ((3, 277.4e-3), (8, 430.2e-3)):
+        graphs = {
+            "generation_verify_graph": verify_ms,
+            "draft_mtp_extend_glue": 67.7e-3,
+            "draft_mtp_decode_glue": 94.9e-3,
+        }
         step = estimate_mixed_step_breakdown_with_rust(
             model, database, ctx_tokens=64, gen_tokens=gen, isl=512, osl=2, prefix=0
         )
