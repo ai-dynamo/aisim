@@ -2504,13 +2504,28 @@ def _model_config_sources(model_path: str) -> tuple[dict, dict | None, ModelFile
         return _load_pre_downloaded_hf_config(model_path), _load_pre_downloaded_hf_quant_config(model_path), None
     # One session keeps config, quantization and processor metadata on the same commit even when a concurrent
     # prefetch refreshes the on-disk branch pin between reads.
-    files = ModelFiles(model_path)
+    # The pin to a freshly resolved commit is published by _load_model_config_documents once the metadata a load
+    # needs is cached and valid, so a commit missing a required file is never pinned for later runs.
+    files = ModelFiles(model_path, defer_pin=True)
     config = _download_hf_config(model_path, files=files)
     # hf_quant_config.json is optional, but only in the sense that the repository may not have it (HTTP 404).
     # Any other failure (rate limit, timeout, server error) must stop the run: continuing would drop the
     # quantization metadata and silently change the prediction.
     sidecar = _download_hf_json(model_path, "hf_quant_config.json", raise_on_404=False, files=files)
     return config, sidecar, files
+
+
+def _assemble_model_config(
+    model_path: str, config: dict, sidecar: dict | None, files: ModelFiles | None, include_processor: bool
+) -> tuple[dict, dict]:
+    """The normalized metadata and the original checkpoint declaration, with processor files when asked for."""
+    config = dict(config)
+    if include_processor:
+        config = _attach_llama4_processor_config(config, model_path, files=files)
+        config = _attach_processor_config(config, model_path, files=files)
+    checkpoint = {**config, "hf_quant_config": sidecar} if sidecar is not None else config
+    normalized = _attach_inferred_quant_fields(_attach_hf_quant_config(dict(config), sidecar))
+    return normalized, checkpoint
 
 
 @cache
@@ -2520,12 +2535,17 @@ def _load_model_config_documents(model_path: str, *, include_processor: bool = T
     ``include_processor=False`` skips the multimodal processor files for callers that only need token geometry.
     """
     config, sidecar, files = _model_config_sources(model_path)
-    config = dict(config)
-    if include_processor:
-        config = _attach_llama4_processor_config(config, model_path, files=files)
-        config = _attach_processor_config(config, model_path, files=files)
-    checkpoint = {**config, "hf_quant_config": sidecar} if sidecar is not None else config
-    normalized = _attach_inferred_quant_fields(_attach_hf_quant_config(dict(config), sidecar))
+    normalized, checkpoint = _assemble_model_config(model_path, config, sidecar, files, include_processor)
+    if files is not None and (include_processor or not _requires_processor_file(config)):
+        # Publish a freshly resolved commit only once the parser accepts what this load read, so a commit with
+        # missing or unusable metadata is never pinned for later runs. A text-only load leaves a model that needs a
+        # processor file unpinned until a full load validates one. The caller's own parse reports any error.
+        try:
+            _parse_hf_config_json(normalized, include_vision=include_processor)
+        except Exception:
+            pass
+        else:
+            files.commit_pin()
     return normalized, checkpoint
 
 
@@ -2573,11 +2593,19 @@ def model_files_to_cache(raw_config: dict) -> dict[str, bool]:
     return files
 
 
-def check_model_file(raw_config: dict, filename: str, data: dict) -> None:
-    """Apply the loader's validation to an additional model file, so a refresh never pins metadata it rejects."""
+def validate_model_files(model_path: str, files: ModelFiles) -> None:
+    """Assemble and parse a model's fetched metadata exactly as a run will, so a fetch never pins a commit the loader
+    rejects (a config without an architecture, or processor metadata the model parser refuses)."""
+    config = files.get("config.json")[0]
+    sidecar = files.get("hf_quant_config.json", required=False)[0]
+    normalized, _ = _assemble_model_config(model_path, config, sidecar, files, include_processor=True)
+    _parse_hf_config_json(normalized)
+
+
+def _requires_processor_file(raw_config: dict) -> bool:
+    """Whether loading this model needs a processor file besides ``config.json`` (Llama 4 without inline metadata)."""
     architecture = (raw_config.get("architectures") or [None])[0]
-    if architecture == "Llama4ForConditionalGeneration" and filename == "preprocessor_config.json":
-        _normalize_llama4_image_processor(data, (raw_config.get("vision_config") or {}).get("image_size"))
+    return architecture == "Llama4ForConditionalGeneration" and "image_processor_config" not in raw_config
 
 
 def _attach_processor_config(raw_config: dict, model_path: str, *, files: ModelFiles | None = None) -> dict:

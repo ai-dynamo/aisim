@@ -197,7 +197,23 @@ class FakeModelHub:
         self.calls.append(("read", repo, sha, filename))
         if repo in self.denied:
             raise hf_model_files.HuggingFaceHTTPError(f"HTTP {self.denied[repo]} for {repo}", self.denied[repo])
-        return b'{"architectures": ["LlamaForCausalLM"]}' if filename == "config.json" else None
+        return MODEL_CONFIG if filename == "config.json" else None
+
+
+# A complete text model: a fetch pins a commit only after the model parser accepts its metadata.
+MODEL_CONFIG = json.dumps(
+    {
+        "architectures": ["LlamaForCausalLM"],
+        "num_hidden_layers": 2,
+        "num_key_value_heads": 2,
+        "hidden_size": 64,
+        "num_attention_heads": 4,
+        "intermediate_size": 128,
+        "vocab_size": 256,
+        "max_position_embeddings": 512,
+        "num_experts_per_tok": 0,
+    }
+).encode()
 
 
 @pytest.fixture
