@@ -103,7 +103,10 @@ The term remains an approximation in these ways:
 - The op sees only query rows, so `n` is `R / 4`, the rows' 4 rows per
   request (MTP verify at `nextn` 3, the measured deployment). Another verify
   width or plain decode keeps the batch's mean over query rows, with the long
-  request's rows counted as 4.
+  request's rows counted as 4, unless `L_rest` is clamped at 0: when `L_max`
+  exceeds `n * L_mean` (for example plain decode at 40 rows, mean 8000,
+  longest 90000), the layout holds more KV than the batch and the term
+  overstates it.
 - Between grid points `idx` is piecewise linear. The kernel's 1-CTA-per-row
   step from `4 * SMs` rows (592 on B300) is not modeled.
 
