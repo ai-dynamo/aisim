@@ -139,7 +139,28 @@ pub const ENGINE_CONFIG_SCHEMA_VERSION: u32 = 1;
 //   operators; positional bincode payloads from v30 must be rejected.
 // - 32 (KDA FPM state precision): KdaOp carries the observed recurrent dtype.
 //   Legacy JSON leaves FPM state precision unrecorded; v31 bincode is rejected.
-pub const ENGINE_SPEC_SCHEMA_VERSION: u32 = 32;
+// - 33 (Qwen3.8-Flash-Next; claimed 32 on its branch while main's KDA
+//   state precision took 32, renumbered at merge): append the Qwen38Qsa, Qwen38Ple and Qwen38Hc
+//   module variants, the Qwen38PrefillHost eager-prefill host floor, the
+//   Qwen38MtpGraph MTP and target-verify graph term (variant 55) and the
+//   TokenSwitch token-count branch (variant 56). The
+//   same schema also gives `GdnOp` a
+//   tail-appended `linear_attention_backend` and, for the SGLang MTP
+//   target-verify phase, `draft_tokens`, `linear_attention_verify_backend`,
+//   `linear_attention_replayssm_spec` and `linear_attention_prefill_backend`
+//   (positional bincode op-layout
+//   changes; the serde defaults cover JSON only) and `EngineConfig` the
+//   engine-wide SGLang `linear_attention_prefill_backend`,
+//   `linear_attention_decode_backend`, `linear_attention_verify_backend` and
+//   `linear_attention_replayssm_spec` selectors for identity (JSON inside the
+//   bincode wire, so their serde defaults also read older payloads). It also
+//   gives `Qwen38PrefillHostOp` a tail-appended `cuda_graph_backend_prefill`
+//   (positional) and `EngineConfig` the engine-wide SGLang
+//   `cuda_graph_backend_prefill` for identity. The same schema
+//   appends the Qwen38MtpIteration MTP decode-iteration term (variant 57),
+//   after TokenSwitch, and gives `Qwen38QsaOp` a tail-appended `draft_nextn`
+//   (positional; the serde default covers JSON only).
+pub const ENGINE_SPEC_SCHEMA_VERSION: u32 = 33;
 
 /// Static engine identity and setup information carried by an
 /// [`crate::perfmodel::engine::spec::EngineSpec`].
@@ -187,6 +208,29 @@ pub struct EngineConfig {
     /// `moe_backend`, this selects one measured MoE table lane.
     #[serde(default)]
     pub moe_kernel_source: Option<String>,
+    /// SGLang `--linear-attn-prefill-backend` (`"triton"` or `"flashinfer"`)
+    /// carried for identity; each context-phase GDN op holds the lane it
+    /// reads. `None` is SGLang's own default.
+    #[serde(default)]
+    pub linear_attention_prefill_backend: Option<String>,
+    /// SGLang `--linear-attn-decode-backend`, the generation-phase twin of
+    /// `linear_attention_prefill_backend`.
+    #[serde(default)]
+    pub linear_attention_decode_backend: Option<String>,
+    /// SGLang `--linear-attn-verify-backend` (`"triton"` or `"flashinfer"`),
+    /// the MTP target-verify lane, carried for identity. `None` is SGLang's
+    /// own default, which follows the decode lane.
+    #[serde(default)]
+    pub linear_attention_verify_backend: Option<String>,
+    /// SGLang `--enable-linear-replayssm-spec` (ReplaySSM fold-every-commit
+    /// target verify), carried for identity; `false` is SGLang's default.
+    #[serde(default)]
+    pub linear_attention_replayssm_spec: bool,
+    /// SGLang `--cuda-graph-backend-prefill`, carried for identity; the
+    /// Qwen3.8-Flash-Next prefill host floor holds the value it prices.
+    /// `None` is unknown, never a resolved default.
+    #[serde(default)]
+    pub cuda_graph_backend_prefill: Option<crate::PrefillCudaGraphBackend>,
 
     // KV
     pub kv_block_size: Option<u32>,

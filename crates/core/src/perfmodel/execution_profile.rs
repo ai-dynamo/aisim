@@ -371,6 +371,11 @@ fn validate_ops(ops: &[Op], spec: &EngineSpec, context: bool) -> Result<(), AicE
                 validate_ops(&op.group_a, spec, context)?;
                 validate_ops(&op.group_b, spec, context)?;
             }
+            Op::TokenSwitch(op) => {
+                op.validate()?;
+                validate_ops(std::slice::from_ref(op.at_most.as_ref()), spec, context)?;
+                validate_ops(&op.above, spec, context)?;
+            }
             Op::Fallback(_)
             | Op::TokenScale(_)
             | Op::FpmForward(_)
@@ -477,6 +482,50 @@ mod tests {
         ];
         validate_ops(&generation, &spec, false)
             .expect("generation CSA and HCA modules share generation_attention");
+    }
+
+    #[test]
+    fn token_switch_branches_are_validated_like_overlap_groups() {
+        use crate::common::enums::GemmQuantMode;
+        use crate::operators::{GemmOp, TokenSwitchOp};
+        let spec = spec();
+        let gemm = |name: &str, n| Op::Gemm(GemmOp::new(name, n, 16, GemmQuantMode::Bfloat16));
+        let switch = |at_most: Op, above: Vec<Op>| {
+            Op::TokenSwitch(TokenSwitchOp {
+                name: "switch".into(),
+                max_tokens: 1024,
+                at_most: Box::new(at_most),
+                above,
+            })
+        };
+        // The fused width holds the two halves' weights.
+        let fused = || gemm("fused", 32);
+        validate_ops(
+            &[switch(fused(), vec![gemm("a", 16), gemm("b", 16)])],
+            &spec,
+            true,
+        )
+        .expect("plain branches");
+        // A measured scope in a branch must still match the profile's phase
+        // (both scopes declare zero weights).
+        let scope = switch(measured("fused_scope"), vec![measured("context_scope")]);
+        let error = validate_ops(&[scope], &spec, false)
+            .expect_err("decode profile with a prefill scope")
+            .to_string();
+        assert!(
+            error.contains("measured scope identity or phase mismatch"),
+            "{error}"
+        );
+        validate_ops(
+            &[switch(fused(), vec![gemm("a", 16), gemm("a", 16)])],
+            &spec,
+            true,
+        )
+        .expect_err("repeated name within a branch");
+        let error = validate_ops(&[switch(fused(), vec![gemm("a", 16)])], &spec, true)
+            .expect_err("unequal branch weights")
+            .to_string();
+        assert!(error.contains("same weights"), "{error}");
     }
 
     #[test]

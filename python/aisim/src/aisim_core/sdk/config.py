@@ -45,6 +45,50 @@ def normalize_kernel_source(value: str | None, field_name: str) -> str | None:
     return value
 
 
+def normalize_linear_attention_backend(value: str | None, field_name: str) -> str | None:
+    """Validate an optional SGLang ``--linear-attn-{prefill,decode,verify}-backend`` lane selector.
+
+    The lane names and their semantics are owned by the Rust core
+    (``StateSpaceTable::gdn_lane``); every Python surface validates here.
+    """
+    if value is None:
+        return None
+    from aisim_core._native import LINEAR_ATTENTION_BACKENDS
+
+    if value not in LINEAR_ATTENTION_BACKENDS:
+        choices = ", ".join(repr(choice) for choice in LINEAR_ATTENTION_BACKENDS)
+        raise ValueError(f"{field_name} must be one of {choices} or None, got {value!r}.")
+    return value
+
+
+def normalize_linear_attention_replayssm_spec(value: bool) -> bool:
+    """Validate the SGLang ``--enable-linear-replayssm-spec`` switch, a real ``bool``.
+
+    The Rust core owns its semantics and backend check; Python only keeps a
+    non-boolean (``1``, ``"true"``) from reaching the wire.
+    """
+    if not isinstance(value, bool):
+        raise ValueError(f"linear_attention_replayssm_spec must be a boolean, got {value!r}.")
+    return value
+
+
+def normalize_cuda_graph_backend_prefill(value: str | None) -> str | None:
+    """Validate an optional SGLang ``--cuda-graph-backend-prefill`` value.
+
+    The values are owned by the Rust core (``PrefillCudaGraphBackend``).
+    ``None`` means the deployment's backend is unknown; it is never replaced
+    by a default.
+    """
+    if value is None:
+        return None
+    from aisim_core._native import CUDA_GRAPH_BACKENDS_PREFILL
+
+    if value not in CUDA_GRAPH_BACKENDS_PREFILL:
+        choices = ", ".join(repr(choice) for choice in CUDA_GRAPH_BACKENDS_PREFILL)
+        raise ValueError(f"cuda_graph_backend_prefill must be one of {choices} or None, got {value!r}.")
+    return value
+
+
 def has_video_input(
     *,
     num_videos: int = 0,
@@ -154,6 +198,25 @@ class ModelConfig:
     # than a single measured compute-kernel lane. ``None`` preserves the
     # existing framework/default lookup.
     moe_kernel_source: str | None = field(default=None, kw_only=True)
+    # SGLang ``--linear-attn-prefill-backend`` / ``--linear-attn-decode-backend``
+    # for Gated DeltaNet layers ("triton" | "flashinfer"). ``None`` keeps
+    # SGLang's own default lane, which the Rust lookup resolves per system and
+    # state dtype. Explicit values require backend=sglang and a GDN model.
+    linear_attention_prefill_backend: str | None = field(default=None, kw_only=True)
+    linear_attention_decode_backend: str | None = field(default=None, kw_only=True)
+    # SGLang ``--linear-attn-verify-backend`` (the MTP target-verify lane of
+    # Gated DeltaNet layers, "triton" | "flashinfer") and
+    # ``--enable-linear-replayssm-spec`` (ReplaySSM fold-every-commit verify).
+    # ``None`` / ``False`` keep SGLang's defaults; an unset verify lane follows
+    # the decode lane. Explicit values require backend=sglang and a GDN model;
+    # the Rust engine validates them and carries them in EngineConfig.
+    linear_attention_verify_backend: str | None = field(default=None, kw_only=True)
+    linear_attention_replayssm_spec: bool = field(default=False, kw_only=True)
+    # SGLang ``--cuda-graph-backend-prefill`` ("breakable" | "full" | "disabled";
+    # the legacy disable flags mean "disabled"). ``None`` is unknown, never a
+    # resolved default. Explicit values require backend=sglang; the Rust engine
+    # validates them and carries them in EngineConfig.
+    cuda_graph_backend_prefill: str | None = field(default=None, kw_only=True)
     # DEPRECATED and ignored (large-EP is selected per tuple via
     # moe_comm_backend); kept for a compatibility window because ModelConfig
     # is exported through the supported core SDK facade and removal breaks
@@ -196,6 +259,19 @@ class ModelConfig:
             "attention_backend",
         )
         self.moe_kernel_source = normalize_kernel_source(self.moe_kernel_source, "moe_kernel_source")
+        self.linear_attention_prefill_backend = normalize_linear_attention_backend(
+            self.linear_attention_prefill_backend, "linear_attention_prefill_backend"
+        )
+        self.linear_attention_decode_backend = normalize_linear_attention_backend(
+            self.linear_attention_decode_backend, "linear_attention_decode_backend"
+        )
+        self.linear_attention_verify_backend = normalize_linear_attention_backend(
+            self.linear_attention_verify_backend, "linear_attention_verify_backend"
+        )
+        self.linear_attention_replayssm_spec = normalize_linear_attention_replayssm_spec(
+            self.linear_attention_replayssm_spec
+        )
+        self.cuda_graph_backend_prefill = normalize_cuda_graph_backend_prefill(self.cuda_graph_backend_prefill)
 
     def resolve_moe_parallelism(self) -> tuple[int, int]:
         """Resolve and validate MoE parallelism dimensions in-place.

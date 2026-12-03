@@ -22,6 +22,12 @@ pub fn validate_afd_model_architecture(architecture: &str) -> Result<(), AicErro
 pub(crate) fn validate_pool_op(op: &Op, role: AfdPoolRole) -> Result<(), AicError> {
     match op {
         Op::TokenScale(o) => return validate_pool_op(&o.op, role),
+        Op::TokenSwitch(o) => {
+            for child in o.ops() {
+                validate_pool_op(child, role)?;
+            }
+            return Ok(());
+        }
         Op::Fallback(o) => {
             validate_pool_op(&o.primary, role)?;
             for child in &o.fallback {
@@ -32,6 +38,11 @@ pub(crate) fn validate_pool_op(op: &Op, role: AfdPoolRole) -> Result<(), AicErro
         Op::Overlap(_) => {
             return Err(AicError::InvalidEngineConfig(
                 "AFD selective plans must expand OverlapOp".into(),
+            ));
+        }
+        Op::Qwen38PrefillHost(_) => {
+            return Err(AicError::InvalidEngineConfig(
+                "AFD pipelines price no eager-prefill host floor".into(),
             ));
         }
         _ => {}
@@ -73,4 +84,23 @@ fn raise_if_unclassifiable_layer_family(op: &Op, name: &str) -> Result<(), AicEr
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn afd_pools_reject_the_prefill_host_floor() {
+        let floor = Op::Qwen38PrefillHost(crate::operators::qwen38::Qwen38PrefillHostOp {
+            name: "context_host_launch".into(),
+            tp_size: 1,
+            moe_ep_size: 1,
+            cuda_graph_backend_prefill: None,
+        });
+        for role in [AfdPoolRole::A, AfdPoolRole::F] {
+            let err = validate_pool_op(&floor, role).unwrap_err();
+            assert!(err.to_string().contains("no eager-prefill host floor"));
+        }
+    }
 }

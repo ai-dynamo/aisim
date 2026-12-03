@@ -114,10 +114,6 @@ families:
   - family: glm53_attention
     op_files: [glm53_attention_module_perf]
 
-  # Whole-module tables already published under this family in the pinned dataset.
-  - family: qwen38
-    op_files: [qwen38_module_perf]
-
   - family: sparse_attention
     op_files:
       - dsa_context_module_perf
@@ -206,6 +202,11 @@ families:
 
   - family: mhc
     op_files: [mhc_module_perf]
+
+  # Qwen3.8-Flash-Next QSA attention and PLE module rows (one table keyed by
+  # component; SGLang-only producer collector/sglang/collect_qwen38_module.py).
+  - family: qwen38
+    op_files: [qwen38_module_perf]
 
   - family: comm
     op_files:

@@ -6,13 +6,21 @@ op: mhc
 description: Base collector v2 cases for mhc.
 common_case_values:
   mhc:
+    # 17, 24, 25 and 33 bracket the row-count dispatch boundaries of SGLang's
+    # GatedResidual (Qwen3.8-Flash-Next): fused Triton mix up to 16 rows, the
+    # SM10x split-K mix up to 24, the split combine up to 32
+    # (srt/layers/hyperconnection.py:236-412 @v0.5.23); 1 is its decode gate path.
     token_counts:
     - 1
     - 2
     - 4
     - 8
     - 16
+    - 17
+    - 24
+    - 25
     - 32
+    - 33
     - 48
     - 64
     - 80

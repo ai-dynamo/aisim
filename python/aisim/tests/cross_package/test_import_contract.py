@@ -112,6 +112,7 @@ CORE_SDK_LEAF_MODULES = [
     "models.nemotron_h",
     "models.nemotron_nas",
     "models.qwen35",
+    "models.qwen38_flash",
     "models.qwen3vl",
     "models.step3p7",
     "models.vit_ops",

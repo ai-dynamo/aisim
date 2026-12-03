@@ -45,7 +45,7 @@ use crate::operators::base::{PerformanceResult, SolComponents, Source};
 use crate::operators::util_empirical::{self, UtilGrid};
 use crate::perf_database::PerfDatabase;
 use crate::perf_database::gemm::quant_tc_flops;
-use crate::perf_database::moe::MoeSiblingSlice;
+use crate::perf_database::moe::{MoeSiblingSlice, requires_own_rows};
 use quick_cache::Equivalent;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -356,6 +356,12 @@ impl MoeOp {
             )
             .clamp_non_negative()
             .scaled(self.scale_factor)),
+            // A distribution read only from its own rows (`zipf_<s>`, fitted
+            // to one model's serving) has no estimate to stand in for a
+            // missing slice: HYBRID raises like SILICON.
+            DatabaseMode::Hybrid if requires_own_rows(&self.workload_distribution) => {
+                self.silicon_pr(db, num_tokens)
+            }
             DatabaseMode::Hybrid => match self.try_silicon_pr(db, num_tokens) {
                 Ok(Some(result)) => Ok(result),
                 Err(err) if !err.is_missing_perf_data() => Err(err),
@@ -1584,6 +1590,199 @@ mod tests {
             equivalent.latency_ms
         );
         assert!(with_dp.latency_ms > op(1).query(&db, 1000).unwrap().latency_ms);
+    }
+
+    /// Qwen3.8-Flash-Next verify MoE geometry. The latencies are synthetic
+    /// row-selection witnesses, not measured timings: `zipf_1.04` rows at
+    /// moe_ep 2 (inter 640) and moe_ep 8 (inter 1280, a sibling shape);
+    /// `power_law_1.2` at moe_ep 2 and the moe_ep 8 sibling; `uniform` at
+    /// moe_ep 4, where no zipf rows exist.
+    fn zipf_fixture(mode: DatabaseMode) -> (tempfile::TempDir, PerfDatabase) {
+        zipf_fixture_at(mode, [16, 32])
+    }
+
+    /// The zipf fixture's slices with their two rows at `tokens`.
+    fn zipf_fixture_at(mode: DatabaseMode, tokens: [i64; 2]) -> (tempfile::TempDir, PerfDatabase) {
+        use crate::perf_database::energy_test_fixtures::{
+            Col, write_energy_systems_root, write_parquet,
+        };
+        let slices: [(&str, i64, i64, [f64; 2]); 5] = [
+            ("zipf_1.04", 640, 2, [0.09, 0.14]),
+            ("zipf_1.04", 1280, 8, [0.05, 0.07]),
+            ("power_law_1.2", 640, 2, [0.11, 0.17]),
+            ("power_law_1.2", 1280, 8, [0.06, 0.08]),
+            ("uniform", 640, 4, [0.04, 0.06]),
+        ];
+        let rows = 2 * slices.len();
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let data = write_energy_systems_root(tmp.path());
+        write_parquet(
+            &data.join("moe_perf.parquet"),
+            &[
+                Col::Str("moe_dtype", vec!["fp8_block"; rows]),
+                Col::I64("num_tokens", slices.iter().flat_map(|_| tokens).collect()),
+                Col::I64("hidden_size", vec![2560; rows]),
+                Col::I64("inter_size", slices.iter().flat_map(|s| [s.1; 2]).collect()),
+                Col::I64("topk", vec![10; rows]),
+                Col::I64("num_experts", vec![512; rows]),
+                Col::I64("moe_tp_size", vec![1; rows]),
+                Col::I64(
+                    "moe_ep_size",
+                    slices.iter().flat_map(|s| [s.2; 2]).collect(),
+                ),
+                Col::Str(
+                    "distribution",
+                    slices.iter().flat_map(|s| [s.0; 2]).collect(),
+                ),
+                Col::Str("kernel_source", vec!["sglang_fused_moe_triton"; rows]),
+                Col::F64("latency", slices.iter().flat_map(|s| s.3).collect()),
+            ],
+        );
+        let db = PerfDatabase::load(tmp.path(), "testsys", "vllm", "1.0")
+            .expect("synthetic database")
+            .with_mode(mode, TransferPolicy::ALL);
+        (tmp, db)
+    }
+
+    fn verify_moe(distribution: &str, inter_size: u32, moe_ep_size: u32) -> MoeOp {
+        let mut op = MoeOp::new(
+            "generation_gdn_moe",
+            2560,
+            inter_size,
+            10,
+            512,
+            1,
+            moe_ep_size,
+            MoeQuantMode::Fp8Block,
+            distribution,
+        );
+        op.scale_factor = 36.0;
+        op
+    }
+
+    #[test]
+    fn zipf_moe_reads_only_its_own_rows_in_silicon_and_hybrid() {
+        for mode in [DatabaseMode::Silicon, DatabaseMode::Hybrid] {
+            let (_tmp, db) = zipf_fixture(mode);
+            // The 32-token row, once per layer.
+            let hit = verify_moe("zipf_1.04", 640, 2).query(&db, 32).unwrap();
+            assert_eq!(hit.source, Source::Silicon, "{mode:?}");
+            assert_eq!(hit.latency_ms, 0.14 * 36.0, "{mode:?}");
+            // Midway between the 16- and 32-token rows: (0.09 + 0.14) / 2.
+            let mid = verify_moe("zipf_1.04", 640, 2).query(&db, 24).unwrap();
+            assert!((mid.latency_ms - 0.115 * 36.0).abs() < 1e-12, "{mode:?}");
+            // moe_ep 4 has uniform rows only and moe_ep 8 only a sibling
+            // shape's zipf rows: neither stands in for the zipf slice.
+            for ep in [4, 8] {
+                let error = verify_moe("zipf_1.04", 640, ep)
+                    .query(&db, 32)
+                    .expect_err("a zipf slice without rows must raise");
+                let message = error.to_string();
+                assert!(
+                    message.contains("routing distribution zipf_1.04")
+                        && message.contains(&format!("moe_ep_size: {ep}"))
+                        && message.contains("inter_size: 640"),
+                    "{mode:?}: {message}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn zipf_moe_raises_above_its_largest_collected_tokens() {
+        for mode in [DatabaseMode::Silicon, DatabaseMode::Hybrid] {
+            // zipf rows at 32 and 64 tokens (0.09 and 0.14 ms per layer).
+            let (_tmp, db) = zipf_fixture_at(mode, [32, 64]);
+            let op = verify_moe("zipf_1.04", 640, 2);
+            // At and below the largest collected token count: the rows, as before.
+            let last = op.query(&db, 64).unwrap();
+            assert_eq!(
+                (last.source, last.latency_ms),
+                (Source::Silicon, 0.14 * 36.0)
+            );
+            let mid = op.query(&db, 48).unwrap();
+            assert!((mid.latency_ms - 0.115 * 36.0).abs() < 1e-12, "{mode:?}");
+            // One token more: a typed miss, no held utilization and no other rows.
+            let error = op.query(&db, 65).expect_err("above the zipf rows");
+            assert!(error.is_missing_perf_data(), "{mode:?}: {error:?}");
+            let message = error.to_string();
+            for part in [
+                "routing distribution zipf_1.04 end at 64 tokens",
+                "quant: \"fp8_block\"",
+                "inter_size: 640",
+                "moe_tp_size: 1",
+                "moe_ep_size: 2",
+                "num_tokens=65 is above them",
+                "unsupported for this layout until zipf_1.04 rows above 64 tokens are collected",
+            ] {
+                assert!(
+                    message.contains(part),
+                    "{mode:?}: {part:?} not in {message}"
+                );
+            }
+            // Other distributions keep holding their boundary utilization.
+            let power_law = verify_moe("power_law_1.2", 640, 2).query(&db, 65).unwrap();
+            assert_eq!(power_law.source, Source::Silicon, "{mode:?}");
+            assert!(power_law.latency_ms >= 0.17 * 36.0, "{mode:?}");
+        }
+        // SOL never reads the rows; EMPIRICAL keeps estimating from the zipf
+        // utilization, held at its largest collected token count.
+        let (_tmp, sol) = zipf_fixture_at(DatabaseMode::Sol, [32, 64]);
+        let roofline = verify_moe("zipf_1.04", 640, 2).query(&sol, 65).unwrap();
+        assert_eq!(roofline.source, Source::Sol);
+        assert_eq!(
+            roofline.latency_ms,
+            verify_moe("power_law_1.2", 640, 2)
+                .query(&sol, 65)
+                .unwrap()
+                .latency_ms
+        );
+        let (_tmp2, empirical) = zipf_fixture_at(DatabaseMode::Empirical, [32, 64]);
+        let estimate = verify_moe("zipf_1.04", 640, 2)
+            .query(&empirical, 65)
+            .unwrap();
+        assert_eq!(estimate.source, Source::Empirical);
+    }
+
+    #[test]
+    fn other_distributions_keep_their_fallbacks_next_to_zipf_rows() {
+        let (_tmp, silicon) = zipf_fixture(DatabaseMode::Silicon);
+        let (_tmp2, hybrid) = zipf_fixture(DatabaseMode::Hybrid);
+        // A distribution without rows for the quant still reads the uniform row.
+        let uniform = verify_moe("power_law_1.01", 640, 4)
+            .query(&silicon, 32)
+            .unwrap();
+        assert_eq!(uniform.latency_ms, 0.06 * 36.0);
+        // HYBRID still estimates a missing power_law slice (here from the
+        // moe_ep 8 sibling shape); SILICON raises.
+        let estimated = verify_moe("power_law_1.2", 640, 8)
+            .query(&hybrid, 32)
+            .unwrap();
+        assert_eq!(estimated.source, Source::Empirical);
+        assert!(
+            verify_moe("power_law_1.2", 640, 8)
+                .query(&silicon, 32)
+                .is_err()
+        );
+        let row = verify_moe("power_law_1.2", 640, 2)
+            .query(&hybrid, 32)
+            .unwrap();
+        assert_eq!((row.source, row.latency_ms), (Source::Silicon, 0.17 * 36.0));
+    }
+
+    #[test]
+    fn zipf_moe_keeps_the_sol_and_empirical_estimates() {
+        // SOL ignores the distribution; EMPIRICAL estimates from the zipf curve.
+        let (_tmp, sol) = zipf_fixture(DatabaseMode::Sol);
+        let zipf = verify_moe("zipf_1.04", 640, 4).query(&sol, 32).unwrap();
+        let power_law = verify_moe("power_law_1.2", 640, 4).query(&sol, 32).unwrap();
+        assert_eq!(zipf.source, Source::Sol);
+        assert_eq!(zipf.latency_ms, power_law.latency_ms);
+        let (_tmp2, empirical) = zipf_fixture(DatabaseMode::Empirical);
+        let estimate = verify_moe("zipf_1.04", 640, 2)
+            .query(&empirical, 32)
+            .unwrap();
+        assert_eq!(estimate.source, Source::Empirical);
     }
 
     /// SOL mode returns the pure MoE roofline tagged `Source::Sol` — RAW

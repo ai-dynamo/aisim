@@ -364,6 +364,29 @@ REGISTRY: list[OpEntry] = [
         # collect_kda.py — the JIT kernel's mbarrier PTX rejects sm_89).
         unverified_sms=(80,),
     ),
+    # Qwen3.8-Flash-Next QSA attention and PLE modules (models/qwen4_exp.py
+    # @v0.5.23), one qwen38_module_perf table keyed by component. Targeted GPU
+    # smokes: QSA context/decode on SM90 (H200) and SM100 (B200), PLE context and
+    # decode on SM100. Not yet run to completion: PLE on SM90 since the
+    # forward-context and decode-pool fixes, and ple_gather (the full-table
+    # build) on any GPU; their failures are recorded, not predicted.
+    # QSA verify mode (MTP target verify, with indexer and top-k sub-times): two
+    # GPU re-smokes ran (H200 TP2, B300 TP1); neither passed its pass rules,
+    # which were written before each run. Every check against tracer-free FPM
+    # steps with known contexts passed on both GPUs; the absolute level against
+    # serving's nsys per-layer references is unresolved.
+    # benchmarks/evidence/qwen38-qsa-verify-smoke/README.md has the rows, the
+    # rules and the results. collector/skips.py leaves the verify cases out.
+    # The QSA indexer kernel alone (component qsa_indexer) has run on B300 (TP 1,
+    # fp8 KV label) and H200 (TP 2 and 4, bfloat16 KV label); those rows are
+    # published. A B200 TP 1 run's rows failed their serving check and are not.
+    OpEntry(
+        op="qwen38_module",
+        module="collector.sglang.collect_qwen38_module",
+        get_func="get_qwen38_module_test_cases",
+        run_func="run_qwen38_module_worker",
+        perf_filename=PerfFile.QWEN38_MODULE,
+    ),
     OpEntry(
         op="mhc_module",
         module="collector.sglang.collect_mhc_module",

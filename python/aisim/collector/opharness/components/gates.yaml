@@ -20,9 +20,11 @@ ungated:
   dsa_generation_module_skip_indexer: the sglang dsa_generation_module path without the indexer
   dsv4_csa_topk_calib: calibration helper, not a serving op
   dsv41_module: the native runner times TP ranks in spawned processes; probe.trace_case refuses it
+  gdn:verify: the serving probe runs no speculative decoding
   kimi_k31_dsa_context_module: native gated DSA runs in spawned TP workers outside the in-process probe.trace_case capture
   kimi_k31_dsa_generation_module: native gated DSA runs in spawned TP workers outside the in-process probe.trace_case capture
   kda:verify: the serving probe runs no speculative decoding
+  qwen38_module: the serving probe has no Qwen4-Exp trace yet; gate it once one exists
 gates:
 - gate: gemm_fp8block_DeepSeek-V3.2
   backend: vllm
@@ -377,6 +379,10 @@ gates:
   backend: sglang
   op: gdn
   select: {phase: generation, model_name: Qwen/Qwen3.5-0.8B, d_model: 1024, d_conv: 4, num_k_heads: 16, head_k_dim: 128, num_v_heads: 16, head_v_dim: 128, mamba_ssm_dtype: float32, batch_sizes: [1]}
+  # SM90 plans a float32 decode case on two dispatches, the default Triton backend
+  # then an explicit --linear-attn-decode-backend flashinfer (op_plans._sglang_gdn_dispatch);
+  # serving's default config takes Triton, so the gate traces row 0
+  row: 0
   repo: Qwen/Qwen3.5-0.8B
   kv: auto
 - gate: dsv4_csa_ctx_DeepSeek-V4-Flash-FP8

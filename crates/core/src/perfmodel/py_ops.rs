@@ -175,9 +175,16 @@ pub(crate) fn wrap_op(py: Python<'_>, op: Op) -> PyResult<Py<PyAny>> {
         | Op::Glm53Router(_)
         | Op::Glm53Ffn(_)
         | Op::Glm53Primitive(_)
+        | Op::Qwen38Qsa(_)
+        | Op::Qwen38Ple(_)
+        | Op::Qwen38Hc(_)
+        | Op::Qwen38PrefillHost(_)
+        | Op::Qwen38MtpGraph(_)
+        | Op::Qwen38MtpIteration(_)
         | Op::MeasuredComposite(_)
         | Op::Dsv41Linear(_)
-        | Op::TokenScale(_) => Ok(Py::new(py, PyOperation { inner: op })?.into_any()),
+        | Op::TokenScale(_)
+        | Op::TokenSwitch(_) => Ok(Py::new(py, PyOperation { inner: op })?.into_any()),
         // Vision is never wrapped: compile decomposes it into child ops.
         other => Err(PyTypeError::new_err(format!(
             "no Python class wrapper for engine op variant {:?}",
@@ -2936,7 +2943,7 @@ impl PyGDNKernel {
     const _ENGINE_QUERY_SHAPE: &'static str = "module";
 
     #[new]
-    #[pyo3(signature = (name, scale_factor, kernel_source, phase, d_model, num_k_heads, head_k_dim, num_v_heads, head_v_dim, d_conv, seq_split=1, mamba_ssm_dtype=String::from("float32")))]
+    #[pyo3(signature = (name, scale_factor, kernel_source, phase, d_model, num_k_heads, head_k_dim, num_v_heads, head_v_dim, d_conv, seq_split=1, mamba_ssm_dtype=String::from("float32"), *, linear_attention_backend=None, draft_tokens=0, linear_attention_verify_backend=None, linear_attention_replayssm_spec=false, linear_attention_prefill_backend=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         name: String,
@@ -2951,6 +2958,11 @@ impl PyGDNKernel {
         d_conv: u32,
         seq_split: u32,
         mamba_ssm_dtype: String,
+        linear_attention_backend: Option<String>,
+        draft_tokens: u32,
+        linear_attention_verify_backend: Option<String>,
+        linear_attention_replayssm_spec: bool,
+        linear_attention_prefill_backend: Option<String>,
     ) -> PyResult<PyClassInitializer<Self>> {
         cp_audit_gate("GDNKernel", false, seq_split)?;
         let inner = Op::Gdn(crate::operators::GdnOp {
@@ -2965,6 +2977,11 @@ impl PyGDNKernel {
             num_v_heads,
             head_v_dim,
             mamba_ssm_dtype,
+            linear_attention_backend,
+            draft_tokens,
+            linear_attention_verify_backend,
+            linear_attention_replayssm_spec,
+            linear_attention_prefill_backend,
         });
         Ok(PyClassInitializer::from(PyOperation { inner }).add_subclass(PyGDNKernel))
     }
@@ -2989,6 +3006,23 @@ impl PyGDNKernel {
             .into_pyobject(py)?;
         let kwargs = PyDict::new(py);
         kwargs.set_item("mamba_ssm_dtype", o.mamba_ssm_dtype.clone())?;
+        kwargs.set_item(
+            "linear_attention_backend",
+            o.linear_attention_backend.clone(),
+        )?;
+        kwargs.set_item("draft_tokens", o.draft_tokens)?;
+        kwargs.set_item(
+            "linear_attention_verify_backend",
+            o.linear_attention_verify_backend.clone(),
+        )?;
+        kwargs.set_item(
+            "linear_attention_replayssm_spec",
+            o.linear_attention_replayssm_spec,
+        )?;
+        kwargs.set_item(
+            "linear_attention_prefill_backend",
+            o.linear_attention_prefill_backend.clone(),
+        )?;
         Ok((args, kwargs))
     }
 
@@ -3041,6 +3075,39 @@ impl PyGDNKernel {
     #[getter(_mamba_ssm_dtype)]
     fn mamba_ssm_dtype(slf: PyRef<'_, Self>) -> PyResult<String> {
         Ok(slf.as_super().gdn()?.mamba_ssm_dtype.clone())
+    }
+
+    #[getter(_linear_attention_backend)]
+    fn linear_attention_backend(slf: PyRef<'_, Self>) -> PyResult<Option<String>> {
+        Ok(slf.as_super().gdn()?.linear_attention_backend.clone())
+    }
+
+    #[getter(_draft_tokens)]
+    fn draft_tokens(slf: PyRef<'_, Self>) -> PyResult<u32> {
+        Ok(slf.as_super().gdn()?.draft_tokens)
+    }
+
+    #[getter(_linear_attention_verify_backend)]
+    fn linear_attention_verify_backend(slf: PyRef<'_, Self>) -> PyResult<Option<String>> {
+        Ok(slf
+            .as_super()
+            .gdn()?
+            .linear_attention_verify_backend
+            .clone())
+    }
+
+    #[getter(_linear_attention_replayssm_spec)]
+    fn linear_attention_replayssm_spec(slf: PyRef<'_, Self>) -> PyResult<bool> {
+        Ok(slf.as_super().gdn()?.linear_attention_replayssm_spec)
+    }
+
+    #[getter(_linear_attention_prefill_backend)]
+    fn linear_attention_prefill_backend(slf: PyRef<'_, Self>) -> PyResult<Option<String>> {
+        Ok(slf
+            .as_super()
+            .gdn()?
+            .linear_attention_prefill_backend
+            .clone())
     }
 }
 
@@ -4537,6 +4604,10 @@ pub(crate) fn reject_retired_ops(ops: &[Op]) -> Result<(), String> {
             Op::Glm53Ffn(o) => reject_retired_ops(&o.children)?,
             Op::Glm53Primitive(o) => reject_retired_ops(&o.children)?,
             Op::TokenScale(o) => reject_retired_ops(std::slice::from_ref(&o.op))?,
+            Op::TokenSwitch(o) => {
+                reject_retired_ops(std::slice::from_ref(&o.at_most))?;
+                reject_retired_ops(&o.above)?;
+            }
             _ => {}
         }
     }

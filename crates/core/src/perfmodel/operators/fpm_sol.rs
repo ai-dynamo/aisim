@@ -111,6 +111,17 @@ pub(crate) fn op_sol_latency_ms(
             let ratio = f64::from(o.numerator) / f64::from(o.denominator);
             op_sol_latency_ms(&o.op, db, x * ratio, batch * ratio, s, prefix)
         }
+        // `Op::query`'s branch choice at the SOL token count.
+        Op::TokenSwitch(o) => {
+            o.validate()?;
+            if x <= f64::from(o.max_tokens) {
+                op_sol_latency_ms(&o.at_most, db, x, batch, s, prefix)
+            } else {
+                o.above.iter().try_fold(0.0, |sum, inner| {
+                    Ok(sum + op_sol_latency_ms(inner, db, x, batch, s, prefix)?)
+                })
+            }
+        }
         Op::MeasuredComposite(_) => Err(AicError::InvalidEngineConfig(
             "measured composite has no SOL model".into(),
         )),
@@ -1185,6 +1196,35 @@ mod tests {
         approx(
             op_sol_latency_ms(&fb, &d, 64.0, 1.0, 1.0, 0.0).unwrap(),
             super::mem_op_sol_ms(&d.system_spec, 3000.0 * 64.0),
+        );
+    }
+
+    #[test]
+    fn token_switch_prices_the_branch_of_the_sol_token_count() {
+        let d = db();
+        let ew = |bpt: f64| {
+            Op::Elementwise(ElementwiseOp {
+                name: "e".into(),
+                scale_factor: 1.0,
+                bytes_per_token: bpt,
+                scale_num_tokens: 1,
+                seq_split: 1,
+            })
+        };
+        let switch = Op::TokenSwitch(crate::operators::TokenSwitchOp {
+            name: "switch".into(),
+            max_tokens: 64,
+            at_most: Box::new(ew(3000.0)),
+            above: vec![ew(1000.0), ew(2500.0)],
+        });
+        let mem = |bytes: f64| super::mem_op_sol_ms(&d.system_spec, bytes);
+        approx(
+            op_sol_latency_ms(&switch, &d, 64.0, 1.0, 1.0, 0.0).unwrap(),
+            mem(3000.0 * 64.0),
+        );
+        approx(
+            op_sol_latency_ms(&switch, &d, 65.0, 1.0, 1.0, 0.0).unwrap(),
+            mem(1000.0 * 65.0) + mem(2500.0 * 65.0),
         );
     }
 

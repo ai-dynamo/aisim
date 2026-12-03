@@ -69,8 +69,11 @@ def test_mhc_case_population_dedups_model_aliases(monkeypatch):
         ("post", 7168, 4),
     }
 
+    # skips.py also leaves Qwen3.8-Flash-Next's GatedResidual rows out of TRT-LLM.
     expected_tokens = {
-        (case.phase, case.hidden_size, case.hc_mult): case.num_tokens_list for case in get_common_mhc_test_cases()
+        (case.phase, case.hidden_size, case.hc_mult): case.num_tokens_list
+        for case in get_common_mhc_test_cases()
+        if case.architecture != "Qwen4ExpForConditionalGeneration"
     }
     assert len(cases) == sum(len(tokens) for tokens in expected_tokens.values())
     for case in cases:

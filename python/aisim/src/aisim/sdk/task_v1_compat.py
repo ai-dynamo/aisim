@@ -87,13 +87,30 @@ _TOP_PASSTHROUGH: frozenset[str] = frozenset(
         "moe_backend",
         "attention_backend",
         "moe_kernel_source",
+        "linear_attention_prefill_backend",
+        "linear_attention_decode_backend",
+        "linear_attention_verify_backend",
+        "linear_attention_replayssm_spec",
+        "cuda_graph_backend_prefill",
         "wideep_num_slots",
     }
 )
 
 # Global scalars that may appear inside the V1 ``config:`` block.
 _CONFIG_SCALARS: frozenset[str] = frozenset(
-    {"moe_backend", "nextn", "nextn_accept_rates", "attention_backend", "moe_kernel_source", "wideep_num_slots"}
+    {
+        "moe_backend",
+        "nextn",
+        "nextn_accept_rates",
+        "attention_backend",
+        "moe_kernel_source",
+        "linear_attention_prefill_backend",
+        "linear_attention_decode_backend",
+        "linear_attention_verify_backend",
+        "linear_attention_replayssm_spec",
+        "cuda_graph_backend_prefill",
+        "wideep_num_slots",
+    }
 )
 
 # Keys that are part of the V1 format itself (handled structurally, never copied).

@@ -70,6 +70,34 @@ common_case_values:
       power_law_alpha: 1.01
     - name: power_law
       power_law_alpha: 1.2
+    # Sweeps a model row adds with model_sweeps (its TP/EP layouts and quant
+    # modes), never crossed with the grid above. zipf_verify: Zipf routing
+    # (collector/helper.py zipf_topk_ids; exponent in power_law_alpha) at the
+    # MTP target-verify token counts, 4 tokens a request: every batch to 16
+    # (64 tokens), then up to the 64-request verify graphs the deployments
+    # capture (256 tokens; SGLang's speculative graph batches step by 4 to 64,
+    # arg_groups/cuda_graph_hook.py:500-532), then up to 128 requests (512
+    # tokens): deployments with max running requests 96 or 128 (NEXTN 3) verify
+    # up to that many requests at once, and an end-to-end replay of two such
+    # B300 cells ran verify forwards of up to 444 tokens.
+    # Past a sweep's last row a lookup holds that row's utilization, while the
+    # busiest rank's distinct experts keep growing (about 113, 159, 207 and 241
+    # at 64, 128, 256 and 512 tokens at EP2).
+    # The fit covers 4 to 56 tokens of serving's expert-distribution recorder (the
+    # 1- and 2-token points sit below it).
+    # The 60- and 64-token points and the 72- to 512-token points extend the same
+    # draw beyond that evidence, with no serving check yet. In the fitted range
+    # Zipf's largest per-expert load is already about twice serving's; the kernels
+    # follow the distinct count at 4 to 64 tokens, but whether they still do at
+    # 72 to 512 tokens, where that load would weigh, is not checked.
+    # benchmarks/evidence/qwen38-moe-zipf-routing/ holds the fit; docs/perf-model/collector/moe-sampling.md
+    # describes the draw.
+    model_sweeps:
+      zipf_verify:
+        token_counts: [1, 2, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64, 72, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512]
+        token_expert_distributions:
+        - name: zipf
+          power_law_alpha: 1.04
     constraints:
     - tensor_parallel_size * expert_parallel_size == gpu_count
     - expert_parallel_size <= num_experts

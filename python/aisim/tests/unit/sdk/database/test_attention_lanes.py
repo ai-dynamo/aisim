@@ -243,11 +243,11 @@ def _route_lane_density_through_the_stub(monkeypatch):
     monkeypatch.setattr(_etv, "fetch_attention_lane_density", _fetch)
 
 
-def test_engine_spec_schema_version_includes_kda_recurrent_dtype():
-    """KDA recurrent dtype extends the positional op payload (schema 32)."""
+def test_engine_spec_schema_version_includes_qwen38():
+    """KDA recurrent dtype extends the positional op payload (32); the Qwen3.8 ops follow it (33)."""
     from aisim.sdk import engine
 
-    assert engine.ENGINE_SPEC_SCHEMA_VERSION == 32
+    assert engine.ENGINE_SPEC_SCHEMA_VERSION == 33
 
 
 def test_lanes_outside_the_known_vocabulary_stay_reachable():

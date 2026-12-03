@@ -49,6 +49,7 @@ _MOE_MODEL_FAMILIES = {
     "QWEN3VL_MOE",
     "GEMMA4MIX",
     "MINIMAXM3",
+    "QWEN38FLASH",
     "STEP3P7",
 }
 
@@ -766,6 +767,12 @@ def _normalize_mixed_precision_layer_algo(value: object) -> str | None:
         "nvfp4": "nvfp4",
         "fp4": "nvfp4",
         "w4a16_nvfp4": "w4a16_nvfp4",
+        # ModelOpt's canonical 2D block-FP8 name; SGLang treats it and the
+        # older FP8_BLOCK_SCALES label as one layout (sglang v0.5.23
+        # srt/layers/quantization/modelopt_quant.py:800-803, _BLOCK_FP8_ALGOS),
+        # and nvidia/Qwen3.8-Flash-Next-NVFP4 lists the MTP experts under
+        # both names (config.json and hf_quant_config.json).
+        "fp8_pb_wo": "fp8_block_scales",
     }
     return aliases.get(algo, algo)
 
@@ -1019,6 +1026,14 @@ def _infer_quant_modes_from_raw_config(raw_config: dict, architecture: str | Non
         overrides["fmha_quant_mode"] = common.FMHAQuantMode.fp8
         if kv_cache_algo is None:
             overrides["kvcache_quant_mode"] = common.KVCacheQuantMode.fp8
+
+    # Qwen3.8-Flash-Next checkpoints declare no KV quantization, and SGLang's
+    # default --kv-cache-dtype auto keeps the model dtype (BF16) for the QSA
+    # cache whatever the expert precision. FP8 KV is an explicit deployment
+    # choice (kvcache_quant_mode=fp8).
+    if architecture == "Qwen4ExpForConditionalGeneration" and kv_cache_algo is None:
+        overrides["kvcache_quant_mode"] = common.KVCacheQuantMode.bfloat16
+        overrides["fmha_quant_mode"] = common.FMHAQuantMode.bfloat16
 
     # The released K3.1 runtime uses FP8 even without checkpoint KV metadata.
     # An explicit caller mode still wins over these inferred defaults; BF16

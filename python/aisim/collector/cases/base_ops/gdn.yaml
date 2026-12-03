@@ -3,7 +3,10 @@
 
 schema_version: 1
 op: gdn
-description: Base collector v2 cases for gdn.
+description: >
+  Base collector v2 cases for gdn. verify_batch_sizes and verify_draft_token_nums
+  are the speculative target-verify sweep: requests per verify batch and draft
+  tokens per request (verify width).
 common_case_values:
   gdn:
     context_batch_sizes:
@@ -43,3 +46,38 @@ common_case_values:
     - 256
     - 512
     - 1024
+    # SGLang's speculative CUDA-graph capture batch sizes up to 64
+    # (srt/arg_groups/cuda_graph_hook.py generate_decode_cuda_graph_batch_sizes,
+    # speculative branch: 1..8, 10..32 step 2, 40..64 step 4).
+    verify_batch_sizes:
+    - 1
+    - 2
+    - 3
+    - 4
+    - 5
+    - 6
+    - 7
+    - 8
+    - 10
+    - 12
+    - 14
+    - 16
+    - 18
+    - 20
+    - 22
+    - 24
+    - 26
+    - 28
+    - 30
+    - 32
+    - 40
+    - 44
+    - 48
+    - 52
+    - 56
+    - 60
+    - 64
+    # --speculative-num-draft-tokens 3 and 4 (MTP with --speculative-num-steps 2 and 3).
+    verify_draft_token_nums:
+    - 3
+    - 4

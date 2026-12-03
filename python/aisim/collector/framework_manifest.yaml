@@ -46,6 +46,8 @@ frameworks:
       sparse_attention: *sglang_0523_runtime
       msa: *sglang_0523_runtime
       mhc: *sglang_0523_runtime
+      # Qwen3.8-Flash-Next (models/qwen4_exp.py) landed in v0.5.23.
+      qwen38: *sglang_0523_runtime
     # Model-scoped collector runtime pins: when the resolved run model_path
     # exactly equals one of these keys, the pin overrides BOTH the family
     # pins above and the framework default for every op in the run — the

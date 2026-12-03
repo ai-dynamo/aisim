@@ -3,6 +3,10 @@
 
 //! Construction-time table availability. Shape, slice and interpolation-domain
 //! coverage remains a query-time check; no synthetic workload is queried here.
+//! Exceptions are keys that have no estimate to fall back on: the
+//! Qwen3.8-Flash-Next module keys under SILICON, and a MoE slice whose
+//! distribution is read only from its own rows (`zipf_<s>`) under SILICON and
+//! HYBRID.
 
 use std::collections::HashMap;
 
@@ -14,7 +18,7 @@ use crate::common::enums::{
 use crate::config::PerfSource;
 use crate::operators::Op;
 use crate::operators::fpm_forward::{FpmForwardOp, FpmInterpolation, FpmPhase};
-use crate::perf_database::moe::MoeKernel;
+use crate::perf_database::moe::{MoeKernel, requires_own_rows};
 use crate::perf_database::{PerfDatabase, kernel_source_ok, parquet_loader::PerfReader};
 
 pub(super) fn validate<'a>(
@@ -184,6 +188,12 @@ fn glm53_tables(op: &Op, tables: &mut std::collections::BTreeSet<&'static str>) 
         Glm53Ffn(o) => &o.measured,
         Glm53Primitive(o) => &o.measured,
         TokenScale(o) => return glm53_tables(&o.op, tables),
+        TokenSwitch(o) => {
+            for child in o.ops() {
+                glm53_tables(child, tables);
+            }
+            return;
+        }
         Overlap(o) => {
             for child in o.group_a.iter().chain(&o.group_b) {
                 glm53_tables(child, tables);
@@ -226,6 +236,7 @@ pub(super) fn validate_glm53_kv<'a>(
         match op {
             Op::Glm53Attention(attention) => validate_glm53_kv_capability(db, attention),
             Op::TokenScale(o) => visit(db, &o.op),
+            Op::TokenSwitch(o) => o.ops().try_for_each(|c| visit(db, c)),
             Op::Overlap(o) => o
                 .group_a
                 .iter()
@@ -243,6 +254,130 @@ pub(super) fn validate_glm53_kv<'a>(
         }
     }
     ops.into_iter().try_for_each(|op| visit(db, op))
+}
+
+/// Engine-construction guard shared by every entry point (forward-pass model,
+/// `EngineHandle`, `InferenceSession`, CLI) in every database mode: resolves
+/// the SGLang kernel lane of every GDN op, including nested ones, so an
+/// invalid or unsupported lane selector fails at construction rather than
+/// pricing SOL (`StateSpaceTable::gdn_lane`). A verify op resolves its decode
+/// lane, its verify lane (`StateSpaceTable::gdn_verify_lane`) and needs a
+/// verify width. No table is read.
+pub(super) fn validate_gdn_lanes<'a>(
+    db: &PerfDatabase,
+    ops: impl Iterator<Item = &'a Op>,
+) -> Result<(), AicError> {
+    fn visit(db: &PerfDatabase, op: &Op) -> Result<(), AicError> {
+        match op {
+            Op::Gdn(o) => {
+                db.state_space.gdn_lane(
+                    o.lane_phase(),
+                    o.linear_attention_backend.as_deref(),
+                    &o.mamba_ssm_dtype,
+                    o.head_k_dim,
+                    o.head_v_dim,
+                )?;
+                if o.phase != "verify" {
+                    return Ok(());
+                }
+                if o.draft_tokens == 0 {
+                    return Err(AicError::InvalidEngineConfig(format!(
+                        "GDN verify operation {:?} needs draft_tokens > 0",
+                        o.name
+                    )));
+                }
+                o.verify_kernels(db).map(|_| ())
+            }
+            Op::TokenScale(o) => visit(db, &o.op),
+            Op::TokenSwitch(o) => o.ops().try_for_each(|c| visit(db, c)),
+            Op::Overlap(o) => o
+                .group_a
+                .iter()
+                .chain(&o.group_b)
+                .try_for_each(|c| visit(db, c)),
+            Op::Fallback(o) => {
+                visit(db, &o.primary)?;
+                o.fallback.iter().try_for_each(|c| visit(db, c))
+            }
+            Op::FpmForward(o) => o.sol_ops.iter().try_for_each(|c| visit(db, c)),
+            Op::Dsv41Stage(o) => o.children.iter().try_for_each(|c| visit(db, c)),
+            _ => Ok(()),
+        }
+    }
+    ops.into_iter().try_for_each(|op| visit(db, op))
+}
+
+/// Engine-construction guard for the engine-wide SGLang
+/// `linear_attention_verify_backend` and `linear_attention_replayssm_spec`
+/// selectors, shared by every entry point in every database mode. GDN verify
+/// ops carry their own copy, which `validate_gdn_lanes` resolves. A set
+/// selector needs a Gated DeltaNet generation or verify op
+/// (including a nested one), the layer whose state MTP verification updates;
+/// dense, Mamba2 and KDA graphs reject it instead of discarding it, as they
+/// reject the prefill and decode lanes. An explicit verify lane also obeys
+/// SGLang's SM100+ bfloat16-state rule for each such op
+/// (`StateSpaceTable::validate_gdn_verify_lane`). No table is read.
+pub(super) fn validate_gdn_verify_selectors<'a>(
+    db: &PerfDatabase,
+    verify_backend: Option<&str>,
+    replayssm_spec: bool,
+    ops: impl Iterator<Item = &'a Op>,
+) -> Result<(), AicError> {
+    fn visit(
+        db: &PerfDatabase,
+        verify: Option<&str>,
+        op: &Op,
+        found: &mut bool,
+    ) -> Result<(), AicError> {
+        match op {
+            Op::Gdn(o) if matches!(o.phase.as_str(), "generation" | "verify") => {
+                db.state_space
+                    .validate_gdn_verify_lane(verify, &o.mamba_ssm_dtype)?;
+                *found = true;
+                Ok(())
+            }
+            Op::TokenScale(o) => visit(db, verify, &o.op, found),
+            Op::TokenSwitch(o) => o.ops().try_for_each(|c| visit(db, verify, c, found)),
+            Op::Overlap(o) => o
+                .group_a
+                .iter()
+                .chain(&o.group_b)
+                .try_for_each(|c| visit(db, verify, c, found)),
+            Op::Fallback(o) => {
+                visit(db, verify, &o.primary, found)?;
+                o.fallback
+                    .iter()
+                    .try_for_each(|c| visit(db, verify, c, found))
+            }
+            Op::FpmForward(o) => o
+                .sol_ops
+                .iter()
+                .try_for_each(|c| visit(db, verify, c, found)),
+            Op::Dsv41Stage(o) => o
+                .children
+                .iter()
+                .try_for_each(|c| visit(db, verify, c, found)),
+            _ => Ok(()),
+        }
+    }
+    if verify_backend.is_none() && !replayssm_spec {
+        return Ok(());
+    }
+    let mut found = false;
+    for op in ops {
+        visit(db, verify_backend, op, &mut found)?;
+    }
+    if found {
+        return Ok(());
+    }
+    let field = if verify_backend.is_some() {
+        "linear_attention_verify_backend"
+    } else {
+        "linear_attention_replayssm_spec"
+    };
+    Err(AicError::InvalidEngineConfig(format!(
+        "{field} is not supported: the model has no Gated DeltaNet generation operator"
+    )))
 }
 
 /// Engine-construction guard shared by every entry point (forward-pass model,
@@ -404,29 +539,66 @@ impl Availability<'_> {
     fn linear_attention(&self, op: &Op) -> Result<(), AicError> {
         use Op::*;
         let table = &self.db.state_space;
+        let mut lane_note = String::new();
         let (family, dir, name, kernel, phase, found) = match op {
             Mamba2(o) => (
                 "Mamba2",
                 "linear_attention",
                 "mamba2_perf.parquet",
-                &o.kernel_source,
-                &o.phase,
+                o.kernel_source.as_str(),
+                o.phase.as_str(),
                 table.mamba2_has_kernel(&o.kernel_source, &o.phase)?,
             ),
-            Gdn(o) => (
-                "GDN",
-                "linear_attention",
-                "gdn_perf.parquet",
-                &o.kernel_source,
-                &o.phase,
-                table.gdn_has_kernel(&o.kernel_source, &o.phase, &o.mamba_ssm_dtype)?,
-            ),
+            Gdn(o) => {
+                // A verify op prices its decode rows wherever its lane has no
+                // verify rows (`GdnOp::query`), so SILICON requires those;
+                // the verify rows themselves are optional.
+                let phase = o.lane_phase();
+                let requested = o.linear_attention_backend.as_deref();
+                let found = table.gdn_has_kernel(
+                    &o.kernel_source,
+                    phase,
+                    &o.mamba_ssm_dtype,
+                    requested,
+                    o.head_k_dim,
+                    o.head_v_dim,
+                )?;
+                // Name the label the lookup reads: an SGLang lane reads its
+                // own label, not the op's logical kernel.
+                let kernel = match table.gdn_lane_label(
+                    &o.kernel_source,
+                    phase,
+                    requested,
+                    &o.mamba_ssm_dtype,
+                    o.head_k_dim,
+                    o.head_v_dim,
+                )? {
+                    Some((lane, label)) if label != o.kernel_source => {
+                        lane_note = format!(
+                            ", the SGLang {} lane of {} with a {} state,",
+                            lane.as_str(),
+                            o.kernel_source,
+                            o.mamba_ssm_dtype
+                        );
+                        label
+                    }
+                    _ => o.kernel_source.as_str(),
+                };
+                (
+                    "GDN",
+                    "linear_attention",
+                    "gdn_perf.parquet",
+                    kernel,
+                    phase,
+                    found,
+                )
+            }
             Kda(o) => (
                 "KDA",
                 "kda",
                 "kda_perf.parquet",
-                &o.kernel_source,
-                &o.phase,
+                o.kernel_source.as_str(),
+                o.phase.as_str(),
                 table.kda_has_kernel(&o.kernel_source, &o.phase)?,
             ),
             _ => return Ok(()),
@@ -443,13 +615,88 @@ impl Availability<'_> {
             .and_then(std::path::Path::parent)
             .unwrap_or(&self.db.data_root);
         Err(AicError::LinearAttentionDataMissing(format!(
-            "{family} SILICON data missing for kernel {kernel} ({phase}) in {dir}/{}/{}/{name} \
+            "{family} SILICON data missing for kernel {kernel} ({phase}){lane_note} in {dir}/{}/{}/{name} \
              under {}: the table is missing, empty, or has no rows for this kernel; HYBRID, \
              EMPIRICAL and SOL use the analytic estimate",
             self.db.backend,
             self.db.version,
             data_dir.display(),
         )))
+    }
+
+    /// SILICON rule for the Qwen3.8-Flash-Next modules: the exact-runtime
+    /// table must hold rows for the op's key (QSA/PLE) or this architecture's
+    /// hyper-connection role (HC). Other models' rows never count.
+    fn qwen38_silicon(&mut self, op: &Op) -> Result<(), AicError> {
+        use crate::operators::qwen38::ARCHITECTURE;
+        use crate::perf_database::qwen38::BASENAME;
+        let module_file = || {
+            self.db
+                .qwen38
+                .primary_path()
+                .is_some_and(|path| path.is_file())
+        };
+        let (covered, what) = match op {
+            Op::Qwen38Hc(o) => {
+                // Fused sites run fused only for one row on SM10x and fall
+                // back to the plain call otherwise, so both must be covered
+                // where both are reachable.
+                let spec = &self.db.system_spec;
+                let mut roles = vec![o.effective_role(spec, 2).to_owned()];
+                if o.effective_role(spec, 1) != roles[0] {
+                    roles.push(o.effective_role(spec, 1).to_owned());
+                }
+                let mut covered = true;
+                for role in &roles {
+                    covered &= self.db.mhc.has_architecture_rows(
+                        ARCHITECTURE,
+                        role,
+                        o.hc_count,
+                        o.hidden_size,
+                    )?;
+                }
+                (
+                    covered,
+                    format!(
+                        "{ARCHITECTURE} mhc_module_perf rows for roles {roles:?} (hc_count={}, \
+                         hidden_size={})",
+                        o.hc_count, o.hidden_size
+                    ),
+                )
+            }
+            Op::Qwen38Qsa(o) => (
+                module_file() && self.db.qwen38.covers_qsa(o)?,
+                format!(
+                    "{BASENAME} QSA rows for {} (role={}, tp_size={}, is_context={}, \
+                     kv_cache_dtype={}, indexer_dtype={})",
+                    o.name,
+                    o.role,
+                    o.tp_size,
+                    o.is_context,
+                    o.kv_cache_dtype.mapping().name,
+                    o.indexer_dtype
+                ),
+            ),
+            Op::Qwen38Ple(o) => (
+                module_file() && self.db.qwen38.covers_ple(o)?,
+                format!(
+                    "{BASENAME} PLE rows for {} (tp_size={}, is_context={}, table_dtype={})",
+                    o.name, o.tp_size, o.is_context, o.table_dtype
+                ),
+            ),
+            _ => return Ok(()),
+        };
+        if covered {
+            Ok(())
+        } else {
+            Err(AicError::PerfDatabase(format!(
+                "Qwen3.8-Flash-Next SILICON has no {what} on the exact runtime {}/{} under {}; \
+                 earlier-version and cross-backend module tables are not admitted",
+                self.db.backend,
+                self.db.version,
+                self.db.data_root.display(),
+            )))
+        }
     }
 
     fn glm53_silicon(&mut self, op: &Op) -> Result<(), AicError> {
@@ -601,6 +848,14 @@ impl Availability<'_> {
                 }
             }
             TokenScale(scale) => return self.op(&scale.op),
+            // Either branch can run, so both need their data.
+            TokenSwitch(switch) => {
+                switch.validate()?;
+                for child in switch.ops() {
+                    self.op(child)?;
+                }
+                return Ok(());
+            }
             FpmForward(fpm) => return validate_fpm(self.db, fpm),
             // These families have no analytic/empirical implementation.
             MoeAllToAll(_) | MoeExpertCompute(_) | Dsv4MegaMoe(_)
@@ -662,15 +917,46 @@ impl Availability<'_> {
                                 && self.db.moe.low_latency_available()?)
                     }
                 };
-                if found {
-                    Ok(())
-                } else {
-                    Err(AicError::PerfDatabase(format!(
+                if !found {
+                    return Err(AicError::PerfDatabase(format!(
                         "required MoE data unavailable for kernel_source={:?} at {}",
                         moe.moe_kernel_source,
                         self.db.data_root.display()
-                    )))
+                    )));
                 }
+                // A distribution read only from its own rows has no estimate
+                // for a missing slice in SILICON or HYBRID, so its slice is
+                // required here rather than failing on the first step.
+                if requires_own_rows(&moe.workload_distribution)
+                    && matches!(
+                        self.db.database_mode,
+                        DatabaseMode::Silicon | DatabaseMode::Hybrid
+                    )
+                    && !self.db.moe.covers_slice(
+                        moe.moe_kernel_source.as_deref(),
+                        moe.hidden_size,
+                        moe.inter_size,
+                        moe.topk,
+                        moe.num_experts,
+                        moe.moe_tp_size,
+                        moe.moe_ep_size,
+                        moe.quant_mode,
+                        &moe.workload_distribution,
+                    )?
+                {
+                    return Err(self.db.moe.missing_slice(
+                        moe.moe_kernel_source.as_deref(),
+                        moe.hidden_size,
+                        moe.inter_size,
+                        moe.topk,
+                        moe.num_experts,
+                        moe.moe_tp_size,
+                        moe.moe_ep_size,
+                        moe.quant_mode,
+                        &moe.workload_distribution,
+                    ));
+                }
+                Ok(())
             }
             // State-space kernels keep their analytic SOL on a miss in every mode but SILICON,
             // where a missing table, an empty table, or a table without the kernel is a typed miss.
@@ -784,6 +1070,16 @@ impl Availability<'_> {
                     _ => Ok(()),
                 }
             }
+            // Measured constants in the operator: no table to cover.
+            Qwen38PrefillHost(_) | Qwen38MtpGraph(_) | Qwen38MtpIteration(_) => Ok(()),
+            Qwen38Qsa(_) | Qwen38Ple(_) | Qwen38Hc(_) => match self.db.database_mode {
+                DatabaseMode::Silicon => self.qwen38_silicon(op),
+                DatabaseMode::Empirical => Err(AicError::EmpiricalNotImplemented(format!(
+                    "Qwen3.8-Flash-Next {} has no empirical anchor",
+                    op.name()
+                ))),
+                _ => Ok(()),
+            },
             Dsv41Attention(_) | Dsv41Mhc(_) | Dsv41Engram(_) | Dsv41Linear(_) => {
                 match self.db.database_mode {
                     DatabaseMode::Silicon => self.any(&["dsv41_module_perf.parquet"]),
@@ -806,7 +1102,8 @@ impl Availability<'_> {
                 self.any(&["nccl_perf.parquet", "oneccl_perf.parquet"])
             }
             AfdTransfer(_) | AfdFAllGather(_) | AfdFReduceScatter(_) | AfdCombine(_) => Ok(()),
-            Overlap(_) | Fallback(_) | TokenScale(_) | FpmForward(_) | Dsv41Stage(_) => Ok(()),
+            Overlap(_) | Fallback(_) | TokenScale(_) | TokenSwitch(_) | FpmForward(_)
+            | Dsv41Stage(_) => Ok(()),
         }
     }
 }
@@ -1679,6 +1976,51 @@ mod tests {
         }
     }
 
+    /// Either branch of a token switch can run, so readiness needs the data of
+    /// both: a GEMM without `gemm_perf` rows fails whether it runs at or above
+    /// `max_tokens`, except under SOL.
+    #[test]
+    fn token_switch_needs_the_rows_of_both_branches() {
+        use crate::operators::TokenSwitchOp;
+        let root = systems();
+        let gemm = Op::Gemm(GemmOp::new("gemm", 16, 16, GemmQuantMode::Bfloat16));
+        let embedding = Op::Embedding(EmbeddingOp::new(
+            "embedding",
+            16,
+            16,
+            GemmQuantMode::Bfloat16,
+        ));
+        // Both 16 x 16 BF16 ops hold 512 B, so any pairing keeps the weights equal.
+        let switch = |at_most: &Op, above: &Op| {
+            Op::TokenSwitch(TokenSwitchOp {
+                name: "switch".into(),
+                max_tokens: 1024,
+                at_most: Box::new(at_most.clone()),
+                above: vec![above.clone()],
+            })
+        };
+        for mode in [
+            DatabaseMode::Silicon,
+            DatabaseMode::Hybrid,
+            DatabaseMode::Empirical,
+            DatabaseMode::Sol,
+        ] {
+            let db = PerfDatabase::load(root.path(), "b200_sxm", "vllm", "0.24.0")
+                .unwrap()
+                .with_mode(mode, TransferPolicy::ALL);
+            validate(&db, [&switch(&embedding, &embedding)].into_iter()).unwrap();
+            for op in [switch(&gemm, &embedding), switch(&embedding, &gemm)] {
+                let result = validate(&db, [&op].into_iter());
+                if mode == DatabaseMode::Sol {
+                    result.unwrap();
+                } else {
+                    let error = result.unwrap_err().to_string();
+                    assert!(error.contains("no rows in gemm_perf.parquet"), "{error}");
+                }
+            }
+        }
+    }
+
     /// A GEMM table with `fp8_static` rows prices `fp8_static` directly, so
     /// readiness asks for no `computescale` table. A low-precision input still
     /// needs `scale_matrix`. A table with only `fp8` rows keeps the derived
@@ -1966,6 +2308,11 @@ mod tests {
             num_v_heads: 32,
             head_v_dim: 128,
             mamba_ssm_dtype: "float32".into(),
+            linear_attention_backend: None,
+            draft_tokens: 0,
+            linear_attention_verify_backend: None,
+            linear_attention_replayssm_spec: false,
+            linear_attention_prefill_backend: None,
         });
         check_family_readiness(
             &scan,
@@ -1974,6 +2321,68 @@ mod tests {
             "chunk_gated_delta_rule",
             "context",
             DELTA_RULE_SHAPE,
+        );
+    }
+
+    #[test]
+    fn gdn_silicon_readiness_names_the_label_of_the_sglang_lane() {
+        use crate::operators::GdnOp;
+        // The Triton (logical) rows exist; the explicit FlashInfer prefill
+        // lane reads its own label, which the table lacks.
+        let root = systems();
+        state_space_rows(
+            &root
+                .path()
+                .join("data/b200_sxm/linear_attention/sglang/0.5.23/gdn_perf.parquet"),
+            "context",
+            &["chunk_gated_delta_rule"],
+            DELTA_RULE_SHAPE,
+        );
+        let scan = |lane: Option<&str>| {
+            Op::Gdn(GdnOp {
+                name: "context_gdn_scan".into(),
+                scale_factor: 1.0,
+                kernel_source: "chunk_gated_delta_rule".into(),
+                phase: "context".into(),
+                d_model: 2048,
+                d_conv: 4,
+                num_k_heads: 16,
+                head_k_dim: 128,
+                num_v_heads: 32,
+                head_v_dim: 128,
+                mamba_ssm_dtype: "float32".into(),
+                linear_attention_backend: lane.map(str::to_owned),
+                draft_tokens: 0,
+                linear_attention_verify_backend: None,
+                linear_attention_replayssm_spec: false,
+                linear_attention_prefill_backend: None,
+            })
+        };
+        let db = linear_attention_db(root.path(), "sglang", "0.5.23", DatabaseMode::Silicon);
+        // B200's default prefill lane for an FP32 state is Triton.
+        validate(&db, [&scan(None)].into_iter()).unwrap();
+        validate(&db, [&scan(Some("triton"))].into_iter()).unwrap();
+        let result = validate(&db, [&scan(Some("flashinfer"))].into_iter());
+        assert_typed_miss(
+            result,
+            "gdn_perf.parquet",
+            "flashinfer_chunk_gated_delta_rule",
+            "context",
+        );
+        let Err(AicError::LinearAttentionDataMissing(message)) =
+            validate(&db, [&scan(Some("flashinfer"))].into_iter())
+        else {
+            unreachable!()
+        };
+        assert!(
+            message.contains(
+                "the SGLang flashinfer lane of chunk_gated_delta_rule with a float32 state"
+            ),
+            "{message}"
+        );
+        assert!(
+            !message.contains("kernel chunk_gated_delta_rule ("),
+            "{message}"
         );
     }
 
@@ -2146,6 +2555,78 @@ mod tests {
                 op.moe_kernel_source = source.map(str::to_owned);
                 let expected = source.is_some() || eligibility != Some(false);
                 assert_eq!(engine_readiness(db, Op::Moe(op)).is_ok(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn zipf_moe_readiness_requires_the_slice_in_silicon_and_hybrid() {
+        use crate::common::enums::MoeQuantMode;
+        use crate::operators::MoeOp;
+
+        // zipf_1.04 rows at moe_ep 2 only; power_law_1.2 at moe_ep 4.
+        let root = systems();
+        write_parquet(
+            &root
+                .path()
+                .join("data/b200_sxm/vllm/0.24.0/moe_perf.parquet"),
+            &[
+                Col::Str("moe_dtype", vec!["fp8_block"; 2]),
+                Col::I64("num_tokens", vec![32; 2]),
+                Col::I64("hidden_size", vec![2560; 2]),
+                Col::I64("inter_size", vec![640; 2]),
+                Col::I64("topk", vec![10; 2]),
+                Col::I64("num_experts", vec![512; 2]),
+                Col::I64("moe_tp_size", vec![1; 2]),
+                Col::I64("moe_ep_size", vec![2, 4]),
+                Col::Str("distribution", vec!["zipf_1.04", "power_law_1.2"]),
+                Col::F64("latency", vec![0.14, 0.12]),
+            ],
+        );
+        let op = |distribution: &str, ep: u32| {
+            Op::Moe(MoeOp::new(
+                "generation_gdn_moe",
+                2560,
+                640,
+                10,
+                512,
+                1,
+                ep,
+                MoeQuantMode::Fp8Block,
+                distribution,
+            ))
+        };
+        for mode in [
+            DatabaseMode::Silicon,
+            DatabaseMode::Hybrid,
+            DatabaseMode::Empirical,
+            DatabaseMode::Sol,
+        ] {
+            let db = || {
+                PerfDatabase::load(root.path(), "b200_sxm", "vllm", "0.24.0")
+                    .unwrap()
+                    .with_mode(mode, TransferPolicy::ALL)
+            };
+            assert!(
+                engine_readiness(db(), op("zipf_1.04", 2)).is_ok(),
+                "{mode:?}"
+            );
+            // Table presence is all other distributions need.
+            assert!(
+                engine_readiness(db(), op("power_law_1.2", 8)).is_ok(),
+                "{mode:?}"
+            );
+            let missing = engine_readiness(db(), op("zipf_1.04", 4));
+            if matches!(mode, DatabaseMode::Silicon | DatabaseMode::Hybrid) {
+                let message = missing.expect_err("no zipf rows at moe_ep 4").to_string();
+                assert!(
+                    message.contains("routing distribution zipf_1.04")
+                        && message.contains("moe_ep_size: 4")
+                        && message.contains("unsupported until zipf_1.04 rows are collected"),
+                    "{mode:?}: {message}"
+                );
+            } else {
+                assert!(missing.is_ok(), "{mode:?}: {missing:?}");
             }
         }
     }

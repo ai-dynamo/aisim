@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""DeepSeek-V4 mHC (manifold hyper-connection) module collector for SGLang."""
+"""mHC (hyper-connection) module collector for SGLang: DeepSeek-V4 mHC and Qwen3.8-Flash-Next GatedResidual."""
 
 from __future__ import annotations
 
@@ -45,11 +45,14 @@ DEFAULT_MODEL = "deepseek-ai/DeepSeek-V4-Pro"
 PERF_FILENAME = PerfFile.MHC_MODULE.value
 
 DSV4_ARCHITECTURE = "DeepseekV4ForCausalLM"
+QWEN4EXP_ARCHITECTURE = "Qwen4ExpForConditionalGeneration"
 
 # Per-architecture audited SGLang releases; anything else raises
 # MhcRuntimeNotAuditedError (a classified failure) instead of running.
 _ARCHITECTURE_COMPAT = {
     DSV4_ARCHITECTURE: "sglang==0.5.23",
+    # Qwen3.8-Flash-Next's GatedResidual hyper-connection (_run_qwen4exp_hc_module).
+    QWEN4EXP_ARCHITECTURE: "sglang==0.5.23",
     # GLM-5.3-Flash has no route (collector/skips.py); its 0.5.20 route is git
     # history (main at c540ff90a). Serving runs its mHC through
     # layers/layer_boundary/residual/mhc.py MHCState and fuses post+pre up to 16
@@ -426,6 +429,23 @@ def _benchmark_mhc_kernel(
     num_warmup: int,
     num_iterations: int,
 ) -> dict:
+    """Time one call per captured CUDA graph over back-to-back replays.
+
+    Deviation (rows up to about 512 tokens, every SM): serving runs these calls inside
+    its decode and verify graphs, each on the previous sublayer's output. Here a call
+    shorter than graph.replay()'s host cost times that cost, so those rows read high:
+    the one-call SGLang 0.5.23 Qwen3.8 rows step in multiples of about 2.1 us (4.2,
+    6.3, 8.4, 10.4 us on B200 and B300). Capturing 32 independent calls on the same
+    inputs per graph instead was tried. It removed the floor, but its rows priced a
+    verify forward's mHC 19-40 % below serving's nsys mHC time on B200 TP1/TP2 and B300
+    TP4 (the one-call rows: 8-22 % above on B200, 13 % below on B300 TP4). The likely
+    cause, not measured: independent calls on one input can overlap and stay in L2,
+    while serving's calls depend on the kernels between them. It was reverted
+    (benchmarks/evidence/qwen38-mhc-graph-calls/). Retire by
+    timing calls chained as serving's are, each on the previous call's output, and
+    checking the rows against serving's per-verify mHC time.
+    """
+
     def timed_kernel():
         with torch.no_grad():
             return kernel_func()
@@ -623,6 +643,251 @@ def run_mhc_module(
     return results
 
 
+# ---------------------------------------------------------------------------
+# Qwen3.8-Flash-Next (Qwen4ExpForConditionalGeneration): GatedResidual
+# ---------------------------------------------------------------------------
+#
+# SGLang 0.5.23 serves the Qwen4-Exp residual streams through
+# layers/hyperconnection.py GatedResidual: every decoder layer builds one for its
+# attention and one for its FFN from HyperConnectionConfig(hc_count, hidden_size,
+# bf16, hc_lowrank, rms_norm_eps, hc_per_branch_norm=True) (models/qwen4_exp.py:
+# 1570-1588). A stage's read is ``mix`` and its write ``combine``. When the
+# layer stack has attention DP, CP and MoE EP all 1, unscattered input and no
+# MoE all-to-all (qwen4_exp.py:1612-1627), each write is ``combine_and_normalize``
+# with the next read's norm (:1652-1678) and the next read takes that prepared
+# norm (``mix`` with normalized_input, :1638-1668); otherwise every read is a
+# plain ``mix`` with its own norm and every write a plain ``combine``. The ops
+# below time each of those calls on serving's own module:
+#   mix                    mix(hyper_input): hc_norm + mix (hyperconnection.py:236-316)
+#   mix_prenormed          mix(hyper_input, normalized_input=<prepared norm>)
+#   combine                combine(block_output, residuals) (:353-412)
+#   combine_and_normalize  combine_and_normalize(block_output, residuals, next hc_norm) (:318-351)
+# The module picks its kernels by SM and rows (split-K CuTe mix on SM10x up to 24
+# rows, fused Triton mix up to 16 rows elsewhere, torch.compile beyond; split
+# combine up to 32 rows; the decode gate partials at exactly one row on SM10x);
+# the collector never picks one, and _qwen4exp_kernel_source names the branch the
+# module takes for the row count.
+#
+# A row times one call site (num_sites=1); GatedResidual has no Sinkhorn
+# iterations (sinkhorn_iters=0). Rows use the table's existing columns, keyed by
+# architecture.
+QWEN4EXP_SGLANG_OPS = ("mix", "combine", "mix_prenormed", "combine_and_normalize")
+
+
+def _qwen4exp_hyper_connections(model_path: str, device: str):
+    """The (attention, FFN) GatedResidual pair of one Qwen4-Exp decoder layer, built as serving builds it.
+
+    The config values come from the pinned checkpoint's text config
+    (collector/sglang/qwen38_checkpoints.py); the modules are constructed under the
+    model dtype on the device, as the model loader does
+    (model_loader/loader.py:1012-1014 with set_default_torch_dtype), so hc_norm's
+    weight is bf16 like serving's. Weights are random: no kernel reads their values
+    to pick a path.
+    """
+    from collector.sglang.qwen38_checkpoints import checkpoint_config, text_config
+    from sglang.srt.layers.hyperconnection import GatedResidual, HyperConnectionConfig
+    from sglang.srt.model_loader.utils import set_default_torch_dtype
+
+    config = text_config(checkpoint_config(model_path))
+    hc_config = HyperConnectionConfig(
+        hc_count=int(config["hc_count"]),
+        hidden_size=int(config["hidden_size"]),
+        params_dtype=torch.bfloat16,
+        hc_lowrank=int(config["hc_lowrank"]),
+        rms_norm_eps=float(config["rms_norm_eps"]),
+        hc_per_branch_norm=True,
+    )
+    with set_default_torch_dtype(torch.bfloat16), torch.device(device):
+        attn = GatedResidual(hc_config, use_mix=True, use_combine=True)
+        ffn = GatedResidual(hc_config, use_mix=True, use_combine=True)
+    for module in (attn, ffn):
+        module.eval()
+        with torch.no_grad():
+            for parameter in module.parameters():
+                if parameter.dim() > 1:
+                    parameter.uniform_(-1e-2, 1e-2)
+    return attn, ffn
+
+
+def _qwen4exp_kernel_source(attn, op: str, num_tokens: int, hyper_input, block_output, next_norm) -> str:
+    """The kernels GatedResidual runs for ``op`` at ``num_tokens``: its own branch predicates
+    (layers/hyperconnection.py:236-412), evaluated on the timed tensors."""
+    from sglang.kernels.ops.gemm.hc_mix import fused_hc_mix_supported
+
+    rows = int(num_tokens)
+    gate = attn._gate_stream is not None and rows == 1 and hyper_input.dtype == torch.bfloat16
+    normed = attn.hc_norm(hyper_input)
+    if op in ("mix", "mix_prenormed"):
+        if attn._jit_mix_ok and normed.is_cuda and normed.dtype in (torch.bfloat16, torch.float16) and rows <= 24:
+            kernel = "hc_mix_splitk"
+        elif fused_hc_mix_supported(normed, attn.input_mix_weight_down.weight, attn.input_mix_weight_up.weight):
+            kernel = "fused_hc_mix"
+        else:
+            kernel = "torch_compile_mix"
+        norm = (
+            "" if op == "mix_prenormed" else "grouped_gemma_rmsnorm" + ("_jit" if attn.hc_norm._jit_group_size else "")
+        )
+        parts = [part for part in (norm, kernel, "hc_combine_gate" if gate else "") if part]
+        return "sglang.gated_residual." + "+".join(parts)
+    if gate:
+        if op == "combine_and_normalize" and (
+            next_norm.group_size == attn.hidden_size
+            and next_norm.weight.dtype == torch.bfloat16
+            and block_output.dtype == torch.bfloat16
+        ):
+            return "sglang.gated_residual.hc_combine_apply_norm"
+        combine = "hc_combine_apply"
+    elif attn._jit_combine_ok and block_output.is_cuda and block_output.dtype in (torch.bfloat16, torch.float16):
+        combine = "hc_combine_split" if attn._split_combine_ok and rows <= 32 else "hc_combine"
+    else:
+        combine = "torch_compile_combine"
+    # combine_and_normalize without the decode partials returns the combine and no norm (:337-351).
+    suffix = "+no_norm" if op == "combine_and_normalize" else ""
+    return f"sglang.gated_residual.{combine}{suffix}"
+
+
+def _qwen4exp_kernel(attn, ffn, op: str, hyper_input, block_output):
+    """The timed call for ``op``.
+
+    At one row on SM10x, mix forks the decode gate stream and launches the combine
+    gate partials there (hyperconnection.py:300-315); serving joins that stream in
+    the layer's combine (:339-344, :362-367), after the sublayer. A captured graph
+    must join every fork, so a timed one-row mix joins it at its end and a timed
+    combine forks it (empty) before joining it, the same fork and join serving's
+    graph holds.
+
+    Deviation (mix and mix_prenormed rows at one token, SM100/103 only): the row
+    includes the wait for hc_combine_gate on the gate stream, which serving overlaps
+    with the attention or MoE sublayer between mix and combine; the row reads high
+    by at most that kernel's latency (3.08 us mean on B200 TP1 in serving,
+    benchmarks/evidence/qwen38-mtp-graph/mhc-offsets/kernels_b200_tp1_bs4.txt), and
+    the combine rows exclude it. Retire by
+    timing the gate kernel as its own row once the consumer prices the overlap.
+    """
+    gate_stream = attn._gate_stream
+    mix_forks_gate = gate_stream is not None and hyper_input.shape[0] == 1 and hyper_input.dtype == torch.bfloat16
+
+    def timed_mix(**kwargs):
+        def kernel():
+            out = attn.mix(hyper_input, **kwargs)
+            if mix_forks_gate:
+                torch.cuda.current_stream().wait_stream(gate_stream)
+            return out
+
+        return kernel
+
+    if op == "mix":
+        return timed_mix()
+    if op == "mix_prenormed":
+        with torch.no_grad():
+            prepared = attn.hc_norm(hyper_input)
+        return timed_mix(normalized_input=prepared)
+    with torch.no_grad():
+        _mixed, residuals = attn.mix(hyper_input)
+        if mix_forks_gate:
+            torch.cuda.current_stream().wait_stream(gate_stream)
+    torch.cuda.synchronize()
+    combine_joins_gate = residuals[2] is not None
+
+    def fork_gate():
+        if combine_joins_gate:
+            gate_stream.wait_stream(torch.cuda.current_stream())
+
+    if op == "combine":
+
+        def kernel():
+            fork_gate()
+            return attn.combine(block_output, residuals)
+
+        return kernel
+    if op == "combine_and_normalize":
+
+        def kernel():
+            fork_gate()
+            return attn.combine_and_normalize(block_output, residuals, ffn.hc_norm)
+
+        return kernel
+    raise ValueError(f"unsupported Qwen4-Exp hyper-connection op: {op}")
+
+
+def _run_qwen4exp_hc_module(
+    *,
+    op: str,
+    model_path: str,
+    device: str,
+    output_path: str | None,
+    perf_filename: str | None,
+    num_warmup: int = 5,
+    num_iterations: int = 20,
+) -> list[dict[str, float]]:
+    """Sweep the plan's token counts for one GatedResidual op (Qwen3.8-Flash-Next)."""
+    version = get_version("sglang")
+    _require_audited_runtime(QWEN4EXP_ARCHITECTURE, version)
+    if op not in QWEN4EXP_SGLANG_OPS:
+        raise ValueError(f"unsupported Qwen4-Exp hyper-connection op: {op}")
+    device_obj = torch.device(device)
+    torch.cuda.set_device(device_obj)
+    token_cases = [int(num_tokens) for num_tokens in _default_num_tokens(model_path)]
+    attn, ffn = _qwen4exp_hyper_connections(model_path, device)
+    hc_count, hidden_size = int(attn.hc_count), int(attn.hidden_size)
+    device_name = torch.cuda.get_device_name(device)
+    print(
+        f"[mhc-collector] {QWEN4EXP_ARCHITECTURE} op={op}, hc_count={hc_count}, hidden_size={hidden_size}, "
+        f"jit_mix={attn._jit_mix_ok}, jit_combine={attn._jit_combine_ok}, split_combine={attn._split_combine_ok}, "
+        f"decode_gate_stream={attn._gate_stream is not None}"
+    )
+    results: list[dict[str, float]] = []
+    error_count = 0
+    for num_tokens in token_cases:
+        try:
+            # The residual streams [T, hc_count * hidden] and a sublayer output
+            # [T, hidden], both bf16 as the layer hands them over (qwen4_exp.py:1629-1636).
+            hyper_input = torch.randn(num_tokens, hc_count * hidden_size, dtype=torch.bfloat16, device=device)
+            block_output = torch.randn(num_tokens, hidden_size, dtype=torch.bfloat16, device=device)
+            with torch.no_grad():
+                kernel_source = _qwen4exp_kernel_source(attn, op, num_tokens, hyper_input, block_output, ffn.hc_norm)
+            bench_result = _benchmark_mhc_kernel(
+                device=device,
+                kernel_func=_qwen4exp_kernel(attn, ffn, op, hyper_input, block_output),
+                num_warmup=num_warmup,
+                num_iterations=num_iterations,
+            )
+        except (torch.cuda.OutOfMemoryError, torch.OutOfMemoryError):
+            print(f"  OOM: op={op}, num_tokens={num_tokens}; recorded as failure")
+            error_count += 1
+            torch.cuda.empty_cache()
+            continue
+        except RuntimeError as err:
+            print(f"  RuntimeError: op={op}, num_tokens={num_tokens}; recorded as failure ({err})")
+            error_count += 1
+            torch.cuda.empty_cache()
+            continue
+        latency_ms = float(bench_result["latency_ms"])
+        _log_result(
+            output_path=output_path,
+            perf_filename=perf_filename,
+            op=op,
+            num_tokens=num_tokens,
+            num_sites=1,
+            hc_mult=hc_count,
+            hidden_size=hidden_size,
+            sinkhorn_iters=0,
+            latency_ms=latency_ms,
+            version=version,
+            device_name=device_name,
+            kernel_source=kernel_source,
+            power_stats=bench_result.get("power_stats"),
+            architecture=QWEN4EXP_ARCHITECTURE,
+        )
+        results.append({"op": op, "num_tokens": num_tokens, "mean_ms": latency_ms, "used_cuda_graph": True})
+        torch.cuda.empty_cache()
+    summary = f"ok={len(results)} error={error_count} skip=0 total={len(results) + error_count}"
+    print(f"[mhc-collector] {QWEN4EXP_ARCHITECTURE} {summary}")
+    if not results or error_count > 0:
+        raise RuntimeError(f"Qwen4-Exp hyper-connection sweep failed: {summary}")
+    return results
+
+
 def run_mhc_module_worker(
     op: str,
     model_path: str | None = None,
@@ -640,6 +905,17 @@ def run_mhc_module_worker(
     supplied by collect.py via functools.partial and the worker dispatch loop.
     """
     _require_audited_runtime(architecture, get_version("sglang"))
+    if architecture == QWEN4EXP_ARCHITECTURE:
+        if not model_path:
+            raise ValueError("a Qwen4-Exp hyper-connection row names its checkpoint")
+        _run_qwen4exp_hc_module(
+            op=op,
+            model_path=model_path,
+            device=device,
+            output_path=os.path.dirname(perf_filename) or os.getcwd(),
+            perf_filename=os.path.basename(perf_filename),
+        )
+        return
     model_path = model_path or os.environ.get("COLLECTOR_MODEL_PATH") or DEFAULT_MODEL
     output_path = os.path.dirname(perf_filename) or os.getcwd()
     run_mhc_module(

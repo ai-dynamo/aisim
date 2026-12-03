@@ -13,6 +13,12 @@ from aisim.sdk.task_v2 import Task
 
 from .aggregators import collect_generator_params
 from .context_parallel import ContextParallelUnsupportedError, context_parallel_params
+from .linear_attention import LINEAR_ATTENTION_FIELDS, linear_attention_params, worker_lanes
+from .prefill_cuda_graph import (
+    CUDA_GRAPH_BACKEND_PREFILL_FIELD,
+    prefill_cuda_graph_params,
+    worker_prefill_cuda_graph,
+)
 from .rendering import apply_defaults
 
 
@@ -171,6 +177,8 @@ def task_config_to_generator_config(
     ):
         encoder_dp = bool(getattr(task_config, "enable_encoder_dp", True))
     attention_backend = getattr(task_config, "attention_backend", None)
+    linear_attention_lanes = {field: getattr(task_config, field, None) for field in LINEAR_ATTENTION_FIELDS}
+    prefill_graph_backend = getattr(task_config, CUDA_GRAPH_BACKEND_PREFILL_FIELD, None)
 
     def _build_worker_params(prefix: str, extra_overrides: dict | None) -> tuple[dict, int]:
         workers = _safe_int(_series_val(result_df, f"{prefix}workers", 1), 1)
@@ -222,8 +230,29 @@ def task_config_to_generator_config(
             worker_payload["enable_encoder_dp"] = encoder_dp
         if attention_backend is not None:
             worker_payload["attention_backend"] = attention_backend
+        role = {"(p)": "prefill", "(d)": "decode"}.get(prefix, "agg")
+        # Engine-wide lanes: every SGLang worker gets them, as the predicted engine
+        # did, except ReplaySSM verify on a prefill worker.
+        worker_payload.update(worker_lanes(role, linear_attention_lanes))
+        # The engine-wide prefill graph backend goes to every worker that runs prefill.
+        worker_payload.update(worker_prefill_cuda_graph(role, prefill_graph_backend))
 
         worker_payload = _deep_merge(worker_payload, extra_overrides)
+        # Validated once on the effective values (task lanes, then overrides).
+        # Rendering checks that the generated version's template emits them.
+        worker_payload.update(
+            linear_attention_params(
+                backend=task_config.primary_backend_name,
+                role=role,
+                **{field: worker_payload.pop(field, None) for field in LINEAR_ATTENTION_FIELDS},
+            )
+        )
+        worker_payload.update(
+            prefill_cuda_graph_params(
+                backend=task_config.primary_backend_name,
+                cuda_graph_backend_prefill=worker_payload.pop(CUDA_GRAPH_BACKEND_PREFILL_FIELD, None),
+            )
+        )
 
         # The single decision point sees the EFFECTIVE knobs (task values, then
         # overrides) exactly once: it rejects malformed values (2.5, "x", True)

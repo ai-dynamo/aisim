@@ -15,24 +15,60 @@ Context (prefill) phase:
 Generation (decode) phase:
     - causal_conv1d_update: Single-step conv state update
     - fused_recurrent_gated_delta_rule_packed_decode: Packed GDN recurrence
-      (the FP32 fla/triton lane used by official repository collection)
-    - flashinfer_gated_delta_rule_decode: FlashInfer bf16-state decode via
-      flashinfer.gdn_decode.gated_delta_rule_decode_pretranspose (SM-major-10
-      only — is_sm100_supported() is capability major EXACTLY 10, so sm
-      100/103 yes, sm 120 no; sglang serving auto-selects this decode kernel
-      only when the model's mamba_ssm_dtype is bfloat16 — server_args.py
-      _handle_linear_attn_backend, :4884-4915). This describes
-      hypothetical consumer-serving behavior: official repository collection
-      remains FP32-only until a state-dtype-keyed persisted identity/schema is
-      separately approved, so it cannot currently select this lane.
+      (the fla/triton lane, SGLang's default decode backend)
+    - flashinfer_gated_delta_rule_decode: FlashInfer GDN decode, on two lanes
+      serving runs:
+        * SM100/103 with a bfloat16 state: the state-pool path of
+          FlashInferGDNKernel.decode via
+          flashinfer.gdn_decode.gated_delta_rule_decode_pretranspose
+          (is_sm100_supported() is capability major EXACTLY 10, so sm 100/103
+          yes, sm 120 no; sglang serving auto-selects this decode kernel when
+          mamba_ssm_dtype is bfloat16 — arg_groups/attention_hook.py:288-307);
+        * SM90 with a float32 state under an explicit
+          --linear-attn-decode-backend flashinfer: FlashInferGDNKernel.decode's
+          gather/scatter path (linear/kernels/gdn_flashinfer.py:207, 387-480),
+          an additional op-plan dispatch next to the default Triton row
+          (op_plans._sglang_gdn_dispatch).
+
+Context prefill runs serving's default lane (FlashInfer only within its chunk
+bound, see _resolve_flashinfer_gdn_prefill: Triton FLA on SM100/103 at the default
+16384-token chunk) and, on SM100/103 with a bfloat16 state, an additional dispatch
+for an explicit --linear-attn-prefill-backend flashinfer.
+
+Verify (speculative target-verify, TARGET_VERIFY forward mode) phase: R requests
+of T draft tokens each (batch_size = R, seq_len = T, num_tokens = R*T), one row
+per serving kernel, per layer (see run_gdn_verify_benchmark):
+    - fused_qkvzba_split_reshape_cat_contiguous: the projection split the model
+      runs in verify instead of the fused decode conv (models/qwen3_5.py
+      :1005-1064; fix_query_key_value_ordering for head ratios outside the fused
+      kernel's set)
+    - causal_conv1d_update: the T-token conv update that writes the per-draft
+      intermediate conv windows (linear/gdn_backend.py:1041-1060)
+    - the recurrence of the verify lane the op plan dispatches
+      (op_plans._sglang_gdn_dispatch): gdn_replayssm_spec_decode
+      (--enable-linear-replayssm-spec), flashinfer_gated_delta_rule_mtp
+      (FlashInferGDNKernel.target_verify) or fused_sigmoid_gating_delta_rule_update
+      (TritonGDNKernel.target_verify)
+    - fused_qkv_split_gdn_prefill: the post-conv q/k/v split, only on the FlashInfer
+      lane at a packed width <= 8192 (the lanes that take strided q/k/v skip it,
+      gdn_backend.py:1078-1102)
+The ReplaySSM state commit (gdn_replayssm_compact_commit_kernel) runs after the
+verify forward, once per step over every GDN layer (gdn_replayssm_spec_decode.py
+commit_gdn_replayssm_circular): for every committing request with a bfloat16
+state (fold_every_commit, spec_utils.py:1121), only for requests whose ring is
+full with a float32 state. It is outside the verify forward and has no
+per-layer verify row.
+
+Every row records its SSM state dtype (column mamba_ssm_dtype, float32 or
+bfloat16): the state dtype is part of the case identity and the persisted key.
 
 The in_proj and out_proj GEMMs are standard linear layers modeled by the
 existing GEMM infrastructure. This collector focuses on the unique GDN ops.
 
 GDN Layer Flow:
-    in_proj (GEMM) → Conv1D (packed QKV) → GDN Scan/Update → out_proj (GEMM)
-    ^^^^^^^^^^^^^    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^    ^^^^^^^^^^^^^^^^
-    Use GEMM model          Benchmarked here            Use GEMM model
+    in_proj (GEMM) → [verify: split →] Conv1D (packed QKV) → GDN Scan/Update → out_proj (GEMM)
+    ^^^^^^^^^^^^^    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^    ^^^^^^^^^^^^^^^^
+    Use GEMM model                    Benchmarked here                          Use GEMM model
 
 Usage:
     python collect_gdn.py
@@ -120,13 +156,67 @@ except ModuleNotFoundError:
         log_perf,
     )
 
+from collector.case_generator import GDN_SSM_STATE_DTYPES
 from collector.op_plans import plan_cases
+from collector.sglang.runtime_limits import serving_memory_defaults
 
 aic_debug = int(os.getenv("aic_gdn_debug", "0"))  # noqa: SIM112
 
 
 def get_gdn_test_cases():
     return plan_cases("gdn", "sglang", get_sm_version())
+
+
+def _gdn_state_dtype(mamba_ssm_dtype: str):
+    """The torch dtype of the temporal state serving's mamba pool holds for ``mamba_ssm_dtype``.
+
+    Serving population: configs/qwen3_next.py builds Mamba2CacheParams with
+    configs/mamba_utils.py's resolved dtype; mem_cache/memory_pool.py MambaPool
+    allocates the temporal state in it, and the GDN kernels consume it unchanged.
+    """
+    try:
+        return {"float32": torch.float32, "bfloat16": torch.bfloat16, "float16": torch.float16}[mamba_ssm_dtype]
+    except KeyError as error:
+        raise ValueError(f"Unsupported mamba_ssm_dtype for SGLang GDN: {mamba_ssm_dtype!r}") from error
+
+
+def _resolve_explicit_flashinfer_gdn_decode_sm90(mamba_ssm_dtype: str):
+    """Build serving's FlashInfer GDN decode kernel for an explicit SM90 flashinfer decode backend.
+
+    A server launched with ``--linear-attn-decode-backend flashinfer`` builds
+    GDNKernelDispatcher's decode kernel as FlashInferGDNKernel()
+    (linear/gdn_backend.py:282-290). On SM90 its use_state_pool is False
+    (linear/kernels/gdn_flashinfer.py:206-207), so decode gathers the request
+    rows of the float32 pool, runs gated_delta_rule_decode_pretranspose on them
+    and scatters the new state back (:458-475). The plan dispatches this lane
+    for SM90 float32 cases only (op_plans._sglang_gdn_dispatch).
+
+    Returns ``(kernel, None)`` or ``(None, classified_message)`` when the kernel
+    cannot be built: serving fails the same way at startup, so the case raises
+    instead of timing another kernel.
+    """
+    sm_version = get_sm_version()
+    if sm_version // 10 != 9 or mamba_ssm_dtype != "float32":
+        raise ValueError(
+            "the explicit FlashInfer GDN decode lane is planned for SM90 with a float32 state only; "
+            f"got SM{sm_version}, mamba_ssm_dtype={mamba_ssm_dtype!r} (op_plans._sglang_gdn_dispatch)"
+        )
+    try:
+        from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import FlashInferGDNKernel
+
+        kernel = FlashInferGDNKernel()
+    except (ImportError, OSError, RuntimeError) as e:
+        message = (
+            f"SM{sm_version}: FlashInfer GDN decode kernel unavailable "
+            f"({type(e).__name__}: {e}); a server with --linear-attn-decode-backend flashinfer "
+            "fails the same way (linear/kernels/gdn_flashinfer.py:189-226) -- a collection "
+            "environment gap, not a skip."
+        )
+        print(f"  {message}")
+        return None, message
+    if kernel.use_state_pool:
+        raise RuntimeError("FlashInferGDNKernel took the state-pool path on SM90; expected gather/scatter")
+    return kernel, None
 
 
 def run_gdn_context_benchmark(
@@ -143,6 +233,7 @@ def run_gdn_context_benchmark(
     sglang_version: str,
     device: str = "cuda:0",
     mamba_ssm_dtype: str = "float32",
+    prefill_backend: str | None = None,
 ):
     """
     Benchmark GDN operations for context (prefill) phase using SGLang's Triton FLA kernels.
@@ -150,14 +241,26 @@ def run_gdn_context_benchmark(
     Benchmarks:
     1. causal_conv1d_fn  — Conv1D over packed Q+K+V channels
     2. chunk_gated_delta_rule — GDN scan (Q, K, V, g, beta) via SGLang's vendored FLA,
-       or flashinfer_chunk_gated_delta_rule when sglang>=0.5.21 serving defaults the
-       prefill backend to FlashInfer for the case (see _resolve_flashinfer_gdn_prefill)
+       or flashinfer_chunk_gated_delta_rule when serving's default prefill backend
+       resolves to FlashInfer for the case, or under an explicit
+       --linear-attn-prefill-backend flashinfer (see _resolve_flashinfer_gdn_prefill)
+
+    ``prefill_backend`` is the op plan's dispatch: None is serving's default lane,
+    "flashinfer" the explicit one (op_plans._sglang_gdn_dispatch plans it where the
+    default is Triton). The explicit lane does not time the Conv1D again: serving runs
+    the same causal_conv1d_fn before either scan (linear/gdn_backend.py forward_extend
+    :948-1228), and the case's default dispatch writes that row.
+
+    The temporal state is allocated in the case's SSM state dtype: serving's mamba
+    pool holds it in mamba_ssm_dtype (configs/mamba_utils.py, mem_cache/memory_pool.py
+    MambaPool) and both scan lanes read the pool rows in place.
     """
     device = torch.device(device)
     torch.cuda.set_device(device)
     torch.set_default_device(device)
 
     dtype = torch.bfloat16
+    state_dtype = _gdn_state_dtype(mamba_ssm_dtype)
 
     qk_dim = num_k_heads * head_k_dim
     value_dim = num_v_heads * head_v_dim
@@ -171,6 +274,16 @@ def run_gdn_context_benchmark(
 
     conv_weight = torch.randn(conv_channels, d_conv, dtype=dtype, device=device)
     flashinfer_prefill = _resolve_flashinfer_gdn_prefill(head_k_dim, head_v_dim, mamba_ssm_dtype)
+    explicit_lane = prefill_backend == "flashinfer"
+    if explicit_lane:
+        if flashinfer_prefill is not None:
+            raise ValueError(
+                "the explicit FlashInfer GDN prefill dispatch would repeat the default lane, which already "
+                "resolves to FlashInfer on this device (op_plans._sglang_gdn_dispatch)"
+            )
+        flashinfer_prefill = _resolve_flashinfer_gdn_prefill(head_k_dim, head_v_dim, mamba_ssm_dtype, "flashinfer")
+    elif prefill_backend is not None:
+        raise ValueError(f"unknown GDN prefill backend {prefill_backend!r}")
     successful_points = 0
     failed_points = 0
 
@@ -231,7 +344,7 @@ def run_gdn_context_benchmark(
                     num_v_heads,
                     head_v_dim,
                     head_k_dim,
-                    dtype=torch.float32,
+                    dtype=state_dtype,
                     device=device,
                 )
 
@@ -259,6 +372,7 @@ def run_gdn_context_benchmark(
                     "num_v_heads": num_v_heads,
                     "head_v_dim": head_v_dim,
                     "model_name": model_name,
+                    "mamba_ssm_dtype": mamba_ssm_dtype,
                 }
 
                 def run_conv1d():
@@ -274,24 +388,25 @@ def run_gdn_context_benchmark(
                         seq_lens_cpu=seq_lens_cpu,
                     )
 
-                with benchmark_with_power(
-                    device=device,
-                    kernel_func=run_conv1d,
-                    num_warmups=num_warmups,
-                    num_runs=num_runs,
-                    repeat_n=10,
-                ) as results:
-                    if not log_perf(
-                        item_list=[{**common_log_data, "latency": results["latency_ms"]}],
-                        framework="SGLang",
-                        version=sglang_version,
-                        device_name=torch.cuda.get_device_name(device),
-                        op_name="gdn",
-                        kernel_source="causal_conv1d_fn",
-                        perf_filename=perf_filename,
-                        power_stats=results["power_stats"],
-                    ):
-                        raise RuntimeError(f"failed to persist SGLang GDN context row to {perf_filename}")
+                if not explicit_lane:
+                    with benchmark_with_power(
+                        device=device,
+                        kernel_func=run_conv1d,
+                        num_warmups=num_warmups,
+                        num_runs=num_runs,
+                        repeat_n=10,
+                    ) as results:
+                        if not log_perf(
+                            item_list=[{**common_log_data, "latency": results["latency_ms"]}],
+                            framework="SGLang",
+                            version=sglang_version,
+                            device_name=torch.cuda.get_device_name(device),
+                            op_name="gdn",
+                            kernel_source="causal_conv1d_fn",
+                            perf_filename=perf_filename,
+                            power_stats=results["power_stats"],
+                        ):
+                            raise RuntimeError(f"failed to persist SGLang GDN context row to {perf_filename}")
 
                 if flashinfer_prefill is None:
                     scan_kernel_source = "chunk_gated_delta_rule"
@@ -313,16 +428,24 @@ def run_gdn_context_benchmark(
                 else:
                     # FlashInferGDNKernel.extend (kernels/gdn_flashinfer.py:481-597):
                     # l2norm/layout prepare, exp(g) and beta as fp32, the state rows gathered
-                    # (fp32 pool on SM90) and written back with index_copy_, int64 cu_seqlens,
+                    # and written back with index_copy_, int64 cu_seqlens,
                     # use_qk_l2norm_in_kernel=False because the prepare already normalized.
+                    # The gather keeps the pool dtype on SM100 (use_state_pool, bf16 pool)
+                    # and converts to fp32 on SM90 (:535-555); the FlashInfer prefill lane
+                    # is SM90 fp32 or SM100 bf16 only (_resolve_flashinfer_gdn_prefill).
                     scan_kernel_source = "flashinfer_chunk_gated_delta_rule"
                     prefill_fn, qkv_prepare = flashinfer_prefill
                     cu_seqlens_i64 = cu_seqlens.to(torch.int64)
                     state_rows = state_indices.to(torch.int64)
+                    gather_keeps_pool_dtype = get_sm_version() // 10 == 10
 
                     def run_gdn_scan():
-                        # gather + output buffer per call, as extend does (:523-541)
-                        initial_state_fi = recurrent_state[state_rows].to(torch.float32)
+                        # gather + output buffer per call, as extend does (:535-557)
+                        initial_state_fi = (
+                            recurrent_state[state_rows].contiguous()
+                            if gather_keeps_pool_dtype
+                            else recurrent_state[state_rows].to(torch.float32)
+                        )
                         output_state_fi = torch.empty_like(initial_state_fi)
                         q_fi, k_fi, v_fi = qkv_prepare(q[0], k[0], v[0])
                         prefill_fn(
@@ -481,45 +604,85 @@ def _sglang_gdn_lanes_0521():
     }
 
 
-def _resolve_flashinfer_gdn_prefill(head_k_dim: int, head_v_dim: int, mamba_ssm_dtype: str):
-    """Mirror sglang>=0.5.21's own prefill-backend default for the case.
+def _resolve_flashinfer_gdn_prefill(
+    head_k_dim: int, head_v_dim: int, mamba_ssm_dtype: str, prefill_backend: str | None = None
+):
+    """The FlashInfer GDN prefill lane serving runs for the case, or None for Triton FLA.
 
-    gdn_backend.py:191-236 flashinfer_gdn_prefill_default: FlashInfer only when
-    no explicit --linear-attn-prefill-backend, linear_attn_backend == triton,
-    no deterministic / page-major mode, SM major 9 or 10 (SM100 additionally
-    CUDA >= 13 and a bf16 state pool; SM90 an fp32 state pool), key/value head
-    dim 128, a static chunked_prefill_size within the validated chunk bound
-    (serving default sizing: derived, not None, dynamic chunking off), and the
-    FlashInfer prefill kernels importable. Everything else keeps Triton FLA,
-    and so does this collector. Returns ``(prefill_fn, qkv_prepare)`` or
-    ``None`` (FLA lane); FlashInfer missing is serving's own Triton fallback
-    (:230-231), so it is not an error here.
+    ``prefill_backend`` None mirrors serving's default (no --linear-attn-prefill-backend):
+    gdn_backend.py:191-236 flashinfer_gdn_prefill_default picks FlashInfer only when
+    linear_attn_backend == triton, no deterministic mode, SM major 9 or 10 (SM100
+    additionally CUDA >= 13 and a bf16 state pool; SM90 an fp32 state pool), key/value
+    head dim 128, dynamic chunking off, a static chunked_prefill_size with
+    1 <= chunk <= 8192 on SM100 or <= 32768 on SM90 (:205-221), and the FlashInfer
+    prefill kernels importable. The chunk is the one serving derives from device
+    memory (arg_groups/memory_hook.py:89-180, runtime_limits.serving_memory_defaults):
+    16384 on GPUs of 160 GB or more, so the default lane on B200/B300/GB200/GB300 is
+    Triton, and at most 16384 everywhere, so SM90's default is FlashInfer. FlashInfer
+    missing is serving's own Triton fallback (:230-231), not an error.
+
+    ``prefill_backend="flashinfer"`` is an explicit --linear-attn-prefill-backend
+    flashinfer, which wins over the default whatever the chunk
+    (layers/attention/linear/utils.py:81-94 resolve_linear_attn_backends) and builds
+    FlashInferGDNKernel for the extend (linear/gdn_backend.py:327-339). Serving refuses
+    it on SM100+ below CUDA 13 (arg_groups/attention_hook.py:379-393), and a missing
+    kernel fails its startup, so those raise here (a classified failure, no Triton row).
+
+    Returns ``(prefill_fn, qkv_prepare)`` or ``None`` (FLA lane).
     """
+    explicit = prefill_backend == "flashinfer"
+    if prefill_backend not in (None, "flashinfer"):
+        raise ValueError(f"unknown GDN prefill backend {prefill_backend!r}")
     lanes = _sglang_gdn_lanes_0521()
-    if lanes is None:
-        return None
     sm_version = get_sm_version()
     sm_major = sm_version // 10
+    if lanes is None:
+        if explicit:
+            raise RuntimeError("this SGLang runtime has no FlashInfer GDN prefill lane")
+        return None
+    cuda_major = int(torch.version.cuda.split(".", 1)[0]) if torch.version.cuda else 0
+    if explicit:
+        if sm_major >= 10 and cuda_major < 13:
+            raise RuntimeError(
+                f"SM{sm_version}: --linear-attn-prefill-backend flashinfer needs CUDA 13+ "
+                f"(cuda={torch.version.cuda}); serving refuses it (arg_groups/attention_hook.py:379-393)"
+            )
+        if not lanes["flashinfer_prefill_available"]():
+            raise RuntimeError(
+                f"SM{sm_version}: FlashInfer GDN prefill kernels unavailable; a server with "
+                "--linear-attn-prefill-backend flashinfer fails the same way -- a collection environment gap"
+            )
+        _available, prefill_fn, *_rest = lanes["flashinfer_kernels"]()
+        return prefill_fn, lanes["qkv_prepare"]
     if sm_major not in (9, 10):
         print(f"  SM{sm_version}: sglang>=0.5.21 keeps Triton FLA GDN prefill (flashinfer default is SM90/SM100 only).")
         return None
     if sm_major == 10:
-        cuda_major = int(torch.version.cuda.split(".", 1)[0]) if torch.version.cuda else 0
+        max_chunk = 8192
         if cuda_major < 13 or mamba_ssm_dtype != "bfloat16":
             print(
                 f"  SM{sm_version}, cuda={torch.version.cuda}, mamba_ssm_dtype={mamba_ssm_dtype!r}: "
                 "sglang>=0.5.21 FlashInfer GDN prefill needs CUDA>=13 and a bf16 state pool on SM100; Triton FLA."
             )
             return None
-    elif mamba_ssm_dtype != "float32":
-        print(
-            f"  SM{sm_version}, mamba_ssm_dtype={mamba_ssm_dtype!r}: "
-            "FlashInfer GDN prefill needs an fp32 state pool on SM90; Triton FLA."
-        )
-        return None
+    else:
+        max_chunk = 32768
+        if mamba_ssm_dtype != "float32":
+            print(
+                f"  SM{sm_version}, mamba_ssm_dtype={mamba_ssm_dtype!r}: "
+                "FlashInfer GDN prefill needs an fp32 state pool on SM90; Triton FLA."
+            )
+            return None
     if head_k_dim != 128 or head_v_dim != 128:
         print(
             f"  head_k_dim={head_k_dim}, head_v_dim={head_v_dim}: FlashInfer GDN prefill is 128/128 only; Triton FLA."
+        )
+        return None
+    chunk = int(serving_memory_defaults(tp_size=1)[0])
+    if not 1 <= chunk <= max_chunk:
+        print(
+            f"  SM{sm_version}: serving's default chunked_prefill_size={chunk} exceeds the FlashInfer GDN "
+            f"prefill bound {max_chunk}; the default prefill lane is Triton FLA."
         )
         return None
     if not lanes["flashinfer_prefill_available"]():
@@ -558,6 +721,7 @@ def run_gdn_generation_benchmark(
     sglang_version: str,
     device: str = "cuda:0",
     mamba_ssm_dtype: str = "float32",
+    decode_backend: str | None = None,
 ):
     """
     Benchmark GDN operations for generation (decode) phase using SGLang's Triton FLA kernels.
@@ -566,9 +730,17 @@ def run_gdn_generation_benchmark(
     1. causal_conv1d_update  — Single-step conv state update
     2. fused_recurrent_gated_delta_rule_packed_decode — Packed GDN recurrence
        (fla/triton lane unless serving selects FlashInfer)
-    3. flashinfer_gated_delta_rule_decode — FlashInfer bf16-state decode,
-       selected instead of FLA only when the SM major is 10 and the case
-       declares bf16 state; unavailable kernels raise a classified failure
+    3. flashinfer_gated_delta_rule_decode — FlashInfer decode: the bf16 state-pool
+       lane SGLang selects by default when the SM major is 10 and the state is
+       bf16, or (``decode_backend="flashinfer"`` on SM90, float32 state) the
+       gather/scatter lane of an explicit --linear-attn-decode-backend flashinfer;
+       unavailable kernels raise a classified failure
+
+    ``decode_backend`` is the op plan's dispatch: None resolves serving's default
+    for the SM and state, "triton" or "flashinfer" names the decode backend. On the
+    explicit SM90 FlashInfer lane the conv update is not timed again: it is the same
+    kernel serving runs before either decode backend (linear/gdn_backend.py:706-862),
+    and the case's Triton dispatch writes that row.
     """
     device = torch.device(device)
     torch.cuda.set_device(device)
@@ -579,14 +751,7 @@ def run_gdn_generation_benchmark(
     # Mamba2CacheParams with configs/mamba_utils.py:63-67,70-107's resolved
     # dtype; mem_cache/memory_pool.py:342-344,390-394 allocates the temporal
     # state in it, and linear/kernels/gdn_triton.py:81-92 consumes it unchanged.
-    try:
-        recurrent_state_dtype = {
-            "float32": torch.float32,
-            "bfloat16": torch.bfloat16,
-            "float16": torch.float16,
-        }[mamba_ssm_dtype]
-    except KeyError as error:
-        raise ValueError(f"Unsupported mamba_ssm_dtype for SGLang GDN: {mamba_ssm_dtype!r}") from error
+    recurrent_state_dtype = _gdn_state_dtype(mamba_ssm_dtype)
     qk_dim = num_k_heads * head_k_dim
     value_dim = num_v_heads * head_v_dim
     conv_channels = 2 * qk_dim + value_dim
@@ -598,9 +763,23 @@ def run_gdn_generation_benchmark(
         )
 
     conv_weight = torch.randn(conv_channels, d_conv, dtype=dtype, device=device)
-    # Resolve serving's exact decode dispatch: SM-major 10 + bf16 uses FI;
-    # current FP32 recipes stay on FLA, and a required-but-missing FI raises.
+    # Resolve serving's exact decode dispatch: SM-major 10 + bf16 uses FI by
+    # default; FP32 stays on FLA, and a required-but-missing FI raises.
     flashinfer_gdn_decode_fn, flashinfer_gdn_decode_error = _resolve_flashinfer_gdn_decode(mamba_ssm_dtype)
+    default_is_flashinfer = flashinfer_gdn_decode_fn is not None or flashinfer_gdn_decode_error is not None
+    explicit_flashinfer = None
+    if decode_backend == "flashinfer" and not default_is_flashinfer:
+        # The plan's additional SM90 dispatch: an explicit --linear-attn-decode-backend flashinfer.
+        explicit_flashinfer, flashinfer_gdn_decode_error = _resolve_explicit_flashinfer_gdn_decode_sm90(mamba_ssm_dtype)
+    elif decode_backend == "triton" and default_is_flashinfer:
+        raise ValueError(
+            f"decode_backend='triton' with mamba_ssm_dtype={mamba_ssm_dtype!r} on SM{get_sm_version()}: "
+            "serving's default decode backend there is FlashInfer (arg_groups/attention_hook.py:288-307); "
+            "the plan's dispatch does not match this device"
+        )
+    elif decode_backend not in (None, "triton", "flashinfer"):
+        raise ValueError(f"unknown GDN decode_backend {decode_backend!r}")
+    explicit_lane = decode_backend == "flashinfer" and not default_is_flashinfer
     fused_decode_conv = _resolve_fused_gdn_decode_conv()
     successful_points = 0
     failed_points = 0
@@ -652,6 +831,7 @@ def run_gdn_generation_benchmark(
                 "num_v_heads": num_v_heads,
                 "head_v_dim": head_v_dim,
                 "model_name": model_name,
+                "mamba_ssm_dtype": mamba_ssm_dtype,
             }
 
             conv_kernel_source = "causal_conv1d_update"
@@ -695,29 +875,89 @@ def run_gdn_generation_benchmark(
                     conv_state_indices=state_indices,
                 )
 
-            with benchmark_with_power(
-                device=device,
-                kernel_func=run_conv1d_update,
-                num_warmups=num_warmups,
-                num_runs=num_runs,
-                repeat_n=10,
-            ) as results:
-                if not log_perf(
-                    item_list=[{**common_log_data, "latency": results["latency_ms"]}],
-                    framework="SGLang",
-                    version=sglang_version,
-                    device_name=torch.cuda.get_device_name(device),
-                    op_name="gdn",
-                    kernel_source=conv_kernel_source,
-                    perf_filename=perf_filename,
-                    power_stats=results["power_stats"],
-                ):
-                    raise RuntimeError(f"failed to persist SGLang GDN generation row to {perf_filename}")
+            if not explicit_lane:
+                with benchmark_with_power(
+                    device=device,
+                    kernel_func=run_conv1d_update,
+                    num_warmups=num_warmups,
+                    num_runs=num_runs,
+                    repeat_n=10,
+                ) as results:
+                    if not log_perf(
+                        item_list=[{**common_log_data, "latency": results["latency_ms"]}],
+                        framework="SGLang",
+                        version=sglang_version,
+                        device_name=torch.cuda.get_device_name(device),
+                        op_name="gdn",
+                        kernel_source=conv_kernel_source,
+                        perf_filename=perf_filename,
+                        power_stats=results["power_stats"],
+                    ):
+                        raise RuntimeError(f"failed to persist SGLang GDN generation row to {perf_filename}")
 
             if flashinfer_gdn_decode_error is not None:
                 raise RuntimeError(flashinfer_gdn_decode_error)
 
-            if flashinfer_gdn_decode_fn is None:
+            if explicit_flashinfer is not None:
+                # GDNAttnBackend.forward_decode with a FlashInfer decode kernel (no packed
+                # decode): q/k/v are split views of the post-conv mixed_qkv, reshaped to
+                # [1, bs, heads, dim] (linear/gdn_backend.py:889-911); A_log is the
+                # float32 parameter and dt_bias the model-dtype one (models/qwen3_5.py:473-478).
+                # FlashInferGDNKernel.decode falls back to Triton when the mutable state
+                # pool is not 32-byte aligned (linear/kernels/gdn_flashinfer.py:33,
+                # 335-354, 402-415); refuse instead of timing that fallback.
+                recurrent_state = torch.zeros(
+                    batch_size,
+                    num_v_heads,
+                    head_v_dim,
+                    head_k_dim,
+                    dtype=recurrent_state_dtype,
+                    device=device,
+                )
+                if recurrent_state.data_ptr() % 32:
+                    raise RuntimeError("GDN state pool is not 32-byte aligned; FlashInfer decode would run Triton")
+                explicit_query, explicit_key, explicit_value = torch.split(
+                    mixed_qkv, [qk_dim, qk_dim, value_dim], dim=-1
+                )
+                explicit_query = explicit_query.view(1, batch_size, num_k_heads, head_k_dim)
+                explicit_key = explicit_key.view(1, batch_size, num_k_heads, head_k_dim)
+                explicit_value = explicit_value.view(1, batch_size, num_v_heads, head_v_dim)
+                query_start_loc = torch.arange(batch_size + 1, dtype=torch.int32, device=device)
+
+                def run_gdn_update_explicit_flashinfer():
+                    explicit_flashinfer.decode(
+                        explicit_query,
+                        explicit_key,
+                        explicit_value,
+                        a,
+                        b,
+                        A_log=a_log,
+                        dt_bias=dt_bias,
+                        ssm_states=recurrent_state,
+                        cache_indices=state_indices,
+                        query_start_loc=query_start_loc,
+                    )
+
+                with benchmark_with_power(
+                    device=device,
+                    kernel_func=run_gdn_update_explicit_flashinfer,
+                    num_warmups=num_warmups,
+                    num_runs=num_runs,
+                    repeat_n=10,
+                ) as results:
+                    if not log_perf(
+                        item_list=[{**common_log_data, "latency": results["latency_ms"]}],
+                        framework="SGLang",
+                        version=sglang_version,
+                        device_name=torch.cuda.get_device_name(device),
+                        op_name="gdn",
+                        kernel_source="flashinfer_gated_delta_rule_decode",
+                        perf_filename=perf_filename,
+                        power_stats=results["power_stats"],
+                    ):
+                        raise RuntimeError(f"failed to persist SGLang GDN generation row to {perf_filename}")
+
+            elif flashinfer_gdn_decode_fn is None:
                 recurrent_state = torch.zeros(
                     batch_size,
                     num_v_heads,
@@ -853,6 +1093,494 @@ def run_gdn_generation_benchmark(
         )
 
 
+# --- verify (speculative target-verify) ---------------------------------------
+
+# The verify recurrence lanes the op plan dispatches (op_plans._sglang_gdn_dispatch).
+GDN_VERIFY_LANES = ("triton", "flashinfer", "replayssm")
+
+# Head ratios (num_v_heads // num_k_heads) whose verify split runs the fused contiguous
+# kernel on CUDA (models/qwen3_5.py:197-199 _GDN_FUSED_QKVZBA_RATIOS, used at :1018-1052);
+# any other ratio runs fix_query_key_value_ordering and torch.cat (:675-695, :1053-1064).
+_FUSED_QKVZBA_RATIOS_CUDA = (1, 2, 3, 4)
+
+# The ReplaySSM ring length L: --linear-replayssm-cache-len, default 16
+# (arg_groups/fields/exec_.py:582-585), which sizes the GDN spec rings
+# (mem_cache/memory_pool.py:765, 787-813, 849-862).
+_REPLAYSSM_CACHE_LEN = 16
+
+
+def _gdn_verify_default_lane(mamba_ssm_dtype: str) -> str:
+    """The verify lane of a server without verify flags.
+
+    On SM100/103 a bfloat16 state flips the decode backend to FlashInfer
+    (arg_groups/attention_hook.py:288-307) and an unset verify backend follows the
+    decode backend (layers/attention/linear/utils.py:96-99), so verify runs
+    FlashInferGDNKernel.target_verify; everywhere else it resolves to Triton
+    (GDNKernelDispatcher, linear/gdn_backend.py:347-362).
+    """
+    return "flashinfer" if get_sm_version() // 10 == 10 and mamba_ssm_dtype == "bfloat16" else "triton"
+
+
+def _check_gdn_verify_lane(mamba_ssm_dtype: str, verify_backend: str | None) -> bool:
+    """Refuse a verify lane serving cannot select on this device; return whether it is the default lane.
+
+    The default lane also times the projection split and the Conv1D update: every
+    lane runs them the same way (linear/gdn_backend.py:1041-1060; the ReplaySSM
+    spec pool keeps the per-draft conv windows, mem_cache/memory_pool.py:871-872),
+    so the other lanes do not time them again.
+    """
+    if verify_backend not in GDN_VERIFY_LANES:
+        raise ValueError(f"GDN verify needs a verify lane in {list(GDN_VERIFY_LANES)}, got {verify_backend!r}")
+    sm_version = get_sm_version()
+    default_lane = _gdn_verify_default_lane(mamba_ssm_dtype)
+    if verify_backend == "flashinfer":
+        # FlashInfer verifies on SM 9 and 10 only (kernels/gdn_flashinfer.py:211); SM100+
+        # refuses a non-bfloat16 state for it (attention_hook.py:367-377) and its SM90 MTP
+        # path keeps a float32 pool (gdn_flashinfer.py:1-9, gdn_backend.py:347-351).
+        major = sm_version // 10
+        if not ((major == 10 and mamba_ssm_dtype == "bfloat16") or (major == 9 and mamba_ssm_dtype == "float32")):
+            raise ValueError(
+                f"verify lane 'flashinfer' with mamba_ssm_dtype={mamba_ssm_dtype!r} on SM{sm_version}: serving "
+                "runs FlashInfer verify on SM100/103 with a bfloat16 state or SM90 with a float32 state only "
+                "(op_plans._sglang_gdn_dispatch)"
+            )
+    elif verify_backend == "triton" and default_lane != "triton":
+        raise ValueError(
+            f"verify lane 'triton' with mamba_ssm_dtype={mamba_ssm_dtype!r} on SM{sm_version}: serving's default "
+            "verify lane there is FlashInfer; the plan's dispatch does not match this device"
+        )
+    return verify_backend == default_lane
+
+
+def _gdn_verify_split(num_k_heads: int, head_k_dim: int, num_v_heads: int, head_v_dim: int, fused_split):
+    """The projection split the model runs before the verify Conv1D: ``(kernel_source, split)``.
+
+    In TARGET_VERIFY mode Qwen3_5GatedDeltaNet.forward does not hand the projected
+    pair to the fused decode conv (``packed_verify`` reads the backend's
+    supports_packed_verify, which GDNAttnBackend does not define,
+    models/qwen3_5.py:1005-1017), and the strided prefill views are for
+    non-speculative extend only (:1035-1040), so the fused contiguous kernel splits
+    [q|k|v|z] / [b|a] into mixed_qkv, z, b, a (:1018-1052). Other head ratios run
+    fix_query_key_value_ordering, two .contiguous() copies and torch.cat (:1053-1064).
+    ``split(projected_qkvz, projected_ba)`` returns ``(mixed_qkv, z, b, a)``.
+    """
+    if num_v_heads // num_k_heads in _FUSED_QKVZBA_RATIOS_CUDA:
+
+        def fused(projected_qkvz, projected_ba):
+            return fused_split(projected_qkvz, projected_ba, num_k_heads, num_v_heads, head_k_dim, head_v_dim)
+
+        return "fused_qkvzba_split_reshape_cat_contiguous", fused
+
+    key_dim = num_k_heads * head_k_dim
+    value_dim = num_v_heads * head_v_dim
+
+    def unfused(projected_qkvz, projected_ba):
+        # models/qwen3_5.py:675-695 (TP-local widths) and :1053-1064.
+        query, key, value, z = projected_qkvz.split([key_dim, key_dim, value_dim, value_dim], dim=-1)
+        b, a = projected_ba.split([num_v_heads, num_v_heads], dim=-1)
+        value = value.reshape(value.size(0), -1, head_v_dim)
+        z = z.reshape(z.size(0), -1, head_v_dim)
+        b = b.contiguous()
+        a = a.contiguous()
+        query, key, value = (x.reshape(x.shape[0], -1) for x in (query, key, value))
+        return torch.cat((query, key, value), dim=-1), z, b, a
+
+    return "fix_query_key_value_ordering", unfused
+
+
+def _build_flashinfer_gdn_verify_kernel():
+    """Serving's FlashInfer verify kernel.
+
+    GDNKernelDispatcher builds FlashInferGDNKernel() for a FlashInfer decode or
+    prefill backend and verifies on it when the verify backend is not Triton and
+    the kernel supports target verify (linear/gdn_backend.py:282-290, 330-339, 347-362).
+    Returns ``(kernel, None)`` or ``(None, classified_message)`` when it cannot be
+    built: a server whose verify resolves to FlashInfer fails at startup the same
+    way (kernels/gdn_flashinfer.py:189-226), so the case raises instead of timing
+    another kernel.
+    """
+    sm_version = get_sm_version()
+    try:
+        from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import FlashInferGDNKernel
+
+        kernel = FlashInferGDNKernel()
+    except (ImportError, OSError, RuntimeError) as e:
+        message = (
+            f"SM{sm_version}: FlashInfer GDN verify kernel unavailable ({type(e).__name__}: {e}); a server "
+            "whose verify backend resolves to flashinfer fails the same way (linear/kernels/gdn_flashinfer.py:"
+            "189-226) -- a collection environment gap, not a skip."
+        )
+        print(f"  {message}")
+        return None, message
+    if not kernel.supports_target_verify:
+        raise RuntimeError(
+            f"FlashInferGDNKernel does not verify on SM{sm_version}; serving's dispatcher would run Triton "
+            "(linear/gdn_backend.py:355-362)"
+        )
+    return kernel, None
+
+
+def run_gdn_verify_benchmark(
+    d_model: int,
+    d_conv: int,
+    num_k_heads: int,
+    head_k_dim: int,
+    num_v_heads: int,
+    head_v_dim: int,
+    batch_size_list: list[int],
+    draft_token_list: list[int],
+    model_name: str,
+    perf_filename: str,
+    sglang_version: str,
+    device: str = "cuda:0",
+    mamba_ssm_dtype: str = "float32",
+    verify_backend: str | None = None,
+):
+    """
+    Benchmark the GDN layer's speculative target-verify kernels (TARGET_VERIFY forward).
+
+    One point is R requests (``batch_size_list``) of T draft tokens each
+    (``draft_token_list``, the verify width); the rows record batch_size=R,
+    seq_len=T, num_tokens=R*T and a per-layer latency timed under a CUDA graph,
+    as serving replays its verify graph. Serving path: Qwen3_5GatedDeltaNet.forward
+    (models/qwen3_5.py:1005-1072) -> GDNAttnBackend.forward_extend
+    (linear/gdn_backend.py:948-1228). Rows:
+
+    1. the projection split (_gdn_verify_split) and
+    2. causal_conv1d_update over the T tokens of each request, writing the
+       per-draft intermediate conv windows (gdn_backend.py:1041-1060), both on
+       the default lane only (_check_gdn_verify_lane);
+    3. the recurrence of ``verify_backend``, the op plan's dispatch:
+       * "replayssm": gdn_replayssm_spec_decode(launch_mode="verify")
+         (_replayssm_target_verify, gdn_backend.py:1441-1527);
+       * "flashinfer": FlashInferGDNKernel.target_verify (gated_delta_rule_mtp,
+         kernels/gdn_flashinfer.py:600-730), label flashinfer_gated_delta_rule_mtp;
+       * "triton": TritonGDNKernel.target_verify
+         (fused_sigmoid_gating_delta_rule_update with per-draft intermediate
+         states, kernels/gdn_triton.py:217-257);
+    4. fused_qkv_split_gdn_prefill on the FlashInfer lane when the packed q/k/v
+       width is at most MAX_FUSED_QKV_SPLIT_DIM: FlashInfer declares no strided
+       target-verify input (kernels/kernel_backend.py:15-16), so serving copies
+       q/k/v out of the conv output; the Triton (gdn_triton.py:44) and ReplaySSM
+       (gdn_backend.py:660-676) lanes take strided views (gdn_backend.py:1078-1102).
+
+    Not timed: the gated RMSNorm after the recurrence (a separate norm kernel), the
+    per-layer ``cache_indices >= 0`` compare (gdn_backend.py:993-998) and the
+    ReplaySSM commit after the verify forward (see the module docstring).
+    """
+    times_shared_rows = _check_gdn_verify_lane(mamba_ssm_dtype, verify_backend)
+    device = torch.device(device)
+    torch.cuda.set_device(device)
+    torch.set_default_device(device)
+
+    from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
+        fused_qkv_split_gdn_prefill,
+        fused_qkvzba_split_reshape_cat_contiguous,
+    )
+    from sglang.srt.layers.attention.linear.gdn_backend import MAX_FUSED_QKV_SPLIT_DIM
+
+    dtype = torch.bfloat16
+    state_dtype = _gdn_state_dtype(mamba_ssm_dtype)
+    qk_dim = num_k_heads * head_k_dim
+    value_dim = num_v_heads * head_v_dim
+    conv_channels = 2 * qk_dim + value_dim
+
+    if aic_debug:
+        print(
+            f"GDN Verify ({verify_backend}): d_model={d_model}, num_k_heads={num_k_heads}, head_k_dim={head_k_dim}, "
+            f"num_v_heads={num_v_heads}, head_v_dim={head_v_dim}, d_conv={d_conv}"
+        )
+
+    split_kernel_source, split_projection = _gdn_verify_split(
+        num_k_heads, head_k_dim, num_v_heads, head_v_dim, fused_qkvzba_split_reshape_cat_contiguous
+    )
+    verify_kernel = verify_kernel_error = replayssm_verify = None
+    if verify_backend == "triton":
+        from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKernel
+
+        verify_kernel = TritonGDNKernel()
+        recurrence_kernel_source = "fused_sigmoid_gating_delta_rule_update"
+    elif verify_backend == "flashinfer":
+        verify_kernel, verify_kernel_error = _build_flashinfer_gdn_verify_kernel()
+        recurrence_kernel_source = "flashinfer_gated_delta_rule_mtp"
+    else:
+        from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import gdn_replayssm_spec_decode
+
+        replayssm_verify = gdn_replayssm_spec_decode
+        recurrence_kernel_source = "gdn_replayssm_spec_decode"
+    fused_qkv_split = verify_backend == "flashinfer" and conv_channels <= MAX_FUSED_QKV_SPLIT_DIM
+
+    # Model parameters (models/qwen3_5.py:395-406, 473-478): the conv1d weight
+    # [conv_dim, d_conv] and dt_bias in the model dtype, A_log float32; no conv bias.
+    conv_weight = torch.randn(conv_channels, d_conv, dtype=dtype, device=device)
+    a_log = torch.zeros(num_v_heads, dtype=torch.float32, device=device)
+    dt_bias = torch.ones(num_v_heads, dtype=dtype, device=device)
+    successful_points = 0
+    failed_points = 0
+    failures = []
+
+    for batch_size in batch_size_list:
+        for draft_tokens in draft_token_list:
+            total_tokens = batch_size * draft_tokens
+            if aic_debug:
+                print(f"  Benchmarking batch_size={batch_size}, draft_tokens={draft_tokens}")
+
+            a = b = cache_indices = conv_pool = conv_windows = intermediate_state_indices = None
+            intermediate_states = key = mixed_qkv = post_conv = projected_ba = projected_qkvz = None
+            query = query_start_loc = replay_buffers = replay_indices = ssm_pool = value = window_phys = None
+            a_tokens = b_tokens = key_tokens = query_tokens = value_tokens = None
+            try:
+                common_log_data = {
+                    "phase": "verify",
+                    "batch_size": batch_size,
+                    "seq_len": draft_tokens,
+                    "num_tokens": total_tokens,
+                    "d_model": d_model,
+                    "d_conv": d_conv,
+                    "num_k_heads": num_k_heads,
+                    "head_k_dim": head_k_dim,
+                    "num_v_heads": num_v_heads,
+                    "head_v_dim": head_v_dim,
+                    "model_name": model_name,
+                    "mamba_ssm_dtype": mamba_ssm_dtype,
+                }
+
+                def log_row(kernel_func, kernel_source, row_data=common_log_data):
+                    with benchmark_with_power(
+                        device=device,
+                        kernel_func=kernel_func,
+                        num_warmups=3,
+                        num_runs=10,
+                        repeat_n=10,
+                    ) as results:
+                        if not log_perf(
+                            item_list=[{**row_data, "latency": results["latency_ms"]}],
+                            framework="SGLang",
+                            version=sglang_version,
+                            device_name=torch.cuda.get_device_name(device),
+                            op_name="gdn",
+                            kernel_source=kernel_source,
+                            perf_filename=perf_filename,
+                            power_stats=results["power_stats"],
+                        ):
+                            raise RuntimeError(f"failed to persist SGLang GDN verify row to {perf_filename}")
+
+                # Serving input: the in_proj outputs per token, [q|k|v|z] and [b|a] in the
+                # model dtype (models/qwen3_5.py:990-992, 1041-1052), TP-local widths.
+                projected_qkvz = torch.randn(total_tokens, conv_channels + value_dim, dtype=dtype, device=device)
+                projected_ba = torch.randn(total_tokens, 2 * num_v_heads, dtype=dtype, device=device)
+                mixed_qkv, _, b, a = split_projection(projected_qkvz, projected_ba)
+
+                # The per-layer MambaPool conv state [slots, conv_dim, d_conv - 1]
+                # (mem_cache/memory_pool.py:722-729; shape configs/mamba_utils.py:222-225) and
+                # the per-draft conv windows: the CUDA linear-chain pool deduplicates them into
+                # [slots, conv_dim, T + d_conv - 2] behind an overlapping
+                # [slots, T, conv_dim, d_conv - 1] view (memory_pool.py:135-150, 598-636, 916-938).
+                # Slots: one per request plus the pool's padding row (:724, :886).
+                conv_pool = torch.zeros(batch_size + 1, conv_channels, d_conv - 1, dtype=dtype, device=device)
+                window_phys = torch.zeros(
+                    batch_size + 1, conv_channels, draft_tokens + d_conv - 2, dtype=dtype, device=device
+                )
+                conv_windows = window_phys.as_strided(
+                    (batch_size + 1, draft_tokens, conv_channels, d_conv - 1),
+                    (window_phys.stride(0), 1, window_phys.stride(1), 1),
+                )
+                # forward_metadata.mamba_cache_indices: one int32 mamba slot per request
+                # (layers/attention/hybrid_linear_attn_backend.py:626-629); the verify scratch
+                # row table is arange(pool size), request slot i owning row i
+                # (layers/attention/linear/utils.py:111-150, gdn_backend.py:541-546, 993-998).
+                cache_indices = torch.arange(batch_size, dtype=torch.int32, device=device)
+                intermediate_state_indices = torch.arange(batch_size + 1, dtype=torch.int32, device=device)
+                # TARGET_VERIFY query_start_loc: every request holds draft_token_num tokens
+                # (hybrid_linear_attn_backend.py:285-296).
+                query_start_loc = torch.arange(0, total_tokens + 1, draft_tokens, dtype=torch.int32, device=device)
+
+                def run_conv1d_update():
+                    # gdn_backend.py:1041-1060; retrieve_* are None for a linear draft chain
+                    # (topk 1, hybrid_linear_attn_backend.py:298-305).
+                    processed = causal_conv1d_update(
+                        mixed_qkv.view(batch_size, draft_tokens, -1).transpose(1, 2),
+                        conv_pool,
+                        conv_weight,
+                        None,
+                        "silu",
+                        conv_state_indices=cache_indices[:batch_size],
+                        intermediate_conv_window=conv_windows,
+                        intermediate_state_indices=intermediate_state_indices[:batch_size],
+                    )
+                    return processed.transpose(1, 2).view(total_tokens, -1)
+
+                if times_shared_rows:
+                    log_row(lambda: split_projection(projected_qkvz, projected_ba), split_kernel_source)
+                    log_row(run_conv1d_update, "causal_conv1d_update")
+
+                if verify_kernel_error is not None:
+                    raise RuntimeError(verify_kernel_error)
+
+                post_conv = run_conv1d_update()
+                if fused_qkv_split:
+
+                    def run_qkv_split():
+                        return fused_qkv_split_gdn_prefill(
+                            post_conv, num_k_heads, num_k_heads, num_v_heads, head_k_dim, head_k_dim, head_v_dim
+                        )
+
+                    log_row(run_qkv_split, "fused_qkv_split_gdn_prefill")
+                    query, key, value = run_qkv_split()
+                else:
+                    query, key, value = torch.split(post_conv, [qk_dim, qk_dim, value_dim], dim=-1)
+                    query = query.view(1, total_tokens, num_k_heads, head_k_dim)
+                    key = key.view(1, total_tokens, num_k_heads, head_k_dim)
+                    value = value.view(1, total_tokens, num_v_heads, head_v_dim)
+
+                if replayssm_verify is not None:
+                    # _replayssm_target_verify (gdn_backend.py:1441-1527) over the spec pool's
+                    # per-layer rings (mem_cache/memory_pool.py:760-862): checkpoint = temporal
+                    # [slots, HV, V, K] in the state dtype; d/k rings in the activation (conv)
+                    # dtype, [slots, HV, L, V] and [slots, H, L, K] with H the TP-local key heads
+                    # (configs/mamba_utils.py:184-187, 211-215); g ring float32 [slots, HV, L];
+                    # the bf16 low parts rawv/rawk, and no beta ring (:849-862).
+                    ring_len = _REPLAYSSM_CACHE_LEN
+                    if 2 * draft_tokens > ring_len:
+                        raise ValueError(
+                            f"ReplaySSM verify needs --linear-replayssm-cache-len >= 2 * draft tokens "
+                            f"({ring_len} < {2 * draft_tokens}; gdn_replayssm_spec_decode.py:850-862)"
+                        )
+                    slots = batch_size + 1
+                    # Cursors (memory_pool.py:1039-1053): commit_gdn_replayssm_spec advances
+                    # write_pos by the accepted count and flags the requests to fold;
+                    # commit_gdn_replayssm_circular folds them and clears write_pos and
+                    # is_flush (gdn_replayssm_spec_decode.py:773-810, :1269-1371). A
+                    # non-float32 state folds on every commit (spec_utils.py:1121
+                    # fold_every_commit; :865-866 flags every row with new_wp > 0), so its
+                    # verify always sees write_pos 0. A float32 state folds only when
+                    # write_pos + 2 * T > L (:867-868), so its verify sees write_pos in
+                    # [0, L - 2*T]; those rows take the midpoint. is_flush is 0 for both.
+                    write_pos = 0 if state_dtype != torch.float32 else (ring_len - 2 * draft_tokens) // 2
+                    replay_buffers = {
+                        "checkpoint_state": torch.zeros(
+                            slots, num_v_heads, head_v_dim, head_k_dim, dtype=state_dtype, device=device
+                        ),
+                        "d_cache": torch.zeros(slots, num_v_heads, ring_len, head_v_dim, dtype=dtype, device=device),
+                        "k_cache": torch.zeros(slots, num_k_heads, ring_len, head_k_dim, dtype=dtype, device=device),
+                        "g_cache": torch.zeros(slots, num_v_heads, ring_len, dtype=torch.float32, device=device),
+                        "rawv_cache": torch.zeros(slots, num_v_heads, ring_len, head_v_dim, dtype=dtype, device=device),
+                        "rawk_cache": torch.zeros(slots, num_k_heads, ring_len, head_k_dim, dtype=dtype, device=device),
+                        "write_pos": torch.full((slots,), write_pos, dtype=torch.int32, device=device),
+                        "cache_base": torch.zeros(slots, dtype=torch.int32, device=device),
+                        "is_flush": torch.zeros(slots, dtype=torch.int8, device=device),
+                    }
+                    # replay_indices = forward_batch.req_pool_indices (int64,
+                    # managers/schedule_batch.py:3609); q/k/v/a/b flattened per token as
+                    # _replayssm_target_verify does (gdn_backend.py:1478-1483).
+                    replay_indices = torch.arange(batch_size, dtype=torch.int64, device=device)
+                    query_tokens = query.reshape(total_tokens, num_k_heads, head_k_dim)
+                    key_tokens = key.reshape(total_tokens, num_k_heads, head_k_dim)
+                    value_tokens = value.reshape(total_tokens, num_v_heads, head_v_dim)
+                    a_tokens = a.reshape(total_tokens, num_v_heads)
+                    b_tokens = b.reshape(total_tokens, num_v_heads)
+
+                    def run_recurrence():
+                        out = query_tokens.new_empty(total_tokens, num_v_heads, head_v_dim)
+                        replayssm_verify(
+                            q=query_tokens,
+                            k=key_tokens,
+                            v=value_tokens,
+                            a=a_tokens,
+                            b=b_tokens,
+                            A_log=a_log,
+                            dt_bias=dt_bias,
+                            beta_cache=None,
+                            out=out,
+                            query_start_loc=query_start_loc,
+                            ssm_state_indices=cache_indices,
+                            replay_indices=replay_indices,
+                            max_cache_len=ring_len,
+                            max_spec_len=draft_tokens,
+                            scale=head_k_dim**-0.5,
+                            use_qk_l2norm_in_kernel=True,
+                            null_block_id=-1,
+                            launch_mode="verify",
+                            **replay_buffers,
+                        )
+
+                else:
+                    # The pool's temporal state [slots, HV, V, K] in the state dtype and the
+                    # per-draft state scratch [slots, T, HV, V, K] (mem_cache/memory_pool.py
+                    # :749-753, 883-894), passed whole as serving does (gdn_backend.py:1147-1163).
+                    ssm_pool = torch.zeros(
+                        batch_size + 1, num_v_heads, head_v_dim, head_k_dim, dtype=state_dtype, device=device
+                    )
+                    intermediate_states = torch.zeros(
+                        batch_size + 1,
+                        draft_tokens,
+                        num_v_heads,
+                        head_v_dim,
+                        head_k_dim,
+                        dtype=state_dtype,
+                        device=device,
+                    )
+                    # FlashInferGDNKernel.target_verify falls back to Triton for a mutable buffer
+                    # not 32-byte aligned (kernels/gdn_flashinfer.py:33, 335-351, 655-675);
+                    # refuse instead of timing that fallback.
+                    misaligned = ssm_pool.data_ptr() % 32 or intermediate_states.data_ptr() % 32
+                    if verify_backend == "flashinfer" and misaligned:
+                        raise RuntimeError(
+                            "GDN verify state buffers are not 32-byte aligned; FlashInfer verify would run Triton"
+                        )
+
+                    def run_recurrence():
+                        verify_kernel.target_verify(
+                            A_log=a_log,
+                            dt_bias=dt_bias,
+                            q=query,
+                            k=key,
+                            v=value,
+                            a=a,
+                            b=b,
+                            ssm_states=ssm_pool,
+                            cache_indices=cache_indices,
+                            query_start_loc=query_start_loc,
+                            intermediate_states_buffer=intermediate_states,
+                            intermediate_state_indices=intermediate_state_indices,
+                            cache_steps=draft_tokens,
+                            retrieve_parent_token=None,
+                            stable_rows=False,
+                        )
+
+                log_row(run_recurrence, recurrence_kernel_source)
+                successful_points += 1
+
+            except Exception as e:
+                failed_points += 1
+                failures.append(f"batch_size={batch_size} draft_tokens={draft_tokens}: {type(e).__name__}: {e}")
+                print(f"  Error at batch_size={batch_size}, draft_tokens={draft_tokens}: {e}")
+                continue
+            finally:
+                a = b = cache_indices = conv_pool = conv_windows = intermediate_state_indices = None
+                intermediate_states = key = mixed_qkv = post_conv = projected_ba = projected_qkvz = None
+                query = query_start_loc = replay_buffers = replay_indices = ssm_pool = value = window_phys = None
+                a_tokens = b_tokens = key_tokens = query_tokens = value_tokens = None
+                cleanup_errors = []
+                for cleanup_name, cleanup_fn in (
+                    ("gc.collect", gc.collect),
+                    ("torch.cuda.empty_cache", torch.cuda.empty_cache),
+                ):
+                    try:
+                        cleanup_fn()
+                    except Exception as cleanup_error:
+                        cleanup_errors.append(f"{cleanup_name}: {type(cleanup_error).__name__}: {cleanup_error}")
+                if cleanup_errors:
+                    raise RuntimeError(f"SGLang GDN verify cleanup failed: {'; '.join(cleanup_errors)}")
+
+    summary = f"ok={successful_points} error={failed_points} skip=0"
+    print(f"GDN verify summary: {summary}")
+    if failed_points or successful_points == 0:
+        raise RuntimeError(
+            f"SGLang GDN verify collection failed strict completeness: {summary}; failed cells: {'; '.join(failures)}"
+        )
+
+
 def run_gdn_torch(
     phase: str,
     d_model: int,
@@ -865,6 +1593,7 @@ def run_gdn_torch(
     seq_len_list: list[int] | None,
     model_name: str,
     mamba_ssm_dtype: str = "float32",
+    kernel_backend: str | None = None,
     *,
     perf_filename: str,
     device: str = "cuda:0",
@@ -873,12 +1602,17 @@ def run_gdn_torch(
     Main entry point for GDN benchmarking using SGLang's Triton FLA kernels.
 
     Routes to appropriate benchmark function based on phase.
-    Imports the target SGLang kernels at runtime.
+    Imports the target SGLang kernels at runtime. ``mamba_ssm_dtype`` is the
+    case's SSM state dtype (float32 or bfloat16, persisted in every row);
+    ``kernel_backend`` is the op plan's dispatch (op_plans._sglang_gdn_dispatch):
+    the prefill backend of a context case, the decode backend of a generation
+    case, the verify lane (triton, flashinfer or replayssm) of a verify case;
+    None is serving's default lane. A verify case's ``seq_len_list`` holds its
+    draft tokens per request.
     """
-    if mamba_ssm_dtype != "float32":
+    if mamba_ssm_dtype not in GDN_SSM_STATE_DTYPES:
         raise ValueError(
-            "SGLang GDN collection requires mamba_ssm_dtype='float32'; only float32 collection is supported "
-            "because the persisted GDN identity has no state-dtype dimension"
+            f"SGLang GDN collection supports mamba_ssm_dtype in {list(GDN_SSM_STATE_DTYPES)}, got {mamba_ssm_dtype!r}"
         )
 
     import contextlib
@@ -951,6 +1685,7 @@ def run_gdn_torch(
             sglang_version=sglang_version,
             device=device,
             mamba_ssm_dtype=mamba_ssm_dtype,
+            prefill_backend=kernel_backend,
         )
     elif phase == "generation":
         run_gdn_generation_benchmark(
@@ -966,6 +1701,24 @@ def run_gdn_torch(
             sglang_version=sglang_version,
             device=device,
             mamba_ssm_dtype=mamba_ssm_dtype,
+            decode_backend=kernel_backend,
+        )
+    elif phase == "verify":
+        run_gdn_verify_benchmark(
+            d_model=d_model,
+            d_conv=d_conv,
+            num_k_heads=num_k_heads,
+            head_k_dim=head_k_dim,
+            num_v_heads=num_v_heads,
+            head_v_dim=head_v_dim,
+            batch_size_list=batch_size_list,
+            draft_token_list=seq_len_list,
+            model_name=model_name,
+            perf_filename=perf_filename,
+            sglang_version=sglang_version,
+            device=device,
+            mamba_ssm_dtype=mamba_ssm_dtype,
+            verify_backend=kernel_backend,
         )
     else:
         raise ValueError(f"Unknown phase: {phase}")
@@ -1013,6 +1766,7 @@ if __name__ == "__main__":
             seq_len_list,
             model_name,
             mamba_ssm_dtype,
+            kernel_backend,
         ) = test_case
 
         print(f"\n[{i + 1}/{len(test_cases)}] {model_name} - {phase}")
@@ -1024,6 +1778,8 @@ if __name__ == "__main__":
         if phase == "context":
             print(f"  batch_sizes={batch_size_list}")
             print(f"  seq_lens={seq_len_list}")
+        elif phase == "verify":
+            print(f"  batch_sizes={batch_size_list}, draft_tokens={seq_len_list}, lane={kernel_backend}")
         else:
             print(f"  batch_sizes={batch_size_list}")
 
@@ -1039,6 +1795,7 @@ if __name__ == "__main__":
             seq_len_list=seq_len_list,
             model_name=model_name,
             mamba_ssm_dtype=mamba_ssm_dtype,
+            kernel_backend=kernel_backend,
             perf_filename=PerfFile.GDN,
         )
 

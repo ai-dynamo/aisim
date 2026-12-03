@@ -499,6 +499,7 @@ def test_auto_geometry_uses_resolved_source_identity(feature, monkeypatch):
             "attention_backend": expected["attention_backend"],
             "kvcache_quant_mode": expected["kvcache_quant_mode"],
             "systems_paths": None,
+            "nextn": 0,
         }
 
 

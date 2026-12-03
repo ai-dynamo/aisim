@@ -40,6 +40,7 @@ from aisim_core.sdk.common import (
     KimiK3Config,
     KimiK31DSAConfig,
     Qwen35Config,
+    Qwen38FlashConfig,
     VisionEncoderConfig,
 )
 from aisim_core.sdk.hf_model_files import (
@@ -2024,6 +2025,96 @@ def _parse_hf_config_json(config: dict, *, include_vision: bool = True) -> dict:
             f"swa_num_heads={extra_params.swa_num_heads or 'default'}, "
             f"head_wise_attn_gate={extra_params.use_head_wise_attn_gate}, "
             f"share_expert_dim={config.get('share_expert_dim', 0)}"
+        )
+    elif architecture == "Qwen4ExpForConditionalGeneration":
+        # Qwen3.8-Flash-Next: Qwen3.5 GDN/MoE geometry plus QSA attention,
+        # gated hyper-connections, PLE layers and a 1-layer QSA MTP head
+        # (sglang v0.5.23 srt/configs/qwen4_exp.py, srt/models/qwen4_exp.py).
+        layer_types_raw = config.get("layer_types", [])
+        if len(layer_types_raw) != layers:
+            raise ValueError(
+                f"Qwen3.8-Flash-Next layer_types length {len(layer_types_raw)} != num_hidden_layers {layers}"
+            )
+        unknown_layer_types = sorted(set(layer_types_raw) - {"linear_attention", "full_attention"})
+        if unknown_layer_types:
+            raise ValueError(
+                f"Qwen3.8-Flash-Next layer_types must be linear_attention or full_attention, got {unknown_layer_types}"
+            )
+        ple_layer_ids = tuple(int(layer_id) for layer_id in config.get("ple_layer_ids") or ())
+        if any(layer_id < 1 or layer_id > layers for layer_id in ple_layer_ids):
+            raise ValueError(
+                f"Qwen3.8-Flash-Next ple_layer_ids are one-based within [1, {layers}], got {ple_layer_ids}"
+            )
+        offload = config.get("ple_offload_embedding")
+        if offload is None or offload is True:
+            ple_placement = str(config.get("ple_offload_backend") or "pinned")
+        elif offload is False:
+            ple_placement = "resident"
+        else:
+            raise ValueError(f"Qwen3.8-Flash-Next ple_offload_embedding must be a boolean, got {offload!r}")
+        if ple_placement not in ("pinned", "file", "resident"):
+            raise ValueError(f"Qwen3.8-Flash-Next ple_offload_backend must be pinned or file, got {ple_placement!r}")
+        mtp_cfg = config.get("mtp") if isinstance(config.get("mtp"), dict) else {}
+        mtp_layer_types = tuple(mtp_cfg.get("layer_types") or ())
+        if mtp_layer_types and set(mtp_layer_types) != {"full_attention"}:
+            raise ValueError(f"Qwen3.8-Flash-Next MTP layers must be full_attention, got {mtp_layer_types}")
+        extra_params = Qwen38FlashConfig(
+            layer_types=tuple(layer_types_raw),
+            linear_num_key_heads=int(config["linear_num_key_heads"]),
+            linear_key_head_dim=int(config["linear_key_head_dim"]),
+            linear_num_value_heads=int(config["linear_num_value_heads"]),
+            linear_value_head_dim=int(config["linear_value_head_dim"]),
+            linear_conv_kernel_dim=int(config["linear_conv_kernel_dim"]),
+            topk=topk,
+            num_experts=num_experts,
+            moe_inter_size=moe_inter_size,
+            shared_expert_inter_size=int(config.get("shared_expert_intermediate_size", 0)),
+            # The vision tower is loaded for text-only serving unless the
+            # checkpoint is language-model-only (sglang configs/model_config.py);
+            # it is priced for memory only.
+            vision_config=_parse_qwen_vision_encoder_config(
+                vision_cfg,
+                expected_out_hidden_size=hidden_size,
+                supports_deepstack=False,
+                partial_rotary_factor=1.0,
+            ),
+            image_token_id=image_token_id,
+            video_token_id=video_token_id,
+            hc_count=int(config["hc_count"]),
+            hc_lowrank=int(config["hc_lowrank"]),
+            indexer_n_heads=int(config["indexer_n_heads"]),
+            indexer_kv_heads=int(config["indexer_kv_heads"]),
+            indexer_head_dim=int(config["indexer_head_dim"]),
+            indexer_budget=int(config["indexer_budget"]),
+            indexer_compress_ratio=int(config["indexer_compress_ratio"]),
+            ple_layer_ids=ple_layer_ids,
+            ple_embed_dim=int(config.get("ple_embed_dim") or hidden_size),
+            ple_conv_kernel_size=int(config.get("ple_conv_kernel_size", 4)),
+            ngram_size=int(config.get("ngram_size", 3)),
+            heads_per_ngram=int(config.get("heads_per_ngram", 8)),
+            ngram_vocab_size_base=int(config.get("ngram_vocab_size_base", 20_000_000)),
+            make_ngram_vocab_size_divisible_by=int(config.get("make_ngram_vocab_size_divisible_by", 128)),
+            ple_embedding_dtype=str(config.get("ple_embedding_dtype") or "bfloat16"),
+            ple_placement=ple_placement,
+            mtp_num_hidden_layers=int(config.get("mtp_num_hidden_layers") or mtp_cfg.get("num_hidden_layers") or 0),
+        )
+        if extra_params.hc_count < 2 or extra_params.hc_lowrank <= 0:
+            raise ValueError("Qwen3.8-Flash-Next requires hc_count >= 2 and hc_lowrank > 0")
+        if extra_params.indexer_kv_heads != 1:
+            raise ValueError("Qwen3.8-Flash-Next QSA requires indexer_kv_heads == 1 (sglang qsa/config.py)")
+        if extra_params.indexer_budget % extra_params.indexer_compress_ratio != 0:
+            raise ValueError("Qwen3.8-Flash-Next indexer_budget must be divisible by indexer_compress_ratio")
+        if extra_params.ngram_size < 2 or extra_params.heads_per_ngram <= 0:
+            raise ValueError("Qwen3.8-Flash-Next requires ngram_size >= 2 and heads_per_ngram > 0")
+        if extra_params.ple_embed_dim % ((extra_params.ngram_size - 1) * extra_params.heads_per_ngram) != 0:
+            raise ValueError("Qwen3.8-Flash-Next ple_embed_dim must be divisible by the total n-gram heads")
+        logger.info(
+            "Qwen3.8-Flash-Next config: layers=%d, gdn=%d, qsa=%d, ple_layers=%s, mtp_layers=%d",
+            layers,
+            extra_params.layer_types.count("linear_attention"),
+            extra_params.layer_types.count("full_attention"),
+            extra_params.ple_layer_ids,
+            extra_params.mtp_num_hidden_layers,
         )
     elif architecture in {
         "Qwen3_5ForConditionalGeneration",

@@ -16,8 +16,9 @@ use std::sync::Arc;
 
 use crate::common::error::AicError;
 use crate::memo::{Memo, MemoSlot, OnThread};
-use crate::operators::base::PerformanceResult;
+use crate::operators::base::{PerformanceResult, Source};
 use crate::operators::op::MemoField;
+use crate::operators::qwen38::floored_prefill_ms;
 use crate::operators::{Dsv41StageOp, Op, RuntimeContext};
 use crate::perf_database::PerfDatabase;
 
@@ -398,7 +399,20 @@ pub(crate) fn run_context_ops_planned<'a>(
 ) -> Result<f64, AicError> {
     let mut memo = QueryMemo::new(plan, ops);
     let mut total = 0.0_f64;
+    let mut floor = None;
     for (index, op) in ops.iter().enumerate() {
+        if op.is_prefill_host_floor() {
+            // A partial walk prices no whole forward, so it has no floor.
+            if filter != ContextOpFilter::All {
+                continue;
+            }
+            if index + 1 != ops.len() {
+                return Err(AicError::InvalidEngineConfig(format!(
+                    "the prefill host floor {} must be the last context op",
+                    op.name()
+                )));
+            }
+        }
         match filter {
             ContextOpFilter::All => {}
             ContextOpFilter::SkipContextAttention if op.is_context_attention() => continue,
@@ -416,8 +430,20 @@ pub(crate) fn run_context_ops_planned<'a>(
             );
             shared_query(op_memo, db, OpList::Context, index, op, &ctx)
         })?;
+        if op.is_prefill_host_floor() {
+            floor = Some((index, op, result.latency_ms, result.source));
+            continue;
+        }
         total += result.latency_ms;
         on_op(index, op, result);
+    }
+    if let Some((index, op, host_ms, source)) = floor {
+        // The floor's share: what the host adds to the GPU time of the other ops.
+        // It keeps the floor's source (`Estimated` when read from another
+        // prefill graph backend's table).
+        let share = floored_prefill_ms(total, host_ms) - total;
+        total += share;
+        on_op(index, op, Cow::Owned(PerformanceResult::new(share, source)));
     }
     Ok(total)
 }
@@ -473,6 +499,7 @@ pub(crate) fn context_op_runtime(
         seq_imbalance_correction_scale,
         gen_seq_imbalance_correction_scale: 1.0,
         num_image_tokens: 0,
+        max_decode_kv: 0,
     }
 }
 
@@ -555,6 +582,7 @@ pub(crate) fn run_generation_ops_step_beamed_with<'a>(
         batch_size,
         beam_width,
         kv_seq_tokens,
+        0,
         gen_seq_imbalance_correction_scale,
         only_generation_attention,
         |_, op, result| on_op(op, result.into_owned()),
@@ -563,7 +591,9 @@ pub(crate) fn run_generation_ops_step_beamed_with<'a>(
 
 /// [`run_generation_ops_step_beamed_with`] over an op list with its
 /// [`OpListPlan`], reusing `op_memo`'s results when given one. The sink also
-/// receives each op's index in `ops`.
+/// receives each op's index in `ops`. `max_decode_kv` is the longest
+/// request's KV length when the caller knows it, else 0
+/// ([`RuntimeContext::max_decode_kv`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_generation_ops_step_planned<'a>(
     ops: &'a [Op],
@@ -573,19 +603,23 @@ pub(crate) fn run_generation_ops_step_planned<'a>(
     batch_size: u32,
     beam_width: u32,
     kv_seq_tokens: u32,
+    max_decode_kv: u32,
     gen_seq_imbalance_correction_scale: f64,
     only_generation_attention: bool,
     mut on_op: impl FnMut(usize, &'a Op, Cow<'_, PerformanceResult>),
 ) -> Result<f64, AicError> {
     let mut memo = QueryMemo::new(plan, ops);
-    let ctx = generation_op_runtime(
-        batch_size,
-        beam_width,
-        kv_seq_tokens,
-        gen_seq_imbalance_correction_scale,
-        0,
-        None,
-    );
+    let ctx = RuntimeContext {
+        max_decode_kv,
+        ..generation_op_runtime(
+            batch_size,
+            beam_width,
+            kv_seq_tokens,
+            gen_seq_imbalance_correction_scale,
+            0,
+            None,
+        )
+    };
     // Keep attention-only walks and plans with within-step sharing on their existing path.
     let row = op_memo
         .filter(|_| !only_generation_attention && plan.is_some_and(|p| p.query_slots() == 0))
@@ -655,6 +689,7 @@ pub(crate) fn generation_op_runtime(
         seq_imbalance_correction_scale: 1.0,
         gen_seq_imbalance_correction_scale,
         num_image_tokens: 0,
+        max_decode_kv: 0,
     }
 }
 
@@ -737,7 +772,15 @@ pub(crate) fn get_mix_step_ops<'a>(
             seq_imbalance_correction_scale: 1.0,
             gen_seq_imbalance_correction_scale: 1.0,
             num_image_tokens: 0,
+            max_decode_kv: 0,
         };
+        if op.is_prefill_host_floor() {
+            // A mixed step prices no eager-prefill host floor (Qwen3.8 MTP never
+            // schedules one; see `Qwen38PrefillHostOp`). Its slot still folds.
+            let zero = PerformanceResult::new(0.0, Source::Empirical);
+            on_op(true, index, op, &ctx, Cow::Owned(zero), 1.0);
+            continue;
+        }
         let result = memo.query(index, || {
             shared_query(op_memo, db, OpList::Context, index, op, &ctx)
         })?;
@@ -776,6 +819,7 @@ pub(crate) fn get_mix_step_ops<'a>(
             seq_imbalance_correction_scale: 1.0,
             gen_seq_imbalance_correction_scale: 1.0,
             num_image_tokens: 0,
+            max_decode_kv: 0,
         };
         let result = memo.query(index, || {
             shared_query(op_memo, db, OpList::Context, index, op, &ctx)
@@ -806,6 +850,7 @@ pub(crate) fn get_mix_step_ops<'a>(
                 seq_imbalance_correction_scale: 1.0,
                 gen_seq_imbalance_correction_scale: 1.0,
                 num_image_tokens: 0,
+                max_decode_kv: 0,
             };
             let result = memo.query(index, || {
                 shared_query(op_memo, db, OpList::Generation, index, op, &ctx)

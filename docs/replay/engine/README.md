@@ -68,7 +68,7 @@ domains instead of the single values above; see
 
 | Block | Page |
 | --- | --- |
-| `engine.mode`, `model`, `hardware`, `backend`, `backend_version`, `context_length`, `workers` roles, `tokenization`, `extra_cpu_overhead`, `detokenization` | [This page](#deployment-fields) |
+| `engine.mode`, `model`, `hardware`, `backend`, `backend_version`, `context_length`, `workers` roles, `tokenization`, `extra_cpu_overhead`, `detokenization`, `cuda_graph_backend_prefill` | [This page](#deployment-fields) |
 | `engine.workers.<role>.{hardware, startup_seconds, parallelism, scheduler}`, `engine.enable_chunked_prefill` | [Workers](workers.md) |
 | `engine.workers.<role>.kv_cache` | [KV cache](kv-cache.md) |
 | `engine.kv_transfer` | [P/D KV transfer](kv-transfer.md) |
@@ -76,7 +76,7 @@ domains instead of the single values above; see
 | `engine.workers.<role>.afd`, `engine.workers.encoder` | [Analytical AFD and EPD](analytical.md) |
 | `engine.workers.{aggregated,prefill}.{host_loop, frontend, host_profile, vision}` | [Workers](workers.md#sglang-host-loop-frontend-and-vision); design on [SGLang VL host loop](sglang-vl-host-loop.md) |
 | `engine.ais_perf_model` | [This page](#ais-perf-model); the value format is on [Performance-model configuration](../../perf-model/configuration.md#unified-perf-model-input) |
-| `engine.workers.<role>.timing`, quantization and kernel selectors, and the deprecated estimator fields (`estimation_mode`, `database_mode` and the others listed under [Perf model](#ais-perf-model)) | [Performance-model configuration](../../perf-model/configuration.md) |
+| `engine.workers.<role>.timing`, quantization and kernel selectors (including the SGLang linear-attention lanes `engine.linear_attention_prefill_backend`, `engine.linear_attention_decode_backend` and `engine.linear_attention_verify_backend`, and `engine.linear_attention_replayssm_spec`, see [Linear-attention kernel lanes](../../perf-model/configuration.md#linear-attention-kernel-lanes)), and the deprecated estimator fields (`estimation_mode`, `database_mode` and the others listed under [Perf model](#ais-perf-model)) | [Performance-model configuration](../../perf-model/configuration.md) |
 
 Engine prediction and recommendation accept `auto`, `op_level`,
 `fpm_interpolation`, `fpm_regression`, and `fpm_learned` in their global and
@@ -112,6 +112,7 @@ Field tables on these pages use the following columns:
 | `engine.ais_perf_model` | Unset | fixed | One perf-model config, or a list with one config per worker type. Sets the estimator of each worker and replaces the deprecated estimator fields; see [Perf model](#ais-perf-model). Rejected with AFD, an encoder pool, and `fixed` or `polynomial` timing. |
 | `engine.tokenization` | Unset (off) | predict only | Optional `workers` (positive integer, default `1`), `base_ms` and `per_input_token_us` (finite and non-negative, default `0`). Tokenizes each request on its worker before the engine; see [Request tokenization](#tokenization). A caller that opts in to [measured CPU overhead](#measured-cpu-overhead) fills it when unset. Aggregated and disaggregated token replay on `--stack engine` only; online replay, worker scaling, AFD, encoder pools and SGLang frontend stages (which already price the tokenizer) are rejected. |
 | `engine.extra_cpu_overhead` | Unset (off) | predict only | Optional `base_ms` and `per_input_token_us` (finite and non-negative, default `0`). Delays every request before the engine by `base_ms + per_input_token_us × input tokens` without queueing; see [Extra CPU overhead](#extra-cpu-overhead). Filled like `engine.tokenization` by [measured CPU overhead](#measured-cpu-overhead). Same replay support and rejections as `engine.tokenization`. |
+| `engine.cuda_graph_backend_prefill` | Unset (unknown) | fixed | SGLang `--cuda-graph-backend-prefill` of the deployment: `breakable`, `full` or `disabled`. SGLang only; rejected with AFD and whole-forward FPM interpolation. Only the Qwen3.8-Flash-Next prefill host floor reads it; generated SGLang launch arguments carry it. See [Prefill CUDA graph backend](#prefill-cuda-graph-backend). |
 | `engine.detokenization` | Unset (off) | predict only | Optional `workers` (positive integer, default `1`), `base_ms` and `per_output_us` (finite and non-negative, default `0`). Detokenizes each pass's outputs on the worker that emits tokens before the client receives them; see [Response detokenization](#detokenization). Aggregated and disaggregated token replay on `--stack engine` only; online replay, worker scaling, AFD, encoder pools and `traffic.load.agentic_profile` are rejected. |
 
 <a id="tokenization"></a>
@@ -218,7 +219,11 @@ in by naming the request endpoint and the serving nodes' host CPU model, for
 example `prediction_to_replay_spec(config, cpu_overhead_endpoint="chat",
 cpu_overhead_host_cpu="Intel(R) Xeon(R) Platinum 8559C")`; the AgentX accuracy
 harness does this when run with `--serving-host-cpu`. The two arguments go together: a system name does
-not say which CPU its hosts have. Replay then reads the
+not say which CPU its hosts have. State the CPU as `lscpu` reports its `Model name`, the string the
+collector records. On Arm hosts that is the core name: on Grace nodes (GB200, GB300) `lscpu` from
+util-linux 2.39 or later reads `Neoverse-V2`, which it derives from `CPU implementer 0x41` and
+`CPU part 0xd4f` in `/proc/cpuinfo`; older versions print no `Model name` for that core. State
+`Neoverse-V2`, not those IDs. Replay then reads the
 [host-cost data](../../reference/host-cost-schema.md) of the dataset revision
 pinned in `aisim_core/data/host_cost_pin.json`, keyed by backend, backend
 version, endpoint, host CPU and tokenizer:
@@ -245,6 +250,12 @@ version, endpoint, host CPU and tokenizer:
   queued tokenizer stage (on B300 Qwen2, 1.532 instead of about
   1.230 µs/token without hashing). Set `engine.tokenization` by hand for that
   case.
+- The measured `engine.tokenization` block carries the tokenizer worker count
+  the deployment was measured with: the SGLang 0.5.23 Qwen3.8 entries were
+  served with `--tokenizer-worker-num 6`, so replay queues them on 6 tokenizer
+  servers. For another worker count, set the whole `engine.tokenization`
+  block, costs included: a block with only `workers` has zero costs and turns
+  the stage off.
 - A deployment with no tokenizer measurement gets nothing: there is no
   default. Online replay, adapters, AFD, encoder pools and SGLang frontend
   stages are left unchanged.
@@ -257,6 +268,7 @@ Measured on B300 (Intel Xeon Platinum 8559C):
 |---|---|---|
 | vLLM 0.31.0, chat, Qwen2 tokenizer | 1.532 µs/token | 29.5 ms + 0.149 µs/token |
 | SGLang 0.5.20 (unqueued) and 0.5.21 (tokenizer), chat, GLM tokenizer | 0.29 ms + 1.217 µs/token | 12.29 ms + 0.342 µs/token |
+| SGLang 0.5.23, chat, Qwen3.8 tokenizer, 6 tokenizer workers | 1.324 µs/token | 5.94 ms + 0.333 µs/token |
 
 <a id="detokenization"></a>
 
@@ -332,6 +344,100 @@ frontend and the host CPU. The values above are only an illustration.
 - Replay telemetry samples count a completion when the engine finishes the
   request, before the client receives it.
 - Setting both costs to `0` is the same as omitting the block.
+
+<a id="prefill-cuda-graph-backend"></a>
+
+## Prefill CUDA graph backend
+
+`engine.cuda_graph_backend_prefill` records how the SGLang deployment runs a
+prefill forward, as its `--cuda-graph-backend-prefill` server argument says:
+
+| Value | SGLang prefill | Pricing |
+|---|---|---|
+| `breakable` | Graph segments replayed between eager kernels | The measured launch table |
+| `full` | One captured graph per token bucket | Not measured: priced as `breakable`, labelled |
+| `disabled` | Every kernel launched eagerly | The measured eager row (B200 TP1); any other deployment priced as `breakable`, labelled |
+| unset | Unknown | Priced as `breakable`, labelled |
+
+```yaml
+engine:
+  backend: sglang
+  cuda_graph_backend_prefill: disabled
+```
+
+Map the deployment's launch command or recipe to the field:
+
+- `--cuda-graph-backend-prefill X` (an InferenceX recipe writes it as the
+  server argument `"cuda-graph-backend-prefill": "X"`) gives `X`.
+- `--disable-cuda-graph` or `--disable-prefill-cuda-graph` gives `disabled`
+  (SGLang v0.5.23 `arg_groups/cuda_graph_hook.py`), unless
+  `--cuda-graph-backend-prefill` is also given: that one wins.
+- No flag leaves the field unset. SGLang v0.5.23 then resolves the backend
+  at launch: `breakable` on CUDA (`model_executor/cuda_graph_config.py`,
+  `default_prefill_backend`), unless `apply_cuda_graph_compatibility` in
+  `arg_groups/cuda_graph_hook.py` turns the prefill graph off for the
+  configuration. It does for pipeline parallelism (PP > 1), decode context
+  parallelism (DCP > 1), attention context parallelism without
+  breakable-graph support, two-batch overlap, an unvalidated MoE all-to-all
+  backend, and multimodal and KDA linear-attention models outside its
+  allowlists, among others. The Qwen3.8-Flash-Next launch-cost captures ran
+  without the flag and show graph launches in every prefill forward.
+
+Set the field only to the backend the deployment actually resolved to, and
+leave it unset when that is not known; AISim never sets it. A set value is
+not a label: the deployment generator renders it as an explicit
+`--cuda-graph-backend-prefill`, and SGLang skips
+`apply_cuda_graph_compatibility` (and its other automatic prefill-graph
+choices in the same file) for an explicit backend. A Task pinned to
+`breakable` with DCP 2, for example, would force a prefill graph capture that
+SGLang would otherwise turn off, and likely fail at startup. An unset field
+keeps SGLang's own resolution at launch, and replay labels the floor
+`prefill graph backend unknown`.
+
+The field is part of the estimator identity (`ais_perf_model` entries, saved
+configurations and state snapshots carry it) and only the
+[Qwen3.8-Flash-Next prefill host floor](../../perf-model/models/qwen38-flash-next.md#prefill-host-floor)
+reads it; other models carry it unpriced. Only a measured row changes the
+price:
+
+- `breakable` reads the launch table measured with the breakable graph.
+- `disabled` reads its eager row when the deployment's system and TP/EP size
+  has one: B200 TP1, measured at 2,971 launches below 128 new tokens and
+  3,008 at or above, 40.0 us each (about 120 ms per prefill, against 34.6 ms
+  with the breakable graph). Any other deployment reads the breakable row,
+  labelled.
+- `full` is not measured. A full prefill graph launches far fewer kernels
+  than the breakable one, so the breakable price over-prices it. No current
+  truth point or recipe uses `full`, so it is labelled rather than rejected;
+  when a deployment needs it, a not-measured error will replace the label.
+- Unset reads the breakable row, today's behavior.
+
+A floor read from the breakable row for another value has source `estimated`
+in the operation breakdown, and the role's
+[`prediction_provenance`](../../reference/cli.md#standard-output) carries a note, for
+example
+`Timing (aggregated) note: context_host_launch: prefill graph backend unknown; priced as breakable`.
+The three notes are `eager prefill not measured for this deployment`
+(`disabled`), `full prefill graph not measured; priced as breakable` (`full`)
+and `prefill graph backend unknown; priced as breakable` (unset). A floor that
+reads a row measured for the value, or no floor at all, has no note. Only a
+role that runs prefill (aggregated or prefill) reads the floor, so a
+disaggregated decode role never carries these notes.
+
+The deployment generator, for Task results and Sweeper candidates alike,
+renders a set value as SGLang's `--cuda-graph-backend-prefill` on aggregated
+and prefill workers, which overrides SGLang's own resolution as described
+above, and emits nothing for an unset value. A disaggregated decode worker
+runs no prefill forward and gets no flag; SGLang v0.5.23 then
+disables its prefill graph (`apply_cuda_graph_disaggregation_roles` in
+`arg_groups/cuda_graph_hook.py`). An explicit decode-worker override still
+renders. The launch template comes from the generated config version
+(`--generated-config-version`, the Dynamo version matrix, or
+`render-artifacts --version`), which can differ from the performance-data
+version the prediction used. Templates render the flag from SGLang 0.5.15 on,
+the first release that accepts all three values (0.5.14 has the flag without
+`full`). Rendering fails, rather than dropping the value, when the selected
+template has no such flag or the backend is not SGLang.
 
 ## Backend versions
 

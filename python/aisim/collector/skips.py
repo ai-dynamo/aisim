@@ -212,6 +212,22 @@ SKIPS: list[dict] = [
     # is packaged for this NVFP4 alias, so its cases fail at construction on
     # every run.
     {"backend": "vllm", "op": "moe", "model_name": "RadixArk/Qwen3.8-2.4T-A95B-NVFP4"},
+    # vLLM's MoE collector reads a packaged HF config for every model
+    # (vllm/collect_moe.py _load_model_moe_config), and the Qwen3.8-Flash-Next
+    # checkpoints are gated under a license that keeps their configs out of the
+    # repository, so every case fails at construction.
+    {"backend": "vllm", "op": "moe", "model": "Qwen4ExpForConditionalGeneration"},
+    # TRT-LLM's MoE collector builds the routed-expert layer serving builds for the
+    # architecture and raises for one it has no construction for
+    # (trtllm/collect_moe.py _serving_moe_layer); Qwen4ExpForConditionalGeneration
+    # has none, so every case fails as a block.
+    {"backend": "trtllm", "op": "moe", "model": "Qwen4ExpForConditionalGeneration"},
+    # Only SGLang's MoE collector draws Zipf routing (sglang/collect_moe.py
+    # _router_logits). TRT-LLM's and vLLM's raise "Unsupported distributed mode"
+    # inside the token sweep, after the module build and TRT-LLM's autotune
+    # (trtllm/collect_moe.py _run_moe_case, vllm/collect_moe.py run_moe_torch),
+    # so every zipf case would fail as a block after a full build.
+    {"backend": ["trtllm", "vllm"], "op": "moe", "distribution": "zipf"},
     # Large-EP MoE (moe_ep): SGLang's collector drives DeepEPMoE with FP8
     # activations on the DeepGEMM runner, so block-scaled FP8 is the one quant
     # mode it times. This keeps the coverage collected before.
@@ -447,6 +463,63 @@ SKIPS: list[dict] = [
     # SGLang: the mHC collector has no GLM-5.3-Flash route (the GLM call sites
     # were never ported to SGLang's current mHC module), so every case would fail.
     {"backend": "sglang", "op": "mhc_module", "model": "Glm5NextForConditionalGeneration"},
+    # Qwen3.8-Flash-Next's hyper-connection is SGLang's GatedResidual
+    # (layers/hyperconnection.py), whose mix/combine call sites only the SGLang
+    # mHC collector routes: the TRT-LLM collector drives DeepSeek-V4's sites and
+    # writes no architecture (its rows would be DeepSeek-V4 rows), and the vLLM
+    # collector refuses an architecture without an audited route
+    # (vllm/collect_mhc_module.py _require_audited_runtime), so every case fails.
+    {"backend": ["trtllm", "vllm"], "op": "mhc_module", "model": "Qwen4ExpForConditionalGeneration"},
+    # SGLang refuses --qsa-indexer-dtype fp8_e4m3 at server start off SM90/SM100
+    # ("requires a CUDA SM90/SM100 GPU", arg_groups/model_overrides/qwen4_exp.py:
+    # 78-88; is_sm100 is capability major 10), so every FP8-indexer case of the
+    # Qwen3.8-Flash-Next module op fails at its module build there.
+    {"backend": "sglang", "op": "qwen38_module", "indexer_dtype": "fp8_e4m3", "sm": [80, 86, 89, 120]},
+    # Nothing reads the Qwen3.8-Flash-Next QSA verify rows (collect_qwen38_module, phase
+    # verify): the Rust qwen38 loader reads and skips them (perf_database/qwen38.rs), so
+    # a full collection would spend about 1 GPU-h per SM on rows no prediction uses.
+    # Their two re-smokes also failed pass rules written before each run
+    # (benchmarks/evidence/qwen38-qsa-verify-smoke/README.md). Delete this entry only
+    # when both hold: a smoke, run from a branch commit without it, passes, and a
+    # consumer reads verify rows.
+    {"backend": "sglang", "op": "qwen38_module", "phase": "verify"},
+    # Below TP 4 on a GPU under 160 GiB, serving's decode CUDA graph stops short of the
+    # wide QSA decode batches (arg_groups/memory_hook.py:89-180 via
+    # runtime_limits.serving_memory_defaults; arg_groups/cuda_graph_hook.py
+    # generate_decode_cuda_graph_batch_sizes). It stops at 256 on SM90 (H100, H200)
+    # and SM120 (RTX PRO 6000), and at 32-48 on SM89, so those batches would time
+    # eagerly. The QSA decode rows below 256 are graph-timed, and the Rust qwen38 loader
+    # admits one CUDA-graph mode per component and phase (perf_database/qwen38.rs load),
+    # so one eager row would fail the system's whole table. (On SM89 the regular decode
+    # rows past 32-48 already time eagerly.)
+    {
+        "backend": "sglang",
+        "op": "qwen38_module",
+        "sm": [90, 120],
+        "component": "qsa",
+        "phase": "generation",
+        "tp_size": [1, 2],
+        "batch_size": [384, 512],
+    },
+    {
+        "backend": "sglang",
+        "op": "qwen38_module",
+        "sm": 89,
+        "component": "qsa",
+        "phase": "generation",
+        "tp_size": [1, 2],
+        "batch_size": [192, 256, 384, 512],
+    },
+    # TRT-LLM's and vLLM's GDN run functions take no SSM state dtype and run the
+    # float32 state (op_plans._gdn_rows_without_state_dtype), so a bfloat16-state
+    # case would time the float32 state again under the bfloat16 case.
+    {"backend": ["trtllm", "vllm"], "op": "gdn", "mamba_ssm_dtype": "bfloat16"},
+    # TRT-LLM's and vLLM's GDN collectors time context and generation only: their
+    # run_gdn_torch raises "Unknown phase" for a verify (speculative target-verify)
+    # case (vllm/collect_gdn.py at once; trtllm/collect_gdn.py after importing the
+    # framework's GDN modules), so every verify case fails as a block.
+    # Delete this entry when either collector times its framework's MTP verify path.
+    {"backend": ["trtllm", "vllm"], "op": "gdn", "phase": "verify"},
     # vLLM: mhc_module_perf has no architecture in its key, and DeepSeek-V4-Flash
     # shares (hc_mult, hidden_size) with GLM-5.3-Flash, whose rows vLLM
     # collects, so DeepSeek-V4 rows would merge with GLM's.

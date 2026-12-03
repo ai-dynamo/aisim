@@ -591,6 +591,7 @@ def estimate_kv_bytes_per_token(
     backend_version: str | None = None,
     systems_paths: list[str] | None = None,
     attention_dp_size: int = 1,
+    nextn: int = 0,
     attention_backend: str | None = None,
     cp_size: int = 1,
     dcp_size: int = 1,
@@ -601,6 +602,9 @@ def estimate_kv_bytes_per_token(
     sparse/packed MLA layouts. A generic MLA formula cannot represent them;
     fixed recurrent state is excluded from this token rate and must be
     configured separately in Replay.
+
+    ``nextn > 0`` adds the draft layers' K/V where the estimator models them
+    (``NaiveKVCacheEstimator.draft_kv_bytes_per_token``).
     """
 
     if fpm_profile is not None:
@@ -707,6 +711,8 @@ def estimate_kv_bytes_per_token(
     value = estimator.kv_bytes_per_token()
     if value is None or value <= 0:
         raise ValueError(f"could not derive KV bytes per token for model {model_name!r}")
+    if nextn:
+        value += estimator.draft_kv_bytes_per_token()
     if dcp_size != 1:
         # Decode CP stripes tokens across ranks that otherwise replicate KV.
         # Match the native model's replication limit; never shard distinct heads.

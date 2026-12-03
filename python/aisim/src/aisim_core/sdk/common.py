@@ -384,6 +384,44 @@ class Qwen35Config:
 
 
 @dataclass(frozen=True)
+class Qwen38FlashConfig(Qwen35Config):
+    """Qwen3.8-Flash-Next (``Qwen4ExpForConditionalGeneration``) text extensions.
+
+    The GDN and MoE geometry is Qwen3.5's. Full-attention layers are QSA
+    (sparse GQA attention with a replicated indexer that scores compressed
+    keys and selects ``indexer_budget`` tokens), every attention/linear and
+    MLP block is wrapped in a gated hyper-connection over ``hc_count``
+    residual streams, and the layers in ``ple_layer_ids`` (one-based) add a
+    per-layer n-gram embedding (PLE) whose table may live in host memory.
+    """
+
+    hc_count: int = 4
+    hc_lowrank: int = 320
+    indexer_n_heads: int = 4
+    indexer_kv_heads: int = 1
+    indexer_head_dim: int = 128
+    indexer_budget: int = 2048
+    indexer_compress_ratio: int = 4
+    ple_layer_ids: tuple[int, ...] = ()
+    ple_embed_dim: int = 0
+    ple_conv_kernel_size: int = 4
+    ngram_size: int = 3
+    heads_per_ngram: int = 8
+    ngram_vocab_size_base: int = 20_000_000
+    make_ngram_vocab_size_divisible_by: int = 128
+    # Declared table dtype (``ple_embedding_dtype``); the model also applies
+    # the checkpoint's quantization metadata (SGLang ``_ple_table_is_fp8``).
+    ple_embedding_dtype: str = "bfloat16"
+    # PLE table placement: "pinned" (SGLang's default offload for a BF16 model
+    # on CUDA), "file", or "resident". Read from the ``ple_offload_embedding``
+    # / ``ple_offload_backend`` attributes SGLang writes onto the text config
+    # (model_runner_components/load_model_utils.py), so a deployment's
+    # override can be expressed in its config.
+    ple_placement: str = "pinned"
+    mtp_num_hidden_layers: int = 0
+
+
+@dataclass(frozen=True)
 class KimiK31DSAConfig:
     """Indexer identity for K3.1's gated sparse-attention layers."""
 
@@ -893,6 +931,7 @@ ModelFamily = {
     "NEMOTRONH",
     "HYBRIDMOE",
     "QWEN35",
+    "QWEN38FLASH",
     "QWEN3VL",
     "QWEN3VL_MOE",
     "GEMMA4MIX",
@@ -944,6 +983,7 @@ ARCHITECTURE_TO_MODEL_FAMILY = {
     # Qwen3.8-Max: FLAT config (no text_config nesting) -- do NOT add to
     # MULTIMODAL_TEXT_CONFIG_KEY below, unlike the two VLM classes above.
     "Qwen3_5MoeForCausalLM": "QWEN35",
+    "Qwen4ExpForConditionalGeneration": "QWEN38FLASH",
     "Gemma4ForConditionalGeneration": "GEMMA4MIX",
     "MuseGlimmerForConditionalGeneration": "MUSEGLIMMER",
     "Mistral3ForConditionalGeneration": "MISTRAL3",

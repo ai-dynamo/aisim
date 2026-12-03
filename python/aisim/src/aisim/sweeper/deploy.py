@@ -209,6 +209,7 @@ def _engine_args_payload(
             estimate_kv_bytes_per_token(
                 forward_pass_estimator.model_path if forward_pass_estimator is not None else str(sample["model_name"]),
                 **_kv_geometry_args(sample, role, backend_version, forward_pass_estimator),
+                nextn=int(sample.get("aic_nextn") or 0),
             )
             if configured_bytes == "auto"
             else int(configured_bytes)
@@ -230,6 +231,7 @@ def _engine_args_payload(
             estimate_kv_bytes_per_token(
                 prefill_estimator.model_path if prefill_estimator is not None else str(sample["model_name"]),
                 **_kv_geometry_args(sample, "prefill", backend_version, prefill_estimator),
+                nextn=int(sample.get("aic_nextn") or 0),
             )
             if transfer_geometry == "auto"
             else int(transfer_geometry)

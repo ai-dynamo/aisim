@@ -2567,9 +2567,11 @@ impl ForwardPassPerfModel {
 
     /// Whether estimates read per-request detail of an iteration beyond each
     /// rank's five scheduled counts and sums: `extend_lengths` and
-    /// `past_kv_lengths`, or the length variances. Native estimators never
-    /// do; a regression does through request feature axes, a learned model
-    /// through request, slot or variance features.
+    /// `past_kv_lengths`, or the length variances. A native estimator does
+    /// only through an operation that prices the longest decode request
+    /// (`Engine::reads_longest_decode_kv`); a regression does through
+    /// request feature axes, a learned model through request, slot or
+    /// variance features.
     pub(crate) fn reads_request_detail(&self) -> bool {
         const VARIANCE_FEATURES: [&str; 4] = [
             "var_prefill_length",
@@ -2585,7 +2587,7 @@ impl ForwardPassPerfModel {
             })
         };
         match &self.mode {
-            ForwardPassPerfMode::Native { .. } => false,
+            ForwardPassPerfMode::Native { engine, .. } => engine.reads_longest_decode_kv(),
             ForwardPassPerfMode::Regression { .. } => {
                 use super::RegressionFeatureAxis::*;
                 let Some(provenance) = &self.provenance else {
@@ -2684,6 +2686,23 @@ fn build_native_candidate(
     {
         return Err(AicError::UnsupportedModel(
             "FPM interpolation does not support EPLB, slots, moe_backend or moe_kernel_source overrides".into(),
+        ));
+    }
+    if config.estimation_mode == EstimationMode::FpmInterpolation
+        && config.has_linear_attention_backend()
+    {
+        return Err(AicError::UnsupportedModel(
+            "FPM interpolation does not support linear_attention_prefill_backend, \
+             linear_attention_decode_backend, linear_attention_verify_backend or \
+             linear_attention_replayssm_spec overrides"
+                .into(),
+        ));
+    }
+    if config.estimation_mode == EstimationMode::FpmInterpolation
+        && config.cuda_graph_backend_prefill.is_some()
+    {
+        return Err(AicError::UnsupportedModel(
+            "FPM interpolation does not support cuda_graph_backend_prefill".into(),
         ));
     }
     if config.estimation_mode == EstimationMode::FpmInterpolation
@@ -3395,6 +3414,55 @@ mod fallback_errors {
         config.estimation_mode = EstimationMode::FpmInterpolation;
         let error = build_native_candidate(&config, None).err().unwrap();
         assert!(error.to_string().contains("moe_kernel_source overrides"));
+    }
+
+    #[cfg(feature = "python")]
+    #[test]
+    fn interpolation_candidate_does_not_discard_linear_attention_lanes() {
+        // Auto selection skips the interpolation candidate with this typed
+        // error (the same path as an exact MoE source) instead of building
+        // a whole-forward model that ignores the requested GDN lane.
+        let selectors: [fn(&mut ForwardPassPerfModelConfig); 4] = [
+            |c| c.linear_attention_prefill_backend = Some("flashinfer".into()),
+            |c| c.linear_attention_decode_backend = Some("triton".into()),
+            |c| c.linear_attention_verify_backend = Some("triton".into()),
+            |c| c.linear_attention_replayssm_spec = true,
+        ];
+        for select in selectors {
+            let mut config = ForwardPassPerfModelConfig::new(
+                "model",
+                "system",
+                crate::BackendKind::Sglang,
+                crate::ForwardPassWorkerType::Decode,
+            );
+            select(&mut config);
+            config.estimation_mode = EstimationMode::FpmInterpolation;
+            let error = build_native_candidate(&config, None).err().unwrap();
+            assert!(matches!(error, AicError::UnsupportedModel(_)), "{error}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("linear_attention_prefill_backend")
+            );
+        }
+    }
+
+    #[cfg(feature = "python")]
+    #[test]
+    fn interpolation_candidate_does_not_discard_the_prefill_graph_backend() {
+        // Auto selection skips the interpolation candidate: whole-forward FPM
+        // data does not record the prefill CUDA-graph backend.
+        let mut config = ForwardPassPerfModelConfig::new(
+            "model",
+            "system",
+            crate::BackendKind::Sglang,
+            crate::ForwardPassWorkerType::Prefill,
+        );
+        config.cuda_graph_backend_prefill = Some(crate::PrefillCudaGraphBackend::Disabled);
+        config.estimation_mode = EstimationMode::FpmInterpolation;
+        let error = build_native_candidate(&config, None).err().unwrap();
+        assert!(matches!(error, AicError::UnsupportedModel(_)), "{error}");
+        assert!(error.to_string().contains("cuda_graph_backend_prefill"));
     }
 
     #[test]

@@ -1024,10 +1024,17 @@ def test_recommendation_preserves_profile_in_exported_prediction(
         "attention_backend": "auto",
         "moe_backend": None,
         "moe_kernel_source": None,
+        "linear_attention_prefill_backend": None,
+        "linear_attention_decode_backend": None,
+        "linear_attention_verify_backend": None,
+        # Absent from the identity like the other unset additive selectors.
+        "linear_attention_replayssm_spec": None,
+        "cuda_graph_backend_prefill": None,
         "enable_eplb": False,
         "wideep_num_slots": None,
     }
-    assert {name: resolved[name] for name in ENGINE_MODEL_CONTROL_FIELDS} == controls
+    # Unset additive selectors stay out of the serialized identity.
+    assert {name: resolved.get(name) for name in ENGINE_MODEL_CONTROL_FIELDS} == controls
     assert resolved["systems_paths"] == [timing_systems]
     from aisim_core.sdk.models.base import _MODEL_REGISTRY
 
@@ -1055,7 +1062,7 @@ def test_recommendation_preserves_profile_in_exported_prediction(
         identity = model.diagnostics()["provenance"]["config"]
     finally:
         model.close()
-    assert {name: identity[name] for name in ENGINE_MODEL_CONTROL_FIELDS} == controls
+    assert {name: identity.get(name) for name in ENGINE_MODEL_CONTROL_FIELDS} == controls
     assert identity["worker_type"] == "aggregated"
     assert tuple(identity[name] for name in ("tp", "pp", "attention_dp", "moe_tp_size", "moe_ep_size")) == (
         1,
@@ -1110,7 +1117,7 @@ def test_profile_resolver_normalizes_cache_identity_and_rejects_conflicting_over
         pytest.fail("equivalent defaults or conflicting profile override reached estimator construction")
 
     monkeypatch.setattr(RustForwardPassPerfModel, "best_available", no_build)
-    explicit = replace(request, **{name: first.config[name] for name in ENGINE_MODEL_CONTROL_FIELDS})
+    explicit = replace(request, **{name: first.config.get(name) for name in ENGINE_MODEL_CONTROL_FIELDS})
     assert resolver._resolve(explicit, "agg").config == first.config
     with pytest.raises(ForwardPassEstimatorResolutionError, match="identity conflict|override|EPLB"):
         resolver._resolve(replace(explicit, **{field: value}), "agg")

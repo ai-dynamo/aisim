@@ -830,6 +830,219 @@ def test_moe_eligibility_survives_merges_with_legacy_schemas(tmp_path, existing_
     assert rows["s3"]["default_eligible"] is True
 
 
+def test_gdn_merge_backfills_the_state_dtype_of_rows_written_before_the_column(tmp_path):
+    """An existing untyped gdn_perf keeps every row: each gets mamba_ssm_dtype by the consumer's
+    absence rule (FlashInfer state-pool decode bfloat16, every other kernel float32), and a new
+    typed row replaces only the old row of its own (state-dtype) key."""
+    perf = tmp_path / "gdn_perf.txt"
+    perf.write_text(
+        "kernel_source,phase,batch_size,d_model,latency\n"
+        "causal_conv1d_update,generation,1,2048,1.0\n"
+        "fused_recurrent_gated_delta_rule_packed_decode,generation,1,2048,2.0\n"
+        "flashinfer_gated_delta_rule_decode,generation,1,2048,3.0\n"
+        "chunk_gated_delta_rule,context,1,2048,4.0\n"
+    )
+    [parquet] = finalize_perf_files([perf])
+    perf.write_text(
+        "kernel_source,phase,batch_size,d_model,mamba_ssm_dtype,latency\n"
+        "fused_recurrent_gated_delta_rule_packed_decode,generation,1,2048,float32,20.0\n"
+        "fused_recurrent_gated_delta_rule_packed_decode,generation,1,2048,bfloat16,21.0\n"
+        "flashinfer_gated_delta_rule_decode,generation,1,2560,bfloat16,30.0\n"
+    )
+    finalize_perf_files([perf])
+
+    rows = {
+        (row["kernel_source"], row["d_model"], row["mamba_ssm_dtype"]): row["latency"]
+        for row in pq.read_table(parquet).to_pylist()
+    }
+    assert rows == {
+        ("causal_conv1d_update", 2048, "float32"): 1.0,
+        ("fused_recurrent_gated_delta_rule_packed_decode", 2048, "float32"): 20.0,
+        ("fused_recurrent_gated_delta_rule_packed_decode", 2048, "bfloat16"): 21.0,
+        ("flashinfer_gated_delta_rule_decode", 2048, "bfloat16"): 3.0,
+        ("chunk_gated_delta_rule", 2048, "float32"): 4.0,
+        ("flashinfer_gated_delta_rule_decode", 2560, "bfloat16"): 30.0,
+    }
+
+
+def test_gdn_merge_backfills_untyped_new_rows_into_a_typed_table(tmp_path):
+    perf = tmp_path / "gdn_perf.txt"
+    perf.write_text("kernel_source,batch_size,mamba_ssm_dtype,latency\nchunk_gated_delta_rule,1,bfloat16,1.0\n")
+    [parquet] = finalize_perf_files([perf])
+    perf.write_text("kernel_source,batch_size,latency\nchunk_gated_delta_rule,1,2.0\n")
+    finalize_perf_files([perf])
+
+    rows = {row["mamba_ssm_dtype"]: row["latency"] for row in pq.read_table(parquet).to_pylist()}
+    assert rows == {"bfloat16": 1.0, "float32": 2.0}
+
+
+def test_state_dtype_backfill_is_scoped_to_gdn_perf(tmp_path):
+    perf = tmp_path / "kda_perf.txt"
+    perf.write_text("kernel_source,batch_size,latency\nk,1,1.0\n")
+    [parquet] = finalize_perf_files([perf])
+    perf.write_text("kernel_source,batch_size,mamba_ssm_dtype,latency\nk,2,float32,2.0\n")
+    finalize_perf_files([perf])
+
+    # Another table keeps the existing schema-mismatch behavior.
+    assert pq.read_table(parquet).to_pylist() == [
+        {"kernel_source": "k", "batch_size": 2, "mamba_ssm_dtype": "float32", "latency": 2.0}
+    ]
+
+
+_QWEN38_UNTYPED = "kernel_source,component,phase,batch_size,prefix,x,latency\n"
+_QWEN38_TYPED = "kernel_source,component,phase,batch_size,prefix,x,seq_len,latency\n"
+
+
+def _qwen38_rows(parquet):
+    return {
+        (row["component"], row["phase"], row["batch_size"], row["prefix"], row["x"], row["seq_len"]): row["latency"]
+        for row in pq.read_table(parquet).to_pylist()
+    }
+
+
+def test_qwen38_merge_backfills_the_query_tokens_of_rows_written_before_the_column(tmp_path):
+    """An existing qwen38_module_perf from before seq_len keeps every row: context rows read
+    x query tokens per request, generation rows one; a new row replaces only the old row of
+    its own key, and verify rows join."""
+    perf = tmp_path / "qwen38_module_perf.txt"
+    perf.write_text(
+        _QWEN38_UNTYPED + "k,qsa,context,1,4096,1024,1.0\nk,qsa,generation,8,0,4096,2.0\nk,ple,generation,8,0,1,3.0\n"
+    )
+    [parquet] = finalize_perf_files([perf])
+    # Verify rows carry their indexer and top-k sub-times.
+    perf.write_text(
+        _QWEN38_SUB_TIMED + "k,qsa,generation,8,0,4096,1,20.0,,\nv,qsa,verify,8,16380,16384,4,30.0,9.0,4.0\n"
+    )
+    finalize_perf_files([perf])
+
+    assert _qwen38_rows(parquet) == {
+        ("qsa", "context", 1, 4096, 1024, 1024): 1.0,
+        ("qsa", "generation", 8, 0, 4096, 1): 20.0,
+        ("ple", "generation", 8, 0, 1, 1): 3.0,
+        ("qsa", "verify", 8, 16380, 16384, 4): 30.0,
+    }
+
+
+def test_qwen38_merge_backfills_untyped_new_rows_into_a_typed_table(tmp_path):
+    perf = tmp_path / "qwen38_module_perf.txt"
+    perf.write_text(_QWEN38_SUB_TIMED + "v,qsa,verify,8,16380,16384,4,1.0,0.3,0.1\n")
+    [parquet] = finalize_perf_files([perf])
+    perf.write_text(_QWEN38_UNTYPED + "k,qsa,context,1,0,512,2.0\n")
+    finalize_perf_files([perf])
+
+    assert _qwen38_rows(parquet) == {
+        ("qsa", "verify", 8, 16380, 16384, 4): 1.0,
+        ("qsa", "context", 1, 0, 512, 512): 2.0,
+    }
+
+
+def test_qwen38_backfill_rejects_an_untyped_verify_row():
+    table = pa.table({"phase": ["verify"], "x": [16384], "latency": [1.0]})
+    with pytest.raises(ValueError, match="phase 'verify' carries no seq_len"):
+        helper_mod._backfill_qwen38_query_tokens(table, pa=pa)
+
+
+_QWEN38_SUB_TIMED = "kernel_source,component,phase,batch_size,prefix,x,seq_len,latency,indexer_latency,topk_latency\n"
+
+
+def _qwen38_sub_times(parquet):
+    table = pq.read_table(parquet)
+    assert [str(table.schema.field(name).type) for name in ("indexer_latency", "topk_latency")] == ["double"] * 2
+    rows = {
+        (row["component"], row["phase"], row["batch_size"], row["x"]): (
+            row["latency"],
+            row["indexer_latency"],
+            row["topk_latency"],
+        )
+        for row in table.to_pylist()
+    }
+    assert len(rows) == table.num_rows, "one row per key"
+    return rows
+
+
+def _qwen38_table_before_sub_times(parquet, rows):
+    """A qwen38_module_perf parquet as tables were written before the sub-time columns:
+    rows are (kernel_source, component, phase, batch_size, prefix, x, seq_len, latency)."""
+    names = _QWEN38_TYPED.strip().split(",")
+    pq.write_table(pa.table({name: [row[i] for row in rows] for i, name in enumerate(names)}), parquet)
+
+
+def test_qwen38_merge_gives_rows_written_before_the_sub_times_null_ones(tmp_path):
+    """A table from before the QSA verify sub-times keeps every row, its rows reading no
+    sub-time (null, not 0.0); a new row replaces only the old row of its own key."""
+    perf = tmp_path / "qwen38_module_perf.txt"
+    parquet = tmp_path / "qwen38_module_perf.parquet"
+    _qwen38_table_before_sub_times(
+        parquet, [("k", "qsa", "context", 1, 4096, 1024, 1024, 1.0), ("k", "qsa", "generation", 8, 0, 4096, 1, 2.0)]
+    )
+    perf.write_text(
+        _QWEN38_SUB_TIMED + "k,qsa,generation,8,0,4096,1,20.0,,\n"
+        "v,qsa,verify,8,16380,16384,4,30.0,9.0,4.0\nv,qsa,verify,10,16380,16384,4,40.0,12.0,5.0\n"
+    )
+    assert finalize_perf_files([perf]) == [parquet]
+
+    assert _qwen38_sub_times(parquet) == {
+        ("qsa", "context", 1, 1024): (1.0, None, None),
+        ("qsa", "generation", 8, 4096): (20.0, None, None),
+        ("qsa", "verify", 8, 16384): (30.0, 9.0, 4.0),
+        ("qsa", "verify", 10, 16384): (40.0, 12.0, 5.0),
+    }
+
+
+@pytest.mark.parametrize("missing", ["indexer", "topk", "both"])
+def test_qwen38_finalization_refuses_a_verify_row_without_its_sub_times(tmp_path, missing):
+    """A QSA verify row carries both sub-times; one without them is malformed in a staging
+    file, and in a table written before the columns (which held only smoke rows)."""
+    indexer, topk = {"indexer": ("", "4.0"), "topk": ("9.0", ""), "both": ("", "")}[missing]
+    perf = tmp_path / "qwen38_module_perf.txt"
+    perf.write_text(
+        _QWEN38_SUB_TIMED + f"k,qsa,generation,8,0,4096,1,2.0,,\nv,qsa,verify,8,16380,16384,4,30.0,{indexer},{topk}\n"
+    )
+    name = "indexer_latency" if missing != "topk" else "topk_latency"
+    with pytest.raises(ValueError, match=f"1 verify row\\(s\\) without {name}"):
+        finalize_perf_files([perf])
+    assert not (tmp_path / "qwen38_module_perf.parquet").exists()
+
+
+def test_qwen38_merge_refuses_an_old_verify_row_without_sub_times(tmp_path):
+    parquet = tmp_path / "qwen38_module_perf.parquet"
+    _qwen38_table_before_sub_times(parquet, [("v", "qsa", "verify", 10, 16380, 16384, 4, 3.0)])
+    perf = tmp_path / "qwen38_module_perf.txt"
+    perf.write_text(_QWEN38_SUB_TIMED + "v,qsa,verify,8,16380,16384,4,30.0,9.0,4.0\n")
+    with pytest.raises(ValueError, match="1 verify row\\(s\\) without indexer_latency"):
+        finalize_perf_files([perf])
+    assert pq.read_table(parquet).column_names == _QWEN38_TYPED.strip().split(",")
+
+
+def test_qwen38_sub_times_are_measurements_not_identity(tmp_path):
+    """A verify row re-appended after a resume, with other sub-times, is the same key: the
+    newest measurement wins, in the staging file and against the published table."""
+    perf = tmp_path / "qwen38_module_perf.txt"
+    perf.write_text(
+        _QWEN38_SUB_TIMED + "v,qsa,verify,8,16380,16384,4,30.0,9.0,4.0\nv,qsa,verify,8,16380,16384,4,31.0,9.5,4.5\n"
+    )
+    [parquet] = finalize_perf_files([perf])
+    assert _qwen38_sub_times(parquet) == {("qsa", "verify", 8, 16384): (31.0, 9.5, 4.5)}
+    perf.write_text(_QWEN38_SUB_TIMED + "v,qsa,verify,8,16380,16384,4,32.0,10.0,5.0\n")
+    finalize_perf_files([perf])
+    assert _qwen38_sub_times(parquet) == {("qsa", "verify", 8, 16384): (32.0, 10.0, 5.0)}
+
+
+def test_qwen38_sub_times_no_row_measured_are_still_float64(tmp_path):
+    """A staging file of rows without sub-times (pyarrow.csv reads the empty columns as the
+    null type) writes float64 columns, and verify rows later merge into it."""
+    perf = tmp_path / "qwen38_module_perf.txt"
+    perf.write_text(_QWEN38_SUB_TIMED + "k,ple,generation,8,0,1,1,3.0,,\n")
+    [parquet] = finalize_perf_files([perf])
+    assert _qwen38_sub_times(parquet) == {("ple", "generation", 8, 1): (3.0, None, None)}
+    perf.write_text(_QWEN38_SUB_TIMED + "v,qsa,verify,8,16380,16384,4,30.0,9.0,4.0\n")
+    finalize_perf_files([perf])
+    assert _qwen38_sub_times(parquet) == {
+        ("ple", "generation", 8, 1): (3.0, None, None),
+        ("qsa", "verify", 8, 16384): (30.0, 9.0, 4.0),
+    }
+
+
 @pytest.mark.parametrize("row", ["exact,s1,1.0,0", "exact,s1,1.0,", "exact,s1,1.0,invalid", ",s1,1.0,false"])
 def test_moe_eligibility_validation_precedes_publication(tmp_path, row):
     perf = tmp_path / "moe_perf.txt"
