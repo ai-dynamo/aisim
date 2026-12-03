@@ -385,6 +385,11 @@ class TestFixBEffectiveISL:
         assert img_ctx == 588
         assert img_ctx != pre_merge * n_img  # confirm pre-merge is NOT used for LLM context
 
+    def test_effective_prefill_isl_adds_post_merge_video_tokens(self):
+        """isl=256, one 8-frame 448x448 video -> 256 + 784 post-merge tokens (sizes a prefill token budget)."""
+        runtime = RuntimeConfig(isl=256, video_height=448, video_width=448, video_frames=8, num_videos_per_request=1)
+        assert BaseBackend.effective_prefill_isl("Qwen/Qwen3.5-27B", runtime) == 1040
+
 
 class TestEncoderRuntime:
     """Test _run_encoder behaviour via text-only vs VL model comparison."""
