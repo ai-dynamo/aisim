@@ -15,13 +15,15 @@ each example; replace deployment placeholders with inspected runtime facts.
 | --- | --- | --- |
 | [A: Kimi K3 TP8+DCP8](#example-a-onboard-the-collected-kimi-k3-tp8dcp8-profile) | An existing version-6 timing pair with retained resource provenance | CPU import, SDK query and Replay; no GPU collection |
 | [B: MiniMax-M2.7 TP4](#example-b-collect-a-minimax-m27-tp4-profile) | A pinned local model config and a prepared target runtime | Four-H200 aggregated collection, quality checks, memory finalization and Replay |
-| [C: Native P/D capture](#example-c-collect-native-fpm-with-separate-prefill-and-decode-workers) | Your instrumented vLLM or SGLang deployment and workload | Capture and check each role independently, with real KV transfer |
+| [C: Native P/D capture](#example-c-collect-native-fpm-with-separate-prefill-and-decode-workers) | Your instrumented vLLM, SGLang or TRT-LLM deployment and workload | Capture and check each role independently, with real KV transfer |
 | [D: Native aggregated capture](#example-d-collect-native-fpm-from-an-aggregated-worker) | Your aggregated deployment or completed native files | Shared capture requirements and a pinned SGLang worker recipe |
 | [E: SGLang self-benchmark](#example-e-collect-an-sglang-profile-with-the-collector) | A stock SGLang 0.5.22 or 0.5.23 image and a model the collector resolves | One-H200 collection with the collector entry point, pair check and SDK query; no guided `onboard` commands |
 
 For end-to-end offline profiling with your own workload, use the
 [E2E-to-GBDT walkthrough](e2e-gbdt.md). Examples C and D provide native capture
 settings for that route; Examples A, B and E use self-benchmark timing tables.
+For TRT-LLM, aggregated or P/D, the [TRT-LLM setup page](native-trtllm-setup.md)
+holds the launch commands and capture checks.
 
 The examples illustrate different supported routes. Their model, topology,
 runtime and memory values are not defaults for another deployment. Use separate
@@ -761,7 +763,7 @@ artifact recovery or cleanup after interruption, follow
 ## Example C: collect native FPM with separate prefill and decode workers
 
 Use your own cluster, deployment tools and workload client. Start from a working
-vLLM or SGLang deployment with **real KV transfer**, then enable native capture
+vLLM, SGLang or TRT-LLM deployment with **real KV transfer**, then enable native capture
 on every relevant serving worker. A frontend or HTTP trace alone does not
 contain the engine measurements needed for training.
 
@@ -789,6 +791,7 @@ into a different serving role.
 | --- | --- |
 | vLLM | Verify its native instrumented scheduler is active on both roles. Record the actual connector and transfer settings. Decode admission can carry prefill work; account for trainer exclusions. |
 | SGLang | Enable forward-pass metrics and verify scheduled-prefill accounting. The pinned producer below needs its native counter correction. Use serial scheduling for this qualified timing path; give the roles separate GPUs and reachable KV-transfer endpoints. |
+| TRT-LLM | Keep serial scheduling on the PyTorch worker and check its labels against raw engine stats on both roles. Verify a completed request's NIXL transfer on every decode rank. The [TRT-LLM setup page](native-trtllm-setup.md) has the commands. |
 
 Before collecting your workload, complete a short request with multiple output
 tokens. Require native busy rows from both roles and evidence of completed KV
@@ -811,8 +814,8 @@ Replay support or resource capacity; retain those checks separately.
 
 An aggregated worker handles prefill and decode in one serving configuration.
 Use the same [capture and smoke checks](#example-c-collect-native-fpm-with-separate-prefill-and-decode-workers)
-with role `aggregated` and a persistent `aggregated/fpm` output prefix. Both
-vLLM and SGLang require verified native instrumentation. Keep pure-prefill,
+with role `aggregated` and a persistent `aggregated/fpm` output prefix. vLLM,
+SGLang and TRT-LLM all require verified native instrumentation. Keep pure-prefill,
 pure-decode and mixed observations under the original aggregated identity.
 
 Run your own workload and retain its session semantics, arrival schedule,
