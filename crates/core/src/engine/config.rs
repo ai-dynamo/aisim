@@ -3511,7 +3511,8 @@ mod tests {
             "fifo"
         );
 
-        let cases: [(fn(&mut EngineConfig), &str); 4] = [
+        type Edit = fn(&mut EngineConfig);
+        let cases: [(Edit, &str); 4] = [
             (
                 |c| c.enable_prefix_caching = false,
                 "requires enable_prefix_caching=true",
