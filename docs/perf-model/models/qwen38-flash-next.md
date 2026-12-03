@@ -141,16 +141,19 @@ requests:
 | --- | --- | --- | --- | --- | --- | --- |
 | `b200_sxm` | 1 | 1-22 | 85.3 | 54.7 | 17.38 + 1.003 r | job 3142950, point 447673 |
 | `gb300` | 1 | 10-12 | 86.7 | 52.6 | 29.86 | job 2545227, point 447619 |
-| `gb300` | 1 | 36-72 | 104.9 | 38.99 + 0.865 r | 50.78 at 36, 31.68 + 0.804 r at 37-72 | job 2544362, point 447621 |
+| `gb300` | 1 | 36-72 | 104.9 | 38.99 + 0.865 r | 50.78 at 36, 39.61 + 0.686 r at 37-72 | job 2544362, point 447621 |
 
 A flat value is the pass-weighted median over the range's batches, a line the
 pass-weighted least-squares fit. These terms are not flat in batch everywhere:
 the GB300 draft decode term rises from 70.2 to 99.8 us over 36-72 requests
 (a line) and the draft extend term from 92.8 to 106.0 us (kept flat, its
-median). The GB300 draft QSA at 36 requests is its measured median (the line
-would give 60.6 us there). Between the two GB300 ranges every term is
-**interpolated** linearly between its values at 12 and 36 requests; outside
-the ranges it is held at the nearest measured end. Each traced graph window
+median). The GB300 draft QSA at 36 requests is its measured median, and its
+line above is fitted to the batches above 36 only. Between the two GB300
+ranges every term is **interpolated** linearly between its values at 12 and
+36 requests; outside the ranges it is held at the nearest measured end. The
+prediction provenance notes each graph term's ranges, for example
+`draft_mtp_decode_glue: measured at 10-12 and 36-72 requests; interpolated
+between them; held elsewhere`. Each traced graph window
 lies within 5 % of the profiler-free FPM DeviceTimer median at every batch
 with 10 or more steps in both, except one B200 draft-extend batch (2
 requests, +5.6 %). An nsys capture of the B200 point (job 3144237, 14-22
@@ -194,12 +197,8 @@ communication) plus the idle time inside the graph window, minus the model's
 own small ops of that kind (embedding and norms: 147.7 to 156.3 us per cell),
 from the same captures. Each `nextn` 3 verify cell below is nearly flat in
 batch within its measured range. On SGLang 0.5.23 at `nextn` 3, and at
-`nextn` 2 on B200 TP1 and GB300 TP1, which read their `nextn` 3 cell below
-at every batch; elsewhere the verify forward has no such term. Their `nextn`
-2 captures also yield a verify term (B200 TP1 271.3 us, GB300 TP1 342.4 and
-408.5 us), which is not used: CUPTI splits the verify graph's kernel and idle
-time differently from nsys (0.719x on GB300 TP1, above), so it is not
-comparable with the nsys cells. The GDN gated RMSNorm is a GDN kernel, so the
+`nextn` 2 on B200 TP1 and GB300 TP1 (below); elsewhere the verify forward has
+no such term. The GDN gated RMSNorm is a GDN kernel, so the
 term leaves it out. Part of the idle lies between kernels of one MoE, mHC or
 QSA block, which the module rows may already time: at most 55-135 us per
 verify on Blackwell and 510-540 us on H200. The derivation, the per-batch medians and that bound are in
@@ -218,6 +217,26 @@ work; a prefill-only composed step prices none of them.
 | `gb300` | 4 | 267.1 | unmeasured: the GB300 TP1 value |
 | `h200_sxm` | 2 | 926.9 | 7-14 |
 | `h200_sxm` | 4 | 1008.2 | 7-10 |
+
+At `nextn` 2 the verify graph term is read from nsys only: CUPTI splits the
+verify graph's kernel and idle time differently from nsys (0.719x on GB300
+TP1, above), so the `nextn` 2 CUPTI terms (B200 TP1 271.3 us, GB300 TP1 342.4
+and 408.5 us) are not used. Ranges as for the draft graphs, interpolated
+between and held outside:
+
+| System | TP | Requests | `nextn` 2 verify graph (us per replay) | Source |
+| --- | --- | --- | --- | --- |
+| `b200_sxm` | 1 | 3-6 | 291.3 | the `nextn` 3 nsys cell (277-291 us per batch at 3-6 requests) |
+| `b200_sxm` | 1 | 14-22 | 495.8 | nsys job 3144237, point 447673 (491.0-498.5 us per batch) |
+| `gb300` | 1 | 2 | 267.1 | the `nextn` 3 nsys cell, at every batch |
+
+The B200 TP1 term grows with the batch (its `nextn` 3 capture already shows
+407-430 us at 7-9 requests), so it is interpolated between 6 and 14 requests;
+the nsys window lies within -0.2..+3.0 % of the profiler-free FPM
+DeviceTimer median at its batches. The GB300 TP1 term is **likely too low**
+at `nextn` 2: no nsys capture measures it there, and its only `nextn` 2
+evidence, CUPTI, gives 342.4 us at 10-12 requests and 408.5 us at 36-72
+against 192.0 us at `nextn` 3 and 2 requests under the same tracer.
 
 ### Decode iteration outside the forwards
 
@@ -355,7 +374,8 @@ time minus the traced kernels, as for GB300 TP4/EP4 at `nextn` 3:
   300 s, before any trace window) fitted as a line over 2-12 requests
   (403.9 + 65.05 us per request). Less the host idle, it is split among the
   kernel parts by their shares of the traced kernel time at 11-12 requests
-  (sampling 40.5 %, state commit 53.1 %, other 6.3 %).
+  (sampling 40.5 %, state commit 53.1 %, other 6.3 %). The prediction
+  provenance notes these kernel parts as apportioned from the FPM.
 - GB300 TP1 at 36-72 requests: the kernel parts by the `nextn` 3 method. The
   trace closes against the FPM, but the profiler adds 74-108 us per
   iteration inside its windows, most of the 127.6 us traced idle, so the idle
@@ -719,7 +739,10 @@ are resident.
   FPM at 13-31 requests); its draft graph and draft QSA terms below 36
   requests are measured at 10-12 only, and its kernel parts at 2-12 requests
   are the FPM total split by the kernel shares traced at 11-12. The B200 TP1
-  `nextn` 2 kernels are validated by nsys at 14-22 requests only.
+  `nextn` 2 kernels are validated by nsys at 14-22 requests only, and its
+  verify graph term is interpolated, not measured, at 7-13 requests. The
+  GB300 TP1 `nextn` 2 verify graph term is the `nextn` 3 cell and likely too
+  low (CUPTI-only evidence).
 - At one request the forward passes already price above SGLang's timers,
   which the missing work between the timers used to hide. On the held-out
   seed with step configurations that declare the serving lane flags, B300

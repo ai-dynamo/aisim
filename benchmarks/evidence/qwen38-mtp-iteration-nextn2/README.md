@@ -11,6 +11,7 @@ serving the AgentX workload with `nextn` 2 (3 draft tokens):
 - `MTP_ITERATION_NEXTN2_US`: the GPU work an MTP decode iteration runs inside its FPM wall but outside the three
   DeviceTimer windows (sampling, GDN state commit, other eager kernels) and the GPU idle there;
 - `MTP_GRAPH_NEXTN2_US`: the framework kernels and idle of one draft-extend and one draft-decode graph replay;
+- `VERIFY_GRAPH_NEXTN2_US`: the same of one target-verify graph replay;
 - `DRAFT_QSA_ATTENTION_NEXTN2_US`: the draft decode's QSA call apart from its projection GEMMs.
 
 The `nextn` 3 constants and their method are in [`../qwen38-mtp-iteration/`](../qwen38-mtp-iteration/README.md) and
@@ -20,8 +21,8 @@ The `nextn` 3 constants and their method are in [`../qwen38-mtp-iteration/`](../
 | --- | --- |
 | `buckets.csv` | One row per traced (job, running requests) bucket: iterations, the mean summed kernel time of each kind, the kernel union, the median in-span idle and traced span minus windows, and the profiler-free FPM steps and wall - device median at that batch. |
 | `fpm_bybs.csv` | One row per (capture, running requests) with 10 or more profiler-free decode steps: the median and mean of `wall_time` minus the timed device time. `records` says which steps: `out_of_window` (every step outside the traced windows) or `phase_a` (the point's first 300 s, before any window). |
-| `graph_terms.csv` | One row per traced (job, running requests) with 5 or more kept graph passes: the draft-extend and draft-decode graph terms per replay and the draft QSA per decode. |
-| `recompute.py` | Derives the three tables from the CSVs and prints them, then the iteration model against every FPM row and the nsys validation of the B200 row. |
+| `graph_terms.csv` | One row per traced (job, running requests) with 5 or more kept graph passes: the draft-extend, draft-decode and verify graph terms per replay and the draft QSA per decode. |
+| `recompute.py` | Derives the four tables from the CSVs and prints them, then the iteration model against every FPM row and the nsys validation of the B200 row. |
 | `sources.sha256` | SHA-256 of every campaign file the CSVs were reduced from, as `<job>/<file>`. |
 
 `python3 recompute.py` prints the rows. The unit test
@@ -39,7 +40,7 @@ records come from the same run, outside the traced windows.
 | Job | System, TP / EP | Point (concurrency) | Tracer | Traced requests | Windows | Image (SHA-256) | GDN decode / verify / ReplaySSM spec, SSM dtype: verify lane | Use |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 3142950 | `b200_sxm` 1 / 1 | 447673 (24) | CUPTI | 1-22 | 12 | x86 `62f0fd38` | flashinfer / unset / off, bfloat16: FlashInfer | B200 row |
-| 3144237 | `b200_sxm` 1 / 1 | 447673 (24) | nsys | 14-22 | 1 (200 steps) | x86 `62f0fd38` | flashinfer / unset / off, bfloat16: FlashInfer | validation |
+| 3144237 | `b200_sxm` 1 / 1 | 447673 (24) | nsys | 14-22 | 1 (200 steps) | x86 `62f0fd38` | flashinfer / unset / off, bfloat16: FlashInfer | B200 verify graph at 14-22 requests; validation |
 | 2545227 | `gb300` 1 / 1 | 447619 (36) | CUPTI | 10-12 | 6 | arm64 `cc01864b` | flashinfer / triton / on, bfloat16: ReplaySSM | GB300 row at 2-12 requests |
 | 2544362 | `gb300` 1 / 1 | 447621 (80) | CUPTI | 36-72 | 6 | arm64 `cc01864b` | flashinfer / triton / on, bfloat16: ReplaySSM | GB300 row at 36-72 requests |
 
@@ -47,7 +48,8 @@ Image digests: x86 `sglang-0523-f7876bef.sqsh` `62f0fd38e55be75b7329f1166b520ed5
 arm64 `sglang-0523-arm64-7f132b89.sqsh` `cc01864b751bfd29873ebbfa8c9a95c09f73ad30883727e613a2a8e5246fa4a1`. The two
 GB300 points differ in deployment besides the concurrency: 447621 runs an FP8 QSA indexer, the prefill delayer and up
 to 72 running requests, 447619 the default indexer dtype, shortest-prefill-first scheduling and up to 12. At the same
-batch their profiler-free FPM wall - device time agrees within 8 us at 2-12 requests. The GB300 runs held a 300 s
+batch their profiler-free FPM wall - device time agrees within 10.2 us at 2-12 requests (the largest gap at 7
+requests). The GB300 runs held a 300 s
 profiler-free phase before their first window; the B200 run did not, so its FPM reference is every step outside its
 windows.
 
@@ -85,12 +87,24 @@ us per batch) stays flat.
 
 Draft QSA (`draft_qsa`): the non-GEMM QSA kernels of the draft graph per decode (one decode per graph at `nextn` 2).
 B200 TP1 is the pass-weighted line through 1-22 rows, GB300 TP1 at 10-12 rows the pass-weighted median, and GB300 TP1
-at 36-72 rows the pass-weighted line from 37 rows on, with 36 rows at its measured median (50.78 us; the line gives
-60.6 us there).
+at 36-72 rows its measured median at 36 rows (50.78 us) and, from 37 rows on, the pass-weighted line through the
+batches above 36 (40-72 rows), which leaves out the 36-row point it overrides.
 
-Pricing: inside a measured range each term reads its line. Between the two GB300 ranges it is interpolated linearly
-between their values at 12 and 36 requests. Outside every range the iteration parts are extrapolated along the nearest
-line and each kernel part is held at 0 or more; the graph and draft QSA terms are held at the nearest measured end.
+Verify graph (`verify_terms`): the same term of the target-verify graph, read from nsys only, since CUPTI splits that
+graph's kernel and idle time differently from nsys (on GB300 TP1 at `nextn` 3 the CUPTI term is 0.719x the nsys one).
+B200 TP1 reads the `nextn` 3 nsys cell (291.3 us, measured at 4 verify tokens per request; 277-291 us per batch at 3-6
+requests) at 3-6 requests and the pass-weighted median of nsys job 3144237 (495.8 us; 491.0-498.5 us per batch) at 14-22.
+The nsys verify window lies within -0.2..+3.0 % of the profiler-free FPM DeviceTimer median at its 6 batches with 10 or
+more steps in both. GB300 TP1 has no nsys capture at `nextn` 2 and reads its `nextn` 3 cell (267.1 us) at every batch,
+likely too low: its CUPTI terms are 342.4 us at 10-12 requests and 408.5 us at 36-72, against 192.0 us at `nextn` 3 and
+2 requests under the same tracer. The CUPTI terms are not used (B200 271.3 us).
+
+Pricing: inside a measured range each term reads its line. Between two ranges it is interpolated linearly between
+their values at the nearer ends (GB300 at 12 and 36 requests, the B200 verify at 6 and 14). Outside every range the
+iteration parts are extrapolated along the nearest line and each kernel part is held at 0 or more; the graph and draft
+QSA terms are held at the nearest measured end. The prediction provenance notes each deployment's ranges, for example
+`generation_verify_graph: measured at 3-6 requests at nextn 3 and 14-22 requests; interpolated between them; held
+elsewhere`, and the GB300 kernel parts at 2-12 requests as apportioned from the FPM.
 Every traced graph window lies within 5 % of the profiler-free FPM DeviceTimer median at every batch with 10 or more
 steps in both, except one B200 draft-extend batch (2 requests, +5.6 %).
 

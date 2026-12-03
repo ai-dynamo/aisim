@@ -449,9 +449,12 @@ def test_mtp_draft_graphs_price_their_framework_kernels(
             latency = {o["name"]: o["latency_ms"] for o in operations}
             assert latency["draft_mtp_extend_glue"] == pytest.approx(extend_ms)
             assert latency.get("draft_mtp_decode_glue", 0.0) == pytest.approx(decode_ms)
-            # One target-verify graph replay per verify forward: the nextn-3 cell, which
-            # nextn 2 reads too on B200 TP1.
-            verify_ms = 291.3e-3 if nextn in (2, 3) and database_mode != "SOL" else 0.0
+            # One target-verify graph replay per verify forward: the nextn-3 cell; at nextn 2
+            # B200 TP1 reads it at 3-6 requests and the nsys term (495.8 us) at 14-22,
+            # interpolated between (8 requests: 291.3 + 204.5 * 2 / 8 us).
+            verify_ms = {3: 291.3e-3, 2: {1: 291.3e-3, 8: 342.425e-3}[batch]}.get(nextn, 0.0)
+            if database_mode == "SOL":
+                verify_ms = 0.0
             assert latency["generation_verify_graph"] == pytest.approx(verify_ms)
     finally:
         estimator.close()
@@ -936,6 +939,62 @@ def test_replay_names_a_floor_priced_from_another_graph_backend(checkpoint, back
     lines = format_prediction_stdout({"prediction_provenance": {"aggregated": provenance}}, "table").splitlines()
     for note in provenance["notes"]:
         assert f"Timing (aggregated) note: {note}" in lines
+
+
+def test_replay_notes_the_nextn2_ranges(checkpoint):
+    """At nextn 2 the role's timing provenance notes each graph term's measured
+    ranges (B200 TP1: the verify graph's nextn-3 cell at 3-6 requests and its nsys
+    term at 14-22, interpolated between) and the iteration's range and FPM-derived
+    idle."""
+    from aisim.compiler import prediction_to_replay_spec
+    from aisim.config.cli import CorePredictionConfig
+    from aisim.runner import EngineReplayRunnerFactory
+
+    config = CorePredictionConfig.model_validate(
+        {
+            "engine": {
+                "mode": "aggregated",
+                "model": checkpoint(quant=NVFP4_NVIDIA_QUANT, text=_text_config(mamba_ssm_dtype="bfloat16")),
+                "hardware": "b200_sxm",
+                "backend": "sglang",
+                "backend_version": "0.5.23",
+                "context_length": 4096,
+                "estimation_mode": "op_level",
+                "database_mode": "HYBRID",
+                "nextn": 2,
+                "nextn_accepted": 1.5,
+                "workers": {
+                    "aggregated": {
+                        "parallelism": {
+                            "tensor": 1,
+                            "pipeline": 1,
+                            "attention_data": 1,
+                            "moe_tensor": 1,
+                            "moe_expert": 1,
+                        },
+                        "scheduler": {"max_batched_tokens": 8192, "max_sequences": 4},
+                        "kv_cache": {"block_size": 16, "capacity": {"type": "fixed", "blocks": 128}},
+                    }
+                },
+            },
+            "traffic": {
+                "source": {"type": "synthetic", "input_tokens": 64, "output_tokens": 2},
+                "load": {"type": "concurrency", "concurrency": 1},
+                "stop": {"requests": 1},
+            },
+        }
+    )
+    report = EngineReplayRunnerFactory().create(0).run(prediction_to_replay_spec(config))
+    notes = report.metadata["prediction_provenance"]["aggregated"]["notes"]
+    expected = [
+        "generation_verify_graph: measured at 3-6 requests at nextn 3 and 14-22 requests; "
+        "interpolated between them; held elsewhere",
+        "draft_mtp_extend_glue: measured at 1-22 requests; held elsewhere",
+        "draft_mtp_decode_glue: measured at 1-22 requests; held elsewhere",
+        "iteration_verify_post_sampling: measured at 1-22 requests; extrapolated elsewhere",
+        "iteration_host_idle: host idle from the FPM wall minus the traced kernels",
+    ]
+    assert [note for note in notes if not note.startswith("context_host_launch")] == expected
 
 
 @pytest.mark.parametrize(("tokens", "launches"), [(127, 1511), (128, 1695)])

@@ -4,10 +4,10 @@
 
 Prints the ``nextn`` 2 constants of ``crates/core/src/perfmodel/operators/qwen38.rs``:
 
-- ``MTP_ITERATION_NEXTN2_US`` (with ``MTP_ITERATION_B200_TP1_NEXTN2_PROVISIONAL``): per measured range of running
-  requests, the fixed and per-request parts of each verify_post kernel type (sampling, GDN state commit, other eager
-  kernels), the in-span host idle and the range;
+- ``MTP_ITERATION_NEXTN2_US``: per measured range of running requests, the fixed and per-request parts of each
+  verify_post kernel type (sampling, GDN state commit, other eager kernels), the in-span host idle and the range;
 - ``MTP_GRAPH_NEXTN2_US``: per measured range, the draft-extend and draft-decode graph terms per replay;
+- ``VERIFY_GRAPH_NEXTN2_US``: per measured range, the verify graph term per replay;
 - ``DRAFT_QSA_ATTENTION_NEXTN2_US``: per measured range, the draft decode's QSA call apart from its GEMMs;
 
 then the iteration model (inside a range its line, interpolated between two ranges, extrapolated outside) against the
@@ -33,7 +33,7 @@ B200_TRACE = (B200, "3142950", "447673-s42-c24")
 B200_NSYS = (B200, "3144237", "447673-s42-c24")
 GB300_LOW = (GB300, "2545227", "447619-s42-c36")
 GB300_HIGH = (GB300, "2544362", "447621-s42-c80")
-# The B200 idle (provisional): buckets with at least this many traced iterations, and 1 request left out: its traced
+# The B200 idle: buckets with at least this many traced iterations, and 1 request left out: its traced
 # iterations are profiler-stalled (the FPM inside the windows lies about 500 us above the FPM outside them).
 B200_IDLE_TRACE_MIN = 10
 B200_IDLE_LEFT_OUT = {1}
@@ -45,11 +45,16 @@ SHARE_BATCHES = (11, 12)
 # Graph terms fitted as a line over their measured batches; every other term is flat.
 SLOPED = {(GB300_HIGH[1], "draft_decode")}
 # The draft QSA: B200 a line through its batches; GB300 below flat; GB300 above its measured median at the first batch
-# and the line through all its batches from the next batch on.
+# and, from the next batch on, the line through the batches above the first (the point it overrides is left out).
 QSA_FLAT = {GB300_LOW[1]}
 QSA_FIRST_BATCH_MEDIAN = {GB300_HIGH[1]}
 # The validation compares batches with at least this many iterations in both captures.
 VALIDATION_MIN = 10
+# The verify graph at nextn 2 reads the nsys captures only (CUPTI splits its kernel and idle time differently from
+# nsys): per deployment the nextn-3 nsys cells of ``VERIFY_GRAPH_US`` (../qwen38-mtp-graph/, measured at 4 verify tokens
+# per request) at the batches they stand for, ``((lo, hi), us)``, and the nsys jobs measured at nextn 2.
+NEXTN3_VERIFY = {B200: ((3, 6), 291.3), GB300: ((2, 2), 267.1)}
+VERIFY_NSYS = {B200: B200_NSYS[1]}
 
 
 def load():
@@ -216,15 +221,47 @@ def draft_qsa(graph):
             out.append((cell, (lo, hi), wmedian([(y, k) for _, y, k in points]), 0.0))
         elif job in QSA_FIRST_BATCH_MEDIAN:
             out.append((cell, (lo, lo), points[0][1], 0.0))
-            out.append((cell, (lo + 1, hi), *wfit(points)))
+            out.append((cell, (lo + 1, hi), *wfit(points[1:])))
         else:
             out.append((cell, (lo, hi), *wfit(points)))
     return out
 
 
+def verify_terms(graph):
+    """The verify graph ranges: ``[(cell, (lo, hi), us, from_nextn3)]``: the nextn-3 cell, then the pass-weighted
+    median of each nsys capture at nextn 2 over its batches."""
+    out = []
+    for cell in (B200, GB300):
+        span, us = NEXTN3_VERIFY[cell]
+        out.append((cell, span, us, True))
+        if cell in VERIFY_NSYS:
+            rows = graph[VERIFY_NSYS[cell]]
+            median = wmedian(
+                [
+                    (float(r["verify_term_us"]), int(r["kept_verify"]))
+                    for r in rows.values()
+                ]
+            )
+            out.append((cell, (min(rows), max(rows)), median, False))
+    return out
+
+
+def cupti_verify(graph):
+    """The verify term of each CUPTI capture (pass-weighted median), which the constants do not use."""
+    return {
+        job: wmedian(
+            [
+                (float(r["verify_term_us"]), int(r["kept_verify"]))
+                for r in graph[job].values()
+            ]
+        )
+        for _, job, _ in (B200_TRACE, GB300_LOW, GB300_HIGH)
+    }
+
+
 def rounded(table):
     """The constants as the Rust source holds them."""
-    iteration_rows, graph_rows, qsa_rows = table
+    iteration_rows, graph_rows, qsa_rows, verify_rows = table
     return (
         [
             (
@@ -247,11 +284,20 @@ def rounded(table):
             for cell, span, ext, dec in graph_rows
         ],
         [(cell, span, round(b, 2), round(p, 3)) for cell, span, b, p in qsa_rows],
+        [
+            (cell, span, round(us, 1), from_nextn3)
+            for cell, span, us, from_nextn3 in verify_rows
+        ],
     )
 
 
 def derive(buckets, fpm, graph):
-    return iteration(buckets, fpm), graph_terms(graph), draft_qsa(graph)
+    return (
+        iteration(buckets, fpm),
+        graph_terms(graph),
+        draft_qsa(graph),
+        verify_terms(graph),
+    )
 
 
 def ranged(ranges, r):
@@ -436,7 +482,9 @@ def validation_table(check):
 
 def main():
     buckets, fpm, graph = load()
-    iteration_rows, graph_rows, qsa_rows = rounded(derive(buckets, fpm, graph))
+    iteration_rows, graph_rows, qsa_rows, verify_rows = rounded(
+        derive(buckets, fpm, graph)
+    )
     print(
         "MTP_ITERATION_NEXTN2_US rows (system, tp, ep, [(fixed, per request) sampling, commit, other], idle, (lo, hi)):"
     )
@@ -453,6 +501,13 @@ def main():
     )
     for (system, tp, _), (lo, hi), base, per in qsa_rows:
         print(f'    ("{system}", {tp}, {lo}, {hi}, {base}, {per}),')
+    print("\nVERIFY_GRAPH_NEXTN2_US rows (system, tp, lo, hi, us, from nextn 3):")
+    for (system, tp, _), (lo, hi), us, from_nextn3 in verify_rows:
+        print(f'    ("{system}", {tp}, {lo}, {hi}, {us}, {str(from_nextn3).lower()}),')
+    print(
+        "\nCUPTI verify terms, not used (us per replay): "
+        + ", ".join(f"{job} {us:.1f}" for job, us in cupti_verify(graph).items())
+    )
     rows = [(cell, parts, idle, span) for cell, parts, idle, span in iteration_rows]
     print("\nIteration model - FPM median (wall - device), % per batch:")
     for cell, capture in (

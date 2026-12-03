@@ -1503,7 +1503,10 @@ impl Engine {
     /// with derived parts (see `Qwen38MtpIterationOp::pricing_label`), and,
     /// once per priced cell on its first term, the requests the cell was
     /// measured at, outside which it is extrapolated
-    /// (`Qwen38MtpIterationOp::range_label`). Empty when every price matches
+    /// (`Qwen38MtpIterationOp::range_label`). Its MTP graph terms at `nextn` 2
+    /// note the requests their ranges were measured at, between which they are
+    /// interpolated and outside which they are held
+    /// (`Qwen38MtpGraphOp::range_label`). Empty when every price matches
     /// the deployment. A `worker_type` notes the ops it runs: a prefill worker
     /// prices no generation op and a decode worker no context op.
     pub fn pricing_notes(&self, worker_type: ForwardPassWorkerType) -> Vec<String> {
@@ -1524,6 +1527,11 @@ impl Engine {
                     floor
                         .pricing_label(&self.db)
                         .map(|label| format!("{}: {label}", floor.name)),
+                ),
+                Op::Qwen38MtpGraph(graph) => notes.extend(
+                    graph
+                        .range_label(&self.db)
+                        .map(|label| format!("{}: {label}", graph.name)),
                 ),
                 Op::Qwen38MtpIteration(term) => {
                     let cell = (term.tp_size, term.moe_ep_size, term.nextn);
