@@ -668,7 +668,7 @@ def test_sglang_rows_time_every_case_once_on_one_build_per_key(monkeypatch):
 
 # The QSA indexer kernel grid: rows past the 256 -> 16 CTA switch crossed with the
 # (L_short, L_long) pairs, and a 32-row control below the switch at L_short 2048.
-INDEXER_ROWS = (40, 48, 64, 96, 128, 192, 256, 384, 512)
+INDEXER_ROWS = (36, 40, 48, 64, 96, 128, 192, 256, 384, 512)
 INDEXER_LONG = (8192, 32768, 65536, 131072, 196608, 262144)
 INDEXER_PAIRS = (
     *((2048, long) for long in INDEXER_LONG),
@@ -680,32 +680,46 @@ INDEXER_PAIRS = (
 @pytest.mark.parametrize("sm", [89, 90, 100, 103, 120])
 def test_qsa_indexer_cases_are_the_declared_grid_and_its_control_on_every_sm(sm):
     cases = [case for case in _module_cases(sm) if case.component == "qsa_indexer"]
-    # TP 1 (the indexer is replicated across attention TP); serving's KV-cache dtype labels the row.
+    # Every TP shard (the indexer is replicated across attention TP, so the size labels the
+    # rank's row) and both KV-cache dtypes serving runs (labels: the kernel reads no KV cache).
+    labels = {(tp, kv) for tp in (1, 2, 4) for kv in ("fp8", "bfloat16")}
     assert {
         (case.phase, case.role, case.tp_size, case.kv_cache_dtype, case.indexer_dtype, case.ple_table_dtype)
         for case in cases
-    } == {("generation", "target", 1, "fp8", "bfloat16", "none")}
-    points = [(case.batch_size, case.prefix, case.x) for case in cases]
+    } == {("generation", "target", tp, kv, "bfloat16", "none") for tp, kv in labels}
     expected = {(rows, short, long) for rows in INDEXER_ROWS for short, long in INDEXER_PAIRS}
     expected |= {(32, 2048, long) for long in INDEXER_LONG}
-    assert len(points) == len(set(points)) == len(expected) == 132
-    assert set(points) == expected
+    assert len(expected) == 146
+    for tp, kv in labels:
+        points = [
+            (case.batch_size, case.prefix, case.x) for case in cases if (case.tp_size, case.kv_cache_dtype) == (tp, kv)
+        ]
+        assert len(points) == len(set(points)) == len(expected)
+        assert set(points) == expected
 
 
 @pytest.mark.parametrize("sm", [80, 86])
 def test_qsa_indexer_cases_follow_the_fp8_kv_skip_where_sglang_has_no_fp8_kv_cache(sm):
-    """The rows carry serving's FP8 KV-cache dtype as their label, so the entry that leaves
-    FP8-KV cases out on SM80/86 leaves them out too; no deployment there serves FP8 KV."""
-    assert not [case for case in _module_cases(sm) if case.component == "qsa_indexer"]
-    assert "qsa_indexer" in {case.component for case in OP_PLANS["qwen38_module"].expand()}
+    """The rows carry serving's KV-cache dtype as their label, so the entry that leaves
+    FP8-KV cases out on SM80/86 leaves the FP8-labelled rows out too; no deployment there
+    serves FP8 KV. The BF16-labelled rows stay."""
+    cases = [case for case in _module_cases(sm) if case.component == "qsa_indexer"]
+    assert cases
+    assert {case.kv_cache_dtype for case in cases} == {"bfloat16"}
+    assert "fp8" in {case.kv_cache_dtype for case in OP_PLANS["qwen38_module"].expand()}
 
 
-def test_sglang_times_the_qsa_indexer_cases_in_one_row_shortest_requests_first():
-    (row,) = [row for row in plan("qwen38_module", "sglang", 103).rows if row[0] == "qsa_indexer"]
-    assert row[:8] == ["qsa_indexer", "generation", "target", 1, "fp8", "bfloat16", "none", FP8]
-    assert len(row[8]) == 132
-    shorts = [short for _rows, short, _long in row[8]]
-    assert shorts == sorted(shorts)
+def test_sglang_times_the_qsa_indexer_cases_in_one_row_per_label_shortest_requests_first():
+    rows = [row for row in plan("qwen38_module", "sglang", 103).rows if row[0] == "qsa_indexer"]
+    assert sorted(tuple(row[:8]) for row in rows) == sorted(
+        ("qsa_indexer", "generation", "target", tp, kv, "bfloat16", "none", FP8)
+        for tp in (1, 2, 4)
+        for kv in ("fp8", "bfloat16")
+    )
+    for row in rows:
+        assert len(row[8]) == 146
+        shorts = [short for _rows, short, _long in row[8]]
+        assert shorts == sorted(shorts)
 
 
 @pytest.mark.parametrize("sm", [90, 100, 103])

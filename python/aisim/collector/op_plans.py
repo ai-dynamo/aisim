@@ -2354,11 +2354,12 @@ def _expand_qwen38_module() -> list[Qwen38ModuleCase]:
     dtype and indexer dtype; collector/skips.py leaves SGLang's verify cases out. QSA
     decode also runs the wide batches on their declared TP sizes, KV dtypes and indexer
     dtypes, without the decode KV-token budget.
-    ``qsa_indexer`` runs TP 1 on each declared indexer dtype: the indexer is replicated
-    across attention TP (a ReplicatedLinear with unsharded heads,
-    layers/attention/qsa/qsa_indexer.py:81-87), so its score kernel's inputs are the same
-    on every rank. Its declared KV-cache dtype is serving's and only labels the row: the
-    kernel reads only the compressed index keys.
+    ``qsa_indexer`` runs every TP shard on each declared indexer dtype, as ``ple`` does:
+    the indexer is replicated across attention TP (a ReplicatedLinear with unsharded
+    heads, layers/attention/qsa/qsa_indexer.py:81-87), so its score kernel's inputs are
+    the same on every rank and the TP size labels the row with the rank it times, as the
+    QSA op's key reads it. Its declared KV-cache dtype is serving's and only labels the
+    row: the kernel reads only the compressed index keys.
     ``ple`` runs every TP shard:
     the rank's PLE compute is replicated across attention TP, so each row times the
     same module, and the vocabulary-shard all-reduce stays out of the local-compute
@@ -2392,22 +2393,23 @@ def _expand_qwen38_module() -> list[Qwen38ModuleCase]:
                             for point in points + (wide_points if wide else [])
                         ]
         indexer_points = _qwen38_indexer_points(sweep, max_position)
-        for kv_dtype in sweep["qsa_indexer_kv_cache_dtypes"]:
-            for indexer_dtype in sweep["qsa_indexer_dtypes"]:
-                cases += [
-                    Qwen38ModuleCase(
-                        "qsa_indexer",
-                        "generation",
-                        "target",
-                        1,
-                        str(kv_dtype),
-                        str(indexer_dtype),
-                        _QWEN38_NONE,
-                        *point,
-                        model_path,
-                    )
-                    for point in indexer_points
-                ]
+        for tp in shards:
+            for kv_dtype in sweep["qsa_indexer_kv_cache_dtypes"]:
+                for indexer_dtype in sweep["qsa_indexer_dtypes"]:
+                    cases += [
+                        Qwen38ModuleCase(
+                            "qsa_indexer",
+                            "generation",
+                            "target",
+                            tp,
+                            str(kv_dtype),
+                            str(indexer_dtype),
+                            _QWEN38_NONE,
+                            *point,
+                            model_path,
+                        )
+                        for point in indexer_points
+                    ]
         for component, component_shards in (("ple", shards), ("ple_gather", [1])):
             for phase in ("context", "generation"):
                 points = (

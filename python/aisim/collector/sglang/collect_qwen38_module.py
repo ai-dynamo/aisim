@@ -42,7 +42,8 @@ Components and measurement boundaries:
     QKV GEMMs, KV preparation, sparse attention and metadata are outside the boundary.
     For this component ``batch_size`` is the query rows, ``prefix`` the short requests'
     length and ``x`` the long request's. Rows carry the indexer geometry, no attention
-    head counts, serving's KV-cache dtype as a label (the kernel reads no KV cache) and
+    head counts, serving's KV-cache dtype and attention TP size as labels (the kernel
+    reads no KV cache and is replicated across attention TP) and
     ``seq_len`` 4 (query rows per request); the kernel source names the CTAs per row
     the kernel ran with (``ctas16``, ``ctas256``).
   * ``ple``: ``Qwen4ExpPLELayer.forward`` on its consume path
@@ -1997,8 +1998,8 @@ def run_qwen38_module(
         max_running_requests = max(b for (b, _p, _x) in runnable)
     elif component == "qsa_indexer":
         # No module build: the kernel runs alone on synthetic inputs (_run_qsa_indexer_point).
-        if tp_size != 1:
-            raise ValueError("QSA indexer rows are TP 1: the indexer is replicated across attention TP")
+        # The indexer is replicated across attention TP (qsa_indexer.py:81-87), so every
+        # rank runs these inputs; tp_size labels the row with the rank it times.
         context = int(config["max_position_embeddings"])
         if any(long > context for (_rows, _short, long) in shapes):
             raise ValueError(f"QSA indexer points need L_long <= the model's context length {context}")
