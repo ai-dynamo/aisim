@@ -2372,6 +2372,43 @@ def test_huggingface_config_and_quant_metadata_come_from_one_commit(monkeypatch,
     assert resolved.payload["hf_quant_config"]["quantization"]["quant_algo"] == "FP8"
 
 
+def test_a_rejected_huggingface_commit_is_not_pinned(monkeypatch, tmp_path):
+    """A commit whose sidecar contradicts its inline quantization is rejected without being pinned, so a retry
+    after main moves to a corrected commit reads that commit."""
+    from aisim.sdk import hf_model_files
+
+    repo, sha_a, sha_b = "new-org/New-MoE-Model", "a" * 40, "b" * 40
+    quant = {"quantization": {"quant_algo": "FP8"}}
+    files = {
+        (sha_a, "config.json"): {**_unknown_fp8_moe_config(), "hf_quant_config": {"quantization": {}}},
+        (sha_a, "hf_quant_config.json"): quant,
+        (sha_b, "config.json"): _unknown_fp8_moe_config(),
+        (sha_b, "hf_quant_config.json"): quant,
+    }
+    head = {"main": sha_a}
+
+    class Hub:
+        def resolve_revision(self, _repo, revision):
+            return head[revision]
+
+        def read_file(self, _repo, sha, filename):
+            data = files.get((sha, filename))
+            return None if data is None else json.dumps(data).encode()
+
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path))
+    monkeypatch.delenv("AISIM_DATA_OFFLINE", raising=False)
+    monkeypatch.setattr(hf_model_files, "make_transport", Hub)
+
+    with pytest.raises(ValueError, match="conflicting inline hf_quant_config"):
+        load_model_config(repo)
+    assert hf_model_files.ModelFileCache().pinned(repo, "main") is None
+
+    head["main"] = sha_b
+    resolved = load_model_config(repo)
+    assert resolved.payload["hf_quant_config"] == quant
+    assert hf_model_files.ModelFileCache().pinned(repo, "main") == sha_b
+
+
 def test_unresolvable_model_config_fails_loudly(monkeypatch):
     def missing(*_args, **_kwargs):
         raise HuggingFaceDownloadError("Hugging Face returned HTTP error 404")

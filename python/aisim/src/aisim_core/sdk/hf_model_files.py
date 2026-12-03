@@ -484,16 +484,18 @@ class ModelFiles:
         if self._unrecorded and not self.defer_pin:
             self.commit_pin()
 
-    def commit_pin(self) -> None:
-        """Publish a freshly resolved commit. Stays retryable until the write succeeds."""
+    def commit_pin(self) -> str | None:
+        """Publish a freshly resolved commit and return the revision's pin now in effect (another run's earlier pin
+        wins unless this is a refresh), or ``None`` before any resolution. Stays retryable until the write succeeds."""
         if not self._unrecorded:
-            return
+            return self._sha  # never resolves: there is nothing to publish
         published = self.cache.pin(self.repo, self.revision, self.sha, replace=self.refresh)
         self._unrecorded = False
         if published == self.sha:
             logger.info("Pinned %s@%s to commit %s", self.repo, self.revision, self.sha)
         else:
             logger.info("Kept %s@%s pinned to %s, published by another run", self.repo, self.revision, published)
+        return published
 
     def get(self, filename: str, *, required: bool = True) -> tuple[dict | None, str]:
         check_filename(filename)
@@ -608,6 +610,7 @@ def prefetch_model(
     if revision is None and model in set(bundled):
         return PrefetchEntry(model, "bundled")
     entry = PrefetchEntry(model, "cached")
+    downloaded = False
     try:
         files = ModelFiles(
             model,
@@ -620,42 +623,15 @@ def prefetch_model(
             # no pin to an unusable commit, and the files it did download stay under their commit for a retry.
             defer_pin=True,
         )
-        try:
-            _ = files.sha  # resolve first, so a missing revision is told apart from a missing config.json
-        except HuggingFaceHTTPError as exc:
-            if revision is not None and exc.status == 404:
-                raise HuggingFaceDownloadError(f"revision {revision!r} of {model} was not found: {exc}") from exc
-            if exc.status == 404 and exc.error_code not in _CONFIRMED_MISSING:
-                # Only the Hub's own answer establishes that the repository does not exist; a 404 from an
-                # intermediary leaves nothing cached, which is a failed fetch, not a missing model.
-                raise HuggingFaceDownloadError(f"{model} could not be confirmed present or absent: {exc}") from exc
-            raise
-        try:
-            config, source = files.get("config.json")
-        except HuggingFaceHTTPError as exc:
-            if exc.status == 404 and exc.error_code != "EntryNotFound":
-                # The revision resolved, so the model exists: a 404 the Hub did not confirm (an intermediary) leaves
-                # the config uncached, which is a failed fetch, not a missing model.
-                raise HuggingFaceDownloadError(f"config.json could not be confirmed present or absent: {exc}") from exc
-            raise
-        entry.revision = files.sha
-        entry.files["config.json"] = source
-        for name, required in {"hf_quant_config.json": False, **extra_files(config)}.items():
-            try:
-                entry.files[name] = files.get(name, required=required)[1]
-            except HuggingFaceHTTPError as exc:
-                if exc.status != 404:
-                    # config.json was readable, so the model is reachable: an access error or rate limit on another
-                    # file leaves its cache incomplete, which is a failed fetch, not a skipped model.
-                    raise HuggingFaceDownloadError(f"{name} could not be fetched: {exc}") from exc
-                if required:
-                    entry.files[name] = "absent"
-                    raise HuggingFaceDownloadError(f"Incomplete model config cache: {exc}") from exc
-                # config.json was found, so this 404 lacks the Hub's missing-entry answer (an optional file the
-                # commit lacks is recorded as absent instead): the model is reachable but its cache is incomplete.
-                raise HuggingFaceDownloadError(f"{name} could not be confirmed present or absent: {exc}") from exc
-        check_model(model, files)
-        files.commit_pin()
+        _prefetch_files(model, files, entry, revision, extra_files, check_model)
+        downloaded = files.downloaded
+        if files.commit_pin() != files.sha:
+            # Another run pinned the revision to a different commit first, and offline loads will read that one:
+            # report success only once every planned file of that commit is cached and valid too.
+            entry.files = {}
+            files = ModelFiles(model, files.revision, transport=transport, cache=cache, offline=offline)
+            _prefetch_files(model, files, entry, revision, extra_files, check_model)
+            downloaded = downloaded or files.downloaded
     except ModelFileMissingError as exc:
         entry.status, entry.reason = "missing", str(exc)
     except HuggingFaceHTTPError as exc:
@@ -664,9 +640,55 @@ def prefetch_model(
     except Exception as exc:  # one model never stops the rest
         entry.status, entry.reason = "failed", f"{type(exc).__name__}: {exc}"
     else:
-        if files.downloaded:
+        if downloaded:
             entry.status = "fetched"
     return entry
+
+
+def _prefetch_files(
+    model: str,
+    files: ModelFiles,
+    entry: PrefetchEntry,
+    revision: str | None,
+    extra_files: Callable[[dict], dict[str, bool]],
+    check_model: Callable[[str, ModelFiles], None],
+) -> None:
+    """Cache and check every planned file of ``files``' commit, recording each answer in ``entry``."""
+    try:
+        _ = files.sha  # resolve first, so a missing revision is told apart from a missing config.json
+    except HuggingFaceHTTPError as exc:
+        if revision is not None and exc.status == 404:
+            raise HuggingFaceDownloadError(f"revision {revision!r} of {model} was not found: {exc}") from exc
+        if exc.status == 404 and exc.error_code not in _CONFIRMED_MISSING:
+            # Only the Hub's own answer establishes that the repository does not exist; a 404 from an
+            # intermediary leaves nothing cached, which is a failed fetch, not a missing model.
+            raise HuggingFaceDownloadError(f"{model} could not be confirmed present or absent: {exc}") from exc
+        raise
+    try:
+        config, source = files.get("config.json")
+    except HuggingFaceHTTPError as exc:
+        if exc.status == 404 and exc.error_code != "EntryNotFound":
+            # The revision resolved, so the model exists: a 404 the Hub did not confirm (an intermediary) leaves
+            # the config uncached, which is a failed fetch, not a missing model.
+            raise HuggingFaceDownloadError(f"config.json could not be confirmed present or absent: {exc}") from exc
+        raise
+    entry.revision = files.sha
+    entry.files["config.json"] = source
+    for name, required in {"hf_quant_config.json": False, **extra_files(config)}.items():
+        try:
+            entry.files[name] = files.get(name, required=required)[1]
+        except HuggingFaceHTTPError as exc:
+            if exc.status != 404:
+                # config.json was readable, so the model is reachable: an access error or rate limit on another
+                # file leaves its cache incomplete, which is a failed fetch, not a skipped model.
+                raise HuggingFaceDownloadError(f"{name} could not be fetched: {exc}") from exc
+            if required:
+                entry.files[name] = "absent"
+                raise HuggingFaceDownloadError(f"Incomplete model config cache: {exc}") from exc
+            # config.json was found, so this 404 lacks the Hub's missing-entry answer (an optional file the
+            # commit lacks is recorded as absent instead): the model is reachable but its cache is incomplete.
+            raise HuggingFaceDownloadError(f"{name} could not be confirmed present or absent: {exc}") from exc
+    check_model(model, files)
 
 
 def _skip_reason(status: int, model: str) -> str:

@@ -477,6 +477,99 @@ def test_a_rejected_unpublished_commit_is_resolved_again_on_the_next_load(transp
     assert hf.ModelFileCache().pinned(MODEL, "main") == SHA_B
 
 
+def test_a_commit_whose_processor_attachment_fails_is_resolved_again(transport, monkeypatch, tmp_path):
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path))
+    transport.files[(MODEL, SHA_A, "config.json")] = blob({**QWEN_VL, "preprocessor_config": []})
+    with pytest.raises(ValueError, match="preprocessor_config must be an object"):
+        utils.get_model_config_from_model_path(MODEL)
+    # main moves to a corrected commit; no cache is cleared.
+    transport.refs[(MODEL, "main")] = SHA_B
+    transport.files[(MODEL, SHA_B, "config.json")] = blob(QWEN_VL)
+    assert utils.get_model_config_from_model_path(MODEL)["architecture"] == QWEN_VL["architectures"][0]
+    assert hf.ModelFileCache().pinned(MODEL, "main") == SHA_B
+
+
+@pytest.mark.parametrize("include_processor", [True, False], ids=["full load", "text-only load"])
+def test_a_commit_whose_quantization_assembly_fails_is_resolved_again(
+    transport, monkeypatch, tmp_path, include_processor
+):
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path))
+    transport.files[(MODEL, SHA_A, "config.json")] = blob(QWEN_VL)
+    transport.files[(MODEL, SHA_A, "hf_quant_config.json")] = blob(
+        {"quantization": {"quant_algo": "FP8", "exclude_modules": ["visual*"]}}  # no producer.name=modelopt
+    )
+    with pytest.raises(ValueError, match="producer.name=modelopt"):
+        utils._load_model_config_documents(MODEL, include_processor=include_processor)
+    transport.refs[(MODEL, "main")] = SHA_B
+    transport.files[(MODEL, SHA_B, "config.json")] = blob(QWEN_VL)
+    config, _ = utils._load_model_config_documents(MODEL, include_processor=include_processor)
+    assert "quantization_config" not in config
+    assert ("read", MODEL, SHA_B, "hf_quant_config.json") in transport.calls
+
+
+def test_naive_sizing_does_not_depend_on_kimi_or_qwen_vl_processor_files(transport, monkeypatch, tmp_path):
+    from aisim.generator.naive import _estimate_model_weight_bytes
+
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path))
+    transport.files[(MODEL, SHA_A, "config.json")] = blob(QWEN_VL)
+    transport.errors[(MODEL, "preprocessor_config.json")] = hf.HuggingFaceHTTPError("HTTP 503", 503)
+    sized = _estimate_model_weight_bytes(MODEL)
+    assert "preprocessor_config.json" not in transport.reads
+
+    utils._load_model_config_from_model_path.cache_clear()
+    transport.errors.clear()
+    transport.files[(MODEL, SHA_A, "preprocessor_config.json")] = blob({"min_pixels": 3136, "max_pixels": 12845056})
+    assert utils.get_model_config_from_model_path(MODEL)["architecture"] == QWEN_VL["architectures"][0]
+    utils._load_model_config_from_model_path.cache_clear()
+    assert sized > 0 and _estimate_model_weight_bytes(MODEL) == sized  # the processor never changes the size
+
+
+@pytest.mark.parametrize(("quantization", "accepted"), [([], False), (None, True)], ids=["malformed", "absent"])
+def test_an_explicit_revision_checks_the_quantization_sidecar(transport, monkeypatch, tmp_path, quantization, accepted):
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path))
+    transport.files[(MODEL, SHA_B, "config.json")] = blob(CONFIG)
+    if quantization is not None:
+        transport.files[(MODEL, SHA_B, "hf_quant_config.json")] = blob({"quantization": quantization})
+    if accepted:
+        assert utils.get_model_config_from_model_path(MODEL, model_revision=SHA_B)["architecture"] == "LlamaForCausalLM"
+    else:
+        with pytest.raises(ValueError, match="'quantization' must be an object"):
+            utils.get_model_config_from_model_path(MODEL, model_revision=SHA_B)
+
+
+def test_offline_resolves_a_prefetched_alias_from_its_pin_without_a_request(transport, monkeypatch, tmp_path):
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path))
+    transport.refs[(MODEL, "release/v1")] = SHA_B
+    transport.files[(MODEL, SHA_B, "config.json")] = blob(CONFIG)
+    options = {"extra_files": utils.model_files_to_cache, "check_model": utils.validate_model_files}
+    assert hf.prefetch_model(MODEL, revision="release/v1", **options).status == "fetched"
+    transport.calls.clear()
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    monkeypatch.setattr(utils.urllib.request, "urlopen", lambda *_a, **_k: pytest.fail("offline opened a connection"))
+    parsed = utils.get_model_config_from_model_path(MODEL, model_revision="release/v1")
+    assert parsed["architecture"] == "LlamaForCausalLM" and transport.calls == []
+    with pytest.raises(hf.ModelFileMissingError, match="--revision release/v2"):
+        utils.get_model_config_from_model_path(MODEL, model_revision="release/v2")
+
+
+@pytest.mark.parametrize(("max_patches", "status"), [(16, "fetched"), (0, "failed")])
+def test_an_explicit_revision_prefetch_caches_the_llama4_processor_file_beside_inline_metadata(
+    transport, monkeypatch, tmp_path, max_patches, status
+):
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path))
+    transport.files[(MODEL, SHA_B, "config.json")] = blob({**LLAMA4, "image_processor_config": PROCESSOR})
+    transport.files[(MODEL, SHA_B, "preprocessor_config.json")] = blob({**PROCESSOR, "max_patches": max_patches})
+    options = {"extra_files": utils.model_files_to_cache, "check_model": utils.validate_model_files}
+    entry = hf.prefetch_model(MODEL, revision=SHA_B, **options)
+    assert entry.status == status  # the separate file a pinned-revision load reads is checked too
+    if status == "fetched":
+        assert entry.files["preprocessor_config.json"] == "fetched"
+        transport.calls.clear()
+        monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+        utils.get_model_config_from_model_path(MODEL, model_revision=SHA_B)  # reads the separate file, from the cache
+        assert transport.calls == []
+
+
 def test_config_only_loads_never_request_kimi_or_qwen_vl_processor_files(transport, monkeypatch, tmp_path):
     monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path))
     transport.files[(MODEL, SHA_A, "config.json")] = blob(QWEN_VL)
@@ -880,6 +973,29 @@ def test_a_refresh_keeps_the_pin_when_the_quantization_sidecar_is_malformed(cach
     )
     entry = hf.prefetch_model(MODEL, transport=moved, refresh=True, **options)
     assert (entry.status, cache.pinned(MODEL, "main")) == (("fetched", SHA_B) if accepted else ("failed", SHA_A))
+
+
+@pytest.mark.parametrize(("other_config", "status"), [(CONFIG, "fetched"), ({"hidden_size": 1}, "failed")])
+def test_prefetch_reports_the_commit_another_runs_pin_kept(cache, other_config, status):
+    """A one-file load pinned A while this prefetch validated B: offline loads read A, so A is completed and
+    checked before the prefetch reports success."""
+    fake = FakeTransport(
+        files={(MODEL, SHA_A, "config.json"): blob(other_config), (MODEL, SHA_B, "config.json"): blob(CONFIG)},
+        refs={(MODEL, "main"): SHA_B},
+    )
+    cache.write(MODEL, SHA_A, "config.json", blob(other_config))
+
+    def check_then_lose_the_race(model, files):
+        utils.validate_model_files(model, files)
+        if files.sha == SHA_B:
+            cache.pin(MODEL, "main", SHA_A)  # the competing run publishes first
+
+    options = {"extra_files": utils.model_files_to_cache, "check_model": check_then_lose_the_race, "cache": cache}
+    entry = hf.prefetch_model(MODEL, transport=fake, **options)
+    assert (entry.status, cache.pinned(MODEL, "main")) == (status, SHA_A)
+    if status == "fetched":
+        assert entry.revision == SHA_A and entry.files == {"config.json": "cached", "hf_quant_config.json": "absent"}
+        assert cache.read(MODEL, SHA_A, "hf_quant_config.json")[0] == "absent"
 
 
 def test_prefetch_never_raises_for_one_model(cache):

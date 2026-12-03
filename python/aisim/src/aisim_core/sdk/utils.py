@@ -46,6 +46,7 @@ from aisim_core.sdk.hf_model_files import (
     HuggingFaceDownloadError,
     ModelFiles,
     load_model_json,
+    offline_requested,
 )
 from aisim_core.sdk.hf_model_files import hf_auth_headers as _get_hf_auth_headers
 
@@ -447,6 +448,9 @@ def _resolve_hf_revision(model: str, revision: str) -> str:
 def _revision_for_resolved_source(model: str, revision: str) -> str:
     if re.fullmatch(r"[0-9a-fA-F]{40}", revision) or Path(model).is_absolute():
         return revision
+    if offline_requested():
+        # The commit a prefetch of this alias recorded; without one, the typed missing-data error and no request.
+        return ModelFiles(model, revision).sha
     url = f"https://huggingface.co/api/models/{model}/revision/{quote(revision, safe='')}"
     try:
         request = urllib.request.Request(url, headers=_get_hf_auth_headers())
@@ -2619,6 +2623,7 @@ def _read_model_config_sources(
         if not isinstance(config, dict):
             raise ValueError("checkpoint config.json must be an object")
         sidecar = _download_hf_json(model_path, "hf_quant_config.json", raise_on_404=False, revision=model_revision)
+        _check_quant_sidecar(sidecar)
         return copy.deepcopy(config), sidecar, None
     if model_path in DefaultHFModels:
         return _load_pre_downloaded_hf_config(model_path), _load_pre_downloaded_hf_quant_config(model_path), None
@@ -2674,9 +2679,13 @@ def _load_resolved_model_documents(
     if key in _MODEL_CONFIG_DOCUMENTS:
         return _MODEL_CONFIG_DOCUMENTS[key]
     config, sidecar, files = _model_config_sources(model_path, model_revision)
-    normalized, checkpoint = _assemble_model_config(
-        model_path, config, sidecar, files, include_processor, model_revision=model_revision
-    )
+    try:
+        normalized, checkpoint = _assemble_model_config(
+            model_path, config, sidecar, files, include_processor, model_revision=model_revision
+        )
+    except Exception:
+        _forget_unpublished(model_path, model_revision, files)
+        raise
     # Publish a freshly resolved commit only once every file a run reads is cached and usable, so a commit with
     # missing or unusable metadata is never pinned for later runs. This load has read all of them unless the model
     # also reads processor files it did not attach (Kimi and Qwen3-VL, attached by the parse, which then pins). The
@@ -2687,7 +2696,7 @@ def _load_resolved_model_documents(
         elif include_processor and files.pin_pending:
             # A rejected, unpublished commit is not reused: the next load resolves the revision again, so it finds
             # a corrected commit once the repository has one.
-            _forget_model_config(model_path, model_revision)
+            _forget_unpublished(model_path, model_revision, files)
             return normalized, checkpoint
     _MODEL_CONFIG_DOCUMENTS[key] = (normalized, checkpoint)
     return normalized, checkpoint
@@ -2702,8 +2711,11 @@ def _loaded_every_file(raw_config: dict, include_processor: bool) -> bool:
     return include_processor and architecture == "Llama4ForConditionalGeneration"
 
 
-def _forget_model_config(model_path: str, model_revision: str | None) -> None:
-    """Drop a checkpoint's cached sources and documents, so its revision is resolved again."""
+def _forget_unpublished(model_path: str, model_revision: str | None, files: ModelFiles | None) -> None:
+    """After a rejected load, drop the checkpoint's cached sources and documents when its commit is unpublished,
+    so the next load resolves the revision again and finds a corrected commit once the repository has one."""
+    if files is None or not files.pin_pending:
+        return
     _MODEL_CONFIG_SOURCES.pop((model_path, model_revision), None)
     for include_processor in (True, False):
         _MODEL_CONFIG_DOCUMENTS.pop((model_path, model_revision, include_processor), None)
@@ -2751,8 +2763,10 @@ def model_files_to_cache(raw_config: dict) -> dict[str, bool]:
         _normalize_llama4_image_processor(
             raw_config["image_processor_config"], (raw_config.get("vision_config") or {}).get("image_size")
         )
-    if architecture == "Llama4ForConditionalGeneration" and "image_processor_config" not in raw_config:
-        files["preprocessor_config.json"] = True
+    if architecture == "Llama4ForConditionalGeneration":
+        # A load at an explicit model_revision reads preprocessor_config.json ahead of inline metadata, so an
+        # offline run at that commit needs the file, or its recorded absence, even when the config inlines it.
+        files["preprocessor_config.json"] = "image_processor_config" not in raw_config
     elif architecture in _KIMI_PROCESSOR_ARCHITECTURES:
         files.update({"preprocessor_config.json": False, "video_preprocessor_config.json": False})
     elif architecture in _QWEN_VL_PROCESSOR_ARCHITECTURES:
@@ -2784,10 +2798,19 @@ def validate_model_files(model_path: str, files: ModelFiles) -> None:
     config = files.get("config.json")[0]
     sidecar = files.get("hf_quant_config.json", required=False)[0]
     _check_quant_sidecar(sidecar)
-    normalized, _ = _assemble_model_config(model_path, config, sidecar, files, include_processor=True)
-    normalized = _attach_processor_config(normalized, model_path, files=files)
-    if (problem := _metadata_problem(normalized)) is not None:
-        raise problem
+    # Inline Llama 4 processor metadata wins at the branch pin, while a load at an explicit model_revision reads the
+    # separate preprocessor_config.json first: check what both kinds of load assemble.
+    revisions = [None]
+    architecture = (config.get("architectures") or [None])[0]
+    if architecture == "Llama4ForConditionalGeneration" and "image_processor_config" in config:
+        revisions.append(files.sha)
+    for model_revision in revisions:
+        normalized, _ = _assemble_model_config(
+            model_path, config, sidecar, files, include_processor=True, model_revision=model_revision
+        )
+        normalized = _attach_processor_config(normalized, model_path, files=files)
+        if (problem := _metadata_problem(normalized)) is not None:
+            raise problem
 
 
 def _processor_file_plan(raw_config: dict) -> tuple[str, ...]:
@@ -2894,13 +2917,12 @@ def _get_model_config_from_resolved_path(model_path: str, *, model_revision: str
     """
     raw_config = _load_resolved_model_config(model_path, model_revision=model_revision)
     files = _model_config_sources(model_path, model_revision)[2]  # the same commit-scoped session, from its cache
-    raw_config = _attach_processor_config(raw_config, model_path, model_revision=model_revision, files=files)
     try:
+        raw_config = _attach_processor_config(raw_config, model_path, model_revision=model_revision, files=files)
         parsed = _parse_hf_config_json(raw_config)
     except Exception:
-        if files is not None and files.pin_pending:
-            # Never pin or reuse a commit the parser rejects: the next load resolves the revision again.
-            _forget_model_config(model_path, model_revision)
+        # Never pin or reuse a commit whose processor metadata or parse is rejected.
+        _forget_unpublished(model_path, model_revision, files)
         raise
     if files is not None:
         files.commit_pin()  # every file this model reads is cached and parsed

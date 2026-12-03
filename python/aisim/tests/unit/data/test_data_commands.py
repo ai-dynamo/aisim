@@ -188,9 +188,12 @@ class FakeModelHub:
     def __init__(self):
         self.calls: list[tuple] = []
         self.denied = {GATED: 403, LIMITED: 429}
+        self.unresolved: dict[str, str | None] = {}  # repo -> the Hub error code of a 404 on its revision lookup
 
     def resolve_revision(self, repo, revision):
         self.calls.append(("resolve", repo, revision))
+        if repo in self.unresolved:
+            raise hf_model_files.HuggingFaceHTTPError(f"HTTP 404 for {repo}", 404, self.unresolved[repo])
         return MODEL_SHA
 
     def read_file(self, repo, sha, filename):
@@ -973,6 +976,17 @@ def test_fetch_model_config_defaults_to_the_manifest_and_fails_only_for_unreacha
     run.hub.denied.pop(LIMITED)  # the rate limit passed
     status, out, _ = run("data", "fetch", "--category", "model-config")
     assert status == 0 and json.loads(out)["counts"] == {"cached": 2, "fetched": 1, "skipped": 1, "bundled": 1}
+
+
+@pytest.mark.parametrize(
+    ("error_code", "status", "exit_code"), [("RepoNotFound", "skipped", 0), (None, "failed", 1)], ids=["hub", "proxy"]
+)
+def test_fetch_model_config_skips_only_a_404_the_hub_confirms(run, error_code, status, exit_code):
+    run.hub.unresolved[ALPHA] = error_code
+    code, out, _ = run("fetch", "--category", "model-config", "--model", ALPHA)
+    entry = json.loads(out)["models"][0]
+    assert (code, entry["status"]) == (exit_code, status)
+    assert not (run.cache / "model-configs" / "acme" / "Alpha" / "refs").exists()
 
 
 def test_fetch_model_config_selects_models_and_a_revision(run):

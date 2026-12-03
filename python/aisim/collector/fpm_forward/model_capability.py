@@ -260,8 +260,9 @@ def _load_file_config(path: Path, *, source_kind: str, cached: bool = False) -> 
 def _download_model_config(model_path: str) -> ResolvedModelConfig:
     try:
         # One session reads both files from one commit, even if a concurrent `aisim data fetch --refresh` moves the
-        # cached pin between the reads; otherwise the geometry and the quantization metadata could disagree.
-        files = ModelFiles(model_path)
+        # cached pin between the reads; otherwise the geometry and the quantization metadata could disagree. A
+        # freshly resolved commit is pinned only once both files are accepted, so a rejected one is resolved again.
+        files = ModelFiles(model_path, defer_pin=True)
         payload = _download_hf_json(model_path, "config.json", raise_on_404=True, files=files)
         quant_config = _download_hf_json(model_path, "hf_quant_config.json", raise_on_404=False, files=files)
     except HuggingFaceDownloadError as error:
@@ -279,11 +280,13 @@ def _download_model_config(model_path: str) -> ResolvedModelConfig:
         if not isinstance(quant_config, dict):
             raise TypeError(f"Hugging Face hf_quant_config.json must be a mapping for model {model_path!r}")
         payload = _attach_modelopt_sidecar(payload, quant_config)
-    return ResolvedModelConfig(
+    resolved = ResolvedModelConfig(
         payload,
         source_kind="huggingface",
         source_reference=model_path,
     )
+    files.commit_pin()
+    return resolved
 
 
 def load_model_config(model_path: str, *, explicit_config_path: str | None = None) -> ResolvedModelConfig:
