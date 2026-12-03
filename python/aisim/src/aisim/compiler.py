@@ -1214,17 +1214,26 @@ def _worker_engine_args(
         # that says something else would be ignored, so it is an error. Compare
         # the requested identity: dataset selection may resolve a version alias.
         check_entry_identity(engine.ais_perf_model, role, timing_config)
+
         # A pin that yields (a saved `aisim init` source under named roots or an FPM mode) keeps the request roots,
         # so a literal `default` stays visible and native construction resolves unset roots to the default data. A
         # state snapshot restores its own inputs, so a snapshot's saved spelling never meets a selected dataset.
-        ensured = _ensure_dataset(canonical, None) if dataset_pinned else None
-        if ensured is not None:
-            timing_config = omit_inactive_moe_controls(ensured.config)
-        if timing.fpm_parquet_path is not None:
-            interpolation = timing_config["estimator_config"].setdefault("fpm_interpolation", {})
-            if interpolation.get("fpm_parquet_path", timing.fpm_parquet_path) != timing.fpm_parquet_path:
-                raise ValueError("conflicting fpm_parquet_path and estimator_config.fpm_interpolation.fpm_parquet_path")
-            interpolation["fpm_parquet_path"] = timing.fpm_parquet_path
+        def with_fpm_parquet_path(config: dict) -> dict:
+            if timing.fpm_parquet_path is not None:
+                interpolation = config["estimator_config"].setdefault("fpm_interpolation", {})
+                if interpolation.get("fpm_parquet_path", timing.fpm_parquet_path) != timing.fpm_parquet_path:
+                    raise ValueError(
+                        "conflicting fpm_parquet_path and estimator_config.fpm_interpolation.fpm_parquet_path"
+                    )
+                interpolation["fpm_parquet_path"] = timing.fpm_parquet_path
+            return config
+
+        timing_config = with_fpm_parquet_path(timing_config)
+        if dataset_pinned:
+            # Selection sees the user's library path, which staging keeps instead of supplying its own.
+            ensured = _ensure_dataset(with_fpm_parquet_path(canonical.to_dict(resolve_systems_paths=False)), None)
+            if ensured is not None:
+                timing_config = omit_inactive_moe_controls(ensured.config)
         for key in (
             "gpu_memory_utilization",
             "mem_fraction_static",

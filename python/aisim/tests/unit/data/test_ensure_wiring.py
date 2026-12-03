@@ -600,3 +600,60 @@ def test_a_pinned_compilation_checks_the_requested_identity(
     assert timing["backend_version"] == "1.0"
     materialized = Path(os.environ["AISIM_DATA_CACHE"]) / "materialized"
     assert timing["systems_paths"] and all(Path(root).is_relative_to(materialized) for root in timing["systems_paths"])
+
+
+def test_a_state_cache_role_replays_the_pinned_dataset(replay_dataset, monkeypatch):
+    """An explicit state cache skips capacity materialization, so native replay builds from the compiled roots."""
+    from aisim.compiler import prediction_to_replay_spec
+    from aisim.config.cli import CorePredictionConfig
+    from aisim.runner import EngineReplayRunnerFactory
+
+    published, systems, config = replay_dataset
+    monkeypatch.setenv("AISIM_DATA_LOCAL", str(published))
+
+    def no_default(*args, **kwargs):
+        pytest.fail("the pinned dataset must be selected before composing the release default dataset")
+
+    def no_materialization(*args, **kwargs):
+        pytest.fail("a role with an explicit state cache must not reach capacity materialization")
+
+    monkeypatch.setattr(default_systems, "_compose", no_default)
+    monkeypatch.setattr("aisim.runner.materialize_aic_num_gpu_blocks", no_materialization)
+    shutil.rmtree(systems / "data")  # replay must read the published tables
+    prediction = CorePredictionConfig.model_validate(
+        {
+            "engine": {
+                "model": config.model,
+                "hardware": "h200_sxm",
+                "backend": "vllm",
+                "backend_version": "1.0",
+                "context_length": 128,
+                "enable_shared_layer": False,
+                "workers": {
+                    "aggregated": {
+                        "kv_cache": {
+                            "block_size": 64,
+                            "bytes_per_token": 16,
+                            "capacity": {"type": "fixed", "bytes": 64 * 16 * 16},
+                            "state_cache": {"bytes_per_request": 1500},
+                        },
+                        "scheduler": {"max_batched_tokens": 4},
+                    }
+                },
+            },
+            "traffic": {
+                "source": {"type": "synthetic", "input_tokens": 4, "output_tokens": 1},
+                "load": {"type": "concurrency", "concurrency": 1},
+                "stop": {"requests": 1},
+            },
+        }
+    )
+    replay = prediction_to_replay_spec(prediction)
+    roots = replay.backend_deployment.agg_engine_args["timing_model"]["config"]["systems_paths"]
+    materialized = Path(os.environ["AISIM_DATA_CACHE"]) / "materialized"
+    assert roots and all(Path(root).is_relative_to(materialized) for root in roots)
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        assert runner.run(replay).metrics["completed_requests"] == 1
+    finally:
+        runner.close()

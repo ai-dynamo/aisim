@@ -215,3 +215,38 @@ def test_compiled_timing_carries_the_pinned_dataset_roots(monkeypatch, tmp_path,
     else:
         # Without a pin the roots are expanded to directories as before; consumers such as Dynamo replay read them.
         assert compiled and all(os.path.isabs(path) and os.path.isdir(path) for path in compiled)
+
+
+def test_a_pinned_fpm_dataset_keeps_the_explicit_library_path(monkeypatch, tmp_path):
+    import aisim_core.data.ensure as ensure
+
+    library = tmp_path / "user.parquet"
+    library.write_bytes(b"")
+    seen = []
+
+    def ensure_data(config, pin):
+        # Like FPM staging: supply the staged library only when the configuration names none.
+        seen.append(config["estimator_config"].get("fpm_interpolation", {}).get("fpm_parquet_path"))
+        staged = {**config, "estimator_config": {**config["estimator_config"]}}
+        interpolation = dict(staged["estimator_config"].get("fpm_interpolation") or {})
+        interpolation.setdefault("fpm_parquet_path", str(tmp_path / "staged.parquet"))
+        staged["estimator_config"]["fpm_interpolation"] = interpolation
+        staged["systems_paths"] = [str(tmp_path)]
+        return ensure.EnsuredData(config=staged)
+
+    pin = ensure.DataPin(local_root=tmp_path, categories=("fpm",))
+    monkeypatch.setattr(ensure, "pin_from_environment", lambda: pin)
+    monkeypatch.setattr(ensure, "ensure_data", ensure_data)
+    engine = EnginePredictionConfig(
+        model="Qwen/Qwen3-32B",
+        hardware="h200_sxm",
+        backend="trtllm",
+        workers={"aggregated": {"timing": {"estimation_mode": "fpm_interpolation", "fpm_parquet_path": str(library)}}},
+    )
+
+    payload = _worker_engine_args(engine, engine.workers.aggregated, "agg", transfer_bytes_per_token=None)
+    compiled = payload["timing_model"]["config"]
+
+    assert seen == [str(library)]  # selection sees the user's library
+    assert compiled["estimator_config"]["fpm_interpolation"]["fpm_parquet_path"] == str(library)
+    assert compiled["systems_paths"] == [str(tmp_path)]
