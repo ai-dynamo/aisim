@@ -114,6 +114,9 @@ def test_full_attention_spelling_matches_attn():
         ({"gdp_num_groups": 1}, "gdp_num_groups equal to gdp_num_heads"),
         ({"gdp_head_dim": 0}, "gdp_head_dim must be a positive integer"),
         ({"index_head_dim": 64}, "128-dim indexer"),
+        ({"index_head_dim": 0}, "128-dim indexer"),
+        ({"index_topk": 0}, "index_topk must be a positive integer or null"),
+        ({"index_topk": False}, "index_topk must be a positive integer or null"),
         ({"tie_word_embeddings": None}, "must declare tie_word_embeddings"),
         ({"wide_residual_learned_retention": None}, "must declare wide_residual_learned_retention"),
         ({"moe_use_norm_before_up_proj": None}, "must declare moe_use_norm_before_up_proj"),
@@ -125,10 +128,9 @@ def test_invalid_config_is_refused(change, message):
         NemotronShortcutConfig.from_text_config({**_text_config(), **change})
 
 
-@pytest.mark.parametrize("value", [0, None, ""])
-def test_unset_index_head_dim_uses_the_vllm_indexer_width(value):
+def test_unset_index_head_dim_uses_the_vllm_indexer_width():
     # vLLM serves only a 128-dim indexer; an unset width takes it.
-    assert NemotronShortcutConfig.from_text_config({**_text_config(), "index_head_dim": value}).index_head_dim == 128
+    assert NemotronShortcutConfig.from_text_config({**_text_config(), "index_head_dim": None}).index_head_dim == 128
 
 
 def test_missing_layer_types_without_layer_count_is_refused():
@@ -256,18 +258,19 @@ def test_capacity_from_a_memory_budget_is_refused(model_path):
     assert CAPACITY_REFUSAL in str(error.value)
 
 
-@pytest.mark.parametrize("gdp_kind", ["linear_attention", "shortcut_moe_gdp"])
-def test_config_only_capacity_counts_either_gdp_kind_as_recurrent(tmp_path, monkeypatch, gdp_kind):
-    # When the model cannot be built, the config-only fallback must still see per-request GDP state.
+@pytest.mark.parametrize("layer_types", [["linear_attention", "attn"], ["shortcut_moe_gdp", "attn"], ["attn", "mlp"]])
+def test_config_only_capacity_is_refused_for_any_layout(tmp_path, monkeypatch, layer_types):
+    # When the model cannot be built, the config-only fallback refuses too: it sizes neither the GDP state
+    # nor the sparse-attention indexer keys, including for a layout with no GDP layer.
     raw = _raw_config()
-    raw["text_config"]["layer_types"] = [gdp_kind, "attn", "mlp"]
+    raw["text_config"]["layer_types"] = layer_types
     (tmp_path / "config.json").write_text(json.dumps(raw))
 
     def unavailable(*args, **kwargs):
         raise RuntimeError("native model build unavailable")
 
     monkeypatch.setattr(KVCacheEstimator, "from_request", unavailable)
-    with pytest.raises(ValueError, match="recurrent layers requires runtime state reservations"):
+    with pytest.raises(ValueError, match="naive KV-cache estimation does not support Nemotron shortcut"):
         estimate_kv_cache(
             str(tmp_path),
             "h200_sxm",

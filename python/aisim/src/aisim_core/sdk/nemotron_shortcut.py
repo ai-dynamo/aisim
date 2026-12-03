@@ -107,8 +107,13 @@ class NemotronShortcutConfig:
         for name, flag in flags.items():
             if not isinstance(flag, bool):
                 raise ValueError(f"Nemotron shortcut text_config must declare {name} as true or false")
-        sparse_attention = config.get("index_topk") is not None
-        index_head_dim = config.get("index_head_dim") or INDEXER_HEAD_DIM
+        index_topk = config.get("index_topk")
+        if index_topk is not None and (type(index_topk) is not int or index_topk < 1):
+            raise ValueError(f"Nemotron shortcut index_topk must be a positive integer or null, got {index_topk!r}")
+        sparse_attention = index_topk is not None
+        index_head_dim = config.get("index_head_dim")
+        if index_head_dim is None:
+            index_head_dim = INDEXER_HEAD_DIM
         if sparse_attention and index_head_dim != INDEXER_HEAD_DIM:
             raise ValueError(f"vLLM builds a {INDEXER_HEAD_DIM}-dim indexer; got index_head_dim {index_head_dim}")
         return cls(
