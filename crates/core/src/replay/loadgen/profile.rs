@@ -133,6 +133,9 @@ pub(super) struct AgenticProfileState {
     pub global_idle_since_ms: Option<f64>,
     /// The request whose completion turned the system idle, when it did (not at profile activation).
     pub global_idle_cause_node: Option<usize>,
+    /// Times the global or tree timer shift walked every node of the active plays (tests only).
+    #[cfg(test)]
+    pub full_timer_scans: usize,
     pub idle_scan: Option<AgenticIdleScan>,
     pub issued_requests: usize,
     pub successful_responses: usize,

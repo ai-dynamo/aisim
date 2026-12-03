@@ -1012,6 +1012,8 @@ impl WorkloadDriver {
             tree_idle_since_ms: vec![None; play_count],
             global_idle_since_ms: None,
             global_idle_cause_node: None,
+            #[cfg(test)]
+            full_timer_scans: 0,
             idle_scan: None,
             issued_requests: 0,
             successful_responses: 0,
@@ -1413,6 +1415,38 @@ impl WorkloadDriver {
                 .collect::<FxHashSet<usize>>()
         })
         .unwrap_or_default();
+        // Most idle transitions leave a timer inside the cap, and the shift then moves nothing. The
+        // ready heap orders the timers, so its earliest live entry that counts decides that without
+        // walking every node of the active plays (the walk below costs the play's size per
+        // transition). Entries the walk would skip are dropped, as `pop_ready` drops them, and an
+        // exempt retained turn is set aside and put back, so the heap and the result are unchanged.
+        if only_play.is_none() {
+            let mut held = Vec::new();
+            let mut inside = false;
+            while let Some(ready) = self.ready_sessions.peek().copied() {
+                let session = &self.sessions[ready.session_index];
+                if session.in_flight.is_some()
+                    || session.next_turn_index != ready.turn_index
+                    || session.next_ready_at_ms != Some(ready.ready_at_ms)
+                {
+                    self.ready_sessions.pop();
+                } else if ready.ready_at_ms <= now_ms
+                    && barrier_retained.contains(&ready.session_index)
+                {
+                    held.extend(self.ready_sessions.pop());
+                } else {
+                    inside = ready.ready_at_ms <= deadline_ms
+                        && profile
+                            .active_plays
+                            .contains(&state.node_to_play[ready.session_index]);
+                    break;
+                }
+            }
+            self.ready_sessions.extend(held);
+            if inside {
+                return false;
+            }
+        }
         let pending = profile
             .active_plays
             .iter()
@@ -1430,6 +1464,10 @@ impl WorkloadDriver {
                     .then_some((index, state.ready_after_ms[index])),
             })
             .collect::<Vec<_>>();
+        #[cfg(test)]
+        {
+            self.agentic_profile.as_mut().unwrap().full_timer_scans += 1;
+        }
         let Some(first) = pending.iter().map(|(_, at)| *at).min_by(f64::total_cmp) else {
             return false;
         };
@@ -6706,11 +6744,20 @@ mod tests {
         hold: super::super::AgenticMooncakeRow,
         extra: Vec<super::super::AgenticMooncakeRow>,
     ) -> (WorkloadDriver, FxHashMap<String, Uuid>) {
+        idle_commit_driver_with_delay(hold, extra, 1_000_000.0)
+    }
+
+    // The same fixture with "b-next" waiting `b_delay_ms` after "b-root".
+    fn idle_commit_driver_with_delay(
+        hold: super::super::AgenticMooncakeRow,
+        extra: Vec<super::super::AgenticMooncakeRow>,
+        b_delay_ms: f64,
+    ) -> (WorkloadDriver, FxHashMap<String, Uuid>) {
         let mut b_next = profile_row("b-next", "b", 0.0);
         b_next.dependencies = vec![dependency(
             "b-root",
             AgenticDependencyTrigger::Completion,
-            1_000_000.0,
+            b_delay_ms,
             AgenticDependencyRelation::Sequence,
         )];
         let mut rows = vec![
@@ -7074,6 +7121,126 @@ mod tests {
         assert_eq!(woke(&mut driver, 21_000.0), ["c-hold"]);
         driver.advance_agentic_profile(31_000.0).unwrap();
         assert_eq!(woke(&mut driver, 31_000.0), ["b-next"]);
+    }
+
+    fn full_timer_scans(driver: &WorkloadDriver) -> usize {
+        driver.agentic_profile.as_ref().unwrap().full_timer_scans
+    }
+
+    #[test]
+    fn profile_global_idle_check_skips_the_timer_walk_while_a_timer_is_inside_the_cap() {
+        // One lane replays 200 requests one after another with a 1 s delay, far inside the 10 s cap.
+        // Every response empties the in-flight set, so the global check runs 200 times, and none
+        // of them has anything to shift: the earliest timer in the ready heap decides that without
+        // walking the play's 200 nodes.
+        let count = 200;
+        let rows = (0..count)
+            .map(|index| {
+                let mut row = profile_row(&format!("r{index}"), "a", 0.0);
+                if index > 0 {
+                    row.dependencies = vec![dependency(
+                        &format!("r{}", index - 1),
+                        AgenticDependencyTrigger::Completion,
+                        1_000.0,
+                        AgenticDependencyRelation::Sequence,
+                    )];
+                }
+                row
+            })
+            .collect::<Vec<_>>();
+        let mut driver = profile_driver(
+            rows,
+            1,
+            AgenticProfileOptions {
+                duration_seconds: 5_000.0,
+                global_idle_cap_seconds: 10.0,
+                tree_idle_cap_seconds: 10_000.0,
+                ..Default::default()
+            },
+        );
+        let mut now = 0.0;
+        for index in 0..count {
+            driver.advance_agentic_profile(now).unwrap();
+            let turns = driver.pop_ready(now, 1);
+            assert_eq!(
+                turns[0].authored_request_id.as_deref(),
+                Some(format!("r{index}").as_str())
+            );
+            driver
+                .on_causal_terminal(
+                    turns[0].request_uuid,
+                    now + 10.0,
+                    ReplayTerminalStatus::Completed,
+                )
+                .unwrap();
+            // The last response finishes the play, which the lane replaces; the others move nothing.
+            assert_eq!(
+                driver.advance_agentic_profile(now + 10.0).unwrap(),
+                index + 1 == count
+            );
+            now += 1_010.0;
+        }
+        assert_eq!(full_timer_scans(&driver), 0);
+        assert!(
+            driver
+                .agentic_profile_report()
+                .unwrap()
+                .idle_shifts
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn profile_global_idle_check_skips_the_timer_walk_past_a_retained_turn_and_restores_it() {
+        // "a-hold" is barrier-retained and exempt when "a-slow" returns at 20 s, but "b-next" (due
+        // at 25.5 s) is inside the 30 s deadline, so nothing shifts. The heap check looks past the
+        // exempt turn without a walk, and the turn is still released at 20 s.
+        let (mut driver, uuid) = idle_commit_driver_with_delay(
+            barrier_held_turn(AgenticDependencyRelation::Sequence, 2_000.0, "session-a"),
+            Vec::new(),
+            25_000.0,
+        );
+        driver
+            .on_causal_terminal(uuid["b-root"], 500.0, ReplayTerminalStatus::Completed)
+            .unwrap();
+        driver
+            .on_causal_terminal(uuid["a-root"], 1_000.0, ReplayTerminalStatus::Completed)
+            .unwrap();
+        driver
+            .on_causal_terminal(uuid["a-slow"], 20_000.0, ReplayTerminalStatus::Completed)
+            .unwrap();
+        assert!(!driver.advance_agentic_profile(20_000.0).unwrap());
+        assert_eq!(full_timer_scans(&driver), 0);
+        assert_eq!(woke(&mut driver, 20_000.0), ["a-hold"]);
+        assert_eq!(driver.next_ready_time_ms(), Some(25_500.0));
+        assert_eq!(woke(&mut driver, 25_500.0), ["b-next"]);
+    }
+
+    #[test]
+    fn profile_global_idle_check_still_walks_the_timers_when_the_earliest_is_outside_the_cap() {
+        // With "b-next" 1000 s out the earliest counted timer is beyond the deadline, so the walk
+        // runs once and shifts, and a second call at the same instant finds the shifted timer
+        // inside the deadline and skips the walk.
+        let (mut driver, uuid) = idle_commit_driver(
+            barrier_held_turn(AgenticDependencyRelation::Sequence, 2_000.0, "session-a"),
+            Vec::new(),
+        );
+        driver
+            .on_causal_terminal(uuid["b-root"], 500.0, ReplayTerminalStatus::Completed)
+            .unwrap();
+        driver
+            .on_causal_terminal(uuid["a-root"], 1_000.0, ReplayTerminalStatus::Completed)
+            .unwrap();
+        driver
+            .on_causal_terminal(uuid["a-slow"], 20_000.0, ReplayTerminalStatus::Completed)
+            .unwrap();
+        assert!(driver.advance_agentic_profile(20_000.0).unwrap());
+        assert_eq!(full_timer_scans(&driver), 1);
+        assert!(!driver.advance_agentic_profile(20_000.0).unwrap());
+        assert_eq!(full_timer_scans(&driver), 1);
+        assert_eq!(woke(&mut driver, 20_000.0), ["a-hold"]);
+        driver.advance_agentic_profile(30_000.0).unwrap();
+        assert_eq!(woke(&mut driver, 30_000.0), ["b-next"]);
     }
 
     #[test]
