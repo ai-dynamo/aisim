@@ -377,7 +377,9 @@ REGISTRY: list[OpEntry] = [
     # serving's nsys per-layer references is unresolved.
     # benchmarks/evidence/qwen38-qsa-verify-smoke/README.md has the rows, the
     # rules and the results. collector/skips.py leaves the verify cases out.
-    # The QSA indexer kernel alone (component qsa_indexer) has not yet run on a GPU.
+    # The QSA indexer kernel alone (component qsa_indexer) has run on B300 (TP 1,
+    # fp8 KV label) and H200 (TP 2 and 4, bfloat16 KV label); those rows are
+    # published. A B200 TP 1 run's rows failed their serving check and are not.
     OpEntry(
         op="qwen38_module",
         module="collector.sglang.collect_qwen38_module",
