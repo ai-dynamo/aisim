@@ -39,7 +39,10 @@ class NemotronShortcutConfig:
         expert's width.
     wide_residual_num_streams: residual streams (learned read/retention/write
         logits per residual connection).
+    sparse_attention: vLLM builds sparse attention, with its indexer, when the
+        config sets ``index_topk``; full attention without an indexer otherwise.
     index_head_dim: the sparse-attention indexer key width.
+    tie_word_embeddings: vLLM reads it from the text config, which must declare it.
     """
 
     layer_types: tuple[str, ...]
@@ -52,8 +55,9 @@ class NemotronShortcutConfig:
     moe_latent_size: int
     moe_shared_expert_intermediate_size: int
     wide_residual_num_streams: int
+    tie_word_embeddings: bool
+    sparse_attention: bool
     index_head_dim: int = INDEXER_HEAD_DIM
-    tie_word_embeddings: bool = False
 
     @classmethod
     def from_text_config(cls, config: dict) -> NemotronShortcutConfig:
@@ -85,14 +89,20 @@ class NemotronShortcutConfig:
                 raise ValueError(f"Nemotron shortcut {name} must be a positive integer, got {value!r}")
         if values["gdp_num_groups"] != values["gdp_num_heads"]:
             raise ValueError("Nemotron shortcut GDP needs gdp_num_groups equal to gdp_num_heads, as vLLM does")
+        # The checkpoint's own config class supplies any default, and AISim does not load it.
+        tie_word_embeddings = config.get("tie_word_embeddings")
+        if not isinstance(tie_word_embeddings, bool):
+            raise ValueError("Nemotron shortcut text_config must declare tie_word_embeddings as true or false")
+        sparse_attention = config.get("index_topk") is not None
         index_head_dim = config.get("index_head_dim") or INDEXER_HEAD_DIM
-        if index_head_dim != INDEXER_HEAD_DIM:
+        if sparse_attention and index_head_dim != INDEXER_HEAD_DIM:
             raise ValueError(f"vLLM builds a {INDEXER_HEAD_DIM}-dim indexer; got index_head_dim {index_head_dim}")
         return cls(
             layer_types=tuple(layer_types),
             **values,
+            tie_word_embeddings=tie_word_embeddings,
+            sparse_attention=sparse_attention,
             index_head_dim=index_head_dim,
-            tie_word_embeddings=bool(config.get("tie_word_embeddings", False)),
         )
 
     def count(self, kinds: frozenset[str]) -> int:
