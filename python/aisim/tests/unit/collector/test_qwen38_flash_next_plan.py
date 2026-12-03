@@ -418,6 +418,8 @@ def test_qsa_context_points_respect_the_budgets_and_cover_cached_prefixes():
 
 WIDE_DECODE_BATCHES = (192, 256, 384, 512)
 DECODE_KV_LENGTHS = (512, 1024, 1536, 2048, 2052, 2560, 3072, 4096, 8192, 16384, 32768, 65536, 131072, 262144)
+# The wide batches stop at 131072 (qsa_generation_wide_max_kv_length).
+WIDE_KV_LENGTHS = DECODE_KV_LENGTHS[:-1]
 
 
 def test_qsa_decode_points_bracket_the_indexer_budget():
@@ -443,7 +445,7 @@ def _wide(cases):
 @pytest.mark.parametrize(("sm", "batches"), [(100, WIDE_DECODE_BATCHES), (103, WIDE_DECODE_BATCHES), (90, (192, 256))])
 def test_wide_qsa_decode_cases_take_every_context_on_their_one_key_with_no_budget(sm, batches):
     """Past 128 rows the decode rows carry the verify query rows of large batches: every
-    declared context on the declared key (TP 1, FP8 KV, BF16 indexer). Where serving's
+    declared context to 131072 on the declared key (TP 1, FP8 KV, BF16 indexer). Where serving's
     decode graph stops at 256 (SM90 below TP 4) the eager batches are left out."""
     wide = _wide(_module_cases(sm))
     assert {(case.role, case.tp_size, case.kv_cache_dtype, case.indexer_dtype) for case in wide} == {
@@ -451,7 +453,7 @@ def test_wide_qsa_decode_cases_take_every_context_on_their_one_key_with_no_budge
     }
     points = [(case.batch_size, case.prefix, case.x) for case in wide]
     assert len(points) == len(set(points))
-    assert set(points) == {(batch, 0, x) for batch in batches for x in DECODE_KV_LENGTHS}
+    assert set(points) == {(batch, 0, x) for batch in batches for x in WIDE_KV_LENGTHS}
 
 
 @pytest.mark.parametrize(("sm", "eager"), [(89, WIDE_DECODE_BATCHES), (90, (384, 512)), (120, (384, 512))])
@@ -461,18 +463,27 @@ def test_skips_leave_out_the_wide_batches_serving_runs_eagerly(sm, eager):
     op_plan = plan("qwen38_module", "sglang", sm)
     assert not [case for case in _wide(op_plan.cases) if case.batch_size in eager]
     counted = {region.region: region.cases for region in op_plan.removed if "batch_size" in region.region}
-    assert counted == {f"component=qsa,phase=generation,tp_size=1,batch_size={batch}": 14 for batch in eager}
+    assert counted == {f"component=qsa,phase=generation,tp_size=1,batch_size={batch}": 13 for batch in eager}
 
 
-def test_sglang_times_the_wide_decode_points_on_a_build_of_their_own():
+def test_sglang_times_the_wide_decode_points_on_builds_of_their_own():
+    """Each wide batch's short contexts share a build and each point from 32768 on has its
+    own, since collect.py checkpoints per build; the regular decode build keeps its points."""
     rows = [row for row in plan("qwen38_module", "sglang", 103).rows if row[:2] == ["qsa", "generation"]]
     key = ["qsa", "generation", "target", 1, "fp8", "bfloat16", "none", FP8]
-    wide, regular = sorted((row for row in rows if row[:8] == key), key=lambda row: len(row[8]))
-    assert {batch for batch, _p, _x in wide[8]} == set(WIDE_DECODE_BATCHES)
+    (regular,) = [row for row in rows if row[:8] == key and row[8][0][0] not in WIDE_DECODE_BATCHES]
     assert not {batch for batch, _p, _x in regular[8]} & set(WIDE_DECODE_BATCHES)
-    # A case filter on the row's first point selects the wide build alone.
-    assert wide[8][0] == [192, 0, 512] and regular[8][0] != [192, 0, 512]
-    assert len(wide[8]) == 56
+    wide = [row for row in rows if row[:8] == key and row[8][0][0] in WIDE_DECODE_BATCHES]
+    builds = {(row[8][0][0], tuple(x for _b, _p, x in row[8])) for row in wide}
+    short = tuple(x for x in WIDE_KV_LENGTHS if x < 32768)
+    assert builds == {
+        (batch, xs) for batch in WIDE_DECODE_BATCHES for xs in (short, (32768,), (65536,), (131072,))
+    }
+    assert all(len({batch for batch, _p, _x in row[8]}) == 1 for row in wide)
+    # One case filter per wide batch, on the rows' first point, selects the wide builds alone.
+    filters = [f"'bfloat16', 'none', '{FP8}', [[{batch}, 0, " for batch in WIDE_DECODE_BATCHES]
+    selected = [row for row in rows if any(fragment in str(row) for fragment in filters)]
+    assert selected == wide and sum(len(row[8]) for row in selected) == 52
 
 
 def test_wide_decode_batches_may_not_repeat_a_decode_batch():

@@ -68,6 +68,10 @@ common_case_values:
     # values. A point the KV pool cannot hold is refused before allocation and
     # recorded.
     qsa_generation_wide_batch_sizes: [192, 256, 384, 512]
+    # The wide points stop at x 131072: at 262144 a point fills 50-134M cache tokens
+    # through the layer's own prefill before it is timed, and the reader holds the
+    # 131072 value past it.
+    qsa_generation_wide_max_kv_length: 131072
     qsa_generation_wide_tp_sizes: [1]
     qsa_generation_wide_kv_cache_dtypes: [fp8]
     qsa_generation_wide_indexer_dtypes: [bfloat16]

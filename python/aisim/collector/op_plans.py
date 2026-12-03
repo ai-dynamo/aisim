@@ -2290,14 +2290,22 @@ def _qwen38_wide_decode_batches(sweep: dict) -> set[int]:
 
 
 def _qwen38_wide_decode_points(sweep: dict, max_position: int) -> list[tuple[int, int, int]]:
-    """The (batch, 0, x) wide QSA decode points: every wide batch at every decode KV length,
-    with no KV-token budget (the worker refuses what the KV pool cannot hold)."""
+    """The (batch, 0, x) wide QSA decode points: every wide batch at every decode KV length up
+    to the wide cap, with no KV-token budget (the worker refuses what the KV pool cannot hold)."""
+    cap = min(max_position, int(sweep.get("qsa_generation_wide_max_kv_length", max_position)))
     return [
         (batch, 0, int(x))
         for batch in sorted(_qwen38_wide_decode_batches(sweep))
         for x in sweep["qsa_generation_kv_lengths"]
-        if int(x) <= max_position
+        if int(x) <= cap
     ]
+
+
+# A wide QSA decode point from this KV length on fills at least 192 x 32768 (6.3M) cache
+# tokens through the layer's prefill before it is timed, minutes at batch 512, so it takes
+# a module build of its own: collect.py checkpoints per build, and a timeout then loses
+# that one point. Shorter points of one wide batch share a build.
+_QWEN38_WIDE_SOLO_KV_LENGTH = 32768
 
 
 def _qwen38_wide_decode_keys(sweep: dict, shards: list[int]) -> set[tuple[int, str, str]]:
@@ -2433,7 +2441,8 @@ def _sglang_qwen38_rows(cases: list[Qwen38ModuleCase], sm_version: int | None) -
     A verify build sizes its CUDA-graph state by its draft width (q_len tokens per
     request), so a row holds one width. A build sizes its KV pool for its largest point,
     so the wide decode batches (qsa_generation_wide_batch_sizes, no KV-token budget)
-    take a build of their own and leave the regular decode build unchanged. A row keeps
+    take builds of their own and leave the regular decode build unchanged: one per wide
+    batch, and one per wide point from _QWEN38_WIDE_SOLO_KV_LENGTH on. A row keeps
     the module key, then the [batch, prefix, x] points, shortest prefix and fewest
     tokens first, so a fault at a long point leaves the shorter ones measured.
     """
@@ -2445,7 +2454,8 @@ def _sglang_qwen38_rows(cases: list[Qwen38ModuleCase], sm_version: int | None) -
         elif case.phase == "verify":
             split = case.x - case.prefix
         elif (case.component, case.phase) == ("qsa", "generation") and case.batch_size in wide:
-            split = "wide"
+            solo = case.x if case.x >= _QWEN38_WIDE_SOLO_KV_LENGTH else 0
+            split = ("wide", case.batch_size, solo)
         else:
             split = 0
         key = tuple(getattr(case, field) for field in _QWEN38_GROUP)
