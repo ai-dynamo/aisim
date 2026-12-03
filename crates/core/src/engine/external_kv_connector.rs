@@ -357,9 +357,18 @@ impl KvConnector {
     }
 
     /// Give the worker a request's prompt before its first lookup.
-    pub(crate) fn register(&self, id: Uuid, tokens: &[u32]) {
+    pub(crate) fn register(&self, id: Uuid, tokens: &[u32]) -> Result<()> {
+        let mut connection = self.connection();
+        // Async completion can remove a request from the scheduler's live map
+        // before its deferred KV release ends the worker's ownership of its ID.
+        // Reject reuse before sending anything, without poisoning the session.
+        ensure!(
+            !connection.told.contains(&id),
+            "request {id} is already active in the KV connector"
+        );
         // A failure stays in the connection and fails the next lookup.
-        let _ = self.connection().send(&Message::Request { id, tokens });
+        let _ = connection.send(&Message::Request { id, tokens });
+        Ok(())
     }
 
     /// Tokens the external manager can load after `local` of the request's
@@ -645,7 +654,7 @@ pub(crate) mod tests {
         for (expected, script) in cases {
             let (connector, peer) = scripted(30_000, script);
             let connector = connector.unwrap();
-            connector.register(Uuid::from_u128(1), &[7; 8]);
+            connector.register(Uuid::from_u128(1), &[7; 8]).unwrap();
             while expected.ends_with("bad prompt") && !peer.is_finished() {
                 std::thread::yield_now();
             }

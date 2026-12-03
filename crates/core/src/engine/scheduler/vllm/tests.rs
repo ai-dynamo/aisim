@@ -4012,6 +4012,50 @@ mod kv_connector {
         assert_eq!(core.state().requests[&a].sequence.num_allocated_tokens(), 0);
     }
 
+    #[test]
+    fn a_deferred_completion_keeps_its_connector_request_id_reserved() {
+        let mut args = prefix_cache_args();
+        args.max_concurrent_batches = 2;
+        let mut core = VllmCore::new(args);
+        let (connector, peer) = worker(|_| 0);
+        core.set_kv_connector(connector.clone());
+        let id = core.receive(request(1, (0..8).collect(), 1));
+        pass(&mut core, &connector);
+        assert!(!core.state().requests.contains_key(&id));
+
+        let blocks = core.kv_manager.num_active_blocks();
+        assert!(blocks > 0, "completed request still holds its deferred KV");
+        let error = core
+            .apply_command(SchedulerCommand::Submit(request(
+                1,
+                (100..108).collect(),
+                1,
+            )))
+            .unwrap_err();
+        assert!(error.to_string().contains("already active"), "{error:#}");
+        assert!(!core.state().requests.contains_key(&id));
+        assert_eq!(core.kv_manager.num_active_blocks(), blocks);
+
+        // Rejection sends no request to the worker and leaves valid work usable.
+        let next = core.receive(request(2, (200..208).collect(), 1));
+        let result = pass(&mut core, &connector);
+        assert_eq!(result.output_signals.len(), 1);
+        assert_eq!(result.output_signals[0].uuid, next);
+        assert!(result.output_signals[0].completed);
+        core.try_execute_hidden_pass(0.0).unwrap();
+        assert_eq!(core.kv_manager.num_active_blocks(), 0);
+        connector.close().unwrap();
+        drop((core, connector));
+        let registered: Vec<_> = peer
+            .join()
+            .unwrap()
+            .into_iter()
+            .filter(|message| message["op"] == "request")
+            .map(|message| message["id"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(registered, [id.to_string(), Uuid::from_u128(2).to_string()]);
+    }
+
     fn lookup(id: Uuid, local: usize, len: usize) -> Value {
         json!({"op": "lookup", "id": id.to_string(), "local": local, "len": len})
     }

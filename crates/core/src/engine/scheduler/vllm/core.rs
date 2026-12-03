@@ -2130,7 +2130,7 @@ impl VllmCore {
         }
         if let Some(connector) = &self.kv_connector {
             // The scheduler keeps block hashes only; the manager keys on token IDs.
-            connector.register(uuid, &request.tokens);
+            connector.register(uuid, &request.tokens)?;
         }
         let waiting_order = self.allocate_waiting_order();
         let mut request = self.make_request_state(request, RequestStatus::Waiting, waiting_order);
