@@ -1081,9 +1081,12 @@ pub(crate) mod tests {
         for (op, points) in &queries {
             assert!(mixed.covers_qsa(op).unwrap());
             for &(b, p, x) in points {
-                let expected = base.query_qsa(op, b, p, x, &qsa_sol).unwrap();
+                let expected = base.query_qsa(op, b, p, x, None, &qsa_sol).unwrap();
                 assert!(expected.is_some());
-                assert_eq!(mixed.query_qsa(op, b, p, x, &qsa_sol).unwrap(), expected);
+                assert_eq!(
+                    mixed.query_qsa(op, b, p, x, None, &qsa_sol).unwrap(),
+                    expected
+                );
             }
         }
         let ple_sol = |t: f64| Ok(1e-4 * t);
