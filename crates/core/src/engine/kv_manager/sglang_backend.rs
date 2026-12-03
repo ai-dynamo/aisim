@@ -5,6 +5,7 @@
 // SWA prefix reuse adapts v0.5.21 (e00930c5489053f26d86b179cee0d087f846acbb); see THIRD_PARTY_NOTICES.md.
 
 // Protected-prefix admission capacity follows SGLang v0.5.22 (baa9befa381511cd4d56f83980951e5a45fffc6d); see THIRD_PARTY_NOTICES.md.
+// The hybrid state pool and its LRU follow SGLang v0.5.23 (297e54fd105e974cdf401e5b4d20253a22c16f90); see THIRD_PARTY_NOTICES.md.
 // Modified behavioral adaptation of SGLang v0.5.20; see THIRD_PARTY_NOTICES.md.
 // Source: https://github.com/sgl-project/sglang/tree/94602c9c2b7cbdb8efd5c52802dac6a1c180089e
 
@@ -72,6 +73,8 @@ pub(crate) struct RadixRequestLease {
     cache_salt: Option<String>,
     /// A matched request retains its private state even if admission is deferred.
     mamba_matched_copy: bool,
+    /// The node holding the state the last admission match ended on.
+    mamba_match_node: Option<NodeId>,
     mamba_branch_point: Option<usize>,
     mamba_prefill_checkpoint: Option<usize>,
     mamba_decode_checkpoint: Option<usize>,
@@ -200,6 +203,7 @@ impl RadixRequestLease {
 
             cache_salt: None,
             mamba_matched_copy: false,
+            mamba_match_node: None,
             mamba_branch_point: None,
             mamba_prefill_checkpoint: None,
             mamba_decode_checkpoint: None,
@@ -245,6 +249,8 @@ pub struct SglangKvManager {
 pub struct DecodeTokenReservation {
     pages: Vec<KvPageId>,
     next: usize,
+    /// Lazy-mode tracking slots this decode step holds for checkpoints it crosses.
+    mamba_boundary_states: usize,
 }
 
 pub struct SglangDestinationReservation {
@@ -365,11 +371,14 @@ impl SglangKvManager {
 
     pub(crate) fn enable_mamba_cache(&mut self, config: crate::engine::SglangMambaCacheConfig) {
         self.mamba_cache = Some(config);
+        self.cache.enable_mamba_states();
+        if let (Some(host), Some(slots)) = (&mut self.hicache, config.max_host_states) {
+            host.enable_mamba_host_states(slots);
+        }
     }
 
-    /// This first implementation models checkpoint ownership without guessing the
-    /// separate native state-LRU under pressure. Surface unsupported pressure as
-    /// a replay error, never an unbounded wait or an optimistic cache hit.
+    /// State-pool pressure is resolved by the state LRU. The only remaining error is a request
+    /// that cannot get its slots while no running request will release any.
     pub(crate) fn validate_mamba_capacity(&self) -> anyhow::Result<()> {
         if let Some(error) = &self.mamba_capacity_error {
             anyhow::bail!("{error}");
@@ -377,37 +386,135 @@ impl SglangKvManager {
         Ok(())
     }
 
-    fn check_mamba_capacity(&mut self, additional: usize) -> bool {
-        let Some(config) = self.mamba_cache else {
-            return true;
-        };
-        let required = self
-            .mamba_active_requests
-            .saturating_mul(3)
-            .saturating_add(self.mamba_waiting_copies)
-            .saturating_add(self.cache.mamba_checkpoint_count())
-            .saturating_add(additional);
-        if required > config.max_states {
-            self.mamba_capacity_error = Some(format!(
-                "SGLang Mamba state pressure is not supported: {required} states required, max_states={}",
-                config.max_states
-            ));
-            return false;
+    /// Slots in use: each running request's working and tracking slots, each waiting request's
+    /// matched copy, and every cached device state (SGLang `HybridReqToTokenPool`).
+    fn mamba_used_states(&self, config: crate::engine::SglangMambaCacheConfig) -> usize {
+        self.mamba_active_requests * config.active_request_states()
+            + self.mamba_waiting_copies
+            + self.cache.mamba_checkpoint_count()
+    }
+
+    fn mamba_free_states(&self) -> usize {
+        self.mamba_cache.map_or(usize::MAX, |config| {
+            config
+                .max_states
+                .saturating_sub(self.mamba_used_states(config))
+        })
+    }
+
+    /// SGLang `evict_for_alloc(mamba_num=needed)`: free least recently used states until
+    /// `needed` slots are free. Returns whether they are.
+    fn reserve_mamba_states(&mut self, needed: usize) -> bool {
+        let mut skipped = Vec::new();
+        while self.mamba_free_states() < needed {
+            let Some(victim) = self.cache.mamba_lru_victim(&skipped) else {
+                if self.mamba_active_requests == 0 {
+                    let config = self.mamba_cache.expect("Mamba cache is enabled");
+                    self.mamba_capacity_error = Some(format!(
+                        "SGLang Mamba state pool cannot fit a request with no running request to free one: {} states in use, {needed} more needed, max_states={}",
+                        self.mamba_used_states(config),
+                        config.max_states
+                    ));
+                }
+                return false;
+            };
+            if !self.evict_mamba_state(victim) {
+                skipped.push(victim);
+            }
         }
         true
     }
 
-    /// Matching a checkpoint creates the candidate's private live-state copy,
-    /// before native admission decides whether the KV budget can fit it.
+    /// One step of SGLang's state eviction walk (`MambaComponent._evict_device_next_node`). A
+    /// device leaf goes whole, KV with its state, through KV eviction. An interior state goes
+    /// alone and leaves KV that can no longer end a match. Returns false if the leaf stays.
+    fn evict_mamba_state(&mut self, node: NodeId) -> bool {
+        if self.cache.is_evictable_leaf(node) {
+            let freed = match &mut self.hicache {
+                Some(host) => host.evict_leaf(&mut self.cache, node, Uuid::nil()),
+                None => Some(self.cache.evict_device_leaf(node)),
+            };
+            self.collect_host_events();
+            let Some(pages) = freed else {
+                return false;
+            };
+            self.publish_removed_pages(&pages);
+            self.log_trace("eviction", pages.len() * self.cache.page_size());
+            return true;
+        }
+        if let Some(host) = &mut self.hicache {
+            host.back_up_state_before_eviction(&mut self.cache, node, Uuid::nil());
+            self.collect_host_events();
+        }
+        self.cache.drop_mamba_state(node);
+        true
+    }
+
+    /// Set or refresh the state at `tail`; returns whether it is new.
+    fn mark_mamba_state(&mut self, tail: NodeId) -> bool {
+        let Some(config) = self.mamba_cache else {
+            return false;
+        };
+        let new = self.cache.mark_mamba_checkpoint(tail);
+        debug_assert!(self.mamba_used_states(config) <= config.max_states);
+        new
+    }
+
+    /// Under write-through HiCache, copy the insert target's state to the host if its node is
+    /// already backed up.
+    fn back_up_inserted_state(&mut self, node: NodeId) {
+        if self.mamba_cache.is_some()
+            && let Some(host) = &mut self.hicache
+        {
+            host.back_up_inserted_state(&mut self.cache, node, Uuid::nil());
+            self.collect_host_events();
+        }
+    }
+
+    /// SGLang's per-path state cap after a new state at `tail`, which runs after the insert's
+    /// backup (`MambaEvictExcessPathStates`).
+    fn cap_mamba_path(&mut self, tail: NodeId) {
+        if let Some(cap) = self
+            .mamba_cache
+            .and_then(|config| config.max_states_per_path)
+        {
+            self.cache.evict_excess_path_states(tail, cap);
+        }
+    }
+
+    /// Matching a state creates the candidate's private copy before native admission decides
+    /// whether the KV budget fits it (SGLang `finalize_match_result_in_cache` with `cow_mamba`).
+    /// A state that only has a host copy is loaded into such a slot (`prepare_load_back`).
     pub(crate) fn check_mamba_match_capacity(
         &mut self,
         lease: &mut RadixRequestLease,
         matched_tokens: usize,
     ) -> bool {
-        if self.mamba_cache.is_none() || matched_tokens == 0 || lease.mamba_matched_copy {
+        if self.mamba_cache.is_none() {
             return true;
         }
-        if !self.check_mamba_capacity(1) {
+        let node = lease
+            .mamba_match_node
+            .filter(|&node| self.cache.contains_node(node));
+        if node.is_none() && matched_tokens == 0 {
+            return true;
+        }
+        if let Some(node) = node {
+            // The match refreshes only the state it ends on.
+            self.cache.touch_mamba_state(node);
+        }
+        if lease.mamba_matched_copy {
+            return true;
+        }
+        // Pin the matched path while making room for its copy.
+        if let Some(node) = node {
+            self.cache.inc_lock_ref(node);
+        }
+        let reserved = self.reserve_mamba_states(1);
+        if let Some(node) = node {
+            self.cache.dec_lock_ref(node);
+        }
+        if !reserved {
             return false;
         }
         lease.mamba_matched_copy = true;
@@ -492,11 +599,11 @@ impl SglangKvManager {
         if config.write_policy == crate::engine::SglangHiCacheWritePolicy::WriteBack {
             self.cache.enable_host_duplicate_tracking();
         }
-        self.hicache = Some(HiCache::new(
-            config,
-            block_bytes,
-            !self.kv_event_publishers.is_empty(),
-        ));
+        let mut host = HiCache::new(config, block_bytes, !self.kv_event_publishers.is_empty());
+        if let Some(slots) = self.mamba_cache.and_then(|mamba| mamba.max_host_states) {
+            host.enable_mamba_host_states(slots);
+        }
+        self.hicache = Some(host);
     }
 
     pub(crate) fn host_cache_metrics(&self) -> Option<HostCacheMetrics> {
@@ -609,6 +716,21 @@ impl SglangKvManager {
         lease: &mut RadixRequestLease,
         pages: usize,
     ) -> HostPrefixMatch {
+        if let Some(config) = self.mamba_cache
+            && self.hicache.is_some()
+        {
+            // SGLang's HiCache validators: KV on device or host, and a device state or its
+            // host copy. The device part ends where device KV does.
+            let matched = self.cache.mamba_match(&lease.page_hashes[..pages], true);
+            let page_size = self.cache.page_size();
+            let state_tokens = matched.state_pages * page_size;
+            let device_tokens = state_tokens.min(matched.device_pages * page_size);
+            self.record_mamba_match(lease, config, matched.node, state_tokens, matched.kv_pages);
+            return HostPrefixMatch {
+                device_tokens,
+                host_tokens: state_tokens - device_tokens,
+            };
+        }
         let mut matched = if self.hicache.is_some() {
             self.cache.host_prefix_match(&lease.page_hashes[..pages])
         } else {
@@ -682,10 +804,9 @@ impl SglangKvManager {
     ) -> usize {
         let page_keys = &lease.page_hashes[..pages];
         if let Some(config) = self.mamba_cache {
-            let (checkpoint, branch) = self.cache.mamba_prefix_match(page_keys);
-            let branch =
-                branch / config.prefill_checkpoint_interval * config.prefill_checkpoint_interval;
-            lease.mamba_branch_point = (branch > checkpoint).then_some(branch);
+            let matched = self.cache.mamba_match(page_keys, false);
+            let checkpoint = matched.state_pages * self.cache.page_size();
+            self.record_mamba_match(lease, config, matched.node, checkpoint, matched.kv_pages);
             return checkpoint;
         }
         let matched = self
@@ -693,6 +814,23 @@ impl SglangKvManager {
             .prefix_match_hashes_len_hinted(page_keys, &mut lease.admission_match_hint);
         debug_assert_eq!(matched, self.cache.prefix_match_hashes_len(page_keys));
         matched
+    }
+
+    /// Remember where a match's state is, and the branch point a prefill should checkpoint:
+    /// the last checkpoint-grid position within the KV match, when it lies past the state
+    /// (SGLang `finalize_match_result_in_tree_core`, `mamba_branching_seqlen`).
+    fn record_mamba_match(
+        &self,
+        lease: &mut RadixRequestLease,
+        config: crate::engine::SglangMambaCacheConfig,
+        node: Option<NodeId>,
+        state_tokens: usize,
+        kv_pages: usize,
+    ) {
+        let interval = config.prefill_checkpoint_interval;
+        let branch = kv_pages * self.cache.page_size() / interval * interval;
+        lease.mamba_branch_point = (branch > state_tokens).then_some(branch);
+        lease.mamba_match_node = node;
     }
 
     /// Capacity while the candidate's matched prefix is protected from eviction.
@@ -797,10 +935,14 @@ impl SglangKvManager {
         if required_tokens > available {
             self.evict(required_tokens - available);
         }
-        let new_states = 3 - usize::from(lease.mamba_matched_copy);
-        if self.mamba_cache.is_some() && !self.check_mamba_capacity(new_states) {
-            self.cache.dec_lock_ref(last_node);
-            return None;
+        // SGLang `ensure_mamba_capacity`: the working slot, unless the match already made a
+        // copy, and the tracking slots.
+        if let Some(config) = self.mamba_cache {
+            let new_states = config.active_request_states() - usize::from(lease.mamba_matched_copy);
+            if !self.reserve_mamba_states(new_states) {
+                self.cache.dec_lock_ref(last_node);
+                return None;
+            }
         }
         let capacity = lease
             .completion_pages
@@ -827,7 +969,6 @@ impl SglangKvManager {
         if self.mamba_cache.is_some() {
             self.release_mamba_match(lease);
             self.mamba_active_requests += 1;
-            self.check_mamba_capacity(0);
         }
         Some(prefix_len)
     }
@@ -917,11 +1058,17 @@ impl SglangKvManager {
                 .saturating_sub(lease.cached_tokens / self.cache.page_size()),
         );
         let complete_pages = complete_len / self.cache.page_size();
-        let page_hashes = &lease.page_hashes[..complete_pages];
-        let pages = &mut lease.pages[..complete_pages];
-        if self.mamba_cache.is_some() && !self.check_mamba_capacity(1) {
+        // SGLang donates the tracked slot to the tree and allocates a replacement, evicting
+        // states if it must (`prepare_for_caching_req`, `_alloc_mamba_slot`).
+        if self.mamba_cache.is_some() && !self.reserve_mamba_states(1) {
+            self.mamba_capacity_error.get_or_insert_with(|| {
+                "SGLang Mamba state pool has no evictable state for a prefill checkpoint"
+                    .to_string()
+            });
             return;
         }
+        let page_hashes = &lease.page_hashes[..complete_pages];
+        let pages = &mut lease.pages[..complete_pages];
         let new_last_node = self.cache_unfinished_hashes(
             page_hashes,
             pages,
@@ -933,14 +1080,12 @@ impl SglangKvManager {
         );
         lease.last_node = Some(new_last_node);
         lease.cached_tokens = complete_len;
-        if self.mamba_cache.is_some() {
-            self.cache.mark_mamba_checkpoint(new_last_node);
-            if lease
+        if self.mamba_cache.is_some()
+            && lease
                 .mamba_prefill_checkpoint
                 .is_some_and(|checkpoint| checkpoint <= complete_len)
-            {
-                lease.mamba_prefill_checkpoint = None;
-            }
+        {
+            lease.mamba_prefill_checkpoint = None;
         }
         self.mark_swa_insert(
             lease,
@@ -1004,7 +1149,21 @@ impl SglangKvManager {
                 .materialized_tokens
                 .is_multiple_of(config.decode_checkpoint_interval)
         {
-            lease.mamba_decode_checkpoint = Some(lease.materialized_tokens);
+            if config.strategy == crate::engine::SglangMambaStrategy::ExtraBufferLazy {
+                // Lazy mode takes a boundary's second tracking slot without evicting and holds
+                // it through the decode forward. With none free, the forward tracks in place
+                // and the request's last tracked state is lost (SGLang
+                // `mamba_lazy_prealloc_at_boundary`).
+                if self.mamba_free_states() > reservation.mamba_boundary_states {
+                    reservation.mamba_boundary_states += 1;
+                    lease.mamba_decode_checkpoint = Some(lease.materialized_tokens);
+                } else {
+                    lease.mamba_decode_checkpoint = None;
+                    lease.mamba_prefill_checkpoint = None;
+                }
+            } else {
+                lease.mamba_decode_checkpoint = Some(lease.materialized_tokens);
+            }
         }
     }
 
@@ -1022,6 +1181,10 @@ impl SglangKvManager {
             return;
         }
         let end_tokens = token_ids.len().min(lease.len());
+        // Without a state tracked since its last publication, a finished request donates
+        // nothing (SGLang `_select_finished_checkpoint` with no `mamba_last_track_seqlen`).
+        let donates_state =
+            lease.mamba_prefill_checkpoint.is_some() || lease.mamba_decode_checkpoint.is_some();
         let cacheable_tokens = if self.mamba_cache.is_some() {
             lease
                 .cached_tokens
@@ -1061,6 +1224,7 @@ impl SglangKvManager {
             lease.request_id,
             lease.host_inserted_tokens,
             lease.cache_salt.as_deref(),
+            donates_state,
         );
         // The finished sequence keeps its last SWA page, at its tail. Replay's synthetic
         // outputs differ from the next prompt in the trace, so a continuation stops where this
@@ -1107,14 +1271,13 @@ impl SglangKvManager {
         inserted_tokens: usize,
 
         cache_salt: Option<&str>,
+        donates_state: bool,
     ) -> NodeId {
         let complete_len = page_hashes.len() * self.cache.page_size();
         let new_last_node =
             self.cache
                 .insert_page_hashes_from_node(last_node, first_new_token, page_hashes, pages);
-        if self.mamba_cache.is_some() {
-            self.cache.mark_mamba_checkpoint(new_last_node);
-        }
+        let new_state = donates_state && self.mark_mamba_state(new_last_node);
         let duplicate_pages =
             self.canonicalize_pages(pages, new_last_node, first_new_token, complete_len);
         self.publish_stored_hashes(
@@ -1133,6 +1296,12 @@ impl SglangKvManager {
             session_id,
             cache_salt,
         );
+        if donates_state {
+            self.back_up_inserted_state(new_last_node);
+        }
+        if new_state {
+            self.cap_mamba_path(new_last_node);
+        }
         self.cache.dec_lock_ref(last_node);
         new_last_node
     }
@@ -1168,6 +1337,12 @@ impl SglangKvManager {
         let new_last_node =
             self.cache
                 .insert_page_hashes_from_node(last_node, first_new_token, page_hashes, pages);
+        // The donated state lands at the new tail while the old anchor is still pinned.
+        let new_state = self.mark_mamba_state(new_last_node);
+        self.back_up_inserted_state(new_last_node);
+        if new_state {
+            self.cap_mamba_path(new_last_node);
+        }
 
         // An interleaved insert can retain different physical pages for the same prefix.
         // Move the active request to canonical pages before releasing its duplicates, so
@@ -1200,7 +1375,11 @@ impl SglangKvManager {
         if !pages.is_empty() {
             self.log_trace("allocation", pages.len() * self.cache.page_size());
         }
-        Some(DecodeTokenReservation { pages, next: 0 })
+        Some(DecodeTokenReservation {
+            pages,
+            next: 0,
+            mamba_boundary_states: 0,
+        })
     }
 
     pub(crate) fn reserve_destination_lease(
@@ -1321,18 +1500,21 @@ impl SglangKvManager {
             lease.mamba_prefill_checkpoint = None;
             lease.mamba_decode_checkpoint = None;
             lease.mamba_branch_point = None;
+            lease.mamba_match_node = None;
         }
         capacity_improved
     }
 
     fn match_prefix_hashes_and_lock(&mut self, page_hashes: &[LocalBlockHash]) -> (usize, NodeId) {
         if self.enable_prefix_caching {
-            let page_hashes = if self.mamba_cache.is_some() {
+            if self.mamba_cache.is_some() {
                 let (checkpoint, _) = self.cache.mamba_prefix_match(page_hashes);
-                &page_hashes[..checkpoint / self.cache.page_size()]
-            } else {
-                page_hashes
-            };
+                let matched = self.cache.match_prefix_hashes_and_lock(
+                    &page_hashes[..checkpoint / self.cache.page_size()],
+                );
+                self.cache.touch_mamba_state(matched.1);
+                return matched;
+            }
             self.cache.match_prefix_hashes_and_lock(page_hashes)
         } else {
             (0, self.cache.root())
@@ -1463,13 +1645,8 @@ impl SglangKvManager {
     }
 
     /// Evict tokens from the cache, publish BlockRemoved events, and log a trace.
+    /// A hybrid leaf's recurrent state leaves with its KV.
     pub fn evict(&mut self, num_tokens: usize) {
-        if self.mamba_cache.is_some() && num_tokens > 0 {
-            self.mamba_capacity_error = Some(
-                "SGLang Mamba KV pressure is not supported; increase the KV capacity".to_string(),
-            );
-            return;
-        }
         let (evicted, evicted_pages) = match &mut self.hicache {
             Some(host) => host.evict(&mut self.cache, num_tokens, Uuid::nil()),
             None => self.cache.evict(num_tokens),
@@ -1696,14 +1873,73 @@ mod tests {
         }
     }
 
-    fn mamba_manager(max_states: usize) -> SglangKvManager {
-        let mut manager = SglangKvManager::new(4096, 1, KvEventPublishers::default(), 0);
-        manager.enable_mamba_cache(crate::engine::SglangMambaCacheConfig {
+    fn mamba_config(max_states: usize) -> crate::engine::SglangMambaCacheConfig {
+        crate::engine::SglangMambaCacheConfig {
             prefill_checkpoint_interval: 64,
             decode_checkpoint_interval: 256,
             max_states,
-        });
+            strategy: Default::default(),
+            max_states_per_path: None,
+            max_host_states: None,
+        }
+    }
+
+    fn mamba_manager(max_states: usize) -> SglangKvManager {
+        let mut manager = SglangKvManager::new(4096, 1, KvEventPublishers::default(), 0);
+        manager.enable_mamba_cache(mamba_config(max_states));
         manager
+    }
+
+    /// A write-back HiCache manager whose host Mamba pool has `host_states` slots.
+    fn mamba_hicache_manager(
+        host_states: usize,
+        configure: impl FnOnce(&mut crate::engine::SglangMambaCacheConfig),
+    ) -> SglangKvManager {
+        mamba_hicache_manager_with(
+            crate::engine::SglangHiCacheWritePolicy::WriteBack,
+            host_states,
+            configure,
+        )
+    }
+
+    fn mamba_hicache_manager_with(
+        write_policy: crate::engine::SglangHiCacheWritePolicy,
+        host_states: usize,
+        configure: impl FnOnce(&mut crate::engine::SglangMambaCacheConfig),
+    ) -> SglangKvManager {
+        let mut manager = SglangKvManager::new(4096, 1, KvEventPublishers::default(), 0);
+        let mut config = mamba_config(16);
+        config.max_host_states = Some(host_states);
+        configure(&mut config);
+        manager.enable_mamba_cache(config);
+        manager.enable_hicache(
+            SglangHiCacheConfig {
+                write_policy,
+                ..SglangHiCacheConfig::new(1024)
+            },
+            1024,
+        );
+        manager
+    }
+
+    fn state_end(manager: &SglangKvManager, tokens: &[u32]) -> usize {
+        manager
+            .cache
+            .mamba_prefix_match(&manager.cache.page_hashes(tokens))
+            .0
+    }
+
+    fn kv_end(manager: &SglangKvManager, tokens: &[u32]) -> usize {
+        manager
+            .cache
+            .prefix_match_hashes_len(&manager.cache.page_hashes(tokens))
+    }
+
+    fn host_match(manager: &SglangKvManager, tokens: &[u32]) -> (HostPrefixMatch, Option<usize>) {
+        let mut lease = RadixRequestLease::default();
+        lease.ensure_page_hashes(tokens, 1);
+        let matched = manager.admission_host_match(&mut lease, tokens.len());
+        (matched, lease.mamba_branch_point)
     }
 
     fn mamba_seed(manager: &mut SglangKvManager, tokens: &[u32]) {
@@ -1764,7 +2000,7 @@ mod tests {
     }
 
     #[test]
-    fn mamba_waiting_copy_blocks_checkpoint_publication_at_capacity() {
+    fn mamba_publication_at_capacity_evicts_the_least_recent_state() {
         let mut manager = mamba_manager(5);
         let cached: Vec<u32> = (0..64).collect();
         mamba_seed(&mut manager, &cached);
@@ -1773,11 +2009,18 @@ mod tests {
         let mut waiting = RadixRequestLease::default();
         assert!(manager.check_mamba_match_capacity(&mut waiting, 64));
         assert!(manager.check_mamba_match_capacity(&mut waiting, 64));
+        // Three running slots, one waiting copy and one cached state fill the pool, so the
+        // new checkpoint takes the cached state's slot, and its KV leaf goes with it.
         manager.prepare_prefill_checkpoint(&mut running, 0, 64);
         manager.extend_cached_prefix(&active[..64], &mut running);
         assert_eq!(manager.cache.mamba_checkpoint_count(), 1);
-        let error = manager.validate_mamba_capacity().unwrap_err().to_string();
-        assert!(error.contains("6 states required, max_states=5"), "{error}");
+        let hashes = |tokens: &[u32]| manager.cache.page_hashes(tokens);
+        assert_eq!(manager.cache.mamba_prefix_match(&hashes(&cached)), (0, 0));
+        assert_eq!(
+            manager.cache.mamba_prefix_match(&hashes(&active[..64])),
+            (64, 64)
+        );
+        manager.validate_mamba_capacity().unwrap();
         manager.abort(waiting);
         manager.abort(running);
     }
@@ -1819,18 +2062,265 @@ mod tests {
     }
 
     #[test]
-    fn mamba_kv_eviction_pressure_is_an_explicit_error() {
+    fn mamba_kv_eviction_drops_the_evicted_leaf_whole_with_its_state() {
         let mut manager = mamba_manager(4);
-        mamba_seed(&mut manager, &(0..64).collect::<Vec<_>>());
+        let tokens: Vec<u32> = (0..64).collect();
+        mamba_seed(&mut manager, &tokens);
+        // One token of pressure frees the whole leaf: truncating it would leave KV that no
+        // state ends.
         manager.evict(1);
-        assert!(
-            manager
-                .validate_mamba_capacity()
-                .unwrap_err()
-                .to_string()
-                .contains("KV pressure")
+        manager.validate_mamba_capacity().unwrap();
+        assert_eq!(manager.cache.mamba_checkpoint_count(), 0);
+        assert_eq!(manager.cache.available_tokens(), 4096);
+        let hashes = manager.cache.page_hashes(&tokens);
+        assert_eq!(manager.cache.mamba_prefix_match(&hashes), (0, 0));
+    }
+
+    #[test]
+    fn mamba_prefill_records_a_branch_checkpoint_at_the_aligned_kv_hit() {
+        let mut manager = mamba_manager(16);
+        let first: Vec<u32> = (0..128).collect();
+        mamba_seed(&mut manager, &first);
+        // 100 tokens of KV match, but no state ends inside them: the hit is 0 and the next
+        // prefill records a branch checkpoint at the 64-aligned KV hit.
+        let second: Vec<u32> = (0..100).chain(1000..1100).collect();
+        let mut lease = RadixRequestLease::default();
+        lease.ensure_page_hashes(&second, 1);
+        assert_eq!(manager.admission_prefix_match(&mut lease, second.len()), 0);
+        assert_eq!(lease.mamba_branch_point, Some(64));
+        assert!(manager.check_mamba_match_capacity(&mut lease, 0));
+        assert_eq!(
+            manager.allocate_for_request_lease(&second, &mut lease),
+            Some(0)
         );
+        manager.prepare_prefill_checkpoint(&mut lease, 0, second.len());
+        assert_eq!(lease.prefill_checkpoint(), Some(64));
+        manager.finish(&second, lease);
+        assert_eq!(state_end(&manager, &second), 64);
+        assert_eq!(state_end(&manager, &first), 128);
+    }
+
+    #[test]
+    fn mamba_match_refreshes_only_the_state_it_ends_on() {
+        let mut manager = mamba_manager(16);
+        let shallow: Vec<u32> = (0..64).collect();
+        let deep: Vec<u32> = (0..128).collect();
+        let other: Vec<u32> = (5000..5064).collect();
+        mamba_seed(&mut manager, &shallow);
+        mamba_seed(&mut manager, &deep);
+        mamba_seed(&mut manager, &other);
+        let shallow_node = manager
+            .cache
+            .mamba_match(&manager.cache.page_hashes(&shallow), false)
+            .node;
+        // A match ending on the deep state refreshes it alone, not the shallow state on its
+        // path, so the shallow state is now the least recently used.
+        let probe: Vec<u32> = (0..200).collect();
+        let mut lease = RadixRequestLease::default();
+        lease.ensure_page_hashes(&probe, 1);
+        let prefix = manager.admission_prefix_match(&mut lease, probe.len());
+        assert_eq!(prefix, 128);
+        assert!(manager.check_mamba_match_capacity(&mut lease, prefix));
+        assert_eq!(manager.cache.mamba_lru_victim(&[]), shallow_node);
+        manager.abort(lease);
+
+        // Needing one more slot than is free evicts it. It is interior: its KV stays but no
+        // longer ends a match. A path-wide refresh would have evicted `other` instead.
+        assert!(manager.reserve_mamba_states(manager.mamba_free_states() + 1));
+        assert_eq!(state_end(&manager, &shallow), 0);
+        assert_eq!(kv_end(&manager, &shallow), 64);
+        assert_eq!(state_end(&manager, &deep), 128);
+        assert_eq!(state_end(&manager, &other), 64);
+        // A leaf's state goes with its KV.
+        assert!(manager.reserve_mamba_states(manager.mamba_free_states() + 1));
+        assert_eq!(kv_end(&manager, &other), 0);
+        assert_eq!(state_end(&manager, &deep), 128);
         assert_eq!(manager.cache.mamba_checkpoint_count(), 1);
+        manager.validate_mamba_capacity().unwrap();
+    }
+
+    #[test]
+    fn mamba_path_cap_frees_the_shallowest_unpinned_interior_state() {
+        let mut manager = SglangKvManager::new(4096, 1, KvEventPublishers::default(), 0);
+        manager.enable_mamba_cache(crate::engine::SglangMambaCacheConfig {
+            max_states_per_path: Some(2),
+            ..mamba_config(16)
+        });
+        let path: Vec<u32> = (0..192).collect();
+        mamba_seed(&mut manager, &path[..64]);
+        mamba_seed(&mut manager, &path[..128]);
+        // The third state exceeds the cap of two. Its request still pins the 128 state, so
+        // the 64 state goes; its KV stays.
+        mamba_seed(&mut manager, &path);
+        assert_eq!(manager.cache.mamba_checkpoint_count(), 2);
+        assert_eq!(state_end(&manager, &path[..64]), 0);
+        assert_eq!(kv_end(&manager, &path[..64]), 64);
+        assert_eq!(state_end(&manager, &path[..128]), 128);
+        assert_eq!(state_end(&manager, &path), 192);
+    }
+
+    #[test]
+    fn mamba_lazy_decode_checkpoints_hold_their_free_slots_through_the_step() {
+        for spare in 0..3 {
+            let mut manager = SglangKvManager::new(4096, 1, KvEventPublishers::default(), 0);
+            manager.enable_mamba_cache(crate::engine::SglangMambaCacheConfig {
+                strategy: crate::engine::SglangMambaStrategy::ExtraBufferLazy,
+                decode_checkpoint_interval: 128,
+                ..mamba_config(5 + spare)
+            });
+            mamba_seed(&mut manager, &(5000..5064).collect::<Vec<_>>());
+            // Two lazy requests hold two slots each; with the cached state the pool is full.
+            let mut leases = (0..2u32)
+                .map(|request| {
+                    let prompt = (request * 1000..request * 1000 + 127).collect::<Vec<_>>();
+                    let mut lease = RadixRequestLease::default();
+                    assert_eq!(
+                        manager.allocate_for_request_lease(&prompt, &mut lease),
+                        Some(0)
+                    );
+                    lease
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(manager.mamba_free_states(), spare);
+            // Both cross 128 in one decode step: each spare slot serves one of them.
+            let mut reservation = manager.reserve_decode_pages(2).unwrap();
+            for lease in &mut leases {
+                manager.extend_decode(lease, &mut reservation);
+            }
+            let tracked = leases
+                .iter()
+                .filter(|lease| lease.mamba_decode_checkpoint == Some(128))
+                .count();
+            assert_eq!(tracked, spare.min(2), "spare={spare}");
+            manager.release_decode_reservation(reservation);
+            for lease in leases {
+                manager.abort(lease);
+            }
+        }
+    }
+
+    #[test]
+    fn mamba_write_through_backs_up_the_state_a_branch_checkpoint_adds_to_a_backed_up_edge() {
+        for (policy, host_states) in [
+            (crate::engine::SglangHiCacheWritePolicy::WriteThrough, 2),
+            (crate::engine::SglangHiCacheWritePolicy::WriteBack, 0),
+        ] {
+            let mut manager = mamba_hicache_manager_with(policy, 8, |_| {});
+            let first: Vec<u32> = (0..192).collect();
+            mamba_seed(&mut manager, &first);
+            // Write-through backs the 192-token leaf up, its state included.
+            manager.complete_host_boundary(0.0);
+            manager.advance_host(1.0e9);
+            // A prompt sharing 100 tokens records a branch checkpoint at 64. Its insert splits
+            // the backed-up edge there; the new node inherits the host copy of its KV, and
+            // write-through then copies the node's new state alone.
+            let second: Vec<u32> = (0..100).chain(1000..1100).collect();
+            mamba_seed(&mut manager, &second);
+            let split = manager
+                .cache
+                .mamba_match(&manager.cache.page_hashes(&first[..64]), false)
+                .node
+                .unwrap();
+            assert_eq!(
+                manager.cache.has_mamba_host_state(split),
+                host_states > 0,
+                "{policy:?}"
+            );
+            assert_eq!(
+                manager.cache.mamba_host_state_count(),
+                host_states,
+                "{policy:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mamba_hicache_demotion_keeps_a_matchable_host_state_within_the_host_cap() {
+        let mut manager = mamba_hicache_manager(1, |_| {});
+        let first: Vec<u32> = (0..64).collect();
+        let second: Vec<u32> = (1000..1064).collect();
+        mamba_seed(&mut manager, &first);
+        mamba_seed(&mut manager, &second);
+        let probe = |tokens: &[u32]| tokens.iter().copied().chain(9000..9010).collect::<Vec<_>>();
+
+        // Write-back backs the older leaf up, state included, before demoting it.
+        manager.evict(64);
+        assert_eq!(manager.cache.mamba_checkpoint_count(), 1);
+        assert_eq!(manager.cache.mamba_host_state_count(), 1);
+        let (matched, _) = host_match(&manager, &probe(&first));
+        assert_eq!(
+            matched,
+            HostPrefixMatch {
+                device_tokens: 0,
+                host_tokens: 64
+            }
+        );
+        // The host-only state still needs a device slot for the request's copy.
+        let mut lease = RadixRequestLease::default();
+        lease.ensure_page_hashes(&probe(&first), 1);
+        manager.admission_host_match(&mut lease, 74);
+        assert!(manager.check_mamba_match_capacity(&mut lease, 0));
+        assert_eq!(manager.mamba_waiting_copies, 1);
+        manager.abort(lease);
+
+        // The second demotion needs the only host slot: the first host leaf goes whole.
+        manager.evict(64);
+        assert_eq!(manager.cache.mamba_checkpoint_count(), 0);
+        assert_eq!(manager.cache.mamba_host_state_count(), 1);
+        assert_eq!(
+            host_match(&manager, &probe(&first)).0,
+            HostPrefixMatch::default()
+        );
+        assert_eq!(
+            host_match(&manager, &probe(&second)).0,
+            HostPrefixMatch {
+                device_tokens: 0,
+                host_tokens: 64
+            }
+        );
+    }
+
+    #[test]
+    fn mamba_hicache_match_stops_at_the_deepest_device_or_host_state() {
+        let mut manager = mamba_hicache_manager(8, |config| config.max_states_per_path = Some(1));
+        let path: Vec<u32> = (0..192).collect();
+        for end in [64, 128, 192] {
+            mamba_seed(&mut manager, &path[..end]);
+        }
+        // The path cap freed the 64 state without a backup; the 128 state was pinned.
+        assert_eq!(state_end(&manager, &path[..64]), 0);
+        assert_eq!(state_end(&manager, &path[..128]), 128);
+        assert_eq!(
+            host_match(&manager, &path[..150]),
+            (
+                HostPrefixMatch {
+                    device_tokens: 128,
+                    host_tokens: 0
+                },
+                None
+            )
+        );
+
+        // Demote the whole path; each backup carries the node's state, if it has one.
+        manager.evict(192);
+        assert_eq!(manager.cache.mamba_checkpoint_count(), 0);
+        assert_eq!(manager.cache.mamba_host_state_count(), 2);
+        // Host KV reaches 150 tokens, but the deepest state on it is at 128.
+        assert_eq!(
+            host_match(&manager, &path[..150]),
+            (
+                HostPrefixMatch {
+                    device_tokens: 0,
+                    host_tokens: 128
+                },
+                None
+            )
+        );
+        // No state ends within the first 100 tokens: no hit, and a branch point at 64.
+        assert_eq!(
+            host_match(&manager, &path[..100]),
+            (HostPrefixMatch::default(), Some(64))
+        );
     }
 
     #[test]

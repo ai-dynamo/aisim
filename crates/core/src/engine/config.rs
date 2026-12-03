@@ -16,6 +16,7 @@
 // (5df63a7203cdb9328d824a27b682e77c7b9928be) and v0.33.0
 // (4ba787ec9959e566d3b587a796dff07673324da5) grouped KV rules.
 // Immutable sources and license: THIRD_PARTY_NOTICES.md.
+// Hybrid recurrent states adapt SGLang v0.5.23 (297e54fd105e974cdf401e5b4d20253a22c16f90); see THIRD_PARTY_NOTICES.md.
 
 //! Serializable engine configuration.
 
@@ -469,22 +470,51 @@ impl SglangConfig {
     }
 }
 
-/// Checkpoint geometry for SGLang's non-speculative `extra_buffer` Mamba cache.
+/// SGLang `--mamba-radix-cache-strategy` with an extra state buffer.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SglangMambaStrategy {
+    /// A running request holds a working slot and two tracking slots (overlap scheduling on).
+    #[default]
+    ExtraBuffer,
+    /// A running request holds a working slot and one tracking slot, and takes a second one
+    /// at a decode checkpoint only if a slot is free.
+    ExtraBufferLazy,
+}
+
+impl SglangMambaStrategy {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// SGLang's `extra_buffer` hybrid (Mamba/GDN) prefix cache: checkpoint geometry and the state
+/// pool with its LRU.
 ///
 /// Modified simulation contract from SGLang v0.5.20, revision
 /// 94602c9c2b7cbdb8efd5c52802dac6a1c180089e, `mamba_radix_cache.py` and
-/// `schedule_batch.py`. Copyright 2023-2024 SGLang Team and contributors,
-/// Apache-2.0. See THIRD_PARTY_NOTICES.md.
-/// State-pool pressure is rejected at runtime; checkpoint eviction is not modeled.
+/// `schedule_batch.py`, and from SGLang v0.5.23, revision
+/// 297e54fd105e974cdf401e5b4d20253a22c16f90, `mem_cache/unified_cache/components/mamba.py`,
+/// `mem_cache/allocation.py` and `mem_cache/memory_pool.py`. Copyright 2023-2026 SGLang Team
+/// and contributors, Apache-2.0. See THIRD_PARTY_NOTICES.md.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SglangMambaCacheConfig {
     #[serde(default = "default_mamba_prefill_interval")]
     pub prefill_checkpoint_interval: usize,
+    /// SGLang `--mamba-track-interval`.
     #[serde(default = "default_mamba_decode_interval")]
     pub decode_checkpoint_interval: usize,
-    /// Effective native `max_mamba_cache_size`, in state slots, including live requests.
+    /// Effective `max_mamba_cache_size`, in state slots, including live requests.
     pub max_states: usize,
+    #[serde(default, skip_serializing_if = "SglangMambaStrategy::is_default")]
+    pub strategy: SglangMambaStrategy,
+    /// SGLang `--mamba-max-states-per-path`; absent keeps every state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_states_per_path: Option<usize>,
+    /// State slots of the HiCache host Mamba pool; required with `sglang.hicache`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_host_states: Option<usize>,
 }
 
 const fn default_mamba_prefill_interval() -> usize {
@@ -496,6 +526,17 @@ const fn default_mamba_decode_interval() -> usize {
 }
 
 impl SglangMambaCacheConfig {
+    /// Slots a running request holds: its working state and its tracking states
+    /// (SGLang `get_mamba_tracking_slots`). `extra_buffer` counts two tracking slots, which
+    /// assumes overlap scheduling, SGLang's default: the configuration cannot tell that a
+    /// deployment ran `--disable-overlap-schedule`, which holds one.
+    pub fn active_request_states(&self) -> usize {
+        match self.strategy {
+            SglangMambaStrategy::ExtraBuffer => 3,
+            SglangMambaStrategy::ExtraBufferLazy => 2,
+        }
+    }
+
     fn validate(&self, engine: &EngineConfig) -> Result<()> {
         ensure!(
             engine.backend == Backend::Sglang && engine.worker_type == WorkerType::Aggregated,
@@ -506,14 +547,20 @@ impl SglangMambaCacheConfig {
             "sglang.mamba_cache requires enable_prefix_caching=true"
         );
         ensure!(
-            engine.aic_nextn.is_none(),
-            "sglang.mamba_cache does not support speculative decoding"
+            engine.native_host_offload.is_none() && engine.g3_offload.is_none(),
+            "sglang.mamba_cache does not support native host or G3 offload"
         );
+        match (engine.sglang.hicache.is_some(), self.max_host_states) {
+            (true, None) => {
+                bail!("sglang.mamba_cache.max_host_states is required with sglang.hicache")
+            }
+            (true, Some(0)) => bail!("sglang.mamba_cache.max_host_states must be positive"),
+            (false, Some(_)) => bail!("sglang.mamba_cache.max_host_states requires sglang.hicache"),
+            _ => {}
+        }
         ensure!(
-            engine.sglang.hicache.is_none()
-                && engine.native_host_offload.is_none()
-                && engine.g3_offload.is_none(),
-            "sglang.mamba_cache does not support host or G3 offload"
+            self.max_states_per_path != Some(0),
+            "sglang.mamba_cache.max_states_per_path must be positive"
         );
         ensure!(
             !engine.emit_kv_events,
@@ -539,8 +586,9 @@ impl SglangMambaCacheConfig {
             "sglang.mamba_cache.decode_checkpoint_interval must be a positive multiple of prefill_checkpoint_interval"
         );
         ensure!(
-            self.max_states >= 4,
-            "sglang.mamba_cache.max_states must fit three active state slots and one cached checkpoint"
+            self.max_states > self.active_request_states(),
+            "sglang.mamba_cache.max_states must fit one request's {} state slots and one cached checkpoint",
+            self.active_request_states()
         );
         Ok(())
     }
@@ -2518,7 +2566,7 @@ mod tests {
     #[test]
     fn mamba_native_config_round_trip_defaults_and_rejections() {
         let base = serde_json::json!({
-            "backend": "sglang", "block_size": 64,
+            "backend": "sglang", "block_size": 64, "kv_cache_bytes_per_token": 1,
             "sglang": {"mamba_cache": {"max_states": 994}}
         });
         let config: EngineConfig = serde_json::from_value(base.clone()).unwrap();
@@ -2537,6 +2585,46 @@ mod tests {
         let mut unknown = base.clone();
         unknown["sglang"]["mamba_cache"]["typo"] = 1.into();
         assert!(serde_json::from_value::<EngineConfig>(unknown).is_err());
+        // The defaults serialize as before: an extra-buffer pool with no path cap or host pool.
+        assert_eq!(
+            serde_json::to_value(mamba).unwrap(),
+            serde_json::json!({
+                "prefill_checkpoint_interval": 64,
+                "decode_checkpoint_interval": 256,
+                "max_states": 994
+            })
+        );
+
+        // MTP and HiCache are supported; a lazy pool needs one slot fewer per request.
+        let full = serde_json::json!({
+            "backend": "sglang", "block_size": 64, "aic_nextn": 2, "kv_cache_bytes_per_token": 1,
+            "sglang": {
+                "hicache": {"num_host_blocks": 10},
+                "mamba_cache": {
+                    "max_states": 3, "prefill_checkpoint_interval": 64,
+                    "decode_checkpoint_interval": 262144,
+                    "strategy": "extra_buffer_lazy", "max_states_per_path": 2,
+                    "max_host_states": 695
+                }
+            }
+        });
+        let lazy: EngineConfig = serde_json::from_value(full.clone()).unwrap();
+        lazy.validate().unwrap();
+        let mamba = lazy.sglang.mamba_cache.unwrap();
+        assert_eq!(mamba.strategy, SglangMambaStrategy::ExtraBufferLazy);
+        assert_eq!(mamba.active_request_states(), 2);
+        assert_eq!(
+            serde_json::to_value(&lazy).unwrap()["sglang"]["mamba_cache"],
+            full["sglang"]["mamba_cache"]
+        );
+        let mut eager = full;
+        eager["sglang"]["mamba_cache"]["strategy"] = "extra_buffer".into();
+        let error = serde_json::from_value::<EngineConfig>(eager)
+            .unwrap()
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("3 state slots"), "{error}");
 
         for (path, value, expected) in [
             (
@@ -2586,11 +2674,20 @@ mod tests {
                 "enable_prefix_caching",
             ),
             ("/emit_kv_events", serde_json::json!(true), "KV events"),
-            ("/aic_nextn", serde_json::json!(2), "speculative"),
             (
                 "/sglang/hicache",
                 serde_json::json!({"num_host_blocks": 10}),
-                "offload",
+                "max_host_states is required",
+            ),
+            (
+                "/sglang/mamba_cache/max_host_states",
+                serde_json::json!(8),
+                "requires sglang.hicache",
+            ),
+            (
+                "/sglang/mamba_cache/max_states_per_path",
+                serde_json::json!(0),
+                "max_states_per_path",
             ),
         ] {
             let mut payload = serde_json::to_value(&config).unwrap();
