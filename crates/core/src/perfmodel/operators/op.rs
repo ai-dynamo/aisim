@@ -252,6 +252,9 @@ pub enum Op {
     /// timers and its host idle (measured per-SKU op constants). Appended in
     /// the unreleased schema 31.
     Qwen38MtpIteration(crate::operators::qwen38::Qwen38MtpIterationOp),
+    /// Qwen3.8-Flash-Next GDN gated RMSNorm, one call per GDN layer. Appended
+    /// in the unreleased schema 31.
+    Qwen38GatedNorm(crate::operators::qwen38::Qwen38GatedNormOp),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -433,6 +436,7 @@ impl Op {
             Op::Glm53Mhc(o) => o.weight_bytes(),
             Op::Qwen38Qsa(o) => o.weight_bytes(),
             Op::Qwen38Ple(o) => o.weight_bytes(),
+            Op::Qwen38GatedNorm(o) => o.weight_bytes(),
             Op::Qwen38Hc(o) => o.weight_bytes(),
             Op::Qwen38PrefillHost(_) => 0.0,
             Op::Qwen38MtpGraph(_) => 0.0,
@@ -513,6 +517,7 @@ impl Op {
             Op::Glm53Mhc(o) => &o.name,
             Op::Qwen38Qsa(o) => &o.name,
             Op::Qwen38Ple(o) => &o.name,
+            Op::Qwen38GatedNorm(o) => &o.name,
             Op::Qwen38Hc(o) => &o.name,
             Op::Qwen38PrefillHost(o) => &o.name,
             Op::Qwen38MtpGraph(o) => &o.name,
@@ -579,6 +584,7 @@ impl Op {
             Op::Glm53Mhc(o) => o.name = name,
             Op::Qwen38Qsa(o) => o.name = name,
             Op::Qwen38Ple(o) => o.name = name,
+            Op::Qwen38GatedNorm(o) => o.name = name,
             Op::Qwen38Hc(o) => o.name = name,
             Op::Qwen38PrefillHost(o) => o.name = name,
             Op::Qwen38MtpGraph(o) => o.name = name,
@@ -696,6 +702,7 @@ impl Op {
             Op::AfdCombine(o) => o.scale_factor = scale_factor,
             Op::Qwen38Qsa(o) => o.scale_factor = scale_factor,
             Op::Qwen38Ple(o) => o.scale_factor = scale_factor,
+            Op::Qwen38GatedNorm(o) => o.scale_factor = scale_factor,
             Op::Qwen38Hc(o) => o.scale_factor = scale_factor,
             Op::Qwen38PrefillHost(_) => {}  // one floor per forward
             Op::Qwen38MtpGraph(_) => {}     // one graph replay
@@ -826,6 +833,7 @@ impl Op {
             | Op::Nccl(_)
             | Op::P2P(_)
             | Op::Qwen38Ple(_)
+            | Op::Qwen38GatedNorm(_)
             | Op::Qwen38Hc(_)
             | Op::Mhc(_) => Some(MemoField::NumTokens),
             Op::MlaBmm(_) => Some(MemoField::BatchSize),
@@ -854,6 +862,7 @@ impl Op {
             Op::Glm53Mhc(op) => op.query(db, ctx),
             Op::Qwen38Qsa(op) => op.query(db, ctx),
             Op::Qwen38Ple(op) => op.query(db, ctx.num_tokens),
+            Op::Qwen38GatedNorm(op) => op.query(db, ctx.num_tokens),
             Op::Qwen38Hc(op) => op.query(db, ctx.num_tokens),
             Op::Qwen38PrefillHost(op) => op.query(db, ctx.s),
             Op::Qwen38MtpGraph(op) => op.query(db, ctx.batch_size),

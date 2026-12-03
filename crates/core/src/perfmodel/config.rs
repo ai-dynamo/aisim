@@ -153,7 +153,8 @@ pub const ENGINE_CONFIG_SCHEMA_VERSION: u32 = 1;
 //   `cuda_graph_backend_prefill` for identity. The same unreleased schema
 //   appends the Qwen38MtpIteration MTP decode-iteration term (variant 57),
 //   after TokenSwitch, and gives `Qwen38QsaOp` a tail-appended `draft_nextn`
-//   (positional; the serde default covers JSON only).
+//   (positional; the serde default covers JSON only). It also appends the
+//   Qwen38GatedNorm GDN gated RMSNorm (variant 58), after Qwen38MtpIteration.
 pub const ENGINE_SPEC_SCHEMA_VERSION: u32 = 31;
 
 /// Static engine identity and setup information carried by an

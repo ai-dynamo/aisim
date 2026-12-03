@@ -153,6 +153,34 @@ def _kinds(ops, kind):
     return [spec[kind] for spec in _specs(ops) if kind in spec]
 
 
+@pytest.mark.parametrize(("tp", "nextn"), [(1, 0), (2, 3), (4, 3)])
+def test_gdn_gated_norm_follows_each_gdn_recurrence_and_scan(checkpoint, tp, nextn):
+    """Every GDN layer runs SGLang's RMSNormGated on its output after the recurrence (decode and
+    MTP verify) or the scan (prefill): one Qwen38GatedNorm op per phase, right after it, with the
+    GDN layer count and the global value-head geometry."""
+    model = build(checkpoint(), tp=tp, nextn=nextn)
+    layers = sum(1 for t in _text_config()["layer_types"] if t == "linear_attention")
+    for phase, ops_, before in (
+        ("context", model.context_ops, "context_gdn_scan"),
+        ("generation", model.generation_ops, "generation_gdn_recurrence"),
+    ):
+        names = [op._name for op in ops_]
+        assert names.count(f"{phase}_gdn_gated_norm") == 1
+        assert names[names.index(before) + 1] == f"{phase}_gdn_gated_norm"
+        (norm,) = _kinds(ops_, "Qwen38GatedNorm")
+        recurrence = json.loads(ops_[names.index(before)]._spec_json())["Gdn"]
+        assert norm == {
+            "name": f"{phase}_gdn_gated_norm",
+            "scale_factor": recurrence["scale_factor"],
+            "is_context": phase == "context",
+            "tp_size": tp,
+            "hidden_size": 2560,
+            "num_heads": _text_config()["linear_num_value_heads"],
+            "head_dim": _text_config()["linear_value_head_dim"],
+        }
+        assert recurrence["scale_factor"] >= layers
+
+
 def test_fp8_checkpoint_graph_replaces_attention_norms_and_adds_modules(checkpoint):
     model = build(checkpoint(), tp=2)
     assert isinstance(model, Qwen38FlashModel)

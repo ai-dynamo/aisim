@@ -400,6 +400,24 @@ class Qwen38FlashModel(Qwen35Model):
                 )
         return result
 
+    def _gated_norm(self, phase: str, op):
+        """The GDN gated RMSNorm after this phase's recurrence or scan: SGLang's
+        ``RMSNormGated`` (``qwen3_5.py``) on the output and its gate, one call per
+        GDN layer, priced from the ``gdn_gated_norm`` module rows. Its geometry is
+        the GDN op's: global value heads (the op holds a rank's) and the value
+        head dimension."""
+        spec = json.loads(op._spec_json())["Gdn"]
+        return _native(
+            "Qwen38GatedNorm",
+            name=f"{phase}_gdn_gated_norm",
+            scale_factor=spec["scale_factor"],
+            is_context=phase == "context",
+            tp_size=self.config.tp_size,
+            hidden_size=self._hidden_size,
+            num_heads=spec["num_v_heads"] * self.config.tp_size,
+            head_dim=spec["head_v_dim"],
+        )
+
     def _gdn_verify(self, op):
         """The MTP target-verify form of a decode GDN kernel.
 
@@ -478,6 +496,8 @@ class Qwen38FlashModel(Qwen35Model):
         counts = self._count_layer_types()
         replaced = {f"{phase}{suffix}" for suffix in _REPLACED_SUFFIXES}
         verified = {"generation_gdn_conv1d", "generation_gdn_recurrence"} if self._nextn else set()
+        # The GDN output's gated norm follows the recurrence (decode, verify) or the scan (prefill).
+        gated = {"generation_gdn_recurrence", "context_gdn_scan"}
         in_proj, in_proj_ba = f"{phase}_gdn_in_proj_gemm", f"{phase}_gdn_in_proj_ba_gemm"
         fuse_in_proj = self._fuses_gdn_in_proj()
         if fuse_in_proj:
@@ -492,12 +512,16 @@ class Qwen38FlashModel(Qwen35Model):
                 continue
             if name in verified:
                 result.append(self._gdn_verify(op))
+                if name in gated:
+                    result.append(self._gated_norm(phase, op))
                 continue
             if fuse_in_proj and name in (in_proj, in_proj_ba):
                 if name == in_proj:
                     result.append(fused_in_proj)
                 continue
             result.append(op)
+            if name in gated:
+                result.append(self._gated_norm(phase, op))
             if name == f"{phase}_embedding_ar":
                 # The embedding is widened to hc_count streams; PLE layers add
                 # their n-gram embedding to the streams before their read.

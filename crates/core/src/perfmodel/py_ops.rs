@@ -177,6 +177,7 @@ pub(crate) fn wrap_op(py: Python<'_>, op: Op) -> PyResult<Py<PyAny>> {
         | Op::Glm53Primitive(_)
         | Op::Qwen38Qsa(_)
         | Op::Qwen38Ple(_)
+        | Op::Qwen38GatedNorm(_)
         | Op::Qwen38Hc(_)
         | Op::Qwen38PrefillHost(_)
         | Op::Qwen38MtpGraph(_)

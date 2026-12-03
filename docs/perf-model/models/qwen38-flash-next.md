@@ -25,16 +25,17 @@ override. The PLE n-gram table is FP8 E4M3.
 
 The 48 decoder layers alternate three GDN layers with one QSA layer. The GDN
 and MoE blocks are Qwen3.5's (`QWEN35` family operations). Qwen3.8 differs in
-four places:
+five places:
 
 | Component | Execution boundary | Data |
 | --- | --- | --- |
 | QSA attention | One `self_attention` call: fused QKV and output-gate projection, Q/K norm and partial RoPE, the replicated indexer (Q/K projection, compressed-key update, block top-k of `indexer_budget` tokens), sparse GQA attention and `o_proj`. The TP all-reduce is a separate operation. | `qwen38_module_perf.parquet`, component `qsa` |
 | Hyper-connections | A read (`mix`) and a write (`combine`) around every attention, GDN and MLP block, plus one final `mix`. With attention DP, CP and expert parallelism all at 1, a write can hand the next read its norm (`combine_and_normalize`, `mix_prenormed`), except around the PLE layer and at the stack's first read. SGLang takes that fused pair only for one BF16 row on SM10x (the side-stream gate path); every other shape runs the plain calls, and AISim resolves the role per query. | `mhc_module_perf.parquet` rows with `architecture: Qwen4ExpForConditionalGeneration` |
 | PLE | The forward of each `ple_layer_ids` layer on gathered n-gram rows: projections, grouped norms, gate and the dilated short convolution. Under TP the vocabulary-sharded gather is all-reduced first (a separate all-reduce operation). | `qwen38_module_perf.parquet`, component `ple` |
+| GDN gated norm | SGLang's `RMSNormGated` on each GDN layer's output and its gate (`layernorm_gated._layer_norm_fwd_1pass`, sigmoid gate), after the recurrence (decode, MTP verify) or the scan (prefill): one call per GDN layer, operation `<phase>_gdn_gated_norm`. | `qwen38_module_perf.parquet`, component `gdn_gated_norm` (per layer and token count, chained calls under CUDA-graph replay; keyed by phase, TP size, global value heads and value head dimension) |
 | Norms | The per-layer RMSNorms of Qwen3.5 live inside the hyper-connections and are not priced separately. | — |
 
-The QSA and PLE tables are read only from the exact runtime version: earlier
+The QSA, PLE and GDN gated norm tables are read only from the exact runtime version: earlier
 versions, declared donors and other backends are not admitted. `SILICON`
 requires rows for each operation's key; `HYBRID` prices a missing key at its
 analytical bound, labeled `sol`; `EMPIRICAL` is unsupported. Within a key,
@@ -287,8 +288,8 @@ from the same captures. Each `nextn` 3 verify cell below is nearly flat in
 batch within its measured range; three deployments step with the batch and
 are read by batch (below the table). On SGLang 0.5.23 at `nextn` 3, and at
 `nextn` 2 on B200 TP1 and GB300 TP1 (below); elsewhere the verify forward has
-no such term. The GDN gated RMSNorm is a GDN kernel, so the
-term leaves it out. Part of the idle lies between kernels of one MoE, mHC or
+no such term. The GDN gated RMSNorm is a GDN kernel, priced by its own
+operation (`gdn_gated_norm` rows), so the term leaves it out. Part of the idle lies between kernels of one MoE, mHC or
 QSA block, which the module rows may already time: at most 55-135 us per
 verify on Blackwell and 510-540 us on H200. The derivation, the per-batch medians and that bound are in
 [`benchmarks/evidence/qwen38-mtp-graph/`](../../../benchmarks/evidence/qwen38-mtp-graph/README.md).

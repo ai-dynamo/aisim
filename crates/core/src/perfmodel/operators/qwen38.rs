@@ -1792,6 +1792,85 @@ impl Qwen38PleOp {
     }
 }
 
+/// The GDN layer's gated RMSNorm: SGLang v0.5.23's `RMSNormGated`
+/// (`layernorm_gated._layer_norm_fwd_1pass` with a sigmoid gate, built in
+/// `qwen3_5.py`), one call per GDN layer on the recurrence's output and its
+/// gate `z`, before the output projection. Priced from the `qwen38_module`
+/// component `gdn_gated_norm` rows (per layer and token count, timed with
+/// chained calls under CUDA-graph replay); without rows for the key the
+/// analytical estimate answers as for any module miss. `num_heads` is the
+/// global GDN value-head count (a rank holds `num_heads / tp_size`) and
+/// `head_dim` the value head dimension.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Qwen38GatedNormOp {
+    pub name: String,
+    /// Number of GDN layers this op stands for.
+    pub scale_factor: f64,
+    pub is_context: bool,
+    pub tp_size: u32,
+    pub hidden_size: u32,
+    pub num_heads: u32,
+    pub head_dim: u32,
+}
+
+impl Qwen38GatedNormOp {
+    pub fn validate(&self) -> Result<(), AicError> {
+        if self.tp_size == 0
+            || self.hidden_size == 0
+            || self.num_heads == 0
+            || self.head_dim == 0
+            || !self.num_heads.is_multiple_of(self.tp_size)
+        {
+            return Err(config_error("invalid GDN gated norm geometry"));
+        }
+        Ok(())
+    }
+
+    /// Values one rank normalises per token.
+    fn width(&self) -> f64 {
+        f64::from(self.num_heads / self.tp_size) * f64::from(self.head_dim)
+    }
+
+    /// The BF16 norm gain of one layer times `scale_factor`.
+    pub fn weight_bytes(&self) -> f64 {
+        f64::from(self.head_dim) * 2.0 * self.scale_factor
+    }
+
+    /// One layer: reads the BF16 output and gate, writes the BF16 result.
+    pub fn sol(&self, spec: &SystemSpec, tokens: f64) -> Result<PerformanceResult, AicError> {
+        self.validate()?;
+        if tokens <= 0.0 {
+            return Ok(PerformanceResult::sol(SolComponents::new(0.0, 0.0)));
+        }
+        let width = self.width();
+        let flops = 8.0 * tokens * width;
+        let traffic = 3.0 * tokens * width * 2.0 + f64::from(self.head_dim) * 2.0;
+        Ok(leaf(spec, flops, traffic, bf16_rate(spec)?))
+    }
+
+    pub fn query(&self, db: &PerfDatabase, tokens: u32) -> Result<PerformanceResult, AicError> {
+        let spec = &db.system_spec;
+        let analytical = self.sol(spec, f64::from(tokens))?.scaled(self.scale_factor);
+        if matches!(db.database_mode, DatabaseMode::Sol | DatabaseMode::SolFull) {
+            return Ok(analytical);
+        }
+        if tokens == 0 {
+            return Ok(PerformanceResult::zero());
+        }
+        let measured = db
+            .qwen38
+            .query_gated_norm(self, tokens, &|t| Ok(self.sol(spec, t)?.latency_ms))?;
+        match measured {
+            Some(latency) => Ok(PerformanceResult::new(
+                latency * self.scale_factor,
+                Source::Silicon,
+            )),
+            None => miss(db, "GDN gated norm", analytical),
+        }
+    }
+}
+
 /// One Qwen gated hyper-connection call site.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2213,6 +2292,53 @@ pub(crate) mod tests {
             table_dtype: "float8_e4m3fn".into(),
             placement: placement.into(),
         }
+    }
+
+    /// A GDN gated norm op of the test geometry (TP2, 48 value heads of 128).
+    pub(crate) fn gated_norm(is_context: bool) -> Qwen38GatedNormOp {
+        Qwen38GatedNormOp {
+            name: "gdn_gated_norm".into(),
+            scale_factor: 1.0,
+            is_context,
+            tp_size: 2,
+            hidden_size: 2560,
+            num_heads: 48,
+            head_dim: 128,
+        }
+    }
+
+    /// The op prices its rows per layer times the GDN layer count; SOL prices
+    /// the estimate, and an invalid geometry is refused.
+    #[test]
+    fn gated_norm_prices_its_rows_per_layer() {
+        let (_root, silicon) = system_db("b200_sxm", "0.5.23");
+        // SILICON refuses a geometry without rows; HYBRID falls back to the estimate.
+        assert!(gated_norm(false).query(&silicon, 16).is_err());
+        let db = silicon.with_mode(
+            DatabaseMode::Hybrid,
+            crate::common::enums::TransferPolicy::ALL,
+        );
+        let op = Qwen38GatedNormOp {
+            scale_factor: 36.0,
+            ..gated_norm(false)
+        };
+        let one = Qwen38GatedNormOp {
+            scale_factor: 1.0,
+            ..gated_norm(false)
+        };
+        // No rows on this root: the HYBRID estimate, scaled by the layers.
+        let at = |op: &Qwen38GatedNormOp| op.query(&db, 16).unwrap().latency_ms;
+        assert!((at(&op) - 36.0 * at(&one)).abs() < 1e-12);
+        assert!(at(&op) > 0.0);
+        assert_eq!(op.query(&db, 0).unwrap().latency_ms, 0.0);
+        let hybrid = at(&op);
+        let bad = Qwen38GatedNormOp {
+            num_heads: 47,
+            ..gated_norm(false)
+        };
+        assert!(bad.query(&db, 16).is_err());
+        let sol = db.with_mode(DatabaseMode::Sol, crate::common::enums::TransferPolicy::ALL);
+        assert!((op.query(&sol, 16).unwrap().latency_ms - hybrid).abs() < 1e-12);
     }
 
     pub(crate) fn hc(role: &str) -> Qwen38HcOp {

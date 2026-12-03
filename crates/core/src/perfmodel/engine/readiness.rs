@@ -677,6 +677,13 @@ impl Availability<'_> {
                     o.indexer_dtype
                 ),
             ),
+            Op::Qwen38GatedNorm(o) => (
+                module_file() && self.db.qwen38.covers_gated_norm(o)?,
+                format!(
+                    "{BASENAME} GDN gated norm rows for {} (tp_size={}, is_context={})",
+                    o.name, o.tp_size, o.is_context
+                ),
+            ),
             Op::Qwen38Ple(o) => (
                 module_file() && self.db.qwen38.covers_ple(o)?,
                 format!(
@@ -1072,14 +1079,16 @@ impl Availability<'_> {
             }
             // Measured constants in the operator: no table to cover.
             Qwen38PrefillHost(_) | Qwen38MtpGraph(_) | Qwen38MtpIteration(_) => Ok(()),
-            Qwen38Qsa(_) | Qwen38Ple(_) | Qwen38Hc(_) => match self.db.database_mode {
-                DatabaseMode::Silicon => self.qwen38_silicon(op),
-                DatabaseMode::Empirical => Err(AicError::EmpiricalNotImplemented(format!(
-                    "Qwen3.8-Flash-Next {} has no empirical anchor",
-                    op.name()
-                ))),
-                _ => Ok(()),
-            },
+            Qwen38Qsa(_) | Qwen38Ple(_) | Qwen38Hc(_) | Qwen38GatedNorm(_) => {
+                match self.db.database_mode {
+                    DatabaseMode::Silicon => self.qwen38_silicon(op),
+                    DatabaseMode::Empirical => Err(AicError::EmpiricalNotImplemented(format!(
+                        "Qwen3.8-Flash-Next {} has no empirical anchor",
+                        op.name()
+                    ))),
+                    _ => Ok(()),
+                }
+            }
             Dsv41Attention(_) | Dsv41Mhc(_) | Dsv41Engram(_) | Dsv41Linear(_) => {
                 match self.db.database_mode {
                     DatabaseMode::Silicon => self.any(&["dsv41_module_perf.parquet"]),

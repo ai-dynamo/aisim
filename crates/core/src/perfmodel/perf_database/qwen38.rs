@@ -1,26 +1,26 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Qwen3.8-Flash-Next QSA attention and PLE module measurements.
+//! Qwen3.8-Flash-Next QSA attention, PLE and GDN gated norm module measurements.
 //!
-//! One file, `qwen38_module_perf.parquet`, holds the two model-specific
-//! module boundaries timed by `collector/sglang/collect_qwen38_module.py`:
+//! One file, `qwen38_module_perf.parquet`, holds the model-specific module
+//! boundaries timed by `collector/sglang/collect_qwen38_module.py`:
 //!
 //! | column | meaning |
 //! |---|---|
 //! | `architecture` | always `Qwen4ExpForConditionalGeneration` |
-//! | `component` | `qsa`, `qsa_indexer` (optional), `ple`, or `ple_gather` (gather evidence; not priced) |
+//! | `component` | `qsa`, `qsa_indexer` (optional), `ple`, `ple_gather` (gather evidence; not priced), or `gdn_gated_norm` (optional) |
 //! | `phase` | `context` or `generation` (`qsa_indexer`: `generation`) |
-//! | `role` | QSA: `target` or `mtp_draft`; QSA indexer and PLE: `target` |
-//! | `tp_size`, `hidden_size`, `num_heads`, `num_kv_heads` (global), `head_dim` | attention geometry (0 for PLE; the three head columns 0 for the QSA indexer) |
+//! | `role` | QSA: `target` or `mtp_draft`; QSA indexer, PLE and GDN gated norm: `target` |
+//! | `tp_size`, `hidden_size`, `num_heads`, `num_kv_heads` (global), `head_dim` | attention geometry (0 for PLE; the three head columns 0 for the QSA indexer); GDN gated norm: the global GDN value heads in `num_heads`, the value head dimension in `head_dim`, `num_kv_heads` 0 |
 //! | `indexer_n_heads`, `indexer_head_dim`, `indexer_budget`, `indexer_compress_ratio` | QSA indexer geometry (0 for PLE) |
-//! | `kv_cache_dtype`, `indexer_dtype` | QSA precisions (`none` for PLE) |
-//! | `ple_table_dtype` | PLE table dtype (`none` for QSA) |
-//! | `batch_size`, `prefix`, `x` | QSA: requests, cached prefix per request (context; 0 for decode), new tokens per request (context) or absolute KV length (decode). QSA indexer: query rows `R`, the absolute KV length `L_short` of all rows but one request's 4, and the absolute KV length `L_long` of those 4 rows (`L_short <= L_long`). PLE: `batch_size * x` tokens |
+//! | `kv_cache_dtype`, `indexer_dtype` | QSA precisions (`none` for PLE and the GDN gated norm) |
+//! | `ple_table_dtype` | PLE table dtype (`none` for QSA and the GDN gated norm) |
+//! | `batch_size`, `prefix`, `x` | QSA: requests, cached prefix per request (context; 0 for decode), new tokens per request (context) or absolute KV length (decode). QSA indexer: query rows `R`, the absolute KV length `L_short` of all rows but one request's 4, and the absolute KV length `L_long` of those 4 rows (`L_short <= L_long`). PLE and GDN gated norm: `batch_size * x` tokens (token-major: decode `[tokens, 0, 1]`, context `[1, 0, tokens]`) |
 //! | `kernel_source` | the timed kernel source; QSA indexer rows name the score kernel's CTAs per query row (`ctas16`, `ctas256`) |
 //! | `used_cuda_graph` | whether the timed call ran under the serving CUDA graph |
 //! | `measurement_scope` | always `local_compute` (the TP all-reduce is excluded) |
-//! | `latency` | milliseconds per layer (QSA indexer: per call of the decode score kernel alone) |
+//! | `latency` | milliseconds per layer (QSA indexer: per call of the decode score kernel alone; GDN gated norm: per call of `RMSNormGated`, one per GDN layer) |
 //!
 //! Only the requested system/backend/version primary file is read: these
 //! module measurements are never inherited from other versions, declared
@@ -42,6 +42,15 @@
 //! in `R` and over the triangular `(L_short, L_long)` grid
 //! (`indexer_triangle`), with the boundary value held outside the measured
 //! range.
+//!
+//! `gdn_gated_norm` rows time SGLang's `RMSNormGated`
+//! (`layernorm_gated._layer_norm_fwd_1pass` with a sigmoid gate) on a GDN
+//! layer's output and its gate, with chained calls under CUDA-graph replay:
+//! contiguous gate for decode, MTP verify and draft (`generation`), serving's
+//! strided prefill gate view for `context`. Keyed by phase, TP size, hidden
+//! size and the value-head geometry; read as the PLE rows, interpolated in
+//! tokens (`Qwen38GatedNormOp`). The loader is strict: a component it does not
+//! know fails the whole file.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -53,7 +62,7 @@ use rustc_hash::FxHashMap;
 
 use super::SourceResolver;
 use crate::common::error::AicError;
-use crate::operators::qwen38::{ARCHITECTURE, Qwen38PleOp, Qwen38QsaOp};
+use crate::operators::qwen38::{ARCHITECTURE, Qwen38GatedNormOp, Qwen38PleOp, Qwen38QsaOp};
 
 pub const BASENAME: &str = "qwen38_module_perf.parquet";
 
@@ -135,6 +144,30 @@ struct Grids {
     /// Indexer score-kernel latency by `R`, then `L_short`, then `L_long`.
     qsa_indexer: FxHashMap<QsaKey, BatchCurves>,
     ple: FxHashMap<PleKey, Curve>,
+    gated_norm: FxHashMap<GatedNormKey, Curve>,
+}
+
+/// One GDN gated RMSNorm row key: phase, TP size and the value-head geometry
+/// (global value heads, value head dimension).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct GatedNormKey {
+    is_context: bool,
+    tp_size: u32,
+    hidden_size: u32,
+    num_heads: u32,
+    head_dim: u32,
+}
+
+impl GatedNormKey {
+    fn of(op: &Qwen38GatedNormOp) -> Self {
+        Self {
+            is_context: op.is_context,
+            tp_size: op.tp_size,
+            hidden_size: op.hidden_size,
+            num_heads: op.num_heads,
+            head_dim: op.head_dim,
+        }
+    }
 }
 
 pub struct Qwen38ModuleTable {
@@ -330,6 +363,31 @@ impl Qwen38ModuleTable {
             ));
         }
         Ok(Some(latency))
+    }
+
+    /// Whether the table holds GDN gated norm rows for this op's exact key.
+    pub fn covers_gated_norm(&self, op: &Qwen38GatedNormOp) -> Result<bool, AicError> {
+        Ok(self.grids()?.gated_norm.contains_key(&GatedNormKey::of(op)))
+    }
+
+    /// Per-layer GDN gated norm latency at `tokens`; `Ok(None)` is a coverage
+    /// gap. Read as the PLE rows: the utilisation against the analytical
+    /// estimate, interpolated in tokens.
+    pub fn query_gated_norm(
+        &self,
+        op: &Qwen38GatedNormOp,
+        tokens: u32,
+        sol: &dyn Fn(f64) -> Result<f64, AicError>,
+    ) -> Result<Option<f64>, AicError> {
+        let grids = self.grids()?;
+        let Some(curve) = grids.gated_norm.get(&GatedNormKey::of(op)) else {
+            return Ok(None);
+        };
+        let failure = RefCell::new(None);
+        let sol_at = |t: f64| anchor(sol(t), &failure);
+        let util = interpolate(curve, f64::from(tokens), |t, latency| sol_at(t) / latency);
+        let latency = sol_at(f64::from(tokens)) / util;
+        finish(latency, failure)
     }
 
     /// Per-layer PLE latency at `tokens`; `Ok(None)` is a coverage gap.
@@ -656,6 +714,48 @@ fn load(path: &Path) -> Result<Grids, AicError> {
                     return Err(invalid("duplicate PLE key and token count"));
                 }
             }
+            "gdn_gated_norm" => {
+                if row.str(role)? != "target"
+                    || prefix != 0
+                    || (is_context && batch != 1)
+                    || (!is_context && x != 1)
+                {
+                    return Err(invalid(
+                        "GDN gated norm rows are token-major target rows: context batch 1, \
+                         decode x 1, prefix 0",
+                    ));
+                }
+                if [kv_cache_dtype, indexer_dtype, ple_table_dtype]
+                    .into_iter()
+                    .map(|col| row.str(col))
+                    .collect::<Result<Vec<_>, _>>()?
+                    .iter()
+                    .any(|dtype| *dtype != "none")
+                {
+                    return Err(invalid(
+                        "GDN gated norm rows carry no KV, indexer or PLE dtype",
+                    ));
+                }
+                let key = GatedNormKey {
+                    is_context,
+                    tp_size: row.u32(tp_size)?,
+                    hidden_size: row.u32(hidden_size)?,
+                    num_heads: row.u32(num_heads)?,
+                    head_dim: row.u32(head_dim)?,
+                };
+                let tokens = batch
+                    .checked_mul(x)
+                    .ok_or_else(|| invalid("GDN gated norm token count overflows"))?;
+                if grids
+                    .gated_norm
+                    .entry(key)
+                    .or_default()
+                    .insert(tokens, latency)
+                    .is_some()
+                {
+                    return Err(invalid("duplicate GDN gated norm key and token count"));
+                }
+            }
             other => return Err(invalid(format!("unknown component {other:?}"))),
         }
     }
@@ -669,7 +769,8 @@ fn load(path: &Path) -> Result<Grids, AicError> {
 pub(crate) mod tests {
     use super::*;
     use crate::common::enums::KvCacheQuantMode;
-    use crate::operators::qwen38::tests::{ple, qsa};
+    use crate::operators::qwen38::Qwen38GatedNormOp;
+    use crate::operators::qwen38::tests::{gated_norm, ple, qsa};
     use crate::perf_database::energy_test_fixtures::{Col, write_parquet};
 
     /// Rows `(component, phase, role, batch, prefix, x, latency)` for the
@@ -689,11 +790,16 @@ pub(crate) mod tests {
                     .collect(),
             )
         };
-        let head = |name: &'static str, qsa_value: i64| {
+        // The GDN gated norm rows carry the value-head geometry (48 heads of 128).
+        let head = |name: &'static str, qsa_value: i64, gated_value: i64| {
             Col::I64(
                 name,
                 rows.iter()
-                    .map(|r| if r.0 == "qsa" { qsa_value } else { 0 })
+                    .map(|r| match r.0 {
+                        "qsa" => qsa_value,
+                        "gdn_gated_norm" => gated_value,
+                        _ => 0,
+                    })
                     .collect(),
             )
         };
@@ -711,9 +817,9 @@ pub(crate) mod tests {
                 Col::Str("role", rows.iter().map(|r| r.2).collect()),
                 Col::I64("tp_size", vec![2; n]),
                 Col::I64("hidden_size", vec![2560; n]),
-                head("num_heads", 24),
-                head("num_kv_heads", 2),
-                head("head_dim", 256),
+                head("num_heads", 24, 48),
+                head("num_kv_heads", 2, 0),
+                head("head_dim", 256, 128),
                 int("indexer_n_heads", 4),
                 int("indexer_head_dim", 128),
                 int("indexer_budget", 2048),
@@ -734,7 +840,7 @@ pub(crate) mod tests {
                     "ple_table_dtype",
                     rows.iter()
                         .map(|r| {
-                            if qsa_row(r.0) {
+                            if qsa_row(r.0) || r.0 == "gdn_gated_norm" {
                                 "none"
                             } else {
                                 "float8_e4m3fn"
@@ -1024,6 +1130,63 @@ pub(crate) mod tests {
         let mut decode = ple("pinned");
         decode.is_context = false;
         assert!(table.query_ple(&decode, 8, &sol).unwrap().is_none());
+    }
+
+    /// GDN gated norm rows are token-major (decode `[tokens, 0, 1]`, prefill
+    /// `[1, 0, tokens]`), read per phase and key; an op of another key misses.
+    #[test]
+    fn gated_norm_rows_are_token_major_per_phase() {
+        let (_dir, table) = table(&[
+            ("ple", "context", "target", 1, 0, 128, 0.02),
+            ("gdn_gated_norm", "generation", "target", 4, 0, 1, 0.002),
+            ("gdn_gated_norm", "generation", "target", 8, 0, 1, 0.003),
+            ("gdn_gated_norm", "context", "target", 1, 0, 1024, 0.010),
+        ]);
+        let op = gated_norm(false);
+        let sol = |t: f64| Ok(1e-5 * t);
+        let at = |op: &Qwen38GatedNormOp, t| table.query_gated_norm(op, t, &sol).unwrap().unwrap();
+        assert!(table.covers_gated_norm(&op).unwrap());
+        assert!((at(&op, 4) - 0.002).abs() < 1e-12);
+        assert!((at(&op, 8) - 0.003).abs() < 1e-12);
+        // Between grid points the utilisation against the estimate is interpolated.
+        let mid = at(&op, 6);
+        assert!(mid > 0.002 && mid < 0.003, "{mid}");
+        assert!((at(&gated_norm(true), 1024) - 0.010).abs() < 1e-12);
+        let mut other_tp = gated_norm(false);
+        other_tp.tp_size = 4;
+        assert!(!table.covers_gated_norm(&other_tp).unwrap());
+        assert!(
+            table
+                .query_gated_norm(&other_tp, 4, &sol)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn malformed_gated_norm_rows_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(BASENAME);
+        let ple = ("ple", "context", "target", 1, 0, 128, 0.02);
+        for bad in [
+            // Decode rows are [tokens, 0, 1].
+            ("gdn_gated_norm", "generation", "target", 4, 0, 2, 0.002),
+            // Prefill rows are [1, 0, tokens].
+            ("gdn_gated_norm", "context", "target", 2, 0, 512, 0.002),
+            ("gdn_gated_norm", "generation", "target", 4, 8, 1, 0.002),
+            ("gdn_gated_norm", "generation", "mtp_draft", 4, 0, 1, 0.002),
+        ] {
+            write_rows(&path, &[ple, bad]);
+            let table = Qwen38ModuleTable::new(dir.path().to_path_buf());
+            assert!(
+                table.covers_gated_norm(&gated_norm(false)).is_err(),
+                "{bad:?}"
+            );
+        }
+        let row = ("gdn_gated_norm", "generation", "target", 4, 0, 1, 0.002);
+        write_rows(&path, &[ple, row, row]);
+        let table = Qwen38ModuleTable::new(dir.path().to_path_buf());
+        assert!(table.covers_gated_norm(&gated_norm(false)).is_err());
     }
 
     #[test]
