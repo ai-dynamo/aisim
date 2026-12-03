@@ -849,7 +849,7 @@ impl Op {
             Op::Qwen38Ple(op) => op.query(db, ctx.num_tokens),
             Op::Qwen38Hc(op) => op.query(db, ctx.num_tokens),
             Op::Qwen38PrefillHost(op) => op.query(db, ctx.s),
-            Op::Qwen38MtpGraph(op) => op.query(db),
+            Op::Qwen38MtpGraph(op) => op.query(db, ctx.batch_size),
             Op::Qwen38MtpIteration(op) => op.query(db, ctx.batch_size),
             Op::Glm53Router(op) => op.query(db, ctx.num_tokens),
             Op::Glm53Ffn(op) => op.query(db, ctx),
