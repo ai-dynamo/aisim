@@ -563,7 +563,7 @@ impl Qwen38QsaOp {
 /// outside them. GB300 TP1, GB300 TP4 and B300 TP4 cover a single batch
 /// region. `(system, tp_size, rows_lo, rows_hi, base_us, per_row_us)`; jobs: B200 TP1
 /// 3100201 + 3102470 (rows 3-9), GB300 TP1 2484192 (rows 2), B300 TP1 1744000 +
-/// 1746959 (rows 9-12; rows 2-8 below), B300 TP4/EP4 1744469 (rows 1), H200 TP2/EP2 6671089 +
+/// 1746959 (rows 9-12; rows 1-8 below), B300 TP4/EP4 1744469 (rows 1), H200 TP2/EP2 6671089 +
 /// 6676519 (rows 7-14), H200 TP4/EP4 6727601 (rows 7-10), B200 TP2/EP1 3119225
 /// (rows 2-4), GB300 TP4/EP4 2514194 (rows 1; an nsys-free CUPTI capture, see
 /// [`MTP_GRAPH_US`]). The collector cannot
@@ -572,19 +572,21 @@ impl Qwen38QsaOp {
 /// target decode rows at the indexer budget instead. These cells are measured at
 /// `nextn` 3; the `nextn` 2 cells are [`DRAFT_QSA_ATTENTION_NEXTN2_US`].
 ///
-/// B300 TP1 at rows 2-8 is a CUPTI capture through SGLang's torch-profiler window (job
-/// 1789062, point 447136): the least-squares line through its per-batch medians
-/// weighted by kept passes (39.2-49.2 us per graph at 2-8 rows); it matches the nsys
-/// cell at 9 and 12 rows (50.7 against 48.3, 59.6 against 59.4 us per graph).
+/// B300 TP1 at 1 row is nsys job 1807862 (point 447135); at rows 2-8 a CUPTI capture
+/// through SGLang's torch-profiler window (job 1789062, point 447136): the
+/// least-squares line through its per-batch medians weighted by kept passes
+/// (39.2-49.2 us per graph at 2-8 rows); it matches the nsys cell at 9 and 12 rows
+/// (50.7 against 48.3, 59.6 against 59.4 us per graph).
 /// `benchmarks/evidence/qwen38-mtp-graph-by-batch/` holds the per-batch values and the
 /// script that derives this row.
 /// `(system, tp_size, rows_lo, rows_hi, base_us, per_row_us)`.
 type DraftQsaCell = (&'static str, u32, u32, u32, f64, f64);
 
-const DRAFT_QSA_ATTENTION_US: [DraftQsaCell; 9] = [
+const DRAFT_QSA_ATTENTION_US: [DraftQsaCell; 10] = [
     ("b200_sxm", 1, 3, 9, 14.02, 1.268),
     ("b200_sxm", 2, 2, 4, 15.73, 0.192),
-    // CUPTI capture (job 1789062), rows 2-8.
+    // nsys job 1807862, 1 row; CUPTI capture (job 1789062), rows 2-8.
+    ("b300_sxm", 1, 1, 1, 15.52, 0.0),
     ("b300_sxm", 1, 2, 8, 17.97, 0.827),
     ("b300_sxm", 1, 9, 12, 8.14, 1.809),
     ("b300_sxm", 4, 1, 1, 12.86, 0.0),
@@ -763,21 +765,24 @@ type GraphBatchRange = (&'static str, u32, u32, u32, f64, f64);
 ///   pass-weighted median over 7-9 requests (430.2 us; those passes come from the
 ///   quiesced capture 3102470, 9 requests has 8 passes). Held below 3 requests: a CUPTI
 ///   capture (job 3122874) puts 1-2 requests within 1.2 us of 3.
-/// - B300 TP1: at 2-6 requests the cell's nsys level (9-12 requests) plus the step of a
-///   CUPTI capture through SGLang's torch-profiler window (job 1789062, point 447136),
-///   CUPTI(requests) minus its pass-weighted median over 9-12 requests (501.5 us):
-///   -76..-91 us. Only the step is used, because the two tracers split the verify
-///   graph's kernel and idle time differently (see [`MTP_GRAPH_US`]). At 7-12 requests
-///   the cell (CUPTI puts 7-8 requests at or above the 9-12 level). Held below 2
-///   requests.
+/// - B300 TP1: at 1 request nsys job 1807862 (point 447135, 398 passes); at 2-6 requests
+///   the cell's nsys level (9-12 requests) plus the step of a CUPTI capture through
+///   SGLang's torch-profiler window (job 1789062, point 447136), CUPTI(requests) minus its
+///   pass-weighted median over 9-12 requests (501.5 us): -76..-91 us. Only the step is
+///   used, because the two tracers split the verify graph's kernel and idle time
+///   differently (see [`MTP_GRAPH_US`]). At 7-12 requests the cell (CUPTI puts 7-8
+///   requests at or above the 9-12 level). No nsys capture holds 2 requests: the
+///   100 us between 1 and 2 requests is not separated into a step and the CUPTI
+///   step's error.
 ///
 /// `benchmarks/evidence/qwen38-mtp-graph-by-batch/` holds the per-batch terms and the
 /// script that derives these rows.
-const VERIFY_GRAPH_BY_BATCH_US: [GraphBatchRange; 13] = [
+const VERIFY_GRAPH_BY_BATCH_US: [GraphBatchRange; 14] = [
     ("b200_sxm", 1, 3, 3, 277.4, 0.0),
     ("b200_sxm", 1, 4, 4, 290.8, 0.0),
     ("b200_sxm", 1, 6, 6, 291.3, 0.0),
     ("b200_sxm", 1, 7, 9, 430.2, 0.0),
+    ("b300_sxm", 1, 1, 1, 263.3, 0.0),
     ("b300_sxm", 1, 2, 2, 362.9, 0.0),
     ("b300_sxm", 1, 3, 3, 367.2, 0.0),
     ("b300_sxm", 1, 4, 4, 375.9, 0.0),
@@ -791,12 +796,14 @@ const VERIFY_GRAPH_BY_BATCH_US: [GraphBatchRange; 13] = [
 
 /// The draft decode graph term at `nextn` 3 by batch, read like
 /// [`VERIFY_GRAPH_BY_BATCH_US`] instead of the deployment's [`MTP_GRAPH_US`] draft
-/// decode cell. B300 TP1: at 2-8 requests the least-squares line through the
-/// per-batch terms of the CUPTI capture 1789062 (point 447136) weighted by kept
-/// passes, on the cell's nsys level: the cell plus CUPTI(requests) minus CUPTI's
-/// pass-weighted median over 9-12 requests (114.8 us; residuals -1.7..+3.2 us); at
-/// 9-12 requests the cell (nsys). Its draft extend keeps the cell at every batch.
-const DRAFT_DECODE_GRAPH_BY_BATCH_US: [GraphBatchRange; 2] = [
+/// decode cell. B300 TP1: at 1 request nsys job 1807862 (point 447135); at 2-8 requests
+/// the least-squares line through the per-batch terms of the CUPTI capture 1789062
+/// (point 447136) weighted by kept passes, on the cell's nsys level: the cell plus
+/// CUPTI(requests) minus CUPTI's pass-weighted median over 9-12 requests (114.8 us;
+/// residuals -1.7..+3.2 us), 83.1 us at 2 requests against nsys 81.8 at 1; at 9-12
+/// requests the cell (nsys). Its draft extend keeps the cell at every batch.
+const DRAFT_DECODE_GRAPH_BY_BATCH_US: [GraphBatchRange; 3] = [
+    ("b300_sxm", 1, 1, 1, 81.8, 0.0),
     ("b300_sxm", 1, 2, 8, 76.39, 3.339),
     ("b300_sxm", 1, 9, 12, 105.1, 0.0),
 ];
@@ -3352,7 +3359,7 @@ pub(crate) mod tests {
         }
         let (_b300, b300) = system_db("b300_sxm", "0.5.23");
         for (requests, expected) in [
-            (1, 362.9),
+            (1, 263.3),
             (2, 362.9),
             (5, 365.2),
             (6, 377.4),
@@ -3366,7 +3373,7 @@ pub(crate) mod tests {
         }
         let line = |requests: f64| 76.39 + 3.339 * requests;
         for (requests, expected) in [
-            (1, line(2.0)),
+            (1, 81.8),
             (2, line(2.0)),
             (8, line(8.0)),
             (9, 105.1),
@@ -3391,7 +3398,8 @@ pub(crate) mod tests {
         let qsa = |rows: f64| 17.97 + 0.827 * rows;
         for draft_nextn in [None, Some(3)] {
             for (rows, expected) in [
-                (1, qsa(2.0)),
+                (0, 15.52),
+                (1, 15.52),
                 (2, qsa(2.0)),
                 (8, qsa(8.0)),
                 (9, 8.14 + 1.809 * 9.0),
@@ -3410,14 +3418,14 @@ pub(crate) mod tests {
         assert_eq!(
             mtp_graph("verify", 1, 3).range_label(&b300).as_deref(),
             Some(
-                "measured at 2, 3, 4, 5, 6 and 7-12 requests; interpolated between them; held elsewhere"
+                "measured at 1, 2, 3, 4, 5, 6 and 7-12 requests; interpolated between them; held elsewhere"
             )
         );
         assert_eq!(
             mtp_graph("draft_decode", 1, 3)
                 .range_label(&b300)
                 .as_deref(),
-            Some("measured at 2-8 and 9-12 requests; interpolated between them; held elsewhere")
+            Some("measured at 1, 2-8 and 9-12 requests; interpolated between them; held elsewhere")
         );
         for (db, tp) in [(&b300, 4), (&h200, 2)] {
             assert_eq!(mtp_graph("verify", tp, 3).range_label(db), None);

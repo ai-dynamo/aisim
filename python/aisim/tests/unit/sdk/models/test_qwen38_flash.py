@@ -454,9 +454,7 @@ def test_mtp_draft_graphs_price_their_framework_kernels(
             # requests, held above); at nextn 2 the nextn-3 cell at 3-6 requests and the
             # nsys term (495.8 us) at 14-22, interpolated between (8 requests: 291.3 +
             # 204.5 * 2 / 8 us).
-            verify_ms = {3: {1: 277.4e-3, 8: 430.2e-3}[batch], 2: {1: 291.3e-3, 8: 342.425e-3}[batch]}.get(
-                nextn, 0.0
-            )
+            verify_ms = {3: {1: 277.4e-3, 8: 430.2e-3}[batch], 2: {1: 291.3e-3, 8: 342.425e-3}[batch]}.get(nextn, 0.0)
             if database_mode == "SOL":
                 verify_ms = 0.0
             assert latency["generation_verify_graph"] == pytest.approx(verify_ms)
@@ -939,9 +937,7 @@ def test_replay_names_a_floor_priced_from_another_graph_backend(checkpoint, back
     # The verify graph term notes the batches it was measured at (B200 TP1 at nextn
     # 3), and the MTP decode-iteration terms note, once, the requests their cell was
     # measured at (B200 TP1: 3-9), outside which they are extrapolated.
-    verify = (
-        "generation_verify_graph: measured at 3, 4, 6 and 7-9 requests; interpolated between them; held elsewhere"
-    )
+    verify = "generation_verify_graph: measured at 3, 4, 6 and 7-9 requests; interpolated between them; held elsewhere"
     iteration = "iteration_verify_post_sampling: measured at 3-9 requests; extrapolated elsewhere"
     floor = [] if label is None else [f"context_host_launch: {label}"]
     assert provenance["notes"] == [*floor, verify, iteration]

@@ -91,12 +91,13 @@ def _mix_chains(rows, order):
     """``[(first, last)]`` positions (in ``order``) of each mHC mix chain.
 
     A decode graph mixes with a grouped_gemma_rmsnorm and two SGLang split-K GEMMs (H200 draft: one
-    _hc_mix_persistent_kernel); a prefill mixes with a
+    _hc_mix_persistent_kernel; a one-row draft decode on SM100+ fuses the previous combine with the norm into
+    hc_combine_norm_decode_kernel, which then starts the chain); a prefill mixes with a
     grouped_gemma_rmsnorm, cuBLAS GEMMs and two Triton pointwise kernels, the last of them mean_mul_sigmoid.
     """
     chains = []
     for k, i in enumerate(order):
-        if "grouped_gemma_rmsnorm" not in rows[i]["name"]:
+        if not re.search(r"grouped_gemma_rmsnorm|hc_combine_norm_decode", rows[i]["name"]):
             continue
         ahead = [rows[order[k + j]]["name"] for j in range(1, 9) if k + j < len(order)]
         if len(ahead) >= 2 and all(_MIX_GEMM.search(n) for n in ahead[:2]):

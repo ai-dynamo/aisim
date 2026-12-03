@@ -39,7 +39,7 @@ def evidence():
 
 
 def test_verify_rows_are_the_script_output(evidence):
-    key = lambda row: (row[0], row[1], row[2])  # noqa: E731
+    key = lambda row: (row[0], row[1], row[2])
     assert sorted(rows("VERIFY_GRAPH_BY_BATCH_US"), key=key) == sorted(evidence[0], key=key)
 
 
