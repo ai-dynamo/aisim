@@ -268,6 +268,17 @@ class Observer:
         return shape is not None and shape[:4] == (0, 0, 0, 4)
 
     def complete(self, stamp):
+        try:
+            self._complete(stamp)
+        except OSError as error:
+            # Coordination is optional observation I/O, never a serving error.
+            # Freeze the window and release NVML; final-record/publication I/O
+            # still has its own bounded retries in finish()/publish().
+            LOGGER.warning("TRT-LLM FPM observation coordination failed: %s", error)
+            self.reason = self.reason or "observation_io_error"
+            self.finish(self.reason)
+
+    def _complete(self, stamp):
         if self.finished:
             self.publish()
             return
@@ -485,18 +496,8 @@ class Observer:
         reason, or when ``force`` is set at shutdown. Rank records are final once
         written, and a descriptor-held exclusive lock lets exactly one rank publish.
         """
-        if self.publication_committed():
-            self.published = True
-            return
         lead_path, peer_path = (self.scope / f"rank-{rank}.json" for rank in (0, 1))
         if not lead_path.exists():
-            return
-        leader = json.loads(lead_path.read_text())
-        if leader["sample"] is None:
-            # No latency sample, so there is nothing to publish now or later.
-            self.published = True
-            return
-        if not peer_path.exists() and not leader["reason"] and not (force and self.rank == 0):
             return
         # Keep one stable inode: unlinking a held lock can split ownership
         # between the old inode and a newly created file. Closing the descriptor
@@ -509,7 +510,17 @@ class Observer:
             # The other rank may have committed between our first check and
             # acquiring ownership. Never replace that generation on a retry.
             if self.publication_committed():
+                # A committed generation can still lack the collector's public
+                # links when the initial checkpoint exhausted its retries.
+                self.install_public_links()
                 self.published = True
+                return
+            leader = json.loads(lead_path.read_text())
+            if leader["sample"] is None:
+                # No latency sample, so there is nothing to publish now or later.
+                self.published = True
+                return
+            if not peer_path.exists() and not leader["reason"] and not (force and self.rank == 0):
                 return
             peer = json.loads(peer_path.read_text()) if peer_path.exists() else None
             power = qualify(self.phase, leader, peer)
@@ -577,11 +588,10 @@ class Observer:
             write_json(staged / "publication.json", publication)
         # The commit point: one rename switches both files to the new generation.
         link(root / "current", name)
-        # Created once. The rank file appears last, so the collector never finds
-        # a rank file without its provenance.
+        # Required for collector discovery, even after the generation commits.
+        # A failure remains retryable without staging another generation.
+        self.install_public_links()
         try:
-            for public in ("collector-provenance.json", "benchmark.json"):
-                link(self.directory / public, f"{PUBLISHED}/current/{PAIR[public]}")
             for old in root.iterdir():
                 if old.name != name and not old.is_symlink() and old.is_dir():
                     shutil.rmtree(old, ignore_errors=True)
@@ -590,11 +600,17 @@ class Observer:
                 raise
             LOGGER.warning("TRT-LLM FPM generation committed but publication housekeeping failed: %s", error)
 
+    def install_public_links(self):
+        # The rank file appears last, so the collector never finds a rank file
+        # without its provenance. The publication lock also serializes repairs.
+        for public in ("collector-provenance.json", "benchmark.json"):
+            link(self.directory / public, f"{PUBLISHED}/current/{PAIR[public]}")
+
 
 def qualify(phase, leader, peer):
     if leader["reason"]:
         return unavailable(leader["reason"])
-    if peer and peer["reason"] in ("latency_evidence_invalid", "rank_boundary_timeout"):
+    if peer and peer["reason"] in ("latency_evidence_invalid", "rank_boundary_timeout", "observation_io_error"):
         return unavailable(peer["reason"])
     steps = leader["steps"]
     anchor = leader["anchor"]
