@@ -647,8 +647,10 @@ def test_points_on_the_fp8_decode_key_take_its_one_module_build(monkeypatch):
         ({"phase": "context", "tp_size": 1, "kv_cache_dtype": "bfloat16", "indexer_dtype": "bfloat16"}, 4),
         ({"phase": "generation", "tp_size": 1}, 27),
         ({"component": "ple", "phase": "context"}, 3),
-        # The QSA indexer kernel grid is one row.
-        ({"component": "qsa_indexer", "phase": "generation"}, 1),
+        # The QSA indexer kernel grid is one row per TP shard and KV-cache label (3 x 2); an
+        # H200 TP2 deployment's (BF16 KV) is one of them.
+        ({"component": "qsa_indexer", "phase": "generation"}, 6),
+        ({"component": "qsa_indexer", "phase": "generation", "tp_size": 2, "kv_cache_dtype": "bfloat16"}, 1),
     ],
 )
 def test_a_cli_collection_hands_exactly_its_plan_rows_to_collect_py(monkeypatch, selection, rows):
@@ -1089,15 +1091,43 @@ def test_an_indexer_point_the_device_cannot_hold_is_refused_before_allocation_wi
     ]
     # The kernel runs alone: no module is built.
     assert "load" not in timed
-    with pytest.raises(ValueError, match="TP 1"):
-        mod.run_qwen38_module(
-            "qsa_indexer", "generation", "target", 2, "fp8", "bfloat16", "none", FP8, [[40, 2048, 8192]], 0
-        )
     # Explicit points past the model's context are rejected before anything runs.
     with pytest.raises(ValueError, match="L_long <= the model's context length 262144"):
         mod.run_qwen38_module(
             "qsa_indexer", "generation", "target", 1, "fp8", "bfloat16", "none", FP8, [[40, 2048, 262148]], 0
         )
+
+
+@pytest.mark.parametrize(("tp_size", "kv_cache_dtype"), [(2, "bfloat16"), (4, "bfloat16"), (4, "fp8")])
+def test_indexer_rows_at_a_tp_shard_run_the_replicated_kernel_and_carry_its_labels(
+    monkeypatch, tp_size, kv_cache_dtype
+):
+    """The indexer is replicated across attention TP, so a TP-shard row times the same
+    kernel on the same inputs, with no build, under the rank's TP size and serving's KV label."""
+    mod, timed = _runner(monkeypatch)
+    monkeypatch.setattr(mod.torch.cuda, "mem_get_info", lambda *_: (80 * 2**30, 80 * 2**30), raising=False)
+    monkeypatch.setattr(
+        mod,
+        "_run_qsa_indexer_point",
+        lambda _config, rows, short, long, **_kw: timed["points"].append((rows, short, long)) or (0.2, None, "k", True),
+    )
+    mod.run_qwen38_module(
+        "qsa_indexer",
+        "generation",
+        "target",
+        tp_size,
+        kv_cache_dtype,
+        "bfloat16",
+        "none",
+        FP8,
+        [[36, 2048, 8192]],
+        0,
+    )
+    assert timed["points"] == [(36, 2048, 8192)]
+    assert "load" not in timed
+    assert [(row["tp_size"], row["kv_cache_dtype"], row["batch_size"]) for row in timed["rows"]] == [
+        (tp_size, kv_cache_dtype, 36)
+    ]
 
 
 def test_indexer_rows_carry_the_indexer_geometry_and_four_query_rows_per_request(monkeypatch):

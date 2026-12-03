@@ -102,14 +102,32 @@ common_case_values:
     # the short requests (not a cached prefix); x is L_long, the long request's absolute
     # KV length. L_short = L_long is the uniform batch. Each grid crosses its rows with
     # its (L_short, L_long) pairs: the first is past the switch on every declared GPU
-    # (40 rows and up), the second a control below it (32 rows: 256 CTAs per row on
-    # H200, B200, B300 and GB300). The indexer dtype is the kernel's scoring dtype. The
-    # KV-cache dtype is serving's (B300 serves fp8_e4m3) and labels the row only: the
-    # kernel reads no KV cache.
-    qsa_indexer_kv_cache_dtypes: [fp8]
+    # (40 rows and up), the second past it on H200 only (36 rows: the switch is at 33
+    # there, 37 on B200 and B300, 38 on GB300), the third a control below it (32 rows:
+    # 256 CTAs per row on H200, B200, B300 and GB300). The indexer dtype is the kernel's
+    # scoring dtype. The KV-cache dtype is serving's and labels the row only: the kernel
+    # reads no KV cache. B300 serves fp8_e4m3; H200 serves auto, BF16 on the FP8
+    # checkpoint.
+    qsa_indexer_kv_cache_dtypes: [fp8, bfloat16]
     qsa_indexer_dtypes: [bfloat16]
     qsa_indexer_grids:
     - rows: [40, 48, 64, 96, 128, 192, 256, 384, 512]
+      length_pairs:
+      - [2048, 8192]
+      - [2048, 32768]
+      - [2048, 65536]
+      - [2048, 131072]
+      - [2048, 196608]
+      - [2048, 262144]
+      - [32768, 32768]
+      - [32768, 65536]
+      - [32768, 131072]
+      - [32768, 196608]
+      - [32768, 262144]
+      - [131072, 131072]
+      - [131072, 196608]
+      - [131072, 262144]
+    - rows: [36]
       length_pairs:
       - [2048, 8192]
       - [2048, 32768]
