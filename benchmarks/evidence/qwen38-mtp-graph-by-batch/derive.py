@@ -43,7 +43,9 @@ def wls(points):
     total = sum(w for *_, w in points)
     mx = sum(x * w for x, _, w in points) / total
     my = sum(y * w for _, y, w in points) / total
-    slope = sum(w * (x - mx) * (y - my) for x, y, w in points) / sum(w * (x - mx) ** 2 for x, _, w in points)
+    slope = sum(w * (x - mx) * (y - my) for x, y, w in points) / sum(
+        w * (x - mx) ** 2 for x, _, w in points
+    )
     return my - slope * mx, slope
 
 
@@ -52,7 +54,7 @@ def load():
     terms = {}
     with open(HERE / "terms.csv", newline="") as stream:
         for row in csv.DictReader(stream):
-            key = (row["system"], int(row["tp"]), row["graph"])
+            key = (row["system"], int(row["tp"]), row["graph"], row["tracer"])
             terms.setdefault(key, {})[int(row["bs"])] = (
                 float(row["other_idle_us"]),
                 int(row["kept"]),
@@ -60,7 +62,12 @@ def load():
                 row["point"],
             )
     cells = {}
-    for kind, point in (("verify", "447134"), ("verify", "447675"), ("verify", "447796"), ("mtp", "447134")):
+    for kind, point in (
+        ("verify", "447134"),
+        ("verify", "447675"),
+        ("verify", "447796"),
+        ("mtp", "447134"),
+    ):
         cells[(kind, point)] = json.loads((CELLS / kind / f"{point}.json").read_text())
     return terms, cells
 
@@ -78,11 +85,20 @@ def cell_term(medians, label, own):
 def derive(terms, cells):
     verify, draft_decode = [], []
     # H200 TP4/EP4: batches of their own below the step, the cell (6727601, 7-10) at 5-10.
-    h200 = terms[("h200_sxm", 4, "verify")]
+    h200 = terms[("h200_sxm", 4, "verify", "nsys")]
     h200_cell = cell_term(cells[("verify", "447796")], "verify", OWN_VERIFY["447796"])
     for bs in sorted(h200):
         if bs <= 4 and h200[bs][1] >= PER_BATCH_MIN:
-            verify.append(("h200_sxm", 4, bs, bs, round(h200[bs][0] - OWN_VERIFY["447796"], 1), 0.0))
+            verify.append(
+                (
+                    "h200_sxm",
+                    4,
+                    bs,
+                    bs,
+                    round(h200[bs][0] - OWN_VERIFY["447796"], 1),
+                    0.0,
+                )
+            )
     verify.append(("h200_sxm", 4, 5, 10, round(h200_cell, 1), 0.0))
     # B200 TP1: the cell's own captures per batch below the step, the 7-9 region median above.
     b200 = {
@@ -93,41 +109,94 @@ def derive(terms, cells):
     for bs in sorted(b200):
         if bs <= 6 and b200[bs][1] >= PER_BATCH_MIN:
             verify.append(("b200_sxm", 1, bs, bs, round(b200[bs][0], 1), 0.0))
-    high = wmedian([(t, k) for bs, (t, k) in b200.items() if 7 <= bs <= 9 and k >= REGION_MIN])
+    high = wmedian(
+        [(t, k) for bs, (t, k) in b200.items() if 7 <= bs <= 9 and k >= REGION_MIN]
+    )
     verify.append(("b200_sxm", 1, 7, 9, round(high, 1), 0.0))
-    # B300 TP1: the nsys cell as priced (9-12, rounded as in the table) plus the CUPTI step from CUPTI's own 9-12 level,
-    # at 2-6; the cell at 7-12.
-    b300 = terms[("b300_sxm", 1, "verify")]
+    # B300 TP1: nsys at 1 request (job 1807862); the nsys cell as priced (9-12, rounded as in the table) plus the CUPTI
+    # step from CUPTI's own 9-12 level at 2-6; the cell at 7-12.
+    b300_nsys = terms[("b300_sxm", 1, "verify", "nsys")]
+    for bs in sorted(b300_nsys):
+        if b300_nsys[bs][1] >= PER_BATCH_MIN:
+            verify.append(
+                (
+                    "b300_sxm",
+                    1,
+                    bs,
+                    bs,
+                    round(b300_nsys[bs][0] - OWN_VERIFY["447134"], 1),
+                    0.0,
+                )
+            )
+    b300 = terms[("b300_sxm", 1, "verify", "cupti")]
     b300_cell = cell_term(cells[("verify", "447134")], "verify", OWN_VERIFY["447134"])
-    level = wmedian([(t, k) for bs, (t, k, *_) in b300.items() if 9 <= bs <= 12 and k >= REGION_MIN])
+    level = wmedian(
+        [(t, k) for bs, (t, k, *_) in b300.items() if 9 <= bs <= 12 and k >= REGION_MIN]
+    )
     for bs in sorted(b300):
         if 2 <= bs <= 6 and b300[bs][1] >= PER_BATCH_MIN:
-            verify.append(("b300_sxm", 1, bs, bs, round(round(b300_cell, 1) + b300[bs][0] - level, 1), 0.0))
+            verify.append(
+                (
+                    "b300_sxm",
+                    1,
+                    bs,
+                    bs,
+                    round(round(b300_cell, 1) + b300[bs][0] - level, 1),
+                    0.0,
+                )
+            )
     verify.append(("b300_sxm", 1, 7, 12, round(b300_cell, 1), 0.0))
-    # B300 TP1 draft decode graph: the line through CUPTI 2-8 on the nsys cell's level; the cell at 9-12.
-    draft = terms[("b300_sxm", 1, "draft_decode")]
+    # B300 TP1 draft decode graph: nsys at 1 request; the line through CUPTI 2-8 on the nsys cell's level; the cell at
+    # 9-12. The draft QSA the same way, CUPTI used directly.
+    draft_nsys = terms[("b300_sxm", 1, "draft_decode", "nsys")]
+    low_nsys = [bs for bs in sorted(draft_nsys) if draft_nsys[bs][1] >= PER_BATCH_MIN]
+    for bs in low_nsys:
+        draft_decode.append(
+            ("b300_sxm", 1, bs, bs, round(draft_nsys[bs][0] - OWN_DRAFT_DECODE, 1), 0.0)
+        )
+    draft = terms[("b300_sxm", 1, "draft_decode", "cupti")]
     draft_cell = cell_term(cells[("mtp", "447134")], "draft", OWN_DRAFT_DECODE)
     draft_level = wmedian(
-        [(t - OWN_DRAFT_DECODE, k) for bs, (t, k, *_) in draft.items() if 9 <= bs <= 12 and k >= REGION_MIN]
+        [
+            (t - OWN_DRAFT_DECODE, k)
+            for bs, (t, k, *_) in draft.items()
+            if 9 <= bs <= 12 and k >= REGION_MIN
+        ]
     )
-    low = [(bs, round(draft_cell, 1) + t - OWN_DRAFT_DECODE - draft_level, k) for bs, (t, k, *_) in draft.items() if bs <= 8]
+    level = round(draft_cell, 1) - OWN_DRAFT_DECODE - draft_level
+    low = [(bs, t + level, k) for bs, (t, k, *_) in draft.items() if bs <= 8]
     base, slope = wls(low)
     draft_decode.append(("b300_sxm", 1, 2, 8, round(base, 2), round(slope, 3)))
     draft_decode.append(("b300_sxm", 1, 9, 12, round(draft_cell, 1), 0.0))
     # B300 TP1 draft QSA per decode: CUPTI 2-8 directly (two decodes per graph); the nsys cell at 9-12.
-    qbase, qslope = wls([(bs, q / 2, k) for bs, (_, k, q, _) in draft.items() if bs <= 8])
-    qsa = [("b300_sxm", 1, 2, 8, round(qbase, 2), round(qslope, 3)), ("b300_sxm", 1, *B300_DRAFT_QSA_NSYS)]
+    qbase, qslope = wls(
+        [(bs, q / 2, k) for bs, (_, k, q, _) in draft.items() if bs <= 8]
+    )
+    qsa = [
+        ("b300_sxm", 1, bs, bs, round(draft_nsys[bs][2] / 2, 2), 0.0) for bs in low_nsys
+    ]
+    qsa += [
+        ("b300_sxm", 1, 2, 8, round(qbase, 2), round(qslope, 3)),
+        ("b300_sxm", 1, *B300_DRAFT_QSA_NSYS),
+    ]
     checks = {
         "b300_cupti_verify_level_9_12": level,
         "b300_cupti_draft_level_9_12": draft_level,
-        "cells": {"h200_tp4_verify": h200_cell, "b300_tp1_verify": b300_cell, "b300_tp1_draft_decode": draft_cell},
+        "cells": {
+            "h200_tp4_verify": h200_cell,
+            "b300_tp1_verify": b300_cell,
+            "b300_tp1_draft_decode": draft_cell,
+        },
         "draft_line_residuals": [round(y - base - slope * x, 2) for x, y, _ in low],
     }
     return verify, draft_decode, qsa, checks
 
 
 def rust(rows):
-    return "\n".join(f'    ("{s}", {tp}, {lo}, {hi}, {base!r}, {per!r}),' for s, tp, lo, hi, base, per in rows)
+    return "\n".join(
+        f'    ("{s}", {tp}, {lo}, {hi}, {base!r}, {per!r}),'
+        for s, tp, lo, hi, base, per in rows
+    )
 
 
 def main():
