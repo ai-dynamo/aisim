@@ -299,8 +299,8 @@ your client completion checks passed. Inspect counts and warnings. Exit 1 means
 invalid data; exit 2 requires review or corrected arguments. Readable files and
 continuous counters do not prove lossless publication.
 
-Choose the workload rows to retain. Save one reviewed inclusive line range per
-file in `$FPM_RUN/$FPM_ROLE.selection.json`, replacing every value below with
+Choose the workload rows to retain. Save reviewed inclusive line ranges, usually
+one per file, in `$FPM_RUN/$FPM_ROLE.selection.json`, replacing every value below with
 actual evidence:
 
 ```json
@@ -315,7 +315,10 @@ actual evidence:
 ```
 
 Exclude smoke/pilot rows and state whether warmup and drain are included. List
-files in segment order. Then prepare an initial 50/50 split within each work kind:
+files in segment order. To leave out rows inside a file, such as a client's
+warmup before each load tier, give that file several ranges: list them one
+after another, in line order, without overlap. Then prepare an initial 50/50
+split within each work kind:
 
 ```bash
 python3 "$AIS_REPO/scripts/fpm_accuracy/prepare_native_training.py" \
