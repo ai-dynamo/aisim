@@ -4346,7 +4346,7 @@ impl VllmCore {
         }
         if self.args.max_concurrent_batches > 1 {
             self.pass_ran_work = !committed_requests.is_empty();
-            if self.native_host_offload.is_some() {
+            if self.native_host_offload.is_some() || self.kv_connector.is_some() {
                 self.in_flight_requests.clone_from(&committed_requests);
             } else if self.kv_manager.grouped_transfer().is_some() {
                 // A chunk of a resumed request that computes only output
@@ -4685,8 +4685,8 @@ impl VllmCore {
         }
         let selected = selected?;
         // vLLM does not free the blocks of a request the pass in flight runs
-        // until that pass ends (async scheduling with a CPU tier, or on a
-        // grouped prefill or decode rank), so it does not preempt such a
+        // until that pass ends (async scheduling with a CPU tier or a KV
+        // connector, or on a grouped prefill or decode rank), so it does not preempt such a
         // request: the allocation stops instead.
         if self.in_flight_requests.contains(&selected) {
             return None;

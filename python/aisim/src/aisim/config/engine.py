@@ -2339,7 +2339,8 @@ def _validate_prediction_kv_connector(engine: EnginePredictionConfig) -> None:
         raise ValueError("engine.kv_connector does not support speculative decoding")
     if worker.scheduler.launch is not None:
         raise ValueError("engine.kv_connector cannot be combined with scheduler.launch")
-    # vLLM then runs more worker ranks than the tensor-parallel size states.
+    # Pipeline and prefill context parallelism add worker ranks that the tensor-parallel size does not
+    # state; the connector is not validated with decode context parallelism.
     parallel = worker.parallelism
     if parallel.pipeline > 1 or (parallel.prefill_context or 1) > 1 or (parallel.decode_context or 1) > 1:
         raise ValueError("engine.kv_connector does not support pipeline or context parallelism")

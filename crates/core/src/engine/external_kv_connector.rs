@@ -201,10 +201,8 @@ impl Connection {
                 return Err("no reply: reply deadline exceeded".to_string());
             }
             if bytes.is_empty() {
-                if self.buffer.is_empty() {
-                    return Err("worker closed the connection".to_string());
-                }
-                break;
+                // A reply cut off before its newline is not a reply.
+                return Err("worker closed the connection".to_string());
             }
             let count = bytes
                 .iter()
@@ -360,10 +358,11 @@ impl KvConnector {
     pub(crate) fn register(&self, id: Uuid, tokens: &[u32]) -> Result<()> {
         let mut connection = self.connection();
         // Async completion can remove a request from the scheduler's live map
-        // before its deferred KV release ends the worker's ownership of its ID.
+        // before its deferred KV release ends the worker's ownership of its ID,
+        // and the worker hears of that release only in the next step.
         // Reject reuse before sending anything, without poisoning the session.
         ensure!(
-            !connection.told.contains(&id),
+            !connection.told.contains(&id) && !connection.finished.contains(&id),
             "request {id} is already active in the KV connector"
         );
         // A failure stays in the connection and fails the next lookup.
@@ -754,6 +753,8 @@ pub(crate) mod tests {
         for finished in [false, false, true] {
             if finished {
                 connector.finished(id);
+                // The worker owns the ID until the next step tells it.
+                assert!(connector.register(id, &[7; 8]).is_err());
             }
             connector.set_step(admitted(), Vec::new()).unwrap();
             connector.start_load().unwrap();

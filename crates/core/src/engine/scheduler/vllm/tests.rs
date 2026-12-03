@@ -4056,6 +4056,27 @@ mod kv_connector {
         assert_eq!(registered, [id.to_string(), Uuid::from_u128(2).to_string()]);
     }
 
+    #[test]
+    fn a_request_the_pass_in_flight_runs_is_not_preempted() {
+        // A (8 tokens) and B (4 tokens) fill the 3 blocks in pass 0. A's next
+        // token needs a block that only preempting B frees. vLLM defers that
+        // free behind a consumer connector until pass 0 ends, so A waits one
+        // step instead.
+        let mut args = prefix_cache_args();
+        args.num_gpu_blocks = 3;
+        args.max_concurrent_batches = 2;
+        let mut core = VllmCore::new(args);
+        let (connector, _peer) = worker(|_| 0);
+        core.set_kv_connector(connector.clone());
+        core.receive(request(1, (0..8).collect(), 4));
+        core.receive(request(2, (100..104).collect(), 4));
+        let first = pass(&mut core, &connector);
+        core.complete_engine_boundary(first.end_ms);
+        let blocked = core.try_execute_hidden_pass(first.end_ms).unwrap();
+        assert!(blocked.output_signals.is_empty());
+        assert_eq!(core.state.preemptions_total, 0);
+    }
+
     fn lookup(id: Uuid, local: usize, len: usize) -> Value {
         json!({"op": "lookup", "id": id.to_string(), "local": local, "len": len})
     }
