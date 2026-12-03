@@ -12,12 +12,16 @@ available in this checkout; these tables remain historical author-reported
 results, not verification of the current head. No GPU was run, and no
 performance data was added, re-collected, or re-fitted.
 
-The current code head is `3d2ae8881`, the review-round commit on top of the
-rebase of this branch onto `origin/main` `bec1317cf`. It contains the
+The current code head is `7486412a2`, the fallback-alignment review commit on
+top of the rebase of this branch onto `origin/main` `bec1317cf`. It contains the
 omitted-MoE-pair rejection, the single-dimension fallback resolution, the
 pre-database width gate, the FPE generator guard and the hardware-fact/AFD pins
 described below, plus the capacity-path fixes recorded under
-[Verification at the current head](#verification-at-the-current-head). The
+[Verification at the current head](#verification-at-the-current-head). It also
+aligns the raw expert probe with the fallback's dense-decoder selection,
+re-checks the dense Gemma 4 rule against the geometry the fallback prices, and
+reports a fallback routed-width mismatch as the same terminal configuration
+error as the native gate. The
 branch was rebased after earlier review rounds, so short SHAs in the sections
 that follow label pre-rebase commits and no longer resolve in this checkout;
 they are kept as history for the change each one made. The rebase also carries
@@ -35,7 +39,9 @@ the classification itself and the non-integer expert metadata check**
 (pre-rebase `8f3a62e0`, now `31800b398`): both expert fields must be integers
 (excluding booleans), or absent, before sentinel and range checks; and the
 ambiguous-omitted-MoE-pair rejection in `estimate_kv_cache` and
-`ModelConfig.resolve_moe_parallelism` described below. The branch
+`ModelConfig.resolve_moe_parallelism` described below. The fallback also shares
+the native gate's typed width rejection and applies the dense Gemma 4 rule to
+the geometry it prices, as `7486412a2` records. The branch
 also changes `.github/workflows/ci.yml` to enforce bridge imports in an admitted
 Full CI run.
 
@@ -51,8 +57,9 @@ feasible/infeasible status are meaningful.
 
 ## Current head and verification
 
-The current code head is `3d2ae8881`, the review-round commit on the rebase of
-this branch directly onto `origin/main` `bec1317cf`; no merge commit remains.
+The current code head is `7486412a2`, the fallback-alignment review commit on
+top of the rebase of this branch directly onto `origin/main` `bec1317cf`; no
+merge commit remains.
 The pre-rebase history included three merges of `main` (`24d06d418`,
 `1e321d584` and `29104f537`), and the earlier reviewed merge was `0faa4f402`;
 those SHAs are historical labels as described at the top of this document. The
@@ -303,9 +310,25 @@ checkpoints keep `enable_moe_block` false and classify dense
 malformed or one-sided value still reaches the classifier's existing type and
 consistency diagnostics.
 
+`7486412a2` closes the three remaining fallback-consistency findings. The raw
+expert probe now reproduces the fallback's decoder selection before it reads the
+expert keys, so a flat checkpoint whose leftover `num_experts` the fallback's
+dense vLLM decoder drops is classified dense and an omitted pair prices as
+`1x1` instead of being rejected
+(`test_raw_routed_probe_ignores_a_leftover_expert_key_on_a_dense_decoder`,
+`test_estimate_kv_cache_prices_a_dense_fallback_with_a_leftover_expert_key`); a
+conflicting `architectures` entry keeps the experts, as the fallback does. The
+fallback also applies the dense Gemma 4 `moe_ep_size` rule to the geometry it
+just loaded, so two transient metadata failures cannot let EP2 through
+(`test_estimate_kv_cache_rejects_dense_gemma4_ep_against_the_priced_geometry`).
+A routed width mismatch in the fallback now raises
+`InvalidEngineConfigurationError` instead of a plain `ValueError`, matching the
+native gate, while a matching pair stays priceable
+(`test_estimate_kv_cache_rejects_a_moe_width_mismatch_on_the_fallback_path`).
+
 ### Verification at the current head
 
-Local runs at `3d2ae8881`, after rebasing the branch onto `origin/main`
+Local runs at `7486412a2`, after rebasing the branch onto `origin/main`
 `bec1317cf`, on macOS arm64, Python 3.13.18. The native extension was rebuilt
 from this tree with `maturin develop` and the `pyproject.toml`
 `extension-module,jemalloc` features, and the resulting
@@ -329,15 +352,16 @@ minutes.
 
 | Verification | Tested commit | Result |
 | --- | --- | --- |
-| Targeted pytest selection (the twelve paths in the command below; includes the ambiguous-omitted-pair, unsupported-routed-checkpoint, GPT-OSS-wrapper, enabled-MoE-block-without-routing, transient-classification, offline-download-policy, fractional-width, width-one, producer-trace, production-GPU-block-consumer, non-integer-width, fallback-recheck and single-dimension tests, the pre-database-gate tests, the hardware-fact and AFD pins, and the FPE generator guard) | `a8addf89f` | 2,069 passed, 0 failed |
-| Full CLI unit suite (`python/aisim/tests/unit/cli`), covering the updated `--moe-*-size` help text and the width-one CLI path | `a8addf89f` | 486 passed, 0 failed |
-| Configuration-adapter suite (`python/aisim/tests/unit/sdk/config_adapter`), including the packaged-schema drift check, the one-sided MoE-width rejection and the schema-level pair guard | `a8addf89f` | 151 passed, 0 failed |
-| `cargo test -p aisim-core --features embed-python --lib perfmodel::` (covers `memory.rs` and the `fpm/model.rs` fallback policy test) | `a8addf89f` | 1,498 passed, 0 failed, 1 ignored |
-| `AIC_REQUIRE_DENSE_GEMMA4_BRIDGE=1 cargo test -p aisim-core --features embed-python --test perfmodel_dense_gemma4_bridge` | `a8addf89f` | 6 passed; no skips |
+| Targeted pytest selection (the twelve paths in the command below; includes the ambiguous-omitted-pair, unsupported-routed-checkpoint, GPT-OSS-wrapper, enabled-MoE-block-without-routing, transient-classification, offline-download-policy, fractional-width, width-one, producer-trace, production-GPU-block-consumer, non-integer-width, fallback-recheck, leftover-expert-key, priced-geometry-EP and fallback-width-mismatch tests, the pre-database-gate tests, the hardware-fact and AFD pins, and the FPE generator guard) | `7486412a2` | 2,073 passed, 0 failed |
+| Full SDK unit suite (`python/aisim/tests/unit/sdk`) | `7486412a2` | 7,186 passed, 0 failed |
+| Full CLI unit suite (`python/aisim/tests/unit/cli`), covering the updated `--moe-*-size` help text and the width-one CLI path | `7486412a2` | 486 passed, 0 failed |
+| Configuration-adapter suite (`python/aisim/tests/unit/sdk/config_adapter`), including the packaged-schema drift check, the one-sided MoE-width rejection and the schema-level pair guard | `7486412a2` | 151 passed, 0 failed |
+| `cargo test -p aisim-core --features embed-python --lib perfmodel::` (covers `memory.rs` and the `fpm/model.rs` fallback policy test); not rerun because `7486412a2` changes Python only and no Rust source differs from the tested tree | `a8addf89f` | 1,498 passed, 0 failed, 1 ignored |
+| `AIC_REQUIRE_DENSE_GEMMA4_BRIDGE=1 cargo test -p aisim-core --features embed-python --test perfmodel_dense_gemma4_bridge`; same Python-only scope | `a8addf89f` | 6 passed; no skips |
 | `cargo fmt --all -- --check` / `cargo fmt --check -p aisim-core` | `0f061a6c2` | clean |
 
-The pytest row is this command, run from the repository root at
-`a8addf89f`:
+The targeted pytest row is this command, run from the repository root at
+`7486412a2`:
 
 ```
 VIRTUAL_ENV=python/aisim/.venv PYTHONPATH=python/aisim/src \
@@ -361,9 +385,9 @@ kept as historical context for its own SHA.
 
 The perf-model lib total is higher than the 1,476 recorded at `372f2e7c2`
 because main added tests during the rebase. The pytest total is above the 1,999
-recorded at `0f061a6c2` because these commits add twenty-one tests and one
+recorded at `0f061a6c2` because these commits add twenty-five tests and one
 routed parametrization and the rebase brought main's newer tests. These are
-local results. The only commit after `3d2ae8881` updates this document. **No
+local results. The only commit after `7486412a2` updates this document. **No
 Full CI run exists for this branch**; admission remains with the
 maintainer.
 
