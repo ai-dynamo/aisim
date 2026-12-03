@@ -11,21 +11,21 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from aisim.sdk.common import ARCHITECTURE_TO_MODEL_FAMILY, MULTIMODAL_TEXT_CONFIG_KEY
-from aisim.sdk.memory import NaiveKVCacheEstimator
-from aisim.sdk.utils import (
+from aisim_core.decoder_config import decoder_config_problem, wrapper_key_problem
+from aisim_core.sdk.common import ARCHITECTURE_TO_MODEL_FAMILY, MULTIMODAL_TEXT_CONFIG_KEY
+from aisim_core.sdk.fpm_model_metadata import (
+    attach_quantization_sidecar,
+    decoder_config_key,
+    inherit_decoder_precision,
+)
+from aisim_core.sdk.memory import NaiveKVCacheEstimator
+from aisim_core.sdk.utils import (
     HuggingFaceDownloadError,
     _attach_hf_quant_config,
     _attach_inferred_quant_fields,
     _download_hf_json,
     _get_model_config_path,
     _parse_hf_config_json,
-)
-from aisim_core.decoder_config import decoder_config_problem, wrapper_key_problem
-from aisim_core.sdk.fpm_model_metadata import (
-    attach_quantization_sidecar,
-    decoder_config_key,
-    inherit_decoder_precision,
 )
 
 _ATTENTION_SOURCE_OPS = {

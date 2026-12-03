@@ -41,7 +41,7 @@ from collector.fpm_forward.planner import (
 from collector.fpm_forward.topology import enumerate_fpm_topologies
 from collector.fpm_forward.types import ParallelTopology
 
-from aisim.sdk.utils import HuggingFaceDownloadError
+from aisim_core.sdk.utils import HuggingFaceDownloadError
 
 pytestmark = pytest.mark.unit
 
@@ -2036,7 +2036,7 @@ def test_render_keeps_the_decoder_geometry_of_a_registered_wrapper_whose_decoder
     assert parsed["raw_config"]["linear_attn_config"]
     # Rendering dimensions do not qualify a scalar allocator for its separate
     # token/state pools. Keep that allocation refusal intact.
-    from aisim.sdk.memory import NaiveKVCacheEstimator
+    from aisim_core.sdk.memory import NaiveKVCacheEstimator
 
     with pytest.raises(ValueError, match="token and recurrent-state pools"):
         NaiveKVCacheEstimator.from_hf_config(parsed["raw_config"], tp_size=1, pp_size=1)

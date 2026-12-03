@@ -21,7 +21,7 @@ from pathlib import Path
 
 import yaml
 
-from aisim.sdk.perf_database import PerfDataNotAvailableError, get_database
+from aisim_core.sdk.perf_database import PerfDataNotAvailableError, get_database
 
 # Disable interactive backend
 os.environ["MPLBACKEND"] = "agg"
@@ -197,7 +197,7 @@ def _chart_op_name(create_chart_func) -> str:
 
 def _load_chart_op_data(database, op: str) -> None:
     """Load the lazy op data expected by the legacy notebook visualizers."""
-    from aisim.sdk.operations import (
+    from aisim_core.sdk.operations import (
         GEMM,
         NCCL,
         ContextAttention,
