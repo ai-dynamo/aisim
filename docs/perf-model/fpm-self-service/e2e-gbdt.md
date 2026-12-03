@@ -578,13 +578,14 @@ index to inspect the original measurement. A failed attempt can leave a
 By default the example admits every row. Pass `--admission planner-tick` to
 approximate the labels a Dynamo planner would read from a live worker. The
 planner keeps each worker's latest record and reads it once per load-adjustment
-interval, five seconds by default (`--tick-seconds`). This busy-only replay
-admits the last pass the worker published, or nothing when that record is a
-second old or more. A tick on the final timestamp is settled at EOF, using
-the last record in that millisecond; no ticks after the capture are invented.
-Every row is still predicted before its label can reach the model. The
-rows must come from one worker and rank and carry `observed_at_unix_ms`, the
-time the record was published, as native capture writes it.
+interval, five seconds by default (`--tick-seconds`, at least one second
+and a whole number of milliseconds). This busy-only replay admits the last
+pass the worker published, or nothing when that record is a second old or
+more. A tick on the final timestamp is settled at EOF, using the last record
+in that millisecond; no ticks after the capture are invented. Every row is
+still predicted before its label can reach the model. The rows must come
+from one worker and rank and carry `observed_at_unix_ms`, the time the
+record was published, as native capture writes it.
 
 **Heartbeat expiry is an approximation.** Selection removes idle heartbeats,
 so this replay cannot know whether an actual heartbeat replaced the latest
@@ -593,13 +594,17 @@ task receives a snapshot, while a separate task timestamps publication when
 it drains the queue. A busy snapshot received at 3.8 s can be published at
 4.5 s and followed by a heartbeat at 4.8 s. At the 5 s tick the real latest
 record is idle, but the replay admits the 4.5 s label. Replaying the recorded
-heartbeats is required for exact latest-record admission. A vLLM worker holds
-an empty heartbeat back while requests are running, so during a pass longer
-than one second a planner still reads the earlier pass and this replay admits
-nothing. The receipt marks `heartbeat_replay` as
+heartbeats is required for exact latest-record admission. On three TRT-LLM
+captures a read of the raw records, heartbeats included, picked the same
+labels as this replay
+([Limits](../../../benchmarks/evidence/fpm_trtllm_agentx_bc_20261126/README.md#limits)).
+A vLLM worker holds an empty heartbeat back while requests are running, so
+during a pass longer than one second a planner still reads the earlier pass
+and this replay admits nothing. The receipt marks `heartbeat_replay` as
 `approximated_from_busy_publication_age`, and records the labels admitted per
 workload class and the idle ticks, and each recorded prediction carries an
-`admitted` flag.
+`admitted` flag. The receipt's `last_admitted_observation_index` is null
+when no label was admitted.
 
 Saving retains pending fitting rows. Add `--flush-updates` only when you intend
 to fit a partial update batch. Preserve the model trained offline for comparison.

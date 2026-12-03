@@ -107,6 +107,19 @@ the compiled model runtime (`receipts/JOB/ROLE.selfservice.json`).
 `receipts/scoring-tools.json` has the hashes of the trainer and of the other
 scripts.
 
+The trainer and the runtime that scored are those of main commit
+`5e05bba23e2edb25a50e9a08652a2f40618d1a0e`, which this branch was based on.
+Main changed both before the branch merged it, so the trainer now in the
+repository (`python/aisim/src/aisim_core/sdk/fpm_learned.py`) has another
+hash. The three captures were therefore scored again on 3 December 2026
+(UTC), with the tools as committed and a runtime built from the branch's Rust
+sources. Every field of the three score receipts except `tools_sha256`, the
+hashes of the tools, came out the same, and so did every selected half and
+every per-pass prediction, byte for byte. The trained models differ in one
+metadata field that the newer trainer adds. The second scoring's receipts
+also carry one field that `adapt_gbdt.py` has gained since, `heartbeat_replay`
+(`receipts/rescore.json`).
+
 ## Captures
 
 | Role | Client seed | Job | Selected passes | B only: train / test | B+C: seed / replay |
@@ -118,7 +131,9 @@ scripts.
 These are the busy passes after the four smoke requests. The smoke passes are
 dropped: 66 (aggregated), 6 (P/D prefill) and 60 (P/D decode). The passes of
 the AgentX client's own warmup before each tier and of the drain after it are
-kept, as on 25 November.
+kept, as on 25 November; that folder's
+[run record](../fpm_trtllm_agentx_bc_20261126/provenance.md#workload-and-provenance)
+says why (rows "Client warmup" and "Drain").
 
 | Job | Deployment | Lanes | Sending | Warmup | Completed | Errors | Prompt tokens | Output tokens | In flight |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -272,6 +287,10 @@ predicts at 831 ms. Without them it is -0.6%.
 - **Not rerun:** the tick-phase replays, the control with the FPM Gym's rule
   and guide step 5 on a later job.
 - **Replay** with a TRT-LLM model has not been run.
+- **The figures cannot be regenerated from this repository alone.** The
+  captures and the per-pass prediction files are not published, and the
+  scripts that ran the scoring tools in order are not in the repository.
+  [Files](#files) says what is kept and which tools scored.
 
 ## Files
 
@@ -306,9 +325,14 @@ predicts at 831 ms. Without them it is -0.6%.
 - [receipts/trainer-source.json](receipts/trainer-source.json): the published
   trainer source matching that recorded hash, bound to each iteration-timer
   score receipt's B-only and B+C sections by SHA-256.
+- [receipts/rescore.json](receipts/rescore.json): the second scoring, with
+  the tools as committed. It has the hashes of those tools and, for each
+  score receipt, how many fields and written files were compared and what
+  differs.
 
-Only these receipts and the trainer source binding are kept in the repository. The runs wrote more: the
-validator's reports, the selections, the replay and label reports, the window
+Only these receipts, the trainer source binding and the record of the second
+scoring are kept in the repository. The runs wrote more: the validator's
+reports, the selections, the replay and label reports, the window
 and exit records, the worker logs, the pilot's raw records and the after-idle
 report on the 25 November captures. They are in the private working copy, with
 the captures and the per-pass prediction files. A figure on these pages that
@@ -326,20 +350,27 @@ the other reports (`score_selfservice.py`, `after_idle.py`,
 `results_tables.py`, `compare_labels.py`) belong to the rerun package and are
 not in this repository.
 
-These figures cannot be reproduced from this repository alone. The trainer
-hash recorded in `scoring-tools.json` is
+The trainer hash recorded in `scoring-tools.json` is
 `653ea3b2f07385b0d576c75d53cf84787d75f6b209d54e9dd109ca4026b79e52`;
 the committed trainer at `f4cd5d9cd374bc3dfcc3be0ab57f3b5a6be9ef66` hashes to
 `db2038c96ae8e089376b13965f9d066007301a580e17fabbd80d85866fc52a84`.
 The recorded trainer bytes match the published
 [source snapshot at `f85518b36f5488a4c8f6c9553a85d523f173bbb6`](https://github.com/ai-dynamo/aisim/blob/f85518b36f5488a4c8f6c9553a85d523f173bbb6/python/aisim/src/aisim_core/sdk/fpm_learned.py).
 That commit is an ancestor of the reviewed head. This identifies the trainer
-snapshot by content; the scoring working tree's revision remains unknown.
-The receipts describe that older trainer snapshot and do not qualify the
-current trainer's accuracy. Reproduction still requires the scoring package
-and accessible, hash-pinned captures and prediction inputs. No scores were
-recomputed, and the tool hashes alone cannot establish equivalent training
-or predictions with the current trainer.
+snapshot by content, not the scoring working tree's revision. The hashes
+recorded for the three scripts and for the trainer equal this branch's files
+at commit `008e124668cc6b1147350c462030ee309758884b`, its last commit before
+it merged main. The trainer and two of the scripts are also main's at
+`5e05bba23e2edb25a50e9a08652a2f40618d1a0e`; `adapt_gbdt.py` was this
+branch's.
+
+The receipts describe that older trainer snapshot. The tool hashes alone
+cannot establish equivalent training or predictions with the current trainer,
+so the second scoring ran it: the committed tools, on the same captures, gave
+the same scores and the same per-pass predictions
+([receipts/rescore.json](receipts/rescore.json)). Scoring again still needs
+the rerun package's scripts and the captures, which are not published
+([Limits](#limits)).
 
 Verify the trainer snapshot independently from the repository root:
 

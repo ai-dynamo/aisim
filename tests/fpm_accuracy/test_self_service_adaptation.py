@@ -342,6 +342,12 @@ def test_planner_tick_reads_the_latest_pass_at_each_tick_and_nothing_once_idle()
     # One pass is read once: the tick at 5000 takes the pass from 4990, the ticks at 10000 and 15000 are idle.
     assert [gap.advance(at) for at in (0, 4990, 16000)] == [False, False, True]
     assert gap.idle_ticks == 2
+    # The grid is in whole milliseconds. As a float, the first tick of a 1.001 s grid falls just
+    # before 1001: it would be spent before the pass published at 1001 and never settled on it.
+    exact = adapt_gbdt.PlannerTick(1.001)
+    assert [exact.advance(at) for at in (0, 1001)] == [False, False]
+    assert exact.finish() and exact.idle_ticks == 0
+    assert not adapt_gbdt.PlannerTick(5.0).finish()
     # A fresh planner each time: without the check, a non-finite time after a pass would never return.
     for bad in (float("inf"), float("-inf"), float("nan")):
         with pytest.raises(ValueError, match="not a finite number"):
@@ -470,6 +476,9 @@ def test_tick_seconds_needs_the_planner_rule_and_at_least_a_heartbeat(adaptation
         case.invoke("--tick-seconds", "5")
     with pytest.raises(ValueError, match="at least 1"):
         case.invoke("--admission", "planner-tick", "--tick-seconds", "0.5")
+    # Record times are whole milliseconds; a tick between two of them would have no exact reading.
+    with pytest.raises(ValueError, match="whole number of milliseconds"):
+        case.invoke("--admission", "planner-tick", "--tick-seconds", "5.0005")
     assert not case.models
     assert not case.output.exists()
 

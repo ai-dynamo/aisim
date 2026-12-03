@@ -175,17 +175,25 @@ On a host where the default TRT-LLM executor stalls while spawning its MPI
 children, start the four ranks with the release's `trtllm-llmapi-launch`.
 Use the image's matching Open MPI binaries and libraries. On a single
 Pyxis node, launch the container with `srun --mpi=none` and run each local
-`mpirun` outside the outer task's MPI rank environment. Set each role's
-GPU mask and its transfer variables before starting `mpirun` so that
-every rank inherits them. With an MPI environment allowlist, also pass
-the role's `DYN_*`, NIXL and transfer-report settings explicitly with
-`-x NAME`. P/D uses two independent four-rank groups.
+`mpirun` outside the outer task's MPI rank environment. The measured runs
+did that in their driver, which removed every `SLURM_*`, `PMI_*`, `PMIX_*`
+and `OMPI_*` variable inside the container before anything else. In Bash
+that is:
+
+```bash
+unset $(compgen -e | grep -E '^(SLURM|PMI|PMIX|OMPI)_')
+```
+
+Set each role's GPU mask and its transfer variables before starting
+`mpirun` so that every rank inherits them. With an MPI environment
+allowlist, also pass the role's `DYN_*`, NIXL and transfer-report settings
+explicitly with `-x NAME`. P/D uses two independent four-rank groups.
 [TRT-LLM Slurm launcher](https://github.com/NVIDIA/TensorRT-LLM/blob/b96ba434e8a05e2ab52d2082bd8d70b1d844739b/examples/disaggregated/README.md#launching-disaggregated-servers-on-slurm-clusters)
 
 The measured single-node runs used 56 CPUs and 1,000 GiB of host RAM for
 aggregated serving, and 112 CPUs and 1,800 GiB for the P/D pair. An earlier
 aggregated launch reached a 500 GiB host-memory limit during startup.
-Both topologies set `OMPI_MCA_pml=ob1`,
+After the `unset` above, both topologies set `OMPI_MCA_pml=ob1`,
 `OMPI_MCA_btl=self,tcp` and `OMPI_MCA_btl_tcp_if_include=lo` for MPI
 control traffic on that host. P/D transferred KV blocks with NIXL/UCX.
 
@@ -198,7 +206,10 @@ Open MPI root-launch settings for that environment.
 Clear the outer Slurm rank and size in each MPI child immediately before
 the TRT-LLM launcher. That launcher prefers `SLURM_PROCID` and `SLURM_NTASKS`
 over Open MPI's rank and size; inheriting `0` and `1` from the outer task
-would make every child start the rank-zero application.
+would make every child start the rank-zero application. The measured runs
+did not have this `env -u`: after the `unset` above the two variables were
+already gone. It was checked against the release's launcher script and has
+not been run on a cluster.
 
 ```bash
 exec mpirun --bind-to none -np 4 -x CUDA_VISIBLE_DEVICES \
@@ -243,11 +254,11 @@ things must fit in the context limit:
   output tokens;
 - the burst prompts, which are up to four budgets long with 64 output tokens.
 
-`check_reuse.py` also needs `--long-tokens` to be at least four budgets plus
-256 tokens, and more than 256 tokens above a multiple of the budget. It
-rejects the receipt otherwise, after the pilot has run. Together these need a
-context limit a little over four and a half budgets: about 37,150 tokens at
-a budget of 8,192.
+With reuse on, `check_reuse.py` also needs `--long-tokens` to be at least
+four budgets plus 256 tokens, and more than 256 tokens above a multiple of
+the budget. It rejects the receipt otherwise, after the pilot has run.
+Together these need a context limit a little over four and a half budgets:
+about 37,150 tokens at a budget of 8,192.
 
 Read the component and producer ID from each worker's
 `FPM trace initialized` log entry, and the worker ID from the
@@ -276,7 +287,8 @@ python3 "$PILOT_TOOLS/check_reuse.py" --client "$RUN/client.jsonl" --reuse on --
   "$RUN/$FPM_ROLE"/traces/*.jsonl.gz >"$RUN/$FPM_ROLE/reuse-check.json"
 # P/D pilot only:
 python3 "$PILOT_TOOLS/check_handoff.py" "$RUN/decode/transfers" --client "$RUN/client.jsonl" \
-  --prefill-log "$RUN/prefill.log" --decode-log "$RUN/decode.log" >"$RUN/handoff.json"
+  --prefill-log "$RUN/prefill.log" --decode-log "$RUN/decode.log" --budget "$BUDGET" \
+  >"$RUN/handoff.json"
 ```
 
 The pilot passes when all of these hold:
@@ -311,10 +323,11 @@ The measured run is a new run. Set `RUN` to a new path, repeat the frontend
 block and save `engine.yaml` there again. Set `FPM_PILOT=0`, then start the
 workers with the same start commands. In a new shell, paste the block that
 defines `worker` first. That block sets `FPM_PILOT=1`, so set it to 0 after
-it. Send the short requests, then establish the worker-side exclusion
-boundaries below before starting your own workload client as in the
+it. Send the short requests, wait at least five seconds, then start your
+own workload client as in the
 [shared walkthrough](e2e-gbdt.md#smoke-then-run-your-workload). Stop the
-workers with SIGTERM after the client drains.
+workers with SIGTERM after the client drains. Find each role's smoke
+boundary afterwards, in the closed traces, as described below.
 
 ```bash
 python3 "$PILOT_TOOLS/smoke_long_context.py" --mode window --model "$MODEL" \
@@ -322,32 +335,52 @@ python3 "$PILOT_TOOLS/smoke_long_context.py" --mode window --model "$MODEL" \
   --output "$RUN/smoke.jsonl"
 ```
 
-Keep the workload client stopped while the smoke requests and each role's
-pending engine statistics and FPM publications drain. Observe the native
-publication stream without opening a second engine stats reader. For every
-role (both prefill and decode in P/D), record the following idle heartbeat:
-all five scheduled-work counters and `wall_time` must be zero, and its
-`counter_id` must follow the last smoke busy record from that worker and rank.
-An idle record before the smoke requests complete is not this boundary.
-If another busy record arrives before the workload starts, wait for its
-following idle heartbeat and replace that role's boundary.
+Keep the workload client stopped for at least five seconds after these
+requests return, while each role's pending engine statistics and FPM
+publications drain. The smoke rows end at a worker-side boundary, not at
+the client's last `finished_ns`: busy records can be published after the
+final HTTP response. In the measured runs the last two or three smoke
+passes of each aggregated and decode worker were published up to 20 ms
+after it
+([run record](../../../benchmarks/evidence/fpm_trtllm_agentx_bc_20261126/provenance.md#workload-and-provenance)).
 
-Save each boundary's namespace, component, producer ID, worker ID, DP rank,
-`counter_id` and `observed_at_unix_ms`, with the raw heartbeat, in
-`$RUN/smoke-boundaries.json`. Start the workload only after all roles have
-their boundaries. If live publications or drain state cannot be observed,
-stop here and establish that visibility; a fixed sleep or the client's last
-`finished_ns` is not a worker drain signal. Busy records can be published
-after the final HTTP response.
+For every role (both prefill and decode in P/D), the boundary is an idle
+heartbeat: a record with no scheduled prefill or decode request, published
+after the last smoke response by the same worker and rank. Its other
+scheduled-work counters and its `wall_time` are zero too. An idle record
+before the smoke requests complete is not this boundary. If another smoke
+pass follows an idle record, the next idle heartbeat replaces it. The wait
+is not a drain signal and proves nothing by itself; the heartbeat does.
+After the workers close their traces, find it in each role's native files
+and keep the report with the run:
 
-After the workers close their traces, match the saved heartbeats to the
-validated native files. In step 2, select only rows with counters strictly
-greater than the boundary for the same full worker/rank identity, mapping
-that cut to the selection's inclusive file line ranges. Exclude the boundary
-itself and all preceding smoke rows, including busy rows published after
-the HTTP response. Record the excluded counts per role. Apply the same
-worker-side procedure to any workload warmup before selecting measured rows;
-do not train or score on warmup passes.
+```bash
+FPM_ROLE=aggregated  # prefill, then decode, in the P/D deployment
+python3 "$PILOT_TOOLS/smoke_boundary.py" --smoke "$RUN/smoke.jsonl" \
+  "$RUN/$FPM_ROLE"/traces/fpm.*.jsonl.gz >"$RUN/smoke-boundary.$FPM_ROLE.json"
+```
+
+The report holds the heartbeat's file, line, `counter_id` and
+`observed_at_unix_ms`. In step 2, start the role's selection at the
+`first_file` and `first_line` it prints. That excludes the boundary itself
+and all preceding smoke rows, including busy rows published after the HTTP
+response. `busy_rows_before` is the excluded count for the role.
+
+The command counts every pass published less than a second after the last
+response as a smoke pass and every later pass as a workload pass, which is
+why the workload must not start in that second.
+`last_smoke_pass_ms_after_response` is the figure to check: it was at most
+20 in the measured runs. If it is in the hundreds, compare it with the time
+your workload client started. Either the workload started in that second
+and its passes were counted as smoke, or a smoke pass was published late.
+The command fails when a pass comes a second or more after the last
+response and no idle record lies after both that response and the last
+smoke pass: nothing then marks where the smoke ends.
+
+The boundary above is for the smoke requests only. Your workload client's
+own warmup and drain are a separate choice: step 2 asks you to state with
+the scores whether their passes are included. The measured runs kept them
+([run record](../../../benchmarks/evidence/fpm_trtllm_agentx_bc_20261126/provenance.md#workload-and-provenance)).
 
 ## Train, evaluate and update online
 

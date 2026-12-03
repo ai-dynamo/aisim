@@ -82,7 +82,11 @@ class PlannerTick:
         if not math.isfinite(tick_seconds) or tick_seconds < HEARTBEAT_SECONDS:
             # A shorter tick could read one pass twice, which this replay does not model.
             raise ValueError(f"--tick-seconds must be at least {HEARTBEAT_SECONDS:g}")
-        self.tick_ms = 1000.0 * tick_seconds
+        # Record times are whole milliseconds, so the grid is kept in whole milliseconds and every
+        # comparison is exact. As a float, 1000 * 1.001 is 1000.9999999999999, a tick just before 1001.
+        self.tick_ms = round(1000.0 * tick_seconds)
+        if abs(1000.0 * tick_seconds - self.tick_ms) > 1e-6:
+            raise ValueError("--tick-seconds must be a whole number of milliseconds")
         self.last_ms = self.next_tick_ms = None
         self.idle_ticks = 0
 
@@ -159,7 +163,10 @@ def main():
     parser.add_argument(
         "--tick-seconds",
         type=float,
-        help=f"with planner-tick: seconds of observed time between ticks (default {PLANNER_TICK_SECONDS:g})",
+        help=(
+            f"with planner-tick: seconds of observed time between ticks (default {PLANNER_TICK_SECONDS:g}); "
+            f"at least {HEARTBEAT_SECONDS:g}, in whole milliseconds"
+        ),
     )
     args = parser.parse_args()
     if args.tick_seconds is not None and args.admission != "planner-tick":

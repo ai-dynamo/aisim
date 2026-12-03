@@ -37,5 +37,5 @@
       ]
     }
   ],
-  "scope": "Byte identity of the trainer recorded by scoring-tools.json for the iteration-timer scoring receipts. The historical working-tree revision is unknown; this is a matching published source snapshot, not a claim that the run checked out that revision. No scores were recomputed."
+  "scope": "Byte identity of the trainer recorded by scoring-tools.json for the iteration-timer scoring receipts. The historical working-tree revision is unknown; this is a matching published source snapshot, not a claim that the run checked out that revision. This record recomputes no score; receipts/rescore.json records the second scoring, with the committed trainer."
 }

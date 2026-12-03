@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The long-context smoke client and the prefix-reuse check that reads its receipt."""
+"""The long-context smoke client, the prefix-reuse check that reads its receipt and the smoke boundary."""
 
 import gzip
 import hashlib
@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from scripts.fpm_self_service.trtllm_pilot import check_reuse, smoke_long_context
+from scripts.fpm_self_service.trtllm_pilot import check_reuse, smoke_boundary, smoke_long_context
 from scripts.fpm_self_service.trtllm_pilot.check_handoff import multi_chunk_receipt
 
 
@@ -152,13 +152,17 @@ def test_stream_failure_after_valid_usage_stops_the_pilot(tmp_path, frontend, en
     assert "error" not in rows[0] and "error" in rows[1]
 
 
-def test_transfer_check_accepts_the_multi_chunk_request(tmp_path, frontend):
+@pytest.mark.parametrize("budget", [512, 4096])
+def test_transfer_check_accepts_the_multi_chunk_request(tmp_path, frontend, budget):
     receipt = tmp_path / "client.jsonl"
-    options = ["--mode", "window", "--budget", "4096", "--wait-seconds", "5"]
+    options = ["--mode", "window", "--budget", str(budget), "--wait-seconds", "5"]
     smoke_long_context.main(["--base-url", frontend, "--output", str(receipt), *options])
     # check_handoff.py correlates this request with the decode ranks' transfer receipts.
-    found = multi_chunk_receipt(receipt)["receipt"]
-    assert found["prompt_tokens"] == 3 * 4096 and found["id"].startswith("cmpl-")
+    found = multi_chunk_receipt(receipt, budget)["receipt"]
+    assert found["prompt_tokens"] == 3 * budget and found["id"].startswith("cmpl-")
+    # The same request is one chunk for a role whose budget is at least its length.
+    with pytest.raises(ValueError, match="did not complete with its declared token counts"):
+        multi_chunk_receipt(receipt, 3 * budget)
 
 
 def test_first_failed_request_stops_the_run_and_stays_in_the_receipt(tmp_path, frontend):
@@ -217,14 +221,14 @@ def fpm_row(counter, prefill=0, new=0, prior=0, decode=0):
     return {"event": {"schema": "dynamo.fpm.trace.v1", "capture_mode": "full", "source": source, "fpm": fpm}}
 
 
-def reuse_case(tmp_path, reuse):
-    long_tokens, budget, block = 100000, 4096, 128
+def reuse_case(tmp_path, reuse, long_tokens=100000, budget=4096):
+    block = 128
     client = tmp_path / "client.jsonl"
     requests = [
         ("warmup", 128, "a"),
         ("long_cold", long_tokens, "L"),
         ("long_repeat", long_tokens, "L"),
-        ("long_extend", long_tokens + 2048, "E"),
+        ("long_extend", long_tokens + budget // 2, "E"),
     ]
     client.write_text(
         "".join(
@@ -251,7 +255,7 @@ def reuse_case(tmp_path, reuse):
     prefill(128)
     prefill(long_tokens)
     prefill(long_tokens, kept)
-    prefill(long_tokens + 2048, kept)
+    prefill(long_tokens + budget // 2, kept)
     segment = tmp_path / "fpm.p.000000.jsonl.gz"
     with gzip.open(segment, "wt") as out:
         out.writelines(json.dumps(row) + "\n" for row in rows)
@@ -274,6 +278,21 @@ def test_reuse_off_requires_every_prompt_token_to_be_computed(tmp_path):
     assert report["prefill_tokens_skipped"] == 0 and not report["passes_reporting_the_cached_prefix"]
     with pytest.raises(ValueError, match="Reuse is on but the worker skipped 0"):
         check_reuse.summarize(client, segments, "on")
+
+
+def test_reuse_off_accepts_a_long_prompt_that_is_a_multiple_of_the_budget(tmp_path):
+    # 98,304 is 12 x 8,192, so the extension's last chunk starts with 98,304 tokens of context it computed itself.
+    client, segments = reuse_case(tmp_path, reuse=False, long_tokens=98304, budget=8192)
+    for budget in (None, 8192):
+        report = check_reuse.summarize(client, segments, "off", budget=budget)
+        assert report["prefill_tokens_skipped"] == 0 and not report["passes_reporting_the_cached_prefix"]
+    # With reuse on, the same length cannot tell a reused prefix from chunk progress.
+    with pytest.raises(ValueError, match="multiple of the 8192-token prefill budget"):
+        check_reuse.summarize(client, segments, "on", budget=8192)
+    # A worker that did reuse the prefix still fails the reuse-off check, on the token count.
+    reused, reused_segments = reuse_case(tmp_path, reuse=True, long_tokens=98304, budget=8192)
+    with pytest.raises(ValueError, match="Reuse is off but prompt and computed tokens differ"):
+        check_reuse.summarize(reused, reused_segments, "off", budget=8192)
 
 
 def test_reuse_check_rejects_a_long_prompt_that_a_cold_chunk_could_imitate(tmp_path):
@@ -319,3 +338,114 @@ def test_reuse_check_needs_a_complete_pilot_receipt(tmp_path):
     client.write_text(client.read_text().splitlines()[0] + "\n")
     with pytest.raises(ValueError, match="no long_cold"):
         check_reuse.summarize(client, segments, "on")
+
+
+def boundary_case(tmp_path, *segments):
+    """Segments of (publication time in ms, busy) records after a smoke whose last response ended at 10,000.4 ms."""
+    smoke = tmp_path / "smoke.jsonl"
+    smoke.write_text("".join(json.dumps({"name": name, "finished_ns": at}) + "\n" for name, at in SMOKE_ROWS))
+    paths, counter = [], 0
+    for index, rows in enumerate(segments):
+        paths.append(tmp_path / f"fpm.p.{index:06d}.jsonl.gz")
+        with gzip.open(paths[-1], "wt") as out:
+            for observed, busy in rows:
+                counter += 1
+                row = fpm_row(counter, decode=int(busy))
+                row["event"]["observed_at_unix_ms"] = observed
+                out.write(json.dumps(row) + "\n")
+    return smoke, paths
+
+
+SMOKE_ROWS = [("warmup", 9_000_000_000), ("multi_chunk", 10_000_400_000)]
+BUSY, IDLE = True, False
+
+
+def test_smoke_boundary_is_the_first_idle_record_after_every_smoke_pass(tmp_path):
+    # Two passes are published 8 and 21 ms after the last response; a cut at the client's time would keep them.
+    rows = [(8000, IDLE), (9000, BUSY), (9990, BUSY), (10008, BUSY), (10021, BUSY), (11022, IDLE), (12023, IDLE)]
+    report = smoke_boundary.find(*boundary_case(tmp_path, [*rows, (15000, BUSY)]))
+    assert report == {
+        "last_smoke_response_unix_ms": 10001,
+        "busy_rows_before": 4,
+        "busy_rows_after_the_last_response": 2,
+        "last_smoke_pass_ms_after_response": 20,
+        "idle_record": {"file": "fpm.p.000000.jsonl.gz", "line": 6, "counter_id": 6, "observed_at_unix_ms": 11022},
+        "first_file": "fpm.p.000000.jsonl.gz",
+        "first_line": 7,
+    }
+
+
+@pytest.mark.parametrize(
+    ("segments", "idle_line", "first", "busy_before", "last_pass_ms"),
+    [
+        # A worker whose last smoke pass was early goes idle within a second of the response.
+        ([[(9000, BUSY), (10943, IDLE), (11945, IDLE), (20000, BUSY)]], 2, ("fpm.p.000000.jsonl.gz", 3), 1, -1001),
+        # The workload can begin on the line after the idle record.
+        ([[(9990, BUSY), (11000, IDLE), (12500, BUSY)]], 2, ("fpm.p.000000.jsonl.gz", 3), 1, -11),
+        # An idle record before a late smoke pass is not the boundary.
+        (
+            [[(9990, BUSY), (10003, IDLE), (10008, BUSY), (11010, IDLE), (13000, BUSY)]],
+            4,
+            ("fpm.p.000000.jsonl.gz", 5),
+            2,
+            7,
+        ),
+        # Every pass in the second after the response counts as smoke, up to 999 ms and also after an idle record.
+        ([[(9990, BUSY), (11000, BUSY), (12001, IDLE), (13000, BUSY)]], 3, ("fpm.p.000000.jsonl.gz", 4), 2, 999),
+        (
+            [[(9941, BUSY), (10943, IDLE), (10961, BUSY), (11962, IDLE), (13000, BUSY)]],
+            4,
+            ("fpm.p.000000.jsonl.gz", 5),
+            2,
+            960,
+        ),
+        # An idle record stamped at the response's millisecond, rounded up, is not taken as after it.
+        ([[(9990, BUSY), (10001, IDLE), (11003, IDLE), (13000, BUSY)]], 3, ("fpm.p.000000.jsonl.gz", 4), 1, -11),
+        # The idle record can close one segment; the workload then starts the next.
+        ([[(9990, BUSY), (11000, IDLE)], [(13000, BUSY)]], 2, ("fpm.p.000001.jsonl.gz", 1), 1, -11),
+    ],
+)
+def test_smoke_boundary_cases(tmp_path, segments, idle_line, first, busy_before, last_pass_ms):
+    report = smoke_boundary.find(*boundary_case(tmp_path, *segments))
+    assert report["idle_record"]["line"] == idle_line and report["busy_rows_before"] == busy_before
+    assert (report["first_file"], report["first_line"]) == first
+    assert report["last_smoke_pass_ms_after_response"] == last_pass_ms
+
+
+@pytest.mark.parametrize(
+    ("rows", "message"),
+    [
+        # Passes keep coming for more than a second after the smoke: the workload did not wait.
+        (
+            [(9990, BUSY), (10500, BUSY), (11200, BUSY), (12300, IDLE), (13000, BUSY)],
+            "line 3 is a pass published 1199 ms",
+        ),
+        # A pass a full second after the response is not a smoke pass, and no idle record precedes it.
+        ([(9990, BUSY), (11001, BUSY), (12002, IDLE), (13000, BUSY)], "line 2 is a pass published 1000 ms"),
+        ([(9000, BUSY), (9990, BUSY)], "No idle record follows the last smoke response and the last smoke pass"),
+        ([(9990, BUSY), (10003, IDLE), (10008, BUSY)], "No idle record follows the last smoke response and the"),
+        # Idle records up to the response's rounded-up millisecond do not count as after it.
+        ([(8000, BUSY), (9001, IDLE), (10001, IDLE)], "No idle record follows the last smoke response and the"),
+        (
+            [(8000, BUSY), (9001, IDLE), (10001, IDLE), (11001, BUSY), (11010, BUSY)],
+            "line 4 is a pass published 1000 ms after the last smoke response with no idle record after that",
+        ),
+        ([(9990, BUSY), (10500, IDLE)], "hold no workload rows"),
+        ([(9990, BUSY), (11000, IDLE)], "hold no workload rows"),
+    ],
+)
+def test_smoke_boundary_refuses_a_capture_without_a_clear_boundary(tmp_path, rows, message):
+    with pytest.raises(ValueError, match=message):
+        smoke_boundary.find(*boundary_case(tmp_path, rows))
+
+
+def test_smoke_boundary_needs_a_smoke_run_that_passed_and_prints_its_report(tmp_path, capsys):
+    smoke, segments = boundary_case(tmp_path, [(9990, BUSY), (11000, IDLE), (12500, BUSY)])
+    smoke_boundary.main(["--smoke", str(smoke), *map(str, segments)])
+    assert json.loads(capsys.readouterr().out)["first_line"] == 3
+    # The client writes a failed request with its error and the time it gave up.
+    failed = {"name": "multi_chunk", "error": "HTTP 500", "finished_ns": 10_500_000_000}
+    for text in ("", smoke.read_text() + json.dumps(failed) + "\n", json.dumps({"name": "warmup"}) + "\n"):
+        smoke.write_text(text)
+        with pytest.raises(ValueError, match="every request passed"):
+            smoke_boundary.find(smoke, segments)

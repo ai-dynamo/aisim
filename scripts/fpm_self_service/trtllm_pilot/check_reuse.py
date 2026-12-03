@@ -4,10 +4,10 @@
 """Check prefix reuse from the smoke_long_context.py receipt and the worker's native trace.
 
 With reuse off, the worker computes every prompt token, so prompt tokens sent and
-prefill tokens computed are equal. With reuse on, the exact repeat and the
-extension of the long prompt should each skip almost the whole shared prefix, and
-their prefill passes should report that prefix as existing context
-(`sum_prefill_kv_tokens`).
+prefill tokens computed are equal; that equality is the whole check. With reuse
+on, the exact repeat and the extension of the long prompt should each skip almost
+the whole shared prefix, and their prefill passes should report that prefix as
+existing context (`sum_prefill_kv_tokens`).
 
 Use it on the aggregated or prefill role. A decode-only worker computes no prefill.
 """
@@ -38,19 +38,21 @@ def summarize(client, segments, reuse, block=128, budget=None):
     long_tokens = by_name["long_cold"]["prompt_tokens"]
     # A pass counts as reusing the long prompt when it reports this much existing context or more.
     floor = long_tokens - 2 * block
-    if budget is not None and long_tokens // budget * budget >= floor:
-        raise ValueError(
-            f"A multiple of the {budget}-token prefill budget lies within two blocks below the long prompt's "
-            f"{long_tokens} tokens, so a pass that reused nothing would look like one that reused the prompt; "
-            "repeat the pilot with a different --long-tokens"
-        )
-    burst = max((row["prompt_tokens"] for row in requests if row["name"].startswith("burst_")), default=0)
-    if burst > floor:
-        raise ValueError(
-            f"A burst prompt has {burst} tokens, more than the long prompt's {long_tokens} less two blocks, so "
-            "one of its passes that reused nothing could look like one that reused the long prompt; repeat the "
-            "pilot with a longer --long-tokens"
-        )
+    # Only the reuse-on check reads existing context, so only it needs these two lengths ruled out.
+    if reuse == "on":
+        if budget is not None and long_tokens // budget * budget >= floor:
+            raise ValueError(
+                f"A multiple of the {budget}-token prefill budget lies within two blocks below the long prompt's "
+                f"{long_tokens} tokens, so a pass that reused nothing would look like one that reused the prompt; "
+                "repeat the pilot with a different --long-tokens"
+            )
+        burst = max((row["prompt_tokens"] for row in requests if row["name"].startswith("burst_")), default=0)
+        if burst > floor:
+            raise ValueError(
+                f"A burst prompt has {burst} tokens, more than the long prompt's {long_tokens} less two blocks, so "
+                "one of its passes that reused nothing could look like one that reused the long prompt; repeat the "
+                "pilot with a longer --long-tokens"
+            )
     if by_name["long_repeat"]["prompt_sha256"] != by_name["long_cold"]["prompt_sha256"]:
         raise ValueError("long_repeat did not resend the long_cold prompt")
     prompt_total = sum(row["usage"]["prompt_tokens"] for row in requests)
@@ -65,7 +67,8 @@ def summarize(client, segments, reuse, block=128, budget=None):
         # A prompt sent alone that reuses nothing reaches this much context only at multiples
         # of the prefill budget, which --budget rules out. Burst prompts share their passes with
         # other requests, so their chunks vary; the check above keeps them shorter than this range.
-        if scheduled["num_prefill_requests"] == 1 and floor <= prior <= long_tokens:
+        # With reuse off the same context is ordinary chunk progress, so no pass is counted.
+        if reuse == "on" and scheduled["num_prefill_requests"] == 1 and floor <= prior <= long_tokens:
             hits.append(
                 {
                     "counter_id": fpm["counter_id"],
@@ -92,7 +95,7 @@ def summarize(client, segments, reuse, block=128, budget=None):
         == by_name["long_cold"].get("text_sha256"),
     }
     if reuse == "off":
-        if skipped != 0 or hits:
+        if skipped != 0:
             raise ValueError(f"Reuse is off but prompt and computed tokens differ: {json.dumps(report)}")
     else:
         if skipped < expected or skipped > prompt_total:
@@ -116,7 +119,9 @@ def main(argv=None):
     )
     parser.add_argument("--block", type=int, default=128, help="kv_cache_config.tokens_per_block")
     parser.add_argument(
-        "--budget", type=int, help="The role's max_num_tokens, to check the long prompt's length against it"
+        "--budget",
+        type=int,
+        help="The role's max_num_tokens. With --reuse on, checks the long prompt's length against it",
     )
     parser.add_argument("segments", type=Path, nargs="+", help="The role's native segments, in rotation order")
     args = parser.parse_args(argv)

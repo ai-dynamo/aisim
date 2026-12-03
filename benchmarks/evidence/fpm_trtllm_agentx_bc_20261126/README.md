@@ -116,7 +116,9 @@ passes of the AgentX client's own warmup requests before each tier and of the
 drain after it. Warmup passes are under 0.1% of the aggregated and P/D decode
 passes and 13.0 to 13.7% of the P/D prefill passes; the
 [run record](provenance.md#smoke-warmup-and-drain-passes-per-capture) counts
-them per capture.
+them per capture and says under
+[Workload and provenance](provenance.md#workload-and-provenance) why they are
+kept.
 
 All six jobs ended in the scheduler state COMPLETED with exit code 0:0, and
 every supervised process (smoke client, AgentX client, workers, frontend)
@@ -466,6 +468,13 @@ labels is a pass before a publication gap.
 - Replay was not run with these models, and no TTFT or TPOT is scored. The
   client's own latency figures are in the run record for context only.
 - The SGLang numbers come from one P/D capture.
+- The figures cannot be regenerated from this repository alone. The TRT-LLM
+  captures and the per-pass prediction files are not published, and four
+  scripts are missing: the analysis script, the label reporter, the scoring
+  runner and the table generator of the bullet on the control, above. The
+  repository holds the tools that validate, split, train and replay a
+  capture, the guide's commands for them, and the receipts listed under
+  [Files](#files).
 
 ## Files
 
@@ -492,12 +501,19 @@ labels is a pass before a publication gap.
   [folder for the released label](../fpm_trtllm_agentx_iterlatency_20261202/README.md)
   is compared with. Each holds the counts, the split and the scores of B only,
   of B+C with the planner's rule and of the later capture.
+- `receipts/rescore.json`: a second scoring of those three captures on
+  3 December 2026 (UTC), with the tools as committed. It has the hashes of
+  those tools and, for each score receipt, how many fields and written files
+  were compared and what differs. The
+  [run record](provenance.md#workload-and-provenance) says why it was done,
+  in its AISim row.
 
-Only these three receipts are kept in the repository. The runs wrote more: the
-score receipts of the other six captures, the receipts of every replay, the
-label reports, the selections, the SGLang runs and the files of the capture
-checks. They are in the private working copy. A figure on these pages that
-comes from one of them has no receipt here; `tables.md` holds the result
-tables generated from them.
+Of the receipts, only these three score receipts and `receipts/rescore.json`
+are kept in the repository.
+The runs wrote more: the score receipts of the other six captures, the
+receipts of every replay, the label reports, the selections, the SGLang runs
+and the files of the capture checks. They are in the private working copy. A
+figure on these pages that comes from one of them has no receipt here;
+`tables.md` holds the result tables generated from them.
 
 The captures, the per-pass predictions and the checkpoints are not stored here.

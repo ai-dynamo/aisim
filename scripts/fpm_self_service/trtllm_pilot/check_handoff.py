@@ -25,7 +25,8 @@ def file_hash(path):
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
-def multi_chunk_receipt(path):
+def multi_chunk_receipt(path, budget):
+    """The completed multi_chunk request, which must be longer than one prefill budget."""
     matches = []
     with path.open() as source:
         for line, raw in enumerate(source, 1):
@@ -39,7 +40,7 @@ def multi_chunk_receipt(path):
         row.get("error")
         or row["finish_reason"] != "length"
         or row["usage"]["prompt_tokens"] != row["prompt_tokens"]
-        or row["prompt_tokens"] <= 2048
+        or row["prompt_tokens"] <= budget
         or row["max_tokens"] <= 1
         or row["usage"]["completion_tokens"] != row["max_tokens"]
     ):
@@ -62,8 +63,8 @@ def engine_mapping(path, request_id):
     return {"path": str(path), "sha256": file_hash(path), **matches[0]}
 
 
-def check(directory, client, prefill_log, decode_log):
-    completed = multi_chunk_receipt(client)
+def check(directory, client, prefill_log, decode_log, budget):
+    completed = multi_chunk_receipt(client, budget)
     # Dynamo's single-prompt completion ID is "cmpl-" plus the canonical context ID.
     # Client-supplied x-request-id is a separate correlation header.
     request_id = completed["receipt"]["id"].removeprefix("cmpl-")
@@ -110,5 +111,13 @@ if __name__ == "__main__":
     parser.add_argument("--client", type=Path, required=True, help="Finished smoke client JSONL")
     parser.add_argument("--prefill-log", type=Path, required=True)
     parser.add_argument("--decode-log", type=Path, required=True)
+    parser.add_argument(
+        "--budget",
+        type=int,
+        required=True,
+        help="The prefill role's max_num_tokens, as passed to smoke_long_context.py",
+    )
     args = parser.parse_args()
-    print(json.dumps(check(args.directory, args.client, args.prefill_log, args.decode_log), indent=2))
+    if args.budget < 1:
+        parser.error("--budget must be positive")
+    print(json.dumps(check(args.directory, args.client, args.prefill_log, args.decode_log, args.budget), indent=2))
