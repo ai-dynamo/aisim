@@ -752,6 +752,32 @@ def test_a_refresh_keeps_the_pin_unless_the_config_parses(cache, config, accepte
     assert (entry.status, cache.pinned(MODEL, "main")) == (("fetched", SHA_B) if accepted else ("failed", SHA_A))
 
 
+@pytest.mark.parametrize(
+    ("error_code", "status"), [(None, "failed"), ("EntryNotFound", "skipped")], ids=["unconfirmed", "confirmed"]
+)
+def test_only_a_confirmed_config_json_404_is_a_skipped_model(cache, error_code, status):
+    fake = FakeTransport(errors={(MODEL, "config.json"): hf.HuggingFaceHTTPError("HTTP 404", 404, error_code)})
+    if error_code == "EntryNotFound":
+        fake = FakeTransport()
+        fake.files.clear()  # the Hub answers EntryNotFound, which the transport reports as no file
+    entry = hf.prefetch_model(MODEL, transport=fake, cache=cache)
+    assert entry.status == status and ("config.json" in entry.reason or "not found" in entry.reason)
+    assert cache.pinned(MODEL, "main") is None
+
+
+@pytest.mark.parametrize(("processor", "accepted"), [({"size": []}, False), (None, True)], ids=["bad size", "absent"])
+def test_a_refresh_keeps_the_pin_when_the_qwen_vl_processor_size_is_not_an_object(cache, processor, accepted):
+    options = {"extra_files": utils.model_files_to_cache, "check_model": utils.validate_model_files, "cache": cache}
+    first = FakeTransport(files={(MODEL, SHA_A, "config.json"): blob(QWEN_VL)})
+    assert hf.prefetch_model(MODEL, transport=first, **options).status == "fetched"
+    files = {(MODEL, SHA_B, "config.json"): blob(QWEN_VL)}
+    if processor is not None:
+        files[(MODEL, SHA_B, "preprocessor_config.json")] = blob(processor)
+    moved = FakeTransport(files=files, refs={(MODEL, "main"): SHA_B})
+    entry = hf.prefetch_model(MODEL, transport=moved, refresh=True, **options)
+    assert (entry.status, cache.pinned(MODEL, "main")) == (("fetched", SHA_B) if accepted else ("failed", SHA_A))
+
+
 def test_prefetch_never_raises_for_one_model(cache):
     class Broken(FakeTransport):
         def read_file(self, repo, sha, filename):

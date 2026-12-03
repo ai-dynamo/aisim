@@ -516,6 +516,7 @@ class ModelFiles:
                 f"Failed to download {self.repo}'s {filename} from HuggingFace: the repository has no {filename} "
                 f"at commit {sha} (HTTP 404). URL: {HF_ENDPOINT}/{self.repo}/raw/{sha}/{filename}",
                 404,
+                "EntryNotFound",  # the Hub confirmed the absence (now or in an earlier, cached answer)
             )
         self._record_pin()
         return None, "absent"
@@ -613,7 +614,14 @@ def prefetch_model(
             if revision is not None and exc.status == 404:
                 raise HuggingFaceDownloadError(f"revision {revision!r} of {model} was not found: {exc}") from exc
             raise
-        config, source = files.get("config.json")
+        try:
+            config, source = files.get("config.json")
+        except HuggingFaceHTTPError as exc:
+            if exc.status == 404 and exc.error_code != "EntryNotFound":
+                # The revision resolved, so the model exists: a 404 the Hub did not confirm (an intermediary) leaves
+                # the config uncached, which is a failed fetch, not a missing model.
+                raise HuggingFaceDownloadError(f"config.json could not be confirmed present or absent: {exc}") from exc
+            raise
         entry.revision = files.sha
         entry.files["config.json"] = source
         for name, required in {"hf_quant_config.json": False, **extra_files(config)}.items():
