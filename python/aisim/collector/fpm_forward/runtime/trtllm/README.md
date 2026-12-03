@@ -87,5 +87,11 @@ both rank records exist. An exclusive `publish.lock` in the session directory
 lets only one rank publish. The leader publishes alone when its own record
 already names a reason. At shutdown it waits up to 30 seconds for the peer's
 record, then publishes without it, which reports `rank_boundary_mismatch`.
+The lock records ownership only. A completion receipt staged with the final
+artifact pair records success when `current` switches. Publication I/O errors
+are logged and retried at most three times per rank, releasing the lock between
+attempts; exhausted retries leave the latency checkpoint readable and serving
+continues. Cleanup and the separate `published.json` diagnostic cannot undo a
+committed generation. Diagnostic writes also have at most three attempts.
 The integrated launch and publication
 qualification are tracked separately in AISIM-2520 PR 3.

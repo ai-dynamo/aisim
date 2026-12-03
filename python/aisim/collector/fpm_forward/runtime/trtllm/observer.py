@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import itertools
 import json
+import logging
 import math
 import os
 import re
@@ -25,6 +26,9 @@ CONTAINER_SHA256 = re.compile(r"[0-9a-f]{64}")
 # publishes without it.
 PEER_WAIT_S = 30.0
 PEER_POLL_S = 0.05
+# Limit publication I/O failures per rank, including retries in later hooks.
+PUBLICATION_ATTEMPTS = 3
+LOGGER = logging.getLogger(__name__)
 # Both ranks meet at the anchor and closing completions so that rank 0 reads
 # NVML only after both ranks complete the boundary iteration, and rank 1 does
 # not schedule its next step before the read returns. A missing peer is a
@@ -238,6 +242,7 @@ class Observer:
         self.closing = None
         self.finished = False
         self.published = False
+        self.publication_failures = 0
 
     def schedule(self, iteration, stamp):
         self.scheduled = (iteration, stamp)
@@ -420,13 +425,38 @@ class Observer:
         self.publish()
 
     def publish(self, *, force=False):
+        """Retry failed publication without turning an observation error into a worker crash."""
+        if not self.finished or self.published:
+            return
+        while self.publication_failures < PUBLICATION_ATTEMPTS:
+            try:
+                self.try_publish(force=force)
+            except OSError as error:
+                self.publication_failures += 1
+                LOGGER.warning(
+                    "TRT-LLM FPM publication failed (%s/%s): %s", self.publication_failures, PUBLICATION_ATTEMPTS, error
+                )
+            else:
+                return
+
+    def publication_committed(self):
+        # This receipt switches with the artifact pair; publish.lock only names
+        # an owner, and the separate published.json is diagnostic, not a commit.
+        try:
+            receipt = json.loads((self.directory / PUBLISHED / "current" / "publication.json").read_text())
+        except FileNotFoundError:
+            return False
+        return receipt["scope"] == self.scope.name
+
+    def try_publish(self, *, force=False):
         """Publish once both rank records exist, from whichever rank finishes second.
 
         The leader also publishes without the peer when its own record carries a
         reason, or when ``force`` is set at shutdown. Rank records are final once
         written, and an exclusive lock file lets exactly one rank publish.
         """
-        if not self.finished or self.published:
+        if self.publication_committed():
+            self.published = True
             return
         lead_path, peer_path = (self.scope / f"rank-{rank}.json" for rank in (0, 1))
         if not lead_path.exists():
@@ -438,17 +468,37 @@ class Observer:
             return
         if not peer_path.exists() and not leader["reason"] and not (force and self.rank == 0):
             return
+        lock = self.scope / "publish.lock"
         try:
-            os.close(os.open(self.scope / "publish.lock", os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
         except FileExistsError:
-            self.published = True
             return
-        peer = json.loads(peer_path.read_text()) if peer_path.exists() else None
-        power = qualify(self.phase, leader, peer)
-        settings = json.loads((self.scope / "device-0.json").read_text())["serving_config"]
-        self.write_artifact(leader, power, settings)
-        write_json(self.scope / "published.json", {"power": power, "publisher_rank": self.rank})
-        self.published = True
+        try:
+            # The other rank may have committed between our first check and
+            # acquiring ownership. Never replace that generation on a retry.
+            if self.publication_committed():
+                self.published = True
+                return
+            peer = json.loads(peer_path.read_text()) if peer_path.exists() else None
+            power = qualify(self.phase, leader, peer)
+            settings = json.loads((self.scope / "device-0.json").read_text())["serving_config"]
+            publication = {"scope": self.scope.name, "power": power, "publisher_rank": self.rank}
+            self.write_artifact(leader, power, settings, publication=publication)
+            self.published = True
+            for attempt in range(PUBLICATION_ATTEMPTS):
+                try:
+                    write_json(self.scope / "published.json", {"power": power, "publisher_rank": self.rank})
+                except OSError as error:
+                    LOGGER.warning(
+                        "TRT-LLM FPM generation committed but diagnostic write failed (%s/%s): %s",
+                        attempt + 1,
+                        PUBLICATION_ATTEMPTS,
+                        error,
+                    )
+                else:
+                    break
+        finally:
+            lock.unlink(missing_ok=True)
 
     def shutdown(self):
         self.finish("window_below_minimum")
@@ -456,12 +506,12 @@ class Observer:
             # The peer may still be writing its record in its own shutdown.
             deadline = self.clock() + PEER_WAIT_S
             self.publish()
-            while not self.published and self.clock() < deadline:
+            while not self.published and self.publication_failures < PUBLICATION_ATTEMPTS and self.clock() < deadline:
                 self.sleep(PEER_POLL_S)
                 self.publish()
         self.publish(force=self.rank == 0)
 
-    def write_artifact(self, leader, power, settings):
+    def write_artifact(self, leader, power, settings, *, publication=None):
         """Stage the rank file and its provenance together, then switch both in at once."""
         root = self.directory / PUBLISHED
         root.mkdir(exist_ok=True)
@@ -488,15 +538,22 @@ class Observer:
                 "rank_artifacts": {"benchmark.json": rank_sha256},
             },
         )
+        if publication is not None:
+            write_json(staged / "publication.json", publication)
         # The commit point: one rename switches both files to the new generation.
         link(root / "current", name)
         # Created once. The rank file appears last, so the collector never finds
         # a rank file without its provenance.
-        for public in ("collector-provenance.json", "benchmark.json"):
-            link(self.directory / public, f"{PUBLISHED}/current/{PAIR[public]}")
-        for old in root.iterdir():
-            if old.name != name and not old.is_symlink() and old.is_dir():
-                shutil.rmtree(old, ignore_errors=True)
+        try:
+            for public in ("collector-provenance.json", "benchmark.json"):
+                link(self.directory / public, f"{PUBLISHED}/current/{PAIR[public]}")
+            for old in root.iterdir():
+                if old.name != name and not old.is_symlink() and old.is_dir():
+                    shutil.rmtree(old, ignore_errors=True)
+        except OSError as error:
+            if publication is None:
+                raise
+            LOGGER.warning("TRT-LLM FPM generation committed but publication housekeeping failed: %s", error)
 
 
 def qualify(phase, leader, peer):

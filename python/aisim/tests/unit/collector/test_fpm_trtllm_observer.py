@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import math
@@ -563,6 +564,134 @@ class Interrupted(BaseException):
 class OsProxy:
     def __getattr__(self, name):
         return getattr(os, name)
+
+
+@pytest.mark.parametrize("fault", ["rank.json", "provenance.json", "publication.json", "current"])
+@pytest.mark.parametrize("order", ["leader_first", "peer_first"])
+def test_hook_retries_publication_before_the_generation_switch(tmp_path, monkeypatch, fault, order, caplog):
+    plan, cell, cell_dir = _trtllm_fixture(tmp_path)
+    pod = cell_dir / "raw" / "pod-0"
+    failures = []
+
+    def replace(source, target):
+        if Path(target).name == fault and not failures and list(pod.glob("trtllm-*/publish.lock")):
+            # Before the switch the collector still sees the intact checkpoint.
+            (point,) = collect(plan, cell, cell_dir).points
+            assert point.power_w is None
+            failures.append(target)
+            raise OSError(errno.ENOSPC, "injected publication failure")
+        return os.replace(source, target)
+
+    proxy = OsProxy()
+    proxy.replace = replace
+    monkeypatch.setattr(observer, "os", proxy)
+    # The last completion hook must recover even with no later pass or shutdown.
+    result = run(pod, monkeypatch, count=14, shutdown=False, order=order)
+    assert len(failures) == 1
+    assert "injected publication failure" in caplog.text
+    assert result["power"]["status"] == "measured"
+    (point,) = collect(plan, cell, cell_dir).points
+    assert point.power_w == pytest.approx(POWER_W)
+    assert not list(pod.glob("trtllm-*/publish.lock"))
+
+
+@pytest.mark.parametrize("order", ["leader_first", "peer_first"])
+def test_hook_bounds_persistent_publication_failures(tmp_path, monkeypatch, order, caplog):
+    plan, cell, cell_dir = _trtllm_fixture(tmp_path)
+    pod, executors, failures = cell_dir / "raw" / "pod-0", [], []
+
+    def replace(source, target):
+        if Path(target).name == "rank.json" and list(pod.glob("trtllm-*/publish.lock")):
+            failures.append(target)
+            raise OSError(errno.ENOSPC, "injected persistent publication failure")
+        return os.replace(source, target)
+
+    proxy = OsProxy()
+    proxy.replace = replace
+    monkeypatch.setattr(observer, "os", proxy)
+    result = run(pod, monkeypatch, count=18, order=order, executors=executors)
+    assert result["power"] == observer.unavailable("window_below_minimum")
+    assert len(failures) == 2 * observer.PUBLICATION_ATTEMPTS
+    assert "injected persistent publication failure" in caplog.text
+    for executor in executors:
+        state = executor._aisim_trtllm_observer
+        assert not state.published
+        assert state.publication_failures == observer.PUBLICATION_ATTEMPTS
+    (point,) = collect(plan, cell, cell_dir).points
+    assert point.power_w is None
+    assert point.rank_wall_times[0][1] == pytest.approx(0.21)
+    assert not list(pod.glob("trtllm-*/publish.lock"))
+
+
+@pytest.mark.parametrize("fault", ["diagnostic", "cleanup"])
+@pytest.mark.parametrize("order", ["leader_first", "peer_first"])
+def test_hook_keeps_a_committed_generation_after_io_failure(tmp_path, monkeypatch, fault, order, caplog):
+    plan, cell, cell_dir = _trtllm_fixture(tmp_path)
+    pod, executors, switches, failures = cell_dir / "raw" / "pod-0", [], [], []
+
+    def replace(source, target):
+        if Path(target).name == "published.json" and fault == "diagnostic":
+            failures.append(target)
+            raise OSError(errno.ENOSPC, "injected diagnostic failure")
+        if Path(target).name == "current" and list(pod.glob("trtllm-*/publish.lock")):
+            switches.append(target)
+        return os.replace(source, target)
+
+    def rmtree(path, **kwargs):
+        if fault == "cleanup" and list(pod.glob("trtllm-*/publish.lock")):
+            failures.append(path)
+            raise OSError(errno.ENOSPC, "injected cleanup failure")
+        return shutil.rmtree(path, **kwargs)
+
+    proxy = OsProxy()
+    proxy.replace = replace
+    monkeypatch.setattr(observer, "os", proxy)
+    # Use a proxy so pytest's own temporary-directory cleanup stays intact.
+    monkeypatch.setattr(observer, "shutil", SimpleNamespace(rmtree=rmtree))
+    result = run(pod, monkeypatch, count=16, order=order, executors=executors)
+    assert result["power"]["status"] == "measured"
+    assert len(switches) == 1
+    assert len(failures) == (observer.PUBLICATION_ATTEMPTS if fault == "diagnostic" else 1)
+    assert f"injected {fault} failure" in caplog.text
+    assert all(executor._aisim_trtllm_observer.published for executor in executors)
+    assert bool(list(pod.glob("trtllm-*/published.json"))) == (fault != "diagnostic")
+    (point,) = collect(plan, cell, cell_dir).points
+    assert point.power_w == pytest.approx(POWER_W)
+    assert not list(pod.glob("trtllm-*/publish.lock"))
+
+
+def test_peer_does_not_treat_publication_ownership_as_completion(tmp_path, monkeypatch):
+    plan, cell, cell_dir = _trtllm_fixture(tmp_path)
+    pod, executors = cell_dir / "raw" / "pod-0", []
+    # Finish both windows while retaining only the Pass-1 checkpoint.
+    with monkeypatch.context() as deferred:
+        deferred.setattr(observer.Observer, "publish", lambda self, **kwargs: None)
+        run(pod, monkeypatch, count=14, shutdown=False, executors=executors)
+    leader, peer = executors
+    failures = []
+
+    def replace(source, target):
+        if Path(target).name == "rank.json":
+            failures.append(target)
+            # Re-enter the peer's completion hook while the leader owns the
+            # lock. A failed owner must leave the peer free to publish later.
+            assert peer._handle_responses() == ["response"]
+            assert not peer._aisim_trtllm_observer.published
+            raise OSError(errno.ENOSPC, "injected owner failure")
+        return os.replace(source, target)
+
+    with monkeypatch.context() as fault:
+        proxy = OsProxy()
+        proxy.replace = replace
+        fault.setattr(observer, "os", proxy)
+        assert leader._handle_responses() == ["response"]
+    assert len(failures) == observer.PUBLICATION_ATTEMPTS
+    assert not leader._aisim_trtllm_observer.published
+    assert not list(pod.glob("trtllm-*/publish.lock"))
+    assert peer._handle_responses() == ["response"]
+    assert peer._aisim_trtllm_observer.published
+    (point,) = collect(plan, cell, cell_dir).points
+    assert point.power_w == pytest.approx(POWER_W)
 
 
 @pytest.mark.parametrize("fault", range(6))
