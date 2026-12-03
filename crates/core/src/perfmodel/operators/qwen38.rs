@@ -10,7 +10,9 @@
 //!   (replicated Q/K projection, compressed-key update, block top-k), sparse
 //!   GQA attention over the selected tokens, sigmoid output gate and `o_proj`.
 //!   The TP all-reduce is excluded (`o_proj` uses `reduce_results=False`; the
-//!   layer boundary reduces). Rows: `qwen38_module_perf` component `qsa`.
+//!   layer boundary reduces). Rows: `qwen38_module_perf` component `qsa`,
+//!   plus the optional `qsa_indexer` rows of the decode score kernel, which
+//!   price a batch's longest request past the kernel's CTA switch.
 //! - [`Qwen38PleOp`]: the PLE layer's forward on already gathered n-gram rows
 //!   (key/value projections, grouped norms, gate, dilated short convolution).
 //!   The host-to-device gather of offloaded rows is prefetched on a side
@@ -376,9 +378,22 @@ impl Qwen38QsaOp {
                 Source::Estimated,
             ));
         }
-        let measured = db.qwen38.query_qsa(self, batch, prefix, x, &|b, p, w| {
-            Ok(self.sol(spec, b, p, w)?.latency_ms)
-        })?;
+        // Only the target decode runs the indexer's score kernel, whose CTAs
+        // per query row change at the switch. That includes the MTP draft
+        // extend (role `target`): in SGLang v0.5.23 only draft decode steps
+        // reuse a captured selection (`qwen4_exp.py`
+        // `should_reuse_mtp_sparse_indices`); the draft extend runs the indexer
+        // on its decode path (`qsa_indexer.py` `select_decode_tokens`).
+        let switch = if self.is_context || self.role != "target" {
+            None
+        } else {
+            indexer_cta_switch_rows(&db.system)
+        };
+        let measured = db
+            .qwen38
+            .query_qsa(self, batch, prefix, x, switch, &|b, p, w| {
+                Ok(self.sol(spec, b, p, w)?.latency_ms)
+            })?;
         // Without a measured draft cell the MTP draft decode borrows the target
         // decode rows, read at the indexer budget: report it as estimated. Those
         // rows still hold the indexer stage the draft skips, so they price it high.
@@ -389,10 +404,117 @@ impl Qwen38QsaOp {
             Source::Silicon
         };
         match measured {
-            Some(latency) => Ok(PerformanceResult::new(latency * self.scale_factor, source)),
+            Some(latency) => {
+                let longest =
+                    self.longest_request_indexer_ms(db, batch, x, ctx.max_decode_kv, switch)?;
+                Ok(PerformanceResult::new(
+                    (latency + longest) * self.scale_factor,
+                    source,
+                ))
+            }
             None => miss(db, "QSA attention", analytical),
         }
     }
+
+    /// What one request longer than the rest of a target decode batch adds
+    /// to the indexer's score kernel past its CTA switch, per layer, in ms:
+    ///
+    /// `max(0, idx(R, L_rest, L_max) - idx(R, L_mean, L_mean))`,
+    /// `L_rest = max(0, (n * L_mean - L_max) / (n - 1))`
+    ///
+    /// with `idx` the measured `qsa_indexer` rows, `R = rows` the query rows
+    /// the QSA rows are read at (MTP verify: requests times `nextn + 1`),
+    /// `L_mean = mean_kv` the batch's mean KV length (the `x` the QSA rows
+    /// are read at), `L_max = longest_kv` its longest request's and `n` its
+    /// requests. Past the switch the kernel's time follows the batch's
+    /// longest request, not its mean (B300 serving traces). 0 below the
+    /// switch (where the mean explains it), on a system without a known
+    /// switch, without `qsa_indexer` rows for this key, and without
+    /// per-request lengths (`longest_kv` 0). `switch` is the system's switch
+    /// for a target decode op and `None` otherwise: MTP draft decodes skip
+    /// the indexer.
+    ///
+    /// `L_rest` keeps the rows' layout at the batch's mean: the `qsa` rows at
+    /// `L_mean` already price the batch's KV, and the long request's excess
+    /// over the mean is taken from the other requests. Placing them at
+    /// `L_mean` instead would price that excess twice. `idx` reads the
+    /// triangular grid without holding a grid `L_short` above the query's
+    /// `L_long` (`Qwen38ModuleTable::query_qsa_indexer`).
+    ///
+    /// Still approximate: the rows time one request's 4 rows at `L_long`
+    /// with every other row at one `L_short`, so a spread of the other
+    /// lengths, or several long requests, is priced as that layout; `n` is
+    /// `R / 4`, the rows' 4 rows per request (MTP verify at `nextn` 3, the
+    /// measured deployment), since the op sees only query rows; `idx` is
+    /// piecewise linear between the grid points and holds outside them
+    /// (37-39 rows read 40, more than 512 rows read 512, where the kernel
+    /// switches to one CTA per row from `4 * SMs` rows).
+    fn longest_request_indexer_ms(
+        &self,
+        db: &PerfDatabase,
+        rows: u32,
+        mean_kv: u32,
+        longest_kv: u32,
+        switch: Option<u32>,
+    ) -> Result<f64, AicError> {
+        let Some(switch) = switch.filter(|&switch| rows >= switch) else {
+            return Ok(0.0);
+        };
+        if longest_kv <= mean_kv {
+            return Ok(0.0);
+        }
+        // Past a switch of at least 33 rows: more than 8 requests.
+        let requests = f64::from(rows) / f64::from(INDEXER_ROWS_PER_REQUEST);
+        let (mean, longest) = (f64::from(mean_kv), f64::from(longest_kv));
+        let rest = ((requests * mean - longest) / (requests - 1.0)).max(0.0);
+        let idx = |short, long| {
+            db.qwen38
+                .query_qsa_indexer(self, rows, short, long, Some(switch))
+        };
+        let (Some(long), Some(uniform)) = (idx(rest, longest)?, idx(mean, mean)?) else {
+            return Ok(0.0);
+        };
+        Ok((long - uniform).max(0.0))
+    }
+
+    /// Whether [`Self::query`] reads the longest request's KV length
+    /// ([`RuntimeContext::max_decode_kv`]) on `db`: a target decode op on a
+    /// system with a known indexer CTA switch whose key has `qsa_indexer`
+    /// rows. A table that fails to load reads nothing here; its QSA query
+    /// reports the failure.
+    pub fn reads_longest_decode_kv(&self, db: &PerfDatabase) -> bool {
+        !self.is_context
+            && self.role == "target"
+            && indexer_cta_switch_rows(&db.system).is_some()
+            && db.qwen38.covers_qsa_indexer(self).unwrap_or(false)
+    }
+}
+
+/// Query rows per request in the `qsa_indexer` rows' layout: the long
+/// request's rows at `L_long` (MTP verify at `nextn` 3).
+const INDEXER_ROWS_PER_REQUEST: u32 = 4;
+
+/// SMs per GPU of the systems whose QSA indexer CTA switch is known. The
+/// system specs carry no SM count, so it is listed here (H200 132, B200 and
+/// B300 148, GB300 152 SMs).
+const INDEXER_SWITCH_SMS: [(&str, u32); 4] = [
+    ("h200_sxm", 132),
+    ("b200_sxm", 148),
+    ("b300_sxm", 148),
+    ("gb300", 152),
+];
+
+/// Query rows from which the QSA indexer's decode score kernel runs 16
+/// rather than 256 CTAs per row: `ceil(SMs / 4)`, 33 on H200, 37 on B200
+/// and B300, 38 on GB300. SGLang v0.5.23 `qsa/mqa.py` `_decode_ctas_per_row`
+/// takes the smallest of 1, 16 and 256 CTAs per row that reaches
+/// `4 * SMs / rows`; the 16 -> 1 step (from `4 * SMs` rows) lies beyond the
+/// measured grids. `None` on a system without a listed SM count.
+pub(crate) fn indexer_cta_switch_rows(system: &str) -> Option<u32> {
+    INDEXER_SWITCH_SMS
+        .iter()
+        .find(|(name, _)| *name == system)
+        .map(|&(_, sms)| sms.div_ceil(4))
 }
 
 impl Qwen38QsaOp {
@@ -3431,6 +3553,309 @@ pub(crate) mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("must be the last context op"));
+    }
+
+    type ModuleRow = (&'static str, &'static str, &'static str, i64, i64, i64, f64);
+
+    /// A database for `system` (its packaged spec, SGLang 0.5.23) holding
+    /// these Qwen3.8 module rows of the TP2 test geometry.
+    pub(crate) fn module_db(system: &str, rows: &[ModuleRow]) -> (tempfile::TempDir, PerfDatabase) {
+        let root = tempfile::tempdir().unwrap();
+        let spec = format!("{system}.yaml");
+        std::fs::copy(crate::test_systems::path(&spec), root.path().join(&spec)).unwrap();
+        let dir = root
+            .path()
+            .join("data")
+            .join(system)
+            .join("qwen38/sglang/0.5.23");
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::perf_database::qwen38::tests::write_rows(
+            &dir.join(crate::perf_database::qwen38::BASENAME),
+            rows,
+        );
+        let db = PerfDatabase::load(root.path(), system, "sglang", "0.5.23").unwrap();
+        (root, db)
+    }
+
+    /// Target decode rows at 32 and 40 query rows, KV lengths 2048 and 65536.
+    pub(crate) const DECODE_ROWS: [ModuleRow; 4] = [
+        ("qsa", "generation", "target", 32, 0, 2048, 0.060),
+        ("qsa", "generation", "target", 32, 0, 65536, 0.200),
+        ("qsa", "generation", "target", 40, 0, 2048, 0.070),
+        ("qsa", "generation", "target", 40, 0, 65536, 0.240),
+    ];
+
+    /// Indexer score-kernel rows `(R, L_short, L_long)` at 32 (control) and
+    /// 40 query rows.
+    pub(crate) const INDEXER_ROWS: [ModuleRow; 6] = [
+        ("qsa_indexer", "generation", "target", 32, 2048, 8192, 0.008),
+        (
+            "qsa_indexer",
+            "generation",
+            "target",
+            32,
+            2048,
+            65536,
+            0.012,
+        ),
+        ("qsa_indexer", "generation", "target", 40, 2048, 8192, 0.010),
+        (
+            "qsa_indexer",
+            "generation",
+            "target",
+            40,
+            2048,
+            65536,
+            0.050,
+        ),
+        (
+            "qsa_indexer",
+            "generation",
+            "target",
+            40,
+            32768,
+            32768,
+            0.030,
+        ),
+        (
+            "qsa_indexer",
+            "generation",
+            "target",
+            40,
+            32768,
+            65536,
+            0.045,
+        ),
+    ];
+
+    fn decode_ctx(rows: u32, mean_kv: u32, max_decode_kv: u32) -> RuntimeContext {
+        RuntimeContext {
+            batch_size: rows,
+            num_tokens: rows,
+            s: mean_kv,
+            max_decode_kv,
+            ..RuntimeContext::default()
+        }
+    }
+
+    #[test]
+    fn indexer_cta_switch_rows_follow_the_sm_count() {
+        // ceil(SMs / 4) for 132, 148 and 152 SMs.
+        assert_eq!(indexer_cta_switch_rows("h200_sxm"), Some(33));
+        assert_eq!(indexer_cta_switch_rows("b200_sxm"), Some(37));
+        assert_eq!(indexer_cta_switch_rows("b300_sxm"), Some(37));
+        assert_eq!(indexer_cta_switch_rows("gb300"), Some(38));
+        assert_eq!(indexer_cta_switch_rows("h100_sxm"), None);
+    }
+
+    #[test]
+    fn b300_target_decode_reads_grid_rows_on_its_side_of_the_cta_switch() {
+        let (_root, db) = module_db("b300_sxm", &DECODE_ROWS);
+        // The oracle: the reader's boundary hold on a grid holding only one
+        // side's rows.
+        let (_below, below) = module_db("b300_sxm", &DECODE_ROWS[..2]);
+        let (_above, above) = module_db("b300_sxm", &DECODE_ROWS[2..]);
+        let op = qsa(false);
+        let at = |db: &PerfDatabase, rows, kv| {
+            op.query(db, &decode_ctx(rows, kv, 0)).unwrap().latency_ms
+        };
+        for kv in [2048, 4096, 65536] {
+            // 36 rows run 256 CTAs per row, like 32 rows: priced from <= 32 only.
+            assert_eq!(at(&db, 36, kv), at(&below, 36, kv));
+            assert_ne!(at(&db, 36, kv), at(&above, 36, kv));
+            // 37 and 38 rows run 16 CTAs per row: priced from >= 40 only.
+            for rows in [37, 38] {
+                assert_eq!(at(&db, rows, kv), at(&above, rows, kv));
+                assert_ne!(at(&db, rows, kv), at(&below, rows, kv));
+            }
+        }
+        // The MTP draft decode runs no indexer and keeps reading across it:
+        // between the holds of either side.
+        let mut draft = qsa(false);
+        draft.role = "mtp_draft".into();
+        let draft_at = |db: &PerfDatabase| {
+            draft
+                .query(db, &decode_ctx(36, 2048, 0))
+                .unwrap()
+                .latency_ms
+        };
+        let (lo, hi) = (
+            draft_at(&above).min(draft_at(&below)),
+            draft_at(&above).max(draft_at(&below)),
+        );
+        assert!(
+            lo < draft_at(&db) && draft_at(&db) < hi,
+            "{lo} {} {hi}",
+            draft_at(&db)
+        );
+        // A system without a known switch interpolates across it.
+        let (_root, h100_all) = module_db("h100_sxm", &DECODE_ROWS);
+        let (_root, h100_below) = module_db("h100_sxm", &DECODE_ROWS[..2]);
+        assert_ne!(at(&h100_all, 36, 2048), at(&h100_below, 36, 2048));
+    }
+
+    #[test]
+    fn target_decode_adds_the_longest_request_indexer_term_past_the_switch() {
+        let rows: Vec<_> = DECODE_ROWS.iter().chain(&INDEXER_ROWS).copied().collect();
+        let (_root, db) = module_db("b300_sxm", &rows);
+        let (_plain_root, plain) = module_db("b300_sxm", &DECODE_ROWS);
+        let op = qsa(false);
+        let at = |db: &PerfDatabase, rows, mean, longest| {
+            op.query(db, &decode_ctx(rows, mean, longest)).unwrap()
+        };
+        // The term per layer, over the op's 12 layers.
+        let term = |rows, mean, longest| {
+            (at(&db, rows, mean, longest).latency_ms - at(&db, rows, mean, 0).latency_ms) / 12.0
+        };
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-12;
+        // 40 query rows, ten MTP verify requests of 4 rows: nine at 2048
+        // and one at 65536, mean 8396. The other nine keep the mean:
+        // L_rest = (10 * 8396 - 65536) / 9 = 2047.1 reads the 2048 curve
+        // (held below it), idx(40, 2047.1, 65536) = 0.050. The uniform 8396
+        // lies 6348 / 30720 along the diagonal from (2048, 2048) (held at
+        // L_long 8192, 0.010) to (32768, 32768) (0.030).
+        let base = at(&db, 40, 8396, 0);
+        let longest = at(&db, 40, 8396, 65536);
+        assert_eq!(longest.source, Source::Silicon);
+        assert!(
+            close(
+                term(40, 8396, 65536),
+                0.050 - (0.010 + 6348.0 / 30720.0 * 0.020)
+            ),
+            "{} vs {}",
+            longest.latency_ms,
+            base.latency_ms
+        );
+        // The term is 0, and the latency bit-identical, below the switch
+        // (36 rows), without per-request lengths, when every request has
+        // the mean length, and without indexer rows.
+        assert_eq!(at(&db, 36, 8396, 65536), at(&db, 36, 8396, 0));
+        assert_eq!(at(&db, 40, 8396, 8396), base);
+        assert_eq!(at(&plain, 40, 8396, 65536), at(&plain, 40, 8396, 0));
+        assert_eq!(at(&plain, 40, 8396, 0), base);
+        // Past the measured rows the 40-row values hold: 128 rows, 32
+        // requests, 31 at 2048 and one at 65536 (mean 4032, L_rest 2048).
+        assert!(close(
+            term(128, 4032, 65536),
+            0.050 - (0.010 + 1984.0 / 30720.0 * 0.020)
+        ));
+        // 64 rows, 16 requests, 15 at 32768 and one at 65536 (mean 34816,
+        // L_rest 32768): idx(40, 32768, 65536) = 0.045 less the uniform
+        // 34816, past the last grid L_short on its curve: 0.030 + 2048 /
+        // 32768 * 0.015.
+        assert!(close(
+            term(64, 34816, 65536),
+            0.045 - (0.030 + 2048.0 / 32768.0 * 0.015)
+        ));
+        // A mean too short for the longest request clamps L_rest at 0, which
+        // reads the 2048 curve: 0.050 less the uniform 2048 (0.010).
+        assert!(close(term(40, 2048, 65536), 0.040));
+        // The MTP draft decode skips the indexer: no term.
+        let mut draft = qsa(false);
+        draft.role = "mtp_draft".into();
+        let draft_at = |longest| draft.query(&db, &decode_ctx(40, 2048, longest)).unwrap();
+        assert_eq!(draft_at(65536), draft_at(0));
+        // A system without a known switch gets no term.
+        let (_h100_root, h100) = module_db("h100_sxm", &rows);
+        assert_eq!(at(&h100, 40, 2048, 65536), at(&h100, 40, 2048, 0));
+        // Only the target decode op on a system with a switch and indexer
+        // rows reads the longest request.
+        assert!(op.reads_longest_decode_kv(&db));
+        assert!(!op.reads_longest_decode_kv(&plain));
+        assert!(!op.reads_longest_decode_kv(&h100));
+        assert!(!draft.reads_longest_decode_kv(&db));
+        assert!(!qsa(true).reads_longest_decode_kv(&db));
+    }
+
+    /// Without `qsa_indexer` rows the target decode QSA op prices
+    /// bit-identically whatever the longest request, on every system with a
+    /// listed switch and one without, and does not read it.
+    #[test]
+    fn qsa_prices_ignore_the_longest_request_without_indexer_rows() {
+        let op = qsa(false);
+        for system in ["h200_sxm", "b200_sxm", "b300_sxm", "gb300", "h100_sxm"] {
+            let (_root, db) = module_db(system, &DECODE_ROWS);
+            assert!(!op.reads_longest_decode_kv(&db));
+            for rows in [1, 8, 32, 33, 36, 37, 38, 40, 48, 96, 128, 512] {
+                for mean in [512, 2048, 8396, 65536, 131072] {
+                    let at = |longest| op.query(&db, &decode_ctx(rows, mean, longest)).unwrap();
+                    for longest in [mean + 1, 2 * mean, 262144] {
+                        assert_eq!(at(longest), at(0), "{system} {rows} {mean} {longest}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The published B300 `qsa_indexer` rows (aisim-data 58c88c64) key the
+    /// score kernel without the attention heads, which they record as 0; they
+    /// answer the B300 TP1 FP8-KV target decode op and price a recorded AgentX
+    /// c24 verify step (seed 7): 24 requests, 96 query rows, past KV lengths
+    /// averaging 81087 with the longest at 253313. Skipped when the composed
+    /// systems root holds no such rows.
+    #[test]
+    fn published_b300_indexer_rows_price_a_recorded_verify_step() {
+        let root = crate::test_systems::path("");
+        let dir = root.join("data/b300_sxm/qwen38/sglang/0.5.23");
+        if !crate::perf_database::qwen38::tests::holds_indexer_rows(&dir) {
+            eprintln!(
+                "SKIP: no published B300 qsa_indexer rows under {}",
+                root.display()
+            );
+            return;
+        }
+        let db = PerfDatabase::load(&root, "b300_sxm", "sglang", "0.5.23").unwrap();
+        let mut op = qsa(false);
+        op.tp_size = 1;
+        op.kv_cache_dtype = KvCacheQuantMode::Fp8;
+        assert!(op.reads_longest_decode_kv(&db));
+        let idx = |short: f64, long: f64| {
+            db.qwen38
+                .query_qsa_indexer(&op, 96, short, long, Some(37))
+                .unwrap()
+                .unwrap()
+        };
+        // The published rows at 96 query rows, ms per call, (L_short, L_long).
+        let rows = [
+            ((32768.0, 32768.0), 0.048),
+            ((32768.0, 196608.0), 0.138),
+            ((32768.0, 262144.0), 0.1758),
+            ((131072.0, 131072.0), 0.3094),
+            ((131072.0, 196608.0), 0.3768),
+            ((131072.0, 262144.0), 0.4491),
+        ];
+        for ((short, long), ms) in rows {
+            assert_eq!(idx(short, long), ms, "({short}, {long})");
+        }
+        // Hand calculation. The other 23 requests keep the mean: L_rest =
+        // (24 * 81087 - 253313) / 23 = 1692775 / 23, which lies
+        // (L_rest - 32768) / 98304 of the way from L_short 32768 to 131072;
+        // L_long 253313 lies 56705/65536 from 196608 to 262144. The uniform
+        // 81087 lies 48319/98304 along the diagonal from (32768, 32768) to
+        // (131072, 131072).
+        let lerp = |a: f64, b: f64, t: f64| (1.0 - t) * a + t * b;
+        let rest = 1692775.0 / 23.0;
+        let (t_rest, t_long, t_mean) = (
+            (rest - 32768.0) / 98304.0,
+            56705.0 / 65536.0,
+            48319.0 / 98304.0,
+        );
+        let long = lerp(
+            lerp(0.138, 0.1758, t_long),
+            lerp(0.3768, 0.4491, t_long),
+            t_rest,
+        );
+        let uniform = lerp(0.048, 0.3094, t_mean);
+        let delta = long - uniform;
+        assert!((idx(rest, 253313.0) - idx(81087.0, 81087.0) - delta).abs() < 1e-12);
+        assert!((delta - 0.10580).abs() < 1e-5, "{delta}");
+        // The op adds it per layer when the longest request reaches it.
+        let at = |longest| {
+            op.query(&db, &decode_ctx(96, 81087, longest))
+                .unwrap()
+                .latency_ms
+        };
+        assert!((at(253313) - at(0) - op.scale_factor * delta).abs() < 1e-9);
     }
 
     #[test]
