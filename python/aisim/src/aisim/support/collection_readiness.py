@@ -17,7 +17,7 @@ REPORT_FILENAME = "fpm-readiness.json"
 
 
 def _missing_cpu_records_are_optional(plan) -> bool:
-    """Waive absence only for a known unaudited vLLM runtime without instrumentation."""
+    """Allow missing rank records only for unaudited vLLM without instrumentation."""
     from collector.fpm_forward.runtime.fpm_memory_observer import (
         EXECUTION_SUPPORTED_VERSIONS,
         MEMORY_SUPPORTED_VERSIONS,
@@ -178,13 +178,17 @@ def _cell_report(plan, cell, campaign: Path, entry: Any) -> dict[str, Any]:
             result["blockers"].extend(result["execution"]["failures"])
         cpu = result["execution"]["cpu_affinity"]
         if cpu["policy_required"]:
-            missing_cpu = [f"CPU affinity: {message}" for message in cpu["missing_evidence"]]
             # Unaudited vLLM without instrumentation cannot emit rank CPU records. Keep other plans strict even
-            # when their cell-specific observer predicates are false. Contradictions still block above.
-            if missing_cpu and _missing_cpu_records_are_optional(plan):
-                result.setdefault("warnings", []).extend(missing_cpu)
-            else:
-                result["blockers"].extend(missing_cpu)
+            # when their cell-specific observer predicates are false. Launcher evidence is always required;
+            # unknown missing-evidence categories fail closed. Contradictions still block above.
+            optional_rank_records = _missing_cpu_records_are_optional(plan)
+            for message in cpu["missing_evidence"]:
+                if optional_rank_records and message.startswith(
+                    ("worker CPU observations missing for ranks ", "scheduler CPU observations missing for DP ranks ")
+                ):
+                    result.setdefault("warnings", []).append(f"CPU affinity: {message}")
+                else:
+                    result["blockers"].append(f"CPU affinity: {message}")
         if entry.get("cleanup_error"):
             result["blockers"].append(
                 "current attempt has unresolved resource cleanup; retain its cleanup error and inspect"

@@ -1146,8 +1146,10 @@ the Hugging Face model ID.
 export FPM_RUN=/absolute/new/path/qwen3-32b-h200-tp2
 export FPM_MODELS=/absolute/path/to/models
 export FPM_MODEL="$FPM_MODELS/Qwen3-32B-FP8"
+export FPM_VLLM_VERSION=0.34.0
 mkdir -p "$(dirname "$FPM_RUN")"
 mkdir "$FPM_RUN"
+aisim onboard checkpoint --file "$FPM_RUN/onboarding-checkpoint.json"
 printf 'fmha_quant_mode: bfloat16\nkv_cache_dtype: bfloat16\n' \
   > "$FPM_RUN/resource-overrides.yaml"
 
@@ -1155,7 +1157,7 @@ init_args=(
   --model "$FPM_MODEL"
   --model-config "$FPM_MODEL/config.json"
   --model-revision aa55da1ecc13d006e8b8e4f54579b1ea8c3db2df
-  --framework-version 0.34.0
+  --framework-version "$FPM_VLLM_VERSION"
   --resource-overrides "$FPM_RUN/resource-overrides.yaml"
   --gpu h200_sxm --interconnect nvswitch
   --worker-type aggregated
@@ -1163,11 +1165,13 @@ init_args=(
   --context-length 40960 --max-num-tokens 8192 --max-batch-size 256
   --gpu-memory-utilization 0.90 --prefill-cudagraph-policy runtime
 )
-aisim onboard init "${init_args[@]}" --output "$FPM_RUN/request.yaml"
+aisim onboard init "${init_args[@]}" --output "$FPM_RUN/draft-request.yaml"
 ```
 
-Review and accept the profile as in [B1](#b1-prepare-the-campaign). The request
-measures power by default; see the
+Save the draft, review and accept the profile, then create `request.yaml` as
+in [B1](#b1-prepare-the-campaign), using configuration key `tp2` in place of
+`tp4` in the checkpoint commands. Keep this example's `init_args` for both
+draft and final requests. The request measures power by default; see the
 [collection requirement](../power.md#collection-requirement).
 
 ### F2. Plan and preview on Slurm
@@ -1230,8 +1234,8 @@ CPU affinity: worker CPU observations missing for ranks [(0, 0, 0), (0, 1, 0)]
 
 The collector has no worker and scheduler observers for vLLM 0.34.0, so these
 records cannot exist and do not block. `execution.status` stays `incomplete`.
-The launcher's record is still checked: a CPU pool smaller than requested
-blocks the full collection.
+The launcher's record is still required: a missing record or a CPU pool smaller
+than requested blocks the full collection.
 
 Smoke measures no power. The formal run, about two and a quarter hours for the
 published table, adds the power window to every point. It publishes a schema-8

@@ -577,12 +577,12 @@ def test_public_slurm_collect_to_finalize_preserves_frozen_deployment(tmp_path, 
         check_plan(resolved, target)
 
 
-@pytest.mark.parametrize("launcher_cpus", [16, 8])
+@pytest.mark.parametrize("launcher_cpus", [16, 8, None])
 @pytest.mark.parametrize("version", ["0.28.0", "0.34.0"])
 def test_slurm_readiness_without_rank_observers_reports_missing_cpu_records(
     tmp_path, monkeypatch, capsys, launcher_cpus, version
 ):
-    """Only an unaudited runtime may lack rank CPU records; a short CPU pool always blocks."""
+    """Only rank records can be optional; missing or insufficient launcher pools always block."""
     from collector.fpm_forward import runner
     from collector.fpm_forward.runtime import fpm_memory_observer as observer
 
@@ -616,11 +616,13 @@ def test_slurm_readiness_without_rank_observers_reports_missing_cpu_records(
             cell = json.loads((raw.parent.parent / "cell.json").read_text())
             _write(raw / "benchmark.json", _native(cell["workload_kind"]))
             with monkeypatch.context() as patch:
-                pool = list(range(launcher_cpus))
+                pool = list(range(launcher_cpus if launcher_cpus is not None else 16))
                 patch.setattr(observer, "cpu_affinity_snapshot", lambda: cpu_snapshot("node-a", 100, pool))
                 observer.observe_cpu(
                     "launcher", directory=raw, requested_cpus_per_task=16, cpu_bind="cores", local_gpu_count=1
                 )
+            if launcher_cpus is None:
+                (raw / "fpm-cpu-launcher.json").unlink()
         return subprocess.CompletedProcess(args, 0, stdout="synthetic Slurm runtime", stderr="")
 
     monkeypatch.setenv("COLLECTOR_MODEL_PATH", "")
@@ -668,6 +670,8 @@ def test_slurm_readiness_without_rank_observers_reports_missing_cpu_records(
             if launcher_cpus == 8:
                 assert item["execution"]["cpu_affinity"]["status"] == "failed"
                 assert any("CPU affinity" in blocker and "requested" in blocker for blocker in item["blockers"])
+            if launcher_cpus is None:
+                assert "CPU affinity: launcher CPU pool observations are missing" in item["blockers"]
             if not unaudited:
                 assert all(message in item["blockers"] for message in missing)
                 assert not item.get("warnings")
