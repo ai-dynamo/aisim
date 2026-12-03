@@ -572,9 +572,11 @@ faster search can reduce recommendation quality. Search budgets should be chosen
 The `aiconfigurator` and `aiconfigurator_core` import namespaces were removed in
 0.13.0. The `aisim.legacy_cli` package, the former `aiconfigurator.cli`, is
 removed together with the `aiconfigurator` command. The AIC SDK modules, which
-AISim shipped as `aisim.sdk.<module>` through 0.15.0, are removed too. There is
-no legacy import hook. Convert old pickles that encode removed module paths in
-the old environment before upgrading.
+AISim shipped as `aisim.sdk.<module>` through 0.15.0, are removed too, and so is
+the rest of the `aisim.sdk` package; see
+[imports from `aisim.sdk`](#imports-from-aisimsdk). There is no legacy import
+hook. Convert old pickles that encode removed module paths in the old
+environment before upgrading.
 
 | Removed import | Replacement |
 |---|---|
@@ -602,13 +604,34 @@ Resource lookup must use `importlib.resources.files("aisim_core")` for
 
 The `aisim` package owns orchestration, configuration adapters, Replay,
 Sweeper, the generator, and `_runtime`. `aisim_core` owns the
-estimator SDK, model/performance data, and `_native` facade. Application SDK
-aliases delegate to canonical core modules to preserve registry, exception, and
-cache identity. Core code does not import application orchestration.
+estimator SDK, model/performance data, and `_native` facade. Core code does not
+import application orchestration.
 
 `aisim_core.fpm_profile` and `aisim_core.quantization` own lightweight
 metadata types; application exports refer to those same types. Importing
 metadata does not load the native extension.
+
+### Imports from `aisim.sdk`
+
+AISim 0.15.0 is the last release that ships the `aisim.sdk` package. Apart from
+the AIC SDK modules, every module in it was an alias of the core module with the
+same name. Only the import path changes: `aisim_core.sdk.<module>` is the same
+module, with the same names, registries, and caches.
+
+| Import through 0.15.0 | Import now |
+|---|---|
+| `aisim.sdk.<core module>`, such as `aisim.sdk.common`, `aisim.sdk.perf_database`, `aisim.sdk.models`, or `aisim.sdk.operations.gemm` | `aisim_core.sdk.<core module>` |
+| `aisim.sdk.afd_memory` | `aisim.afd_memory` |
+| `aisim.sdk.task_v2`, `task_v1_compat`, `sweep`, `pareto_analysis`, `picking`, `inference_session`, `predict`, `predictor`, `speculative`, `moe_comm_resolver`, `config_adapter` | None. The `aiconfigurator.sdk` rows for the same modules under [Python imports and resources](#python-imports-and-resources) apply, with the [SDK entry points](#sdk-entry-points). |
+
+```python
+from aisim.sdk.perf_database import get_database  # through 0.15.0
+from aisim_core.sdk.perf_database import get_database  # now
+```
+
+`import aisim.sdk` now raises `ModuleNotFoundError`. Rename
+`unittest.mock.patch` targets and other dotted paths that name `aisim.sdk` in
+the same way.
 
 ### SDK entry points
 

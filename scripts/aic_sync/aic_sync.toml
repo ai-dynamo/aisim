@@ -8,10 +8,6 @@ last_synced = "c8aee02f0887547a334c3d6cd192c42757e4b40e"
 # These are stable mirror boundaries. Keep AISim-specific integration
 # changes outside them so an upstream diff can be path-rewritten mechanically.
 [[mirror]]
-source = "src/aiconfigurator/sdk"
-target = "python/aisim/src/aisim/sdk"
-
-[[mirror]]
 source = "src/aiconfigurator/generator"
 target = "python/aisim/src/aisim/generator"
 
@@ -84,4 +80,4 @@ reason = "AISim generates CODEOWNERS from .github/codeowners/areas.yaml."
 # Package consolidation moves entrypoints and removes redundant resource aliases.
 [[manual]]
 source = "src/aiconfigurator"
-reason = "Review application imports against the two canonical packages; SDK and generator directory patches are mapped above. The cli package, main.py and deprecation.py have no AISim target because AISim removed the aiconfigurator command, and redundant resource aliases are removed."
+reason = "Review application imports against the two canonical packages; generator directory patches are mapped above. The sdk package has no AISim target because AISim removed the AIC SDK and its aliases of the core SDK; core SDK changes arrive through the aiconfigurator_core mirror, and a change to sdk/moe_comm_resolver.py is adapted by hand into python/aisim/tools/support_matrix/moe_comm_resolver.py. The cli package, main.py and deprecation.py have no AISim target because AISim removed the aiconfigurator command, and redundant resource aliases are removed."

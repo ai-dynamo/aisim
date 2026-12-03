@@ -512,7 +512,7 @@ Instantiate the database:
 
 ```bash
 python3 - <<'PY'
-from aisim.sdk.perf_database import get_database
+from aisim_core.sdk.perf_database import get_database
 db = get_database("<system>", "<backend>", "<version>")
 print(db is not None)
 print(db.system_spec["gpu"])

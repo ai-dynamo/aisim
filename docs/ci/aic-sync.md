@@ -11,7 +11,6 @@ two canonical Python packages:
 
 | Upstream AIConfigurator path | Stable AISim mirror |
 | --- | --- |
-| `src/aiconfigurator/sdk/` | `python/aisim/src/aisim/sdk/` |
 | `src/aiconfigurator/generator/` | `python/aisim/src/aisim/generator/` |
 | `aic-core/src/aiconfigurator_core/` | `python/aisim/src/aisim_core/` |
 | `tests/` | `python/aisim/tests/` |
@@ -22,10 +21,15 @@ two canonical Python packages:
 | `aic-core/rust/aiconfigurator-core/parity_tests/` | `crates/core/parity_tests/perfmodel/` |
 
 The patch renderer maps directory paths, not Python imports. Review application
-changes in the manual report. Upstream `src/aiconfigurator/cli/`, root `main.py`
-and `deprecation.py` have no AISim target because AISim removed the
-`aiconfigurator` command; their changes appear only in that report. Removed
-resource aliases must not be restored. Update imported code to use
+changes in the manual report. Upstream `src/aiconfigurator/sdk/` has no AISim
+target because AISim removed the AIC SDK and its aliases of the core SDK. Core
+SDK changes arrive through the `aiconfigurator_core` mirror; adapt a change to
+`sdk/moe_comm_resolver.py` by hand into
+`python/aisim/tools/support_matrix/moe_comm_resolver.py`. Upstream
+`src/aiconfigurator/cli/`, root `main.py` and `deprecation.py` have no AISim
+target because AISim removed the `aiconfigurator` command. Changes to all of
+these appear only in that report. Removed resource and module aliases must not
+be restored. Update imported code to use
 `aisim` and `aisim_core` while preserving immutable upstream citations.
 Rust composition, Replay, and PyO3 integration remain outside the estimator
 source mirror.
