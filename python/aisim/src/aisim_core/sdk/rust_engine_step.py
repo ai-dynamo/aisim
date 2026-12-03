@@ -201,6 +201,7 @@ class ForwardPassPerfModelConfig:
     afd_routing_location: str | None = dataclass_field(default=None, kw_only=True)
     afd_pool_role: str | None = dataclass_field(default=None, kw_only=True)
     fpm_profile: dict[str, Any] | None = dataclass_field(default=None, kw_only=True)
+    fpm_checkpoint_source: str | None = dataclass_field(default=None, kw_only=True)
     tp: int | str = 1
     pp: int | str = 1
     attention_dp: int | str = 1
@@ -284,6 +285,7 @@ class ForwardPassPerfModelConfig:
             "linear_attention_decode_backend",
             "linear_attention_verify_backend",
             "cuda_graph_backend_prefill",
+            "fpm_checkpoint_source",
         ):
             if payload[name] is None:
                 payload.pop(name)

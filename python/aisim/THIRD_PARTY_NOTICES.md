@@ -62,7 +62,7 @@ the timed decode boundary remains unchanged.
 The serving implementation is imported from the runtime, not vendored.
 
 The gated-module and physical KV-layout accounting in
-`src/aisimulate_core/sdk/models/kimi_k3.py`, repository-root
+`src/aisim_core/sdk/models/kimi_k3.py`, repository-root
 `crates/core/src/perfmodel/operators/dsa.rs`,
 `crates/core/src/perfmodel/perf_database/dsa.rs`,
 `docs/perf-model/configuration.md`, and `docs/perf-model/models/kimi-k31.md`
@@ -2892,6 +2892,106 @@ https://github.com/LPhgh/aisimulate/blob/af56328c4ba7ffa1b8c42c8375244568c2e7bb8
   The fixture holds values computed by the pinned AIPerf metric classes with
   `benchmarks/evidence/aiperf-metrics/aiperf_expected.py`.
   No AIPerf runtime dependency or source files are bundled.
+
+## vLLM Kimi K3.1 FPM runtime evidence mapping
+
+Paths to AISim collector files in this entry are relative to `python/aisim/`.
+The Kimi K3.1 native backend, cache precision and MXFP4 evidence mappings in
+`collector/fpm_forward/{model_capability,planner,runner,runtime_probe,runtime_memory,runtime_observations}.py`,
+the configuration observations in `collector/fpm_forward/runtime/instrumentation/observer.py`,
+`collector/fpm_forward/runtime_k31.py`, the `collector/fpm_forward/runtime/instrumentation/{kimi_k31,vllm_kimi_k31}.py`
+adapters, `collector/fpm_forward/runtime/vllm-kimi-k31.example.json`, and associated collector tests
+are original AISimulate integrations informed by
+vLLM's runtime interfaces. The inspected upstream artifact is
+`vllm/vllm-openai:kimi-k31`, pinned to AMD64 image manifest
+`sha256:88175ddf4f59944ccbb24c6b60c1bc535a160be3c4f09a3b08702c5e301a599e`
+(package version `0.1.dev24216+g266e88c05`). A full upstream Git commit is not
+asserted from the abbreviated build version. Original paths:
+`vllm/model_executor/models/config.py`,
+`vllm/model_executor/layers/quantization/mxfp4.py`,
+`vllm/model_executor/layers/fused_moe/oracle/mxfp4.py`,
+`vllm/v1/attention/backends/registry.py`,
+`vllm/v1/attention/backends/mla/indexer.py`, and
+`vllm/models/kimi_k3/nvidia/kda_metadata.py`.
+
+Source repository: https://github.com/vllm-project/vllm
+Artifact: https://hub.docker.com/r/vllm/vllm-openai/tags?name=kimi-k31
+Copyright contributors to the vLLM project. The inspected files are licensed
+under Apache-2.0, available in the repository root `LICENSE` and Python
+distribution. No upstream implementation is copied; the integrations are
+modified for AISimulate's explicit policy and evidence validation contracts.
+
+The ARM64 image child is
+`sha256:52b793567651780dc529647a211a3d15cec11ebc872ac7492636d7d75340eab4`.
+Within the Python distribution, the current original path and SHA-256 inventory
+for the source-bound vLLM interfaces is in
+[`collector/fpm_forward/runtime/vllm-kimi-k31.example.json`](https://github.com/ai-dynamo/aisim/blob/2b2f521641f4bb0e736c2be099a46dd142b2bf23/python/aisim/collector/fpm_forward/runtime/vllm-kimi-k31.example.json).
+The inspected reference `vllm/v1/attention/backends/registry.py` listed above
+is outside that hash inventory. The adjacent
+[`collector/fpm_forward/runtime/instrumentation/vllm-kimi-k31.md`](https://github.com/ai-dynamo/aisim/blob/2b2f521641f4bb0e736c2be099a46dd142b2bf23/python/aisim/collector/fpm_forward/runtime/instrumentation/vllm-kimi-k31.md)
+records their observation contracts.
+The K3.1 importer and its tests adapt the block-outer footprint, state-group
+packing and allocation placement rules from `vllm/v1/core/kv_cache_planning.py`
+to validate observed group sizes, allocation order and offsets, resolved stride
+alignments and storage size. The associated source
+map and observer follow `vllm/v1/core/kv_cache_config_builder.py`,
+`vllm/platforms/__init__.py`, `vllm/platforms/interface.py` and
+`vllm/platforms/cuda.py` for CUDA builder selection. The installed files
+match the corresponding Apache-2.0 sources, Copyright contributors to the
+vLLM project, at
+[vLLM revision 266e88c051ca46607fd9de20216bd58426f80052](https://github.com/vllm-project/vllm/tree/266e88c051ca46607fd9de20216bd58426f80052).
+The initialized cache comparison also observes the representative-child projection
+in `vllm/v1/core/kv_cache_utils.py::generate_scheduler_kv_cache_config`, preserving
+the worker's full per-layer cache geometry and physical allocation evidence.
+The strided DSA indexer view additionally follows the initialized kernel-block
+mapping exposed through `vllm/v1/worker/gpu/attn_utils.py` and
+`vllm/v1/attention/backends/mla/compressor_utils.py`. The adapter observes this
+mapping and validates addresses; it does not change native cache views.
+The additional source pin for `vllm/v1/worker/block_table.py::get_block_table_width`
+is SHA-256 `4068aea7336627f809def92f45401659d7c7c592d4da5dace6a11c90e7850c4a`,
+computed from the unmodified upstream file at immutable vLLM commit
+`266e88c051ca46607fd9de20216bd58426f80052`:
+https://github.com/vllm-project/vllm/blob/266e88c051ca46607fd9de20216bd58426f80052/vllm/v1/worker/block_table.py
+(Apache-2.0; Copyright contributors to the vLLM project). The caller at this
+revision matches its existing installed-file pin. Observation requires the
+installed helper to match as well; this source inspection does not requalify
+image execution or refresh historical runtime evidence. No upstream code is
+redistributed by this addition.
+The inherited CUDA indexer rule is additionally pinned to the unmodified
+`vllm/v1/attention/backends/mla/indexer.py` at the same immutable commit:
+https://github.com/vllm-project/vllm/blob/266e88c051ca46607fd9de20216bd58426f80052/vllm/v1/attention/backends/mla/indexer.py
+(SHA-256 `b43f5404f67b02c7e5e205320f44ec3680e0a55541ae7718297944036b20dd60`).
+The MLA payload checks in `collector/fpm_forward/runtime_k31.py` and their synthetic collector tests
+also follow `vllm/models/kimi_k3/nvidia/mla.py`,
+`vllm/model_executor/layers/attention/mla_attention.py`,
+`vllm/v1/kv_cache_interface.py` and
+`vllm/v1/attention/backends/mla/flashmla_sparse.py` at that same revision:
+https://github.com/vllm-project/vllm/tree/266e88c051ca46607fd9de20216bd58426f80052
+These files are Apache-2.0, Copyright contributors to the vLLM project.
+The mappings, manifest, adjacent observation contract and tests are modified
+AISimulate integrations; no upstream implementation is redistributed.
+The source mapping also reads Dynamo's
+`components/src/dynamo/vllm/instrumented_scheduler.py` at immutable commit
+`17628144dc33c9d5916b08789f9d317924217dad`:
+https://github.com/ai-dynamo/dynamo/blob/17628144dc33c9d5916b08789f9d317924217dad/components/src/dynamo/vllm/instrumented_scheduler.py
+(Apache-2.0; Copyright NVIDIA Corporation & Affiliates). No upstream
+implementation is copied into these adapters; native scheduling and timing
+continue to execute the upstream runtime unchanged.
+
+The K3.1 launch and zero-history prefill integration in `collector/fpm_forward/runner.py`,
+`collector/fpm_forward/runtime_probe.py`, and the repository guide
+`docs/perf-model/fpm-self-service/implementation.md`
+also uses this pinned Dynamo scheduler interface. It does not copy or modify
+the native sampling or forward implementation.
+
+The current K3.1 source inventory also pins the unmodified upstream helper
+`vllm/v1/worker/ubatch_utils.py::get_num_ubatches` at vLLM commit
+`266e88c051ca46607fd9de20216bd58426f80052`, SHA-256
+`8aef5a51c45d603ac1408d1224301f0cd536d59698975d704f53af84410453dd`
+([source](https://github.com/vllm-project/vllm/blob/266e88c051ca46607fd9de20216bd58426f80052/vllm/v1/worker/ubatch_utils.py)).
+Copyright contributors to the vLLM project; Apache-2.0. No helper implementation
+is copied into AISimulate.
+
 
 ## DeepSeek V3 configuration license scope unresolved
 

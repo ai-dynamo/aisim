@@ -879,9 +879,9 @@ pub struct Qwen38MtpIterationOp {
     pub moe_ep_size: u32,
     pub nextn: u32,
     /// The inputs of the deployment's GDN verify lane, as its GDN verify ops
-    /// carry them. Tail-appended in the unreleased schema 32; an op serialized
+    /// carry them. Tail-appended in the unreleased schema 33; an op serialized
     /// without them in JSON reads `None` and matches no cell (bincode is
-    /// positional, so older schema-32 payloads must be rebuilt).
+    /// positional, so older schema-33 payloads must be rebuilt).
     #[serde(default)]
     pub gdn_verify_lane: Option<GdnVerifyLaneInputs>,
 }

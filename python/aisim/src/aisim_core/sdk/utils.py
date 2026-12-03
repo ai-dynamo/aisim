@@ -11,6 +11,7 @@
 # from vLLM (Apache-2.0), copyright contributors to the vLLM project:
 # https://github.com/vllm-project/vllm/blob/ee0da84ab9e04ac7610e28580af62c365e898389/vllm/model_executor/models/mistral3.py
 
+import copy
 import importlib.resources as pkg_resources
 import json
 import logging
@@ -19,6 +20,7 @@ import os
 import re
 import tempfile
 import urllib.request
+from contextvars import ContextVar
 from functools import cache
 from pathlib import Path
 from urllib.parse import quote
@@ -463,6 +465,27 @@ def _download_hf_json(hf_id: str, filename: str, *, raise_on_404: bool = True, r
         raise HuggingFaceDownloadError(f"Failed to download {hf_id}'s {filename} from HuggingFace: {e}") from e
 
 
+def _resolve_hf_revision(model: str, revision: str) -> str:
+    """Bind a Hub alias once; full commit IDs and local checkpoints need no lookup."""
+    return _revision_for_resolved_source(_resolved_model_source(model), revision)
+
+
+def _revision_for_resolved_source(model: str, revision: str) -> str:
+    if re.fullmatch(r"[0-9a-fA-F]{40}", revision) or Path(model).is_absolute():
+        return revision
+    url = f"https://huggingface.co/api/models/{model}/revision/{quote(revision, safe='')}"
+    try:
+        request = urllib.request.Request(url, headers=_get_hf_auth_headers())
+        with urllib.request.urlopen(request, timeout=30) as response:
+            metadata = json.load(response)
+            commit = metadata.get("sha") if isinstance(metadata, dict) else None
+    except (OSError, ValueError) as error:
+        raise HuggingFaceDownloadError(f"Cannot resolve checkpoint revision for {model!r}") from error
+    if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise HuggingFaceDownloadError(f"Hub did not return an immutable checkpoint revision for {model!r}")
+    return commit
+
+
 def _download_hf_config(hf_id: str) -> dict:
     """
     Download a HuggingFace config.json file from the HuggingFace API.
@@ -568,6 +591,8 @@ def _qwen_pixel_bounds(processor_cfg: dict | None) -> tuple[int, int]:
         return QWEN3_VL_PIXEL_BOUNDS
     if any(not isinstance(value, int) or isinstance(value, bool) or value <= 0 for value in bounds):
         raise ValueError(f"Qwen preprocessor pixel budget must be positive integers, got {bounds!r}")
+    if bounds[0] > bounds[1]:
+        raise ValueError(f"Qwen preprocessor pixel budget requires min_pixels <= max_pixels, got {bounds!r}")
     return bounds
 
 
@@ -651,19 +676,45 @@ def _kimi_processor_limits(processor_cfg: dict | None, vision_cfg: dict) -> dict
             raise ValueError("Kimi processor size requires identical max_height and max_width")
         return positive_int(size.get("max_height"), "size.max_height")
 
-    side = positive_int(media.get("patch_limit_on_one_side", side_limit(media, 512)), "patch_limit_on_one_side")
+    image_limits = {
+        positive_int(settings[key], key)
+        for settings in (processor_cfg, media)
+        for key in ("in_patch_limit", "max_patches")
+        if key in settings
+    }
+    if len(image_limits) > 1:
+        raise ValueError("Kimi processor has conflicting inline and sidecar image-patch limits")
+
+    legacy_sides = {
+        positive_int(settings["patch_limit_on_one_side"], "patch_limit_on_one_side")
+        for settings in (processor_cfg, media)
+        if "patch_limit_on_one_side" in settings
+    }
+    sides = legacy_sides | {side_limit(settings, 512) for settings in (processor_cfg, media) if "size" in settings}
+    if len(sides) > 1:
+        raise ValueError("Kimi processor has conflicting explicit image side limits")
+    side = next(iter(sides), 512)
     # Legacy Moonshot settings share one limit across image and video;
     # native Transformers processors each independently default to 512.
-    video_default_side = side if "patch_limit_on_one_side" in media else 512
+    video_default_side = side if legacy_sides else 512
     if side_limit(video, video_default_side) != side:
         raise ValueError("Kimi image and video processor side limits must match")
-    for settings in (media, video):
+    for settings in (processor_cfg, media, video):
         if settings.get("do_resize", True) is not True:
             raise ValueError("Kimi processor do_resize=False is not modeled")
         if positive_int(settings.get("patch_size", vision_cfg["patch_size"]), "patch_size") != vision_cfg["patch_size"]:
             raise ValueError("Kimi processor patch_size must match vision_config")
-        merge = settings.get("merge_kernel_size", settings.get("merge_size", 2))
-        if positive_int(merge, "merge_size") != vision_cfg.get("merge_kernel_size", [2, 2])[0]:
+    expected_merge = vision_cfg.get("merge_kernel_size", [2, 2])[0]
+    # The two image mappings describe one processor. Each actual processor
+    # uses its default only when neither of its settings declares a width.
+    for sources in ((processor_cfg, media), (video,)):
+        merges = {
+            positive_int(settings[key], "merge_size")
+            for settings in sources
+            for key in ("merge_kernel_size", "merge_size")
+            if key in settings
+        } or {2}
+        if merges != {expected_merge}:
             raise ValueError("Kimi processor merge_size must match vision_config")
     for name in ("fixed_output_tokens", "in_patch_limit_video", "max_num_frames_each_video"):
         if media.get(name) is not None:
@@ -675,7 +726,7 @@ def _kimi_processor_limits(processor_cfg: dict | None, vision_cfg: dict) -> dict
         raise ValueError("Kimi processor temporal chunk size must be 4")
     return {
         "resize_mode": "kimi",
-        "image_max_patches": positive_int(media.get("in_patch_limit", media.get("max_patches", 16384)), "max_patches"),
+        "image_max_patches": next(iter(image_limits), 16384),
         "video_max_patches": positive_int(
             media.get("in_patch_limit_each_frame", video.get("max_patches", 4096)), "video max_patches"
         ),
@@ -934,6 +985,7 @@ def _parse_kimi_k31_dsa_config(config: dict, layers: int) -> tuple[tuple[str, ..
     }
     expected_mla = {
         "hidden_size": 7168,
+        "num_attention_heads": 96,
         "q_lora_rank": 1536,
         "kv_lora_rank": 512,
         "qk_nope_head_dim": 128,
@@ -2510,7 +2562,9 @@ def _infer_quantization_fields(raw_config: dict) -> dict[str, object]:
 
     quant_algo = _normalize_quant_algo(
         hf_quant_section.get("quant_algo")
+        or hf_quant_section.get("quantization_algo")
         or quant_cfg.get("quant_algo")
+        or quant_cfg.get("quantization_algo")
         or quant_cfg.get("quant_method")
         or quant_cfg.get("quantization_method")
     )
@@ -2580,44 +2634,92 @@ def _attach_hf_quant_config(raw_config: dict, hf_quant_config: dict | None) -> d
     if not hf_quant_config:
         return raw_config
     raw_config["hf_quant_config"] = hf_quant_config
-    if "quantization_config" not in raw_config:
+    nested = raw_config.get("text_config")
+    if "quantization_config" not in raw_config and not (isinstance(nested, dict) and "quantization_config" in nested):
         normalized = _normalize_hf_quant_config(hf_quant_config)
         if normalized:
+            section = hf_quant_config.get("quantization", {})
+            if "exclude_modules" in section:
+                producer = hf_quant_config.get("producer")
+                if isinstance(producer, dict) and producer.get("name") == "modelopt":
+                    normalized = {
+                        **section,
+                        **normalized,
+                        "quant_method": "modelopt",
+                        "ignore": section["exclude_modules"],
+                    }
+                elif raw_config.get("vision_config") is not None:
+                    raise ValueError("ModelOpt vision exclusions require producer.name=modelopt")
             raw_config["quantization_config"] = normalized
     return raw_config
 
 
-def _attach_llama4_processor_config(raw_config: dict, model_path: str) -> dict:
-    """Load Llama 4's separate processor metadata, retaining bundled inline configs."""
+def _attach_llama4_processor_config(raw_config: dict, model_path: str, *, model_revision: str | None = None) -> dict:
+    """Load Llama 4 processor metadata from the same pinned checkpoint."""
     if (raw_config.get("architectures") or [None])[0] != "Llama4ForConditionalGeneration":
         return raw_config
-    if "image_processor_config" in raw_config:
+    if "image_processor_config" in raw_config and model_revision is None:
         return raw_config
-    if os.path.isdir(model_path):
+    if Path(model_path).is_absolute():
         processor_path = Path(model_path) / "preprocessor_config.json"
         processor_config = _load_json_with_infinity(processor_path) if processor_path.exists() else None
-    elif model_path in DefaultHFModels:
+    elif model_revision is None and model_path in DefaultHFModels:
         processor_path = _get_model_config_path() / f"{model_path.replace('/', '--')}_preprocessor_config.json"
         processor_config = _load_json_with_infinity(processor_path) if processor_path.exists() else None
     else:
-        processor_config = _download_hf_json(model_path, "preprocessor_config.json", raise_on_404=False)
+        processor_config = _download_hf_json(
+            model_path,
+            "preprocessor_config.json",
+            raise_on_404=False,
+            **({"revision": model_revision} if model_revision else {}),
+        )
     if processor_config is not None:
+        # A pinned serving processor loads preprocessor_config.json, rather
+        # than the model's inline image_processor_config. Keep bundled inline
+        # metadata as a fallback when there is no separate processor file.
         raw_config["image_processor_config"] = processor_config
     return raw_config
 
 
+def _load_model_config_from_model_path(
+    model_path: str, *, model_revision: str | None = None, include_processor: bool = True
+) -> dict:
+    return _load_model_config_documents(model_path, model_revision=model_revision, include_processor=include_processor)[
+        0
+    ]
+
+
+def _load_model_config_documents(
+    model_path: str, *, model_revision: str | None = None, include_processor: bool = True
+) -> tuple[dict, dict]:
+    source, model_revision = _resolve_model_checkpoint(model_path, model_revision)
+    return _load_resolved_model_documents(source, model_revision=model_revision, include_processor=include_processor)
+
+
 @cache
-def _load_model_config_documents(model_path: str, *, include_processor: bool = True) -> tuple[dict, dict]:
-    """Load the timing parser's normalized metadata and the original checkpoint declaration together."""
+def _load_resolved_model_documents(
+    model_path: str, *, model_revision: str | None = None, include_processor: bool = True
+) -> tuple[dict, dict]:
+    """Read raw and normalized metadata once per immutable checkpoint and processor policy."""
     if include_processor:
-        normalized, checkpoint = _load_model_config_documents(model_path, include_processor=False)
-        checkpoint = _attach_llama4_processor_config(dict(checkpoint), model_path)
+        normalized, checkpoint = _load_resolved_model_documents(
+            model_path, model_revision=model_revision, include_processor=False
+        )
+        checkpoint = _attach_llama4_processor_config(dict(checkpoint), model_path, model_revision=model_revision)
         if "image_processor_config" in checkpoint:
             normalized = {**normalized, "image_processor_config": checkpoint["image_processor_config"]}
         return normalized, checkpoint
-    if os.path.isdir(model_path):
+    if Path(model_path).is_absolute():
         config = _load_local_config(model_path)
         sidecar = _load_local_quant_config(model_path)
+    elif model_revision is not None:
+        from aisim_core.sdk.fpm_profile import _load_pinned_checkpoint_config
+
+        config = _load_pinned_checkpoint_config(model_path, model_revision)
+        if not isinstance(config, dict):
+            raise ValueError("checkpoint config.json must be an object")
+        config = copy.deepcopy(config)
+        sidecar = _download_hf_json(model_path, "hf_quant_config.json", raise_on_404=False, revision=model_revision)
     elif model_path in DefaultHFModels:
         config = _load_pre_downloaded_hf_config(model_path)
         sidecar = _load_pre_downloaded_hf_quant_config(model_path)
@@ -2625,7 +2727,7 @@ def _load_model_config_documents(model_path: str, *, include_processor: bool = T
         config = _download_hf_config(model_path)
         try:
             sidecar = _download_hf_json(model_path, "hf_quant_config.json", raise_on_404=False)
-        except Exception as exc:  # best-effort for optional quant config
+        except Exception as exc:
             logger.debug("Failed to download hf_quant_config.json for %s: %s", model_path, exc)
             sidecar = None
     checkpoint = {**config, "hf_quant_config": sidecar} if sidecar is not None else config
@@ -2633,16 +2735,50 @@ def _load_model_config_documents(model_path: str, *, include_processor: bool = T
     return normalized, checkpoint
 
 
-def _load_model_config_from_model_path(model_path: str, *, include_processor: bool = True) -> dict:
-    """Get normalized model metadata from a local directory, bundled config or Hugging Face."""
-    return _load_model_config_documents(model_path, include_processor=include_processor)[0]
+def _load_resolved_model_config(
+    model_path: str, *, model_revision: str | None = None, include_processor: bool = True
+) -> dict:
+    return _load_resolved_model_documents(
+        model_path, model_revision=model_revision, include_processor=include_processor
+    )[0]
 
 
-_load_model_config_from_model_path.cache_clear = _load_model_config_documents.cache_clear
+_load_model_config_documents.cache_clear = _load_resolved_model_documents.cache_clear
+_load_resolved_model_config.cache_clear = _load_resolved_model_documents.cache_clear
+
+
+def get_model_config_from_model_path(model_path: str, *, model_revision: str | None = None) -> dict:
+    """Resolve moving Hub aliases before consulting immutable metadata caches."""
+    source, model_revision = _resolve_model_checkpoint(model_path, model_revision)
+    parsed = _get_model_config_from_resolved_path(source, model_revision=model_revision)
+    return copy.deepcopy(parsed) if model_revision is not None else parsed
+
+
+# Scoped to one compilation so indirect model lookups share its validated checkpoint.
+_compiling_checkpoint: ContextVar[tuple[str, str, str] | None] = ContextVar("compiling_checkpoint", default=None)
+
+
+def _resolve_model_checkpoint(model_path: str, revision: str | None) -> tuple[str, str | None]:
+    bound = _compiling_checkpoint.get()
+    if bound is not None and bound[0] == model_path:
+        _, source, pinned_revision = bound
+        if revision is not None and revision != pinned_revision:
+            raise ValueError(f"checkpoint revision {revision!r} conflicts with validated revision {pinned_revision!r}")
+        return source, pinned_revision
+    source = _resolved_model_source(model_path)
+    return source, _revision_for_resolved_source(source, revision) if revision is not None else None
+
+
+def _resolved_model_source(model_path: str) -> str:
+    """Separate absolute local identities from Hub IDs before cache lookup."""
+    path = Path(model_path).expanduser()
+    if path.is_dir() or path.is_absolute() or model_path.startswith(("./", "../", "~")):
+        return str(path.absolute())
+    return model_path
 
 
 @cache
-def get_model_config_from_model_path(model_path: str) -> dict:
+def _get_model_config_from_resolved_path(model_path: str, *, model_revision: str | None = None) -> dict:
     """
     Get model configuration from model path and parse it into model configuration parameters.
 
@@ -2653,7 +2789,7 @@ def get_model_config_from_model_path(model_path: str) -> dict:
         dict: Model configuration parameters and raw config under "raw_config".
         Quantization metadata retains its original root or text_config scope.
     """
-    raw_config = _load_model_config_from_model_path(model_path)
+    raw_config = _load_resolved_model_config(model_path, model_revision=model_revision)
     architecture = (raw_config.get("architectures") or [None])[0]
     kimi = architecture in (
         "KimiK25ForConditionalGeneration",
@@ -2661,26 +2797,39 @@ def get_model_config_from_model_path(model_path: str) -> dict:
         "KimiK31ForConditionalGeneration",
     )
     qwen_vl = architecture in ("Qwen3VLForConditionalGeneration", "Qwen3VLMoeForConditionalGeneration")
-    if (kimi or qwen_vl) and model_path not in DefaultHFModels:
+    if (kimi or qwen_vl) and (model_revision is not None or model_path not in DefaultHFModels):
         # Only Kimi and Qwen3-VL consume these processor files. Bundled
         # checkpoints use the pinned processor defaults; local/downloaded
         # checkpoints may override them with the original media_proc_cfg or
         # native HF layout. Qwen's per-clip video budget is not modeled.
-        processor = {}
+        processor = raw_config.get("preprocessor_config", {})
+        if not isinstance(processor, dict):
+            raise ValueError("checkpoint preprocessor_config must be an object")
+        processor = dict(processor)
         files = [("preprocessor_config.json", None)]
         if kimi:
             files.append(("video_preprocessor_config.json", "video_processor"))
         for filename, key in files:
-            if os.path.isdir(model_path):
+            if Path(model_path).is_absolute():
                 path = Path(model_path) / filename
                 data = _load_json_with_infinity(path) if path.is_file() else None
             else:
-                data = _download_hf_json(model_path, filename, raise_on_404=False)
+                data = _download_hf_json(
+                    model_path, filename, raise_on_404=False, **({"revision": model_revision} if model_revision else {})
+                )
             if data is not None:
                 if not isinstance(data, dict):
                     family = "Kimi" if kimi else "Qwen3-VL"
                     raise ValueError(f"{family} {filename} must be an object")
                 if key is None:
+                    if qwen_vl and isinstance(data.get("size"), dict):
+                        # Sidecar bounds supersede inline bounds across the two
+                        # native formats, independently for each endpoint.
+                        for legacy, native in (("min_pixels", "shortest_edge"), ("max_pixels", "longest_edge")):
+                            if native in data["size"]:
+                                processor.pop(legacy, None)
+                        if isinstance(processor.get("size"), dict):
+                            data = {**data, "size": {**processor["size"], **data["size"]}}
                     processor.update(data)
                 else:
                     processor[key] = data
@@ -2701,6 +2850,10 @@ def get_model_config_from_model_path(model_path: str) -> dict:
     )
     parsed["raw_config"] = raw_config
     return parsed
+
+
+_load_model_config_from_model_path.cache_clear = _load_resolved_model_config.cache_clear
+get_model_config_from_model_path.cache_clear = _get_model_config_from_resolved_path.cache_clear
 
 
 class ListFlowDumper(yaml.SafeDumper):

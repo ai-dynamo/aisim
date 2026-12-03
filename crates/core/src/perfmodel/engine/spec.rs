@@ -666,6 +666,7 @@ pub(crate) mod tests {
             num_v_heads: 16,
             head_v_dim: 128,
             draft_tokens: 4,
+            recurrent_state_dtype: Some("bfloat16".into()),
         }
     }
 
@@ -998,7 +999,7 @@ pub(crate) mod tests {
                 f_moe_ep_size: 4,
                 comm_quant_mode: CommQuantMode::Half,
             }),
-            // Appended AFTER AfdCombine (schema 32): Qwen3.8-Flash-Next modules.
+            // Appended AFTER AfdCombine (schema 33): Qwen3.8-Flash-Next modules.
             OpSpec::Qwen38Qsa(crate::operators::qwen38::tests::qsa(false)),
             OpSpec::Qwen38Ple(crate::operators::qwen38::tests::ple("pinned")),
             OpSpec::Qwen38Hc(crate::operators::qwen38::tests::hc("combine_and_normalize")),
@@ -1015,9 +1016,9 @@ pub(crate) mod tests {
                 nextn: 3,
                 fallback_kernels: 26,
             }),
-            // Appended AFTER Qwen38MtpGraph (schema 32): the token-count switch.
+            // Appended AFTER Qwen38MtpGraph (schema 33): the token-count switch.
             OpSpec::TokenSwitch(token_switch()),
-            // Appended AFTER TokenSwitch (schema 32): the MTP decode iteration term.
+            // Appended AFTER TokenSwitch (schema 33): the MTP decode iteration term.
             OpSpec::Qwen38MtpIteration(crate::operators::qwen38::Qwen38MtpIterationOp {
                 name: "iteration_verify_post_sampling".into(),
                 part: "sampling".into(),
@@ -1243,14 +1244,14 @@ pub(crate) mod tests {
             vec![51, 52, 53, 54, 55],
             "Qwen3.8 appended indices moved"
         );
-        // The token-count switch appends after them, in the same schema 32.
+        // The token-count switch appends after them, in the same schema 33.
         assert_eq!(
             index_of(&all_op_variants()[56]),
             56,
             "TokenSwitch index moved"
         );
         assert!(matches!(all_op_variants()[56], OpSpec::TokenSwitch(_)));
-        // The MTP decode-iteration term appends after it, in the same schema 32.
+        // The MTP decode-iteration term appends after it, in the same schema 33.
         assert_eq!(
             index_of(&all_op_variants()[57]),
             57,
@@ -1396,7 +1397,7 @@ pub(crate) mod tests {
 
     #[test]
     fn linear_attention_lanes_round_trip_in_engine_config_and_gdn_op() {
-        // Schema 32 carries the engine-wide SGLang lane selectors on
+        // Schema 33 carries the engine-wide SGLang lane selectors on
         // EngineConfig and each GDN op's lane positionally; both wire forms
         // must keep explicit lanes and the unset default distinct.
         let mut config = sample_engine_config();
@@ -1422,7 +1423,7 @@ pub(crate) mod tests {
             vec![OpSpec::Gdn(context)],
             vec![OpSpec::Gdn(decode), OpSpec::Gdn(verify)],
         );
-        assert_eq!(spec.schema_version, 32);
+        assert_eq!(spec.schema_version, 33);
         let decoded = EngineSpec::from_bincode(&spec.to_bincode().unwrap()).unwrap();
         assert_eq!(decoded, spec);
         let json: EngineSpec =
@@ -1463,7 +1464,7 @@ pub(crate) mod tests {
 
     #[test]
     fn prefill_graph_backend_round_trips_in_engine_config_and_host_floor() {
-        // Schema 32 carries the engine-wide SGLang prefill graph backend on
+        // Schema 33 carries the engine-wide SGLang prefill graph backend on
         // EngineConfig and the host floor's copy positionally; both wire forms
         // keep each value and the unknown (`None`) distinct.
         use crate::PrefillCudaGraphBackend;
@@ -1742,7 +1743,7 @@ pub(crate) mod tests {
     fn from_bincode_rejects_v13_gdn_producer_at_the_version_gate() {
         let mut legacy_gdn = gdn();
         legacy_gdn.mamba_ssm_dtype.clear();
-        // The schema-32 lane and verify fields are later tail fields; their
+        // The schema-33 lane and verify fields are later tail fields; their
         // defaults keep the payload ending in zero bytes.
         legacy_gdn.linear_attention_backend = None;
         legacy_gdn.draft_tokens = 0;
@@ -1777,6 +1778,47 @@ pub(crate) mod tests {
                 panic!("expected UnsupportedSchemaVersion for a v13 GDN payload, got {other:?}")
             }
         }
+    }
+
+    #[test]
+    fn kda_recurrent_dtype_survives_json_and_bincode_roundtrips() {
+        for dtype in [None, Some("bfloat16"), Some("float32")] {
+            let mut op = kda();
+            op.recurrent_state_dtype = dtype.map(str::to_owned);
+            let spec = EngineSpec::new(sample_engine_config(), vec![], vec![OpSpec::Kda(op)]);
+            let json = serde_json::to_string(&spec).unwrap();
+            let restored: EngineSpec = serde_json::from_str(&json).unwrap();
+            assert_eq!(restored, spec);
+            assert_eq!(
+                EngineSpec::from_bincode(&restored.to_bincode().unwrap()).unwrap(),
+                spec
+            );
+        }
+        let mut legacy = serde_json::to_value(kda()).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("recurrent_state_dtype");
+        let restored: KdaOp = serde_json::from_value(legacy).unwrap();
+        assert_eq!(restored.recurrent_state_dtype, None);
+    }
+
+    #[test]
+    fn from_bincode_rejects_v31_kda_producer_at_the_version_gate() {
+        // Schema 31 predates the recurrent dtype. The gate must reject it
+        // before attempting positional op decoding, even for a truncated op.
+        let spec = EngineSpec::new(sample_engine_config(), vec![], vec![OpSpec::Kda(kda())]);
+        let mut bytes = spec.to_bincode().unwrap();
+        bytes[..4].copy_from_slice(&31u32.to_le_bytes());
+        bytes.truncate(bytes.len() - 8);
+        assert!(matches!(
+            EngineSpec::from_bincode(&bytes),
+            Err(AicError::UnsupportedSchemaVersion {
+                kind: "EngineSpec",
+                got: 31,
+                expected: ENGINE_SPEC_SCHEMA_VERSION,
+            })
+        ));
     }
 
     /// A correct version but an undecodable op payload is NOT a version skew: it

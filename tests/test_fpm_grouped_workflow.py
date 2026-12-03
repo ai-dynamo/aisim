@@ -1732,6 +1732,7 @@ def test_native_grouped_pd_binds_timing_model_and_version_to_the_handoff(grouped
                 other.mkdir()
                 (other / "config.json").write_bytes((original / "config.json").read_bytes())
                 timing["model"] = measured["model"] = str(other)
+                timing["fpm_checkpoint_source"] = str(other)
                 systems = root.with_name("decode-systems")
                 systems.mkdir()
                 (systems / "h200_sxm.yaml").write_bytes((root / "h200_sxm.yaml").read_bytes())

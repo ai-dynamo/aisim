@@ -137,7 +137,10 @@ pub const ENGINE_CONFIG_SCHEMA_VERSION: u32 = 1;
 // - 31 (Kimi K3.1 DSA): DsaModuleOp carries an optional explicit sparse
 //   attention backend/cache layout at its tail. JSON defaults preserve legacy
 //   operators; positional bincode payloads from v30 must be rejected.
-// - 32 (Qwen3.8-Flash-Next): append the Qwen38Qsa, Qwen38Ple and Qwen38Hc
+// - 32 (KDA FPM state precision): KdaOp carries the observed recurrent dtype.
+//   Legacy JSON leaves FPM state precision unrecorded; v31 bincode is rejected.
+// - 33 (Qwen3.8-Flash-Next; claimed 32 on its branch while main's KDA
+//   state precision took 32, renumbered at merge): append the Qwen38Qsa, Qwen38Ple and Qwen38Hc
 //   module variants, the Qwen38PrefillHost eager-prefill host floor, the
 //   Qwen38MtpGraph MTP and target-verify graph term (variant 55) and the
 //   TokenSwitch token-count branch (variant 56). The
@@ -157,7 +160,7 @@ pub const ENGINE_CONFIG_SCHEMA_VERSION: u32 = 1;
 //   appends the Qwen38MtpIteration MTP decode-iteration term (variant 57),
 //   after TokenSwitch, and gives `Qwen38QsaOp` a tail-appended `draft_nextn`
 //   (positional; the serde default covers JSON only).
-pub const ENGINE_SPEC_SCHEMA_VERSION: u32 = 32;
+pub const ENGINE_SPEC_SCHEMA_VERSION: u32 = 33;
 
 /// Static engine identity and setup information carried by an
 /// [`crate::perfmodel::engine::spec::EngineSpec`].

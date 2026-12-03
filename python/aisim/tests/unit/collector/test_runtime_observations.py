@@ -27,6 +27,58 @@ from .test_runtime_instrumentation import _manifest
 pytestmark = pytest.mark.unit
 
 
+@pytest.mark.parametrize(
+    "version,layout",
+    [("0.27.0", "attention"), ("0.28.0", "attention"), ("0.32.0", "attention"), ("0.33.0", "mamba_hybrid")],
+)
+def test_import_keeps_serialized_instrumentation_provenance_compatible(tmp_path, version, layout):
+    if version == "0.32.0":
+        path, launches = _strided_fixture(tmp_path)
+    else:
+        path, launches = observation_fixture(tmp_path, version=version, layout=layout)
+    result = validate_observations(path, launches)["tp2"]
+    assert result["status"] == "complete", result
+    instrumentation = result["provenance"]["instrumentation"]
+    assert set(instrumentation) == {"manifest", "files", "import_binding"}
+    assert json.loads(result["resources"]["runtime_memory"]["provenance"])["instrumentation"] == instrumentation
+    manifest = path.parent / instrumentation["manifest"]
+    assert result["instrumentation_manifest_sha256"] == hashlib.sha256(manifest.read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize("layout", ["attention", "mamba_hybrid"])
+def test_preexisting_finalized_provenance_remains_verifiable(tmp_path, capsys, monkeypatch, layout):
+    from aisim.support.finalization import finalize
+    from aisim.support.plan import check_plan
+    from aisim.support.runtime import verify_runtime_profile
+    from aisim.support.schema import SupportRequest
+    from aisim_core.sdk import perf_database
+
+    from ..test_onboard_runtime import _completed_runtime_collection
+
+    # Finalization needs hardware capacity, not operation measurements. Use the
+    # packaged hardware specs with the fixture's synthetic FPM table explicitly.
+    specs = Path(perf_database.__file__).resolve().parents[1] / "systems"
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(specs))
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(specs)])
+    current = runtime_observations._configuration
+
+    def historical_import(*args, **kwargs):
+        result = current(*args, **kwargs)
+        # Previously finalized campaigns serialized this exact instrumentation
+        # shape, including hybrid vLLM 0.33.0 campaigns. Keep their old bytes.
+        result["provenance"]["instrumentation"].pop("manifest_sha256", None)
+        return result
+
+    target = tmp_path / "finalized"
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime_observations, "_configuration", historical_import)
+        _, request, _, root = _completed_runtime_collection(tmp_path, capsys, layout=layout)
+        finalize(request, root, target)
+    resolved = SupportRequest.from_yaml(target / "request.yaml")
+    assert verify_runtime_profile(resolved) is None
+    check_plan(resolved, target)
+
+
 def test_nixl_transfer_source_digest_matches_rust_width_validator():
     rust_path = Path(__file__).resolve().parents[5] / "crates/core/src/perfmodel/fpm/nixl/transfer_widths.rs"
     digest_literal = re.search(r'^const SOURCE_DIGEST: &str = "([0-9a-f]{64})";$', rust_path.read_text(), re.MULTILINE)
@@ -71,6 +123,46 @@ def test_cpu_sidecars_are_archived_without_changing_memory_import(tmp_path):
         == baseline["resources"]["runtime_memory"]["kv_cache_bytes"]
     )
     assert reference in result["provenance"]["runtime_artifacts"]
+
+
+@pytest.mark.parametrize(
+    "policy, native",
+    [("flashmla", "FLASHMLA_SPARSE"), ("trtllm_mla", "FLASHINFER_MLA_SPARSE")],
+)
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_k31_native_attention_names_match_explicit_policy(policy, native, hybrid):
+    from collector.fpm_forward.runtime_observations import _validate_attention_backend
+
+    # Raw get_name() output from initialized native groups, not public aliases.
+    # This isolates identity validation and does not qualify hybrid cache memory.
+    names = ["KIMI_K3_KDA", "DEEPSEEK_V32_INDEXER", native] if hybrid else native
+    config = {
+        "model_config": {"architectures": ["KimiK31ForConditionalGeneration"], "dtype": "torch.bfloat16"},
+        "attention_config": {"backend": native, "indexer_kv_dtype": "fp8"},
+    }
+    launch = {"precision": {"attention_backend": policy}}
+    worker = {"kind": "worker", "attention_backend": names, "hardware": {"sm": 103}}
+    scheduler = {"kind": "scheduler", "hardware": {"sm": 103}}
+    _validate_attention_backend(worker, launch, config)
+    _validate_attention_backend(scheduler, launch, config)
+    # The real scheduler producer does not own a GPU or emit hardware.
+    _validate_attention_backend({"kind": "scheduler"}, launch, config)
+    for sm in (None, True, 80):
+        with pytest.raises(ValueError, match="observed GPU SM"):
+            _validate_attention_backend({**worker, "hardware": {"sm": sm}}, launch, config)
+    for invalid in (None, policy, ["KIMI_K3_KDA"], [native, "FLASH_ATTN"], [native, native], [native, {}]):
+        with pytest.raises(ValueError, match="native K3.1 attention backend"):
+            _validate_attention_backend({**worker, "attention_backend": invalid}, launch, config)
+    for key, value in (("backend", "FLASH_ATTN"), ("indexer_kv_dtype", "mxfp4")):
+        bad = copy.deepcopy(config)
+        bad["attention_config"][key] = value
+        with pytest.raises(ValueError, match="native K3.1 attention configuration"):
+            _validate_attention_backend(scheduler, launch, bad)
+        with pytest.raises(ValueError, match="native K3.1 attention configuration"):
+            _validate_attention_backend({"kind": "scheduler"}, launch, bad)
+    config["model_config"]["architectures"] = ["KimiK3ForConditionalGeneration"]
+    with pytest.raises(ValueError, match="selected attention backend evidence"):
+        _validate_attention_backend(worker, launch, config)
 
 
 def _write(path, payload):
@@ -761,7 +853,7 @@ def observation_fixture(
         }
         ref = _write(root / phase / "launch.json", context)
         ref["path"] = str(Path(ref["path"]).relative_to(root))
-        result = {"launch_manifest": ref, "artifacts": []}
+        result = {"status": "completed", "launch_manifest": ref, "artifacts": []}
         attempt["phases"][phase] = result
         v033 = (
             None
@@ -959,6 +1051,12 @@ def _replace_launch(index_path, launches):
         path = index_path.parent / phase["launch_manifest"]["path"]
         context = json.loads(path.read_text())
         context["launch"] = launch
+        model = Path(launch["model_config"]["path"])
+        (path.parent / "model-config.json").write_bytes(model.read_bytes())
+        for name in launch["model_config"].get("source_files", {}):
+            source = model.parent / name
+            if source.is_file():
+                (path.parent / name).write_bytes(source.read_bytes())
         path.write_text(json.dumps(context))
         phase["launch_manifest"]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
     index_path.write_text(json.dumps(index))
@@ -1630,6 +1728,21 @@ def test_invented_observer_verdict_does_not_authorize_invalid_physical_evidence(
     result = validate_observations(path, launch)["tp2"]
     assert result["status"] == "incomplete"
     assert "overlap" in " ".join(result["diagnostics"])
+
+
+@pytest.mark.parametrize("status", ["failed", "cleanup_failed", "interrupted", "running", None])
+def test_bulk_import_retains_terminal_phase_status_without_blocking_staged_validation(tmp_path, status):
+    from collector.fpm_forward.runtime_observations import validate_observation_phase
+
+    path, launches = observation_fixture(tmp_path)
+    index = json.loads(path.read_text())
+    index["configurations"]["tp2"]["attempts"][0]["phases"]["decode"]["status"] = status
+    path.write_text(json.dumps(index))
+    result = validate_observations(path, launches)["tp2"]
+    assert result["status"] == "incomplete"
+    assert any(f"decode runtime probe phase status is {status!r}" in item for item in result["diagnostics"])
+    staged = validate_observation_phase(path, "tp2", launches["tp2"], phase="decode", attempt_id="attempt-001")
+    assert staged["status"] == "complete"
 
 
 # vLLM 0.32.0 kv_cache_layout.py:KVCacheLayout permutations of logical [L, B, H, N, C].
@@ -6356,7 +6469,7 @@ def test_import_accepts_the_live_glm53flash_record_of_vllm_0330(tmp_path):
     assert result["provenance"]["launch"]["precision"]["fmha_quant_mode"] == "fp8"
     assert result["provenance"]["launch"]["precision"]["kvcache_quant_mode"] == "fp8"
     references = json.loads(path.read_text())["configurations"][label]["attempts"][0]["phases"]["prefill"]["artifacts"]
-    assert runtime_observations._staged_checkpoint_fmha(path.parent, references, launch, "fp8") == "fp8"
+    assert runtime_observations._staged_checkpoint(path.parent, references, launch, "fp8")[1] == "fp8"
 
 
 def test_live_glm_record_passes_every_evidence_check(tmp_path, monkeypatch):
@@ -7181,11 +7294,17 @@ def _stock_probe_record(observer, kind):
         if observer == "minimax" and module == "fpm_memory_observer":
             # The MiniMax M2.7 GB300 capture used c4eb77f47, with the same cache_groups as the GLM archive.
             digest = "da24fb239330f93926e6066da0b8405c8c1e530071171bdf2e3278799b457dfa"
+        if observer == "grouped_pd":
+            # The v0.33 writer and normalizer shipped together in 2bf1e6af1.
+            digest = {
+                "instrumentation.observer": "1f4528a39d1797a18d46da3cf1be655ce4a98a9fa0afd92a23a27f9a114db116",
+                "fpm_memory_observer": "5ebe41da804861bb90ff4a27169c2b2e45f23098e26c188270ef0f5e99aba17b",
+            }.get(module, digest)
         binding["files"][relative] = binding["imports"][module]["sha256"] = digest
     return record
 
 
-@pytest.mark.parametrize("observer", ["archived", "packaged"])
+@pytest.mark.parametrize("observer", ["archived", "grouped_pd", "packaged"])
 def test_verified_stock_writers_keep_the_whole_allocation_plan(observer):
     from aisim import _runtime
 
@@ -7419,7 +7538,7 @@ def test_bare_stock_records_match_scheduler_plans_within_each_capture():
     assert json.loads(_runtime.nixl_worker_observations(json.dumps(first + second))) == projected * 2
 
 
-@pytest.mark.parametrize("observer", ["archived", "minimax", "packaged"])
+@pytest.mark.parametrize("observer", ["archived", "minimax", "grouped_pd", "packaged"])
 @pytest.mark.parametrize("kind", ["worker", "scheduler"])
 def test_verified_stock_writers_bind_the_raw_block_count_and_group_specs(observer, kind):
     from aisim import _runtime
