@@ -39,6 +39,36 @@ pub(super) struct AdmitResult {
     pub(super) batch_is_full: bool,
 }
 
+/// Request slots a fresh-KV pass may still fill (`get_num_allocatable_reqs`):
+/// the running-request limit minus the running batch and the slots that
+/// `occupied_request_slots` holds. `None` when the stage admits no new request.
+pub(super) fn free_request_slots(
+    config: &SglangConfig,
+    running: usize,
+    occupied_request_slots: Option<usize>,
+) -> Option<usize> {
+    occupied_request_slots.map(|occupied| {
+        config
+            .max_running_requests
+            .saturating_sub(running + occupied)
+    })
+}
+
+/// Whether `--min-free-slots-delay` holds a pass's new admissions
+/// (`MinFreeSlotsDelayer`, `scheduler.py:4103-4113`): requests run, no chunk is
+/// in flight, and fewer than the minimum request slots are free.
+pub(super) fn min_free_slots_hold(
+    config: &SglangConfig,
+    running_batch_size: usize,
+    free_slots: usize,
+    chunk_in_flight: bool,
+) -> bool {
+    !chunk_in_flight
+        && config.min_free_slots.is_some_and(|min_free_slots| {
+            min_free_slots_delays(min_free_slots, running_batch_size, free_slots)
+        })
+}
+
 /// SGLang v0.5.22 `PrefillBudget` and `PrefillAdder` for a single full-KV pool.
 /// AISim allocates each selected request immediately. Add those new pages back
 /// when querying capacity so the offsets charge them exactly once; prefix locks
@@ -92,18 +122,18 @@ pub(super) fn get_new_batch_prefill(
     // `add_chunked_req`).
     let mut unfinished_chunk = false;
 
-    let available_running_slots = occupied_request_slots.map(|occupied| {
-        config
-            .max_running_requests
-            .saturating_sub(running.len() + occupied)
-    });
+    let available_running_slots = free_request_slots(config, running.len(), occupied_request_slots);
     let running_batch_size = running.len() + finishing_in_batch;
-    // `MinFreeSlotsDelayer`: with requests running and no chunk in flight, wait
-    // until enough request slots are free to admit several requests together.
-    if let (Some(min_free_slots), Some(slots)) = (config.min_free_slots, available_running_slots)
-        && !waiting.has_continuation()
-        && min_free_slots_delays(min_free_slots, running_batch_size, slots)
-    {
+    // With requests running and no chunk in flight, wait until enough request
+    // slots are free to admit several requests together.
+    if available_running_slots.is_some_and(|slots| {
+        min_free_slots_hold(
+            config,
+            running_batch_size,
+            slots,
+            waiting.has_continuation(),
+        )
+    }) {
         return AdmitResult::default();
     }
     // The delayer's queue length excludes the continuing chunk, which SGLang
