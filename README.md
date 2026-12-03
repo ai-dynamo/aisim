@@ -358,8 +358,7 @@ These AIC workflows have no `aisim` command:
 | Support queries (`support`) | Not supported. |
 | Named experiment files (`exp`) | No equivalent. Run each experiment as its own `aisim predict` or `aisim recommend`. |
 
-The unsupported workflows get no replacement. They go away with the
-`aiconfigurator` command.
+The unsupported workflows have no replacement.
 
 ## AIConfigurator repository transition
 
@@ -369,11 +368,10 @@ artifacts and then be archived. AISim is the canonical home for ongoing
 development, releases, issues, and pull requests; open all new issues and pull
 requests in this repository.
 
-The `aiconfigurator` compatibility command remains available from the
-`aisim` wheel through 0.13.0. It is targeted for removal in AISim 0.14.0,
-after every remaining AIC workflow has a verified replacement in the unified
-`aisim` CLI. Until then, use the compatibility command for the workflows
-identified in the migration guide.
+AISim 0.15.0 is the last release that ships the `aiconfigurator` command. After
+it, the `aisim` wheel installs no `aiconfigurator` command; the
+[AIC migration guide](docs/aic-backward-compatibility/migration.md) maps each
+AIC workflow to its replacement and lists the workflows that have none.
 
 ## Experimental status and validation boundary
 
@@ -473,7 +471,7 @@ This repository produces exactly two release artifacts:
 2. `aisim-core` Rust crate — the native estimator and simulation core for
    Rust consumers.
 
-It does **not** publish an `aiconfigurator` or `aiconfigurator-core` wheel, a Python core distribution, or an `aiconfigurator-core` crate. The `aisim` wheel owns the canonical `aisim` application and `aisim_core` estimator packages, including `aisim._runtime`. The legacy `aiconfigurator` executable remains available; see [Python source migration](docs/aic-backward-compatibility/migration.md#python-imports-and-resources) for removed imports.
+It does **not** publish an `aiconfigurator` or `aiconfigurator-core` wheel, a Python core distribution, or an `aiconfigurator-core` crate. The `aisim` wheel owns the canonical `aisim` application and `aisim_core` estimator packages, including `aisim._runtime`. The wheel installs no `aiconfigurator` executable; see [Python source migration](docs/aic-backward-compatibility/migration.md#python-imports-and-resources) for removed imports.
 
 `aisim` is the canonical command. The `aisimulate` executable and Python imports remain compatibility aliases for `aisim` and `aisim_core`; both names share the same entrypoint, module objects, classes, caches, and resources. The former checkout path `python/aisimulate` is a symlink to `python/aisim`. Rust consumers use `aisim-core` and `aisim_core`; existing Rust source can retain `use aisimulate_core` by naming its Cargo dependency `aisimulate-core = { package = "aisim-core", version = "..." }`.
 
