@@ -338,8 +338,12 @@ class Gemma4MixConfig:
     # bidirectional inside sliding-attention layers. Global layers stay causal.
     use_bidirectional_vision_attention: bool = False
     # Present on multimodal Gemma 4 checkpoints; None preserves the existing
-    # text-only/dense Gemma 4 path.
+    # text-only/dense Gemma 4 path. Kept ahead of ``num_kv_shared_layers`` so the
+    # prior nine-positional constructor shape still binds vision_config.
     vision_config: Gemma4VisionEncoderConfig | None = None
+    # Trailing layers that reuse an earlier layer's KV (HF ``num_kv_shared_layers``).
+    # Cache-owner counts exclude them; compute still walks every ``layer_types`` entry.
+    num_kv_shared_layers: int = 0
 
 
 @dataclass(frozen=True)

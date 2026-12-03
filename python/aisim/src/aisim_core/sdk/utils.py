@@ -1922,6 +1922,10 @@ def _parse_hf_config_json(config: dict, *, include_vision: bool = True) -> dict:
                 supported_soft_token_budgets=supported_soft_token_budgets,
                 standardize=bool(vision_cfg.get("standardize", False)),
             )
+        raw_shared = config.get("num_kv_shared_layers", 0)
+        if raw_shared is None:
+            raw_shared = 0
+        num_kv_shared_layers = layout_integer(raw_shared, "num_kv_shared_layers", minimum=0, maximum=layers)
         extra_params = common.Gemma4MixConfig(
             layer_types=(*layer_types_raw[:-1], "full_attention"),
             swa_num_kv_heads=swa_num_kv,
@@ -1932,6 +1936,7 @@ def _parse_hf_config_json(config: dict, *, include_vision: bool = True) -> dict:
             attention_k_eq_v=bool(config.get("attention_k_eq_v", False)),
             use_bidirectional_vision_attention=config.get("use_bidirectional_attention") == "vision",
             vision_config=gemma4_vision_config,
+            num_kv_shared_layers=num_kv_shared_layers,
         )
         logger.info(
             f"Gemma 4 config: "

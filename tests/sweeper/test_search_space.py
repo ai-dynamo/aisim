@@ -237,7 +237,9 @@ def test_runner_incompatible_backend_is_removed_before_perf_lookup(monkeypatch):
         max_seq_len=None,
         role_runtime=None,
         role_max_seq_len=None,
+        role_kv_block_size=None,
         systems_paths=None,
+        **kwargs,
     ):
         calls.append((deployment_mode, backend))
         return [_DISAGG_DP1_CFG]
@@ -275,7 +277,9 @@ def test_heterogeneous_disagg_enumerates_each_role_on_its_effective_hardware(mon
         max_seq_len=None,
         role_runtime=None,
         role_max_seq_len=None,
+        role_kv_block_size=None,
         systems_paths=None,
+        **kwargs,
     ):
         calls.append((hardware, deployment_mode, backend_version, role_runtime, role_max_seq_len, worker_type))
         return [_AGG_CFG if hardware == "h200_sxm" else _DP8_CFG]
@@ -1114,3 +1118,35 @@ def test_explicit_pin_rejects_invalid_dimensions(field, value, role):
     pin = shape if mode == "agg" else {"prefill": {"tp": 1}, "decode": {"tp": 1}, role: shape}
     with pytest.raises(ValueError, match=f"{field} must be a positive integer"):
         _config(deployment_mode=[mode], parallel_configs=[pin])
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        ({"agg_block_size": 32}, {"agg": 32}),
+        ({"agg_block_size": [64, 32]}, {"agg": 32}),
+        (
+            {"deployment_mode": ["disagg"], "prefill_block_size": [128, 64], "decode_block_size": 16},
+            {"prefill": 64, "decode": 16},
+        ),
+    ],
+)
+def test_legal_parallel_configs_forwards_configured_role_block_sizes(monkeypatch, overrides, expected):
+    """Configured role block sizes (min of lists) reach parallel_configs_for."""
+    seen = {}
+
+    def fake_parallel_configs(*args, role_kv_block_size=None, **kwargs):
+        seen["role_kv_block_size"] = role_kv_block_size
+        return [_AGG_CFG] if expected.keys() == {"agg"} else [_DISAGG_DP1_CFG]
+
+    monkeypatch.setattr(search_space_module, "parallel_configs_for", fake_parallel_configs)
+    space = _config(backend=["vllm"], gpu_budget=8, **overrides).search_space
+    mode = "disagg" if "prefill" in expected else "agg"
+    search_space_module._legal_parallel_configs(
+        space,
+        deployment_mode=mode,
+        backend="vllm",
+        max_seq_len=1024,
+        candidate_configs=None,
+    )
+    assert seen["role_kv_block_size"] == expected

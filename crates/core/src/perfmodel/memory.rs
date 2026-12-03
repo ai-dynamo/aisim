@@ -51,6 +51,11 @@ pub struct KvCacheEstimateRequest {
     /// by `mem_fraction_static`.
     #[serde(default)]
     pub cuda_graph_reserved_bytes: u64,
+    /// Optional prompt-plus-output bound forwarded as Python `context_length`
+    /// (native `ModelConfig.max_model_len`). Required for vLLM SlidingWindowSpec
+    /// KV capacity; when unset the Python path keeps the idealized SWA inverse.
+    #[serde(default)]
+    pub context_length: Option<u32>,
     /// `None` = raw estimate only; `Some(0.05)` = 5% safety margin.
     pub tolerance_fraction: Option<f64>,
     pub options: KvCacheEstimateOptions,
@@ -332,7 +337,12 @@ fn estimate_kwargs<'py>(
         kwargs.set_item("dcp_size", dcp_size)?;
     }
     if let Some(block_size) = engine.kv_block_size {
+        // Both names: scheduler conversion and native SlidingWindowSpec reservation.
         kwargs.set_item("scheduler_block_size", block_size)?;
+        kwargs.set_item("kv_block_size", block_size)?;
+    }
+    if let Some(context_length) = req.context_length {
+        kwargs.set_item("context_length", context_length)?;
     }
     kwargs.set_item("moe_kernel_source", engine.moe_kernel_source.as_deref())?;
     // EngineConfig's extensible identity carries backend choices that are not
@@ -600,6 +610,7 @@ mod tests {
             kv_cache_memory_fraction: KvCacheMemoryFraction::OfTotal(0.8),
             gpu_memory_capacity_bytes_override: None,
             cuda_graph_reserved_bytes: 14_559_947_612,
+            context_length: None,
             tolerance_fraction: None,
             options: KvCacheEstimateOptions {
                 allow_naive_fallback: false,
@@ -733,6 +744,8 @@ mod tests {
             let kwargs = estimate_kwargs(py, &req)?;
             assert!(!kwargs.contains("dcp_size")?);
             assert!(!kwargs.contains("scheduler_block_size")?);
+            assert!(!kwargs.contains("kv_block_size")?);
+            assert!(!kwargs.contains("context_length")?);
             Ok(())
         })
         .expect("absent scalar cache options must stay absent");
@@ -813,6 +826,7 @@ mod tests {
             req.engine.parallel.tp_size = 4;
             req.engine.parallel.dcp_size = Some(2);
             req.engine.kv_block_size = Some(64);
+            req.context_length = Some(4096);
             let explicit = estimate_kwargs(py, &req)?;
             assert_eq!(explicit.get_item("dcp_size")?.unwrap().extract::<u32>()?, 2);
             assert_eq!(
@@ -821,6 +835,20 @@ mod tests {
                     .unwrap()
                     .extract::<u32>()?,
                 64
+            );
+            assert_eq!(
+                explicit
+                    .get_item("kv_block_size")?
+                    .unwrap()
+                    .extract::<u32>()?,
+                64
+            );
+            assert_eq!(
+                explicit
+                    .get_item("context_length")?
+                    .unwrap()
+                    .extract::<u32>()?,
+                4096
             );
 
             let breakdown = PyDict::new(py);

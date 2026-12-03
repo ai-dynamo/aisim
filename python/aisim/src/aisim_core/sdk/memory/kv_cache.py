@@ -1255,6 +1255,14 @@ def _validate_cuda_graph_reservation(cuda_graph_reserved_bytes: int) -> None:
         )
 
 
+def _validate_max_model_len(value: int | None, *, param_name: str = "max_model_len") -> None:
+    """Validate an optional positive-integer context bound (``max_model_len`` / ``context_length``)."""
+    if value is None:
+        return
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{param_name} must be a positive integer, got {value!r}")
+
+
 # --------------------------------------------------------------------------- #
 # Shared scalar budget math.
 #
@@ -1398,6 +1406,8 @@ class KVCacheEstimator:
         wideep_num_slots: int | None = None,
         nextn: int = 0,
         systems_path: str | None = None,
+        max_model_len: int | None = None,
+        kv_block_size: int | None = None,
         colocated_encoder: bool = False,
         reserved_bytes: int = 0,
         encoder_parallel: str | None = None,
@@ -1470,6 +1480,18 @@ class KVCacheEstimator:
         # Memory is cost-side only; accepted-token progress never enters
         # capacity math.
         apply_nextn(model_config, nextn)
+        _validate_max_model_len(max_model_len)
+        if max_model_len is not None:
+            model_config.max_model_len = max_model_len
+        # Expose per-iteration token budget (max_num_tokens is the caller's
+        # max_num_batched_tokens) so the vLLM SWA block reservation can cap
+        # (window - 1 + batched_tokens) at max_model_len.
+        max_num_batched_tokens = int(max_num_tokens)
+        if max_num_batched_tokens > 0:
+            model_config.max_num_batched_tokens = max_num_batched_tokens
+        if kv_block_size is not None:
+            _validate_max_model_len(kv_block_size, param_name="kv_block_size")
+            model_config.kv_block_size = kv_block_size
         # Capacity needs model/system metadata, including when external FPM
         # timing has no backend data directory.
         database = perf_database.get_database(
@@ -3850,6 +3872,7 @@ def estimate_kv_cache(
     context_length: int | None = None,
     request_occupancy_tokens: int | None = None,
     scheduler_block_size: int | None = None,
+    kv_block_size: int | None = None,
     colocated_encoder: bool = False,
     reserved_bytes: int = 0,
     encoder_parallel: str | None = None,
@@ -3892,6 +3915,11 @@ def estimate_kv_cache(
             a block size it returns a lower bound valid for an independently allocated block of
             any size. SGLang hybrid capacity requires the sizes of both cache pools. Recurrent
             state and the indexer in a nested sparse MLA decoder require runtime allocation information.
+            When ``kv_block_size`` is omitted, this value is also used as the native
+            ``ModelConfig.kv_block_size`` so vLLM SlidingWindowSpec reservation and
+            ``estimate_num_gpu_blocks`` agree on the same block size.
+        kv_block_size: optional tokens per KV block for the native model path (vLLM
+            SlidingWindowSpec reservation). When unset, ``scheduler_block_size`` is used.
         tolerance_fraction: optional safety margin in ``[0, 1)``; when set,
             ``tolerance_adjusted`` is populated with ``floor(raw * (1 - t))``
             bytes and the recomputed token count. ``None`` -> raw estimate only.
@@ -3940,6 +3968,7 @@ def estimate_kv_cache(
     _validate_tolerance(tolerance_fraction)
     _validate_naive_reservation(naive_kv_reservation)
     _validate_cuda_graph_reservation(cuda_graph_reserved_bytes)
+    _validate_max_model_len(context_length, param_name="context_length")
     _validate_encoder_parallel(encoder_parallel)
     _validate_reserved_bytes(reserved_bytes)
     # Before the model build and the naive fallback, which would swallow the error.
@@ -3948,6 +3977,12 @@ def estimate_kv_cache(
     dcp_size = validate_parallel_size("dcp_size", 1 if dcp_size is None else dcp_size)
     if scheduler_block_size is not None:
         validate_parallel_size("scheduler_block_size", scheduler_block_size)
+    # Native SWA reservation and GPU-block conversion must see one block size:
+    # prefer an explicit kv_block_size, otherwise reuse scheduler_block_size.
+    if kv_block_size is None and scheduler_block_size is not None:
+        kv_block_size = int(scheduler_block_size)
+    # Reject before from_request so allow_naive_fallback cannot hide bad values.
+    _validate_max_model_len(kv_block_size, param_name="kv_block_size")
     fraction = float(memory_fraction_value)
     is_of_free = memory_fraction_kind == "of_free"
 
@@ -4129,6 +4164,8 @@ def estimate_kv_cache(
             wideep_num_slots=wideep_num_slots,
             nextn=int(nextn),
             systems_path=systems_path,
+            max_model_len=context_length,
+            kv_block_size=kv_block_size,
             colocated_encoder=colocated_encoder,
             reserved_bytes=reserved_bytes,
             encoder_parallel=encoder_parallel,
@@ -4355,13 +4392,23 @@ def estimate_kv_cache(
         )
     else:
         # Native model built: budget-math failures (no KV budget, zero per-token)
-        # propagate; they do NOT trigger the naive fallback.
-        estimate = native.estimate(
-            is_of_free=is_of_free,
-            fraction=fraction,
-            gpu_memory_capacity_bytes_override=gpu_memory_capacity_bytes_override,
-            cuda_graph_reserved_bytes=cuda_graph_reserved_bytes,
-        )
+        # propagate; they do NOT trigger the naive fallback. Capability rejections
+        # raised while inverting the byte budget (e.g. vLLM SlidingWindowSpec with
+        # dcp_size>1) must stay visible — same conversion as a from_request miss.
+        try:
+            estimate = native.estimate(
+                is_of_free=is_of_free,
+                fraction=fraction,
+                gpu_memory_capacity_bytes_override=gpu_memory_capacity_bytes_override,
+                cuda_graph_reserved_bytes=cuda_graph_reserved_bytes,
+            )
+        except NotImplementedError as exc:
+            if int(cp_size) > 1 or int(dcp_size) > 1:
+                raise ValueError(
+                    f"context parallelism is not supported for KV-cache estimation of this model/backend "
+                    f"(model={model_path}, backend={backend}, cp_size={cp_size}, dcp_size={dcp_size}): {exc}"
+                ) from exc
+            raise
 
     # Apply the tolerance margin (no-op when `tolerance_fraction` is None),
     # identically for the native and naive estimates. _apply_tolerance reads the
@@ -4484,6 +4531,7 @@ def estimate_num_gpu_blocks(
         fpm_profile=fpm_profile,
         worker_type=worker_type,
         context_length=context_length,
+        kv_block_size=int(scheduler_block_size),
         colocated_encoder=colocated_encoder,
         reserved_bytes=reserved_bytes,
         encoder_parallel=encoder_parallel,

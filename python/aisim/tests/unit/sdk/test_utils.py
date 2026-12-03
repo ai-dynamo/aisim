@@ -919,6 +919,16 @@ class TestParseHFConfig:
         assert cfg.sliding_window_size == 1024
         assert cfg.attention_k_eq_v is True
         assert cfg.vision_config is None
+        assert cfg.num_kv_shared_layers == 0
+
+    @pytest.mark.parametrize("bad", [-1, 31, True, False, 1.5, "2"])
+    def test_num_kv_shared_layers_rejects_malformed_values(self, bad):
+        """HF parse rejects bool/float/string and out-of-range shared-layer counts."""
+        layer_types = (["sliding_attention"] * 5 + ["full_attention"]) * 5
+        hf_config = self._gemma4_text_config(layer_types)
+        hf_config["text_config"]["num_kv_shared_layers"] = bad
+        with pytest.raises(ValueError, match="num_kv_shared_layers"):
+            _parse_hf_config_json(hf_config)
 
     def test_parse_gemma4_vision_config_alongside_text_config(self):
         """Gemma 4 keeps its fixed-budget pooled ViT contract beside the text/MoE config."""
@@ -1067,6 +1077,115 @@ class TestGemma4MixModelBuilder:
         )
         model.set_gemma4_config(cfg)
         return model
+
+    def test_vllm_swa_batch_capacity_and_fallbacks(self):
+        """vLLM SlidingWindowSpec capacity for Gemma4; falls back off-vLLM / without max_model_len."""
+        from aisim_core.sdk.models.helpers import calc_vllm_swa_batch_cap
+
+        budget = 1e12
+        max_batch = 256
+        model = self._make_model(self._make_model_config())
+        model._backend_name = "vllm"
+        model.config.max_model_len = 4096
+        model.config.max_num_batched_tokens = 8192
+        model.config.kv_block_size = 16
+
+        cfg = model._gemma4_config
+        bytes_per_elem = model.config.kvcache_quant_mode.value.memory
+        tp = model.config.tp_size
+        swa_kv = (cfg.swa_num_kv_heads + tp - 1) // tp
+        global_kv = (cfg.global_num_kv_heads + tp - 1) // tp
+        num_swa = cfg.layer_types.count("sliding_attention")
+        num_global = cfg.layer_types.count("full_attention")
+        expected = calc_vllm_swa_batch_cap(
+            cfg.sliding_window_size,
+            model.config.max_num_batched_tokens,
+            model.config.max_model_len,
+            num_global * global_kv * cfg.global_head_dim * 2 * bytes_per_elem,
+            num_swa * swa_kv * cfg.swa_head_dim * 2 * bytes_per_elem,
+            model.config.kv_block_size,
+            budget,
+        )
+        assert model.get_kvcache_batch_capacity(budget, max_batch) == expected
+        assert expected != model.get_kvcache_max_tokens(budget)
+
+        model.config.max_model_len = None
+        assert model.get_kvcache_batch_capacity(budget, max_batch) == model.get_kvcache_max_tokens(budget)
+
+        non_vllm = self._make_model(self._make_model_config())
+        non_vllm.config.max_model_len = 4096
+        non_vllm.config.max_num_batched_tokens = 8192
+        assert non_vllm.get_kvcache_batch_capacity(budget, max_batch) == non_vllm.get_kvcache_max_tokens(budget)
+
+    def test_kv_capacity_excludes_shared_kv_layers(self):
+        """Trailing num_kv_shared_layers do not own cache and must leave SWA/global rates."""
+        from aisim_core.sdk.models.helpers import calc_vllm_swa_batch_cap
+
+        model = self._make_model(self._make_model_config())
+        model._backend_name = "vllm"
+        model.config.max_model_len = 4096
+        model.config.max_num_batched_tokens = 8192
+        model.config.kv_block_size = 16
+        cfg = model._gemma4_config
+        shared = 2
+        model.set_gemma4_config(
+            common.Gemma4MixConfig(
+                layer_types=cfg.layer_types,
+                swa_num_kv_heads=cfg.swa_num_kv_heads,
+                swa_head_dim=cfg.swa_head_dim,
+                global_num_kv_heads=cfg.global_num_kv_heads,
+                global_head_dim=cfg.global_head_dim,
+                sliding_window_size=cfg.sliding_window_size,
+                attention_k_eq_v=cfg.attention_k_eq_v,
+                num_kv_shared_layers=shared,
+            )
+        )
+        owners = cfg.layer_types[: len(cfg.layer_types) - shared]
+        bytes_per_elem = model.config.kvcache_quant_mode.value.memory
+        tp = model.config.tp_size
+        swa_kv = (cfg.swa_num_kv_heads + tp - 1) // tp
+        global_kv = (cfg.global_num_kv_heads + tp - 1) // tp
+        expected = calc_vllm_swa_batch_cap(
+            cfg.sliding_window_size,
+            model.config.max_num_batched_tokens,
+            model.config.max_model_len,
+            owners.count("full_attention") * global_kv * cfg.global_head_dim * 2 * bytes_per_elem,
+            owners.count("sliding_attention") * swa_kv * cfg.swa_head_dim * 2 * bytes_per_elem,
+            model.config.kv_block_size,
+            1e12,
+        )
+        assert model.get_kvcache_batch_capacity(1e12, 256) == expected
+
+    def test_gemma4_mix_config_ninth_positional_remains_vision_config(self):
+        """num_kv_shared_layers stays after vision_config for the prior 9-arg shape."""
+        vision = common.Gemma4VisionEncoderConfig(
+            1,
+            64,
+            4,
+            128,
+            14,
+            1,
+            2,
+            64,
+            num_key_value_heads=4,
+            head_dim=16,
+            pooling_kernel_size=2,
+            position_embedding_size=16,
+            soft_tokens_per_image=70,
+        )
+        cfg = common.Gemma4MixConfig(
+            ("sliding_attention", "full_attention"),
+            8,
+            256,
+            2,
+            512,
+            1024,
+            False,
+            False,
+            vision,
+        )
+        assert cfg.vision_config is vision
+        assert cfg.num_kv_shared_layers == 0
 
     def test_builds_both_layer_recipes(self):
         """30-layer 5:1 SWA:global pattern emits both recipes with shared-MLP + MoE ops."""
@@ -1219,6 +1338,22 @@ class TestGemma4MixModelBuilder:
         )
         with pytest.raises(ValueError, match="layer_types length"):
             model.set_gemma4_config(bad_cfg)
+
+    @pytest.mark.parametrize("bad", [True, False, 1.5, -1, 31])
+    def test_set_gemma4_config_rejects_malformed_num_kv_shared_layers(self, bad):
+        """set_gemma4_config rejects bool/float and out-of-range shared-layer counts."""
+        model = self._make_model(self._make_model_config())
+        cfg = common.Gemma4MixConfig(
+            layer_types=("sliding_attention", "full_attention") * 15,
+            swa_num_kv_heads=8,
+            swa_head_dim=256,
+            global_num_kv_heads=2,
+            global_head_dim=512,
+            sliding_window_size=1024,
+        )
+        object.__setattr__(cfg, "num_kv_shared_layers", bad)
+        with pytest.raises(ValueError, match="num_kv_shared_layers"):
+            model.set_gemma4_config(cfg)
 
     def test_dense_variant_builds_without_moe_ops(self):
         """Dense Gemma 4 variants (e.g. gemma-4-31B-it: topk=0, num_experts=None) have
