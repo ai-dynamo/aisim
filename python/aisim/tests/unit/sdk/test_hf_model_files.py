@@ -552,16 +552,21 @@ def test_offline_resolves_a_prefetched_alias_from_its_pin_without_a_request(tran
         utils.get_model_config_from_model_path(MODEL, model_revision="release/v2")
 
 
-@pytest.mark.parametrize(("max_patches", "status"), [(16, "fetched"), (0, "failed")])
-def test_an_explicit_revision_prefetch_caches_the_llama4_processor_file_beside_inline_metadata(
-    transport, monkeypatch, tmp_path, max_patches, status
+@pytest.mark.parametrize(
+    ("inline_patches", "file_patches", "status"),
+    [(16, 16, "fetched"), (16, 0, "failed"), (0, 16, "fetched")],
+    ids=["both valid", "file rejected", "inline replaced"],
+)
+def test_an_explicit_revision_prefetch_caches_and_checks_the_llama4_processor_file_it_reads(
+    transport, monkeypatch, tmp_path, inline_patches, file_patches, status
 ):
     monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path))
-    transport.files[(MODEL, SHA_B, "config.json")] = blob({**LLAMA4, "image_processor_config": PROCESSOR})
-    transport.files[(MODEL, SHA_B, "preprocessor_config.json")] = blob({**PROCESSOR, "max_patches": max_patches})
+    inline = {**PROCESSOR, "max_patches": inline_patches}
+    transport.files[(MODEL, SHA_B, "config.json")] = blob({**LLAMA4, "image_processor_config": inline})
+    transport.files[(MODEL, SHA_B, "preprocessor_config.json")] = blob({**PROCESSOR, "max_patches": file_patches})
     options = {"extra_files": utils.model_files_to_cache, "check_model": utils.validate_model_files}
     entry = hf.prefetch_model(MODEL, revision=SHA_B, **options)
-    assert entry.status == status  # the separate file a pinned-revision load reads is checked too
+    assert entry.status == status  # a pinned-revision load reads the separate file ahead of the inline metadata
     if status == "fetched":
         assert entry.files["preprocessor_config.json"] == "fetched"
         transport.calls.clear()
@@ -1216,10 +1221,15 @@ def test_a_repository_that_cannot_be_read_leaves_no_pin_behind(cache):
 
 @pytest.mark.parametrize("inline", [{}, {"max_patches": 0, "resize_to_max_canvas": False, "add_global_tile": True}])
 def test_prefetch_rejects_inline_llama4_processor_metadata_the_runtime_rejects(cache, inline):
-    raw = {"architectures": ["Llama4ForConditionalGeneration"], "image_processor_config": inline}
-    fake = FakeTransport(files={(MODEL, SHA_A, "config.json"): blob(raw)})
-    entry = hf.prefetch_model(MODEL, transport=fake, cache=cache, extra_files=utils.model_files_to_cache)
+    raw = {**LLAMA4, "image_processor_config": inline}
+    fake = FakeTransport(
+        # A valid separate file is not read at the main pin, where the inline metadata wins.
+        files={(MODEL, SHA_A, "config.json"): blob(raw), (MODEL, SHA_A, "preprocessor_config.json"): blob(PROCESSOR)}
+    )
+    options = {"extra_files": utils.model_files_to_cache, "check_model": utils.validate_model_files}
+    entry = hf.prefetch_model(MODEL, transport=fake, cache=cache, **options)
     assert entry.status == "failed" and "image_processor_config" in entry.reason
+    assert cache.pinned(MODEL, "main") is None
     with pytest.raises(ValueError, match="image_processor_config"):
         utils._normalize_llama4_image_processor(inline, 336)
 

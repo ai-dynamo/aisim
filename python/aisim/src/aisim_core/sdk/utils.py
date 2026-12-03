@@ -43,6 +43,7 @@ from aisim_core.sdk.common import (
     VisionEncoderConfig,
 )
 from aisim_core.sdk.hf_model_files import (
+    DEFAULT_REVISION,
     HuggingFaceDownloadError,
     ModelFiles,
     load_model_json,
@@ -2758,11 +2759,6 @@ def model_files_to_cache(raw_config: dict) -> dict[str, bool]:
     """
     architecture = (raw_config.get("architectures") or [None])[0]
     files = {"hf_quant_config.json": False}
-    if architecture == "Llama4ForConditionalGeneration" and "image_processor_config" in raw_config:
-        # Inline metadata replaces preprocessor_config.json, so it must already be usable by the runtime parser.
-        _normalize_llama4_image_processor(
-            raw_config["image_processor_config"], (raw_config.get("vision_config") or {}).get("image_size")
-        )
     if architecture == "Llama4ForConditionalGeneration":
         # A load at an explicit model_revision reads preprocessor_config.json ahead of inline metadata, so an
         # offline run at that commit needs the file, or its recorded absence, even when the config inlines it.
@@ -2798,19 +2794,15 @@ def validate_model_files(model_path: str, files: ModelFiles) -> None:
     config = files.get("config.json")[0]
     sidecar = files.get("hf_quant_config.json", required=False)[0]
     _check_quant_sidecar(sidecar)
-    # Inline Llama 4 processor metadata wins at the branch pin, while a load at an explicit model_revision reads the
-    # separate preprocessor_config.json first: check what both kinds of load assemble.
-    revisions = [None]
-    architecture = (config.get("architectures") or [None])[0]
-    if architecture == "Llama4ForConditionalGeneration" and "image_processor_config" in config:
-        revisions.append(files.sha)
-    for model_revision in revisions:
-        normalized, _ = _assemble_model_config(
-            model_path, config, sidecar, files, include_processor=True, model_revision=model_revision
-        )
-        normalized = _attach_processor_config(normalized, model_path, files=files)
-        if (problem := _metadata_problem(normalized)) is not None:
-            raise problem
+    # Check what the load of this revision reads: inline Llama 4 processor metadata wins at the main pin, while a
+    # load at an explicit model_revision reads the separate preprocessor_config.json first, falling back to it.
+    model_revision = None if files.revision == DEFAULT_REVISION else files.sha
+    normalized, _ = _assemble_model_config(
+        model_path, config, sidecar, files, include_processor=True, model_revision=model_revision
+    )
+    normalized = _attach_processor_config(normalized, model_path, files=files)
+    if (problem := _metadata_problem(normalized)) is not None:
+        raise problem
 
 
 def _processor_file_plan(raw_config: dict) -> tuple[str, ...]:

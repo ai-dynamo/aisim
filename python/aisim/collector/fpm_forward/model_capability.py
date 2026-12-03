@@ -285,6 +285,12 @@ def _download_model_config(model_path: str) -> ResolvedModelConfig:
         source_kind="huggingface",
         source_reference=model_path,
     )
+    try:
+        resolved.parsed_payload()  # the parse a render reads
+    except Exception:
+        # Intake is unchanged and the render reports the error, but the commit stays unpublished, so a retry
+        # resolves the revision again and finds a corrected commit once the repository has one.
+        return resolved
     files.commit_pin()
     return resolved
 
