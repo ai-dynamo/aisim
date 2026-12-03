@@ -234,7 +234,7 @@ def _qsa_overrides(config: dict, tp_size: int) -> tuple[int, dict]:
     Serving shards query heads by attention TP and keeps max(1, kv // tp) KV heads,
     replicated when TP exceeds them (models/qwen3_5.py:1286-1304); the QSA indexer is
     a ReplicatedLinear with unsharded heads (layers/attention/qsa/qsa_indexer.py:
-    81-87). The single-GPU build emulates a rank by shrinking the two attention head
+    82-88). The single-GPU build emulates a rank by shrinking the two attention head
     counts. The stack ends at the first full-attention layer, keeping its index, and
     builds no PLE (the timed call never reads it).
     """
@@ -1998,7 +1998,7 @@ def run_qwen38_module(
         max_running_requests = max(b for (b, _p, _x) in runnable)
     elif component == "qsa_indexer":
         # No module build: the kernel runs alone on synthetic inputs (_run_qsa_indexer_point).
-        # The indexer is replicated across attention TP (qsa_indexer.py:81-87), so every
+        # The indexer is replicated across attention TP (qsa_indexer.py:82-88), so every
         # rank runs these inputs; tp_size labels the row with the rank it times.
         context = int(config["max_position_embeddings"])
         if any(long > context for (_rows, _short, long) in shapes):

@@ -2356,7 +2356,7 @@ def _expand_qwen38_module() -> list[Qwen38ModuleCase]:
     dtypes, without the decode KV-token budget.
     ``qsa_indexer`` runs every TP shard on each declared indexer dtype, as ``ple`` does:
     the indexer is replicated across attention TP (a ReplicatedLinear with unsharded
-    heads, layers/attention/qsa/qsa_indexer.py:81-87), so its score kernel's inputs are
+    heads, layers/attention/qsa/qsa_indexer.py:82-88), so its score kernel's inputs are
     the same on every rank and the TP size labels the row with the rank it times, as the
     QSA op's key reads it. Its declared KV-cache dtype is serving's and only labels the
     row: the kernel reads only the compressed index keys.
