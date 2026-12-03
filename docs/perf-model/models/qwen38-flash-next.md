@@ -206,10 +206,11 @@ B300 TP1 also has ranges below its nsys cell (9-12): 1 request from an nsys
 capture (job 1807862, point 447135), and 2-8 requests from a CUPTI capture
 through SGLang's torch-profiler window (job 1789062, point 447136, seed 42),
 the pass-weighted least-squares line through its per-batch terms. The draft
-decode graph term rises from 83.4 to 101.4 us over 2-8 requests under CUPTI;
+decode graph term rises from 93.1 to 111.0 us over 2-8 requests under CUPTI;
 only its step from CUPTI's own 9-12 level (114.8 us) is used, on the nsys
-cell, so the line ends near the cell at 8 requests and starts at 83.1 us at 2,
-next to nsys's 81.8 at 1. The draft QSA under CUPTI matches the nsys cell at 9
+cell, so the line ends near the cell at 8 requests and starts at 83.1 us at 2.
+The 1-request values come from a deployment with a BF16 KV cache, the others
+from FP8 KV caches; the lookup does not key on the KV-cache dtype. The draft QSA under CUPTI matches the nsys cell at 9
 and 12 requests, so it is used directly. The ranges meet between 1 and 2 and
 between 8 and 9.
 
@@ -323,9 +324,12 @@ between them; held elsewhere`.
 The H200 TP4 term rises by about 240 us of idle between 4 and 5 requests; no
 capture holds 2-3 requests, which are interpolated. The B300 TP1 values at
 2-6 requests use CUPTI only for the step, because the two tracers split the
-verify graph's kernel and idle time differently; no nsys capture holds 2
-requests, so the 100 us between 1 and 2 requests is not separated into a
-real step and the CUPTI step's error. The derivation, the
+verify graph's kernel and idle time differently. Its 1-request value comes
+from a BF16 KV cache and the others from FP8 KV caches, whose verify graph
+runs about 60 us of FP8 conversion and elementwise kernels (24 at 9-12
+requests) that the BF16 capture does not; the lookup does not key on the
+KV-cache dtype. So the 100 us between 1 and 2 requests mixes a real step,
+the CUPTI step's error and the KV-cache dtype, which no capture separates. The derivation, the
 per-batch terms and the script that prints these rows are in
 [`benchmarks/evidence/qwen38-mtp-graph-by-batch/`](../../../benchmarks/evidence/qwen38-mtp-graph-by-batch/README.md).
 

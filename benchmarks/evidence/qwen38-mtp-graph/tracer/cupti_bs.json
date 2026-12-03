@@ -85,13 +85,13 @@
  },
  "draft|1": {
   "n": 14,
-  "gemm": 12.35,
-  "moe": 551.28,
+  "gemm": 394.56,
+  "moe": 60.77,
   "linear_attention": 0.0,
   "mhc": 60.42,
-  "qwen38": 33.52,
+  "qwen38": 75.9,
   "comm": 0.0,
-  "other": 28.53,
+  "other": 96.02,
   "host_gap": 15.13,
   "window": 700.46
  },

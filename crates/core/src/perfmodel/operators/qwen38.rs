@@ -572,8 +572,9 @@ impl Qwen38QsaOp {
 /// target decode rows at the indexer budget instead. These cells are measured at
 /// `nextn` 3; the `nextn` 2 cells are [`DRAFT_QSA_ATTENTION_NEXTN2_US`].
 ///
-/// B300 TP1 at 1 row is nsys job 1807862 (point 447135); at rows 2-8 a CUPTI capture
-/// through SGLang's torch-profiler window (job 1789062, point 447136): the
+/// B300 TP1 at 1 row is nsys job 1807862 (point 447135, BF16 KV cache); at rows 2-8 a
+/// CUPTI capture
+/// through SGLang's torch-profiler window (job 1789062, point 447136, FP8 KV cache): the
 /// least-squares line through its per-batch medians weighted by kept passes
 /// (39.2-49.2 us per graph at 2-8 rows); it matches the nsys cell at 9 and 12 rows
 /// (50.7 against 48.3, 59.6 against 59.4 us per graph).
@@ -764,15 +765,17 @@ type GraphBatchRange = (&'static str, u32, u32, u32, f64, f64);
 ///   pass-weighted median over 7-9 requests (430.2 us; those passes come from the
 ///   quiesced capture 3102470, 9 requests has 8 passes). Held below 3 requests: a CUPTI
 ///   capture (job 3122874) puts 1-2 requests within 1.2 us of 3.
-/// - B300 TP1: at 1 request nsys job 1807862 (point 447135, 398 passes); at 2-6 requests
-///   the cell's nsys level (9-12 requests) plus the step of a CUPTI capture through
-///   SGLang's torch-profiler window (job 1789062, point 447136), CUPTI(requests) minus its
-///   pass-weighted median over 9-12 requests (501.5 us): -76..-91 us. Only the step is
-///   used, because the two tracers split the verify graph's kernel and idle time
-///   differently (see [`MTP_GRAPH_US`]). At 7-12 requests the cell (CUPTI puts 7-8
-///   requests at or above the 9-12 level). No nsys capture holds 2 requests: the
-///   100 us between 1 and 2 requests is not separated into a step and the CUPTI
-///   step's error.
+/// - B300 TP1: at 1 request nsys job 1807862 (point 447135, 398 passes, BF16 KV cache); at
+///   2-6 requests the cell's nsys level (9-12 requests) plus the step of a CUPTI capture
+///   through SGLang's torch-profiler window (job 1789062, point 447136), CUPTI(requests)
+///   minus its pass-weighted median over 9-12 requests (501.5 us): -76..-91 us; both FP8
+///   KV cache. Only the step is used, because the two tracers split the verify graph's
+///   kernel and idle time differently (see [`MTP_GRAPH_US`]). At 7-12 requests the cell
+///   (CUPTI puts 7-8 requests at or above the 9-12 level). The lookup does not key on the
+///   KV-cache dtype, so the 100 us between 1 and 2 requests mixes three causes it does
+///   not separate: a real step, the CUPTI step's error, and the FP8 KV cache's
+///   framework kernels (24 per verify at 9-12 requests, about 60 us: FP8 conversion and
+///   elementwise kernels that the BF16 capture does not run).
 ///
 /// `benchmarks/evidence/qwen38-mtp-graph-by-batch/` holds the per-batch terms and the
 /// script that derives these rows.
@@ -795,12 +798,12 @@ const VERIFY_GRAPH_BY_BATCH_US: [GraphBatchRange; 14] = [
 
 /// The draft decode graph term at `nextn` 3 by batch, read like
 /// [`VERIFY_GRAPH_BY_BATCH_US`] instead of the deployment's [`MTP_GRAPH_US`] draft
-/// decode cell. B300 TP1: at 1 request nsys job 1807862 (point 447135); at 2-8 requests
-/// the least-squares line through the per-batch terms of the CUPTI capture 1789062
-/// (point 447136) weighted by kept passes, on the cell's nsys level: the cell plus
-/// CUPTI(requests) minus CUPTI's pass-weighted median over 9-12 requests (114.8 us;
-/// residuals -1.7..+3.2 us), 83.1 us at 2 requests against nsys 81.8 at 1; at 9-12
-/// requests the cell (nsys). Its draft extend keeps the cell at every batch.
+/// decode cell. B300 TP1: at 1 request nsys job 1807862 (point 447135, BF16 KV cache);
+/// at 2-8 requests the least-squares line through the per-batch terms of the CUPTI
+/// capture 1789062 (point 447136, FP8 KV cache) weighted by kept passes, on the cell's
+/// nsys level (FP8 KV cache): the cell plus CUPTI(requests) minus CUPTI's pass-weighted
+/// median over 9-12 requests (114.8 us; residuals -1.7..+3.2 us), 83.1 us at 2 requests;
+/// at 9-12 requests the cell (nsys). Its draft extend keeps the cell at every batch.
 const DRAFT_DECODE_GRAPH_BY_BATCH_US: [GraphBatchRange; 3] = [
     ("b300_sxm", 1, 1, 1, 81.8, 0.0),
     ("b300_sxm", 1, 2, 8, 76.39, 3.339),
