@@ -363,7 +363,7 @@ BUSY, IDLE = True, False
 def test_smoke_boundary_is_the_first_idle_record_after_every_smoke_pass(tmp_path):
     # Two passes are published 8 and 21 ms after the last response; a cut at the client's time would keep them.
     rows = [(8000, IDLE), (9000, BUSY), (9990, BUSY), (10008, BUSY), (10021, BUSY), (11022, IDLE), (12023, IDLE)]
-    report = smoke_boundary.find(*boundary_case(tmp_path, [*rows, (15000, BUSY)]))
+    report = smoke_boundary.find(*boundary_case(tmp_path, [*rows, (16000, BUSY)]))
     assert report == {
         "last_smoke_response_unix_ms": 10001,
         "busy_rows_before": 4,
@@ -372,6 +372,7 @@ def test_smoke_boundary_is_the_first_idle_record_after_every_smoke_pass(tmp_path
         "idle_record": {"file": "fpm.p.000000.jsonl.gz", "line": 6, "counter_id": 6, "observed_at_unix_ms": 11022},
         "first_file": "fpm.p.000000.jsonl.gz",
         "first_line": 7,
+        "first_pass_ms_after_response": 5999,
     }
 
 
@@ -380,29 +381,29 @@ def test_smoke_boundary_is_the_first_idle_record_after_every_smoke_pass(tmp_path
     [
         # A worker whose last smoke pass was early goes idle within a second of the response.
         ([[(9000, BUSY), (10943, IDLE), (11945, IDLE), (20000, BUSY)]], 2, ("fpm.p.000000.jsonl.gz", 3), 1, -1001),
-        # The workload can begin on the line after the idle record.
-        ([[(9990, BUSY), (11000, IDLE), (12500, BUSY)]], 2, ("fpm.p.000000.jsonl.gz", 3), 1, -11),
+        # The workload can begin on the line after the idle record, as soon as the five-second wait is over.
+        ([[(9990, BUSY), (11000, IDLE), (15001, BUSY)]], 2, ("fpm.p.000000.jsonl.gz", 3), 1, -11),
         # An idle record before a late smoke pass is not the boundary.
         (
-            [[(9990, BUSY), (10003, IDLE), (10008, BUSY), (11010, IDLE), (13000, BUSY)]],
+            [[(9990, BUSY), (10003, IDLE), (10008, BUSY), (11010, IDLE), (16000, BUSY)]],
             4,
             ("fpm.p.000000.jsonl.gz", 5),
             2,
             7,
         ),
         # Every pass in the second after the response counts as smoke, up to 999 ms and also after an idle record.
-        ([[(9990, BUSY), (11000, BUSY), (12001, IDLE), (13000, BUSY)]], 3, ("fpm.p.000000.jsonl.gz", 4), 2, 999),
+        ([[(9990, BUSY), (11000, BUSY), (12001, IDLE), (16000, BUSY)]], 3, ("fpm.p.000000.jsonl.gz", 4), 2, 999),
         (
-            [[(9941, BUSY), (10943, IDLE), (10961, BUSY), (11962, IDLE), (13000, BUSY)]],
+            [[(9941, BUSY), (10943, IDLE), (10961, BUSY), (11962, IDLE), (16000, BUSY)]],
             4,
             ("fpm.p.000000.jsonl.gz", 5),
             2,
             960,
         ),
         # An idle record stamped at the response's millisecond, rounded up, is not taken as after it.
-        ([[(9990, BUSY), (10001, IDLE), (11003, IDLE), (13000, BUSY)]], 3, ("fpm.p.000000.jsonl.gz", 4), 1, -11),
+        ([[(9990, BUSY), (10001, IDLE), (11003, IDLE), (16000, BUSY)]], 3, ("fpm.p.000000.jsonl.gz", 4), 1, -11),
         # The idle record can close one segment; the workload then starts the next.
-        ([[(9990, BUSY), (11000, IDLE)], [(13000, BUSY)]], 2, ("fpm.p.000001.jsonl.gz", 1), 1, -11),
+        ([[(9990, BUSY), (11000, IDLE)], [(16000, BUSY)]], 2, ("fpm.p.000001.jsonl.gz", 1), 1, -11),
     ],
 )
 def test_smoke_boundary_cases(tmp_path, segments, idle_line, first, busy_before, last_pass_ms):
@@ -432,6 +433,15 @@ def test_smoke_boundary_cases(tmp_path, segments, idle_line, first, busy_before,
         ),
         ([(9990, BUSY), (10500, IDLE)], "hold no workload rows"),
         ([(9990, BUSY), (11000, IDLE)], "hold no workload rows"),
+        # Heartbeats alone after the boundary are not a workload, however long they go on.
+        ([(9990, BUSY), (11000, IDLE), (12000, IDLE), (17000, IDLE)], "hold no workload rows"),
+        # A pass after an idle record, a second or more after the response but before the wait is over, is a
+        # smoke pass published late or a workload started early.
+        (
+            [(9990, BUSY), (10003, IDLE), (11001, BUSY), (12002, IDLE), (16000, BUSY)],
+            "line 3 is a pass published 1000 ms after the last smoke response, sooner than the 5000 ms wait",
+        ),
+        ([(9990, BUSY), (11000, IDLE), (12000, IDLE), (15000, BUSY)], "line 4 is a pass published 4999 ms"),
     ],
 )
 def test_smoke_boundary_refuses_a_capture_without_a_clear_boundary(tmp_path, rows, message):
@@ -439,8 +449,22 @@ def test_smoke_boundary_refuses_a_capture_without_a_clear_boundary(tmp_path, row
         smoke_boundary.find(*boundary_case(tmp_path, rows))
 
 
+def test_smoke_boundary_takes_the_wait_before_the_workload(tmp_path, capsys):
+    smoke, segments = boundary_case(tmp_path, [(9990, BUSY), (11000, IDLE), (12000, IDLE), (12500, BUSY)])
+    with pytest.raises(ValueError, match="line 4 is a pass published 2499 ms .* sooner than the 5000 ms wait"):
+        smoke_boundary.main(["--smoke", str(smoke), *map(str, segments)])
+    # A shorter wait has to be declared. The first line stays the one after the boundary, a heartbeat here.
+    smoke_boundary.main(["--smoke", str(smoke), "--workload-wait-seconds", "2.499", *map(str, segments)])
+    report = json.loads(capsys.readouterr().out)
+    assert (report["first_line"], report["first_pass_ms_after_response"]) == (3, 2499)
+    for wait in ("0.999", "nan", "inf", "86400.001", "1e306"):
+        with pytest.raises(SystemExit):
+            smoke_boundary.main(["--smoke", str(smoke), "--workload-wait-seconds", wait, *map(str, segments)])
+        assert "--workload-wait-seconds must be from 1 to 86400" in capsys.readouterr().err
+
+
 def test_smoke_boundary_needs_a_smoke_run_that_passed_and_prints_its_report(tmp_path, capsys):
-    smoke, segments = boundary_case(tmp_path, [(9990, BUSY), (11000, IDLE), (12500, BUSY)])
+    smoke, segments = boundary_case(tmp_path, [(9990, BUSY), (11000, IDLE), (15001, BUSY)])
     smoke_boundary.main(["--smoke", str(smoke), *map(str, segments)])
     assert json.loads(capsys.readouterr().out)["first_line"] == 3
     # The client writes a failed request with its error and the time it gave up.

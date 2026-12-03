@@ -12,19 +12,23 @@ Every pass published less than a second after the last smoke response is
 counted as a smoke pass. The boundary is the first idle record after that
 response which no such pass follows, and the workload rows begin on the line
 after it. A record is after the response when its timestamp is later than
-the response's millisecond, rounded up. So the workload must start at least
-a second after the smoke; a pass it produced earlier would be counted as
-smoke.
+the response's millisecond, rounded up.
+
+The first pass after the boundary has to be the workload's, and a record does
+not say which request its pass served. The command goes by the wait between
+the smoke and the workload client (--workload-wait-seconds, five by default):
+a pass published sooner than that after the last smoke response is a smoke
+pass published late or a workload started early, and the command fails.
 
     python3 smoke_boundary.py --smoke RUN/smoke.jsonl RUN/decode/traces/fpm.*.jsonl.gz
 
 Pass one role's closed segments in rotation order. The report names the idle
-record and the first line to select, and says how long after the response the
-last pass counted as smoke was published: a few milliseconds for a smoke
-pass, hundreds for a workload that started too early. The command fails when
-a pass comes a second or more after the response and no idle record lies
-after both the response and the last smoke pass: nothing then marks where
-the smoke ends.
+record and the first line to select. It gives two delays after the last smoke
+response: of the last pass counted as smoke, a few milliseconds in a clean
+capture, and of the first pass after the boundary. The command also fails
+when a pass comes a second or more after the response and no idle record lies
+after both the response and the last smoke pass, and when no pass follows the
+boundary: nothing then marks where the smoke ends or the workload begins.
 """
 
 import argparse
@@ -54,7 +58,7 @@ def records(segments):
                 yield segment, number, event, busy
 
 
-def find(smoke, segments):
+def find(smoke, segments, wait_ms=5000):
     end_ms = last_response_ms(smoke)
     counts = {
         "busy_rows_before": 0,
@@ -87,22 +91,38 @@ def find(smoke, segments):
                 }
         else:
             first = first or {"first_file": segment.name, "first_line": number}
-            if observed - end_ms >= HEARTBEAT_MS:
-                # No later pass can belong to the smoke.
-                return {"last_smoke_response_unix_ms": end_ms, **counts, "idle_record": idle_record, **first}
+            if busy and observed - end_ms < wait_ms:
+                raise ValueError(
+                    f"{segment.name} line {number} is a pass published {observed - end_ms} ms after the last smoke "
+                    f"response, sooner than the {wait_ms} ms wait before the workload: it is a smoke pass published "
+                    "late or a workload started early, and the records do not say which"
+                )
+            if busy:
+                # The workload's first pass. Idle records between the boundary and it are heartbeats of the wait.
+                report = {"last_smoke_response_unix_ms": end_ms, **counts, "idle_record": idle_record, **first}
+                return {**report, "first_pass_ms_after_response": observed - end_ms}
     if idle_record is None:
         raise ValueError(
             "No idle record follows the last smoke response and the last smoke pass; pass the role's closed segments"
         )
-    raise ValueError("The segments end within a second of the smoke or at the idle record: they hold no workload rows")
+    raise ValueError("No pass follows the idle record after the smoke: the segments hold no workload rows")
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--smoke", type=Path, required=True, help="Receipt of smoke_long_context.py --mode window")
     parser.add_argument("segments", type=Path, nargs="+", help="One role's native segments, in rotation order")
+    parser.add_argument(
+        "--workload-wait-seconds",
+        type=float,
+        default=5.0,
+        help="Your wait between the smoke and the workload client, 1 to 86400; a sooner pass after the boundary fails",
+    )
     args = parser.parse_args(argv)
-    print(json.dumps(find(args.smoke, args.segments), indent=2))
+    if not HEARTBEAT_MS / 1000 <= args.workload_wait_seconds <= 86400:
+        # Every pass in the second after the smoke counts as smoke, so a shorter wait cannot be checked.
+        parser.error("--workload-wait-seconds must be from 1 to 86400")
+    print(json.dumps(find(args.smoke, args.segments, round(1000 * args.workload_wait_seconds)), indent=2))
 
 
 if __name__ == "__main__":

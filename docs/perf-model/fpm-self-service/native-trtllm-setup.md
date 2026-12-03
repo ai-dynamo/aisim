@@ -367,20 +367,32 @@ and all preceding smoke rows, including busy rows published after the HTTP
 response. `busy_rows_before` is the excluded count for the role.
 
 The command counts every pass published less than a second after the last
-response as a smoke pass and every later pass as a workload pass, which is
-why the workload must not start in that second.
-`last_smoke_pass_ms_after_response` is the figure to check: it was at most
-20 in the measured runs. If it is in the hundreds, compare it with the time
-your workload client started. Either the workload started in that second
-and its passes were counted as smoke, or a smoke pass was published late.
-The command fails when a pass comes a second or more after the last
+response as a smoke pass. `last_smoke_pass_ms_after_response` is the figure
+to check: it was at most 20 in the measured runs. If it is in the hundreds,
+a smoke pass was published late, or the workload started in that second and
+its passes were counted as smoke.
+
+The first pass after the boundary has to be the workload's, and a record
+does not say which request its pass served. The command goes by your wait
+instead. It fails when that pass was published sooner after the last smoke
+response than `--workload-wait-seconds`, five by default: such a pass is a
+smoke pass published late or a workload started early. If you waited longer,
+pass your own wait. The report gives the pass's delay as
+`first_pass_ms_after_response`; it was 259 to 287 seconds in the measured
+runs.
+
+The command also fails when a pass comes a second or more after the last
 response and no idle record lies after both that response and the last
-smoke pass: nothing then marks where the smoke ends.
+smoke pass, and when no pass follows the boundary. Nothing then marks where
+the smoke ends or where the workload begins.
 
 The boundary above is for the smoke requests only. Your workload client's
 own warmup and drain are a separate choice: step 2 asks you to state with
-the scores whether their passes are included. The measured runs kept them
-([run record](../../../benchmarks/evidence/fpm_trtllm_agentx_bc_20261126/provenance.md#workload-and-provenance)).
+the scores whether their passes are included. Say how many passes that is
+too, as a count or a share. The measured runs kept them, and both evidence
+folders count them
+([2 December](../../../benchmarks/evidence/fpm_trtllm_agentx_iterlatency_20261202/README.md#captures),
+[25 November](../../../benchmarks/evidence/fpm_trtllm_agentx_bc_20261126/provenance.md#workload-and-provenance)).
 
 ## Train, evaluate and update online
 

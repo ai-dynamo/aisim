@@ -133,7 +133,11 @@ dropped: 66 (aggregated), 6 (P/D prefill) and 60 (P/D decode). The passes of
 the AgentX client's own warmup before each tier and of the drain after it are
 kept, as on 25 November; that folder's
 [run record](../fpm_trtllm_agentx_bc_20261126/provenance.md#workload-and-provenance)
-says why (rows "Client warmup" and "Drain").
+says why (rows "Client warmup" and "Drain"). Of the selected passes, the
+client's warmup accounts for 224 (0.09%) on the aggregated worker, 6,949
+(13.14%) on P/D prefill and 235 (0.06%) on P/D decode. The drain accounts for
+8,246 (3.3%), 2,235 (4.2%) and 32,505 (8.3%). They are counted as in that run
+record, each pass by its publication time.
 
 | Job | Deployment | Lanes | Sending | Warmup | Completed | Errors | Prompt tokens | Output tokens | In flight |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
