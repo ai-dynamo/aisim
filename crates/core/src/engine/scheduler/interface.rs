@@ -173,7 +173,8 @@ pub trait Scheduler: Send + Sync {
     }
 
     /// The earliest time [`Self::process_internal_work`] has work, such as a
-    /// transfer's end.
+    /// transfer's end. Not asked while a pass of the worker is in flight: a
+    /// deadline inside the pass is served when the pass completes.
     fn next_internal_deadline_ms(&self) -> Option<f64> {
         None
     }

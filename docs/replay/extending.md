@@ -108,6 +108,8 @@ The remaining methods have defaults. A scheduler that models transfers reports
 their end through `next_internal_deadline_ms` and advances them in
 `process_internal_work`. The replay asks every rank with a custom scheduler for
 that deadline at each timestamp, whether or not the scheduler ever has one.
+While a pass of the worker is in flight the replay does not ask: a deadline
+that falls inside the pass is served when the pass completes.
 P/D handoff commands reach `apply_handoff_command`, whose default rejects
 them. A decode rank placed by load (`load_balance_method: total_tokens`)
 reports its tokens and requests through `decode_load`; that placement fails
