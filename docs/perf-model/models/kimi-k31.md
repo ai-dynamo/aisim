@@ -59,7 +59,11 @@ FP8 values; both phases must use the same layout. Collector rows record the
 observed native pool layout in `kernel_source`, independently of the executed
 attention kernel. In particular, a dense TRTLLM prefill kernel can consume a
 FlashMLA packed cache. Rows with missing or ambiguous K3.1 layout markers are
-rejected instead of being assigned by a kernel-name substring.
+rejected. For K3.1, op-based decode selects rows whose physical cache
+layout matches and whose source ends in `_cuda_graph`. Historical
+`_eager` generation rows are excluded from interpolation. A deployment with
+only historical rows has no measured K3.1 DSA decode coverage under strict
+silicon lookup. Op-based prefill continues to select eager context rows.
 
 Op-based coverage is keyed by the Pro architecture and actual backend. K3,
 DeepSeek, or GLM attention observations do not supply Pro DSA coverage. The
@@ -77,6 +81,12 @@ failure accounting. H100/H200 (SM90), B200/GB200 (SM100), and B300/GB300
 The registry admits these SMs; other targeted SMs remain unverified. Grace
 TP8 spans two four-GPU hosts in one NVLink fabric. Graph serving is not
 qualified by these eager measurements.
+
+During decode graph capture the collector places CUDA event nodes immediately
+before and after the native gated attention module. At measurement time each TP
+rank checks that SGLang replayed that capture at the requested batch size and
+that the module timestamps fall within that replay. The reported latency is
+the largest rank median over ten replays after three warmups.
 
 Decode history is established by real native prefill through bounded request
 continuations, preserving every latent KV and index-K entry. The final native
@@ -108,12 +118,12 @@ extensions; generation includes 2048–131072 total history. The
 records the exact selected coordinates, platform runtimes, topology and
 provenance. The original 12 B300 preparation failures and successful follow-up
 remain in the [initial dataset README](../../../benchmarks/evidence/collector/kimi-k31-dsa-b300-20261109/README.md).
-The recorded strict-provenance, exact native Rust `silicon` lookups cover all
+At publication, strict-provenance, exact native Rust `silicon` lookups covered all
 576 rows. These are data-integrity checks, not end-to-end prediction error
 against SemiAnalysis, full-model qualification, or current-head CI evidence.
 
-The runtime uses one dummy-initialized DSA layer, eager execution, CP=1, DCP=1
-and no speculation. Systems beyond the six listed above, serving graph/overlap
+The November campaign used one dummy-initialized DSA layer, eager execution, CP=1,
+DCP=1 and no speculation. Systems beyond the six listed above, serving graph/overlap
 behavior and SemiAnalysis configurations requiring speculation or context
 parallelism remain outside this operation-level measurement scope.
 
