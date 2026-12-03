@@ -1381,8 +1381,10 @@ impl WorkloadDriver {
         // sequence or spawn turn that the cause releases finds its barrier satisfied and goes on
         // the wire at this instant. Counted as pending: a request whose own timer has not fired, one
         // that the cause releases through a sequence or spawn edge, one with only a replay barrier
-        // (the barrier edge stands for the spawn from the request the chain followed, as in
-        // `waits_on_live_work`), and a due request released by another terminal.
+        // (without a spawn edge the driver cannot tell whether the cause was its spawn parent, which
+        // the harness would issue inline; AgentX loads give every child stream a spawn edge, so this
+        // comes only from other loaders and counting it is the conservative choice), and a due
+        // request released by another terminal.
         let barrier_retained = (only_play.is_none()
             && profile
                 .global_idle_since_ms
@@ -6846,11 +6848,11 @@ mod tests {
 
     #[test]
     fn profile_global_idle_commit_counts_a_turn_that_only_the_barrier_dispatches() {
-        // "a-hold" has no sequence, spawn or join edge: the first request of a detected chain waits
-        // only for the replay barrier on the request it followed, which stands for the spawn from
-        // that request (`waits_on_live_work`). "a-slow" returning at 20 s therefore puts it on the
-        // wire at once, it counts as the earliest timer, nothing shifts, and "b-next" stays at its
-        // own 1000.5 s.
+        // "a-hold" has no sequence, spawn or join edge, only a replay barrier. Without a spawn edge
+        // the driver cannot tell that "a-slow" was its spawn parent (the harness would issue it
+        // inline), so it counts as the earliest timer when "a-slow" returns at 20 s: nothing
+        // shifts, and "b-next" stays at its own 1000.5 s. This pins the conservative choice for
+        // loaders that emit no spawn edge; AgentX loads always do.
         let mut hold = profile_row("a-hold", "a", 0.0);
         hold.session_id = "chain".into();
         hold.dependencies = vec![dependency(
@@ -6961,7 +6963,7 @@ mod tests {
     fn profile_global_idle_commit_ignores_a_turn_waiting_on_two_barriers_when_the_cause_is_the_last()
      {
         // "a-hold" waits for "a-other" (back at 5 s) and "a-slow" (back at 20 s) through replay
-        // barriers. At 5 s it is still blocked; "a-slow" releases it at 20 s and is the cause.
+        // barriers. It stays blocked at 5 s; "a-slow" releases it at 20 s and is the cause.
         let mut other = profile_row("a-other", "a", 0.0);
         other.session_id = "session-other".into();
         let mut hold = barrier_held_turn(AgenticDependencyRelation::Sequence, 2_000.0, "session-a");
@@ -6981,6 +6983,7 @@ mod tests {
         driver
             .on_causal_terminal(uuid["a-other"], 5_000.0, ReplayTerminalStatus::Completed)
             .unwrap();
+        assert!(woke(&mut driver, 5_000.0).is_empty());
         driver
             .on_causal_terminal(uuid["a-slow"], 20_000.0, ReplayTerminalStatus::Completed)
             .unwrap();
