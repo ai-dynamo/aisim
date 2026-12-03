@@ -195,12 +195,22 @@ the GB300 TP4 MTP cells and the `nextn` 2 cells with CUPTI):
 | --- | --- | --- | --- | --- |
 | `b200_sxm` | 1 | 67.7 | 94.9 | 14.02 + 1.268 r, 3-9 |
 | `b200_sxm` | 2 | 64.1 | 86.2 | 15.73 + 0.192 r, 2-4 |
-| `b300_sxm` | 1 | 78.2 | 105.1 | 8.14 + 1.809 r, 9-12 |
+| `b300_sxm` | 1 | 78.2 | 105.1 at 9-12; 76.39 + 3.339 r at 2-8 (CUPTI) | 8.14 + 1.809 r, 9-12; 17.97 + 0.827 r, 2-8 (CUPTI) |
 | `b300_sxm` | 4 | 85.5 | 101.5 | 12.86, 1 |
 | `gb300` | 1 | 63.8 | 72.9 | 16.47, 2 |
 | `gb300` | 4 | 80.4 | 123.3 | 13.12, 1 |
 | `h200_sxm` | 2 | 92.7 | 128.0 | 47.23 + 1.035 r, 7-14 |
 | `h200_sxm` | 4 | 99.8 | 138.3 | 45.66 + 1.194 r, 7-10 |
+
+B300 TP1 also has a range at 2-8 requests below its nsys cell (9-12), from
+a CUPTI capture through SGLang's torch-profiler window (job 1789062, point
+447136, seed 42): the pass-weighted least-squares line through its per-batch
+terms. The draft decode graph term rises from 83.4 to 101.4 us over 2-8
+requests under CUPTI; only its step from CUPTI's own 9-12 level (114.8 us) is
+used, on the nsys cell, so the line ends near the cell at 8 requests. The
+draft QSA under CUPTI matches the nsys cell at 9 and 12 requests, so it is
+used directly. Below 2 requests both are held; between 8 and 9 the ranges
+meet.
 
 A cell is looked up by `nextn`, system and TP size only; the captures behind
 the table above ran SGLang v0.5.23 at `nextn` 3 with each cell's serving EP
@@ -273,7 +283,8 @@ kernels outside the module families (GEMM, MoE, GDN, mHC, QSA and PLE,
 communication) plus the idle time inside the graph window, minus the model's
 own small ops of that kind (embedding and norms: 147.7 to 156.3 us per cell),
 from the same captures. Each `nextn` 3 verify cell below is nearly flat in
-batch within its measured range. On SGLang 0.5.23 at `nextn` 3, and at
+batch within its measured range; three deployments step with the batch and
+are read by batch (below the table). On SGLang 0.5.23 at `nextn` 3, and at
 `nextn` 2 on B200 TP1 and GB300 TP1 (below); elsewhere the verify forward has
 no such term. The GDN gated RMSNorm is a GDN kernel, so the
 term leaves it out. Part of the idle lies between kernels of one MoE, mHC or
@@ -294,6 +305,26 @@ work; a prefill-only composed step prices none of them.
 | `gb300` | 4 | 267.1 | unmeasured: the GB300 TP1 value |
 | `h200_sxm` | 2 | 926.9 | 7-14 |
 | `h200_sxm` | 4 | 1008.2 | 7-10 |
+
+On three deployments the `nextn` 3 verify term steps with the batch, so it is
+read by batch instead of the cell: flat inside each range below,
+interpolated between two and held at the nearest end outside them. The
+prediction provenance notes the ranges, for example
+`generation_verify_graph: measured at 1, 4 and 5-10 requests; interpolated
+between them; held elsewhere`.
+
+| System | TP | Requests | `nextn` 3 verify graph (us per replay) | Source |
+| --- | --- | --- | --- | --- |
+| `h200_sxm` | 4 | 1 / 4 / 5-10 | 708.9 / 766.8 / 1008.2 | nsys jobs 6814299 (point 447795) and 6811043 (point 447796); 5-10 the cell |
+| `b200_sxm` | 1 | 3 / 4 / 6 / 7-9 | 277.4 / 290.8 / 291.3 / 430.2 | the cell's nsys captures per batch; 7-9 their pass-weighted median, from the quiesced capture |
+| `b300_sxm` | 1 | 2 / 3 / 4 / 5 / 6 / 7-12 | 362.9 / 367.2 / 375.9 / 365.2 / 377.4 / 453.8 | 2-6: the cell plus the step of CUPTI job 1789062 (point 447136) from its own 9-12 level; 7-12 the cell |
+
+The H200 TP4 term rises by about 240 us of idle between 4 and 5 requests; no
+capture holds 2-3 requests, which are interpolated. The B300 TP1 values at
+2-6 requests use CUPTI only for the step, because the two tracers split the
+verify graph's kernel and idle time differently. The derivation, the
+per-batch terms and the script that prints these rows are in
+[`benchmarks/evidence/qwen38-mtp-graph-by-batch/`](../../../benchmarks/evidence/qwen38-mtp-graph-by-batch/README.md).
 
 At `nextn` 2 the verify graph term is read from nsys only: CUPTI splits the
 verify graph's kernel and idle time differently from nsys (0.719x on GB300

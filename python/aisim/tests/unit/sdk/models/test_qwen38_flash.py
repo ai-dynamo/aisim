@@ -449,10 +449,14 @@ def test_mtp_draft_graphs_price_their_framework_kernels(
             latency = {o["name"]: o["latency_ms"] for o in operations}
             assert latency["draft_mtp_extend_glue"] == pytest.approx(extend_ms)
             assert latency.get("draft_mtp_decode_glue", 0.0) == pytest.approx(decode_ms)
-            # One target-verify graph replay per verify forward: the nextn-3 cell; at nextn 2
-            # B200 TP1 reads it at 3-6 requests and the nsys term (495.8 us) at 14-22,
-            # interpolated between (8 requests: 291.3 + 204.5 * 2 / 8 us).
-            verify_ms = {3: 291.3e-3, 2: {1: 291.3e-3, 8: 342.425e-3}[batch]}.get(nextn, 0.0)
+            # One target-verify graph replay per verify forward. At nextn 3 B200 TP1 reads
+            # it by batch (held at its 3-request value 277.4 us below, 430.2 us at 7-9
+            # requests, held above); at nextn 2 the nextn-3 cell at 3-6 requests and the
+            # nsys term (495.8 us) at 14-22, interpolated between (8 requests: 291.3 +
+            # 204.5 * 2 / 8 us).
+            verify_ms = {3: {1: 277.4e-3, 8: 430.2e-3}[batch], 2: {1: 291.3e-3, 8: 342.425e-3}[batch]}.get(
+                nextn, 0.0
+            )
             if database_mode == "SOL":
                 verify_ms = 0.0
             assert latency["generation_verify_graph"] == pytest.approx(verify_ms)
@@ -462,13 +466,14 @@ def test_mtp_draft_graphs_price_their_framework_kernels(
 
 def test_composed_mixed_step_prices_the_verify_graph_once(checkpoint):
     """The agg estimator's composed step with decode requests runs one target verify,
-    so it prices the verify graph term once (B200 TP1, nextn 3: 291.3 us per replay)
+    so it prices the verify graph term once (B200 TP1, nextn 3, below 3 requests:
+    277.4 us per replay)
     beside the draft extend's (67.7 us) and draft decode graph's (94.9 us); a
     prefill-only composed step prices none of them."""
     model = build(checkpoint(quant=NVFP4_NVIDIA_QUANT), tp=1, nextn=3)
     database = get_database_view("b200_sxm", "sglang", "0.5.23", database_mode="HYBRID")
     graphs = {
-        "generation_verify_graph": 291.3e-3,
+        "generation_verify_graph": 277.4e-3,
         "draft_mtp_extend_glue": 67.7e-3,
         "draft_mtp_decode_glue": 94.9e-3,
     }
@@ -931,11 +936,15 @@ def test_replay_names_a_floor_priced_from_another_graph_backend(checkpoint, back
     report = EngineReplayRunnerFactory().create(0).run(prediction_to_replay_spec(config))
     provenance = report.metadata["prediction_provenance"]["aggregated"]
     label = GRAPH_BACKEND_LABELS[backend]
-    # The MTP decode-iteration terms note, once, the requests their cell was
+    # The verify graph term notes the batches it was measured at (B200 TP1 at nextn
+    # 3), and the MTP decode-iteration terms note, once, the requests their cell was
     # measured at (B200 TP1: 3-9), outside which they are extrapolated.
+    verify = (
+        "generation_verify_graph: measured at 3, 4, 6 and 7-9 requests; interpolated between them; held elsewhere"
+    )
     iteration = "iteration_verify_post_sampling: measured at 3-9 requests; extrapolated elsewhere"
     floor = [] if label is None else [f"context_host_launch: {label}"]
-    assert provenance["notes"] == [*floor, iteration]
+    assert provenance["notes"] == [*floor, verify, iteration]
     lines = format_prediction_stdout({"prediction_provenance": {"aggregated": provenance}}, "table").splitlines()
     for note in provenance["notes"]:
         assert f"Timing (aggregated) note: {note}" in lines
