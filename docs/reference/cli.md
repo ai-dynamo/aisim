@@ -137,7 +137,9 @@ To make a host work offline, cache the models before disconnecting. `aisim init 
 `aisim init --hardware H` do it for the model IDs listed in `aisim_core/data/hf_model_manifest.json` (a list of
 Hugging Face IDs only, never model metadata) at `main`; `init --revision` selects the dataset revision, not a model
 revision. `fetch` does it for any models you name. An FPM profile that pins a model with `model_revision` also reads
-that commit to verify the checkpoint, so cache both `main` and the profile's revision:
+that commit to verify the checkpoint, so cache both `main` and the profile's revision. A run reads model configs from
+`$AISIM_DATA_CACHE` (default `~/.cache/aisim/data`): `--cache-dir` moves only where `fetch` writes, so set
+`AISIM_DATA_CACHE` to the same directory for later runs:
 
 ```bash
 aisim data fetch --category model-config --dry-run        # what the manifest would cache
