@@ -1378,6 +1378,7 @@ def test_canonical_k31_fpm_profile_roundtrip_preserves_explicit_attention(
         observation.update(cache_layout="grouped", cache_groups=[group])
         evidence = {
             **state_provenance,
+            "observations_index": {"path": "synthetic-observations-index.json", "sha256": "b" * 64},
             "artifacts": [
                 {
                     "path": "synthetic-worker.json",
