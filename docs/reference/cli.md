@@ -127,7 +127,7 @@ their own token.
 | Behavior | Detail |
 |---|---|
 | Cache | A metadata file must contain a JSON object. It is stored after a successful download and read before any network call, keyed by repository and commit. A file the repository does not have (HTTP 404) is recorded too, so it is not requested again. |
-| Pinned revision | `main` (or any branch or tag) is resolved to a commit SHA once. The SHA is recorded in the cache and every later run of that model reads the same commit, so a moving branch never changes a prediction. `aisim data fetch --category model-config --model ID --refresh` resolves it again. A model pinned by an FPM profile (`model_revision`) always reads that commit; every other run reads the commit pinned for `main`. `--revision` (a branch, tag or SHA, with one `--model`) caches another commit for such a profile and leaves the `main` pin unchanged. |
+| Pinned revision | `main` (or any branch or tag) is resolved to a commit SHA once. The SHA is recorded in the cache and every later run of that model reads the same commit, so a moving branch never changes a prediction. `aisim data fetch --category model-config --model ID --refresh` resolves it again. Predictions read the commit pinned for `main`. An FPM profile's `model_revision` is read only to verify the checkpoint architecture; the model geometry still comes from the `main` pin. `--revision` (a branch, tag or SHA, with one `--model`) caches another commit for such a profile and leaves the `main` pin unchanged. |
 | Offline | With `AISIM_DATA_OFFLINE=1` AISim never connects. A model that is not cached fails with a `missing-data` error that names the file and the command that fetches it. |
 | Rate limits | HTTP 429 and the transient 500, 502, 503 and 504 are retried, up to 5 tries. AISim waits the `Retry-After` the server sends, else 1, 2, 4 and 8 seconds. A `Retry-After` above 60 seconds is reported instead of waited for. The final error names the token options: `HF_TOKEN`, `aisim init` and `hf auth login`. |
 | Quantization metadata | A missing `hf_quant_config.json` (HTTP 404) means the checkpoint has none. Any other failure (a rate limit that persists, a timeout, a server error) stops the run, because continuing would drop the quantization metadata and change the prediction. |
@@ -136,8 +136,8 @@ their own token.
 To make a host work offline, cache the models before disconnecting. `aisim init --all` and
 `aisim init --hardware H` do it for the model IDs listed in `aisim_core/data/hf_model_manifest.json` (a list of
 Hugging Face IDs only, never model metadata) at `main`; `init --revision` selects the dataset revision, not a model
-revision. `fetch` does it for any models you name. A model that an FPM profile pins with `model_revision` reads
-that commit, so cache it with the profile's revision:
+revision. `fetch` does it for any models you name. An FPM profile that pins a model with `model_revision` also reads
+that commit to verify the checkpoint, so cache both `main` and the profile's revision:
 
 ```bash
 aisim data fetch --category model-config --dry-run        # what the manifest would cache
