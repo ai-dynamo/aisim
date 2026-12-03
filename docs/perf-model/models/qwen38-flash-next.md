@@ -133,27 +133,39 @@ and per-batch medians are in
 
 At `nextn` 2 the draft-decode graph runs one decode, which carries the
 graph's QSA metadata alone. Two deployments are measured there, with the same
-derivation on CUPTI captures through SGLang's torch-profiler window (FP8 KV
-cache, HiCache, 3 draft tokens): B200 TP1 (job 3142950, point 447673,
-concurrency 24, 932 draft passes at 1-22 requests) and GB300 TP1 (job
-2544362, point 447621, concurrency 80, 424 draft passes at 36-72 requests).
-Each graph's traced window lies within 5 % of the profiler-free FPM
-DeviceTimer median at 13 of 13 (B200) and 14 of 14 (GB300) batches for the
-draft-decode graph, and at 12 of 13 and 14 of 14 for the draft extend.
+derivation on CUPTI captures through SGLang's torch-profiler window (seed 42,
+FP8 KV cache, HiCache, 3 draft tokens), each as one or more ranges of running
+requests:
 
-| System | TP | `nextn` 2 draft extend graph (us) | `nextn` 2 draft decode graph (us, one decode) | `nextn` 2 draft QSA attention (us per decode, requests) |
-| --- | --- | --- | --- | --- |
-| `b200_sxm` | 1 | 85.3 | 54.7 | 17.38 + 1.003 r, 1-22 |
-| `gb300` | 1 | 104.9 | 99.4 | 31.68 + 0.804 r, 36-72 |
+| System | TP | Requests | `nextn` 2 draft extend graph (us) | `nextn` 2 draft decode graph (us, one decode) | `nextn` 2 draft QSA attention (us per decode) | Capture |
+| --- | --- | --- | --- | --- | --- | --- |
+| `b200_sxm` | 1 | 1-22 | 85.3 | 54.7 | 17.38 + 1.003 r | job 3142950, point 447673 |
+| `gb300` | 1 | 10-12 | 86.7 | 52.6 | 29.86 | job 2545227, point 447619 |
+| `gb300` | 1 | 36-72 | 104.9 | 38.99 + 0.865 r | 50.78 at 36, 31.68 + 0.804 r at 37-72 | job 2544362, point 447621 |
+
+A flat value is the pass-weighted median over the range's batches, a line the
+pass-weighted least-squares fit. These terms are not flat in batch everywhere:
+the GB300 draft decode term rises from 70.2 to 99.8 us over 36-72 requests
+(a line) and the draft extend term from 92.8 to 106.0 us (kept flat, its
+median). The GB300 draft QSA at 36 requests is its measured median (the line
+would give 60.6 us there). Between the two GB300 ranges every term is
+**interpolated** linearly between its values at 12 and 36 requests; outside
+the ranges it is held at the nearest measured end. Each traced graph window
+lies within 5 % of the profiler-free FPM DeviceTimer median at every batch
+with 10 or more steps in both, except one B200 draft-extend batch (2
+requests, +5.6 %). An nsys capture of the B200 point (job 3144237, 14-22
+requests) gives 82.6 and 57.2 us for the two graph terms and a draft QSA
+line within -5.1..+1.4 % of the CUPTI one; it validates the B200 cells and
+does not enter them.
 
 At `nextn` 2 every other GPU and TP counts its draft graphs' framework
 kernels, as at any other `nextn`, and its draft decodes read the `nextn` 3
 draft QSA cell above (measured with two draft decodes per graph). Every
-`nextn` other than 2 and 3 reads the `nextn` 3 draft QSA cells too. Below 36
-requests the GB300 TP1 `nextn` 2 draft QSA holds at its 36-request value,
-60.6 us per decode, against the 16.47 us its `nextn` 3 cell measured at 2
-requests. The draft QSA cell's depth comes from the op's `draft_nextn`; an
-op serialized without it reads the `nextn` 3 cell.
+`nextn` other than 2 and 3 reads the `nextn` 3 draft QSA cells too. The draft
+QSA cell's depth comes from the op's `draft_nextn`; an op serialized without
+it reads the `nextn` 3 cell. The derivation, the per-batch terms and the
+script that prints these rows are in
+[`benchmarks/evidence/qwen38-mtp-iteration-nextn2/`](../../../benchmarks/evidence/qwen38-mtp-iteration-nextn2/README.md).
 
 The GB300 TP4 cells come from an nsys-free CUPTI capture (job 2514194): SGLang
 under nsys hangs at the capture-range start on GB300, so SGLang's
@@ -180,10 +192,11 @@ forward (`generation_verify_graph`): the exclusive time of the framework
 kernels outside the module families (GEMM, MoE, GDN, mHC, QSA and PLE,
 communication) plus the idle time inside the graph window, minus the model's
 own small ops of that kind (embedding and norms: 147.7 to 156.3 us per cell),
-from the same captures. It is nearly flat in batch within each measured range.
-On SGLang 0.5.23 at `nextn` 3, and at `nextn` 2 on B200 TP1 and GB300 TP1,
-which read their `nextn` 3 cell below; elsewhere the verify forward has no
-such term. Their `nextn` 2 captures also yield a verify term (271.3 and
+from the same captures. Each `nextn` 3 verify cell below is nearly flat in
+batch within its measured range. On SGLang 0.5.23 at `nextn` 3, and at
+`nextn` 2 on B200 TP1 and GB300 TP1, which read their `nextn` 3 cell below
+at every batch; elsewhere the verify forward has no such term. Their `nextn`
+2 captures also yield a verify term (B200 TP1 271.3 us, GB300 TP1 342.4 and
 408.5 us), which is not used: CUPTI splits the verify graph's kernel and idle
 time differently from nsys (0.719x on GB300 TP1, above), so it is not
 comparable with the nsys cells. The GDN gated RMSNorm is a GDN kernel, so the
@@ -316,36 +329,51 @@ closure rule fixed before the run. That capture shows a known non-linearity
 the per-request part averages over: the sampling kernels step up by about
 95 us between 14 and 15 requests and again between 16 and 17.
 
-At `nextn` 2 (3 draft tokens) two deployments have their own cells, by the
-same method on CUPTI captures through SGLang's torch-profiler window (seed-42
-AgentX serving, FP8 KV cache, HiCache, rank 0). Both take the host idle from
-the profiler-free FPM wall minus device time minus the traced kernels (median
-over the batches with 10 or more traced and FPM steps):
+At `nextn` 2 (3 draft tokens) two deployments have their own cells, from
+CUPTI captures through SGLang's torch-profiler window (seed-42 AgentX
+serving, FP8 KV cache, HiCache, rank 0), GB300 TP1 as two ranges of running
+requests. Every host idle here is the profiler-free FPM wall minus device
+time minus the traced kernels, as for GB300 TP4/EP4 at `nextn` 3:
 
-| System | TP / EP | GDN verify lane, state | Sampling | State commit | Other | Host idle | Measured requests |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| `b200_sxm` | 1 / 1 | FlashInfer, BF16 | 271.0 + 24.20 r | 13.9 + 35.66 r | 65.7 + 0.78 r | 108.8 (FPM minus kernels) | 1-22; provisional |
-| `gb300` | 1 / 1 | ReplaySSM, BF16 | 495.4 + 16.95 r | -60.3 + 51.36 r, at least 0 | 60.2 + 0.71 r | 19.8 (FPM minus kernels) | 36-72 |
+| System | TP / EP | GDN verify lane, state | Requests | Sampling | State commit | Other | Host idle | Capture |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `b200_sxm` | 1 / 1 | FlashInfer, BF16 | 1-22 | 271.0 + 24.20 r | 13.9 + 35.66 r | 65.7 + 0.78 r | 108.8 | job 3142950, point 447673 |
+| `gb300` | 1 / 1 | ReplaySSM, BF16 | 2-12 | 124.5 + 26.36 r | 163.3 + 34.57 r | 19.4 + 4.11 r | 96.7 | job 2545227, point 447619 |
+| `gb300` | 1 / 1 | ReplaySSM, BF16 | 36-72 | 495.4 + 16.95 r | -60.3 + 51.36 r | 60.2 + 0.71 r | 19.8 | job 2544362, point 447621 |
 
-- B200 TP1 (job 3142950, point 447673, concurrency 24) is **provisional**:
-  its traced iteration fails the FPM closure at 5 of 13 batches (1-3, 6 and
-  7 requests), so its traced idle (148.5 us) is replaced by the FPM-implied
-  idle. An nsys capture is to split the kernels and the idle and replace the
-  row. Against the profiler-free FPM of the same tier the cell prices
-  -3.0..+5.0 % at 1-22 requests and -2.8..-0.2 % at 23-25.
-- GB300 TP1 (job 2544362, point 447621, concurrency 80) closes against the
-  FPM at 14 of 14 batches, but the profiler adds 74-108 us per iteration to
-  the FPM wall minus device time inside its windows, most of the 127.6 us
-  traced idle, so the idle is the FPM-implied one, as for GB300 TP4/EP4 at
-  `nextn` 3. The state commit's fixed part is negative (a line through 36-72
-  requests): each kernel part is held at 0 or more, which the state commit
-  reaches below 1.2 requests. Below 36 requests the cell is **extrapolated**:
-  it prices -0.9..+0.9 % against its FPM inside the measured requests and
-  -1.2..+24.0 % outside them (+7.1..+24.0 % at 2-16 requests). A capture at
-  2-12 requests (point 447619) is to be merged into the cell.
+- B200 TP1 takes its kernel parts from the CUPTI bucket means, by the `nextn`
+  3 method. Its traced iteration fails the 5 % FPM closure at 1-3, 6 and 7
+  requests through its idle, so the traced idle (148.5 us) is replaced by the
+  FPM-implied one. An nsys capture of the same point (job 3144237) validates
+  the kernels: at the 14-22 requests it covers, each kernel type and the
+  kernel union lie within -4.1..+0.5 % of the CUPTI bucket means (batches
+  with 10 or more iterations in both), and its in-span idle lies 16-30 us
+  below the CUPTI idle, the part the row replaces. At 1-13 requests the row
+  rests on the CUPTI per-request parts.
+- GB300 TP1 at 2-12 requests: the trace of point 447619 holds 10-12 requests
+  only, so the iteration total is the point's profiler-free FPM (its first
+  300 s, before any trace window) fitted as a line over 2-12 requests
+  (403.9 + 65.05 us per request). Less the host idle, it is split among the
+  kernel parts by their shares of the traced kernel time at 11-12 requests
+  (sampling 40.5 %, state commit 53.1 %, other 6.3 %).
+- GB300 TP1 at 36-72 requests: the kernel parts by the `nextn` 3 method. The
+  trace closes against the FPM, but the profiler adds 74-108 us per
+  iteration inside its windows, most of the 127.6 us traced idle, so the idle
+  is FPM-implied. The state commit's fixed part is negative (a line through
+  36-72 requests); each kernel part is held at 0 or more.
+- Between 12 and 36 requests each GB300 part is **interpolated** linearly
+  between the two rows' values at 12 and 36 requests; below 2 and above 72
+  requests it is **extrapolated** along the nearer row.
 
-The per-batch tables and the FPM comparison of the `nextn` 2 cells are kept
-with the campaign evidence outside the repository.
+The prediction provenance notes the ranges once, for example `measured at
+2-12 and 36-72 requests; interpolated between them; extrapolated elsewhere`.
+Against the profiler-free FPM wall minus device time (every batch with 10 or
+more steps) the sum of the four terms prices B200 TP1 -3.0..+5.0 % at 1-22
+requests and -2.8..+0.1 % at 23-26, and GB300 TP1 -2.0..+1.9 % at the
+measured requests of both points, -5.3..-0.5 % interpolated (13-31 requests
+of point 447621) and +1.8 % at 1 request. The per-bucket tables, the FPM
+tables, the nsys validation and the script that prints these rows are in
+[`benchmarks/evidence/qwen38-mtp-iteration-nextn2/`](../../../benchmarks/evidence/qwen38-mtp-iteration-nextn2/README.md).
 
 Every other system, TP/EP size, GDN verify lane, state dtype, SGLang version
 or `nextn` has no such term (0 ms), and the prediction provenance notes each
@@ -686,10 +714,12 @@ are resident.
   as a Sweeper ranking makes, favours the unmeasured configuration: B300 TP1 at
   8 requests adds about 995 us per decode iteration at `nextn` 3 and nothing at
   `nextn` 2.
-- At `nextn` 2 the GB300 TP1 cells are measured at 36-72 requests. Below that
-  its iteration terms are extrapolated (+7.1..+24.0 % against its FPM at 2-16
-  requests), and its draft QSA holds at its 36-request value (60.6 us per
-  decode, against 16.47 us measured at 2 requests at `nextn` 3).
+- At `nextn` 2 GB300 TP1 is measured at 2-12 and 36-72 requests and
+  interpolated between them (its iteration total -5.3..-0.5 % against the
+  FPM at 13-31 requests); its draft graph and draft QSA terms below 36
+  requests are measured at 10-12 only, and its kernel parts at 2-12 requests
+  are the FPM total split by the kernel shares traced at 11-12. The B200 TP1
+  `nextn` 2 kernels are validated by nsys at 14-22 requests only.
 - At one request the forward passes already price above SGLang's timers,
   which the missing work between the timers used to hide. On the held-out
   seed with step configurations that declare the serving lane flags, B300
