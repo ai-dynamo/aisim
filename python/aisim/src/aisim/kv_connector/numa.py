@@ -14,6 +14,7 @@ from pathlib import Path
 _NODES = Path("/sys/devices/system/node")
 _STATUS = Path("/proc/self/status")
 _SET_MEMPOLICY = {"x86_64": 238, "aarch64": 237}  # syscall numbers; libc has no wrapper
+_GET_MEMPOLICY = {"x86_64": 239, "aarch64": 236}
 _MPOL_BIND = 2
 
 
@@ -50,9 +51,22 @@ def _apply(node: int, cpus: set[int]) -> None:
     mask = (ctypes.c_ulong * 16)()
     mask[node // 64] = 1 << node % 64
     syscall = ctypes.CDLL(None, use_errno=True).syscall
+    previous_mode = ctypes.c_int()
+    previous_mask = (ctypes.c_ulong * 16)()
+    if syscall(
+        ctypes.c_long(_GET_MEMPOLICY[os.uname().machine]), ctypes.byref(previous_mode), previous_mask,
+        ctypes.c_ulong(1024), ctypes.c_void_p(), ctypes.c_ulong(0),
+    ):  # fmt: skip
+        raise OSError(ctypes.get_errno(), f"get_mempolicy: {os.strerror(ctypes.get_errno())}")
     if syscall(ctypes.c_long(number), ctypes.c_long(_MPOL_BIND), mask, ctypes.c_ulong(1024)):
         raise OSError(ctypes.get_errno(), f"set_mempolicy(MPOL_BIND): {os.strerror(ctypes.get_errno())}")
-    os.sched_setaffinity(0, cpus)  # a subset of the current affinity: nothing left half done
+    try:
+        os.sched_setaffinity(0, cpus)
+    except OSError:
+        if syscall(ctypes.c_long(number), ctypes.c_long(previous_mode.value), previous_mask, ctypes.c_ulong(1024)):
+            # Do not let auto report an unbound worker while MPOL_BIND is still installed.
+            raise RuntimeError(f"cannot restore NUMA memory policy: {os.strerror(ctypes.get_errno())}") from None
+        raise
 
 
 def bind(
@@ -61,7 +75,8 @@ def bind(
     """Bind this thread, and all it starts later, to one node; return what ``stats.json`` records.
 
     ``auto`` takes the usable node with the most free memory, leaves the worker unbound when that node
-    cannot hold ``need_kb``, and never fails; a named node must work.
+    cannot hold ``need_kb`` or binding is refused; a named node must work. Failure to restore the
+    previous memory policy is fatal even with ``auto``.
     """
     if choice == "off":
         return {"node": None, "reason": "--numa-node off"}

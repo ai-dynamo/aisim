@@ -22,7 +22,9 @@ the result a verifiable record.
 
 1. Freeze the comparison as `aisim-eval` describes. Keep calibration inputs apart from truth
    inputs and list them as `Assumption` entries (`kind` `calibration` or `truth`, `status`
-   `verified` or `estimated`).
+   `verified` or `estimated`). A record that is not a held-out result (a calibration-seed or warm-up
+   score) carries the truth assumption `diagnostic` with value `true`; the catalog never shows it as a
+   cell's accuracy.
 2. Build the predictor through the canonical `best_available` interface. Compute its identity with
    `PredictionIdentity.build(code_path, data_pins, spec_sha256, code_version=behavior_version)`;
    pins are SHA-256 of the exact profiles and tables used. Require a release or behavior version

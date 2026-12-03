@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import ctypes
 import hashlib
 import importlib.metadata
@@ -17,6 +18,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -25,7 +27,7 @@ import pytest
 from aisim.kv_connector import numa, object_header
 from aisim.kv_connector.__main__ import main
 from aisim.kv_connector.fake import FakeEngine
-from aisim.kv_connector.rank import claim_store
+from aisim.kv_connector.rank import _Rank, claim_store
 from aisim.kv_connector.supervisor import LMCacheEngine
 from aisim.kv_connector.virtual_pool import HUGE_PAGE, SMALL_PAGE, map_hugepages, map_virtual
 
@@ -128,6 +130,87 @@ def test_second_client_is_refused(tmp_path):
         main(["--engine", "fake", "--socket", worker.socket_path, "--out-dir", str(tmp_path), "--block-size", "16"])
     assert worker.call("close", finished=[]) == {"ok": True}
     assert worker.finish()[0] == 0
+
+
+@pytest.mark.parametrize("transfer_fails", [False, True])
+def test_nixl_save_result_reaches_the_client_after_the_cpu_copy(tmp_path, monkeypatch, transfer_fails):
+    from aisim.kv_connector import fake
+
+    copied, stored, operations = [], [], []
+    rank = _Rank.__new__(_Rank)
+    rank._counts, rank._gpu, rank._bad_object = Counter(), SimpleNamespace(tokens={}), None
+    rank._log = lambda op, **fields: operations.append((op, fields))
+
+    async def mem_to_storage(keys):
+        assert copied == ["a"]  # the GPU-to-CPU copy has already completed
+        if transfer_fails:
+            raise OSError("NIXL write failed after CPU copy")
+        stored.extend(keys)
+
+    nixl = SimpleNamespace(
+        mem_to_storage=mem_to_storage,
+        storage_to_mem=lambda keys: [],
+        _format_object_key=str,
+        memory_allocator=SimpleNamespace(align_bytes=8192),
+    )
+    rank._engine = SimpleNamespace(
+        storage_manager=SimpleNamespace(storage_backends={"NixlStorageBackend": nixl}),
+        lookup=lambda *args, **kwargs: 0,
+        lookup_pins={},
+    )
+    rank._trace_engine()
+
+    def save():
+        copied.append("a")
+        rank._gpu.tokens["a"] = 256
+        try:
+            asyncio.run(nixl.mem_to_storage(["object"]))
+        except OSError:
+            pass  # LMCache logs transfer errors and returns from wait_for_save anyway
+
+    rank._worker = SimpleNamespace(
+        wait_for_save=save, get_block_ids_with_load_errors=lambda: set(), clear_connector_metadata=lambda: None
+    )
+
+    class RankPipe:
+        """In-process transport retaining the rank's success/error envelope."""
+
+        def send(self, message):
+            assert message == ("save",)
+            try:
+                self.reply = (True, rank.save())
+            except Exception as error:
+                self.reply = (False, str(error))
+
+        def poll(self, timeout):
+            return True
+
+        def recv(self):
+            return self.reply
+
+    supervisor = LMCacheEngine.__new__(LMCacheEngine)
+    supervisor._pipes, supervisor._rank_timeout = [RankPipe()], 1
+    engine = FakeEngine(256)
+    engine.wait_for_save = supervisor.wait_for_save
+    monkeypatch.setattr(fake, "FakeEngine", lambda chunk_size: engine)
+    worker = Worker(tmp_path)
+    worker.call("hello", **HELLO)
+    worker.send("request", id="a", tokens=[0] * 256)
+    worker.call("start_load", step=step(new=[new("a", 0, 0, 256)]))
+    reply = worker.call("wait_for_save")
+    if transfer_fails:
+        assert "NIXL write failed after CPU copy" in reply["error"]
+        exit_code, stats, _ = worker.finish()
+        assert exit_code == 1 and "NIXL write failed after CPU copy" in stats["error"]
+        assert not stored and not operations
+    else:
+        assert reply["ok"] is True
+        assert worker.call("close", finished=["a"]) == {"ok": True}
+        exit_code, stats, rows = worker.finish()
+        assert exit_code == 0 and "error" not in stats
+        assert rows["a"]["saved"] == 256 and stored == ["object"]
+        assert rank._counts == {"put_ops": 1, "put_objects": 1, "put_bytes": 8192}
+        assert operations[0][0] == "put" and operations[0][1]["bytes"] == 8192
 
 
 def test_round_trip_writes_per_request_and_step_outputs(tmp_path):
@@ -340,6 +423,51 @@ def test_numa_binding_decision(choice, nodes, refused, bound, outcome):
     else:
         assert numa.bind(choice, nodes, apply) == outcome
     assert calls == ([bound] if bound else [])
+
+
+@pytest.mark.parametrize("choice", ["auto", 1])
+@pytest.mark.parametrize(("previous_mode", "previous_mask"), [(0, 0), (3, 3)])
+def test_numa_affinity_failure_restores_the_previous_memory_policy(monkeypatch, choice, previous_mode, previous_mask):
+    policy = [previous_mode, previous_mask]
+
+    def syscall(number, *args):
+        if number.value == numa._GET_MEMPOLICY[os.uname().machine]:
+            ctypes.cast(args[0], ctypes.POINTER(ctypes.c_int))[0] = policy[0]
+            args[1][0] = policy[1]
+        else:
+            policy[:] = [args[0].value, args[1][0]]
+        return 0
+
+    def refuse_affinity(pid, cpus):
+        assert policy == [numa._MPOL_BIND, 2]  # memory binding succeeded before the CPU race
+        raise OSError(22, "CPUs became unavailable")
+
+    monkeypatch.setattr(ctypes, "CDLL", lambda *args, **kwargs: SimpleNamespace(syscall=syscall))
+    monkeypatch.setattr(os, "sched_setaffinity", refuse_affinity, raising=False)
+    if choice == "auto":
+        with pytest.warns(UserWarning, match="CPUs became unavailable"):
+            assert numa.bind(choice, TWO_NODES, numa._apply)["node"] is None
+    else:
+        with pytest.raises(OSError, match="CPUs became unavailable"):
+            numa.bind(choice, TWO_NODES, numa._apply)
+    assert policy == [previous_mode, previous_mask]
+
+
+def test_numa_failed_memory_policy_restore_cannot_report_an_unbound_worker(monkeypatch):
+    calls = []
+
+    def syscall(number, *args):
+        calls.append(number.value)
+        return -1 if len(calls) == 3 else 0
+
+    def refuse_affinity(pid, cpus):
+        raise OSError(22, "CPUs became unavailable")
+
+    monkeypatch.setattr(ctypes, "CDLL", lambda *args, **kwargs: SimpleNamespace(syscall=syscall))
+    monkeypatch.setattr(os, "sched_setaffinity", refuse_affinity, raising=False)
+    with pytest.raises(RuntimeError, match="cannot restore NUMA memory policy"):
+        numa.bind("auto", TWO_NODES, numa._apply)
+    assert len(calls) == 3
 
 
 def test_numa_nodes_are_limited_to_the_allowed_memory_nodes_and_cpus(tmp_path, monkeypatch):

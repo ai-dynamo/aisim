@@ -113,7 +113,7 @@ Field tables on these pages use the following columns:
 | `engine.tokenization` | Unset (off) | predict only | Optional `workers` (positive integer, default `1`), `base_ms` and `per_input_token_us` (finite and non-negative, default `0`). Tokenizes each request on its worker before the engine; see [Request tokenization](#tokenization). A caller that opts in to [measured CPU overhead](#measured-cpu-overhead) fills it when unset. Aggregated and disaggregated token replay on `--stack engine` only; online replay, worker scaling, AFD, encoder pools and SGLang frontend stages (which already price the tokenizer) are rejected. |
 | `engine.extra_cpu_overhead` | Unset (off) | predict only | Optional `base_ms` and `per_input_token_us` (finite and non-negative, default `0`). Delays every request before the engine by `base_ms + per_input_token_us × input tokens` without queueing; see [Extra CPU overhead](#extra-cpu-overhead). Filled like `engine.tokenization` by [measured CPU overhead](#measured-cpu-overhead). Same replay support and rejections as `engine.tokenization`. |
 | `engine.detokenization` | Unset (off) | predict only | Optional `workers` (positive integer, default `1`), `base_ms` and `per_output_us` (finite and non-negative, default `0`). Detokenizes each pass's outputs on the worker that emits tokens before the client receives them; see [Response detokenization](#detokenization). Aggregated and disaggregated token replay on `--stack engine` only; online replay, worker scaling, AFD, encoder pools and `traffic.load.agentic_profile` are rejected. |
-| `engine.kv_connector` | Unset (off) | predict only | `endpoint` (required Unix socket path; may contain `{worker}` and `{dp_rank}`) and `timeout_ms` (positive integer, default `30000`, for each complete reply). Replies are limited to 64 KiB, including the newline. Lets an external KV cache manager supply prompt tokens to the simulated engine; see [External KV manager](#kv-connector). One aggregated vLLM worker role with prefix caching, in online execution on a runner that declares the capability; `--stack engine`, `host_offload`, `g3_offload`, `kvcr`, `state_cache`, `scheduler.launch`, pipeline or context parallelism and speculative decoding are rejected. |
+| `engine.kv_connector` | Unset (off) | predict only | `endpoint` (required Unix socket path; may contain `{worker}` and `{dp_rank}`; expanded paths must be unique) and `timeout_ms` (positive integer, default `30000`, for each complete reply). Replies are limited to 64 KiB, including the newline. Lets an external KV cache manager supply prompt tokens to the simulated engine; see [External KV manager](#kv-connector). One aggregated vLLM worker role with prefix caching, in online execution on a runner that declares the capability; `--stack engine`, `host_offload`, `g3_offload`, `kvcr`, `state_cache`, `scheduler.launch`, pipeline or context parallelism and speculative decoding are rejected. |
 
 <a id="tokenization"></a>
 
@@ -372,7 +372,9 @@ execution reject it.
 Every attention-DP rank of every replica connects to its own socket when the
 engine starts. `{worker}` is replaced with the replica's worker ID and
 `{dp_rank}` with the rank; the endpoint needs `{worker}` with more than one
-replica and `{dp_rank}` with `attention_data` above 1. AISim does not start
+replica and `{dp_rank}` with `attention_data` above 1. The expanded paths must
+be distinct: concatenating `{worker}{dp_rank}` can map different ranks to the
+same socket, so use a separator such as `{worker}-{dp_rank}`. AISim does not start
 the workers: the connector worker is a separate program that speaks the
 engine's connector protocol, and one must be listening on each socket before
 the run starts.
@@ -460,6 +462,8 @@ allowed node with the most free memory; `off` leaves placement to the
 launcher. `auto` leaves the worker unbound when the system refuses the
 binding or a `--real-pool` pool does not fit the node;
 `stats.json` records the node or the reason.
+If CPU binding fails after memory binding, the worker restores its previous
+memory policy; failure to restore it stops the worker.
 
 Two parts of vLLM's behavior are approximated. A resumed request is reported
 to the manager as vLLM's V2 model runner reports it, like a new request.

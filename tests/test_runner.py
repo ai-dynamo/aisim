@@ -4068,11 +4068,24 @@ def _aggregated(**worker) -> dict:
         ),
         ({"endpoint": "/run/kv-{dp_rank}.sock"}, _aggregated(parallelism={"replicas": 2}), "needs {worker}"),
         ({"endpoint": "/run/kv-{worker}.sock"}, _aggregated(parallelism={"attention_data": 2}), "needs {dp_rank}"),
+        (
+            {"endpoint": "/run/kv-{worker}{dp_rank}.sock"},
+            _aggregated(parallelism={"replicas": 12, "attention_data": 11}),
+            "maps two ranks to the same socket path",
+        ),
     ],
 )
 def test_prediction_rejects_unsupported_kv_connector(connector, engine, message) -> None:
     with pytest.raises(ValidationError, match=message):
         _kv_connector_prediction(connector, **engine)
+
+
+def test_kv_connector_accepts_distinct_socket_paths_for_multiple_digit_ranks() -> None:
+    endpoint = "/run/kv-{worker}-{dp_rank}.sock"
+    config = _kv_connector_prediction(
+        {"endpoint": endpoint}, **_aggregated(parallelism={"replicas": 12, "attention_data": 11})
+    )
+    assert config.engine.kv_connector.endpoint == endpoint
 
 
 def test_native_replay_tokenizes_on_the_placed_worker() -> None:

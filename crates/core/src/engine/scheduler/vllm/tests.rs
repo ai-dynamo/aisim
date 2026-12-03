@@ -4012,6 +4012,124 @@ mod kv_connector {
         assert_eq!(core.state().requests[&a].sequence.num_allocated_tokens(), 0);
     }
 
+    #[test]
+    fn a_deferred_completion_keeps_its_connector_request_id_reserved() {
+        let mut args = prefix_cache_args();
+        args.max_concurrent_batches = 2;
+        let mut core = VllmCore::new(args);
+        let (connector, peer) = worker(|_| 0);
+        core.set_kv_connector(connector.clone());
+        let id = core.receive(request(1, (0..8).collect(), 1));
+        pass(&mut core, &connector);
+        assert!(!core.state().requests.contains_key(&id));
+
+        let blocks = core.kv_manager.num_active_blocks();
+        assert!(blocks > 0, "completed request still holds its deferred KV");
+        let error = core
+            .apply_command(SchedulerCommand::Submit(request(
+                1,
+                (100..108).collect(),
+                1,
+            )))
+            .unwrap_err();
+        assert!(error.to_string().contains("already active"), "{error:#}");
+        assert!(!core.state().requests.contains_key(&id));
+        assert_eq!(core.kv_manager.num_active_blocks(), blocks);
+
+        // Rejection sends no request to the worker and leaves valid work usable.
+        let next = core.receive(request(2, (200..208).collect(), 1));
+        let result = pass(&mut core, &connector);
+        assert_eq!(result.output_signals.len(), 1);
+        assert_eq!(result.output_signals[0].uuid, next);
+        assert!(result.output_signals[0].completed);
+        core.try_execute_hidden_pass(0.0).unwrap();
+        assert_eq!(core.kv_manager.num_active_blocks(), 0);
+        connector.close().unwrap();
+        drop((core, connector));
+        let registered: Vec<_> = peer
+            .join()
+            .unwrap()
+            .into_iter()
+            .filter(|message| message["op"] == "request")
+            .map(|message| message["id"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(registered, [id.to_string(), Uuid::from_u128(2).to_string()]);
+    }
+
+    #[test]
+    fn a_request_the_pass_in_flight_runs_is_not_preempted() {
+        // A (8 tokens) and B (4 tokens) fill the 3 blocks in pass 0. A's next
+        // token needs a block that only preempting B frees. vLLM defers that
+        // free behind a consumer connector until pass 0 ends, so A waits one
+        // step instead.
+        let mut args = prefix_cache_args();
+        args.num_gpu_blocks = 3;
+        args.max_concurrent_batches = 2;
+        let mut core = VllmCore::new(args);
+        let (connector, _peer) = worker(|_| 0);
+        core.set_kv_connector(connector.clone());
+        core.receive(request(1, (0..8).collect(), 4));
+        core.receive(request(2, (100..104).collect(), 4));
+        let first = pass(&mut core, &connector);
+        core.complete_engine_boundary(first.end_ms);
+        let blocked = core.try_execute_hidden_pass(first.end_ms).unwrap();
+        assert!(blocked.output_signals.is_empty());
+        assert_eq!(core.state.preemptions_total, 0);
+    }
+
+    #[rstest]
+    #[case::alone(false)]
+    #[case::with_decoding_sibling(true)]
+    fn an_output_only_recompute_chunk_stays_in_flight(#[case] with_sibling: bool) {
+        let mut args = prefix_cache_args();
+        args.num_gpu_blocks = 5;
+        args.max_num_batched_tokens = Some(2);
+        args.max_num_seqs = Some(2);
+        let mut core = VllmCore::new(args);
+        let (connector, _peer) = worker(|message| {
+            if message["id"] == Uuid::from_u128(1).to_string() && message["local"] == 0 {
+                5
+            } else {
+                0
+            }
+        });
+        core.set_kv_connector(connector.clone());
+        if with_sibling {
+            core.receive(request(2, vec![100], 32));
+            pass(&mut core, &connector);
+        }
+        let a = core.receive(request(1, (300..306).collect(), 8));
+        // A knows twelve tokens, eleven computed. Preemption retains eight
+        // locally cached tokens, so its next two-token chunk is all outputs
+        // being recomputed and emits no token.
+        for _ in 0..6 {
+            core.try_execute_hidden_pass(0.0).unwrap();
+            if connector.start_load().unwrap() {
+                connector.wait_for_save().unwrap();
+            }
+        }
+        assert_eq!(core.state.requests[&a].num_computed_tokens, 11);
+        assert_eq!(core.state.requests[&a].sequence.len(), 12);
+        assert!(core.policy_preempt(0.0).is_some());
+        // B has computed seven tokens and occupies two blocks. It computes
+        // token eight beside A's readmission, then needs a third block.
+        core.args.max_num_batched_tokens = Some(if with_sibling { 3 } else { 2 });
+        core.args.max_concurrent_batches = 2;
+        let resumed = pass(&mut core, &connector);
+        assert_eq!(core.state.requests[&a].num_computed_tokens, 10);
+        assert_eq!(core.state.requests[&a].sequence.len(), 12);
+        assert!(resumed.output_signals.iter().all(|signal| signal.uuid != a));
+        if with_sibling {
+            assert_eq!(core.kv_manager.num_active_blocks(), 5);
+            core.complete_engine_boundary(resumed.end_ms);
+            let blocked = core.try_execute_hidden_pass(resumed.end_ms).unwrap();
+            assert!(blocked.output_signals.is_empty());
+            assert_eq!(core.state.preemptions_total, 1);
+        } else {
+            assert!(core.policy_preempt(0.0).is_none());
+        }
+    }
+
     fn lookup(id: Uuid, local: usize, len: usize) -> Value {
         json!({"op": "lookup", "id": id.to_string(), "local": local, "len": len})
     }

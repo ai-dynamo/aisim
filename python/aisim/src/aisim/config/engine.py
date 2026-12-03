@@ -2339,7 +2339,8 @@ def _validate_prediction_kv_connector(engine: EnginePredictionConfig) -> None:
         raise ValueError("engine.kv_connector does not support speculative decoding")
     if worker.scheduler.launch is not None:
         raise ValueError("engine.kv_connector cannot be combined with scheduler.launch")
-    # vLLM then runs more worker ranks than the tensor-parallel size states.
+    # Pipeline and prefill context parallelism add worker ranks that the tensor-parallel size does not
+    # state; the connector is not validated with decode context parallelism.
     parallel = worker.parallelism
     if parallel.pipeline > 1 or (parallel.prefill_context or 1) > 1 or (parallel.decode_context or 1) > 1:
         raise ValueError("engine.kv_connector does not support pipeline or context parallelism")
@@ -2350,6 +2351,13 @@ def _validate_prediction_kv_connector(engine: EnginePredictionConfig) -> None:
     ):
         if size > 1 and placeholder not in connector.endpoint:
             raise ValueError(f"engine.kv_connector.endpoint needs {placeholder} to give each rank its own socket")
+    paths = {
+        connector.endpoint.replace("{worker}", str(worker_index)).replace("{dp_rank}", str(dp_rank))
+        for worker_index in range(parallel.replicas)
+        for dp_rank in range(parallel.attention_data)
+    }
+    if len(paths) != parallel.replicas * parallel.attention_data:
+        raise ValueError("engine.kv_connector.endpoint maps two ranks to the same socket path")
 
 
 def _validate_prediction_host_offload(engine: EnginePredictionConfig) -> None:

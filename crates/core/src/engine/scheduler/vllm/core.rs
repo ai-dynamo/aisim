@@ -92,6 +92,11 @@ pub(crate) struct VllmRequestState {
     /// with the requests that arrived before that decision.
     arrival_ms: f64,
     is_decode_handoff: bool,
+    /// Completion blocks an activated handoff has yet to allocate. Set at
+    /// activation: no-evict admission, the one reader, never preempts, so the
+    /// allocation of a waiting handoff does not change before it runs.
+    /// `u32` so that it packs beside the flags and the state does not grow.
+    handoff_tail_blocks: u32,
     pub(crate) num_computed_tokens: usize,
     /// Prompt tokens that a decode handoff computes after its load. The
     /// final token supplies logits even when its page was transferred.
@@ -219,9 +224,16 @@ pub(crate) struct SchedulerState {
     /// activation. Transfer between these states preserves exactly one entry.
     queued_stats: QueueStats,
     queued_lengths: FxHashMap<Uuid, QueuedLength>,
+    /// Sum of `handoff_tail_blocks` over the activated handoffs in a waiting
+    /// queue, kept with their queued lengths.
+    waiting_handoff_tail_blocks: usize,
     /// Conservative upper bound for every order admitted to any waiting queue.
     /// Retaining removed orders keeps this valid across preemption and stale slots.
     max_queued_waiting_order: u64,
+    /// Largest order pushed to a queue front (preempted, or moved to the
+    /// connector queue). A request queued ahead of a smaller order has an order
+    /// at most this. Never lowered.
+    max_requeued_waiting_order: u64,
     #[cfg(test)]
     connector_waiting_selections: usize,
 }
@@ -326,16 +338,36 @@ impl SchedulerState {
                 RequestStatus::WaitingForRemoteKv | RequestStatus::Running => None,
             }
         };
+        let handoff_tail_blocks = request.handoff_tail_blocks as usize;
         if let Some(length) = length {
             assert!(self.queued_lengths.insert(uuid, length).is_none());
             self.queued_stats.add(length);
+            self.waiting_handoff_tail_blocks += handoff_tail_blocks;
         }
     }
 
     fn forget_queued_length(&mut self, uuid: Uuid) {
         if let Some(length) = self.queued_lengths.remove(&uuid) {
             self.queued_stats.remove(length);
+            // A destination that is pending or held is not resident yet.
+            if let Some(request) = self.requests.get(&uuid) {
+                self.waiting_handoff_tail_blocks -= request.handoff_tail_blocks as usize;
+            }
         }
+    }
+
+    /// Completion tails of the activated handoffs in a waiting queue, less
+    /// `exclude_request`'s own.
+    fn waiting_handoff_tail_blocks(&self, exclude_request: Option<Uuid>) -> usize {
+        // Prefill and aggregated workers never queue a handoff.
+        if self.waiting_handoff_tail_blocks == 0 {
+            return 0;
+        }
+        let excluded = exclude_request
+            .filter(|uuid| self.queued_lengths.contains_key(uuid))
+            .and_then(|uuid| self.requests.get(&uuid))
+            .map_or(0, |request| request.handoff_tail_blocks as usize);
+        self.waiting_handoff_tail_blocks - excluded
     }
 
     fn request_sequence_len(&self, uuid: Uuid) -> usize {
@@ -378,19 +410,37 @@ impl SchedulerState {
         if waiting_order >= self.max_queued_waiting_order {
             return queue.len();
         }
-        queue
-            .iter()
-            .position(|queued| {
-                let is_live = self.waiting_members.contains(queued)
-                    || (include_connector_waiting
-                        && self.connector_waiting_members.contains(queued));
-                is_live
-                    && self
-                        .requests
-                        .get(queued)
-                        .is_some_and(|request| request.waiting_order > waiting_order)
-            })
-            .unwrap_or(queue.len())
+        let live_order = |queued: &Uuid| {
+            let is_live = self.waiting_members.contains(queued)
+                || (include_connector_waiting && self.connector_waiting_members.contains(queued));
+            if !is_live {
+                return None;
+            }
+            Some(self.requests.get(queued)?.waiting_order)
+        };
+        let first_later = || {
+            queue
+                .iter()
+                .position(|queued| live_order(queued).is_some_and(|order| order > waiting_order))
+                .unwrap_or(queue.len())
+        };
+        if waiting_order < self.max_requeued_waiting_order {
+            return first_later();
+        }
+        // Nothing later than this order is queued ahead of a smaller one, so
+        // the later requests end the queue. Search from the tail, where an
+        // out-of-order handoff belongs.
+        let mut index = queue.len();
+        for (position, queued) in queue.iter().enumerate().rev() {
+            match live_order(queued) {
+                Some(order) if order > waiting_order => index = position,
+                Some(_) => break,
+                None => {}
+            }
+        }
+        // Holds unless a retired id is resubmitted while its old slot remains.
+        debug_assert_eq!(index, first_later());
+        index
     }
 
     /// Restore a destination removed during transfer without changing the
@@ -436,13 +486,7 @@ impl SchedulerState {
         }
         self.record_queued_length(uuid);
         self.waiting.push_front(uuid);
-        if self
-            .requests
-            .get(&uuid)
-            .is_some_and(VllmRequestState::owns_destination_capacity)
-        {
-            self.materialized_waiting.push_front(uuid);
-        }
+        self.mark_materialized_waiting(uuid);
     }
 
     /// Remove the selected head from its authoritative waiting queue.
@@ -511,6 +555,11 @@ impl SchedulerState {
     }
 
     fn mark_materialized_waiting(&mut self, uuid: Uuid) {
+        // Every push to a queue front passes through here.
+        if let Some(request) = self.requests.get(&uuid) {
+            self.max_requeued_waiting_order =
+                self.max_requeued_waiting_order.max(request.waiting_order);
+        }
         if self
             .requests
             .get(&uuid)
@@ -828,7 +877,7 @@ pub(crate) struct VllmCore {
     /// Requests the pass in flight runs, when vLLM defers freeing their
     /// blocks until that pass ends: async scheduling with a CPU tier, or on a
     /// grouped prefill or decode rank. A rank with a CPU tier lists the
-    /// requests the pass committed. A grouped prefill or decode rank lists
+    /// requests the pass committed. An external connector or a grouped prefill or decode rank lists
     /// every request the pass scheduled, as vLLM stamps each of them with the
     /// step (v0.31 `sched:1594-1600`, v0.32 `sched:1627-1633`, v0.33
     /// `sched:1856-1862`).
@@ -1011,7 +1060,7 @@ impl ReservedVllmDecode {
             .saturating_sub(self.kv.len())
     }
 
-    fn activate(self, kv_manager: &mut G1Manager) -> VllmRequestState {
+    fn activate(self, kv_manager: &mut G1Manager, block_size: usize) -> VllmRequestState {
         let Self { mut request, kv } = self;
         let prompt_len = request.sequence.num_input_tokens();
         let owner = request.sequence.lease.owner();
@@ -1036,6 +1085,8 @@ impl ReservedVllmDecode {
         request.recompute_tokens = usize::from(prompt_len - request.num_computed_tokens == 1);
         request.status = RequestStatus::Waiting;
         request.is_decode_handoff = true;
+        let tail = policy::blocks_needed_to_finish(&request.sequence, block_size, kv_manager, None);
+        request.handoff_tail_blocks = u32::try_from(tail).expect("completion tail fits u32");
         request
     }
 
@@ -1772,7 +1823,7 @@ impl VllmCore {
                     return Ok(SchedulerCommandEffects::new(SchedulerCommandResult::Noop));
                 };
                 let active_before = self.kv_manager.num_active_blocks();
-                let request = reservation.activate(&mut self.kv_manager);
+                let request = reservation.activate(&mut self.kv_manager, self.args.block_size);
                 self.active_destination_handoffs.insert(handoff_id, uuid);
                 self.state.forget_queued_length(uuid);
                 self.state.restore_waiting_in_order(uuid, request);
@@ -2028,13 +2079,21 @@ impl VllmCore {
             .payloads()
             .map(ReservedVllmDecode::unallocated_completion_blocks)
             .fold(0usize, usize::saturating_add);
-        if self.active_destination_handoffs.is_empty() {
-            return held;
-        }
-        // An activated handoff stays tracked until it finishes, so scan only
-        // the waiting queues rather than every resident request.
-        let activated_waiting = self
-            .state
+        let activated_waiting = self.state.waiting_handoff_tail_blocks(exclude_request);
+        #[cfg(debug_assertions)]
+        debug_assert_eq!(
+            activated_waiting,
+            self.scan_waiting_handoff_tail_blocks(exclude_request),
+            "waiting handoff completion tails drifted from the waiting queues"
+        );
+        held.saturating_add(activated_waiting)
+    }
+
+    /// What `SchedulerState::waiting_handoff_tail_blocks` maintains, summed
+    /// from the waiting queues.
+    #[cfg(debug_assertions)]
+    fn scan_waiting_handoff_tail_blocks(&self, exclude_request: Option<Uuid>) -> usize {
+        self.state
             .waiting_request_ids()
             .filter(|uuid| {
                 Some(*uuid) != exclude_request
@@ -2049,8 +2108,7 @@ impl VllmCore {
                     None,
                 )
             })
-            .fold(0usize, usize::saturating_add);
-        held.saturating_add(activated_waiting)
+            .fold(0usize, usize::saturating_add)
     }
 
     fn validate_request_id(&self, uuid: Uuid) -> anyhow::Result<()> {
@@ -2130,7 +2188,7 @@ impl VllmCore {
         }
         if let Some(connector) = &self.kv_connector {
             // The scheduler keeps block hashes only; the manager keys on token IDs.
-            connector.register(uuid, &request.tokens);
+            connector.register(uuid, &request.tokens)?;
         }
         let waiting_order = self.allocate_waiting_order();
         let mut request = self.make_request_state(request, RequestStatus::Waiting, waiting_order);
@@ -2227,6 +2285,7 @@ impl VllmCore {
             admissible_from_pass: 0,
             arrival_ms: 0.0,
             is_decode_handoff: false,
+            handoff_tail_blocks: 0,
             num_computed_tokens: 0,
             recompute_tokens: 0,
             drafts_ready: false,
@@ -4348,7 +4407,7 @@ impl VllmCore {
             self.pass_ran_work = !committed_requests.is_empty();
             if self.native_host_offload.is_some() {
                 self.in_flight_requests.clone_from(&committed_requests);
-            } else if self.kv_manager.grouped_transfer().is_some() {
+            } else if self.kv_connector.is_some() || self.kv_manager.grouped_transfer().is_some() {
                 // A chunk of a resumed request that computes only output
                 // tokens and ends before its last known token is scheduled
                 // and not committed. vLLM stamps it too.
@@ -4685,8 +4744,8 @@ impl VllmCore {
         }
         let selected = selected?;
         // vLLM does not free the blocks of a request the pass in flight runs
-        // until that pass ends (async scheduling with a CPU tier, or on a
-        // grouped prefill or decode rank), so it does not preempt such a
+        // until that pass ends (async scheduling with a CPU tier or a KV
+        // connector, or on a grouped prefill or decode rank), so it does not preempt such a
         // request: the allocation stops instead.
         if self.in_flight_requests.contains(&selected) {
             return None;
@@ -6211,6 +6270,55 @@ mod waiting_queue_tests {
     }
 
     #[test]
+    fn waiting_handoff_tails_follow_activation_admission_and_cancellation() {
+        let mut core = VllmCore::new(
+            MockEngineArgs::builder()
+                .engine_type(EngineType::Trtllm)
+                .worker_type(WorkerType::Decode)
+                .num_gpu_blocks(16)
+                .block_size(4)
+                .max_num_seqs(Some(2))
+                .max_num_batched_tokens(Some(32))
+                .enable_prefix_caching(true)
+                .speedup_ratio(0.0)
+                .build()
+                .unwrap(),
+        );
+        let ids: Vec<_> = (0..3).map(|i| Uuid::from_u128(710_000 + i)).collect();
+        // Each handoff holds one prompt block and is promised two more.
+        for (i, &uuid) in ids.iter().enumerate() {
+            let handoff_id = HandoffId::from(uuid);
+            core.apply_command(SchedulerCommand::ReserveDestination {
+                handoff_id,
+                request: DirectRequest {
+                    uuid: Some(uuid),
+                    tokens: vec![i as u32; 4],
+                    max_output_tokens: 8,
+                    ..DirectRequest::default()
+                },
+            })
+            .unwrap();
+            core.apply_command(SchedulerCommand::ActivateDestination { handoff_id })
+                .unwrap();
+        }
+        // Each read also checks the sum against the queue scan.
+        let headroom = |core: &VllmCore| {
+            [None, Some(ids[0])]
+                .map(|exclude| core.destination_handoff_completion_headroom(exclude))
+        };
+        assert_eq!(headroom(&core), [6, 4]);
+        // Two sequences run; excluding a running one changes nothing.
+        let pass = core.try_execute_hidden_pass(0.0).unwrap();
+        core.complete_engine_boundary(pass.end_ms);
+        assert_eq!(headroom(&core), [2, 2]);
+        core.apply_command(SchedulerCommand::CancelDestination {
+            handoff_id: HandoffId::from(ids[2]),
+        })
+        .unwrap();
+        assert_eq!(headroom(&core), [0, 0]);
+    }
+
+    #[test]
     #[ignore = "explicit release-mode destination statistics timing"]
     fn pending_statistics_large_queue_benchmark() {
         use std::hint::black_box;
@@ -6261,7 +6369,13 @@ mod waiting_queue_tests {
         // check would incorrectly append some out-of-order activations here.
         core.state.remove_from_waiting(ids[50]);
         core.state.prepend_waiting(ids[50]);
-        for &id in &ids[20..25] {
+        // Below a requeued order the search still runs from the front.
+        let state = &core.state;
+        assert_eq!(
+            state.insertion_index_for_waiting_order(&state.waiting, 30, false),
+            0
+        );
+        for &id in &ids[55..60] {
             core.state.remove_from_waiting(id);
             core.state.restore_connector_waiting_front(id, false);
         }

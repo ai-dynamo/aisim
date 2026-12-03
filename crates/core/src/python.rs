@@ -20,7 +20,7 @@ use crate::memo::{Memo, OnThread};
 use crate::perfmodel::afd::model::{AfdForwardPassPerfModel, AfdTimingConfig};
 use crate::perfmodel::engine::runtime::{
     FpmRankTerms, IterationDispatch, MixedPass, PerOpSlotValue, RANK_MEMO_CAPACITY, RankDetail,
-    RankPricing,
+    RankDiagnostics, RankOperation, RankPricing,
 };
 use crate::perfmodel::engine::{Engine as PerfEngine, RuntimeConfig};
 use crate::replay::{
@@ -386,6 +386,8 @@ struct AicTimingConfig {
     forward_model: Option<String>,
     #[serde(default)]
     fpm_profile: Option<serde_json::Map<String, serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fpm_checkpoint_source: Option<String>,
     #[serde(default, skip_serializing)]
     fpm_interpolation: Option<crate::FpmInterpolationMethod>,
     #[serde(default)]
@@ -509,6 +511,7 @@ impl AicTimingConfig {
             fallback_policy: self.fallback_policy,
             estimator_config,
             fpm_profile: self.fpm_profile.clone(),
+            fpm_checkpoint_source: self.fpm_checkpoint_source.clone(),
             database_mode: self.database_mode,
             transfer_policy: self.transfer_policy.clone(),
             systems_paths: roots,
@@ -675,6 +678,19 @@ struct IterationPricing {
 /// whether it is prefill: one part for a pure rank, up to two for a mixed one.
 /// A memo entry keeps it ([`AicTimingModel::native_rank_evidence`]).
 type RankEvidence = Vec<(Arc<ValidatedTimingPhase>, bool)>;
+
+/// A detailed estimate's operation, as rank evidence reads a rank's.
+fn rank_operation(
+    operation: &crate::perfmodel::engine::diagnostics::StaticOperationDiagnostics,
+) -> RankOperation<'_> {
+    (
+        &operation.name,
+        operation.latency_ms,
+        operation.energy_wms,
+        &operation.source,
+        &operation.details,
+    )
+}
 
 /// The prefill and decode parts of a mixed operation-graph rank with the
 /// operation names `names` (see [`AicTimingModel::rank_operation_evidence`]),
@@ -915,6 +931,7 @@ impl AicTimingModel {
         config.estimator_config =
             serde_json::from_value(serde_json::to_value(&provenance.config.estimator_config)?)?;
         config.fpm_profile = provenance.config.fpm_profile.clone();
+        config.fpm_checkpoint_source = provenance.config.fpm_checkpoint_source.clone();
         config.fpm_interpolation = None;
         config.gemm_dtype = provenance.config.gemm_quant_mode.clone();
         config.moe_dtype = provenance.config.moe_quant_mode.clone();
@@ -1644,17 +1661,18 @@ impl AicTimingModel {
                 !rank.operations.is_empty(),
                 "canonical model reported no operations for rank {index}'s work"
             );
+            let operations = rank.operations.iter().map(rank_operation);
             let prefill_fractions = Self::prefill_fractions(
                 kind,
                 query,
-                &rank.operations,
+                operations.clone(),
                 pricing.mix_step_passes.as_ref(),
             );
             for prefill in [true, false] {
                 let fractions = prefill_fractions
                     .iter()
                     .map(|&fraction| if prefill { fraction } else { 1.0 - fraction });
-                if let Some(phase) = self.operation_part_evidence(&rank.operations, fractions)? {
+                if let Some(phase) = self.operation_part_evidence(operations.clone(), fractions)? {
                     evidence.push((Self::corrected_phase(Arc::new(phase), correction)?, prefill));
                 }
             }
@@ -1715,19 +1733,22 @@ impl AicTimingModel {
         query: &RankQuery,
         rank: &RankPricing,
     ) -> Result<Vec<(Arc<ValidatedTimingPhase>, bool)>> {
-        let operations = rank.diagnostics.as_deref().unwrap_or_default();
-        ensure!(
-            !operations.is_empty(),
-            "canonical model reported no operations for rank {index}'s work"
+        let operations = rank.diagnostics.as_ref().map(RankDiagnostics::iter);
+        let Some(operations) = operations.filter(|operations| operations.len() > 0) else {
+            bail!("canonical model reported no operations for rank {index}'s work");
+        };
+        let prefill_fractions = Self::prefill_fractions(
+            kind,
+            query,
+            operations.clone(),
+            pricing.mix_step_passes.as_ref(),
         );
-        let prefill_fractions =
-            Self::prefill_fractions(kind, query, operations, pricing.mix_step_passes.as_ref());
         let mut parts = Vec::with_capacity(2);
         for prefill in [true, false] {
             let fractions = prefill_fractions
                 .iter()
                 .map(|&fraction| if prefill { fraction } else { 1.0 - fraction });
-            if let Some(phase) = self.operation_part_evidence(operations, fractions)? {
+            if let Some(phase) = self.operation_part_evidence(operations.clone(), fractions)? {
                 parts.push((Arc::new(phase), prefill));
             }
         }
@@ -1823,10 +1844,10 @@ impl AicTimingModel {
 
     /// The prefill fraction of each of a working rank's `operations`; see
     /// [`Self::rank_operation_evidence`].
-    fn prefill_fractions(
+    fn prefill_fractions<'a>(
         kind: IterationKind,
         query: &RankQuery,
-        operations: &[crate::perfmodel::engine::diagnostics::StaticOperationDiagnostics],
+        operations: impl ExactSizeIterator<Item = RankOperation<'a>>,
         passes: Option<&std::collections::HashMap<String, MixedPass>>,
     ) -> Vec<f64> {
         let token_share = match kind {
@@ -1839,14 +1860,14 @@ impl AicTimingModel {
                 ctx_tokens / (ctx_tokens + f64::from(query[3]))
             }
         };
+        let count = operations.len();
         let by_pass = (kind == IterationKind::Mixed)
             .then_some(passes)
             .flatten()
             .and_then(|passes| {
                 operations
-                    .iter()
-                    .map(|operation| {
-                        passes.get(&operation.name).map(|pass| match pass {
+                    .map(|(name, ..)| {
+                        passes.get(name).map(|pass| match pass {
                             MixedPass::ContextAttention => 1.0,
                             MixedPass::DecodeAttention => 0.0,
                             MixedPass::SharedNonAttention => token_share,
@@ -1854,33 +1875,32 @@ impl AicTimingModel {
                     })
                     .collect::<Option<Vec<_>>>()
             });
-        by_pass.unwrap_or_else(|| vec![token_share; operations.len()])
+        by_pass.unwrap_or_else(|| vec![token_share; count])
     }
 
     /// Phase evidence of a part of name-folded `operations`: each operation's
     /// latency, energy and SOL times its fraction, and an operation with none
     /// left out. `None` when no operation has a part. Details are kept only
     /// while diagnostics are captured, as for phase evidence.
-    fn operation_part_evidence(
+    fn operation_part_evidence<'a>(
         &self,
-        operations: &[crate::perfmodel::engine::diagnostics::StaticOperationDiagnostics],
+        operations: impl Iterator<Item = RankOperation<'a>> + Clone,
         fractions: impl Iterator<Item = f64> + Clone,
     ) -> Result<Option<ValidatedTimingPhase>> {
         let entries = operations
-            .iter()
             .zip(fractions)
             .filter(|(_, fraction)| *fraction > 0.0);
         // A memo entry keeps this list: size it once, to what it holds.
         let mut operations = Vec::with_capacity(entries.clone().count());
-        for (entry, fraction) in entries {
+        for ((name, latency_ms, energy_wms, source, details), fraction) in entries {
             let mut operation = TimingOperationEvidence::new(
-                entry.name.clone(),
-                entry.latency_ms * fraction,
-                Some(entry.energy_wms * fraction),
-                TimingEvidenceSource::from_native(&entry.source),
+                name.to_owned(),
+                latency_ms * fraction,
+                Some(energy_wms * fraction),
+                TimingEvidenceSource::from_native(source),
             )?;
             if self.diagnostic_model.is_some() {
-                let mut details = entry.details.clone();
+                let mut details = details.clone();
                 if let Some(sol) = &mut details.sol {
                     sol.latency_ms *= fraction;
                     sol.math_ms *= fraction;
@@ -3492,7 +3512,14 @@ fn resolve_role_timing(
         );
     }
     let memory_resources = |config: &AicTimingConfig| -> Result<_> {
-        if config.backend != "vllm" || config.pp != 1 || config.fpm_profile.is_none() {
+        if config.fpm_profile.is_none() {
+            return Ok(None);
+        }
+        ensure!(
+            config.backend != "sglang",
+            "SGLang FPM profiles support standalone forward-pass timing only"
+        );
+        if config.backend != "vllm" || config.pp != 1 {
             return Ok(None);
         }
         let resources = config.estimator_request(worker_type)?.fpm_resources()?;
@@ -8225,6 +8252,39 @@ mod tests {
     }
 
     #[test]
+    fn native_replay_rejects_sglang_standalone_fpm_profile() {
+        let mut role = ReplayRoleConfig::default();
+        role.rank.backend = Backend::Sglang;
+        role.rank.timing_model = TimingModelConfig::External {
+            provider: "aic".into(),
+            config: serde_json::json!({
+                "model": "test-model",
+                "backend": "sglang",
+                "system": "test-system",
+                "tp": 1,
+                "fpm_profile": {}
+            }),
+        };
+        let Err(error) = resolve_role_timing(
+            &mut role,
+            true,
+            ForwardPassWorkerType::Decode,
+            None,
+            false,
+            &mut Vec::new(),
+            &mut serde_json::Map::new(),
+        ) else {
+            panic!("native replay cannot consume an SGLang timing-only profile");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("SGLang FPM profiles support standalone forward-pass timing only"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
     fn launch_and_fit_must_agree_on_the_cuda_graph_capture_size() {
         for launch_size in [4096, 512] {
             let mut role = ReplayRoleConfig::default();
@@ -8307,6 +8367,7 @@ mod tests {
             systems_path: None,
             forward_model: None,
             fpm_profile: None,
+            fpm_checkpoint_source: None,
             fpm_interpolation: None,
             fpm_parquet_path: None,
             decoder_replay: false,
@@ -11200,7 +11261,8 @@ mod tests {
             ),
         ]);
         let fractions = |kind, passes: Option<&_>| {
-            AicTimingModel::prefill_fractions(kind, &query, &operations, passes)
+            let operations = operations.iter().map(rank_operation);
+            AicTimingModel::prefill_fractions(kind, &query, operations, passes)
         };
         assert_eq!(
             fractions(IterationKind::Mixed, Some(&passes)),

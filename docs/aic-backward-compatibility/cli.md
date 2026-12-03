@@ -771,6 +771,13 @@ K8sConfig:
 
 `Workers.agg.extra_cli_args` must be a `list[str]`, and the final command must include `--benchmark-mode` with one of `agg`, `prefill`, or `decode`. This runtime option selects the FPM collection phase; it does not change the required single aggregated-worker deployment topology. `K8sConfig.extra_env` accepts concrete `{name, value}` entries only; `valueFrom`, `envFrom`, and Secret-derived values are not supported. The normal rule, mapping, and versioned-template pipeline still builds the base command before the extra arguments are appended. If both `--benchmark-output-path` and `DYN_FPM_BENCHMARK_OUTPUT_PATH` are supplied, they must be identical. If neither is supplied, the generator adds `/results/benchmark.json` to both the command and environment.
 
+When the collector reads an archived deployment or generator override, its
+input also accepts `{name, value_from_env: name, value_sha256}` references.
+Inspecting or reusing retained results requires only the reference. A new
+worker launch requires the caller's environment value to match the recorded
+digest and delivers it over standard input.
+[Collector archive and replay rules](../perf-model/fpm-self-service/implementation.md#save-the-launch-inputs-in-the-existing-checkpoint)
+
 When the FPM collector drives these artifacts, its runtime also accepts this `K8sConfig.extra_env` entry:
 
 | Environment entry name | Default | Accepted value and behavior |

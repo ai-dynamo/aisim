@@ -201,10 +201,8 @@ impl Connection {
                 return Err("no reply: reply deadline exceeded".to_string());
             }
             if bytes.is_empty() {
-                if self.buffer.is_empty() {
-                    return Err("worker closed the connection".to_string());
-                }
-                break;
+                // A reply cut off before its newline is not a reply.
+                return Err("worker closed the connection".to_string());
             }
             let count = bytes
                 .iter()
@@ -357,9 +355,25 @@ impl KvConnector {
     }
 
     /// Give the worker a request's prompt before its first lookup.
-    pub(crate) fn register(&self, id: Uuid, tokens: &[u32]) {
+    pub(crate) fn register(&self, id: Uuid, tokens: &[u32]) -> Result<()> {
+        let mut connection = self.connection();
+        // Async completion can remove a request from the scheduler's live map
+        // before its deferred KV release ends the worker's ownership of its ID,
+        // and the worker hears of that release only in the next step.
+        // Reject reuse before sending anything, without poisoning the session.
+        let release_pending = matches!(
+            &connection.phase,
+            Phase::StepPending(step) if step.finished.contains(&id)
+        );
+        ensure!(
+            !connection.told.contains(&id)
+                && !connection.finished.contains(&id)
+                && !release_pending,
+            "request {id} is already active in the KV connector"
+        );
         // A failure stays in the connection and fails the next lookup.
-        let _ = self.connection().send(&Message::Request { id, tokens });
+        let _ = connection.send(&Message::Request { id, tokens });
+        Ok(())
     }
 
     /// Tokens the external manager can load after `local` of the request's
@@ -645,7 +659,7 @@ pub(crate) mod tests {
         for (expected, script) in cases {
             let (connector, peer) = scripted(30_000, script);
             let connector = connector.unwrap();
-            connector.register(Uuid::from_u128(1), &[7; 8]);
+            connector.register(Uuid::from_u128(1), &[7; 8]).unwrap();
             while expected.ends_with("bad prompt") && !peer.is_finished() {
                 std::thread::yield_now();
             }
@@ -738,6 +752,42 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_pending_step_keeps_finished_request_ids_reserved_until_load() {
+        let (connector, peer) = worker(|_| 0);
+        let id = Uuid::from_u128(1);
+        let next = Uuid::from_u128(2);
+        connector.register(id, &[7; 8]).unwrap();
+        connector.finished(id);
+        connector
+            .set_step(
+                vec![AdmittedStep {
+                    id: next,
+                    local: 0,
+                    external: 0,
+                    scheduled: 1,
+                }],
+                Vec::new(),
+            )
+            .unwrap();
+        assert!(connector.register(id, &[8; 8]).is_err());
+        assert!(connector.start_load().unwrap());
+        connector.wait_for_save().unwrap();
+        // The rejected command did not poison the connection; reuse is safe
+        // once the worker has acknowledged the step carrying the release.
+        connector.register(id, &[9; 8]).unwrap();
+        connector.close().unwrap();
+        drop(connector);
+        let received = peer.join().unwrap();
+        let requests: Vec<_> = received
+            .iter()
+            .filter(|message| message["op"] == "request")
+            .map(|message| message["tokens"].clone())
+            .collect();
+        assert_eq!(requests, [json!(vec![7; 8]), json!(vec![9; 8])]);
+        assert_eq!(received[2]["step"]["finished"], json!([id]));
+    }
+
+    #[test]
     fn an_admission_is_resumed_until_the_request_finishes() {
         let (connector, peer) = worker(|_| 0);
         let id = Uuid::from_u128(1);
@@ -745,6 +795,8 @@ pub(crate) mod tests {
         for finished in [false, false, true] {
             if finished {
                 connector.finished(id);
+                // The worker owns the ID until the next step tells it.
+                assert!(connector.register(id, &[7; 8]).is_err());
             }
             connector.set_step(admitted(), Vec::new()).unwrap();
             connector.start_load().unwrap();
