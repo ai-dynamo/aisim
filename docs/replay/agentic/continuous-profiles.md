@@ -72,8 +72,13 @@ rule also applies to finite replay without a profile; other AgentX requests
 follow dependency events. With `client: recorded`, finite replay still waits
 for authored offsets.
 
-Idle guards advance pending workload timers after a tree or the whole client
-workload has no outstanding requests for its configured cap. Requests queued
+Idle guards advance pending workload timers when a tree or the whole client
+workload has no outstanding requests. The tree guard waits for the tree's cap
+of idleness and then advances that tree's timers so the earliest fires at once.
+The global guard acts when the client workload turns idle, as the AgentX harness
+does: it shifts every pending timer at that moment so the earliest fires one cap
+after the idle start. That shift stands if another tree's timer wakes first
+inside the window, and a timer already within the cap is not moved. Requests queued
 for placement and requests between prefill and decode still count as outstanding.
 Pending timers include a blocked request's own delay once its predecessor
 completes, such as a joining turn's delay while its children are pending or a
