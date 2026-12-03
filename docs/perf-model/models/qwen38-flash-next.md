@@ -596,9 +596,11 @@ row and the GB300 rows at 36-64 tokens ran 1.5-4 % faster than the published
 ones, so the appended rows there may sit that much low against the rows below
 them. The draw above 64 tokens has no serving check: an
 AgentX concurrency-24 run on H200 TP2/EP2 had too few verify forwards above 60
-tokens to test it. The other layouts (`h200_sxm` 1 / 4, `b200_sxm` 2 / 1,
-`b300_sxm` and `gb300` 1 / 4) still end at 64 tokens; the end-to-end replays of
-their serving cells run at most 9 requests at once.
+tokens to test it. The `gb300` NVFP4 1 / 4 rows above 64 tokens were
+appended later (commit `7b6a96fbdddce7a896abafb7811ad32830605d4c`), again
+leaving the rows up to 64 tokens unchanged. The other layouts (`h200_sxm`
+1 / 4, `b200_sxm` 2 / 1 and `b300_sxm` 1 / 4) still end at 64 tokens; the
+end-to-end replays of their serving cells run at most 9 requests at once.
 
 Above the largest collected token count of a layout (64 tokens, batch 17 and
 more at `nextn` 3, for the layouts without the larger rows) the verify MoE is
