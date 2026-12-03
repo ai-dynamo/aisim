@@ -525,9 +525,9 @@ impl Qwen38QsaOp {
     /// 0.5.23, for the target role, or without a measured cell. A decode at
     /// `draft_nextn` 2 reads its own ranges where they were measured
     /// ([`DRAFT_QSA_ATTENTION_NEXTN2_US`]: linear inside each, interpolated between
-    /// two, held outside); every other decode reads the `nextn` 3 cells (two draft
-    /// decodes per graph, which share the graph's QSA metadata), at another `nextn`
-    /// unmeasured.
+    /// two, held outside); every other decode reads the `nextn` 3 ranges of
+    /// [`DRAFT_QSA_ATTENTION_US`] the same way (two draft decodes per graph, which
+    /// share the graph's QSA metadata), at another `nextn` unmeasured.
     fn draft_attention_ms(&self, db: &PerfDatabase, batch: u32) -> Option<f64> {
         if self.role != "mtp_draft" || db.backend != "sglang" || db.version != "0.5.23" {
             return None;
@@ -543,14 +543,12 @@ impl Qwen38QsaOp {
                 return Some(us / 1000.0);
             }
         }
-        DRAFT_QSA_ATTENTION_US
+        let ranges = DRAFT_QSA_ATTENTION_US
             .iter()
             .chain(DRAFT_QSA_ATTENTION_UNMEASURED.iter().map(|(cell, _)| cell))
-            .find(|cell| deployment(cell))
-            .map(|&(_, _, lo, hi, base, per_row)| {
-                let rows = f64::from(batch.clamp(lo, hi));
-                (base + per_row * rows) / 1000.0
-            })
+            .filter(move |cell| deployment(cell))
+            .map(|&(_, _, lo, hi, base, per_row)| (lo, hi, base, per_row));
+        ranged(ranges, f64::from(batch), false).map(|us| us / 1000.0)
     }
 }
 
@@ -560,11 +558,12 @@ impl Qwen38QsaOp {
 /// `base + per_row * rows` (rows = requests in the draft decode). Measured as the
 /// exclusive kernel time of the non-GEMM QSA kernels in the draft CUDA graph
 /// (seed-42 AgentX nsys of SGLang v0.5.23 serving; two decodes per graph), fitted
-/// linear in rows only inside each cell's measured batch range and held at the
-/// nearest end outside it. GB300 TP1, GB300 TP4 and B300 TP4 cover a single batch
+/// linear in rows only inside each measured batch range: per system and TP, ordered
+/// ranges, linear inside each, interpolated between two and held at the nearest end
+/// outside them. GB300 TP1, GB300 TP4 and B300 TP4 cover a single batch
 /// region. `(system, tp_size, rows_lo, rows_hi, base_us, per_row_us)`; jobs: B200 TP1
 /// 3100201 + 3102470 (rows 3-9), GB300 TP1 2484192 (rows 2), B300 TP1 1744000 +
-/// 1746959 (rows 9-12), B300 TP4/EP4 1744469 (rows 1), H200 TP2/EP2 6671089 +
+/// 1746959 (rows 9-12; rows 2-8 below), B300 TP4/EP4 1744469 (rows 1), H200 TP2/EP2 6671089 +
 /// 6676519 (rows 7-14), H200 TP4/EP4 6727601 (rows 7-10), B200 TP2/EP1 3119225
 /// (rows 2-4), GB300 TP4/EP4 2514194 (rows 1; an nsys-free CUPTI capture, see
 /// [`MTP_GRAPH_US`]). The collector cannot
@@ -572,12 +571,21 @@ impl Qwen38QsaOp {
 /// selection the draft extend captured. A system and TP without a cell reads the
 /// target decode rows at the indexer budget instead. These cells are measured at
 /// `nextn` 3; the `nextn` 2 cells are [`DRAFT_QSA_ATTENTION_NEXTN2_US`].
+///
+/// B300 TP1 at rows 2-8 is a CUPTI capture through SGLang's torch-profiler window (job
+/// 1789062, point 447136): the least-squares line through its per-batch medians
+/// weighted by kept passes (39.2-49.2 us per graph at 2-8 rows); it matches the nsys
+/// cell at 9 and 12 rows (50.7 against 48.3, 59.6 against 59.4 us per graph).
+/// `benchmarks/evidence/qwen38-mtp-graph-by-batch/` holds the per-batch values and the
+/// script that derives this row.
 /// `(system, tp_size, rows_lo, rows_hi, base_us, per_row_us)`.
 type DraftQsaCell = (&'static str, u32, u32, u32, f64, f64);
 
-const DRAFT_QSA_ATTENTION_US: [DraftQsaCell; 8] = [
+const DRAFT_QSA_ATTENTION_US: [DraftQsaCell; 9] = [
     ("b200_sxm", 1, 3, 9, 14.02, 1.268),
     ("b200_sxm", 2, 2, 4, 15.73, 0.192),
+    // CUPTI capture (job 1789062), rows 2-8.
+    ("b300_sxm", 1, 2, 8, 17.97, 0.827),
     ("b300_sxm", 1, 9, 12, 8.14, 1.809),
     ("b300_sxm", 4, 1, 1, 12.86, 0.0),
     ("gb300", 1, 2, 2, 16.47, 0.0),
@@ -683,7 +691,8 @@ pub struct Qwen38MtpGraphOp {
 /// draft phase, and the measured cells are kept for the draft extend.
 ///
 /// These cells are measured at `nextn` 3 (two decodes per draft decode graph); the
-/// `nextn` 2 cells are [`MTP_GRAPH_NEXTN2_US`].
+/// `nextn` 2 cells are [`MTP_GRAPH_NEXTN2_US`]. A deployment whose draft decode term
+/// was measured by batch reads [`DRAFT_DECODE_GRAPH_BY_BATCH_US`] for it.
 /// `(system, tp_size, draft_extend_us, draft_decode_us)`.
 type MtpGraphCell = (&'static str, u32, f64, f64);
 
@@ -715,7 +724,8 @@ const MTP_GRAPH_UNMEASURED: [(MtpGraphCell, &str); 0] = [];
 /// passes all come from a quiesced capture; open), B200 TP2/EP1 283-297 (rows 2-4),
 /// GB300 TP1 rows 2, B300 TP1 454-467 (rows 9-12), B300 TP4/EP4 rows 1, H200 TP2/EP2
 /// 922-936 (rows 7-14), H200 TP4/EP4 985-1010 (rows 7-10). Jobs as for
-/// [`DRAFT_QSA_ATTENTION_US`].
+/// [`DRAFT_QSA_ATTENTION_US`]. A deployment measured by batch reads
+/// [`VERIFY_GRAPH_BY_BATCH_US`] instead of its cell.
 const VERIFY_GRAPH_US: [(&str, u32, f64); 7] = [
     ("b200_sxm", 1, 291.3),
     ("b200_sxm", 2, 290.3),
@@ -733,6 +743,63 @@ const VERIFY_GRAPH_US: [(&str, u32, f64); 7] = [
 /// TP1 calibration.
 const VERIFY_GRAPH_UNMEASURED: [((&str, u32, f64), &str); 1] =
     [(("gb300", 4, 267.1), "unmeasured: GB300 TP1")];
+
+/// One measured range of a `nextn` 3 graph term by batch, per replay: `(system,
+/// tp_size, lo, hi, base_us, per_request_us)` over `lo..=hi` running requests.
+type GraphBatchRange = (&'static str, u32, u32, u32, f64, f64);
+
+/// The verify graph term at `nextn` 3 by batch, for the deployments whose term was
+/// measured by batch: per system and TP, ordered ranges, flat inside each,
+/// interpolated between two and held at the nearest end outside them. Such a
+/// deployment reads these ranges instead of its [`VERIFY_GRAPH_US`] cell; the
+/// derivation is the cell's, per batch with 10 or more kept passes.
+///
+/// - H200 TP4/EP4: nsys job 6814299 (point 447795, 1 request, 199 passes) and nsys job
+///   6811043 (point 447796, 4 requests, 24 passes); at 5-10 requests the cell (6811043
+///   measures 985-1001 us at 5-8 requests, 6727601 985-1010 at 7-10). The term steps up
+///   by about 240 us of idle between 4 and 5 requests; no capture holds 2-3 requests,
+///   which are interpolated.
+/// - B200 TP1: the cell's nsys captures per batch (3, 4 and 6 requests) and the
+///   pass-weighted median over 7-9 requests (430.2 us; those passes come from the
+///   quiesced capture 3102470, 9 requests has 8 passes). Held below 3 requests: a CUPTI
+///   capture (job 3122874) puts 1-2 requests within 1.2 us of 3.
+/// - B300 TP1: at 2-6 requests the cell's nsys level (9-12 requests) plus the step of a
+///   CUPTI capture through SGLang's torch-profiler window (job 1789062, point 447136),
+///   CUPTI(requests) minus its pass-weighted median over 9-12 requests (501.5 us):
+///   -76..-91 us. Only the step is used, because the two tracers split the verify
+///   graph's kernel and idle time differently (see [`MTP_GRAPH_US`]). At 7-12 requests
+///   the cell (CUPTI puts 7-8 requests at or above the 9-12 level). Held below 2
+///   requests.
+///
+/// `benchmarks/evidence/qwen38-mtp-graph-by-batch/` holds the per-batch terms and the
+/// script that derives these rows.
+const VERIFY_GRAPH_BY_BATCH_US: [GraphBatchRange; 13] = [
+    ("b200_sxm", 1, 3, 3, 277.4, 0.0),
+    ("b200_sxm", 1, 4, 4, 290.8, 0.0),
+    ("b200_sxm", 1, 6, 6, 291.3, 0.0),
+    ("b200_sxm", 1, 7, 9, 430.2, 0.0),
+    ("b300_sxm", 1, 2, 2, 362.9, 0.0),
+    ("b300_sxm", 1, 3, 3, 367.2, 0.0),
+    ("b300_sxm", 1, 4, 4, 375.9, 0.0),
+    ("b300_sxm", 1, 5, 5, 365.2, 0.0),
+    ("b300_sxm", 1, 6, 6, 377.4, 0.0),
+    ("b300_sxm", 1, 7, 12, 453.8, 0.0),
+    ("h200_sxm", 4, 1, 1, 708.9, 0.0),
+    ("h200_sxm", 4, 4, 4, 766.8, 0.0),
+    ("h200_sxm", 4, 5, 10, 1008.2, 0.0),
+];
+
+/// The draft decode graph term at `nextn` 3 by batch, read like
+/// [`VERIFY_GRAPH_BY_BATCH_US`] instead of the deployment's [`MTP_GRAPH_US`] draft
+/// decode cell. B300 TP1: at 2-8 requests the least-squares line through the
+/// per-batch terms of the CUPTI capture 1789062 (point 447136) weighted by kept
+/// passes, on the cell's nsys level: the cell plus CUPTI(requests) minus CUPTI's
+/// pass-weighted median over 9-12 requests (114.8 us; residuals -1.7..+3.2 us); at
+/// 9-12 requests the cell (nsys). Its draft extend keeps the cell at every batch.
+const DRAFT_DECODE_GRAPH_BY_BATCH_US: [GraphBatchRange; 2] = [
+    ("b300_sxm", 1, 2, 8, 76.39, 3.339),
+    ("b300_sxm", 1, 9, 12, 105.1, 0.0),
+];
 
 /// One measured range of the `nextn` 2 draft graph terms, per replay:
 /// `(system, tp_size, lo, hi, draft_extend (base_us, per_request_us), draft_decode
@@ -816,21 +883,42 @@ impl Qwen38MtpGraphOp {
     }
 
     /// The measured time of one graph replay in us at `requests` running requests,
-    /// when a cell of this `nextn` applies: the `nextn` 3 cells, or at `nextn` 2 the
-    /// [`MTP_GRAPH_NEXTN2_US`] and [`VERIFY_GRAPH_NEXTN2_US`] ranges.
+    /// when a cell of this `nextn` applies: the `nextn` 3 cells or batch ranges
+    /// ([`VERIFY_GRAPH_BY_BATCH_US`], [`DRAFT_DECODE_GRAPH_BY_BATCH_US`]), or at
+    /// `nextn` 2 the [`MTP_GRAPH_NEXTN2_US`] and [`VERIFY_GRAPH_NEXTN2_US`] ranges.
     fn measured_us(&self, db: &PerfDatabase, requests: f64) -> Option<f64> {
         if db.backend != "sglang" || db.version != "0.5.23" {
             return None;
         }
         match self.nextn {
-            3 => self.nextn3_us(db),
+            3 => self.nextn3_us(db, requests),
             2 => self.nextn2_us(db, requests),
             _ => None,
         }
     }
 
-    /// The `nextn` 3 cell of one replay, flat in batch.
-    fn nextn3_us(&self, db: &PerfDatabase) -> Option<f64> {
+    /// The `nextn` 3 batch ranges of this graph on `db`, `(lo, hi, base, per)`,
+    /// ordered; empty where the term is one cell.
+    fn nextn3_ranges(&self, db: &PerfDatabase) -> Vec<(u32, u32, f64, f64)> {
+        let table: &[GraphBatchRange] = match self.graph.as_str() {
+            "verify" => &VERIFY_GRAPH_BY_BATCH_US,
+            "draft_decode" => &DRAFT_DECODE_GRAPH_BY_BATCH_US,
+            _ => &[],
+        };
+        table
+            .iter()
+            .filter(|cell| (cell.0, cell.1) == (db.system.as_str(), self.tp_size))
+            .map(|&(_, _, lo, hi, base, per)| (lo, hi, base, per))
+            .collect()
+    }
+
+    /// The `nextn` 3 term of one replay at `requests` running requests: its batch
+    /// ranges where measured by batch, else its cell, flat in batch.
+    fn nextn3_us(&self, db: &PerfDatabase, requests: f64) -> Option<f64> {
+        let ranges = self.nextn3_ranges(db);
+        if let Some(us) = ranged(ranges.iter().copied(), requests, false) {
+            return Some(us);
+        }
         if self.graph == "verify" {
             return VERIFY_GRAPH_US
                 .iter()
@@ -887,18 +975,26 @@ impl Qwen38MtpGraphOp {
 
     /// `measured at <a-b> requests; held elsewhere` (or, with several ranges,
     /// `measured at <a-b> and <c-d> requests; interpolated between them; held
-    /// elsewhere`) for a graph term that reads `nextn` 2 ranges on `db`, a range
-    /// read from the `nextn` 3 cell marked `at nextn 3`; none otherwise and under SOL.
+    /// elsewhere`, more than two separated by commas) for a graph term that reads
+    /// `nextn` 2 ranges, or `nextn` 3 batch ranges, on `db`, a `nextn` 2 range read
+    /// from the `nextn` 3 cell marked `at nextn 3`; none otherwise and under SOL.
     pub fn range_label(&self, db: &PerfDatabase) -> Option<String> {
         if matches!(db.database_mode, DatabaseMode::Sol | DatabaseMode::SolFull)
             || db.backend != "sglang"
             || db.version != "0.5.23"
-            || self.nextn != 2
             || self.validate().is_err()
         {
             return None;
         }
-        let ranges = self.nextn2_ranges(db);
+        let ranges = match self.nextn {
+            2 => self.nextn2_ranges(db),
+            3 => self
+                .nextn3_ranges(db)
+                .into_iter()
+                .map(|(lo, hi, base, per)| (lo, hi, base, per, false))
+                .collect(),
+            _ => return None,
+        };
         if ranges.is_empty() {
             return None;
         }
@@ -935,10 +1031,11 @@ impl Qwen38MtpGraphOp {
         } else {
             ""
         };
-        Some(format!(
-            "measured at {}{between}; held elsewhere",
-            spans.join(" and ")
-        ))
+        let joined = match spans.split_last() {
+            Some((last, rest)) if rest.len() > 1 => format!("{} and {last}", rest.join(", ")),
+            _ => spans.join(" and "),
+        };
+        Some(format!("measured at {joined}{between}; held elsewhere"))
     }
 
     /// One replay at a generation batch of `batch_size` verify tokens (the running
@@ -2304,8 +2401,10 @@ pub(crate) mod tests {
                 .latency_ms,
             0.0
         );
-        // The target-verify graph: measured cell, or nothing where unmeasured.
-        assert!((us(mtp_graph("verify", 1, 3)) - 291.3).abs() < 1e-9);
+        // The target-verify graph: measured by batch (B200 TP1 holds its 3-request
+        // value at 2 requests), a cell, or nothing where unmeasured.
+        assert!((us(mtp_graph("verify", 1, 3)) - 277.4).abs() < 1e-9);
+        assert!((us(mtp_graph("verify", 2, 3)) - 290.3).abs() < 1e-9);
         let mut verify_tp4 = mtp_graph("verify", 4, 3);
         verify_tp4.fallback_kernels = 0;
         assert_eq!(verify_tp4.query(&db, 8).unwrap().latency_ms, 0.0);
@@ -2883,8 +2982,13 @@ pub(crate) mod tests {
                 Some("measured at 1-22 requests; held elsewhere")
             );
         }
-        // nextn 3 and another version have no range note.
-        assert_eq!(mtp_graph("verify", 1, 3).range_label(&b200), None);
+        // nextn 3 notes its batch ranges where measured by batch; another version
+        // has no range note.
+        assert_eq!(
+            mtp_graph("verify", 1, 3).range_label(&b200).as_deref(),
+            Some("measured at 3, 4, 6 and 7-9 requests; interpolated between them; held elsewhere")
+        );
+        assert_eq!(mtp_graph("draft_decode", 1, 3).range_label(&b200), None);
         let (_other, v24) = b200_db("0.5.24");
         assert_eq!(mtp_graph("verify", 1, 2).range_label(&v24), None);
         let op = |part: &str| iteration(part, 1, 1, 2);
@@ -3040,10 +3144,13 @@ pub(crate) mod tests {
         let graph = |db: &PerfDatabase, graph: &str, batch: u32| {
             mtp_graph(graph, 1, 3).query(db, batch).unwrap().latency_ms * 1000.0
         };
-        for (db, extend, decode, verify) in
-            [(&b200, 67.7, 94.9, 291.3), (&gb300, 63.8, 72.9, 267.1)]
-        {
-            for batch in [4, 48, 288] {
+        // B200 TP1 reads its verify term by batch (1, 12 and 72 requests), GB300
+        // TP1 its cell.
+        for (db, extend, decode, verify) in [
+            (&b200, 67.7, 94.9, [277.4, 430.2, 430.2]),
+            (&gb300, 63.8, 72.9, [267.1; 3]),
+        ] {
+            for (batch, verify) in [4, 48, 288].into_iter().zip(verify) {
                 assert!((graph(db, "draft_extend", batch) - extend).abs() < 1e-9);
                 assert!((graph(db, "draft_decode", batch) - decode).abs() < 1e-9);
                 assert!((graph(db, "verify", batch) - verify).abs() < 1e-9);
@@ -3110,10 +3217,18 @@ pub(crate) mod tests {
                 }
             }
         }
+        let by_batch = |table: &[GraphBatchRange], system: &str, tp: u32| {
+            table.iter().any(|cell| (cell.0, cell.1) == (system, tp))
+        };
         for &(system, tp, extend, decode) in &MTP_GRAPH_US {
             let (_root, db) = system_db(system, "0.5.23");
             for batch in [0, 1, 4, 37, 400] {
                 for (graph, us) in [("draft_extend", extend), ("draft_decode", decode)] {
+                    if graph == "draft_decode"
+                        && by_batch(&DRAFT_DECODE_GRAPH_BY_BATCH_US, system, tp)
+                    {
+                        continue;
+                    }
                     let got = mtp_graph(graph, tp, 3)
                         .query(&db, batch)
                         .unwrap()
@@ -3130,6 +3245,9 @@ pub(crate) mod tests {
             .iter()
             .chain(VERIFY_GRAPH_UNMEASURED.iter().map(|(c, _)| c))
         {
+            if by_batch(&VERIFY_GRAPH_BY_BATCH_US, system, tp) {
+                continue;
+            }
             let (_root, db) = system_db(system, "0.5.23");
             let got = mtp_graph("verify", tp, 3)
                 .query(&db, 12)
@@ -3142,6 +3260,15 @@ pub(crate) mod tests {
             );
         }
         for &(system, tp, lo, hi, base, per_row) in &DRAFT_QSA_ATTENTION_US {
+            // B300 TP1 has two ranges (tested with the batch ranges).
+            if DRAFT_QSA_ATTENTION_US
+                .iter()
+                .filter(|cell| (cell.0, cell.1) == (system, tp))
+                .count()
+                > 1
+            {
+                continue;
+            }
             let (_root, db) = system_db(system, "0.5.23");
             for rows in 0..=100 {
                 let expected = (base + per_row * f64::from(rows.clamp(lo, hi))) / 1000.0;
@@ -3153,6 +3280,151 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    /// The nextn-3 batch ranges: the verify term of H200 TP4/EP4, B200 TP1 and B300
+    /// TP1 and the B300 TP1 draft decode graph term and draft QSA, flat or linear
+    /// inside a range, interpolated between two and held outside; the ranges are
+    /// ordered and disjoint, and the provenance names them.
+    #[test]
+    fn nextn3_batch_ranges_price_their_measured_batches() {
+        for table in [
+            &VERIFY_GRAPH_BY_BATCH_US[..],
+            &DRAFT_DECODE_GRAPH_BY_BATCH_US[..],
+        ] {
+            for pair in table.windows(2) {
+                if (pair[0].0, pair[0].1) == (pair[1].0, pair[1].1) {
+                    assert!(pair[0].3 < pair[1].2, "{pair:?}");
+                }
+            }
+        }
+        for pair in DRAFT_QSA_ATTENTION_US.windows(2) {
+            if (pair[0].0, pair[0].1) == (pair[1].0, pair[1].1) {
+                assert!(pair[0].3 < pair[1].2, "{pair:?}");
+            }
+        }
+        let graph = |db: &PerfDatabase, graph: &str, tp: u32, requests: u32| {
+            mtp_graph(graph, tp, 3)
+                .query(db, requests * 4)
+                .unwrap()
+                .latency_ms
+                * 1000.0
+        };
+        let between =
+            |x0: f64, y0: f64, x1: f64, y1: f64, x: f64| y0 + (y1 - y0) * (x - x0) / (x1 - x0);
+        let (_h200, h200) = system_db("h200_sxm", "0.5.23");
+        for (requests, expected) in [
+            (1, 708.9),
+            (2, between(1.0, 708.9, 4.0, 766.8, 2.0)),
+            (3, between(1.0, 708.9, 4.0, 766.8, 3.0)),
+            (4, 766.8),
+            (5, 1008.2),
+            (12, 1008.2),
+        ] {
+            assert!(
+                (graph(&h200, "verify", 4, requests) - expected).abs() < 1e-9,
+                "{requests}"
+            );
+        }
+        // Batch 1 is a quarter request: held at the 1-request value.
+        let quarter = mtp_graph("verify", 4, 3)
+            .query(&h200, 1)
+            .unwrap()
+            .latency_ms
+            * 1000.0;
+        assert!((quarter - 708.9).abs() < 1e-9);
+        // H200 TP2/EP2 keeps its cell.
+        assert!((graph(&h200, "verify", 2, 3) - 926.9).abs() < 1e-9);
+        let (_b200, b200) = b200_db("0.5.23");
+        for (requests, expected) in [
+            (1, 277.4),
+            (3, 277.4),
+            (4, 290.8),
+            (5, (290.8 + 291.3) / 2.0),
+            (6, 291.3),
+            (7, 430.2),
+            (20, 430.2),
+        ] {
+            assert!(
+                (graph(&b200, "verify", 1, requests) - expected).abs() < 1e-9,
+                "{requests}"
+            );
+        }
+        let (_b300, b300) = system_db("b300_sxm", "0.5.23");
+        for (requests, expected) in [
+            (1, 362.9),
+            (2, 362.9),
+            (5, 365.2),
+            (6, 377.4),
+            (7, 453.8),
+            (80, 453.8),
+        ] {
+            assert!(
+                (graph(&b300, "verify", 1, requests) - expected).abs() < 1e-9,
+                "{requests}"
+            );
+        }
+        let line = |requests: f64| 76.39 + 3.339 * requests;
+        for (requests, expected) in [
+            (1, line(2.0)),
+            (2, line(2.0)),
+            (8, line(8.0)),
+            (9, 105.1),
+            (40, 105.1),
+        ] {
+            assert!(
+                (graph(&b300, "draft_decode", 1, requests) - expected).abs() < 1e-9,
+                "{requests}"
+            );
+        }
+        // Between 8 and 9 requests (34 verify tokens) the two ranges are interpolated.
+        let half = mtp_graph("draft_decode", 1, 3)
+            .query(&b300, 34)
+            .unwrap()
+            .latency_ms
+            * 1000.0;
+        assert!((half - between(8.0, line(8.0), 9.0, 105.1, 8.5)).abs() < 1e-9);
+        // The draft extend and B300 TP4/EP4 keep their cells.
+        assert!((graph(&b300, "draft_extend", 1, 4) - 78.2).abs() < 1e-9);
+        assert!((graph(&b300, "verify", 4, 1) - 258.9).abs() < 1e-9);
+        assert!((graph(&b300, "draft_decode", 4, 1) - 101.5).abs() < 1e-9);
+        let qsa = |rows: f64| 17.97 + 0.827 * rows;
+        for draft_nextn in [None, Some(3)] {
+            for (rows, expected) in [
+                (1, qsa(2.0)),
+                (2, qsa(2.0)),
+                (8, qsa(8.0)),
+                (9, 8.14 + 1.809 * 9.0),
+                (20, 8.14 + 1.809 * 12.0),
+            ] {
+                assert!(
+                    (draft_qsa_us(&b300, 1, draft_nextn, rows) - expected).abs() < 1e-9,
+                    "{rows}"
+                );
+            }
+        }
+        assert_eq!(
+            mtp_graph("verify", 4, 3).range_label(&h200).as_deref(),
+            Some("measured at 1, 4 and 5-10 requests; interpolated between them; held elsewhere")
+        );
+        assert_eq!(
+            mtp_graph("verify", 1, 3).range_label(&b300).as_deref(),
+            Some(
+                "measured at 2, 3, 4, 5, 6 and 7-12 requests; interpolated between them; held elsewhere"
+            )
+        );
+        assert_eq!(
+            mtp_graph("draft_decode", 1, 3)
+                .range_label(&b300)
+                .as_deref(),
+            Some("measured at 2-8 and 9-12 requests; interpolated between them; held elsewhere")
+        );
+        for (db, tp) in [(&b300, 4), (&h200, 2)] {
+            assert_eq!(mtp_graph("verify", tp, 3).range_label(db), None);
+        }
+        assert_eq!(mtp_graph("draft_extend", 1, 3).range_label(&b300), None);
+        let (_gb300, gb300) = system_db("gb300", "0.5.23");
+        assert_eq!(mtp_graph("verify", 1, 3).range_label(&gb300), None);
     }
 
     /// At nextn 2 every system and TP without a nextn-2 cell prices as before: the
