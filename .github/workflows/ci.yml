@@ -305,7 +305,7 @@ jobs:
             echo "::warning::The download with the read token failed; retrying anonymously"
             env -u HF_TOKEN python scripts/ci/op_latency_handoff.py pack --output "${archive}"
           fi
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: op-latency-data
           path: ${{ runner.temp }}/op-latency-data.tar
@@ -725,7 +725,7 @@ jobs:
             --wheel application-test-dist/*.whl \
             --output-dir "${RUNNER_TEMP}/bundled-configs-application"
       - name: Preserve wheel configuration inventory
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bundled-configs-application-${{ matrix.arch }}
           # Reports are root files; extracted payloads live in files/.
@@ -839,7 +839,7 @@ jobs:
         working-directory: python/aisim
       - name: Upload collected test assignments
         if: always() && matrix.shard.suite == 'contracts'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: application-test-inventory-${{ matrix.arch }}
           path: application-test-inventory.json
@@ -937,7 +937,7 @@ jobs:
               --inventory "${RUNNER_TEMP}/license-inventories/base/python/amd64-3.12.csv" \
               --inventory-only
           fi
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ci-python-inventories
           path: ${{ runner.temp }}/license-inventories/
@@ -971,7 +971,7 @@ jobs:
           cargo metadata --locked --all-features --format-version 1 \
             --manifest-path license-baseline-source/Cargo.toml \
             > "${RUNNER_TEMP}/license-inventories/base/cargo-metadata.json"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ci-crate-inventories
           path: ${{ runner.temp }}/license-inventories/
@@ -1005,7 +1005,7 @@ jobs:
           python scripts/ci/generate_license_evidence.py "${RUNNER_TEMP}/license-inventories/head" \
             --base-dir "${RUNNER_TEMP}/license-inventories/base" \
             --source-sha "${SOURCE_SHA}" --base-sha "${BASE_SHA}" --source-ref "${GITHUB_REF}"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: license-artifacts
           path: |
@@ -1081,7 +1081,7 @@ jobs:
       - name: Check native prediction numerical sentinels
         run: |
           python scripts/prediction_regression/check_prediction_numerics.py --output numerical-sentinels.json
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
           name: native-prediction-numerics

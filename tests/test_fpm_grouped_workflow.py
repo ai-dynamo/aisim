@@ -9,13 +9,11 @@ import csv
 import hashlib
 import json
 import logging
-import os
 import random
 import re
 from copy import deepcopy
 from decimal import Decimal
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -1733,6 +1731,7 @@ def test_native_grouped_pd_binds_timing_model_and_version_to_the_handoff(grouped
                 other.mkdir()
                 (other / "config.json").write_bytes((original / "config.json").read_bytes())
                 timing["model"] = measured["model"] = str(other)
+                timing["fpm_checkpoint_source"] = str(other)
                 systems = root.with_name("decode-systems")
                 systems.mkdir()
                 (systems / "h200_sxm.yaml").write_bytes((root / "h200_sxm.yaml").read_bytes())
@@ -7844,32 +7843,12 @@ def _glm_shaped_profile(profile, version):
 
 
 @pytest.mark.parametrize("version", ["0.31.0", "0.32.0", "0.33.0"])
-def test_glm_shaped_grouped_profile_replays_a_multi_turn_trace_with_hits(grouped_case, tmp_path, monkeypatch, version):
+def test_glm_shaped_grouped_profile_replays_a_multi_turn_trace_with_hits(
+    grouped_case, tmp_path, monkeypatch, supervised_child_budget, version
+):
     # A trace has no known host memory peak, so the CLI replays it only in a supervised child. Model the
     # supervisor context of that child, as test_unified_cli.py does.
-    import aisim.resources as resources
-
-    # Pytest stands in for both processes; its accumulated RSS is not the
-    # footprint of this tiny replay or its supervisor.
-    monkeypatch.setattr(
-        resources,
-        "discover_host",
-        lambda: resources.HostResources(8 * resources.GB, 6 * resources.GB, 2, 64 * resources.MIB),
-    )
-    monkeypatch.setattr(resources.psutil.Process, "memory_info", lambda self: SimpleNamespace(rss=64 * resources.MIB))
-    monkeypatch.setenv(
-        "_AISIM_SUPERVISED_BUDGET",
-        json.dumps(
-            {
-                "supervisor_pid": os.getpid(),
-                "memory_limit_bytes": 4_000_000_000,
-                "cpu_limit": 1,
-                "reserved_host_memory_bytes": 1_000_000_000,
-                "events_path": str(tmp_path / "events.jsonl"),
-                "ready_path": str(tmp_path / "ready"),
-            }
-        ),
-    )
+    monkeypatch.setenv("_AISIM_SUPERVISED_BUDGET", supervised_child_budget)
     profile, root = grouped_case
     profile = _glm_shaped_profile(profile, version)
     (Path(profile["model"]) / "config.json").write_text(json.dumps({"architectures": [profile["architecture"]]}))

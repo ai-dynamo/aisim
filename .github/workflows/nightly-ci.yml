@@ -325,7 +325,7 @@ jobs:
             --python "${RUNNER_TEMP}/venv-licenses/bin/python" \
             --inventory "${RUNNER_TEMP}/python-inventory/${MATRIX_ARCH}-${PYTHON_SERIES}.csv"
       - name: Preserve the dependency inventory as data
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nightly-python-inventory-${{ matrix.arch }}-${{ matrix.python-version }}
           path: ${{ runner.temp }}/python-inventory/*.csv
@@ -547,7 +547,7 @@ jobs:
             --root . "${inventory_args[@]}" --wheel "${DIST_DIR}"/*.whl \
             --output-dir "${RUNNER_TEMP}/bundled-configs-nightly"
       - name: Preserve wheel configuration inventory
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bundled-configs-nightly-${{ matrix.arch }}
           # Reports are root files; extracted payloads live in files/.
@@ -656,7 +656,7 @@ jobs:
         run: cargo metadata --locked --format-version 1 > "${RUNNER_TEMP}/cargo-metadata.json"
       - name: Preserve crate inventory for compliance evidence
         if: matrix.arch == 'amd64'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nightly-crate-inventory
           path: ${{ runner.temp }}/cargo-metadata.json
@@ -862,7 +862,7 @@ jobs:
       # of failing on a duplicate (or, across a UTC midnight, leaving two
       # "license" artifacts that would abort the OSRB attach's auto-select).
       - name: Upload license compliance artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: license-artifacts
           path: |
