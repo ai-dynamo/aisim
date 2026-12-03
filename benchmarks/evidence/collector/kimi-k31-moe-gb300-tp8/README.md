@@ -52,13 +52,38 @@ measured endpoint is one forward pass for the batch.
 
 ## Verification
 
-On the four original coordinates, MAPE decreased from 49.58% to 14.07%. Changing only the row selection yielded 39.05%. The revised 95th percentile absolute percentage error was 17.28%.
+The release dataset replaces all 44 GB300 eager decode coordinates with measured
+CUDA Graph rows and includes two shorter graph coordinates. On the four original
+evaluation shapes, switching to the matching standalone MXFP4 row reduces MAPE
+from 49.56% to 39.02%. Modeling the fused front, routed work and concurrent
+shared expert reduces it to **14.04%**. The graph DSA stage before the all-reduce
+fix yields 126.59% on the same inputs. [HF data revision](https://huggingface.co/datasets/ai-dynamo/aisim-data/tree/e5e998aca50175005e703c353d60cadefc7aaa87)
 
-| Batch | Past tokens per request | Prior (ms) | Revised (ms) | Measured (ms) | Signed error |
-|---:|---:|---:|---:|---:|---:|
-| 1 | 1024 | 13.749 | 10.842 | 9.216 | +17.65% |
-| 1 | 4096 | 13.574 | 10.661 | 9.255 | +15.19% |
-| 4 | 1024 | 16.182 | 11.928 | 10.578 | +12.76% |
-| 4 | 4096 | 16.295 | 12.064 | 10.901 | +10.67% |
+| Batch | Past tokens per request | Fused AR (ms) | Matched MXFP4 row (ms) | Fused MoE (ms) | Measured (ms) | Fused MoE signed error |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 1024 | 13.749 | 12.901 | 10.842 | 9.216 | +17.65% |
+| 1 | 4096 | 13.562 | 12.714 | 10.649 | 9.255 | +15.06% |
+| 4 | 1024 | 16.182 | 14.906 | 11.928 | 10.578 | +12.76% |
+| 4 | 4096 | 16.298 | 15.023 | 12.068 | 10.901 | +10.70% |
 
-The [ten-coordinate receipt](gb300-tp8-results.json) contains the four score points, their residuals, and a supplementary comparison of the six calibration coordinates with separate unprofiled forwards.
+The [release comparison](gb300-tp8-graph-refresh.json) records the table and
+calibration hashes, all four stages and the six supplemental coordinates. The
+earlier [pilot comparison](gb300-tp8-results.json) records 14.07% MAPE with the
+pilot DSA table and includes the per-operator residual breakdown.
+
+## Standalone MoE coverage
+
+The six-GPU dataset refresh measures DSA decode. The standalone MoE tables
+already in the dataset provide the reference prices for this experiment.
+This PR uses the GB300 SGLang 0.5.21 table and 144 independent trained-model
+graph traces to calibrate the native fused MoE price. The four held-out
+whole-model measurements and the calibration are specific to GB300 TP8.
+
+At the same TP8/EP1 geometry, batch 1 and 4, B200, B300 and GB200 also have
+SGLang 0.5.21 FlashInfer TRT-LLM W4A8 rows. H100 and H200 have W4A16 Marlin
+rows in 0.5.21 and W4A16 Triton rows in 0.5.23. In the pinned K3.1 vendor
+build, automatic runner selection requests FlashInfer on SM100/SM103 and
+resolves to Triton on Hopper. A dedicated K3.1 standalone collection would
+need to record this resolved runner and the SiTU activation on each GPU.
+[Vendor K3.1 runner selection](https://github.com/sgl-project/sglang/blob/afcd7d6b487a9cbe73e25941971b4cc107e6f9ae/python/sglang/srt/arg_groups/model_overrides/kimi_k3.py#L260-L278)
+· [Native automatic MXFP4 runner resolution](https://github.com/sgl-project/sglang/blob/afcd7d6b487a9cbe73e25941971b4cc107e6f9ae/python/sglang/srt/layers/quantization/mxfp4.py#L1514-L1521)
