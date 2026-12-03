@@ -163,14 +163,22 @@ def derive(terms, cells):
             if 9 <= bs <= 12 and k >= REGION_MIN
         ]
     )
-    level = round(draft_cell, 1) - OWN_DRAFT_DECODE - draft_level
-    low = [(bs, t + level, k) for bs, (t, k, *_) in draft.items() if bs <= 8]
+    shift = round(draft_cell, 1) - OWN_DRAFT_DECODE - draft_level
+    low = [
+        (bs, t + shift, k)
+        for bs, (t, k, *_) in draft.items()
+        if bs <= 8 and k >= PER_BATCH_MIN
+    ]
     base, slope = wls(low)
     draft_decode.append(("b300_sxm", 1, 2, 8, round(base, 2), round(slope, 3)))
     draft_decode.append(("b300_sxm", 1, 9, 12, round(draft_cell, 1), 0.0))
     # B300 TP1 draft QSA per decode: CUPTI 2-8 directly (two decodes per graph); the nsys cell at 9-12.
     qbase, qslope = wls(
-        [(bs, q / 2, k) for bs, (_, k, q, _) in draft.items() if bs <= 8]
+        [
+            (bs, q / 2, k)
+            for bs, (_, k, q, _) in draft.items()
+            if bs <= 8 and k >= PER_BATCH_MIN
+        ]
     )
     qsa = [
         ("b300_sxm", 1, bs, bs, round(draft_nsys[bs][2] / 2, 2), 0.0) for bs in low_nsys

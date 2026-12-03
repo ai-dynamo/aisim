@@ -26,11 +26,11 @@
   "kept": 1,
   "window": 687.712,
   "qsa_attn": 30.912,
-  "qsa_gemm": 0.0,
-  "other": 27.776,
+  "qsa_gemm": 44.224,
+  "other": 87.84,
   "idle": 12.672,
   "comm": 0.0,
-  "n_other": 12
+  "n_other": 42
  },
  "draft_extend|1": {
   "passes": 1,
