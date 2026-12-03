@@ -1366,6 +1366,7 @@ impl Engine {
                 "fpm_fmha_dtype requires forward_model='fpm'".into(),
             ));
         }
+        crate::operators::kimi_fused_allreduce::validate_spec(&spec)?;
         Self::validate_engine_database_mode(spec.engine.database_mode)?;
         Self::validate_engine_database_mode(db.database_mode)?;
         if spec.engine.database_mode != db.database_mode {

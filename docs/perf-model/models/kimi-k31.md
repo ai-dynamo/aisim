@@ -135,6 +135,21 @@ DCP=1 and no speculation. The decode refresh measures that layer inside native
 CUDA graph replay. Full-model request latency and overlap between layers require
 separate end-to-end measurements.
 
+### Overlap-aware op-level decode on GB300 TP8
+
+The GB300 TP8 graph pilot measures the 279 native collectives in a complete
+decode step. Its optional profile charges the part of their GPU time exposed
+after concurrent computation. The fused push-norm kernel also finalizes the
+routed-expert output and applies latent RMSNorm. The op-level estimator
+replaces six generic communication entries and the standalone latent RMSNorm
+charge together. It retains the routed-expert matrix multiplications.
+The profile covers batch 1 or 4 and interpolates between 512 and 6144 past
+tokens per request within the same batch. Other batches and out-of-range
+histories use the original operator estimates. The FPM path has its own
+whole-forward measurements.
+
+[Measured scope, four held-out decode points, and data setup](../../../benchmarks/evidence/collector/kimi-k31-fused-ar-gb300-tp8/README.md)
+
 ### Whole-forward latency on GB300 TP8
 
 The text-decoder FPM roofline combines gated DSA with KDA state traffic. The

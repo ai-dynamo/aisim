@@ -981,6 +981,17 @@ pub(crate) mod tests {
                 f_moe_ep_size: 4,
                 comm_quant_mode: CommQuantMode::Half,
             }),
+            OpSpec::KimiK31FusedAllReduce(
+                crate::operators::kimi_fused_allreduce::KimiK31FusedAllReduceOp {
+                    name: "generation_kimi_fused_allreduce".into(),
+                    scale_factor: 1.0,
+                    cells: vec![crate::operators::kimi_fused_allreduce::ExposedCell {
+                        batch: 1,
+                        past: 512,
+                        exposed_ms: 0.25,
+                    }],
+                },
+            ),
         ];
 
         // Exhaustiveness guard: if a variant is added to `Op`, this match
@@ -1031,6 +1042,7 @@ pub(crate) mod tests {
                 | OpSpec::Glm53Router(_)
                 | OpSpec::Glm53Ffn(_)
                 | OpSpec::Glm53Primitive(_)
+                | OpSpec::KimiK31FusedAllReduce(_)
                 | OpSpec::MeasuredComposite(_)
                 | OpSpec::Dsv41Linear(_)
                 | OpSpec::AfdTransfer(_)
@@ -1166,13 +1178,19 @@ pub(crate) mod tests {
             all_op_variants()
                 .iter()
                 .skip(47)
+                .take(4)
                 .map(index_of)
                 .collect::<Vec<_>>(),
             vec![47, 48, 49, 50],
             "AFD appended indices moved"
         );
         assert_eq!(
+            index_of(&all_op_variants()[51]),
             51,
+            "Kimi fused all-reduce index moved"
+        );
+        assert_eq!(
+            52,
             all_op_variants().len(),
             "all_op_variants() must cover exactly the pinned variant count"
         );
