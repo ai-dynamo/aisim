@@ -576,6 +576,67 @@ def assert_publication_unlocked(pod):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
+@pytest.mark.parametrize(
+    "fault", ["rank.json", "provenance.json", "current", "collector-provenance.json", "benchmark.json"]
+)
+def test_hook_retries_initial_latency_checkpoint(tmp_path, monkeypatch, fault, caplog):
+    plan, cell, cell_dir = _trtllm_fixture(tmp_path)
+    pod, failures, setups, closes, executors = cell_dir / "raw" / "pod-0", [], [], [], []
+
+    def replace(source, target):
+        if Path(target).name == fault and len(failures) < 2:
+            assert setups == [("setup", ("sample", 0))]
+            assert not list(pod.glob("trtllm-*/publish.lock"))
+            failures.append(target)
+            raise OSError(errno.ENOSPC, "injected initial checkpoint failure")
+        return os.replace(source, target)
+
+    proxy = OsProxy()
+    proxy.replace = replace
+    monkeypatch.setattr(observer, "os", proxy)
+    result = run(pod, monkeypatch, count=2, shutdown=False, setups=setups, closes=closes, executors=executors)
+    assert len(failures) == 2
+    assert "injected initial checkpoint failure" in caplog.text
+    assert result["power"] == observer.unavailable("window_below_minimum")
+    assert setups == [("setup", ("sample", 0))]
+    assert not closes
+    assert all(executor.hooks == ["schedule", "snapshot", "complete"] * 2 for executor in executors)
+    (point,) = collect(plan, cell, cell_dir).points
+    assert point.power_w is None
+    assert point.rank_wall_times[0][1] == pytest.approx(0.21)
+
+
+@pytest.mark.parametrize("order", ["leader_first", "peer_first"])
+def test_hook_bounds_checkpoint_failures_and_still_publishes_power(tmp_path, monkeypatch, order, caplog):
+    plan, cell, cell_dir = _trtllm_fixture(tmp_path)
+    pod, failures, setups, closes, executors = cell_dir / "raw" / "pod-0", [], [], [], []
+
+    def write_bytes(path, data):
+        if path.name == f"rank.{os.getpid()}.tmp" and not list(pod.glob("trtllm-*/publish.lock")):
+            assert setups == [("setup", ("sample", 0))]
+            failures.append(data)
+            raise OSError(errno.ENOSPC, "injected persistent checkpoint failure")
+        return real_write_bytes(path, data)
+
+    real_write_bytes = Path.write_bytes
+    monkeypatch.setattr(Path, "write_bytes", write_bytes)
+    result = run(pod, monkeypatch, count=18, order=order, setups=setups, closes=closes, executors=executors)
+    assert len(failures) == observer.PUBLICATION_ATTEMPTS
+    assert len(set(failures)) == 1
+    assert "injected persistent checkpoint failure" in caplog.text
+    assert [event for event, _ in setups] == ["setup", "read", "read"]
+    assert len(closes) == 1
+    assert result["power"]["status"] == "measured"
+    for executor in executors:
+        state = executor._aisim_trtllm_observer
+        assert state.published
+        assert state.publication_failures == 0
+        assert state.record_failures == 0
+    (point,) = collect(plan, cell, cell_dir).points
+    assert point.power_w == pytest.approx(POWER_W)
+    assert point.rank_wall_times[0][1] == pytest.approx(0.21)
+
+
 @pytest.mark.parametrize("rank", [0, 1])
 def test_hook_retries_the_same_final_rank_record(tmp_path, monkeypatch, rank, caplog):
     plan, cell, cell_dir = _trtllm_fixture(tmp_path)
