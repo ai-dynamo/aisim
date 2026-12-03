@@ -755,6 +755,54 @@ mod tests {
     use crate::engine::HandoffId;
     use crate::engine::common::protocols::{EngineType, MockEngineArgs, SglangArgs, WorkerType};
 
+    #[test]
+    fn supplied_work_is_rejected_when_one_derived_field_is_wrong() {
+        use crate::engine::{DecodeWork, PrefillTotals, PrefillWork};
+        let totals = PrefillTotals {
+            batch_size: 2,
+            new_tokens: 5,
+            prefix_tokens: 3,
+        };
+        let mut base = RankWork::idle(0);
+        base.prefill = Some(PrefillWork::new(totals, vec![(2, 3, 9), (3, 0, 3)]));
+        base.decode = Some(DecodeWork::new(2, 6, 3, 64, vec![2, 4], vec![1, 2], 2));
+        ensure_consistent_work(&base).unwrap();
+
+        // Each row breaks one field of otherwise consistent work.
+        type Break = fn(&mut PrefillWork, &mut DecodeWork);
+        let rows: [(&str, Break); 9] = [
+            ("prefill requests", |prefill, _| {
+                prefill.totals.batch_size = 1
+            }),
+            ("prefill new tokens", |prefill, _| {
+                prefill.totals.new_tokens = 6
+            }),
+            ("prefill prefix tokens", |prefill, _| {
+                prefill.requests[0].1 = 0
+            }),
+            ("decode lengths", |_, decode| decode.batch_size = 3),
+            ("decode widths", |_, decode| decode.widths = vec![1]),
+            ("decode KV tokens", |_, decode| decode.active_kv_tokens = 7),
+            ("zero length", |_, decode| decode.lengths = vec![0, 6]),
+            ("mean context", |_, decode| decode.mean_context_length = 4),
+            ("width above verify width", |_, decode| {
+                decode.verify_width = 1
+            }),
+        ];
+        for (name, break_one) in rows {
+            let mut work = base.clone();
+            break_one(
+                work.prefill.as_mut().unwrap(),
+                work.decode.as_mut().unwrap(),
+            );
+            let error = ensure_consistent_work(&work).expect_err(name).to_string();
+            assert!(error.contains("disagree"), "{name}: {error}");
+        }
+        let mut zero_width = base.clone();
+        zero_width.decode.as_mut().unwrap().widths = vec![0, 2];
+        assert!(ensure_consistent_work(&zero_width).is_err());
+    }
+
     fn test_core_args(
         engine_type: EngineType,
         worker_type: WorkerType,
