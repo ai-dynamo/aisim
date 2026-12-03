@@ -103,7 +103,8 @@ Hugging Face tool and later AISim downloads use it, including the `config.json` 
 bundle; it is never written to AISim's config, logs or output. The lookup order is `HF_TOKEN`, then
 `HUGGING_FACE_HUB_TOKEN`, then the saved login (`$HF_HOME/token`), then anonymous requests;
 `HF_HUB_DISABLE_IMPLICIT_TOKEN=1` skips all three. Without a
-terminal `init` only prints the notice, so scripts set `HF_TOKEN`. `--offline` skips the step.
+terminal `init` only prints the notice, so scripts set `HF_TOKEN`. `--offline` skips the step, and so does
+`AISIM_DATA_OFFLINE=1`, which makes every phase of `init` offline: the token step, the dataset and the model configs.
 
 `aisim data status` prints the pin, the cache path and size on disk, the saved init mode, and for every cached
 revision its size and how many files of the whole op-latency database are cached or missing (computed offline).
