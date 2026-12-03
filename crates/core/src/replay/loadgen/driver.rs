@@ -1157,11 +1157,19 @@ impl WorkloadDriver {
             let profile = self.agentic_profile.as_ref().unwrap();
             let play = profile.active_plays[lane];
             if profile.tree_idle_since_ms[play].is_some_and(|idle| now_ms >= idle + tree_cap) {
-                progressed |= self.shift_agentic_timers(Some(play), now_ms);
+                progressed |= self.shift_agentic_timers(Some(play), now_ms, now_ms);
             }
         }
-        if global_idle.is_some_and(|idle| now_ms >= idle + global_cap) {
-            progressed |= self.shift_agentic_timers(None, now_ms);
+        // The pinned AgentX harness (agentx-harness 1.0.14, aiperf/timing/strategies/agentic_replay.py
+        // `enforce_system_idle_cap`, lines 523-570, calling aiperf/common/loop_scheduler.py
+        // `cap_pending_delay`, lines 369-430) commits the global shift when the system becomes idle:
+        // it moves every pending timer so the earliest is at most the cap away
+        // (`cap_pending_delay(cap - idle_elapsed)`), and the earliest then fires at idle start + cap
+        // unless something else wakes first. Waiting for the whole cap before shifting would drop the
+        // shift whenever another tree's timer fires inside the window and resets the idle clock.
+        if let Some(idle) = global_idle {
+            let deadline = (idle + global_cap).max(now_ms);
+            progressed |= self.shift_agentic_timers(None, now_ms, deadline);
         }
         Ok(progressed)
     }
@@ -1337,7 +1345,14 @@ impl WorkloadDriver {
         profile.idle_scan = None;
     }
 
-    fn shift_agentic_timers(&mut self, only_play: Option<usize>, now_ms: f64) -> bool {
+    /// Shift the pending workload timers (those of `only_play`, or of every active play) uniformly so the
+    /// earliest fires at `deadline_ms`; nothing moves when it is already due by then. `now_ms` stamps the report.
+    fn shift_agentic_timers(
+        &mut self,
+        only_play: Option<usize>,
+        now_ms: f64,
+        deadline_ms: f64,
+    ) -> bool {
         let SchedulingPolicy::Agentic(state) = &mut self.policy else {
             unreachable!()
         };
@@ -1360,12 +1375,12 @@ impl WorkloadDriver {
         let Some(first) = pending.iter().map(|(_, at)| *at).min_by(f64::total_cmp) else {
             return false;
         };
-        let shift = first - now_ms;
+        let shift = first - deadline_ms;
         if shift <= 0.0 {
             return false;
         }
         for (index, at) in &pending {
-            let shifted = now_ms + (*at - first);
+            let shifted = deadline_ms + (*at - first);
             state.ready_after_ms[*index] = shifted;
             if self.sessions[*index].next_ready_at_ms.is_some() {
                 self.sessions[*index].next_ready_at_ms = Some(shifted);
@@ -5935,9 +5950,12 @@ mod tests {
         driver
             .on_causal_terminal(root.request_uuid, 1.0, ReplayTerminalStatus::Completed)
             .unwrap();
+        // The global shift is committed when the system turns idle (the harness's
+        // `cap_pending_delay(cap - elapsed)`): the earliest timer moves to idle start + cap.
+        assert!(driver.advance_agentic_profile(1.0).unwrap());
         assert_eq!(driver.next_ready_time_ms(), Some(10_001.0));
         assert!(!driver.advance_agentic_profile(10_000.0).unwrap());
-        assert!(driver.advance_agentic_profile(10_001.0).unwrap());
+        assert!(!driver.advance_agentic_profile(10_001.0).unwrap());
         let later = driver.pop_ready(10_001.0, 1).pop().unwrap();
         assert_eq!(later.authored_request_id.as_deref(), Some("later"));
         let report = driver.agentic_profile_report().unwrap();
@@ -6543,6 +6561,91 @@ mod tests {
             .unwrap();
         driver.advance_agentic_profile(1_000.0).unwrap();
         assert_eq!(driver.next_ready_time_ms(), Some(1_000.0 + tree_cap_ms));
+    }
+
+    #[test]
+    fn profile_global_idle_shift_is_committed_when_the_system_turns_idle() {
+        // Tree "b" finishes its root at 1 s and waits ~1000 s; tree "a" finishes at 5 s and
+        // waits 100 s, which turns the system idle. With a 12 s tree cap, b's timer is pulled
+        // forward at 13 s, inside the 10 s global window that ends at 15 s, and b's request goes
+        // on the wire. The harness has committed the global shift at 5 s (the earliest timer,
+        // a's, moves to idle start + cap = 15 s), so a still wakes at 15 s; shifting only after
+        // an uninterrupted cap would let b's wake-up reset the idle clock and leave a at 105 s.
+        let delayed = |id: &str, play: &str, root: &str, delay_ms: f64| {
+            let mut row = profile_row(id, play, delay_ms);
+            row.dependencies = vec![dependency(
+                root,
+                AgenticDependencyTrigger::Completion,
+                delay_ms,
+                AgenticDependencyRelation::Sequence,
+            )];
+            row
+        };
+        let rows = vec![
+            profile_row("a-root", "a", 0.0),
+            delayed("a-next", "a", "a-root", 100_000.0),
+            profile_row("b-root", "b", 0.0),
+            delayed("b-next", "b", "b-root", 1_000_000.0),
+        ];
+        let mut driver = profile_driver(
+            rows,
+            2,
+            AgenticProfileOptions {
+                duration_seconds: 2_000.0,
+                global_idle_cap_seconds: 10.0,
+                tree_idle_cap_seconds: 12.0,
+                ..Default::default()
+            },
+        );
+        let roots = driver.pop_ready(0.0, 2);
+        assert_eq!(roots.len(), 2);
+        let uuid = |id: &str| {
+            roots
+                .iter()
+                .find(|turn| turn.authored_request_id.as_deref() == Some(id))
+                .unwrap()
+                .request_uuid
+        };
+        driver
+            .on_causal_terminal(uuid("b-root"), 1_000.0, ReplayTerminalStatus::Completed)
+            .unwrap();
+        driver.advance_agentic_profile(1_000.0).unwrap();
+        driver
+            .on_causal_terminal(uuid("a-root"), 5_000.0, ReplayTerminalStatus::Completed)
+            .unwrap();
+        assert!(driver.advance_agentic_profile(5_000.0).unwrap());
+        assert!(driver.advance_agentic_profile(13_000.0).unwrap());
+        let woke = driver.pop_ready(13_000.0, 2);
+        assert_eq!(woke.len(), 1);
+        assert_eq!(woke[0].authored_request_id.as_deref(), Some("b-next"));
+        driver.advance_agentic_profile(15_000.0).unwrap();
+        let woke = driver.pop_ready(15_000.0, 2);
+        assert_eq!(woke.len(), 1);
+        assert_eq!(woke[0].authored_request_id.as_deref(), Some("a-next"));
+    }
+
+    #[test]
+    fn profile_global_idle_commit_leaves_a_timer_inside_the_cap_alone() {
+        let mut next = profile_row("next", "a", 5_000.0);
+        next.dependencies = vec![dependency(
+            "root",
+            AgenticDependencyTrigger::Completion,
+            5_000.0,
+            AgenticDependencyRelation::Sequence,
+        )];
+        let mut driver = profile_driver(
+            vec![profile_row("root", "a", 0.0), next],
+            1,
+            AgenticProfileOptions::default(),
+        );
+        let root = driver.pop_ready(0.0, 1).pop().unwrap();
+        driver
+            .on_causal_terminal(root.request_uuid, 1.0, ReplayTerminalStatus::Completed)
+            .unwrap();
+        assert!(!driver.advance_agentic_profile(1.0).unwrap());
+        assert_eq!(driver.next_ready_time_ms(), Some(5_001.0));
+        assert!(driver.agentic_profile_report().unwrap().idle_shifts.is_empty());
+        assert_eq!(driver.pop_ready(5_001.0, 1).len(), 1);
     }
 
     #[test]
