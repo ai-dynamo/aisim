@@ -81,7 +81,7 @@ def phase_roots(tmp_path, monkeypatch):
     }
     monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "1")
 
-    def make_root(name, *, prefill="genuine", decode="genuine", backend="vllm"):
+    def make_root(name, *, prefill="genuine", decode="genuine", backend="vllm", dcp=None):
         root = tmp_path / name
         root.mkdir()
         packaged = Path(aisim_core.__file__).parent / "systems/h200_sxm.yaml"
@@ -91,6 +91,7 @@ def phase_roots(tmp_path, monkeypatch):
             {
                 **identity,
                 "backend": backend,
+                **({"dcp": dcp} if dcp is not None else {}),
                 "model_path": profile["model"],
                 "cell_id": f"synthetic-{phase}",
                 "weight_quantization": "synthetic",
@@ -167,10 +168,15 @@ def test_single_role_requires_only_its_own_genuine_phase(phase_roots, worker_typ
             model.close()
 
 
-def test_sglang_schema6_supports_direct_timing_without_serving_resources(phase_roots):
+@pytest.mark.parametrize("dcp", [None, 1])
+def test_sglang_schema6_supports_direct_timing_without_serving_resources(phase_roots, dcp):
     config, make_root = phase_roots
-    root = make_root("sglang-timing", prefill="absent", backend="sglang")
+    root = make_root("sglang-timing", prefill="absent", backend="sglang", dcp=dcp)
     config.update(backend="sglang", worker_type="decode", systems_paths=[root])
+    if dcp is not None:
+        config["dcp"] = dcp
+        unrecorded = config.copy()
+        del unrecorded["dcp"]
     config["estimator_config"]["fpm_interpolation"]["collect_coverage"] = True
     profile = config["fpm_profile"]
     deployment = profile["deployments"][0]
@@ -182,6 +188,11 @@ def test_sglang_schema6_supports_direct_timing_without_serving_resources(phase_r
         RustForwardPassPerfModel.best_available(
             {**config, "fpm_profile": {**profile, "deployments": [{**deployment, "resources": resources}]}},
         )
+    if dcp is not None:
+        with pytest.raises(PerfDataNotAvailableError, match="No FPM cell matches"):
+            RustForwardPassPerfModel.best_available(unrecorded)
+        with pytest.raises(ValueError, match="fpm_profile does not describe recorded DCP identity"):
+            RustForwardPassPerfModel.best_available({**config, "tp": 2, "dcp": 2})
 
     model = RustForwardPassPerfModel.best_available(config)
     try:

@@ -635,7 +635,14 @@ def compile_engine(
     if profile is not None:
         if moe_kernel_source is not None:
             raise InvalidEngineConfigurationError("FPM profiles do not support moe_kernel_source")
-        if dcp_size is not None:
+        direct_sglang_dcp1 = (
+            backend == "sglang"
+            and type(dcp_size) is int
+            and dcp_size == 1
+            and forward_model == "fpm"
+            and interpolation == "direct"
+        )
+        if dcp_size is not None and not direct_sglang_dcp1:
             raise InvalidEngineConfigurationError("fpm_profile does not describe recorded DCP identity")
         if speculation is not None:
             raise InvalidEngineConfigurationError("FPM profiles support plain autoregressive decoder-only execution")
@@ -698,6 +705,7 @@ def compile_engine(
                 worker_type=worker_type,
                 fpm_options=fpm_config.options,
                 nextn=nextn,
+                dcp_size=dcp_size,
             )
             return bytes(aisim_core.engine_spec_bincode_from_json(spec_json))
         gemm_quant_mode = deployment.gemm_quant_mode
@@ -873,6 +881,7 @@ def _direct_fpm_spec_json(
     worker_type: str = "aggregated",
     fpm_options: dict | None = None,
     nextn: int = 0,
+    dcp_size: int | None = None,
 ) -> str:
     """Build whole-forward timing operations from metadata, without a graph."""
     if _database_mode_name(None, database_mode) != "SILICON":
@@ -881,7 +890,7 @@ def _direct_fpm_spec_json(
         )
     identity = deployment.match_identity()
     execution = deployment.execution_profile
-    if execution is not None:
+    if execution is not None or dcp_size is not None:
         identity += list(deployment.execution_identity(profile.model_revision))
     if fpm_fmha_quant_mode is not None:
         if fpm_fmha_quant_mode not in {"bfloat16", "fp8", "fp8_block"}:
@@ -907,6 +916,7 @@ def _direct_fpm_spec_json(
         "moe_tp_size": deployment.moe_tp,
         "moe_ep_size": deployment.moe_ep,
         "cp_size": deployment.cp,
+        **({"dcp_size": dcp_size} if dcp_size is not None else {}),
         "weight_dtype": _rust_quant_to_dtype(deployment.gemm_quant_mode),
         "moe_dtype": _rust_moe_quant_to_dtype(deployment.moe_quant_mode),
         "activation_dtype": _rust_quant_to_dtype(deployment.fmha_quant_mode),
@@ -936,6 +946,7 @@ def _direct_fpm_spec_json(
                 "phase": phase,
                 "model_path": profile.model,
                 "match_identity": identity,
+                **({"dcp_size": dcp_size} if dcp_size is not None else {}),
                 "original_fmha_quant_mode": deployment.fmha_quant_mode if fpm_fmha_quant_mode is not None else None,
                 # Direct interpolation ignores this legacy operation field.
                 # Zero here is not an inferred resource or memory bound.
