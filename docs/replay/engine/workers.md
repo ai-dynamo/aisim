@@ -60,6 +60,10 @@ engine:
 | `workers.<role>.scheduler.prefill_decode_interval` | `0` | predict only | SGLang only. See [SGLang prefill/decode interval](#sglang-prefilldecode-interval). |
 | `workers.<role>.scheduler.scheduler_select_time_ms` | `0` | predict only | A positive cost requires the built-in engine, `backend: sglang`, `host_loop: false`, and no AFD on the worker. See [SGLang batch-selection cost](#sglang-batch-selection-cost). |
 | `workers.<role>.scheduler.scheduler_recv_interval` | `1` (SGLang's default) | predict only | SGLang only (`--scheduler-recv-interval`). Positive integer; `1` reads arrivals on every scheduler iteration. Rejected on a disaggregated `decode` worker and on AFD workers. See [SGLang receive interval](#sglang-receive-interval). |
+| `workers.<role>.scheduler.min_free_slots_delay` | Unset | predict only | SGLang only (`--min-free-slots-delay`). Non-negative integer: while requests run and no prefill chunk is in flight, admit no new request until this many running-request slots are free. Capped at the running-request limit; `0` or `1` disables it. Rejected on a disaggregated `decode` worker and on AFD workers. See [SGLang prefill admission controls](#sglang-prefill-admission-controls). |
+| `workers.<role>.scheduler.prefill_max_requests` | Unset (no limit) | predict only | SGLang only (`--prefill-max-requests`). Positive integer: the most requests in one prefill batch, a continuing chunk included. Rejected on a disaggregated `decode` worker and on AFD workers. See [SGLang prefill admission controls](#sglang-prefill-admission-controls). |
+| `workers.<role>.scheduler.prefill_delayer` | Unset (off) | predict only | SGLang only (`--enable-prefill-delayer`), with `attention_data: 1`. `{max_delay_passes, queue_min_ratio, max_delay_ms}`, defaulting to SGLang's `30`, unset and unset (5000 ms): hold a pass's new admissions while slots or the waiting queue are short. Rejected on a disaggregated `decode` worker and on AFD workers. See [SGLang prefill admission controls](#sglang-prefill-admission-controls). |
+| `workers.<role>.scheduler.schedule_policy` | Unset (`fcfs`, SGLang's default) | predict only | SGLang only (`--schedule-policy`). `fcfs` or `shortest_prefill_first`; requires `kv_cache.prefix_caching` and is rejected on a disaggregated `decode` worker and on AFD workers. See [SGLang shortest-prefill-first](#sglang-shortest-prefill-first). |
 | `workers.aggregated.scheduler.overlap_output_release` | Unset | predict only | SGLang only, on aggregated workers with MTP (`nextn` above 0), `host_loop: false`, `scheduler_select_time_ms: 0` and `attention_data: 1`, and `--stack engine`. MTP is required because a prefill's blocking `run_batch` was measured only with it. `{result_processing_ms, decode_result_processing_ms, disable_consecutive_prefill_overlap}`: each pass's outputs, first tokens included, leave when SGLang's overlap loop processes its result, after the next batch has run, and a finished request keeps its slot and KV until the next batch is formed. Unset releases them at their pass end. The processing times are measured on the deployment: `result_processing_ms` defaults to `0` and `decode_result_processing_ms` to `result_processing_ms`; `disable_consecutive_prefill_overlap` defaults to `false`, as in SGLang. See [SGLang overlap-loop output release](#sglang-overlap-output-release). |
 | `workers.decode.scheduler.load_balance_method` | `round_robin` | predict only | SGLang PD decode only (`--load-balance-method`). `total_tokens` places a request on the attention-DP rank with the smallest scheduler token budget; `round_robin` takes ranks in turn. |
 | `workers.<role>.scheduler.async_scheduling` | On except with ngram drafts or MTP + G2 without a recurrent state cache | predict only | vLLM only. Boolean. Both exceptions require synchronous scheduling. See [vLLM async scheduling](#vllm-async-scheduling). |
@@ -699,8 +703,10 @@ tokens, or is idle. Idle blocked rounds take zero modeled time. If any rank of
 the DP group ran prefill, every rank of the group is blocked, as in SGLang's
 synchronized DP attention. Received P/D handoffs can still start decoding.
 
-Not modeled: mixed-chunk forwards, SGLang's separate prefill delayer, CPU and
-collective overhead, and idle sleeping. In speculative DP attention, SGLang can
+Not modeled: mixed-chunk forwards, CPU and collective overhead, and idle
+sleeping. SGLang v0.5.23's `--prefill-decode-interval-min-bs` (default `0`) is
+not modeled either: the interval applies at every running batch size. The prefill delayer is a separate control; see
+[SGLang prefill admission controls](#sglang-prefill-admission-controls). In speculative DP attention, SGLang can
 force a peer rank idle while another rank prefills; Replay still lets that peer
 decode in the same round. Behavior follows SGLang at commit
 [`20621aa`](https://github.com/sgl-project/sglang/blob/20621aa14bda7726a8a968f326198eac61717fef/python/sglang/srt/managers/scheduler.py#L1211).
@@ -773,6 +779,153 @@ its call in
 [`request_receiver.py:92-94`](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/managers/scheduler_components/request_receiver.py#L92-L94),
 and the weights in
 [`environ.py:675-678`](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/environ.py#L675-L678).
+
+<a id="sglang-prefill-admission-controls"></a>
+
+### SGLang prefill admission controls
+
+Three SGLang v0.5.23 controls make a worker admit new requests in fewer,
+larger prefill batches. Each is unset by default, which keeps admission as
+before. Aggregated and prefill workers accept them; `workers.decode` in
+disaggregated mode and AFD workers reject them.
+
+```yaml
+engine:
+  mode: aggregated
+  model: nvidia/Qwen3.8-Flash-Next-NVFP4
+  hardware: gb300
+  backend: sglang
+  workers:
+    aggregated:
+      scheduler:
+        max_sequences: 35
+        min_free_slots_delay: 2
+        prefill_max_requests: 4
+        prefill_delayer: {queue_min_ratio: 0.2, max_delay_ms: 300}
+```
+
+| Field | SGLang flag | When a pass admits no new request |
+| --- | --- | --- |
+| `min_free_slots_delay: N` | `--min-free-slots-delay` | Requests are running, no prefill chunk is in flight, and fewer than `N` running-request slots are free. |
+| `prefill_max_requests: N` | `--prefill-max-requests` | The prefill batch already holds `N` requests, a continuing chunk included. Earlier requests of the batch still run. |
+| `prefill_delayer` | `--enable-prefill-delayer` | The delayer holds the pass, as described below. |
+
+`min_free_slots_delay` is capped at the running-request limit (`max_sequences`,
+or the scheduler's KV-based estimate when it is unset, and at most half the KV
+tokens), and a value of `0` or `1` disables it, as SGLang resolves an explicit
+value. A continuing prefill chunk is
+never held by it.
+
+Both delays read the running batch while the next batch forms. Under
+`overlap_output_release`, or with `host_loop: true`, a request that finished in
+the last pass still holds its slot and counts as running then, as in SGLang,
+whose overlap loop has not processed its result. Without either, a finished
+request leaves the running batch when its pass ends, so a delay can release one
+pass earlier than SGLang would.
+
+The prefill delayer decides once per pass, when the first candidate fits the
+pass's token and KV budget. It holds the pass when either condition is true:
+
+- **Slots:** the free running-request slots, the running-request limit minus
+  the running batch, are fewer than the largest prefill batch of the last 16 attempts. A
+  held pass counts as an attempt of `min(waiting, free slots)` requests.
+- **Queue** (only with `queue_min_ratio`): requests are running and the waiting
+  queue is shorter than `min(floor(running x queue_min_ratio), C)`, where `C`
+  is `prefill_max_requests` or, unset, the largest recent batch. This
+  condition lapses once `max_delay_ms` have passed since the hold began.
+
+The first time a condition holds it is ignored. A hold then lasts at most
+`max_delay_passes - 1` consecutive passes, after which the pass admits. A pass
+that forms no candidate, for example with an empty queue or a request that does
+not fit, ends the hold. A continuing chunk always runs; only new requests wait.
+Passes blocked by `prefill_decode_interval` neither count nor end a hold.
+
+Not modeled: the delayer's token-usage low watermark
+(`--prefill-delayer-token-usage-low-watermark`, SGLang default unset), its
+metrics, and attention DP, where SGLang decides the delay once for the whole
+group from every rank's inputs. `max_delay_ms` is measured in simulated time.
+SGLang also lets `prefill_max_requests` relax the KV memory reserve of a
+disaggregated hybrid-model prefill worker with full prefill CUDA graphs; replay
+takes the KV capacity from `kv_cache` and does not resize it. As in SGLang,
+`min_free_slots_delay` and `prefill_delayer` are rejected with pipeline
+parallelism.
+SGLang's automatic `min_free_slots_delay` for DFlash speculative decoding does
+not apply, since replay has no DFlash drafter. Behavior follows SGLang v0.5.23
+[`min_free_slots_delayer.py`](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/managers/min_free_slots_delayer.py),
+[`prefill_delayer.py`](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/managers/prefill_delayer.py),
+their calls in
+[`scheduler.py:4052-4113`](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/managers/scheduler.py#L4052-L4113)
+and
+[`schedule_policy.py:1398-1454`](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/managers/schedule_policy.py#L1398-L1454),
+and the defaults in
+[`schedule.py:232-285`](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/arg_groups/fields/schedule.py#L232-L285).
+
+<a id="sglang-shortest-prefill-first"></a>
+
+### SGLang shortest-prefill-first
+
+`schedule_policy: shortest_prefill_first` mirrors SGLang's
+`--schedule-policy shortest-prefill-first`. Unset or `fcfs` serves the waiting
+queue first come, first served, SGLang's default. Aggregated and prefill workers
+accept it with `kv_cache.prefix_caching` (SGLang refuses the policy without a
+radix cache); `workers.decode` in disaggregated mode and AFD workers reject it.
+
+```yaml
+engine:
+  backend: sglang
+  workers:
+    aggregated:
+      scheduler: {schedule_policy: shortest_prefill_first}
+```
+
+On each pass that may admit a request, replay sorts the waiting queue by three
+keys, in order. Like SGLang, it skips the sort while the batch is full, the
+queue is empty, a `min_free_slots_delay` hold applies or no request slot is
+free, unless a chunk is in flight, and while the prefill/decode interval defers
+prefill.
+
+1. A request with at most 32 tokens cached whose start repeats an earlier
+   waiting request's goes after all others, as for LPM. Replay compares the
+   first 32 tokens rounded up to whole pages; SGLang matches 32 tokens in a
+   radix tree of the waiting prompts.
+2. Fewer uncached prefill tokens go first: the prompt and any tokens already
+   generated (a retracted request) minus the radix-cache match, device and
+   host, at least one.
+3. The earlier entry into the waiting queue goes first. A retracted request
+   enters again, behind the requests already waiting, as in SGLang; a request
+   admission did not take keeps its place.
+
+There is no aging: under load, a request with a long uncached prompt waits
+behind every shorter one, so median TTFT falls and the tail rises compared with
+`fcfs`. Unlike LPM, the order does not fall back to arrival order on a long
+queue.
+
+While a prompt is prefilled in chunks, the policy also changes the chunk:
+
+- **Room for shorter requests.** The continuing chunk leaves room in the
+  pass's chunk budget (`chunked_prefill_size`) for the shortest waiting
+  requests whose uncached tokens are fewer than the chunk's remainder. It
+  reserves their page-rounded tokens in queue order, stops at the first that
+  does not fit beside at least one page of the chunk, and runs the chunk in
+  the rest of the budget. The reservation ignores free request slots, as
+  SGLang does, so the chunk shrinks even when the short requests cannot be
+  admitted.
+- **One unfinished chunk.** While a chunk stays unfinished after the pass, a
+  request that would itself need chunking ends the pass's admissions.
+
+Not modeled: SGLang's matching for the sort also refreshes the matched
+prefixes' recency in its radix cache, so under this policy waiting requests'
+prefixes are less likely to be evicted than in replay, whose match is
+read-only (as for LPM).
+
+Behavior follows SGLang v0.5.23
+[`schedule_policy.py`](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/managers/schedule_policy.py):
+the sort at
+[`:398-416`](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/managers/schedule_policy.py#L398-L416),
+the chunk cap at
+[`:418-438`](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/managers/schedule_policy.py#L418-L438)
+and the single-chunk rule at
+[`:1646-1652`](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/managers/schedule_policy.py#L1646-L1652).
 
 <a id="sglang-overlap-output-release"></a>
 <a id="sglang-overlap-first-token"></a>

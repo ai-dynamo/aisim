@@ -54,6 +54,7 @@ use crate::engine::{
     modeled_duration_ms,
 };
 
+use super::admission::PrefillDelayer;
 use super::config::SglangConfig;
 use super::decode::{
     DecodeResult, DecodeShape, cache_materialized_prefix, cache_prefix_through,
@@ -63,7 +64,9 @@ use super::decode::{
 use super::frontend::FrontendRuntime;
 use super::host_loop::{ForwardOutputs, HostLoop};
 use super::policy::apply_schedule_policy;
-use super::prefill::{PrefillFpmItem, get_new_batch_prefill};
+use super::prefill::{
+    PrefillFpmItem, free_request_slots, get_new_batch_prefill, min_free_slots_hold,
+};
 use super::recv_skipper::{LoopBatch, RecvSkipper};
 use super::request::{SglangRequest, WaitingQueue};
 use super::vision::VisionCache;
@@ -109,6 +112,9 @@ pub(crate) struct SglangCore {
     /// `--scheduler-recv-interval` above one: iterations read the socket only
     /// when the skipper's weighted count reaches the interval.
     recv_skipper: Option<RecvSkipper>,
+    /// `--enable-prefill-delayer`: holds a pass's new admissions so that a
+    /// later pass admits them together.
+    prefill_delayer: Option<PrefillDelayer>,
     /// Requests in the scheduler socket that no iteration has read yet. The
     /// host loop keeps them in its inbox instead.
     unreceived: VecDeque<SglangRequest>,
@@ -287,6 +293,13 @@ impl SglangCore {
         let enable_prefix_caching = config.enable_prefix_caching;
         let host = config.host_loop.then(HostLoop::new);
         let recv_skipper = RecvSkipper::maybe_create(config.scheduler_recv_interval);
+        let prefill_delayer = config.prefill_delayer.map(|delayer| {
+            PrefillDelayer::new(
+                delayer,
+                config.prefill_max_requests,
+                config.max_running_requests,
+            )
+        });
         let frontend = config.frontend.clone().map(FrontendRuntime::new);
         let vision_cache = VisionCache::new(config.vlm_cache_bytes);
         let total_tokens = args.num_gpu_blocks * args.block_size;
@@ -355,6 +368,7 @@ impl SglangCore {
             host,
             frontend,
             recv_skipper,
+            prefill_delayer,
             unreceived: VecDeque::new(),
             last_boundary_ms: None,
             inflight_source: Vec::new(),
@@ -1601,7 +1615,6 @@ impl SglangCore {
         self.restore_retracted_decode();
         let mut admissions = self.promote_prebuilt_ready();
         let materialized_waiting = !self.prebuilt_ready.is_empty();
-        apply_schedule_policy(&mut self.waiting, &self.kv_manager, &self.config);
         // Finished requests still belong to SGLang's running batch here.
         if self.running.is_empty() && self.finishing.is_empty() {
             self.batch_is_full = false;
@@ -1619,6 +1632,47 @@ impl SglangCore {
                         && self.waiting.iter().any(|request| request.retracted))
                 }
             };
+        let occupied_request_slots = (stage == AdmissionStage::FreshKv).then(|| {
+            self.source_holds.held_len() + self.inflight_source.len() + self.finishing.len()
+        });
+        // SGLang orders the queue (`calc_priority`) only on a pass that may admit: without a chunk
+        // in flight it returns first while the batch is full, the queue is empty, the minimum free
+        // slots are not free or no request slot is free (`scheduler.py:4100-4131`), and a deferred
+        // prefill skips admission.
+        let may_admit = can_prefill
+            && (self.waiting.has_continuation()
+                || (!self.batch_is_full
+                    && !self.waiting.is_empty()
+                    && free_request_slots(
+                        &self.config,
+                        self.running.len(),
+                        occupied_request_slots,
+                    )
+                    .is_some_and(|slots| {
+                        slots > 0
+                            && !min_free_slots_hold(
+                                &self.config,
+                                self.running.len() + self.finishing.len(),
+                                slots,
+                                false,
+                            )
+                    })));
+        let continuation_chunk_cap = if may_admit {
+            apply_schedule_policy(&mut self.waiting, &self.kv_manager, &self.config)
+        } else {
+            None
+        };
+        // SGLang skips `get_new_batch_prefill`, and with it the delayer, only
+        // while the prefill-decode interval defers prefill
+        // (`scheduler.py:3972-3975`); any other pass that forms no candidate
+        // ends a hold.
+        let mut delayer_pass = if defer_prefill {
+            None
+        } else {
+            self.prefill_delayer
+                .as_ref()
+                .map(|delayer| delayer.begin_pass(now_ms))
+        };
         let mut admit = if can_prefill {
             get_new_batch_prefill(
                 &mut self.waiting,
@@ -1627,13 +1681,17 @@ impl SglangCore {
                 self.new_token_ratio,
                 &self.running,
                 self.batch_is_full,
-                (stage == AdmissionStage::FreshKv).then(|| {
-                    self.source_holds.held_len() + self.inflight_source.len() + self.finishing.len()
-                }),
+                occupied_request_slots,
+                self.finishing.len(),
+                self.prefill_delayer.as_ref().zip(delayer_pass.as_mut()),
+                continuation_chunk_cap,
             )
         } else {
             Default::default()
         };
+        if let (Some(delayer), Some(pass)) = (&mut self.prefill_delayer, delayer_pass) {
+            delayer.finish_pass(pass, admit.can_run.len());
+        }
         self.batch_is_full |= admit.batch_is_full;
 
         let batch_size = admit.can_run.len();

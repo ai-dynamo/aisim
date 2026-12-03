@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Modified behavioral adaptation of SGLang v0.5.22; see THIRD_PARTY_NOTICES.md.
 // Source: https://github.com/sgl-project/sglang/tree/baa9befa381511cd4d56f83980951e5a45fffc6d
+// Shortest-prefill-first is a modified behavioral adaptation of SGLang v0.5.23; see THIRD_PARTY_NOTICES.md.
+// Source: https://github.com/sgl-project/sglang/tree/297e54fd105e974cdf401e5b4d20253a22c16f90
 
 use std::collections::VecDeque;
 use std::ops::{Deref, RangeFull};
@@ -40,6 +42,13 @@ pub(super) struct SglangRequest {
     /// Finished in a batch whose result the host loop has not observed yet. The
     /// request keeps its `running` slot until the next iteration starts.
     pub(super) pending_terminal: bool,
+    /// Order of the request's entry into the waiting queue, stamped by the queue when unset.
+    /// SGLang sets `time_stats.wait_queue_entry_time` each time `_add_request_to_queue` queues a
+    /// request, a retracted one included (`scheduler.py:3493-3494`, `:4539-4540`;
+    /// `req_time_stats.py:776-800`), but not when admission puts back a request it did not take.
+    /// Retraction clears it, so the request is stamped again; shortest-prefill-first breaks ties
+    /// on it.
+    pub(super) wait_queue_entry: Option<u64>,
 }
 
 impl SglangRequest {
@@ -85,6 +94,7 @@ impl SglangRequest {
             allocated_tokens: 0,
             images: req.images,
             pending_terminal: false,
+            wait_queue_entry: None,
         }
     }
 
@@ -259,6 +269,8 @@ impl SglangRequest {
         self.materialized_tokens = 0;
         self.allocated_tokens = 0;
         self.retracted = true;
+        // Re-queued behind the requests already waiting (see `wait_queue_entry`).
+        self.wait_queue_entry = None;
     }
 }
 
@@ -271,6 +283,8 @@ pub(super) struct WaitingQueue {
     pub(super) stats: QueueStats,
     /// Queued chunk continuations (`materialized_tokens > 0`).
     continuations: usize,
+    /// Next `wait_queue_entry` stamp.
+    next_entry: u64,
 }
 
 impl SglangRequest {
@@ -294,12 +308,21 @@ impl WaitingQueue {
         self.continuations -= usize::from(request.materialized_tokens > 0);
     }
 
-    pub(super) fn push_back(&mut self, request: SglangRequest) {
+    fn stamp(&mut self, request: &mut SglangRequest) {
+        if request.wait_queue_entry.is_none() {
+            request.wait_queue_entry = Some(self.next_entry);
+            self.next_entry += 1;
+        }
+    }
+
+    pub(super) fn push_back(&mut self, mut request: SglangRequest) {
+        self.stamp(&mut request);
         self.enter(&request);
         self.requests.push_back(request);
     }
 
-    pub(super) fn push_front(&mut self, request: SglangRequest) {
+    pub(super) fn push_front(&mut self, mut request: SglangRequest) {
+        self.stamp(&mut request);
         self.enter(&request);
         self.requests.push_front(request);
     }
@@ -310,7 +333,8 @@ impl WaitingQueue {
         Some(request)
     }
 
-    pub(super) fn insert(&mut self, index: usize, request: SglangRequest) {
+    pub(super) fn insert(&mut self, index: usize, mut request: SglangRequest) {
+        self.stamp(&mut request);
         self.enter(&request);
         self.requests.insert(index, request);
     }

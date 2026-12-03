@@ -262,6 +262,66 @@ previous iteration ends, and iterations without a batch are priced at zero
 time. Files that only wire this module into the scheduler, configuration and
 documentation cite SGLang's behavior and copy no SGLang code.
 
+## SGLang v0.5.23 prefill admission delays
+
+`crates/core/src/engine/scheduler/sglang/admission.rs` in this repository is
+translated and modified from SGLang v0.5.23 at immutable commit
+`297e54fd105e974cdf401e5b4d20253a22c16f90`: the minimum-free-slots threshold
+and its check, the prefill delayer's slot and queue conditions, hold counting,
+time cap and first-hold skip, the attempted-batch estimate, and the recent
+prefill batch-size window.
+
+Source: https://github.com/sgl-project/sglang/tree/297e54fd105e974cdf401e5b4d20253a22c16f90
+
+Original paths:
+`python/sglang/srt/managers/min_free_slots_delayer.py`
+(`resolve_min_free_slots`, `MinFreeSlotsDelayer`),
+`python/sglang/srt/managers/prefill_delayer.py`
+(`RecentPrefillBatchSizeTracker`, `PrefillDelayer`,
+`PrefillDelayerSinglePassExecutor`) and `python/sglang/srt/environ.py`
+(`SGLANG_PREFILL_DELAYER_MAX_PREFILL_BS_WINDOW_SIZE` default).
+Copyright 2023-2026 SGLang Team. Apache-2.0; the license is at the pinned
+repository's `LICENSE` and its full text is included here as `LICENSE`.
+Modified for AISim's discrete-event passes and a single attention-DP rank:
+the delayer's time cap uses simulated time, its cross-rank negotiation,
+token-usage watermark and metrics are omitted, and DFlash's automatic
+threshold is not carried. The admission call sites in
+`crates/core/src/engine/scheduler/sglang/prefill.rs` (where the
+minimum-free-slots gate applies, the prefill-max-requests cap and where the
+delayer is consulted) follow `python/sglang/srt/managers/schedule_policy.py`
+and `python/sglang/srt/managers/scheduler.py` at the same commit. Files that
+only wire this module into the scheduler, configuration and documentation cite
+SGLang's behavior and copy no SGLang code.
+
+## SGLang v0.5.23 shortest-prefill-first schedule policy
+
+The shortest-prefill-first parts of
+`crates/core/src/engine/scheduler/sglang/policy.rs`,
+`crates/core/src/engine/scheduler/sglang/prefill.rs` and
+`crates/core/src/engine/scheduler/sglang/request.rs` in this repository are
+translated and modified from SGLang v0.5.23 at immutable commit
+`297e54fd105e974cdf401e5b4d20253a22c16f90`: the uncached-work sort key, its
+duplicate-prefix and queue-entry tie-breaks, the continuing-chunk cap that
+reserves budget for shorter waiting requests, and the single-unfinished-chunk
+admission rule.
+
+Source: https://github.com/sgl-project/sglang/tree/297e54fd105e974cdf401e5b4d20253a22c16f90
+
+Original paths:
+`python/sglang/srt/managers/schedule_policy.py`
+(`SchedulePolicy._shortest_prefill_work`, `_sort_by_shortest_prefill`,
+`shortest_prefill_chunk_limit`, `PrefillAdder.add_chunked_req` and the
+shortest-prefill-first branch of `PrefillAdder` admission) and
+`python/sglang/srt/managers/scheduler.py` (the chunk-limit call before
+`add_chunked_req` and the queue-entry stamp in `_add_request_to_queue`).
+Copyright 2023-2026 SGLang Team. Apache-2.0; the license is at the pinned
+repository's `LICENSE` and its full text is included here as `LICENSE`.
+Modified for AISim's radix lease matching and queue: the entry time is a
+queue-assigned order rather than a clock, the match is the page-granular
+admission match replay already uses, and the policy's periodic log line and
+metrics are omitted. Files that only wire the policy into the scheduler,
+configuration and documentation cite SGLang's behavior and copy no SGLang code.
+
 ## SGLang native FPM counter correction
 
 The following repository-root files derive from

@@ -300,6 +300,11 @@ pub enum SglangSchedulePolicy {
     Fifo,
     /// Longest cached-prefix first for bounded waiting queues.
     Lpm,
+    /// Shortest uncached prefill first (SGLang `--schedule-policy shortest-prefill-first`). The
+    /// queue is sorted on each pass that may admit by uncached prefill tokens, and a continuing chunk is capped to
+    /// leave room for shorter waiting requests. Requires prefix caching; aggregated and prefill
+    /// workers only.
+    ShortestPrefillFirst,
 }
 
 /// One frontend processing stage: a request-level black box served by a pool
@@ -428,6 +433,69 @@ pub struct SglangConfig {
     /// before; see [`SglangOverlapOutputReleaseConfig`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub overlap_output_release: Option<SglangOverlapOutputReleaseConfig>,
+    /// SGLang `--min-free-slots-delay` (SGLang default: unset). While requests
+    /// run and no chunk is in flight, a pass admits no new request until at
+    /// least this many running-request slots are free. The scheduler caps it
+    /// at its running-request limit, and a value of 1 or less disables it, as
+    /// SGLang v0.5.23's `resolve_min_free_slots` does
+    /// (`managers/min_free_slots_delayer.py:4-38`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_free_slots_delay: Option<usize>,
+    /// SGLang `--prefill-max-requests` (SGLang default: unset, no limit): the
+    /// most requests one prefill batch holds, a continuing chunk included
+    /// (`managers/schedule_policy.py:1398-1399`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefill_max_requests: Option<usize>,
+    /// SGLang `--enable-prefill-delayer` with its controls; unset disables the
+    /// delayer. See [`SglangPrefillDelayerConfig`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefill_delayer: Option<SglangPrefillDelayerConfig>,
+}
+
+/// SGLang v0.5.23's prefill delayer (`managers/prefill_delayer.py`), enabled
+/// by `--enable-prefill-delayer`.
+///
+/// When a pass would admit a new request, the delayer may hold the whole
+/// prefill back for that pass. It holds while the running batch leaves fewer
+/// free slots than the largest of the last 16 prefill batches, or, with
+/// `queue_min_ratio`, while the waiting queue is shorter than
+/// `min(floor(running x ratio), prefill_max_requests)`. A hold lasts at most
+/// `max_delay_passes - 1` consecutive passes; the queue condition also lapses
+/// once `max_delay_ms` have passed since the hold began. The first time a
+/// condition holds it is skipped, and a pass that forms no prefill candidate
+/// ends the hold. The token-usage low watermark is not modeled (SGLang
+/// default: unset), nor are attention-DP ranks, whose holds SGLang
+/// negotiates across the group.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SglangPrefillDelayerConfig {
+    /// `--prefill-delayer-max-delay-passes` (SGLang default: 30).
+    pub max_delay_passes: usize,
+    /// `--prefill-delayer-queue-min-ratio` (SGLang default: unset, which
+    /// leaves only the slot condition).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue_min_ratio: Option<f64>,
+    /// `--prefill-delayer-max-delay-ms`, the queue condition's wall-clock cap;
+    /// unset is SGLang's 5000 ms. Replay measures it in simulated time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_delay_ms: Option<f64>,
+}
+
+/// SGLang v0.5.23 default of `prefill_delayer_max_delay_passes`
+/// (`arg_groups/fields/schedule.py:235-238`).
+pub(crate) const DEFAULT_PREFILL_DELAYER_MAX_DELAY_PASSES: usize = 30;
+/// SGLang v0.5.23's fallback for an unset `prefill_delayer_max_delay_ms`
+/// (`managers/prefill_delayer.py:90-94`).
+pub(crate) const DEFAULT_PREFILL_DELAYER_MAX_DELAY_MS: f64 = 5000.0;
+
+impl Default for SglangPrefillDelayerConfig {
+    fn default() -> Self {
+        Self {
+            max_delay_passes: DEFAULT_PREFILL_DELAYER_MAX_DELAY_PASSES,
+            queue_min_ratio: None,
+            max_delay_ms: None,
+        }
+    }
 }
 
 /// Output release of SGLang's overlap scheduler loop
@@ -515,7 +583,20 @@ impl Default for SglangConfig {
             scheduler_select_time_ms: 0.0,
             scheduler_recv_interval: default_scheduler_recv_interval(),
             overlap_output_release: None,
+            min_free_slots_delay: None,
+            prefill_max_requests: None,
+            prefill_delayer: None,
         }
+    }
+}
+
+impl SglangConfig {
+    /// Whether any prefill admission control (`min_free_slots_delay`,
+    /// `prefill_max_requests`, `prefill_delayer`) is set.
+    pub(crate) fn has_admission_controls(&self) -> bool {
+        self.min_free_slots_delay.is_some()
+            || self.prefill_max_requests.is_some()
+            || self.prefill_delayer.is_some()
     }
 }
 
@@ -537,6 +618,28 @@ impl SglangConfig {
             }),
             "sglang.overlap_output_release processing times must be finite and non-negative"
         );
+        ensure!(
+            self.prefill_max_requests != Some(0),
+            "sglang.prefill_max_requests must be positive"
+        );
+        if let Some(delayer) = &self.prefill_delayer {
+            ensure!(
+                delayer.max_delay_passes > 0,
+                "sglang.prefill_delayer.max_delay_passes must be positive"
+            );
+            ensure!(
+                delayer
+                    .queue_min_ratio
+                    .is_none_or(|ratio| ratio.is_finite() && ratio >= 0.0),
+                "sglang.prefill_delayer.queue_min_ratio must be finite and non-negative"
+            );
+            ensure!(
+                delayer
+                    .max_delay_ms
+                    .is_none_or(|ms| ms.is_finite() && ms >= 0.0),
+                "sglang.prefill_delayer.max_delay_ms must be finite and non-negative"
+            );
+        }
         ensure!(
             self.max_prefill_tokens > 0,
             "sglang.max_prefill_tokens must be positive"
@@ -2097,6 +2200,22 @@ impl EngineConfig {
             ensure!(self.block_size == 1, "AFD requires block_size=1");
             afd.validate()?;
         }
+        if self.sglang.schedule_policy == SglangSchedulePolicy::ShortestPrefillFirst {
+            ensure!(
+                self.backend == Backend::Sglang && self.afd.is_none(),
+                "sglang.schedule_policy=shortest_prefill_first requires backend=sglang without AFD"
+            );
+            // SGLang refuses the policy without a radix cache (`schedule_policy.py:333-335`), and its
+            // decode server serves the waiting queue in arrival order.
+            ensure!(
+                self.enable_prefix_caching,
+                "sglang.schedule_policy=shortest_prefill_first requires enable_prefix_caching=true"
+            );
+            ensure!(
+                self.worker_type != WorkerType::Decode,
+                "sglang.schedule_policy=shortest_prefill_first is not modeled on a decode worker"
+            );
+        }
         ensure!(self.num_gpu_blocks > 0, "num_gpu_blocks must be positive");
         ensure!(self.block_size > 0, "block_size must be positive");
         if matches!(self.backend, Backend::Vllm | Backend::Trtllm) {
@@ -2177,6 +2296,34 @@ impl EngineConfig {
                     )),
             "sglang.scheduler_recv_interval is unsupported for AFD"
         );
+        if self.sglang.has_admission_controls() {
+            ensure!(
+                self.backend == Backend::Sglang,
+                "sglang.min_free_slots_delay, sglang.prefill_max_requests and sglang.prefill_delayer are supported only for backend=sglang"
+            );
+            ensure!(
+                self.worker_type != WorkerType::Decode,
+                "sglang.min_free_slots_delay, sglang.prefill_max_requests and sglang.prefill_delayer are not modeled on a decode rank; it admits transferred requests, not prefills"
+            );
+            ensure!(
+                self.afd.is_none()
+                    && !matches!(
+                        &self.timing_model,
+                        TimingModelConfig::External { provider, .. }
+                            if matches!(provider.as_str(), "afd" | "aic-afd")
+                    ),
+                "sglang.min_free_slots_delay, sglang.prefill_max_requests and sglang.prefill_delayer are unsupported for AFD"
+            );
+            // SGLang refuses `--min-free-slots-delay` with pipeline parallelism
+            // (`validation_hook.py:165-169`), and pipeline parallelism turns
+            // off the overlap schedule the delayer asserts (`prefill_delayer.py:140-142`).
+            ensure!(
+                self.pipeline_fill_passes == 0.0
+                    || (self.sglang.min_free_slots_delay.is_none()
+                        && self.sglang.prefill_delayer.is_none()),
+                "sglang.min_free_slots_delay and sglang.prefill_delayer are not supported with pipeline parallelism"
+            );
+        }
         if self.sglang.overlap_output_release.is_some() {
             ensure!(
                 self.backend == Backend::Sglang,
@@ -3333,6 +3480,61 @@ mod tests {
                 ..Default::default()
             },
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn shortest_prefill_first_round_trips_and_needs_a_prefix_cached_sglang_prefill_worker() {
+        let spf = || EngineConfig {
+            backend: Backend::Sglang,
+            block_size: 4,
+            sglang: SglangConfig {
+                schedule_policy: SglangSchedulePolicy::ShortestPrefillFirst,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for worker_type in [WorkerType::Aggregated, WorkerType::Prefill] {
+            let config = EngineConfig {
+                worker_type,
+                ..spf()
+            };
+            config.validate().unwrap();
+            let value = serde_json::to_value(&config).unwrap();
+            assert_eq!(value["sglang"]["schedule_policy"], "shortest_prefill_first");
+            let decoded: EngineConfig = serde_json::from_value(value).unwrap();
+            assert_eq!(decoded, config);
+        }
+        // The default stays FIFO in the serialized form.
+        assert_eq!(
+            serde_json::to_value(EngineConfig::default()).unwrap()["sglang"]["schedule_policy"],
+            "fifo"
+        );
+
+        type Edit = fn(&mut EngineConfig);
+        let cases: [(Edit, &str); 4] = [
+            (
+                |c| c.enable_prefix_caching = false,
+                "requires enable_prefix_caching=true",
+            ),
+            (
+                |c| c.worker_type = WorkerType::Decode,
+                "not modeled on a decode worker",
+            ),
+            (|c| c.backend = Backend::Vllm, "requires backend=sglang"),
+            (
+                |c| {
+                    c.block_size = 1;
+                    c.afd = Some(std::sync::Arc::new(sample_afd_config()));
+                },
+                "requires backend=sglang without AFD",
+            ),
+        ];
+        for (mutate, message) in cases {
+            let mut config = spf();
+            mutate(&mut config);
+            let error = config.validate().unwrap_err().to_string();
+            assert!(error.contains(message), "{message}: {error}");
         }
     }
 
@@ -4563,6 +4765,166 @@ mod tests {
         };
         external.sglang.scheduler_recv_interval = 10;
         external.validate().unwrap();
+    }
+
+    #[test]
+    fn sglang_admission_controls_are_opt_in_and_validate() {
+        let legacy = serde_json::json!({"backend": "sglang", "sglang": {}});
+        let config: EngineConfig = serde_json::from_value(legacy).unwrap();
+        assert_eq!(config.sglang.min_free_slots_delay, None);
+        assert_eq!(config.sglang.prefill_max_requests, None);
+        assert_eq!(config.sglang.prefill_delayer, None);
+        let encoded = serde_json::to_value(&config).unwrap();
+        for field in [
+            "min_free_slots_delay",
+            "prefill_max_requests",
+            "prefill_delayer",
+        ] {
+            assert!(encoded["sglang"].get(field).is_none(), "{field}");
+        }
+
+        // An empty delayer object takes SGLang's defaults.
+        let set = serde_json::json!({"backend": "sglang", "sglang": {
+            "min_free_slots_delay": 2,
+            "prefill_max_requests": 4,
+            "prefill_delayer": {},
+        }});
+        let set: EngineConfig = serde_json::from_value(set).unwrap();
+        set.validate().unwrap();
+        assert_eq!(set.sglang.min_free_slots_delay, Some(2));
+        assert_eq!(set.sglang.prefill_max_requests, Some(4));
+        assert_eq!(
+            set.sglang.prefill_delayer,
+            Some(SglangPrefillDelayerConfig {
+                max_delay_passes: DEFAULT_PREFILL_DELAYER_MAX_DELAY_PASSES,
+                queue_min_ratio: None,
+                max_delay_ms: None,
+            })
+        );
+        let mut recipe = set.clone();
+        recipe.sglang.prefill_delayer = Some(SglangPrefillDelayerConfig {
+            queue_min_ratio: Some(0.2),
+            max_delay_ms: Some(300.0),
+            ..SglangPrefillDelayerConfig::default()
+        });
+        let encoded = serde_json::to_value(&recipe).unwrap();
+        assert_eq!(
+            encoded["sglang"]["prefill_delayer"],
+            serde_json::json!({"max_delay_passes": 30, "queue_min_ratio": 0.2, "max_delay_ms": 300.0})
+        );
+        let decoded: EngineConfig = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.sglang, recipe.sglang);
+        let unknown = serde_json::json!({"backend": "sglang", "sglang": {
+            "prefill_delayer": {"token_usage_low_watermark": 0.5},
+        }});
+        assert!(serde_json::from_value::<EngineConfig>(unknown).is_err());
+
+        let invalid = |edit: fn(&mut SglangConfig)| {
+            let mut config = set.clone();
+            edit(&mut config.sglang);
+            config.validate().unwrap_err().to_string()
+        };
+        for (error, message) in [
+            (
+                invalid(|sglang| sglang.prefill_max_requests = Some(0)),
+                "sglang.prefill_max_requests must be positive",
+            ),
+            (
+                invalid(|sglang| {
+                    sglang.prefill_delayer.as_mut().unwrap().max_delay_passes = 0;
+                }),
+                "sglang.prefill_delayer.max_delay_passes must be positive",
+            ),
+            (
+                invalid(|sglang| {
+                    sglang.prefill_delayer.as_mut().unwrap().queue_min_ratio = Some(-0.1);
+                }),
+                "sglang.prefill_delayer.queue_min_ratio must be finite and non-negative",
+            ),
+            (
+                invalid(|sglang| {
+                    sglang.prefill_delayer.as_mut().unwrap().max_delay_ms = Some(f64::NAN);
+                }),
+                "sglang.prefill_delayer.max_delay_ms must be finite and non-negative",
+            ),
+        ] {
+            assert!(error.contains(message), "{error}");
+        }
+
+        // Each control alone is rejected where it is not modeled.
+        for controls in [
+            SglangConfig {
+                min_free_slots_delay: Some(2),
+                ..SglangConfig::default()
+            },
+            SglangConfig {
+                prefill_max_requests: Some(4),
+                ..SglangConfig::default()
+            },
+            SglangConfig {
+                prefill_delayer: Some(SglangPrefillDelayerConfig::default()),
+                ..SglangConfig::default()
+            },
+        ] {
+            let with = |mut config: EngineConfig| {
+                config.validate().unwrap();
+                config.sglang = SglangConfig {
+                    host_loop: config.sglang.host_loop,
+                    ..controls
+                };
+                config.validate().unwrap_err().to_string()
+            };
+            for (error, message) in [
+                (
+                    with(EngineConfig::for_backend(Backend::Vllm)),
+                    "supported only for backend=sglang",
+                ),
+                (
+                    with(EngineConfig::for_backend(Backend::Trtllm)),
+                    "supported only for backend=sglang",
+                ),
+                (
+                    with(EngineConfig {
+                        worker_type: WorkerType::Decode,
+                        ..EngineConfig::for_backend(Backend::Sglang)
+                    }),
+                    "not modeled on a decode rank",
+                ),
+                (
+                    with(EngineConfig {
+                        timing_model: TimingModelConfig::External {
+                            provider: "aic-afd".to_string(),
+                            config: serde_json::Value::Null,
+                        },
+                        ..EngineConfig::for_backend(Backend::Sglang)
+                    }),
+                    "are unsupported for AFD",
+                ),
+            ] {
+                assert!(error.contains(message), "{error}");
+            }
+            // A prefill rank admits prefills, as SGLang's prefill server does.
+            let prefill = EngineConfig {
+                worker_type: WorkerType::Prefill,
+                sglang: controls,
+                ..EngineConfig::for_backend(Backend::Sglang)
+            };
+            prefill.validate().unwrap();
+            // Only `prefill_max_requests` runs with pipeline parallelism.
+            let pipelined = EngineConfig {
+                pipeline_fill_passes: 1.0,
+                ..prefill
+            };
+            if controls.prefill_max_requests.is_some() {
+                pipelined.validate().unwrap();
+            } else {
+                let error = pipelined.validate().unwrap_err().to_string();
+                assert!(
+                    error.contains("are not supported with pipeline parallelism"),
+                    "{error}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -569,6 +569,26 @@ mod hicache_tests {
         assert_eq!(core.waiting[0].sequence_tokens, host_prompt);
     }
 
+    /// Shortest-prefill-first counts a host-cache hit as cached, like a device hit.
+    #[test]
+    fn hicache_shortest_prefill_first_counts_host_tokens_as_cached() {
+        let mut core = core(1.0);
+        core.config.schedule_policy = SchedulePolicy::ShortestPrefillFirst;
+        let mut host_prompt = (0..16).collect::<Vec<_>>();
+        core.receive(direct_request(host_prompt.clone(), 1));
+        let warm = core.execute_pass_internal(None, 0.0);
+        core.process_internal_work(warm.end_ms + 4.0);
+        core.kv_manager.evict(16);
+        host_prompt.extend(16..20);
+        let uncached = (100..108).collect::<Vec<_>>();
+        core.receive(direct_request(uncached.clone(), 1));
+        core.receive(direct_request(host_prompt.clone(), 1));
+        apply_schedule_policy(&mut core.waiting, &core.kv_manager, &core.config);
+        // 20 - 16 host tokens = 4 uncached, against 8.
+        assert_eq!(core.waiting[0].sequence_tokens, host_prompt);
+        assert_eq!(core.waiting[1].sequence_tokens, uncached);
+    }
+
     #[test]
     fn hicache_small_host_hit_reselects_the_full_recompute_chunk() {
         let args = test_args(16, 4, 8);
@@ -596,6 +616,9 @@ mod hicache_tests {
             &[],
             false,
             Some(0),
+            0,
+            None,
+            None,
         );
         assert_eq!(admitted.can_run[0].materialized_tokens, 8);
         assert_eq!(admitted.prefill_fpm[0].tokens_computed, 8);
@@ -1147,6 +1170,9 @@ mod admission_v0522 {
             &[],
             false,
             Some(0),
+            0,
+            None,
+            None,
         );
         assert_eq!(result.can_run.len(), 1);
         assert_eq!(waiting.len(), 1);
@@ -1182,6 +1208,9 @@ mod admission_v0522 {
             &[],
             false,
             Some(0),
+            0,
+            None,
+            None,
         );
         assert!(result.can_run.is_empty());
         assert_eq!(manager.cache().available_tokens(), 24);
@@ -1213,6 +1242,9 @@ mod admission_v0522 {
             &[],
             false,
             Some(0),
+            0,
+            None,
+            None,
         );
         let continuation = first.can_run.pop().unwrap();
         assert_eq!(continuation.materialized_tokens, 4);
@@ -1234,6 +1266,9 @@ mod admission_v0522 {
             &[running],
             true,
             Some(0),
+            0,
+            None,
+            None,
         );
         assert_eq!(second.can_run.len(), 1);
         assert_eq!(second.can_run[0].materialized_tokens, expected_materialized);
@@ -1258,6 +1293,9 @@ mod admission_v0522 {
             &[],
             false,
             Some(0),
+            0,
+            None,
+            None,
         );
         let continuation = first.can_run.pop().unwrap();
         assert_eq!(continuation.materialized_tokens, 8);
@@ -1266,8 +1304,18 @@ mod admission_v0522 {
         let fresh_id = fresh.uuid;
         let mut waiting = WaitingQueue::from([fresh, continuation]);
 
-        let result =
-            get_new_batch_prefill(&mut waiting, &mut manager, &config, 0.7, &[], false, None);
+        let result = get_new_batch_prefill(
+            &mut waiting,
+            &mut manager,
+            &config,
+            0.7,
+            &[],
+            false,
+            None,
+            0,
+            None,
+            None,
+        );
 
         assert_eq!(result.can_run.len(), 1);
         assert_eq!(result.can_run[0].uuid, continuation_id);
@@ -1305,6 +1353,9 @@ mod admission_v0522 {
             &[],
             false,
             Some(0),
+            0,
+            None,
+            None,
         );
         let continuation = first.can_run.pop().unwrap();
         let id = continuation.uuid;
@@ -1320,6 +1371,9 @@ mod admission_v0522 {
             &[],
             false,
             Some(0),
+            0,
+            None,
+            None,
         );
         assert_eq!(next.can_run[0].uuid, id);
         assert!(next.admissions.is_empty());
@@ -2246,6 +2300,7 @@ fn zero_output_completion_survives_decode_reservation_failure() {
             allocated_tokens: 4,
             images: Vec::new(),
             pending_terminal: false,
+            wait_queue_entry: None,
         },
         SglangRequest {
             is_decode_handoff: false,
@@ -2261,6 +2316,7 @@ fn zero_output_completion_survives_decode_reservation_failure() {
             allocated_tokens: 4,
             images: Vec::new(),
             pending_terminal: false,
+            wait_queue_entry: None,
         },
     ];
 
@@ -2316,6 +2372,7 @@ fn retraction_ratio_is_estimated_from_survivors_before_the_forward() {
             allocated_tokens: 4,
             images: Vec::new(),
             pending_terminal: false,
+            wait_queue_entry: None,
         },
         SglangRequest {
             is_decode_handoff: false,
@@ -2331,6 +2388,7 @@ fn retraction_ratio_is_estimated_from_survivors_before_the_forward() {
             allocated_tokens: 4,
             images: Vec::new(),
             pending_terminal: false,
+            wait_queue_entry: None,
         },
     ];
     let result = simulate_decode_step(&mut running, &mut kv_manager, &config, 0.0, false);
@@ -2360,6 +2418,7 @@ fn committed_decode_membership_excludes_retracted_requests() {
         core.running.push(SglangRequest {
             images: Vec::new(),
             pending_terminal: false,
+            wait_queue_entry: None,
             is_decode_handoff: false,
             retracted: false,
             uuid,
@@ -2417,6 +2476,7 @@ fn fresh_prefill_tracks_cache_owned_prefix_pages_and_pressure_event() {
         allocated_tokens: 0,
         images: Vec::new(),
         pending_terminal: false,
+        wait_queue_entry: None,
     }]);
     let mut req = get_new_batch_prefill(
         &mut waiting,
@@ -2426,6 +2486,9 @@ fn fresh_prefill_tracks_cache_owned_prefix_pages_and_pressure_event() {
         &[],
         false,
         Some(0),
+        0,
+        None,
+        None,
     )
     .can_run
     .pop()
@@ -2455,6 +2518,7 @@ fn fresh_prefill_tracks_cache_owned_prefix_pages_and_pressure_event() {
         allocated_tokens: 8,
         images: Vec::new(),
         pending_terminal: false,
+        wait_queue_entry: None,
     };
     blocker.append_output_token(21, config.block_size);
     kv_manager.flush_events();
@@ -2525,6 +2589,7 @@ mod decode_retraction {
             allocated_tokens: sequence_len,
             images: Vec::new(),
             pending_terminal: false,
+            wait_queue_entry: None,
         }
     }
 
@@ -2553,6 +2618,7 @@ mod decode_retraction {
             allocated_tokens: prompt.len(),
             images: Vec::new(),
             pending_terminal: true,
+            wait_queue_entry: None,
         }
     }
 
@@ -4139,6 +4205,7 @@ mod scheduling {
                 allocated_tokens: 0,
                 images: Vec::new(),
                 pending_terminal: false,
+                wait_queue_entry: None,
             },
             SglangRequest {
                 is_decode_handoff: false,
@@ -4154,6 +4221,7 @@ mod scheduling {
                 allocated_tokens: 0,
                 images: Vec::new(),
                 pending_terminal: false,
+                wait_queue_entry: None,
             },
         ]);
 
@@ -4192,6 +4260,7 @@ mod scheduling {
                 allocated_tokens: 0,
                 images: Vec::new(),
                 pending_terminal: false,
+                wait_queue_entry: None,
             });
         }
         let unique_uuid = Uuid::new_v4();
@@ -4209,6 +4278,7 @@ mod scheduling {
             allocated_tokens: 0,
             images: Vec::new(),
             pending_terminal: false,
+            wait_queue_entry: None,
         });
 
         apply_schedule_policy(&mut waiting, &kv_manager, &config);
@@ -4336,6 +4406,7 @@ mod core_behavior {
                 kv_lease: alloc.lease,
                 images: Vec::new(),
                 pending_terminal: false,
+                wait_queue_entry: None,
             }
         };
         let short_prompt: Vec<u32> = (1..=4).collect();
@@ -4489,6 +4560,7 @@ mod core_behavior {
             allocated_tokens: 0,
             images: Vec::new(),
             pending_terminal: false,
+            wait_queue_entry: None,
         }]);
 
         let admit = get_new_batch_prefill(
@@ -4499,6 +4571,9 @@ mod core_behavior {
             &[],
             false,
             Some(0),
+            0,
+            None,
+            None,
         );
         assert!(admit.can_run.is_empty());
         assert_eq!(waiting.len(), 1);
@@ -4534,6 +4609,7 @@ mod core_behavior {
             allocated_tokens: 8,
             images: Vec::new(),
             pending_terminal: false,
+            wait_queue_entry: None,
         }];
 
         let first = simulate_decode_step(&mut running, &mut kv_manager, &config, 0.0, false);
@@ -4596,6 +4672,7 @@ mod core_behavior {
             allocated_tokens: 4,
             images: Vec::new(),
             pending_terminal: false,
+            wait_queue_entry: None,
         }];
 
         let mut fast_kv_manager = SglangKvManager::new(64, 4, KvEventPublishers::default(), 0);
@@ -4614,6 +4691,7 @@ mod core_behavior {
             allocated_tokens: 4,
             images: Vec::new(),
             pending_terminal: false,
+            wait_queue_entry: None,
         }];
 
         let base = simulate_decode_step(
@@ -4668,6 +4746,7 @@ mod core_behavior {
                 allocated_tokens: 8,
                 images: Vec::new(),
                 pending_terminal: false,
+                wait_queue_entry: None,
             },
             SglangRequest {
                 is_decode_handoff: false,
@@ -4683,6 +4762,7 @@ mod core_behavior {
                 allocated_tokens: 8,
                 images: Vec::new(),
                 pending_terminal: false,
+                wait_queue_entry: None,
             },
         ];
 
@@ -4721,6 +4801,7 @@ mod core_behavior {
             allocated_tokens: 4,
             images: Vec::new(),
             pending_terminal: false,
+            wait_queue_entry: None,
         }];
 
         for _ in 0..4 {
@@ -6739,6 +6820,7 @@ mod host_loop_passes {
             allocated_tokens: 8,
             images: Vec::new(),
             pending_terminal: true,
+            wait_queue_entry: None,
         }];
         assert_eq!(kv_manager.cache().available_tokens(), 4);
 
@@ -6795,6 +6877,7 @@ mod host_loop_passes {
                 allocated_tokens: 4,
                 images: Vec::new(),
                 pending_terminal: false,
+                wait_queue_entry: None,
             },
             SglangRequest {
                 is_decode_handoff: false,
@@ -6810,6 +6893,7 @@ mod host_loop_passes {
                 allocated_tokens: 4,
                 images: Vec::new(),
                 pending_terminal: false,
+                wait_queue_entry: None,
             },
         ];
         assert_eq!(kv_manager.cache().available_tokens(), 4);
@@ -7025,6 +7109,7 @@ mod vision_batches {
             core.running.push(SglangRequest {
                 images: row_images,
                 pending_terminal: false,
+                wait_queue_entry: None,
                 is_decode_handoff: false,
                 retracted: false,
                 uuid,
@@ -7501,6 +7586,9 @@ mod requested_max_budget {
             &[],
             false,
             Some(0),
+            0,
+            None,
+            None,
         );
         assert_eq!(result.can_run.len(), admitted);
         assert_eq!(waiting.len(), 1 - admitted);
@@ -7537,6 +7625,9 @@ mod requested_max_budget {
             &[],
             false,
             Some(0),
+            0,
+            None,
+            None,
         );
         assert_eq!(result.can_run.len(), admitted);
         assert_eq!(waiting.len(), 1 - admitted);
@@ -7575,6 +7666,9 @@ mod requested_max_budget {
             &[],
             false,
             Some(0),
+            0,
+            None,
+            None,
         );
         assert_eq!(result.can_run.len() + waiting.len(), 1);
         let admission = result.admissions.first()?;
@@ -7650,6 +7744,9 @@ mod requested_max_budget {
             &[],
             false,
             Some(0),
+            0,
+            None,
+            None,
         );
         assert_eq!(result.can_run.len(), admitted);
         assert_eq!(result.can_run[0].uuid, Uuid::from_u128(1));
@@ -7694,6 +7791,9 @@ mod requested_max_budget {
             &[running],
             false,
             Some(0),
+            0,
+            None,
+            None,
         );
         assert_eq!(result.can_run.len(), admitted);
         assert_eq!(waiting.len(), 1 - admitted);
@@ -7780,6 +7880,7 @@ mod requested_max_budget {
                 allocated_tokens: 4,
                 images: Vec::new(),
                 pending_terminal: false,
+                wait_queue_entry: None,
             },
             SglangRequest {
                 is_decode_handoff: false,
@@ -7795,6 +7896,7 @@ mod requested_max_budget {
                 allocated_tokens: 4,
                 images: Vec::new(),
                 pending_terminal: false,
+                wait_queue_entry: None,
             },
         ];
         let result = simulate_decode_step(&mut running, &mut kv_manager, &config, 0.0, false);
@@ -8656,5 +8758,752 @@ mod overlap_finishing_slots {
         assert!(core.finishing.is_empty());
         let next = core.execute_hidden_pass(0.0);
         assert_eq!(admitted(&next), vec![b]);
+    }
+}
+
+/// SGLang v0.5.23's prefill admission controls through whole scheduler passes:
+/// `--min-free-slots-delay` (`scheduler.py:4103-4113`), `--prefill-max-requests`
+/// (`schedule_policy.py:1398-1399`) and the prefill delayer
+/// (`prefill_delayer.py:166-313`). Each test runs the same requests with the
+/// control off and on, so it fails if the control has no effect. Scenarios are
+/// independently authored from that behavior; no SGLang code or test is copied.
+mod admission_controls {
+    use super::*;
+    use crate::engine::SglangPrefillDelayerConfig;
+
+    fn core(slots: usize, chunk: usize, set: impl FnOnce(&mut SglangArgs)) -> SglangCore {
+        let mut args = test_args(512, 1, chunk);
+        args.max_num_seqs = Some(slots);
+        set(args.sglang.as_mut().unwrap());
+        SglangCore::new(args)
+    }
+
+    fn admitted(pass: &EnginePassResult) -> Vec<Uuid> {
+        pass.admissions
+            .iter()
+            .map(|admission| admission.uuid)
+            .collect()
+    }
+
+    /// Runs passes back to back and returns each pass's admissions.
+    fn admissions_per_pass(core: &mut SglangCore, passes: usize) -> Vec<Vec<Uuid>> {
+        let mut now_ms = 0.0;
+        (0..passes)
+            .map(|_| {
+                let pass = core.execute_hidden_pass(now_ms);
+                now_ms = pass.end_ms;
+                admitted(&pass)
+            })
+            .collect()
+    }
+
+    /// The pass that admitted `uuid`.
+    fn pass_of(passes: &[Vec<Uuid>], uuid: Uuid) -> usize {
+        passes
+            .iter()
+            .position(|admitted| admitted.contains(&uuid))
+            .expect("the request was admitted")
+    }
+
+    #[test]
+    fn min_free_slots_admits_waiting_requests_together() {
+        for min_free_slots in [None, Some(2)] {
+            let mut core = core(3, 64, |sglang| sglang.min_free_slots_delay = min_free_slots);
+            let a = core.receive(direct_request(vec![1, 2, 3, 4], 2));
+            let b = core.receive(direct_request(vec![5, 6, 7, 8], 3));
+            let c = core.receive(direct_request(vec![9, 10, 11, 12], 10));
+            let d = core.receive(direct_request(vec![13, 14, 15, 16], 2));
+            let e = core.receive(direct_request(vec![17, 18, 19, 20], 2));
+            let passes = admissions_per_pass(&mut core, 8);
+            assert_eq!(passes[0], vec![a, b, c]);
+            // Pass 1 decodes and finishes A, which frees one slot.
+            assert!(passes[1].is_empty());
+            if min_free_slots.is_none() {
+                // That slot admits D alone; B's slot later admits E.
+                assert_eq!(passes[2], vec![d]);
+                assert!(pass_of(&passes, e) > 2);
+            } else {
+                // One free slot is below the threshold: decode until B
+                // finishes too, then admit D and E together.
+                assert!(passes[2].is_empty());
+                assert_eq!(passes[3], vec![d, e]);
+            }
+        }
+    }
+
+    #[test]
+    fn min_free_slots_of_one_or_above_the_limit_is_resolved_like_sglang() {
+        let trace = |min_free_slots| {
+            let mut core = core(2, 64, |sglang| sglang.min_free_slots_delay = min_free_slots);
+            core.receive(direct_request(vec![1, 2, 3, 4], 2));
+            core.receive(direct_request(vec![5, 6, 7, 8], 6));
+            core.receive(direct_request(vec![9, 10, 11, 12], 2));
+            core.receive(direct_request(vec![13, 14, 15, 16], 2));
+            admissions_per_pass(&mut core, 8)
+                .into_iter()
+                .map(|uuids| uuids.len())
+                .collect::<Vec<_>>()
+        };
+        // One or below disables it, so it matches unset.
+        assert_eq!(trace(Some(1)), trace(None));
+        // Nine is capped at the two slots: wait until both are free.
+        assert_eq!(trace(Some(9)), trace(Some(2)));
+        assert_ne!(trace(Some(2)), trace(None));
+    }
+
+    #[test]
+    fn min_free_slots_does_not_hold_a_continuing_chunk() {
+        // B takes 4 tokens of the 64-token chunk, so A's 100-token prompt runs
+        // in a 60-token chunk and a 40-token continuation.
+        let mut core = core(2, 64, |sglang| sglang.min_free_slots_delay = Some(2));
+        let b = core.receive(direct_request(vec![1, 2, 3, 4], 10));
+        let a = core.receive(direct_request((100..200).collect(), 4));
+        let first = core.execute_hidden_pass(0.0);
+        assert_eq!(admitted(&first), vec![b, a]);
+        assert!(core.waiting.has_continuation());
+        // B runs and no slot is free, yet A's continuation is not held.
+        let second = core.execute_hidden_pass(first.end_ms);
+        assert_eq!(second.fpm.unwrap().num_prefill_requests, 1);
+        assert!(!core.waiting.has_continuation());
+    }
+
+    #[test]
+    fn prefill_max_requests_caps_each_prefill_batch() {
+        for limit in [None, Some(2)] {
+            let mut core = core(8, 64, |sglang| sglang.prefill_max_requests = limit);
+            let requests = (0..5)
+                .map(|index| core.receive(direct_request(vec![index * 4 + 1; 4], 4)))
+                .collect::<Vec<_>>();
+            let passes = admissions_per_pass(&mut core, 3);
+            if limit.is_none() {
+                assert_eq!(passes[0], requests);
+            } else {
+                // Prefill runs first while requests wait, two at a time.
+                assert_eq!(passes[0], requests[..2]);
+                assert_eq!(passes[1], requests[2..4]);
+                assert_eq!(passes[2], requests[4..]);
+            }
+        }
+    }
+
+    #[test]
+    fn prefill_max_requests_counts_a_continuing_chunk() {
+        for limit in [None, Some(2)] {
+            let mut core = core(8, 64, |sglang| sglang.prefill_max_requests = limit);
+            let long = core.receive(direct_request((1000..1100).collect(), 4));
+            let first = core.execute_hidden_pass(0.0);
+            assert_eq!(admitted(&first), vec![long]);
+            let short = (0..3)
+                .map(|index| core.receive(direct_request(vec![index * 4 + 1; 4], 4)))
+                .collect::<Vec<_>>();
+            let second = core.execute_hidden_pass(first.end_ms);
+            let admitted = admitted(&second);
+            let prefills = second.fpm.unwrap().num_prefill_requests;
+            if limit.is_none() {
+                // The continuation and all three short prompts.
+                assert_eq!(admitted, short);
+                assert_eq!(prefills, 4);
+            } else {
+                assert_eq!(admitted, short[..1]);
+                assert_eq!(prefills, 2);
+            }
+        }
+    }
+
+    #[test]
+    fn the_prefill_delayer_holds_admission_while_slots_are_short() {
+        let delayer = SglangPrefillDelayerConfig {
+            max_delay_passes: 3,
+            ..Default::default()
+        };
+        let mut held_passes = Vec::new();
+        for enabled in [false, true] {
+            let mut core = core(8, 64, |sglang| {
+                sglang.prefill_delayer = enabled.then_some(delayer);
+            });
+            // Six requests in one prefill: the largest recent batch is 6.
+            for index in 0..6 {
+                core.receive(direct_request(vec![index * 4 + 1; 4], 20));
+            }
+            let mut now_ms = core.execute_hidden_pass(0.0).end_ms;
+            // Two free slots < 6: the first hold is skipped, so G is admitted.
+            let g = core.receive(direct_request(vec![100; 4], 20));
+            let pass = core.execute_hidden_pass(now_ms);
+            assert_eq!(admitted(&pass), vec![g]);
+            now_ms = pass.end_ms;
+            // One free slot < 6: H is held for max_delay_passes - 1 passes.
+            let h = core.receive(direct_request(vec![200; 4], 20));
+            let mut waited = 0;
+            loop {
+                let pass = core.execute_hidden_pass(now_ms);
+                now_ms = pass.end_ms;
+                if admitted(&pass) == vec![h] {
+                    break;
+                }
+                assert!(pass.admissions.is_empty());
+                waited += 1;
+            }
+            held_passes.push(waited);
+        }
+        assert_eq!(held_passes, vec![0, 2]);
+    }
+
+    #[test]
+    fn finishing_requests_still_count_as_running_for_min_free_slots() {
+        // Three slots, threshold two. A and B finish in the same decode; under
+        // the finishing-slot hold they stay in SGLang's running batch while the
+        // next batch is formed, so that pass holds admission although one slot
+        // is free. Counting only the decoding requests would admit D alone.
+        let mut core = core(3, 64, |sglang| {
+            sglang.min_free_slots_delay = Some(2);
+            sglang.hold_finishing_slots = true;
+        });
+        let a = core.receive(direct_request(vec![1, 2, 3, 4], 2));
+        let b = core.receive(direct_request(vec![5, 6, 7, 8], 2));
+        let first = core.execute_hidden_pass(0.0);
+        assert_eq!(admitted(&first), vec![a, b]);
+        let waiting = (0..3)
+            .map(|index| core.receive(direct_request(vec![100 + index; 4], 2)))
+            .collect::<Vec<_>>();
+        // One free slot: held; A and B decode and finish.
+        let decode = core.execute_hidden_pass(first.end_ms);
+        assert!(decode.admissions.is_empty());
+        assert_eq!(core.finishing.len(), 2);
+        // A and B hold two slots and belong to the running batch: still held.
+        let formed = core.execute_hidden_pass(decode.end_ms);
+        assert!(formed.admissions.is_empty());
+        assert!(core.finishing.is_empty());
+        let next = core.execute_hidden_pass(formed.end_ms);
+        assert_eq!(admitted(&next), waiting);
+    }
+
+    #[test]
+    fn a_continuing_chunk_runs_while_the_prefill_delayer_holds() {
+        let mut core = core(8, 64, |sglang| {
+            sglang.prefill_delayer = Some(SglangPrefillDelayerConfig::default());
+        });
+        for index in 0..6 {
+            core.receive(direct_request(vec![index * 4 + 1; 4], 20));
+        }
+        let mut now_ms = core.execute_hidden_pass(0.0).end_ms;
+        // The first hold is skipped: G and the first 60-token chunk of L run.
+        let g = core.receive(direct_request(vec![100; 4], 20));
+        let l = core.receive(direct_request((1000..1100).collect(), 20));
+        let pass = core.execute_hidden_pass(now_ms);
+        assert_eq!(admitted(&pass), vec![g, l]);
+        now_ms = pass.end_ms;
+        // One free slot < 6: the delayer holds, but L's continuation runs.
+        core.receive(direct_request(vec![200; 4], 20));
+        let pass = core.execute_hidden_pass(now_ms);
+        assert!(pass.admissions.is_empty());
+        assert_eq!(pass.fpm.unwrap().num_prefill_requests, 1);
+        assert!(!core.waiting.has_continuation());
+    }
+
+    #[test]
+    fn passes_blocked_by_the_prefill_decode_interval_neither_count_nor_end_a_hold() {
+        let mut args = test_args(512, 1, 64);
+        args.max_num_seqs = Some(10);
+        args.prefill_decode_interval = 2;
+        args.sglang.as_mut().unwrap().prefill_delayer = Some(SglangPrefillDelayerConfig {
+            max_delay_passes: 3,
+            ..Default::default()
+        });
+        let mut core = SglangCore::new(args);
+        for index in 0..6 {
+            core.receive(direct_request(vec![index * 4 + 1; 4], 30));
+        }
+        let mut h = None;
+        let mut passes = Vec::new();
+        let mut now_ms = 0.0;
+        for index in 0..12 {
+            if index == 3 {
+                // Skipped first hold: G and L's first chunk run at pass 3.
+                core.receive(direct_request(vec![100; 4], 30));
+                core.receive(direct_request((1000..1100).collect(), 30));
+            }
+            if index == 4 {
+                h = Some(core.receive(direct_request(vec![200; 4], 30)));
+            }
+            let pass = core.execute_hidden_pass(now_ms);
+            now_ms = pass.end_ms;
+            passes.push(admitted(&pass));
+        }
+        // Pass 6 runs L's continuation and holds H (one held pass); the
+        // interval blocks passes 7 and 8; pass 9 is the second held pass, and
+        // max_delay_passes - 1 = 2 holds let H in at pass 10.
+        assert_eq!(pass_of(&passes, h.unwrap()), 10);
+    }
+
+    #[test]
+    fn the_prefill_delayer_waits_for_the_queue_up_to_its_time_cap() {
+        let delayer = SglangPrefillDelayerConfig {
+            max_delay_passes: 1000,
+            queue_min_ratio: Some(0.5),
+            max_delay_ms: Some(0.0),
+        };
+        for cap_ms in [None, Some(0.0)] {
+            let mut core = core(64, 64, |sglang| {
+                sglang.prefill_delayer = Some(SglangPrefillDelayerConfig {
+                    max_delay_ms: cap_ms.or(Some(1e9)),
+                    ..delayer
+                });
+                sglang.prefill_max_requests = Some(2);
+            });
+            // Four requests, two per prefill; with two running the queue
+            // minimum is min(floor(2 x 0.5), 2) = 1, which the two waiting meet.
+            for index in 0..4 {
+                core.receive(direct_request(vec![index * 4 + 1; 4], 50));
+            }
+            let mut now_ms = 0.0;
+            for _ in 0..2 {
+                let pass = core.execute_hidden_pass(now_ms);
+                assert_eq!(pass.admissions.len(), 2);
+                now_ms = pass.end_ms;
+            }
+            // Four running: queue_min = min(floor(4 x 0.5), 2) = 2.
+            // One waiting request: the first hold is skipped.
+            let e = core.receive(direct_request(vec![100; 4], 50));
+            let pass = core.execute_hidden_pass(now_ms);
+            assert_eq!(admitted(&pass), vec![e]);
+            now_ms = pass.end_ms;
+            let f = core.receive(direct_request(vec![200; 4], 50));
+            let pass = core.execute_hidden_pass(now_ms);
+            now_ms = pass.end_ms;
+            if cap_ms.is_some() {
+                // A zero cap lapses as soon as the hold has begun.
+                assert!(pass.admissions.is_empty());
+                assert_eq!(admitted(&core.execute_hidden_pass(now_ms)), vec![f]);
+                continue;
+            }
+            // Held until a second request joins the queue; both run together.
+            assert!(pass.admissions.is_empty());
+            let pass = core.execute_hidden_pass(now_ms);
+            assert!(pass.admissions.is_empty());
+            let g = core.receive(direct_request(vec![300; 4], 50));
+            assert_eq!(admitted(&core.execute_hidden_pass(pass.end_ms)), vec![f, g]);
+        }
+    }
+}
+
+/// SGLang v0.5.23 `--schedule-policy shortest-prefill-first` (`schedule_policy.py`).
+mod shortest_prefill_first {
+    use super::*;
+
+    fn args(policy: Option<&str>, chunk: usize, max_seqs: usize) -> MockEngineArgs {
+        let mut args = test_args(256, 4, chunk);
+        args.max_num_seqs = Some(max_seqs);
+        args.sglang.as_mut().unwrap().schedule_policy = policy.map(str::to_string);
+        args
+    }
+
+    fn config(policy: Option<&str>, chunk: usize, max_seqs: usize) -> SglangConfig {
+        SglangConfig::from_args(&args(policy, chunk, max_seqs))
+    }
+
+    fn request(id: u128, tokens: Vec<u32>) -> SglangRequest {
+        SglangRequest::new(
+            DirectRequest {
+                uuid: Some(Uuid::from_u128(id)),
+                ..direct_request(tokens, 1)
+            },
+            4,
+            0,
+        )
+    }
+
+    fn ids(waiting: &WaitingQueue) -> Vec<u128> {
+        waiting.iter().map(|req| req.uuid.as_u128()).collect()
+    }
+
+    fn cache(manager: &mut SglangKvManager, tokens: &[u32]) {
+        let cached = manager.allocate_for_request(tokens).unwrap();
+        manager.finish(tokens, cached.lease);
+    }
+
+    #[test]
+    fn the_cli_value_selects_the_policy_on_aggregated_and_prefill_workers_only() {
+        use crate::engine::common::protocols::WorkerType;
+        let policy = |worker_type| {
+            let mut args = args(Some("shortest-prefill-first"), 64, 4);
+            args.worker_type = worker_type;
+            SglangConfig::from_args(&args).schedule_policy
+        };
+        assert_eq!(
+            policy(WorkerType::Aggregated),
+            SchedulePolicy::ShortestPrefillFirst
+        );
+        assert_eq!(
+            policy(WorkerType::Prefill),
+            SchedulePolicy::ShortestPrefillFirst
+        );
+        assert_eq!(policy(WorkerType::Decode), SchedulePolicy::Fifo);
+    }
+
+    /// The fewest uncached tokens go first, not the shortest prompt: a long prompt whose prefix
+    /// is cached outranks a short uncached one. FIFO keeps arrival order.
+    #[rstest::rstest]
+    fn the_least_uncached_work_is_admitted_first(#[values(false, true)] spf: bool) {
+        let config = config(spf.then_some("shortest-prefill-first"), 64, 1);
+        let mut manager = SglangKvManager::new(1024, 4, KvEventPublishers::default(), 0);
+        let hot: Vec<u32> = (100..140).collect();
+        cache(&mut manager, &hot);
+        let mut cached_long = hot.clone();
+        cached_long.extend(140..144);
+        let mut waiting = WaitingQueue::from([
+            request(1, (0..40).collect()),
+            request(2, (200..212).collect()),
+            request(3, cached_long),
+        ]);
+
+        let cap = apply_schedule_policy(&mut waiting, &manager, &config);
+
+        assert_eq!(cap, None);
+        // Uncached work: 40, 12 and 44 - 40 = 4 tokens.
+        assert_eq!(
+            ids(&waiting),
+            if spf { vec![3, 2, 1] } else { vec![1, 2, 3] }
+        );
+        let admitted = get_new_batch_prefill(
+            &mut waiting,
+            &mut manager,
+            &config,
+            0.7,
+            &[],
+            false,
+            Some(0),
+            0,
+            None,
+            cap,
+        );
+        assert_eq!(admitted.can_run.len(), 1);
+        assert_eq!(admitted.can_run[0].uuid.as_u128(), if spf { 3 } else { 1 });
+    }
+
+    /// Equal work ties on queue entry, which a request keeps when admission takes it out and puts
+    /// it back in the same pass (SGLang never removed it from its waiting queue).
+    #[test]
+    fn equal_work_keeps_first_entry_order_across_requeues() {
+        let config = config(Some("shortest-prefill-first"), 64, 4);
+        let manager = SglangKvManager::new(1024, 4, KvEventPublishers::default(), 0);
+        let mut waiting = WaitingQueue::from([
+            request(1, (0..8).collect()),
+            request(2, (100..108).collect()),
+            request(3, (200..208).collect()),
+        ]);
+        let first = waiting.pop_front().unwrap();
+        waiting.push_back(first);
+        let last = waiting.remove(1).unwrap();
+        waiting.push_front(last);
+        assert_eq!(ids(&waiting), vec![3, 2, 1]);
+
+        apply_schedule_policy(&mut waiting, &manager, &config);
+
+        assert_eq!(ids(&waiting), vec![1, 2, 3]);
+    }
+
+    /// `_compute_prefix_matches`: of two uncached requests sharing a 32-token prefix, the later
+    /// one goes behind every other request, even a longer one.
+    #[test]
+    fn a_duplicate_uncached_prefix_goes_last() {
+        let config = config(Some("shortest-prefill-first"), 64, 4);
+        let manager = SglangKvManager::new(1024, 4, KvEventPublishers::default(), 0);
+        let shared: Vec<u32> = (0..32).collect();
+        let mut duplicate = shared.clone();
+        duplicate.extend(32..36);
+        let mut waiting = WaitingQueue::from([
+            request(1, shared),
+            request(2, duplicate),
+            request(3, (100..148).collect()),
+        ]);
+
+        apply_schedule_policy(&mut waiting, &manager, &config);
+
+        assert_eq!(ids(&waiting), vec![1, 3, 2]);
+    }
+
+    fn start_chunk(
+        config: &SglangConfig,
+        manager: &mut SglangKvManager,
+        tokens: Vec<u32>,
+    ) -> SglangRequest {
+        let mut waiting = WaitingQueue::from([request(1, tokens)]);
+        let mut first = get_new_batch_prefill(
+            &mut waiting,
+            manager,
+            config,
+            0.7,
+            &[],
+            false,
+            Some(0),
+            0,
+            None,
+            None,
+        );
+        let chunk = first.can_run.pop().unwrap();
+        assert_eq!(chunk.materialized_tokens, config.chunked_prefill_size);
+        chunk
+    }
+
+    /// `shortest_prefill_chunk_limit`: a continuing chunk leaves page-rounded room for the shorter
+    /// waiting requests, which join its pass; under FIFO the chunk takes the whole budget.
+    #[rstest::rstest]
+    fn a_continuing_chunk_leaves_room_for_shorter_requests(#[values(false, true)] spf: bool) {
+        let config = config(spf.then_some("shortest-prefill-first"), 16, 4);
+        let mut manager = SglangKvManager::new(1024, 4, KvEventPublishers::default(), 0);
+        let chunk = start_chunk(&config, &mut manager, (0..48).collect());
+        // Remaining 32; works 3 and 5 charge 4 and 8 pages' tokens, leaving a 4-token chunk.
+        let mut waiting = WaitingQueue::from([
+            chunk,
+            request(2, (100..105).collect()),
+            request(3, (200..203).collect()),
+        ]);
+
+        let cap = apply_schedule_policy(&mut waiting, &manager, &config);
+
+        assert_eq!(cap, spf.then_some(4));
+        let pass = get_new_batch_prefill(
+            &mut waiting,
+            &mut manager,
+            &config,
+            0.7,
+            &[],
+            false,
+            Some(0),
+            0,
+            None,
+            cap,
+        );
+        let ran: Vec<(u128, usize)> = pass
+            .can_run
+            .iter()
+            .map(|req| (req.uuid.as_u128(), req.materialized_tokens))
+            .collect();
+        if spf {
+            assert_eq!(ran, vec![(1, 20), (3, 3), (2, 5)]);
+            assert!(waiting.is_empty());
+        } else {
+            assert_eq!(ran, vec![(1, 32)]);
+            assert_eq!(ids(&waiting), vec![2, 3]);
+        }
+    }
+
+    /// No room is reserved for a request at least as long as the chunk's remainder, nor once the
+    /// budget would leave less than a page for the chunk.
+    #[rstest::rstest]
+    #[case::not_shorter_than_the_remainder(vec![(100..132).collect()], None)]
+    #[case::budget_needs_a_page_for_the_chunk(vec![(100..108).collect(), (200..206).collect()], Some(8))]
+    fn the_chunk_cap_stops_at_the_first_request_that_does_not_fit(
+        #[case] queued: Vec<Vec<u32>>,
+        #[case] expected: Option<usize>,
+    ) {
+        let config = config(Some("shortest-prefill-first"), 16, 4);
+        let mut manager = SglangKvManager::new(1024, 4, KvEventPublishers::default(), 0);
+        let chunk = start_chunk(&config, &mut manager, (0..48).collect());
+        let mut waiting = WaitingQueue::from([chunk]);
+        for (offset, tokens) in queued.into_iter().enumerate() {
+            waiting.push_back(request(10 + offset as u128, tokens));
+        }
+
+        assert_eq!(
+            apply_schedule_policy(&mut waiting, &manager, &config),
+            expected
+        );
+    }
+
+    /// Only one unfinished chunk is tracked: with budget left after an unfinished continuation,
+    /// a request that would need chunking ends the pass's admissions under SGLang's policy.
+    #[rstest::rstest]
+    fn a_second_chunk_waits_while_one_is_unfinished(#[values(false, true)] spf: bool) {
+        let config = config(spf.then_some("shortest-prefill-first"), 16, 4);
+        let mut manager = SglangKvManager::new(1024, 4, KvEventPublishers::default(), 0);
+        let chunk = start_chunk(&config, &mut manager, (0..48).collect());
+        let mut waiting = WaitingQueue::from([chunk, request(2, (100..124).collect())]);
+
+        let pass = get_new_batch_prefill(
+            &mut waiting,
+            &mut manager,
+            &config,
+            0.7,
+            &[],
+            false,
+            Some(0),
+            0,
+            None,
+            Some(8),
+        );
+
+        let ran: Vec<(u128, usize)> = pass
+            .can_run
+            .iter()
+            .map(|req| (req.uuid.as_u128(), req.materialized_tokens))
+            .collect();
+        if spf {
+            assert_eq!(ran, vec![(1, 24)]);
+            assert_eq!(ids(&waiting), vec![2]);
+            assert!(!waiting[0].kv_lease.is_active());
+        } else {
+            assert_eq!(ran, vec![(1, 24), (2, 8)]);
+        }
+    }
+
+    /// The scheduler passes the cap from the policy to admission.
+    #[rstest::rstest]
+    fn a_scheduled_pass_admits_a_short_request_beside_a_long_chunk(
+        #[values(false, true)] spf: bool,
+    ) {
+        let mut core = SglangCore::new(args(spf.then_some("shortest-prefill-first"), 16, 4));
+        core.receive(DirectRequest {
+            uuid: Some(Uuid::from_u128(1)),
+            ..direct_request((0..48).collect(), 1)
+        });
+        let first = core.execute_pass_internal(None, 0.0);
+        core.receive(DirectRequest {
+            uuid: Some(Uuid::from_u128(2)),
+            ..direct_request((100..104).collect(), 1)
+        });
+
+        core.execute_pass_internal(None, first.end_ms);
+
+        let short_waits = core.waiting.iter().any(|req| req.uuid.as_u128() == 2);
+        assert_eq!(short_waits, !spf);
+    }
+
+    /// A retraction re-queues behind the requests already waiting: SGLang stamps the queue entry
+    /// again in `_add_request_to_queue`, while admission's own put-back keeps it.
+    #[test]
+    fn a_retracted_request_queues_behind_equal_work_already_waiting() {
+        let config = config(Some("shortest-prefill-first"), 64, 4);
+        let manager = SglangKvManager::new(1024, 4, KvEventPublishers::default(), 0);
+        let mut waiting = WaitingQueue::from([request(1, (0..8).collect())]);
+        let mut admitted = waiting.pop_front().unwrap();
+        waiting.push_back(request(2, (100..108).collect()));
+        // Put back by admission: keeps its entry and still sorts first.
+        waiting.push_front(admitted);
+        apply_schedule_policy(&mut waiting, &manager, &config);
+        assert_eq!(ids(&waiting), vec![1, 2]);
+
+        admitted = waiting.pop_front().unwrap();
+        admitted.reset_for_retract();
+        waiting.push_back(admitted);
+        apply_schedule_policy(&mut waiting, &manager, &config);
+        assert_eq!(ids(&waiting), vec![2, 1]);
+    }
+
+    /// Generated tokens of a retracted request are uncached work too (`input + output - matched`).
+    #[test]
+    fn generated_tokens_count_as_uncached_work() {
+        let config = config(Some("shortest-prefill-first"), 64, 4);
+        let manager = SglangKvManager::new(1024, 4, KvEventPublishers::default(), 0);
+        let mut retracted = request(1, (0..8).collect());
+        retracted.sequence_tokens.extend(500..508);
+        retracted.reset_for_retract();
+        let mut waiting = WaitingQueue::from([retracted, request(2, (100..112).collect())]);
+
+        apply_schedule_policy(&mut waiting, &manager, &config);
+
+        // 16 tokens of work against 12.
+        assert_eq!(ids(&waiting), vec![2, 1]);
+    }
+
+    /// The cap ignores free request slots, as SGLang's does: with none free, the chunk still
+    /// shrinks for a shorter waiting request that cannot be admitted this pass.
+    #[test]
+    fn the_chunk_cap_applies_with_no_free_request_slot() {
+        let config = config(Some("shortest-prefill-first"), 16, 1);
+        let mut manager = SglangKvManager::new(1024, 4, KvEventPublishers::default(), 0);
+        let chunk = start_chunk(&config, &mut manager, (0..48).collect());
+        let mut waiting = WaitingQueue::from([chunk, request(2, (100..104).collect())]);
+
+        let cap = apply_schedule_policy(&mut waiting, &manager, &config);
+        let pass = get_new_batch_prefill(
+            &mut waiting,
+            &mut manager,
+            &config,
+            0.7,
+            &[],
+            false,
+            Some(1),
+            0,
+            None,
+            cap,
+        );
+
+        assert_eq!(cap, Some(12));
+        let ran: Vec<(u128, usize)> = pass
+            .can_run
+            .iter()
+            .map(|req| (req.uuid.as_u128(), req.materialized_tokens))
+            .collect();
+        assert_eq!(ran, vec![(1, 28)]);
+        assert_eq!(ids(&waiting), vec![2]);
+    }
+
+    /// The scheduler orders the queue only on a pass that may admit, as SGLang reaches
+    /// `calc_priority` only then: with the one request slot busy, the queue keeps arrival order.
+    #[test]
+    fn the_queue_keeps_its_order_while_min_free_slots_holds_admission() {
+        // Three slots, two running. One free slot is below a minimum of two, so SGLang returns
+        // before `calc_priority` (`scheduler.py:4103-4113`) and the queue keeps arrival order;
+        // without the minimum the pass orders it and the shorter request takes the free slot.
+        for min_free_slots in [None, Some(2)] {
+            let mut args = args(Some("shortest-prefill-first"), 64, 3);
+            args.sglang.as_mut().unwrap().min_free_slots_delay = min_free_slots;
+            let mut core = SglangCore::new(args);
+            for (uuid, start) in [(1, 1000), (2, 2000)] {
+                core.receive(DirectRequest {
+                    uuid: Some(Uuid::from_u128(uuid)),
+                    ..direct_request((start..start + 8).collect(), 20)
+                });
+            }
+            let first = core.execute_pass_internal(None, 0.0);
+            assert_eq!(core.running.len(), 2);
+            core.receive(DirectRequest {
+                uuid: Some(Uuid::from_u128(3)),
+                ..direct_request((3000..3040).collect(), 1)
+            });
+            core.receive(DirectRequest {
+                uuid: Some(Uuid::from_u128(4)),
+                ..direct_request((4000..4004).collect(), 1)
+            });
+
+            let pass = core.execute_pass_internal(None, first.end_ms);
+
+            let admitted = pass
+                .admissions
+                .iter()
+                .map(|admission| admission.uuid.as_u128())
+                .collect::<Vec<_>>();
+            if min_free_slots.is_some() {
+                assert!(admitted.is_empty());
+                assert_eq!(ids(&core.waiting), vec![3, 4]);
+            } else {
+                assert_eq!(admitted, vec![4]);
+                assert_eq!(ids(&core.waiting), vec![3]);
+            }
+        }
+    }
+
+    #[test]
+    fn the_queue_is_ordered_only_when_a_pass_may_admit() {
+        let mut core = SglangCore::new(args(Some("shortest-prefill-first"), 64, 1));
+        core.receive(DirectRequest {
+            uuid: Some(Uuid::from_u128(1)),
+            ..direct_request((0..8).collect(), 4)
+        });
+        let first = core.execute_pass_internal(None, 0.0);
+        core.receive(DirectRequest {
+            uuid: Some(Uuid::from_u128(2)),
+            ..direct_request((100..140).collect(), 1)
+        });
+        core.receive(DirectRequest {
+            uuid: Some(Uuid::from_u128(3)),
+            ..direct_request((200..204).collect(), 1)
+        });
+
+        core.execute_pass_internal(None, first.end_ms);
+
+        assert_eq!(core.running.len(), 1);
+        assert_eq!(ids(&core.waiting), vec![2, 3]);
     }
 }

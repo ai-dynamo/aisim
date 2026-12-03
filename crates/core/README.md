@@ -79,9 +79,18 @@ are separate from vLLM's cadence; see the
 `--scheduler-recv-interval`: above its default of one, arrivals wait in the
 scheduler's socket until the weighted iteration count reaches the interval; see
 [SGLang receive interval](../../docs/replay/engine/workers.md#sglang-receive-interval).
+`SglangConfig::min_free_slots_delay`, `prefill_max_requests` and
+`prefill_delayer` model SGLang's prefill admission controls, which admit new
+requests in fewer, larger prefill batches; see
+[SGLang prefill admission controls](../../docs/replay/engine/workers.md#sglang-prefill-admission-controls).
 `SglangConfig::overlap_output_release` holds an aggregated SGLang rank's outputs,
 first tokens included, until its overlap loop would process the pass's result,
 after the next batch has run, and a finished request keeps its slot and KV
 until that batch is formed. The rank releases the outputs through the same
 `take_due_emissions` path as vLLM `launch`; unset keeps them at the pass end.
 See [SGLang overlap-loop output release](../../docs/replay/engine/workers.md#sglang-overlap-output-release).
+`SglangConfig::schedule_policy` `shortest_prefill_first` models SGLang's
+`--schedule-policy shortest-prefill-first`: on each pass that may admit, the
+waiting queue is sorted by uncached prefill tokens and a continuing chunk is capped to leave room
+for shorter requests; the default `fifo` keeps arrival order. See
+[SGLang shortest-prefill-first](../../docs/replay/engine/workers.md#sglang-shortest-prefill-first).

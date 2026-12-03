@@ -1266,6 +1266,15 @@ def _worker_engine_args(
             payload.setdefault("sglang", {})["overlap_output_release"] = (
                 worker.scheduler.overlap_output_release.model_dump(mode="json")
             )
+        for field in ("min_free_slots_delay", "prefill_max_requests"):
+            if (value := getattr(worker.scheduler, field)) is not None:
+                payload.setdefault("sglang", {})[field] = value
+        if worker.scheduler.prefill_delayer is not None:
+            payload.setdefault("sglang", {})["prefill_delayer"] = worker.scheduler.prefill_delayer.model_dump(
+                mode="json", exclude_none=True
+            )
+        if worker.scheduler.schedule_policy == "shortest_prefill_first":
+            payload.setdefault("sglang", {})["schedule_policy"] = "shortest_prefill_first"
         # SGLang chunks a prefill at `--chunked-prefill-size`, the public `max_batched_tokens`. Without it
         # the scheduler keeps its 8192 default, and a PD prefill or aggregate worker launched with a smaller
         # chunk is priced on passes several times larger than any it runs. Replay chunks whole pages,

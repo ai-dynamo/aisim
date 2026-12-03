@@ -2055,6 +2055,82 @@ def test_sglang_overlap_output_release_requires_capability_and_offline_replay() 
         )
 
 
+@pytest.mark.parametrize("mode", ["aggregated", "disaggregated"])
+def test_sglang_prediction_lowers_admission_controls(mode):
+    role = "aggregated" if mode == "aggregated" else "prefill"
+    workers = {
+        name: {
+            "kv_cache": {"capacity": {"type": "fixed", "blocks": 64}},
+            "timing": {"type": "fixed", "prefill_ms": 7, "decode_ms": 2},
+        }
+        for name in ([role] if mode == "aggregated" else ["prefill", "decode"])
+    }
+
+    def lowered(scheduler):
+        workers[role]["scheduler"] = scheduler
+        config = CorePredictionConfig.model_validate(
+            {
+                "engine": {
+                    "backend": "sglang",
+                    "model": "synthetic",
+                    "hardware": "h200_sxm",
+                    "mode": mode,
+                    "workers": workers,
+                }
+            }
+        )
+        deployment = prediction_to_replay_spec(config).backend_deployment
+        if mode == "disaggregated":
+            assert not {"min_free_slots_delay", "prefill_max_requests", "prefill_delayer"} & set(
+                deployment.decode_engine_args.get("sglang", {})
+            )
+        return getattr(deployment, f"{'agg' if role == 'aggregated' else role}_engine_args").get("sglang", {})
+
+    # Unset controls stay out of the native configuration.
+    assert not {"min_free_slots_delay", "prefill_max_requests", "prefill_delayer"} & set(lowered({}))
+    sglang = lowered(
+        {"min_free_slots_delay": 2, "prefill_max_requests": 4, "prefill_delayer": {"queue_min_ratio": 0.1}}
+    )
+    assert sglang["min_free_slots_delay"] == 2
+    assert sglang["prefill_max_requests"] == 4
+    assert sglang["prefill_delayer"] == {"max_delay_passes": 30, "queue_min_ratio": 0.1}
+
+
+@pytest.mark.parametrize("mode", ["aggregated", "disaggregated"])
+def test_sglang_prediction_lowers_shortest_prefill_first(mode):
+    role = "aggregated" if mode == "aggregated" else "prefill"
+    workers = {
+        name: {
+            "kv_cache": {"capacity": {"type": "fixed", "blocks": 64}},
+            "timing": {"type": "fixed", "prefill_ms": 7, "decode_ms": 2},
+        }
+        for name in ([role] if mode == "aggregated" else ["prefill", "decode"])
+    }
+
+    def lowered(scheduler):
+        workers[role]["scheduler"] = scheduler
+        config = CorePredictionConfig.model_validate(
+            {
+                "engine": {
+                    "backend": "sglang",
+                    "model": "synthetic",
+                    "hardware": "h200_sxm",
+                    "mode": mode,
+                    "workers": workers,
+                }
+            }
+        )
+        deployment = prediction_to_replay_spec(config).backend_deployment
+        if mode == "disaggregated":
+            assert "schedule_policy" not in deployment.decode_engine_args.get("sglang", {})
+        return getattr(deployment, f"{'agg' if role == 'aggregated' else role}_engine_args").get("sglang", {})
+
+    # Unset and first-come-first-served stay out of the native configuration (its FIFO default).
+    assert "schedule_policy" not in lowered({})
+    assert "schedule_policy" not in lowered({"schedule_policy": "fcfs"})
+    assert lowered({"schedule_policy": "shortest_prefill_first"})["schedule_policy"] == "shortest_prefill_first"
+
+
 def test_sglang_pd_prefill_compiles_pipeline_stages():
     config = CorePredictionConfig.model_validate(
         {
