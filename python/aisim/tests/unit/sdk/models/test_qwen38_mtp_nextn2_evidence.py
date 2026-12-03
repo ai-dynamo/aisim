@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """The Qwen3.8-Flash-Next MTP constants at nextn 2 equal their evidence.
 
-benchmarks/evidence/qwen38-mtp-iteration-nextn2/recompute.py derives MTP_ITERATION_NEXTN2_US, MTP_GRAPH_NEXTN2_US and
-DRAFT_QSA_ATTENTION_NEXTN2_US from the committed per-bucket, FPM and graph-term tables; the Rust source must hold
-exactly what it prints, and the README's tables must be its output.
+benchmarks/evidence/qwen38-mtp-iteration-nextn2/recompute.py derives MTP_ITERATION_NEXTN2_US, MTP_GRAPH_NEXTN2_US,
+VERIFY_GRAPH_NEXTN2_US and DRAFT_QSA_ATTENTION_NEXTN2_US from the committed per-bucket, FPM and graph-term tables; the
+Rust source must hold exactly what it prints, and the README's tables must be its output.
 """
 
 import csv
@@ -26,6 +26,7 @@ ITERATION_ROW = (
     r"\s*\(\s*(\d+),\s*(\d+)\s*\),?\s*\)"
 )
 GRAPH_ROW = rf'\(\s*"(\w+)",\s*(\d+),\s*(\d+),\s*(\d+),\s*{PAIR},\s*{PAIR},?\s*\)'
+VERIFY_ROW = rf'\(\s*"(\w+)",\s*(\d+),\s*(\d+),\s*(\d+),{NUMBER},\s*(true|false),?\s*\)'
 QSA_ROW = rf'\(\s*"(\w+)",\s*(\d+),\s*(\d+),\s*(\d+),{NUMBER},{NUMBER}\)'
 
 
@@ -73,6 +74,15 @@ def test_draft_qsa_rows_are_the_script_output(evidence):
     ]
     assert len(rust) == 4
     assert rust == evidence[2]
+
+
+def test_verify_rows_are_the_script_output(evidence):
+    rust = [
+        ((system, int(tp), 1), (int(lo), int(hi)), float(us), flag == "true")
+        for system, tp, lo, hi, us, flag in re.findall(VERIFY_ROW, block("VERIFY_GRAPH_NEXTN2_US"))
+    ]
+    assert len(rust) == 3
+    assert rust == evidence[3]
 
 
 def test_lanes_are_the_served_lanes_of_the_evidence():

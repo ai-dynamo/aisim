@@ -486,8 +486,8 @@ const DRAFT_QSA_ATTENTION_UNMEASURED: [(DraftQsaCell, &str); 0] = [];
 /// - GB300 TP1 below: job 2545227, point 447619, the pass-weighted median over rows
 ///   10-12 (29.86 us), held below;
 /// - GB300 TP1 above: job 2544362, point 447621, rows 36-72. 36 rows reads its
-///   measured median (50.78 us), 37-72 rows the weighted line through 36-72; the
-///   line would give 60.6 us at 36.
+///   measured median (50.78 us), 37-72 rows the weighted line through the batches
+///   above 36 (40-72 rows), which leaves out the 36-row point it overrides.
 ///
 /// Every traced draft graph window lies within 5 % of the profiler-free FPM
 /// DeviceTimer median at every batch with 10 or more steps in both.
@@ -497,7 +497,7 @@ const DRAFT_QSA_ATTENTION_NEXTN2_US: [DraftQsaCell; 4] = [
     ("b200_sxm", 1, 1, 22, 17.38, 1.003),
     ("gb300", 1, 10, 12, 29.86, 0.0),
     ("gb300", 1, 36, 36, 50.78, 0.0),
-    ("gb300", 1, 37, 72, 31.68, 0.804),
+    ("gb300", 1, 37, 72, 39.61, 0.686),
 ];
 
 /// The framework kernels and idle time of one replay of an MTP CUDA graph that no
@@ -646,15 +646,37 @@ const MTP_GRAPH_NEXTN2_US: [MtpGraphRange; 3] = [
     ("gb300", 1, 36, 72, (104.9, 0.0), (38.99, 0.865)),
 ];
 
-/// The deployments whose verify graph at `nextn` 2 reads their `nextn` 3 cell in
-/// [`VERIFY_GRAPH_US`] (those with [`MTP_GRAPH_NEXTN2_US`] ranges), `(system,
-/// tp_size)`. Their `nextn` 2 captures also yield a verify term (B200 TP1 271.3 us,
-/// GB300 TP1 342.4 and 408.5 us per replay), which is not used: CUPTI splits the
-/// verify graph's kernel and idle time differently from nsys (the GB300 TP1
-/// calibration reproduces the nsys verify term at 0.719x, see [`MTP_GRAPH_US`]), so
-/// it is not comparable with the nsys cells. Every other deployment has no verify
-/// term at `nextn` 2, as before.
-const VERIFY_GRAPH_NEXTN2_FROM_NEXTN3: [(&str, u32); 2] = [("b200_sxm", 1), ("gb300", 1)];
+/// One measured range of the `nextn` 2 verify graph term, per replay: `(system,
+/// tp_size, lo, hi, us, from_nextn3)` over `lo..=hi` running requests; `from_nextn3`
+/// marks a range that reads the deployment's `nextn` 3 cell of [`VERIFY_GRAPH_US`]
+/// (measured at 4 verify tokens per request).
+type VerifyGraphRange = (&'static str, u32, u32, u32, f64, bool);
+
+/// The verify graph term at `nextn` 2: per system and TP, ordered ranges, flat inside
+/// each, interpolated between two and held at the nearest end outside them.
+///
+/// - B200 TP1: at 3-6 requests the `nextn` 3 nsys cell (291.3 us, 277-291 us per batch
+///   there); at 14-22 requests nsys job 3144237 of point 447673, the pass-weighted
+///   median over its 192 verify replays (491.0-498.5 us per batch), whose traced
+///   window lies within -0.2..+3.0 % of the profiler-free FPM DeviceTimer median at
+///   every batch with 10 or more steps in both. In between the term is interpolated:
+///   its idle grows with the batch (the `nextn` 3 capture shows 407-430 us at 7-9
+///   requests). The CUPTI capture of the point (job 3142950, 271.3 us) is not used:
+///   CUPTI splits the verify graph's kernel and idle time differently from nsys.
+/// - GB300 TP1: the `nextn` 3 cell (267.1 us, measured at 2 requests) at every batch,
+///   likely under-priced. Its only `nextn` 2 evidence is CUPTI, 342.4 us at 10-12
+///   requests (job 2545227) and 408.5 us at 36-72 (job 2544362), against 192.0 us at
+///   `nextn` 3 and 2 requests under the same tracer, which reproduces the nsys verify
+///   term at 0.719x (see [`MTP_GRAPH_US`]); no nsys capture prices it at `nextn` 2.
+///
+/// Every other deployment has no verify term at `nextn` 2, as before.
+/// `benchmarks/evidence/qwen38-mtp-iteration-nextn2/` holds the per-batch terms and
+/// the script that derives these rows.
+const VERIFY_GRAPH_NEXTN2_US: [VerifyGraphRange; 3] = [
+    ("b200_sxm", 1, 3, 6, 291.3, true),
+    ("b200_sxm", 1, 14, 22, 495.8, false),
+    ("gb300", 1, 2, 2, 267.1, true),
+];
 
 impl Qwen38MtpGraphOp {
     pub fn validate(&self) -> Result<(), AicError> {
@@ -672,8 +694,7 @@ impl Qwen38MtpGraphOp {
 
     /// The measured time of one graph replay in us at `requests` running requests,
     /// when a cell of this `nextn` applies: the `nextn` 3 cells, or at `nextn` 2 the
-    /// [`MTP_GRAPH_NEXTN2_US`] ranges and, for those deployments, the `nextn` 3
-    /// verify cell.
+    /// [`MTP_GRAPH_NEXTN2_US`] and [`VERIFY_GRAPH_NEXTN2_US`] ranges.
     fn measured_us(&self, db: &PerfDatabase, requests: f64) -> Option<f64> {
         if db.backend != "sglang" || db.version != "0.5.23" {
             return None;
@@ -707,27 +728,94 @@ impl Qwen38MtpGraphOp {
             })
     }
 
-    /// The `nextn` 2 ranges of one replay at `requests` running requests.
-    fn nextn2_us(&self, db: &PerfDatabase, requests: f64) -> Option<f64> {
+    /// The `nextn` 2 ranges of this graph on `db`, `(lo, hi, base, per, from_nextn3)`,
+    /// ordered; empty without a cell.
+    fn nextn2_ranges(&self, db: &PerfDatabase) -> Vec<(u32, u32, f64, f64, bool)> {
         let deployment = (db.system.as_str(), self.tp_size);
         if self.graph == "verify" {
-            if !VERIFY_GRAPH_NEXTN2_FROM_NEXTN3.contains(&deployment) {
-                return None;
-            }
-            return VERIFY_GRAPH_US
+            return VERIFY_GRAPH_NEXTN2_US
                 .iter()
-                .find(|(system, tp, _)| (*system, *tp) == deployment)
-                .map(|&(_, _, us)| us);
+                .filter(|cell| (cell.0, cell.1) == deployment)
+                .map(|&(_, _, lo, hi, us, from_nextn3)| (lo, hi, us, 0.0, from_nextn3))
+                .collect();
         }
         let extend = self.graph == "draft_extend";
-        let ranges = MTP_GRAPH_NEXTN2_US
+        MTP_GRAPH_NEXTN2_US
             .iter()
-            .filter(move |cell| (cell.0, cell.1) == deployment)
-            .map(move |&(_, _, lo, hi, extend_line, decode_line)| {
+            .filter(|cell| (cell.0, cell.1) == deployment)
+            .map(|&(_, _, lo, hi, extend_line, decode_line)| {
                 let (base, per) = if extend { extend_line } else { decode_line };
-                (lo, hi, base, per)
-            });
-        ranged(ranges, requests, false)
+                (lo, hi, base, per, false)
+            })
+            .collect()
+    }
+
+    /// The `nextn` 2 ranges of one replay at `requests` running requests.
+    fn nextn2_us(&self, db: &PerfDatabase, requests: f64) -> Option<f64> {
+        let ranges = self.nextn2_ranges(db);
+        ranged(
+            ranges
+                .iter()
+                .map(|&(lo, hi, base, per, _)| (lo, hi, base, per)),
+            requests,
+            false,
+        )
+    }
+
+    /// `measured at <a-b> requests; held elsewhere` (or, with several ranges,
+    /// `measured at <a-b> and <c-d> requests; interpolated between them; held
+    /// elsewhere`) for a graph term that reads `nextn` 2 ranges on `db`, a range
+    /// read from the `nextn` 3 cell marked `at nextn 3`; none otherwise and under SOL.
+    pub fn range_label(&self, db: &PerfDatabase) -> Option<String> {
+        if matches!(db.database_mode, DatabaseMode::Sol | DatabaseMode::SolFull)
+            || db.backend != "sglang"
+            || db.version != "0.5.23"
+            || self.nextn != 2
+            || self.validate().is_err()
+        {
+            return None;
+        }
+        let ranges = self.nextn2_ranges(db);
+        if ranges.is_empty() {
+            return None;
+        }
+        // `lo-hi` per range, the unit after the last range and after each range read
+        // from nextn 3: `3-6 requests at nextn 3 and 14-22 requests`.
+        let unit = |lo: u32, hi: u32| {
+            if (lo, hi) == (1, 1) {
+                "request"
+            } else {
+                "requests"
+            }
+        };
+        let last = ranges.len() - 1;
+        let spans = ranges
+            .iter()
+            .enumerate()
+            .map(|(index, &(lo, hi, _, _, from_nextn3))| {
+                let span = if lo == hi {
+                    format!("{lo}")
+                } else {
+                    format!("{lo}-{hi}")
+                };
+                if from_nextn3 {
+                    format!("{span} {} at nextn 3", unit(lo, hi))
+                } else if index == last {
+                    format!("{span} {}", unit(lo, hi))
+                } else {
+                    span
+                }
+            })
+            .collect::<Vec<_>>();
+        let between = if spans.len() > 1 {
+            "; interpolated between them"
+        } else {
+            ""
+        };
+        Some(format!(
+            "measured at {}{between}; held elsewhere",
+            spans.join(" and ")
+        ))
     }
 
     /// One replay at a generation batch of `batch_size` verify tokens (the running
@@ -1093,6 +1181,14 @@ const MTP_ITERATION_NEXTN2_LANE: [MtpIterationLane; 2] = [
 const MTP_ITERATION_NEXTN2_IDLE_FROM_FPM: [(&str, u32, u32); 2] =
     [("b200_sxm", 1, 1), ("gb300", 1, 1)];
 
+/// Deployments of [`MTP_ITERATION_NEXTN2_US`] whose kernel parts at 2-12 requests are
+/// the FPM total less the idle, apportioned by the traced kernel shares: GB300 TP1.
+const MTP_ITERATION_NEXTN2_APPORTIONED: [(&str, u32, u32); 1] = [("gb300", 1, 1)];
+
+/// Label of a kernel part in [`MTP_ITERATION_NEXTN2_APPORTIONED`].
+pub const MTP_ITERATION_APPORTIONED_LABEL: &str =
+    "kernel part at 2-12 requests apportioned from the FPM wall by the traced kernel shares";
+
 /// The measured iteration cells of one `nextn` (one or more ordered ranges per
 /// deployment), with the served lane of each deployment and the deployments whose
 /// parts are derived (each noted with its label).
@@ -1104,6 +1200,8 @@ struct MtpIterationTable {
     per_request_from_b300: &'static [(&'static str, u32, u32)],
     /// [`MTP_ITERATION_IDLE_FROM_FPM_LABEL`].
     idle_from_fpm: &'static [(&'static str, u32, u32)],
+    /// [`MTP_ITERATION_APPORTIONED_LABEL`].
+    apportioned: &'static [(&'static str, u32, u32)],
 }
 
 /// The iteration cells by `nextn`; any other `nextn` has no term.
@@ -1114,6 +1212,7 @@ const MTP_ITERATION_TABLES: [MtpIterationTable; 2] = [
         lanes: &MTP_ITERATION_LANE,
         per_request_from_b300: &MTP_ITERATION_PER_REQUEST_FROM_B300,
         idle_from_fpm: &MTP_ITERATION_IDLE_FROM_FPM,
+        apportioned: &[],
     },
     MtpIterationTable {
         nextn: 2,
@@ -1121,6 +1220,7 @@ const MTP_ITERATION_TABLES: [MtpIterationTable; 2] = [
         lanes: &MTP_ITERATION_NEXTN2_LANE,
         per_request_from_b300: &[],
         idle_from_fpm: &MTP_ITERATION_NEXTN2_IDLE_FROM_FPM,
+        apportioned: &MTP_ITERATION_NEXTN2_APPORTIONED,
     },
 ];
 
@@ -1271,7 +1371,7 @@ impl Qwen38MtpIterationOp {
     /// measured deployment, or no measured deployment, which also covers an op
     /// without lane inputs or whose lane does not resolve); for a derived part of a
     /// cell, its derivation (a kernel part's per-request part borrowed from
-    /// B300, a host idle from the FPM); else none. SOL prices no term and has
+    /// B300 or apportioned from the FPM, a host idle from the FPM); else none. SOL prices no term and has
     /// no label.
     pub fn pricing_label(&self, db: &PerfDatabase) -> Option<&'static str> {
         if matches!(db.database_mode, DatabaseMode::Sol | DatabaseMode::SolFull) {
@@ -1298,11 +1398,13 @@ impl Qwen38MtpIterationOp {
                 .idle_from_fpm
                 .contains(&key)
                 .then_some(MTP_ITERATION_IDLE_FROM_FPM_LABEL)
+        } else if table.per_request_from_b300.contains(&key) {
+            Some(MTP_ITERATION_PER_REQUEST_FROM_B300_LABEL)
         } else {
             table
-                .per_request_from_b300
+                .apportioned
                 .contains(&key)
-                .then_some(MTP_ITERATION_PER_REQUEST_FROM_B300_LABEL)
+                .then_some(MTP_ITERATION_APPORTIONED_LABEL)
         }
     }
 
@@ -2551,7 +2653,21 @@ pub(crate) mod tests {
                 );
             }
         }
-        // The ranged nextn-2 graph and draft QSA rows are ordered and disjoint too.
+        // The ranged nextn-2 graph and draft QSA rows are ordered and disjoint too,
+        // and a verify range read from nextn 3 holds the nextn-3 cell.
+        for pair in VERIFY_GRAPH_NEXTN2_US.windows(2) {
+            if (pair[0].0, pair[0].1) == (pair[1].0, pair[1].1) {
+                assert!(pair[0].3 < pair[1].2, "{pair:?}");
+            }
+        }
+        for &(system, tp, _, _, us, from_nextn3) in &VERIFY_GRAPH_NEXTN2_US {
+            if from_nextn3 {
+                assert!(
+                    VERIFY_GRAPH_US.contains(&(system, tp, us)),
+                    "{system} TP{tp}"
+                );
+            }
+        }
         for pair in MTP_GRAPH_NEXTN2_US.windows(2) {
             if (pair[0].0, pair[0].1) == (pair[1].0, pair[1].1) {
                 assert!(pair[0].3 < pair[1].2, "{pair:?}");
@@ -2613,8 +2729,40 @@ pub(crate) mod tests {
             assert!((us("host_idle", requests) - 108.8).abs() < 1e-9);
             assert!((graph2_us(&b200, "draft_extend", requests) - 85.3).abs() < 1e-9);
             assert!((graph2_us(&b200, "draft_decode", requests) - 54.7).abs() < 1e-9);
-            assert!((graph2_us(&b200, "verify", requests) - 291.3).abs() < 1e-9);
         }
+        // The verify graph: the nextn-3 cell at 3-6 requests (held below), the nsys
+        // term at 14-22 (held above), interpolated between 6 and 14.
+        for (requests, expected) in [
+            (1, 291.3),
+            (6, 291.3),
+            (7, between(6.0, 291.3, 14.0, 495.8, 7.0)),
+            (10, between(6.0, 291.3, 14.0, 495.8, 10.0)),
+            (14, 495.8),
+            (22, 495.8),
+            (30, 495.8),
+        ] {
+            assert!(
+                (graph2_us(&b200, "verify", requests) - expected).abs() < 1e-9,
+                "{requests}"
+            );
+        }
+        let graph = |graph: &str| mtp_graph(graph, 1, 2).range_label(&b200);
+        assert_eq!(
+            graph("verify").as_deref(),
+            Some(
+                "measured at 3-6 requests at nextn 3 and 14-22 requests; interpolated between them; held elsewhere"
+            )
+        );
+        for name in ["draft_extend", "draft_decode"] {
+            assert_eq!(
+                graph(name).as_deref(),
+                Some("measured at 1-22 requests; held elsewhere")
+            );
+        }
+        // nextn 3 and another version have no range note.
+        assert_eq!(mtp_graph("verify", 1, 3).range_label(&b200), None);
+        let (_other, v24) = b200_db("0.5.24");
+        assert_eq!(mtp_graph("verify", 1, 2).range_label(&v24), None);
         let op = |part: &str| iteration(part, 1, 1, 2);
         assert_eq!(
             op("sampling").range_label(&b200).as_deref(),
@@ -2686,12 +2834,41 @@ pub(crate) mod tests {
                 "measured at 2-12 and 36-72 requests; interpolated between them; extrapolated elsewhere"
             )
         );
+        // The 2-12 kernel parts are apportioned from the FPM total, the idle derived
+        // from the FPM: both noted.
         for part in &MTP_ITERATION_PARTS[..3] {
-            assert_eq!(op(part).pricing_label(&gb300), None, "{part}");
+            assert_eq!(
+                op(part).pricing_label(&gb300),
+                Some(MTP_ITERATION_APPORTIONED_LABEL),
+                "{part}"
+            );
         }
         assert_eq!(
             op("host_idle").pricing_label(&gb300),
             Some(MTP_ITERATION_IDLE_FROM_FPM_LABEL)
+        );
+        let low_range = MTP_ITERATION_NEXTN2_US
+            .iter()
+            .find(|cell| cell.0 == "gb300")
+            .unwrap()
+            .5;
+        assert_eq!(
+            low_range,
+            (2, 12),
+            "the apportioned label names 2-12 requests"
+        );
+        let graph = |graph: &str| mtp_graph(graph, 1, 2).range_label(&gb300);
+        for name in ["draft_extend", "draft_decode"] {
+            assert_eq!(
+                graph(name).as_deref(),
+                Some(
+                    "measured at 10-12 and 36-72 requests; interpolated between them; held elsewhere"
+                )
+            );
+        }
+        assert_eq!(
+            graph("verify").as_deref(),
+            Some("measured at 2 requests at nextn 3; held elsewhere")
         );
         // Graph terms: flat at 10-12 (held below), the draft decode a line at 36-72
         // (held above), interpolated between; the verify graph keeps its nextn-3 cell.
@@ -2719,9 +2896,9 @@ pub(crate) mod tests {
             (12, 29.86),
             (24, between(12.0, 29.86, 36.0, 50.78, 24.0)),
             (36, 50.78),
-            (37, 31.68 + 0.804 * 37.0),
-            (72, 31.68 + 0.804 * 72.0),
-            (90, 31.68 + 0.804 * 72.0),
+            (37, 39.61 + 0.686 * 37.0),
+            (72, 39.61 + 0.686 * 72.0),
+            (90, 39.61 + 0.686 * 72.0),
         ] {
             assert!(
                 (draft_qsa_us(&gb300, 1, Some(2), rows) - expected).abs() < 1e-9,
