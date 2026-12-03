@@ -3437,7 +3437,7 @@ mod fallback_errors {
             );
             select(&mut config);
             config.estimation_mode = EstimationMode::FpmInterpolation;
-            let error = build_native_candidate(&config).err().unwrap();
+            let error = build_native_candidate(&config, None).err().unwrap();
             assert!(matches!(error, AicError::UnsupportedModel(_)), "{error}");
             assert!(
                 error
@@ -3460,7 +3460,7 @@ mod fallback_errors {
         );
         config.cuda_graph_backend_prefill = Some(crate::PrefillCudaGraphBackend::Disabled);
         config.estimation_mode = EstimationMode::FpmInterpolation;
-        let error = build_native_candidate(&config).err().unwrap();
+        let error = build_native_candidate(&config, None).err().unwrap();
         assert!(matches!(error, AicError::UnsupportedModel(_)), "{error}");
         assert!(error.to_string().contains("cuda_graph_backend_prefill"));
     }
