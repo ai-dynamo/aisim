@@ -177,8 +177,8 @@ def test_success_preserves_timing_body_and_scopes_cleanup(monkeypatch, explicit)
 
 @pytest.mark.parametrize("eager", [False, True])
 def test_repeat_n_runs_its_calls_per_timed_run_and_divides_by_them(monkeypatch, eager):
-    """Callers that time several calls per graph (collect_mhc_module's _GRAPH_CALLS) rely on this:
-    one graph holds repeat_n calls, and the latency is per call, not per replay."""
+    """Callers that time several calls per graph (repeat_n > 1, as the GEMM collectors do) rely
+    on this: one graph holds repeat_n calls, and the latency is per call, not per replay."""
     observed = trace_benchmark(monkeypatch, eager=eager, repeat_n=4)
     events = observed["events"]
     assert observed["error"] is None

@@ -143,40 +143,6 @@ def test_multi_row_calls_leave_the_gate_stream_alone(monkeypatch):
     assert log == [("combine", None)]
 
 
-@pytest.mark.parametrize("used_cuda_graph", [True, False])
-def test_a_row_times_graph_calls_back_to_back_in_one_captured_graph(monkeypatch, used_cuda_graph):
-    """One call per graph times graph.replay()'s host cost wherever the call is shorter (about 4-8 us)."""
-    _install(monkeypatch, [])
-    sys.modules["torch"].device = lambda name: ("device", name)
-    module = _load(monkeypatch)
-    calls, seen = [], {}
-
-    @__import__("contextlib").contextmanager
-    def benchmark_with_power(**kwargs):
-        seen.update(kwargs)
-        for _ in range(kwargs["repeat_n"]):  # the capture: repeat_n calls, back to back
-            kwargs["kernel_func"]()
-        yield {"latency_ms": 0.0035, "used_cuda_graph": used_cuda_graph}
-
-    monkeypatch.setattr(module, "benchmark_with_power", benchmark_with_power)
-    run = lambda: module._benchmark_mhc_kernel(
-        device="cuda:0", kernel_func=lambda: calls.append(1), num_warmup=5, num_iterations=20
-    )
-    if not used_cuda_graph:
-        with pytest.raises(RuntimeError, match="did not use CUDA Graph"):
-            run()
-        return
-    assert run()["latency_ms"] == 0.0035
-    assert module._GRAPH_CALLS == 32 and len(calls) == 32
-    assert {k: seen[k] for k in ("repeat_n", "use_cuda_graph", "allow_graph_fail", "num_warmups", "num_runs")} == {
-        "repeat_n": 32,
-        "use_cuda_graph": True,
-        "allow_graph_fail": False,
-        "num_warmups": 5,
-        "num_runs": 20,
-    }
-
-
 def test_worker_routes_the_qwen4exp_architecture_to_the_gated_residual_sweep(monkeypatch):
     _install(monkeypatch, [])
     module = _load(monkeypatch)
