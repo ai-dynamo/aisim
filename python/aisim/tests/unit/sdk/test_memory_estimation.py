@@ -20,6 +20,7 @@ checkable parity assertion for the port.
 from __future__ import annotations
 
 import json
+from importlib.resources import files
 from types import SimpleNamespace
 
 import pytest
@@ -35,6 +36,7 @@ pytest.importorskip("aisim_core")
 
 from aisim.sdk import memory
 from aisim.sdk.memory import NaiveKVCacheEstimator
+from aisim_core.sdk.errors import InvalidEngineConfigurationError
 from aisim_core.sdk.models.helpers import _apply_model_quant_defaults
 
 _GIB = 1 << 30
@@ -1598,7 +1600,9 @@ def test_gemma4_cache_rates_follow_each_attention_group(tmp_path, wrapped, mode,
 
     raw = _load_pre_downloaded_hf_config("nvidia/Gemma-4-26B-A4B-NVFP4")
     checkpoint = _write_config(tmp_path, raw if wrapped else raw["text_config"])
-    estimator = NaiveKVCacheEstimator.from_model_path(checkpoint, tp_size=8, pp_size=1, allow_hf_config_download=False)
+    estimator = NaiveKVCacheEstimator.from_model_path(
+        checkpoint, tp_size=8, pp_size=1, moe_tp_size=8, allow_hf_config_download=False
+    )
     rate = (25 * 512 + 5 * 1024) * width
     assert estimate_kv_bytes_per_token(checkpoint, tp_size=8, pp_size=1, kvcache_quant_mode=mode) == rate
     estimator.set_kvcache_quant_mode(mode)
@@ -1612,6 +1616,7 @@ def test_gemma4_cache_rates_follow_each_attention_group(tmp_path, wrapped, mode,
         memory_fraction_kind="of_total",
         memory_fraction_value=0.9,
         tp_size=8,
+        moe_tp_size=8,
         allow_naive_fallback=True,
         naive_kv_reservation=1.0,
         kvcache_quant_mode=mode,
@@ -5744,17 +5749,23 @@ def test_fp8_expert_width_must_divide_evenly_before_scale_tiles_are_split(tmp_pa
         get_model(path, config, "vllm", "0.33.0")
 
 
-def test_fp8_expert_tiles_follow_implicit_vllm_tp_and_the_qwen_vl_expert_module(tmp_path):
+def test_fp8_expert_tiles_follow_the_expert_tp_and_the_qwen_vl_expert_module(tmp_path):
     from aisim_core.sdk.utils import _load_pre_downloaded_hf_config
 
     fp8 = _load_pre_downloaded_hf_config("Qwen/Qwen3-30B-A3B-FP8")
     model = _write_config(tmp_path, {"text_config": fp8})
     opts = _missing_system_cache_options(tmp_path, tp_size=8, capacity=192 * _GIB)
-    opts.update(moe_tp_size=None, moe_ep_size=None)
+    opts.update(moe_tp_size=8, moe_ep_size=1)
     for estimate in (memory.estimate_num_gpu_blocks, memory.estimate_kv_cache):
         with pytest.raises(ValueError, match="weight_block_size=128"):
             estimate(model, "missing", "vllm", "0.28.0", **opts)
         assert estimate(model, "missing", "vllm", "0.29.0rc1", **opts)
+    # The config names no architecture, so the parser cannot classify it; its
+    # nested declaration still routes 128 experts, so an omitted pair at TP=8 is
+    # as ambiguous as for a supported routed checkpoint.
+    omitted = {key: value for key, value in opts.items() if key not in ("moe_tp_size", "moe_ep_size")}
+    with pytest.raises(InvalidEngineConfigurationError, match="At least one of moe_tp_size or moe_ep_size"):
+        memory.estimate_num_gpu_blocks(model, "missing", "vllm", "0.29.0rc1", **omitted)
     raw = _load_pre_downloaded_hf_config("Qwen/Qwen3-VL-30B-A3B-Instruct")["text_config"]
     quant = fp8["quantization_config"]
     raw["quantization_config"] = quant
@@ -5882,7 +5893,7 @@ def test_sglang_expert_tiles_use_checkpoint_scope_and_module_exclusions(tmp_path
     _write_config(tmp_path, {"text_config": raw, "compression_config": quant})
     assert memory.estimate_num_gpu_blocks(model, "missing", "sglang", "0.5.20", **aligned) == expected
     omitted = {key: value for key, value in opts.items() if key not in ("moe_tp_size", "moe_ep_size")}
-    with pytest.raises(ValueError, match="weight_block_size=128"):
+    with pytest.raises(InvalidEngineConfigurationError, match="At least one of moe_tp_size or moe_ep_size"):
         memory.estimate_num_gpu_blocks(model, "missing", "sglang", "0.5.20", **omitted)
     quant.update(modules_to_not_convert=["mlp.experts"], weight_block_size=[128])
     _write_config(tmp_path, {"text_config": raw, "compression_config": quant})
@@ -6298,7 +6309,7 @@ def test_wrapping_preserves_expert_defaults_and_replicated_sglang_prefill_cp(tmp
         scheduler_block_size=16,
     )
     for model, backend, topology in [
-        ("openai/gpt-oss-20b", "vllm", {"tp_size": 2}),
+        ("openai/gpt-oss-20b", "vllm", {"tp_size": 2, "moe_tp_size": 2}),
         ("Qwen/Qwen3-0.6B", "sglang", {"cp_size": 2}),
     ]:
         raw = _load_pre_downloaded_hf_config(model)
@@ -6312,9 +6323,14 @@ def test_wrapping_preserves_expert_defaults_and_replicated_sglang_prefill_cp(tmp
             if backend == "sglang":
                 assert native_config == function(model, "missing", backend, **opts, cp_size=1)
             else:
-                assert native_config != function(model, "missing", backend, **opts, **topology, moe_ep_size=2)
-                assert function(wrapped, "missing", backend, **opts, **topology, moe_ep_size=2) == function(
-                    model, "missing", backend, **opts, **topology, moe_ep_size=2
+                # An explicit expert-parallel width infers the tensor width, so
+                # it exercises the same total expert shard as the default
+                # tensor-parallel layout. Both layouts must still agree with the
+                # unwrapped checkpoint.
+                ep_opts = {**topology, "moe_ep_size": 2}
+                ep_opts.pop("moe_tp_size")
+                assert function(wrapped, "missing", backend, **opts, **ep_opts) == function(
+                    model, "missing", backend, **opts, **ep_opts
                 )
 
 
@@ -7233,6 +7249,957 @@ def test_estimate_kv_cache_never_falls_back_after_a_context_parallel_capability_
         gpu_memory_capacity_bytes_override=200 * _GIB,
         allow_naive_fallback=True,
     )
+    assert out["source"] == "naive_fallback"
+
+
+def test_estimate_kv_cache_never_falls_back_after_corrupt_checkpoint_metadata(monkeypatch):
+    # ``check_is_moe`` raises the typed error for Gemma 4 checkpoints that
+    # declare only one of num_experts/topk. The naive estimator parses the same
+    # HF config, so falling back would return a capacity for a checkpoint the
+    # native path just rejected (and the Rust bridge treats this type as
+    # non-fallback-safe).
+    def _corrupt(*args, **kwargs):
+        raise InvalidEngineConfigurationError(
+            "Gemma 4 checkpoint has inconsistent expert metadata: num_experts=128, topk=0"
+        )
+
+    monkeypatch.setattr(memory.KVCacheEstimator, "from_request", classmethod(_corrupt))
+    monkeypatch.setattr(memory.NaiveKVCacheEstimator, "_load_config", lambda *a, **k: dict(_RAW_UNSUPPORTED))
+    with pytest.raises(InvalidEngineConfigurationError, match="inconsistent expert metadata"):
+        memory.estimate_kv_cache(
+            "nvidia/Gemma-4-31B-IT-NVFP4",
+            "h200_sxm",
+            "vllm",
+            max_num_tokens=8192,
+            max_batch_size=256,
+            memory_fraction_kind="of_total",
+            memory_fraction_value=0.9,
+            gpu_memory_capacity_bytes_override=200 * _GIB,
+            allow_naive_fallback=True,
+        )
+
+
+def test_estimate_kv_cache_rejects_corrupt_gemma4_metadata_before_the_database(monkeypatch):
+    # The classifier gate must run before the perf-DB lookup. If it did not, a
+    # failing database plus allow_naive_fallback=True would let the naive
+    # estimator re-parse the same corrupt checkpoint and return a capacity.
+    from aisim_core.sdk import models, perf_database
+    from aisim_core.sdk.models import helpers as model_helpers
+
+    corrupt = dict(models._get_model_info("nvidia/Gemma-4-31B-IT-NVFP4"))
+    corrupt["num_experts"] = 128
+    corrupt["topk"] = 0
+    monkeypatch.setattr(model_helpers, "_get_model_info", lambda *args, **kwargs: corrupt)
+
+    def _unreachable(*args, **kwargs):
+        pytest.fail("corrupt checkpoint metadata must be rejected before the database lookup")
+
+    monkeypatch.setattr(perf_database, "get_database", _unreachable)
+    with pytest.raises(InvalidEngineConfigurationError, match="inconsistent expert metadata"):
+        memory.estimate_kv_cache(
+            "nvidia/Gemma-4-31B-IT-NVFP4",
+            "h200_sxm",
+            "vllm",
+            max_num_tokens=8192,
+            max_batch_size=256,
+            memory_fraction_kind="of_total",
+            memory_fraction_value=0.9,
+            gpu_memory_capacity_bytes_override=200 * _GIB,
+            allow_naive_fallback=True,
+        )
+
+
+@pytest.mark.parametrize("system", ["gb300", "unavailable_gemma4_type_regression"])
+@pytest.mark.parametrize("entry_point", ["kv_cache", "best_available"])
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("num_experts", "128"),
+        ("num_experts", 128.5),
+        ("num_experts", 128.0),
+        ("num_experts", True),
+        ("num_experts", False),
+        ("num_experts", 0.0),
+        ("top_k_experts", "8"),
+        ("top_k_experts", 8.5),
+        ("top_k_experts", 8.0),
+        ("top_k_experts", True),
+        ("top_k_experts", False),
+        ("top_k_experts", 0.0),
+    ],
+)
+def test_malformed_local_gemma4_expert_types_cannot_fall_back(tmp_path, field, value, entry_point, system):
+    # Exercise the real local-config parser, pre-database gate and Rust bridge.
+    # Neither an available database nor a missing system may hide corrupt types
+    # by returning naive capacity or selecting an unready regression estimator.
+    from aisim_core.sdk import RustForwardPassPerfModel
+
+    config_path = files("aisim_core").joinpath("model_configs/nvidia--Gemma-4-26B-A4B-NVFP4_config.json")
+    raw_config = json.loads(config_path.read_text())
+    raw_config["text_config"][field] = value
+    (tmp_path / "config.json").write_text(json.dumps(raw_config))
+
+    if entry_point == "kv_cache":
+        with pytest.raises(InvalidEngineConfigurationError, match="inconsistent expert metadata"):
+            memory.estimate_kv_cache(
+                str(tmp_path),
+                system,
+                "vllm",
+                max_num_tokens=8192,
+                max_batch_size=256,
+                memory_fraction_kind="of_total",
+                memory_fraction_value=0.9,
+                gpu_memory_capacity_bytes_override=400 * _GIB,
+                allow_naive_fallback=True,
+                allow_hf_config_download=False,
+            )
+    else:
+        with pytest.raises(ValueError, match="invalid engine config:.*inconsistent expert metadata"):
+            RustForwardPassPerfModel.best_available(
+                {
+                    "model": str(tmp_path),
+                    "system": system,
+                    "backend": "vllm",
+                    "worker_type": "aggregated",
+                    "estimation_mode": "auto",
+                    "fallback_policy": "allow",
+                }
+            )
+
+
+def test_estimate_kv_cache_does_not_naive_fallback_on_a_non_gemma_configuration_error():
+    # The re-raise is request-wide, not Gemma-specific: it lives in the generic
+    # native-build `except`. An invalid request must not be priced by the naive
+    # estimator, which would return a capacity for a topology the native path
+    # just rejected. Before this branch the same call below returned
+    # source="naive_fallback" with total_kv_size_tokens=1840487 on 0809faae9.
+    with pytest.raises(InvalidEngineConfigurationError, match="Parallelism width mismatch"):
+        memory.estimate_kv_cache(
+            "deepseek-ai/DeepSeek-V3",
+            "h200_sxm",
+            "vllm",
+            max_num_tokens=8192,
+            max_batch_size=256,
+            memory_fraction_kind="of_total",
+            memory_fraction_value=0.9,
+            tp_size=3,
+            moe_tp_size=1,
+            moe_ep_size=2,
+            gpu_memory_capacity_bytes_override=800 * _GIB,
+            allow_naive_fallback=True,
+        )
+
+
+def test_estimate_kv_cache_infers_an_omitted_moe_dimension():
+    # tp_size=4 with moe_tp_size=2 and no moe_ep_size is a valid MoE layout,
+    # because ModelConfig infers moe_ep_size=2 from the attention width. The
+    # estimator used to fill the omitted value with 1, which made that request
+    # a width mismatch; with the request-wide re-raise that mismatch became a
+    # terminal error where it previously reached the naive fallback.
+    out = memory.estimate_kv_cache(
+        "deepseek-ai/DeepSeek-V3",
+        "h200_sxm",
+        "vllm",
+        max_num_tokens=8192,
+        max_batch_size=256,
+        memory_fraction_kind="of_total",
+        memory_fraction_value=0.9,
+        tp_size=4,
+        moe_tp_size=2,
+        gpu_memory_capacity_bytes_override=800 * _GIB,
+        allow_naive_fallback=True,
+    )
+    # Inference happens before the fallback is considered, so the request stays
+    # native instead of raising the width mismatch the old default produced.
+    assert out["source"] == "native"
+
+
+def test_estimate_kv_cache_rejects_an_ambiguous_omitted_moe_pair(monkeypatch):
+    # At `tp_size=4` an omitted pair has several possible layouts, and
+    # `ModelConfig.resolve_moe_parallelism` refuses to invent one, so the
+    # estimator must not price one either: the caller would silently get an
+    # expert layout it never requested. The typed error is raised before the
+    # perf-DB lookup and before the naive fallback, which would otherwise shard
+    # expert weights by 1 * 1.
+    from aisim_core.sdk import perf_database
+
+    def _unreachable(*args, **kwargs):
+        pytest.fail("an omitted MoE pair must be rejected before the database lookup")
+
+    monkeypatch.setattr(perf_database, "get_database", _unreachable)
+    monkeypatch.setattr(
+        memory.NaiveKVCacheEstimator,
+        "from_model_path",
+        classmethod(lambda *args, **kwargs: pytest.fail("naive fallback must not price an omitted MoE pair")),
+    )
+    with pytest.raises(
+        InvalidEngineConfigurationError, match="At least one of moe_tp_size or moe_ep_size must be set for MoE models"
+    ):
+        memory.estimate_kv_cache(
+            "deepseek-ai/DeepSeek-V3",
+            "h200_sxm",
+            "vllm",
+            max_num_tokens=8192,
+            max_batch_size=256,
+            memory_fraction_kind="of_total",
+            memory_fraction_value=0.9,
+            tp_size=4,
+            gpu_memory_capacity_bytes_override=800 * _GIB,
+            allow_naive_fallback=True,
+        )
+
+
+def test_estimate_kv_cache_rejects_an_omitted_pair_for_a_routed_unsupported_architecture(monkeypatch, tmp_path):
+    # The parser refuses an architecture outside AIC's registry, so
+    # `check_is_moe` cannot classify it from the parsed config. Its raw
+    # declaration still routes experts and the naive fallback prices them, so
+    # an omitted pair at tp_size=4 is as ambiguous as for a supported routed
+    # checkpoint and must not silently price 1x1.
+    from aisim_core.sdk import perf_database
+
+    def _unreachable(*args, **kwargs):
+        pytest.fail("an omitted MoE pair must be rejected before the database lookup")
+
+    # Supply real offline metadata so validation can precede the database
+    # without authorizing checkpoint downloads for an unbundled remote ID.
+    raw = {**_RAW_UNSUPPORTED, "architectures": ["MysteryMoEForCausalLM"], "num_experts": 8}
+    (tmp_path / "config.json").write_text(json.dumps(raw))
+    monkeypatch.setattr(perf_database, "get_database", _unreachable)
+    monkeypatch.setattr(
+        memory.NaiveKVCacheEstimator,
+        "from_model_path",
+        classmethod(lambda *args, **kwargs: pytest.fail("naive fallback must not price an omitted MoE pair")),
+    )
+    with pytest.raises(
+        InvalidEngineConfigurationError, match="At least one of moe_tp_size or moe_ep_size must be set for MoE models"
+    ):
+        memory.estimate_kv_cache(
+            str(tmp_path),
+            "h200_sxm",
+            "vllm",
+            max_num_tokens=8192,
+            max_batch_size=256,
+            memory_fraction_kind="of_total",
+            memory_fraction_value=0.9,
+            tp_size=4,
+            gpu_memory_capacity_bytes_override=800 * _GIB,
+            allow_naive_fallback=True,
+        )
+
+
+def test_raw_routed_probe_ignores_a_leftover_expert_key_on_a_dense_decoder(tmp_path):
+    # The timing parser refuses a flat Llama config without `architectures`;
+    # the fallback still selects LlamaForCausalLM and drops the unused expert
+    # dimensions. The raw probe must apply the same selection, or an omitted
+    # pair at TP2 is rejected before the dense decoder is priced.
+    from aisim_core.sdk.memory import kv_cache as kv_cache_module
+
+    raw = {
+        "model_type": "llama",
+        "num_experts": 8,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 1,
+        "hidden_size": 64,
+        "vocab_size": 100,
+        "intermediate_size": 256,
+        "torch_dtype": "bfloat16",
+    }
+    (tmp_path / "config.json").write_text(json.dumps(raw))
+    assert kv_cache_module._raw_config_declares_routed_experts(str(tmp_path)) is False
+
+
+def test_estimate_kv_cache_prices_a_dense_fallback_with_a_leftover_expert_key(tmp_path, monkeypatch):
+    # Exercise the final consumer: the omitted pair must reach the naive
+    # estimator as the dense 1x1 layout, not raise because a stale expert key
+    # made the preflight classify the checkpoint as routed.
+    raw = {
+        "model_type": "llama",
+        "num_experts": 8,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 1,
+        "hidden_size": 64,
+        "vocab_size": 100,
+        "intermediate_size": 256,
+        "torch_dtype": "bfloat16",
+    }
+    (tmp_path / "config.json").write_text(json.dumps(raw))
+    _fallback_without_database(monkeypatch)
+    kwargs = dict(
+        max_num_tokens=8192,
+        max_batch_size=256,
+        memory_fraction_kind="of_total",
+        memory_fraction_value=0.9,
+        tp_size=2,
+        gpu_memory_capacity_bytes_override=200 * _GIB,
+        allow_naive_fallback=True,
+    )
+    omitted = memory.estimate_kv_cache(str(tmp_path), "h200_sxm", "vllm", **kwargs)
+    explicit = memory.estimate_kv_cache(str(tmp_path), "h200_sxm", "vllm", moe_tp_size=1, moe_ep_size=1, **kwargs)
+    assert omitted["source"] == explicit["source"] == "naive_fallback"
+    assert omitted["total_kv_size_tokens"] == explicit["total_kv_size_tokens"]
+
+
+def test_raw_routed_probe_applies_the_gpt_oss_expert_default(tmp_path):
+    # A wrapper whose decoder is gpt_oss omits `num_local_experts`; the naive
+    # geometry read applies the constructor default of 128. The raw probe must
+    # apply the same default, or the checkpoint looks dense and an omitted pair
+    # at TP2 prices 128 experts unsharded.
+    from aisim_core.sdk.memory import kv_cache as kv_cache_module
+
+    checkpoint = tmp_path / "gpt-oss-wrapper"
+    checkpoint.mkdir()
+    (checkpoint / "config.json").write_text(
+        json.dumps({"architectures": ["MysteryGptOssWrapper"], "text_config": {"model_type": "gpt_oss"}})
+    )
+    assert kv_cache_module._raw_config_declares_routed_experts(str(checkpoint)) is True
+
+
+def test_estimate_kv_cache_rejects_an_omitted_pair_for_a_gpt_oss_wrapper(tmp_path, monkeypatch):
+    from aisim_core.sdk import perf_database
+    from aisim_core.sdk.memory import kv_cache as kv_cache_module
+
+    def _unknown_architecture(*args, **kwargs):
+        raise ValueError("Unknown architecture or model family: MysteryGptOssWrapper")
+
+    def _unreachable(*args, **kwargs):
+        pytest.fail("an omitted MoE pair must be rejected before the database lookup")
+
+    checkpoint = tmp_path / "gpt-oss-wrapper"
+    checkpoint.mkdir()
+    (checkpoint / "config.json").write_text(
+        json.dumps({"architectures": ["MysteryGptOssWrapper"], "text_config": {"model_type": "gpt_oss"}})
+    )
+    monkeypatch.setattr(kv_cache_module, "check_is_moe", _unknown_architecture)
+    monkeypatch.setattr(perf_database, "get_database", _unreachable)
+    monkeypatch.setattr(
+        memory.NaiveKVCacheEstimator,
+        "from_model_path",
+        classmethod(lambda *args, **kwargs: pytest.fail("naive fallback must not price an omitted MoE pair")),
+    )
+    with pytest.raises(
+        InvalidEngineConfigurationError, match="At least one of moe_tp_size or moe_ep_size must be set for MoE models"
+    ):
+        memory.estimate_kv_cache(
+            str(checkpoint),
+            "h200_sxm",
+            "vllm",
+            max_num_tokens=8192,
+            max_batch_size=256,
+            memory_fraction_kind="of_total",
+            memory_fraction_value=0.9,
+            tp_size=2,
+            gpu_memory_capacity_bytes_override=800 * _GIB,
+            allow_naive_fallback=True,
+        )
+
+
+def test_estimate_kv_cache_rejects_an_omitted_routed_pair_when_classification_fails(monkeypatch):
+    # Both classification reads can fail transiently while the pricing load
+    # succeeds. The loaded geometry still routes experts, so the fallback must
+    # not price the omitted pair as a dense 1x1 layout.
+    from aisim_core.sdk.memory import kv_cache as kv_cache_module
+
+    def _transient(*args, **kwargs):
+        raise RuntimeError("transient metadata read")
+
+    monkeypatch.setattr(kv_cache_module, "check_is_moe", _transient)
+    monkeypatch.setattr(kv_cache_module, "_raw_config_declares_routed_experts", lambda *args, **kwargs: False)
+    _fallback_without_database(monkeypatch)
+    with pytest.raises(
+        InvalidEngineConfigurationError, match="At least one of moe_tp_size or moe_ep_size must be set for MoE models"
+    ):
+        memory.estimate_kv_cache(
+            "deepseek-ai/DeepSeek-V3",
+            "h200_sxm",
+            "vllm",
+            max_num_tokens=8192,
+            max_batch_size=256,
+            memory_fraction_kind="of_total",
+            memory_fraction_value=0.9,
+            tp_size=4,
+            gpu_memory_capacity_bytes_override=800 * _GIB,
+            allow_naive_fallback=True,
+        )
+
+
+def test_estimate_kv_cache_resolves_an_omitted_moe_pair_at_attention_width_one():
+    # An unsharded deployment has exactly one possible layout, and the Replay and
+    # sweeper metadata producers omit the pair to mean it. Resolving `1x1` there
+    # invents no choice, and it keeps single-GPU routed capacity estimation
+    # working instead of turning every such replay into a terminal error.
+    kwargs = dict(
+        max_num_tokens=8192,
+        max_batch_size=256,
+        memory_fraction_kind="of_total",
+        memory_fraction_value=0.9,
+        tp_size=1,
+        gpu_memory_capacity_bytes_override=800 * _GIB,
+        allow_naive_fallback=False,
+    )
+    omitted = memory.estimate_kv_cache("Qwen/Qwen3-30B-A3B", "h200_sxm", "vllm", **kwargs)
+    explicit = memory.estimate_kv_cache(
+        "Qwen/Qwen3-30B-A3B", "h200_sxm", "vllm", moe_tp_size=1, moe_ep_size=1, **kwargs
+    )
+    assert omitted["source"] == explicit["source"] == "native"
+    assert omitted["total_kv_size_tokens"] == explicit["total_kv_size_tokens"]
+
+
+def test_estimate_kv_cache_naive_fallback_resolves_an_omitted_moe_pair_at_attention_width_one(monkeypatch):
+    _fallback_without_database(monkeypatch)
+    kwargs = dict(
+        max_num_tokens=8192,
+        max_batch_size=256,
+        memory_fraction_kind="of_total",
+        memory_fraction_value=0.9,
+        tp_size=1,
+        gpu_memory_capacity_bytes_override=800 * _GIB,
+        allow_naive_fallback=True,
+    )
+    omitted = memory.estimate_kv_cache("Qwen/Qwen3-30B-A3B", "h200_sxm", "vllm", **kwargs)
+    explicit = memory.estimate_kv_cache(
+        "Qwen/Qwen3-30B-A3B", "h200_sxm", "vllm", moe_tp_size=1, moe_ep_size=1, **kwargs
+    )
+    assert omitted["source"] == explicit["source"] == "naive_fallback"
+    assert omitted["total_kv_size_tokens"] == explicit["total_kv_size_tokens"]
+
+
+def test_replay_worker_metadata_and_the_estimator_agree_on_an_unsharded_route():
+    # Trace the Replay producer into the production GPU-block consumer: an
+    # unsharded routed worker emits `moe_tp_size=None, moe_ep_size=None` on
+    # purpose, and `estimate_num_gpu_blocks` forwards that metadata, including
+    # the emitted backend version, to the Python estimator.
+    from aisim.capacity import estimate_num_gpu_blocks
+    from aisim.compiler import _worker_performance_model_metadata
+    from aisim.config.engine import EnginePredictionConfig
+
+    engine = EnginePredictionConfig(
+        model="Qwen/Qwen3-30B-A3B",
+        hardware="h200_sxm",
+        backend="vllm",
+        workers={"aggregated": {}},
+    )
+    worker = engine.workers.aggregated
+    assert worker is not None
+    config = _worker_performance_model_metadata(engine, worker)["config"]
+    assert config["moe_tp_size"] is None and config["moe_ep_size"] is None
+
+    blocks = estimate_num_gpu_blocks(
+        backend_name=config["backend"],
+        system=config["system"],
+        model_path=config["model_path"],
+        tp_size=config["tp_size"],
+        block_size=16,
+        max_num_batched_tokens=8192,
+        max_num_sequences=256,
+        backend_version=config["backend_version"],
+        attention_dp_size=config["attention_dp_size"],
+        moe_tp_size=config["moe_tp_size"],
+        moe_ep_size=config["moe_ep_size"],
+    )
+    assert blocks > 0
+
+
+def test_sweeper_metadata_and_the_estimator_agree_on_an_unsharded_route():
+    # Same trace for the sweeper producer, which builds the identity from an
+    # unrolled sample and emits a concrete backend version.
+    from aisim.capacity import estimate_num_gpu_blocks
+    from aisim.sweeper.deploy import _performance_model_metadata
+    from aisim_core.sdk import perf_database
+
+    backend_version = perf_database.get_latest_database_version("h200_sxm", "vllm")
+    assert backend_version is not None
+    sample = {
+        "backend": "vllm",
+        "model_name": "Qwen/Qwen3-30B-A3B",
+        "hardware_sku": "h200_sxm",
+        "tp": 1,
+        "attention_dp": 1,
+        "moe_tp": 1,
+        "moe_ep": 1,
+    }
+    config = _performance_model_metadata(sample, "agg", backend_version=backend_version)["config"]
+    assert config["moe_tp_size"] is None and config["moe_ep_size"] is None
+
+    blocks = estimate_num_gpu_blocks(
+        backend_name=config["backend"],
+        system=config["system"],
+        model_path=config["model_path"],
+        tp_size=config["tp_size"],
+        block_size=16,
+        max_num_batched_tokens=8192,
+        max_num_sequences=256,
+        backend_version=config["backend_version"],
+        attention_dp_size=config["attention_dp_size"],
+        moe_tp_size=config["moe_tp_size"],
+        moe_ep_size=config["moe_ep_size"],
+    )
+    assert blocks > 0
+
+
+def test_from_request_rejects_an_omitted_moe_pair():
+    # The public classmethod applies the same rule for callers that bypass
+    # `estimate_kv_cache`.
+    with pytest.raises(
+        InvalidEngineConfigurationError, match="At least one of moe_tp_size or moe_ep_size must be set for MoE models"
+    ):
+        memory.KVCacheEstimator.from_request(
+            "deepseek-ai/DeepSeek-V3",
+            "h200_sxm",
+            "vllm",
+            max_num_tokens=8192,
+            max_batch_size=256,
+            tp_size=4,
+        )
+
+
+def test_from_request_rejects_a_non_integer_moe_width_before_inference():
+    # `estimate_kv_cache` validates these widths at its entry point, but a
+    # direct classmethod caller must not have `2.9` truncated to `2` and infer
+    # EP2 from a value it never supplied.
+    with pytest.raises(ValueError, match="moe_tp_size must be a positive integer"):
+        memory.KVCacheEstimator.from_request(
+            "deepseek-ai/DeepSeek-V3",
+            "h200_sxm",
+            "vllm",
+            max_num_tokens=8192,
+            max_batch_size=256,
+            tp_size=4,
+            moe_tp_size=2.9,
+        )
+
+
+def test_estimate_kv_cache_accepts_an_omitted_moe_pair_for_a_dense_checkpoint():
+    # Dense models never read the MoE dims, so the pair rule must not turn an
+    # ordinary multi-GPU dense request into a MoE validation error.
+    out = memory.estimate_kv_cache(
+        "nvidia/Gemma-4-31B-IT-NVFP4",
+        "h200_sxm",
+        "vllm",
+        max_num_tokens=8192,
+        max_batch_size=256,
+        memory_fraction_kind="of_total",
+        memory_fraction_value=0.9,
+        tp_size=4,
+        gpu_memory_capacity_bytes_override=200 * _GIB,
+        allow_naive_fallback=False,
+    )
+    assert out["source"] == "native"
+
+
+def test_estimate_kv_cache_keeps_one_for_a_dense_omitted_moe_ep_size():
+    # A single omitted width must not be inferred for a dense checkpoint: the
+    # dense guard accepts only moe_ep_size=1, so `tp_size=4, moe_tp_size=2` would
+    # become `2x2` and reject a request that direct construction accepts.
+    kwargs = dict(
+        max_num_tokens=8192,
+        max_batch_size=256,
+        memory_fraction_kind="of_total",
+        memory_fraction_value=0.9,
+        tp_size=4,
+        moe_tp_size=2,
+        gpu_memory_capacity_bytes_override=200 * _GIB,
+        allow_naive_fallback=False,
+    )
+    inferred = memory.estimate_kv_cache("nvidia/Gemma-4-31B-IT-NVFP4", "h200_sxm", "vllm", **kwargs)
+    explicit = memory.estimate_kv_cache("nvidia/Gemma-4-31B-IT-NVFP4", "h200_sxm", "vllm", moe_ep_size=1, **kwargs)
+    assert inferred["source"] == explicit["source"] == "native"
+    assert inferred["total_kv_size_tokens"] == explicit["total_kv_size_tokens"]
+
+
+def test_estimate_kv_cache_naive_fallback_keeps_one_for_a_dense_omitted_moe_ep_size(monkeypatch):
+    # A dense checkpoint never reads the MoE widths, but the native build still
+    # rejects an inferred `2x2` pair, so the fallback must price the same
+    # `2x1` layout the native path resolves instead of inferring expert
+    # parallelism from `tp_size=4`.
+    _fallback_without_database(monkeypatch)
+    pricing = []
+    real_from_model_path = memory.NaiveKVCacheEstimator.from_model_path
+
+    def _record_pricing(*args, **kwargs):
+        pricing.append((kwargs.get("moe_tp_size"), kwargs.get("moe_ep_size")))
+        return real_from_model_path(*args, **kwargs)
+
+    monkeypatch.setattr(memory.NaiveKVCacheEstimator, "from_model_path", _record_pricing)
+    kwargs = dict(
+        max_num_tokens=8192,
+        max_batch_size=256,
+        memory_fraction_kind="of_total",
+        memory_fraction_value=0.9,
+        tp_size=4,
+        moe_tp_size=2,
+        gpu_memory_capacity_bytes_override=200 * _GIB,
+        allow_naive_fallback=True,
+    )
+    inferred = memory.estimate_kv_cache("nvidia/Gemma-4-31B-IT-NVFP4", "h200_sxm", "vllm", **kwargs)
+    explicit = memory.estimate_kv_cache("nvidia/Gemma-4-31B-IT-NVFP4", "h200_sxm", "vllm", moe_ep_size=1, **kwargs)
+    assert pricing == [(2, 1), (2, 1)]
+    assert inferred["source"] == explicit["source"] == "naive_fallback"
+    assert inferred["total_kv_size_tokens"] == explicit["total_kv_size_tokens"]
+
+
+def test_estimate_kv_cache_keeps_the_naive_fallback_for_a_valid_dense_gemma4_checkpoint(monkeypatch):
+    # The metadata gate must not turn the documented naive fallback into an
+    # error for a well-formed dense checkpoint whose database is unavailable.
+    from aisim_core.sdk import perf_database
+
+    def _missing_database(*args, **kwargs):
+        raise RuntimeError("perf DB not available")
+
+    monkeypatch.setattr(perf_database, "get_database", _missing_database)
+    monkeypatch.setattr(memory.NaiveKVCacheEstimator, "_load_config", lambda *a, **k: dict(_RAW_UNSUPPORTED))
+
+    out = memory.estimate_kv_cache(
+        "nvidia/Gemma-4-31B-IT-NVFP4",
+        "h200_sxm",
+        "vllm",
+        max_num_tokens=8192,
+        max_batch_size=256,
+        memory_fraction_kind="of_total",
+        memory_fraction_value=0.9,
+        gpu_memory_capacity_bytes_override=200 * _GIB,
+        allow_naive_fallback=True,
+    )
+    assert out["source"] == "naive_fallback"
+
+
+def _fallback_without_database(monkeypatch):
+    """Make the perf DB unavailable so `estimate_kv_cache` routes to the naive path."""
+    from aisim_core.sdk import perf_database
+
+    def _missing_database(*args, **kwargs):
+        raise RuntimeError("perf DB not available")
+
+    monkeypatch.setattr(perf_database, "get_database", _missing_database)
+
+
+@pytest.mark.parametrize("allow_naive_fallback", [False, True])
+def test_kv_preflight_respects_offline_checkpoint_policy(monkeypatch, allow_naive_fallback):
+    from aisim_core.sdk import perf_database, utils
+    from aisim_core.sdk.memory import kv_cache
+
+    events = []
+
+    def _missing_database(*args, **kwargs):
+        events.append("database")
+        raise RuntimeError("perf DB not available")
+
+    def _download(*args, **kwargs):
+        events.append("download")
+        raise RuntimeError("checkpoint download attempted")
+
+    monkeypatch.setattr(perf_database, "get_database", _missing_database)
+    monkeypatch.setattr(utils, "_download_hf_config", _download)
+    monkeypatch.setattr(kv_cache, "_download_hf_config", _download)
+    message = "HF download is disabled" if allow_naive_fallback else "perf DB not available"
+    with pytest.raises(ValueError, match=message):
+        memory.estimate_kv_cache(
+            "offline-policy/unbundled-checkpoint",
+            "h200_sxm",
+            "vllm",
+            max_num_tokens=8192,
+            max_batch_size=256,
+            memory_fraction_kind="of_total",
+            memory_fraction_value=0.9,
+            gpu_memory_capacity_bytes_override=200 * _GIB,
+            allow_naive_fallback=allow_naive_fallback,
+            allow_hf_config_download=False,
+        )
+    assert events == ["database"]
+
+
+def test_kv_fallback_downloads_checkpoint_metadata_when_enabled(monkeypatch):
+    from aisim_core.sdk import utils
+    from aisim_core.sdk.memory import kv_cache
+
+    _fallback_without_database(monkeypatch)
+    downloads = []
+
+    def _download(model_path):
+        downloads.append(model_path)
+        return dict(_RAW_UNSUPPORTED)
+
+    monkeypatch.setattr(utils, "_download_hf_config", _download)
+    monkeypatch.setattr(utils, "_download_hf_json", lambda *args, **kwargs: None)
+    monkeypatch.setattr(kv_cache, "_download_hf_config", _download)
+    model_path = "offline-policy/opted-in-checkpoint"
+    out = memory.estimate_kv_cache(
+        model_path,
+        "h200_sxm",
+        "vllm",
+        max_num_tokens=8192,
+        max_batch_size=256,
+        memory_fraction_kind="of_total",
+        memory_fraction_value=0.9,
+        gpu_memory_capacity_bytes_override=200 * _GIB,
+        allow_naive_fallback=True,
+        allow_hf_config_download=True,
+    )
+    assert downloads and set(downloads) == {model_path}
+    assert out["source"] == "naive_fallback"
+    assert out["kv_size_per_token_bytes"] == 196_608
+
+
+def test_kv_native_remote_checkpoint_loading_stays_after_database(monkeypatch):
+    from aisim_core.sdk import perf_database, utils
+
+    raw = utils._load_pre_downloaded_hf_config("Qwen/Qwen3-32B")
+    get_database = perf_database.get_database
+    events = []
+
+    def _database(*args, **kwargs):
+        events.append("database")
+        return get_database(*args, **kwargs)
+
+    def _download(model_path):
+        events.append("download")
+        return raw
+
+    monkeypatch.setattr(perf_database, "get_database", _database)
+    monkeypatch.setattr(utils, "_download_hf_config", _download)
+    monkeypatch.setattr(utils, "_download_hf_json", lambda *args, **kwargs: None)
+    # The download flag governs fallback. A successful native database lookup
+    # retains the historical remote model build, with width validation intact.
+    out = memory.estimate_kv_cache(
+        "offline-policy/native-remote-checkpoint",
+        "h200_sxm",
+        "vllm",
+        max_num_tokens=8192,
+        max_batch_size=256,
+        memory_fraction_kind="of_total",
+        memory_fraction_value=0.9,
+        gpu_memory_capacity_bytes_override=200 * _GIB,
+        allow_hf_config_download=False,
+    )
+    assert events[:2] == ["database", "download"]
+    assert out["source"] == "native"
+    assert out["total_kv_size_tokens"] > 0
+
+
+@pytest.mark.parametrize("local_config", [False, True])
+@pytest.mark.parametrize("corrupt_experts", [False, True])
+def test_kv_checkpoint_policy_preserves_gemma4_validation(monkeypatch, tmp_path, local_config, corrupt_experts):
+    from aisim_core.sdk import perf_database, utils
+
+    raw = json.loads(files("aisim_core").joinpath("model_configs/nvidia--Gemma-4-31B-IT-NVFP4_config.json").read_text())
+    if corrupt_experts:
+        raw["text_config"]["num_experts"] = 128
+    downloads = []
+    database_calls = []
+
+    def _download(model_path):
+        downloads.append(model_path)
+        return raw
+
+    def _missing_database(*args, **kwargs):
+        database_calls.append(True)
+        raise RuntimeError("perf DB not available")
+
+    monkeypatch.setattr(perf_database, "get_database", _missing_database)
+    monkeypatch.setattr(utils, "_download_hf_config", _download)
+    monkeypatch.setattr(utils, "_download_hf_json", lambda *args, **kwargs: None)
+    if local_config:
+        (tmp_path / "config.json").write_text(json.dumps(raw))
+        model_path = str(tmp_path)
+    else:
+        model_path = f"offline-policy/remote-gemma4-{corrupt_experts}"
+    message = "inconsistent expert metadata" if corrupt_experts else "dense Gemma 4 variants require moe_ep_size=1"
+    with pytest.raises(InvalidEngineConfigurationError, match=message):
+        memory.estimate_kv_cache(
+            model_path,
+            "h200_sxm",
+            "vllm",
+            max_num_tokens=8192,
+            max_batch_size=256,
+            memory_fraction_kind="of_total",
+            memory_fraction_value=0.9,
+            gpu_memory_capacity_bytes_override=200 * _GIB,
+            moe_ep_size=2,
+            allow_naive_fallback=True,
+            allow_hf_config_download=not local_config,
+        )
+    assert bool(downloads) is not local_config
+    assert bool(database_calls) is not local_config
+
+
+def test_estimate_kv_cache_naive_fallback_infers_a_single_omitted_moe_dimension(monkeypatch):
+    # tp_size=4 with moe_tp_size=2 and no moe_ep_size is the same layout as the
+    # explicit (2, 2) pair. The fallback must infer it from the attention width
+    # instead of defaulting the omitted value to 1.
+    _fallback_without_database(monkeypatch)
+    kwargs = dict(
+        max_num_tokens=8192,
+        max_batch_size=256,
+        memory_fraction_kind="of_total",
+        memory_fraction_value=0.9,
+        tp_size=4,
+        gpu_memory_capacity_bytes_override=800 * _GIB,
+        allow_naive_fallback=True,
+    )
+    inferred = memory.estimate_kv_cache("deepseek-ai/DeepSeek-V3", "h200_sxm", "vllm", moe_tp_size=2, **kwargs)
+    explicit = memory.estimate_kv_cache(
+        "deepseek-ai/DeepSeek-V3",
+        "h200_sxm",
+        "vllm",
+        moe_tp_size=2,
+        moe_ep_size=2,
+        **kwargs,
+    )
+    assert inferred["source"] == explicit["source"] == "naive_fallback"
+    assert inferred["total_kv_size_tokens"] == explicit["total_kv_size_tokens"]
+
+
+def test_estimate_kv_cache_rejects_a_moe_width_mismatch_before_the_database(monkeypatch):
+    # A routed layout whose width contradicts the attention width must raise
+    # before the perf-DB lookup. Otherwise an unavailable database plus
+    # allow_naive_fallback=True would price a topology the engine rejects.
+    from aisim_core.sdk import perf_database
+
+    def _unreachable(*args, **kwargs):
+        pytest.fail("an invalid MoE layout must be rejected before the database lookup")
+
+    monkeypatch.setattr(perf_database, "get_database", _unreachable)
+    monkeypatch.setattr(
+        memory.NaiveKVCacheEstimator,
+        "from_model_path",
+        classmethod(lambda *args, **kwargs: pytest.fail("naive fallback must not price an unsupported config")),
+    )
+    with pytest.raises(InvalidEngineConfigurationError, match="Parallelism width mismatch"):
+        memory.estimate_kv_cache(
+            "deepseek-ai/DeepSeek-V3",
+            "h200_sxm",
+            "vllm",
+            max_num_tokens=8192,
+            max_batch_size=256,
+            memory_fraction_kind="of_total",
+            memory_fraction_value=0.9,
+            tp_size=4,
+            moe_tp_size=1,
+            moe_ep_size=1,
+            gpu_memory_capacity_bytes_override=800 * _GIB,
+            allow_naive_fallback=True,
+        )
+
+
+def test_estimate_kv_cache_rejects_a_moe_width_mismatch_on_the_fallback_path(monkeypatch):
+    # An unbundled checkpoint with a missing database reaches the naive
+    # estimator. Its routed width mismatch must carry the same terminal type as
+    # the native gate, not a plain ValueError that callers treat as a
+    # fallback-eligible miss. A matching 2x2 pair remains priceable.
+    from aisim_core.sdk.memory import kv_cache as kv_cache_module
+
+    monkeypatch.setattr(kv_cache_module, "_checkpoint_config_is_local", lambda *args, **kwargs: False)
+    _fallback_without_database(monkeypatch)
+    kwargs = dict(
+        max_num_tokens=8192,
+        max_batch_size=256,
+        memory_fraction_kind="of_total",
+        memory_fraction_value=0.9,
+        tp_size=4,
+        gpu_memory_capacity_bytes_override=800 * _GIB,
+        allow_naive_fallback=True,
+    )
+    with pytest.raises(InvalidEngineConfigurationError, match="Parallelism width mismatch"):
+        memory.estimate_kv_cache("deepseek-ai/DeepSeek-V3", "h200_sxm", "vllm", moe_tp_size=1, moe_ep_size=1, **kwargs)
+    out = memory.estimate_kv_cache(
+        "deepseek-ai/DeepSeek-V3", "h200_sxm", "vllm", moe_tp_size=2, moe_ep_size=2, **kwargs
+    )
+    assert out["source"] == "naive_fallback"
+
+
+def test_estimate_kv_cache_rejects_dense_gemma4_moe_ep_before_the_database(monkeypatch):
+    # Gemma4MixModel rejects an explicit moe_ep_size>1 for a dense checkpoint,
+    # but that build runs after the perf-DB lookup. Without a pre-database
+    # check, a missing database plus allow_naive_fallback=True would let the
+    # naive estimator accept the same configuration and return a capacity.
+    from aisim_core.sdk import perf_database
+
+    def _unreachable(*args, **kwargs):
+        pytest.fail("dense Gemma 4 with moe_ep_size>1 must be rejected before the database lookup")
+
+    monkeypatch.setattr(perf_database, "get_database", _unreachable)
+    monkeypatch.setattr(
+        memory.NaiveKVCacheEstimator,
+        "from_model_path",
+        classmethod(lambda *args, **kwargs: pytest.fail("naive fallback must not price an unsupported config")),
+    )
+    with pytest.raises(InvalidEngineConfigurationError, match="dense Gemma 4 variants require moe_ep_size=1, got 2"):
+        memory.estimate_kv_cache(
+            "nvidia/Gemma-4-31B-IT-NVFP4",
+            "h200_sxm",
+            "vllm",
+            max_num_tokens=8192,
+            max_batch_size=256,
+            memory_fraction_kind="of_total",
+            memory_fraction_value=0.9,
+            gpu_memory_capacity_bytes_override=200 * _GIB,
+            moe_ep_size=2,
+            allow_naive_fallback=True,
+        )
+
+
+def test_estimate_kv_cache_rechecks_the_dense_gemma4_rule_on_the_fallback_path(monkeypatch):
+    # A transient metadata read can let the pre-database preflight in
+    # `from_request` pass, and the missing database then routes to the naive
+    # fallback. A later successful read must still reject explicit expert
+    # parallelism instead of pricing it.
+    from aisim_core.sdk.memory import kv_cache as kv_cache_module
+
+    real_validate = kv_cache_module.validate_dense_gemma4_moe_ep
+    calls = {"count": 0}
+
+    def _flaky_validate(model_path, moe_ep_size):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise RuntimeError("transient metadata read")
+        return real_validate(model_path, moe_ep_size)
+
+    monkeypatch.setattr(kv_cache_module, "validate_dense_gemma4_moe_ep", _flaky_validate)
+    _fallback_without_database(monkeypatch)
+    monkeypatch.setattr(
+        memory.NaiveKVCacheEstimator,
+        "from_model_path",
+        classmethod(lambda *args, **kwargs: pytest.fail("naive fallback must not price a dense ep>1 config")),
+    )
+    with pytest.raises(InvalidEngineConfigurationError, match="dense Gemma 4 variants require moe_ep_size=1, got 2"):
+        memory.estimate_kv_cache(
+            "nvidia/Gemma-4-31B-IT-NVFP4",
+            "h200_sxm",
+            "vllm",
+            max_num_tokens=8192,
+            max_batch_size=256,
+            memory_fraction_kind="of_total",
+            memory_fraction_value=0.9,
+            gpu_memory_capacity_bytes_override=200 * _GIB,
+            moe_ep_size=2,
+            allow_naive_fallback=True,
+        )
+    assert calls["count"] == 2
+
+
+def test_estimate_kv_cache_rejects_dense_gemma4_ep_against_the_priced_geometry(monkeypatch):
+    # Both metadata reads before pricing can fail transiently. Once the naive
+    # estimator has loaded the dense checkpoint, its geometry is authoritative:
+    # explicit EP2 must still raise, while EP1 must return capacity.
+    from aisim_core.sdk.memory import kv_cache as kv_cache_module
+
+    def _transient(*args, **kwargs):
+        raise RuntimeError("transient metadata read")
+
+    monkeypatch.setattr(kv_cache_module, "validate_dense_gemma4_moe_ep", _transient)
+    _fallback_without_database(monkeypatch)
+    kwargs = dict(
+        max_num_tokens=8192,
+        max_batch_size=256,
+        memory_fraction_kind="of_total",
+        memory_fraction_value=0.9,
+        gpu_memory_capacity_bytes_override=200 * _GIB,
+        allow_naive_fallback=True,
+    )
+    with pytest.raises(InvalidEngineConfigurationError, match="dense Gemma 4 variants require moe_ep_size=1, got 2"):
+        memory.estimate_kv_cache("nvidia/Gemma-4-31B-IT-NVFP4", "h200_sxm", "vllm", moe_ep_size=2, **kwargs)
+    out = memory.estimate_kv_cache("nvidia/Gemma-4-31B-IT-NVFP4", "h200_sxm", "vllm", moe_ep_size=1, **kwargs)
     assert out["source"] == "naive_fallback"
 
 
