@@ -20,6 +20,7 @@ class FakeFrontend(BaseHTTPRequestHandler):
     fail_on = None
     cut_short_on = None
     error_cut_short_on = None
+    stream_ending = "done"
     served = smoke_long_context.MODEL
 
     def log_message(self, *args):
@@ -83,6 +84,12 @@ class FakeFrontend(BaseHTTPRequestHandler):
         self.end_headers()
         for chunk in chunks:
             self.wfile.write(b"data: " + json.dumps(chunk).encode() + b"\n\n")
+        if self.stream_ending == "eof":
+            return
+        if self.stream_ending == "error_payload":
+            self.wfile.write(b'data: {"error": {"message": "late stream failure"}}\n\n')
+        elif self.stream_ending == "error_event":
+            self.wfile.write(b'event: error\ndata: {"message": "late stream failure"}\n\n')
         self.wfile.write(b"data: [DONE]\n\n")
 
 
@@ -95,6 +102,7 @@ def frontend(monkeypatch):
         monkeypatch.delenv(name, raising=False)
     FakeFrontend.fail_on = FakeFrontend.cut_short_on = FakeFrontend.error_cut_short_on = None
     FakeFrontend.served = smoke_long_context.MODEL
+    FakeFrontend.stream_ending = "done"
     server = ThreadingHTTPServer(("127.0.0.1", 0), FakeFrontend)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{server.server_port}"
@@ -130,6 +138,18 @@ def test_window_requests_are_short_and_keep_the_transfer_probe(tmp_path, fronten
     smoke_long_context.main(["--base-url", frontend, "--output", str(receipt), "--mode", "window", *SMALL])
     names = [json.loads(line)["name"] for line in receipt.read_text().splitlines()]
     assert names == ["warmup", "chat_stream_1", "chat_stream_2", "multi_chunk"]
+
+
+@pytest.mark.parametrize("ending", ["eof", "error_payload", "error_event"])
+def test_stream_failure_after_valid_usage_stops_the_pilot(tmp_path, frontend, ending):
+    FakeFrontend.stream_ending = ending
+    receipt = tmp_path / "client.jsonl"
+    detail = r"Stream ended before data: \[DONE\]" if ending == "eof" else "Streamed error: .*late stream failure"
+    with pytest.raises(RuntimeError, match=f"chat_stream_1: ValueError: {detail}"):
+        smoke_long_context.main(["--base-url", frontend, "--output", str(receipt), "--mode", "window", *SMALL])
+    rows = [json.loads(line) for line in receipt.read_text().splitlines()]
+    assert [row["name"] for row in rows] == ["warmup", "chat_stream_1"]
+    assert "error" not in rows[0] and "error" in rows[1]
 
 
 def test_transfer_check_accepts_the_multi_chunk_request(tmp_path, frontend):

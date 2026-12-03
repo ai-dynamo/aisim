@@ -172,6 +172,13 @@ and
 
 ## B+C with the planner's rule
 
+Here the planner rule uses busy publication age to approximate heartbeat
+expiry; it does not replay recorded idle heartbeats. A queued busy snapshot
+can be published less than a second before a tick even though a heartbeat
+has already replaced it. These figures therefore describe the busy-only
+sampling approximation, not exact Dynamo heartbeat replay. See the
+[admission limits](../../../docs/perf-model/fpm-self-service/e2e-gbdt.md#5-optional-adapt-and-save).
+
 Mean / median / 95th-percentile error on the replayed half.
 
 | Role | Model | Forward-only GPU label (25 November) | Iteration timer (2 December) |
@@ -296,8 +303,11 @@ predicts at 831 ms. Without them it is -0.6%.
   removed.
 - `receipts/scoring-tools.json`: hashes of the trainer and of the rerun
   package's scoring scripts, taken when the receipts were copied.
+- [receipts/trainer-source.json](receipts/trainer-source.json): the published
+  trainer source matching that recorded hash, bound to each iteration-timer
+  score receipt's B-only and B+C sections by SHA-256.
 
-Only these receipts are kept in the repository. The runs wrote more: the
+Only these receipts and the trainer source binding are kept in the repository. The runs wrote more: the
 validator's reports, the selections, the replay and label reports, the window
 and exit records, the worker logs, the pilot's raw records and the after-idle
 report on the 25 November captures. They are in the private working copy, with
@@ -315,3 +325,24 @@ the other reports (`score_selfservice.py`, `after_idle.py`,
 `after_idle_by_tier.py`, `first_chunk_example.py`, `label_bias.py`,
 `results_tables.py`, `compare_labels.py`) belong to the rerun package and are
 not in this repository.
+
+These figures cannot be reproduced from this repository alone. The trainer
+hash recorded in `scoring-tools.json` is
+`653ea3b2f07385b0d576c75d53cf84787d75f6b209d54e9dd109ca4026b79e52`;
+the committed trainer at `f4cd5d9cd374bc3dfcc3be0ab57f3b5a6be9ef66` hashes to
+`db2038c96ae8e089376b13965f9d066007301a580e17fabbd80d85866fc52a84`.
+The recorded trainer bytes match the published
+[source snapshot at `f85518b36f5488a4c8f6c9553a85d523f173bbb6`](https://github.com/ai-dynamo/aisim/blob/f85518b36f5488a4c8f6c9553a85d523f173bbb6/python/aisim/src/aisim_core/sdk/fpm_learned.py).
+That commit is an ancestor of the reviewed head. This identifies the trainer
+snapshot by content; the scoring working tree's revision remains unknown.
+The receipts describe that older trainer snapshot and do not qualify the
+current trainer's accuracy. Reproduction still requires the scoring package
+and accessible, hash-pinned captures and prediction inputs. No scores were
+recomputed, and the tool hashes alone cannot establish equivalent training
+or predictions with the current trainer.
+
+Verify the trainer snapshot independently from the repository root:
+
+```bash
+git show f85518b36f5488a4c8f6c9553a85d523f173bbb6:python/aisim/src/aisim_core/sdk/fpm_learned.py | sha256sum
+```

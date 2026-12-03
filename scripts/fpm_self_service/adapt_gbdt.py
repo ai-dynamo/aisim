@@ -10,9 +10,9 @@ stream resumer. Applications own admission cursors and must coordinate them
 with saved checkpoints to avoid repeated feedback. Failed outputs are partial.
 
 Every observation is predicted before its label can reach the model. By
-default every label is then admitted. With --admission planner-tick only the
-labels a Dynamo planner would read are admitted: the worker's latest published
-pass at each tick.
+default every label is then admitted. With --admission planner-tick the
+worker's latest published pass at each tick is admitted if it is under a
+second old. This busy-only approximation does not replay idle heartbeats.
 """
 
 from __future__ import annotations
@@ -26,8 +26,8 @@ from contextlib import nullcontext
 from copy import deepcopy
 from pathlib import Path
 
-# A Dynamo worker replaces its latest record with an idle heartbeat once no
-# pass has completed for this long.
+# Approximate heartbeat expiry from busy publication time. The actual timer
+# starts at snapshot receipt, before the publisher drains its queue.
 HEARTBEAT_SECONDS = 1.0
 PLANNER_TICK_SECONDS = 5.0
 
@@ -62,19 +62,20 @@ def write_json(path, value):
 
 
 class PlannerTick:
-    """Find the passes a Dynamo planner would read from one worker.
+    """Approximate planner admission from one worker's busy records.
 
     The worker publishes a record for every completed pass, and a heartbeat
-    once it has published none for HEARTBEAT_SECONDS. The planner keeps only
-    the worker's latest record and reads it on a fixed tick. So a tick admits
+    on a separate idle timer. The planner keeps only the worker's latest
+    record and reads it on a fixed tick. Here a tick admits
     the last pass published before it, and nothing when that record is at
     least the heartbeat interval old. Ticks start one interval after the first
     pass. Times are observed_at_unix_ms, when a record was published, which is
     what a planner sees; it can be later than when the pass completed.
 
-    This follows the direct publisher (TRT-LLM), which sends the heartbeat
-    even while the next pass is running. A vLLM worker holds an empty
-    heartbeat back while requests are running.
+    Idle heartbeats were removed during input selection. Expiry inferred
+    from busy publication age can differ from the direct publisher's timer,
+    which starts at snapshot receipt before queueing for publication. A vLLM
+    worker also holds an empty heartbeat back while requests are running.
     """
 
     def __init__(self, tick_seconds):
@@ -103,6 +104,13 @@ class PlannerTick:
                 self.idle_ticks += 1
             self.next_tick_ms += self.tick_ms
         return taken
+
+    def finish(self):
+        """Settle a tick at EOF, after all records in its millisecond; invent no later ticks."""
+        if self.last_ms is not None and self.next_tick_ms == self.last_ms:
+            self.next_tick_ms += self.tick_ms
+            return True
+        return False
 
 
 class Errors:
@@ -146,7 +154,7 @@ def main():
         "--admission",
         choices=("every-pass", "planner-tick"),
         default="every-pass",
-        help="which labels reach the model: all of them, or the worker's latest published pass at each tick",
+        help="which labels reach the model: all, or latest per tick with approximate busy-age heartbeat expiry",
     )
     parser.add_argument(
         "--tick-seconds",
@@ -253,7 +261,7 @@ def main():
                 held = (row, record, kind, scored)
             scored += 1
         if held is not None:
-            settle(held, False)  # no tick follows the last pass
+            settle(held, planner.finish())
     if scored != source_rows or fingerprint(source) != (source_hash, source_rows):
         raise ValueError("Feedback changed or the parser skipped records; inspect the validated source")
     if args.flush_updates:
@@ -290,6 +298,7 @@ def main():
             "rule": "planner-tick",
             "tick_seconds": tick_seconds,
             "heartbeat_seconds": HEARTBEAT_SECONDS,
+            "heartbeat_replay": "approximated_from_busy_publication_age",
             "admitted_by_store": dict(sorted(admitted_by_store.items())),
             "idle_ticks": planner.idle_ticks,
         }

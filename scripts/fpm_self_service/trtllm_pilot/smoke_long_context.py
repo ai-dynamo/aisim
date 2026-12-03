@@ -129,21 +129,35 @@ def chat_stream(base_url, model, name, question, output_tokens, timeout):
             "stream_options": {"include_usage": True},
         }
         usage, finish, chunks = None, None, 0
+        done, event = False, "message"
         with post(base_url + "/v1/chat/completions", payload, timeout) as response:
             for raw in response:
                 line = raw.decode("utf-8", errors="replace").strip()
+                if not line:
+                    event = "message"
+                    continue
+                if line.startswith("event:"):
+                    event = line[6:].strip()
+                    continue
                 if not line.startswith("data:"):
                     continue
                 data = line[5:].strip()
+                if event == "error":
+                    raise ValueError(f"Streamed error: {data}")
                 if data == "[DONE]":
+                    done = True
                     break
                 chunk = json.loads(data)
+                if "error" in chunk:
+                    raise ValueError(f"Streamed error: {chunk['error']}")
                 chunks += 1
                 row.setdefault("id", chunk.get("id"))
                 usage = chunk.get("usage") or usage
                 for choice in chunk.get("choices") or []:
                     finish = choice.get("finish_reason") or finish
         row.update(stream_chunks=chunks, finish_reason=finish, usage=usage)
+        if not done:
+            raise ValueError("Stream ended before data: [DONE]")
         if not usage or usage.get("completion_tokens") != output_tokens or not usage.get("prompt_tokens"):
             raise ValueError(f"Unexpected streamed usage: {usage}")
         if finish != "length":

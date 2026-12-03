@@ -220,7 +220,7 @@ Keep two things in mind:
   for mixed passes before training. Claim mixed batches only when both the
   training and the test half contain them.
 - **Online labels.** In step 5 pass `--admission planner-tick`, so the online
-  model receives the labels a Dynamo planner would read.
+  model approximates the planner's latest-record sampling from busy records.
 
 Keep the native scheduled counters, the label and the TRT-LLM and Dynamo
 versions the same in the capture and in any later feedback.
@@ -576,19 +576,28 @@ index to inspect the original measurement. A failed attempt can leave a
 `.partial` file.
 
 By default the example admits every row. Pass `--admission planner-tick` to
-admit only the labels a Dynamo planner would read from a live worker. The
+approximate the labels a Dynamo planner would read from a live worker. The
 planner keeps each worker's latest record and reads it once per load-adjustment
-interval, five seconds by default (`--tick-seconds`). A worker replaces that
-record with a heartbeat after one idle second. Each tick therefore admits the
-last pass the worker published, or nothing when that record is a second old
-or more. Every row is still predicted before its label can reach the model. The
+interval, five seconds by default (`--tick-seconds`). This busy-only replay
+admits the last pass the worker published, or nothing when that record is a
+second old or more. A tick on the final timestamp is settled at EOF, using
+the last record in that millisecond; no ticks after the capture are invented.
+Every row is still predicted before its label can reach the model. The
 rows must come from one worker and rank and carry `observed_at_unix_ms`, the
-time the record was published, as native capture writes it. This matches the
-direct publisher a TRT-LLM worker uses, which sends the heartbeat one second
-after its last pass even while the next pass is running. A vLLM worker holds
+time the record was published, as native capture writes it.
+
+**Heartbeat expiry is an approximation.** Selection removes idle heartbeats,
+so this replay cannot know whether an actual heartbeat replaced the latest
+busy record. Dynamo 1.7.0 starts its one-second idle timer when the per-rank
+task receives a snapshot, while a separate task timestamps publication when
+it drains the queue. A busy snapshot received at 3.8 s can be published at
+4.5 s and followed by a heartbeat at 4.8 s. At the 5 s tick the real latest
+record is idle, but the replay admits the 4.5 s label. Replaying the recorded
+heartbeats is required for exact latest-record admission. A vLLM worker holds
 an empty heartbeat back while requests are running, so during a pass longer
 than one second a planner still reads the earlier pass and this replay admits
-nothing. The receipt then records the rule, the labels admitted per
+nothing. The receipt marks `heartbeat_replay` as
+`approximated_from_busy_publication_age`, and records the labels admitted per
 workload class and the idle ticks, and each recorded prediction carries an
 `admitted` flag.
 

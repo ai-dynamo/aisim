@@ -390,6 +390,7 @@ def test_planner_tick_scores_every_pass_and_admits_only_what_a_tick_read(adaptat
         "rule": "planner-tick",
         "tick_seconds": 5.0,
         "heartbeat_seconds": 1.0,
+        "heartbeat_replay": "approximated_from_busy_publication_age",
         "admitted_by_store": {"pure_decode": 1},
         "idle_ticks": 1,
     }
@@ -403,6 +404,23 @@ def test_planner_tick_reads_the_last_of_several_records_published_together(adapt
     case.invoke("--admission", "planner-tick")
     online = case.models[0]
     assert [event[1][0][0]["counter_id"] for event in online.events if event[0] == "tune"] == [3]
+
+
+@pytest.mark.parametrize("ending", [[5000], [5000, 5000], [5000, 5000, 5001], [4999]])
+def test_planner_tick_settles_a_tick_at_eof_after_all_tied_records(adaptation, ending):
+    case = adaptation
+    times = [0, 4990, *ending]
+    write_timed_feedback(case, times)
+    case.invoke("--admission", "planner-tick", "--record-predictions")
+    expected = [max(index for index, at in enumerate(times) if at == 5000)] if 5000 in times else []
+    online, _, restored = case.models
+    assert [event[1][0][0]["counter_id"] for event in online.events if event[0] == "tune"] == expected
+    predictions = [json.loads(line) for line in (case.output / "predictions.jsonl").read_text().splitlines()]
+    assert [row["observation_index"] for row in predictions if row["admitted"]] == expected
+    receipt = json.loads((case.output / "adaptation.json").read_text())
+    assert receipt["admitted_observations"] == len(expected)
+    assert receipt["last_admitted_observation_index"] == (expected[-1] if expected else None)
+    assert restored.rows == online.rows
 
 
 @pytest.mark.parametrize("problem", ["no_time", "two_workers", "two_ranks", "backward"])
@@ -438,6 +456,7 @@ def test_planner_tick_uses_the_given_tick_and_reports_stores_without_recording(a
         "rule": "planner-tick",
         "tick_seconds": 2.0,
         "heartbeat_seconds": 1.0,
+        "heartbeat_replay": "approximated_from_busy_publication_age",
         "admitted_by_store": {"pure_decode": 1},
         "idle_ticks": 0,
     }

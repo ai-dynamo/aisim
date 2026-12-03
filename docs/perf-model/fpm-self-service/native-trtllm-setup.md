@@ -195,9 +195,14 @@ PID before starting Dynamo. After the client drains, signal the PID in
 `$RUN/$role/app.pid` and wait for the outer launcher to exit. This lets
 the worker close its native traces. A root-mapped container requires the
 Open MPI root-launch settings for that environment.
+Clear the outer Slurm rank and size in each MPI child immediately before
+the TRT-LLM launcher. That launcher prefers `SLURM_PROCID` and `SLURM_NTASKS`
+over Open MPI's rank and size; inheriting `0` and `1` from the outer task
+would make every child start the rank-zero application.
 
 ```bash
-exec mpirun --bind-to none -np 4 -x CUDA_VISIBLE_DEVICES trtllm-llmapi-launch \
+exec mpirun --bind-to none -np 4 -x CUDA_VISIBLE_DEVICES \
+  env -u SLURM_PROCID -u SLURM_NTASKS trtllm-llmapi-launch \
   bash -c 'printf "%s\n" "$$" > "$1"; shift; exec "$@"' bash "$RUN/$role/app.pid" \
   python3 "${entry[@]}" --model-path "$MODEL_PATH" --served-model-name "$MODEL" \
   --extra-engine-args "$RUN/engine.yaml" --kv-block-size 128 --gpus-per-node 4 \
@@ -306,8 +311,8 @@ The measured run is a new run. Set `RUN` to a new path, repeat the frontend
 block and save `engine.yaml` there again. Set `FPM_PILOT=0`, then start the
 workers with the same start commands. In a new shell, paste the block that
 defines `worker` first. That block sets `FPM_PILOT=1`, so set it to 0 after
-it. Send the short requests, note the time they end, then run your own
-workload client as in the
+it. Send the short requests, then establish the worker-side exclusion
+boundaries below before starting your own workload client as in the
 [shared walkthrough](e2e-gbdt.md#smoke-then-run-your-workload). Stop the
 workers with SIGTERM after the client drains.
 
@@ -317,8 +322,32 @@ python3 "$PILOT_TOOLS/smoke_long_context.py" --mode window --model "$MODEL" \
   --output "$RUN/smoke.jsonl"
 ```
 
-When you select rows in step 2, leave out everything up to the end of these
-requests.
+Keep the workload client stopped while the smoke requests and each role's
+pending engine statistics and FPM publications drain. Observe the native
+publication stream without opening a second engine stats reader. For every
+role (both prefill and decode in P/D), record the following idle heartbeat:
+all five scheduled-work counters and `wall_time` must be zero, and its
+`counter_id` must follow the last smoke busy record from that worker and rank.
+An idle record before the smoke requests complete is not this boundary.
+If another busy record arrives before the workload starts, wait for its
+following idle heartbeat and replace that role's boundary.
+
+Save each boundary's namespace, component, producer ID, worker ID, DP rank,
+`counter_id` and `observed_at_unix_ms`, with the raw heartbeat, in
+`$RUN/smoke-boundaries.json`. Start the workload only after all roles have
+their boundaries. If live publications or drain state cannot be observed,
+stop here and establish that visibility; a fixed sleep or the client's last
+`finished_ns` is not a worker drain signal. Busy records can be published
+after the final HTTP response.
+
+After the workers close their traces, match the saved heartbeats to the
+validated native files. In step 2, select only rows with counters strictly
+greater than the boundary for the same full worker/rank identity, mapping
+that cut to the selection's inclusive file line ranges. Exclude the boundary
+itself and all preceding smoke rows, including busy rows published after
+the HTTP response. Record the excluded counts per role. Apply the same
+worker-side procedure to any workload warmup before selecting measured rows;
+do not train or score on warmup passes.
 
 ## Train, evaluate and update online
 
@@ -331,7 +360,7 @@ so its TTFT and TPOT are not qualified here.
 | Result | Steps | What they do |
 | --- | --- | --- |
 | B only | 2 and 3 | Alternate the passes of each work kind into a training and a test half, train on one and score the frozen model on the other. |
-| B+C | 5 | Start from the B-only model, predict every pass of a strictly later capture, then admit the labels a Dynamo planner would read. |
+| B+C | 5 | Start from the B-only model, predict every pass of a strictly later capture, then approximate planner admission from the busy records. |
 
 An aggregated worker schedules prefill and decode in the same pass, so its
 model needs three stores: prefill only, decode only and mixed. The trainer
@@ -343,7 +372,7 @@ when both the training and the test half contain them.
 Step 5 needs a second, strictly later run with the same settings; it rejects
 the capture used for training.
 
-In step 5, add the planner's admission rule to the update command:
+In step 5, add the approximate planner admission rule to the update command:
 
 ```bash
 python "$AIS_REPO/scripts/fpm_self_service/adapt_gbdt.py" \
@@ -351,6 +380,11 @@ python "$AIS_REPO/scripts/fpm_self_service/adapt_gbdt.py" \
   --output-dir "$FPM_RUN/models/$FPM_ROLE.adapted" \
   --admission planner-tick --record-predictions
 ```
+
+This busy-only rule approximates heartbeat expiry from publication age; it
+does not replay the actual idle heartbeat stream. Read the
+[admission limits](e2e-gbdt.md#5-optional-adapt-and-save) before interpreting
+its label selection as planner behavior.
 
 The receipt `adaptation.json` then holds the frozen and the adaptive error
 on every later pass, and the number of labels admitted. Compare the two
