@@ -232,10 +232,7 @@ class Observer:
         for key in ("run_id", "grid_digest"):
             if not isinstance(context.get(key), str) or not context[key]:
                 raise ValueError(f"TRT-LLM FPM context requires the attempt's {key}, got {context.get(key)!r}")
-        self.directory.mkdir(parents=True, exist_ok=True)
         self.scope = self.directory / f"trtllm-{hashlib.sha256(canonical(context).encode()).hexdigest()}"
-        self.scope.mkdir(exist_ok=True)
-        write_json(self.scope / f"device-{rank}.json", {"gpu_uuid": uuid, "serving_config": settings})
         self.steps = []
         self.anchor = self.sample = self.previous = self.snapshot = None
         self.reading = self.finish_reading = None
@@ -248,6 +245,15 @@ class Observer:
         self.record_failures = 0
         self.published = False
         self.publication_failures = 0
+        try:
+            self.directory.mkdir(parents=True, exist_ok=True)
+            self.scope.mkdir(exist_ok=True)
+            write_json(self.scope / f"device-{rank}.json", {"gpu_uuid": uuid, "serving_config": settings})
+        except OSError as error:
+            # Setup runs in the schedule hook, before complete() can contain
+            # optional observation I/O. Keep validation errors above fatal.
+            LOGGER.warning("TRT-LLM FPM observation setup failed: %s", error)
+            self.reason = "observation_io_error"
 
     def schedule(self, iteration, stamp):
         self.scheduled = (iteration, stamp)

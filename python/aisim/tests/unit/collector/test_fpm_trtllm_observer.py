@@ -294,6 +294,12 @@ def test_rank_gate_and_collector_contract(tmp_path, monkeypatch, bad_rank):
         "rank_artifacts": {"benchmark.json": hashlib.sha256(benchmark).hexdigest()},
     }
     assert (json.loads(benchmark)["run_id"], json.loads(benchmark)["grid_digest"]) == ("run", "grid")
+    for rank in (0, 1):
+        (device,) = pod.glob(f"trtllm-*/device-{rank}.json")
+        assert json.loads(device.read_text()) == {
+            "gpu_uuid": f"GPU-{rank}",
+            "serving_config": {**observer.SETTINGS, "max_batch_size": 4},
+        }
     if bad_rank is None:
         assert result["power"]["window_iterations"] == 11
         assert point.power_w == pytest.approx(POWER_W)
@@ -532,6 +538,50 @@ def test_missing_boundary_peer_times_out_and_keeps_latency(tmp_path, monkeypatch
     result = run(tmp_path, monkeypatch, order=order, advance=True)
     assert result["wall_time"] == pytest.approx(0.21)
     assert result["power"] == observer.unavailable("rank_boundary_timeout")
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize("order", ["leader_first", "peer_first"])
+@pytest.mark.parametrize("operation", ["write", "replace"])
+def test_device_record_io_failure_keeps_both_ranks_serving(tmp_path, monkeypatch, rank, order, operation, caplog):
+    plan, cell, cell_dir = _trtllm_fixture(tmp_path)
+    pod, failures, setups, executors = cell_dir / "raw" / "pod-0", [], [], []
+    fault = f"device-{rank}.json"
+    write_bytes = Path.write_bytes
+
+    def fail(path):
+        if Path(path).name == fault:
+            failures.append(path)
+            raise OSError(errno.ENOSPC, "injected device record failure")
+
+    def write(path, data):
+        if path.name == Path(fault).with_suffix(f".{os.getpid()}.tmp").name:
+            fail(path.with_name(fault))
+        return write_bytes(path, data)
+
+    def replace(source, target):
+        fail(target)
+        return os.replace(source, target)
+
+    if operation == "write":
+        monkeypatch.setattr(Path, "write_bytes", write)
+    else:
+        proxy = OsProxy()
+        proxy.replace = replace
+        monkeypatch.setattr(observer, "os", proxy)
+    result = run(pod, monkeypatch, order=order, setups=setups, executors=executors)
+    assert len(failures) == 1
+    assert "injected device record failure" in caplog.text
+    assert executors[rank]._aisim_trtllm_observer.reason == "observation_io_error"
+    assert setups == []
+    for executor in executors:
+        assert executor.hooks == ["schedule", "snapshot", "complete"] * 16 + ["shutdown"]
+        assert executor._aisim_trtllm_observer.reader is None
+    assert result["wall_time"] == pytest.approx(0.21)
+    assert result["power"]["status"] == "unavailable"
+    (point,) = collect(plan, cell, cell_dir).points
+    assert point.power_w is None
+    assert point.rank_wall_times[0][1] == pytest.approx(0.21)
 
 
 @pytest.mark.parametrize("order", ["leader_first", "peer_first"])
@@ -1096,6 +1146,7 @@ def test_off_target_decode_coordinate_is_recorded(tmp_path, monkeypatch):
         ({"attention_dp": True}, "TP2/DP1"),
         ({"settings": {"max_batch_size": 3}}, "max_batch_size"),
         ({"settings": {"max_batch_size": "4"}}, "max_batch_size"),
+        ({"settings": {"enable_block_reuse": True}}, "pinned serving setting enable_block_reuse"),
     ],
 )
 def test_serving_topology_and_batch_gates(tmp_path, monkeypatch, options, message):
