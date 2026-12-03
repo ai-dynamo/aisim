@@ -522,6 +522,11 @@ def test_naive_sizing_does_not_depend_on_kimi_or_qwen_vl_processor_files(transpo
     assert utils.get_model_config_from_model_path(MODEL)["architecture"] == QWEN_VL["architectures"][0]
     utils._load_model_config_from_model_path.cache_clear()
     assert sized > 0 and _estimate_model_weight_bytes(MODEL) == sized  # the processor never changes the size
+    # The same metadata as a local checkpoint, a path this cache does not change, gives the same size.
+    local = tmp_path / "checkpoint"
+    local.mkdir()
+    (local / "config.json").write_text(json.dumps(QWEN_VL))
+    assert _estimate_model_weight_bytes(str(local)) == sized
 
 
 @pytest.mark.parametrize(("quantization", "accepted"), [([], False), (None, True)], ids=["malformed", "absent"])
