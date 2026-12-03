@@ -265,8 +265,8 @@ def build_runtime_probe_plan(configuration: str, facts: dict[str, Any], bundle: 
     architecture = (config.get("architectures") or [None])[0]
     if not isinstance(architecture, str) or not architecture:
         raise ValueError("runtime probe model config requires an architecture")
-    from aisim.sdk.models.helpers import _infer_quant_modes_from_raw_config
-    from aisim.sdk.utils import _attach_inferred_quant_fields
+    from aisim_core.sdk.models.helpers import _infer_quant_modes_from_raw_config
+    from aisim_core.sdk.utils import _attach_inferred_quant_fields
 
     inferred = _infer_quant_modes_from_raw_config(_attach_inferred_quant_fields(config), architecture)
     for name in ("gemm_quant_mode", "moe_quant_mode"):

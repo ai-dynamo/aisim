@@ -38,7 +38,7 @@ def predict(config_path, output):
     try:
         api = runtime_module("aisim")
         compiler = runtime_module("aisim.compiler")
-        database = runtime_module("aisim.sdk.perf_database")
+        database = runtime_module("aisim_core.sdk.perf_database")
         dashboard = runtime_module("aisim.replay.dashboard")
         requirements = api.ReplayOutputRequirements(
             include_raw_report=True, capture_per_request=True, capture_telemetry=True
