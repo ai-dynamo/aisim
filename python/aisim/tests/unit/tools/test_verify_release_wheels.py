@@ -43,8 +43,7 @@ def test_release_verifier_rejects_stale_spica_archive_member(verifier, monkeypat
     required = {
         "aisim/generator/api.py",
         "aisim/logging_utils.py",
-        "aisim/sdk/_compat.py",
-        "aisim/sdk/engine.py",
+        "aisim_core/sdk/engine.py",
     }
     with zipfile.ZipFile(wheel, "w") as archive:
         for name in required:
@@ -148,7 +147,7 @@ def test_rust_crate_package_rejects_infra_roots(verifier, monkeypatch, root):
         verifier._verify_rust_crate_package()
 
 
-@pytest.mark.parametrize("package", ["aiconfigurator", "aiconfigurator_core"])
+@pytest.mark.parametrize("package", ["aiconfigurator", "aiconfigurator_core", "aisim/sdk"])
 def test_release_verifier_rejects_removed_import_packages(verifier, tmp_path, package):
     wheel = tmp_path / "aisim-1.2.0-py3-none-any.whl"
     with zipfile.ZipFile(wheel, "w") as archive:
