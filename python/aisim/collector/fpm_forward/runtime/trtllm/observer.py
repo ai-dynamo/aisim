@@ -27,8 +27,8 @@ CONTAINER_SHA256 = re.compile(r"[0-9a-f]{64}")
 # publishes without it.
 PEER_WAIT_S = 30.0
 PEER_POLL_S = 0.05
-# Limit final-record and publication I/O failures separately per rank,
-# including retries in later hooks.
+# Limit checkpoint, final-record and publication I/O failures separately,
+# including retries in later hooks for final records and publication.
 PUBLICATION_ATTEMPTS = 3
 LOGGER = logging.getLogger(__name__)
 # Both ranks meet at the anchor and closing completions so that rank 0 reads
@@ -300,7 +300,18 @@ class Observer:
                     self.prepare_energy()
                     # Persist latency before attempting a power window, even if shutdown never runs.
                     checkpoint = unavailable(self.reason or "window_below_minimum")
-                    self.write_artifact({"sample": asdict(step), "steps": []}, checkpoint, self.settings)
+                    for attempt in range(PUBLICATION_ATTEMPTS):
+                        try:
+                            self.write_artifact({"sample": asdict(step), "steps": []}, checkpoint, self.settings)
+                        except OSError as error:
+                            LOGGER.warning(
+                                "TRT-LLM FPM latency checkpoint failed (%s/%s): %s",
+                                attempt + 1,
+                                PUBLICATION_ATTEMPTS,
+                                error,
+                            )
+                        else:
+                            break
                     if self.reason:
                         self.finish(self.reason)
             return
