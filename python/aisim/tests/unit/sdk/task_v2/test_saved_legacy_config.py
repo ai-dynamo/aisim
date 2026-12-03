@@ -10,7 +10,6 @@ from pathlib import Path
 import pytest
 import yaml
 
-from aisim.legacy_cli.main import build_experiment_tasks
 from aisim.sdk import task_v2
 from aisim.sdk.task_v2 import Task
 
@@ -43,20 +42,6 @@ def test_saved_experiment_loads_without_changing_active_configuration(mode):
     exported = yaml.safe_load(restored.to_yaml())
     assert not removed.intersection(exported)
     assert Task.from_yaml(exported).to_dict() == restored.to_dict()
-
-
-@pytest.mark.parametrize("mode", ["agg", "disagg"])
-def test_saved_experiment_builds_through_legacy_cli(mode, tmp_path):
-    saved = _saved_config(mode)
-    path = tmp_path / "rerun.yaml"
-    path.write_text(yaml.safe_dump({"exps": ["rerun"], "rerun": saved}))
-
-    with pytest.warns(DeprecationWarning, match="Removed legacy AFD Task keys"):
-        tasks = build_experiment_tasks(yaml_path=str(path))
-
-    assert set(tasks) == {"rerun"}
-    assert tasks["rerun"].serving_mode == mode
-    assert tasks["rerun"].total_gpus == saved["total_gpus"]
 
 
 def test_removed_fields_warn_and_log_once_per_process(caplog):

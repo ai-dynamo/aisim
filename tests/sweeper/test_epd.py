@@ -712,11 +712,7 @@ report = apply_encoder_overlay(
     ReplaySpec(backend_deployment=deployment, workload=workload, goal={"target": "throughput_per_gpu"}),
 )
 assert pool.latency_ms > 0 and report.metrics["mean_ttft_ms"] == 60.0 + pool.latency_ms
-legacy = sorted(
-    name
-    for name in sys.modules
-    if name.split(".")[:2] == ["aisim", "legacy_cli"] or name in ("aisim.sdk.sweep", "aisim.sdk.task_v2")
-)
+legacy = sorted(name for name in sys.modules if name in ("aisim.sdk.sweep", "aisim.sdk.task_v2"))
 assert not legacy, legacy
 """
     result = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, timeout=120)

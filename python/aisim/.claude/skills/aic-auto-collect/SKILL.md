@@ -519,11 +519,14 @@ print(db.system_spec["gpu"])
 PY
 ```
 
-Run representative CLI queries for models expected to use this backend/system:
+Run representative queries for models expected to use this backend/system: an `aisim recommend` configuration for the model, and one naive deployment from the generator API:
 
 ```bash
-aiconfigurator cli default --model <model> --total-gpus <n> --system <system> --backend <backend>
-aiconfigurator cli generate --model-path <model> --total-gpus <n> --system <system> --backend <backend>
+aisim recommend --config <config.yaml>
+python3 - <<'PY'
+from aisim.generator.api import generate_naive_config
+generate_naive_config(model_path="<model>", total_gpus=<n>, system="<system>", backend="<backend>")
+PY
 ```
 
 If AIC raises `PerfDataNotAvailableError`, either collect the missing op or document that the model/backend mode is not supported. Do not claim support for a model path that still hits missing data.
