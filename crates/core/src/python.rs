@@ -10687,8 +10687,10 @@ mod tests {
     }
 
     /// `source`, a composed systems root, at `root` through symbolic links,
-    /// with `qsa_indexer` rows `(R, L_short, L_long, ms)` of the B300 TP1
-    /// FP8-KV QSA key added to its B300 SGLang 0.5.23 Qwen3.8 module table.
+    /// with its B300 SGLang 0.5.23 Qwen3.8 module table's `qsa_indexer` rows,
+    /// if any, replaced by rows `(R, L_short, L_long, ms)` of the B300 TP1
+    /// FP8-KV QSA key, recorded like the published ones (under the serving
+    /// CUDA graph, attention heads 0).
     fn systems_root_with_indexer_rows(
         source: &std::path::Path,
         root: &std::path::Path,
@@ -10717,14 +10719,22 @@ mod tests {
                 "read_table",
                 (from.join(crate::perf_database::qwen38::BASENAME),),
             )?;
-            let rows = table.call_method0("to_pylist")?;
+            let published = table.call_method0("to_pylist")?;
+            let rows = pyo3::types::PyList::empty(py);
             let mut template = None;
-            for row in rows.try_iter()? {
+            for row in published.try_iter()? {
                 let row = row?;
                 let is = |key: &str, value: &str| -> PyResult<bool> {
                     Ok(row.get_item(key)?.extract::<String>()? == value)
                 };
-                if is("component", "qsa")?
+                // One graph mode per component and no duplicate coordinates:
+                // drop the published indexer rows.
+                if is("component", "qsa_indexer")? {
+                    continue;
+                }
+                rows.append(&row)?;
+                if template.is_none()
+                    && is("component", "qsa")?
                     && is("phase", "generation")?
                     && is("role", "target")?
                     && is("kv_cache_dtype", "fp8")?
@@ -10732,15 +10742,16 @@ mod tests {
                     && row.get_item("tp_size")?.extract::<u32>()? == 1
                 {
                     template = Some(row);
-                    break;
                 }
             }
             let template = template.expect("the table holds B300 TP1 FP8-KV QSA decode rows");
             for &(rows_r, short, long, latency) in cells {
                 let row = template.call_method0("copy")?;
                 row.set_item("component", "qsa_indexer")?;
-                // Kernel alone, outside the serving graph.
-                row.set_item("used_cuda_graph", false)?;
+                row.set_item("used_cuda_graph", true)?;
+                for head in ["num_heads", "num_kv_heads", "head_dim"] {
+                    row.set_item(head, 0)?;
+                }
                 row.set_item(
                     "kernel_source",
                     if rows_r >= 37 { "ctas16" } else { "ctas256" },
