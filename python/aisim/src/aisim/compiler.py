@@ -1205,19 +1205,21 @@ def _worker_engine_args(
             # A rank hosting the vision tower prices encoder calls through the same estimator.
             encoder_parallel=vision.encoder_parallel if vision is not None else None,
         )
-        # A pin that yields (a saved `aisim init` source under named roots or an FPM mode) keeps the request roots,
-        # so a literal `default` stays visible and native construction resolves unset roots to the default data.
-        ensured = _ensure_dataset(canonical, None) if dataset_pinned else None
-        timing_config = omit_inactive_moe_controls(
-            ensured.config if ensured is not None else canonical.to_dict(resolve_systems_paths=not dataset_pinned)
-        )
+        timing_config = omit_inactive_moe_controls(canonical.to_dict(resolve_systems_paths=not dataset_pinned))
         if saved:
             # Restoration compares the saved identity exactly, including how
             # it spells unset context parallelism, MoE and model controls.
             timing_config.update(spell_as_saved(saved, timing_config))
         # The unified key may restate what this config already fixes. A value
-        # that says something else would be ignored, so it is an error.
+        # that says something else would be ignored, so it is an error. Compare
+        # the requested identity: dataset selection may resolve a version alias.
         check_entry_identity(engine.ais_perf_model, role, timing_config)
+        # A pin that yields (a saved `aisim init` source under named roots or an FPM mode) keeps the request roots,
+        # so a literal `default` stays visible and native construction resolves unset roots to the default data. A
+        # state snapshot restores its own inputs, so a snapshot's saved spelling never meets a selected dataset.
+        ensured = _ensure_dataset(canonical, None) if dataset_pinned else None
+        if ensured is not None:
+            timing_config = omit_inactive_moe_controls(ensured.config)
         if timing.fpm_parquet_path is not None:
             interpolation = timing_config["estimator_config"].setdefault("fpm_interpolation", {})
             if interpolation.get("fpm_parquet_path", timing.fpm_parquet_path) != timing.fpm_parquet_path:

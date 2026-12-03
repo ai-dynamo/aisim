@@ -545,3 +545,58 @@ def test_compiled_timing_carries_the_pinned_roots(replay_dataset, monkeypatch, m
         roots = getattr(deployment, field)["timing_model"]["config"]["systems_paths"]
         assert roots and all(Path(root).is_relative_to(materialized) for root in roots), (field, roots)
         assert all((Path(root) / "data/h200_sxm").is_dir() for root in roots)
+
+
+@pytest.mark.parametrize(
+    ("engine_version", "entry_version", "problem"),
+    [
+        ("current", "current", None),  # a matching alias, which dataset selection then resolves
+        ("1.0", "1.0", None),
+        ("1.0", "0.9", 'backend_version: entry has "0.9", the engine section gives "1.0"'),
+    ],
+    ids=["matching alias", "matching literal", "mismatched version"],
+)
+def test_a_pinned_compilation_checks_the_requested_identity(
+    replay_dataset, monkeypatch, engine_version, entry_version, problem
+):
+    """The ``ais_perf_model`` entry restates the requested identity, so it is compared before dataset selection
+    resolves a version alias; the compiled config still carries the selected version and roots."""
+    from aisim.compiler import prediction_to_replay_spec
+    from aisim.config.cli import CorePredictionConfig
+    from aisim_core.ais_perf_model import AisPerfModelError
+
+    published, systems, config = replay_dataset
+    monkeypatch.setenv("AISIM_DATA_LOCAL", str(published))
+    prediction = CorePredictionConfig.model_validate(
+        {
+            "engine": {
+                "model": config.model,
+                "hardware": "h200_sxm",
+                "backend": "vllm",
+                "backend_version": engine_version,
+                "context_length": 128,
+                "enable_shared_layer": False,
+                "ais_perf_model": {"estimation_mode": "op_level", "backend_version": entry_version},
+                "workers": {
+                    "aggregated": {
+                        "kv_cache": {"capacity": {"type": "fixed", "blocks": 16}},
+                        "scheduler": {"max_batched_tokens": 4},
+                    }
+                },
+            },
+            "traffic": {
+                "source": {"type": "synthetic", "input_tokens": 4, "output_tokens": 1},
+                "load": {"type": "concurrency", "concurrency": 1},
+                "stop": {"requests": 1},
+            },
+        }
+    )
+
+    if problem is not None:
+        with pytest.raises(AisPerfModelError, match=problem):
+            prediction_to_replay_spec(prediction)
+        return
+    timing = prediction_to_replay_spec(prediction).backend_deployment.agg_engine_args["timing_model"]["config"]
+    assert timing["backend_version"] == "1.0"
+    materialized = Path(os.environ["AISIM_DATA_CACHE"]) / "materialized"
+    assert timing["systems_paths"] and all(Path(root).is_relative_to(materialized) for root in timing["systems_paths"])
