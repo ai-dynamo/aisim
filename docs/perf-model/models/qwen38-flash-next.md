@@ -769,7 +769,11 @@ are resident.
   of the key.
 - At `nextn` 2 GB300 TP1 is measured at 2-12 and 36-72 requests and
   interpolated between them (its iteration total -5.3..-0.5 % against the
-  FPM at 13-31 requests); its draft graph and draft QSA terms below 36
+  FPM at 13-31 requests). The two ranges come from deployments that differ
+  in QSA indexer dtype, prefill delayer and schedule policy; their
+  profiler-free FPM wall - device time agrees within 10.2 us at the same
+  batch (2-12 requests), so the ranges describe the iteration rather than
+  the deployment. Its draft graph and draft QSA terms below 36
   requests are measured at 10-12 only, and its kernel parts at 2-12 requests
   are the FPM total split by the kernel shares traced at 11-12. The B200 TP1
   `nextn` 2 kernels are validated by nsys at 14-22 requests only, and its

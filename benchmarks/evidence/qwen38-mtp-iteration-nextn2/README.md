@@ -53,6 +53,16 @@ requests). The GB300 runs held a 300 s
 profiler-free phase before their first window; the B200 run did not, so its FPM reference is every step outside its
 windows.
 
+GPU time per job, from the scheduler's job record (GPU-h = wall time x GPUs held):
+
+| Job | System, point | GPUs held | GPU-h | Note |
+| --- | --- | --- | --- | --- |
+| 3142950 | `b200_sxm` TP1, 447673 | 2 (1 serving, the second for host memory) | 0.898 | CUPTI |
+| 3144237 | `b200_sxm` TP1, 447673 | 2 (as above) | 0.710 | nsys validation |
+| 2543667 | `gb300` TP1, 447621 and 447619 | 4 | 0.480 | failed (out of memory); no data used |
+| 2544362 | `gb300` TP1, 447621 | 4 | 1.513 | CUPTI |
+| 2545227 | `gb300` TP1, 447619 | 4 | 1.164 | CUPTI |
+
 ## Method
 
 Per traced decode iteration: span = the draft graph's first kernel start to the draft-extend graph's last kernel end
@@ -137,6 +147,23 @@ The nsys trace closes against the FPM at all 6 of its batches with 10 or more it
 15.7-30.0 us below the CUPTI idle at the same batches, which is the part of the CUPTI trace that fails the closure and
 that the row replaces with the FPM-implied idle.
 
+The whole decode step, before and after the `nextn` 2 terms: every profiler-free pure-decode FPM record, priced
+through the step scorer's op-level query with its per-request lengths, against its measured iteration wall time. The
+before build is the same model without these terms. The table gives the signed median error and the MAPE. The first
+two rows are held out: 447619 built the 2-12-request GB300 range, and 13-31 requests are interpolated:
+
+| Records | Role | Records scored | Before | After |
+| --- | --- | --- | --- | --- |
+| `gb300` 447621, 2-12 requests | held out | 6,908 | -14.0 % / 14.1 % | -3.2 % / 3.6 % |
+| `gb300` 447621, 13-31 requests | held out (interpolated) | 7,516 | -21.2 % / 21.1 % | -9.7 % / 9.6 % |
+| `gb300` 447619, 1-12 requests | in sample | 22,968 | -12.4 % / 12.7 % | -1.8 % / 2.5 % |
+| `b200_sxm` 447673, 1-25 requests | in sample | 26,864 | -13.2 % / 15.5 % | -2.7 % / 5.7 % |
+
+At 13-31 requests the iteration terms close within -5.3..-0.5 % (the table above). The step's remaining residual
+there lies in the forward past the QSA indexer's CTA switch, which `nextn` 2 reaches from 13 requests (39 query
+rows). There is no held-out B200 `nextn` 2 step capture; the B200 check held out is end to end only: point 447672's
+TPOT prediction over silicon moves from 0.851 to 0.939.
+
 ## Limits
 
 - The nsys capture covers 14-22 requests only. At 1-13 requests the B200 row rests on the CUPTI per-request parts; its
@@ -145,5 +172,8 @@ that the row replaces with the FPM-implied idle.
   not per-kind measurements at each batch; only their sum is checked against the FPM.
 - The GB300 draft graph and draft QSA terms at 2-12 requests are measured at 10-12 and held below; between 12 and 36
   requests every GB300 term is interpolated, not measured.
+- The weakest values are the verify graph terms: B200 TP1 at 1-13 requests rests on the `nextn` 3 cell and the
+  interpolation to 14 requests, and GB300 TP1 reads its `nextn` 3 cell (267.1 us), likely too low (Method:
+  CUPTI gives 342.4-408.5 us at `nextn` 2 against 192.0 us at `nextn` 3).
 - The raw traces and per-iteration extracts are kept with the campaign evidence outside the repository
-  (`sources.sha256`). GPU time is not recorded here.
+  (`sources.sha256`).
