@@ -1135,7 +1135,7 @@ pub(crate) fn dsa_generation_sol(
     b: i64,
     s: i64,
     num_heads: i64,
-    topk_divisor: i64,
+    dcp_size: i64,
     skip_indexer: bool,
     reuse_policy: DsaReuseSolPolicy,
     flops: DsaSolFlops,
@@ -1148,10 +1148,13 @@ pub(crate) fn dsa_generation_sol(
             DsaReuseSolPolicy::Vllm | DsaReuseSolPolicy::Sglang
         );
     let (b, s, num_heads) = (b as i128, s as i128, num_heads as i128);
-    // Decode CP: the global top-k is filtered to this rank's owned slots
-    // (vLLM `triton_filter_and_convert_dcp_index` + compact), so the sparse
-    // attention reads ~`topk / dcp` tokens; the indexer still scores `s`.
-    let topk_divisor = topk_divisor.max(1) as i128;
+    // Decode CP (vLLM `mla_attention.py`, `dcp_q_replicate=False`):
+    // projections, absorbed BMMs, and gate stay on rank-local `num_heads`,
+    // the indexer scores this rank's `s` (already `ceil(s_full / dcp)`), and
+    // only the sparse MLA core runs on the DCP group's `num_heads * dcp_size`
+    // gathered query heads over this rank's `ceil(topk / dcp_size)` owned
+    // slots (after `triton_filter_and_convert_dcp_index` + compact).
+    let dcp_size = dcp_size.max(1) as i128;
     let (hidden, q_lora, kv_lora) = (
         dims.hidden_size as i128,
         dims.q_lora_rank as i128,
@@ -1176,7 +1179,7 @@ pub(crate) fn dsa_generation_sol(
     let indexer_heads = if skip_indexer { 0 } else { inh };
     let indexer_dim = if skip_indexer { 0 } else { ihd };
     let proj_out = q_lora + kv_lora + qk_rope + indexer_dim;
-    let effective_kv = s.min((topk + topk_divisor - 1) / topk_divisor);
+    let effective_kv = s.min((topk + dcp_size - 1) / dcp_size);
     let gate_width = if dims.output_gate {
         num_heads * v_dim
     } else {
@@ -1193,7 +1196,8 @@ pub(crate) fn dsa_generation_sol(
         + 2 * tokens * hidden * gate_width;
 
     let indexer_logits_ops = 2 * tokens * indexer_heads * ihd * s;
-    let sparse_attn_ops = 2 * tokens * num_heads * (attn_head_dim + kv_lora) * effective_kv;
+    let attn_heads = num_heads * dcp_size;
+    let sparse_attn_ops = 2 * tokens * attn_heads * (attn_head_dim + kv_lora) * effective_kv;
 
     // K3.1 reads absorbed K/V projection weights once per invocation.
     // Legacy architecture ledgers retain their calibrated traffic model.
@@ -1242,7 +1246,7 @@ pub(crate) fn dsa_generation_sol_ms(
     b: i64,
     s: i64,
     num_heads: i64,
-    topk_divisor: i64,
+    dcp_size: i64,
     skip_indexer: bool,
     reuse_policy: DsaReuseSolPolicy,
     flops: DsaSolFlops,
@@ -1255,7 +1259,7 @@ pub(crate) fn dsa_generation_sol_ms(
         b,
         s,
         num_heads,
-        topk_divisor,
+        dcp_size,
         skip_indexer,
         reuse_policy,
         flops,
@@ -1941,6 +1945,87 @@ mod tests {
         );
         approx_rel(legacy_generation.math_ms, 0.190980096);
         approx_rel(legacy_generation.mem_ms, 0.087982212);
+    }
+
+    /// Decode CP on monolithic DSA keeps projections/absorbed BMMs on
+    /// rank-local `num_heads` while only the sparse MLA core scales to
+    /// `num_heads * dcp_size` heads over `min(s_local, ceil(topk / dcp_size))`
+    /// owned KV slots.
+    #[test]
+    fn dcp_generation_roofline_keeps_projections_rank_local() {
+        let mut spec = b200_sxm_spec();
+        spec.gpu.mem_bw = 1e12;
+        let flops = DsaSolFlops {
+            gemm: 1e12,
+            indexer_fp8: 1e12,
+            attn: 1e12,
+        };
+        let dims = dsa_dims("GlmMoeDsaForCausalLM");
+        // s_full = 16384 at dcp=8 -> s_local = 2048, effective_kv = 256.
+        // Projection weights stay 32,899,072 * 2 = 65,798,144 B (rank-local h=8),
+        // KV drops from 2048*576 to 256*576 = 147,456 B, and sparse-attn FLOPs
+        // stay constant (64*256 == 8*2048).
+        let dcp8 = dsa_generation_sol(
+            &spec,
+            dims,
+            KvCacheQuantMode::Fp8,
+            GemmQuantMode::Bfloat16,
+            1,
+            2048,
+            8,
+            8,
+            true,
+            DsaReuseSolPolicy::Vllm,
+            flops,
+        );
+        let dcp1 = dsa_generation_sol(
+            &spec,
+            dims,
+            KvCacheQuantMode::Fp8,
+            GemmQuantMode::Bfloat16,
+            1,
+            16384,
+            8,
+            1,
+            true,
+            DsaReuseSolPolicy::Vllm,
+            flops,
+        );
+        approx_rel(dcp8.math_ms, dcp1.math_ms);
+        approx_rel(dcp8.mem_ms, (65_798_144.0 + 256.0 * 576.0) / 1e12 * 1000.0);
+        assert!(dcp8.mem_ms < dcp1.mem_ms);
+
+        // Short context (s_local=128 < ceil(2048/8)=256): sparse-attn FLOPs
+        // reflect gathered 64 heads while projection weights stay rank-local.
+        let short_dcp8 = dsa_generation_sol(
+            &spec,
+            dims,
+            KvCacheQuantMode::Fp8,
+            GemmQuantMode::Bfloat16,
+            1,
+            128,
+            8,
+            8,
+            true,
+            DsaReuseSolPolicy::Vllm,
+            flops,
+        );
+        let short_dcp1 = dsa_generation_sol(
+            &spec,
+            dims,
+            KvCacheQuantMode::Fp8,
+            GemmQuantMode::Bfloat16,
+            1,
+            128,
+            8,
+            1,
+            true,
+            DsaReuseSolPolicy::Vllm,
+            flops,
+        );
+        approx_rel(short_dcp8.mem_ms, short_dcp1.mem_ms);
+        let delta_sparse = 2.0 * 1.0 * (64.0 - 8.0) * 1088.0 * 128.0 / 1e12 * 1000.0;
+        approx_rel(short_dcp8.math_ms - short_dcp1.math_ms, delta_sparse);
     }
 
     /// A synthetic 2 ms measured reuse anchor beyond top-k must stay 2 ms

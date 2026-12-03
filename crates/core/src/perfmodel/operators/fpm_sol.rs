@@ -483,9 +483,10 @@ fn dsa_generation_module_sol(
     let spec = &db.system_spec;
     let dims = dsa_dims_for_backend(&op.architecture, op.context_table_backend());
     let flops = dsa_generation_sol_flops(spec, op.gemm_quant_mode)?;
-    // Decode CP geometry mirrors `DsaModuleOp::query_generation`: gathered
-    // heads over this rank's KV stripe, sparse attention over the rank's
-    // `ceil(topk / dcp)` owned slots.
+    // Decode CP geometry mirrors `DsaModuleOp::query_generation`: rank-local
+    // projections (`op.num_heads`), indexer over `s_local = ceil(s / dcp)`,
+    // and sparse MLA core on `op.num_heads * dcp` gathered heads over this
+    // rank's `ceil(topk / dcp)` owned slots.
     let dcp = op.dcp_size.max(1) as f64;
     let s_local = if dcp > 1.0 { ceil_div(s, dcp) } else { s };
     // vLLM and SGLang use reuse-aware decode SOL; other serving backends retain
@@ -509,7 +510,7 @@ fn dsa_generation_module_sol(
             op.gemm_quant_mode,
             b.round().max(1.0) as i64,
             s_local.round().max(1.0) as i64,
-            (op.num_heads as f64 * dcp) as i64,
+            op.num_heads as i64,
             dcp as i64,
             skip_indexer,
             db.dsa.reuse_sol_policy,
@@ -1245,24 +1246,32 @@ mod tests {
         assert!(a < c, "the window must shrink with the stripe: {a} vs {c}");
     }
 
-    /// DSA decode under DCP: the sparse attention reads ~`topk / dcp` owned
-    /// slots, so the striped leaf must undercut the gathered-heads op that keeps
-    /// the whole top-k (the previous upper bound).
+    /// DSA decode under DCP: projections stay on rank-local `num_heads`, the
+    /// indexer scores `s / dcp`, and sparse attention reads `topk / dcp` owned
+    /// slots, so the striped leaf must undercut both the unstriped rank and the
+    /// gathered-heads bound.
     #[test]
     fn dsa_generation_fpm_sol_stripes_the_top_k() {
         let d = db();
-        let mut striped = glm_dsa_op("generation_attention");
-        striped.dcp_size = 4;
+        let mut plain = glm_dsa_op("generation_attention");
+        plain.num_heads = 8;
+        let mut striped = plain.clone();
+        striped.dcp_size = 8;
         let mut gathered = glm_dsa_op("generation_attention");
-        gathered.num_heads = 256;
+        gathered.num_heads = 64;
         let a =
             op_sol_latency_ms(&Op::DsaGeneration(striped), &d, 8.0, 8.0, 100000.0, 0.0).unwrap();
         let b =
-            op_sol_latency_ms(&Op::DsaGeneration(gathered), &d, 8.0, 8.0, 25000.0, 0.0).unwrap();
+            op_sol_latency_ms(&Op::DsaGeneration(gathered), &d, 8.0, 8.0, 12500.0, 0.0).unwrap();
+        let c = op_sol_latency_ms(&Op::DsaGeneration(plain), &d, 8.0, 8.0, 100000.0, 0.0).unwrap();
         assert!(a.is_finite() && a > 0.0, "{a}");
         assert!(
             a < b,
-            "striped top-k must undercut the whole-top-k bound: {a} vs {b}"
+            "striped DCP must undercut the gathered-heads bound: {a} vs {b}"
+        );
+        assert!(
+            a < c,
+            "striped DCP must undercut unstriped rank-local decode: {a} vs {c}"
         );
     }
 
