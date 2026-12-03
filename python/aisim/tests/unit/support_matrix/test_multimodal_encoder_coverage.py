@@ -19,7 +19,7 @@ from tools.support_matrix.support_matrix import (
     _image_workload_csv_values,
 )
 
-from aisim.sdk import common
+from aisim_core.sdk import common
 
 pytestmark = pytest.mark.unit
 
