@@ -84,11 +84,13 @@ moment, and that a sequence, spawn or join edge dispatched earlier, is not a
 pending timer. The harness retains any such turn while a recorded predecessor is
 incomplete, and it holds no timer for it, so the shift moves the remaining
 timers instead. These still count as pending: a request whose own timer has not
-fired, a request with only a replay barrier (the barrier dispatches it), a
-request that the same request also releases through a sequence, spawn or join
-edge, and a request that another request's barrier releases at the same instant.
-Requests queued
-for placement and requests between prefill and decode still count as outstanding.
+fired, a request that the same request also releases through a sequence or
+spawn edge (the harness dispatches it once the barrier is satisfied, so it goes
+on the wire at that moment; a join turn is dispatched first and stays
+retained), a request with only a replay barrier (the barrier stands for the
+spawn from the request it followed), and a request that another request's
+barrier releases at the same instant. Requests queued for placement and
+requests between prefill and decode still count as outstanding.
 Pending timers include a blocked request's own delay once its predecessor
 completes, such as a joining turn's delay while its children are pending or a
 turn's think time while its replay barrier is pending. The timer shift moves
