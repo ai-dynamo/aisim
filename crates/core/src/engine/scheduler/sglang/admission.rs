@@ -328,7 +328,7 @@ mod tests {
 
     #[test]
     fn queue_condition_waits_for_the_queue_or_the_time_cap() {
-        // c56 recipe: ratio 0.2, 300 ms cap, prefill-max-requests 4, 35 slots.
+        // A measured deployment's settings: ratio 0.2, 300 ms cap, prefill-max-requests 4, 35 slots.
         let mut delayer = delayer(30, Some(0.2), Some(300.0), Some(4), 35);
         delayer.skip_first = false;
         // 20 running: queue_min = min(floor(4.0), 4) = 4; 2 waiting < 4.
