@@ -60,6 +60,7 @@ engine:
 | `workers.<role>.scheduler.prefill_decode_interval` | `0` | predict only | SGLang only. See [SGLang prefill/decode interval](#sglang-prefilldecode-interval). |
 | `workers.<role>.scheduler.scheduler_select_time_ms` | `0` | predict only | A positive cost requires the built-in engine, `backend: sglang`, `host_loop: false`, and no AFD on the worker. See [SGLang batch-selection cost](#sglang-batch-selection-cost). |
 | `workers.decode.scheduler.load_balance_method` | `round_robin` | predict only | SGLang PD decode only (`--load-balance-method`). `total_tokens` places a request on the attention-DP rank with the smallest scheduler token budget; `round_robin` takes ranks in turn. |
+| `workers.<role>.scheduler.session_affinity` | `false` | predict only | Boolean; `--stack engine`. Every request of a session goes to the worker and attention-DP rank that served the session's first request. In disaggregated mode set the same value on `prefill` and `decode`. See [Session affinity](#session-affinity). |
 | `workers.<role>.scheduler.async_scheduling` | On except with ngram drafts or MTP + G2 without a recurrent state cache | predict only | vLLM only. Boolean. Both exceptions require synchronous scheduling. See [vLLM async scheduling](#vllm-async-scheduling). |
 | `workers.aggregated.scheduler.launch` | Unset | predict only | vLLM only, with async scheduling, on one-GPU workers (`tensor`, `pipeline`, `attention_data` and `prefill_context` of 1) and `--stack engine`. `{decode_ms, piecewise_ms, eager_ms, max_cudagraph_capture_size, eager_queue_fraction}`: CPU launch costs measured on the deployment. Outputs leave once the next pass is launched, and an arrival joins the first pass decided after it. With an `offloading_v0_32` or `simple_cpu_v0_32` CPU tier, a finished load waits for vLLM Model Runner V2 to check the connector; V1 CPU-tier timing is not covered. See [CPU-tier loads](#vllm-cpu-tier-loads) and [vLLM pass launch](#vllm-pass-launch). |
 | `workers.{aggregated,prefill}.host_loop` | `false` | fixed | SGLang only; `aggregated` in aggregated mode, `prefill` in disaggregated mode. Each pass is one overlap-scheduler iteration. Implied by `frontend` and `host_profile`. See [SGLang host loop, frontend and vision](#sglang-host-loop-frontend-and-vision). |
@@ -195,6 +196,28 @@ its compute start. Fixed and polynomial timing, and the exceptions under
 [engine replay timing](../../perf-model/configuration.md#engine-replay-timing),
 keep pricing each rank's own prefill and decode, so the pass ends with the
 slowest rank's own time.
+
+<a id="session-affinity"></a>
+
+Each attention-DP rank of each worker has its own prefix cache, so a
+conversation reuses its history only on the rank that already holds it. With
+`scheduler.session_affinity: true`, the first request of a session is placed by
+the rules below and every later request of that session returns to the same
+worker and rank. Disaggregated replay keeps one pin per session in the prefill
+pool and another in the decode pool; one setting controls both, so the
+`prefill` and `decode` roles must carry the same value. Pins last for the whole
+run: there is no TTL, and a pinned session stays on its rank when that rank is
+busier than the others. Requests without a session id are placed as before,
+and plain `synthetic` traffic, where every request is its own session, ignores
+the field.
+
+Turn it on for multi-turn traffic served by more than one cache, such as a
+[Weka trace](../workloads.md) on several workers or ranks, where each agent
+conversation resends its history on every turn. Affinity only chooses among
+ranks that already exist. It does not look at what each cache holds, and it
+adds no cache capacity: sessions pinned to one rank can still evict each other
+when their prompts exceed that rank's G1, which a
+[host tier](kv-cache.md#agentic-g2) relieves.
 
 On the `engine` stack, requests are placed round-robin across workers and then
 across the ranks of each worker by default. With
