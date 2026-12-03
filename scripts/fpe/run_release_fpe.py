@@ -104,7 +104,12 @@ def prepare_harness(source: Path, destination: Path) -> Path:
     for name in ("fpe_support_matrix.py", "generate_fpe_support_matrix.py"):
         shutil.copyfile(ROOT / PROBES / name, package / name)
     # Model inventory and task/topology enumeration belong to the release.
-    shutil.copyfile(project_directory(source) / "tools/support_matrix/support_matrix.py", package / "support_matrix.py")
+    release = project_directory(source) / "tools/support_matrix"
+    shutil.copyfile(release / "support_matrix.py", package / "support_matrix.py")
+    # The inventory imports its MoE communication resolver from the same directory in a
+    # release without the AIC SDK; an older release imports it from the installed wheel.
+    if (release / "moe_comm_resolver.py").is_file():
+        shutil.copyfile(release / "moe_comm_resolver.py", package / "moe_comm_resolver.py")
     return destination
 
 

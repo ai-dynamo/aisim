@@ -22,8 +22,8 @@ parameters, and the draft checkpoint config — never a display name — so two
 same-named community drafts with different configs are mechanically distinct.
 
 Accepted-token progress deliberately stays OUT of this layer: aic-core owns
-iteration cost only; the upper prediction layer applies acceptance
-assumptions (see ``aisim.sdk.speculative``).
+iteration cost only; the caller supplies its acceptance assumption (for
+example as ``decode_tokens_per_iteration`` of ``run_agg``).
 """
 
 from __future__ import annotations

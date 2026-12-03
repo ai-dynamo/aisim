@@ -293,8 +293,20 @@ def test_harness_uses_release_inventory_and_current_probe_code(tmp_path, layout)
         ROOT / RELEASE.PROBES / "fpe_support_matrix.py"
     ).read_bytes()
     assert not (copied / "src").exists()
+    # A release that still ships the AIC SDK has no resolver beside its inventory.
+    assert not (copied / "moe_comm_resolver.py").exists()
     with pytest.raises(ValueError, match="already exist"):
         RELEASE.prepare_harness(source, destination)
+
+
+def test_harness_copies_the_moe_resolver_of_a_release_without_the_aic_sdk(tmp_path):
+    release = tmp_path / "release/python/aisim/tools/support_matrix"
+    release.mkdir(parents=True)
+    (release / "support_matrix.py").write_text("release inventory\n")
+    (release / "moe_comm_resolver.py").write_text("release resolver\n")
+    copied = RELEASE.prepare_harness(tmp_path / "release", tmp_path / "harness") / "tools/support_matrix"
+    assert (copied / "support_matrix.py").read_text() == "release inventory\n"
+    assert (copied / "moe_comm_resolver.py").read_text() == "release resolver\n"
 
 
 @pytest.mark.parametrize("branch", ["feature/test", "release/../main", "release/", "release/a/b"])
