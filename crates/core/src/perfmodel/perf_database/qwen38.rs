@@ -17,7 +17,7 @@
 //! | `kv_cache_dtype`, `indexer_dtype` | QSA precisions (`none` for PLE) |
 //! | `ple_table_dtype` | PLE table dtype (`none` for QSA) |
 //! | `batch_size`, `prefix`, `x` | QSA: requests, cached prefix per request (context; 0 for decode; `x - seq_len` for verify), new tokens per request (context) or absolute KV length (decode, verify). QSA indexer: query rows `R`, the absolute KV length `L_short` of all rows but one request's 4, and the absolute KV length `L_long` of those 4 rows (`L_short <= L_long`). PLE: `batch_size * x` tokens |
-//! | `seq_len` | query tokens per request: `x` for context, 1 for generation, the draft width (`q_len`) for verify; a table written before the column holds none and reads `x` (context) and 1 (generation). Not read |
+//! | `seq_len` | query tokens per request: `x` for context, 1 for generation (4 for `qsa_indexer`: its query rows per request), the draft width (`q_len`) for verify; a table written before the column holds none and reads `x` (context) and 1 (generation). Not read |
 //! | `kernel_source` | the timed kernel source; QSA indexer rows name the score kernel's CTAs per query row (`ctas16`, `ctas256`) |
 //! | `used_cuda_graph` | whether the timed call ran under the serving CUDA graph |
 //! | `measurement_scope` | always `local_compute` (the TP all-reduce is excluded) |
@@ -44,7 +44,10 @@
 //! `qsa_indexer` rows time that score kernel alone on synthetic keys, keyed
 //! like the target `qsa` decode rows but without the attention heads
 //! (`num_heads`, `num_kv_heads`, `head_dim`), which the kernel does not read
-//! and the rows record as 0. A file or key without them prices as before.
+//! and the rows record as 0. A file or key without them gets no indexer
+//! term. The target decode rows are still read only from the query's side
+//! of the CTA switch, which moves decode prices near the switch (33-47 query
+//! rows) on every system.
 //! They price how much one request with a longer context than the rest of
 //! the batch adds to the indexer (`Qwen38QsaOp`), read piecewise linearly
 //! in `R` and over the triangular `(L_short, L_long)` grid
