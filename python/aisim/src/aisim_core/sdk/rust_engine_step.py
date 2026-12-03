@@ -1179,10 +1179,9 @@ def _resolve_forward_pass_systems_paths(
         if env_root is not None and perf_database.explicit_systems_paths() is None:
             entries = (env_root,)
         else:
-            roots = perf_database.explicit_systems_paths()
-            if roots is None and not resolve_default:
+            if not resolve_default and perf_database.explicit_systems_paths() is None:
                 return []  # dataset selection owns the default; schema validation must not fetch it
-            entries = tuple(perf_database.get_systems_paths() if roots is None else roots)
+            entries = tuple(perf_database.get_systems_paths())
     if env_root is not None and _is_default_systems_roots(entries):
         # The default root alone is a caller's expansion of unset roots; preserve the environment's choice. A literal
         # ``default`` is an explicit request for the default data (the sweeper keeps the token), so it never equals

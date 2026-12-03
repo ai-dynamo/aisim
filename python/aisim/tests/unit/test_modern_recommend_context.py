@@ -172,13 +172,22 @@ def test_role_context_limits_work_without_shared_model_context(monkeypatch):
 @pytest.mark.parametrize("environment_root", [False, True])
 @pytest.mark.parametrize("roots", [None, ["default"]])
 @pytest.mark.parametrize("pinned", [False, True])
-def test_compiled_timing_keeps_request_roots_only_when_a_dataset_is_pinned(
-    monkeypatch, tmp_path, roots, pinned, environment_root
-):
+def test_compiled_timing_carries_the_pinned_dataset_roots(monkeypatch, tmp_path, roots, pinned, environment_root):
     import aisim_core.data.ensure as ensure
     from aisim_core.sdk import perf_database
 
-    monkeypatch.setattr(ensure, "pin_from_environment", lambda: object() if pinned else None)
+    pinned_root = tmp_path / "pinned"
+    pinned_root.mkdir()
+    selected = []
+
+    def ensure_data(config, pin):
+        selected.append(config["systems_paths"])
+        return ensure.EnsuredData(config={**config, "systems_paths": [str(pinned_root)]})
+
+    # The source saved by `aisim init`: it selects data only for runs that name no roots.
+    pin = ensure.DataPin(local_root=tmp_path, saved_source=True)
+    monkeypatch.setattr(ensure, "pin_from_environment", lambda: pin if pinned else None)
+    monkeypatch.setattr(ensure, "ensure_data", ensure_data)
     monkeypatch.setattr(perf_database, "explicit_systems_paths", lambda: None)  # no set_systems_paths override
     if environment_root:
         monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
@@ -195,9 +204,14 @@ def test_compiled_timing_keeps_request_roots_only_when_a_dataset_is_pinned(
     payload = _worker_engine_args(engine, engine.workers.aggregated, "agg", transfer_bytes_per_token=None)
     compiled = payload["timing_model"]["config"]["systems_paths"]
 
-    if pinned:
-        # A pinned dataset is resolved at construction, so compilation keeps the request roots as literal values.
-        assert compiled == (["default"] if roots else [str(tmp_path)] if environment_root else [])
+    if pinned and not roots and not environment_root:
+        # Selection runs on the unexpanded request roots; native replay then reads the pinned roots it compiled.
+        assert selected == [[]]
+        assert compiled == [str(pinned_root)]
+    elif pinned:
+        # The saved source yields to named roots, which stay as requested so a literal `default` stays visible.
+        assert selected == []
+        assert compiled == (["default"] if roots else [str(tmp_path)])
     else:
         # Without a pin the roots are expanded to directories as before; consumers such as Dynamo replay read them.
         assert compiled and all(os.path.isabs(path) and os.path.isdir(path) for path in compiled)

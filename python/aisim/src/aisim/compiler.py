@@ -1149,6 +1149,7 @@ def _worker_engine_args(
     if worker.timing.type == "default" and engine.workers.encoder is None:
         from aisim_core.data.ensure import pin_from_environment
         from aisim_core.sdk import ForwardPassPerfModelConfig
+        from aisim_core.sdk.rust_engine_step import _ensure_dataset
 
         from .sweeper.forward_pass_estimator import request_systems_paths, resolve_systems_paths
         from .sweeper.state_snapshot import saved_snapshot_config, snapshot_pinned_controls, spell_as_saved
@@ -1161,9 +1162,10 @@ def _worker_engine_args(
         # packed data from the snapshot wherever the configuration places it.
         saved = saved_snapshot_config(estimator_config)
         snapshot = snapshot_pinned_controls(saved)
-        # With a dataset pinned (AISIM_DATASET, AISIM_DATA_LOCAL or `aisim init`), keep the request roots so
-        # construction resolves them against that dataset; expanding them here would freeze the packaged default.
-        # Without a pin both resolve to the same roots, so keep the expanded form existing consumers read.
+        # With a dataset pinned (AISIM_DATASET, AISIM_DATA_LOCAL or `aisim init`), select it from the request roots
+        # here, as construction would: expanding them first would freeze the packaged default, and native replay of a
+        # role that skips capacity materialization (an explicit state cache) builds from the compiled roots. Without
+        # a pin both resolve to the same roots, so keep the expanded form existing consumers read.
         dataset_pinned = pin_from_environment() is not None
         roots_for = request_systems_paths if dataset_pinned else resolve_systems_paths
         canonical = ForwardPassPerfModelConfig(
@@ -1203,7 +1205,12 @@ def _worker_engine_args(
             # A rank hosting the vision tower prices encoder calls through the same estimator.
             encoder_parallel=vision.encoder_parallel if vision is not None else None,
         )
-        timing_config = omit_inactive_moe_controls(canonical.to_dict(resolve_systems_paths=not dataset_pinned))
+        # A pin that yields (a saved `aisim init` source under named roots or an FPM mode) keeps the request roots,
+        # so a literal `default` stays visible and native construction resolves unset roots to the default data.
+        ensured = _ensure_dataset(canonical, None) if dataset_pinned else None
+        timing_config = omit_inactive_moe_controls(
+            ensured.config if ensured is not None else canonical.to_dict(resolve_systems_paths=not dataset_pinned)
+        )
         if saved:
             # Restoration compares the saved identity exactly, including how
             # it spells unset context parallelism, MoE and model controls.

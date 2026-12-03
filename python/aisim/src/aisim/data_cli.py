@@ -259,7 +259,7 @@ def prefetch_model_configs(
     ``failed``, both with a reason; neither stops the others. ``--offline`` and ``--dry-run`` open no connection.
     """
     from aisim_core.sdk.common import DefaultHFModels
-    from aisim_core.sdk.utils import model_files_to_cache
+    from aisim_core.sdk.utils import check_model_file, model_files_to_cache
 
     cache = _model_config_cache(args)
     offline = bool(args.offline) or hf_model_files.offline_requested() or dry_run
@@ -273,6 +273,7 @@ def prefetch_model_configs(
             revision=revision,
             bundled=DefaultHFModels,
             extra_files=model_files_to_cache,
+            check_file=check_model_file,
             transport=transport,
             cache=cache,
             offline=offline,

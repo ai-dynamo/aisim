@@ -494,3 +494,54 @@ def test_init_source_reaches_native_prediction(native_dataset, monkeypatch, over
     assert selected.is_relative_to(Path(os.environ["AISIM_DATA_CACHE"]) / "materialized")
     assert (selected / "data/h200_sxm/gemm/vllm/1.0/gemm_perf.parquet").is_file()
     assert model.predict_prefill_latency(1, 4) >= 7.0  # the published 7 ms attention measurement is consumed
+
+
+@pytest.mark.parametrize("mode", ["aggregated", "disaggregated"])
+def test_compiled_timing_carries_the_pinned_roots(replay_dataset, monkeypatch, mode):
+    """Native replay of a role that skips capacity materialization (an explicit state cache) builds from the
+    compiled timing roots, so compilation must select the pinned dataset itself."""
+    from aisim.compiler import prediction_to_replay_spec
+    from aisim.config.cli import CorePredictionConfig
+
+    published, systems, config = replay_dataset
+    monkeypatch.setenv("AISIM_DATA_LOCAL", str(published))
+
+    def no_default(*args, **kwargs):
+        pytest.fail("the pinned dataset must be selected before composing the release default dataset")
+
+    monkeypatch.setattr(default_systems, "_compose", no_default)
+    shutil.rmtree(systems / "data")  # the compiled roots must name the published data
+    roles = ("aggregated",) if mode == "aggregated" else ("prefill", "decode")
+    prediction = CorePredictionConfig.model_validate(
+        {
+            "engine": {
+                "model": config.model,
+                "hardware": "h200_sxm",
+                "backend": "vllm",
+                "backend_version": "1.0",
+                "context_length": 128,
+                "enable_shared_layer": False,
+                "mode": mode,
+                "workers": {
+                    role: {
+                        "kv_cache": {"capacity": {"type": "fixed", "blocks": 16}},
+                        "scheduler": {"max_batched_tokens": 4},
+                    }
+                    for role in roles
+                },
+            },
+            "traffic": {
+                "source": {"type": "synthetic", "input_tokens": 4, "output_tokens": 1},
+                "load": {"type": "concurrency", "concurrency": 1},
+                "stop": {"requests": 1},
+            },
+        }
+    )
+
+    deployment = prediction_to_replay_spec(prediction).backend_deployment
+    fields = ("agg_engine_args",) if mode == "aggregated" else ("prefill_engine_args", "decode_engine_args")
+    materialized = Path(os.environ["AISIM_DATA_CACHE"]) / "materialized"
+    for field in fields:
+        roots = getattr(deployment, field)["timing_model"]["config"]["systems_paths"]
+        assert roots and all(Path(root).is_relative_to(materialized) for root in roots), (field, roots)
+        assert all((Path(root) / "data/h200_sxm").is_dir() for root in roots)

@@ -588,6 +588,54 @@ def test_prefetch_preserves_supported_processor_absence(cache, raw):
     assert entry.status == "fetched" and entry.files["hf_quant_config.json"] == "absent"
 
 
+def test_prefetch_reports_an_unconfirmed_404_on_metadata_as_failed(cache):
+    # A 404 without the Hub's EntryNotFound answer (an intermediary) after config.json was found is not absence.
+    fake = FakeTransport(errors={(MODEL, "hf_quant_config.json"): hf.HuggingFaceHTTPError("HTTP 404", 404)})
+    entry = hf.prefetch_model(MODEL, transport=fake, cache=cache)
+    assert entry.status == "failed" and "hf_quant_config.json" in entry.reason
+
+
+LLAMA4 = {"architectures": ["Llama4ForConditionalGeneration"], "vision_config": {"image_size": 336}}
+PROCESSOR = {"max_patches": 16, "resize_to_max_canvas": False, "add_global_tile": True}
+
+
+@pytest.mark.parametrize("max_patches", [0, 16])
+def test_a_refresh_moves_the_pin_only_to_a_separate_llama4_processor_the_loader_accepts(cache, max_patches):
+    first = FakeTransport(
+        files={(MODEL, SHA_A, "config.json"): blob(LLAMA4), (MODEL, SHA_A, "preprocessor_config.json"): blob(PROCESSOR)}
+    )
+    options = {"extra_files": utils.model_files_to_cache, "check_file": utils.check_model_file, "cache": cache}
+    assert hf.prefetch_model(MODEL, transport=first, **options).status == "fetched"
+    moved = FakeTransport(
+        files={
+            (MODEL, SHA_B, "config.json"): blob(LLAMA4),
+            (MODEL, SHA_B, "preprocessor_config.json"): blob({**PROCESSOR, "max_patches": max_patches}),
+        },
+        refs={(MODEL, "main"): SHA_B},
+    )
+    entry = hf.prefetch_model(MODEL, transport=moved, refresh=True, **options)
+    if max_patches:
+        assert entry.status == "fetched" and cache.pinned(MODEL, "main") == SHA_B
+    else:
+        assert entry.status == "failed" and "max_patches" in entry.reason
+        assert cache.pinned(MODEL, "main") == SHA_A  # the previous, usable commit stays active
+
+
+@pytest.mark.parametrize("token", ["hf_secret\nInjected: 1", "hf_se cret", "hf_secr\u00e9t"])
+def test_a_malformed_token_is_refused_without_echoing_it(monkeypatch, token):
+    import traceback
+
+    monkeypatch.setenv("HF_TOKEN", token)
+    with pytest.raises(hf.HuggingFaceDownloadError) as excinfo:
+        hf.hf_auth_headers()
+    assert "secr" not in "".join(traceback.format_exception(excinfo.value))
+
+
+def test_surrounding_whitespace_is_dropped_from_the_token(monkeypatch):
+    monkeypatch.setenv("HF_TOKEN", " hf_secret\n")
+    assert hf.hf_auth_headers() == {"Authorization": "Bearer hf_secret"}
+
+
 def test_prefetch_never_raises_for_one_model(cache):
     class Broken(FakeTransport):
         def read_file(self, repo, sha, filename):

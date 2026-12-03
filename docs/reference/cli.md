@@ -127,7 +127,7 @@ their own token.
 | Behavior | Detail |
 |---|---|
 | Cache | A metadata file must contain a JSON object. It is stored after a successful download and read before any network call, keyed by repository and commit. A file the repository does not have (HTTP 404) is recorded too, so it is not requested again. |
-| Pinned revision | `main` (or any branch or tag) is resolved to a commit SHA once. The SHA is recorded in the cache and every later run of that model reads the same commit, so a moving branch never changes a prediction. `aisim data fetch --category model-config --model ID --refresh` resolves it again. Pass `--revision` (a branch, tag or SHA) with one `--model` to choose another commit; a model pinned by an FPM profile (`model_revision`) always uses that commit. |
+| Pinned revision | `main` (or any branch or tag) is resolved to a commit SHA once. The SHA is recorded in the cache and every later run of that model reads the same commit, so a moving branch never changes a prediction. `aisim data fetch --category model-config --model ID --refresh` resolves it again. A model pinned by an FPM profile (`model_revision`) always reads that commit; every other run reads the commit pinned for `main`. `--revision` (a branch, tag or SHA, with one `--model`) caches another commit for such a profile and leaves the `main` pin unchanged. |
 | Offline | With `AISIM_DATA_OFFLINE=1` AISim never connects. A model that is not cached fails with a `missing-data` error that names the file and the command that fetches it. |
 | Rate limits | HTTP 429 and the transient 500, 502, 503 and 504 are retried, up to 5 tries. AISim waits the `Retry-After` the server sends, else 1, 2, 4 and 8 seconds. A `Retry-After` above 60 seconds is reported instead of waited for. The final error names the token options: `HF_TOKEN`, `aisim init` and `hf auth login`. |
 | Quantization metadata | A missing `hf_quant_config.json` (HTTP 404) means the checkpoint has none. Any other failure (a rate limit that persists, a timeout, a server error) stops the run, because continuing would drop the quantization metadata and change the prediction. |
@@ -250,13 +250,14 @@ Sweeper fills in when you set none, does not. Name the source with
 default root. A literal `default` (the default operation data) and explicit custom `systems_paths` retain their
 precedence over the environment variable.
 
-The compiled timing model of a prediction (`timing_model.config.systems_paths` in the replay specification)
-keeps the request roots when a source is pinned through `AISIM_DATASET`, `AISIM_DATA_LOCAL` or `aisim init`, so
-construction applies the selection rules above. Unset roots become `[]` (or the roots set with
-`set_systems_paths` or `AICONFIGURATOR_SYSTEMS_PATH`), a literal `default` stays `default`, and a relative root
-such as `./systems` is written as an absolute path, so a moved specification still names the original directory. A `default` written this way still selects
-the default operation data, not a source saved by `aisim init`. Without a pin, every root is expanded to a
-directory when the prediction is compiled, as before.
+When a source is pinned through `AISIM_DATASET`, `AISIM_DATA_LOCAL` or `aisim init`, compiling a prediction
+selects the pinned data with the rules above, and the compiled timing model (`timing_model.config.systems_paths`
+in the replay specification) names the selected roots. When a source saved by `aisim init` yields to roots the
+configuration names, those roots are kept as requested: the roots set with `set_systems_paths` or
+`AICONFIGURATOR_SYSTEMS_PATH` are written out, a literal `default` stays `default` and still selects the default
+operation data, and a relative root such as `./systems` is written as an absolute path, so a moved specification
+still names the original directory. An FPM estimation mode with no roots keeps `[]`, which selects the default
+data. Without a pin, every root is expanded to a directory when the prediction is compiled, as before.
 
 An `op-latency` pin composes all matching operation families with the packaged system specs and support
 files into one systems root. That root replaces `systems_paths` for construction: a missing operation

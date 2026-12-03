@@ -2496,29 +2496,33 @@ def _attach_llama4_processor_config(raw_config: dict, model_path: str, *, files:
 
 
 @cache
+def _model_config_sources(model_path: str) -> tuple[dict, dict | None, ModelFiles | None]:
+    """Read ``config.json`` and the quantization sidecar once per model, whichever processor files a caller needs."""
+    if os.path.isdir(model_path):
+        return _load_local_config(model_path), _load_local_quant_config(model_path), None
+    if model_path in DefaultHFModels:
+        return _load_pre_downloaded_hf_config(model_path), _load_pre_downloaded_hf_quant_config(model_path), None
+    # One session keeps config, quantization and processor metadata on the same commit even when a concurrent
+    # prefetch refreshes the on-disk branch pin between reads.
+    files = ModelFiles(model_path)
+    config = _download_hf_config(model_path, files=files)
+    # hf_quant_config.json is optional, but only in the sense that the repository may not have it (HTTP 404).
+    # Any other failure (rate limit, timeout, server error) must stop the run: continuing would drop the
+    # quantization metadata and silently change the prediction.
+    sidecar = _download_hf_json(model_path, "hf_quant_config.json", raise_on_404=False, files=files)
+    return config, sidecar, files
+
+
+@cache
 def _load_model_config_documents(model_path: str, *, include_processor: bool = True) -> tuple[dict, dict]:
     """Load the timing parser's normalized metadata and the original checkpoint declaration together.
 
     ``include_processor=False`` skips the multimodal processor files for callers that only need token geometry.
     """
-    files = None
-    if os.path.isdir(model_path):
-        config = _load_local_config(model_path)
-        sidecar = _load_local_quant_config(model_path)
-    elif model_path in DefaultHFModels:
-        config = _load_pre_downloaded_hf_config(model_path)
-        sidecar = _load_pre_downloaded_hf_quant_config(model_path)
-    else:
-        # One session keeps config, quantization and processor metadata on the same commit even when a concurrent
-        # prefetch refreshes the on-disk branch pin between reads.
-        files = ModelFiles(model_path)
-        config = _download_hf_config(model_path, files=files)
-        # hf_quant_config.json is optional, but only in the sense that the repository may not have it (HTTP 404).
-        # Any other failure (rate limit, timeout, server error) must stop the run: continuing would drop the
-        # quantization metadata and silently change the prediction.
-        sidecar = _download_hf_json(model_path, "hf_quant_config.json", raise_on_404=False, files=files)
+    config, sidecar, files = _model_config_sources(model_path)
+    config = dict(config)
     if include_processor:
-        config = _attach_llama4_processor_config(dict(config), model_path, files=files)
+        config = _attach_llama4_processor_config(config, model_path, files=files)
         config = _attach_processor_config(config, model_path, files=files)
     checkpoint = {**config, "hf_quant_config": sidecar} if sidecar is not None else config
     normalized = _attach_inferred_quant_fields(_attach_hf_quant_config(dict(config), sidecar))
@@ -2530,7 +2534,12 @@ def _load_model_config_from_model_path(model_path: str, *, include_processor: bo
     return _load_model_config_documents(model_path, include_processor=include_processor)[0]
 
 
-_load_model_config_from_model_path.cache_clear = _load_model_config_documents.cache_clear
+def _clear_model_config_cache() -> None:
+    _model_config_sources.cache_clear()
+    _load_model_config_documents.cache_clear()
+
+
+_load_model_config_from_model_path.cache_clear = _clear_model_config_cache
 
 
 _KIMI_PROCESSOR_ARCHITECTURES = (
@@ -2562,6 +2571,13 @@ def model_files_to_cache(raw_config: dict) -> dict[str, bool]:
     elif architecture in _QWEN_VL_PROCESSOR_ARCHITECTURES:
         files["preprocessor_config.json"] = False
     return files
+
+
+def check_model_file(raw_config: dict, filename: str, data: dict) -> None:
+    """Apply the loader's validation to an additional model file, so a refresh never pins metadata it rejects."""
+    architecture = (raw_config.get("architectures") or [None])[0]
+    if architecture == "Llama4ForConditionalGeneration" and filename == "preprocessor_config.json":
+        _normalize_llama4_image_processor(data, (raw_config.get("vision_config") or {}).get("image_size"))
 
 
 def _attach_processor_config(raw_config: dict, model_path: str, *, files: ModelFiles | None = None) -> dict:

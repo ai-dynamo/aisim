@@ -111,6 +111,13 @@ def hf_auth_headers() -> dict[str, str]:
             hf_token = None
     headers: dict[str, str] = {}
     if hf_token:
+        hf_token = hf_token.strip()
+        if not re.fullmatch(r"[\x21-\x7e]+", hf_token):
+            # http.client would reject the header and quote its full value in the exception; never echo the token.
+            raise HuggingFaceDownloadError(
+                "the Hugging Face token contains whitespace or non-ASCII characters; set HF_TOKEN to the token alone "
+                "or log in again (`aisim init` or `hf auth login`)"
+            )
         headers["Authorization"] = f"Bearer {hf_token}"
     return headers
 
@@ -575,13 +582,15 @@ def prefetch_model(
     revision: str | None = None,
     bundled: Iterable[str] = (),
     extra_files: Callable[[dict], dict[str, bool]] = lambda _config: {},
+    check_file: Callable[[dict, str, dict], None] = lambda _config, _name, _data: None,
     transport: ModelFileTransport | None = None,
     cache: ModelFileCache | None = None,
     offline: bool | None = None,
     refresh: bool = False,
 ) -> PrefetchEntry:
     """Cache every metadata file AISim reads for ``model``: ``config.json``, ``hf_quant_config.json`` and the
-    ``extra_files`` its config calls for (the loader's own file-to-requiredness plan).
+    ``extra_files`` its config calls for (the loader's own file-to-requiredness plan). ``check_file(config, name,
+    data)`` applies the loader's validation to each additional file before a refresh moves the pin to the new commit.
     Never raises for a per-model problem."""
     if revision is None and model in set(bundled):
         return PrefetchEntry(model, "bundled")
@@ -607,12 +616,18 @@ def prefetch_model(
         entry.files["config.json"] = source
         for name, required in {"hf_quant_config.json": False, **extra_files(config)}.items():
             try:
-                entry.files[name] = files.get(name, required=required)[1]
+                data, entry.files[name] = files.get(name, required=required)
             except HuggingFaceHTTPError as exc:
-                if required and exc.status == 404:
+                if exc.status != 404:
+                    raise
+                if required:
                     entry.files[name] = "absent"
                     raise HuggingFaceDownloadError(f"Incomplete model config cache: {exc}") from exc
-                raise
+                # config.json was found, so this 404 lacks the Hub's missing-entry answer (an optional file the
+                # commit lacks is recorded as absent instead): the model is reachable but its cache is incomplete.
+                raise HuggingFaceDownloadError(f"{name} could not be confirmed present or absent: {exc}") from exc
+            if data is not None:
+                check_file(config, name, data)
         files.commit_pin()
     except ModelFileMissingError as exc:
         entry.status, entry.reason = "missing", str(exc)
