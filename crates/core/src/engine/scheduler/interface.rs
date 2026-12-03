@@ -146,7 +146,7 @@ pub trait Scheduler: Send + Sync {
     /// through [`Self::resolve_pass`].
     fn update_from_output(&mut self, now_ms: f64);
 
-    /// vLLM `make_stats`.
+    /// vLLM `make_stats`. The rank overwrites `dp_rank` with its own.
     fn make_stats(&self) -> MockerMetrics;
 
     // ---- simulation ----

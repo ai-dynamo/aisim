@@ -629,6 +629,8 @@ fn self_priced_attention_dp_wait_reaches_power_evidence(
         now_ms = started.end_ms;
         let completed = engine.complete_pass(started.pass_id, now_ms)?;
         for (rank, effects) in completed.effects.by_rank.iter().enumerate() {
+            // Telemetry rejects a snapshot that names another rank.
+            assert_eq!(effects.effects.metrics.dp_rank, rank as u32);
             if !builtin[rank] {
                 assert_eq!(
                     effects.effects.forward_pass_metrics.duration_ms,

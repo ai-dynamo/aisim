@@ -289,7 +289,12 @@ impl SchedulerRank {
         let metrics = match &self.core {
             EngineCore::Vllm(core) => Scheduler::make_stats(core),
             EngineCore::Sglang(core) => core.mocker_metrics(),
-            EngineCore::Custom(core) => core.make_stats(),
+            // The rank owns its identity: telemetry rejects a snapshot whose
+            // rank differs from the rank it came from.
+            EngineCore::Custom(core) => MockerMetrics {
+                dp_rank: self.dp_rank,
+                ..core.make_stats()
+            },
         };
         map_metrics(metrics)
     }
