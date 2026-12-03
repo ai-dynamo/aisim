@@ -83,7 +83,6 @@ def _verify_payload() -> None:
             "aisimulate_core/__init__.py",
             "aisim_core/__init__.py",
             "aisim/generator/api.py",
-            "aisim/sdk/config_adapter/schemas/estimate-request-v1.schema.json",
             "aisim_core/_native.py",
             "aisim_core/_native.pyi",
             "aisim_core/model_configs/meta-llama--Meta-Llama-3.1-8B_config.json",

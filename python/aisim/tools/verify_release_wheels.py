@@ -137,7 +137,6 @@ def _source_payloads() -> set[str]:
     expected: set[str] = set()
     for package in ("aisim", "aisim_core", "aisimulate", "aisimulate_core"):
         _add_source_tree(expected, source_root / package, package)
-    expected.discard("aisim/sdk/config_adapter/README.md")
     collector_root = Path(__file__).resolve().parents[1] / "collector"
     expected.update({"collector/__init__.py", "collector/model_cases.py", "collector/skips.py"})
     for pattern in ("cases/**/*.yaml", "fpm_forward/**/*.py", "fpm_forward/runtime/fpm_exec.sh"):
@@ -198,7 +197,6 @@ def _verify_wheel(wheel: Path, expected_payload: set[str]) -> set[str]:
         "aisim/__init__.py",
         "aisim_core/__init__.py",
         "aisim/generator/api.py",
-        "aisim/sdk/config_adapter/schemas/estimate-request-v1.schema.json",
         "aisim_core/_native.py",
         "aisim_core/_native.pyi",
         "aisim_core/model_configs/meta-llama--Meta-Llama-3.1-8B_config.json",
