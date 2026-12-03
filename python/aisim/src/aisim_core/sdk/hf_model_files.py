@@ -435,13 +435,22 @@ class ModelFiles:
         check_repo(repo)
         self.repo, self.revision = repo, revision
         self.cache = cache if cache is not None else ModelFileCache()
-        self.offline = offline_requested() if offline is None else offline
+        self._offline = offline  # None: follow AISIM_DATA_OFFLINE at each read, also for a session reused later
         self.refresh = refresh
         self.defer_pin = defer_pin  # publish the pin only through commit_pin(), once every wanted file is cached
         self._transport = transport
         self._sha: str | None = revision if _FULL_SHA.fullmatch(revision) else None
         self.downloaded = False  # True once this object has asked Hugging Face anything
         self._unrecorded = False  # a freshly resolved commit that the cache does not know yet
+
+    @property
+    def offline(self) -> bool:
+        return offline_requested() if self._offline is None else self._offline
+
+    @property
+    def pin_pending(self) -> bool:
+        """Whether this session resolved a commit that it has not yet published as the revision's pin."""
+        return self._unrecorded
 
     def _network(self) -> ModelFileTransport:
         if self._transport is None:
@@ -577,6 +586,9 @@ class PrefetchEntry:
         return {k: v for k, v in vars(self).items() if v not in (None, {})}
 
 
+_CONFIRMED_MISSING = frozenset({"RepoNotFound", "RevisionNotFound", "EntryNotFound"})
+
+
 def prefetch_model(
     model: str,
     *,
@@ -613,6 +625,10 @@ def prefetch_model(
         except HuggingFaceHTTPError as exc:
             if revision is not None and exc.status == 404:
                 raise HuggingFaceDownloadError(f"revision {revision!r} of {model} was not found: {exc}") from exc
+            if exc.status == 404 and exc.error_code not in _CONFIRMED_MISSING:
+                # Only the Hub's own answer establishes that the repository does not exist; a 404 from an
+                # intermediary leaves nothing cached, which is a failed fetch, not a missing model.
+                raise HuggingFaceDownloadError(f"{model} could not be confirmed present or absent: {exc}") from exc
             raise
         try:
             config, source = files.get("config.json")

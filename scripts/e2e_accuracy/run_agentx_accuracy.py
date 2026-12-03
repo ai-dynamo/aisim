@@ -46,7 +46,7 @@ from scripts.e2e_accuracy.agentx_inputs import (
 from scripts.e2e_accuracy.agentx_learned import LEARNED, OP_LEVEL, STEP_CAPTURES, score_steps, speculative_supported
 from scripts.e2e_accuracy.agentx_learned import artifacts as learned_artifacts
 from scripts.e2e_accuracy.agentx_learned import supported as learned_supported
-from scripts.e2e_accuracy.agentx_metrics import request_metrics
+from scripts.e2e_accuracy.agentx_metrics import request_metrics, warmup_metrics, warmup_requests
 from scripts.e2e_accuracy.simulation_features import compare_speculation
 from scripts.e2e_accuracy.simulation_features import unavailable as unavailable_features
 from scripts.e2e_accuracy.simulation_features import validate as validate_simulation
@@ -436,6 +436,18 @@ def compiled_deployment(directory):
     return read(path)["backend_deployment"] if path.exists() else None
 
 
+def warmup_block(observations, pairs, lanes, completed):
+    """Rule W1 beside the official request metrics, which never apply it.
+
+    None when the run did not complete, or when the silicon rows cannot support W1 (no issue times, or more
+    exclusions than validity check V1 allows).
+    """
+    if not completed:
+        return None
+    references = [row for row in observations if row["phase"] == "profile"]
+    return warmup_metrics(pairs, warmup_requests(references, pairs, lanes))
+
+
 def cpu_overhead(deployment):
     """Replay's effective pre-first-token CPU terms: the queued tokenizer and the unqueued fixed delay."""
     if deployment is None:
@@ -573,6 +585,7 @@ def run_one(
                 else dict.fromkeys(("tpot_ms", "ttft_ms"))
             ),
             "step": step,
+            "warmup": warmup_block(observations, scores["pairs"], run["lanes"], outcome["outcome"] == "completed"),
         },
         "cpu_overhead": cpu_overhead(deployment),
     }

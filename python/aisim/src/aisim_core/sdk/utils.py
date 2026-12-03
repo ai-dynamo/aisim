@@ -11,6 +11,7 @@
 # from vLLM (Apache-2.0), copyright contributors to the vLLM project:
 # https://github.com/vllm-project/vllm/blob/ee0da84ab9e04ac7610e28580af62c365e898389/vllm/model_executor/models/mistral3.py
 
+import copy
 import importlib.resources as pkg_resources
 import json
 import logging
@@ -18,8 +19,11 @@ import math
 import os
 import re
 import tempfile
+import urllib.request
+from contextvars import ContextVar
 from functools import cache
 from pathlib import Path
+from urllib.parse import quote
 
 import yaml
 from packaging.version import Version
@@ -39,11 +43,11 @@ from aisim_core.sdk.common import (
     VisionEncoderConfig,
 )
 from aisim_core.sdk.hf_model_files import (
-    HuggingFaceDownloadError,  # noqa: F401  (re-exported: callers import it from here)
+    HuggingFaceDownloadError,
     ModelFiles,
     load_model_json,
 )
-from aisim_core.sdk.hf_model_files import hf_auth_headers as _get_hf_auth_headers  # noqa: F401
+from aisim_core.sdk.hf_model_files import hf_auth_headers as _get_hf_auth_headers
 
 logger = logging.getLogger(__name__)
 
@@ -435,6 +439,27 @@ def _download_hf_json(
     return load_model_json(hf_id, filename, revision=revision, required=raise_on_404)
 
 
+def _resolve_hf_revision(model: str, revision: str) -> str:
+    """Bind a Hub alias once; full commit IDs and local checkpoints need no lookup."""
+    return _revision_for_resolved_source(_resolved_model_source(model), revision)
+
+
+def _revision_for_resolved_source(model: str, revision: str) -> str:
+    if re.fullmatch(r"[0-9a-fA-F]{40}", revision) or Path(model).is_absolute():
+        return revision
+    url = f"https://huggingface.co/api/models/{model}/revision/{quote(revision, safe='')}"
+    try:
+        request = urllib.request.Request(url, headers=_get_hf_auth_headers())
+        with urllib.request.urlopen(request, timeout=30) as response:
+            metadata = json.load(response)
+            commit = metadata.get("sha") if isinstance(metadata, dict) else None
+    except (OSError, ValueError) as error:
+        raise HuggingFaceDownloadError(f"Cannot resolve checkpoint revision for {model!r}") from error
+    if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise HuggingFaceDownloadError(f"Hub did not return an immutable checkpoint revision for {model!r}")
+    return commit
+
+
 def _download_hf_config(hf_id: str, *, files: ModelFiles | None = None) -> dict:
     """
     Download a HuggingFace config.json file from the HuggingFace API.
@@ -540,6 +565,8 @@ def _qwen_pixel_bounds(processor_cfg: dict | None) -> tuple[int, int]:
         return QWEN3_VL_PIXEL_BOUNDS
     if any(not isinstance(value, int) or isinstance(value, bool) or value <= 0 for value in bounds):
         raise ValueError(f"Qwen preprocessor pixel budget must be positive integers, got {bounds!r}")
+    if bounds[0] > bounds[1]:
+        raise ValueError(f"Qwen preprocessor pixel budget requires min_pixels <= max_pixels, got {bounds!r}")
     return bounds
 
 
@@ -623,19 +650,45 @@ def _kimi_processor_limits(processor_cfg: dict | None, vision_cfg: dict) -> dict
             raise ValueError("Kimi processor size requires identical max_height and max_width")
         return positive_int(size.get("max_height"), "size.max_height")
 
-    side = positive_int(media.get("patch_limit_on_one_side", side_limit(media, 512)), "patch_limit_on_one_side")
+    image_limits = {
+        positive_int(settings[key], key)
+        for settings in (processor_cfg, media)
+        for key in ("in_patch_limit", "max_patches")
+        if key in settings
+    }
+    if len(image_limits) > 1:
+        raise ValueError("Kimi processor has conflicting inline and sidecar image-patch limits")
+
+    legacy_sides = {
+        positive_int(settings["patch_limit_on_one_side"], "patch_limit_on_one_side")
+        for settings in (processor_cfg, media)
+        if "patch_limit_on_one_side" in settings
+    }
+    sides = legacy_sides | {side_limit(settings, 512) for settings in (processor_cfg, media) if "size" in settings}
+    if len(sides) > 1:
+        raise ValueError("Kimi processor has conflicting explicit image side limits")
+    side = next(iter(sides), 512)
     # Legacy Moonshot settings share one limit across image and video;
     # native Transformers processors each independently default to 512.
-    video_default_side = side if "patch_limit_on_one_side" in media else 512
+    video_default_side = side if legacy_sides else 512
     if side_limit(video, video_default_side) != side:
         raise ValueError("Kimi image and video processor side limits must match")
-    for settings in (media, video):
+    for settings in (processor_cfg, media, video):
         if settings.get("do_resize", True) is not True:
             raise ValueError("Kimi processor do_resize=False is not modeled")
         if positive_int(settings.get("patch_size", vision_cfg["patch_size"]), "patch_size") != vision_cfg["patch_size"]:
             raise ValueError("Kimi processor patch_size must match vision_config")
-        merge = settings.get("merge_kernel_size", settings.get("merge_size", 2))
-        if positive_int(merge, "merge_size") != vision_cfg.get("merge_kernel_size", [2, 2])[0]:
+    expected_merge = vision_cfg.get("merge_kernel_size", [2, 2])[0]
+    # The two image mappings describe one processor. Each actual processor
+    # uses its default only when neither of its settings declares a width.
+    for sources in ((processor_cfg, media), (video,)):
+        merges = {
+            positive_int(settings[key], "merge_size")
+            for settings in sources
+            for key in ("merge_kernel_size", "merge_size")
+            if key in settings
+        } or {2}
+        if merges != {expected_merge}:
             raise ValueError("Kimi processor merge_size must match vision_config")
     for name in ("fixed_output_tokens", "in_patch_limit_video", "max_num_frames_each_video"):
         if media.get(name) is not None:
@@ -647,7 +700,7 @@ def _kimi_processor_limits(processor_cfg: dict | None, vision_cfg: dict) -> dict
         raise ValueError("Kimi processor temporal chunk size must be 4")
     return {
         "resize_mode": "kimi",
-        "image_max_patches": positive_int(media.get("in_patch_limit", media.get("max_patches", 16384)), "max_patches"),
+        "image_max_patches": next(iter(image_limits), 16384),
         "video_max_patches": positive_int(
             media.get("in_patch_limit_each_frame", video.get("max_patches", 4096)), "video max_patches"
         ),
@@ -913,6 +966,7 @@ def _parse_kimi_k31_dsa_config(config: dict, layers: int) -> tuple[tuple[str, ..
     }
     expected_mla = {
         "hidden_size": 7168,
+        "num_attention_heads": 96,
         "q_lora_rank": 1536,
         "kv_lora_rank": 512,
         "qk_nope_head_dim": 128,
@@ -2399,7 +2453,9 @@ def _infer_quantization_fields(raw_config: dict) -> dict[str, object]:
 
     quant_algo = _normalize_quant_algo(
         hf_quant_section.get("quant_algo")
+        or hf_quant_section.get("quantization_algo")
         or quant_cfg.get("quant_algo")
+        or quant_cfg.get("quantization_algo")
         or quant_cfg.get("quant_method")
         or quant_cfg.get("quantization_method")
     )
@@ -2469,97 +2525,208 @@ def _attach_hf_quant_config(raw_config: dict, hf_quant_config: dict | None) -> d
     if not hf_quant_config:
         return raw_config
     raw_config["hf_quant_config"] = hf_quant_config
-    if "quantization_config" not in raw_config:
+    nested = raw_config.get("text_config")
+    if "quantization_config" not in raw_config and not (isinstance(nested, dict) and "quantization_config" in nested):
         normalized = _normalize_hf_quant_config(hf_quant_config)
         if normalized:
+            section = hf_quant_config.get("quantization", {})
+            if "exclude_modules" in section:
+                producer = hf_quant_config.get("producer")
+                if isinstance(producer, dict) and producer.get("name") == "modelopt":
+                    normalized = {
+                        **section,
+                        **normalized,
+                        "quant_method": "modelopt",
+                        "ignore": section["exclude_modules"],
+                    }
+                elif raw_config.get("vision_config") is not None:
+                    raise ValueError("ModelOpt vision exclusions require producer.name=modelopt")
             raw_config["quantization_config"] = normalized
     return raw_config
 
 
-def _attach_llama4_processor_config(raw_config: dict, model_path: str, *, files: ModelFiles | None = None) -> dict:
-    """Load Llama 4's separate processor metadata, retaining bundled inline configs."""
+def _attach_llama4_processor_config(
+    raw_config: dict, model_path: str, *, model_revision: str | None = None, files: ModelFiles | None = None
+) -> dict:
+    """Load Llama 4 processor metadata from the same pinned checkpoint, or the model load's commit-scoped session."""
     if (raw_config.get("architectures") or [None])[0] != "Llama4ForConditionalGeneration":
         return raw_config
-    if "image_processor_config" in raw_config:
+    if "image_processor_config" in raw_config and model_revision is None:
         return raw_config
-    if os.path.isdir(model_path):
+    if files is not None:
+        # A session reads the commit whose config this is, ahead of any local or bundled processor file.
+        processor_config = _download_hf_json(model_path, "preprocessor_config.json", raise_on_404=False, files=files)
+    elif Path(model_path).is_absolute():
         processor_path = Path(model_path) / "preprocessor_config.json"
         processor_config = _load_json_with_infinity(processor_path) if processor_path.exists() else None
-    elif model_path in DefaultHFModels:
+    elif model_revision is None and model_path in DefaultHFModels:
         processor_path = _get_model_config_path() / f"{model_path.replace('/', '--')}_preprocessor_config.json"
         processor_config = _load_json_with_infinity(processor_path) if processor_path.exists() else None
     else:
-        processor_config = _download_hf_json(model_path, "preprocessor_config.json", raise_on_404=False, files=files)
+        processor_config = _download_hf_json(
+            model_path,
+            "preprocessor_config.json",
+            raise_on_404=False,
+            **({"revision": model_revision} if model_revision else {}),
+        )
     if processor_config is not None:
+        # A pinned serving processor loads preprocessor_config.json, rather
+        # than the model's inline image_processor_config. Keep bundled inline
+        # metadata as a fallback when there is no separate processor file.
         raw_config["image_processor_config"] = processor_config
     return raw_config
 
 
-@cache
-def _model_config_sources(model_path: str) -> tuple[dict, dict | None, ModelFiles | None]:
-    """Read ``config.json`` and the quantization sidecar once per model, whichever processor files a caller needs."""
-    if os.path.isdir(model_path):
+def _load_model_config_from_model_path(
+    model_path: str, *, model_revision: str | None = None, include_processor: bool = True
+) -> dict:
+    return _load_model_config_documents(model_path, model_revision=model_revision, include_processor=include_processor)[
+        0
+    ]
+
+
+def _load_model_config_documents(
+    model_path: str, *, model_revision: str | None = None, include_processor: bool = True
+) -> tuple[dict, dict]:
+    source, model_revision = _resolve_model_checkpoint(model_path, model_revision)
+    return _load_resolved_model_documents(source, model_revision=model_revision, include_processor=include_processor)
+
+
+_MODEL_CONFIG_SOURCES: dict[tuple[str, str | None], tuple[dict, dict | None, ModelFiles | None]] = {}
+_MODEL_CONFIG_DOCUMENTS: dict[tuple[str, str | None, bool], tuple[dict, dict]] = {}
+
+
+def _model_config_sources(
+    model_path: str, model_revision: str | None = None
+) -> tuple[dict, dict | None, ModelFiles | None]:
+    """Read ``config.json`` and the quantization sidecar once per checkpoint, whichever processor files a caller
+    needs. The third value is the commit-scoped session of a Hugging Face model read at its ``main`` pin."""
+    key = (model_path, model_revision)
+    if key not in _MODEL_CONFIG_SOURCES:
+        _MODEL_CONFIG_SOURCES[key] = _read_model_config_sources(model_path, model_revision)
+    return _MODEL_CONFIG_SOURCES[key]
+
+
+def _read_model_config_sources(
+    model_path: str, model_revision: str | None
+) -> tuple[dict, dict | None, ModelFiles | None]:
+    if Path(model_path).is_absolute():
         return _load_local_config(model_path), _load_local_quant_config(model_path), None
+    if model_revision is not None:
+        from aisim_core.sdk.fpm_profile import _load_pinned_checkpoint_config
+
+        config = _load_pinned_checkpoint_config(model_path, model_revision)
+        if not isinstance(config, dict):
+            raise ValueError("checkpoint config.json must be an object")
+        sidecar = _download_hf_json(model_path, "hf_quant_config.json", raise_on_404=False, revision=model_revision)
+        return copy.deepcopy(config), sidecar, None
     if model_path in DefaultHFModels:
         return _load_pre_downloaded_hf_config(model_path), _load_pre_downloaded_hf_quant_config(model_path), None
     # One session keeps config, quantization and processor metadata on the same commit even when a concurrent
-    # prefetch refreshes the on-disk branch pin between reads.
-    # The pin to a freshly resolved commit is published by _load_model_config_documents once the metadata a load
-    # needs is cached and valid, so a commit missing a required file is never pinned for later runs.
+    # prefetch refreshes the on-disk branch pin between reads. The pin to a freshly resolved commit is published by
+    # _load_resolved_model_documents once the metadata a load needs is cached and valid.
     files = ModelFiles(model_path, defer_pin=True)
     config = _download_hf_config(model_path, files=files)
     # hf_quant_config.json is optional, but only in the sense that the repository may not have it (HTTP 404).
     # Any other failure (rate limit, timeout, server error) must stop the run: continuing would drop the
     # quantization metadata and silently change the prediction.
     sidecar = _download_hf_json(model_path, "hf_quant_config.json", raise_on_404=False, files=files)
+    _check_quant_sidecar(sidecar)
     return config, sidecar, files
 
 
+def _check_quant_sidecar(sidecar: dict | None) -> None:
+    """Reject a ModelOpt sidecar whose sections are not objects: quantization inference would ignore them and
+    silently run unquantized."""
+    if sidecar is None:
+        return
+    for key in ("quantization", "producer"):
+        if key in sidecar and not isinstance(sidecar[key], dict):
+            raise ValueError(f"hf_quant_config.json '{key}' must be an object, got {type(sidecar[key]).__name__}")
+
+
 def _assemble_model_config(
-    model_path: str, config: dict, sidecar: dict | None, files: ModelFiles | None, include_processor: bool
+    model_path: str,
+    config: dict,
+    sidecar: dict | None,
+    files: ModelFiles | None,
+    include_processor: bool,
+    model_revision: str | None = None,
 ) -> tuple[dict, dict]:
-    """The normalized metadata and the original checkpoint declaration, with processor files when asked for."""
+    """The normalized metadata and the original checkpoint declaration, with the Llama 4 processor when asked for.
+    Kimi and Qwen3-VL processor files are attached by the model parse (``_get_model_config_from_resolved_path``)."""
     config = dict(config)
     if include_processor:
-        config = _attach_llama4_processor_config(config, model_path, files=files)
-        config = _attach_processor_config(config, model_path, files=files)
+        config = _attach_llama4_processor_config(config, model_path, model_revision=model_revision, files=files)
     checkpoint = {**config, "hf_quant_config": sidecar} if sidecar is not None else config
     normalized = _attach_inferred_quant_fields(_attach_hf_quant_config(dict(config), sidecar))
     return normalized, checkpoint
 
 
-@cache
-def _load_model_config_documents(model_path: str, *, include_processor: bool = True) -> tuple[dict, dict]:
-    """Load the timing parser's normalized metadata and the original checkpoint declaration together.
+def _load_resolved_model_documents(
+    model_path: str, *, model_revision: str | None = None, include_processor: bool = True
+) -> tuple[dict, dict]:
+    """Read raw and normalized metadata once per immutable checkpoint and processor policy.
 
     ``include_processor=False`` skips the multimodal processor files for callers that only need token geometry.
     """
-    config, sidecar, files = _model_config_sources(model_path)
-    normalized, checkpoint = _assemble_model_config(model_path, config, sidecar, files, include_processor)
-    if files is not None and (include_processor or not _requires_processor_file(config)):
-        # Publish a freshly resolved commit only once the parser accepts what this load read, so a commit with
-        # missing or unusable metadata is never pinned for later runs. A text-only load leaves a model that needs a
-        # processor file unpinned until a full load validates one. The caller's own parse reports any error.
-        try:
-            _parse_hf_config_json(normalized, include_vision=include_processor)
-        except Exception:
-            pass
-        else:
+    key = (model_path, model_revision, include_processor)
+    if key in _MODEL_CONFIG_DOCUMENTS:
+        return _MODEL_CONFIG_DOCUMENTS[key]
+    config, sidecar, files = _model_config_sources(model_path, model_revision)
+    normalized, checkpoint = _assemble_model_config(
+        model_path, config, sidecar, files, include_processor, model_revision=model_revision
+    )
+    # Publish a freshly resolved commit only once every file a run reads is cached and usable, so a commit with
+    # missing or unusable metadata is never pinned for later runs. This load has read all of them unless the model
+    # also reads processor files it did not attach (Kimi and Qwen3-VL, attached by the parse, which then pins). The
+    # caller's own parse reports any error.
+    if files is not None and _loaded_every_file(config, include_processor):
+        if _metadata_problem(normalized) is None:
             files.commit_pin()
+        elif include_processor and files.pin_pending:
+            # A rejected, unpublished commit is not reused: the next load resolves the revision again, so it finds
+            # a corrected commit once the repository has one.
+            _forget_model_config(model_path, model_revision)
+            return normalized, checkpoint
+    _MODEL_CONFIG_DOCUMENTS[key] = (normalized, checkpoint)
     return normalized, checkpoint
 
 
-def _load_model_config_from_model_path(model_path: str, *, include_processor: bool = True) -> dict:
-    """Get normalized model metadata from a local directory, bundled config or Hugging Face."""
-    return _load_model_config_documents(model_path, include_processor=include_processor)[0]
+def _loaded_every_file(raw_config: dict, include_processor: bool) -> bool:
+    """Whether a raw load with this processor policy reads every file a run of this model reads."""
+    plan = _processor_file_plan(raw_config)
+    if not plan:
+        return True
+    architecture = (raw_config.get("architectures") or [None])[0]
+    return include_processor and architecture == "Llama4ForConditionalGeneration"
+
+
+def _forget_model_config(model_path: str, model_revision: str | None) -> None:
+    """Drop a checkpoint's cached sources and documents, so its revision is resolved again."""
+    _MODEL_CONFIG_SOURCES.pop((model_path, model_revision), None)
+    for include_processor in (True, False):
+        _MODEL_CONFIG_DOCUMENTS.pop((model_path, model_revision, include_processor), None)
+
+
+def _load_resolved_model_config(
+    model_path: str, *, model_revision: str | None = None, include_processor: bool = True
+) -> dict:
+    return _load_resolved_model_documents(
+        model_path, model_revision=model_revision, include_processor=include_processor
+    )[0]
 
 
 def _clear_model_config_cache() -> None:
-    _model_config_sources.cache_clear()
-    _load_model_config_documents.cache_clear()
+    _MODEL_CONFIG_SOURCES.clear()
+    _MODEL_CONFIG_DOCUMENTS.clear()
 
 
-_load_model_config_from_model_path.cache_clear = _clear_model_config_cache
+_load_resolved_model_documents.cache_clear = _clear_model_config_cache
+
+
+_load_model_config_documents.cache_clear = _clear_model_config_cache
+_load_resolved_model_config.cache_clear = _clear_model_config_cache
 
 
 _KIMI_PROCESSOR_ARCHITECTURES = (
@@ -2593,46 +2760,89 @@ def model_files_to_cache(raw_config: dict) -> dict[str, bool]:
     return files
 
 
+def _metadata_problem(config: dict) -> Exception | None:
+    """Why a run would reject this assembled metadata, or ``None``.
+
+    Every model needs a named architecture. The timing parser applies to the architectures it supports; others are
+    read by raw-config consumers such as ``NaiveKVCacheEstimator``, which accept any declared architecture.
+    """
+    architectures = config.get("architectures")
+    if not (isinstance(architectures, list) and architectures and isinstance(architectures[0], str)):
+        return ValueError("config.json must name its architecture in a non-empty 'architectures' list")
+    if architectures[0] not in ARCHITECTURE_TO_MODEL_FAMILY:
+        return None
+    try:
+        _parse_hf_config_json(config)
+    except Exception as exc:
+        return exc
+    return None
+
+
 def validate_model_files(model_path: str, files: ModelFiles) -> None:
-    """Assemble and parse a model's fetched metadata exactly as a run will, so a fetch never pins a commit the loader
-    rejects (a config without an architecture, or processor metadata the model parser refuses)."""
+    """Assemble and check a model's fetched metadata exactly as a run will, so a fetch never pins a commit the
+    loader rejects (a config without an architecture, or processor metadata the model parser refuses)."""
     config = files.get("config.json")[0]
     sidecar = files.get("hf_quant_config.json", required=False)[0]
+    _check_quant_sidecar(sidecar)
     normalized, _ = _assemble_model_config(model_path, config, sidecar, files, include_processor=True)
-    _parse_hf_config_json(normalized)
+    normalized = _attach_processor_config(normalized, model_path, files=files)
+    if (problem := _metadata_problem(normalized)) is not None:
+        raise problem
 
 
-def _requires_processor_file(raw_config: dict) -> bool:
-    """Whether loading this model needs a processor file besides ``config.json`` (Llama 4 without inline metadata)."""
+def _processor_file_plan(raw_config: dict) -> tuple[str, ...]:
     architecture = (raw_config.get("architectures") or [None])[0]
-    return architecture == "Llama4ForConditionalGeneration" and "image_processor_config" not in raw_config
+    if architecture == "Llama4ForConditionalGeneration" and "image_processor_config" not in raw_config:
+        return ("preprocessor_config.json",)
+    if architecture in _KIMI_PROCESSOR_ARCHITECTURES:
+        return ("preprocessor_config.json", "video_preprocessor_config.json")
+    if architecture in _QWEN_VL_PROCESSOR_ARCHITECTURES:
+        return ("preprocessor_config.json",)
+    return ()
 
 
-def _attach_processor_config(raw_config: dict, model_path: str, *, files: ModelFiles | None = None) -> dict:
-    """Attach Kimi and Qwen3-VL processor metadata using the model load's commit-scoped session."""
+def _attach_processor_config(
+    raw_config: dict, model_path: str, *, model_revision: str | None = None, files: ModelFiles | None = None
+) -> dict:
+    """Attach Kimi and Qwen3-VL processor metadata from the pinned checkpoint or the load's commit-scoped session."""
     architecture = (raw_config.get("architectures") or [None])[0]
     kimi = architecture in _KIMI_PROCESSOR_ARCHITECTURES
     qwen_vl = architecture in _QWEN_VL_PROCESSOR_ARCHITECTURES
-    if (kimi or qwen_vl) and model_path not in DefaultHFModels:
+    if (kimi or qwen_vl) and (files is not None or model_revision is not None or model_path not in DefaultHFModels):
         # Only Kimi and Qwen3-VL consume these processor files. Bundled
         # checkpoints use the pinned processor defaults; local/downloaded
         # checkpoints may override them with the original media_proc_cfg or
         # native HF layout. Qwen's per-clip video budget is not modeled.
-        processor = {}
+        processor = raw_config.get("preprocessor_config", {})
+        if not isinstance(processor, dict):
+            raise ValueError("checkpoint preprocessor_config must be an object")
+        processor = dict(processor)
         processor_files = [("preprocessor_config.json", None)]
         if kimi:
             processor_files.append(("video_preprocessor_config.json", "video_processor"))
         for filename, key in processor_files:
-            if os.path.isdir(model_path):
+            if files is not None:
+                data = _download_hf_json(model_path, filename, raise_on_404=False, files=files)
+            elif Path(model_path).is_absolute():
                 path = Path(model_path) / filename
                 data = _load_json_with_infinity(path) if path.is_file() else None
             else:
-                data = _download_hf_json(model_path, filename, raise_on_404=False, files=files)
+                data = _download_hf_json(
+                    model_path, filename, raise_on_404=False, **({"revision": model_revision} if model_revision else {})
+                )
             if data is not None:
                 if not isinstance(data, dict):
                     family = "Kimi" if kimi else "Qwen3-VL"
                     raise ValueError(f"{family} {filename} must be an object")
                 if key is None:
+                    if qwen_vl and isinstance(data.get("size"), dict):
+                        # Sidecar bounds supersede inline bounds across the two
+                        # native formats, independently for each endpoint.
+                        for legacy, native in (("min_pixels", "shortest_edge"), ("max_pixels", "longest_edge")):
+                            if native in data["size"]:
+                                processor.pop(legacy, None)
+                        if isinstance(processor.get("size"), dict):
+                            data = {**data, "size": {**processor["size"], **data["size"]}}
                     processor.update(data)
                 else:
                     processor[key] = data
@@ -2640,8 +2850,38 @@ def _attach_processor_config(raw_config: dict, model_path: str, *, files: ModelF
     return raw_config
 
 
+def get_model_config_from_model_path(model_path: str, *, model_revision: str | None = None) -> dict:
+    """Resolve moving Hub aliases before consulting immutable metadata caches."""
+    source, model_revision = _resolve_model_checkpoint(model_path, model_revision)
+    parsed = _get_model_config_from_resolved_path(source, model_revision=model_revision)
+    return copy.deepcopy(parsed) if model_revision is not None else parsed
+
+
+# Scoped to one compilation so indirect model lookups share its validated checkpoint.
+_compiling_checkpoint: ContextVar[tuple[str, str, str] | None] = ContextVar("compiling_checkpoint", default=None)
+
+
+def _resolve_model_checkpoint(model_path: str, revision: str | None) -> tuple[str, str | None]:
+    bound = _compiling_checkpoint.get()
+    if bound is not None and bound[0] == model_path:
+        _, source, pinned_revision = bound
+        if revision is not None and revision != pinned_revision:
+            raise ValueError(f"checkpoint revision {revision!r} conflicts with validated revision {pinned_revision!r}")
+        return source, pinned_revision
+    source = _resolved_model_source(model_path)
+    return source, _revision_for_resolved_source(source, revision) if revision is not None else None
+
+
+def _resolved_model_source(model_path: str) -> str:
+    """Separate absolute local identities from Hub IDs before cache lookup."""
+    path = Path(model_path).expanduser()
+    if path.is_dir() or path.is_absolute() or model_path.startswith(("./", "../", "~")):
+        return str(path.absolute())
+    return model_path
+
+
 @cache
-def get_model_config_from_model_path(model_path: str) -> dict:
+def _get_model_config_from_resolved_path(model_path: str, *, model_revision: str | None = None) -> dict:
     """
     Get model configuration from model path and parse it into model configuration parameters.
 
@@ -2652,8 +2892,18 @@ def get_model_config_from_model_path(model_path: str) -> dict:
         dict: Model configuration parameters and raw config under "raw_config".
         Quantization metadata retains its original root or text_config scope.
     """
-    raw_config = _load_model_config_from_model_path(model_path)
-    parsed = _parse_hf_config_json(raw_config)
+    raw_config = _load_resolved_model_config(model_path, model_revision=model_revision)
+    files = _model_config_sources(model_path, model_revision)[2]  # the same commit-scoped session, from its cache
+    raw_config = _attach_processor_config(raw_config, model_path, model_revision=model_revision, files=files)
+    try:
+        parsed = _parse_hf_config_json(raw_config)
+    except Exception:
+        if files is not None and files.pin_pending:
+            # Never pin or reuse a commit the parser rejects: the next load resolves the revision again.
+            _forget_model_config(model_path, model_revision)
+        raise
+    if files is not None:
+        files.commit_pin()  # every file this model reads is cached and parsed
     if parsed["architecture"] == "DeepseekV4ForCausalLM" and model_path not in common.DEEPSEEK_V4_HF_MODELS:
         supported = ", ".join(sorted(common.DEEPSEEK_V4_HF_MODELS))
         logger.warning(
@@ -2669,6 +2919,10 @@ def get_model_config_from_model_path(model_path: str) -> dict:
     )
     parsed["raw_config"] = raw_config
     return parsed
+
+
+_load_model_config_from_model_path.cache_clear = _clear_model_config_cache
+get_model_config_from_model_path.cache_clear = _get_model_config_from_resolved_path.cache_clear
 
 
 class ListFlowDumper(yaml.SafeDumper):

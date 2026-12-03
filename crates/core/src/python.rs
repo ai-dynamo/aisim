@@ -386,6 +386,8 @@ struct AicTimingConfig {
     forward_model: Option<String>,
     #[serde(default)]
     fpm_profile: Option<serde_json::Map<String, serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fpm_checkpoint_source: Option<String>,
     #[serde(default, skip_serializing)]
     fpm_interpolation: Option<crate::FpmInterpolationMethod>,
     #[serde(default)]
@@ -509,6 +511,7 @@ impl AicTimingConfig {
             fallback_policy: self.fallback_policy,
             estimator_config,
             fpm_profile: self.fpm_profile.clone(),
+            fpm_checkpoint_source: self.fpm_checkpoint_source.clone(),
             database_mode: self.database_mode,
             transfer_policy: self.transfer_policy.clone(),
             systems_paths: roots,
@@ -915,6 +918,7 @@ impl AicTimingModel {
         config.estimator_config =
             serde_json::from_value(serde_json::to_value(&provenance.config.estimator_config)?)?;
         config.fpm_profile = provenance.config.fpm_profile.clone();
+        config.fpm_checkpoint_source = provenance.config.fpm_checkpoint_source.clone();
         config.fpm_interpolation = None;
         config.gemm_dtype = provenance.config.gemm_quant_mode.clone();
         config.moe_dtype = provenance.config.moe_quant_mode.clone();
@@ -8307,6 +8311,7 @@ mod tests {
             systems_path: None,
             forward_model: None,
             fpm_profile: None,
+            fpm_checkpoint_source: None,
             fpm_interpolation: None,
             fpm_parquet_path: None,
             decoder_replay: false,

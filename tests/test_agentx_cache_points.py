@@ -975,6 +975,25 @@ def test_run_point_replays_scores_and_writes_a_result(tmp_path, monkeypatch):
     assert written["engine"]["nextn"] == 3
 
 
+def test_run_point_reports_warmup_metrics_beside_the_official_ones(tmp_path, monkeypatch):
+    # The fixture issues all three scored requests together, so W1 would drop more than the two lanes allow (V1) and
+    # is unavailable; the official metrics are unaffected.
+    root = fetched(tmp_path / "fetched")
+    fake_replay(tmp_path, monkeypatch)
+    together = cache.run_point(root, "900001", tmp_path / "together", database_version="0.5.23", timeout=5)
+    assert together["warmup_metrics"] is None and together["request_metrics"]["ttft_ms"]["n"] == 3
+    # Two requests issued before the first first token (100 ms after the first issue), one after.
+    rows = timeline()
+    rows[2]["start"] = 2_050_000_000
+    rows[3]["start"] = 5_000_000_000
+    spaced = fetched(tmp_path / "spaced", requests=rows)
+    result = cache.run_point(spaced, "900001", tmp_path / "out", database_version="0.5.23", timeout=5)
+    warmup = result["warmup_metrics"]
+    assert warmup["rule"] == "W1" and warmup["requests"] == [1, 2] and warmup["excluded_matched"] == 2
+    assert warmup["window_s"] == pytest.approx(0.1)
+    assert warmup["ttft_ms"]["n"] == 1 and result["request_metrics"]["ttft_ms"]["n"] == 3
+
+
 def test_run_point_records_the_serving_host_cpu_and_the_host_cost_the_prediction_used(tmp_path, monkeypatch):
     root = fetched(tmp_path / "fetched")
     used = {"serving_host_cpu": "Neoverse-V2", "from_lookup": ["tokenization"], "tokenization": {"workers": 6}}
@@ -1007,7 +1026,10 @@ def test_run_point_reports_unavailable_predictions_instead_of_scoring_them(
     fake_replay(tmp_path, monkeypatch, outcome=outcome, status=status, returncode=returncode)
     result = cache.run_point(root, "900001", tmp_path / "out", database_version="0.5.23", timeout=5)
     assert (
-        result["outcome"] != "completed" and result["request_metrics"] is None and result["per_request_errors"] is None
+        result["outcome"] != "completed"
+        and result["request_metrics"] is None
+        and result["warmup_metrics"] is None
+        and result["per_request_errors"] is None
     )
     assert result["coverage"]["matched"] == 0 and result["coverage"]["missing_prediction"] == 3
     if reason:
