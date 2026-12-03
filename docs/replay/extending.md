@@ -79,9 +79,11 @@ receives the duration in `resolve_pass`, and releases what the pass finished in
 `update_from_output`. To use shared iteration pricing, populate the rank's
 `prefill` and/or `decode` with `PrefillWork::new` and `DecodeWork::new`.
 The timing provider receives the work of every rank in the attention-DP group
-and may return one `IterationMs` for the group. Every rank of the group then
-receives it in `resolve_pass`, including a rank that returned
-`RankWork::idle`. When no rank returns model work, or the provider returns
+and may return one `IterationMs` for the group. Every rank that scheduled in
+this pass then receives it in `resolve_pass`, including a rank that returned
+`RankWork::idle`. A rank that did not schedule, because it was not ready or
+waits for an external command, receives no `resolve_pass`. When no rank
+returns model work, or the provider returns
 none, `resolve_pass` receives `None`: the scheduler sets `end_ms` itself and
 can call the provider it was built with. A pass's first result for
 a request must list it in `admissions`, because the replay counts a request's
