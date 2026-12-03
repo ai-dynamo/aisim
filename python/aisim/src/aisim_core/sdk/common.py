@@ -961,8 +961,7 @@ MULTIMODAL_TEXT_CONFIG_KEY = {
 # speculative BLOCK SIZE served by a standalone trained draft model (block
 # proposal, verified at width nextn+1), NOT a chained target-shaped MTP
 # module. Their checkpoints carry no num_nextn_predict_layers, so
-# nextn="auto" cannot enable speculation and the MTP mismatch warning does
-# not apply (see Task._resolve_model_identity).
+# nextn="auto" cannot enable speculation.
 DSPARK_ARCHITECTURES = frozenset({"KimiK3ForConditionalGeneration"})
 
 # Block size (draft tokens proposed per step) for each DSPARK architecture.

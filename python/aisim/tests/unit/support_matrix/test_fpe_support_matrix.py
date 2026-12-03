@@ -66,7 +66,7 @@ class _FakeTask:
                 setattr(self, f"{role}_backend_version", "0.5.14")
 
     def iter_parallel(self, _role):
-        # Production Task.iter_parallel() yields mutable lists.  The matrix
+        # Production MatrixTask.iter_parallel() yields mutable lists.  The matrix
         # planner must normalize them before deduplicating topologies.
         return iter([[2, 1, 1, 1, 2, 1]])
 

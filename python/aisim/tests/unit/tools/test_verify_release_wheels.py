@@ -44,10 +44,7 @@ def test_release_verifier_rejects_stale_spica_archive_member(verifier, monkeypat
         "aisim/generator/api.py",
         "aisim/logging_utils.py",
         "aisim/sdk/_compat.py",
-        "aisim/sdk/config_adapter/__init__.py",
-        "aisim/sdk/config_adapter/schemas/estimate-request-v1.schema.json",
         "aisim/sdk/engine.py",
-        "aisim/sdk/task_v2.py",
     }
     with zipfile.ZipFile(wheel, "w") as archive:
         for name in required:
@@ -86,11 +83,11 @@ def test_infra_scan_rejects_gap_skill_tool_dataset_report_and_web_payloads(verif
     assert verifier._infra_entries(names) == sorted(names)
 
 
-def test_config_adapter_readme_remains_repository_only(verifier):
+def test_source_payloads_hold_collector_files_and_no_released_config_adapter(verifier):
     payload = verifier._source_payloads()
 
-    assert "aisim/sdk/config_adapter/README.md" not in payload
-    assert "aisim/sdk/config_adapter/schemas/estimate-request-v1.schema.json" in payload
+    # The estimate-request adapter that wheels up to 0.15.0 shipped is a test fixture now.
+    assert not any("sdk/config_adapter/" in name or "released_config_adapter" in name for name in payload)
     assert "collector/cases/base_ops/mla_module.yaml" in payload
     assert "collector/fpm_forward/runtime/fpm_exec.sh" in payload
 
@@ -177,7 +174,6 @@ def _release_wheel(tmp_path, verifier, *, pin=PIN, extra=()):
             "aisim/__init__.py",
             "aisim_core/__init__.py",
             "aisim/generator/api.py",
-            "aisim/sdk/config_adapter/schemas/estimate-request-v1.schema.json",
             "aisim_core/_native.py",
             "aisim_core/_native.pyi",
             "aisim_core/model_configs/meta-llama--Meta-Llama-3.1-8B_config.json",

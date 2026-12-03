@@ -142,6 +142,7 @@
 /tests/test_e2e_accuracy_overview.py                   @ai-dynamo/aisim-infra-codeowners
 /tests/test_e2e_accuracy_workflow.mjs                  @ai-dynamo/aisim-infra-codeowners
 /tests/test_fpm_accuracy_workflow.mjs                  @ai-dynamo/aisim-infra-codeowners
+/tests/fixtures/released_config_adapter/               @ai-dynamo/aisim-infra-codeowners
 /tests/test_artifactory_wheel_handoff.py               @ai-dynamo/aisim-infra-codeowners
 /tests/test_e2e_infx_migration_parity.py               @ai-dynamo/aisim-infra-codeowners
 
@@ -306,6 +307,7 @@
 /.agents/skills/aisim-benchmark-publish/               @ai-dynamo/aisim-forward-pass-engine-codeowners @ai-dynamo/aisim-infra-codeowners @ai-dynamo/access-aisim-maintain
 /.claude/skills/aisim-benchmark-evaluate               @ai-dynamo/aisim-forward-pass-engine-codeowners @ai-dynamo/aisim-infra-codeowners @ai-dynamo/access-aisim-maintain
 /.claude/skills/aisim-replay-performance               @ai-dynamo/aisim-replay-codeowners @ai-dynamo/aisim-mocker-codeowners @ai-dynamo/access-aisim-maintain
+/tests/fixtures/released_config_adapter/               @ai-dynamo/aisim-forward-pass-engine-codeowners @ai-dynamo/aisim-replay-codeowners @ai-dynamo/aisim-infra-codeowners @ai-dynamo/access-aisim-maintain
 /tests/test_e2e_infx_migration_parity.py               @ai-dynamo/aisim-infra-codeowners @ai-dynamo/access-aisim-maintain
 /.agents/skills/aisim-benchmark-evaluate/              @ai-dynamo/aisim-forward-pass-engine-codeowners @ai-dynamo/aisim-infra-codeowners @ai-dynamo/access-aisim-maintain
 /.agents/skills/aisim-replay-performance/              @ai-dynamo/aisim-replay-codeowners @ai-dynamo/aisim-mocker-codeowners @ai-dynamo/access-aisim-maintain
