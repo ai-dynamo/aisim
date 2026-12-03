@@ -620,13 +620,31 @@ def test_cli_runs_no_qsa_verify_case_while_skips_leave_them_out(monkeypatch):
             )
 
 
+def test_points_on_the_fp8_decode_key_take_its_one_module_build(monkeypatch):
+    """The regular and wide QSA decode rows share a module key; a --points run builds the
+    module for its own points, so either row's key is the build, and two keys still raise."""
+    from collector.op_plans import plan
+
+    mod = _import_module(monkeypatch)
+    rows = plan("qwen38_module", "sglang", 103).rows
+    key = ["qsa", "generation", "target", 1, "fp8", "bfloat16", "none", FP8]
+    selection = {"phase": "generation", "tp_size": 1, "kv_cache_dtype": "fp8", "points": ["448,0,65536"]}
+    assert len([row for row in rows if row[:8] == key]) == 2
+    (row,) = mod._cli_rows(rows, _cli_args(**selection, indexer_dtype="bfloat16"))
+    assert row[:8] == key and row[8] == mod._parse_points(["448,0,65536"])
+    with pytest.raises(ValueError, match="2 module keys match"):
+        mod._cli_rows(rows, _cli_args(**selection))
+
+
 @pytest.mark.parametrize(
     ("selection", "rows"),
     [
         ({"phase": "generation", "tp_size": 2, "kv_cache_dtype": "fp8", "indexer_dtype": "bfloat16"}, 1),
+        # The TP 1 FP8-KV BF16-indexer decode key is two rows, its regular and its wide batches.
+        ({"phase": "generation", "tp_size": 1, "kv_cache_dtype": "fp8", "indexer_dtype": "bfloat16"}, 2),
         # A QSA prefill key is one row per batch size: the filter keeps all of them.
         ({"phase": "context", "tp_size": 1, "kv_cache_dtype": "bfloat16", "indexer_dtype": "bfloat16"}, 4),
-        ({"phase": "generation", "tp_size": 1}, 4),
+        ({"phase": "generation", "tp_size": 1}, 5),
         ({"component": "ple", "phase": "context"}, 3),
         # The QSA indexer kernel grid is one row.
         ({"component": "qsa_indexer", "phase": "generation"}, 1),
@@ -871,7 +889,7 @@ def test_cli_points_run_on_one_plan_rows_build(monkeypatch):
         (kv, indexer) for kv in ("bfloat16", "fp8") for indexer in ("bfloat16", "fp8_e4m3")
     }
     assert all(len(row[8]) == 16 * 7 for row in planned)
-    with pytest.raises(ValueError, match="4 rows match"):
+    with pytest.raises(ValueError, match="4 module keys match"):
         mod._cli_rows(rows, _cli_args(tp_size=1, points=["8,118780,118784"]))
     with pytest.raises(ValueError, match="BATCH,PREFIX,X"):
         mod._parse_points(["8:118784"])

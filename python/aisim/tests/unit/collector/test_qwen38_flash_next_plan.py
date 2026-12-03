@@ -416,12 +416,93 @@ def test_qsa_context_points_respect_the_budgets_and_cover_cached_prefixes():
         assert case.prefix + case.x <= 262144
 
 
+WIDE_DECODE_BATCHES = (192, 256, 384, 512)
+DECODE_KV_LENGTHS = (512, 1024, 1536, 2048, 2052, 2560, 3072, 4096, 8192, 16384, 32768, 65536, 131072, 262144)
+
+
 def test_qsa_decode_points_bracket_the_indexer_budget():
-    decode = [case for case in _module_cases() if (case.component, case.phase) == ("qsa", "generation")]
+    decode = [
+        case
+        for case in _module_cases()
+        if (case.component, case.phase) == ("qsa", "generation") and case.batch_size not in WIDE_DECODE_BATCHES
+    ]
     assert {case.prefix for case in decode} == {0}
     assert {2048, 2052, 262144} <= {case.x for case in decode}
     assert {1, 24, 128} <= {case.batch_size for case in decode}
     assert all(case.batch_size * case.x <= 4194304 for case in decode)
+
+
+def _wide(cases):
+    return [
+        case
+        for case in cases
+        if (case.component, case.phase) == ("qsa", "generation") and case.batch_size in WIDE_DECODE_BATCHES
+    ]
+
+
+@pytest.mark.parametrize(("sm", "batches"), [(100, WIDE_DECODE_BATCHES), (103, WIDE_DECODE_BATCHES), (90, (192, 256))])
+def test_wide_qsa_decode_cases_take_every_context_on_their_one_key_with_no_budget(sm, batches):
+    """Past 128 rows the decode rows carry the verify query rows of large batches: every
+    declared context on the declared key (TP 1, FP8 KV, BF16 indexer). Where serving's
+    decode graph stops at 256 (SM90 below TP 4) the eager batches are left out."""
+    wide = _wide(_module_cases(sm))
+    assert {(case.role, case.tp_size, case.kv_cache_dtype, case.indexer_dtype) for case in wide} == {
+        ("target", 1, "fp8", "bfloat16")
+    }
+    points = [(case.batch_size, case.prefix, case.x) for case in wide]
+    assert len(points) == len(set(points))
+    assert set(points) == {(batch, 0, x) for batch in batches for x in DECODE_KV_LENGTHS}
+
+
+@pytest.mark.parametrize(("sm", "eager"), [(89, WIDE_DECODE_BATCHES), (90, (384, 512)), (120, (384, 512))])
+def test_skips_leave_out_the_wide_batches_serving_runs_eagerly(sm, eager):
+    """Under 160 GiB below TP 4 serving's decode graph stops short of them; one eager row
+    would fail the system's whole qwen38 table (one CUDA-graph mode per component and phase)."""
+    op_plan = plan("qwen38_module", "sglang", sm)
+    assert not [case for case in _wide(op_plan.cases) if case.batch_size in eager]
+    counted = {region.region: region.cases for region in op_plan.removed if "batch_size" in region.region}
+    assert counted == {f"component=qsa,phase=generation,tp_size=1,batch_size={batch}": 14 for batch in eager}
+
+
+def test_sglang_times_the_wide_decode_points_on_a_build_of_their_own():
+    rows = [row for row in plan("qwen38_module", "sglang", 103).rows if row[:2] == ["qsa", "generation"]]
+    key = ["qsa", "generation", "target", 1, "fp8", "bfloat16", "none", FP8]
+    wide, regular = sorted((row for row in rows if row[:8] == key), key=lambda row: len(row[8]))
+    assert {batch for batch, _p, _x in wide[8]} == set(WIDE_DECODE_BATCHES)
+    assert not {batch for batch, _p, _x in regular[8]} & set(WIDE_DECODE_BATCHES)
+    # A case filter on the row's first point selects the wide build alone.
+    assert wide[8][0] == [192, 0, 512] and regular[8][0] != [192, 0, 512]
+    assert len(wide[8]) == 56
+
+
+def test_wide_decode_batches_may_not_repeat_a_decode_batch():
+    from collector.op_plans import _qwen38_wide_decode_batches
+
+    with pytest.raises(ValueError, match=r"repeat decode batch sizes \[128\]"):
+        _qwen38_wide_decode_batches({"qsa_generation_batch_sizes": [64, 128], "qsa_generation_wide_batch_sizes": [128]})
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("qsa_generation_wide_tp_sizes", [8]),
+        ("qsa_generation_wide_kv_cache_dtypes", ["fp8_e5m2"]),
+        ("qsa_generation_wide_indexer_dtypes", ["float16"]),
+    ],
+)
+def test_a_wide_decode_key_outside_the_decode_rows_raises(field, value):
+    from collector.op_plans import _qwen38_wide_decode_keys
+
+    sweep = {
+        "kv_cache_dtypes": ["bfloat16", "fp8"],
+        "indexer_dtypes": ["bfloat16", "fp8_e4m3"],
+        "qsa_generation_wide_tp_sizes": [1],
+        "qsa_generation_wide_kv_cache_dtypes": ["fp8"],
+        "qsa_generation_wide_indexer_dtypes": ["bfloat16"],
+    }
+    assert _qwen38_wide_decode_keys(sweep, [1, 2, 4]) == {(1, "fp8", "bfloat16")}
+    with pytest.raises(ValueError, match=f"{field} .* must be among the decode rows'"):
+        _qwen38_wide_decode_keys({**sweep, field: value}, [1, 2, 4])
 
 
 VERIFY_BATCHES = tuple(range(1, 17))
@@ -543,8 +624,8 @@ def test_sglang_rows_time_every_case_once_on_one_build_per_key(monkeypatch):
             points[(component, phase, role, tp, kv, indexer, ple, batch, prefix, x, model)] += 1
     assert set(points.values()) == {1}
     assert len(points) == len(op_plan.cases)
-    # A QSA prefill row holds one batch size, a verify row one draft width; decode and
-    # PLE rows hold their whole group.
+    # A QSA prefill row holds one batch size, a verify row one draft width; a decode
+    # group is its regular and its wide row, and a PLE row holds its whole group.
     for component, phase, *_rest, row_points in rows:
         if (component, phase) == ("qsa", "context"):
             assert len({batch for batch, _p, _x in row_points}) == 1

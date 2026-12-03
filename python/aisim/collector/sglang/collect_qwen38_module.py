@@ -2256,8 +2256,8 @@ def _parse_points(values) -> list[list[int]]:
 
 
 def _cli_rows(rows, args) -> list:
-    """The plan rows a CLI run selects; with explicit points, the one row whose module
-    build times them."""
+    """The plan rows a CLI run selects; with explicit points, one row on the selection's
+    single module key, which the worker builds for those points."""
     model = _declared_row(args.model)["model_path"]
     selected = [
         row
@@ -2274,9 +2274,12 @@ def _cli_rows(rows, args) -> list:
         )
     if args.points is None:
         return selected
-    if len(selected) != 1:
+    # One module key may span rows (the regular and wide QSA decode builds); the worker
+    # sizes a build from the points it is given, so the key alone picks the build.
+    keys = {tuple(row[:8]) for row in selected}
+    if len(keys) != 1:
         raise ValueError(
-            f"--points runs on one plan row's module build; {len(selected)} rows match "
+            f"--points runs on one plan row's module build; {len(keys)} module keys match "
             "(narrow with --tp-size, --kv-cache-dtype and --indexer-dtype)"
         )
     return [[*selected[0][:8], _parse_points(args.points)]]

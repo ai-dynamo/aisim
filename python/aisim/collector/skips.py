@@ -483,6 +483,33 @@ SKIPS: list[dict] = [
     # when both hold: a smoke, run from a branch commit without it, passes, and a
     # consumer reads verify rows.
     {"backend": "sglang", "op": "qwen38_module", "phase": "verify"},
+    # Below TP 4 on a GPU under 160 GiB, serving's decode CUDA graph stops short of the
+    # wide QSA decode batches (arg_groups/memory_hook.py:89-180 via
+    # runtime_limits.serving_memory_defaults; arg_groups/cuda_graph_hook.py
+    # generate_decode_cuda_graph_batch_sizes). It stops at 256 on SM90 (H100, H200)
+    # and SM120 (RTX PRO 6000), and at 32-48 on SM89, so those batches would time
+    # eagerly. The QSA decode rows below 256 are graph-timed, and the Rust qwen38 loader
+    # admits one CUDA-graph mode per component and phase (perf_database/qwen38.rs load),
+    # so one eager row would fail the system's whole table. (On SM89 the regular decode
+    # rows past 32-48 already time eagerly.)
+    {
+        "backend": "sglang",
+        "op": "qwen38_module",
+        "sm": [90, 120],
+        "component": "qsa",
+        "phase": "generation",
+        "tp_size": [1, 2],
+        "batch_size": [384, 512],
+    },
+    {
+        "backend": "sglang",
+        "op": "qwen38_module",
+        "sm": 89,
+        "component": "qsa",
+        "phase": "generation",
+        "tp_size": [1, 2],
+        "batch_size": [192, 256, 384, 512],
+    },
     # TRT-LLM's and vLLM's GDN run functions take no SSM state dtype and run the
     # float32 state (op_plans._gdn_rows_without_state_dtype), so a bfloat16-state
     # case would time the float32 state again under the bfloat16 case.

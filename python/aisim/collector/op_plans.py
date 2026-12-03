@@ -2277,6 +2277,50 @@ def _qwen38_qsa_points(phase: str, sweep: dict, max_position: int) -> list[tuple
     ]
 
 
+_NO_QWEN38_WIDE = {"qsa_generation_batch_sizes": []}
+
+
+def _qwen38_wide_decode_batches(sweep: dict) -> set[int]:
+    """The wide QSA decode batch sizes, which no regular decode batch may repeat."""
+    wide = {int(batch) for batch in sweep.get("qsa_generation_wide_batch_sizes", [])}
+    overlap = wide & {int(batch) for batch in sweep["qsa_generation_batch_sizes"]}
+    if overlap:
+        raise ValueError(f"qsa_generation_wide_batch_sizes repeat decode batch sizes {sorted(overlap)}")
+    return wide
+
+
+def _qwen38_wide_decode_points(sweep: dict, max_position: int) -> list[tuple[int, int, int]]:
+    """The (batch, 0, x) wide QSA decode points: every wide batch at every decode KV length,
+    with no KV-token budget (the worker refuses what the KV pool cannot hold)."""
+    return [
+        (batch, 0, int(x))
+        for batch in sorted(_qwen38_wide_decode_batches(sweep))
+        for x in sweep["qsa_generation_kv_lengths"]
+        if int(x) <= max_position
+    ]
+
+
+def _qwen38_wide_decode_keys(sweep: dict, shards: list[int]) -> set[tuple[int, str, str]]:
+    """The (tp, kv dtype, indexer dtype) decode keys that take the wide batches; each declared
+    value must be one the model row's shards and the decode sweep already plan."""
+    declared = {
+        "qsa_generation_wide_tp_sizes": ([int(tp) for tp in sweep.get("qsa_generation_wide_tp_sizes", [])], shards),
+        "qsa_generation_wide_kv_cache_dtypes": (
+            [str(dtype) for dtype in sweep.get("qsa_generation_wide_kv_cache_dtypes", [])],
+            sweep["kv_cache_dtypes"],
+        ),
+        "qsa_generation_wide_indexer_dtypes": (
+            [str(dtype) for dtype in sweep.get("qsa_generation_wide_indexer_dtypes", [])],
+            sweep["indexer_dtypes"],
+        ),
+    }
+    for name, (values, planned) in declared.items():
+        if not set(values) <= set(planned):
+            raise ValueError(f"{name} {values} must be among the decode rows' {sorted(planned)}")
+    tps, kvs, indexers = (values for values, _planned in declared.values())
+    return {(tp, kv, indexer) for tp in tps for kv in kvs for indexer in indexers}
+
+
 def _qwen38_indexer_points(sweep: dict, max_position: int) -> list[tuple[int, int, int]]:
     """The (rows, L_short, L_long) points of the QSA indexer kernel: each declared grid's
     rows crossed with its (L_short, L_long) pairs, within the model's context."""
@@ -2297,7 +2341,9 @@ def _expand_qwen38_module() -> list[Qwen38ModuleCase]:
     projections are BF16 and the PLE table FP8 in every declared artifact), its
     attention TP shards and its PLE table dtype; the base sweep gives the points.
     QSA runs every phase (prefill, decode and MTP target verify) on every TP shard, KV
-    dtype and indexer dtype; collector/skips.py leaves SGLang's verify cases out.
+    dtype and indexer dtype; collector/skips.py leaves SGLang's verify cases out. QSA
+    decode also runs the wide batches on their declared TP sizes, KV dtypes and indexer
+    dtypes, without the decode KV-token budget.
     ``qsa_indexer`` runs TP 1 on each declared indexer dtype: the indexer is replicated
     across attention TP (a ReplicatedLinear with unsharded heads,
     layers/attention/qsa/qsa_indexer.py:81-87), so its score kernel's inputs are the same
@@ -2319,16 +2365,21 @@ def _expand_qwen38_module() -> list[Qwen38ModuleCase]:
         max_position = int(row["max_position_embeddings"])
         shards = [int(tp) for tp in row["tensor_parallel_sizes"]]
         ple_dtypes = [str(dtype) for dtype in row["ple_table_dtypes"]]
+        wide_points = _qwen38_wide_decode_points(sweep, max_position)
+        wide_keys = _qwen38_wide_decode_keys(sweep, shards)
         for phase in ("context", "generation", "verify"):
             points = _qwen38_qsa_points(phase, sweep, max_position)
             for tp in shards:
                 for kv_dtype in sweep["kv_cache_dtypes"]:
                     for indexer_dtype in sweep["indexer_dtypes"]:
+                        # A decode group's wide points follow its regular ones, so the
+                        # group's cases stay contiguous.
+                        wide = phase == "generation" and (tp, kv_dtype, indexer_dtype) in wide_keys
                         cases += [
                             Qwen38ModuleCase(
                                 "qsa", phase, "target", tp, kv_dtype, indexer_dtype, _QWEN38_NONE, *point, model_path
                             )
-                            for point in points
+                            for point in points + (wide_points if wide else [])
                         ]
         indexer_points = _qwen38_indexer_points(sweep, max_position)
         for kv_dtype in sweep["qsa_indexer_kv_cache_dtypes"]:
@@ -2375,20 +2426,26 @@ def _expand_qwen38_module() -> list[Qwen38ModuleCase]:
 
 def _sglang_qwen38_rows(cases: list[Qwen38ModuleCase], sm_version: int | None) -> list[tuple[list, tuple]]:
     """One run_qwen38_module_worker task per module build: a QSA prefill batch, every
-    point of one QSA verify draft width, or every point of a QSA decode, QSA indexer or
-    PLE group (a QSA indexer row builds no module: it times the kernel alone).
+    point of one QSA verify draft width, the regular or the wide points of a QSA decode
+    group, or every point of a QSA indexer or PLE group (a QSA indexer row builds no
+    module: it times the kernel alone).
 
     A verify build sizes its CUDA-graph state by its draft width (q_len tokens per
-    request), so a row holds one width. A row keeps the module key, then the
-    [batch, prefix, x] points, shortest prefix and fewest tokens first, so a fault at
-    a long point leaves the shorter ones measured.
+    request), so a row holds one width. A build sizes its KV pool for its largest point,
+    so the wide decode batches (qsa_generation_wide_batch_sizes, no KV-token budget)
+    take a build of their own and leave the regular decode build unchanged. A row keeps
+    the module key, then the [batch, prefix, x] points, shortest prefix and fewest
+    tokens first, so a fault at a long point leaves the shorter ones measured.
     """
+    wide = _qwen38_wide_decode_batches(get_base_common_case_values("qwen38_module") or _NO_QWEN38_WIDE)
     tasks: dict[tuple, list[Qwen38ModuleCase]] = {}
     for case in cases:
         if (case.component, case.phase) == ("qsa", "context"):
             split = case.batch_size
         elif case.phase == "verify":
             split = case.x - case.prefix
+        elif (case.component, case.phase) == ("qsa", "generation") and case.batch_size in wide:
+            split = "wide"
         else:
             split = 0
         key = tuple(getattr(case, field) for field in _QWEN38_GROUP)

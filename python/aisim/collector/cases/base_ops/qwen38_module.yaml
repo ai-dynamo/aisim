@@ -54,6 +54,23 @@ common_case_values:
     - 262144
     # Budget: batch * x KV tokens per decode forward.
     qsa_generation_max_kv_tokens: 4194304
+    # Wide decode batches: the same decode rows at batch sizes past 128, at every
+    # declared x, with no KV-token budget. A verify forward of b requests reads the
+    # decode rows at b * q_len query rows, past 128 from 33 requests at q_len 4.
+    # They are declared on one decode key: TP 1, serving's FP8 KV cache and the BF16
+    # indexer. Add values to widen them; each wide build fills a cache of up to
+    # 512 x 262144 tokens before its points. Each batch is a captured decode batch
+    # where serving's decode graph reaches 512 (arg_groups/cuda_graph_hook.py
+    # generate_decode_cuda_graph_batch_sizes; max_bs 512 at >= 160 GiB or TP 4,
+    # runtime_limits.serving_memory_defaults); collector/skips.py leaves out the
+    # batches serving would run eagerly. They run on a module build of their own
+    # (op_plans._sglang_qwen38_rows), so the rows above keep their build and their
+    # values. A point the KV pool cannot hold is refused before allocation and
+    # recorded.
+    qsa_generation_wide_batch_sizes: [192, 256, 384, 512]
+    qsa_generation_wide_tp_sizes: [1]
+    qsa_generation_wide_kv_cache_dtypes: [fp8]
+    qsa_generation_wide_indexer_dtypes: [bfloat16]
     # QSA target verify (MTP): each of batch requests holds x - q_len cached tokens
     # and verifies q_len draft tokens in one TARGET_VERIFY forward, so its last query
     # token attends x KV entries, as a decode row's one token does. q_len is
