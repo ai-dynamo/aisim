@@ -523,6 +523,31 @@ fn a_supplied_scheduler_rejects_what_it_does_not_own() {
     assert!(format!("{error:#}").contains("Belady policy"), "{error:#}");
 }
 
+#[test]
+fn a_disaggregated_request_fails_on_a_scheduler_without_handoff_commands() {
+    let pool = WorkerPoolSpec {
+        initial_workers: 1,
+        startup_delay_ms: 0.0,
+    };
+    let mut spec = replay_spec(vec![request("a", 2)]);
+    spec.topology = ReplayTopology::Disaggregated {
+        prefill: pool.clone(),
+        decode: pool,
+        handoff_latency_ms: 0.0,
+    };
+    spec.adapters.placement.config = serde_json::json!({ "load_balance_method": "total_tokens" });
+    let factory = ReplayEngineFactory::new()
+        .with_scheduler(|identity, timing| fifo(identity.dp_rank, timing, false));
+
+    // The replay does not stop: the request whose prefill submission the
+    // scheduler rejects ends as failed.
+    let report = Replayer::new(spec, factory).unwrap().run().unwrap();
+    assert_eq!(report.request_counts.completed_requests, 0);
+    let record = &report.per_request[0];
+    assert_eq!(format!("{:?}", record.terminal_status), "Failed");
+    assert_eq!(record.admission_count, 0);
+}
+
 /// Synthetic phase timing that exposes recorded wait through power evidence.
 struct WaitTracking {
     phase_ms: f64,
