@@ -331,6 +331,24 @@ def test_dp_attention_rejected_shape_is_skipped_not_fatal(caplog):
     assert "data-parallel attention is not supported" in caplog.text
 
 
+@pytest.mark.usefixtures("raw_data_coordinates")
+@pytest.mark.model("nvidia/GLM-5.3-Flash-NVFP4")
+def test_invalid_parallel_size_control_propagates():
+    # A model_controls positivity error is bad input, not a rejected shape. It
+    # must surface instead of being logged as a skip and turned into
+    # NoViableParallelConfig.
+    with pytest.raises(ValueError, match="cp_size must be a positive integer"):
+        parallel_configs_for(
+            "nvidia/GLM-5.3-Flash-NVFP4",
+            "h200_sxm",
+            gpu_budget=8,
+            deployment_mode="agg",
+            backend="vllm",
+            max_seq_len=2176,
+            model_controls={"cp_size": 0},
+        )
+
+
 @pytest.mark.parametrize("tp", [0, 1])
 def test_explicit_dense_pin_requires_positive_width_with_fixed_kv(monkeypatch, tp):
     monkeypatch.setattr(

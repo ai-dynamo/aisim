@@ -53,21 +53,22 @@ logger = logging.getLogger(__name__)
 # of the model, so enumeration skips the shape instead of aborting.
 _TP_DIVISIBILITY = re.compile(r"divisible by (tp_size|tensor parallel size)")
 
-# A model builder also rejects a *parallel shape* it does not model, such as
-# data-parallel attention, pipeline parallelism, or context parallelism
-# (GLM-5.3-Flash and DeepSeek-V4.1 both require attention_dp_size=pp_size=cp_size=1).
-# The rejection arrives wrapped as "unsupported model/backend/GPU for KV-cache
-# estimation: ...". Like the TP case above, it is a property of this shape, so
-# drop it instead of aborting an enumeration that also contains feasible
-# tensor-parallel shapes. Combination-level rejections (an unsupported backend,
-# MegaMoE, an unsupported nextn) do not match and still surface.
+# A model builder also rejects *data-parallel attention*, which the sweeper
+# enumerates by default (GLM-5.3-Flash and DeepSeek-V4.1 require
+# attention_dp_size=1). The rejection arrives wrapped as "unsupported
+# model/backend/GPU for KV-cache estimation: ..." and says either
+# "data-parallel attention is not supported" or
+# "requires attention_dp_size=1". Like the TP case above, it is a property of
+# this shape, so drop it instead of aborting an enumeration that also contains
+# feasible tensor-parallel shapes. Match the builder's requirement wording only:
+# a positivity error such as "cp_size must be a positive integer, got 0" is a
+# bad-input error and must propagate. Pipeline and context parallelism never
+# reach here because ``ParallelShape.pp`` is pinned to 1 and it has no ``cp``.
+# Combination-level rejections (an unsupported backend, MegaMoE, an unsupported
+# nextn) do not match and still surface.
 _SHAPE_TOPOLOGY_REJECTION = re.compile(
     r"data-parallel attention"
-    r"|context parallel(?:ism)?"
-    r"|attention_dp_size"
-    r"|pipeline parallel(?:ism)?"
-    r"|\bpp_size\b"
-    r"|\bcp_size\b",
+    r"|requires attention_dp_size\s*=\s*1\b",
     re.IGNORECASE,
 )
 
@@ -252,7 +253,7 @@ def estimate_kv_tokens(
         #    shard the model's (FP8 block-)quantized MoE dims (e.g. MiniMax-M2.5 moe_tp=8:
         #    moe_intermediate_size 1536 / 8 not divisible by weight_block_size 128). This is a
         #    property of *this shape*, not the model, so the enumerator should just drop it.
-        #  - a model builder rejects the shape's topology (data-parallel attention, PP, CP)
+        #  - a model builder rejects the shape's topology (data-parallel attention)
         #    or a sharded dimension that does not divide (see the two regexes above).
         if "no KV budget" in msg or "Invalid quantized MoE configuration" in msg:
             return None

@@ -211,6 +211,35 @@ def test_estimate_kv_tokens_propagates_combination_level_rejection(monkeypatch):
     assert not isinstance(excinfo.value, IllegalParallelShape)
 
 
+def test_estimate_kv_tokens_propagates_context_parallelism_rejection(monkeypatch):
+    # CP is not a sweeper dimension. Its wrapper's inner text names
+    # attention_dp_size=1, but the rejection is combination-level, not a shape.
+    def reject_cp(model_path, system, backend, **kwargs):
+        raise ValueError(
+            "context parallelism is not supported for KV-cache estimation of this "
+            f"model/backend (model={model_path}, backend={backend}, cp_size=2, dcp_size=1): "
+            "sglang CP requires tp_size=1 and attention_dp_size=1 when cp_size>1"
+        )
+
+    monkeypatch.setattr(kv_estimate_mod, "estimate_kv_cache", reject_cp)
+    with pytest.raises(ValueError, match="context parallelism is not supported") as excinfo:
+        estimate_kv_tokens(ParallelShape(tp=2, dp=1, moe_tp=1, moe_ep=2), **_COMMON)
+    assert not isinstance(excinfo.value, IllegalParallelShape)
+
+
+@pytest.mark.parametrize("name", ["cp_size", "pp_size", "attention_dp_size"])
+def test_estimate_kv_tokens_propagates_parallel_size_validation_error(monkeypatch, name):
+    # A positivity check is bad input, not a shape rejection. The builder names
+    # the knob before construction, but the sweeper must not swallow the error.
+    def reject_invalid_size(model_path, system, backend, **kwargs):
+        raise ValueError(f"{name} must be a positive integer, got 0")
+
+    monkeypatch.setattr(kv_estimate_mod, "estimate_kv_cache", reject_invalid_size)
+    with pytest.raises(ValueError, match=f"{name} must be a positive integer") as excinfo:
+        estimate_kv_tokens(ParallelShape(tp=1, dp=2, moe_tp=1, moe_ep=2), **_COMMON)
+    assert not isinstance(excinfo.value, IllegalParallelShape)
+
+
 def test_feasible_shape_tokens_resolves_version_when_missing(monkeypatch):
     monkeypatch.setattr(
         "aisim.sweeper.kv_estimate.get_latest_database_version",
