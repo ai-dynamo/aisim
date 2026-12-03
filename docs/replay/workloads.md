@@ -84,7 +84,7 @@ the current SA convention.
 | `traffic.load.agentic_profile.response_grace_seconds` | `30` when enabled | `x` | `-` | Nonnegative finite time for already submitted requests to respond after the admission deadline; remaining client requests are then canceled. |
 | `traffic.load.agentic_profile.cancel_drain_seconds` | `10` when enabled | `x` | `-` | Nonnegative finite upper bound for cancellation acknowledgements. The supported offline runtimes acknowledge synchronously; this does not guarantee server/GPU cleanup. |
 | `traffic.load.agentic_profile.tree_idle_cap_seconds` | `300` when enabled | `x` | `-` | Positive finite idle cap for advancing a play's pending workload timers when that play has no outstanding requests. |
-| `traffic.load.agentic_profile.global_idle_cap_seconds` | `10` when enabled | `x` | `-` | Positive finite idle cap for advancing pending workload timers when the entire client workload has no outstanding requests. Engine completions and server cleanup keep their actual timestamps. |
+| `traffic.load.agentic_profile.global_idle_cap_seconds` | `10` when enabled | `x` | `-` | Positive finite idle cap for pending workload timers when the entire client workload has no outstanding requests: when the workload turns idle, every pending timer shifts so the earliest fires one cap after the idle start (the shift stands if another timer wakes inside the window; a timer already within the cap is not moved). Engine completions and server cleanup keep their actual timestamps. |
 | `traffic.load.agentic_profile.burst_phase_starts` | `false` | `x` | `-` | Align each lane's first eligible profiling request to the phase start. Also start primers together for `live_trajectory_v1` and `primers_only` warmup. |
 | `traffic.load.ignore_trace_delays` | `false` | `x` | `-` | Optional boolean; `true` zeroes authored root/remaining timestamps and dependency delays in `weka`, `agentic_mooncake`, or agentic `dynamo` timestamp replay while preserving dependency edges. Requires `trace_timestamps` without `replay_concurrency` and cannot combine with `speedup`/`arrival_speedup_ratio`. |
 | `traffic.stop.requests` | `100` for default traffic | `x` | `-` | Positive integer; 10× default concurrency; synthetic request source only. |
@@ -694,7 +694,7 @@ also applies without a continuous profile.
 | `response_grace_seconds` | `30` | Time for already issued requests to finish after the deadline. Requests still running are then canceled. |
 | `cancel_drain_seconds` | `10` | Upper bound for cancellation acknowledgements. Offline runtimes acknowledge immediately. |
 | `tree_idle_cap_seconds` | `300` | Longest idle wait inside a play with no outstanding requests; longer authored waits are shortened. |
-| `global_idle_cap_seconds` | `10` | Longest idle wait when no client request is outstanding. |
+| `global_idle_cap_seconds` | `10` | Longest idle wait when no client request is outstanding; the shift is committed when the workload turns idle. |
 | `burst_phase_starts` | `false` | Align each lane's first eligible profiling request to the phase start. Also start primers together for `live_trajectory_v1` and `primers_only` warmup. |
 
 `agentic_profile: {}` uses all defaults. Durations and idle caps must be
