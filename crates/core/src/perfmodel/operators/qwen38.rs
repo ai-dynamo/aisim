@@ -25,7 +25,7 @@
 //! - [`Qwen38MtpIterationOp`]: the GPU work an MTP decode iteration runs
 //!   between its forwards' timers (sampling, the GDN state commit, other eager
 //!   kernels) and its host idle, once per iteration and in no forward pass
-//!   (measured constants per system and TP/EP size, see the op).
+//!   (measured constants per `nextn`, system and TP/EP size, see the op).
 //!
 //! Execution boundaries follow sgl-project/sglang v0.5.23
 //! (297e54fd105e974cdf401e5b4d20253a22c16f90, Apache-2.0):
@@ -122,6 +122,13 @@ pub struct Qwen38QsaOp {
     pub kv_cache_dtype: KvCacheQuantMode,
     pub indexer_dtype: String,
     pub projection_quant_mode: GemmQuantMode,
+    /// The MTP `nextn` of an `mtp_draft` decode, whose draft graph runs `nextn - 1`
+    /// decodes: it selects the measured draft QSA cell of that depth
+    /// ([`DRAFT_QSA_ATTENTION_NEXTN2_US`]). Tail-appended in the unreleased schema
+    /// 31; `None` (the target role, or an op serialized without it) reads the
+    /// `nextn` 3 cells, as every depth did before.
+    #[serde(default)]
+    pub draft_nextn: Option<u32>,
 }
 
 impl Qwen38QsaOp {
@@ -355,17 +362,28 @@ impl Qwen38QsaOp {
     /// layer, in ms: the sparse attention over the selection its draft extend
     /// captured, the K/V preparation and write, the Q/K norm with RoPE, the
     /// output gate and the draft graph's QSA metadata. `None` outside SGLang
-    /// 0.5.23, for the target role, or without a measured cell. The cells were
-    /// measured at `nextn` 3 (two draft decodes per graph, which share the
-    /// graph's QSA metadata); another `nextn` reuses them, unmeasured.
+    /// 0.5.23, for the target role, or without a measured cell. A decode at
+    /// `draft_nextn` 2 reads its own cell where one was measured
+    /// ([`DRAFT_QSA_ATTENTION_NEXTN2_US`]); every other decode reads the `nextn` 3
+    /// cells (two draft decodes per graph, which share the graph's QSA metadata),
+    /// at another `nextn` unmeasured.
     fn draft_attention_ms(&self, db: &PerfDatabase, batch: u32) -> Option<f64> {
         if self.role != "mtp_draft" || db.backend != "sglang" || db.version != "0.5.23" {
             return None;
         }
-        DRAFT_QSA_ATTENTION_US
-            .iter()
-            .chain(DRAFT_QSA_ATTENTION_UNMEASURED.iter().map(|(cell, _)| cell))
-            .find(|(system, tp, ..)| *system == db.system && *tp == self.tp_size)
+        let deployment =
+            |&&(system, tp, ..): &&DraftQsaCell| system == db.system && tp == self.tp_size;
+        let own_depth = match self.draft_nextn {
+            Some(2) => DRAFT_QSA_ATTENTION_NEXTN2_US.iter().find(deployment),
+            _ => None,
+        };
+        own_depth
+            .or_else(|| {
+                DRAFT_QSA_ATTENTION_US
+                    .iter()
+                    .chain(DRAFT_QSA_ATTENTION_UNMEASURED.iter().map(|(cell, _)| cell))
+                    .find(deployment)
+            })
             .map(|&(_, _, lo, hi, base, per_row)| {
                 let rows = f64::from(batch.clamp(lo, hi));
                 (base + per_row * rows) / 1000.0
@@ -389,7 +407,8 @@ impl Qwen38QsaOp {
 /// [`MTP_GRAPH_US`]). The collector cannot
 /// time this call on its own: it runs only inside the draft worker, on the
 /// selection the draft extend captured. A system and TP without a cell reads the
-/// target decode rows at the indexer budget instead.
+/// target decode rows at the indexer budget instead. These cells are measured at
+/// `nextn` 3; the `nextn` 2 cells are [`DRAFT_QSA_ATTENTION_NEXTN2_US`].
 /// `(system, tp_size, rows_lo, rows_hi, base_us, per_row_us)`.
 type DraftQsaCell = (&'static str, u32, u32, u32, f64, f64);
 
@@ -409,15 +428,35 @@ const DRAFT_QSA_ATTENTION_US: [DraftQsaCell; 8] = [
 /// present: GB300 TP4/EP4 is measured (nsys-free CUPTI capture).
 const DRAFT_QSA_ATTENTION_UNMEASURED: [(DraftQsaCell, &str); 0] = [];
 
+/// The draft QSA cells measured at `nextn` 2, read by a draft decode whose
+/// `draft_nextn` is 2 (any other system or TP keeps its `nextn` 3 cell there). At
+/// `nextn` 2 the draft graph runs one decode, which carries the graph's QSA metadata
+/// alone. Same derivation as [`DRAFT_QSA_ATTENTION_US`] (the non-GEMM QSA kernels of
+/// the draft graph per decode, a least-squares line through the per-batch medians
+/// weighted by kept passes, held at the nearest end of the measured rows) on CUPTI
+/// captures through SGLang's torch-profiler window (the method of the GB300 TP4/EP4
+/// cells, see [`MTP_GRAPH_US`]): B200 TP1 job 3142950 (point 447673, concurrency 24,
+/// rows 1-22, pass-weighted median 23.39 us), GB300 TP1 job 2544362 (point 447621,
+/// concurrency 80, rows 36-72, median 86.50 us). Both pass the closure of the traced
+/// draft graph window against the profiler-free FPM DeviceTimer, within 5 % at every
+/// batch with 10 or more steps in both. Below 36 rows GB300 TP1 holds at its
+/// 36-row value (60.6 us), above the 16.47 us its `nextn` 3 cell measured at 2.
+const DRAFT_QSA_ATTENTION_NEXTN2_US: [DraftQsaCell; 2] = [
+    ("b200_sxm", 1, 1, 22, 17.38, 1.003),
+    ("gb300", 1, 36, 72, 31.68, 0.804),
+];
+
 /// The framework kernels and idle time of one replay of an MTP CUDA graph that no
 /// module op covers: the draft extend's (capture of its QSA top-k rows for the
 /// draft decodes, logits row gathers and softcap, copies), one replay of the draft
 /// decode graph, which runs all `nextn - 1` draft decodes (their selection lookup
 /// on the side stream, top-1 sampling, copies), or one replay of the target-verify
 /// graph (graph `verify`). A measured per-SKU op constant (nsys; the GB300 TP4/EP4
-/// MTP cells CUPTI): for SGLang 0.5.23
-/// at `nextn` 3 it prices the graph's framework time and its idle gaps; otherwise
-/// it falls back to `fallback_kernels` at the system's memory-op constant.
+/// MTP cells and the `nextn` 2 cells CUPTI): for SGLang 0.5.23 at `nextn` 3, and at
+/// `nextn` 2 where [`MTP_GRAPH_NEXTN2_US`] has a cell, it prices the graph's
+/// framework time and its idle gaps per replay; otherwise it falls back to
+/// `fallback_kernels` at the system's memory-op constant. The model prices one
+/// replay of each graph per decode iteration at every `nextn`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Qwen38MtpGraphOp {
@@ -465,6 +504,9 @@ pub struct Qwen38MtpGraphOp {
 /// extend MAPE from 7.26 to 4.26 % and the draft phase from 5.52 to 5.86 % (bias
 /// +5.65 %): the derived cells scored better on the draft phase, and the measured
 /// cells are kept for the draft extend.
+///
+/// These cells are measured at `nextn` 3 (two decodes per draft decode graph); the
+/// `nextn` 2 cells are [`MTP_GRAPH_NEXTN2_US`].
 /// `(system, tp_size, draft_extend_us, draft_decode_us)`.
 type MtpGraphCell = (&'static str, u32, f64, f64);
 
@@ -515,6 +557,32 @@ const VERIFY_GRAPH_US: [(&str, u32, f64); 7] = [
 const VERIFY_GRAPH_UNMEASURED: [((&str, u32, f64), &str); 1] =
     [(("gb300", 4, 267.1), "unmeasured: GB300 TP1")];
 
+/// The draft graph cells measured at `nextn` 2, where the draft decode graph runs one
+/// decode: per replay, the same derivation as [`MTP_GRAPH_US`] with the model's own
+/// ops of one draft decode (12 us) left out of the draft decode graph, on CUPTI
+/// captures through SGLang's torch-profiler window (the GB300 TP4/EP4 method) of
+/// SGLang v0.5.23 serving the AgentX workload at seed 42 with `nextn` 2 (3 draft
+/// tokens), each cell's served checkpoint, FP8 KV cache and HiCache: B200 TP1 job
+/// 3142950 (point 447673, concurrency 24, 932 draft passes at batches 1-22), GB300
+/// TP1 job 2544362 (point 447621, concurrency 80, 424 draft passes at batches
+/// 36-72), pass-weighted medians over the batches with 5 or more kept passes. Each
+/// graph's traced window lies within 5 % of the profiler-free FPM DeviceTimer median
+/// at 13 of 13 (B200) and 14 of 14 (GB300) batches for the draft decode graph and 12
+/// of 13 and 14 of 14 for the draft extend. Every other system and TP counts its
+/// framework kernels at `nextn` 2, as before.
+const MTP_GRAPH_NEXTN2_US: [MtpGraphCell; 2] =
+    [("b200_sxm", 1, 85.3, 54.7), ("gb300", 1, 104.9, 99.4)];
+
+/// The deployments whose verify graph at `nextn` 2 reads their `nextn` 3 cell in
+/// [`VERIFY_GRAPH_US`] (those with a [`MTP_GRAPH_NEXTN2_US`] cell), `(system,
+/// tp_size)`. Their `nextn` 2 captures also yield a verify term (B200 TP1 271.3 us,
+/// GB300 TP1 408.5 us per replay), which is not used: CUPTI splits the verify
+/// graph's kernel and idle time differently from nsys (the GB300 TP1 calibration
+/// reproduces the nsys verify term at 0.719x, see [`MTP_GRAPH_US`]), so it is not
+/// comparable with the nsys cells. Every other deployment has no verify term at
+/// `nextn` 2, as before.
+const VERIFY_GRAPH_NEXTN2_FROM_NEXTN3: [(&str, u32); 2] = [("b200_sxm", 1), ("gb300", 1)];
+
 impl Qwen38MtpGraphOp {
     pub fn validate(&self) -> Result<(), AicError> {
         if !matches!(
@@ -529,22 +597,38 @@ impl Qwen38MtpGraphOp {
         Ok(())
     }
 
-    /// The measured time of one graph replay in us, when a cell applies.
+    /// The measured time of one graph replay in us, when a cell of this `nextn`
+    /// applies: the `nextn` 3 cells, or at `nextn` 2 the [`MTP_GRAPH_NEXTN2_US`]
+    /// cells and, for those deployments, the `nextn` 3 verify cell.
     fn measured_us(&self, db: &PerfDatabase) -> Option<f64> {
-        if db.backend != "sglang" || db.version != "0.5.23" || self.nextn != 3 {
+        if db.backend != "sglang" || db.version != "0.5.23" {
             return None;
         }
+        let deployment = (db.system.as_str(), self.tp_size);
+        let draft_cells: &[MtpGraphCell] = match self.nextn {
+            3 => &MTP_GRAPH_US,
+            2 => &MTP_GRAPH_NEXTN2_US,
+            _ => return None,
+        };
         if self.graph == "verify" {
+            if self.nextn == 2 && !VERIFY_GRAPH_NEXTN2_FROM_NEXTN3.contains(&deployment) {
+                return None;
+            }
             return VERIFY_GRAPH_US
                 .iter()
                 .chain(VERIFY_GRAPH_UNMEASURED.iter().map(|(cell, _)| cell))
-                .find(|(system, tp, _)| *system == db.system && *tp == self.tp_size)
+                .find(|(system, tp, _)| (*system, *tp) == deployment)
                 .map(|&(_, _, us)| us);
         }
-        MTP_GRAPH_US
+        let unmeasured: &[(MtpGraphCell, &str)] = if self.nextn == 3 {
+            &MTP_GRAPH_UNMEASURED
+        } else {
+            &[]
+        };
+        draft_cells
             .iter()
-            .chain(MTP_GRAPH_UNMEASURED.iter().map(|(cell, _)| cell))
-            .find(|(system, tp, ..)| *system == db.system && *tp == self.tp_size)
+            .chain(unmeasured.iter().map(|(cell, _)| cell))
+            .find(|(system, tp, ..)| (*system, *tp) == deployment)
             .map(|&(_, _, extend, decode)| {
                 if self.graph == "draft_extend" {
                     extend
@@ -591,14 +675,16 @@ impl Qwen38MtpGraphOp {
 ///
 /// The kernel parts are `fixed + per_request * requests`, a measured fixed part
 /// and a measured per-request mean times the running requests (the generation
-/// batch over `nextn + 1`), see `MTP_ITERATION_US`. Batches outside a cell's
-/// measured range are extrapolated linearly. A cell is keyed by system, TP/EP
-/// size, the GDN verify lane the deployment resolves to and the GDN state dtype
-/// (`MTP_ITERATION_LANE`): the state commit is a different kernel per lane, and
-/// the rest of the work outside the timers moves with the lane too. SGLang 0.5.23
-/// at `nextn` 3 only; any other version, `nextn`, system, TP/EP size, verify lane
-/// or state dtype has no term (0 ms, labelled not measured in the engine's
-/// pricing notes). Under SOL the term is 0.
+/// batch over `nextn + 1`), see `MTP_ITERATION_US`, each held at 0 or more (only a
+/// negative fixed part, GB300 TP1 at `nextn` 2, reaches the bound). Batches outside a
+/// cell's measured range are extrapolated linearly. A cell is keyed by `nextn`
+/// (`MTP_ITERATION_TABLES`), system, TP/EP size, the GDN verify lane the deployment
+/// resolves to and the GDN state dtype (`MTP_ITERATION_LANE`): the state commit is a
+/// different kernel per lane, and the rest of the work outside the timers moves with
+/// the lane too. SGLang 0.5.23 at `nextn` 3, and at `nextn` 2 for the cells measured
+/// there, only; any other version, `nextn`, system, TP/EP size, verify lane or state
+/// dtype has no term (0 ms, labelled not measured in the engine's pricing notes).
+/// Under SOL the term is 0.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Qwen38MtpIterationOp {
@@ -639,6 +725,10 @@ pub const MTP_ITERATION_PARTS: [&str; 4] = ["sampling", "state_commit", "other",
 /// other] as (fixed_us, per_request_us), host_idle_us, (lowest, highest) running
 /// requests measured)`.
 type MtpIterationCell = (&'static str, u32, u32, [(f64, f64); 3], f64, (u32, u32));
+
+/// The served configuration of one cell: `((system, tp_size, moe_ep_size), GDN
+/// verify lane, GDN state dtype)`.
+type MtpIterationLane = ((&'static str, u32, u32), GdnVerifyLane, &'static str);
 
 /// Per decode iteration of SGLang v0.5.23 serving at `nextn` 3 (AgentX workload,
 /// seed 42), rank 0, from the kernels inside the FPM wall analogue (draft graph
@@ -778,7 +868,7 @@ const MTP_ITERATION_US: [MtpIterationCell; 8] = [
 /// request is 540 us on the FlashInfer lane (c1 capture, kept tagged in the
 /// evidence's `fpm_bybs.csv`) against 475-477 us on ReplaySSM (c8, c12, c16),
 /// so the whole row is keyed.
-const MTP_ITERATION_LANE: [((&str, u32, u32), GdnVerifyLane, &str); 8] = [
+const MTP_ITERATION_LANE: [MtpIterationLane; 8] = [
     (("b200_sxm", 1, 1), GdnVerifyLane::FlashInfer, "bfloat16"),
     (("b200_sxm", 2, 1), GdnVerifyLane::FlashInfer, "bfloat16"),
     (("b300_sxm", 1, 1), GdnVerifyLane::ReplaySsm, "bfloat16"),
@@ -802,7 +892,8 @@ pub const MTP_ITERATION_PER_REQUEST_FROM_B300_LABEL: &str =
 /// traced kernels (their trace's idle fails the FPM closure).
 const MTP_ITERATION_IDLE_FROM_FPM: [(&str, u32, u32); 1] = [("gb300", 4, 4)];
 
-/// Label of the host idle in [`MTP_ITERATION_IDLE_FROM_FPM`].
+/// Label of the host idle in [`MTP_ITERATION_IDLE_FROM_FPM`] and
+/// [`MTP_ITERATION_NEXTN2_IDLE_FROM_FPM`].
 pub const MTP_ITERATION_IDLE_FROM_FPM_LABEL: &str =
     "host idle from the FPM wall minus the traced kernels";
 
@@ -815,6 +906,106 @@ pub const MTP_ITERATION_NOT_MEASURED: &str =
 /// GDN verify lane or state dtype.
 pub const MTP_ITERATION_LANE_NOT_MEASURED: &str =
     "not measured on this GDN verify lane / state dtype; no term";
+
+/// Per decode iteration of SGLang v0.5.23 serving at `nextn` 2 (3 draft tokens;
+/// AgentX workload, seed 42, FP8 KV cache, HiCache), rank 0, by the method of
+/// [`MTP_ITERATION_US`] on CUPTI captures through SGLang's torch-profiler window:
+/// each kernel part from the bucket means of the summed kernel time inside the FPM
+/// wall analogue and outside the three DeviceTimer windows (buckets of 5 or more
+/// iterations; the per-request part the median slope from the smallest bucket);
+/// the host idle the profiler-free FPM wall minus device time minus the traced
+/// kernel union, a median over the buckets of 10 or more traced and FPM steps.
+///
+/// - `b200_sxm` TP1/EP1 is PROVISIONAL, see
+///   [`MTP_ITERATION_B200_TP1_NEXTN2_PROVISIONAL`].
+/// - `gb300` TP1/EP1: job 2544362, point 447621 (concurrency 80), ReplaySSM verify
+///   lane, BF16 state, 36-72 running requests. The traced span minus windows closes
+///   against the FPM (14 of 14 buckets within 5 %, +2.0..+2.3 %), but the profiler
+///   adds 74-108 us per iteration to the FPM wall minus device time inside its
+///   windows, most of the traced idle (127.6 us). The host idle is therefore the
+///   FPM-implied 19.8 us, the method of the GB300 TP4/EP4 cell. The state commit's
+///   fixed part is negative (-60.3 us, a line through 36-72 requests); every kernel
+///   part is held at 0 or more, which the state commit reaches below 1.2 requests.
+///   Below 36 requests the cell is extrapolated: against the FPM of the same tier
+///   (every batch with 50 or more steps) it prices -0.9..+0.9 % inside its measured
+///   requests and -1.2..+24.0 % outside them, +7.1..+24.0 % at 2-16 requests. A
+///   capture at 2-12 requests (point 447619) is to be merged into this cell.
+///
+/// The per-bucket tables and the per-batch FPM comparison are kept with the campaign
+/// evidence outside the repository.
+const MTP_ITERATION_NEXTN2_US: [MtpIterationCell; 2] = [
+    MTP_ITERATION_B200_TP1_NEXTN2_PROVISIONAL,
+    (
+        "gb300",
+        1,
+        1,
+        [(495.4, 16.95), (-60.3, 51.36), (60.2, 0.71)],
+        19.8,
+        (36, 72),
+    ),
+];
+
+/// PROVISIONAL: the `b200_sxm` TP1/EP1 row of [`MTP_ITERATION_NEXTN2_US`], kept as
+/// its own constant so that an nsys capture's kernel/idle split replaces it here and
+/// nowhere else. CUPTI job 3142950, point 447673 (concurrency 24), FlashInfer verify
+/// lane, BF16 state, 1-22 running requests. Its traced span minus windows fails the
+/// FPM closure (5 of 13 buckets beyond 5 %, at 1-3, 6 and 7 requests), so the trace's
+/// idle (148.5 us) is not used: the host idle is the FPM-implied 108.8 us (buckets of
+/// 2-22 requests). Against the profiler-free FPM of the same tier (every batch with
+/// 50 or more steps) the cell prices -3.0..+5.0 % at 1-22 requests and -2.8..-0.2 %
+/// at 23-25.
+const MTP_ITERATION_B200_TP1_NEXTN2_PROVISIONAL: MtpIterationCell = (
+    "b200_sxm",
+    1,
+    1,
+    [(271.0, 24.20), (13.9, 35.66), (65.7, 0.78)],
+    108.8,
+    (1, 22),
+);
+
+/// The served GDN verify lane and state dtype of each [`MTP_ITERATION_NEXTN2_US`]
+/// row, from each point's effective server arguments: B200 TP1 a FlashInfer decode
+/// lane without `--enable-linear-replayssm-spec` (FlashInfer), GB300 TP1
+/// `--enable-linear-replayssm-spec` (ReplaySSM).
+const MTP_ITERATION_NEXTN2_LANE: [MtpIterationLane; 2] = [
+    (("b200_sxm", 1, 1), GdnVerifyLane::FlashInfer, "bfloat16"),
+    (("gb300", 1, 1), GdnVerifyLane::ReplaySsm, "bfloat16"),
+];
+
+/// Rows of [`MTP_ITERATION_NEXTN2_US`] whose host idle is the FPM median minus the
+/// traced kernels: both.
+const MTP_ITERATION_NEXTN2_IDLE_FROM_FPM: [(&str, u32, u32); 2] =
+    [("b200_sxm", 1, 1), ("gb300", 1, 1)];
+
+/// The measured iteration cells of one `nextn`, with the served lane of each cell and
+/// the cells whose parts are derived (each noted with its label).
+struct MtpIterationTable {
+    nextn: u32,
+    cells: &'static [MtpIterationCell],
+    lanes: &'static [MtpIterationLane],
+    /// [`MTP_ITERATION_PER_REQUEST_FROM_B300_LABEL`].
+    per_request_from_b300: &'static [(&'static str, u32, u32)],
+    /// [`MTP_ITERATION_IDLE_FROM_FPM_LABEL`].
+    idle_from_fpm: &'static [(&'static str, u32, u32)],
+}
+
+/// The iteration cells by `nextn`; any other `nextn` has no term.
+const MTP_ITERATION_TABLES: [MtpIterationTable; 2] = [
+    MtpIterationTable {
+        nextn: 3,
+        cells: &MTP_ITERATION_US,
+        lanes: &MTP_ITERATION_LANE,
+        per_request_from_b300: &MTP_ITERATION_PER_REQUEST_FROM_B300,
+        idle_from_fpm: &MTP_ITERATION_IDLE_FROM_FPM,
+    },
+    MtpIterationTable {
+        nextn: 2,
+        cells: &MTP_ITERATION_NEXTN2_US,
+        lanes: &MTP_ITERATION_NEXTN2_LANE,
+        per_request_from_b300: &[],
+        idle_from_fpm: &MTP_ITERATION_NEXTN2_IDLE_FROM_FPM,
+    },
+];
 
 impl Qwen38MtpIterationOp {
     pub fn validate(&self) -> Result<(), AicError> {
@@ -831,15 +1022,24 @@ impl Qwen38MtpIterationOp {
         Ok(())
     }
 
-    /// The measured cell this op reads on `db`, if any: same system, TP/EP
-    /// size, resolved GDN verify lane and state dtype.
-    fn cell(&self, db: &PerfDatabase) -> Option<&'static MtpIterationCell> {
-        if db.backend != "sglang" || db.version != "0.5.23" || self.nextn != 3 {
+    /// The measured cells of this op's `nextn` on `db`, if any.
+    fn table(&self, db: &PerfDatabase) -> Option<&'static MtpIterationTable> {
+        if db.backend != "sglang" || db.version != "0.5.23" {
             return None;
         }
+        MTP_ITERATION_TABLES
+            .iter()
+            .find(|table| table.nextn == self.nextn)
+    }
+
+    /// The measured cell this op reads on `db`, if any: same `nextn`, system,
+    /// TP/EP size, resolved GDN verify lane and state dtype.
+    fn cell(&self, db: &PerfDatabase) -> Option<&'static MtpIterationCell> {
+        let table = self.table(db)?;
         let lane = self.verify_lane(db)?;
         let dtype = self.gdn_verify_lane.as_ref()?.mamba_ssm_dtype.as_str();
-        let key = MTP_ITERATION_LANE
+        let key = table
+            .lanes
             .iter()
             .find(|(cell, cell_lane, cell_dtype)| {
                 *cell == (db.system.as_str(), self.tp_size, self.moe_ep_size)
@@ -847,7 +1047,8 @@ impl Qwen38MtpIterationOp {
                     && *cell_dtype == dtype
             })?
             .0;
-        MTP_ITERATION_US
+        table
+            .cells
             .iter()
             .find(|(system, tp, ep, ..)| (*system, *tp, *ep) == key)
     }
@@ -876,14 +1077,16 @@ impl Qwen38MtpIterationOp {
         f64::from(batch_size) / f64::from(self.nextn + 1)
     }
 
-    /// The measured us of this part at `requests` running requests, if a cell applies.
+    /// The measured us of this part at `requests` running requests, if a cell
+    /// applies. A kernel part is held at 0 or more: a negative fixed part (GB300
+    /// TP1 at `nextn` 2) would price a negative time below its measured requests.
     fn measured_us(&self, db: &PerfDatabase, requests: f64) -> Option<f64> {
         let (_, _, _, kernels, idle, _) = self.cell(db)?;
         let index = MTP_ITERATION_PARTS
             .iter()
             .position(|part| *part == self.part)?;
         Some(match kernels.get(index) {
-            Some((fixed, per_request)) => fixed + per_request * requests,
+            Some((fixed, per_request)) => (fixed + per_request * requests).max(0.0),
             None => *idle,
         })
     }
@@ -919,31 +1122,31 @@ impl Qwen38MtpIterationOp {
         if matches!(db.database_mode, DatabaseMode::Sol | DatabaseMode::SolFull) {
             return None;
         }
+        let table = self.table(db);
         let Some((system, tp, ep, ..)) = self.cell(db) else {
             let deployment = (db.system.as_str(), self.tp_size, self.moe_ep_size);
             // Blame the lane only when the deployment resolves to one: a
-            // measured system and TP/EP size on SGLang 0.5.23 at nextn 3 whose
-            // lane or dtype differs from its cell's.
-            let measured_elsewhere = db.backend == "sglang"
-                && db.version == "0.5.23"
-                && self.nextn == 3
-                && self.verify_lane(db).is_some()
-                && MTP_ITERATION_LANE
-                    .iter()
-                    .any(|(cell, ..)| *cell == deployment);
+            // measured system and TP/EP size on SGLang 0.5.23 at a measured
+            // nextn whose lane or dtype differs from its cell's.
+            let measured_elsewhere = table
+                .is_some_and(|table| table.lanes.iter().any(|(cell, ..)| *cell == deployment))
+                && self.verify_lane(db).is_some();
             return Some(if measured_elsewhere {
                 MTP_ITERATION_LANE_NOT_MEASURED
             } else {
                 MTP_ITERATION_NOT_MEASURED
             });
         };
+        let table = table?;
         let key = (*system, *tp, *ep);
         if self.part == "host_idle" {
-            MTP_ITERATION_IDLE_FROM_FPM
+            table
+                .idle_from_fpm
                 .contains(&key)
                 .then_some(MTP_ITERATION_IDLE_FROM_FPM_LABEL)
         } else {
-            MTP_ITERATION_PER_REQUEST_FROM_B300
+            table
+                .per_request_from_b300
                 .contains(&key)
                 .then_some(MTP_ITERATION_PER_REQUEST_FROM_B300_LABEL)
         }
@@ -1508,6 +1711,7 @@ pub(crate) mod tests {
             kv_cache_dtype: KvCacheQuantMode::Bfloat16,
             indexer_dtype: "bfloat16".into(),
             projection_quant_mode: GemmQuantMode::Bfloat16,
+            draft_nextn: None,
         }
     }
 
@@ -1815,7 +2019,8 @@ pub(crate) mod tests {
     }
 
     /// An iteration op of `system`'s serving deployment at `tp_size` /
-    /// `moe_ep_size`: the lane and dtype of its table row, else FlashInfer BF16.
+    /// `moe_ep_size`: the lane and dtype of its table row at `nextn`, else of its
+    /// `nextn` 3 row, else FlashInfer BF16.
     pub(crate) fn iteration_on(
         system: &str,
         part: &str,
@@ -1823,8 +2028,11 @@ pub(crate) mod tests {
         moe_ep_size: u32,
         nextn: u32,
     ) -> Qwen38MtpIterationOp {
-        let (lane, dtype) = MTP_ITERATION_LANE
+        let (lane, dtype) = MTP_ITERATION_TABLES
             .iter()
+            .filter(|table| table.nextn == nextn)
+            .flat_map(|table| table.lanes)
+            .chain(&MTP_ITERATION_LANE)
             .find(|(cell, ..)| *cell == (system, tp_size, moe_ep_size))
             .map_or(
                 (GdnVerifyLane::FlashInfer, "bfloat16"),
@@ -2121,30 +2329,350 @@ pub(crate) mod tests {
 
     #[test]
     fn mtp_iteration_table_rows_are_consistent() {
-        let mut keys = MTP_ITERATION_US
-            .iter()
-            .map(|(system, tp, ep, ..)| (*system, *tp, *ep))
-            .collect::<Vec<_>>();
-        keys.sort_unstable();
-        keys.dedup();
-        assert_eq!(
-            keys.len(),
-            MTP_ITERATION_US.len(),
-            "one row per system and TP/EP size"
-        );
-        for (system, tp, ep, kernels, idle, (lo, hi)) in MTP_ITERATION_US {
-            assert!(
-                kernels.iter().all(|&(f, p)| f > 0.0 && p >= 0.0),
-                "{system} TP{tp}/EP{ep}"
+        let mut depths = MTP_ITERATION_TABLES.map(|table| table.nextn);
+        depths.sort_unstable();
+        assert_eq!(depths, [2, 3], "one table per nextn");
+        for table in &MTP_ITERATION_TABLES {
+            let nextn = table.nextn;
+            let mut keys = table
+                .cells
+                .iter()
+                .map(|(system, tp, ep, ..)| (*system, *tp, *ep))
+                .collect::<Vec<_>>();
+            keys.sort_unstable();
+            keys.dedup();
+            assert_eq!(
+                keys.len(),
+                table.cells.len(),
+                "nextn {nextn}: one row per system and TP/EP size"
             );
-            assert!(idle > 0.0 && lo >= 1 && lo <= hi, "{system} TP{tp}/EP{ep}");
+            let mut lanes = table.lanes.iter().map(|(key, ..)| *key).collect::<Vec<_>>();
+            lanes.sort_unstable();
+            assert_eq!(lanes, keys, "nextn {nextn}: one served lane per row");
+            for &(system, tp, ep, kernels, idle, (lo, hi)) in table.cells {
+                for (part, &(fixed, per_request)) in MTP_ITERATION_PARTS.iter().zip(&kernels) {
+                    // The one negative fixed part, held at 0 by the lookup.
+                    let clamped =
+                        (nextn, system, tp, ep, *part) == (2, "gb300", 1, 1, "state_commit");
+                    assert!(
+                        (fixed > 0.0 || clamped) && per_request >= 0.0,
+                        "nextn {nextn} {system} TP{tp}/EP{ep} {part}"
+                    );
+                }
+                assert!(
+                    idle > 0.0 && lo >= 1 && lo <= hi,
+                    "nextn {nextn} {system} TP{tp}/EP{ep}"
+                );
+            }
+            for cell in table
+                .per_request_from_b300
+                .iter()
+                .chain(table.idle_from_fpm)
+            {
+                assert!(
+                    keys.contains(cell),
+                    "nextn {nextn}: {cell:?} is a table row"
+                );
+            }
         }
-        for cell in MTP_ITERATION_PER_REQUEST_FROM_B300
-            .iter()
-            .chain(&MTP_ITERATION_IDLE_FROM_FPM)
+    }
+
+    /// A draft decode QSA op of the test geometry at `tp_size` and `draft_nextn`.
+    fn draft_qsa(tp_size: u32, draft_nextn: Option<u32>) -> Qwen38QsaOp {
+        Qwen38QsaOp {
+            role: "mtp_draft".into(),
+            tp_size,
+            draft_nextn,
+            ..qsa(false)
+        }
+    }
+
+    /// us of the draft decode QSA call apart from its GEMMs at `rows` requests.
+    fn draft_qsa_us(db: &PerfDatabase, tp_size: u32, draft_nextn: Option<u32>, rows: u32) -> f64 {
+        draft_qsa(tp_size, draft_nextn)
+            .draft_attention_ms(db, rows)
+            .unwrap()
+            * 1000.0
+    }
+
+    /// At nextn 2, B200 TP1 and GB300 TP1 read their nextn-2 cells: the iteration
+    /// terms, the draft graph terms per replay (one draft decode per draft decode
+    /// graph), the nextn-3 verify graph term and the draft QSA per decode.
+    #[test]
+    fn nextn2_lookups_read_the_nextn2_cells() {
+        let (_b200, b200) = b200_db("0.5.23");
+        let (_gb300, gb300) = system_db("gb300", "0.5.23");
+        let us = |db: &PerfDatabase, part: &str, requests| {
+            iteration_us(&iteration_on(&db.system, part, 1, 1, 2), db, requests)
+        };
+        // B200 TP1 (FlashInfer, BF16), measured at 1-22 requests.
+        for requests in [1_u32, 5, 22, 30] {
+            let r = f64::from(requests);
+            assert!((us(&b200, "sampling", requests) - (271.0 + 24.20 * r)).abs() < 1e-9);
+            assert!((us(&b200, "state_commit", requests) - (13.9 + 35.66 * r)).abs() < 1e-9);
+            assert!((us(&b200, "other", requests) - (65.7 + 0.78 * r)).abs() < 1e-9);
+            assert!((us(&b200, "host_idle", requests) - 108.8).abs() < 1e-9);
+        }
+        // GB300 TP1 (ReplaySSM, BF16), measured at 36-72 requests, extrapolated below.
+        for requests in [2_u32, 36, 50, 72] {
+            let r = f64::from(requests);
+            assert!((us(&gb300, "sampling", requests) - (495.4 + 16.95 * r)).abs() < 1e-9);
+            assert!((us(&gb300, "state_commit", requests) - (-60.3 + 51.36 * r)).abs() < 1e-9);
+            assert!((us(&gb300, "other", requests) - (60.2 + 0.71 * r)).abs() < 1e-9);
+            assert!((us(&gb300, "host_idle", requests) - 19.8).abs() < 1e-9);
+        }
+        // Each cell notes its measured range and its FPM-derived idle; no part is
+        // borrowed from B300 at nextn 2.
+        for (db, range) in [
+            (&b200, "measured at 1-22 requests; extrapolated elsewhere"),
+            (&gb300, "measured at 36-72 requests; extrapolated elsewhere"),
+        ] {
+            let op = |part: &str| iteration_on(&db.system, part, 1, 1, 2);
+            assert_eq!(op("sampling").range_label(db).as_deref(), Some(range));
+            for part in &MTP_ITERATION_PARTS[..3] {
+                assert_eq!(op(part).pricing_label(db), None, "{} {part}", db.system);
+            }
+            assert_eq!(
+                op("host_idle").pricing_label(db),
+                Some(MTP_ITERATION_IDLE_FROM_FPM_LABEL)
+            );
+        }
+        // Graph terms per replay; the verify graph keeps its nextn-3 cell.
+        let graph = |db: &PerfDatabase, graph: &str| {
+            mtp_graph(graph, 1, 2).query(db).unwrap().latency_ms * 1000.0
+        };
+        for (db, extend, decode, verify) in
+            [(&b200, 85.3, 54.7, 291.3), (&gb300, 104.9, 99.4, 267.1)]
         {
-            assert!(keys.contains(cell), "{cell:?} is a table row");
+            assert!((graph(db, "draft_extend") - extend).abs() < 1e-9);
+            assert!((graph(db, "draft_decode") - decode).abs() < 1e-9);
+            assert!((graph(db, "verify") - verify).abs() < 1e-9);
         }
+        // One replay of the draft decode graph runs nextn - 1 = 1 decode: the term
+        // is per replay, whatever the fallback's kernel count (8 per decode).
+        let one_decode = Qwen38MtpGraphOp {
+            fallback_kernels: 8,
+            ..mtp_graph("draft_decode", 1, 2)
+        };
+        assert!((one_decode.query(&b200).unwrap().latency_ms - 54.7e-3).abs() < 1e-12);
+        // Draft QSA per decode: base + per_row x rows, held at the measured ends.
+        for (rows, held) in [(1, 1.0), (8, 8.0), (22, 22.0), (40, 22.0)] {
+            let expected = 17.38 + 1.003 * held;
+            assert!((draft_qsa_us(&b200, 1, Some(2), rows) - expected).abs() < 1e-9);
+        }
+        for (rows, held) in [(2, 36.0), (50, 50.0), (72, 72.0), (90, 72.0)] {
+            let expected = 31.68 + 0.804 * held;
+            assert!((draft_qsa_us(&gb300, 1, Some(2), rows) - expected).abs() < 1e-9);
+        }
+    }
+
+    /// nextn 3 keeps its cells on the systems that gained nextn-2 cells, and a
+    /// draft QSA op serialized without `draft_nextn` reads the nextn-3 cell.
+    #[test]
+    fn nextn3_keeps_its_cells_beside_the_nextn2_cells() {
+        let (_b200, b200) = b200_db("0.5.23");
+        let (_gb300, gb300) = system_db("gb300", "0.5.23");
+        let graph = |db: &PerfDatabase, graph: &str| {
+            mtp_graph(graph, 1, 3).query(db).unwrap().latency_ms * 1000.0
+        };
+        for (db, extend, decode, verify) in
+            [(&b200, 67.7, 94.9, 291.3), (&gb300, 63.8, 72.9, 267.1)]
+        {
+            assert!((graph(db, "draft_extend") - extend).abs() < 1e-9);
+            assert!((graph(db, "draft_decode") - decode).abs() < 1e-9);
+            assert!((graph(db, "verify") - verify).abs() < 1e-9);
+        }
+        for draft_nextn in [Some(3), None] {
+            for (rows, held) in [(1, 3.0), (6, 6.0), (20, 9.0)] {
+                let expected = 14.02 + 1.268 * held;
+                assert!((draft_qsa_us(&b200, 1, draft_nextn, rows) - expected).abs() < 1e-9);
+            }
+            assert!((draft_qsa_us(&gb300, 1, draft_nextn, 50) - 16.47).abs() < 1e-9);
+        }
+        // GB300 TP1 at nextn 3: its own fixed parts, B300's per-request parts, the
+        // traced idle and its nextn-3 range.
+        let gb300_us = |part: &str, requests| {
+            iteration_us(&iteration_on("gb300", part, 1, 1, 3), &gb300, requests)
+        };
+        assert!((gb300_us("sampling", 4) - (216.6 + 30.22 * 4.0)).abs() < 1e-9);
+        assert!((gb300_us("state_commit", 4) - (12.6 + 49.01 * 4.0)).abs() < 1e-9);
+        assert!((gb300_us("other", 4) - (60.0 + 1.43 * 4.0)).abs() < 1e-9);
+        assert!((gb300_us("host_idle", 4) - 114.0).abs() < 1e-9);
+        let op = iteration_on("gb300", "host_idle", 1, 1, 3);
+        assert_eq!(op.pricing_label(&gb300), None);
+        assert_eq!(
+            op.range_label(&gb300).as_deref(),
+            Some("measured at 2 requests; extrapolated elsewhere")
+        );
+        assert!((iteration_us(&iteration("host_idle", 1, 1, 3), &b200, 4) - 128.4).abs() < 1e-9);
+        // An op serialized before `draft_nextn` existed reads None.
+        let mut json = serde_json::to_value(draft_qsa(1, Some(2))).unwrap();
+        json.as_object_mut().unwrap().remove("draft_nextn");
+        let legacy: Qwen38QsaOp = serde_json::from_value(json).unwrap();
+        assert_eq!(legacy.draft_nextn, None);
+        assert_eq!(
+            legacy.draft_attention_ms(&b200, 6),
+            draft_qsa(1, Some(3)).draft_attention_ms(&b200, 6)
+        );
+    }
+
+    /// At nextn 2 every system and TP without a nextn-2 cell prices as before: the
+    /// draft graphs count their framework kernels, the verify graph and the
+    /// iteration have no term (noted not measured), and the draft QSA reads the
+    /// nextn-3 cell. Other depths keep their behaviour on the nextn-2 systems too.
+    #[test]
+    fn nextn2_without_a_cell_prices_as_before() {
+        let fallback = |db: &PerfDatabase, graph: &str, tp: u32, nextn: u32, kernels: u32| {
+            let op = Qwen38MtpGraphOp {
+                fallback_kernels: kernels,
+                ..mtp_graph(graph, tp, nextn)
+            };
+            assert_eq!(
+                op.query(db).unwrap().latency_ms,
+                query_mem_op(db, 0.0).scaled(f64::from(kernels)).latency_ms,
+                "{} TP{tp} nextn {nextn} {graph}",
+                db.system
+            );
+        };
+        let has_nextn2 = |system: &str, tp: u32| {
+            MTP_GRAPH_NEXTN2_US
+                .iter()
+                .any(|cell| (cell.0, cell.1) == (system, tp))
+        };
+        for &(system, tp, ..) in &MTP_GRAPH_US {
+            if has_nextn2(system, tp) {
+                continue;
+            }
+            let (_root, db) = system_db(system, "0.5.23");
+            for (graph, kernels) in [("draft_extend", 26), ("draft_decode", 8), ("verify", 0)] {
+                fallback(&db, graph, tp, 2, kernels);
+            }
+        }
+        for &(system, tp, ..) in &DRAFT_QSA_ATTENTION_US {
+            if DRAFT_QSA_ATTENTION_NEXTN2_US
+                .iter()
+                .any(|cell| (cell.0, cell.1) == (system, tp))
+            {
+                continue;
+            }
+            let (_root, db) = system_db(system, "0.5.23");
+            for rows in [1, 4, 16, 64] {
+                let nextn3 = draft_qsa(tp, None).draft_attention_ms(&db, rows);
+                assert!(nextn3.is_some(), "{system} TP{tp}");
+                assert_eq!(draft_qsa(tp, Some(2)).draft_attention_ms(&db, rows), nextn3);
+            }
+        }
+        for &((system, tp, ep), ..) in &MTP_ITERATION_LANE {
+            if MTP_ITERATION_NEXTN2_LANE
+                .iter()
+                .any(|(key, ..)| *key == (system, tp, ep))
+            {
+                continue;
+            }
+            let (_root, db) = system_db(system, "0.5.23");
+            for part in MTP_ITERATION_PARTS {
+                let op = iteration_on(system, part, tp, ep, 2);
+                assert_eq!(op.query(&db, 24).unwrap().latency_ms, 0.0);
+                assert_eq!(op.pricing_label(&db), Some(MTP_ITERATION_NOT_MEASURED));
+            }
+        }
+        // B200 TP1 and GB300 TP1 at another depth: no graph or iteration cell; the
+        // draft QSA reads the nextn-3 cell.
+        for system in ["b200_sxm", "gb300"] {
+            let (_root, db) = system_db(system, "0.5.23");
+            for nextn in [1, 4] {
+                fallback(&db, "draft_extend", 1, nextn, 26);
+                fallback(&db, "draft_decode", 1, nextn, 8 * (nextn - 1));
+                fallback(&db, "verify", 1, nextn, 0);
+                for part in MTP_ITERATION_PARTS {
+                    let op = iteration_on(system, part, 1, 1, nextn);
+                    assert_eq!(op.query(&db, 40).unwrap().latency_ms, 0.0);
+                    assert_eq!(op.pricing_label(&db), Some(MTP_ITERATION_NOT_MEASURED));
+                }
+                assert_eq!(
+                    draft_qsa(1, Some(nextn)).draft_attention_ms(&db, 6),
+                    draft_qsa(1, None).draft_attention_ms(&db, 6)
+                );
+            }
+            // Another SGLang version at nextn 2: no cell of any kind.
+            let (_other, v24) = system_db(system, "0.5.24");
+            fallback(&v24, "draft_extend", 1, 2, 26);
+            fallback(&v24, "verify", 1, 2, 0);
+            assert_eq!(draft_qsa(1, Some(2)).draft_attention_ms(&v24, 6), None);
+            let op = iteration_on(system, "sampling", 1, 1, 2);
+            assert_eq!(op.query(&v24, 24).unwrap().latency_ms, 0.0);
+            assert_eq!(op.pricing_label(&v24), Some(MTP_ITERATION_NOT_MEASURED));
+        }
+        // A nextn-2 deployment on another lane (B200 with an FP32 state and no lane
+        // flag verifies on Triton): no term, and the lane is blamed.
+        let (_b200, b200) = b200_db("0.5.23");
+        let mut triton = iteration_on("b200_sxm", "sampling", 1, 1, 2);
+        triton.gdn_verify_lane = Some(GdnVerifyLaneInputs {
+            mamba_ssm_dtype: "float32".into(),
+            linear_attention_decode_backend: None,
+            linear_attention_verify_backend: None,
+            linear_attention_replayssm_spec: false,
+            linear_attention_prefill_backend: None,
+            head_k_dim: 128,
+            head_v_dim: 128,
+        });
+        assert_eq!(triton.verify_lane(&b200), Some(GdnVerifyLane::Triton));
+        assert_eq!(triton.query(&b200, 24).unwrap().latency_ms, 0.0);
+        assert_eq!(
+            triton.pricing_label(&b200),
+            Some(MTP_ITERATION_LANE_NOT_MEASURED)
+        );
+    }
+
+    /// Each kernel part is held at 0 or more: the GB300 TP1 nextn-2 state commit
+    /// (-60.3 + 51.36 us per request) prices nothing at one request.
+    #[test]
+    fn mtp_iteration_kernel_parts_are_held_at_zero() {
+        let (_root, gb300) = system_db("gb300", "0.5.23");
+        let commit = iteration_on("gb300", "state_commit", 1, 1, 2);
+        // 0 and 1 requests (0 and 3 verify tokens) are held; from 4/3 requests on
+        // (above 1.17), the line.
+        assert_eq!(commit.query(&gb300, 0).unwrap().latency_ms, 0.0);
+        assert_eq!(iteration_us(&commit, &gb300, 1), 0.0);
+        let at = |batch: u32| commit.query(&gb300, batch).unwrap().latency_ms * 1000.0;
+        assert!((at(4) - (-60.3 + 51.36 * 4.0 / 3.0)).abs() < 1e-9);
+        assert!((at(6) - (-60.3 + 51.36 * 2.0)).abs() < 1e-9);
+        // The other GB300 parts stay positive at one request.
+        for part in ["sampling", "other", "host_idle"] {
+            assert!(iteration_us(&iteration_on("gb300", part, 1, 1, 2), &gb300, 1) > 0.0);
+        }
+    }
+
+    /// The B200 TP1 nextn-2 iteration row is PROVISIONAL (CUPTI kernels, an idle
+    /// implied by the FPM) and lives in one constant that the lookup reads, so an
+    /// nsys kernel/idle split replaces it there alone.
+    #[test]
+    fn b200_tp1_nextn2_iteration_reads_its_provisional_swap_point() {
+        let provisional = MTP_ITERATION_B200_TP1_NEXTN2_PROVISIONAL;
+        let (system, tp, ep, kernels, idle, range) = provisional;
+        let rows = MTP_ITERATION_NEXTN2_US
+            .iter()
+            .filter(|cell| (cell.0, cell.1, cell.2) == (system, tp, ep))
+            .collect::<Vec<_>>();
+        assert_eq!(rows, [&provisional]);
+        let (_root, db) = b200_db("0.5.23");
+        for requests in [1_u32, 7, 22, 40] {
+            let r = f64::from(requests);
+            for (index, part) in MTP_ITERATION_PARTS.iter().enumerate() {
+                let expected = kernels
+                    .get(index)
+                    .map_or(idle, |(fixed, per_request)| fixed + per_request * r);
+                let op = iteration_on(system, part, tp, ep, 2);
+                assert_eq!(op.measured_us(&db, r), Some(expected), "{part}");
+            }
+        }
+        assert_eq!(
+            iteration_on(system, "other", tp, ep, 2).measured_requests(&db),
+            Some(range)
+        );
+        // The values entered: kernels of CUPTI job 3142950, the FPM-implied idle.
+        assert_eq!(kernels, [(271.0, 24.20), (13.9, 35.66), (65.7, 0.78)]);
+        assert_eq!((idle, range), (108.8, (1, 22)));
     }
 
     fn host(tp_size: u32) -> Qwen38PrefillHostOp {

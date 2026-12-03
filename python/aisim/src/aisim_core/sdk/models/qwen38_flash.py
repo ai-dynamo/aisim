@@ -78,9 +78,10 @@ VERIFY_MOE_DISTRIBUTION = "zipf_1.04"
 # GB300); the FP8 KV cache, TP4 and H200 add 2-9 more (aisim-data-internal
 # 639a307567bb5e1b35693815f83b8425c25cbf98,
 # evidence/data/fpm/<model>/<system>/sglang/0.5.23/<cell>/nsys). On SGLang 0.5.23 at
-# ``nextn`` 3 the Rust ``Qwen38MtpGraphOp`` prices them, with the graph's idle gaps,
-# at a measured per-SKU time per replay (nsys; GB300 TP4 CUPTI); elsewhere it falls back to this
-# count at the system's ``mem_empirical_constant_latency``.
+# ``nextn`` 3 (and at ``nextn`` 2 on B200 TP1 and GB300 TP1) the Rust ``Qwen38MtpGraphOp``
+# prices them, with the graph's idle gaps, at a measured per-SKU time per replay (nsys;
+# GB300 TP4 and ``nextn`` 2 CUPTI); elsewhere it falls back to this count at the system's
+# ``mem_empirical_constant_latency``.
 _DRAFT_EXTEND_GLUE_KERNELS = 26
 _DRAFT_EXTEND_TOPK_CAPTURE_KERNELS = 18
 
@@ -322,6 +323,9 @@ class Qwen38FlashModel(Qwen35Model):
             kv_cache_dtype=self.config.kvcache_quant_mode.name,
             indexer_dtype=self._qsa_indexer_dtype,
             projection_quant_mode="bfloat16",
+            # The draft decode's measured QSA cell depends on the depth (Rust
+            # ``Qwen38QsaOp::draft_attention_ms``).
+            draft_nextn=int(self._nextn) if role == "mtp_draft" else None,
         )
 
     def _hc(self, name: str, count: float, role: str):
@@ -681,9 +685,9 @@ class Qwen38FlashModel(Qwen35Model):
         (the verify's sampling, the GDN state commit, other eager kernels) and its
         host idle, inside the FPM wall: once per iteration, serial with the three
         forwards. Their ``iteration_`` names put them in no forward pass. Measured
-        per system, TP/EP size, GDN verify lane and state dtype on SGLang 0.5.23 at
-        ``nextn`` 3 (Rust ``Qwen38MtpIterationOp``); elsewhere they price 0 and are
-        noted as not measured."""
+        per ``nextn``, system, TP/EP size, GDN verify lane and state dtype on SGLang
+        0.5.23 (Rust ``Qwen38MtpIterationOp``); elsewhere they price 0 and are noted
+        as not measured."""
         lane = self._gdn_verify_lane_inputs()
         return [
             _native(

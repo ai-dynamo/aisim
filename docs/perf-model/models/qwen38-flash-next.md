@@ -92,16 +92,18 @@ are shared with the target and counted once.
 
 On SGLang 0.5.23 two parts of the draft rounds are measured per-SKU op
 constants, not table rows (seed-42 AgentX serving, measured per SKU with nsys;
-the GB300 TP4 MTP cells with CUPTI):
+the GB300 TP4 MTP cells and the `nextn` 2 cells with CUPTI):
 
 - **Framework kernels and idle gaps**, per replay of the draft-extend graph
   and of the draft-decode graph: the exclusive time of the kernels no module
   op covers plus the idle time inside the graph window, minus the model's own
   small ops of that kind. Kernels inside a MoE block belong to the MoE op and
-  are not counted. Measured at `nextn` 3; another `nextn`, another SGLang
-  version or an unmeasured GPU or TP size counts the framework kernels instead
-  (26 per draft extend, 8 at `nextn` 1 when SGLang skips the top-k capture, 8
-  per draft decode) at `mem_empirical_constant_latency`.
+  are not counted. Measured at `nextn` 3, and at `nextn` 2 on B200 TP1 and
+  GB300 TP1; another `nextn`, another SGLang version or an unmeasured GPU or
+  TP size counts the framework kernels instead (26 per draft extend, 8 at
+  `nextn` 1 when SGLang skips the top-k capture, 8 per draft decode) at
+  `mem_empirical_constant_latency`. Each decode iteration replays each graph
+  once; the draft-decode graph runs all `nextn - 1` decodes in that replay.
 - **The draft decode's QSA call apart from its projection GEMMs** (sparse
   attention over the captured selection, K/V preparation, Q/K norm with RoPE,
   output gate, draft-graph QSA metadata), per decode and layer, linear in the
@@ -123,12 +125,35 @@ the GB300 TP4 MTP cells with CUPTI):
 | `h200_sxm` | 2 | 92.7 | 128.0 | 47.23 + 1.035 r, 7-14 |
 | `h200_sxm` | 4 | 99.8 | 138.3 | 45.66 + 1.194 r, 7-10 |
 
-A cell is looked up by system and TP size only; the captures behind it ran
-SGLang v0.5.23 at `nextn` 3 with each cell's serving EP size, KV dtype and
-checkpoint, which the lookup does not check. Another `nextn` reuses the
-draft QSA cells (measured with two draft decodes per graph); the graph terms
-apply at `nextn` 3 only. The derivation and per-batch medians are in
+A cell is looked up by `nextn`, system and TP size only; the captures behind
+the table above ran SGLang v0.5.23 at `nextn` 3 with each cell's serving EP
+size, KV dtype and checkpoint, which the lookup does not check. The derivation
+and per-batch medians are in
 [`benchmarks/evidence/qwen38-mtp-graph/`](../../../benchmarks/evidence/qwen38-mtp-graph/README.md).
+
+At `nextn` 2 the draft-decode graph runs one decode, which carries the
+graph's QSA metadata alone. Two deployments are measured there, with the same
+derivation on CUPTI captures through SGLang's torch-profiler window (FP8 KV
+cache, HiCache, 3 draft tokens): B200 TP1 (job 3142950, point 447673,
+concurrency 24, 932 draft passes at 1-22 requests) and GB300 TP1 (job
+2544362, point 447621, concurrency 80, 424 draft passes at 36-72 requests).
+Each graph's traced window lies within 5 % of the profiler-free FPM
+DeviceTimer median at 13 of 13 (B200) and 14 of 14 (GB300) batches for the
+draft-decode graph, and at 12 of 13 and 14 of 14 for the draft extend.
+
+| System | TP | `nextn` 2 draft extend graph (us) | `nextn` 2 draft decode graph (us, one decode) | `nextn` 2 draft QSA attention (us per decode, requests) |
+| --- | --- | --- | --- | --- |
+| `b200_sxm` | 1 | 85.3 | 54.7 | 17.38 + 1.003 r, 1-22 |
+| `gb300` | 1 | 104.9 | 99.4 | 31.68 + 0.804 r, 36-72 |
+
+At `nextn` 2 every other GPU and TP counts its draft graphs' framework
+kernels, as at any other `nextn`, and its draft decodes read the `nextn` 3
+draft QSA cell above (measured with two draft decodes per graph). Every
+`nextn` other than 2 and 3 reads the `nextn` 3 draft QSA cells too. Below 36
+requests the GB300 TP1 `nextn` 2 draft QSA holds at its 36-request value,
+60.6 us per decode, against the 16.47 us its `nextn` 3 cell measured at 2
+requests. The draft QSA cell's depth comes from the op's `draft_nextn`; an
+op serialized without it reads the `nextn` 3 cell.
 
 The GB300 TP4 cells come from an nsys-free CUPTI capture (job 2514194): SGLang
 under nsys hangs at the capture-range start on GB300, so SGLang's
@@ -147,7 +172,7 @@ the derived cells scored better on the draft phase, and the measured cells
 are kept for the draft extend. The capture is in
 [`benchmarks/evidence/qwen38-mtp-graph/cupti/`](../../../benchmarks/evidence/qwen38-mtp-graph/cupti/README.md).
 
-Every GPU and TP not in the table is unmeasured and counts its framework
+Every GPU and TP not in the tables is unmeasured and counts its framework
 kernels. The graph terms are reported with source `estimated`.
 
 The **target-verify CUDA graph** has the same kind of term, once per verify
@@ -156,11 +181,15 @@ kernels outside the module families (GEMM, MoE, GDN, mHC, QSA and PLE,
 communication) plus the idle time inside the graph window, minus the model's
 own small ops of that kind (embedding and norms: 147.7 to 156.3 us per cell),
 from the same captures. It is nearly flat in batch within each measured range.
-On SGLang 0.5.23 at `nextn` 3 only; elsewhere the verify forward has no such
-term. The GDN gated RMSNorm is a GDN kernel, so the term leaves it out. Part
-of the idle lies between kernels of one MoE, mHC or QSA block, which the
-module rows may already time: at most 55-135 us per verify on Blackwell and
-510-540 us on H200. The derivation, the per-batch medians and that bound are in
+On SGLang 0.5.23 at `nextn` 3, and at `nextn` 2 on B200 TP1 and GB300 TP1,
+which read their `nextn` 3 cell below; elsewhere the verify forward has no
+such term. Their `nextn` 2 captures also yield a verify term (271.3 and
+408.5 us), which is not used: CUPTI splits the verify graph's kernel and idle
+time differently from nsys (0.719x on GB300 TP1, above), so it is not
+comparable with the nsys cells. The GDN gated RMSNorm is a GDN kernel, so the
+term leaves it out. Part of the idle lies between kernels of one MoE, mHC or
+QSA block, which the module rows may already time: at most 55-135 us per
+verify on Blackwell and 510-540 us on H200. The derivation, the per-batch medians and that bound are in
 [`benchmarks/evidence/qwen38-mtp-graph/`](../../../benchmarks/evidence/qwen38-mtp-graph/README.md).
 The agg estimator's composed mixed steps price the verify graph term and the
 two draft graph terms once per step that has decode requests, with the decode
@@ -199,7 +228,8 @@ draft-extend prices are unchanged and only the iteration grows:
 - `iteration_host_idle`: the GPU idle inside the wall.
 
 Each kernel part is a fixed part plus a per-request part times the running
-requests; the host idle is flat in batch. All are measured on SGLang 0.5.23 at
+requests, held at 0 or more; the host idle is flat in batch. A cell is keyed by
+`nextn`. All are measured on SGLang 0.5.23 at
 `nextn` 3 per system and TP/EP size from the seed-42 AgentX serving captures
 of the [MTP graph terms](#mtp-nextn) (nsys; GB300 with CUPTI through
 SGLang's torch-profiler window), per decode iteration on rank 0:
@@ -286,15 +316,47 @@ closure rule fixed before the run. That capture shows a known non-linearity
 the per-request part averages over: the sampling kernels step up by about
 95 us between 14 and 15 requests and again between 16 and 17.
 
+At `nextn` 2 (3 draft tokens) two deployments have their own cells, by the
+same method on CUPTI captures through SGLang's torch-profiler window (seed-42
+AgentX serving, FP8 KV cache, HiCache, rank 0). Both take the host idle from
+the profiler-free FPM wall minus device time minus the traced kernels (median
+over the batches with 10 or more traced and FPM steps):
+
+| System | TP / EP | GDN verify lane, state | Sampling | State commit | Other | Host idle | Measured requests |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `b200_sxm` | 1 / 1 | FlashInfer, BF16 | 271.0 + 24.20 r | 13.9 + 35.66 r | 65.7 + 0.78 r | 108.8 (FPM minus kernels) | 1-22; provisional |
+| `gb300` | 1 / 1 | ReplaySSM, BF16 | 495.4 + 16.95 r | -60.3 + 51.36 r, at least 0 | 60.2 + 0.71 r | 19.8 (FPM minus kernels) | 36-72 |
+
+- B200 TP1 (job 3142950, point 447673, concurrency 24) is **provisional**:
+  its traced iteration fails the FPM closure at 5 of 13 batches (1-3, 6 and
+  7 requests), so its traced idle (148.5 us) is replaced by the FPM-implied
+  idle. An nsys capture is to split the kernels and the idle and replace the
+  row. Against the profiler-free FPM of the same tier the cell prices
+  -3.0..+5.0 % at 1-22 requests and -2.8..-0.2 % at 23-25.
+- GB300 TP1 (job 2544362, point 447621, concurrency 80) closes against the
+  FPM at 14 of 14 batches, but the profiler adds 74-108 us per iteration to
+  the FPM wall minus device time inside its windows, most of the 127.6 us
+  traced idle, so the idle is the FPM-implied one, as for GB300 TP4/EP4 at
+  `nextn` 3. The state commit's fixed part is negative (a line through 36-72
+  requests): each kernel part is held at 0 or more, which the state commit
+  reaches below 1.2 requests. Below 36 requests the cell is **extrapolated**:
+  it prices -0.9..+0.9 % against its FPM inside the measured requests and
+  -1.2..+24.0 % outside them (+7.1..+24.0 % at 2-16 requests). A capture at
+  2-12 requests (point 447619) is to be merged into the cell.
+
+The per-batch tables and the FPM comparison of the `nextn` 2 cells are kept
+with the campaign evidence outside the repository.
+
 Every other system, TP/EP size, GDN verify lane, state dtype, SGLang version
 or `nextn` has no such term (0 ms), and the prediction provenance notes each
 `iteration_*` operation with why: `not measured on this GDN verify lane / state
 dtype; no term` when the system and TP/EP size have a cell on SGLang 0.5.23 at
-`nextn` 3 and the deployment's GDN verify lane resolves to another lane or its
-state dtype differs, else `not measured for this system, TP/EP size, SGLang
-version or nextn; no term`. The GB300 kernel parts are noted "per-request part
-from B300 (same SM103 kernels)" and the GB300 TP4/EP4 host idle "host idle from
-the FPM wall minus the traced kernels".
+the deployment's `nextn` and the deployment's GDN verify lane resolves to
+another lane or its state dtype differs, else `not measured for this system,
+TP/EP size, SGLang version or nextn; no term`. The GB300 `nextn` 3 kernel
+parts are noted "per-request part from B300 (same SM103 kernels)" and the
+GB300 TP4/EP4 and both `nextn` 2 host idles "host idle from the FPM wall minus
+the traced kernels".
 Under SOL the terms are 0. The agg estimator's composed mixed steps price
 them once per step that has decode requests, at its decode requests; a
 prefill-only composed step prices none. The derivation, the per-batch tables,
@@ -617,12 +679,17 @@ are resident.
   requests, and extrapolated +11.3 / +10.5 % (+139 / +140 us) at 18 / 20
   requests.
 - The decode iteration terms are measured at `nextn` 3 per system, TP/EP size,
-  GDN verify lane and state dtype only. Elsewhere they price 0 (noted `not
-  measured for this system, TP/EP size, SGLang version or nextn; no term` or
-  `not measured on this GDN verify lane / state dtype; no term`), so a comparison
-  across `nextn` or TP/EP sizes, as a Sweeper ranking makes, favours the
-  unmeasured configuration: B200 TP1 at 8 requests adds about 980 us per
-  decode iteration at `nextn` 3 and nothing at `nextn` 2.
+  GDN verify lane and state dtype, and at `nextn` 2 on B200 TP1 and GB300 TP1
+  only. Elsewhere they price 0 (noted `not measured for this system, TP/EP
+  size, SGLang version or nextn; no term` or `not measured on this GDN verify
+  lane / state dtype; no term`), so a comparison across `nextn` or TP/EP sizes,
+  as a Sweeper ranking makes, favours the unmeasured configuration: B300 TP1 at
+  8 requests adds about 995 us per decode iteration at `nextn` 3 and nothing at
+  `nextn` 2.
+- At `nextn` 2 the GB300 TP1 cells are measured at 36-72 requests. Below that
+  its iteration terms are extrapolated (+7.1..+24.0 % against its FPM at 2-16
+  requests), and its draft QSA holds at its 36-request value (60.6 us per
+  decode, against 16.47 us measured at 2 requests at `nextn` 3).
 - At one request the forward passes already price above SGLang's timers,
   which the missing work between the timers used to hide. On the held-out
   seed with step configurations that declare the serving lane flags, B300
