@@ -828,7 +828,7 @@ pub(crate) struct VllmCore {
     /// Requests the pass in flight runs, when vLLM defers freeing their
     /// blocks until that pass ends: async scheduling with a CPU tier, or on a
     /// grouped prefill or decode rank. A rank with a CPU tier lists the
-    /// requests the pass committed. A grouped prefill or decode rank lists
+    /// requests the pass committed. An external connector or a grouped prefill or decode rank lists
     /// every request the pass scheduled, as vLLM stamps each of them with the
     /// step (v0.31 `sched:1594-1600`, v0.32 `sched:1627-1633`, v0.33
     /// `sched:1856-1862`).
@@ -4346,9 +4346,9 @@ impl VllmCore {
         }
         if self.args.max_concurrent_batches > 1 {
             self.pass_ran_work = !committed_requests.is_empty();
-            if self.native_host_offload.is_some() || self.kv_connector.is_some() {
+            if self.native_host_offload.is_some() {
                 self.in_flight_requests.clone_from(&committed_requests);
-            } else if self.kv_manager.grouped_transfer().is_some() {
+            } else if self.kv_connector.is_some() || self.kv_manager.grouped_transfer().is_some() {
                 // A chunk of a resumed request that computes only output
                 // tokens and ends before its last known token is scheduled
                 // and not committed. vLLM stamps it too.

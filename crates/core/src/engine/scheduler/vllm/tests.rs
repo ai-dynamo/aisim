@@ -4077,6 +4077,59 @@ mod kv_connector {
         assert_eq!(core.state.preemptions_total, 0);
     }
 
+    #[rstest]
+    #[case::alone(false)]
+    #[case::with_decoding_sibling(true)]
+    fn an_output_only_recompute_chunk_stays_in_flight(#[case] with_sibling: bool) {
+        let mut args = prefix_cache_args();
+        args.num_gpu_blocks = 5;
+        args.max_num_batched_tokens = Some(2);
+        args.max_num_seqs = Some(2);
+        let mut core = VllmCore::new(args);
+        let (connector, _peer) = worker(|message| {
+            if message["id"] == Uuid::from_u128(1).to_string() && message["local"] == 0 {
+                5
+            } else {
+                0
+            }
+        });
+        core.set_kv_connector(connector.clone());
+        if with_sibling {
+            core.receive(request(2, vec![100], 32));
+            pass(&mut core, &connector);
+        }
+        let a = core.receive(request(1, (300..306).collect(), 8));
+        // A knows twelve tokens, eleven computed. Preemption retains eight
+        // locally cached tokens, so its next two-token chunk is all outputs
+        // being recomputed and emits no token.
+        for _ in 0..6 {
+            core.try_execute_hidden_pass(0.0).unwrap();
+            if connector.start_load().unwrap() {
+                connector.wait_for_save().unwrap();
+            }
+        }
+        assert_eq!(core.state.requests[&a].num_computed_tokens, 11);
+        assert_eq!(core.state.requests[&a].sequence.len(), 12);
+        assert!(core.policy_preempt(0.0).is_some());
+        // B has computed seven tokens and occupies two blocks. It computes
+        // token eight beside A's readmission, then needs a third block.
+        core.args.max_num_batched_tokens = Some(if with_sibling { 3 } else { 2 });
+        core.args.max_concurrent_batches = 2;
+        let resumed = pass(&mut core, &connector);
+        assert_eq!(core.state.requests[&a].num_computed_tokens, 10);
+        assert_eq!(core.state.requests[&a].sequence.len(), 12);
+        assert!(resumed.output_signals.iter().all(|signal| signal.uuid != a));
+        if with_sibling {
+            assert_eq!(core.kv_manager.num_active_blocks(), 5);
+            core.complete_engine_boundary(resumed.end_ms);
+            let blocked = core.try_execute_hidden_pass(resumed.end_ms).unwrap();
+            assert!(blocked.output_signals.is_empty());
+            assert_eq!(core.state.preemptions_total, 1);
+        } else {
+            assert!(core.policy_preempt(0.0).is_none());
+        }
+    }
+
     fn lookup(id: Uuid, local: usize, len: usize) -> Value {
         json!({"op": "lookup", "id": id.to_string(), "local": local, "len": len})
     }

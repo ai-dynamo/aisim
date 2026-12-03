@@ -2351,6 +2351,13 @@ def _validate_prediction_kv_connector(engine: EnginePredictionConfig) -> None:
     ):
         if size > 1 and placeholder not in connector.endpoint:
             raise ValueError(f"engine.kv_connector.endpoint needs {placeholder} to give each rank its own socket")
+    paths = {
+        connector.endpoint.replace("{worker}", str(worker_index)).replace("{dp_rank}", str(dp_rank))
+        for worker_index in range(parallel.replicas)
+        for dp_rank in range(parallel.attention_data)
+    }
+    if len(paths) != parallel.replicas * parallel.attention_data:
+        raise ValueError("engine.kv_connector.endpoint maps two ranks to the same socket path")
 
 
 def _validate_prediction_host_offload(engine: EnginePredictionConfig) -> None:

@@ -361,8 +361,14 @@ impl KvConnector {
         // before its deferred KV release ends the worker's ownership of its ID,
         // and the worker hears of that release only in the next step.
         // Reject reuse before sending anything, without poisoning the session.
+        let release_pending = matches!(
+            &connection.phase,
+            Phase::StepPending(step) if step.finished.contains(&id)
+        );
         ensure!(
-            !connection.told.contains(&id) && !connection.finished.contains(&id),
+            !connection.told.contains(&id)
+                && !connection.finished.contains(&id)
+                && !release_pending,
             "request {id} is already active in the KV connector"
         );
         // A failure stays in the connection and fails the next lookup.
@@ -743,6 +749,42 @@ pub(crate) mod tests {
                 (&json!("close"), &json!(expected))
             );
         }
+    }
+
+    #[test]
+    fn a_pending_step_keeps_finished_request_ids_reserved_until_load() {
+        let (connector, peer) = worker(|_| 0);
+        let id = Uuid::from_u128(1);
+        let next = Uuid::from_u128(2);
+        connector.register(id, &[7; 8]).unwrap();
+        connector.finished(id);
+        connector
+            .set_step(
+                vec![AdmittedStep {
+                    id: next,
+                    local: 0,
+                    external: 0,
+                    scheduled: 1,
+                }],
+                Vec::new(),
+            )
+            .unwrap();
+        assert!(connector.register(id, &[8; 8]).is_err());
+        assert!(connector.start_load().unwrap());
+        connector.wait_for_save().unwrap();
+        // The rejected command did not poison the connection; reuse is safe
+        // once the worker has acknowledged the step carrying the release.
+        connector.register(id, &[9; 8]).unwrap();
+        connector.close().unwrap();
+        drop(connector);
+        let received = peer.join().unwrap();
+        let requests: Vec<_> = received
+            .iter()
+            .filter(|message| message["op"] == "request")
+            .map(|message| message["tokens"].clone())
+            .collect();
+        assert_eq!(requests, [json!(vec![7; 8]), json!(vec![9; 8])]);
+        assert_eq!(received[2]["step"]["finished"], json!([id]));
     }
 
     #[test]

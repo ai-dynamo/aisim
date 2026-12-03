@@ -15,6 +15,7 @@ import re
 from copy import deepcopy
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -7846,6 +7847,16 @@ def _glm_shaped_profile(profile, version):
 def test_glm_shaped_grouped_profile_replays_a_multi_turn_trace_with_hits(grouped_case, tmp_path, monkeypatch, version):
     # A trace has no known host memory peak, so the CLI replays it only in a supervised child. Model the
     # supervisor context of that child, as test_unified_cli.py does.
+    import aisim.resources as resources
+
+    # Pytest stands in for both processes; its accumulated RSS is not the
+    # footprint of this tiny replay or its supervisor.
+    monkeypatch.setattr(
+        resources,
+        "discover_host",
+        lambda: resources.HostResources(8 * resources.GB, 6 * resources.GB, 2, 64 * resources.MIB),
+    )
+    monkeypatch.setattr(resources.psutil.Process, "memory_info", lambda self: SimpleNamespace(rss=64 * resources.MIB))
     monkeypatch.setenv(
         "_AISIM_SUPERVISED_BUDGET",
         json.dumps(
