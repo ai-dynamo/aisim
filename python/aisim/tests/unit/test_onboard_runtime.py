@@ -22,6 +22,7 @@ import aisim.main as cli
 from aisim.support.checkpoint import _load, report, save_checkpoint
 from aisim.support.schema import SupportRequest
 
+from .collector.test_fpm_runtime_probe import shared_private_delivery_root  # noqa: F401
 from .collector.test_runtime_observations import _derive_observer_copies, _mutate, _shift_group, observation_fixture
 
 pytestmark = [
@@ -4413,6 +4414,160 @@ def test_collection_inputs_without_probe_do_not_reverify_finalized_quality(monke
     assert runtime.runtime_collection_inputs(None, None) == ([], None)
 
 
+@pytest.mark.parametrize("change", [None, "image", "model_digest"])
+def test_deepseek_v41_completed_probe_resumes_with_resolved_eager_policy(tmp_path, monkeypatch, change):
+    from collector.fpm_forward import runner
+
+    from aisim.support import runtime, versioning
+    from aisim_core.sdk.utils import _get_model_config_path
+
+    from .collector.test_fpm_runtime_probe import _SyntheticExecutor
+
+    checkpoint, index, launch = _campaign(tmp_path)
+    model = Path(launch["model_config"]["path"])
+    config = json.loads((Path(_get_model_config_path()) / "deepseek-ai--DeepSeek-V4.1-Flash_config.json").read_text())
+    _write(model, config)
+    _write(Path(launch["identity"]["model"]) / "config.json", config)
+    state = _load(checkpoint)
+    save_checkpoint(
+        checkpoint,
+        patch={
+            "configurations": {
+                "tp2": {
+                    "draft_request": {"identity": {"model_kind": "moe"}, "search": {"moe_tensor_parallel": 2}},
+                    "inputs": {
+                        "precision": {
+                            "gemm_quant_mode": "fp8_block",
+                            "moe_quant_mode": "w4a8_mxfp4_mxfp8",
+                            "kv_cache_dtype": "fp8",
+                            "fmha_quant_mode": "fp8",
+                        }
+                    },
+                }
+            }
+        },
+        expected_revision=state.revision,
+        accept=[],
+    )
+    original_draft = _load(checkpoint).configurations["tp2"].draft_request
+    assert original_draft["collection"]["prefill_cudagraph_policy"] == "runtime"
+    assert "enforce_eager" not in original_draft["collection"]
+    executions = []
+    monkeypatch.setattr(runner, "_cell_runner", lambda p, c, _m, d: _SyntheticExecutor(p, c, d, executions))
+    monkeypatch.setattr(
+        versioning, "detect_runtime_versions", lambda _: {"backend_version": launch["identity"]["framework_version"]}
+    )
+    output = tmp_path / "deepseek-probe"
+    command = [
+        "onboard",
+        "probe-runtime",
+        "--checkpoint",
+        str(checkpoint),
+        "--configuration",
+        "tp2",
+        "--output-dir",
+        str(output),
+        "--instrumentation",
+        str(index.parent / "manifest.yaml"),
+        "--execute",
+    ]
+    assert cli.main(command) == 0
+    observations = output / "observations.json"
+    original = observations.read_bytes()
+    recorded = json.loads(original)["configurations"]["tp2"]
+    assert recorded["launch"]["collection"]["enforce_eager"] is True
+    assert len(recorded["attempts"]) == 1
+    assert executions == [("tp2", "prefill"), ("tp2", "decode")]
+    if change == "image":
+        command.extend(["--image", "fixture:changed-image"])
+    elif change == "model_digest":
+        _write(model, {**config, "revision_marker": "changed"})
+    monkeypatch.setattr(versioning, "detect_runtime_versions", lambda _: pytest.fail("resume must not detect again"))
+    monkeypatch.setattr(runner, "_cell_runner", lambda *_: pytest.fail("resume must not launch a worker"))
+    assert cli.main([*command, "--resume"]) == int(change is not None)
+    state = _load(checkpoint).configurations["tp2"]
+    result = state.history[-1]["result"]
+    if change is None:
+        assert result["resumed"] is True
+        assert result["attempt_id"] == recorded["active_attempt_id"]
+        # Import and checkpoint verification use these same reviewed launch facts.
+        _, reviewed, _ = runtime.checkpoint_launch(_load(checkpoint), "tp2", checkpoint)
+        assert reviewed == recorded["launch"]
+    else:
+        assert result["diagnostics"] == ["launch settings changed; use a fresh probe output directory"]
+    assert state.draft_request == original_draft
+    assert observations.read_bytes() == original
+
+
+@pytest.mark.parametrize("changed_context", [False, True])
+def test_completed_probe_resume_needs_no_delivery_credential_or_detection(tmp_path, monkeypatch, changed_context):
+    from collector.fpm_forward import runner
+
+    from aisim.support import versioning
+
+    from .collector.test_fpm_runtime_probe import _SyntheticExecutor
+
+    checkpoint, index, launch = _campaign(tmp_path)
+    state = _load(checkpoint)
+    monkeypatch.setenv("HF_TOKEN", "synthetic-private-resume-value")
+    save_checkpoint(
+        checkpoint,
+        patch={
+            "inputs": {
+                "collection_deployment": {
+                    "extra_env": [{"name": "HF_TOKEN", "value": "synthetic-private-resume-value"}]
+                }
+            }
+        },
+        expected_revision=state.revision,
+        accept=[],
+    )
+    monkeypatch.setattr(
+        versioning, "detect_runtime_versions", lambda *_: {"backend_version": launch["identity"]["framework_version"]}
+    )
+    executions = []
+    monkeypatch.setattr(runner, "_cell_runner", lambda p, c, _m, d: _SyntheticExecutor(p, c, d, executions))
+    command = [
+        "onboard",
+        "probe-runtime",
+        "--checkpoint",
+        str(checkpoint),
+        "--configuration",
+        "tp2",
+        "--output-dir",
+        str(tmp_path / "fresh-probe"),
+        "--instrumentation",
+        str(index.parent / "manifest.yaml"),
+        "--execute",
+    ]
+    assert cli.main(command) == 0
+    assert len(executions) == 2
+    output = tmp_path / "fresh-probe"
+    observations = output / "observations.json"
+    original = observations.read_bytes()
+    # A preview freezes only its selected configurations. The recorded attempt
+    # remains the authority for resuming the original configuration.
+    preview = [value if value != "tp2" else "incomplete" for value in command[:-1]]
+    assert cli.main(preview) == 0
+    assert set(json.loads((output / "probe-plan.json").read_text())["configurations"]) == {"incomplete"}
+    assert observations.read_bytes() == original
+    if changed_context:
+        saved = json.loads(original)
+        saved["configurations"]["tp2"]["launch"]["identity"]["framework_version"] = "changed"
+        _write(observations, saved)
+        original = observations.read_bytes()
+    monkeypatch.delenv("HF_TOKEN")
+    monkeypatch.setattr(versioning, "detect_runtime_versions", lambda *_: pytest.fail("resume must reuse first"))
+    assert cli.main([*command, "--resume"]) == int(changed_context)
+    result = _load(checkpoint).configurations["tp2"].history[-1]["result"]
+    if changed_context:
+        assert "saved probe launch differs from its archived phase context" in result["diagnostics"]
+    else:
+        assert result["resumed"] is True
+    assert len(executions) == 2
+    assert observations.read_bytes() == original
+
+
 @pytest.mark.parametrize("label", [None, "custom-vllm"])
 @pytest.mark.parametrize("resume", [False, True])
 def test_pending_probe_preview_then_execute_reuses_output_directory(tmp_path, monkeypatch, label, resume):
@@ -4422,13 +4577,20 @@ def test_pending_probe_preview_then_execute_reuses_output_directory(tmp_path, mo
 
     from .collector.test_fpm_runtime_probe import _SyntheticExecutor
 
-    checkpoint, _, _ = _campaign(tmp_path)
+    checkpoint, index, _ = _campaign(tmp_path)
     state = _load(checkpoint)
     draft = copy.deepcopy(state.configurations["tp2"].draft_request)
     draft["identity"]["framework_version"] = label
+    token = 'synthetic-private-"detection"-$746'
+    environment = [{"name": "HF_TOKEN", "value": token}, {"name": "HF_HOME", "value": "/runtime/hf-cache"}]
+    monkeypatch.setenv("HF_TOKEN", token)
+    monkeypatch.setenv("HF_HOME", "/runtime/hf-cache")
     save_checkpoint(
         checkpoint,
-        patch={"configurations": {"tp2": {"draft_request": draft}}},
+        patch={
+            "inputs": {"collection_deployment": {"extra_env": environment}},
+            "configurations": {"tp2": {"draft_request": draft}},
+        },
         expected_revision=state.revision,
         accept=[],
     )
@@ -4449,17 +4611,98 @@ def test_pending_probe_preview_then_execute_reuses_output_directory(tmp_path, mo
     preview = _load(checkpoint).configurations["tp2"].history[-1]
     assert preview["result"]["status"] == "pending_runtime_version"
     assert "report" not in preview
-    monkeypatch.setattr(versioning, "detect_runtime_versions", lambda *_: {"backend_version": "0.27.0"})
+    monkeypatch.delenv("HF_TOKEN")
+    assert cli.main([*command, "--execute"]) == 1
+    assert len(list(output.glob("onboarding-probe-*.json"))) == 1
+    assert not (output / "probe-plan.json").exists()
+    failed = _load(checkpoint).configurations["tp2"].history[-1]["result"]
+    assert failed["status"] == "incomplete"
+    assert "HF_TOKEN requires the original value" in str(failed["diagnostics"])
+    monkeypatch.setenv("HF_TOKEN", token)
+
+    def detect(deployment):
+        for entry in environment:
+            assert entry in deployment.extra_env
+        return {"backend_version": "0.27.0"}
+
+    monkeypatch.setattr(versioning, "detect_runtime_versions", detect)
     executions = []
     monkeypatch.setattr(runner, "_cell_runner", lambda p, c, _m, d: _SyntheticExecutor(p, c, d, executions))
 
+    pending_checkpoint = checkpoint.read_bytes()
     assert cli.main([*command, "--execute", *(["--resume"] if resume else [])]) == 0
     assert executions == [("tp2", "prefill"), ("tp2", "decode")]
     assert (output / "probe-plan.json").exists()
     observed = json.loads((output / "observations.json").read_text())["configurations"]["tp2"]
     assert observed["launch"]["identity"]["framework_version"] == (label or "0.27.0")
+    # Another configuration's preview can replace the plan before the host
+    # resumes from a checkpoint that never saved the detected version.
+    preview = [value if value != "tp2" else "incomplete" for value in command]
+    assert cli.main([*preview, "--instrumentation", str(index.parent / "manifest.yaml")]) == 0
+    assert set(json.loads((output / "probe-plan.json").read_text())["configurations"]) == {"incomplete"}
+    checkpoint.write_bytes(pending_checkpoint)
+    monkeypatch.delenv("HF_TOKEN")
+    monkeypatch.setattr(versioning, "detect_runtime_versions", lambda *_: pytest.fail("completed probe must be reused"))
     assert cli.main([*command, "--execute", "--resume"]) == 0
     assert len(executions) == 2
+    for path in output.rglob("*"):
+        if path.is_file():
+            assert token.encode() not in path.read_bytes(), path
+            assert json.dumps(token)[1:-1].encode() not in path.read_bytes(), path
+
+
+@pytest.mark.parametrize("value", [None, "changed"])
+def test_pending_probe_version_detection_reports_unresolved_environment(tmp_path, monkeypatch, capsys, value):
+    from aisim.support import versioning
+
+    checkpoint, _, _ = _campaign(tmp_path)
+    state = _load(checkpoint)
+    draft = copy.deepcopy(state.configurations["tp2"].draft_request)
+    draft["identity"]["framework_version"] = None
+    save_checkpoint(
+        checkpoint,
+        patch={
+            "inputs": {
+                "collection_deployment": {
+                    "extra_env": [
+                        {
+                            "name": "HF_TOKEN",
+                            "value_from_env": "HF_TOKEN",
+                            "value_sha256": hashlib.sha256(b"original").hexdigest(),
+                        }
+                    ]
+                }
+            },
+            "configurations": {"tp2": {"draft_request": draft}},
+        },
+        expected_revision=state.revision,
+        accept=[],
+    )
+    if value is None:
+        monkeypatch.delenv("HF_TOKEN", raising=False)
+    else:
+        monkeypatch.setenv("HF_TOKEN", value)
+    monkeypatch.setattr(versioning, "detect_runtime_versions", lambda *_: pytest.fail("unresolved environment"))
+    output = tmp_path / "unresolved"
+    assert (
+        cli.main(
+            [
+                "onboard",
+                "probe-runtime",
+                "--checkpoint",
+                str(checkpoint),
+                "--configuration",
+                "tp2",
+                "--output-dir",
+                str(output),
+                "--execute",
+            ]
+        )
+        == 1
+    )
+    result = json.loads(capsys.readouterr().out)
+    assert "archived environment HF_TOKEN requires the original value" in str(result)
+    assert not (output / "probe-plan.json").exists()
 
 
 def test_probe_execute_names_the_missing_observer_for_a_detected_patch_release(tmp_path, monkeypatch, capsys):
@@ -5263,3 +5506,345 @@ def test_a_memory_revision_of_an_original_with_a_wrong_marker_is_refused(tmp_pat
     groups[0]["prefix_cacheable"] = not marked[0]["prefix_cacheable"]
     with pytest.raises(ValueError, match="memory revision changed non-capacity onboarding inputs"):
         _verify_memory_revision(SupportRequest.model_validate(payload), request, {})
+
+
+@pytest.mark.parametrize("known_version", [True, False])
+def test_first_public_probe_delivers_literal_token_without_export(tmp_path, monkeypatch, known_version):
+    from collector.fpm_forward import runner
+
+    from aisim.support import versioning
+
+    from .collector.test_fpm_runtime_probe import _SyntheticExecutor
+
+    checkpoint, _, _ = _campaign(tmp_path)
+    state = _load(checkpoint)
+    draft = copy.deepcopy(state.configurations["tp2"].draft_request)
+    if not known_version:
+        draft["identity"]["framework_version"] = None
+    token = "synthetic-unexported-first-probe-746"
+    environment = [{"name": "HF_TOKEN", "value": token}]
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    save_checkpoint(
+        checkpoint,
+        patch={
+            "inputs": {"collection_deployment": {"extra_env": environment}},
+            "configurations": {"tp2": {"draft_request": draft}},
+        },
+        expected_revision=state.revision,
+        accept=[],
+    )
+    delivered = []
+
+    def detect(deployment):
+        assert all(entry in deployment.extra_env for entry in environment)
+        return {"backend_version": "0.27.0"}
+
+    class Executor(_SyntheticExecutor):
+        def stage(self, pods, files):
+            super().stage(pods, files)
+            assert runner.shlex.quote(token) not in self.files["run.sh"].read_text()
+            assert self._worker_environment["HF_TOKEN"] == token
+            delivered.append(self.cell.workload_kind)
+
+    monkeypatch.setattr(versioning, "detect_runtime_versions", detect)
+    monkeypatch.setattr(runner, "_cell_runner", lambda p, c, m, d: Executor(p, c, d, []))
+    output = tmp_path / "first-probe"
+    assert (
+        cli.main(
+            [
+                "onboard",
+                "probe-runtime",
+                "--checkpoint",
+                str(checkpoint),
+                "--configuration",
+                "tp2",
+                "--output-dir",
+                str(output),
+                "--execute",
+            ]
+        )
+        == 0
+    )
+    assert delivered == ["prefill", "decode"]
+    for artifact in output.rglob("*"):
+        if artifact.is_file():
+            assert token.encode() not in artifact.read_bytes(), artifact
+
+
+@pytest.mark.parametrize("form", ["historical-reference", "historical-with-literal", "literal"])
+def test_probe_backed_collect_fpm_keeps_environment_identity_through_delivery(tmp_path, capsys, monkeypatch, form):
+    from collector.fpm_forward import runner
+    from collector.fpm_forward.config import resolve_archived_generator_overrides
+
+    from .collector.test_runtime_observations import _replace_launch
+
+    name, value = "DYN_BENCH_PREFILL_CONTENT", "sharegpt"
+    literal = {"name": name, "value": value}
+    reference = {"name": name, "value_from_env": name, "value_sha256": hashlib.sha256(value.encode()).hexdigest()}
+    original = observation_fixture
+    declaration = literal if form == "literal" else reference
+
+    def with_environment(*args, **kwargs):
+        index, launches = original(*args, **kwargs)
+        for key, launch in launches.items():
+            launch["deployment"]["extra_env"] = [declaration]
+            launches[key] = normalize_probe_launch(launch)
+        _replace_launch(index, launches)
+        return index, launches
+
+    monkeypatch.setattr(sys.modules[__name__], "observation_fixture", with_environment)
+    checkpoint, _, _, files = _imported(tmp_path, capsys, capacity_multiplier=10)
+    root = tmp_path / "collection"
+    assert cli.main(["onboard", "plan", "--config", files["request"], "--output-dir", str(root)]) == 0
+    save_checkpoint(checkpoint, patch={}, expected_revision=_load(checkpoint).revision, accept=["tp2"])
+    capsys.readouterr()
+    command = json.loads((root / "commands.json").read_text())["fpm_run_local"][1:] + ["--smoke", "--limit", "1"]
+    if form == "historical-with-literal":
+        command[command.index("--extra-env") + 1] = json.dumps([literal])
+    monkeypatch.setenv(name, value if form == "historical-reference" else "wrong")
+    monkeypatch.setenv("AISIMULATE_PRIVATE_DELIVERY_ROOT", str(tmp_path / "private"))
+
+    class WorkerRendered(BaseException):
+        pass
+
+    render = runner._render_cell
+
+    def check_delivery(plan, cell, directory, overrides, **kwargs):
+        artifacts = render(plan, cell, directory, overrides, **kwargs)
+        if kwargs.get("resolve_environment", True):
+            startup = (directory / runner.RUNTIME_ENV_FILENAME).read_text().splitlines()
+            if form == "literal":
+                assert f"export {name}={value}" in startup
+            else:
+                assert kwargs["worker_environment"][name] == value
+                assert not any(line.startswith(f"export {name}=") for line in startup)
+            raise WorkerRendered
+        return artifacts
+
+    monkeypatch.setattr(runner, "_render_cell", check_delivery)
+    with pytest.raises(WorkerRendered):
+        cli.main(command)
+    archived = json.loads(next((root / "fpm-artifacts").rglob("generator-overrides.json")).read_text())
+    assert [entry for entry in archived["K8sConfig"]["extra_env"] if entry["name"] == name] == [declaration]
+    if form == "historical-with-literal":
+        with pytest.raises(ValueError, match="requires the original value"):
+            resolve_archived_generator_overrides(archived)
+
+
+def test_probe_backed_plan_command_roundtrips_private_extra_env(tmp_path, capsys, monkeypatch):
+    from aisim.support import runtime
+
+    from .collector.test_runtime_observations import _replace_launch
+
+    original = observation_fixture
+    token = "synthetic-generated-command-746"
+    environment = [{"name": "HF_TOKEN", "value": token}, {"name": "VLLM_SSM_CONV_STATE_LAYOUT", "value": "DS"}]
+
+    def with_environment(*args, **kwargs):
+        index, launches = original(*args, **kwargs)
+        for name, launch in launches.items():
+            launch["deployment"]["extra_env"] = environment
+            launches[name] = normalize_probe_launch(launch)
+        _replace_launch(index, launches)
+        return index, launches
+
+    monkeypatch.setattr(sys.modules[__name__], "observation_fixture", with_environment)
+    _, _, request, files = _imported(tmp_path, capsys, capacity_multiplier=10)
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    root = tmp_path / "collection"
+    assert (
+        cli.main(["onboard", "plan", "--config", files["request"], "--output-dir", str(root), "--format", "json"]) == 0
+    )
+    command = json.loads((root / "commands.json").read_text())["fpm_run_local"]
+    encoded = command[command.index("--extra-env") + 1]
+    assert token not in encoded and "value_sha256" in encoded
+    parsed = cli.build_parser().parse_args(command[1:])
+    assert parsed.extra_env == json.loads(encoded)
+    from aisim.support.schema import FPMDeployment
+
+    deployment = FPMDeployment(
+        **{key: getattr(parsed, key) for key in FPMDeployment.model_fields if getattr(parsed, key, None) is not None}
+    )
+    flags, _ = runtime.runtime_collection_inputs(request, deployment)
+    assert "--fpm-runtime-launch" in flags
+
+
+def test_mixed_probe_environment_keeps_supplied_literal_for_version_detection(tmp_path, monkeypatch, capsys):
+    from collector.fpm_forward.config import archive_generator_overrides, resolve_archived_generator_overrides
+
+    from aisim.support import runtime
+
+    checkpoint, _, _ = _campaign(tmp_path)
+    token = "synthetic-archived-hub-token"
+    archived = archive_generator_overrides({"K8sConfig": {"extra_env": [{"name": "HF_TOKEN", "value": token}]}})[
+        "K8sConfig"
+    ]["extra_env"]
+    archived = [item for item in archived if item["name"] == "HF_TOKEN"]
+    environment = [*archived, {"name": "PYTHONPATH", "value": "/runtime/wheel"}]
+    state = _load(checkpoint)
+    save_checkpoint(
+        checkpoint,
+        patch={"inputs": {"collection_deployment": {"extra_env": environment}}},
+        expected_revision=state.revision,
+        accept=[],
+    )
+    monkeypatch.setenv("HF_TOKEN", token)
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    private = {}
+    _, launch, _ = runtime.checkpoint_launch(_load(checkpoint), "tp2", checkpoint, private_environment=private)
+    assert private["tp2"] == environment
+    assert all("value_from_env" in item for item in launch["deployment"]["extra_env"])
+    resolved = resolve_archived_generator_overrides({"K8sConfig": {"extra_env": private["tp2"]}})
+    assert {"name": "PYTHONPATH", "value": "/runtime/wheel"} in resolved["K8sConfig"]["extra_env"]
+
+
+@pytest.mark.parametrize("interruption", ["before_checkpoint", "after_checkpoint"])
+def test_preplan_report_checkpoint_failure_allows_retry_without_adopting_unrelated_files(
+    tmp_path, monkeypatch, interruption
+):
+    from aisim.support import checkpoint as checkpoint_io
+    from aisim.support import runtime
+
+    checkpoint, index, _ = _campaign(tmp_path)
+    output = tmp_path / "early-report"
+    command = [
+        "onboard",
+        "probe-runtime",
+        "--checkpoint",
+        str(checkpoint),
+        "--configuration",
+        "tp2",
+        "--output-dir",
+        str(output),
+        "--instrumentation",
+        str(index.parent / "manifest.yaml"),
+    ]
+
+    def invalid(*args, **kwargs):
+        raise ValueError("synthetic launch preparation failure")
+
+    def stop(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    publish = runtime._publish_staged_probe_reports
+    with monkeypatch.context() as scoped:
+        scoped.setattr(runtime, "checkpoint_launch", invalid)
+        if interruption == "before_checkpoint":
+            scoped.setattr(checkpoint_io, "_atomic_save", stop)
+        else:
+
+            def stop_after_commit(state, output):
+                if list(output.parent.glob(".onboarding-probe-*.pending")):
+                    stop()
+                publish(state, output)
+
+            scoped.setattr(runtime, "_publish_staged_probe_reports", stop_after_commit)
+        assert cli.main(command) == 130
+    assert not list(output.glob("onboarding-probe-*.json"))
+    if interruption == "after_checkpoint":
+        reference = _load(checkpoint).configurations["tp2"].history[-1]
+        assert reference["result"]["status"] == "incomplete"
+    output.mkdir(exist_ok=True)
+    unrelated = output / "unrelated.txt"
+    unrelated.write_text("belongs to another task")
+    with pytest.raises(SystemExit):
+        cli.main(command)
+    assert unrelated.read_text() == "belongs to another task"
+    unrelated.unlink()
+    assert cli.main(command) == 0
+    if interruption == "after_checkpoint":
+        bound = Path(reference["report"])
+        assert bound.exists() and hashlib.sha256(bound.read_bytes()).hexdigest() == reference["sha256"]
+
+
+def test_concurrent_probe_report_replay_reuses_single_publication(tmp_path, monkeypatch):
+    import stat
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from types import SimpleNamespace
+
+    from aisim.support import runtime
+
+    output = tmp_path / "probes"
+    path = output / ("onboarding-probe-" + "a" * 32 + ".json")
+    pending = tmp_path / f".{path.name}.pending"
+    content = b'{"probe":"complete"}'
+    pending.write_bytes(content)
+    event = dict(
+        event="runtime_probe", output_dir=str(output), report=str(path), sha256=hashlib.sha256(content).hexdigest()
+    )
+    state = SimpleNamespace(configurations={"config": SimpleNamespace(history=[event])})
+    writing, competing = Event(), Event()
+    replace, flock = Path.replace, runtime.fcntl.flock
+
+    def pause_at_rename(source, target):
+        if target == path:
+            writing.set()
+            assert competing.wait(5)
+        return replace(source, target)
+
+    def take_lock(descriptor, flags):
+        # Linux NFS requires an exclusive lock's descriptor to be open for writing.
+        assert stat.S_ISREG(runtime.os.fstat(descriptor).st_mode)
+        assert runtime.fcntl.fcntl(descriptor, runtime.fcntl.F_GETFL) & runtime.os.O_ACCMODE != runtime.os.O_RDONLY
+        if writing.is_set():
+            with pytest.raises(BlockingIOError):
+                flock(descriptor, runtime.fcntl.LOCK_EX | runtime.fcntl.LOCK_NB)
+            competing.set()
+        return flock(descriptor, flags)
+
+    monkeypatch.setattr(Path, "replace", pause_at_rename)
+    monkeypatch.setattr(runtime.fcntl, "flock", take_lock)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(runtime._publish_staged_probe_reports, state, output)
+        assert writing.wait(5)
+        second = pool.submit(runtime._publish_staged_probe_reports, state, output)
+        first.result(timeout=10)
+        second.result(timeout=10)
+    assert path.read_bytes() == content
+    assert list(output.iterdir()) == [path]
+    assert not pending.exists()
+
+
+def test_invalid_deployment_credentials_are_absent_from_errors_and_reports(tmp_path, capsys):
+    from pydantic import ValidationError
+
+    from aisim.support.schema import FPMDeployment
+
+    secret = "synthetic-malformed-credential"
+    environment = [{"name": "HF-TOKEN", "value": secret}]
+    with pytest.raises(ValidationError) as error:
+        FPMDeployment(extra_env=environment)
+    assert secret not in str(error.value)
+    checkpoint, _, _ = _campaign(tmp_path)
+    state = _load(checkpoint)
+    save_checkpoint(
+        checkpoint,
+        patch={"inputs": {"collection_deployment": {"extra_env": environment}}},
+        expected_revision=state.revision,
+        accept=[],
+    )
+    output = tmp_path / "probe-errors"
+    command = [
+        "onboard",
+        "probe-runtime",
+        "--checkpoint",
+        str(checkpoint),
+        "--configuration",
+        "tp2",
+        "--output-dir",
+        str(output),
+    ]
+    assert cli.main(command) == 1
+    captured = capsys.readouterr()
+    assert secret not in captured.out + captured.err
+    assert secret not in json.dumps(_load(checkpoint).configurations["tp2"].history)
+    reports = list(output.glob("onboarding-probe-*.json"))
+    assert reports and all(secret not in path.read_text() for path in reports)
+    option = [*command, "--extra-env"]
+    assert cli.build_parser().parse_args([*option, "[]"]).extra_env == []
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args([*option, json.dumps(environment)])
+    diagnostic = capsys.readouterr().err
+    assert "extra_env requires unique" in diagnostic
+    assert secret not in diagnostic

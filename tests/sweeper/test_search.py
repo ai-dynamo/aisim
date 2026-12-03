@@ -807,7 +807,10 @@ def test_direct_sweeper_bounds_shutdown_and_preserves_completed_results(monkeypa
     from aisim import supervision
 
     _stub(monkeypatch, _branch(_pc()))
-    monkeypatch.setattr(supervision, "_GRACE_SECONDS", 0.5)
+    # Only the hung finalizer needs a short grace, to keep the test fast. A healthy shutdown returns as soon as
+    # the workers exit, and a spawned worker that is still starting when the sweep ends needs longer than 0.5 s
+    # on a loaded host: when the grace expires first, the worker is terminated before its finalizer runs.
+    monkeypatch.setattr(supervision, "_GRACE_SECONDS", 0.5 if mode == "hung_finalizer" else 30.0)
     pools, workers = [], []
     real_wait = search_mod.wait
 

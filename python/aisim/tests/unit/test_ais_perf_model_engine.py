@@ -2393,6 +2393,7 @@ OTHER_OWN_ENGINE_FIELDS = {
         "enable_shared_layer",
         "extra_cpu_overhead",
         "hardware",
+        "kv_connector",
         "kv_transfer",
         "mode",
         "model",

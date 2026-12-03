@@ -1098,6 +1098,11 @@ class DetokenizationConfig(StrictModel):
         return bool(self.base_ms or self.per_output_us)
 
 
+class KvConnectorConfig(StrictModel):
+    endpoint: str = Field(min_length=1)
+    timeout_ms: PositiveInt = 30_000
+
+
 class EstimatorPolicyConfig(StrictModel):
     nextn: NonNegativeInt = Field(default=0, le=5)
     nextn_accepted: NonNegativeFloat | None = None
@@ -1279,6 +1284,7 @@ class EnginePredictionConfig(EstimatorPolicyConfig):
     tokenization: TokenizationConfig | None = None
     extra_cpu_overhead: ExtraCpuOverheadConfig | None = None
     detokenization: DetokenizationConfig | None = None
+    kv_connector: KvConnectorConfig | None = None
 
     @field_validator("model", "hardware")
     @classmethod
@@ -1336,6 +1342,7 @@ class EnginePredictionConfig(EstimatorPolicyConfig):
             speculative=bool(self.nextn) or self.speculation is not None,
         )
         _validate_prediction_host_offload(self)
+        _validate_prediction_kv_connector(self)
         _validate_prediction_hicache(self)
         _validate_prediction_state_cache(self)
         _validate_backend_block_sizes(backends={self.backend}, modes={self.mode}, workers=self.workers)
@@ -2325,6 +2332,45 @@ def _validate_prediction_hicache(engine: EnginePredictionConfig) -> None:
             raise ValueError("hicache requires prefix_caching=true")
         if worker.kv_cache.host_offload is not None:
             raise ValueError("hicache cannot be combined with host_offload")
+
+
+def _validate_prediction_kv_connector(engine: EnginePredictionConfig) -> None:
+    connector = engine.kv_connector
+    if connector is None:
+        return
+    worker = engine.workers.aggregated
+    if engine.mode != "aggregated" or is_afd_worker(worker) or engine.workers.encoder is not None:
+        raise ValueError("engine.kv_connector supports aggregated language workers only")
+    if engine.backend != "vllm":
+        raise ValueError("engine.kv_connector is supported only for backend=vllm")
+    cache = worker.kv_cache
+    if not cache.prefix_caching:
+        raise ValueError("engine.kv_connector requires prefix_caching=true")
+    if any(tier is not None for tier in (cache.host_offload, cache.g3_offload, cache.kvcr, cache.state_cache)):
+        raise ValueError("engine.kv_connector cannot be combined with host_offload, g3_offload, kvcr or state_cache")
+    if engine.nextn or engine.speculation is not None:
+        raise ValueError("engine.kv_connector does not support speculative decoding")
+    if worker.scheduler.launch is not None:
+        raise ValueError("engine.kv_connector cannot be combined with scheduler.launch")
+    # Pipeline and prefill context parallelism add worker ranks that the tensor-parallel size does not
+    # state; the connector is not validated with decode context parallelism.
+    parallel = worker.parallelism
+    if parallel.pipeline > 1 or (parallel.prefill_context or 1) > 1 or (parallel.decode_context or 1) > 1:
+        raise ValueError("engine.kv_connector does not support pipeline or context parallelism")
+    # Every attention-DP rank of every replica talks to its own connector worker.
+    for size, placeholder in (
+        (worker.parallelism.replicas, "{worker}"),
+        (worker.parallelism.attention_data, "{dp_rank}"),
+    ):
+        if size > 1 and placeholder not in connector.endpoint:
+            raise ValueError(f"engine.kv_connector.endpoint needs {placeholder} to give each rank its own socket")
+    paths = {
+        connector.endpoint.replace("{worker}", str(worker_index)).replace("{dp_rank}", str(dp_rank))
+        for worker_index in range(parallel.replicas)
+        for dp_rank in range(parallel.attention_data)
+    }
+    if len(paths) != parallel.replicas * parallel.attention_data:
+        raise ValueError("engine.kv_connector.endpoint maps two ranks to the same socket path")
 
 
 def _validate_prediction_host_offload(engine: EnginePredictionConfig) -> None:
