@@ -37,6 +37,8 @@ struct Fifo {
     scheduled_at_ms: Option<f64>,
     shared_timing: bool,
     timing: Arc<dyn TimingModel>,
+    /// Takes no step before this time, as if a transfer ended then.
+    held_until_ms: Option<f64>,
 }
 
 fn fifo(
@@ -50,6 +52,7 @@ fn fifo(
         scheduled_at_ms: None,
         shared_timing,
         timing,
+        held_until_ms: None,
     }))
 }
 
@@ -88,7 +91,15 @@ impl Scheduler for Fifo {
     }
 
     fn has_requests(&self) -> bool {
-        !self.queue.is_empty()
+        !self.queue.is_empty() && self.held_until_ms.is_none()
+    }
+
+    fn next_internal_deadline_ms(&self) -> Option<f64> {
+        self.held_until_ms.filter(|_| !self.queue.is_empty())
+    }
+
+    fn process_internal_work(&mut self, now_ms: f64) {
+        self.held_until_ms = self.held_until_ms.filter(|held| now_ms < *held);
     }
 
     fn schedule(&mut self, now_ms: f64, _throttle_prefills: bool) -> anyhow::Result<RankWork> {
@@ -435,6 +446,27 @@ fn a_pass_completes_with_the_statistics_the_scheduler_reports() {
             forwards: 1
         }
     );
+}
+
+#[test]
+fn a_replay_advances_to_the_deadline_a_scheduler_reports() {
+    let spec = replay_spec(vec![request("a", 3)]);
+    let factory = ReplayEngineFactory::new().with_scheduler(|identity, timing| {
+        Ok(Box::new(Fifo {
+            dp_rank: identity.dp_rank,
+            queue: VecDeque::new(),
+            scheduled_at_ms: None,
+            shared_timing: false,
+            timing,
+            held_until_ms: Some(30.0),
+        }))
+    });
+
+    let report = Replayer::new(spec, factory).unwrap().run().unwrap();
+
+    // Three 2 ms passes that start at the deadline, not at arrival.
+    assert_eq!(report.request_counts.completed_requests, 1);
+    assert_eq!(report.per_request[0].terminal_time_ms, 36.0);
 }
 
 #[test]
