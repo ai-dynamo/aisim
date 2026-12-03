@@ -363,5 +363,70 @@
         "cross_compute_overlap_credit": -1.5692597656249985
       }
     }
-  ]
+  ],
+  "release_refresh": {
+    "dataset": "ai-dynamo/aisim-data",
+    "dataset_revision": "e5e998aca50175005e703c353d60cadefc7aaa87",
+    "release_dsa_parquet_sha256": "73304591052c85cb2569b0a76d18b487e8f8ed723d37ae55c43ef28637a9b8a5",
+    "release_dsa_kimi_graph_rows": 46,
+    "release_view_dataset_json_sha256": "365011d41c4ac3cd3d2e2d758b4daab6da9a4c9487f57a7f52f4261f7a0b2886",
+    "release_view_op_latency_json_sha256": "037150eb6a04826629f523974f7306a3342474b461eeff641a0634833e177ba5",
+    "control_job": 2566649,
+    "trace_control_job": 2567563,
+    "scoring": "Public RustForwardPassPerfModel.best_available with a newly materialized, catalog-verified dataset per stage and predict_decode_latency_total(batch, batch * past_tokens_per_request). Every per-operation latency sum matches the public prediction.",
+    "stage_builds": {
+      "dsa": {
+        "runtime_commit": "2968478df678257a778d8ca3a450eaf8680669cd",
+        "local_native_library_sha256": "a1aa99a75800d10031b6af0a7daced775d68b383f74af9f7a695f96d5eae9cc5",
+        "mape_percent": 126.58604985441521
+      },
+      "ar": {
+        "runtime_commit": "26da6d493a27012ee240468ea6dd034fa76853af",
+        "local_native_library_sha256": "c9c5efa5031f86e32bcc9ac83f3174fdea596c457768a875ab9d7d2d2f08803d",
+        "mape_percent": 49.55742246702612
+      }
+    },
+    "points": [
+      {
+        "batch": 1,
+        "past_per_request": 1024,
+        "clean_measured_ms": 9.215536117553711,
+        "before_ms": 21.119120923792032,
+        "predicted_ms": 13.748828157617574,
+        "signed_error_percent": 49.191842799344776,
+        "dsa_ms": 1.6703999999999999,
+        "fused_exposed_ms": 0.7433867187500012
+      },
+      {
+        "batch": 1,
+        "past_per_request": 4096,
+        "clean_measured_ms": 9.254559993743896,
+        "before_ms": 21.11992092379203,
+        "predicted_ms": 13.56211619472695,
+        "signed_error_percent": 46.545229637011076,
+        "dsa_ms": 1.6711999999999998,
+        "fused_exposed_ms": 0.5558747558593755
+      },
+      {
+        "batch": 4,
+        "past_per_request": 1024,
+        "clean_measured_ms": 10.577712059020996,
+        "before_ms": 24.062644886243536,
+        "predicted_ms": 16.18217140863839,
+        "signed_error_percent": 52.9836633701684,
+        "dsa_ms": 1.7848,
+        "fused_exposed_ms": 0.6053562825520836
+      },
+      {
+        "batch": 4,
+        "past_per_request": 4096,
+        "clean_measured_ms": 10.901312351226807,
+        "before_ms": 24.144244886243538,
+        "predicted_ms": 16.298438075305057,
+        "signed_error_percent": 49.508954061580226,
+        "dsa_ms": 1.8664,
+        "fused_exposed_ms": 0.6400229492187504
+      }
+    ]
+  }
 }

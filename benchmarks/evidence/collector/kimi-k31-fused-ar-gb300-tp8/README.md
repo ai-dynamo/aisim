@@ -51,13 +51,16 @@ scheduling and sampling fall outside this forward latency.
 
 ## Held-out decode latency
 
-Four equally weighted observations give a MAPE of 49.58%, compared with 126.61% before replacing the collectives and folded normalization. The remaining overestimate is largest at batch 4.
+The release candidate uses the 44 remeasured GB300 graph rows and the two
+short-history TP8 measurements in [six-GPU dataset revision e5e998ac](https://huggingface.co/datasets/ai-dynamo/aisim-data/commit/e5e998aca50175005e703c353d60cadefc7aaa87).
+On this dataset, fused all-reduce reduces the four-point MAPE from **126.59% to
+49.56%**. The pilot dataset gave 126.61% and 49.58% on the same controls.
 
-| Batch | Past tokens per request | Original estimate (ms) | Revised estimate (ms) | Measured (ms) | Signed error |
+| Batch | Past tokens per request | DSA graph only (ms) | With fused all-reduce (ms) | Measured (ms) | Signed error |
 |---:|---:|---:|---:|---:|---:|
 | 1 | 1024 | 21.119 | 13.749 | 9.216 | +49.19% |
-| 1 | 4096 | 21.132 | 13.574 | 9.255 | +46.67% |
+| 1 | 4096 | 21.120 | 13.562 | 9.255 | +46.55% |
 | 4 | 1024 | 24.063 | 16.182 | 10.578 | +52.98% |
-| 4 | 4096 | 24.141 | 16.295 | 10.901 | +49.48% |
+| 4 | 4096 | 24.144 | 16.298 | 10.901 | +49.51% |
 
-The [scoring receipt](four-point-results.json) includes the per-component residuals, an overlap sensitivity analysis, the separate MoE table experiment, and the native verification job IDs. The largest remaining compute terms are routed experts, the merged MoE front projection, and concurrent compute groups that the estimator adds independently.
+The [scoring receipt](four-point-results.json) records the pinned release inputs and per-point predictions under `release_refresh`. Its pilot results include per-component residuals, overlap sensitivity, the separate MoE table experiment and the native verification job IDs. The largest remaining compute terms are routed experts, the merged MoE front projection, and concurrent compute groups that the estimator adds independently.
