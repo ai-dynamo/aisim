@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from contextlib import contextmanager
 from pathlib import Path
@@ -1369,6 +1370,36 @@ def test_failed_run_retry_preserves_alias_published_during_cleanup(
     assert "removed diagnostics left by a failed run" not in capsys.readouterr().err
 
 
+def test_failed_run_retry_preserves_replacement_published_during_input_check(tmp_path, monkeypatch):
+    from aisim import output as output_module
+
+    output = tmp_path / "output"
+    output.mkdir()
+    events = output / "execution-events.jsonl"
+    events.write_text("{}\n")
+    runtime = output / "resource-runtime.json"
+    runtime.write_text(json.dumps({"schema_version": 1, "status": "failed"}))
+    report = runtime.read_bytes()
+    trace = tmp_path / "trace.jsonl"
+    trace.write_text("configured trace")
+    replacement = tmp_path / "new-events.jsonl"
+    replacement.write_text("new events")
+    check = output_module._check_input_collisions
+
+    def check_then_replace(targets, input_paths):
+        targets = tuple(targets)
+        check(targets, input_paths)
+        if targets == (events,):
+            replacement.replace(events)
+
+    monkeypatch.setattr(output_module, "_check_input_collisions", check_then_replace)
+    with pytest.raises(ValueError, match="changed while AISim was preparing"):
+        output_module.prepare_output_directory(output, overwrite=False, input_paths=[trace])
+
+    assert events.read_text() == "new events"
+    assert runtime.read_bytes() == report
+
+
 def test_overwrite_preserves_inputs_that_are_not_known_output_files(tmp_path):
     from aisimulate.output import prepare_output_directory
 
@@ -1519,6 +1550,61 @@ def test_overwrite_preserves_external_input_hardlink(tmp_path):
     target = output / "prediction.json"
     target.hardlink_to(source)
     prepare_output_directory(output, overwrite=True, input_paths=iter([source]))
+    assert not target.exists()
+    assert source.read_text() == "input config"
+
+
+@pytest.mark.parametrize("simulate_lookup", [False, True], ids=["native", "simulated"])
+@pytest.mark.parametrize("input_kind", ["file", "hardlink", "directory"])
+def test_overwrite_preserves_case_variant_input(tmp_path, monkeypatch, simulate_lookup, input_kind):
+    from aisim.output import prepare_output_directory
+
+    output = tmp_path / "output"
+    output.mkdir()
+    target = output / "requests.jsonl"
+    target.write_text("input trace")
+    stored = output if input_kind == "directory" else target
+    alias = stored.with_name(stored.name.upper())
+    if input_kind == "hardlink":
+        (output / "other-trace.jsonl").hardlink_to(target)
+    (output / "prediction.json").write_text("previous prediction")
+    if simulate_lookup:
+        native_stat = os.stat
+        native_lstat = os.lstat
+
+        def lookup(path):
+            return stored if path in (alias, str(alias)) else path
+
+        def lookup_stat(path, *args, **kwargs):
+            return native_stat(lookup(path), *args, **kwargs)
+
+        def lookup_lstat(path, *args, **kwargs):
+            return native_lstat(lookup(path), *args, **kwargs)
+
+        monkeypatch.setattr(os, "stat", lookup_stat)
+        monkeypatch.setattr(os, "lstat", lookup_lstat)
+    elif not alias.exists():
+        pytest.skip("requires a case-insensitive filesystem")
+
+    assert alias.samefile(stored)
+    before = _output_bytes(output)
+    with pytest.raises(ValueError, match="would remove input file"):
+        prepare_output_directory(output, overwrite=True, input_paths=[alias])
+    assert _output_bytes(output) == before
+
+
+def test_overwrite_preserves_case_distinct_input_hardlink(tmp_path):
+    from aisim.output import prepare_output_directory
+
+    target = tmp_path / "prediction.json"
+    target.write_text("input config")
+    source = target.with_name("PREDICTION.JSON")
+    if source.exists():
+        pytest.skip("requires a case-sensitive filesystem")
+    source.hardlink_to(target)
+
+    prepare_output_directory(tmp_path, overwrite=True, input_paths=[source])
+
     assert not target.exists()
     assert source.read_text() == "input config"
 

@@ -13,6 +13,7 @@ import os
 import re
 import stat
 import sys
+import unicodedata
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TextIO
@@ -142,6 +143,18 @@ def _unfinished_run_leftovers(root: Path) -> dict[str, _Fingerprint] | None:
     return leftovers
 
 
+def _require_unchanged_leftover(target: Path, fingerprint: _Fingerprint) -> None:
+    try:
+        unchanged = _fingerprint(target) == fingerprint
+    except FileNotFoundError:
+        unchanged = False
+    if not unchanged:
+        raise ValueError(
+            f"output directory {target.parent} changed while AISim was preparing it ({target.name}); "
+            "nothing else was removed. Choose a new --output-dir"
+        )
+
+
 def _clear_unfinished_run(root: Path, leftovers: dict[str, _Fingerprint], input_paths: tuple[str | Path, ...]) -> None:
     """Remove the fingerprinted leftovers, stopping at the first file that changed.
 
@@ -153,17 +166,11 @@ def _clear_unfinished_run(root: Path, leftovers: dict[str, _Fingerprint], input_
 
     for name in sorted(leftovers, key=lambda item: item == _RUNTIME_REPORT):
         target = root / name
-        try:
-            unchanged = _fingerprint(target) == leftovers[name]
-        except FileNotFoundError:
-            unchanged = False
-        if not unchanged:
-            raise ValueError(
-                f"output directory {root} changed while AISim was preparing it ({name}); "
-                "nothing else was removed. Choose a new --output-dir"
-            )
+        fingerprint = leftovers[name]
+        _require_unchanged_leftover(target, fingerprint)
         _check_input_collisions((target,), input_paths)
-        if leftovers[name][4]:
+        _require_unchanged_leftover(target, fingerprint)
+        if fingerprint[4]:
             target.rmdir()
         else:
             target.unlink()
@@ -206,6 +213,40 @@ def _input_path_entries(sources: Iterable[Path]) -> set[Path]:
     return entries
 
 
+def _stored_entry_name(name: str, names: set[str]) -> str | None:
+    if name in names:
+        return name
+    folded = unicodedata.normalize("NFC", name.casefold())
+    matches = [entry for entry in names if unicodedata.normalize("NFC", entry.casefold()) == folded]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _same_entry(first: Path, second: Path) -> bool:
+    """Compare directory entries, allowing filesystem aliases but not distinct hardlinks."""
+
+    if first == second:
+        return True
+    try:
+        first_stat = first.lstat()
+        if _identity(first_stat) != _identity(second.lstat()):
+            return False
+        if stat.S_ISDIR(first_stat.st_mode) or first_stat.st_nlink == 1:
+            return True
+        if not first.parent.samefile(second.parent):
+            return False
+        if first.name == second.name:
+            return True
+        # Identify which stored name each lookup matched. If the names are
+        # ambiguous, keep the input rather than assuming it is a separate link.
+        with os.scandir(first.parent) as entries:
+            names = {entry.name for entry in entries if entry.inode() == first_stat.st_ino}
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    first_name = _stored_entry_name(first.name, names)
+    second_name = _stored_entry_name(second.name, names)
+    return first_name is None or second_name is None or first_name == second_name
+
+
 def _check_input_collisions(targets: Iterable[Path], input_paths: Iterable[str | Path]) -> None:
     """Reject output replacements that would remove an input or its path entries."""
 
@@ -222,10 +263,13 @@ def _check_input_collisions(targets: Iterable[Path], input_paths: Iterable[str |
             resolved = target.absolute()
         entry = target.parent.resolve() / target.name
         if (
-            entry in input_entries
-            or resolved in inputs
+            any(_same_entry(entry, source) for source in input_entries)
+            or any(_same_entry(resolved, source) for source in inputs)
             or any(
-                resolved.is_relative_to(directory) or entry.is_relative_to(directory) for directory in input_directories
+                resolved.is_relative_to(directory)
+                or entry.is_relative_to(directory)
+                or any(_same_entry(parent, directory) for parent in (*resolved.parents, *entry.parents))
+                for directory in input_directories
             )
         ):
             raise ValueError(f"output cleanup would remove input file {target}; choose a different output directory")
