@@ -173,19 +173,19 @@ def test_repository_ledger_maps_original_packages_without_restoring_old_names(tm
         (root / "fixture.txt").write_text("base\n")
     paths = {
         "aic-core/src/aiconfigurator_core/sdk/engine.py": "python/aisim/src/aisim_core/sdk/engine.py",
-        "src/aiconfigurator/sdk/task_v2.py": "python/aisim/src/aisim/sdk/task_v2.py",
         "src/aiconfigurator/generator/api.py": "python/aisim/src/aisim/generator/api.py",
     }
-    # AISim removed the `aiconfigurator` command, so the upstream command package has no mirror.
-    unmapped = "src/aiconfigurator/cli/main.py"
-    for source in (*paths, unmapped):
+    # AISim removed the `aiconfigurator` command, the AIC SDK and its aliases of the core SDK, so
+    # the upstream command and SDK packages have no mirror.
+    unmapped = ("src/aiconfigurator/cli/main.py", "src/aiconfigurator/sdk/task_v2.py")
+    for source in (*paths, *unmapped):
         path = tmp_path / source
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("before\n")
     _git(tmp_path, "add", ".")
     _git(tmp_path, "-c", "commit.gpgsign=false", "commit", "-m", "base")
     base = _git(tmp_path, "rev-parse", "HEAD")
-    for source in (*paths, unmapped):
+    for source in (*paths, *unmapped):
         (tmp_path / source).write_text("after\n")
     (tmp_path / "src/aiconfigurator/main.py").write_text("entrypoint\n")
     _git(tmp_path, "add", ".")
@@ -200,5 +200,7 @@ def test_repository_ledger_maps_original_packages_without_restoring_old_names(tm
         assert f"+++ b/{destination}".encode() in patch
     assert b"python/aisim/src/aiconfigurator" not in patch
     assert b"cli/main.py" not in patch
+    assert b"sdk/task_v2.py" not in patch
     assert "src/aiconfigurator/main.py" in report.read_text()
-    assert unmapped in report.read_text()
+    for source in unmapped:
+        assert source in report.read_text()

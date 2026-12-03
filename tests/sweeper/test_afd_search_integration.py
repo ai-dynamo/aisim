@@ -1241,20 +1241,6 @@ def test_available_memory_diagnostics_preserve_native_fit_status(mode, roles):
 
 
 @pytest.mark.usefixtures("raw_data_coordinates")
-def test_native_memory_gate_does_not_import_the_legacy_sdk_path(monkeypatch):
-    import sys
-
-    # A None entry makes any import of the legacy alias fail.
-    monkeypatch.setitem(sys.modules, "aisim.sdk.afd_memory", None)
-    raw = prediction("aggregated", ("aggregated",))
-    raw["traffic"]["stop"]["requests"] = 1
-    spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(raw))
-    requirements = ReplayOutputRequirements(include_raw_report=True)
-    report = EngineReplayRunnerFactory().create(0).run(spec, output_requirements=requirements)
-    assert report.metadata["native_report"]["afd_memory"]["aggregated"]["status"] == "fits"
-
-
-@pytest.mark.usefixtures("raw_data_coordinates")
 def test_prefill_pool_budget_accepts_the_reported_two_a_four_f_geometry():
     raw = prediction("aggregated", ("aggregated",))
     raw["engine"]["context_length"] = 4226
