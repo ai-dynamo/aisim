@@ -113,6 +113,7 @@ from aisim_core.sdk.models.helpers import (
     resolve_sglang_mla_compute,
     resolve_trtllm_mla_compute,
 )
+from aisim_core.sdk.nemotron_shortcut import GDP_LAYER_KINDS
 from aisim_core.sdk.utils import (
     GEMMA4_DEFAULT_INTERMEDIATE_SIZE,
     _attach_inferred_quant_fields,
@@ -2864,14 +2865,15 @@ class NaiveKVCacheEstimator:
 
     @staticmethod
     def _recurrent_layout(types: Any) -> dict:
-        """Geometry of a Gated-DeltaNet-style hybrid: ``linear_attention`` layers hold per-request recurrent state.
+        """Geometry of a Gated-DeltaNet-style hybrid: ``linear_attention`` layers (and Nemotron shortcut's
+        ``shortcut_moe_gdp`` layers) hold per-request recurrent state.
 
         ``full_attention_layer_ids`` lists the ``full_attention`` layers, the only ones that hold token-linear
         K/V (SGLang sizes its pool over ``full_attention_layer_ids``, and vLLM gives each linear layer a
         fixed-size ``MambaSpec`` page). A layer list that mixes in any other layer kind leaves it unset: the
         layout is not a plain full/linear split.
         """
-        if "linear_attention" not in types:
+        if GDP_LAYER_KINDS.isdisjoint(types):
             return {}
         layout: dict[str, Any] = {"recurrent_cache": True}
         if set(types) <= {"full_attention", "linear_attention"}:

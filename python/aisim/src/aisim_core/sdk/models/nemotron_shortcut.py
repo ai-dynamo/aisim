@@ -41,6 +41,7 @@ _FP32 = 4
 # Linear modules vLLM can quantize, per block kind; the routed experts are handled per layer.
 _GDP_LINEARS = ("mixer.in_proj", "mixer.out_proj")
 _ATTENTION_LINEARS = ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj")
+_INDEXER_LINEARS = ("self_attn.indexer.q_proj", "self_attn.indexer.k_proj")
 _MLP_LINEARS = ("mlp.up_proj", "mlp.down_proj")
 _MOE_LINEARS = (
     "moe.fc1_latent_proj",
@@ -95,6 +96,7 @@ class NemotronShortcutModel(BaseModel):
                 names = (
                     (_GDP_LINEARS if kind in GDP_LAYER_KINDS else ())
                     + (_ATTENTION_LINEARS if kind in ATTENTION_LAYER_KINDS else ())
+                    + (_INDEXER_LINEARS if kind in ATTENTION_LAYER_KINDS and self._shortcut.sparse_attention else ())
                     + (_MLP_LINEARS if kind in MLP_LAYER_KINDS else ())
                     + (_MOE_LINEARS if kind in MOE_LAYER_KINDS else ())
                 )
@@ -182,11 +184,15 @@ class NemotronShortcutModel(BaseModel):
         local_inter = -(-self._moe_inter_size // moe_tp)
         expert_weights = local_experts * 2 * cfg.moe_latent_size * local_inter
         moe_rest = (
-            (2 * cfg.moe_latent_size * hidden + cfg.moe_latent_size + self._num_experts * hidden) * _BF16
+            (2 * cfg.moe_latent_size * hidden + self._num_experts * hidden) * _BF16
             + self._num_experts * _FP32  # router score-correction bias
             + 2 * hidden * cfg.moe_shared_expert_intermediate_size * _BF16 // tp
             + 2 * hidden * _BF16  # pre-MoE and shortcut input norms
+            + (cfg.moe_latent_size if cfg.moe_use_norm_before_up_proj else 0) * _BF16
+            + (hidden if cfg.moe_shortcut_post_norm else 0) * _BF16
         )
+        # Each residual connection learns read and write logits per stream, plus retention when configured.
+        connection = (2 + cfg.wide_residual_learned_retention) * streams * _BF16
         for index, kind in enumerate(cfg.layer_types):
             total += hidden * _BF16  # input norm
             total += gdp if kind in GDP_LAYER_KINDS else 0
@@ -198,7 +204,7 @@ class NemotronShortcutModel(BaseModel):
                 else:
                     total += expert_weights * _BF16
                 # Mixer and MoE residual connections plus the shortcut read.
-                total += moe_rest + 7 * streams * _BF16
+                total += moe_rest + 2 * connection + streams * _BF16
             else:
-                total += 3 * streams * _BF16
+                total += connection
         return float(total)

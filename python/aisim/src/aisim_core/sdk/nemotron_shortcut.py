@@ -21,6 +21,14 @@ MLP_LAYER_KINDS = frozenset({"mlp"})
 LAYER_KINDS = GDP_LAYER_KINDS | ATTENTION_LAYER_KINDS | MLP_LAYER_KINDS
 # vLLM builds the sparse-attention indexer as 128-dim query and key heads.
 INDEXER_HEAD_DIM = 128
+# Flags vLLM reads from the text config. The checkpoint's own config class supplies any default,
+# and AISim does not load it, so the config must declare them.
+REQUIRED_FLAGS = (
+    "tie_word_embeddings",
+    "wide_residual_learned_retention",
+    "moe_use_norm_before_up_proj",
+    "moe_shortcut_post_norm",
+)
 
 
 @dataclass(frozen=True)
@@ -42,7 +50,10 @@ class NemotronShortcutConfig:
     sparse_attention: vLLM builds sparse attention, with its indexer, when the
         config sets ``index_topk``; full attention without an indexer otherwise.
     index_head_dim: the sparse-attention indexer key width.
-    tie_word_embeddings: vLLM reads it from the text config, which must declare it.
+    tie_word_embeddings, wide_residual_learned_retention (a retention logit per
+        residual connection), moe_use_norm_before_up_proj (a latent norm before
+        the up-projection) and moe_shortcut_post_norm (a norm after the shortcut
+        read): flags vLLM reads from the text config, which must declare them.
     """
 
     layer_types: tuple[str, ...]
@@ -56,6 +67,9 @@ class NemotronShortcutConfig:
     moe_shared_expert_intermediate_size: int
     wide_residual_num_streams: int
     tie_word_embeddings: bool
+    wide_residual_learned_retention: bool
+    moe_use_norm_before_up_proj: bool
+    moe_shortcut_post_norm: bool
     sparse_attention: bool
     index_head_dim: int = INDEXER_HEAD_DIM
 
@@ -89,10 +103,10 @@ class NemotronShortcutConfig:
                 raise ValueError(f"Nemotron shortcut {name} must be a positive integer, got {value!r}")
         if values["gdp_num_groups"] != values["gdp_num_heads"]:
             raise ValueError("Nemotron shortcut GDP needs gdp_num_groups equal to gdp_num_heads, as vLLM does")
-        # The checkpoint's own config class supplies any default, and AISim does not load it.
-        tie_word_embeddings = config.get("tie_word_embeddings")
-        if not isinstance(tie_word_embeddings, bool):
-            raise ValueError("Nemotron shortcut text_config must declare tie_word_embeddings as true or false")
+        flags = {name: config.get(name) for name in REQUIRED_FLAGS}
+        for name, flag in flags.items():
+            if not isinstance(flag, bool):
+                raise ValueError(f"Nemotron shortcut text_config must declare {name} as true or false")
         sparse_attention = config.get("index_topk") is not None
         index_head_dim = config.get("index_head_dim") or INDEXER_HEAD_DIM
         if sparse_attention and index_head_dim != INDEXER_HEAD_DIM:
@@ -100,7 +114,7 @@ class NemotronShortcutConfig:
         return cls(
             layer_types=tuple(layer_types),
             **values,
-            tie_word_embeddings=tie_word_embeddings,
+            **flags,
             sparse_attention=sparse_attention,
             index_head_dim=index_head_dim,
         )
