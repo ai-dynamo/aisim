@@ -318,7 +318,8 @@ read by batch instead of the cell: flat inside each range below,
 interpolated between two and held at the nearest end outside them. The
 prediction provenance notes the ranges, for example
 `generation_verify_graph: measured at 1, 4 and 5-10 requests; interpolated
-between them; held elsewhere`.
+between them; held elsewhere`. On B300 TP1 the verify and draft decode notes
+end with `; 1 request from a BF16 KV cache, the others FP8`.
 
 | System | TP | Requests | `nextn` 3 verify graph (us per replay) | Source |
 | --- | --- | --- | --- | --- |
@@ -346,7 +347,7 @@ between and held outside:
 
 | System | TP | Requests | `nextn` 2 verify graph (us per replay) | Source |
 | --- | --- | --- | --- | --- |
-| `b200_sxm` | 1 | 3-6 | 291.3 | the `nextn` 3 nsys cell (277-291 us per batch at 3-6 requests) |
+| `b200_sxm` | 1 | 3-6 | 291.3 | the `nextn` 3 nsys cell's value (the pass-weighted median over 3-9 requests; `nextn` 3 itself prices 277.4-291.3 us by batch at 3-6 requests) |
 | `b200_sxm` | 1 | 14-22 | 495.8 | nsys job 3144237, point 447673 (491.0-498.5 us per batch) |
 | `gb300` | 1 | 2 | 267.1 | the `nextn` 3 nsys cell, at every batch |
 

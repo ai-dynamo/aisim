@@ -826,6 +826,16 @@ const DRAFT_DECODE_GRAPH_BY_BATCH_US: [GraphBatchRange; 3] = [
     ("b300_sxm", 1, 9, 12, 105.1, 0.0),
 ];
 
+/// `(system, tp_size, note)`: the KV-cache dtypes of a deployment whose `nextn` 3
+/// batch ranges ([`VERIFY_GRAPH_BY_BATCH_US`], [`DRAFT_DECODE_GRAPH_BY_BATCH_US`])
+/// come from captures of different dtypes, which the lookup does not key on.
+/// [`Qwen38MtpGraphOp::range_label`] appends the note to their ranges.
+const NEXTN3_BATCH_RANGE_KV_NOTES: [(&str, u32, &str); 1] = [(
+    "b300_sxm",
+    1,
+    "1 request from a BF16 KV cache, the others FP8",
+)];
+
 /// One measured range of the `nextn` 2 draft graph terms, per replay:
 /// `(system, tp_size, lo, hi, draft_extend (base_us, per_request_us), draft_decode
 /// (base_us, per_request_us))` over `lo..=hi` running requests.
@@ -870,8 +880,10 @@ type VerifyGraphRange = (&'static str, u32, u32, u32, f64, bool);
 /// The verify graph term at `nextn` 2: per system and TP, ordered ranges, flat inside
 /// each, interpolated between two and held at the nearest end outside them.
 ///
-/// - B200 TP1: at 3-6 requests the `nextn` 3 nsys cell (291.3 us, 277-291 us per batch
-///   there); at 14-22 requests nsys job 3144237 of point 447673, the pass-weighted
+/// - B200 TP1: at 3-6 requests the `nextn` 3 nsys cell's value of [`VERIFY_GRAPH_US`]
+///   (291.3 us, the pass-weighted median over 3-9 requests), measured at `nextn` 3 over
+///   3-6 requests at 277-291 us per batch, which `nextn` 3 itself now prices by batch
+///   ([`VERIFY_GRAPH_BY_BATCH_US`]: 277.4-291.3 us); at 14-22 requests nsys job 3144237 of point 447673, the pass-weighted
 ///   median over its 192 verify replays (491.0-498.5 us per batch), whose traced
 ///   window lies within -0.2..+3.0 % of the profiler-free FPM DeviceTimer median at
 ///   every batch with 10 or more steps in both. In between the term is interpolated:
@@ -1002,7 +1014,9 @@ impl Qwen38MtpGraphOp {
     /// `measured at <a-b> and <c-d> requests; interpolated between them; held
     /// elsewhere`, more than two separated by commas) for a graph term that reads
     /// `nextn` 2 ranges, or `nextn` 3 batch ranges, on `db`, a `nextn` 2 range read
-    /// from the `nextn` 3 cell marked `at nextn 3`; none otherwise and under SOL.
+    /// from the `nextn` 3 cell marked `at nextn 3`, and `nextn` 3 ranges followed by
+    /// the deployment's [`NEXTN3_BATCH_RANGE_KV_NOTES`] note; none otherwise and under
+    /// SOL.
     pub fn range_label(&self, db: &PerfDatabase) -> Option<String> {
         if matches!(db.database_mode, DatabaseMode::Sol | DatabaseMode::SolFull)
             || db.backend != "sglang"
@@ -1060,7 +1074,16 @@ impl Qwen38MtpGraphOp {
             Some((last, rest)) if rest.len() > 1 => format!("{} and {last}", rest.join(", ")),
             _ => spans.join(" and "),
         };
-        Some(format!("measured at {joined}{between}; held elsewhere"))
+        let kv_note = NEXTN3_BATCH_RANGE_KV_NOTES
+            .iter()
+            .find(|&&(system, tp, _)| {
+                self.nextn == 3 && (system, tp) == (db.system.as_str(), self.tp_size)
+            })
+            .map(|&(_, _, note)| format!("; {note}"))
+            .unwrap_or_default();
+        Some(format!(
+            "measured at {joined}{between}; held elsewhere{kv_note}"
+        ))
     }
 
     /// One replay at a generation batch of `batch_size` verify tokens (the running
@@ -3436,14 +3459,16 @@ pub(crate) mod tests {
         assert_eq!(
             mtp_graph("verify", 1, 3).range_label(&b300).as_deref(),
             Some(
-                "measured at 1, 2, 3, 4, 5, 6 and 7-12 requests; interpolated between them; held elsewhere"
+                "measured at 1, 2, 3, 4, 5, 6 and 7-12 requests; interpolated between them; held elsewhere; 1 request from a BF16 KV cache, the others FP8"
             )
         );
         assert_eq!(
             mtp_graph("draft_decode", 1, 3)
                 .range_label(&b300)
                 .as_deref(),
-            Some("measured at 1, 2-8 and 9-12 requests; interpolated between them; held elsewhere")
+            Some(
+                "measured at 1, 2-8 and 9-12 requests; interpolated between them; held elsewhere; 1 request from a BF16 KV cache, the others FP8"
+            )
         );
         for (db, tp) in [(&b300, 4), (&h200, 2)] {
             assert_eq!(mtp_graph("verify", tp, 3).range_label(db), None);

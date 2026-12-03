@@ -39,7 +39,9 @@ def evidence():
 
 
 def test_verify_rows_are_the_script_output(evidence):
-    key = lambda row: (row[0], row[1], row[2])
+    # Sort by deployment only: the sort is stable, so each deployment's rows keep
+    # their order on both sides and the comparison checks it too.
+    key = lambda row: (row[0], row[1])
     assert sorted(rows("VERIFY_GRAPH_BY_BATCH_US"), key=key) == sorted(evidence[0], key=key)
 
 
