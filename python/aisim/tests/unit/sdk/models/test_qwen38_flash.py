@@ -949,7 +949,8 @@ def test_replay_names_a_floor_priced_from_another_graph_backend(checkpoint, back
 def test_disaggregated_replay_notes_the_prefill_floor_on_the_prefill_role_only(checkpoint):
     """A disaggregated decode role runs no prefill, so with the prefill graph
     backend unset only the prefill role's provenance carries the floor's note;
-    the decode role carries only its own MTP decode-iteration notes."""
+    the decode role carries only its own MTP verify-graph and decode-iteration
+    notes."""
     from aisim.compiler import prediction_to_replay_spec
     from aisim.config.cli import CorePredictionConfig
     from aisim.runner import EngineReplayRunnerFactory
@@ -985,10 +986,12 @@ def test_disaggregated_replay_notes_the_prefill_floor_on_the_prefill_role_only(c
     report = EngineReplayRunnerFactory().create(0).run(prediction_to_replay_spec(config))
     provenance = report.metadata["prediction_provenance"]
     assert provenance["prefill"]["notes"] == [f"context_host_launch: {GRAPH_BACKEND_LABELS[None]}"]
-    # The decode role reads only its MTP decode-iteration terms: the measured
-    # B200 TP1 cell notes its request range once, and no prefill-floor note.
+    # The decode role reads only its MTP verify-graph and decode-iteration terms:
+    # the B200 TP1 verify graph notes its measured batches, the iteration cell
+    # its request range, once each, and no prefill-floor note.
     assert provenance["decode"]["notes"] == [
-        "iteration_verify_post_sampling: measured at 3-9 requests; extrapolated elsewhere"
+        "generation_verify_graph: measured at 3, 4, 6 and 7-9 requests; interpolated between them; held elsewhere",
+        "iteration_verify_post_sampling: measured at 3-9 requests; extrapolated elsewhere",
     ]
 
 
