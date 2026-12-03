@@ -7,8 +7,9 @@ description: >
   Shared sweeps of the Qwen3.8-Flash-Next module op (qwen38_module_perf): the QSA
   attention module (component qsa: prefill and decode; its MTP target-verify points
   are declared, and collector/skips.py leaves them out), its indexer's score kernel
-  alone (component qsa_indexer) and the
-  per-layer embedding (components ple and ple_gather). Model geometry, TP shards and the PLE table dtype come from the
+  alone (component qsa_indexer), the
+  per-layer embedding (components ple and ple_gather) and the GDN layer's gated RMSNorm
+  (component gdn_gated_norm). Model geometry, TP shards and the PLE table dtype come from the
   model row (cases/models/Qwen4ExpForConditionalGeneration_cases.yaml,
   model_case_values.qwen38_module); collector/op_plans.py expands them.
 common_case_values:
@@ -151,11 +152,19 @@ common_case_values:
       - [2048, 131072]
       - [2048, 196608]
       - [2048, 262144]
-    # GDN gated RMSNorm (component gdn_gated_norm): SGLang's RMSNormGated on the GDN
-    # output and its gate, once per GDN layer (collector/sglang/collect_qwen38_module.py
-    # _run_gdn_gated_norm_point), token-major like PLE: a generation row is batch_size
-    # query tokens of a decode, verify or draft forward (verify widths are multiples
-    # of nextn + 1), a context row one prefill of x tokens.
+    # GDN gated RMSNorm (component gdn_gated_norm, phases context and generation):
+    # SGLang's RMSNormGated (_layer_norm_fwd_1pass) on the GDN output and its output
+    # gate, once per GDN layer, timed per call with the chained-call method
+    # (collector/sglang/collect_qwen38_module.py _run_gdn_gated_norm_point). It runs
+    # every TP shard of the model row on the rank's value heads. The row columns mean:
+    # num_heads the GDN value heads (global; the rank holds num_heads / tp_size),
+    # head_dim the value head dim, num_kv_heads and the indexer columns 0, and the
+    # three dtype columns none. Points are token-major like PLE: a generation row is
+    # batch_size query tokens of a decode, verify or draft forward with a contiguous
+    # gate (x 1; verify widths are multiples of nextn + 1), a context row one prefill
+    # of x tokens with serving's strided prefill gate (batch 1); the kernel source
+    # names the gate layout. The reader rejects an unknown component, so these rows
+    # are published only together with the reader that prices them.
     gdn_gated_norm_generation_tokens: [1, 2, 3, 4, 6, 8, 9, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 56, 64, 80, 96, 128, 160, 192, 256, 320, 384, 448, 512]
     gdn_gated_norm_context_tokens: [16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384]
     # PLE is priced token-major: a context row is one request of x new tokens,
