@@ -1,0 +1,131 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Kimi's fused MoE front, routed experts and concurrent shared branch. The
+//! standalone expert reference includes its own finalize. The calibrated scale
+//! transfers that reference to native routing and the two deferred-finalize GEMMs.
+
+use crate::AicError;
+use crate::common::enums::MoeQuantMode;
+use crate::operators::kimi_fused_allreduce::{bracket, graph_decode, validate_graph_database};
+use crate::operators::moe::MoeOp;
+use crate::operators::{PerformanceResult, RuntimeContext, Source};
+use crate::perf_database::PerfDatabase;
+use serde::{Deserialize, Serialize};
+
+pub(crate) const KERNEL: &str = "sglang_mxfp4_flashinfer_trtllm_moe";
+const VERSION: &str = "0.5.21";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MoeCell {
+    pub batch: u32,
+    pub past: u32,
+    pub exposed_front_ms: f64,
+    pub routed_scale: f64,
+    pub shared_exposed_ms: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KimiK31FusedMoeOp {
+    pub name: String,
+    pub scale_factor: f64,
+    pub expert: MoeOp,
+    #[serde(deserialize_with = "cells")]
+    pub cells: Vec<MoeCell>,
+}
+
+fn cells<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<MoeCell>, D::Error> {
+    let rows = Vec::<MoeCell>::deserialize(d)?;
+    if rows.is_empty()
+        || rows.iter().any(|c| {
+            c.batch == 0
+                || c.past == 0
+                || !c.exposed_front_ms.is_finite()
+                || c.exposed_front_ms < 0.0
+                || !c.routed_scale.is_finite()
+                || c.routed_scale <= 0.0
+                || !c.shared_exposed_ms.is_finite()
+                || c.shared_exposed_ms < 0.0
+        })
+        || rows
+            .windows(2)
+            .any(|v| (v[0].batch, v[0].past) >= (v[1].batch, v[1].past))
+    {
+        return Err(serde::de::Error::custom(
+            "invalid or unordered Kimi MoE graph cells",
+        ));
+    }
+    Ok(rows)
+}
+
+impl KimiK31FusedMoeOp {
+    pub(crate) fn validate_database(&self, db: &PerfDatabase) -> Result<(), AicError> {
+        validate_graph_database(self.scale_factor, db)?;
+        let e = &self.expert;
+        if db.version != VERSION
+            || e.quant_mode != MoeQuantMode::W4a8Mxfp4Mxfp8Trtllm
+            || e.moe_kernel_source.as_deref() != Some(KERNEL)
+            || e.workload_distribution != "power_law_1.01"
+            || (
+                e.hidden_size,
+                e.inter_size,
+                e.topk,
+                e.num_experts,
+                e.moe_tp_size,
+                e.moe_ep_size,
+            ) != (3584, 3072, 16, 896, 8, 1)
+            || e.scale_factor != 92.0
+            || e.attention_dp_size.max(1) != 1
+            || e.is_context
+            || !e.is_gated
+        {
+            return Err(AicError::InvalidEngineConfig(
+                "Kimi MoE calibration requires its 92-layer 0.5.21 MXFP4 expert reference".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn query(
+        &self,
+        db: &PerfDatabase,
+        ctx: &RuntimeContext,
+    ) -> Result<PerformanceResult, AicError> {
+        self.validate_database(db)?;
+        let (lo, hi, w) = graph_decode(ctx)
+            .then(|| bracket(&self.cells, |c| (c.batch, c.past), ctx.batch_size, ctx.s))
+            .flatten()
+            .ok_or_else(|| {
+                AicError::InterpolationCoverage(format!(
+                    "{} has no calibrated batch {} at length {}",
+                    self.name, ctx.batch_size, ctx.s
+                ))
+            })?;
+        let e = &self.expert;
+        let reference = e.scale_factor
+            * db.moe.exact_primary_latency(
+                VERSION,
+                KERNEL,
+                e.quant_mode.name(),
+                &e.workload_distribution,
+                e.topk,
+                e.num_experts,
+                e.hidden_size,
+                e.inter_size,
+                e.moe_tp_size,
+                e.moe_ep_size,
+                ctx.batch_size,
+            )?;
+        let price =
+            |c: &MoeCell| c.exposed_front_ms + c.routed_scale * reference + c.shared_exposed_ms;
+        let ms = self.scale_factor * ((1.0 - w) * price(lo) + w * price(hi));
+        if !ms.is_finite() {
+            return Err(AicError::InvalidPerfData(
+                "nonfinite Kimi fused MoE estimate".into(),
+            ));
+        }
+        Ok(PerformanceResult::new(ms, Source::Estimated))
+    }
+}

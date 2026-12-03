@@ -682,6 +682,7 @@ impl Availability<'_> {
                 }
             }
             KimiK31FusedAllReduce(op) => op.validate_database(self.db),
+            KimiK31FusedMoe(op) => op.validate_database(self.db),
             MeasuredComposite(op) => {
                 op.validate()?;
                 op.validate_database(self.db)

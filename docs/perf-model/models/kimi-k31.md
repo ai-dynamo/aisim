@@ -150,6 +150,19 @@ whole-forward measurements.
 
 [Measured scope, four held-out decode points, and data setup](../../../benchmarks/evidence/collector/kimi-k31-fused-ar-gb300-tp8/README.md)
 
+The matching MoE profile uses the exact `0.5.21` SGLang standalone
+`sglang_mxfp4_flashinfer_trtllm_moe` row for the capture batch. The native
+Kimi image uses SiTU activation and defers expert finalization to the
+all-reduce kernel. The profile measures the time that routing and both expert
+GEMMs occupy in this deployment relative to the standalone row, the fused
+front projection's exposed time, and the shared branch's exposed time.
+Together these terms cover the MoE compute group's union of GPU intervals.
+They preserve the all-reduce charge and the separately modeled latent up
+projection. The communication and MoE profiles must come from matching graph
+deployments.
+
+[MXFP4 table selection, fusion and overlap results](../../../benchmarks/evidence/collector/kimi-k31-moe-gb300-tp8/README.md)
+
 ### Whole-forward latency on GB300 TP8
 
 The text-decoder FPM roofline combines gated DSA with KDA state traffic. The

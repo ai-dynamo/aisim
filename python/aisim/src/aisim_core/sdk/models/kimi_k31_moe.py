@@ -1,0 +1,73 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Optional MXFP4/fused-front decode path for the qualified Kimi graph deployment."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from aisim_core.sdk.errors import InvalidEngineConfigurationError
+
+PROFILE_NAME = "kimi_k31_fused_moe_graph.json"
+KERNEL = "sglang_mxfp4_flashinfer_trtllm_moe"
+OP_NAME = "generation_kimi_fused_moe"
+SCOPE = {
+    "generation_router_gemm": "Gemm",
+    "generation_latent_down_gemm": "Gemm",
+    "generation_shared_gate_up_gemm": "Gemm",
+    "generation_moe": "Moe",
+    "generation_shared_act_gate": "Elementwise",
+    "generation_shared_down_gemm": "Gemm",
+}
+
+
+def apply_kimi_fused_moe(ops: list, allreduce_profile: Path, allreduce_digest: str, deployment: dict) -> list:
+    """Compile only alongside the matching all-reduce profile which owns finalize and RMSNorm."""
+    path = allreduce_profile.with_name(PROFILE_NAME)
+    if not path.is_file():
+        return ops
+    card = json.loads(path.read_bytes())
+    if (
+        card.get("schema_version") != 1
+        or card.get("kind") != "kimi_k31_moe_fused_compute"
+        or card.get("allreduce_profile_sha256") != allreduce_digest
+        or card.get("moe_table_version") != "0.5.21"
+        or card.get("moe_kernel_source") != KERNEL
+        or any(
+            card.get(key) != deployment[key]
+            for key in ("sglang_commit", "checkpoint", "hardware", "native_version", "native_image_digest")
+        )
+        or card.get("model_config_sha256") != deployment["config_sha256"]
+        or card.get("moe_layers") != 92
+        or not card.get("rows")
+    ):
+        raise InvalidEngineConfigurationError(f"incompatible native Kimi MoE calibration in {path}")
+    scope = []
+    others = []
+    expert = None
+    for op in ops:
+        kind, payload = next(iter(op.items()))
+        expected = SCOPE.get(payload.get("name"))
+        if expected is None:
+            others.append(op)
+            continue
+        if expected != kind or payload["scale_factor"] != 92:
+            raise InvalidEngineConfigurationError(f"unexpected Kimi MoE graph operator {op!r}")
+        scope.append(op)
+        if kind == "Moe":
+            # The calibrated lookup is a single decode token per sequence.
+            expert = {
+                **payload,
+                "quant_mode": "w4a8_mxfp4_mxfp8_trtllm",
+                "moe_kernel_source": KERNEL,
+                "is_context": False,
+            }
+    if expert is None or {next(iter(op.values()))["name"] for op in scope} != SCOPE.keys() or len(scope) != len(SCOPE):
+        raise InvalidEngineConfigurationError("missing or duplicated Kimi MoE graph components")
+    fields = ("batch", "past", "exposed_front_ms", "routed_scale", "shared_exposed_ms")
+    cells = [{key: row[key] for key in fields} for row in card["rows"]]
+    cells.sort(key=lambda row: (row["batch"], row["past"]))
+    primary = {"KimiK31FusedMoe": {"name": OP_NAME, "scale_factor": 1.0, "expert": expert, "cells": cells}}
+    return [*others, {"Fallback": {"name": OP_NAME, "primary": primary, "fallback": scope}}]

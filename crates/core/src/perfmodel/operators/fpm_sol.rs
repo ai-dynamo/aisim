@@ -113,7 +113,7 @@ pub(crate) fn op_sol_latency_ms(
         }
         // This calibration is a silicon-only primary inside Fallback. Its original
         // communication and norm children still provide the analytic SOL.
-        Op::KimiK31FusedAllReduce(_) => Err(AicError::PerfDatabase(
+        Op::KimiK31FusedAllReduce(_) | Op::KimiK31FusedMoe(_) => Err(AicError::PerfDatabase(
             "the Kimi fused all-reduce curve has no SOL model".into(),
         )),
         Op::MeasuredComposite(_) => Err(AicError::InvalidEngineConfig(

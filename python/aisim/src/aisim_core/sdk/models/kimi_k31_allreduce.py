@@ -100,7 +100,8 @@ def apply_kimi_fused_allreduce(generation_ops: list, engine: dict, systems_root:
     if len(scope) != len(_FUSED_OPS) or {next(iter(op.values()))["name"] for op in scope} != _FUSED_OPS.keys():
         return generation_ops
 
-    card = json.loads(path.read_text())
+    encoded = path.read_bytes()
+    card = json.loads(encoded)
     if (
         card.get("schema_version") != 1
         or card.get("native_version") != _NATIVE_VERSION
@@ -122,4 +123,8 @@ def apply_kimi_fused_allreduce(generation_ops: list, engine: dict, systems_root:
     cells = [{key: row[key] for key in ("batch", "past", "exposed_ms")} for row in card["rows"]]
     cells.sort(key=lambda row: (row["batch"], row["past"]))
     primary = {"KimiK31FusedAllReduce": {"name": _NAME, "scale_factor": 1.0, "cells": cells}}
+    if engine["backend_version"] == "0.5.21":
+        from aisim_core.sdk.models.kimi_k31_moe import apply_kimi_fused_moe
+
+        others = apply_kimi_fused_moe(others, path, hashlib.sha256(encoded).hexdigest(), card)
     return [*others, {"Fallback": {"name": _NAME, "primary": primary, "fallback": scope}}]

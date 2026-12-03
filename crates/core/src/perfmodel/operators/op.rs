@@ -226,6 +226,7 @@ pub enum Op {
     AfdCombine(AfdCombineOp),
     /// Whole-decode exposed communication from a qualified Kimi graph trace.
     KimiK31FusedAllReduce(crate::operators::kimi_fused_allreduce::KimiK31FusedAllReduceOp),
+    KimiK31FusedMoe(crate::operators::kimi_fused_moe::KimiK31FusedMoeOp),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -326,6 +327,7 @@ impl Op {
             Op::Glm53Ffn(o) => o.weight_bytes(),
             Op::MeasuredComposite(o) => o.weight_bytes,
             Op::KimiK31FusedAllReduce(_) => 0.0,
+            Op::KimiK31FusedMoe(_) => 0.0,
             Op::Glm53Primitive(o) => o.weight_bytes(),
             Op::TokenScale(o) => o.op.weight_bytes(),
             Op::Gemm(o) => o.weights_bytes(),
@@ -399,6 +401,7 @@ impl Op {
             Op::Glm53Ffn(o) => &o.name,
             Op::MeasuredComposite(o) => &o.name,
             Op::KimiK31FusedAllReduce(o) => &o.name,
+            Op::KimiK31FusedMoe(o) => &o.name,
             Op::Glm53Primitive(o) => &o.name,
             Op::TokenScale(o) => o.op.name(),
             Op::Gemm(o) => &o.name,
@@ -459,6 +462,7 @@ impl Op {
             Op::Glm53Ffn(o) => o.name = name,
             Op::MeasuredComposite(o) => o.name = name,
             Op::KimiK31FusedAllReduce(o) => o.name = name,
+            Op::KimiK31FusedMoe(o) => o.name = name,
             Op::Glm53Primitive(o) => o.name = name,
             Op::TokenScale(o) => o.op.set_name(name),
             Op::Gemm(o) => o.name = name,
@@ -509,6 +513,7 @@ impl Op {
             Op::TokenScale(o) => o.op.set_scale_factor(scale_factor),
             Op::MeasuredComposite(o) => o.scale_factor = scale_factor,
             Op::KimiK31FusedAllReduce(o) => o.scale_factor = scale_factor,
+            Op::KimiK31FusedMoe(o) => o.scale_factor = scale_factor,
             Op::Gemm(o) => o.scale_factor = scale_factor,
             Op::Embedding(o) => o.scale_factor = scale_factor,
             Op::Elementwise(o) => o.scale_factor = scale_factor,
@@ -682,6 +687,7 @@ impl Op {
             Op::Glm53Ffn(op) => op.query(db, ctx),
             Op::MeasuredComposite(op) => op.query(db, ctx),
             Op::KimiK31FusedAllReduce(op) => op.query(db, ctx),
+            Op::KimiK31FusedMoe(op) => op.query(db, ctx),
             Op::Glm53Primitive(op) => op.query(db, ctx),
             Op::TokenScale(op) => {
                 let scaled = RuntimeContext {

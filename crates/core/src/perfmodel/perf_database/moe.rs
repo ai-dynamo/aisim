@@ -47,6 +47,8 @@ pub struct MoeTable {
     /// aware; see [`PerfSource`]). Single-primary, no-filter by default
     /// (`MoeTable::new`).
     moe_sources: Vec<PerfSource>,
+    primary_source: Option<(String, PerfSource)>,
+    primary_rows: OnceLock<Result<LoadedMoeGrids, AicError>>,
     moe: OnceLock<Result<LoadedMoeGrids, AicError>>,
 }
 
@@ -158,12 +160,73 @@ impl MoeTable {
     /// a fixed source map is the test-only path). The MoE file falls back to its
     /// primary `data_root/moe_perf.parquet` when the resolver names no override. No I/O.
     pub fn with_sources(data_root: PathBuf, resolver: &SourceResolver) -> Result<Self, AicError> {
-        let moe_sources = resolver.sources_for("moe_perf.parquet", &data_root)?;
+        let sources = resolver.prioritized_sources_for("moe_perf.parquet", &data_root)?;
+        let primary_source = sources
+            .iter()
+            .find(|s| s.channel == "primary")
+            .map(|s| (s.version.clone(), s.source.clone()));
+        let moe_sources = sources.into_iter().map(|s| s.source).collect();
         Ok(Self {
             data_root,
             moe_sources,
+            primary_source,
+            primary_rows: OnceLock::new(),
             moe: OnceLock::new(),
         })
+    }
+
+    /// One concrete standalone reference point used by a model-specific graph calibration.
+    /// Require a primary artifact and exact row identity, including its reported version.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn exact_primary_latency(
+        &self,
+        version: &str,
+        source: &str,
+        quant: &str,
+        distribution: &str,
+        topk: u32,
+        num_experts: u32,
+        hidden_size: u32,
+        inter_size: u32,
+        moe_tp_size: u32,
+        moe_ep_size: u32,
+        tokens: u32,
+    ) -> Result<f64, AicError> {
+        let missing = || {
+            AicError::InvalidPerfData(format!(
+                "the calibrated MoE graph requires its exact {version} {source} {distribution} row at {tokens} tokens"
+            ))
+        };
+        let (v, primary) = self
+            .primary_source
+            .as_ref()
+            .filter(|(v, _)| v == version)
+            .ok_or_else(missing)?;
+        let grids = self
+            .primary_rows
+            .get_or_init(|| load_moe_parquet(std::slice::from_ref(primary), Some(v)))
+            .as_ref()
+            .map_err(|e| AicError::InvalidPerfData(format!("{}: {e}", missing())))?;
+        let shape = MoeShapeKey {
+            topk,
+            num_experts,
+            hidden_size,
+            inter_size,
+            moe_tp_size,
+            moe_ep_size,
+        };
+        let index = &grids
+            .by_kernel_source
+            .get(source)
+            .ok_or_else(missing)?
+            .index;
+        let (resolved, curve) = index.resolve_uniform(quant, distribution, &shape);
+        curve
+            .filter(|_| resolved == distribution)
+            .and_then(|c| c.get(tokens))
+            .map(|v| v.latency)
+            .filter(|ms| ms.is_finite() && *ms > 0.0)
+            .ok_or_else(missing)
     }
 
     /// Raw MoE value (latency ms + power/energy) via the perf_interp v2
@@ -564,7 +627,9 @@ impl MoeTable {
     }
 
     fn load(&self) -> Result<&LoadedMoeGrids, AicError> {
-        let cell = self.moe.get_or_init(|| load_moe_parquet(&self.moe_sources));
+        let cell = self
+            .moe
+            .get_or_init(|| load_moe_parquet(&self.moe_sources, None));
         cell.as_ref().map_err(clone_err)
     }
 }
@@ -622,7 +687,10 @@ pub(crate) fn moe_default_eligible(
     Ok(eligible)
 }
 
-fn load_moe_parquet(sources: &[PerfSource]) -> Result<LoadedMoeGrids, AicError> {
+fn load_moe_parquet(
+    sources: &[PerfSource],
+    required_version: Option<&str>,
+) -> Result<LoadedMoeGrids, AicError> {
     let mut default_index: MoeIndex<MoeShapeKey, BTreeMap<u32, LeafValue>> = MoeIndex::default();
     let mut low_latency_index: MoeIndex<MoeShapeKey, BTreeMap<u32, LeafValue>> =
         MoeIndex::default();
@@ -657,8 +725,12 @@ fn load_moe_parquet(sources: &[PerfSource]) -> Result<LoadedMoeGrids, AicError> 
         // gates the per-source shared-layer `kernel_source` allowlist.
         let kernel_source_col = reader.col_optional("kernel_source");
         let default_eligible_col = reader.col_optional("default_eligible");
+        let version_col = reader.col_optional("version");
         for row in reader.rows()? {
             let row = row?;
+            if required_version.is_some() && row.str_optional(version_col)? != required_version {
+                continue;
+            }
             if !kernel_source_ok(source.kernel_sources(), kernel_source_col, &row)? {
                 continue;
             }
@@ -988,6 +1060,56 @@ mod tests {
                 .low_latency_available()
                 .expect("moe_perf.parquet must load")
         );
+    }
+
+    #[test]
+    fn primary_point_requires_row_version_source_batch_and_distribution() {
+        use crate::perf_database::energy_test_fixtures::{Col, write_parquet};
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("0.5.21");
+        std::fs::create_dir(&dir).unwrap();
+        write_parquet(
+            &dir.join("moe_perf.parquet"),
+            &[
+                Col::Str("version", vec!["0.5.14", "0.5.21", "0.5.21"]),
+                Col::Str("kernel_source", vec!["selected", "other", "selected"]),
+                Col::Str("moe_dtype", vec!["bfloat16"; 3]),
+                Col::I64("num_tokens", vec![1; 3]),
+                Col::I64("hidden_size", vec![128; 3]),
+                Col::I64("inter_size", vec![64; 3]),
+                Col::I64("topk", vec![2; 3]),
+                Col::I64("num_experts", vec![8; 3]),
+                Col::I64("moe_tp_size", vec![8; 3]),
+                Col::I64("moe_ep_size", vec![1; 3]),
+                Col::Str("distribution", vec!["uniform"; 3]),
+                Col::F64("latency", vec![9.0, 8.0, 1.0]),
+            ],
+        );
+        let table = MoeTable::new(dir);
+        let lookup = |version, source, distribution, b| {
+            table.exact_primary_latency(
+                version,
+                source,
+                "bfloat16",
+                distribution,
+                2,
+                8,
+                128,
+                64,
+                8,
+                1,
+                b,
+            )
+        };
+        assert_eq!(lookup("0.5.21", "selected", "uniform", 1).unwrap(), 1.0);
+        for missing in [
+            lookup("0.5.14", "selected", "uniform", 1),
+            lookup("0.5.21", "missing", "uniform", 1),
+            lookup("0.5.21", "selected", "power_law_1.01", 1),
+            lookup("0.5.21", "selected", "uniform", 2),
+        ] {
+            assert!(matches!(missing, Err(AicError::InvalidPerfData(_))));
+        }
     }
 
     #[test]
