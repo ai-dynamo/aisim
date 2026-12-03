@@ -464,13 +464,17 @@ fn ensure_consistent_work(work: &RankWork) -> anyhow::Result<()> {
             decode.lengths.len() == decode.batch_size
                 && decode.widths.len() == decode.batch_size
                 && lengths == decode.active_kv_tokens
-                && decode.lengths.iter().all(|length| *length > 0),
-            "decode work of {} requests and {} KV tokens disagrees with its {} lengths \
-             ({lengths} tokens, each including its current token) and {} widths",
+                && decode.lengths.iter().all(|length| *length > 0)
+                && lengths.checked_div(decode.batch_size) == Some(decode.mean_context_length)
+                && (decode.widths.iter()).all(|width| (1..=decode.verify_width).contains(width)),
+            "decode work of {} requests, {} KV tokens, mean context {} and verify width {} \
+             disagrees with its lengths {:?} (each including its current token) and widths {:?}",
             decode.batch_size,
             decode.active_kv_tokens,
-            decode.lengths.len(),
-            decode.widths.len()
+            decode.mean_context_length,
+            decode.verify_width,
+            decode.lengths,
+            decode.widths
         );
     }
     Ok(())
