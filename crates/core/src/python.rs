@@ -3512,7 +3512,14 @@ fn resolve_role_timing(
         );
     }
     let memory_resources = |config: &AicTimingConfig| -> Result<_> {
-        if config.backend != "vllm" || config.pp != 1 || config.fpm_profile.is_none() {
+        if config.fpm_profile.is_none() {
+            return Ok(None);
+        }
+        ensure!(
+            config.backend != "sglang",
+            "SGLang FPM profiles support standalone forward-pass timing only"
+        );
+        if config.backend != "vllm" || config.pp != 1 {
             return Ok(None);
         }
         let resources = config.estimator_request(worker_type)?.fpm_resources()?;
@@ -8242,6 +8249,39 @@ mod tests {
                 "{backend:?} never cut a prompt beside another prefill"
             );
         }
+    }
+
+    #[test]
+    fn native_replay_rejects_sglang_standalone_fpm_profile() {
+        let mut role = ReplayRoleConfig::default();
+        role.rank.backend = Backend::Sglang;
+        role.rank.timing_model = TimingModelConfig::External {
+            provider: "aic".into(),
+            config: serde_json::json!({
+                "model": "test-model",
+                "backend": "sglang",
+                "system": "test-system",
+                "tp": 1,
+                "fpm_profile": {}
+            }),
+        };
+        let Err(error) = resolve_role_timing(
+            &mut role,
+            true,
+            ForwardPassWorkerType::Decode,
+            None,
+            false,
+            &mut Vec::new(),
+            &mut serde_json::Map::new(),
+        ) else {
+            panic!("native replay cannot consume an SGLang timing-only profile");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("SGLang FPM profiles support standalone forward-pass timing only"),
+            "{error:#}"
+        );
     }
 
     #[test]
