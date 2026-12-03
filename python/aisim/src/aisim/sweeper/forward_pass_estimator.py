@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import os
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -62,21 +63,25 @@ def request_systems_paths(configured: list[str] | None, *, require_directories: 
     from aisim_core.sdk.rust_engine_step import _resolve_forward_pass_systems_paths
 
     entries = tuple(configured or ())
-    resolved = tuple(
-        _resolve_forward_pass_systems_paths(entries, require_directories=require_directories, resolve_default=False)
-    )
     if not any(isinstance(entry, str) and entry.strip().lower() == "default" for entry in entries):
-        return resolved
-    # Resolve each entry next to the token, never alone: a lone default-root path is read as an expansion of unset roots
-    # and swapped for AICONFIGURATOR_SYSTEMS_PATH, which would move it ahead of the explicit custom roots.
-    return tuple(
-        dict.fromkeys(
-            "default"
-            if entry.strip().lower() == "default"
-            else resolve_systems_paths([entry, "default"], require_directories=require_directories)[0]
-            for entry in entries
+        return tuple(
+            _resolve_forward_pass_systems_paths(entries, require_directories=require_directories, resolve_default=False)
         )
-    )
+
+    # Keep the token and normalize the other roots in place, never composing the default dataset: a pin selects its
+    # data from these request roots first. Each custom root stays where it was written; resolving one alone would
+    # read a default-root path as an expansion of unset roots and swap in AICONFIGURATOR_SYSTEMS_PATH.
+    def normalize(entry: object) -> str:
+        if not isinstance(entry, str) or not entry.strip():
+            raise ValueError("systems_paths entries must be nonempty strings")
+        if entry.strip().lower() == "default":
+            return "default"
+        path = os.path.abspath(os.path.expanduser(entry))
+        if require_directories and not os.path.isdir(path):
+            raise ValueError(f"forward-pass systems path is not a directory: {path}")
+        return path
+
+    return tuple(dict.fromkeys(normalize(entry) for entry in entries))
 
 
 def resolve_afd_backend_version(

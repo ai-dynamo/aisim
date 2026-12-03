@@ -657,3 +657,53 @@ def test_a_state_cache_role_replays_the_pinned_dataset(replay_dataset, monkeypat
         assert runner.run(replay).metrics["completed_requests"] == 1
     finally:
         runner.close()
+
+
+@pytest.mark.parametrize("own_root", [False, True], ids=["default only", "custom root and default"])
+def test_an_explicit_default_root_does_not_compose_the_default_before_pinned_selection(
+    replay_dataset, monkeypatch, tmp_path, own_root
+):
+    from aisim.compiler import prediction_to_replay_spec
+    from aisim.config.cli import CorePredictionConfig
+    from aisim.sweeper.forward_pass_estimator import request_systems_paths
+
+    published, systems, config = replay_dataset
+    monkeypatch.setenv("AISIM_DATA_LOCAL", str(published))
+
+    def no_default(*args, **kwargs):
+        pytest.fail("the pinned dataset must be selected before composing the release default dataset")
+
+    monkeypatch.setattr(default_systems, "_resolved", {})
+    monkeypatch.setattr(default_systems, "_compose", no_default)
+    own = tmp_path / "own-roots"
+    own.mkdir()
+    roots = [str(own), "default"] if own_root else ["default"]
+    # Request normalization keeps the token and the order of the roots.
+    assert request_systems_paths(roots) == tuple(roots)
+    prediction = CorePredictionConfig.model_validate(
+        {
+            "engine": {
+                "model": config.model,
+                "hardware": "h200_sxm",
+                "backend": "vllm",
+                "backend_version": "1.0",
+                "context_length": 128,
+                "enable_shared_layer": False,
+                "systems_paths": roots,
+                "workers": {
+                    "aggregated": {
+                        "kv_cache": {"capacity": {"type": "fixed", "blocks": 16}},
+                        "scheduler": {"max_batched_tokens": 4},
+                    }
+                },
+            },
+            "traffic": {
+                "source": {"type": "synthetic", "input_tokens": 4, "output_tokens": 1},
+                "load": {"type": "concurrency", "concurrency": 1},
+                "stop": {"requests": 1},
+            },
+        }
+    )
+    compiled = prediction_to_replay_spec(prediction).backend_deployment.agg_engine_args["timing_model"]["config"]
+    materialized = Path(os.environ["AISIM_DATA_CACHE"]) / "materialized"
+    assert compiled["systems_paths"] and all(Path(r).is_relative_to(materialized) for r in compiled["systems_paths"])
