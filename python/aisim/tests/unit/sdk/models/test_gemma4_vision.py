@@ -7,10 +7,10 @@ from copy import deepcopy
 
 import pytest
 
-from aisim.sdk import common, config
-from aisim.sdk.backends.base_backend import BaseBackend
-from aisim.sdk.models import get_model
-from aisim.sdk.utils import _parse_hf_config_json, get_model_config_from_model_path
+from aisim_core.sdk import common, config
+from aisim_core.sdk.backends.base_backend import BaseBackend
+from aisim_core.sdk.models import get_model
+from aisim_core.sdk.utils import _parse_hf_config_json, get_model_config_from_model_path
 
 pytestmark = pytest.mark.unit
 

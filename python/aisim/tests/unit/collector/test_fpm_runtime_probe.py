@@ -673,7 +673,7 @@ def test_probe_preview_infers_the_checkpoint_quantization_once(tmp_path, monkeyp
     from collector.fpm_forward import capabilities, runtime_probe
     from collector.fpm_forward.runtime_instrumentation import load_instrumentation
 
-    from aisim.sdk.models import helpers
+    from aisim_core.sdk.models import helpers
 
     launch, manifest, _marker = _inputs(tmp_path)
     # An fp8 KV cache takes the checkpoint-native FMHA label, which the preview reads from the inferred modes.
