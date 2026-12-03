@@ -36,7 +36,7 @@ from .package_identity import PROGRAM_ENVIRONMENT, program_name
 from .resources import ResourceLimitError, descendants_of, discover_host, resolve_budget
 
 _CONTEXT = "_AISIM_SUPERVISED_BUDGET"
-# Mirrors aisim_core.data.default_systems.DOWNLOAD_MARKER_ENV without importing the data layer here.
+# Mirrors aisim_core.data.ensure.DOWNLOAD_MARKER_ENV without importing the data layer here.
 _DOWNLOAD_MARKER = "_AISIM_DOWNLOAD_MARKER"
 _THREAD_VARIABLES = (
     "OMP_NUM_THREADS",

@@ -33,12 +33,17 @@ import re
 import shutil
 import sys
 import tempfile
-from collections.abc import Iterator, Mapping
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, suppress
 from pathlib import Path
 
-from aisim_core.data.ensure import DEFAULT_MAX_BYTES, DataTooLargeError, MissingDataError
+from aisim_core.data.ensure import (
+    DEFAULT_MAX_BYTES,
+    DOWNLOAD_MARKER_ENV,  # noqa: F401 - re-exported for callers that name the supervisor's marker
+    DataTooLargeError,
+    MissingDataError,
+    download_marker,
+)
 from aisim_core.data.fetch import (
     BudgetExceededError,
     Cache,
@@ -61,8 +66,6 @@ from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
 PIN_FILE = Path(__file__).with_name("op_latency_pin.json")
 DATASET_ENV = "AISIM_OP_LATENCY_DATASET"
 LOCAL_ENV = "AISIM_OP_LATENCY_LOCAL"
-# A supervising process names a file here; it exists for as long as a first-use download runs.
-DOWNLOAD_MARKER_ENV = "_AISIM_DOWNLOAD_MARKER"
 MARKER = ".aisim-default-systems.json"
 _FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 _LOOKUP_FILES = tuple(f"{DATA_PREFIX}/{name}.parquet" for name in (REUSE_MANIFEST_NAME, QUERY_VERSIONS_NAME))
@@ -195,7 +198,7 @@ def _ensure_tree(
         transport = HfTransport()
     print(f"aisim: fetching op-latency data {where} into {cache.root}; a first use can take minutes", file=sys.stderr)
     try:
-        with _download_marker():
+        with download_marker():
             return _fetch_all(repo, revision, cache, offline=False, max_bytes=max_bytes, transport=transport)
     except BudgetExceededError as exc:
         raise DataTooLargeError(
@@ -203,21 +206,6 @@ def _ensure_tree(
         ) from exc
     except (DataFetchError, SelectionError, OSError) as exc:
         raise MissingDataError(f"cannot obtain op-latency data {where}: {exc}", source=where) from exc
-
-
-@contextmanager
-def _download_marker() -> Iterator[None]:
-    """Hold the supervisor's marker file, when one is named, while a fetch from the Hub runs."""
-    marker = os.environ.get(DOWNLOAD_MARKER_ENV)
-    if marker:
-        with suppress(OSError):  # a signal to the supervisor only: the download never depends on it
-            Path(marker).touch()
-    try:
-        yield
-    finally:
-        if marker:
-            with suppress(OSError):
-                Path(marker).unlink()
 
 
 def _download(transport: Transport, cache: Cache, repo: str, sha: str, f: PlannedFile) -> None:

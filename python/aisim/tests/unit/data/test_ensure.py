@@ -791,3 +791,39 @@ def test_retired_pin_guidance_preserves_the_available_commit():
     assert resolve_ref(RETIRED_FPM_REPO, "main").repo == PUBLIC_REPO
     hint = retired_repo_hint(RETIRED_FPM_REPO)
     assert "unsupported by ensure_data" in hint and "commit and artifacts remain available" in hint
+
+
+def test_a_pinned_download_is_marked_for_the_supervisor(tmp_path, files, monkeypatch):
+    """A cold pinned fetch holds the supervisor's marker for every transfer, so it does not count toward the
+    initialization deadline; a warm cache never takes it."""
+    marker = tmp_path / "downloading"
+    monkeypatch.setenv(ensure_mod.DOWNLOAD_MARKER_ENV, str(marker))
+    marked = []
+
+    class Watched(FakeTransport):
+        def open_file(self, repo, sha, path):
+            marked.append(marker.exists())
+            return super().open_file(repo, sha, path)
+
+    failing = Watched(files, fail_after={"fpm/m1/data.parquet": 1})
+    with pytest.raises(Exception):  # noqa: B017 - only the marker release matters here
+        ensure_data(CONFIG, pin(tmp_path), transport=failing)
+    assert marked and not marker.exists()  # released when the transfer fails
+
+    marked.clear()
+    ensure_data(CONFIG, pin(tmp_path), transport=Watched(files))
+    assert marked and all(marked) and not marker.exists()  # in place for the whole transfer
+
+    marked.clear()
+    ensure_data(CONFIG, pin(tmp_path), transport=Watched(files))
+    assert marked == [] and not marker.exists()  # warm cache: no transfer, no marker
+
+
+def test_a_nested_download_marker_leaves_the_outer_hold_in_place(tmp_path, monkeypatch):
+    marker = tmp_path / "downloading"
+    monkeypatch.setenv(ensure_mod.DOWNLOAD_MARKER_ENV, str(marker))
+    with ensure_mod.download_marker():
+        with ensure_mod.download_marker():
+            assert marker.exists()
+        assert marker.exists()
+    assert not marker.exists()

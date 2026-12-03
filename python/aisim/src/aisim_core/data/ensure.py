@@ -47,8 +47,8 @@ import re
 import shlex
 import shutil
 import tempfile
-from collections.abc import Callable, Mapping
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -92,6 +92,8 @@ from aisim_core.data.op_tree import (
 from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR, packaged_system_specs
 
 DEFAULT_MAX_BYTES = 256 * 1024 * 1024
+# A supervising process names a file here; it exists for as long as a first-use download runs.
+DOWNLOAD_MARKER_ENV = "_AISIM_DOWNLOAD_MARKER"
 _FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 _ensuring: contextvars.ContextVar[bool] = contextvars.ContextVar("aisim_ensuring_data", default=False)
 
@@ -245,6 +247,28 @@ def _guard():
 def ensuring() -> bool:
     """True while :func:`ensure_data` is running (its own predictor checks must not recurse)."""
     return _ensuring.get()
+
+
+@contextmanager
+def download_marker() -> Iterator[None]:
+    """Hold the supervisor's marker file, when one is named, while a fetch from the Hub runs.
+
+    The supervisor restarts its initialization deadline when the marker goes away, so a first-use download is not
+    mistaken for a hung start. A nested hold leaves the marker to the outer one.
+    """
+    marker = os.environ.get(DOWNLOAD_MARKER_ENV)
+    owned = False
+    if marker:
+        with suppress(OSError):  # a signal to the supervisor only: the download never depends on it
+            path = Path(marker)
+            owned = not path.exists()
+            path.touch()
+    try:
+        yield
+    finally:
+        if owned:
+            with suppress(OSError):
+                Path(marker).unlink()
 
 
 # --------------------------------------------------------------------------- catalog lookup
@@ -453,15 +477,16 @@ def _fetch_preselection(fetcher, category, pin, transport, out):
     spent = out.downloaded_bytes if out is not None else 0
     accounting = FetchPlan(repo=pin.repo, revision=pin.revision, requested_revision=pin.revision, offline=False)
     try:
-        return fetcher(
-            category,
-            repo=pin.repo,
-            revision=pin.revision,
-            transport=transport,
-            cache=Cache(pin.cache_dir),
-            max_bytes=max(pin.max_bytes - spent, 0),
-            _accounting=accounting,
-        )
+        with download_marker():
+            return fetcher(
+                category,
+                repo=pin.repo,
+                revision=pin.revision,
+                transport=transport,
+                cache=Cache(pin.cache_dir),
+                max_bytes=max(pin.max_bytes - spent, 0),
+                _accounting=accounting,
+            )
     except BudgetExceededError as exc:
         selection = Selection(
             category=category,
@@ -833,7 +858,8 @@ def _fetch_pinned(
     try:
         # The auto-download allowance belongs to the whole pin: a donor fetched after the primary selection gets only
         # what the earlier fetches left.
-        result = fetch(selection, transport=transport, max_bytes=max(pin.max_bytes - spent, 0), **common)
+        with download_marker():
+            result = fetch(selection, transport=transport, max_bytes=max(pin.max_bytes - spent, 0), **common)
         if out is not None:
             out.downloaded_bytes += result.downloaded_bytes + result.plan.metadata_bytes
         return result
