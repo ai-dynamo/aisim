@@ -54,6 +54,12 @@ def test_model_config_rejects_unknown_kernel_backend(field, value):
         config.ModelConfig(**{field: value})
 
 
+def test_model_config_rejects_a_non_positive_dcp_size():
+    # A malformed decode-CP width is rejected, not defaulted to 1.
+    with pytest.raises(ValueError, match="dcp_size must be positive"):
+        config.ModelConfig(tp_size=1, dcp_size=0)
+
+
 def test_build_model_config_preserves_existing_positional_arguments():
     speculation = SpeculationConfig(kind="mtp", params={"depth": 2})
     model_config = build_model_config(

@@ -712,7 +712,14 @@ report = apply_encoder_overlay(
     ReplaySpec(backend_deployment=deployment, workload=workload, goal={"target": "throughput_per_gpu"}),
 )
 assert pool.latency_ms > 0 and report.metrics["mean_ttft_ms"] == 60.0 + pool.latency_ms
-legacy = sorted(name for name in sys.modules if name in ("aisim.sdk.sweep", "aisim.sdk.task_v2"))
+# A name under aisim.sdk that only aliases a performance-model core module is that core module,
+# so its __name__ differs from the name it was imported by. What remains are the AIC SDK modules
+# (and the packages that wrap core packages), none of which pricing an encoder pool may load.
+legacy = sorted(
+    name
+    for name, module in sys.modules.items()
+    if name.startswith("aisim.sdk.") and name != "aisim.sdk._compat" and getattr(module, "__name__", name) == name
+)
 assert not legacy, legacy
 """
     result = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, timeout=120)
