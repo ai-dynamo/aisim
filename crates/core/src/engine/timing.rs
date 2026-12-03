@@ -227,6 +227,15 @@ impl TimingOperationEvidence {
             self.energy_wms,
             self.covered_latency_ms,
         )?;
+        self.check_details()?;
+        self.energy_wms = self.energy_wms.filter(|energy| *energy > 0.0);
+        if self.energy_wms.is_none() {
+            self.covered_latency_ms = 0.0;
+        }
+        Ok(self)
+    }
+
+    fn check_details(&self) -> Result<()> {
         if let Some(details) = &self.details {
             ensure!(
                 details.sol.is_some() != details.sol_unavailable_reason.is_some(),
@@ -260,11 +269,7 @@ impl TimingOperationEvidence {
                 );
             }
         }
-        self.energy_wms = self.energy_wms.filter(|energy| *energy > 0.0);
-        if self.energy_wms.is_none() {
-            self.covered_latency_ms = 0.0;
-        }
-        Ok(self)
+        Ok(())
     }
 
     fn accumulate(&mut self, other: Self) -> Result<()> {
@@ -447,16 +452,9 @@ impl ValidatedTimingPhase {
                 .any(|previous| previous.name == operation.name)
         }));
         // Same validation and error order as `try_from_operations`.
-        let operations = operations
-            .into_iter()
-            .map(|operation| {
-                if operation.details.is_some() {
-                    operation.canonicalized()
-                } else {
-                    Ok(operation)
-                }
-            })
-            .collect::<Result<Vec<_>>>()?;
+        for operation in &operations {
+            operation.check_details()?;
+        }
         debug_assert!(operations.iter().all(|operation| {
             matches!(operation.clone().canonicalized(), Ok(canonical) if canonical == *operation)
         }));
@@ -619,6 +617,8 @@ impl ValidatedTimingPhase {
 #[cfg(any(feature = "python", test))]
 pub(crate) struct TimingEvidenceAccumulator {
     summary: TimingEvidenceSummary,
+    pub(crate) iteration_wait_ms: f64,
+    pub(crate) phase_priced_wait_ms: f64,
     pending: Vec<OperationUpdate>,
     /// Accumulated operation index of each operation of a named update.
     indices: Vec<usize>,
@@ -627,6 +627,8 @@ pub(crate) struct TimingEvidenceAccumulator {
     prefill_layouts: SlotLayouts,
     /// The same for `summary.decode`.
     decode_layouts: SlotLayouts,
+    /// Per phase, indexed by `usize::from(prefill)`.
+    named_layouts: [NamedLayouts; 2],
 }
 
 /// Slot-name lists whose every name is an accumulated operation without
@@ -682,6 +684,40 @@ impl SlotLayouts {
     #[cfg(test)]
     fn len(&self) -> usize {
         self.0.len()
+    }
+}
+
+/// For each operation order a phase's named updates arrive in, other than its
+/// own: the accumulated index of every incoming operation. Named operations
+/// own their names, so a list is matched by comparing the name at each index,
+/// which also keeps it valid as the phase appends operations.
+#[derive(Default)]
+#[cfg(any(feature = "python", test))]
+struct NamedLayouts(Vec<Box<[usize]>>);
+
+#[cfg(any(feature = "python", test))]
+impl NamedLayouts {
+    /// The list whose every index holds `incoming`'s operation name in `phase`.
+    fn get(&self, phase: &TimingPhaseEvidence, incoming: &TimingPhaseEvidence) -> Option<&[usize]> {
+        self.0.iter().map(|indices| &**indices).find(|indices| {
+            indices.len() == incoming.operations.len()
+                && indices
+                    .iter()
+                    .zip(&incoming.operations)
+                    .all(|(&index, right)| {
+                        phase
+                            .operations
+                            .get(index)
+                            .is_some_and(|left| left.name == right.name)
+                    })
+        })
+    }
+
+    /// Further orders are searched by name on every update.
+    fn learn(&mut self, indices: &[usize]) {
+        if self.0.len() < SlotLayouts::CAPACITY {
+            self.0.push(indices.into());
+        }
     }
 }
 
@@ -751,6 +787,7 @@ impl TimingEvidenceAccumulator {
         } else {
             (&mut self.summary.decode, &mut self.decode_layouts)
         };
+        let named_layouts = &mut self.named_layouts[usize::from(prefill)];
         match &incoming.0 {
             ValidatedEvidence::Slotted(slotted) => {
                 // `phase` holds these slot names without diagnostics, so the
@@ -773,6 +810,7 @@ impl TimingEvidenceAccumulator {
                     phase,
                     &mut self.pending,
                     &mut self.indices,
+                    named_layouts,
                     Cow::Owned(slotted.to_named()),
                 )?;
                 layouts.learn(phase, &slotted.names);
@@ -787,6 +825,7 @@ impl TimingEvidenceAccumulator {
                     phase,
                     &mut self.pending,
                     &mut self.indices,
+                    named_layouts,
                     Cow::Borrowed(incoming),
                 )
             }
@@ -798,6 +837,7 @@ impl TimingEvidenceAccumulator {
         phase: &mut TimingPhaseEvidence,
         pending: &mut Vec<OperationUpdate>,
         indices: &mut Vec<usize>,
+        layouts: &mut NamedLayouts,
         incoming: Cow<'_, TimingPhaseEvidence>,
     ) -> Result<()> {
         // Private provider inputs are empty or built from operations, so stored
@@ -818,7 +858,7 @@ impl TimingEvidenceAccumulator {
         // checked path.
         if phase.operations.is_empty()
             || incoming.operations.is_empty()
-            || !Self::find_named(phase, &incoming, indices)
+            || !Self::find_named(phase, &incoming, indices, layouts)
         {
             return phase.try_accumulate(incoming.into_owned());
         }
@@ -841,33 +881,53 @@ impl TimingEvidenceAccumulator {
         phase: &TimingPhaseEvidence,
         incoming: &TimingPhaseEvidence,
         indices: &mut Vec<usize>,
+        layouts: &mut NamedLayouts,
     ) -> bool {
+        let mergeable = |index: usize, right: &TimingOperationEvidence| match (
+            &phase.operations[index].details,
+            &right.details,
+        ) {
+            (None, None) => true,
+            (Some(_), Some(right)) => right.fpm_estimates.is_empty(),
+            _ => false,
+        };
         indices.clear();
+        let mut reordered = false;
         for (position, right) in incoming.operations.iter().enumerate() {
             // Names are unique on both sides: equal layouts align by position.
-            let index = phase
+            let aligned = phase
                 .operations
                 .get(position)
-                .is_some_and(|left| left.name == right.name)
-                .then_some(position)
-                .or_else(|| {
-                    phase
-                        .operations
+                .is_some_and(|left| left.name == right.name);
+            if !aligned && !reordered {
+                // Accumulated names are unique, so a known layout that names
+                // every incoming operation holds the indices this search finds.
+                if let Some(known) = layouts.get(phase, incoming) {
+                    indices.clear();
+                    indices.extend_from_slice(known);
+                    return indices
                         .iter()
-                        .position(|left| left.name == right.name)
-                });
+                        .zip(&incoming.operations)
+                        .all(|(&index, right)| mergeable(index, right));
+                }
+                reordered = true;
+            }
+            let index = aligned.then_some(position).or_else(|| {
+                phase
+                    .operations
+                    .iter()
+                    .position(|left| left.name == right.name)
+            });
             let Some(index) = index else {
                 return false;
             };
-            let mergeable = match (&phase.operations[index].details, &right.details) {
-                (None, None) => true,
-                (Some(_), Some(right)) => right.fpm_estimates.is_empty(),
-                _ => false,
-            };
-            if !mergeable {
+            if !mergeable(index, right) {
                 return false;
             }
             indices.push(index);
+        }
+        if reordered {
+            layouts.learn(indices);
         }
         true
     }
@@ -1161,7 +1221,7 @@ pub enum TimingModelConfig {
     External {
         #[serde(deserialize_with = "deserialize_timing_provider")]
         provider: String,
-        #[serde(default)]
+        #[serde(default = "empty_timing_config")]
         config: Value,
     },
 }
@@ -1226,10 +1286,11 @@ pub struct DecodeWork {
     pub kv_bound_tokens: usize,
     /// Per-request context lengths, in no particular order.
     pub lengths: Vec<usize>,
-    /// Tokens each request of `lengths` verifies in this forward, in the same
-    /// order: one plus the drafts the scheduler gave it, which the token
+    /// Query tokens each request of `lengths` computes in this forward, in the
+    /// same order: one plus the drafts the scheduler gave it, which the token
     /// budget, the context limit or drafts not yet ready can make fewer than
-    /// `verify_width`.
+    /// `verify_width`. vLLM's native MTP counts padded positions, which it
+    /// computes but cannot accept.
     pub widths: Vec<usize>,
     /// Tokens each request verifies in this forward: one plus the configured
     /// speculative (MTP) depth, or one without speculation.
@@ -1325,6 +1386,12 @@ fn deserialize_timing_provider<'de, D: serde::Deserializer<'de>>(
 /// Implementations may call AIC, interpolate profiler data, or use another
 /// provider without adding that dependency to `aisim-core`.
 pub trait TimingModel: Send + Sync {
+    /// Check that the provider can price destination prefill before admitting
+    /// a grouped handoff. Providers with unrestricted phase pricing need no check.
+    fn validate_decode_prefill_timing(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Validate actual (new tokens, cached prefix) pairs before a scheduler
     /// reduces them to means. Providers with nonlinear per-request execution
     /// policies may reject batches that their aggregate API cannot represent.
@@ -1421,6 +1488,22 @@ pub trait TimingModel: Send + Sync {
     /// not fabricate energy or coverage values.
     fn evidence_summary(&self) -> Option<TimingEvidenceSummary> {
         None
+    }
+
+    /// Operation-energy evidence and uncovered attention-DP wait. Iteration
+    /// wait is in provider time and phase-priced wait includes replay speedups.
+    fn power_evidence_summary(&self) -> Option<(TimingEvidenceSummary, f64, f64)> {
+        self.evidence_summary().map(|summary| (summary, 0.0, 0.0))
+    }
+
+    /// Whether the scheduler should supply wait for phase-priced group passes.
+    fn tracks_attention_dp_wait(&self) -> bool {
+        false
+    }
+
+    /// Record uncovered attention-DP wait in modeled milliseconds.
+    fn record_phase_priced_wait(&self, _wait_ms: f64) -> Result<()> {
+        Ok(())
     }
 
     /// Return whole-model FPM query history for time and source diagnostics.
@@ -1527,6 +1610,10 @@ pub(crate) fn built_in_timing_model(config: &TimingModelConfig) -> Result<Arc<dy
             bail!("timing provider '{provider}' requires EngineFactory::with_timing_model")
         }
     }
+}
+
+fn empty_timing_config() -> Value {
+    Value::Object(Default::default())
 }
 
 pub(crate) fn modeled_duration_ms(raw_ms: f64, speedup_ratio: f64) -> Result<f64> {
@@ -2652,6 +2739,7 @@ pub(crate) mod tests {
                     operations.remove(1);
                 }
                 3 => operations.push(op("small", 0.2, None)),
+                4 => operations.swap(0, 1),
                 _ => {}
             }
             let incoming = ValidatedTimingPhase::from_operations(operations).unwrap();
@@ -2678,6 +2766,10 @@ pub(crate) mod tests {
             !fast.pending.is_empty(),
             "the matching-layout path must run"
         );
+        // Each order other than a phase's own is searched by name once.
+        let [decode, prefill] = &fast.named_layouts;
+        assert_eq!(decode.0.concat(), [2, 0, 2, 1, 0, 1, 2, 0]);
+        assert_eq!(prefill.0.concat(), [1, 0, 2, 0, 2, 2, 1, 0]);
         // Optional diagnostics retain the checked accumulator's merge rules.
         for detailed in [true, true, false] {
             let mut op = TimingOperationEvidence::new(

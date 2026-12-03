@@ -490,7 +490,7 @@ pub enum SessionPartitionSpec {
     RoundRobin { num_partitions: usize },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ReplayRequestHashes {
     /// Local hashes for complete engine blocks, including any cache salt.
     ///
@@ -523,6 +523,32 @@ impl ReplayRequestHashes {
         )
     }
 
+    /// Extend hashes that cover a prefix of `tokens` to all of its complete
+    /// blocks. Equal to [`Self::from_tokens`] over `tokens`: a block's local
+    /// hash reads only its own tokens and a sequence hash only its parent, so
+    /// appending tokens never changes a hash that is already here.
+    pub(crate) fn extend_from_tokens(&mut self, tokens: &[u32], engine_block_size: u32) {
+        let block_size = engine_block_size as usize;
+        if block_size == 0 {
+            return;
+        }
+        let new_tokens = &tokens[self.local_block_hashes.len() * block_size..];
+        let new_blocks = new_tokens.len() / block_size;
+        self.local_block_hashes.reserve(new_blocks);
+        self.sequence_hashes.reserve(new_blocks);
+        for block_hash in block_hashes_with_salt(new_tokens, block_size, None) {
+            let sequence_hash = self
+                .sequence_hashes
+                .last()
+                .copied()
+                .map_or(block_hash, |parent| {
+                    compute_next_sequence_hash(parent, block_hash)
+                });
+            self.local_block_hashes.push(block_hash);
+            self.sequence_hashes.push(sequence_hash);
+        }
+    }
+
     /// Equal to [`Self::from_tokens_with_cache_salt`] over the prompt that
     /// `synthesize_validated_trace_tokens` would build, without materializing
     /// it: token `p` of that prompt is `hash_ids[p / trace_block_size]`.
@@ -545,26 +571,20 @@ impl ReplayRequestHashes {
 
         let seed = cache_salt_seed(cache_salt);
         let mut block = vec![0_u32; block_size];
+        let block_count = input_length / block_size;
+        let mut local_block_hashes = Vec::with_capacity(block_count);
         // Consecutive engine blocks inside one trace block are identical.
-        let mut previous_run: Option<(u32, u64)> = None;
-        let local_block_hashes = (0..input_length / block_size)
-            .map(|index| {
-                let start = index * block_size;
-                let end = start + block_size;
-                let first_trace_block = start / trace_block_size;
-                if first_trace_block == (end - 1) / trace_block_size {
-                    let token = hash_ids[first_trace_block];
-                    if let Some((prior, hash)) = previous_run
-                        && prior == token
-                    {
-                        return hash;
-                    }
-                    block.fill(token);
-                    let hash = compute_block_hash_for_tokens(&block, seed);
-                    previous_run = Some((token, hash));
-                    return hash;
-                }
-
+        while local_block_hashes.len() < block_count {
+            let start = local_block_hashes.len() * block_size;
+            let end = start + block_size;
+            let first_trace_block = start / trace_block_size;
+            let trace_block_end = (first_trace_block + 1) * trace_block_size;
+            if end <= trace_block_end {
+                block.fill(hash_ids[first_trace_block]);
+                let hash = compute_block_hash_for_tokens(&block, seed);
+                let run_end = (trace_block_end / block_size).min(block_count);
+                local_block_hashes.resize(run_end, hash);
+            } else {
                 let mut position = start;
                 while position < end {
                     let trace_block = position / trace_block_size;
@@ -572,10 +592,9 @@ impl ReplayRequestHashes {
                     block[position - start..run_end - start].fill(hash_ids[trace_block]);
                     position = run_end;
                 }
-                previous_run = None;
-                compute_block_hash_for_tokens(&block, seed)
-            })
-            .collect();
+                local_block_hashes.push(compute_block_hash_for_tokens(&block, seed));
+            }
+        }
         Self::from_local_block_hashes(local_block_hashes)
     }
 

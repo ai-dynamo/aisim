@@ -64,6 +64,11 @@ and decode speedup with `require_replay_role(attention_dp, decode_speedup_ratio)
 a width the identity records must match. It prices every pass with model work as
 one iteration, mixed passes and per-request detail included, and rejects phase
 queries and decode passes whose `verify_width` is not the fitted `nextn + 1`.
+To decide before wrapping,
+`engine::missing_iteration_stores(&model, worker_type, attention_dp)` lists the
+workload stores the role needs that the model has not made ready; it is empty
+exactly when those two calls accept the role's stores, so an embedder can keep
+its own pricing instead of failing.
 `TimingModel::predict_vision_ms(&[VisionShape])`
 prices one vision-encoder batch; the default returns `None`, and a rank with
 image work then rejects it rather than treating the encoder as free. The `ais`
@@ -159,6 +164,12 @@ round-robin Replayer's `run_with_artifacts` supports fixed single-worker
 aggregated replay with attention DP1 only; a single logical worker with DP2
 is still rejected. Multiworker/P/D/scaling consumers use normal reports
 and neutral observation contracts.
+
+With vLLM `launch` and a polled v0.32 CPU-tier connector, replay records a
+`load_queued` event in `ReplayArtifacts.host_offload_events` when it prices
+the issuing pass. The record can follow store events from that pass.
+`observed_at_ms` retains the load's queue time and `completes_at_ms` gives
+the physical copy completion time, including the replay clock floor.
 
 `with_telemetry_observer(interval_ms, observer)` requires a positive finite
 interval and returns `ReplayResult<Self>`. The observer receives a baseline,

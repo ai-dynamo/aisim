@@ -11,14 +11,15 @@ import json
 import math
 import re
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from aisim_core.sdk.fpm_identity import EXECUTION_COLUMNS, LEGACY_EXECUTION_IDENTITY
 
 from .model_capability import ResolvedModelConfig
 from .native_artifact import COLLECTOR_PROVENANCE_FILENAME, validate_native_collection
-from .planner import BackendPolicy, FPMCell, _canonical_hash
+from .planner import BackendPolicy, FPMCell, GlmProducerDigests, _canonical_hash
 from .runtime.fpm_memory_observer import (
     _LEGACY_SPECS,
     _MAMBA_SPEC,
@@ -33,15 +34,21 @@ from .runtime.fpm_memory_observer import (
 )
 from .types import ParallelTopology
 
+if TYPE_CHECKING:
+    from aisim_core.sdk.fpm_profile import FpmDeploymentProfile
+
 _CELL_EXECUTION_FIELDS = frozenset({"execution_identity", "input_text_sha256"})
 # The spec classes that the shared class table maps to FPM cache kinds, and the uniform wrapper of their inner specs.
 _SPEC_TYPES = frozenset({*(_SPEC_MODULE + name for name in SPEC_KINDS), _UNIFORM_SPEC})
 # The vLLM 0.33.0 spec classes whose groups take no part in prefix caching (kv_cache_interface.py:998-1000). A
 # SlidingWindowMLASpec group takes part unless it replays a bounded window (:1015, :1027-1029), which no record holds.
+# The groups that replay share one window, so the import lets such groups stay out only when the windows that their
+# records hold are one (runtime_observations._scheduler_hash_block_sizes).
 _NO_PREFIX_CACHING_SPECS = frozenset({_SPEC_MODULE + "CircularBufferSpec"})
 # vLLM 0.33.0 cache settings that follow the prefix-caching mode (models/config.py:763-787), the
 # user prefix-match unit, and the block size that the engine core resolves in its own process
-# (engine/core.py:347-351). Importers record the mode per phase instead of comparing them.
+# (engine/core.py:347-351). Importers record the mode per phase instead of comparing them. Inside one phase, the
+# import compares prefix_match_unit between a worker and its scheduler (runtime_observations._phase_prefix_caching).
 _PHASE_CACHE_SETTINGS = (
     "enable_prefix_caching",
     "mamba_cache_mode",
@@ -85,6 +92,18 @@ def cell_from_dict(payload: dict[str, Any]) -> FPMCell:
         ):
             raise ValueError("saved FPM cell has an invalid execution identity")
         execution = tuple(declared[name] for name in EXECUTION_COLUMNS)
+    digests = None
+    if "glm_producer_digests" in payload:
+        declared = payload["glm_producer_digests"]
+        if (
+            not isinstance(declared, dict)
+            or set(declared) != set(GlmProducerDigests._fields)
+            or any(
+                not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value) for value in declared.values()
+            )
+        ):
+            raise ValueError("saved FPM cell has invalid GLM producer digests")
+        digests = GlmProducerDigests(**declared)
     try:
         topology = ParallelTopology(**payload["topology"])
         for name, value in topology.to_dict().items():
@@ -105,6 +124,7 @@ def cell_from_dict(payload: dict[str, Any]) -> FPMCell:
             comm_quant_mode=dtypes["comm_quant_mode"],
             fmha_resolution=dtypes["fmha_resolution"],
             execution_identity=execution,
+            glm_producer_digests=digests,
             input_text_sha256=input_text_sha256,
         )
     except (KeyError, TypeError) as error:
@@ -539,6 +559,36 @@ def _scheduler_copy(group: dict[str, Any]) -> dict[str, Any]:
     return expected
 
 
+def _recorded_token_state(value: object) -> bool:
+    if type(value) is int:
+        # JSON numbers in detached archives retain signed 64-bit or unsigned 64-bit integers.
+        return -(1 << 63) <= value < 1 << 64
+    if not isinstance(value, str):
+        return False
+    # The observer writes str(Fraction), never a decimal or an exponent. Check its grammar
+    # before conversion so the work is bounded by the digits actually present in the archive.
+    match = re.fullmatch(r"(0|-?[1-9][0-9]*)(?:/([1-9][0-9]*))?", value)
+    if match is None:
+        return False
+    numerator, denominator = match.groups()
+    if denominator is None:
+        return True
+    return numerator != "0" and denominator != "1" and math.gcd(int(Decimal(numerator)), int(Decimal(denominator))) == 1
+
+
+def _kernel_state_count(tokens: int | str, kernel: int) -> int:
+    """Read a validated token-state value using the vLLM 0.33 kernel-state rule."""
+    if type(tokens) is int:
+        return kernel // tokens if tokens > 0 else 1
+    if tokens == "0" or tokens.startswith("-"):
+        return 1
+    numerator, _, denominator = tokens.partition("/")
+    if not denominator:
+        # A longer canonical positive integer exceeds the kernel without a bigint conversion.
+        return 0 if len(numerator) > len(str(kernel)) else kernel // int(numerator)
+    return kernel * int(Decimal(denominator)) // int(Decimal(numerator))
+
+
 def _spec_classes(group: dict[str, Any], names: list[str], hybrid: bool) -> list[str]:
     """The spec class of every layer of a group: the inner classes of a uniform group, else its own.
 
@@ -557,6 +607,15 @@ def _spec_classes(group: dict[str, Any], names: list[str], hybrid: bool) -> list
             or type(item.get("page_size_bytes")) is not int
             or item["page_size_bytes"] <= 0
             or (not uniform and item.get("spec_type") != spec)
+            # Every attention spec has a token state, 1 by default, and a MambaSpec has -1 (kv_cache_interface.py:569,
+            # :1104). Without one the abstract property raises (:250-252). The observer records a fraction as a string.
+            or (hybrid and not _recorded_token_state(item.get("tokens_per_state")))
+            # An MLAAttentionSpec always has a role (:737, the roles at :196-198).
+            or (
+                hybrid
+                and item.get("spec_type") == _SPEC_MODULE + "MLAAttentionSpec"
+                and item.get("cache_role") not in ("SPARSE", "INDEXER")
+            )
             for item in specs.values()
         )
     ):
@@ -684,7 +743,11 @@ def _normalized_groups(cache: dict[str, Any], scheduler_cache: dict[str, Any], p
                 # Frozen older bundles lack this independent startup observation; keep their checks.
                 if "startup_blocks_per_request" in state:
                     startup = state["startup_blocks_per_request"]
-                    expected = 2 + checkpoint if state.get("mamba_cache_mode") == "align" else 1
+                    # vLLM counts the speculative blocks too (kv_cache_interface.py:1135-1141), as the concurrency
+                    # check of the import does. The count is 0 here: the check above refuses any other.
+                    expected = state["num_speculative_blocks"] + (
+                        2 + checkpoint if state.get("mamba_cache_mode") == "align" else 1
+                    )
                     if type(startup) is not int or startup != expected:
                         raise ValueError(f"runtime Mamba startup blocks_per_request contradicts its spec: {names}")
             # blocks_per_request is the steady count, held between block boundaries. In vLLM 0.33.0, a MambaSpec
@@ -774,6 +837,7 @@ def resolve_runtime_resources(
     expected_gpu_memory_utilization: float,
     expected_model_revision: str | None = None,
     expected_compilation_config: dict[str, Any] | None = None,
+    deployment: FpmDeploymentProfile | None = None,
 ) -> dict[str, Any]:
     """Require complete matching native timings and initialized rank/pool evidence.
 
@@ -802,7 +866,11 @@ def resolve_runtime_resources(
     if release is None:
         raise ValueError(f"runtime memory conversion currently supports vLLM {', '.join(MEMORY_SUPPORTED_VERSIONS)}")
     collection = validate_native_collection(
-        cell, raw_root, expected_plan_sha256=expected_plan_sha256, expected_attempt_id=expected_attempt_id
+        cell,
+        raw_root,
+        expected_plan_sha256=expected_plan_sha256,
+        expected_attempt_id=expected_attempt_id,
+        deployment=deployment,
     )
     if collection.backend_version != expected_backend_version:
         raise ValueError("native timing runtime version differs from the memory profile")

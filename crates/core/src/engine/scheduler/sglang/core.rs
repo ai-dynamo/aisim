@@ -131,6 +131,8 @@ struct UnpricedPass {
     selected_ms: f64,
     /// When the language-model forward starts: after the vision encoder.
     forward_start_ms: f64,
+    /// Already-scaled vision time, retained independently of absolute timestamps.
+    vision_ms: f64,
     prefill: Option<PrefillTotals>,
     decode: Option<DecodeShape>,
     /// When the pass ends regardless of its forward: under the host loop, when
@@ -398,6 +400,7 @@ impl SglangCore {
         allow_destination_admission: bool,
         now_ms: Option<f64>,
     ) -> anyhow::Result<SchedulerCommandEffects> {
+        command.ensure_handoff_role(self.config.worker_type)?;
         match command {
             SchedulerCommand::Submit(mut request) => {
                 let uuid = request.uuid.unwrap_or_else(Uuid::new_v4);
@@ -600,7 +603,7 @@ impl SglangCore {
                     .prompt_len()
                     .saturating_add(
                         request
-                            .max_output_tokens
+                            .budget_max_output_tokens
                             .min(self.config.clip_max_new_tokens),
                     )
                     .saturating_sub(retractable_tokens)
@@ -633,7 +636,7 @@ impl SglangCore {
                     .saturating_sub(prefix_tokens)
                     .saturating_add(
                         request
-                            .max_output_tokens
+                            .budget_max_output_tokens
                             .min(self.config.clip_max_new_tokens),
                     )
                     .saturating_sub(retractable_tokens),
@@ -781,22 +784,32 @@ impl SglangCore {
 
     fn build_request(&self, request: DirectRequest) -> SglangRequest {
         let prompt_len = request.tokens.len();
-        let max_output_tokens = request
-            .effective_max_output_tokens()
-            .min(self.config.max_request_len().saturating_sub(prompt_len + 1))
+        let limit = self
+            .config
+            .max_request_len()
+            .saturating_sub(prompt_len + 1)
             .min(self.config.total_kv_tokens.saturating_sub(
                 super::config::ceil_to_block(prompt_len, self.config.block_size)
                     + self.config.block_size
                     + 1,
             ));
+        let max_output_tokens = request.effective_max_output_tokens().min(limit);
+        // With an exact output plan, `max_output_tokens` on the request is the requested maximum.
+        let budget_max_output_tokens = request.max_output_tokens.min(limit).max(max_output_tokens);
         let output_storage_hint = self.config.output_storage_hint(
             request.tokens.len(),
             max_output_tokens,
             request.output_token_ids.is_some(),
         );
-        let mut request = SglangRequest::new(request, self.config.block_size, output_storage_hint);
+        let mut request = SglangRequest::new_with_prefix_caching(
+            request,
+            self.config.block_size,
+            output_storage_hint,
+            self.config.enable_prefix_caching,
+        );
         // Admission, retraction and speculative decode all consume this budget.
         request.max_output_tokens = max_output_tokens;
+        request.budget_max_output_tokens = budget_max_output_tokens;
         request
     }
 
@@ -1114,16 +1127,32 @@ impl SglangCore {
     ) -> MockerMetrics {
         let preactivation_destinations =
             self.pending_destinations.len() + self.destination_holds.len();
-        MockerMetrics::from_parts(
-            self.dp_rank,
-            self.active_kv_blocks(),
-            self.config.total_kv_tokens.div_ceil(self.config.block_size) as u64,
-            self.running.len() as u64,
-            (self.waiting.len() + self.prebuilt_ready.len() + preactivation_destinations) as u64,
-            0,
-            sglang_cache_hit_tokens,
-            sglang_cache_total_tokens,
-        )
+        MockerMetrics {
+            sglang_token_usage: self.token_usage(),
+            ..MockerMetrics::from_parts(
+                self.dp_rank,
+                self.active_kv_blocks(),
+                self.config.total_kv_tokens.div_ceil(self.config.block_size) as u64,
+                self.running.len() as u64,
+                (self.waiting.len() + self.prebuilt_ready.len() + preactivation_destinations)
+                    as u64,
+                0,
+                sglang_cache_hit_tokens,
+                sglang_cache_total_tokens,
+            )
+        }
+    }
+
+    /// Full-pool usage as SGLang's pool-stats observer computes it: evictable
+    /// radix-cache tokens count as free, in tokens rather than pages.
+    fn token_usage(&self) -> f64 {
+        let cache = self.kv_manager.cache();
+        let total = cache.total_tokens();
+        if total == 0 {
+            return 0.0;
+        }
+        let free = cache.available_tokens() + cache.evictable_size;
+        total.saturating_sub(free) as f64 / total as f64
     }
 
     #[cfg(test)]
@@ -1313,6 +1342,13 @@ impl SglangCore {
         // of forward telemetry and out of repeated pipeline stages.
         let scheduled_end_ms = forward_end_ms + scheduler_ms;
         let mut result = pass.result;
+        result.forward_time = forward_time;
+        // Vision runs before the language forward and belongs to the same
+        // active prefill evidence. Include its already-scaled time in rank
+        // wait accounting without adding it to the simulated timeline again.
+        if pass.vision_ms > 0.0 {
+            result.forward_time.prefill += modeled_duration(pass.vision_ms, 1.0)?;
+        }
         // When this pass's forward leaves stage 0, and its time per stage.
         let mut stage0 = Some((scheduled_end_ms, forward_ms));
         let host_launch = pass.launch.is_some();
@@ -1609,11 +1645,15 @@ impl SglangCore {
         let scheduled_decode_lens: Vec<u64> = if prefill_pass || skip_decode {
             Vec::new()
         } else {
-            self.running
-                .iter()
-                .filter(|req| req.pending_terminal || req.remaining_output_tokens() > 0)
-                .map(|req| req.current_sequence_len() as u64)
-                .collect()
+            // A filtered iterator has no lower size hint, so reserve the batch up front.
+            let mut lens = Vec::with_capacity(self.running.len());
+            lens.extend(
+                self.running
+                    .iter()
+                    .filter(|req| req.pending_terminal || req.remaining_output_tokens() > 0)
+                    .map(|req| req.current_sequence_len() as u64),
+            );
+            lens
         };
 
         // The prefill forward is priced later. Its first tokens take no time,
@@ -1645,6 +1685,7 @@ impl SglangCore {
         decode.end_ms += after_reclaim_ms - selected_ms;
         let selected_ms = after_reclaim_ms;
         if !prefill_pass {
+            committed_requests.reserve(decode.output_signals.len());
             // The decode step can retract requests before executing the batch.
             for signal in &decode.output_signals {
                 // Speculative bursts emit consecutive tokens for the same request.
@@ -1652,8 +1693,6 @@ impl SglangCore {
                     committed_requests.push(signal.uuid);
                 }
             }
-            committed_requests.sort_unstable();
-            committed_requests.dedup();
         }
         if let Some(host) = &mut self.host {
             // `retract_decode` marks a request before the previous forward's result is
@@ -1966,6 +2005,7 @@ impl SglangCore {
                 .host_deadline_ms()
                 .is_some_and(|deadline| deadline > now_ms);
         let result = EnginePassResult {
+            forward_time: ForwardTime::default(),
             committed_requests,
             // The forward's end is set when it is priced; `now_ms` holds its place.
             end_ms: now_ms,
@@ -2004,6 +2044,7 @@ impl SglangCore {
         self.unpriced = Some(UnpricedPass {
             selected_ms,
             forward_start_ms: decode.end_ms,
+            vision_ms,
             prefill,
             decode: decode_shape,
             end_ms,

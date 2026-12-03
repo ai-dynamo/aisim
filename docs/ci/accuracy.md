@@ -14,6 +14,58 @@ User-facing coverage is described in [performance-model support](../perf-model/s
 and [Replay features](../replay/features.md). This page owns the jobs, provenance,
 publication, and notifications behind those views.
 
+## Public PR validation
+
+> **Planned.** The workflow described here (`.github/workflows/pr-validation.yml`)
+> is not in this tree; it lands with the governance PR. This tree ships only the
+> library entry points it calls (`aisim_core.data.validate`, `run` and `recheck`).
+> The text below is the intended behavior, not instructions to run today.
+
+`.github/workflows/pr-validation.yml` lets a maintainer validate a
+PR that relies on a public Hugging Face candidate. The contributor publishes the candidate as
+an HF PR revision and adds a request file (`aisim-pr-validation/v1`, default path
+`.aisim/pr-validation.json`) to the PR. It names the dataset repository, the full candidate
+commit SHA, the eval record path, configuration IDs, required case IDs and a download budget.
+
+Dispatch the workflow from `main` with the PR number and the head SHA you reviewed. It:
+
+1. checks that the dispatcher is a maintainer and that the PR head equals the dispatched SHA;
+2. reads only the request file from the PR head, through the API, as data. No PR code is
+   checked out or run, there are no secrets, and no Hugging Face token is present;
+3. fetches the selected evidence at the pinned dataset SHA through `data/fetch.py`;
+4. recomputes the evaluation with `verify_record`, using a predictor from the trusted checkout;
+5. writes a report and re-reads the PR head. A moved head fails the run.
+
+Required cases pass only when the record verifies and each case is in the truth table, not
+excluded and predicted. Accuracy (MAPE, coverage) is advisory and never changes the verdict.
+The report (`aisim-pr-validation-report/v1`) binds the PR head SHA (`code_sha`), the
+evaluator revision (trusted checkout SHA plus verifier version), the dataset SHA and the
+request digest. Changing any of them, including editing the request, invalidates it:
+
+```bash
+python -m aisim_core.data.validate recheck --pr-json PR.json --repo OWNER/NAME \
+  --request-file request.json --trusted-sha SHA --report report.json   # exit 1 when stale
+```
+
+A Hugging Face outage, rate limit or budget overrun gives an `error` verdict with the reason;
+other data is never substituted. The workflow's predictor factory defaults to
+`aisim_core.data.validate:no_predictor`, which fails closed until a trusted factory is
+registered, and the module only loads factories under `aisim_core.` or `aisim.`.
+
+### Candidate hygiene
+
+> **Planned.** `aisim_core.data.hygiene` is not in this tree; it lands with the
+> governance PR. Do not rely on these checks until then.
+
+`aisim_core.data.hygiene` holds the pure checks to run before a candidate reaches any
+workflow: `CandidatePolicy` lists the HF users who may create candidates (empty means nobody),
+file-count and size limits, allowed roots (`data/`, `catalog/`) and suffixes (`.parquet`,
+`.json`). It rejects path traversal, case-colliding paths, control files such as
+`.gitattributes`, symlinks, LFS pointers, executables and archives (even when renamed), Parquet
+files without `PAR1` magic, and JSON that is not strict, finite and small. Any error finding
+means the candidate is not fetched. Callers pass listings and byte samples, so the checks need
+no network.
+
 ## Prediction regression gate
 
 [The workflow](../../.github/workflows/prediction-regression-gate.yml) compares
@@ -52,8 +104,14 @@ No PostgreSQL client or database dump is needed. Artifact upload
 uses the output directory so the runner container hook remaps the full path.
 
 Each branch prepares measurements once and runs four independent prediction
-shards, with two CPU workers per shard and `fail-fast: false`. Results and
-incremental checkpoints are encrypted before upload and retained for seven days.
+shards, with two CPU workers per shard and `fail-fast: false`. For revisions
+with an operation-latency dataset pin, the trusted measurement job reads the pin
+from the evaluated source as data and downloads its public operation tables once.
+Each shard restores that cache from the encrypted measurement artifact and uses
+its installed wheel to verify and assemble the systems directory offline. Both
+predictors reuse that directory within each shard. Older releases use the tables
+in their wheels. Results and incremental checkpoints are encrypted before upload
+and retained for seven days.
 Actions artifacts in a public repository are not private. AES-256-GCM encryption
 uses a key derived from the HF secret and workflow identity; it authenticates each
 relative filename. Source rows and resolved evidence are never uploaded in plaintext.
@@ -69,6 +127,53 @@ Run `python scripts/e2e_accuracy/private_artifacts.py open DOWNLOADED_DIR OUTPUT
 in the campaign environment. Token rotation requires a new complete workflow run;
 old ciphertext cannot be opened with the replacement token.
 
+### Trusted credentialed job
+
+The credentialed part of the campaign is a default-branch job, not a PR workflow.
+`E2E Accuracy Matrix` triggers only on `schedule` and `workflow_dispatch`, never on
+`pull_request`, `pull_request_target` or `workflow_run`, and `resolve` accepts only
+`refs/heads/main` or an exact maintainer-copied `pull-request/<n>` preview.
+
+- **Environments.** Jobs that hold `HF_READ_AISIM_INFX_CACHE` declare
+  `e2e-accuracy-private` (nightly and manual main runs) or `e2e-accuracy-preview`
+  (previews). The token stays read-only. A repository administrator protects the
+  private environment (deployment branch `main`, required reviewers as policy
+  decides). An environment secret overrides the repository secret, and encrypted
+  artifacts are keyed by that token: the `shards` and `agentx` jobs run in the
+  wheel-storage environment (`automated-release`, or `pr-wheel-staging` for
+  previews) while the jobs that seal or open the same artifacts run in the accuracy
+  environment. Every environment in one run must therefore resolve the same
+  `HF_READ_AISIM_INFX_CACHE` value; give the preview accuracy environment its own
+  token only if `pr-wheel-staging` carries that same token. A mismatch fails the
+  consuming job with an authentication error naming this secret.
+- **Code that sees the token.** Every step with the token runs `main`'s scripts,
+  checked out to `trusted/`, with a virtualenv (`trusted-venv`) built only from the
+  hash-pinned requirements. The evaluated checkout, the exact wheel and its build
+  never share a step, interpreter or environment variable with the token; the wheel
+  job holds no secret at all. The dataset pin comes from `main`'s
+  `.github/e2e-accuracy-dataset.json`, so a preview of a pin change is evaluated
+  after the pin lands on `main`.
+- **What PR-controlled code does see.** Preview evaluation runs the PR's wheel on
+  the decrypted measurement tables (data, not a credential). The shard job does not
+  restrict outbound network access, so that code can read the tables and could send
+  them off the runner in plaintext; no control in the workflow prevents that. Treat it
+  as the residual exposure of a maintainer-approved preview of one exact head. What the
+  workflow does guarantee is narrower: it uploads no private data unencrypted, and
+  preview results are never published. Evaluated-checkout requirements are installed
+  only after the last step that holds the token in the aggregation and qualification
+  jobs, so install-time code cannot reach it there.
+- **Data layout.** Measurements are read through `aisim_core.data`. The pin file
+  names the layout: `legacy-inferencex` (the default, today's cache) or `aisim-e2e/v1`
+  once the migrated dataset is published and the pin is changed.
+- **Publication.** Only the sanitized `e2e-accuracy-web-*` artifact reaches the
+  default-branch Pages build, which holds no secret and deploys through the
+  `github-pages` environment. The disclosure policy for aggregates derived from
+  private data (granularity, what is withheld) is not agreed yet; until it is, the
+  published granularity is the existing overview and must not be widened.
+
+[`tests/test_e2e_accuracy_trust.py`](../../tests/test_e2e_accuracy_trust.py) enforces
+these rules on the workflow files in the Pages checks.
+
 Complete campaigns upload sanitized `e2e-accuracy-web-<branch-key>` artifacts.
 Pages validates the branch's successful qualification job in the artifact's exact
 run attempt, producer, revision, coverage, and checksums before combining it with
@@ -82,9 +187,113 @@ for pinned scheduler settings, measurement selection, and provenance.
 
 AgentX snapshots that lack silicon receipts required by the current contract
 are rejected and shown as failed refreshes. Pages can still deploy the other
-qualified results and documentation. Missing measured speculative acceptance
-continues to fail AgentX evaluation; no default acceptance or partial cohort
-can qualify as a complete campaign.
+qualified results and documentation. Measured speculative acceptance comes from
+the point receipt or, when the receipt has none, from the point's own profile-phase
+acceptance series. Missing measured acceptance continues to fail AgentX evaluation;
+no default acceptance or partial cohort can qualify as a complete campaign.
+
+### InferenceX AgentX points from the private cache
+
+`scripts/e2e_accuracy/agentx_cache_points.py` replays InferenceX AgentX points that the
+private `ai-dynamo/aisim-infx-cache` dataset keeps as raw evidence under
+`data/e2e/inferencex-agentic/<model>/`, instead of as AgentX bundles. It reads the
+dataset's `manifest.json` (schema `aisim.inferencex-agentic-raw/v1`), which lists and pins
+every file, and per point a `workload-manifest.json` (schema
+`aisim.inferencex-agentx-workload/v1`) and the REST `request-timeline.json`. It does not
+touch the AgentX catalog or the published accuracy snapshot.
+
+```bash
+python -m scripts.e2e_accuracy.agentx_cache_points fetch --revision FULL_HF_COMMIT \
+  --output DIR --point POINT_ID
+python -m scripts.e2e_accuracy.agentx_cache_points config --root DIR --point POINT_ID \
+  --database-version OP_DATA_VERSION --output input-config.json
+python -m scripts.e2e_accuracy.agentx_cache_points run --root DIR --point POINT_ID \
+  --database-version OP_DATA_VERSION --output RUN_DIR
+```
+
+- `fetch` requires a full HF commit. It verifies each file's size and sha256 against the
+  manifest, downloads the pinned corpus only if its sha256 and block size match, and writes
+  `fetch-record.json` (revision and manifest sha256). Loading refuses a root without a
+  matching record, and `config` and `run` re-verify the corpus, so a result always names the
+  cache commit, the manifest hash and the recorded corpus. The replay derives play
+  namespaces from the file name `traces.jsonl` and each play's line number, so the corpus
+  stays one unmodified file at `DIR/corpus/traces.jsonl`; `run` replays a copy with the
+  observed output lengths substituted under that same name and line order, and its result
+  records the sha256 of `overrides.json` and of the copy (`replay_corpus`).
+- The replay configuration comes from the settings the SGLang worker resolved at startup
+  (`server.effective`), not from the requested recipe. Lane starts, seed, profile phase and
+  KV pool size come from the same manifest. Parallelism is mapped as tensor `tp_size` with
+  `ep_size` expert parallelism and `tp_size / ep_size` MoE tensor parallelism. The generated
+  traffic uses `traffic.source.client: agentx` to follow the measured client's subagent
+  and flattened-chain spawn/join timing and per-conversation prefix sharing
+  ([Weka client](../replay/workloads.md#weka-client)).
+- Speculative acceptance is the length the benchmark pinned with simulated acceptance
+  (`SGLANG_SIMULATE_ACC_LEN`), minus the bonus token, so it must lie in `[1, depth + 1]`.
+  The point must record `SGLANG_SIMULATE_ACC_METHOD=match-expected`, the only method for
+  which the pinned length is the mean accepted length. A missing or out-of-range length, or
+  another method, fails the point.
+- KV precision is the dtype the worker allocated its KV pools with (the
+  `KV Cache is allocated. dtype:` line, recorded under `server.effective.kv_cache`), mapped to
+  `engine.kvcache_quant_mode` (`bfloat16` or `fp8`; `kv_cache_dtype: auto` resolves to what
+  the worker used). AISim would otherwise infer FP8 for every quantized checkpoint. A dtype
+  other than those two, or one that disagrees with a non-`auto` `kv_cache_dtype`, fails the
+  point.
+- HiCache maps to `kv_cache.hicache` with the host KV pool the worker allocated (the
+  `Allocating kv hierarchical KV host pool: N tokens, X GB` line, recorded under
+  `server.effective.hicache`): `num_host_blocks` is `N / page_size`, the write policy is
+  the resolved `hicache_write_policy` (`write_through`, `write_through_selective` or
+  `write_back`) and `kv_cache.bytes_per_token` is the KV plus indexer pool bytes per token
+  (rounded `(X + indexer GB) * 1e9 / N`). This estimates page geometry: the worker logs
+  each pool in GB to two decimal places, so uncertainty increases for smaller pools.
+  The recorded KV, Mamba-state and
+  indexer pools must add up to `hicache_size` within 2%. Only one rank without external
+  storage and with the radix cache is mapped. The Mamba-state host pool (its slots may cap
+  host prefix reuse) and the transfer path
+  (replay default bandwidth and latency) are listed under `not_modeled`.
+- A point with a setting the replay cannot represent fails before any process starts:
+  data or pipeline parallelism, attention data parallelism, HiCache on several ranks or with
+  external storage, and speculation other than a top-1 NEXTN/EAGLE chain. Every other
+  resolved setting that no mapping reads, such as `quantization` or the hybrid-state
+  settings like `mamba_ssm_dtype`, is listed under
+  `not_modeled` in the result.
+- A point may carry `runtime_caveat` (the measured build ran fast paths the reference
+  runtime lacks) and an `acceptance` block (the simulated-acceptance mechanism, the golden
+  curve it came from, and the mean accept length the worker logged). Both are copied into
+  the result so a score is never read without them; `acceptance.pinned_length` must equal
+  the length the replay uses.
+- `--op-data-probe` names one operation table (`{version}` and `{hardware}` expand) that the
+  replay process must find before it starts. The default is none and the replay reports
+  missing data itself; `agentx_predict.py` keeps its reviewed B300 table for bundle configs.
+- `run` replays each request with the output length the silicon observed (`overrides.json`
+  beside the config; the corpus copy it writes is removed after the run). This is the
+  observed-output substitution the AgentX pipeline applies (`apply_output_overrides` in
+  `run_agentx_accuracy.py`), so the whole agent session, main chain, subagents and tool calls
+  alike, is compared and not only the requests whose recorded and observed lengths agree.
+  Cancelled and failed requests, and a request observed twice with different lengths, keep
+  the recorded length; a play's opening request is split into a preamble session when its
+  output exceeds 64 tokens, so an observed length across that threshold changes the session
+  structure, as in the AgentX pipeline. `--trace-outputs` replays the recorded lengths
+  instead (`config` writes that configuration), and `--keep-corpus` keeps the 570 MB copy. `--engine-set NAME=JSON` (repeatable) adds engine fields the
+  manifest does not carry, such as the kernel lanes or explicit host CPU costs; it cannot replace
+  a field the mapping sets. `--serving-host-cpu MODEL` instead names the serving host's CPU model
+  as the host-cost entries spell it (for example `Neoverse-V2` on GB300), so the prediction
+  process looks the queued tokenizer and unqueued request-path costs up in the pinned host-cost
+  dataset, filling only what `--engine-set` leaves unset. A point whose deployment has no
+  measured entry for that CPU model is reported `unsupported` (`host_cost_unavailable`), and so
+  is a wheel without the lookup (`host_cost_lookup_unavailable`), instead of scoring it with no
+  host cost. The result's `host_cost` holds the tokenization and extra CPU overhead the replay
+  used and which of them (`from_lookup`) the lookup filled.
+- `run` keeps the existing matching and scoring: silicon rows are keyed like replay request
+  IDs (`weka:<namespace>:request:outer:N[:inner:M]`), unmatched or failed requests keep
+  their reason. The result carries the unsigned per-request TTFT and TPOT error (mean,
+  analytic and bootstrap standard errors, median) and `request_metrics`' request-mean and
+  quantile errors with bootstrap standard errors; silicon TPOT under 1 ms is excluded and counted.
+  `warmup_metrics` repeats the request metrics without the warm-up requests of rule W1 (see
+  [AgentX warm-up exclusion](../../pages/e2e-accuracy/README.md#agentx-warm-up-exclusion-rule-w1)); the official
+  `request_metrics` never apply it, and `warmup_metrics` is `null` when the run did not complete, the silicon rows
+  cannot support W1 (no issue times) or W1 fails its validity check V1. Its `result.json` (schema
+  `aisim.inferencex-agentx-point-result/draft`) is an intermediate record, not the
+  published `aisim-eval/v1` record.
 
 ### Weekly accuracy Slack report
 
@@ -101,7 +310,9 @@ See [setup, comparisons, and testing](#weekly-accuracy-report).
 ## FPM accuracy
 
 `FPM Accuracy Matrix` runs at 10:47 UTC daily and supports manual evaluation of
-an exact SHA on main or a release >= 0.12.0. It pins HF data once per campaign,
+an exact SHA on main or a release >= 0.12.0. It reads `main` of `ai-dynamo/aisim-data` (FPM under `data/fpm/`),
+pinned to one commit per campaign, so new data reaches the public FPM page with the next nightly run, or
+earlier through a manual dispatch. Configurations are selected from the catalog before any artifact is downloaded. It
 uses verified exact wheels, and evaluates FPM with KV warmup on/off and regression
 on CPU. Branch results remain in Actions artifacts for 90 days. Pages validates
 and publishes successful branch results independently; failed refreshes retain
@@ -561,3 +772,54 @@ A workflow dry run does not rerun predictors. Use the deterministic tests in
 `tests/fpm_accuracy/test_digest.py` to exercise regressions, coverage losses,
 changed datasets, missing runs, daylight-saving cutoffs, deduplication, and
 interrupted thread delivery without sending fake alarms to Slack.
+
+## Private mirror and promotion to the public dataset
+
+> **Planned.** The mirror validator (`aisim_core.data.mirror`), the promotion tool
+> (`aisim_core.data.promote`) and the mirror CI template
+> (`.github/mirror/aisim-data-internal-validate.yml`) are not in this tree; they land
+> with the governance PR. This section describes the intended design, not commands
+> that work today.
+
+`ai-dynamo/aisim-data-internal` has the same layout and schemas as the public
+dataset, for sensitive hardware and models. `ai-dynamo/aisim-infx-cache` stays a
+separate private cache in the same E2E layout and is never a promotion source.
+The mirror repository is not created by this repository; its definitions live here.
+
+**One validator.** `python -m aisim_core.data.mirror validate --root DIR
+--repo ID --profile mirror|public` (library: `validate_tree(root, repo=...,
+profile=...)`) checks indexes, manifests and hashes, E2E tables, evaluation records
+and their identity paths, snapshots, generated schema snapshots, catalog drift and
+file rules (paths, suffixes, symlinks, magic bytes). `--repo` defaults to
+`ai-dynamo/aisim-data-internal` and must equal `dataset_id` in `catalog/dataset.json`.
+The `public` profile adds the publication rules below. The mirror CI definition is
+`.github/mirror/aisim-data-internal-validate.yml`,
+a template to copy into the mirror repository. It checks out this repository at a
+pinned SHA (`AISIM_VALIDATOR_REF`), the same SHA the public dataset CI pins, uses no
+secrets, and prints the validator fingerprint.
+
+**Visibility and redaction.** `mirror/visibility.json` (`aisim-visibility/v1`, private
+only) labels a file or directory prefix `public`, `internal` or `restricted`; an
+unlabeled path is `internal`. Before a directory is labeled `public`, remove or replace
+with `[REDACTED]` the producer run URL (`producer_id`), image names and digests, patch
+references and credentials; omit logs, raw tool output and per-request tables.
+`check_publishable` fails on any of these. When the labeled bytes are a redaction, the
+entry's `original_sha256` records the original hash; it reaches only the private
+promotion ledger. InferenceX-derived data is published as aggregates only (the default
+disclosure decision): configurations and evaluation records built on it are not
+promotable, and a public page may show rows that pass `check_disclosure` (allowed
+fields only, at least five scored points per cell). `RedactionPolicy` holds each default.
+
+**Promotion.** Write a `PromotionRequest` (`aisim-promotion/v1`): target repo, the
+reviewed internal commit, the directories under `data/` or `eval/`, the requester and
+approvals. `python -m aisim_core.data.promote plan --source-root DIR --request FILE
+--policy FILE` prints the content digest and every blocker. Named reviewers, listed in
+a trusted policy file (`{"reviewers": [...], "min_approvals": 1}`, read from the default
+branch, not from the tree), approve that digest; the requester cannot approve, and any
+changed byte invalidates approvals. `apply` copies the files path-identically, never
+overwrites different content, regenerates the category indexes and catalog in the target,
+requires the `public` profile to pass there, and otherwise restores the target. It then
+writes `mirror/promotions/<digest>.json` in the private source. A selection must be
+closed: manifest artifacts, evaluation truth inputs and snapshot members are all in it,
+so a snapshot never spans private and public membership. Open the public change as an
+ordinary pull request with the regenerated catalog.

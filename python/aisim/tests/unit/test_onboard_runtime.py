@@ -9,6 +9,7 @@ import copy
 import hashlib
 import json
 import math
+import shlex
 import shutil
 import subprocess
 import sys
@@ -21,7 +22,7 @@ import aisim.main as cli
 from aisim.support.checkpoint import _load, report, save_checkpoint
 from aisim.support.schema import SupportRequest
 
-from .collector.test_runtime_observations import observation_fixture
+from .collector.test_runtime_observations import _derive_observer_copies, _mutate, _shift_group, observation_fixture
 
 pytestmark = [
     pytest.mark.unit,
@@ -121,6 +122,7 @@ def _campaign(
         document["configurations"]["tp2"]["attempts"][0]["phases"].pop(
             "decode" if worker_type == "prefill" else "prefill"
         )
+    first_workers: dict = {}
     for phase in document["configurations"]["tp2"]["attempts"][0]["phases"].values():
         for ref in [phase["launch_manifest"], *phase["artifacts"]]:
             path = index.parent / ref["path"]
@@ -177,6 +179,7 @@ def _campaign(
                         # A vLLM 0.33.0 scheduler divides its pool blocks by the blocks of one request
                         # (kv_cache_utils.py:1076-1087), so its concurrency grows with the pool.
                         cache["kv_cache_max_concurrency"] *= capacity_multiplier
+                        cache["kv_cache_size_tokens"] = int(cache["kv_cache_max_concurrency"] * context_length)
                 if block_tokens != (16, 16):
                     # The fixture gives both cache groups 16-token blocks, one kernel block per pool block.
                     for group, tokens in zip(cache["groups"], block_tokens, strict=True):
@@ -184,6 +187,7 @@ def _campaign(
                         if value["kind"] == "worker":
                             for name in group["layer_names"]:
                                 cache["layer_tensors"][name]["kernel_block_size_tokens"] = tokens
+                _derive_observer_copies(value, first_workers)
             _write(path, value)
             ref["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
     _write(index, document)
@@ -297,6 +301,366 @@ def test_snapshot_acceptance_survives_unrelated_probe_progress_but_detects_raw_t
     status = report(state, checkpoint)
     assert not status["configurations"]["tp2"]["profile_accepted"]
     assert status["integrity_issues"]
+
+
+@pytest.mark.parametrize("legacy_inventory", [False, True])
+def test_draft_verifies_bound_geometry_from_its_staged_checkpoint(tmp_path, legacy_inventory):
+    from collector.fpm_forward.runtime_observations import validate_observations
+
+    from aisim.support.finalization import _merge_resources
+    from aisim.support.runtime import runtime_probe_manifest, verify_runtime_profile
+
+    from .collector.test_runtime_observations import _mutate
+
+    checkpoint, index, launch = _campaign(tmp_path)
+    _mutate(index, lambda record: record["resolved_config"]["model_config"].update(hf_overrides={}))
+    assert _import(checkpoint, index, tmp_path / "drafts", configurations=["tp2"]) == 0
+    request = SupportRequest.model_validate(_load(checkpoint).configurations["tp2"].draft_request)
+    manifest = runtime_probe_manifest(request)
+    from aisim.support.runtime import _probe_provenance
+
+    assert _probe_provenance("\ufeff" + json.dumps(manifest)) == manifest
+    for raw in (json.dumps(manifest)[:-1], "\ufeff\ufeff" + json.dumps(manifest), "\u00a0" + json.dumps(manifest)):
+        with pytest.raises(ValueError, match="structured runtime memory provenance"):
+            _probe_provenance(raw)
+    assert _probe_provenance("archived operator note") is None
+    workers = manifest["nixl_observation"]["worker_observations"]
+    assert any(row.get("model_heads", {}).get("num_kv_heads") == 4 for row in workers)
+    expected = verify_runtime_profile(request)
+    cell = validate_observations(index, {"tp2": launch})["tp2"]["resources"]
+
+    if legacy_inventory:
+        manifest = {
+            **manifest,
+            "schema_version": "aisimulate-onboarding-runtime-probe/v1",
+            "source_artifacts": [
+                {key: item[key] for key in ("path", "sha256")} for item in manifest["source_artifacts"]
+            ],
+        }
+
+    def finalized():
+        return _merge_resources([cell], {"runtime_probe": manifest}, source_references=True)
+
+    original = finalized()
+    (saved_cell,) = json.loads(original["runtime_memory"]["provenance"])["cell_observations"]
+    compact = json.loads(saved_cell["runtime_memory"]["provenance"])
+    assert sorted(
+        (row["phase"], row["tp_rank"], row["dp_rank"], row["model_heads"]["num_kv_heads"])
+        for row in compact["worker_observations"]
+    ) == [(phase, tp, 0, 4) for phase in ("decode", "prefill") for tp in range(2)]
+    Path(launch["model_config"]["path"]).rename(tmp_path / "moved-original.json")
+    assert finalized() == original
+    assert verify_runtime_profile(request) == expected
+    staged = Path(manifest["observations_index"]).with_name("model-config.json")
+    staged.write_text("{}")
+    with pytest.raises(ValueError, match="source artifact changed"):
+        verify_runtime_profile(request)
+
+
+def test_resume_reports_invalid_compact_cell_lists(tmp_path, capsys):
+    from aisim.support.runtime import verify_runtime_profile
+
+    checkpoint, _, request, _ = _imported(tmp_path, capsys)
+    state = _load(checkpoint)
+    save_checkpoint(checkpoint, patch={}, expected_revision=state.revision, accept=["tp2"])
+    saved = json.loads(checkpoint.read_text())
+    memory = request.profile_deployment().resources.runtime_memory
+    legacy = {"schema_version": "aisimulate-onboarding-finalization/v1"}
+    for cells in ({}, {"cell_observations": []}):
+        memory.provenance = json.dumps({**legacy, **cells})
+        assert verify_runtime_profile(request) is None
+    memory.provenance = json.dumps({**legacy, "cell_observations": None})
+    with pytest.raises(ValueError, match="finalized cell_observations must be a list"):
+        verify_runtime_profile(request)
+    for version in ("source_references", "source_references_v2"):
+        for cells in ({}, {"cell_observations": None}, {"cell_observations": []}, {"cell_observations": "invalid"}):
+            memory.provenance = json.dumps({**legacy, "observation_provenance": version, **cells})
+            saved["configurations"]["tp2"]["draft_request"] = request.model_dump(mode="json", exclude_none=True)
+            _write(checkpoint, saved)
+            assert cli.main(["onboard", "resume", "--checkpoint", str(checkpoint)]) == 2
+            status = json.loads(capsys.readouterr().out)
+            assert not status["configurations"]["tp2"]["profile_accepted"]
+            assert any("cell_observations" in issue["detail"] for issue in status["integrity_issues"])
+
+
+@pytest.mark.parametrize("omit_schema", [False, True])
+def test_compact_worker_observations_check_physical_block_ids(tmp_path, omit_schema):
+    from collector.fpm_forward.runtime_observations import validate_observations
+
+    from aisim import _runtime
+    from aisim.support.runtime import _worker_observations
+
+    from .collector.test_runtime_observations import _move
+
+    path, launches = observation_fixture(tmp_path, layout="layer_outer_short")
+    cell = validate_observations(path, launches)["tp2"]["resources"]
+    evidence = json.loads(cell["runtime_memory"]["provenance"])
+    worker = next(item["evidence"] for item in evidence["artifacts"] if item["evidence"]["kind"] == "worker")
+    projected = json.loads(_runtime.nixl_worker_observations(json.dumps([worker]), None))
+    saved = _worker_observations(evidence)
+    assert len(projected) == 1 and saved
+    for bounds in ({"kv_cache_bytes": 1}, {"cache_groups": "[]"}):
+        with pytest.raises(ValueError, match="observation envelope"):
+            _runtime.nixl_worker_observations(json.dumps([worker]), **bounds)
+    if omit_schema:
+        del worker["schema_version"]
+        assert json.loads(_runtime.nixl_worker_observations(json.dumps([worker]), None)) == projected
+        assert _worker_observations(evidence) == saved
+    _runtime.GroupedPdObservation("decode", (json.dumps(evidence), None, "auto"))
+    # Shift half a page so one state block aliases two distinct attention blocks.
+    _move(worker["cache"], ["mamba.1"], 4096)
+    for allocation in worker.get("raw_cache_config", {}).get("tensor_allocations", []):
+        if allocation["layers"] == ["mamba.1"]:
+            allocation["offset"] += 4096
+    with pytest.raises(ValueError, match="kv_cache_bytes"):
+        _runtime.nixl_worker_observations(json.dumps([worker]), None)
+    with pytest.raises(ValueError, match="kv_cache_bytes"):
+        _worker_observations(evidence)
+    with pytest.raises(ValueError, match="kv_cache_bytes"):
+        _runtime.GroupedPdObservation("decode", (json.dumps(evidence), None, "auto"))
+
+
+@pytest.mark.parametrize(
+    ("field", "value"), [("kind", None), ("kind", "unknown"), ("kind", "scheduler"), ("schema_version", "unknown/v99")]
+)
+def test_measured_worker_checks_its_record_identity(tmp_path, field, value):
+    from collector.fpm_forward.runtime_observations import validate_observations
+
+    from aisim import _runtime
+    from aisim.support.runtime import _worker_observations
+
+    path, launches = observation_fixture(tmp_path, layout="layer_outer_short")
+    cell = validate_observations(path, launches)["tp2"]["resources"]
+    evidence = json.loads(cell["runtime_memory"]["provenance"])
+    worker = next(item["evidence"] for item in evidence["artifacts"] if item["evidence"]["kind"] == "worker")
+    if value is None:
+        del worker[field]
+    else:
+        worker[field] = value
+    with pytest.raises(ValueError, match="worker roster"):
+        _runtime.nixl_worker_observations(json.dumps([worker]), None)
+    with pytest.raises(ValueError, match="worker roster"):
+        _worker_observations(evidence)
+    with pytest.raises(ValueError, match="worker roster"):
+        _runtime.GroupedPdObservation("decode", (json.dumps(evidence), None, "auto"))
+
+
+def test_pinned_ds_state_split_checks_declared_transfer_widths(tmp_path):
+    from collector.fpm_forward import runtime_observations
+
+    from aisim import _runtime
+
+    path, launches = observation_fixture(tmp_path, layout="glm_tp4")
+    resources = runtime_observations.validate_observation_phase(
+        path,
+        "tp2",
+        launches["tp2"],
+        phase="prefill",
+        attempt_id="attempt-001",
+    )["resources"]
+    groups = resources["cache_groups"]
+    omitted = [{key: value for key, value in group.items() if key != "transfer_bytes_per_block"} for group in groups]
+    for retained in ({"conv_shape", "state_bytes"}, {"conv_shape"}, {"state_bytes"}, set()):
+        for accurate, pinned in ((True, True), (False, True), (False, False)):
+            evidence = json.loads(resources["runtime_memory"]["provenance"])
+            for artifact in evidence["artifacts"]:
+                rank = artifact["evidence"]
+                if rank["kind"] != "worker":
+                    continue
+                split = rank["cache"]["nixl_transfer"]
+                if not pinned:
+                    del split["source_files"]
+                for key in ("conv_shape", "state_bytes"):
+                    if key not in retained:
+                        del split[key]
+                    elif not accurate:
+                        split[key][-1] += 1
+                artifact["sha256"] = hashlib.sha256((json.dumps(rank, sort_keys=True) + "\n").encode()).hexdigest()
+            source = (json.dumps(evidence), None, "auto")
+            _runtime.GroupedPdObservation("prefill", source, groups=json.dumps(omitted))
+            for altered in (False, True):
+                declared = [
+                    {**g, "transfer_bytes_per_block": g["transfer_bytes_per_block"] + int(altered)} for g in groups
+                ]
+                if pinned and ((retained and not accurate) or (len(retained) == 2 and altered)):
+                    with pytest.raises(ValueError, match="transfer_bytes_per_block"):
+                        _runtime.GroupedPdObservation("prefill", source, groups=json.dumps(declared))
+                else:
+                    _runtime.GroupedPdObservation("prefill", source, groups=json.dumps(declared))
+
+
+@pytest.mark.parametrize("discriminator", ["configuration", "attempt_id", "bundle_sha256"])
+@pytest.mark.parametrize("schedulers_first", [True, False])
+def test_detached_scheduler_layout_requires_an_identifiable_capture(discriminator, schedulers_first):
+    from aisim import _runtime
+
+    origin = {"configuration": "cfg", "attempt_id": "a", "bundle_sha256": "1" * 64}
+    other = {**origin, discriminator: "2" * 64}
+    partial = {key: value for key, value in origin.items() if key != discriminator}
+    worker = {"phase": "decode", "dp_rank": 0, "kind": "worker"}
+    scheduler = {**worker, "kind": "scheduler", "cache": {"kv_cache_layout": "HND"}}
+
+    def layouts(workers, schedulers, *, bound=False):
+        rows = schedulers + workers if schedulers_first else workers + schedulers[::-1]
+        records = {"artifacts": [{"evidence": row} for row in rows]} if bound else rows
+        projected = json.loads(_runtime.nixl_worker_observations(json.dumps(records)))
+        return [row.get("gpu_cache_layout") for row in projected]
+
+    workers = [{**worker, **origin}, {**worker, **other}]
+    ambiguous = {**scheduler, **partial}
+    identified = {**scheduler, **other, "cache": {"kv_cache_layout": "NHD"}}
+    assert layouts(workers, [ambiguous]) == [None, None]
+    assert layouts(workers, [ambiguous, identified]) == [None, "LBNHC"]
+    assert layouts([workers[0], {**workers[1], "cache": identified["cache"]}], [ambiguous]) == [None, "LBNHC"]
+    assert layouts(workers[:1], [ambiguous]) == ["LBHNC"]
+    assert layouts(workers[:1], [ambiguous], bound=True) == ["LBHNC"]
+    with pytest.raises(ValueError, match="kv_cache_layout"):
+        layouts(workers[1:], [ambiguous, identified])
+
+    # The third worker can belong to either capture. Only their common layout is established.
+    workers.append({**worker, **partial})
+    assert layouts(workers, [identified]) == [None, "LBNHC", None]
+    assert layouts(workers, [{**scheduler, **origin}, identified]) == ["LBHNC", "LBNHC", None]
+    assert layouts(workers, [{**scheduler, **origin}, {**scheduler, **other}]) == ["LBHNC"] * 3
+
+
+def test_detached_partial_rows_reuse_their_identified_captures():
+    from aisim import _runtime
+
+    worker = {"kind": "worker", "phase": "decode", "dp_rank": 0}
+    scheduler = {**worker, "kind": "scheduler"}
+    workers = [{**worker, "configuration": name, "attempt_id": name, "bundle_sha256": name * 64} for name in "abc"] + [
+        {**worker, "attempt_id": "b"}
+    ]
+    schedulers = [
+        {**scheduler, "configuration": "a", "cache": {"kv_cache_layout": "NHD"}},
+        {**scheduler, "bundle_sha256": "b" * 64, "cache": {"kv_cache_layout": "HND"}},
+        {**scheduler, "phase": "prefill", "configuration": "c", "cache": {"kv_cache_layout": "HND"}},
+        {**scheduler, "dp_rank": 1, "configuration": "c", "cache": {"kv_cache_layout": "NHD"}},
+    ]
+    for rows in [workers + schedulers, schedulers[::-1] + workers]:
+        projected = json.loads(_runtime.nixl_worker_observations(json.dumps(rows)))
+        assert [row.get("gpu_cache_layout") for row in projected] == ["LBNHC", "LBHNC", None, "LBHNC"]
+
+
+@pytest.mark.parametrize("version", ["0.31.0", "0.32.0", "0.33.0"])
+def test_compact_tp_workers_share_layout_when_one_omits_its_release(version):
+    from aisim import _runtime
+
+    common = {
+        "configuration": "c",
+        "attempt_id": "a",
+        "bundle_sha256": "1" * 64,
+        "kind": "worker",
+        "phase": "decode",
+        "dp_rank": 0,
+    }
+    left = {**common, "tp_rank": 0, "runtime": {"version": version}, "cache": {"kv_cache_layout": "HND"}}
+    right = {**common, "tp_rank": 1, "cache": {"kv_cache_layout": "NHD"}}
+    for records in ([left, right], [right, left]):
+        with pytest.raises(ValueError, match="kv_cache_layout"):
+            _runtime.nixl_worker_observations(json.dumps(records))
+    right["dp_rank"] = 1
+    assert len(json.loads(_runtime.nixl_worker_observations(json.dumps([left, right])))) == 2
+
+
+@pytest.mark.parametrize("version", ["0.31.0", "0.32.0", "0.33.0"])
+def test_detached_worker_version_only_applies_to_its_executor(version):
+    from aisim import _runtime
+
+    common = {
+        "kind": "worker",
+        "configuration": "tp2",
+        "attempt_id": "a",
+        "bundle_sha256": "1" * 64,
+        "phase": "decode",
+        "dp_rank": 0,
+    }
+    left = {**common, "tp_rank": 0, "cache": {"kv_cache_layout": "HND"}}
+    right = {**common, "tp_rank": 1, "cache": {"kv_cache_layout": "NHD"}}
+    witness = {**common, "tp_rank": 2, "runtime": {"version": version}}
+
+    def envelope(*workers, **fields):
+        return json.dumps({"artifacts": [{"evidence": worker} for worker in workers], **fields})
+
+    with pytest.raises(ValueError, match="kv_cache_layout"):
+        _runtime.nixl_worker_observations(envelope(left, right, witness))
+    with pytest.raises(ValueError, match="kv_cache_layout"):
+        _runtime.nixl_worker_observations(envelope(left, right, runtime={"version": version}))
+    labeled = {**left, "backend_version": version}
+    assert len(json.loads(_runtime.nixl_worker_observations(envelope(labeled, right)))) == 2
+    with pytest.raises(ValueError, match="kv_cache_layout"):
+        _runtime.nixl_worker_observations(envelope(labeled, right, source="vllm_initialized_cache"))
+    formal = {**labeled, "schema_name": "aisimulate_fpm_runtime_memory", "schema_version": 1}
+    for rank, measured in [(formal, version), (labeled, None)]:
+        workers = json.loads(_runtime.nixl_worker_observations(json.dumps([rank])))
+        assert workers[0].get("runtime_version") == measured
+        for source in [envelope(rank), json.dumps({"worker_observations": workers})]:
+            selected = ("bfloat16", version, None, 1)
+            _runtime.GroupedPdObservation("decode", (source, None, "auto"), selected, 1)
+            other = ("bfloat16", "0.32.0" if version != "0.32.0" else "0.33.0", None, 1)
+            if measured is None:
+                _runtime.GroupedPdObservation("decode", (source, None, "auto"), other, 1)
+            else:
+                with pytest.raises(ValueError, match="vllm_version"):
+                    _runtime.GroupedPdObservation("decode", (source, None, "auto"), other, 1)
+    with pytest.raises(ValueError, match="kv_cache_layout"):
+        _runtime.nixl_worker_observations(json.dumps([formal, right]))
+    with pytest.raises(ValueError, match="vllm_version"):
+        _runtime.nixl_worker_observations(json.dumps([{**formal, "runtime": {"version": "0.30.0"}}]))
+    for key, value in (
+        ("configuration", "other"),
+        ("attempt_id", "b"),
+        ("bundle_sha256", "2" * 64),
+        ("phase", "prefill"),
+        ("dp_rank", 1),
+    ):
+        unrelated = {**witness, key: value}
+        for i, rows in [(0, [unrelated, left, right]), (2, [left, right, unrelated])]:
+            projected = json.loads(_runtime.nixl_worker_observations(envelope(*rows)))
+            assert projected == json.loads(_runtime.nixl_worker_observations(json.dumps(rows)))
+            assert projected[i]["runtime_version"] == version
+            assert all("runtime_version" not in row for j, row in enumerate(projected) if j != i)
+
+
+@pytest.mark.parametrize("bundle", [None, "d" * 64])
+def test_partial_worker_keeps_a_layout_independently_recorded_for_every_possible_capture(bundle):
+    from aisim import _runtime
+
+    common = {"kind": "worker", "phase": "decode", "dp_rank": 0, "bundle_sha256": bundle}
+    a = {**common, "configuration": "A", "attempt_id": "X", "tp_rank": 0}
+    b = {**common, "configuration": "B", "tp_rank": 0}
+    worker = {**common, "attempt_id": "X", "tp_rank": 1}
+    for left, right, expected in (
+        ("HND", "HND", "LBHNC"),
+        ("HND", "NHD", None),
+        ("HND", None, None),
+        (None, "HND", None),
+    ):
+        schedulers = [
+            {**row, "kind": "scheduler", "cache": {"kv_cache_layout": layout}}
+            for row, layout in ((a, left), (b, right))
+            if layout
+        ]
+        for rows in ([a, b, worker, *schedulers], [*schedulers, a, b, worker]):
+            projected = json.loads(_runtime.nixl_worker_observations(json.dumps(rows)))
+            assert projected[2].get("gpu_cache_layout") == expected
+
+
+def test_single_role_worker_capture_retains_its_role_after_compaction(tmp_path):
+    from collector.fpm_forward.runtime_observations import validate_observations
+
+    from aisim import _runtime
+    from aisim.support.finalization import _merge_resources
+
+    _, index, launch = _campaign(tmp_path, worker_type="prefill")
+    cell = validate_observations(index, {"tp2": launch})["tp2"]["resources"]
+    compact = _merge_resources([cell], {}, source_references=True)
+    for observation in (cell, compact):
+        evidence = (observation["runtime_memory"]["provenance"], None, "auto")
+        _runtime.GroupedPdObservation("prefill", evidence)
+        with pytest.raises(ValueError, match="no bound collection phase for decode"):
+            _runtime.GroupedPdObservation("decode", evidence)
 
 
 def test_probe_public_preview_does_not_need_geometry_or_execute_bundle(tmp_path, capsys, monkeypatch):
@@ -797,6 +1161,36 @@ def _imported(
     return checkpoint, index, request, result["configurations"]["tp2"]
 
 
+def test_public_worker_model_and_its_snapshot_alias_survive_finalization(tmp_path, capsys):
+    from collector.fpm_forward.runtime_observations import validate_observations
+
+    from aisim import _runtime
+    from aisim.support.finalization import _merge_resources
+    from aisim.support.runtime import runtime_probe_manifest
+
+    name = "example/model"
+    checkpoint, index, launch = _campaign(tmp_path, model=name)
+    snapshot = f"/worker/cache/models--example--model/snapshots/{launch['identity']['model_revision']}"
+    _mutate(index, lambda row: row["resolved_config"]["model_config"].update(model=snapshot))
+    assert _import(checkpoint, index, tmp_path / "drafts", configurations=["tp2"]) == 0
+    result = json.loads(capsys.readouterr().out)["configurations"]["tp2"]
+    request = SupportRequest.from_yaml(result["request"])
+    probe = runtime_probe_manifest(request)
+    assert probe["nixl_observation"]["runtime_settings"]["model_config"]["model"] == snapshot
+    assert "launch" not in probe["nixl_observation"]
+    evidence = validate_observations(index, {"tp2": launch})["tp2"]
+    assert evidence["status"] == "complete", evidence["diagnostics"]
+    assert evidence["provenance"]["launch"]["identity"]["model"] == name
+    resources = evidence["resources"]
+    receipts = [json.dumps(probe), resources["runtime_memory"]["provenance"]]
+    for compact in (False, True):
+        combined = _merge_resources([resources], {"runtime_probe": probe}, source_references=compact)
+        receipts.append(combined["runtime_memory"]["provenance"])
+    for phase in ("prefill", "decode"):
+        for receipt in receipts:
+            _runtime.GroupedPdObservation(phase, (receipt, None, "auto"))
+
+
 @pytest.mark.parametrize(
     ("configured", "launched", "flag"),
     [(0, 0, ["--fpm-warmup-iterations", "0"]), (None, 5, None)],
@@ -833,6 +1227,53 @@ def test_request_without_warmup_iterations_keeps_its_identity(tmp_path):
     assert request_id(request) == "onboarding-5c6d7d093c812afbd24896bf52f326ae41372178b176eff2c0dd2d9d6ab8676a"
     warmed = SupportRequest.model_validate({**payload, "collection": {**payload["collection"], "warmup_iterations": 0}})
     assert request_id(warmed) != request_id(request)
+
+
+def _with_warmup_iterations(request, value):
+    payload = request.model_dump(mode="json")
+    payload["collection"]["warmup_iterations"] = value
+    return SupportRequest.model_validate(payload)
+
+
+def _probe_launch(request):
+    from collector.fpm_forward.runtime_instrumentation import read_json
+
+    from aisim.support.runtime import runtime_probe_manifest
+
+    manifest = runtime_probe_manifest(request)
+    return read_json(Path(manifest["observations_index"]))["configurations"][manifest["configuration"]]["launch"]
+
+
+def test_warmup_iterations_edit_after_the_probe_needs_a_fresh_probe(tmp_path, capsys):
+    from aisim.support.runtime import verify_runtime_profile
+
+    _, _, request, _ = _imported(tmp_path, capsys, warmup_iterations=0)
+    assert verify_runtime_profile(request) is not None
+    # Without a count the request compares as the collector default, which differs from the 0 of the launch.
+    for other in (5, None):
+        with pytest.raises(ValueError, match="runtime-affecting draft edits require a compatible fresh probe"):
+            verify_runtime_profile(_with_warmup_iterations(request, other))
+
+
+def test_request_without_a_warmup_count_verifies_against_a_launch_with_the_default(tmp_path, capsys):
+    from aisim.support.runtime import verify_runtime_profile
+
+    # The probe launch holds the collector default when the request names no count.
+    _, _, request, _ = _imported(tmp_path, capsys)
+    assert request.collection.warmup_iterations is None
+    assert _probe_launch(request)["collection"]["warmup_iterations"] == 5
+    assert verify_runtime_profile(request) is not None
+    assert verify_runtime_profile(_with_warmup_iterations(request, 5)) is not None
+
+
+def test_request_launch_leaves_a_launch_without_the_count_as_it_is(tmp_path, capsys):
+    from aisim.support.runtime import _request_launch
+
+    _, _, request, _ = _imported(tmp_path, capsys, warmup_iterations=0)
+    launch = copy.deepcopy(_probe_launch(request))
+    del launch["collection"]["warmup_iterations"]
+    assert request.collection.warmup_iterations == 0
+    assert _request_launch(request, launch) == launch
 
 
 # The dense probe fixture measures two full-attention groups of 128 bytes per 16-token block: 16 bytes per token.
@@ -873,6 +1314,201 @@ def test_linear_layout_claim_with_a_fractional_measurement_is_imported_as_groupe
     # The command exits 0. Its result names the grouped outcome, and import.json holds the same result.
     assert result["cache_layout_reason"] == reason
     assert json.loads((tmp_path / "drafts" / "import.json").read_text())["configurations"]["tp2"] == result
+
+
+def _linear_hint(kv_bytes_per_token):
+    return (
+        f"a linear layout describes this measurement exactly (kv_bytes_per_token={kv_bytes_per_token}); to get a "
+        "linear profile, add cache_layout: linear to inputs.resource_overrides of this configuration in the checkpoint "
+        "and run onboard import-observations again into a fresh --output-dir"
+    )
+
+
+_LINEAR_HINT = _linear_hint(16)
+
+# The two full-attention groups that the dense probe fixture measures, as a cache_groups claim.
+_DENSE_GROUPS = [
+    {
+        "name": f"runtime_group_{index}",
+        "kind": "attention",
+        "num_layers": 1,
+        "block_size_tokens": 16,
+        "page_size_bytes": 128,
+        "sliding_window": None,
+    }
+    for index in range(2)
+]
+
+
+def test_import_names_the_linear_layout_when_no_claim_was_typed(tmp_path, capsys):
+    checkpoint, _, request, result = _imported(tmp_path, capsys)
+    assert request.profile_deployment().resources.cache_layout == "grouped"
+    assert result["linear_layout_hint"] == _LINEAR_HINT and "cache_layout_reason" not in result
+    assert json.loads((tmp_path / "drafts" / "import.json").read_text())["configurations"]["tp2"] == result
+    # The hint is no part of the profile, the validation record or the checkpoint, so no saved file changes.
+    assert "linear_layout_hint" not in request.fpm_profile.provenance
+    assert "linear_layout_hint" not in Path(result["validation"]).read_text()
+    assert "linear_layout_hint" not in checkpoint.read_text()
+
+
+def test_linear_hint_names_the_bytes_per_token_of_the_measurement(tmp_path, capsys):
+    # Two full-attention groups of 128-byte pages per 2-token block: 128 / 2 + 128 / 2 = 128 bytes per token.
+    _, _, _, result = _imported(tmp_path, capsys, block_tokens=(2, 2))
+    assert result["linear_layout_hint"] == _linear_hint(128 // 2 + 128 // 2)
+
+
+def test_an_override_that_is_no_layout_claim_keeps_the_linear_hint(tmp_path, capsys):
+    _, _, _, result = _imported(tmp_path, capsys, resource_overrides={"max_num_tokens": 1024})
+    assert result["linear_layout_hint"] == _LINEAR_HINT
+
+
+def test_a_shared_layout_claim_gives_no_linear_hint(tmp_path, capsys):
+    # The import reads the shared inputs of the checkpoint together with those of the configuration.
+    checkpoint, index, _ = _campaign(tmp_path)
+    state = _load(checkpoint)
+    save_checkpoint(
+        checkpoint,
+        patch={"inputs": {"resource_overrides": {"cache_layout": "linear"}}},
+        expected_revision=state.revision,
+        accept=[],
+    )
+    assert _import(checkpoint, index, tmp_path / "drafts", configurations=["tp2"]) == 0
+    result = json.loads(capsys.readouterr().out)["configurations"]["tp2"]
+    assert result["cache_layout_reason"].startswith("linear: ") and "linear_layout_hint" not in result
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"resource_overrides": {"cache_layout": "linear"}},
+        {"resource_overrides": {"kv_bytes_per_token": 16}},
+        {"resource_overrides": {"cache_layout": "grouped"}},
+        {"resource_overrides": {"cache_groups": _DENSE_GROUPS}},
+        {"block_tokens": (16, 32)},  # two block sizes have no linear form
+        {"page_bytes": 100},  # 25/2 bytes per token are no whole number
+        {"layout": "mamba_hybrid"},  # state groups have no linear form
+    ],
+)
+def test_import_gives_no_linear_hint_when_it_does_not_apply(tmp_path, capsys, arguments):
+    _, _, _, result = _imported(tmp_path, capsys, **arguments)
+    assert result["status"] == "complete" and "linear_layout_hint" not in result
+
+
+def test_import_that_fails_after_its_records_pass_gives_no_linear_hint(tmp_path, capsys):
+    # The records pass and hold the measured groups, but the draft refuses an override that differs from the probe.
+    checkpoint, index, _ = _campaign(tmp_path, resource_overrides={"max_num_tokens": 999})
+    assert _import(checkpoint, index, tmp_path / "drafts", configurations=["tp2"]) == 1
+    result = json.loads(capsys.readouterr().out)["configurations"]["tp2"]
+    assert result["status"] == "incomplete"
+    refusal = "resource_overrides.max_num_tokens=999 differs from the runtime probe's measured"
+    assert refusal in str(result["diagnostics"])
+    assert json.loads(Path(result["validation"]).read_text())["resources"]["cache_groups"]
+    assert "linear_layout_hint" not in result
+
+
+def test_following_the_linear_hint_gives_a_linear_profile(tmp_path, capsys):
+    checkpoint, index, _, result = _imported(tmp_path, capsys)
+    assert result["linear_layout_hint"] == _LINEAR_HINT
+    # The hint, word by word: cache_layout: linear into inputs.resource_overrides of the configuration, with the
+    # checkpoint command, then the same import into a fresh --output-dir.
+    patch = tmp_path / "patch.json"
+    _write(patch, {"configurations": {"tp2": {"inputs": {"resource_overrides": {"cache_layout": "linear"}}}}})
+    revision = str(_load(checkpoint).revision)
+    command = ["onboard", "checkpoint", "--file", str(checkpoint), "--update", str(patch)]
+    assert cli.main([*command, "--expect-revision", revision]) == 0
+    capsys.readouterr()
+    assert _import(checkpoint, index, tmp_path / "again", configurations=["tp2"]) == 0
+    result = json.loads(capsys.readouterr().out)["configurations"]["tp2"]
+    assert "linear_layout_hint" not in result
+    resources = SupportRequest.model_validate(_load(checkpoint).configurations["tp2"].draft_request)
+    resources = resources.profile_deployment().resources
+    assert resources.cache_layout == "linear" and resources.kv_bytes_per_token == 16 and not resources.cache_groups
+
+
+def _copy_observation_configuration(index, name):
+    document = json.loads(index.read_text())
+    entry = copy.deepcopy(document["configurations"]["tp2"])
+
+    def relabel(value):
+        if isinstance(value, dict):
+            return {key: name if key == "configuration" else relabel(item) for key, item in value.items()}
+        return [relabel(item) for item in value] if isinstance(value, list) else value
+
+    for phase in entry["attempts"][0]["phases"].values():
+        for ref in [phase["launch_manifest"], *phase["artifacts"]]:
+            source = index.parent / ref["path"]
+            target = index.parent / name / ref["path"]
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if source.suffix == ".json":
+                _write(target, relabel(json.loads(source.read_text())))
+            else:
+                shutil.copyfile(source, target)
+            ref.update(
+                path=str(target.relative_to(index.parent)), sha256=hashlib.sha256(target.read_bytes()).hexdigest()
+            )
+    document["configurations"][name] = entry
+    _write(index, document)
+
+
+@pytest.mark.parametrize(
+    ("concurrency", "window", "error"),
+    [
+        (1e308, True, "finite token capacity"),
+        (10**400, True, "positive kv_cache_max_concurrency"),
+        (10**400, False, "positive kv_cache_max_concurrency"),
+    ],
+    ids=["overflowing-product", "oversized-window-concurrency", "oversized-startup-concurrency"],
+)
+def test_import_keeps_valid_configuration_after_out_of_range_concurrency(tmp_path, capsys, concurrency, window, error):
+    from .collector.test_runtime_observations import _window_attention
+
+    checkpoint, index, _ = _campaign(tmp_path, layout="mamba_hybrid")
+    _copy_observation_configuration(index, "incomplete")
+
+    def edit(record):
+        if window:
+            _window_attention(record)
+        if record["kind"] == "scheduler":
+            record["cache"]["kv_cache_max_concurrency"] = concurrency
+            if type(concurrency) is int:
+                record["cache"]["kv_cache_size_tokens"] = concurrency * record["launch"]["collection"]["max_model_len"]
+
+    _mutate(index, edit, configuration="incomplete")
+    status = _import(checkpoint, index, tmp_path / "drafts", configurations=["incomplete", "tp2"])
+    results = json.loads(capsys.readouterr().out)["configurations"]
+    assert status == 1
+    assert results["incomplete"]["status"] == "incomplete"
+    assert error in results["incomplete"]["diagnostics"][0]
+    assert results["tp2"]["status"] == "complete"
+    state = _load(checkpoint)
+    assert state.configurations["incomplete"].progress.status == "blocked"
+    assert SupportRequest.model_validate(state.configurations["tp2"].draft_request).profile_deployment()
+
+
+def test_each_configuration_of_an_import_gets_its_own_linear_hint(tmp_path, capsys):
+    # A second configuration measures the same groups and types a claim; a third has no observations.
+    checkpoint, index, _ = _campaign(tmp_path)
+    _copy_observation_configuration(index, "claimed")
+    state = _load(checkpoint)
+    claimed = copy.deepcopy(state.configurations["tp2"].model_dump(mode="json"))
+    claimed["inputs"]["resource_overrides"] = {"cache_layout": "linear"}
+    save_checkpoint(
+        checkpoint,
+        patch={"configurations": {"claimed": {key: claimed[key] for key in ("draft_request", "inputs")}}},
+        expected_revision=state.revision,
+        accept=[],
+    )
+    status = _import(checkpoint, index, tmp_path / "drafts", configurations=["tp2", "claimed", "incomplete"])
+    results = json.loads(capsys.readouterr().out)["configurations"]
+    assert status == 1
+    assert [results[name]["status"] for name in ("tp2", "claimed", "incomplete")] == [
+        "complete",
+        "complete",
+        "incomplete",
+    ]
+    assert results["tp2"]["linear_layout_hint"] == _LINEAR_HINT
+    assert results["claimed"]["cache_layout_reason"].startswith("linear: ")
+    assert "linear_layout_hint" not in results["claimed"] and "linear_layout_hint" not in results["incomplete"]
 
 
 def test_grouped_layout_claim_with_kv_bytes_per_token_is_imported_as_incomplete(tmp_path, capsys):
@@ -922,8 +1558,8 @@ def test_linear_draft_with_a_changed_value_is_refused_at_acceptance(tmp_path, ca
 
 # The groups that the GLM-5.3-Flash TP4 probe fixture imports, as the import of its live vLLM 0.33.0 record gives them:
 # four KDA groups with one prefill checkpoint block aligned to 16 tokens each, the 11 MLA and 11 indexer layers and the
-# 11 tail layers. Every page is one pool block of 13,516,800 bytes. Only the tail takes no part in prefix caching. No
-# group holds transfer bytes, which the record does not decide.
+# 11 tail layers. Every page is one pool block of 13,516,800 bytes. Only the tail takes no part in prefix caching. Each
+# group holds the transfer bytes that the import computes for this cache shape.
 _GLM_GROUPS = [
     {
         "name": f"runtime_group_{index}",
@@ -935,6 +1571,7 @@ _GLM_GROUPS = [
         **({} if index == 4 else {"blocks_per_request": 1}),
         **({"prefill_checkpoint_blocks": 1, "prefill_checkpoint_alignment": 16} if index < 4 else {}),
         "prefix_cacheable": index != 5,
+        "transfer_bytes_per_block": 21_978_496 if index == 4 else 92_288 if index == 5 else 9_768_960,
     }
     for index, layers in enumerate((9, 9, 8, 8, 22, 11))
 ]
@@ -943,7 +1580,8 @@ _GLM_GROUPS = [
 def test_glm_state_groups_import_into_a_grouped_draft(tmp_path, capsys):
     from aisim.support.runtime import runtime_probe_manifest, verify_runtime_profile
 
-    _, _, request, _ = _imported(tmp_path, capsys, tp=4, layout="glm_tp4")
+    _, _, request, result = _imported(tmp_path, capsys, tp=4, layout="glm_tp4")
+    assert "transfer_bytes_reason" not in result
     resources = request.profile_deployment().resources
     assert resources.cache_layout == "grouped"
     groups = resources.cache_groups
@@ -1014,6 +1652,11 @@ _PROBE_FIELDS = (
         ({"prefix_cacheable": [True, True, True, True, True, False]}, True),
         ({"prefix_cacheable": [True] * 6}, False),
         ({"prefix_cacheable": [None, None, None, None, None, False]}, False),
+        # The stated transfer bytes match the values that the import computes for this cache shape.
+        ({"transfer_bytes_per_block": [9_768_960] * 4 + [21_978_496, 92_288]}, True),
+        # The page is not the transfer size of a group.
+        ({"transfer_bytes_per_block": [13_516_800] * 6}, False),
+        ({"transfer_bytes_per_block": [None, None, None, None, 21_978_496, None]}, False),
     ],
 )
 def test_cache_group_claim_compares_probe_fields_only_when_stated(tmp_path, capsys, stated, accepted):
@@ -1048,15 +1691,26 @@ _TRANSFER_CLAIM = (
     [([0], False), (range(6), False), ([0], True)],
     ids=["one_group", "every_group", "and_a_wrong_page"],
 )
-def test_cache_group_claim_with_transfer_bytes_is_refused(tmp_path, capsys, groups, wrong_geometry):
-    # The import of a vLLM 0.33.0 record writes no transfer bytes, so a stated value has no measurement to match.
+def test_cache_group_claim_with_transfer_bytes_is_refused_for_evidence_without_them(
+    tmp_path, capsys, groups, wrong_geometry
+):
+    # A decode role that the probe ran without prefix caching. The import gives no transfer bytes for it, so a stated
+    # value has no value to match. Without prefix caching a KDA block holds the whole context.
     claim = [{key: value for key, value in group.items() if key not in _PROBE_FIELDS} for group in _GLM_GROUPS]
+    for group in claim[:4]:
+        group["block_size_tokens"] = 1_048_576
     for index in groups:
         claim[index]["transfer_bytes_per_block"] = claim[index]["page_size_bytes"]
     if wrong_geometry:
         claim[1]["page_size_bytes"] += 1
     checkpoint, index, _ = _campaign(
-        tmp_path, tp=4, layout="glm_tp4", checkpoint=(1, 16), resource_overrides={"cache_groups": claim}
+        tmp_path,
+        tp=4,
+        layout="glm_tp4",
+        checkpoint=(1, 16),
+        worker_type="decode",
+        decode_prefix_caching=False,
+        resource_overrides={"cache_groups": claim},
     )
     status = _import(checkpoint, index, tmp_path / "drafts", configurations=["tp2"])
     result = json.loads(capsys.readouterr().out)["configurations"]["tp2"]
@@ -1068,6 +1722,20 @@ def test_cache_group_claim_with_transfer_bytes_is_refused(tmp_path, capsys, grou
         assert _TRANSFER_CLAIM not in diagnostics
     else:
         assert _TRANSFER_CLAIM in diagnostics
+
+
+@pytest.mark.parametrize(
+    ("layout", "tp", "reason"),
+    [
+        ("mamba_hybrid", 2, "the cache is not one storage of whole block rows with one block stride"),
+        ("attention", 2, "the record holds no hybrid cache evidence of vLLM 0.33.0"),
+    ],
+)
+def test_import_result_gives_the_reason_for_a_draft_without_transfer_bytes(tmp_path, capsys, layout, tp, reason):
+    _, _, request, result = _imported(tmp_path, capsys, tp=tp, layout=layout)
+    assert all(group.transfer_bytes_per_block is None for group in request.profile_deployment().resources.cache_groups)
+    assert result["transfer_bytes_reason"] == reason
+    assert json.loads(Path(result["validation"]).read_text())["transfer_bytes_reason"] == reason
 
 
 def test_cache_group_claim_with_transfer_bytes_against_evidence_without_groups_keeps_main_text():
@@ -1097,9 +1765,10 @@ def test_plan_names_the_cache_geometry_of_an_observed_profile(tmp_path, capsys, 
 
 
 def test_plan_admits_the_imported_glm_draft_at_its_observed_capacity(tmp_path, capsys):
-    # The live GLM probe record leaves 13,696 usable pool blocks of 13,516,800 bytes. A request at its 1,048,576-token
-    # context needs 482 attention blocks of 2,176 tokens and one block in each of the five state groups, the 4-token
-    # tail group too: 487 blocks.
+    # The live GLM probe record leaves 13,696 usable pool blocks of 13,516,800 bytes. vLLM's startup check reserves,
+    # for one request at its 1,048,576-token context, 482 attention blocks of 2,176 tokens, one block of the 4-token
+    # tail ring, and 2 + c = 3 blocks (running, previous, checkpoint) in each of the four KDA groups of align mode,
+    # whose spec has one prefill checkpoint block (v0.33.0 kv_cache_interface.py:1135-1141): 482 + 1 + 12 = 495.
     _, _, _, files = _imported(tmp_path, capsys, tp=4, layout="glm_tp4")
     root = tmp_path / "collection"
     assert cli.main(["onboard", "plan", "--config", files["request"], "--output-dir", str(root)]) == 0
@@ -1108,7 +1777,7 @@ def test_plan_admits_the_imported_glm_draft_at_its_observed_capacity(tmp_path, c
     assert plan["prerequisites"][0]["detail"] == (
         "Observed cache capacity and grouped geometry are bound to this deployment and runtime envelope."
     )
-    assert plan["resources"]["request_peak_cache_bytes"] == 487 * 13_516_800
+    assert plan["resources"]["request_peak_cache_bytes"] == 495 * 13_516_800
     assert plan["resources"]["total_kv_size_bytes"] == 13_696 * 13_516_800
 
 
@@ -1314,6 +1983,203 @@ def test_grouped_capacity_override_keeps_its_whole_block_plan_check(tmp_path, ca
     )
 
 
+@pytest.mark.parametrize("blocks", [490, 495], ids=["between_refused", "startup_count_admitted"])
+def test_plan_admits_a_glm_capacity_only_from_the_startup_count(tmp_path, capsys, blocks):
+    # One request at the 1,048,576-token context holds 482 attention blocks, one tail block and one block in each of
+    # the four KDA groups between block boundaries: 487 blocks. vLLM's startup check reserves 2 + c = 3 blocks in each
+    # KDA group of align mode (v0.33.0 kv_cache_interface.py:1135-1141): 495 blocks. A pool of 490 blocks lies between
+    # the two counts, and the plan refuses it.
+    checkpoint, _, request, _ = _imported(tmp_path, capsys, tp=4, layout="glm_tp4")
+    changed = _capacity_override(checkpoint, request, blocks * 13_516_800)
+    command = _plan_override(tmp_path, changed)
+    if blocks == 490:
+        with pytest.raises(SystemExit) as error:
+            cli.main(command)
+        assert error.value.code == 2
+        assert (
+            "observed FPM resources leave insufficient rank-local bytes for grouped cache peak allocation"
+            in capsys.readouterr().err
+        )
+    else:
+        assert cli.main(command) == 0
+        plan = json.loads((tmp_path / "collection" / "support-plan.json").read_text())
+        assert plan["resources"]["request_peak_cache_bytes"] == 495 * 13_516_800
+        assert plan["resources"]["total_kv_size_bytes"] == 495 * 13_516_800
+
+
+def test_saved_490_block_plan_verifies_with_the_historical_startup_bound(tmp_path, capsys):
+    from aisim.support import plan
+
+    checkpoint, _, request, _ = _imported(tmp_path, capsys, tp=4, layout="glm_tp4")
+    earlier = _capacity_override(checkpoint, request, 490 * 13_516_800)
+    root = tmp_path / "collection"
+    manifest, files = plan._plan_documents(earlier, root, planner=plan._PlannerVersion.BEFORE_STATE_STARTUP_BOUND)
+    assert manifest["resources"]["request_peak_cache_bytes"] == 487 * 13_516_800
+    for name, data in files.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    plan.check_plan(earlier, root)
+    assert all((root / name).read_bytes() == data for name, data in files.items())
+
+
+def test_archived_warm_grouped_plan_and_pilot_integrity(tmp_path, monkeypatch):
+    import yaml
+
+    from aisim.support.plan import check_plan
+
+    # b7bd9b9849589a302c4945b20847b3ea4b186d2a emitted this request, plan and six files.
+    # Rebind its absolute output directory and the checksums of files containing that path.
+    fixture = Path(__file__).parents[1] / "fixtures/legacy_onboarding/grouped-warm-state"
+    collection = tmp_path / "collection"
+    shutil.copytree(fixture, tmp_path, dirs_exist_ok=True)
+    monkeypatch.chdir(tmp_path)
+    old = "/archived-aisim/collection"
+
+    def relocate(value):
+        if isinstance(value, dict):
+            return {key: relocate(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [relocate(item) for item in value]
+        if isinstance(value, str) and (value == old or value.startswith(old + "/")):
+            return str(collection) + value[len(old) :]
+        return value
+
+    manifest = collection / "support-plan.json"
+    plan = relocate(json.loads(manifest.read_bytes()))
+    assert plan["resources"]["request_peak_cache_bytes"] == 1_792
+    for relative, digest in plan["generated_files_sha256"].items():
+        path = collection / relative
+        data = path.read_bytes()
+        assert hashlib.sha256(data).hexdigest() == digest
+        if old.encode() in data:
+            if path.suffix == ".json":
+                data = (json.dumps(relocate(json.loads(data)), indent=2, sort_keys=True) + "\n").encode()
+            else:
+                data = yaml.safe_dump(relocate(yaml.safe_load(data)), sort_keys=False).encode()
+        path.write_bytes(data)
+        plan["generated_files_sha256"][relative] = hashlib.sha256(data).hexdigest()
+    manifest.write_text(json.dumps(plan, indent=2, sort_keys=True) + "\n")
+    request = SupportRequest.from_yaml(collection / "request.yaml")
+    check_plan(request, collection)
+    pilot = collection / "predict/pilot.yaml"
+    pilot.write_bytes(pilot.read_bytes() + b"# edited\n")
+    with pytest.raises(ValueError, match="modified"):
+        check_plan(request, collection)
+
+
+def test_glm_plan_saved_with_the_earlier_peak_bound_still_verifies(tmp_path, capsys):
+    from aisim.support.plan import check_plan
+
+    # The planner before the bound counted vLLM's startup blocks stored, for a request at the 1,048,576-token context,
+    # 482 attention blocks of 2,176 tokens and the blocks_per_request of each state group: 1 block of the 4-token tail
+    # ring (not one per 4 tokens of the context) and 1 block of each of the four KDA groups: 487 blocks.
+    _, _, _, files = _imported(tmp_path, capsys, tp=4, layout="glm_tp4")
+    root = tmp_path / "collection"
+    assert cli.main(["onboard", "plan", "--config", files["request"], "--output-dir", str(root)]) == 0
+    path = root / "support-plan.json"
+    saved = json.loads(path.read_text())
+    saved["resources"]["request_peak_cache_bytes"] = 487 * 13_516_800
+    path.write_text(json.dumps(saved, indent=2, sort_keys=True) + "\n")
+    check_plan(SupportRequest.from_yaml(root / "request.yaml"), root)
+
+
+def test_checkpoint_rejects_duplicate_probe_configuration_with_the_valid_value_last(tmp_path, capsys):
+    from aisim.support.runtime import verify_runtime_profile
+
+    checkpoint, _, request, _ = _imported(tmp_path, capsys)
+    draft = request.model_dump(mode="json", exclude_none=True)
+    memory = draft["fpm_profile"]["deployments"][0]["resources"]["runtime_memory"]
+    assert json.loads(memory["provenance"])["configuration"] == "tp2"
+    memory["provenance"] = '{"configuration":"different",' + memory["provenance"].lstrip()[1:]
+    with pytest.raises(ValueError, match="duplicate config JSON key: configuration"):
+        verify_runtime_profile(SupportRequest.model_validate(draft))
+    before = checkpoint.read_bytes()
+    with pytest.raises(ValueError, match="duplicate config JSON key: configuration"):
+        save_checkpoint(
+            checkpoint,
+            patch={"configurations": {"tp2": {"draft_request": draft}}},
+            expected_revision=_load(checkpoint).revision,
+            accept=["tp2"],
+        )
+    assert checkpoint.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        '{"schema_version":"aisimulate-onboarding-runtime-probe/v2","schema_version":"other"}',
+        '{"nested":[{"version":"0.32.0","version":"0.33.0"}]}',
+    ],
+)
+def test_structured_provenance_rejects_duplicates_before_dispatch(bad):
+    from aisim import _runtime
+    from aisim.support.runtime import _parse_runtime_provenance
+
+    with pytest.raises(ValueError, match="duplicate"):
+        _parse_runtime_provenance(bad)
+    with pytest.raises(ValueError, match="duplicate"):
+        _runtime.GroupedPdObservation("prefill", (bad, None, "auto"))
+    with pytest.raises(ValueError, match="duplicate"):
+        _runtime.nixl_worker_observations("[" + bad + "]")
+    for text in (
+        "[true]",
+        "[1] trailing",
+        "[1,] operator",
+        "[01, null]",
+        "[-01, null]",
+        '{"schema_version":"aisimulate-onboarding-runtime-probe/v2","extra":1e400}',
+        "[true, interrupted] notes",
+        "[NaN, null]",
+        "[Infinity, null]",
+        "[-Infinity, null]",
+        '["name"] trailing',
+        '[{"runtime":',
+        '{"schema_version":',
+    ):
+        with pytest.raises(ValueError):
+            _parse_runtime_provenance(text)
+        with pytest.raises(ValueError):
+            _runtime.GroupedPdObservation("prefill", (text, None, "auto"))
+
+
+def test_structured_receipt_accepts_representable_json_float():
+    from aisim.support.runtime import _parse_runtime_provenance
+
+    assert _parse_runtime_provenance('{"extra":1e300}') == {"extra": 1e300}
+
+
+def test_checkpoint_preserves_and_replaces_a_bracketed_operator_note(tmp_path, capsys):
+    checkpoint, _, _, _ = _imported(tmp_path, capsys)
+    saved = json.loads(checkpoint.read_bytes())
+    draft = saved["configurations"]["tp2"]["draft_request"]
+    memory = draft["fpm_profile"]["deployments"][0]["resources"]["runtime_memory"]
+    memory["provenance"] = "[archived] operator note"
+    _write(checkpoint, saved)
+    draft["workload"]["request_count"] += 1
+    for note in (
+        "[archived] operator note",
+        "[v0.33.0] operator note",
+        "[2026-12-01] operator note",
+        "[on-call: GPU 0] manual capture",
+        "[on-call, GPU 0] manual capture",
+        "[operator (rack #2), retired] checked",
+        "[v0.33.0+cuda] manual capture",
+        "[#421] operator note",
+        "new note",
+    ):
+        memory["provenance"] = note
+        state, _ = save_checkpoint(
+            checkpoint,
+            patch={"configurations": {"tp2": {"draft_request": draft}}},
+            expected_revision=_load(checkpoint).revision,
+            accept=[],
+        )
+        persisted = SupportRequest.model_validate(state.configurations["tp2"].draft_request)
+        assert persisted.profile_deployment().resources.runtime_memory.provenance == note
+        assert persisted.workload.request_count == draft["workload"]["request_count"]
+
+
 def test_profile_edit_preserves_measured_values_and_requires_fresh_probe_for_settings(tmp_path, capsys):
     from aisim.support.runtime import runtime_probe_manifest, verify_runtime_profile
 
@@ -1381,7 +2247,10 @@ def test_plan_carries_explicit_formal_observer_flags_and_execution_requires_acce
 
     def resolve(command):
         commands.append(command[3:])
-        return collector_cli._parser().parse_args(command[3:]), (SimpleNamespace(cells=()), {})
+        return collector_cli._parser().parse_args(command[3:]), (
+            SimpleNamespace(cells=(), options=SimpleNamespace(benchmark_points_dropped_json=None)),
+            {},
+        )
 
     monkeypatch.setattr(fpm, "_resolve_execution", resolve)
     monkeypatch.setattr(collection_readiness, "assess_readiness", lambda *a, **k: {"ready_for_full_collection": True})
@@ -1410,7 +2279,11 @@ def test_plan_carries_explicit_formal_observer_flags_and_execution_requires_acce
 
 
 def _formal_bindings(index, cells=None):
-    """Synthetic formal contexts bound to distinct native cell attempts."""
+    """Synthetic formal contexts bound to distinct native cell attempts.
+
+    The launch manifest and the observation records take the formal attempt. The staged files of the launch, the model
+    configuration among them, keep their bytes, as the launch records their SHA-256.
+    """
     document = json.loads(index.read_text())
     entry = document["configurations"]["tp2"]
     entry["active_attempt_id"] = "formal-parent"
@@ -1422,7 +2295,10 @@ def _formal_bindings(index, cells=None):
         attempt_id = f"native-{phase}"
         result.update(cell_id=cell_id, collector_attempt_id=attempt_id, status="passed")
         entries[cell_id] = {"status": "passed", "attempt_id": attempt_id}
-        for ref in [result["launch_manifest"], *result["artifacts"]]:
+        for ref in [
+            result["launch_manifest"],
+            *(ref for ref in result["artifacts"] if ref["kind"] != "runtime-artifact"),
+        ]:
             path = index.parent / ref["path"]
             value = json.loads(path.read_text())
             value.update(attempt_id="formal-parent", cell_id=cell_id, collector_attempt_id=attempt_id)
@@ -1444,7 +2320,12 @@ def _completed_runtime_collection(
     layout="attention",
     decode_prefix_caching=True,
     warmup_iterations=None,
+    glm_point_list=False,
+    capacity_multiplier=10,
+    write_cell=None,
 ):
+    """A formal collection of the imported probe, ready for finalization. write_cell(plan, cell, directory, attempt_id)
+    writes the rank artifact of a cell in place of the default native artifact."""
     from collector.fpm_forward.cli import _parser
     from collector.fpm_forward.config import FPMCollectionOptions
     from collector.fpm_forward.database import aggregate_cell, write_formal_database
@@ -1459,7 +2340,7 @@ def _completed_runtime_collection(
     checkpoint, _, request, files = _imported(
         tmp_path,
         capsys,
-        capacity_multiplier=10,
+        capacity_multiplier=capacity_multiplier,
         tp=tp,
         worker_type=worker_type,
         model=model,
@@ -1478,6 +2359,20 @@ def _completed_runtime_collection(
     manifest = runtime_probe_manifest(request)
     snapshot = Path(manifest["observations_index"])
     launch = json.loads(snapshot.read_text())["configurations"]["tp2"]["launch"]
+    options = FPMCollectionOptions.from_args(args)
+    if glm_point_list:
+        # The list that the planner generates for a GLM-5.3-Flash plan, for the accepted deployment of the request.
+        from dataclasses import replace
+
+        from collector.fpm_forward.glm53flash_points import GLM_POINTS_ORIGIN, glm_plan_manifest
+
+        points_json, points_sha256, _ = glm_plan_manifest(options, [request.profile_deployment()])
+        options = replace(
+            options,
+            benchmark_points_json=points_json,
+            benchmark_points_sha256=points_sha256,
+            benchmark_points_origin=GLM_POINTS_ORIGIN,
+        )
     plan = build_collection_plan(
         backend="vllm",
         model_path=request.identity.model,
@@ -1485,7 +2380,7 @@ def _completed_runtime_collection(
         model_config_path=launch["model_config"]["path"],
         system=request.identity.gpu,
         selected_ops={"attention_context", "attention_generation"},
-        options=FPMCollectionOptions.from_args(args),
+        options=options,
         fpm_profile=request.fpm_profile,
         generator_overrides=_load_generator_overrides(args),
         runtime_instrumentation=args.fpm_runtime_instrumentation,
@@ -1519,7 +2414,10 @@ def _completed_runtime_collection(
             },
         }
         _write(raw / "collector-provenance.json", provenance)
-        _write(raw / "benchmark.json", _native(cell.workload_kind))
+        if write_cell is None:
+            _write(raw / "benchmark.json", _native(cell.workload_kind))
+        else:
+            write_cell(plan, cell, directory, provenance["attempt_id"])
         rows.extend(aggregate_cell(plan, cell, directory, expected_attempt_id=provenance["attempt_id"]))
     parquet, metadata, skipped = write_formal_database(plan, rows, systems_root=root / "systems/data")
     assert not skipped
@@ -1588,16 +2486,20 @@ def test_finalized_linear_runtime_profile_keeps_the_measured_block_size(tmp_path
     check_plan(resolved, target)
 
 
-def test_finalized_grouped_vllm_0330_profile_with_prefix_caching_evidence_plans_and_recommends_cold(tmp_path, capsys):
+def test_finalized_grouped_vllm_0330_profile_with_prefix_caching_evidence_plans_and_recommends_with_prefix_caching(
+    tmp_path, capsys
+):
     import yaml
 
+    from aisim.compiler import prediction_to_replay_spec
+    from aisim.config import CorePredictionConfig
     from aisim.support.plan import prefix_caching_note
     from aisim.sweeper import SweepResult
     from aisim.sweeper.result import CandidateStatus
 
     # The vLLM 0.33.0 records of the hybrid probe ran with prefix caching in align mode, and the import marks
-    # every cache group. Finalization keeps that evidence. Replay models grouped prefix caching for vLLM 0.31.0 and
-    # 0.32.0 only, so the plan of the resolved profile keeps the cold replay and `onboard finalize` prints why.
+    # every cache group. Finalization keeps that evidence. Replay models grouped prefix caching for vLLM 0.33.0, so
+    # the plan and the plan of the resolved profile turn prefix caching on, and `onboard finalize` prints no note.
     _, _, files, root = _completed_runtime_collection(tmp_path, capsys, layout="mamba_hybrid")
     target = tmp_path / "finalized"
     command = ["onboard", "finalize", "--config", files["request"], "--output-dir", str(root)]
@@ -1608,12 +2510,18 @@ def test_finalized_grouped_vllm_0330_profile_with_prefix_caching_evidence_plans_
     resources = deployment.resources
     assert deployment.backend_version == "0.33.0"
     assert (resources.cache_layout, resources.runtime_memory.enable_prefix_caching) == ("grouped", True)
+    assert resources.runtime_memory.runtime_framework_version == "0.33.0"
     assert all(group.prefix_cacheable is not None for group in resources.cache_groups)
-    for name in ("predict/pilot.yaml", "recommend/pilot.yaml"):
-        worker = yaml.safe_load((target / name).read_text())["engine"]["workers"]["aggregated"]
-        assert worker["kv_cache"]["prefix_caching"] is False
-    assert prefix_caching_note(finalized).startswith("Grouped prefix caching is not modeled for vLLM 0.33.0")
-    assert stderr.strip() == prefix_caching_note(finalized)
+    assert prefix_caching_note(finalized) is None
+    assert stderr.strip() == ""
+    for plan in (root, target):
+        for name in ("predict/pilot.yaml", "recommend/pilot.yaml"):
+            worker = yaml.safe_load((plan / name).read_text())["engine"]["workers"]["aggregated"]
+            assert worker["kv_cache"]["prefix_caching"] is True
+    # The rank of the planned prediction hashes at the probe's hash block and follows the rules of vLLM 0.33.0.
+    pilot = yaml.safe_load((target / "predict/pilot.yaml").read_text())
+    args = prediction_to_replay_spec(CorePredictionConfig.model_validate(pilot)).backend_deployment.agg_engine_args
+    assert (args["enable_prefix_caching"], args["prefix_match_unit"], args["vllm_version"]) == (True, 64, "0.33.0")
     # The synthetic timings measure 16-token prefills and decodes that read 8 or 32 tokens, so the pilot runs its
     # planned engine with a request that they cover.
     pilot = yaml.safe_load((target / "recommend/pilot.yaml").read_text())
@@ -1623,10 +2531,49 @@ def test_finalized_grouped_vllm_0330_profile_with_prefix_caching_evidence_plans_
     output = tmp_path / "recommendation"
     assert cli.main(["recommend", "--config", str(path), "--output-dir", str(output), "--format", "json"]) == 0
     capsys.readouterr()
-    # The cold candidate rank carries no hash block and no vLLM version, and the Rust gate admits it.
+    # The candidate rank carries the probe's hash block and the vLLM version, and the Rust gate admits it.
     result = SweepResult.from_json((output / "recommendation.json").read_text())
     assert result.candidates
     assert all(candidate.status is CandidateStatus.FEASIBLE for candidate in result.candidates)
+
+
+def test_a_session_planned_cold_before_vllm_0330_rules_still_finalizes(tmp_path, capsys):
+    import yaml
+
+    from aisim.support import plan as support_plan
+
+    def prefix_caching(plan, name):
+        worker = yaml.safe_load((plan / name).read_text())["engine"]["workers"]["aggregated"]
+        return worker["kv_cache"]["prefix_caching"]
+
+    _, request, files, root = _completed_runtime_collection(tmp_path, capsys, layout="mamba_hybrid")
+    # The earlier planner used another cache peak and wrote cold pilots. Its collection inputs were identical.
+    earlier = support_plan._PlannerVersion.BEFORE_GROUPED_PREFIX_CACHING
+    _, cold = support_plan._plan_documents(request, root, planner=earlier)
+    _, warm = support_plan._plan_documents(request, root)
+    assert cold.keys() == warm.keys()
+    changed = sorted(path for path in cold if cold[path] != warm[path])
+    assert [str(path) for path in changed] == [
+        "predict/pilot.yaml",
+        "recommend/pilot.yaml",
+        "support-plan.json",
+    ]
+    for path in changed:
+        (root / path).write_bytes(cold[path])
+    saved = (root / "support-plan.json").read_bytes()
+    assert "prefix_caching_reason" not in json.loads(saved)["fpm"]
+    assert not prefix_caching(root, "predict/pilot.yaml")
+    target = tmp_path / "finalized"
+    command = ["onboard", "finalize", "--config", files["request"], "--output-dir", str(root)]
+    assert cli.main([*command, "--resolved-output-dir", str(target)]) == 0
+    assert capsys.readouterr().err.strip() == ""
+    # `finalize` verifies the saved cold plan and keeps its bytes. The plan of the resolved profile is a new plan,
+    # which turns prefix caching on.
+    assert (root / "support-plan.json").read_bytes() == saved
+    assert not prefix_caching(root, "predict/pilot.yaml")
+    for name in ("predict/pilot.yaml", "recommend/pilot.yaml"):
+        assert prefix_caching(target, name) is True
+    support_plan.check_plan(SupportRequest.from_yaml(target / "request.yaml"), target)
 
 
 @pytest.mark.parametrize("label", ["0.31.0", "0.32.0", "custom-vllm"])
@@ -1652,9 +2599,13 @@ def test_grouped_profile_under_another_label_plans_and_finalizes_cold(tmp_path, 
     _, request, files, root = _completed_runtime_collection(tmp_path, capsys, layout="mamba_hybrid")
     assert (request.identity.framework_version, request.identity.runtime_framework_version) == (label, "0.33.0")
     assert request.profile_deployment().backend_version == label
-    # The evidence is that of vLLM 0.33.0, which replay does not model, so the plan and the plan of the resolved
-    # profile stay cold under a label with grouped rules too, and the note names the observed version.
-    assert prefix_caching_note(request).startswith("Grouped prefix caching is not modeled for vLLM 0.33.0,")
+    # The evidence is that of vLLM 0.33.0, which has grouped rules, but replay would take the rules of the label. So
+    # the plan and the plan of the resolved profile stay cold, and the note names both versions.
+    assert prefix_caching_note(request) == (
+        f"The evidence of this profile comes from vLLM 0.33.0, but its label is {label}, and replay takes the grouped "
+        "prefix-caching rules from the label, so the plan of this profile runs without prefix caching, although its "
+        "runtime memory records prefix caching on."
+    )
     target = tmp_path / "finalized"
     command = ["onboard", "finalize", "--config", files["request"], "--output-dir", str(root)]
     assert cli.main([*command, "--resolved-output-dir", str(target)]) == 0
@@ -1694,7 +2645,8 @@ def test_a_reused_profile_under_another_label_plans_cold(tmp_path, capsys, monke
     finalized = SupportRequest.from_yaml(target / "request.yaml")
     assert finalized.profile_deployment().resources.runtime_memory.runtime_framework_version == "0.33.0"
     # The documented reuse of an observed profile builds a new request around the profile file. That request holds no
-    # observed version, but the profile holds the version of its evidence, so the plan stays cold.
+    # observed version, but the profile holds the version of its evidence, which differs from the label, so the plan
+    # stays cold.
     profile = tmp_path / "profile.json"
     profile.write_text(json.dumps(finalized.fpm_profile.model_dump(mode="json")))
     identity = finalized.identity
@@ -1715,7 +2667,11 @@ def test_a_reused_profile_under_another_label_plans_cold(tmp_path, capsys, monke
     assert cli.main(["onboard", "plan", "--config", str(reused), "--output-dir", str(plan)]) == 0
     stderr = capsys.readouterr().err
     assert stderr.strip() == prefix_caching_note(request)
-    assert prefix_caching_note(request).startswith("Grouped prefix caching is not modeled for vLLM 0.33.0,")
+    assert prefix_caching_note(request) == (
+        f"The evidence of this profile comes from vLLM 0.33.0, but its label is {label}, and replay takes the grouped "
+        "prefix-caching rules from the label, so the plan of this profile runs without prefix caching, although its "
+        "runtime memory records prefix caching on."
+    )
     for name in ("predict/pilot.yaml", "recommend/pilot.yaml"):
         worker = yaml.safe_load((plan / name).read_text())["engine"]["workers"]["aggregated"]
         assert worker["kv_cache"]["prefix_caching"] is False
@@ -1985,6 +2941,339 @@ def test_formal_collection_and_finalization_keep_the_request_warmup_iterations(t
     assert SupportRequest.from_yaml(target / "request.yaml").collection.warmup_iterations == 0
 
 
+@pytest.mark.parametrize("matches", [True, False], ids=["generated", "differs"])
+def test_finalization_generates_the_glm_point_list_for_the_accepted_deployment(tmp_path, capsys, monkeypatch, matches):
+    from collector.fpm_forward import glm53flash_points
+
+    from aisim.support.finalization import finalize
+
+    # The accepted deployment of the probe holds runtime memory with a hash block and Mamba groups of that block. The
+    # helper freezes the list that glm_plan_manifest gives for it into the options of the collection, with the origin of
+    # a generated list.
+    _, request, _, root = _completed_runtime_collection(tmp_path, capsys, layout="mamba_hybrid", glm_point_list=True)
+    generate, calls = glm53flash_points.glm_plan_manifest, []
+
+    def record(options, deployments):
+        calls.append((options, deployments))
+        canonical, digest, dropped = generate(options, deployments)
+        return canonical, digest if matches else "0" * 64, dropped
+
+    # The saved plan cannot carry another list for the "differs" case, because the plan hash covers its list. The
+    # generator gives another digest instead.
+    monkeypatch.setattr(glm53flash_points, "glm_plan_manifest", record)
+    target = tmp_path / "finalized"
+    if matches:
+        finalize(request, root, target)
+        resolved = SupportRequest.from_yaml(target / "request.yaml")
+        assert resolved.profile_deployment().resources.memory_source == "runtime"
+    else:
+        with pytest.raises(ValueError) as error:
+            finalize(request, root, target)
+        assert str(error.value) == (
+            "saved GLM-5.3-Flash point list differs from the list generated for the reviewed settings"
+        )
+        assert not target.exists()
+    # Finalization generates the list from the reviewed settings and the accepted deployment, with no replaced
+    # resources, and does not read it from the plan.
+    assert [(options.benchmark_points_json, deployments) for options, deployments in calls] == [
+        (None, [request.profile_deployment()])
+    ]
+
+
+def _glm_producer_collection(tmp_path, capsys, *, receipts=True):
+    """A formal GLM-5.3-Flash collection of the imported TP 4 probe whose cells hold producer artifacts.
+
+    Each cell holds a rank artifact in the shape that the producer writes, for the frozen point list of the plan, the
+    receipt of that list and, with receipts, the producer receipt.
+    """
+    from collector.fpm_forward import runner
+    from collector.fpm_forward.native_artifact import write_producer_receipt
+
+    from aisim_core.sdk.fpm_identity import EXECUTION_COLUMNS
+
+    from .collector.test_fpm_glm53flash_native_collection import (
+        _glm_producer_shape,
+        glm_native_payload,
+        write_glm_rank,
+    )
+
+    shape = _glm_producer_shape(tmp_path / "shape")
+
+    def write_cell(plan, cell, directory, attempt_id):
+        specs = []
+        for point in json.loads(plan.options.benchmark_points_json)[cell.workload_kind]:
+            if cell.workload_kind == "decode":
+                specs.append({**point, "total_prefill_tokens": 0, "sample_reasons": ["explicit", "kvwarm_real_kv"]})
+            else:
+                seeded = ["prefill_real_seed"] if point["total_kv_read_tokens"] else []
+                specs.append({**point, "sample_reasons": ["explicit", *seeded]})
+        payload = glm_native_payload(cell.workload_kind, points=specs)
+        payload["execution_identity"] = dict(zip(EXECUTION_COLUMNS, cell.execution_identity, strict=True))
+        shape(cell.workload_kind, payload)
+        payload["timing"]["benchmark_elapsed_seconds"] = payload["timing"]["measured_iteration_seconds"] + 1.0
+        pod = directory / "raw/pod-0"
+        write_glm_rank(pod, payload)
+        # The receipt of the frozen point file, as the launch writes it beside the Collector provenance.
+        points_receipt = {
+            "plan_sha256": plan.sha256,
+            "cell_id": cell.cell_id,
+            "attempt_id": attempt_id,
+            "sha256": runner._cell_points(plan, cell, smoke=False)[1],
+            "phase": "after",
+        }
+        (pod / runner.POINTS_RECEIPT_FILENAME).write_text(json.dumps(points_receipt))
+        if receipts:
+            write_producer_receipt(cell, directory, plan_sha256=plan.sha256, attempt_id=attempt_id)
+
+    return _completed_runtime_collection(
+        tmp_path,
+        capsys,
+        tp=4,
+        model=str(tmp_path / "model-checkpoint"),
+        layout="glm_tp4",
+        warmup_iterations=0,
+        capacity_multiplier=1,
+        write_cell=write_cell,
+    )
+
+
+def test_glm_producer_campaign_finalizes_and_validates(tmp_path, capsys):
+    from aisim.support import validation_workflow
+    from aisim.support.finalization import finalization_manifest, finalize
+    from aisim.support.plan import check_plan
+    from aisim.support.runtime import verify_runtime_profile
+    from aisim_core.sdk.fpm_identity import LEGACY_EXECUTION_IDENTITY
+
+    _, request, _, root = _glm_producer_collection(tmp_path, capsys)
+    plan = json.loads(next((root / "fpm-artifacts").glob("*/collection-plan.json")).read_text())
+    assert sorted(cell["workload_kind"] for cell in plan["cells"]) == ["decode", "prefill"]
+    # The cells carry the execution identity of the model, not the legacy one.
+    assert all(tuple(cell["execution_identity"].values()) != LEGACY_EXECUTION_IDENTITY for cell in plan["cells"])
+    sidecar = json.loads(next((root / "systems/data").rglob("fpm_forward_perf.metadata.json")).read_text())
+    assert (sidecar["schema_version"], sidecar["measurement_policy"]) == (7, "vllm_native_fpm_prefix_seed_median_v1")
+    assert (sidecar["warmup_repeats"], sidecar["measurement_repeats"]) == (5, 10)
+    assert len(list(root.rglob("producer-receipt.json"))) == 2
+    cells, _, _, formal = validation_workflow._collection_source(request, root)
+    assert len(cells.cells) == len(formal) == 2
+    target = tmp_path / "finalized"
+    finalize(request, root, target)
+    resolved = SupportRequest.from_yaml(target / "request.yaml")
+    assert finalization_manifest(resolved)["runtime_compatibility"]["status"] == "compatible"
+    verify_runtime_profile(resolved)
+    check_plan(resolved, target)
+
+
+def test_glm_campaign_with_wrong_median_repeats_cannot_be_finalized(tmp_path, capsys):
+    from aisim.support import validation_workflow
+    from aisim.support.finalization import finalize
+
+    _, request, _, root = _glm_producer_collection(tmp_path, capsys)
+    metadata = next((root / "systems/data").rglob("fpm_forward_perf.metadata.json"))
+    sidecar = json.loads(metadata.read_text())
+    sidecar["measurement_repeats"] = 9
+    _write(metadata, sidecar)
+
+    target = tmp_path / "finalized"
+    with pytest.raises(ValueError, match="median sidecar measurement_repeats must be the integer 10"):
+        finalize(request, root, target)
+    assert not target.exists()
+    with pytest.raises(ValueError, match="median sidecar measurement_repeats must be the integer 10"):
+        validation_workflow._collection_source(request, root)
+
+
+@pytest.mark.parametrize("historical", [False, True], ids=["frozen-producer", "before-frozen-digests"])
+def test_glm_publication_policy_uses_frozen_cells_and_checkpoint_rows(tmp_path, capsys, monkeypatch, historical):
+    from functools import partial
+
+    from collector.fpm_forward import database
+    from collector.fpm_forward.planner import GlmProducerDigests
+    from collector.fpm_forward.repeatability import load_repeatability_source
+
+    from aisim.support import validation_workflow
+    from aisim.support.finalization import finalize
+
+    # Publish the pair under the former single-sample label. Only the historical plan omitted producer digests.
+    with monkeypatch.context() as old_writer:
+        if historical:
+            read_digests = GlmProducerDigests.from_runtime
+            old_writer.setattr(
+                GlmProducerDigests,
+                "from_runtime",
+                staticmethod(lambda directory=None: read_digests(directory) if directory else None),
+            )
+        old_writer.setattr(database, "aggregate_cell", partial(database.aggregate_cell, median_policy=False))
+        _, request, _, root = _glm_producer_collection(tmp_path, capsys, receipts=False)
+    plan = load_repeatability_source(next((root / "fpm-artifacts").iterdir()))
+    path = next((root / "fpm-checkpoint").rglob("fpm_forward.json"))
+    checkpoint = json.loads(path.read_bytes())
+    publication = checkpoint["database"]
+    parquet, metadata = Path(publication["parquet"]), Path(publication["metadata"])
+    sealed = parquet.read_bytes(), metadata.read_bytes()
+    assert json.loads(sealed[1])["measurement_policy"] == database.SINGLE_SAMPLE_MEASUREMENT_POLICY
+    if historical:
+        # The collecting runner sealed the canonical rows independently of the database sidecar.
+        pair = database.validate_formal_database_commit(parquet, metadata, plan)
+        publication["cell_rows"] = pair["cell_rows"]
+        _write(path, checkpoint)
+        validation_workflow._collection_source(request, root)
+        finalize(request, root, tmp_path / "historical")
+        del publication["cell_rows"]
+        _write(path, checkpoint)
+        error = "rows differ"
+    else:
+        error = "measurement_policy differs from the GLM producer cell"
+        with pytest.raises(ValueError, match=error):
+            database.validate_formal_database_commit(parquet, metadata, plan)
+    with pytest.raises(ValueError, match=error):
+        finalize(request, root, tmp_path / "refused")
+    with pytest.raises(ValueError, match=error):
+        validation_workflow._collection_source(request, root)
+    assert not (tmp_path / "refused").exists()
+    assert (parquet.read_bytes(), metadata.read_bytes()) == sealed
+
+
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+def test_glm_publication_reads_the_hash_block_of_the_accepted_deployment(tmp_path, capsys, phase):
+    from aisim.support import validation_workflow
+    from aisim.support.finalization import finalize
+
+    _, request, _, root = _glm_producer_collection(tmp_path, capsys)
+    assert request.profile_deployment().resources.runtime_memory.hash_block_size_tokens == 2176
+    artifacts = {
+        path: json.loads(path.read_bytes()) for path in root.glob("fpm-artifacts/*/cells/*/raw/*/benchmark.json")
+    }
+    ((artifact, payload),) = ((path, data) for path, data in artifacts.items() if data["config"]["mode"] == phase)
+    payload["serving_config"].update(block_size=1088, hash_block_size=1088)
+    _write(artifact, payload)
+    with pytest.raises(
+        ValueError, match="hash_block_size differs from the accepted deployment: expected 2176, found 1088"
+    ):
+        finalize(request, root, tmp_path / "refused")
+    with pytest.raises(
+        ValueError, match="hash_block_size differs from the accepted deployment: expected 2176, found 1088"
+    ):
+        validation_workflow._collection_source(request, root)
+
+
+@pytest.mark.parametrize("receipts", [True, False], ids=["receipts", "no-receipts"])
+def test_glm_producer_campaign_finalizes_after_a_change_of_a_producer_file_only_with_receipts(
+    tmp_path, capsys, monkeypatch, receipts
+):
+    from collector.fpm_forward import native_artifact
+
+    from aisim.support.finalization import finalize
+
+    _, request, _, root = _glm_producer_collection(tmp_path, capsys, receipts=receipts)
+    changed = tmp_path / "changed-producer"
+    shutil.copytree(native_artifact._GLM_RUNTIME, changed)
+    with (changed / "glm53flash_prefix_scheduler.py").open("a") as handle:
+        handle.write("# one more line\n")
+    monkeypatch.setattr(native_artifact, "_GLM_RUNTIME", changed)
+    native_artifact._glm_producer_record.cache_clear()
+    try:
+        if receipts:
+            finalize(request, root, tmp_path / "finalized")
+        else:
+            with pytest.raises(ValueError, match="lacks valid producer.overlay_sha256"):
+                finalize(request, root, tmp_path / "finalized")
+    finally:
+        monkeypatch.undo()
+        native_artifact._glm_producer_record.cache_clear()
+
+
+def test_finalized_request_with_another_warmup_count_needs_a_fresh_probe(tmp_path, capsys):
+    from aisim.support.finalization import finalize
+    from aisim.support.runtime import verify_runtime_profile
+
+    _, request, _, root = _completed_runtime_collection(tmp_path, capsys, warmup_iterations=0)
+    target = tmp_path / "finalized"
+    finalize(request, root, target)
+    finalized = SupportRequest.from_yaml(target / "request.yaml")
+    assert verify_runtime_profile(finalized) is None
+    for other in (5, None):
+        with pytest.raises(
+            ValueError, match="finalized runtime settings changed; a compatible fresh probe is required"
+        ):
+            verify_runtime_profile(_with_warmup_iterations(finalized, other))
+
+
+_DROPPED_POINTS = (
+    '{"decode":{"cache_capacity":0,"candidates":97,"token_budget":16},'
+    '"prefill":{"cache_capacity":0,"candidates":496,"mamba_align_split":0}}'
+)
+
+
+def test_onboarding_shows_the_dropped_points_of_a_generated_list(tmp_path, capsys, monkeypatch):
+    from types import SimpleNamespace
+
+    from aisim.support import fpm
+
+    line = "Point list: candidates and dropped points by phase and rule: "
+    generated = SimpleNamespace(options=SimpleNamespace(benchmark_points_dropped_json=_DROPPED_POINTS))
+    fpm._report_dropped_points(generated)
+    captured = capsys.readouterr()
+    assert captured.err == line + _DROPPED_POINTS + "\n"
+    assert captured.out == ""
+    fpm._report_dropped_points(SimpleNamespace(options=SimpleNamespace(benchmark_points_dropped_json=None)))
+    assert capsys.readouterr() == ("", "")
+
+    checkpoint, _, _, files = _imported(tmp_path, capsys, capacity_multiplier=10)
+    root = tmp_path / "collection"
+    assert cli.main(["onboard", "plan", "--config", files["request"], "--output-dir", str(root)]) == 0
+    state = _load(checkpoint)
+    save_checkpoint(checkpoint, patch={}, expected_revision=state.revision, accept=["tp2"])
+    capsys.readouterr()
+    commands = json.loads((root / "commands.json").read_text())
+    preview = commands["fpm_run_local"][1:]
+    preview.remove("--execute")
+    resolved = []
+
+    def resolve(command):
+        resolved.append(command)
+        return None, (generated, {})
+
+    monkeypatch.setattr(fpm, "_resolve_execution", resolve)
+    assert cli.main(preview) == 0
+    captured = capsys.readouterr()
+    assert line + _DROPPED_POINTS in captured.err.splitlines()
+    assert len(resolved) == 1
+    assert captured.out == shlex.join(resolved[0]) + "\n"
+
+
+def test_glm_preview_shows_the_dropped_points_of_the_planned_list(tmp_path, capsys, monkeypatch):
+    from aisim.support import fpm
+
+    # The model is the local checkpoint folder of the fixture, so the planner reads no remote repository.
+    checkpoint, _, _, files = _imported(
+        tmp_path, capsys, tp=4, layout="glm_tp4", model=str(tmp_path / "model-checkpoint"), warmup_iterations=0
+    )
+    root = tmp_path / "collection"
+    assert cli.main(["onboard", "plan", "--config", files["request"], "--output-dir", str(root)]) == 0
+    state = _load(checkpoint)
+    save_checkpoint(checkpoint, patch={}, expected_revision=state.revision, accept=["tp2"])
+    capsys.readouterr()
+    preview = json.loads((root / "commands.json").read_text())["fpm_run_local"][1:]
+    preview.remove("--execute")
+    real_resolve = fpm._resolve_execution
+    plans = []
+
+    def resolve(command):
+        args, resolved = real_resolve(command)
+        plans.append(resolved[0])
+        return args, resolved
+
+    monkeypatch.setattr(fpm, "_resolve_execution", resolve)
+    assert cli.main(preview) == 0
+    captured = capsys.readouterr()
+    prefix = "Point list: candidates and dropped points by phase and rule: "
+    lines = [line for line in captured.err.splitlines() if line.startswith(prefix)]
+    assert len(lines) == 1
+    assert len(plans) == 1
+    dropped = plans[0].to_dict()["point_generation"]["dropped_points"]
+    assert set(dropped) == {"prefill", "decode"}
+    assert json.loads(lines[0].removeprefix(prefix)) == dropped
+
+
 @pytest.mark.parametrize("worker_type", ["prefill", "decode", "aggregated"])
 def test_serving_role_round_trip_import_collection_and_finalization(tmp_path, capsys, worker_type):
     import pyarrow.parquet as pq
@@ -2030,6 +3319,7 @@ def _run_decode_with_prefix_caching(index):
     """
     document = json.loads(index.read_text())
     phase = document["configurations"]["tp2"]["attempts"][0]["phases"]["decode"]
+    first_workers: dict = {}
     for reference in phase["artifacts"]:
         if reference.get("kind") != "observation":
             continue
@@ -2044,6 +3334,7 @@ def _run_decode_with_prefix_caching(index):
         )
         record["cache"] = prefill["cache"]
         record["resolved_config"]["cache_config"] = prefill["resolved_config"]["cache_config"]
+        _derive_observer_copies(record, first_workers)
         _write(path, record)
         reference["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
     _write(index, document)
@@ -2162,6 +3453,163 @@ def test_formal_phase_binding_compares_prefix_caching_per_phase(tmp_path, capsys
         verify_collection_runtime_bindings(request, bindings())
 
 
+def _write_transfer_bytes_for_every_cache_shape(monkeypatch):
+    """Keep only the phase condition of the transfer writer, so that the import writes values for mamba_hybrid records.
+
+    The formal campaigns of these tests hold mamba_hybrid records, which are outside the measured cache shape.
+    """
+    from collector.fpm_forward import runtime_observations
+
+    def refusal(cache, runtime_version):
+        if cache["prefix_caching"]["enable_prefix_caching"]:
+            return None
+        return runtime_observations._TRANSFER_PHASE_REFUSAL
+
+    monkeypatch.setattr(runtime_observations, "_transfer_shape_refusal", refusal)
+
+
+def test_formal_phase_binding_leaves_the_transfer_bytes_to_the_phases_with_prefix_caching(
+    tmp_path, capsys, monkeypatch
+):
+    from aisim.support.runtime import verify_collection_runtime_bindings
+
+    # The accepted probe takes its transfer bytes from the prefill phase. The decode phase runs without prefix
+    # caching, so its own import holds none, and the binding still matches the accepted probe.
+    _write_transfer_bytes_for_every_cache_shape(monkeypatch)
+    request, _, bindings = _formal_phase_bindings(tmp_path, capsys)
+    accepted = [group.transfer_bytes_per_block for group in request.profile_deployment().resources.cache_groups]
+    assert None not in accepted
+    result = verify_collection_runtime_bindings(request, bindings())
+    assert result["status"] == "complete"
+    phases = {
+        phase: [group.get("transfer_bytes_per_block") for group in item["resources"]["cache_groups"]]
+        for phase, item in result["phases"].items()
+    }
+    assert phases == {"prefill": accepted, "decode": [None, None, None]}
+    assert [group["transfer_bytes_per_block"] for group in result["resources"]["cache_groups"]] == accepted
+
+
+def test_formal_observations_of_the_whole_role_compare_the_transfer_bytes(tmp_path, capsys):
+    from aisim.support.runtime import runtime_probe_manifest, verify_collection_runtime
+
+    # The formal observations copy the accepted probe evidence. One Mamba group then lies 4,096 bytes further in
+    # every worker record: the cache groups stay the same, and only the transfer bytes of the import differ.
+    checkpoint, _, request, _ = _imported(tmp_path, capsys, tp=4, layout="glm_tp4")
+    state = _load(checkpoint)
+    save_checkpoint(checkpoint, patch={}, expected_revision=state.revision, accept=["tp2"])
+    formal = tmp_path / "formal"
+    shutil.copytree(Path(runtime_probe_manifest(request)["observations_index"]).parent, formal)
+    assert verify_collection_runtime(request, formal / "observations.json")["compatibility"]["status"] == "compatible"
+    _mutate(formal / "observations.json", _shift_group(3))
+    with pytest.raises(ValueError, match="formal runtime cache layout or settings differ from the accepted probe"):
+        verify_collection_runtime(request, formal / "observations.json")
+
+
+def test_formal_observations_of_a_session_saved_without_the_transfer_bytes_compare_as_saved(
+    tmp_path, capsys, monkeypatch
+):
+    from aisim.support.runtime import runtime_probe_manifest, verify_collection_runtime
+
+    # The session was imported and accepted before the import wrote transfer bytes, so its saved profile holds none.
+    # The comparison of the whole role compares the saved fields only, as it did then: formal observations that move
+    # one Mamba group by 4,096 bytes, with the same cache groups, stay compatible.
+    _save_without_transfer_bytes(monkeypatch)
+    checkpoint, _, request, _ = _imported(tmp_path, capsys, tp=4, layout="glm_tp4")
+    monkeypatch.undo()
+    assert "transfer_bytes_per_block" not in _saved_group_keys(request)
+    state = _load(checkpoint)
+    save_checkpoint(checkpoint, patch={}, expected_revision=state.revision, accept=["tp2"])
+    formal = tmp_path / "formal"
+    shutil.copytree(Path(runtime_probe_manifest(request)["observations_index"]).parent, formal)
+    _mutate(formal / "observations.json", _shift_group(3))
+    result = verify_collection_runtime(request, formal / "observations.json")
+    assert result["compatibility"]["status"] == "compatible"
+
+
+def _bump_transfer_bytes(monkeypatch):
+    """Add the value of the record key test_transfer_bump to every transfer value that the import computes.
+
+    No synthetic formal collection holds the measured cache shape, so a test marks the records whose own transfer
+    bytes differ.
+    """
+    from collector.fpm_forward import runtime_observations
+
+    table, values = runtime_observations._nixl_region_table, runtime_observations._region_table_bytes
+    monkeypatch.setattr(
+        runtime_observations,
+        "_nixl_region_table",
+        lambda cache: {**table(cache), "test_transfer_bump": cache.get("test_transfer_bump", 0)},
+    )
+    monkeypatch.setattr(
+        runtime_observations,
+        "_region_table_bytes",
+        lambda region_table: [value + region_table["test_transfer_bump"] for value in values(region_table)],
+    )
+
+
+def test_formal_phase_binding_compares_the_transfer_bytes_of_a_phase_with_prefix_caching(tmp_path, capsys, monkeypatch):
+    from aisim.support.runtime import verify_collection_runtime_bindings
+
+    # Both phases run with prefix caching, so the import of each bound phase holds transfer bytes. The formal decode
+    # records then give other values, which the comparison of the bound phase reports.
+    _write_transfer_bytes_for_every_cache_shape(monkeypatch)
+    _bump_transfer_bytes(monkeypatch)
+    request, index, bindings = _formal_phase_bindings(tmp_path, capsys, decode_prefix_caching=True)
+    assert None not in [group.transfer_bytes_per_block for group in request.profile_deployment().resources.cache_groups]
+    assert verify_collection_runtime_bindings(request, bindings())["status"] == "complete"
+
+    def bump(record):
+        if record["kind"] == "worker" and record["phase"] == "decode":
+            record["cache"]["test_transfer_bump"] = 4096
+
+    _mutate(index, bump)
+    with pytest.raises(ValueError, match="decode: runtime cache layout or settings differ from the accepted probe"):
+        verify_collection_runtime_bindings(request, bindings())
+
+
+def test_formal_phase_binding_compares_a_phase_with_prefix_caching_that_holds_no_transfer_bytes(
+    tmp_path, capsys, monkeypatch
+):
+    from aisim.support.runtime import verify_collection_runtime_bindings
+
+    # Both phases run with prefix caching. In the formal decode phase TP rank 1 gives other values than TP rank 0, so
+    # the import of that phase holds no value. It ran with prefix caching, so its comparison keeps the field.
+    _write_transfer_bytes_for_every_cache_shape(monkeypatch)
+    _bump_transfer_bytes(monkeypatch)
+    request, index, bindings = _formal_phase_bindings(tmp_path, capsys, decode_prefix_caching=True)
+    assert verify_collection_runtime_bindings(request, bindings())["status"] == "complete"
+
+    def bump(record):
+        if record["kind"] == "worker" and record["phase"] == "decode" and record["tp_rank"] == 1:
+            record["cache"]["test_transfer_bump"] = 4096
+
+    _mutate(index, bump)
+    with pytest.raises(ValueError, match="decode: runtime cache layout or settings differ from the accepted probe"):
+        verify_collection_runtime_bindings(request, bindings())
+
+
+def test_formal_phase_binding_of_a_session_saved_without_the_transfer_bytes_compares_as_saved(
+    tmp_path, capsys, monkeypatch
+):
+    from aisim.support.runtime import verify_collection_runtime_bindings
+
+    # The session was imported before the import wrote transfer bytes. Both phases run with prefix caching, and the
+    # formal decode phase gives other values. The saved resources hold no value, so the comparison leaves it out.
+    _save_without_transfer_bytes(monkeypatch)
+    request, index, bindings = _formal_phase_bindings(tmp_path, capsys, decode_prefix_caching=True)
+    monkeypatch.undo()
+    assert "transfer_bytes_per_block" not in _saved_group_keys(request)
+    _write_transfer_bytes_for_every_cache_shape(monkeypatch)
+    _bump_transfer_bytes(monkeypatch)
+
+    def bump(record):
+        if record["kind"] == "worker" and record["phase"] == "decode":
+            record["cache"]["test_transfer_bump"] = 4096
+
+    _mutate(index, bump)
+    assert verify_collection_runtime_bindings(request, bindings())["status"] == "complete"
+
+
 def test_reversed_phase_bindings_merge_into_the_record_of_the_first_collection_phase(tmp_path, capsys):
     from aisim.support.runtime import verify_collection_runtime_bindings
 
@@ -2189,6 +3637,7 @@ def _record_decode_state_block_size(index, tokens):
     """
     document = json.loads(index.read_text())
     phase = document["configurations"]["tp2"]["attempts"][0]["phases"]["decode"]
+    first_workers: dict = {}
     for reference in phase["artifacts"]:
         path = index.parent / reference["path"]
         record = json.loads(path.read_text())
@@ -2214,6 +3663,7 @@ def _record_decode_state_block_size(index, tokens):
             blocks = [group["block_size_tokens"] for group in groups]
             cache["block_size"] = evidence["block_size"] = math.lcm(*blocks)
             cache["hash_block_size"] = evidence["hash_block_size"] = math.gcd(*blocks)
+        _derive_observer_copies(record, first_workers)
         _write(path, record)
         reference["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
     _write(index, document)
@@ -2463,6 +3913,226 @@ def test_capacity_revision_requires_acceptance_and_exact_formal_observations(tmp
         finalize(original, root, tmp_path / "superseded", memory_config=memory_config)
 
 
+def test_legacy_cell_without_selected_hash_block_still_binds_measured_glm_size(tmp_path, capsys):
+    from aisim import _runtime
+    from aisim.support.finalization import _merge_resources
+    from aisim.support.runtime import verify_runtime_profile
+
+    _, _, request, _ = _imported(tmp_path, capsys, tp=4, layout="glm_tp4")
+    observed = verify_runtime_profile(request)["resources"]
+    selected = dict(observed["runtime_memory"])
+    assert selected["hash_block_size_tokens"] > 0
+    archive = {}
+    _merge_resources([observed], archive, source_references=True, observation_format="source_references")
+    (cell,) = archive["cell_observations"]
+    assert cell["runtime_memory"].pop("hash_block_size_tokens") == selected["hash_block_size_tokens"]
+    evidence = (json.dumps(archive), None, "auto")
+    selected.pop("provenance")
+    _runtime.GroupedPdObservation("prefill", evidence, memory=json.dumps(selected))
+    selected["hash_block_size_tokens"] *= 2
+    with pytest.raises(ValueError, match="hash_block_size_tokens"):
+        _runtime.GroupedPdObservation("prefill", evidence, memory=json.dumps(selected))
+
+
+def test_runtime_import_and_compact_finalization_bind_initialized_transfer_evidence(tmp_path, capsys):
+    from aisim.support.finalization import _merge_resources
+    from aisim.support.runtime import runtime_probe_manifest, verify_runtime_profile
+
+    _, _, request, _ = _imported(tmp_path, capsys, tp=4, layout="glm_tp4")
+    direct = verify_runtime_profile(request)
+    manifest = runtime_probe_manifest(request)
+    expected = direct["provenance"]["runtime_settings"]
+    settings = manifest["nixl_observation"]["runtime_settings"]
+    assert settings["model_config"]["model"] == expected["model_config"]["model"]
+    assert settings["cache_config"]["cache_dtype"] == expected["cache_config"]["cache_dtype"]
+    from aisim import _runtime
+
+    (Path(manifest["observations_index"]).parent / "review-notes.txt").write_text("outside the captured inventory")
+    manifest["source_artifacts"].reverse()
+    memory = request.profile_deployment().resources.runtime_memory
+    memory.provenance = json.dumps(manifest)
+    assert verify_runtime_profile(request)["status"] == "complete"
+    assert _runtime.observed_model_dtype(memory.provenance)
+    for schema in (None, "aisimulate-onboarding-runtime-probe/v1"):
+        edited = {**manifest, "schema_version": schema}
+        if schema is None:
+            del edited["schema_version"]
+        memory.provenance = json.dumps(edited)
+        with pytest.raises(ValueError, match="bound NIXL observation"):
+            verify_runtime_profile(request)
+        with pytest.raises(ValueError, match="worker roster"):
+            _runtime.observed_model_dtype(memory.provenance)
+    for field in ("kind", "path", "sha256"):
+        edited = json.loads(json.dumps(manifest))
+        workers = [ref for ref in edited["source_artifacts"] if ref.get("kind") == "worker"]
+        a, b = workers[:2]
+        if field == "kind":
+            a[field] = "scheduler"
+        else:
+            a[field], b[field] = b[field], a[field]
+        memory.provenance = json.dumps(edited)
+        with pytest.raises(ValueError, match="worker roster"):
+            _runtime.observed_model_dtype(memory.provenance)
+        with pytest.raises(ValueError, match="immutable source artifacts|source artifact changed"):
+            verify_runtime_profile(request)
+    for keep in (
+        [ref for ref in manifest["source_artifacts"] if ref.get("kind") != "launch"],
+        [ref for ref in manifest["source_artifacts"] if ref.get("kind") == "observations_index"],
+        [*manifest["source_artifacts"], manifest["source_artifacts"][0]],
+    ):
+        memory.provenance = json.dumps({**manifest, "source_artifacts": keep})
+        with pytest.raises(ValueError, match="worker roster"):
+            _runtime.observed_model_dtype(memory.provenance)
+    manifest["nixl_observation"]["runtime_settings"]["model_config"]["model"] += "/edited"
+    request.profile_deployment().resources.runtime_memory.provenance = json.dumps(manifest)
+    with pytest.raises(ValueError, match="saved NIXL settings differ"):
+        verify_runtime_profile(request)
+
+    del manifest["nixl_observation"]
+    request.profile_deployment().resources.runtime_memory.provenance = json.dumps(manifest)
+    with pytest.raises(ValueError, match="missing its NIXL observation"):
+        verify_runtime_profile(request)
+    manifest["schema_version"] = "aisimulate-onboarding-runtime-probe/v1"
+    request.profile_deployment().resources.runtime_memory.provenance = json.dumps(manifest)
+    assert verify_runtime_profile(request)["status"] == "complete"
+    request.profile_deployment().resources.runtime_memory.provenance = json.dumps(
+        {**manifest, "nixl_observation": None}
+    )
+    with pytest.raises(ValueError, match="invalid legacy NIXL observation"):
+        verify_runtime_profile(request)
+
+    observation = direct["resources"]
+    evidence = json.loads(observation["runtime_memory"]["provenance"])
+    workers = [item["evidence"] for item in evidence["artifacts"] if item["evidence"]["kind"] == "worker"]
+    for rank in workers:
+        rank["attention_backend"] = "FLASHINFER"
+    workers[-1]["attention_backend"] = ["FLASH_ATTN", "FLASHINFER"]
+    observation["runtime_memory"]["provenance"] = json.dumps(evidence)
+    bad = json.loads(observation["runtime_memory"]["provenance"])
+    bad["rank_capacities"][0]["available_cache_bytes"] *= 2
+    with pytest.raises(ValueError, match="kv_cache_bytes"):
+        _merge_resources(
+            [{**observation, "runtime_memory": {**observation["runtime_memory"], "provenance": json.dumps(bad)}}],
+            {},
+            source_references=True,
+        )
+    # Each phase's raw KVCacheConfig describes its own initialized pool and block sizes.
+    for item in evidence["artifacts"]:
+        record = item["evidence"]
+        cache = record["cache"]
+        record["raw_cache_config"] = {
+            "num_blocks": cache["num_blocks"],
+            "groups": [{"block_size": group["block_size_tokens"]} for group in cache["groups"]],
+        }
+    observation["runtime_memory"]["provenance"] = json.dumps(evidence)
+    # Finalization must check what the scheduler measured before replacing its record with a reference.
+    sparse = copy.deepcopy(evidence)
+    for row in sparse["rank_capacities"]:
+        row.pop("kv_cache_bytes")
+        row.pop("initial_free_blocks")
+    capacity = observation["runtime_memory"]["kv_cache_bytes"]
+    cell = {**observation, "runtime_memory": {**observation["runtime_memory"], "provenance": json.dumps(sparse)}}
+    assert _merge_resources([cell], {}, source_references=True)["runtime_memory"]["kv_cache_bytes"] == capacity
+    cell["runtime_memory"]["kv_cache_bytes"] += sparse["rank_capacities"][0]["page_size_bytes"]
+    with pytest.raises(ValueError, match="kv_cache_bytes"):
+        _merge_resources([cell], {}, source_references=True)
+    sparse["artifacts"] = [item for item in sparse["artifacts"] if item["evidence"]["kind"] != "scheduler"]
+    cell["runtime_memory"].update(kv_cache_bytes=capacity, provenance=json.dumps(sparse))
+    with pytest.raises(ValueError, match="worker roster"):
+        _merge_resources([cell], {}, source_references=True)
+    for version in ("source_references", "source_references_v2"):
+        saved = {}
+        _merge_resources([observation], saved, source_references=True, observation_format=version)
+        assert saved["observation_provenance"] == version
+        for field in ("cache_groups", "block_size_tokens"):
+            damaged = json.loads(json.dumps(saved))
+            if field == "cache_groups":
+                del damaged["cell_observations"][0][field]
+            else:
+                del damaged["cell_observations"][0]["cache_groups"][0][field]
+            with pytest.raises(ValueError, match="worker roster"):
+                _runtime.observed_model_dtype(json.dumps(damaged))
+        if version == "source_references_v2":
+            damaged = json.loads(json.dumps(saved))
+            damaged["cell_observations"][0]["cache_groups"][0]["block_size_tokens"] *= 2
+            with pytest.raises(ValueError, match="worker roster"):
+                _runtime.observed_model_dtype(json.dumps(damaged))
+        memory = saved["cell_observations"][0]["runtime_memory"]
+        compact = json.loads(memory["provenance"])
+        if version == "source_references":
+            assert all(set(artifact) == {"path", "sha256"} for artifact in compact["artifacts"])
+            assert "worker_observations" not in compact
+            assert "worker_observation_digests" not in saved
+            assert _runtime.observed_model_dtype(json.dumps(saved))
+            for incomplete in ([None], [{"path": "missing-sha256"}]):
+                memory["provenance"] = json.dumps({**compact, "artifacts": incomplete})
+                with pytest.raises(ValueError, match="worker roster"):
+                    _runtime.observed_model_dtype(json.dumps(saved))
+            for index in ({"path": "observations.json"}, {"path": "", "sha256": "0" * 64}):
+                memory["provenance"] = json.dumps({**compact, "observations_index": index})
+                with pytest.raises(ValueError, match="worker roster"):
+                    _runtime.observed_model_dtype(json.dumps(saved))
+            for key in ("rank_capacities", "source", "runtime_settings"):
+                memory["provenance"] = json.dumps({k: v for k, v in compact.items() if k != key})
+                with pytest.raises(ValueError, match="worker roster"):
+                    _runtime.observed_model_dtype(json.dumps(saved))
+            memory["provenance"] = "{"
+            with pytest.raises(ValueError, match="invalid structured runtime memory provenance"):
+                _runtime.observed_model_dtype(json.dumps(saved))
+            continue
+        assert all(set(artifact) == {"kind", "path", "sha256"} for artifact in compact["artifacts"])
+        assert [(r["phase"], r["tp_rank"], r["dp_rank"]) for r in compact["worker_observations"]] == [
+            (r["phase"], r["tp_rank"], r["dp_rank"]) for r in workers
+        ]
+        assert compact["worker_observations"][-1]["backends"] == ["flash_attn", "flashinfer"]
+        assert saved["worker_observation_digests"] == [
+            _runtime.nixl_observation_digest(
+                json.dumps(compact),
+                compact["observations_index"]["sha256"],
+                "{}",
+                False,
+                json.dumps(saved["cell_observations"][0]),
+            )
+        ]
+        downgraded = {**saved, "observation_provenance": "source_references"}
+        del downgraded["worker_observation_digests"]
+        with pytest.raises(ValueError, match="worker roster"):
+            _runtime.observed_model_dtype(json.dumps(downgraded))
+        for section in ("instrumentation", "launch"):
+            edited = json.loads(json.dumps(compact))
+            if section == "instrumentation":
+                files = edited[section]["files"]
+                a, b = list(files)[:2]
+                files[a], files[b] = files[b], files[a]
+            else:
+                edited[section]["model_config"]["sha256"] = "0" * 64
+            memory["provenance"] = json.dumps(edited)
+            with pytest.raises(ValueError, match="worker roster"):
+                _runtime.observed_model_dtype(json.dumps(saved))
+        injected = json.loads(json.dumps(compact))
+        injected["artifacts"][0]["evidence"] = {"kind": "worker", "phase": "prefill"}
+        memory["provenance"] = json.dumps(injected)
+        with pytest.raises(ValueError, match="worker roster"):
+            _runtime.observed_model_dtype(json.dumps(saved))
+        for key in ("artifacts", "runtime_artifacts", "launch_artifacts"):
+            edited = json.loads(json.dumps(compact))
+            if edited[key]:
+                edited[key][0]["sha256"] = "0" * 64
+            else:
+                edited[key].append({"path": "runtime.json", "sha256": "0" * 64})
+            memory["provenance"] = json.dumps(edited)
+            with pytest.raises(ValueError, match="worker roster"):
+                _runtime.observed_model_dtype(json.dumps(saved))
+        compact["artifacts"].reverse()
+        compact["worker_observations"].reverse()
+        memory["provenance"] = json.dumps(compact)
+        assert _runtime.observed_model_dtype(json.dumps(saved))
+        compact["worker_observations"][0]["backends"] = []
+        memory["provenance"] = json.dumps(compact)
+        with pytest.raises(ValueError, match="worker roster"):
+            _runtime.observed_model_dtype(json.dumps(saved))
+
+
 def test_large_runtime_provenance_reaches_supervised_recommendation_and_keeps_sources(tmp_path, capsys):
     from aisim.support.finalization import _merge_resources, _verify_collection, finalization_manifest
     from aisim.support.runtime import verify_runtime_profile
@@ -2494,13 +4164,64 @@ def test_large_runtime_provenance_reaches_supervised_recommendation_and_keeps_so
     assert resolved.profile_deployment().tp == 8
     manifest = finalization_manifest(resolved)
     assert manifest == json.loads((target / "finalization.json").read_text())
-    assert manifest["observation_provenance"] == "source_references"
+    assert manifest["observation_provenance"] == "source_references_v2"
+    assert len(manifest["worker_observation_digests"]) == len(manifest["cell_observations"])
     observation = json.loads(manifest["cell_observations"][0]["runtime_memory"]["provenance"])
     assert len(observation["rank_capacities"]) == 16
     assert len(observation["artifacts"]) == 18
-    assert all(set(reference) == {"path", "sha256"} for reference in observation["artifacts"])
+    assert all(set(reference) == {"kind", "path", "sha256"} for reference in observation["artifacts"])
     for reference in manifest["source_artifacts"]:
         assert hashlib.sha256(Path(reference["path"]).read_bytes()).hexdigest() == reference["sha256"]
+    from aisim import _runtime
+
+    damaged = resolved.model_copy(deep=True)
+    memory = damaged.profile_deployment().resources.runtime_memory
+    for keys in ({"runtime_probe"}, {"runtime_compatibility"}, {"runtime_probe", "runtime_compatibility"}):
+        memory.provenance = json.dumps({k: v for k, v in manifest.items() if k not in keys})
+        with pytest.raises(ValueError, match="requires its source runtime probe"):
+            verify_runtime_profile(damaged)
+        with pytest.raises(ValueError, match="worker roster"):
+            _runtime.observed_model_dtype(memory.provenance)
+    probe = {"schema_version": "aisimulate-onboarding-runtime-probe/v1"}
+    probe["observations_index"] = manifest["runtime_probe"]["observations_index"]
+    memory.provenance = json.dumps({**manifest, "runtime_probe": probe})
+    with pytest.raises(ValueError, match="invalid onboarding runtime probe"):
+        verify_runtime_profile(damaged)
+    with pytest.raises(ValueError, match="worker roster"):
+        _runtime.observed_model_dtype(memory.provenance)
+    memory.provenance = json.dumps({**manifest, "schema_version": "aisimulate-onboarding-finalization/v999"})
+    with pytest.raises(ValueError, match="finalization schema"):
+        verify_runtime_profile(damaged)
+    with pytest.raises(ValueError, match="finalization schema"):
+        _runtime.observed_model_dtype(memory.provenance)
+    memory.provenance = json.dumps({"source": "operator", "source_request_id": "job", "runtime_compatibility": None})
+    assert verify_runtime_profile(damaged) is None
+    assert _runtime.observed_model_dtype(memory.provenance) is None
+
+    reordered = resolved.model_copy(deep=True)
+    reordered_manifest = json.loads(json.dumps(manifest))
+    reordered_manifest["source_artifacts"].reverse()
+    child = reordered_manifest["cell_observations"][0]["runtime_memory"]
+    compact = json.loads(child["provenance"])
+    compact["artifacts"].reverse()
+    child["provenance"] = json.dumps(compact)
+    reordered.profile_deployment().resources.runtime_memory.provenance = json.dumps(reordered_manifest)
+    assert verify_runtime_profile(reordered) is None
+    # Keep the original source as the final occurrence, which an ordinary JSON reader would select.
+    child["provenance"] = '{"source":"different",' + child["provenance"].lstrip()[1:]
+    reordered.profile_deployment().resources.runtime_memory.provenance = json.dumps(reordered_manifest)
+    with pytest.raises(ValueError, match="duplicate config JSON key: source"):
+        verify_runtime_profile(reordered)
+
+    for key, path_key in (("source_artifacts", "path"), ("formal_data", "relative_path")):
+        edited = json.loads(json.dumps(manifest))
+        edited[key].reverse()
+        assert _runtime.observed_model_dtype(json.dumps(edited))
+        a = edited[key][0]
+        b = next(ref for ref in edited[key] if ref["sha256"] != a["sha256"])
+        a[path_key], b[path_key] = b[path_key], a[path_key]
+        with pytest.raises(ValueError, match="worker roster"):
+            _runtime.observed_model_dtype(json.dumps(edited))
     output = tmp_path / "recommendation"
     result = subprocess.run(
         [
@@ -2530,6 +4251,45 @@ def test_large_runtime_provenance_reaches_supervised_recommendation_and_keeps_so
     assert any(event["event"] == "candidate_completed" for event in events)
     verify_runtime_profile(resolved)
     observations, legacy_manifest, _, _ = _verify_collection(original, root)
+    for form in ("source_references", "source_references_v2"):
+        archive = copy.deepcopy(legacy_manifest)
+        _merge_resources(observations, archive, source_references=True, observation_format=form)
+        assert _runtime.observed_model_dtype(json.dumps(archive))
+        inflated = copy.deepcopy(archive)
+        for cell in inflated["cell_observations"]:
+            cell["runtime_memory"]["kv_cache_bytes"] *= 100
+        with pytest.raises(ValueError, match="kv_cache_bytes"):
+            _runtime.observed_model_dtype(json.dumps(inflated))
+        if form == "source_references":
+            selected = resolved.profile_deployment().resources.runtime_memory.model_dump(exclude={"provenance"})
+            for field in ("kv_cache_bytes", "hash_block_size_tokens"):
+                if not selected.get(field):
+                    continue
+                omitted = copy.deepcopy(archive)
+                for cell in omitted["cell_observations"]:
+                    cell["runtime_memory"].pop(field, None)
+                evidence = (json.dumps(omitted), None, "auto")
+                _runtime.GroupedPdObservation("prefill", evidence, memory=json.dumps(selected))
+                with pytest.raises(ValueError, match=field):
+                    _runtime.GroupedPdObservation(
+                        "prefill", evidence, memory=json.dumps({**selected, field: selected[field] * 2})
+                    )
+        unreadable = copy.deepcopy(archive)
+        for key in ("runtime_probe", "runtime_compatibility"):
+            del unreadable[key]
+        unreadable["cell_observations"][0]["runtime_memory"]["provenance"] = "{"
+        saved_request = resolved.model_copy(deep=True)
+        saved_request.profile_deployment().resources.runtime_memory.provenance = json.dumps(unreadable)
+        with pytest.raises(ValueError, match="unreadable finalized runtime cell"):
+            verify_runtime_profile(saved_request)
+        for field, value in (
+            ("observations_index", archive["runtime_probe"]["observations_index"]),
+            ("observations_sha256", "5" * 64),
+        ):
+            edited = copy.deepcopy(archive)
+            edited["runtime_compatibility"][field] = value
+            with pytest.raises(ValueError, match="worker roster"):
+                _runtime.observed_model_dtype(json.dumps(edited))
     legacy = resolved.model_dump(mode="json")
     legacy["fpm_profile"]["deployments"][0]["resources"] = _merge_resources(observations, legacy_manifest)
     review = tmp_path / "resolved-checkpoint.json"
@@ -2702,6 +4462,188 @@ def test_pending_probe_preview_then_execute_reuses_output_directory(tmp_path, mo
     assert len(executions) == 2
 
 
+def test_probe_execute_names_the_missing_observer_for_a_detected_patch_release(tmp_path, monkeypatch, capsys):
+    from collector.fpm_forward import runner
+
+    from aisim.support import versioning
+
+    checkpoint, _, _ = _campaign(tmp_path)
+    state = _load(checkpoint)
+    draft = copy.deepcopy(state.configurations["tp2"].draft_request)
+    draft["identity"]["framework_version"] = "0.33.1"
+    save_checkpoint(
+        checkpoint,
+        patch={"configurations": {"tp2": {"draft_request": draft}}},
+        expected_revision=state.revision,
+        accept=[],
+    )
+    monkeypatch.setattr(runner, "_cell_runner", lambda *_: pytest.fail("a refused probe must not launch workers"))
+    output = tmp_path / "patch-release-probe"
+    command = [
+        "onboard",
+        "probe-runtime",
+        "--checkpoint",
+        str(checkpoint),
+        "--configuration",
+        "tp2",
+        "--output-dir",
+        str(output),
+    ]
+
+    # The detected version equals the requested one, so the launch identity holds no runtime version.
+    monkeypatch.setattr(versioning, "detect_runtime_versions", lambda *_: {"backend_version": "0.33.1"})
+    with pytest.raises(SystemExit, match="2"):
+        cli.main([*command, "--execute"])
+    error = capsys.readouterr().err
+    assert "no bundled runtime observer for vLLM 0.33.1; provide campaign-local --instrumentation" in error
+    assert "requires target-container version detection" not in error
+
+    # A detected version that differs from the requested one is named the same way.
+    monkeypatch.setattr(versioning, "detect_runtime_versions", lambda *_: {"backend_version": "0.33.2"})
+    with pytest.raises(SystemExit, match="2"):
+        cli.main([*command, "--execute"])
+    error = capsys.readouterr().err
+    assert "no bundled runtime observer for vLLM 0.33.2; provide campaign-local --instrumentation" in error
+    assert "requires target-container version detection" not in error
+
+    # Without --execute nothing is detected, and the preview stays pending.
+    monkeypatch.setattr(versioning, "detect_runtime_versions", lambda *_: pytest.fail("preview must not detect"))
+    assert cli.main(command) == 1
+    preview = _load(checkpoint).configurations["tp2"].history[-1]
+    assert preview["result"]["status"] == "pending_runtime_version"
+
+
+def _local_observer(source, target, version):
+    """A campaign-local copy of the fixture's observer bundle, labeled with ``version``."""
+    shutil.copytree(source, target)
+    manifest = json.loads((target / "manifest.yaml").read_text())
+    manifest["runtime"]["version"] = version
+    (target / "manifest.yaml").write_text(json.dumps(manifest))
+    return target / "manifest.yaml"
+
+
+def _probe_with_local_observer(tmp_path, monkeypatch, *, requested, detected):
+    from collector.fpm_forward import runner
+
+    from aisim.support import versioning
+
+    from .collector.test_fpm_runtime_probe import _SyntheticExecutor
+
+    checkpoint, index, _ = _campaign(tmp_path)
+    state = _load(checkpoint)
+    draft = copy.deepcopy(state.configurations["tp2"].draft_request)
+    draft["identity"]["framework_version"] = requested
+    save_checkpoint(
+        checkpoint,
+        patch={"configurations": {"tp2": {"draft_request": draft}}},
+        expected_revision=state.revision,
+        accept=[],
+    )
+    monkeypatch.setattr(versioning, "detect_runtime_versions", lambda *_: {"backend_version": detected})
+    executions = []
+    monkeypatch.setattr(runner, "_cell_runner", lambda p, c, _m, d: _SyntheticExecutor(p, c, d, executions))
+
+    def probe(version, output):
+        manifest = _local_observer(index.parent, tmp_path / f"observer-{output}", version)
+        status = cli.main(
+            [
+                "onboard",
+                "probe-runtime",
+                "--checkpoint",
+                str(checkpoint),
+                "--configuration",
+                "tp2",
+                "--output-dir",
+                str(tmp_path / output),
+                "--execute",
+                "--instrumentation",
+                str(manifest),
+            ]
+        )
+        return status, _load(checkpoint).configurations["tp2"].history[-1]["result"]
+
+    return probe, executions
+
+
+@pytest.mark.parametrize("bundle_version", ["0.33.0", "0.33.2", "0.33.1+cu130", "v0.33.1"])
+def test_probe_execute_refuses_a_local_observer_of_another_version_than_the_detected_one(
+    tmp_path, monkeypatch, bundle_version
+):
+    # The detected version equals the requested one, so the launch identity holds no runtime version.
+    probe, executions = _probe_with_local_observer(tmp_path, monkeypatch, requested="0.33.1", detected="0.33.1")
+
+    status, result = probe(bundle_version, "other-version")
+    assert status == 1
+    assert result["status"] == "failed"
+    assert result["diagnostics"] == [
+        f"instrumentation runtime version {bundle_version} differs from vLLM 0.33.1 detected in the target container; "
+        "provide campaign-local --instrumentation for vLLM 0.33.1"
+    ]
+    assert executions == []
+
+    # The remedy: a campaign-local observer of the detected version runs both phases.
+    status, result = probe("0.33.1", "detected-version")
+    assert status == 0
+    assert result["status"] == "completed"
+    assert executions == [("tp2", "prefill"), ("tp2", "decode")]
+
+
+def test_probe_execute_compares_the_local_observer_with_the_detected_version_of_each_configuration(
+    tmp_path, monkeypatch
+):
+    # One command probes two configurations with one campaign-local observer of vLLM 0.33.1. The image of tp2 reports
+    # 0.33.1 and the image of incomplete reports 0.33.0, so only incomplete is refused, before any of its phases runs.
+    from collector.fpm_forward import runner
+
+    from aisim.support import versioning
+
+    from .collector.test_fpm_runtime_probe import _SyntheticExecutor
+
+    checkpoint, index, _ = _campaign(tmp_path)
+    state = _load(checkpoint)
+    patch, images = {}, {}
+    for position, (name, version) in enumerate((("tp2", "0.33.1"), ("incomplete", "0.33.0"))):
+        draft = copy.deepcopy(state.configurations[name].draft_request)
+        draft["identity"]["framework_version"] = version
+        deployment = dict(state.configurations[name].inputs["collection_deployment"])
+        deployment["image"] = f"example/runtime-{position}@sha256:" + "c" * 64
+        images[deployment["image"]] = version
+        patch[name] = {"draft_request": draft, "inputs": {"collection_deployment": deployment}}
+    save_checkpoint(checkpoint, patch={"configurations": patch}, expected_revision=state.revision, accept=[])
+    monkeypatch.setattr(
+        versioning, "detect_runtime_versions", lambda deployment: {"backend_version": images[deployment.image]}
+    )
+    executions = []
+    monkeypatch.setattr(runner, "_cell_runner", lambda p, c, _m, d: _SyntheticExecutor(p, c, d, executions))
+    manifest = _local_observer(index.parent, tmp_path / "observer", "0.33.1")
+    command = ["onboard", "probe-runtime", "--checkpoint", str(checkpoint), "--output-dir", str(tmp_path / "out")]
+    command += ["--configuration", "tp2", "--configuration", "incomplete", "--execute", "--instrumentation"]
+    assert cli.main([*command, str(manifest)]) == 1
+    configurations = _load(checkpoint).configurations
+    assert configurations["tp2"].history[-1]["result"]["status"] == "completed"
+    result = configurations["incomplete"].history[-1]["result"]
+    assert result["status"] == "failed"
+    assert result["diagnostics"] == [
+        "instrumentation runtime version 0.33.1 differs from vLLM 0.33.0 detected in the target container; "
+        "provide campaign-local --instrumentation for vLLM 0.33.0"
+    ]
+    assert executions == [("tp2", "prefill"), ("tp2", "decode")]
+
+
+def test_probe_execute_keeps_the_pin_text_when_the_launch_holds_the_detected_version(tmp_path, monkeypatch):
+    # The detected version differs from the requested one, so the launch identity holds it as its runtime version.
+    probe, executions = _probe_with_local_observer(tmp_path, monkeypatch, requested="0.33.1", detected="0.33.2")
+
+    status, result = probe("0.33.1", "requested-version")
+    assert status == 1
+    assert result["diagnostics"] == ["instrumentation runtime version does not match the requested pin"]
+    assert executions == []
+
+    status, result = probe("0.33.2", "detected-version")
+    assert status == 0
+    assert executions == [("tp2", "prefill"), ("tp2", "decode")]
+
+
 def test_mixed_known_and_pending_probe_preview_records_every_configuration(tmp_path, monkeypatch):
     from collector.fpm_forward import runner
 
@@ -2771,6 +4713,21 @@ def _save_without_evidence_version(monkeypatch):
     monkeypatch.setattr(runtime_observations, "_configuration", saved)
 
 
+def _save_without_transfer_bytes(monkeypatch):
+    """Make the head's import leave out the transfer bytes, for a session imported before the import wrote them."""
+    from collector.fpm_forward import runtime_observations
+
+    configuration = runtime_observations._configuration
+
+    def saved(*args, **kwargs):
+        result = configuration(*args, **kwargs)
+        for group in result["resources"]["cache_groups"]:
+            group.pop("transfer_bytes_per_block", None)
+        return result
+
+    monkeypatch.setattr(runtime_observations, "_configuration", saved)
+
+
 def _saved_memory_keys(request):
     from aisim.support.runtime import runtime_probe_manifest
 
@@ -2808,12 +4765,257 @@ def test_a_saved_draft_without_the_group_marks_verifies(tmp_path, capsys, monkey
     assert report(state, checkpoint)["configurations"]["tp2"]["profile_accepted"]
 
 
+def test_a_saved_draft_without_the_transfer_bytes_verifies_and_a_new_import_states_them(tmp_path, capsys, monkeypatch):
+    from aisim.support.runtime import verify_runtime_profile
+
+    _save_without_transfer_bytes(monkeypatch)
+    checkpoint, index, request, _ = _imported(tmp_path, capsys, tp=4, layout="glm_tp4")
+    monkeypatch.undo()
+    assert "transfer_bytes_per_block" not in _saved_group_keys(request)
+    assert verify_runtime_profile(request) is not None
+    state = _load(checkpoint)
+    state, _ = save_checkpoint(checkpoint, patch={}, expected_revision=state.revision, accept=["tp2"])
+    assert report(state, checkpoint)["configurations"]["tp2"]["profile_accepted"]
+    # A new import of the same observations states the transfer bytes. The saved draft still verifies beside it.
+    assert _import(checkpoint, index, tmp_path / "upgraded-drafts", configurations=["tp2"]) == 0
+    result = json.loads(capsys.readouterr().out)["configurations"]["tp2"]
+    upgraded = SupportRequest.from_yaml(result["request"])
+    groups = upgraded.profile_deployment().resources.cache_groups
+    assert [group.transfer_bytes_per_block for group in groups] == [9_768_960] * 4 + [21_978_496, 92_288]
+    assert verify_runtime_profile(upgraded) is not None
+    assert verify_runtime_profile(request) is not None
+
+
 def _finalized(tmp_path, capsys, request, root):
     target = tmp_path / "finalized"
     from aisim.support.finalization import finalize
 
     finalize(request, root, target)
     return SupportRequest.from_yaml(target / "request.yaml")
+
+
+@pytest.mark.parametrize("historical", [False, True])
+def test_verified_v2_probe_keeps_measured_widths_and_reads_the_previous_projection(
+    tmp_path, capsys, monkeypatch, historical
+):
+    from aisim.support import runtime
+
+    original = runtime._worker_observations
+    with monkeypatch.context() as writer:
+        if historical:
+            writer.setattr(
+                runtime,
+                "_worker_observations",
+                lambda *args, **kwargs: original(*args, **{**kwargs, "include_transfer_widths": False}),
+            )
+        _, _, request, _ = _imported(tmp_path, capsys, layout="glm_tp4", tp=4)
+    verified = runtime.verify_runtime_profile(request)
+    manifest = runtime.runtime_probe_manifest(request)
+    snapshot = manifest["nixl_observation"]
+    workers = snapshot["worker_observations"]
+    assert workers and any("transfer_widths" in row for row in workers) == (not historical)
+    if not historical:
+        measured = next(row["transfer_widths"]["measured"] for row in workers if "transfer_widths" in row)
+        measured[0] += 1
+        snapshot["worker_observations_sha256"] = runtime._worker_observation_digest(
+            snapshot, verified["provenance"], manifest, draft=True
+        )
+        request.profile_deployment().resources.runtime_memory.provenance = json.dumps(manifest)
+        with pytest.raises(ValueError, match="saved NIXL settings differ"):
+            runtime.verify_runtime_profile(request)
+
+
+@pytest.mark.parametrize("omit", [None, "include_mla_region_sizes", "include_page_or_query_geometry"])
+def test_draft_preserves_prior_mla_gpu_page_projection(tmp_path, capsys, monkeypatch, omit):
+    from aisim.support import runtime
+
+    with monkeypatch.context() as writer:
+        if omit:
+            project = runtime._worker_observations
+            writer.setattr(runtime, "_worker_observations", lambda *a, **kw: project(*a, **{**kw, omit: False}))
+        _, _, request, _ = _imported(tmp_path, capsys, layout="kernel_view")
+    verified = runtime.verify_runtime_profile(request)
+    assert verified["status"] == "complete"
+    workers = runtime.runtime_probe_manifest(request)["nixl_observation"]["worker_observations"]
+    assert any("gpu_mla_pages" in worker for worker in workers) == (omit != "include_page_or_query_geometry")
+    assert any("block_tokens" in worker.get("gpu_mla_pages", {}) for worker in workers) == (omit is None)
+
+
+@pytest.mark.parametrize("counted", [False, True])
+def test_finalized_packed_mla_projection_reconstructs_the_recorded_group_count(tmp_path, capsys, counted):
+    from aisim.support import runtime
+    from aisim.support.finalization import _finalized_resources, _merge_resources
+
+    _, _, request, _ = _imported(tmp_path, capsys, layout="kernel_view")
+    cell = runtime.verify_runtime_profile(request)["resources"]
+    evidence = json.loads(cell["runtime_memory"]["provenance"])
+    # A detached serving archive can select a CUDA connector. Its indexer uses a
+    # whole kernel block per row, which both generations of the compact writer recognize.
+    for item in evidence["artifacts"]:
+        row = item["evidence"]
+        if row["kind"] == "worker":
+            row["resolved_config"]["model_config"]["use_mla"] = True
+            row["resolved_config"]["kv_transfer_config"] = {"kv_connector": "NixlConnector", "kv_buffer_device": "cuda"}
+            cache = row["cache"]
+            cache["kv_cache_layout"] = "BLHNC"
+            cache["layer_tensors"]["indexer.0"][0].update(
+                shape=[cache["num_blocks"], 16, 16],
+                stride_bytes=[4096, 16, 1],
+                kernel_block_size_tokens=64,
+                kernel_block_stride=0,
+            )
+    cell["runtime_memory"]["provenance"] = json.dumps(evidence)
+    manifest = {}
+    archived = _merge_resources(
+        [cell],
+        manifest,
+        source_references=True,
+        include_page_or_query_geometry=False,
+        include_packed_group_count=counted,
+    )
+    saved = json.loads(manifest["cell_observations"][0]["runtime_memory"]["provenance"])["worker_observations"]
+    assert all("gpu_mla_pages" not in row for row in saved)
+    assert {row["packed_mla_group_count"] for row in saved if "packed_mla_group_count" in row} == (
+        {1} if counted else set()
+    )
+    assert any(row.get("packed_mla_members") for row in saved)
+    restored, _ = _finalized_resources(request, [cell], {}, source_references=True, saved_manifest=manifest)
+    assert restored == archived
+
+
+def _use_scheduler_layout_campaign(monkeypatch):
+    campaign = _campaign
+
+    def scheduler_layout(*args, **kwargs):
+        checkpoint, index, launch = campaign(*args, **kwargs)
+        _mutate(
+            index,
+            lambda row: row["cache"].update(kv_cache_layout="HND") if row["kind"] == "scheduler" else None,
+            derive=False,
+        )
+        return checkpoint, index, launch
+
+    monkeypatch.setattr(sys.modules[__name__], "_campaign", scheduler_layout)
+
+
+@pytest.mark.parametrize("previous_layouts", [False, True])
+def test_v2_worker_projection_preserves_older_draft_and_finalized_receipts(
+    tmp_path, capsys, monkeypatch, previous_layouts
+):
+    from aisim.support import runtime
+
+    project = runtime._worker_observations
+    with monkeypatch.context() as old:
+        if previous_layouts:
+            _use_scheduler_layout_campaign(old)
+        old.setattr(
+            runtime,
+            "_worker_observations",
+            lambda *a, **kw: project(
+                *a, **{**kw, "old_projection": not previous_layouts, "previous_layouts": previous_layouts}
+            ),
+        )
+        checkpoint, draft, _, root = _completed_runtime_collection(
+            tmp_path, capsys, layout="attention" if previous_layouts else "mamba_hybrid"
+        )
+        final = _finalized(tmp_path, capsys, draft, root)
+    verified = runtime.verify_runtime_profile(draft)
+    assert verified["status"] == "complete"
+    assert cli.main(["onboard", "resume", "--checkpoint", str(checkpoint)]) == 0
+    assert runtime.verify_runtime_profile(final) is None
+    manifest = runtime.runtime_probe_manifest(draft)
+    snapshot = manifest["nixl_observation"]
+    rows = snapshot["worker_observations"]
+    if previous_layouts:
+        assert all(row["gpu_cache_layout"] == "LBHNC" and row["kv_cache_layout"] is None for row in rows)
+        rows[0]["kv_cache_layout"] = "LBNHC"
+    else:
+        assert all("recorded_backend_sets" not in row and "runtime_version" not in row for row in rows)
+        rows[0]["backends"] = ["altered"]
+    for rehash in (False, True):
+        if rehash:
+            snapshot["worker_observations_sha256"] = runtime._worker_observation_digest(
+                snapshot, verified["provenance"], manifest, draft=True
+            )
+        draft.profile_deployment().resources.runtime_memory.provenance = json.dumps(manifest)
+        with pytest.raises(ValueError, match="saved NIXL settings differ"):
+            runtime.verify_runtime_profile(draft)
+
+
+@pytest.mark.parametrize("registration", [None, ["LBHNC", "LBNHC", "LHBNC"]])
+def test_prior_compact_pull_uses_the_registration_layout_supported_by_the_worker(registration):
+    from aisim import _runtime
+
+    def observation(phase, gpu, *, host=False, permute=False, registered=registration, tp_rank=None):
+        row = {
+            "tp_rank": tp_rank,
+            "phase": phase,
+            "backends": [],
+            "gpu_cache_layout": gpu,
+            "kv_cache_layout": registered,
+            "host_buffer": host,
+            "permit_permute": permute,
+            "use_mla": False,
+            "requires_hma": False,
+            "runtime_version": "0.33.0",
+            "transfer_mode": "pull",
+        }
+        return _runtime.GroupedPdObservation(
+            phase, (json.dumps({"worker_observations": [row]}), None, "auto"), tp_size=2
+        )
+
+    sender = observation("prefill", "LBHNC")
+    assert "kv_cache_layout" in sender.requirement(observation("decode", "LBNHC"))
+    assert sender.requirement(observation("decode", "LBHNC")) is None
+    assert sender.requirement(observation("decode", "LBNHC", host=True, permute=True)) is None
+    assert sender.requirement(observation("decode", "LBNHC", host=None, permute=True)) is None
+    assert sender.requirement(observation("decode", None)) is None
+    assert sender.requirement(observation("decode", "LBNHC", host=True, permute=True, registered="LBHNC")) is None
+    assert sender.requirement(observation("decode", "LBNHC", host=None, permute=True, registered="LBNHC")) is None
+
+    def host_receiver(tp_rank=None):
+        return observation("decode", "LBNHC", host=None, permute=True, registered="LBHNC", tp_rank=tp_rank)
+
+    # A different TP rank can supply the receiver's host-permuted registration.
+    assert observation("prefill", "LBNHC").requirement(host_receiver()) is None
+    nhd_sender = observation("prefill", "LBNHC", tp_rank=0)
+    assert nhd_sender.requirement(host_receiver(1)) is None
+    assert "kv_cache_layout" in nhd_sender.requirement(host_receiver(0))
+    with pytest.raises(ValueError, match="kv_cache_layout"):
+        observation("decode", "LBNHC", registered="LBHNC")
+
+
+def test_identified_detached_workers_retain_their_installed_version():
+    from aisim import _runtime
+
+    worker = {
+        "kind": "worker",
+        "phase": "prefill",
+        "dp_rank": 0,
+        "configuration": "tp2",
+        "attempt_id": "run",
+        "bundle_sha256": "b" * 64,
+        "runtime": {"name": "vllm", "version": "0.33.1"},
+    }
+    sibling = {**worker, "tp_rank": 1}
+
+    def project(*rows):
+        return json.loads(_runtime.nixl_worker_observations(json.dumps(rows)))
+
+    with pytest.raises(ValueError, match="vllm_version conflicts"):
+        project(worker, {**sibling, "runtime": {"name": "vllm", "version": "0.33.0"}})
+    rows = project(worker, {**sibling, "runtime": {"name": "vllm"}})
+    assert [r["runtime_version"] for r in rows] == ["0.33.1", "0.33.1"]
+    evidence = (json.dumps({"worker_observations": rows}), None, "auto")
+    with pytest.raises(ValueError, match="observed vllm_version"):
+        _runtime.GroupedPdObservation("prefill", evidence, ("bf16", "0.33.0", None, 2), 2)
+    for r in (worker, sibling):
+        del r["attempt_id"]
+    assert [r["runtime_version"] for r in project(worker, sibling)] == ["0.33.1", "0.33.1"]
+    sibling["runtime"] = {"name": "vllm"}
+    reported, unreported = project(worker, sibling)
+    assert reported["runtime_version"] == "0.33.1"
+    assert "runtime_version" not in unreported
 
 
 def test_a_finalized_profile_without_the_group_marks_verifies(tmp_path, capsys, monkeypatch):
@@ -2839,6 +5041,21 @@ def test_an_old_collection_finalizes_without_the_group_marks(tmp_path, capsys, m
     groups = final.profile_deployment().resources.model_dump(mode="json")["cache_groups"]
     assert not {"prefix_cacheable", "transfer_bytes_per_block"} & {key for group in groups for key in group}
     assert final.profile_deployment().resources.runtime_memory.runtime_framework_version is None
+    assert verify_runtime_profile(final) is None
+
+
+def test_an_old_collection_finalizes_without_the_transfer_bytes(tmp_path, capsys, monkeypatch):
+    from aisim.support.runtime import verify_runtime_profile
+
+    # The session imported, accepted and collected before the import wrote transfer bytes. This tree finalizes it,
+    # and its import now writes them for these records.
+    _save_without_transfer_bytes(monkeypatch)
+    _, request, _, root = _completed_runtime_collection(tmp_path, capsys, layout="mamba_hybrid")
+    monkeypatch.undo()
+    _write_transfer_bytes_for_every_cache_shape(monkeypatch)
+    final = _finalized(tmp_path, capsys, request, root)
+    groups = final.profile_deployment().resources.model_dump(mode="json")["cache_groups"]
+    assert all("transfer_bytes_per_block" not in group for group in groups)
     assert verify_runtime_profile(final) is None
 
 
@@ -2926,8 +5143,16 @@ def _with_transfer_bytes(group):
     ids=["wrong_marker", "missing_other_key", "transfer_bytes_without_a_measurement"],
 )
 def test_a_saved_draft_with_other_group_differences_is_refused(tmp_path, capsys, monkeypatch, edit):
+    from aisim.support import runtime
     from aisim.support.runtime import verify_runtime_profile
 
+    # Reproduce the earlier draft writer: it projected workers without the selected groups.
+    project = runtime._worker_observations
+
+    def old_writer(*args, cache_groups, **kwargs):
+        return project(*args, **kwargs)
+
+    monkeypatch.setattr(runtime, "_worker_observations", old_writer)
     _save_as(monkeypatch, edit)
     _, _, request, _ = _imported(tmp_path, capsys, layout="mamba_hybrid")
     monkeypatch.undo()
@@ -2958,6 +5183,9 @@ def _shrink_formal_record(record, num=9, den=10):
     else:
         cache["initial_free_blocks"] = cache["num_blocks"] - cache["reserved_blocks"]
         cache["kv_cache_max_concurrency"] = cache["kv_cache_max_concurrency"] * num / den
+        cache["kv_cache_size_tokens"] = int(
+            cache["kv_cache_max_concurrency"] * record["resolved_config"]["model_config"]["max_model_len"]
+        )
 
 
 def _old_session_revision(tmp_path, capsys, monkeypatch):
@@ -2972,12 +5200,14 @@ def _old_session_revision(tmp_path, capsys, monkeypatch):
     collection = json.loads((root / "fpm-checkpoint/fpm_forward.json").read_text())
     index = Path(collection["runtime_observations"])
     document = json.loads(index.read_text())
+    first_workers: dict = {}
     for phase in document["configurations"]["tp2"]["attempts"][0]["phases"].values():
         for ref in phase["artifacts"]:
             if ref.get("kind") == "observation":
                 path = index.parent / ref["path"]
                 record = json.loads(path.read_text())
                 _shrink_formal_record(record)
+                _derive_observer_copies(record, first_workers)
                 _write(path, record)
                 ref["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
     _write(index, document)

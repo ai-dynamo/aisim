@@ -35,6 +35,28 @@ def resolve_systems_paths(configured: list[str] | None, *, require_directories: 
     return tuple(_resolve_forward_pass_systems_paths(tuple(configured or ()), require_directories=require_directories))
 
 
+def request_systems_paths(configured: list[str] | None) -> tuple[str, ...]:
+    """Roots for a forward-pass request: ``resolve_systems_paths`` plus a preserved explicit ``default``.
+
+    Unset roots and the literal ``default`` expand to the same default root, but only the literal token is a
+    choice that outranks the source saved by ``aisim init``. The token is resolved again when the native
+    configuration is built, so keeping it in the request only keeps that choice visible.
+    """
+
+    entries = tuple(configured or ())
+    resolved = resolve_systems_paths(configured)
+    if not any(isinstance(entry, str) and entry.strip().lower() == "default" for entry in entries):
+        return resolved
+    # Resolve each entry next to the token, never alone: a lone default-root path is read as an expansion of unset roots
+    # and swapped for AICONFIGURATOR_SYSTEMS_PATH, which would move it ahead of the explicit custom roots.
+    return tuple(
+        dict.fromkeys(
+            "default" if entry.strip().lower() == "default" else resolve_systems_paths([entry, "default"])[0]
+            for entry in entries
+        )
+    )
+
+
 def resolve_afd_backend_version(
     backend: str, requested: str | None, systems: tuple[tuple[str, tuple[str, ...]], ...]
 ) -> str:
@@ -169,7 +191,7 @@ class ForwardPassEstimatorResolver:
             estimation_mode=controls.get("estimation_mode", self._search_space.estimation_mode),
             database_mode=controls.get("database_mode", self._search_space.database_mode),
             transfer_policy=controls.get("transfer_policy", transfer_policy),
-            systems_paths=resolve_systems_paths(self._search_space.systems_paths_for(role)),
+            systems_paths=request_systems_paths(self._search_space.systems_paths_for(role)),
             fallback_policy=controls.get("fallback_policy", self._search_space.fallback_policy),
             estimator_config=estimator_config,
             # A language worker hosting the vision tower prices encoder calls too.
@@ -184,7 +206,14 @@ class ForwardPassEstimatorResolver:
             fields.update(snapshot.saved_spellings(fields))
         return ForwardPassPerfModelConfig(**fields)
 
-    def _resolve(self, request: ForwardPassPerfModelConfig, role: str) -> ForwardPassEstimatorSpec:
+    def _resolve(
+        self,
+        request: ForwardPassPerfModelConfig,
+        role: str,
+        *,
+        warm_decode: bool = False,
+        max_model_len: int | None = None,
+    ) -> ForwardPassEstimatorSpec:
         # Bind an external file before caching so identical relative spellings
         # from different working directories cannot reuse another pair.
         interpolation = request.estimator_config.get("fpm_interpolation", {})
@@ -200,12 +229,20 @@ class ForwardPassEstimatorResolver:
                 from aisim_core.sdk.fpm_profile import _require_forward_pass_profile_memory
 
                 _require_forward_pass_profile_memory(request_payload)
-            cache_key = json.dumps(request_payload, sort_keys=True)
+            cache_key = json.dumps((request_payload, warm_decode, max_model_len), sort_keys=True)
             cached = self._resolved.get(cache_key)
             if cached is not None:
                 return deepcopy(cached)
             model = RustForwardPassPerfModel.best_available(request)
             diagnostics = model.diagnostics()
+            if (
+                warm_decode
+                and request_payload.get("fpm_profile") is not None
+                and diagnostics.get("readiness") == "ready"
+            ):
+                model.validate_warm_decode_timing(
+                    max_model_len=max_model_len or request_payload["fpm_profile"]["context_length"]
+                )
         except Exception as exc:
             raise ForwardPassEstimatorResolutionError(
                 "Core cannot construct the exact forward-pass estimator for "
@@ -279,7 +316,14 @@ class ForwardPassEstimatorResolver:
             role for role in roles if ("aggregated" if role == "agg" else role) not in sample.get("afd_roles", {})
         )
         resolved = {
-            role: self._resolve(self._request(sample, role), role)
+            role: self._resolve(
+                self._request(sample, role),
+                role,
+                warm_decode=role == "decode" and bool(sample.get("decode_enable_prefix_caching")),
+                max_model_len=sample.get("decode_context_length") or sample.get("context_length")
+                if role == "decode"
+                else None,
+            )
             for role in roles
             if sample.get(f"{role}_timing_model") is None
         }

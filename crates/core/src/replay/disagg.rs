@@ -96,6 +96,7 @@ pub(crate) struct DisaggRuntimeStats {
     prefill_assignments: HashMap<Uuid, usize>,
     decode_assignments: HashMap<Uuid, usize>,
     handoff_ms: HashMap<Uuid, f64>,
+    destination_transfer_units: HashMap<Uuid, usize>,
     prefill_marked_count: usize,
     prefill_router_freed_count: usize,
     decode_router_freed_count: usize,
@@ -526,7 +527,7 @@ impl DisaggFlowState {
         if let Some(sample) = placement.cache_sample {
             traffic.on_admission(sample.overlap_blocks, sample.isl_blocks);
         }
-        let input_tokens = self.state(placement.request_id)?.input_length()?;
+        let input_tokens = self.state(placement.request_id)?.input_tokens;
         collector.on_prefill_route_overlap(
             placement.request_id,
             placement.reported_overlap_tokens.min(input_tokens),
@@ -540,7 +541,7 @@ impl DisaggFlowState {
         placement: Placement,
         collector: &mut TraceCollector,
     ) -> Result<()> {
-        let input_tokens = self.state(placement.request_id)?.input_length()?;
+        let input_tokens = self.state(placement.request_id)?.input_tokens;
         collector.on_decode_route_overlap(
             placement.request_id,
             placement.reported_overlap_tokens.min(input_tokens),
@@ -589,9 +590,7 @@ impl DisaggFlowState {
     ) -> Result<(DirectRequest, HandoffId)> {
         let handoff_id = self.state(uuid)?.handoff_id;
         Ok((
-            self.state_mut(uuid)?
-                .materialize_original_request()?
-                .clone(),
+            self.state_mut(uuid)?.build_destination_request()?,
             handoff_id,
         ))
     }
@@ -729,9 +728,14 @@ impl DisaggFlowState {
                         bail!("destination lifecycle request ID does not match its handoff");
                     }
                     #[cfg(test)]
-                    _stats
-                        .transition_log
-                        .push(DisaggTransition::DestinationReserved { uuid });
+                    {
+                        _stats
+                            .transition_log
+                            .push(DisaggTransition::DestinationReserved { uuid });
+                        _stats
+                            .destination_transfer_units
+                            .insert(uuid, transferable_prompt_tokens);
+                    }
                     if let Some(capture) = self.conformance_capture.as_mut() {
                         capture
                             .lifecycle
@@ -855,6 +859,18 @@ impl DisaggFlowState {
         now_ms: f64,
         collector: &mut TraceCollector,
     ) -> Result<TransferStart> {
+        // A PP prefill releases its KV after its later pipeline stages finish.
+        let ready_ms = now_ms + self.state(uuid)?.coordinator.pipeline_fill_ms();
+        if delay_ms > 0.0 {
+            let rate = self
+                .links
+                .as_ref()
+                .map_or(1.0, |links| links.destination_rate.min(1.0));
+            anyhow::ensure!(
+                (ready_ms + delay_ms / rate).is_finite(),
+                "kv_transfer_bandwidth produces an unrepresentable transfer duration"
+            );
+        }
         self.acknowledge_action(
             uuid,
             action,
@@ -866,9 +882,6 @@ impl DisaggFlowState {
         let state = self.state(uuid)?;
         let handoff_id = state.handoff_id;
         let ranks = (state.prefill_worker_idx(), state.decode_worker_idx());
-        // A PP prefill's later stages are compute, not link work: the KV
-        // occupies the shared links only once they finish.
-        let ready_ms = now_ms + state.coordinator.pipeline_fill_ms();
         if delay_ms > 0.0 || ready_ms > now_ms {
             let Some(links) = &mut self.links else {
                 return Ok(TransferStart::Scheduled(ScheduledTransfer {
@@ -988,11 +1001,7 @@ impl DisaggFlowState {
         if !signal.rejected {
             let (input_tokens, requested_output_tokens) = {
                 let state = self.state(signal.uuid)?;
-                let original = state.original_request()?;
-                (
-                    original.tokens.len(),
-                    original.effective_max_output_tokens(),
-                )
+                (state.input_tokens, state.output_tokens)
             };
             let actual_output_tokens =
                 collector.actual_output_length(signal.uuid).ok_or_else(|| {
@@ -1574,7 +1583,7 @@ where
                 .ok_or_else(|| {
                     anyhow!("offline prefill placement references unknown scheduler {worker_idx}")
                 })?;
-        let input_tokens = self.state(uuid)?.input_length()?;
+        let input_tokens = self.state(uuid)?.input_tokens;
         let tokenization = self
             .tokenization
             .as_mut()
@@ -2651,10 +2660,10 @@ where
         payload: WorkerCompletionPayload<Observation::Batch>,
     ) -> Result<()> {
         if let Some(fpm) = &payload.fpm {
-            self.collector
-                .on_completed_prefill_work(fpm.sum_prefill_tokens);
+            let prompt_tokens = fpm.sum_prefill_tokens + payload.sampled_prompt_tokens;
+            self.collector.on_completed_prefill_work(prompt_tokens);
             if let Some(telemetry) = &mut self.telemetry {
-                telemetry.on_prefill_work(fpm.sum_prefill_tokens);
+                telemetry.on_prefill_work(prompt_tokens);
             }
         }
         match payload.stage {

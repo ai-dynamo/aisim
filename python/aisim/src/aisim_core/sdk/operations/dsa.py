@@ -39,12 +39,22 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-# kernel_source -> configured-backend bucket(s) for FP8-KV rows. 0.5.14
-# SGLang DSA collectors record the EXECUTED kernel; dense ragged prefill is
-# selected by SHAPE (isl <= 2048) under either configured backend, so its
-# rows back both buckets.
+# Rust owns kernel_source -> configured-backend classification for both
+# queries and these table views. Kimi K3.1 records its physical KV layout
+# separately: the dense prefill kernel name alone cannot identify the cache.
 
 DSA_MODEL_DIMS: dict[str, dict] = {
+    "KimiK31ForConditionalGeneration": {
+        "hidden_size": 7168,
+        "q_lora_rank": 1536,
+        "kv_lora_rank": 512,
+        "qk_nope_head_dim": 128,
+        "qk_rope_head_dim": 64,
+        "v_head_dim": 128,
+        "index_topk": 2048,
+        "index_head_dim": 128,
+        "index_n_heads": 32,
+    },
     "DeepseekV32ForCausalLM": {
         "hidden_size": 7168,
         "q_lora_rank": 1536,
@@ -159,12 +169,18 @@ class ContextDSAModule(_core.ContextDSAModule, OpShellKit):
         cls._raw_skip_data_cache.clear()
 
     # ------------------------------------------------------------------
-    # Context-Parallel (CP) prefill model — GLM-5 DSA only.
-    # See docs/CONTEXT_PARALLEL_DSA_MODELING.md. Per-card =
-    #   base dsa_module(isl/cp, bf16-KV row)
-    #   + mqa(isl/cp)*(cp-1)                          (mqa ∝ isl², xcp identity)
-    #   - [topk_full(flat) - topk_full(top_last)]/cp  (topk ∝ full/cp; module is dummy/flat)
-    #   + AG_KV + AG_LSE                              (the two small attention all-gathers)
+    # Context-Parallel (CP) prefill model — DSA (DeepSeek-V3.2 / GLM-5.x).
+    # The compiled engine computes it (``operators/dsa.rs``, ``query_cp_with``);
+    # see docs/perf-model/methods/context-parallel-dsa.md. Per layer:
+    #   dsa_module(isl/cp, prefix)
+    #   + [mqa(isl, prefix)/cp       - mqa(isl/cp, prefix)]
+    #   + [topk_last(isl, prefix)/cp - topk_module(isl/cp, prefix)]
+    #   + AG_KV + AG_LSE             (the two small attention all-gathers)
+    # topk_module is the top-k calibration matching how the module table was
+    # collected, chosen from the loaded top-k table: ``flat`` when the table
+    # has ``flat`` score_mode rows (module timed on degenerate all-tie scores),
+    # ``top_last`` when it has none (module timed on written history with
+    # non-degenerate scores). The table decides as a whole.
     # AG_hidden + RS belong to the MoE comm (modeled by MoEDispatch), not here.
     # ------------------------------------------------------------------
 

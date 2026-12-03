@@ -1037,22 +1037,53 @@ def test_serving_threshold_reassessment_preserves_measurements(
     assert raw == {path: path.read_bytes() for path in raw}
 
 
-@pytest.mark.parametrize("legacy_provenance", [False, True])
+@pytest.mark.parametrize("receipt", ["current", "embedded", "scheduler", "historical-scheduler"])
 def test_replay_accepts_verified_memory_finalization_and_rejects_changed_capacity(
-    tmp_path, monkeypatch, legacy_provenance
+    tmp_path, capsys, monkeypatch, receipt
 ):
     from collector.fpm_forward.repeatability import load_repeatability_source
 
     from aisim import supervision
+    from aisim.support import runtime
     from aisim.support.finalization import _merge_resources, _verify_collection, finalize
 
     from .test_onboard_finalization import build_completed_collection
+    from .test_onboard_runtime import _completed_runtime_collection, _use_scheduler_layout_campaign
 
-    original, root = build_completed_collection(tmp_path)
     target = tmp_path / "resolved"
-    finalize(original, root, target)
+    if receipt in ("scheduler", "historical-scheduler"):
+        historical = receipt == "historical-scheduler"
+        project = runtime._worker_observations
+        with monkeypatch.context() as writer:
+            _use_scheduler_layout_campaign(writer)
+            if historical:
+                writer.setattr(
+                    runtime,
+                    "_worker_observations",
+                    lambda *args, **kwargs: project(*args, **{**kwargs, "previous_layouts": True}),
+                )
+            _, original, _, root = _completed_runtime_collection(tmp_path, capsys)
+            finalize(original, root, target)
+        workers = runtime.runtime_probe_manifest(original)["nixl_observation"]["worker_observations"]
+        assert workers and all(
+            row["gpu_cache_layout"] == "LBHNC" and row["kv_cache_layout"] == (None if historical else "LBHNC")
+            for row in workers
+        )
+    else:
+        original, root = build_completed_collection(tmp_path)
+        finalize(original, root, target)
     request = SupportRequest.from_yaml(target / "request.yaml")
-    if legacy_provenance:
+    if receipt in ("scheduler", "historical-scheduler"):
+        manifest = json.loads(request.profile_deployment().resources.runtime_memory.provenance)
+        cells = manifest["cell_observations"]
+        assert cells
+        for cell in cells:
+            workers = json.loads(cell["runtime_memory"]["provenance"])["worker_observations"]
+            assert workers and all(
+                row["gpu_cache_layout"] == "LBHNC" and row["kv_cache_layout"] == (None if historical else "LBHNC")
+                for row in workers
+            )
+    if receipt == "embedded":
         # Reproduce the previous embedded observation format, keeping its exact
         # profile/request identity through subsequent replay reassessment.
         observations, manifest, formal_data, _ = _verify_collection(original, root)
@@ -1262,3 +1293,25 @@ def test_replay_revalidates_capacity_revision_against_original_timing_collection
     memory_config.write_text(memory_config.read_text() + "\n")
     with pytest.raises(ValueError, match="memory revision.*changed"):
         workflow._check_replay(replay / "validation.json", original, collection, plan)
+
+
+@pytest.mark.parametrize(
+    "quality_case", [False, {"warmup_iterations": 0}], indirect=True, ids=["collector-default", "zero"]
+)
+def test_collection_validation_refuses_a_collection_of_another_warmup_count(quality_case, monkeypatch):
+    case = quality_case
+    collected = case["plan"].options.warmup_iterations
+    named = case["request"].collection.warmup_iterations
+    # A request without a count was collected with the collector default.
+    assert collected == (5 if named is None else named)
+    # The onboarding plan of a changed request would be planned again; only the source collection is compared here.
+    monkeypatch.setattr(workflow, "check_plan", lambda *_: None)
+    workflow._collection_source(case["request"], case["root"])
+    others = [collected + 1] if named is None else [collected + 1, None]
+    for other in others:
+        payload = case["request"].model_dump(mode="json")
+        payload["collection"]["warmup_iterations"] = other
+        with pytest.raises(
+            ValueError, match="source collection runtime limits differ from the reviewed onboarding settings"
+        ):
+            workflow._collection_source(SupportRequest.model_validate(payload), case["root"])

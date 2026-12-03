@@ -36,7 +36,7 @@ either measurement source can train a **gradient-boosted decision tree
 
 | Route | Measurements and model | Execution path |
 | --- | --- | --- |
-| **Self-benchmarking → direct interpolation** | Controlled engine measurements form a timing table queried by interpolation. No regression training is needed. | The guided `onboard` commands plan, collect and validate supported Dynamo self-benchmarks. |
+| **Self-benchmarking → direct interpolation** | Controlled engine measurements form a timing table queried by interpolation. No regression training is needed. | The guided `onboard` commands plan, collect and validate supported Dynamo self-benchmarks. An SGLang self-benchmark runs the collector entry point that those commands wrap; see [Example E](examples.md#example-e-collect-an-sglang-profile-with-the-collector). |
 | **End-to-end offline profiling → GBDT** | Native FPM capture records engine iterations while your own workload runs on your deployment. Train a GBDT from those observations. | Use the [collection and GBDT chapter](e2e-gbdt.md) with standalone validation/preparation helpers, the trainer and the performance-model SDK. |
 
 The GBDT route covers aggregated and separate prefill/decode capture for vLLM and
@@ -50,7 +50,8 @@ If matching measurements already exist, reuse their verified data and provenance
 instead of collecting again. Both routes require the measured deployment's
 identity and resource metadata: timing data alone does not establish serving
 memory capacity. The [examples](examples.md) cover importing an existing Kimi
-profile, collecting a new MiniMax profile, and native FPM capture for GBDT training.
+profile, collecting a new MiniMax profile, collecting a Qwen3 profile from SGLang,
+and native FPM capture for GBDT training.
 
 ### Choose a learned-model workflow
 
@@ -114,7 +115,7 @@ For online learning from per-iteration telemetry, continue with
 | Area | Current support and boundary |
 | --- | --- |
 | End-to-end offline profiling | [Manual collection and training](e2e-gbdt.md) using your deployment tools or completed native captures; see the [native collection examples](examples.md#example-c-collect-native-fpm-with-separate-prefill-and-decode-workers). Capture integrity, required-store coverage and measured accuracy are separate checks. |
-| Self-benchmark backend | vLLM configurations that pass model/runtime qualification. SGLang and TensorRT-LLM are not supported by this guided collection workflow yet; this does not describe their broader AISim modeling support. |
+| Self-benchmark backend | vLLM configurations that pass model/runtime qualification, through the guided `onboard` commands. SGLang 0.5.22 and 0.5.23 through the collector entry point only ([Example E](examples.md#example-e-collect-an-sglang-profile-with-the-collector)): each cell runs on one node and measures no power, and the guided request, repeatability validation, runtime probe, memory finalization and Replay validation do not accept SGLang yet. TensorRT-LLM is not supported by this collection workflow yet. Neither statement describes the broader AISim modeling support of these backends. |
 | Model metadata | A local pinned `config.json` or an existing FPM profile. Direct interpolation can use a verified architecture without a registered analytical class. New architectures may need benchmark state preparation, measurement hooks or an audited resource-observation adapter. |
 | Parallelism | Whole-pass timing can capture intra-iteration computation and communication. Exact topology/resource identity and query coverage remain required; see [current guided CLI coverage](implementation.md#parallelism-support-and-guided-cli-coverage) for collection automation limits. |
 | Self-benchmark serving roles | Aggregated workers collect both prefill and decode. Prefill and decode can also be collected independently with separate accepted configurations. Their role exports must be composed separately for serving; `onboard validate-fpm` currently validates aggregated replay. |
@@ -184,11 +185,11 @@ prepared for the currently installed hardware bytes as well as the dataset pin.
 | Field | Meaning |
 | --- | --- |
 | `format_version` | `1` for the pin-manifest format; independent of the timing sidecar schema version. |
-| `repo_id` | Hugging Face dataset repository, such as `nvidia/aisimulate-fpm-dataset`. |
+| `repo_id` | Hugging Face dataset repository, such as `ai-dynamo/aisim-data`. A pin written before the move may name the retired `nvidia/aisimulate-fpm-dataset`; its commit stays resolvable. See [Retired repository name](#retired-repository-name). |
 | `revision` | Full lowercase 40-character dataset commit SHA; branches and tags are rejected. |
 | `profiles.<key>.admission` | `serving`, `development`, or `quarantined`. Only `serving` materializes by default. |
 | `profiles.<key>.files` | Pinned dataset files, including the timing pair and an archived system YAML when available. Retain published resource/provenance artifacts where available. |
-| `files[].path` | Relative POSIX source path within the pinned dataset. |
+| `files[].path` | Relative POSIX source path within the pinned dataset. FPM files live under `data/fpm/<model>/<hardware>/<framework>/<version>/<parallelism>/`; pins of the retired layout use `data/<model>/...`. Paths inside moved text files (`manifest.json`, sidecars) keep that legacy spelling as a logical key: the repository path is `data/fpm/` plus the remainder. |
 | `files[].sha256` | Full lowercase SHA-256 of the exact source bytes, also verified after materialization. |
 | `files[].target` | Relative POSIX destination within this profile's systems root. |
 | `profiles.<key>.packaged_system` | Optional system name, such as `gb300`, that explicitly requests the installed `aisim_core/systems/<system>.yaml` as a hardware reference. Its actual hash participates in cache identity and verification. |
@@ -243,6 +244,30 @@ advance a pin automatically or change admission merely because a download or
 smoke query succeeds. Changes to these manifests go through ordinary repository
 review; no registry service is required.
 
+### Retired repository name
+
+`nvidia/aisimulate-fpm-dataset` is retired in favor of `ai-dynamo/aisim-data`; the
+files moved byte-identically from `data/<rest>` to `data/fpm/<rest>`. Both names
+resolve, under one rule implemented in `aisim_core.data.repos`:
+
+| Reference | Resolves to |
+| --- | --- |
+| `nvidia/aisimulate-fpm-dataset` + 40-character commit SHA (a historical pin) | The same repository and path, unchanged. A SHA names immutable content, so it is never rewritten to another repository. |
+| `nvidia/aisimulate-fpm-dataset` + a branch, tag or empty ref (for example `AISIM_DATASET=nvidia/aisimulate-fpm-dataset@main`) | `ai-dynamo/aisim-data` with `data/<rest>` mapped to `data/fpm/<rest>`. |
+| `ai-dynamo/aisim-data` | Itself. |
+
+A pin that names the retired repository keeps working while that repository serves
+its commit. If it stops serving a file, materialization fails with the successor
+and the migration (never a silent fallback or revision change); re-record the pin
+against an `ai-dynamo/aisim-data` commit with `scripts/ci/set_fpm_dataset_pin.py`.
+Rollback is the previous pin file: revert the pin change. Unit tests load a
+retired-layout pin and a current pin from the same bytes and assert identical
+staged files, and check that every checked-in pin parses (only
+`systems/dsv41_fpm_hf.json` keeps the retired name, for its historical sidecars).
+Deleting or renaming the retired repository on Hugging Face is a separate
+administrator action and breaks historical pins unless HF redirects it; do it only
+after the pins that name it are migrated.
+
 Materialization verifies storage integrity and applies the manifest's admission
 gate. It does not establish resource capacity, workload coverage, or prediction
 accuracy. Preserve these separate results and perform
@@ -261,7 +286,10 @@ Keep one session checkpoint and track every selected configuration independently
 An existing profile or capture still needs identity, resource and coverage review;
 it can skip new GPU collection when matching evidence is available. The
 [collection and GBDT chapter](e2e-gbdt.md) supplies that route's runnable commands,
-API explanations and formulas.
+API explanations and formulas. An SGLang self-benchmark follows the same stages
+with collector commands in place of the guided `onboard` commands named below;
+[Example E](examples.md#example-e-collect-an-sglang-profile-with-the-collector)
+maps each stage.
 
 ### 1. Inspect the model and target
 

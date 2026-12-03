@@ -65,11 +65,12 @@ def test_aic_core_system_spec_contract(monkeypatch):
             "node": {"num_gpus_per_node": 8},
         },
     )
-    monkeypatch.setattr(
-        mh_mod,
-        "_estimate_model_weight_bytes",
-        lambda model: 123,
-    )
+
+    def estimate_weights(model, *, backend):
+        assert (model, backend) == ("model", "trtllm")
+        return 123
+
+    monkeypatch.setattr(mh_mod, "_estimate_model_weight_bytes", estimate_weights)
 
     mh = resolve_model_hardware("model", "hardware", backend="trtllm")
 
@@ -290,6 +291,7 @@ def test_kv_path_tiny_budget_raises():
         )
 
 
+@pytest.mark.usefixtures("raw_data_coordinates")
 @pytest.mark.model(MAVERICK)
 def test_tp_that_does_not_split_heads_is_skipped_not_fatal(caplog):
     # 40 heads rule out tp=16 but not tp=8; a 16-GPU budget enumerates both.

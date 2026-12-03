@@ -31,6 +31,7 @@ from aisim.sweeper.model_hw import parallel_configs_for
 from aisim.sweeper.replay import ReplaySpec
 from aisim.sweeper.sample import unroll_sample
 from aisim_core.ais_perf_model import AisPerfModelDeprecationWarning
+from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
 
 pytestmark = pytest.mark.unit
 
@@ -112,12 +113,11 @@ def timing_systems(profile, tmp_path, monkeypatch):
     import pyarrow as pa
     import pyarrow.parquet as pq
 
-    import aisim_core
     from aisim_core.sdk.fpm_profile import load_fpm_profile
 
     root = tmp_path / "systems"
     root.mkdir()
-    packaged = Path(aisim_core.__file__).parent / "systems"
+    packaged = PACKAGED_SYSTEMS_DIR
     (root / "h200_sxm.yaml").write_bytes((packaged / "h200_sxm.yaml").read_bytes())
     rows = []
     for index, deployment in enumerate(load_fpm_profile(profile).deployments):
@@ -1706,9 +1706,19 @@ def test_recommendation_names_profile_context_budget(profile, timing_systems, mo
     assert "model maximum" not in caplog.text
 
 
-def test_observed_mamba_pool_reaches_native_replay(profile, timing_systems):
+@pytest.mark.parametrize("architecture", ["UnregisteredMoeForCausalLM", "NemotronHForCausalLM"])
+def test_observed_mamba_pool_reaches_native_replay(profile, timing_systems, architecture, tmp_path, request):
     from aisim.runner import EngineReplayRunnerFactory
+    from aisim_core.sdk import perf_database
 
+    # Restored fits have no op database; their memory materializer still needs
+    # the test's system spec through the SDK's supported process-level roots.
+    previous = perf_database.explicit_systems_paths()
+    request.addfinalizer(lambda: perf_database.restore_systems_paths(previous))
+    perf_database.set_systems_paths([timing_systems])
+
+    profile["architecture"] = architecture
+    (Path(profile["model"]) / "config.json").write_text(json.dumps({"architectures": [architecture]}))
     profile["deployments"] = profile["deployments"][:1]
     profile["deployments"][0]["resources"] = {
         "cache_layout": "mamba_align",
@@ -1747,6 +1757,66 @@ def test_observed_mamba_pool_reaches_native_replay(profile, timing_systems):
         }
     )
     spec = prediction_to_replay_spec(config)
+    from aisim import _runtime
+    from aisim.runner import _materialize_engine_execution_spec
+
+    execution = _materialize_engine_execution_spec(spec, trace_block_size=8, record_per_request=False)
+    rank = execution["spec"]["engine"]["rank"]
+    # Exercise native materialization as a direct wire caller would: Python
+    # has already derived this field, but Rust must also admit the profile
+    # and install state geometry when the caller has not supplied it.
+    assert rank.pop("state_cache") == {"bytes_per_request": 320}
+    assert rank.pop("prefix_match_unit") == 2
+    from aisim_core.sdk import RustForwardPassPerfModel
+
+    # Use a restored whole-iteration fit, whose recurrent-family check is
+    # independent of the direct interpolation path used to prepare the wire.
+    for layout in ("mamba_align", "linear"):
+        fitted_wire = deepcopy(execution)
+        timing = fitted_wire["spec"]["engine"]["rank"]["timing_model"]["config"]
+        resources = timing["fpm_profile"]["deployments"][0]["resources"]
+        if layout == "linear":
+            resources.pop("mamba_cache")
+            resources.update(cache_layout="linear", kv_bytes_per_token=8)
+        timing.update(
+            estimation_mode="fpm_regression",
+            estimator_config={"fpm_regression": {"fit": {"kind": "spline"}}},
+        )
+        capacity_fields = {
+            "cuda_graph_reserved_bytes",
+            "gpu_memory_utilization",
+            "mem_fraction_static",
+            "free_gpu_memory_fraction",
+            "systems_path",
+        }
+        identity = {key: value for key, value in timing.items() if key not in capacity_fields}
+        model = RustForwardPassPerfModel.best_available(identity)
+        model.tune_with_fpms(
+            [
+                [
+                    {
+                        "version": 1,
+                        "wall_time": 0.01 + index * 0.000001,
+                        "scheduled_requests": {
+                            "num_prefill_requests": int(index % 3 != 0),
+                            "sum_prefill_tokens": 32 * (index + 1) if index % 3 != 0 else 0,
+                            "num_decode_requests": 1 + index % 8 if index % 3 != 1 else 0,
+                            "sum_decode_kv_tokens": 64 * (index + 1) if index % 3 != 1 else 0,
+                        },
+                    }
+                ]
+                for index in range(240)
+            ]
+        )
+        saved = model.save_state_snapshot(tmp_path / f"fit-{layout}")
+        timing.clear()
+        timing.update(saved)
+        if layout == "linear":
+            with pytest.raises(RuntimeError, match="requires explicit state_cache geometry"):
+                _runtime.run_replay_json(json.dumps(fitted_wire))
+        else:
+            native = json.loads(_runtime.run_replay_json(json.dumps(fitted_wire)))
+            assert native["completed_requests"] == 1
     lowered = materialize_aic_num_gpu_blocks(spec.backend_deployment.agg_engine_args)
     assert lowered["num_gpu_blocks"] == 99
     assert lowered["state_cache"] == {"bytes_per_request": 320}

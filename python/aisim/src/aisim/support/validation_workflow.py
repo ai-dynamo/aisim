@@ -161,10 +161,11 @@ def _execution_status(frozen: dict[str, Any]) -> str:
 def _collection_source(request: SupportRequest, root: Path) -> tuple[Any, Path, Path, list[dict[str, Any]]]:
     """Verify formal publication against every native row before qualification."""
     import pyarrow.parquet as pq
-    from collector.fpm_forward.config import PrefillSamplingProfile
+    from collector.fpm_forward.config import FPM_WARMUP_ITERATIONS, PrefillSamplingProfile
     from collector.fpm_forward.database import (
         aggregate_cell,
         published_dense_synthetic_cells,
+        published_median_policy,
         validate_formal_database_commit,
     )
     from collector.fpm_forward.planner import backend_identity_columns
@@ -203,6 +204,7 @@ def _collection_source(request: SupportRequest, root: Path) -> tuple[Any, Path, 
         max_cudagraph_capture_size=request.collection.max_prefill_cudagraph_size,
         cudagraph_policy=request.collection.prefill_cudagraph_policy,
     )
+    warmup = request.collection.warmup_iterations
     if (
         plan.options.vllm_max_model_len != request.search.context_length
         or plan.options.max_num_batched_tokens != scheduler["max_batched_tokens"]
@@ -220,6 +222,7 @@ def _collection_source(request: SupportRequest, root: Path) -> tuple[Any, Path, 
             else None
         )
         or plan.options.max_cudagraph_capture_size != request.collection.max_cudagraph_capture_size
+        or plan.options.warmup_iterations != (FPM_WARMUP_ITERATIONS if warmup is None else warmup)
     ):
         raise ValueError("source collection runtime limits differ from the reviewed onboarding settings")
     deployment = request.profile_deployment()
@@ -239,7 +242,8 @@ def _collection_source(request: SupportRequest, root: Path) -> tuple[Any, Path, 
     parquet, metadata = (Path(database[name]).resolve() for name in ("parquet", "metadata"))
     if any(not path.is_relative_to(root / "systems/data") for path in (parquet, metadata)):
         raise ValueError("formal data must belong to this source campaign")
-    published = validate_formal_database_commit(parquet, metadata, plan)
+    checkpoint_rows = database.get("cell_rows")
+    published = validate_formal_database_commit(parquet, metadata, plan, expected_cell_rows=checkpoint_rows)
     dense_cells = published_dense_synthetic_cells(published)
     rows = []
     for cell in plan.cells:
@@ -263,6 +267,7 @@ def _collection_source(request: SupportRequest, root: Path) -> tuple[Any, Path, 
                 campaign / "cells" / cell.cell_id,
                 expected_attempt_id=entry["attempt_id"],
                 dense_synthetic_kv=cell.cell_id in dense_cells,
+                median_policy=published_median_policy(published, cell, checkpoint_rows),
             )
         )
     canonical = lambda row: json.dumps(row, sort_keys=True, allow_nan=False)
@@ -273,7 +278,11 @@ def _collection_source(request: SupportRequest, root: Path) -> tuple[Any, Path, 
 
 def _holdout_evidence(plan: Any, campaign: Path, frozen: dict[str, Any]) -> list[dict[str, Any]]:
     """Reuse full canonical native records, not the bounded repeatability subset."""
-    from collector.fpm_forward.native_artifact import select_native_measurements, validate_native_collection
+    from collector.fpm_forward.native_artifact import (
+        plan_is_moe,
+        select_native_measurements,
+        validate_native_collection,
+    )
 
     evidence = []
     cells = {cell["cell_id"]: cell for cell in frozen["cells"]}
@@ -284,6 +293,8 @@ def _holdout_evidence(plan: Any, campaign: Path, frozen: dict[str, Any]) -> list
             campaign / "cells" / cell.cell_id / "raw",
             expected_plan_sha256=plan.sha256,
             expected_attempt_id=source["source_attempt_id"],
+            expected_backend=plan.backend,
+            expected_moe=plan_is_moe(plan),
         )
         evidence.append(
             {
@@ -597,12 +608,12 @@ def check_collection_report(
 
 def _check_replay(path: Path, original: SupportRequest, collection: dict[str, Any], source_plan: Any) -> dict[str, Any]:
     from .finalization import (
-        _finalized_resources,
         _verify_collection,
         finalization_manifest,
         verify_finalized_data,
         verify_finalized_quality,
     )
+    from .runtime import _matches_finalized_resources
     from .validation import _completion_issues, _fpm_artifacts, _prediction_config
 
     report = _json(path)
@@ -640,13 +651,7 @@ def _check_replay(path: Path, original: SupportRequest, collection: dict[str, An
         quality = verify_finalized_quality(manifest)
         if quality is not None:
             verified_manifest["collection_quality"] = quality
-        expected_resources, _ = _finalized_resources(
-            original,
-            observations,
-            verified_manifest,
-            source_references=manifest.get("observation_provenance") == "source_references",
-        )
-        if request.profile_deployment().resources.model_dump(mode="json") != expected_resources:
+        if not _matches_finalized_resources(request, original, observations, verified_manifest, manifest):
             raise ValueError("finalized replay resources differ from verified collection memory")
     request.profile_deployment().resources.require_memory()
     trace = _checked(report["trace"])

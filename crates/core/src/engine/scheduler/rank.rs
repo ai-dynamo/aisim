@@ -58,6 +58,8 @@ pub struct SchedulerRank {
     /// decode speedup is 1, so the shared duration takes one speedup. With
     /// another decode speedup, every rank keeps its own phase pricing.
     group_pricing: bool,
+    phase_priced_forward_ns: u128,
+    tracks_attention_dp_wait: bool,
     /// When the scheduled pass started, until it is resolved.
     scheduled_at_ms: Option<f64>,
     /// vLLM `launch`: outputs the engine loop has not returned yet.
@@ -138,6 +140,13 @@ impl SchedulerRank {
         }
     }
 
+    pub(crate) fn sampled_prompt_tokens(&self) -> u64 {
+        match &self.core {
+            EngineCore::Vllm(core) => core.sampled_prompt_tokens,
+            EngineCore::Sglang(_) => 0,
+        }
+    }
+
     /// Per-rank G2 only. Shared G2 is observed through its deployment registry.
     pub(crate) fn per_rank_host_cache_metrics(&self) -> Option<crate::engine::HostCacheMetrics> {
         match &self.core {
@@ -194,12 +203,16 @@ impl SchedulerRank {
                 capture_kv_events,
             )),
         };
+        let tracks_attention_dp_wait =
+            identity.dp_size.get() > 1 && timing.tracks_attention_dp_wait();
         Ok(Self {
             core,
             handoff_requests: HashMap::new(),
             timing,
             dp_rank: identity.dp_rank,
             group_pricing: config.decode_speedup_ratio == 1.0,
+            phase_priced_forward_ns: 0,
+            tracks_attention_dp_wait,
             scheduled_at_ms: None,
             held_outputs: config.launch.map(|_| HeldOutputs::default()),
         })
@@ -351,7 +364,11 @@ impl RankEngine for SchedulerRank {
             self.handoff_requests
                 .retain(|_, tracked_request| tracked_request != request_id);
         }
-        map_command_effects(effects, self.metrics(), suppressed_pending_output)
+        map_command_effects(
+            effects,
+            self.metrics_after_destination_retry(),
+            suppressed_pending_output,
+        )
     }
 
     fn is_ready(&self) -> bool {
@@ -415,6 +432,18 @@ impl RankEngine for SchedulerRank {
             .context("external iteration prediction failed")
     }
 
+    fn tracks_attention_dp_wait(&self) -> bool {
+        self.tracks_attention_dp_wait
+    }
+
+    fn phase_priced_forward_ns(&self) -> u128 {
+        self.phase_priced_forward_ns
+    }
+
+    fn record_phase_priced_wait(&self, wait_ms: f64) -> Result<()> {
+        self.timing.record_phase_priced_wait(wait_ms)
+    }
+
     fn resolve_pass(
         &mut self,
         iteration: Option<&IterationMs>,
@@ -424,6 +453,10 @@ impl RankEngine for SchedulerRank {
             .take()
             .ok_or_else(|| anyhow!("scheduler rank has no scheduled pass to resolve"))?;
         let pass = self.core.resolve_pass(iteration)?;
+        if self.tracks_attention_dp_wait && iteration.is_none() {
+            self.phase_priced_forward_ns =
+                pass.forward_time.prefill.as_nanos() + pass.forward_time.decode.as_nanos();
+        }
         let end_ms = pass.end_ms;
         let end_without_selection_ms = pass.end_without_selection_ms;
         let previous_returned_ms = pass.previous_returned_ms;
@@ -471,7 +504,7 @@ impl RankEngine for SchedulerRank {
         // a later live adapter latches the last non-empty observation.
         let sglang_cache_hit_tokens = pending.effects.metrics.sglang_cache_hit_tokens;
         let sglang_cache_total_tokens = pending.effects.metrics.sglang_cache_total_tokens;
-        pending.effects.metrics = self.metrics();
+        pending.effects.metrics = self.metrics_after_destination_retry();
         pending.effects.metrics.sglang_cache_hit_tokens = sglang_cache_hit_tokens;
         pending.effects.metrics.sglang_cache_total_tokens = sglang_cache_total_tokens;
         // SGLang passes can include preselection write-back waits or end before
@@ -527,7 +560,7 @@ impl RankEngine for SchedulerRank {
         Ok(Some(PassCompletionEffects {
             lifecycle_events,
             kv_events,
-            metrics: self.metrics(),
+            metrics: self.metrics_after_destination_retry(),
             forward_pass_metrics: ForwardPassMetrics {
                 duration_ms: (telemetry_end_ms - started_at_ms).max(0.0),
                 ..Default::default()
@@ -597,6 +630,14 @@ enum HandoffTrackingUpdate {
 }
 
 impl SchedulerRank {
+    fn metrics_after_destination_retry(&mut self) -> Metrics {
+        let mut metrics = self.metrics();
+        if let EngineCore::Vllm(core) = &mut self.core {
+            metrics.g1_destination_lookup = core.destination_lookup.take();
+        }
+        metrics
+    }
+
     fn apply_handoff_tracking_update(&mut self, update: HandoffTrackingUpdate) {
         match update {
             HandoffTrackingUpdate::None => {}
@@ -852,8 +893,10 @@ fn map_metrics(metrics: MockerMetrics) -> Metrics {
         running_requests: metrics.running_requests,
         waiting_requests: metrics.waiting_requests,
         preemptions_total: metrics.vllm_preemptions_total,
+        g1_destination_lookup: None,
         sglang_cache_hit_tokens: metrics.sglang_cache_hit_tokens,
         sglang_cache_total_tokens: metrics.sglang_cache_total_tokens,
+        sglang_token_usage: metrics.sglang_token_usage,
     }
 }
 

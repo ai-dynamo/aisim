@@ -76,7 +76,10 @@ pub struct Request {
     pub tokens: Vec<u32>,
     /// Requested output length.
     pub max_output_tokens: usize,
-    /// Optional exact output IDs. Its length overrides `max_output_tokens`.
+    /// Optional exact output IDs. Generation stops at its length, which
+    /// overrides `max_output_tokens`. The SGLang scheduler still budgets
+    /// admission and retraction from a larger `max_output_tokens`, as SGLang
+    /// reserves room for the requested `max_new_tokens`.
     /// When absent, each output token is derived from `request_id` and its
     /// output position, so reusing a request ID reproduces the same stream.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -98,27 +101,38 @@ pub struct Request {
 }
 
 /// Commands supported by the standalone scheduler.
+///
+/// A KV handoff has a source on the rank that prefills and a destination on
+/// the rank that decodes. A prefill rank refuses the destination commands and
+/// a decode rank refuses the source commands. An aggregated rank takes both,
+/// except with `kv_cache_groups`, where it refuses all six.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     /// Submit one request.
     Submit(Request),
     /// Submit a request whose completed prefill KV must remain source-held.
+    /// A source command, for a prefill rank.
     SubmitHandoffPrefill {
         handoff_id: HandoffId,
         request: Request,
     },
     /// Accept a decode request and reserve its destination KV footprint.
+    /// A destination command, for a decode rank.
     ReserveDestination {
         handoff_id: HandoffId,
         request: Request,
     },
     /// Make a reserved destination runnable after transfer completion.
+    /// A destination command, for a decode rank.
     ActivateDestination { handoff_id: HandoffId },
     /// Release a successfully transferred source hold.
+    /// A source command, for a prefill rank.
     ReleaseSource { handoff_id: HandoffId },
     /// Cancel pending or held source ownership.
+    /// A source command, for a prefill rank.
     CancelSource { handoff_id: HandoffId },
     /// Cancel pending, reserved, or active destination ownership.
+    /// A destination command, for a decode rank.
     CancelDestination { handoff_id: HandoffId },
     /// Cancel one request.
     ///
@@ -159,6 +173,7 @@ pub enum LifecycleEvent {
     DestinationReserved {
         handoff_id: HandoffId,
         request_id: Uuid,
+        /// Missing source timing units: tokens for linear caches, bytes for grouped caches.
         transferable_prompt_tokens: usize,
     },
     /// A host-aware scheduler reached a scheduler-thread stage for one request.
@@ -236,14 +251,39 @@ pub enum KvEventTier {
     /// Device (G1) KV cache. Omitted from serialized events.
     #[default]
     Device,
-    /// The native G2 host cache reachable by the publishing rank: its private
-    /// `dp_rank_local` cache or a `cluster_shared` pool.
+    /// Host memory. In the worker domain, the native G2 host cache reachable
+    /// by the publishing rank: its private `dp_rank_local` cache or a
+    /// `cluster_shared` pool. In the cache-owner domain, the rank's
+    /// KVCR-owned memory (`kvcr.local_g2`).
     HostPinned,
+    /// The rank's KVCR-owned disk cache (`kvcr.g3`), in the cache-owner domain.
+    Disk,
 }
 
 impl KvEventTier {
     fn is_device(&self) -> bool {
         *self == Self::Device
+    }
+}
+
+/// Who owns the cache whose residency a [`KvEvent`] describes, apart from
+/// its [`KvEventTier`]: Dynamo's `ResidencyDomain`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KvEventDomain {
+    /// The engine worker's own cache: G1 or its G2. Omitted from serialized
+    /// events.
+    #[default]
+    Worker,
+    /// A cache owner beside the worker, which serves the publishing rank and
+    /// its peers on its own: the rank's KVCR store (`kvcr.local_g2`,
+    /// `kvcr.g3`).
+    CacheOwner,
+}
+
+impl KvEventDomain {
+    fn is_worker(&self) -> bool {
+        *self == Self::Worker
     }
 }
 
@@ -259,6 +299,9 @@ pub struct KvEvent {
     /// Residency tier; absent means [`KvEventTier::Device`].
     #[serde(default, skip_serializing_if = "KvEventTier::is_device")]
     pub tier: KvEventTier,
+    /// Residency domain; absent means [`KvEventDomain::Worker`].
+    #[serde(default, skip_serializing_if = "KvEventDomain::is_worker")]
+    pub domain: KvEventDomain,
 }
 
 /// First-admission provenance for prompt tokens reused across cache tiers.
@@ -276,7 +319,10 @@ pub struct CacheTierAttribution {
 pub struct Admission {
     /// Admitted request.
     pub request_id: Uuid,
-    /// Prompt tokens reused from all KV-cache tiers.
+    /// Prompt tokens reused from all KV-cache tiers. For a readmission on a
+    /// rank with KV cache groups, the tokens of the request that the
+    /// admission served from the cache, which can include its own output
+    /// tokens.
     pub reused_input_tokens: usize,
     /// Tier provenance captured before a host-loaded prefix becomes G1.
     pub cache_tier_attribution: Option<CacheTierAttribution>,
@@ -374,6 +420,9 @@ pub struct Metrics {
     pub running_requests: u64,
     pub waiting_requests: u64,
     pub preemptions_total: u64,
+    /// G1 lookup performed by a grouped destination at this command or pass
+    /// completion. A blocked reservation still contributes its lookup.
+    pub g1_destination_lookup: Option<PrefixCacheLookupCounts>,
     /// SGLang radix-cache tokens reused by the most recently completed pass.
     ///
     /// Backends without an equivalent pass-local metric report zero.
@@ -381,6 +430,13 @@ pub struct Metrics {
     /// Total SGLang prefill tokens considered by the most recently completed
     /// pass. Backends without an equivalent pass-local metric report zero.
     pub sglang_cache_total_tokens: u64,
+    /// SGLang full-pool token usage,
+    /// `(total - (available + evictable)) / total`, in tokens and unrounded.
+    /// This is the full-pool term of SGLang's `sglang:token_usage` and equals
+    /// `sglang:full_token_usage`. Unlike `cache_usage`, evictable radix-cache
+    /// tokens count as free. SWA and Mamba pools are not included. Other
+    /// backends report zero.
+    pub sglang_token_usage: f64,
 }
 
 /// Per-pass scheduling statistics.
@@ -422,7 +478,7 @@ pub struct CommandEffects {
     pub suppressed_pending_output: bool,
 }
 
-/// G1 prefix-cache lookup observations at scheduler pass start.
+/// G1 prefix-cache lookup observations during scheduling or destination reservation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct PrefixCacheLookupCounts {
     pub query_count: u64,

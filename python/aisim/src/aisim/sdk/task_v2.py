@@ -1106,9 +1106,11 @@ class Task:
         # means the FP8 it runs. A whole-model FPM identity is caller-owned, as in
         # the resolvers (helpers.resolve_trtllm_mla_compute): its fmha_quant_mode
         # names the collected cell, not the kernel precision.
+        if self.forward_model == "fpm" and self._architecture == "KimiK31ForConditionalGeneration":
+            return
         for role in roles:
             if self.forward_model == "fpm":
-                break
+                continue  # Keep whole-model cell identity out of TRT-LLM kernel promotion.
             if role == "decode" or self._role_attr(role, "fmha_quant_mode") != common.FMHAQuantMode.bfloat16:
                 continue
             sm_version = load_system_spec(self._role_attr(role, "system_name")).get("gpu", {}).get("sm_version")
@@ -1155,6 +1157,13 @@ class Task:
                 continue
             if self._role_attr(role, "fmha_quant_mode") != common.FMHAQuantMode.fp8:
                 continue
+            if self._architecture == "KimiK31ForConditionalGeneration":
+                database = self._try_load_role_database(role)
+                resolved_mode = getattr(
+                    database, "_default_database_mode", common.DatabaseMode[(self.database_mode or "SILICON").upper()]
+                )
+                if resolved_mode == common.DatabaseMode.SOL:
+                    continue
             ctx_ops = [ctx for ctx, _gen in self._reachable_attention_op_keys(role)]
             supported = {op: self._context_fmha_supported_modes(role, op) for op in ctx_ops}
             informative = [modes for modes in supported.values() if modes]
@@ -1197,7 +1206,10 @@ class Task:
             if len(regimes) == 2:
                 break
         backend_name = self._role_attr(role, "backend_name")
-        return [attention_op_keys(self._model_family, backend_name, large) for large in sorted(regimes or {False})]
+        return [
+            attention_op_keys(self._model_family, backend_name, large, architecture=self._architecture)
+            for large in sorted(regimes or {False})
+        ]
 
     def _attention_op_keys(self, role: str) -> tuple[str, str]:
         """The role's primary (context_op, generation_op) keys: the large-EP
@@ -1524,6 +1536,9 @@ class Task:
             database,
             ctx_op,
             self._role_attr(role, "kvcache_quant_mode"),
+            architecture=self._architecture,
+            attention_backend=self.attention_backend,
+            gemm_quant_mode=self._role_attr(role, "gemm_quant_mode"),
         )
 
     def _attention_quant_identity_mixed(self, role: str) -> bool:
@@ -2138,8 +2153,9 @@ class Task:
             raise ValueError("agg mode requires model_path")
         if not self.system_name:
             raise ValueError("agg mode requires system_name")
-        # fp8_static is not hard-gated to trtllm: it is derived from the dynamic
-        # fp8 GEMM minus compute_scale/scale_matrix overhead and works on any
+        # fp8_static is not hard-gated to trtllm: it is read from its own GEMM
+        # rows when the table has them, and is otherwise derived from the dynamic
+        # fp8 GEMM minus compute_scale/scale_matrix overhead; it works on any
         # backend whose perf DB carries those tables.  _validate_database_quant_modes
         # rejects it on backends/systems that lack the data.
 
@@ -2205,10 +2221,11 @@ class Task:
         database = self._try_load_role_database(role)
 
         if database is None:
-            # In SILICON mode the DB must exist; fp8_static is derived from
-            # compute_scale/scale_matrix overhead tables we can't confirm without it,
-            # so fail fast rather than defer to a late run() failure.  Other modes
-            # (and other quant modes) keep deferring to the sweep.
+            # In SILICON mode the DB must exist; fp8_static needs its own GEMM rows
+            # or the compute_scale/scale_matrix overhead tables, which we can't
+            # confirm without it, so fail fast rather than defer to a late run()
+            # failure.  Other modes (and other quant modes) keep deferring to
+            # the sweep.
             if self.database_mode in (None, common.DatabaseMode.SILICON.name) and (
                 self._role_attr(role, "gemm_quant_mode") == common.GEMMQuantMode.fp8_static
             ):
@@ -2218,6 +2235,11 @@ class Task:
                 )
             return
 
+        resolved_mode = (
+            database.get_default_database_mode()
+            if hasattr(database, "get_default_database_mode")
+            else common.DatabaseMode[(self.database_mode or "SILICON").upper()]
+        )
         supported: dict = getattr(database, "supported_quant_mode", {}) or {}
         is_moe = self._is_moe
 
@@ -2231,7 +2253,8 @@ class Task:
         # shared quant-transfer primitive in operations/util_empirical.py) can
         # synthesize a quant from a collected sibling: XQUANT borrows within the
         # same (memory, compute) profile, XPROFILE borrows across profiles rescaled
-        # by the op's util-LEVEL ratio. This gate mirrors exactly what the resolved
+        # by the op's util-LEVEL ratio (a GEMM borrows from no fp8_static rows, so
+        # that name is never a donor here). This gate mirrors exactly what the resolved
         # policy + DB contents make reachable at query time — truly-unreachable
         # quants still fail early here rather than crashing late in the sweep.
         # Admission only holds if (a) we're in a non-SILICON mode AND (b) the
@@ -2286,7 +2309,9 @@ class Task:
             qp = _mode_profile(mode)
             return any(p != qp for p in _supported_profiles(mode, supported_names))
 
-        def _check(op: str, mode: Any, *, profile_transfer: bool = False) -> None:
+        def _check(
+            op: str, mode: Any, *, profile_transfer: bool = False, supported_modes: list[str] | None = None
+        ) -> None:
             if mode is None:
                 return
             # Strict per-dtype FLOPS resolution happens at every query entry
@@ -2302,8 +2327,8 @@ class Task:
             _spec = getattr(database, "system_spec", None)
             if _spec is not None and getattr(getattr(mode, "value", None), "compute_dtype", None) is not None:
                 common.get_quant_tc_flops(_spec, mode)
-            modes = supported.get(op, []) or []
-            if not modes:
+            modes = (supported.get(op, []) or []) if supported_modes is None else supported_modes
+            if not modes and supported_modes is None:
                 return  # DB doesn't record support for this op; skip
             name = mode.name if hasattr(mode, "name") else str(mode)
             if name in modes:
@@ -2321,12 +2346,16 @@ class Task:
             # fp8_static is a COMPOSITE mode: its base GEMM is transferable, but
             # it also requires compute_scale/scale_matrix overhead tables that
             # have no transfer ladder (by design). Its admission stays purely
-            # data-driven (fp8_static in modes iff all three tables exist, see
-            # _gemm_key_names).
+            # data-driven (see _gemm_key_names: its own GEMM rows plus
+            # scale_matrix, or fp8 plus both overhead tables).
             transfer_ok = profile_transfer and mode is not common.GEMMQuantMode.fp8_static
-            if transfer_ok and xquant_enabled and _profile_reachable(mode, modes):
+            # The engine never takes fp8_static GEMM rows as a ladder reference
+            # (gemm_table_quants in operators/gemm.rs), so the name is no donor
+            # here. It stays in ``modes`` for the direct ``name in modes`` test.
+            donors = [m for m in modes if m != "fp8_static"] if op == "gemm" else modes
+            if transfer_ok and xquant_enabled and _profile_reachable(mode, donors):
                 return  # XQUANT-reachable in HYBRID/EMPIRICAL (same-profile data)
-            if transfer_ok and xprofile_enabled and _xprofile_reachable(op, mode, modes):
+            if transfer_ok and xprofile_enabled and _xprofile_reachable(op, mode, donors):
                 return  # XPROFILE-reachable (calibrated level + any other-profile data)
             exc_type = UnsupportedWideepConfigError if op.startswith("wideep_") else ValueError
             raise exc_type(
@@ -2356,14 +2385,66 @@ class Task:
               losing them is not silent.
             - No informative op at all -> abstain (legacy behavior for ops the
               DB records nothing about)."""
+            # SOL computes K3.1 KV layouts analytically. FP8 still requires
+            # an explicit physical backend, independently of measured coverage.
+            if (
+                self._architecture == "KimiK31ForConditionalGeneration"
+                and mode == common.KVCacheQuantMode.fp8
+                and self.attention_backend not in ("flashmla", "trtllm_mla")
+            ):
+                raise ValueError("Kimi K3.1 FP8 KV requires attention_backend=flashmla or trtllm_mla")
+            if (
+                self._architecture == "KimiK31ForConditionalGeneration"
+                and resolved_mode == common.DatabaseMode.SOL
+                and (
+                    mode
+                    in (
+                        common.KVCacheQuantMode.bfloat16,
+                        common.FMHAQuantMode.bfloat16,
+                        common.FMHAQuantMode.fp8,
+                    )
+                    or (mode == common.KVCacheQuantMode.fp8 and self.attention_backend in ("flashmla", "trtllm_mla"))
+                )
+            ):
+                # Analytic FMHA still needs hardware compute support even when
+                # it has no measured table to validate against.
+                if isinstance(mode, common.FMHAQuantMode) and getattr(database, "system_spec", None) is not None:
+                    common.get_quant_tc_flops(database.system_spec, mode)
+                ops = [op for op in ops if op not in ("dsa_context_module", "dsa_generation_module")]
+            if self.forward_model == "fpm" and self._architecture == "KimiK31ForConditionalGeneration":
+                # The whole-forward profile supplies the timing cell. Keep the
+                # physical KV backend check above, independent of timing coverage.
+                ops = [op for op in ops if op != "dsa_generation_module"]
             informative = [op for op in ops if supported.get(op)]
             if not informative:
                 return
-            _check(informative[0], mode)
+
+            def _attention_modes(op):
+                if (
+                    self._architecture != "KimiK31ForConditionalGeneration"
+                    or resolved_mode != common.DatabaseMode.SILICON
+                ):
+                    return None
+                from aisim.sdk.perf_database import context_fmha_supported_modes, dsa_generation_supported_modes
+
+                identity = dict(
+                    architecture=self._architecture,
+                    attention_backend=self.attention_backend,
+                    gemm_quant_mode=self._role_attr(role, "gemm_quant_mode"),
+                )
+                if op == "dsa_context_module":
+                    return context_fmha_supported_modes(
+                        database, op, self._role_attr(role, "kvcache_quant_mode"), **identity
+                    )
+                if op == "dsa_generation_module":
+                    return dsa_generation_supported_modes(database, **identity)
+                return None
+
+            _check(informative[0], mode, supported_modes=_attention_modes(informative[0]))
             unusable = []
             for op in informative[1:]:
                 try:
-                    _check(op, mode)
+                    _check(op, mode, supported_modes=_attention_modes(op))
                 except (ValueError, UnsupportedWideepConfigError):
                     unusable.append(op)
             if unusable:
@@ -2393,7 +2474,7 @@ class Task:
             _check("moe", self._role_attr(role, "moe_quant_mode"), profile_transfer=True)
 
         # FMHA: only meaningful for context-using workers (agg, prefill).
-        if validate_context:
+        if validate_context and self.forward_model != "fpm":
             _check_attention([ctx for ctx, _gen in attention_op_pairs], self._role_attr(role, "fmha_quant_mode"))
 
         # KV cache: only meaningful for generation-using workers (agg, decode).
@@ -2849,7 +2930,7 @@ class Task:
         runtime_config = self.build_runtime_config(batch_size=batch_size)
         database = self._load_database(self.system_name, self.backend_name, self.backend_version)
         backend = get_backend(self.backend_name, self.system_name, system_spec=getattr(database, "system_spec", None))
-        model = get_model(self.model_path, model_config, self.backend_name)
+        model = get_model(self.model_path, model_config, self.backend_name, database=database)
 
         backend_kwargs: dict[str, Any] = {}
         if self.max_seq_len is not None:
@@ -2959,7 +3040,7 @@ class Task:
         p_rt = self.build_runtime_config(batch_size=prefill_batch_size)
         p_db = self._load_database(self.prefill_system_name, self.prefill_backend_name, self.prefill_backend_version)
         p_backend = get_backend(self.prefill_backend_name)
-        p_model = get_model(self.prefill_model_path, p_mc, self.prefill_backend_name)
+        p_model = get_model(self.prefill_model_path, p_mc, self.prefill_backend_name, database=p_db)
 
         worker_kwargs: dict[str, Any] = {}
         if self.free_gpu_memory_fraction is not None:
@@ -2997,7 +3078,7 @@ class Task:
         d_rt = self.build_runtime_config(batch_size=decode_batch_size)
         d_db = self._load_database(self.decode_system_name, self.decode_backend_name, self.decode_backend_version)
         d_backend = get_backend(self.decode_backend_name)
-        d_model = get_model(self.decode_model_path, d_mc, self.decode_backend_name)
+        d_model = get_model(self.decode_model_path, d_mc, self.decode_backend_name, database=d_db)
 
         d_summary = predict_disagg_worker(
             model=d_model,

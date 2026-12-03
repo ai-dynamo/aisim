@@ -1160,6 +1160,73 @@ test("AgentX pools requests directly and averages run errors equally", () => {
   assert.equal(unavailable.request_errors.ttft_ms.prediction,null);
 });
 
+test("AgentX shows rule W1 beside the official metrics, only over the runs that carry it", () => {
+  const context = vm.createContext({window: {addEventListener() {}}});
+  vm.runInContext(readFileSync(new URL("../pages/e2e-accuracy/agentx.js", import.meta.url), "utf8"), context);
+  const metric = (e2e, quantile) => ({n:100, excluded:0, e2e, e2e_se:1, quantile, quantile_se:1});
+  const metrics = (official, w1) => ({
+    tpot_ms:metric(official[0],official[1]), ttft_ms:metric(official[2],official[3]), step:null,
+    ...(w1 === undefined ? {} : {warmup:w1 && {rule:"W1", window_s:9, requests:[1,2], excluded:2, excluded_matched:2,
+      tpot_ms:metric(w1[0],w1[1]), ttft_ms:metric(w1[2],w1[3])}}),
+  });
+  const run = (model, accuracy, extra = {}) => ({category:"agentx", model, hardware:"B300", backend:"sglang", precision:"NVFP4",
+    tensor_parallel:8, lanes:1, performance_model:"op_level", config_summary:[{name:"Estimation",value:"op_level"}],
+    accuracy_metrics:accuracy, ...extra});
+  context.runs = [
+    run("M1", metrics([10,12,30,40],[10.5,12,20,25])),
+    run("M1", metrics([20,22,50,60],[22,22,30,35])),
+    // A run recorded before W1 is not averaged into the W1 comparison.
+    run("M1", metrics([99,99,99,99])),
+    run("M2", metrics([5,6,7,8], null)),
+    run("M3", metrics([1,2,3,4])),
+    run("<b>M4</b>", metrics([1,2,3,4],[1,2,2,2])),
+    run("M4", metrics([1,2,3,4],[1,2,2,2]), {hardware:"H200"}),
+  ];
+  const aggregate = JSON.parse(vm.runInContext("JSON.stringify(window.AgentX.warmupAggregate(runs.slice(0,3)))", context));
+  assert.equal(aggregate.recorded, 2);
+  assert.equal(aggregate.runs, 2);
+  assert.equal(aggregate.excluded, 4);
+  const stat = (m, k) => aggregate.stats.find((x) => x.m === m && x.k === k);
+  assert.deepEqual([stat("tpot_ms","e2e").official, stat("tpot_ms","e2e").w1], [15, 16.25]);
+  assert.deepEqual([stat("ttft_ms","e2e").official, stat("ttft_ms","e2e").w1], [40, 25]);
+  // A null metric in one run drops that run from that cell on both sides; it does not cancel the cell.
+  context.partial = JSON.parse(JSON.stringify(context.runs.slice(0,2)));
+  context.partial[1].accuracy_metrics.warmup.ttft_ms.e2e = null;
+  const partial = JSON.parse(vm.runInContext("JSON.stringify(window.AgentX.warmupAggregate(partial))", context));
+  assert.deepEqual([partial.stats.find((x) => x.m === "ttft_ms" && x.k === "e2e").official, partial.stats.find((x) => x.m === "ttft_ms" && x.k === "e2e").w1], [30, 20]);
+  assert.equal(partial.stats.find((x) => x.m === "tpot_ms" && x.k === "e2e").runs, 2);
+  const html = vm.runInContext("window.AgentX.warmupTable(runs)", context);
+  const rows = html.split("<tr data-w1-entry>").slice(1);
+  assert.equal(rows.length, 5);
+  const [m1, m2, m3, escaped, h200] = rows;
+  assert.match(m1, /15\.0% → 16\.3%<small>2 of 3 runs<\/small>/);
+  assert.match(m1, /40\.0% → 25\.0%<small>2 of 3 runs<\/small>/);
+  assert.match(m1, /4 requests<small>2 of 3 runs<\/small>/);
+  // W1 unavailable for a current run is not labelled historical; a result without the key is.
+  assert.match(m2, /Unavailable/);
+  // The reason names the non-completed run as well as the measurement-quality causes: a failed replay publishes no W1.
+  assert.match(m2, /the run did not complete, no issue times, or more exclusions than V1 allows/);
+  assert.doesNotMatch(m2, /historical result/);
+  assert.match(m3, /Not computed<\/span><small>historical result/);
+  // Published model names are escaped, and entries that differ by hardware are told apart.
+  assert.ok(!html.includes("<b>M4</b>"));
+  assert.match(escaped, /&lt;b&gt;M4&lt;\/b&gt;/);
+  assert.match(escaped, /B300 · sglang/);
+  assert.match(h200, /H200 · sglang/);
+  assert.match(html, /official → with W1/);
+  // The point page adds the count and the four before/after rows only when a run carries W1.
+  const point = vm.runInContext("window.AgentX.metricsTable(runs.slice(0,2))", context);
+  assert.match(point, /data-metric="w1-excluded"[^>]*><th scope="row">Warm-up requests excluded \(rule W1\)<\/th><td>4<\/td>/);
+  assert.match(point, /data-metric="w1-e2e-ttft_ms"[^>]*>.*40\.00% → 25\.00%/);
+  assert.match(point, /warm-up requests excluded: 4 · 2 of 2 runs/);
+  // A cell that averages fewer runs than the entry has says so: the null TTFT e2e of one run drops that run from that cell only.
+  const partialTable = vm.runInContext("window.AgentX.warmupTable(partial)", context);
+  assert.match(partialTable, /30\.0% → 20\.0%<small>1 of 2 runs<\/small>/);
+  assert.match(partialTable, /15\.0% → 16\.3%<small>2 of 2 runs<\/small>/);
+  assert.match(vm.runInContext("window.AgentX.metricsTable(runs.slice(3,4))", context), /Unavailable: the run did not complete, no issue times/);
+  assert.ok(!vm.runInContext("window.AgentX.metricsTable(runs.slice(4,5))", context).includes("w1-"));
+});
+
 function featureCell(html,id,source) {
   return html.split(`data-feature="${id}">`)[1].split("</tr>")[0].split(`<td data-source="${source}">`)[1].split("</td>")[0];
 }
@@ -1305,7 +1372,8 @@ test("AgentX performance-model labels use recorded estimator and prediction data
   const label=runs=>{context.runs=runs;return vm.runInContext("window.AgentX.performanceModel(runs)",context);};
   const run={backend:"vllm",measured_backend_version:"0.30.0",prediction_backend_version:"0.31.0",config_summary:[{name:"Estimation",value:"op_level"}]};
   assert.equal(label([run,run]),"Op-based perf model (vllm 0.31.0)");
-  assert.equal(vm.runInContext("window.AgentX.performanceModel(runs,true)",context),"Op-based (vllm 0.31.0)");
+  assert.equal(vm.runInContext("window.AgentX.performanceModel(runs,true)",context),"Op-based");
+  assert.equal(label([{...run,performance_model:"fpm_learned",config_summary:[{name:"Estimation",value:"fpm_learned"}]}]),"Learned FPM perf model (vllm 0.31.0)");
   assert.equal(label([{...run,config_summary:[]}]),"Unrecorded perf model (vllm 0.31.0)");
   assert.equal(label([{...run,prediction_backend_version:null}]),"Op-based perf model (vllm version unrecorded)");
   const regression={...run,config_summary:[{name:"Estimation",value:"fpm_regression"}]};
@@ -1355,4 +1423,84 @@ test("summary version readers reject unknown and mixed field contracts", () => {
     app.set("input", input);
     assert.throws(() => app.run("validateSummary(input)"), /unexpected field/);
   }
+});
+
+
+test("AgentX agreed metrics pool steps exactly and average request errors over runs", () => {
+  const context=vm.createContext({window:{}});
+  vm.runInContext(readFileSync(new URL("../pages/e2e-accuracy/agentx.js",import.meta.url),"utf8"),context);
+  const request=(e2e,se,n,excluded=0)=>({n,excluded,e2e,e2e_se:se,quantile:e2e/2,quantile_se:se});
+  const step=(n,sum,sq)=>({n,sum_ape:sum,sum_sq_ape:sq});
+  const run=(e2e,se,steps)=>({accuracy_metrics:{tpot_ms:request(e2e,se,10,1),ttft_ms:request(e2e*2,se,10),step:{seed:7,dropped_shifted:2,decode:steps,prefill:step(0,0,0)}}});
+  context.runs=[run(10,3,step(2,4,10)),run(20,4,step(2,8,34))];
+  const {request:agg,steps}=vm.runInContext("({request:window.AgentX.requestAggregate(runs),steps:window.AgentX.stepAggregate(runs)})",context);
+  assert.equal(agg["tpot_ms/e2e"].v,15);
+  assert.equal(agg["tpot_ms/e2e"].se,2.5);
+  assert.equal(agg["tpot_ms/e2e"].req,20);
+  assert.equal(agg.excluded,2);
+  // Pooled APEs 1,3,3,5: mean 3, sample variance 8/3.
+  assert.equal(steps.decode.mape,3);
+  assert.ok(Math.abs(steps.decode.se-Math.sqrt(8/3/4))<1e-12);
+  assert.equal(steps.decode.n,4);
+  assert.equal(steps.prefill,null);
+  assert.equal(steps.dropped,4);
+});
+
+test("AgentX SpecDec shows None only for a recorded disabled state", () => {
+  const context=vm.createContext({window:{}});
+  vm.runInContext(readFileSync(new URL("../pages/e2e-accuracy/agentx.js",import.meta.url),"utf8"),context);
+  const spec=feature=>{context.run=feature===undefined?{}:{simulation_features:{roles:[{features:[{id:"speculation",...feature}]}]}};return vm.runInContext("window.AgentX.specDec(run)",context);};
+  assert.equal(spec(undefined),"Unrecorded");
+  assert.equal(spec({state:"failed_to_record",parameters:{method:null}}),"Unrecorded");
+  assert.equal(spec({state:"disabled",parameters:{method:"off"}}),"None");
+  assert.equal(spec({state:"enabled",parameters:{method:null,draft_length:3}}),"Unrecorded");
+  assert.equal(spec({state:"enabled",parameters:{method:"off"}}),"None");
+  assert.match(spec({state:"enabled",parameters:{method:"mtp",draft_length:3}}),/^MTP<small>3 draft tokens/);
+});
+
+test("AgentX metric cells label historical results and keep exclusions without a score", () => {
+  const context=vm.createContext({window:{}});
+  vm.runInContext(readFileSync(new URL("../pages/e2e-accuracy/agentx.js",import.meta.url),"utf8"),context);
+  const cells=runs=>{context.runs=runs;return vm.runInContext("window.AgentX.cells(runs)",context);};
+  const historical=cells([{id:"old"}]);
+  assert.equal((historical.match(/Not computed/g)||[]).length,6);
+  const empty={n:0,excluded:0,e2e:null,quantile:null,e2e_se:null,quantile_se:null};
+  const burst=cells([{accuracy_metrics:{tpot_ms:{...empty,excluded:3},ttft_ms:empty,step:null}}]);
+  assert.doesNotMatch(burst,/Not computed/);
+  assert.match(burst,/3 excluded &lt;1 ms/);
+});
+
+test("AgentX step error pools each capture set once across variants", () => {
+  const context=vm.createContext({window:{}});
+  vm.runInContext(readFileSync(new URL("../pages/e2e-accuracy/agentx.js",import.meta.url),"utf8"),context);
+  const step={seed:7,dropped_shifted:1,decode:{n:2,sum_ape:4,sum_sq_ape:10},prefill:{n:0,sum_ape:0,sum_sq_ape:0}};
+  const variant=(lanes,perf)=>({model:"m",lanes,performance_model:perf,accuracy_metrics:{step}});
+  context.runs=[variant(8,"op_level"),variant(8,"op_level"),variant(8,"fpm_learned"),variant(14,"op_level")];
+  const steps=vm.runInContext("window.AgentX.stepAggregate(runs)",context);
+  assert.equal(steps.decode.n,6);
+  assert.equal(steps.dropped,3);
+});
+
+test("AgentX detail links select one dashboard configuration", () => {
+  const context=vm.createContext({window:{},URL,URLSearchParams,location:{href:"https://example.test/e2e-accuracy/"}});
+  vm.runInContext(readFileSync(new URL("../pages/e2e-accuracy/agentx.js",import.meta.url),"utf8"),context);
+  const run=(id,hardware,backend)=>({id,category:"agentx",model:"m",hardware,backend,precision:"fp4",tensor_parallel:8,lanes:8,performance_model:"op_level"});
+  context.runs=[run("b300","B300","sglang"),run("h200","H200","sglang")];
+  const select=query=>{context.params=new URLSearchParams(query);return vm.runInContext("window.AgentX.pointRuns(runs,params).map(r=>r.id)",context);};
+  const url=new URL(vm.runInContext("window.AgentX.pointUrl(runs[1],'main')",context),"https://example.test/");
+  assert.deepEqual([...select(url.search)],["h200"]);
+  // A link without the identity, as older dashboards wrote, is rejected when it spans configurations.
+  assert.throws(()=>select("category=agentx&model=m&lanes=8"),/more than one configuration/);
+  assert.deepEqual([...select("category=agentx&model=m&lanes=8&hardware=B300")],["b300"]);
+});
+
+test("AgentX TPOT denominator counts scored requests when metrics are recorded", () => {
+  const context=vm.createContext({window:{}});
+  vm.runInContext(readFileSync(new URL("../pages/e2e-accuracy/agentx.js",import.meta.url),"utf8"),context);
+  const point={request_errors:{tpot_ms:{count:10},ttft_ms:{count:10}},accuracy_metrics:{tpot_ms:{n:8,excluded:2},ttft_ms:{n:10,excluded:0}}};
+  context.point=point;
+  assert.equal(vm.runInContext("window.AgentX.denominator(point,'tpot_ms')",context),"8 for e2e and quantile error (2 excluded &lt;1 ms), 10 for request MAPE");
+  assert.equal(vm.runInContext("window.AgentX.denominator(point,'ttft_ms')",context),"10 for e2e and quantile error");
+  context.point={request_errors:point.request_errors};
+  assert.equal(vm.runInContext("window.AgentX.denominator(point,'tpot_ms')",context),"10");
 });
