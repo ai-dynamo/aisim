@@ -107,6 +107,7 @@ def run(
     executors=None,
     lag_s=0.0,
     advance=False,
+    read_result=True,
 ):
     """Drive both ranks in their own threads, as the two TP processes run.
 
@@ -254,7 +255,8 @@ def run(
                 assert executor.hooks == ["schedule", "snapshot", "complete"] * count + ["shutdown"]
     if executors is not None:
         executors.extend(ranks)
-    return json.loads((tmp_path / "benchmark.json").read_text())["results"][0]["fpms"][0]
+    if read_result:
+        return json.loads((tmp_path / "benchmark.json").read_text())["results"][0]["fpms"][0]
 
 
 def collect(plan, cell, cell_dir):
@@ -532,6 +534,61 @@ def test_missing_boundary_peer_times_out_and_keeps_latency(tmp_path, monkeypatch
     assert result["power"] == observer.unavailable("rank_boundary_timeout")
 
 
+@pytest.mark.parametrize("order", ["leader_first", "peer_first"])
+@pytest.mark.parametrize("operation", ["write", "replace"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "boundary-2-rank1.json",
+        "boundary-2-read.json",
+        "closing.json",
+        "boundary-13-rank1.json",
+        "boundary-13-read.json",
+    ],
+)
+def test_coordination_io_failure_keeps_serving_and_latency(tmp_path, monkeypatch, order, operation, fault, caplog):
+    plan, cell, cell_dir = _trtllm_fixture(tmp_path)
+    pod, failures, setups, closes, executors = cell_dir / "raw" / "pod-0", [], [], [], []
+    write_bytes = Path.write_bytes
+
+    def fail(path):
+        if Path(path).name == fault:
+            failures.append(path)
+            raise OSError(errno.ENOSPC, "injected coordination failure")
+
+    def write(path, data):
+        if path.name == Path(fault).with_suffix(f".{os.getpid()}.tmp").name:
+            fail(path.with_name(fault))
+        return write_bytes(path, data)
+
+    def replace(source, target):
+        fail(target)
+        return os.replace(source, target)
+
+    if operation == "write":
+        monkeypatch.setattr(Path, "write_bytes", write)
+    else:
+        proxy = OsProxy()
+        proxy.replace = replace
+        monkeypatch.setattr(observer, "os", proxy)
+    result = run(pod, monkeypatch, count=18, order=order, setups=setups, closes=closes, executors=executors)
+    assert len(failures) == 1
+    assert "injected coordination failure" in caplog.text
+    assert result["power"] == observer.unavailable("observation_io_error")
+    assert len(closes) == 1
+    assert [event for event, _ in setups].count("setup") == 1
+    assert [event for event, _ in setups].count("read") <= 2
+    for executor in executors:
+        state = executor._aisim_trtllm_observer
+        assert state.finished and state.published
+        assert state.reader is None
+        assert state.record_failures == state.publication_failures == 0
+        assert executor.hooks == ["schedule", "snapshot", "complete"] * 18 + ["shutdown"]
+    (point,) = collect(plan, cell, cell_dir).points
+    assert point.power_w is None
+    assert point.rank_wall_times[0][1] == pytest.approx(0.21)
+
+
 def test_pending_close_at_shutdown_keeps_latency(tmp_path, monkeypatch):
     # The leader announced the close but the drive ended first: no closing read.
     result = run(tmp_path, monkeypatch, count=13)
@@ -553,12 +610,15 @@ def test_publication_happens_once(tmp_path, monkeypatch):
     assert run(tmp_path, monkeypatch, count=14, shutdown=False, executors=executors)["power"]["status"] == "measured"
     (published,) = tmp_path.glob("trtllm-*/published.json")
     assert json.loads(published.read_text())["publisher_rank"] in (0, 1)
+    generation = (tmp_path / observer.PUBLISHED / "current").readlink()
+    benchmark = (tmp_path / "benchmark.json").read_bytes()
     (tmp_path / "benchmark.json").unlink()
     for executor in executors:
         executor._aisim_trtllm_observer.published = False
         executor._aisim_trtllm_observer.publish(force=True)
         assert executor._aisim_trtllm_observer.published
-    assert not (tmp_path / "benchmark.json").exists()
+    assert (tmp_path / "benchmark.json").read_bytes() == benchmark
+    assert (tmp_path / observer.PUBLISHED / "current").readlink() == generation
 
 
 class Interrupted(BaseException):
@@ -635,6 +695,77 @@ def test_hook_bounds_checkpoint_failures_and_still_publishes_power(tmp_path, mon
     (point,) = collect(plan, cell, cell_dir).points
     assert point.power_w == pytest.approx(POWER_W)
     assert point.rank_wall_times[0][1] == pytest.approx(0.21)
+
+
+@pytest.mark.parametrize("fault", ["collector-provenance.json", "benchmark.json"])
+@pytest.mark.parametrize("failures_before_recovery", [1, observer.PUBLICATION_ATTEMPTS])
+@pytest.mark.parametrize("order", ["leader_first", "peer_first"])
+def test_committed_generation_repairs_missing_public_links(
+    tmp_path, monkeypatch, fault, failures_before_recovery, order, caplog
+):
+    plan, cell, cell_dir = _trtllm_fixture(tmp_path)
+    pod, checkpoints, failures, switches, setups, closes, executors = cell_dir / "raw" / "pod-0", [], [], [], [], [], []
+    # Keep the collector's attempt pins, but start the observer with an empty
+    # output directory rather than the fixture's pre-seeded artifact pair.
+    shutil.rmtree(pod)
+
+    def replace(source, target):
+        target = Path(target)
+        if target.name == "rank.json" and not list(pod.glob("trtllm-*/publish.lock")):
+            checkpoints.append(target)
+            raise OSError(errno.ENOSPC, "injected missing checkpoint")
+        if target.name == fault and len(failures) < failures_before_recovery:
+            assert (pod / observer.PUBLISHED / "current" / "publication.json").exists()
+            assert not (pod / fault).exists()
+            failures.append(target)
+            raise OSError(errno.ENOSPC, "injected public link failure")
+        if target.name == "current":
+            switches.append(Path(source).readlink())
+        return os.replace(source, target)
+
+    proxy = OsProxy()
+    proxy.replace = replace
+    monkeypatch.setattr(observer, "os", proxy)
+    # Start with no collector-visible checkpoint and both final rank records.
+    with monkeypatch.context() as deferred:
+        deferred.setattr(observer.Observer, "try_publish", lambda self, **kwargs: None)
+        run(
+            pod,
+            monkeypatch,
+            count=14,
+            shutdown=False,
+            order=order,
+            setups=setups,
+            closes=closes,
+            executors=executors,
+            read_result=False,
+        )
+    assert len(checkpoints) == observer.PUBLICATION_ATTEMPTS
+    assert not (pod / "benchmark.json").exists()
+    assert not (pod / "collector-provenance.json").exists()
+    leader, peer = executors
+    assert leader._handle_responses() == ["response"]
+    assert len(failures) == failures_before_recovery
+    assert len(switches) == 1
+    committed = (pod / observer.PUBLISHED / "current").resolve()
+    artifact_bytes = {name: (committed / name).read_bytes() for name in (*observer.PAIR.values(), "publication.json")}
+    if failures_before_recovery == observer.PUBLICATION_ATTEMPTS:
+        assert not leader._aisim_trtllm_observer.published
+        assert not (pod / fault).exists()
+    # A later peer completion can repair a committed generation even if the
+    # publisher exhausted its I/O budget. No generation or energy read repeats.
+    assert peer._handle_responses() == ["response"]
+    assert peer._aisim_trtllm_observer.published
+    assert "injected public link failure" in caplog.text
+    assert len(switches) == 1
+    assert (pod / observer.PUBLISHED / "current").resolve() == committed
+    assert all((committed / name).read_bytes() == data for name, data in artifact_bytes.items())
+    assert [event for event, _ in setups] == ["setup", "read", "read"]
+    assert len(closes) == 1
+    (point,) = collect(plan, cell, cell_dir).points
+    assert point.power_w == pytest.approx(POWER_W)
+    assert point.rank_wall_times[0][1] == pytest.approx(0.21)
+    assert_publication_unlocked(pod)
 
 
 @pytest.mark.parametrize("rank", [0, 1])
