@@ -57,6 +57,7 @@ timing, configure the scheduler or its timing provider.
 
 The first six methods take the names and call order of vLLM's
 `SchedulerInterface`; `resolve_pass` and `is_drained` are required too.
+`finish_request` is vLLM's `finish_requests` for one request.
 
 | Method | Called |
 | --- | --- |
