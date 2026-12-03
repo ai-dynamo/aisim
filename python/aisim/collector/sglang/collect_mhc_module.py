@@ -14,6 +14,7 @@ import copy
 import gc
 import json
 import os
+import statistics
 import sys
 import tempfile
 from collections.abc import Sequence
@@ -30,14 +31,14 @@ try:
     from registry_types import PerfFile
     from version_resolver import _check_compat
 
-    from helper import benchmark_with_power, get_sm_version, log_perf
+    from helper import benchmark_with_power, get_sm_version, log_perf, power_monitoring_only, worker_heartbeat
 except ModuleNotFoundError:
     sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     from case_generator import get_common_mhc_test_cases
     from registry_types import PerfFile
     from version_resolver import _check_compat
 
-    from helper import benchmark_with_power, get_sm_version, log_perf
+    from helper import benchmark_with_power, get_sm_version, log_perf, power_monitoring_only, worker_heartbeat
 
 from collector.op_plans import plan_cases
 
@@ -429,21 +430,19 @@ def _benchmark_mhc_kernel(
     num_warmup: int,
     num_iterations: int,
 ) -> dict:
-    """Time one call per captured CUDA graph over back-to-back replays.
+    """Time one call per captured CUDA graph over back-to-back replays (DeepSeek-V4 rows).
 
-    Deviation (rows up to about 512 tokens, every SM): serving runs these calls inside
-    its decode and verify graphs, each on the previous sublayer's output. Here a call
-    shorter than graph.replay()'s host cost times that cost, so those rows read high:
-    the one-call SGLang 0.5.23 Qwen3.8 rows step in multiples of about 2.1 us (4.2,
+    Deviation (DeepSeek-V4 rows up to about 512 tokens, every SM): serving runs these
+    calls inside its decode and verify graphs, each on the previous sublayer's output.
+    Here a call shorter than graph.replay()'s host cost times that cost, so those rows
+    read high: the one-call SGLang 0.5.23 rows step in multiples of about 2.1 us (4.2,
     6.3, 8.4, 10.4 us on B200 and B300). Capturing 32 independent calls on the same
-    inputs per graph instead was tried. It removed the floor, but its rows priced a
-    verify forward's mHC 19-40 % below serving's nsys mHC time on B200 TP1/TP2 and B300
-    TP4 (the one-call rows: 8-22 % above on B200, 13 % below on B300 TP4). The likely
-    cause, not measured: independent calls on one input can overlap and stay in L2,
-    while serving's calls depend on the kernels between them. It was reverted
-    (benchmarks/evidence/qwen38-mhc-graph-calls/). Retire by
-    timing calls chained as serving's are, each on the previous call's output, and
-    checking the rows against serving's per-verify mHC time.
+    inputs per graph instead was tried on the Qwen3.8 rows. It removed the floor, but
+    its rows priced a verify forward's mHC 19-40 % below serving's nsys mHC time on
+    B200 TP1/TP2 and B300 TP4 (the one-call rows: 8-22 % above on B200, 13 % below on
+    B300 TP4), and it was reverted (benchmarks/evidence/qwen38-mhc-graph-calls/). The
+    Qwen3.8 rows now time chained calls (_time_chained_calls). Retire for DeepSeek-V4
+    the same way once a serving comparison exists for its mHC.
     """
 
     def timed_kernel():
@@ -464,6 +463,89 @@ def _benchmark_mhc_kernel(
     if not bench_result.get("used_cuda_graph", False):
         raise RuntimeError("benchmark_with_power did not use CUDA Graph")
     return bench_result
+
+
+# Chained calls captured per CUDA graph for the Qwen3.8 rows (_time_chained_calls).
+_CHAIN_CALLS = 32
+# Graph replays per row at most when power sampling stretches the timed loop
+# (helper.benchmark_with_power caps its runs the same way).
+_MAX_CHAIN_REPLAYS = 3000
+
+
+def _time_chained_calls(*, device: str, step, num_warmup: int, num_iterations: int) -> dict:
+    """Median per-call time of ``_CHAIN_CALLS`` chained calls captured in one CUDA graph.
+
+    ``step()`` runs one call on the output of the call before it (it keeps that output
+    as its state), so the graph holds the residual chain serving runs: call i reads
+    call i-1's output and nothing else runs between them. ``step.restart()`` points the
+    chain back at its first input, which the chain keeps alive: the capture starts
+    there, so every replay reads that tensor first. The row is the median over timed
+    graph replays of replay time / _CHAIN_CALLS.
+
+    Deviation (Qwen3.8 rows, every SM): serving runs each mHC call inside its decode
+    and verify graphs, between the attention and MoE sublayers, on the residual stream
+    the previous call wrote. A row here chains _CHAIN_CALLS calls of its op the same
+    way but with no sublayer between them, so a sublayer's effect on the next call
+    (the L2 contents it leaves, its clocks) is not in the row. The rows likely read low:
+    each call's input is the output the previous call just wrote and the module's
+    weights (the mix projections, about 13 MB) are read 32 times in a row, so both stay
+    in L2, where serving reads each layer's own weights after a sublayer has evicted
+    them. On one stream the chain runs its kernels in the order independent calls did,
+    so this is the cache effect the reverted method had, not an overlap.
+    mix_prenormed rows are derived: the mix chain minus the hc_norm chain
+    (_run_qwen4exp_hc_module). The earlier methods: one call per graph timed
+    graph.replay()'s host cost below about 512 tokens, and 32 independent calls on one
+    input read 19-40 % below serving (_benchmark_mhc_kernel). Use the rows only after
+    they price a verify forward's mHC within the accepted band of serving's nsys mHC
+    time (benchmarks/evidence/qwen38-mtp-graph/mhc-offsets/compare.txt). Retire by
+    timing the calls inside a layer's own graph, sublayers included.
+    """
+    device_obj = torch.device(device)
+    worker_heartbeat()
+    with torch.no_grad():
+        # Eager warmups run the lazily compiled paths (JIT, torch.compile) outside the capture.
+        for _ in range(max(num_warmup, 1)):
+            step()
+        torch.cuda.synchronize(device_obj)
+        step.restart()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            for _ in range(_CHAIN_CALLS):
+                step()
+        torch.cuda.synchronize(device_obj)
+    try:
+        estimate = (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
+        estimate[0].record()
+        for _ in range(max(num_warmup, 1)):
+            graph.replay()
+        estimate[1].record()
+        torch.cuda.synchronize(device_obj)
+        replay_ms = estimate[0].elapsed_time(estimate[1]) / max(num_warmup, 1)
+        with power_monitoring_only(device_obj) as monitor:
+            replays = num_iterations
+            if monitor is not None and replay_ms > 0:
+                # Sample power over at least COLLECTOR_POWER_MIN_DURATION, as the helper does.
+                seconds = float(os.environ.get("COLLECTOR_POWER_MIN_DURATION", "1.0"))
+                replays = min(max(replays, int(seconds * 1000.0 / replay_ms) + 1), _MAX_CHAIN_REPLAYS)
+            events = [
+                (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)) for _ in range(replays)
+            ]
+            for start, end in events:
+                start.record()
+                graph.replay()
+                end.record()
+            torch.cuda.synchronize(device_obj)
+            power_stats = monitor.stop_sampling() if monitor is not None else None
+        per_replay_ms = [start.elapsed_time(end) for start, end in events]
+    finally:
+        graph.reset()
+        del graph
+        torch.cuda.empty_cache()
+    return {
+        "latency_ms": statistics.median(per_replay_ms) / _CHAIN_CALLS,
+        "power_stats": power_stats,
+        "used_cuda_graph": True,
+    }
 
 
 def _log_result(
@@ -668,9 +750,10 @@ def run_mhc_module(
 # the collector never picks one, and _qwen4exp_kernel_source names the branch the
 # module takes for the row count.
 #
-# A row times one call site (num_sites=1); GatedResidual has no Sinkhorn
-# iterations (sinkhorn_iters=0). Rows use the table's existing columns, keyed by
-# architecture.
+# A row times one call site (num_sites=1) as the median per-call time of
+# _CHAIN_CALLS calls chained in one CUDA graph, each on the previous call's output
+# (_qwen4exp_chain, _time_chained_calls). GatedResidual has no Sinkhorn iterations
+# (sinkhorn_iters=0). Rows use the table's existing columns, keyed by architecture.
 QWEN4EXP_SGLANG_OPS = ("mix", "combine", "mix_prenormed", "combine_and_normalize")
 
 
@@ -746,13 +829,23 @@ def _qwen4exp_kernel_source(attn, op: str, num_tokens: int, hyper_input, block_o
     return f"sglang.gated_residual.{combine}{suffix}"
 
 
-def _qwen4exp_kernel(attn, ffn, op: str, hyper_input, block_output):
-    """The timed call for ``op``.
+def _qwen4exp_chain(attn, ffn, op: str, hyper_input, block_output):
+    """One call of ``op`` per ``step()``, each on the previous call's output.
+
+    The chain carries the residual stream from call to call as serving's layers do:
+    a combine or combine_and_normalize reads the streams the previous one wrote; a mix
+    reads the hc_norm output of the previous mix, the stream-shaped tensor a mix
+    writes. A combine_and_normalize's prepared norm is not fed back: the next call's
+    hc_combine_apply_norm reads only the streams and the partials
+    (hyperconnection.py:329); on the other rows the plain combine reads the read's
+    norm, a fixed tensor here like the partials. ``block_output`` stands in for the
+    sublayer's output. ``op`` "hc_norm" chains the norm alone; mix_prenormed rows are
+    derived from it (_run_qwen4exp_hc_module).
 
     At one row on SM10x, mix forks the decode gate stream and launches the combine
     gate partials there (hyperconnection.py:300-315); serving joins that stream in
     the layer's combine (:339-344, :362-367), after the sublayer. A captured graph
-    must join every fork, so a timed one-row mix joins it at its end and a timed
+    must join every fork, so each chained one-row mix joins it at its end and each
     combine forks it (empty) before joining it, the same fork and join serving's
     graph holds.
 
@@ -766,48 +859,49 @@ def _qwen4exp_kernel(attn, ffn, op: str, hyper_input, block_output):
     """
     gate_stream = attn._gate_stream
     mix_forks_gate = gate_stream is not None and hyper_input.shape[0] == 1 and hyper_input.dtype == torch.bfloat16
-
-    def timed_mix(**kwargs):
-        def kernel():
-            out = attn.mix(hyper_input, **kwargs)
+    partials = normed = None
+    if op in ("combine", "combine_and_normalize"):
+        # The residuals a combine reads come from an untimed mix, as serving's do.
+        with torch.no_grad():
+            _mixed, (_hyper, normed, partials) = attn.mix(hyper_input)
             if mix_forks_gate:
                 torch.cuda.current_stream().wait_stream(gate_stream)
-            return out
-
-        return kernel
-
-    if op == "mix":
-        return timed_mix()
-    if op == "mix_prenormed":
-        with torch.no_grad():
-            prepared = attn.hc_norm(hyper_input)
-        return timed_mix(normalized_input=prepared)
-    with torch.no_grad():
-        _mixed, residuals = attn.mix(hyper_input)
-        if mix_forks_gate:
-            torch.cuda.current_stream().wait_stream(gate_stream)
-    torch.cuda.synchronize()
-    combine_joins_gate = residuals[2] is not None
+        torch.cuda.synchronize()
+    elif op not in ("hc_norm", "mix"):
+        raise ValueError(f"unsupported Qwen4-Exp hyper-connection op: {op}")
+    combine_joins_gate = partials is not None
+    first = {"hyper": hyper_input, "normed": normed}
+    state = dict(first)
 
     def fork_gate():
         if combine_joins_gate:
             gate_stream.wait_stream(torch.cuda.current_stream())
 
-    if op == "combine":
+    def step():
+        if op == "hc_norm":
+            state["hyper"] = attn.hc_norm(state["hyper"])
+            return state["hyper"]
+        if op == "mix":
+            mixed, (_hyper, next_input, _partials) = attn.mix(state["hyper"])
+            if mix_forks_gate:
+                torch.cuda.current_stream().wait_stream(gate_stream)
+            state["hyper"] = next_input
+            return mixed
+        fork_gate()
+        if op == "combine":
+            state["hyper"] = attn.combine(block_output, (state["hyper"], state["normed"], partials))
+            return state["hyper"]
+        hyper, _prepared = attn.combine_and_normalize(
+            block_output, (state["hyper"], state["normed"], partials), ffn.hc_norm
+        )
+        state["hyper"] = hyper
+        return hyper
 
-        def kernel():
-            fork_gate()
-            return attn.combine(block_output, residuals)
+    def restart():
+        state.update(first)
 
-        return kernel
-    if op == "combine_and_normalize":
-
-        def kernel():
-            fork_gate()
-            return attn.combine_and_normalize(block_output, residuals, ffn.hc_norm)
-
-        return kernel
-    raise ValueError(f"unsupported Qwen4-Exp hyper-connection op: {op}")
+    step.restart = restart
+    return step
 
 
 def _run_qwen4exp_hc_module(
@@ -820,7 +914,14 @@ def _run_qwen4exp_hc_module(
     num_warmup: int = 5,
     num_iterations: int = 20,
 ) -> list[dict[str, float]]:
-    """Sweep the plan's token counts for one GatedResidual op (Qwen3.8-Flash-Next)."""
+    """Sweep the plan's token counts for one GatedResidual op (Qwen3.8-Flash-Next).
+
+    mix, combine and combine_and_normalize rows time their own chain. A
+    mix_prenormed call writes no stream-shaped tensor for the next one to read, so
+    its row is the mix chain minus the hc_norm chain at the same token count:
+    mix(hyper) runs hc_norm(hyper) and then exactly the kernels of mix(hyper,
+    normalized_input=...) (hyperconnection.py:243-316).
+    """
     version = get_version("sglang")
     _require_audited_runtime(QWEN4EXP_ARCHITECTURE, version)
     if op not in QWEN4EXP_SGLANG_OPS:
@@ -834,7 +935,7 @@ def _run_qwen4exp_hc_module(
     print(
         f"[mhc-collector] {QWEN4EXP_ARCHITECTURE} op={op}, hc_count={hc_count}, hidden_size={hidden_size}, "
         f"jit_mix={attn._jit_mix_ok}, jit_combine={attn._jit_combine_ok}, split_combine={attn._split_combine_ok}, "
-        f"decode_gate_stream={attn._gate_stream is not None}"
+        f"decode_gate_stream={attn._gate_stream is not None}, chained_calls={_CHAIN_CALLS}"
     )
     results: list[dict[str, float]] = []
     error_count = 0
@@ -846,12 +947,26 @@ def _run_qwen4exp_hc_module(
             block_output = torch.randn(num_tokens, hidden_size, dtype=torch.bfloat16, device=device)
             with torch.no_grad():
                 kernel_source = _qwen4exp_kernel_source(attn, op, num_tokens, hyper_input, block_output, ffn.hc_norm)
-            bench_result = _benchmark_mhc_kernel(
-                device=device,
-                kernel_func=_qwen4exp_kernel(attn, ffn, op, hyper_input, block_output),
-                num_warmup=num_warmup,
-                num_iterations=num_iterations,
-            )
+
+            def timed(chain_op: str) -> dict:
+                return _time_chained_calls(
+                    device=device,
+                    step=_qwen4exp_chain(attn, ffn, chain_op, hyper_input, block_output),
+                    num_warmup=num_warmup,
+                    num_iterations=num_iterations,
+                )
+
+            if op == "mix_prenormed":
+                mix_ms = timed("mix")["latency_ms"]
+                norm_ms = timed("hc_norm")["latency_ms"]
+                latency_ms, power_stats = mix_ms - norm_ms, None
+                if latency_ms <= 0:
+                    raise RuntimeError(
+                        f"derived mix_prenormed is not positive: mix {mix_ms:.4f} ms - hc_norm {norm_ms:.4f} ms"
+                    )
+            else:
+                bench_result = timed(op)
+                latency_ms, power_stats = float(bench_result["latency_ms"]), bench_result["power_stats"]
         except (torch.cuda.OutOfMemoryError, torch.OutOfMemoryError):
             print(f"  OOM: op={op}, num_tokens={num_tokens}; recorded as failure")
             error_count += 1
@@ -862,7 +977,6 @@ def _run_qwen4exp_hc_module(
             error_count += 1
             torch.cuda.empty_cache()
             continue
-        latency_ms = float(bench_result["latency_ms"])
         _log_result(
             output_path=output_path,
             perf_filename=perf_filename,
@@ -876,7 +990,7 @@ def _run_qwen4exp_hc_module(
             version=version,
             device_name=device_name,
             kernel_source=kernel_source,
-            power_stats=bench_result.get("power_stats"),
+            power_stats=power_stats,
             architecture=QWEN4EXP_ARCHITECTURE,
         )
         results.append({"op": op, "num_tokens": num_tokens, "mean_ms": latency_ms, "used_cuda_graph": True})
