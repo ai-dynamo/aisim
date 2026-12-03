@@ -60,7 +60,7 @@ engine:
 | `workers.<role>.scheduler.prefill_decode_interval` | `0` | predict only | SGLang only. See [SGLang prefill/decode interval](#sglang-prefilldecode-interval). |
 | `workers.<role>.scheduler.scheduler_select_time_ms` | `0` | predict only | A positive cost requires the built-in engine, `backend: sglang`, `host_loop: false`, and no AFD on the worker. See [SGLang batch-selection cost](#sglang-batch-selection-cost). |
 | `workers.<role>.scheduler.scheduler_recv_interval` | `1` (SGLang's default) | predict only | SGLang only (`--scheduler-recv-interval`). Positive integer; `1` reads arrivals on every scheduler iteration. Rejected on a disaggregated `decode` worker and on AFD workers. See [SGLang receive interval](#sglang-receive-interval). |
-| `workers.<role>.scheduler.min_free_slots_delay` | Unset | predict only | SGLang only (`--min-free-slots-delay`). Non-negative integer: while requests run and no prefill chunk is in flight, admit no new request until this many running-request slots are free. Capped at `max_sequences`; `0` or `1` disables it. Rejected on a disaggregated `decode` worker and on AFD workers. See [SGLang prefill admission controls](#sglang-prefill-admission-controls). |
+| `workers.<role>.scheduler.min_free_slots_delay` | Unset | predict only | SGLang only (`--min-free-slots-delay`). Non-negative integer: while requests run and no prefill chunk is in flight, admit no new request until this many running-request slots are free. Capped at the running-request limit; `0` or `1` disables it. Rejected on a disaggregated `decode` worker and on AFD workers. See [SGLang prefill admission controls](#sglang-prefill-admission-controls). |
 | `workers.<role>.scheduler.prefill_max_requests` | Unset (no limit) | predict only | SGLang only (`--prefill-max-requests`). Positive integer: the most requests in one prefill batch, a continuing chunk included. Rejected on a disaggregated `decode` worker and on AFD workers. See [SGLang prefill admission controls](#sglang-prefill-admission-controls). |
 | `workers.<role>.scheduler.prefill_delayer` | Unset (off) | predict only | SGLang only (`--enable-prefill-delayer`), with `attention_data: 1`. `{max_delay_passes, queue_min_ratio, max_delay_ms}`, defaulting to SGLang's `30`, unset and unset (5000 ms): hold a pass's new admissions while slots or the waiting queue are short. Rejected on a disaggregated `decode` worker and on AFD workers. See [SGLang prefill admission controls](#sglang-prefill-admission-controls). |
 | `workers.aggregated.scheduler.overlap_output_release` | Unset | predict only | SGLang only, on aggregated workers with MTP (`nextn` above 0), `host_loop: false`, `scheduler_select_time_ms: 0` and `attention_data: 1`, and `--stack engine`. MTP is required because a prefill's blocking `run_batch` was measured only with it. `{result_processing_ms, decode_result_processing_ms, disable_consecutive_prefill_overlap}`: each pass's outputs, first tokens included, leave when SGLang's overlap loop processes its result, after the next batch has run, and a finished request keeps its slot and KV until the next batch is formed. Unset releases them at their pass end. The processing times are measured on the deployment: `result_processing_ms` defaults to `0` and `decode_result_processing_ms` to `result_processing_ms`; `disable_consecutive_prefill_overlap` defaults to `false`, as in SGLang. See [SGLang overlap-loop output release](#sglang-overlap-output-release). |
@@ -702,9 +702,9 @@ tokens, or is idle. Idle blocked rounds take zero modeled time. If any rank of
 the DP group ran prefill, every rank of the group is blocked, as in SGLang's
 synchronized DP attention. Received P/D handoffs can still start decoding.
 
-Not modeled: mixed-chunk forwards, `--prefill-decode-interval-min-bs` (the
-interval then applies at every running batch size), CPU and collective
-overhead, and idle sleeping. The prefill delayer is a separate control; see
+Not modeled: mixed-chunk forwards, CPU and collective overhead, and idle
+sleeping. SGLang v0.5.23's `--prefill-decode-interval-min-bs` (default `0`) is
+not modeled either: the interval applies at every running batch size. The prefill delayer is a separate control; see
 [SGLang prefill admission controls](#sglang-prefill-admission-controls). In speculative DP attention, SGLang can
 force a peer rank idle while another rank prefills; Replay still lets that peer
 decode in the same round. Behavior follows SGLang at commit
@@ -809,20 +809,24 @@ engine:
 | `prefill_max_requests: N` | `--prefill-max-requests` | The prefill batch already holds `N` requests, a continuing chunk included. Earlier requests of the batch still run. |
 | `prefill_delayer` | `--enable-prefill-delayer` | The delayer holds the pass, as described below. |
 
-`min_free_slots_delay` is capped at `max_sequences`, and a value of `0` or `1`
-disables it, as SGLang resolves an explicit value. A continuing prefill chunk is
+`min_free_slots_delay` is capped at the running-request limit (`max_sequences`,
+or the scheduler's KV-based estimate when it is unset, and at most half the KV
+tokens), and a value of `0` or `1` disables it, as SGLang resolves an explicit
+value. A continuing prefill chunk is
 never held by it.
 
-Both delays read the running batch as SGLang does while it forms the next
-batch. Under `overlap_output_release`, a request that finished in the last pass
-still holds its slot and still counts as running then: the overlap loop has not
-processed its result.
+Both delays read the running batch while the next batch forms. Under
+`overlap_output_release`, or with `host_loop: true`, a request that finished in
+the last pass still holds its slot and counts as running then, as in SGLang,
+whose overlap loop has not processed its result. Without either, a finished
+request leaves the running batch when its pass ends, so a delay can release one
+pass earlier than SGLang would.
 
 The prefill delayer decides once per pass, when the first candidate fits the
 pass's token and KV budget. It holds the pass when either condition is true:
 
-- **Slots:** the free running-request slots, `max_sequences` minus the running
-  batch, are fewer than the largest prefill batch of the last 16 attempts. A
+- **Slots:** the free running-request slots, the running-request limit minus
+  the running batch, are fewer than the largest prefill batch of the last 16 attempts. A
   held pass counts as an attempt of `min(waiting, free slots)` requests.
 - **Queue** (only with `queue_min_ratio`): requests are running and the waiting
   queue is shorter than `min(floor(running x queue_min_ratio), C)`, where `C`

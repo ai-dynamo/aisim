@@ -285,9 +285,13 @@ repository's `LICENSE` and its full text is included here as `LICENSE`.
 Modified for AISim's discrete-event passes and a single attention-DP rank:
 the delayer's time cap uses simulated time, its cross-rank negotiation,
 token-usage watermark and metrics are omitted, and DFlash's automatic
-threshold is not carried. Files that only wire this module into the
-scheduler, configuration and documentation cite SGLang's behavior and copy
-no SGLang code.
+threshold is not carried. The admission call sites in
+`crates/core/src/engine/scheduler/sglang/prefill.rs` (where the
+minimum-free-slots gate applies, the prefill-max-requests cap and where the
+delayer is consulted) follow `python/sglang/srt/managers/schedule_policy.py`
+and `python/sglang/srt/managers/scheduler.py` at the same commit. Files that
+only wire this module into the scheduler, configuration and documentation cite
+SGLang's behavior and copy no SGLang code.
 
 ## SGLang native FPM counter correction
 

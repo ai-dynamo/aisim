@@ -7,6 +7,8 @@
 // See THIRD_PARTY_NOTICES.md for the complete source list and modification scope.
 // Modified behavioral adaptation of SGLang v0.5.22; see THIRD_PARTY_NOTICES.md.
 // Source: https://github.com/sgl-project/sglang/tree/baa9befa381511cd4d56f83980951e5a45fffc6d
+// The prefill admission controls' call sites follow SGLang v0.5.23; see THIRD_PARTY_NOTICES.md.
+// Source: https://github.com/sgl-project/sglang/tree/297e54fd105e974cdf401e5b4d20253a22c16f90
 
 use super::super::AdmissionEvent;
 use super::admission::{PrefillDelayer, PrefillDelayerPass, min_free_slots_delays};
