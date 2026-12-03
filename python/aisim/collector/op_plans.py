@@ -2290,19 +2290,21 @@ def _qwen38_wide_decode_batches(sweep: dict) -> set[int]:
 
 
 def _qwen38_wide_decode_points(sweep: dict, max_position: int) -> list[tuple[int, int, int]]:
-    """The (batch, 0, x) wide QSA decode points: every wide batch at every decode KV length up
-    to the wide cap, with no KV-token budget (the worker refuses what the KV pool cannot hold)."""
+    """The (batch, 0, x) wide QSA decode points, up to the wide cap and with no KV-token budget
+    (the worker refuses what the KV pool cannot hold): every wide batch at every decode KV
+    length, then the regular batches' points beyond the decode budget."""
     cap = min(max_position, int(sweep.get("qsa_generation_wide_max_kv_length", max_position)))
-    return [
-        (batch, 0, int(x))
-        for batch in sorted(_qwen38_wide_decode_batches(sweep))
-        for x in sweep["qsa_generation_kv_lengths"]
-        if int(x) <= cap
+    lengths = [int(x) for x in sweep["qsa_generation_kv_lengths"] if int(x) <= cap]
+    budget = int(sweep["qsa_generation_max_kv_tokens"])
+    wide = [(batch, 0, x) for batch in sorted(_qwen38_wide_decode_batches(sweep)) for x in lengths]
+    beyond = [
+        (int(batch), 0, x) for batch in sweep["qsa_generation_batch_sizes"] for x in lengths if int(batch) * x > budget
     ]
+    return wide + beyond
 
 
-# A wide QSA decode point from this KV length on fills at least 192 x 32768 (6.3M) cache
-# tokens through the layer's prefill before it is timed, minutes at batch 512, so it takes
+# A wide QSA decode point from this KV length on fills millions of cache tokens through the
+# layer's prefill before it is timed (192 x 32768 = 6.3M; minutes at batch 512), so it takes
 # a module build of its own: collect.py checkpoints per build, and a timeout then loses
 # that one point. Shorter points of one wide batch share a build.
 _QWEN38_WIDE_SOLO_KV_LENGTH = 32768
@@ -2440,20 +2442,25 @@ def _sglang_qwen38_rows(cases: list[Qwen38ModuleCase], sm_version: int | None) -
 
     A verify build sizes its CUDA-graph state by its draft width (q_len tokens per
     request), so a row holds one width. A build sizes its KV pool for its largest point,
-    so the wide decode batches (qsa_generation_wide_batch_sizes, no KV-token budget)
-    take builds of their own and leave the regular decode build unchanged: one per wide
-    batch, and one per wide point from _QWEN38_WIDE_SOLO_KV_LENGTH on. A row keeps
+    so the wide decode points (qsa_generation_wide_batch_sizes, and regular batches past
+    the decode KV-token budget) take builds of their own and leave the regular decode
+    build unchanged: one per wide batch, and one per wide point from
+    _QWEN38_WIDE_SOLO_KV_LENGTH on. A row keeps
     the module key, then the [batch, prefix, x] points, shortest prefix and fewest
     tokens first, so a fault at a long point leaves the shorter ones measured.
     """
-    wide = _qwen38_wide_decode_batches(get_base_common_case_values("qwen38_module") or _NO_QWEN38_WIDE)
+    sweep = get_base_common_case_values("qwen38_module") or _NO_QWEN38_WIDE
+    wide = _qwen38_wide_decode_batches(sweep)
+    budget = sweep.get("qsa_generation_max_kv_tokens")
     tasks: dict[tuple, list[Qwen38ModuleCase]] = {}
     for case in cases:
         if (case.component, case.phase) == ("qsa", "context"):
             split = case.batch_size
         elif case.phase == "verify":
             split = case.x - case.prefix
-        elif (case.component, case.phase) == ("qsa", "generation") and case.batch_size in wide:
+        elif (case.component, case.phase) == ("qsa", "generation") and (
+            case.batch_size in wide or (budget is not None and case.batch_size * case.x > int(budget))
+        ):
             solo = case.x if case.x >= _QWEN38_WIDE_SOLO_KV_LENGTH else 0
             split = ("wide", case.batch_size, solo)
         else:

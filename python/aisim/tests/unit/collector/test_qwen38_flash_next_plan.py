@@ -422,11 +422,15 @@ DECODE_KV_LENGTHS = (512, 1024, 1536, 2048, 2052, 2560, 3072, 4096, 8192, 16384,
 WIDE_KV_LENGTHS = DECODE_KV_LENGTHS[:-1]
 
 
+WIDE_KEY = (1, "fp8", "bfloat16")
+
+
 def test_qsa_decode_points_bracket_the_indexer_budget():
     decode = [
         case
         for case in _module_cases()
-        if (case.component, case.phase) == ("qsa", "generation") and case.batch_size not in WIDE_DECODE_BATCHES
+        if (case.component, case.phase) == ("qsa", "generation")
+        and (case.tp_size, case.kv_cache_dtype, case.indexer_dtype) != WIDE_KEY
     ]
     assert {case.prefix for case in decode} == {0}
     assert {2048, 2052, 262144} <= {case.x for case in decode}
@@ -471,19 +475,37 @@ def test_sglang_times_the_wide_decode_points_on_builds_of_their_own():
     own, since collect.py checkpoints per build; the regular decode build keeps its points."""
     rows = [row for row in plan("qwen38_module", "sglang", 103).rows if row[:2] == ["qsa", "generation"]]
     key = ["qsa", "generation", "target", 1, "fp8", "bfloat16", "none", FP8]
-    (regular,) = [row for row in rows if row[:8] == key and row[8][0][0] not in WIDE_DECODE_BATCHES]
+    (regular,) = [row for row in rows if row[:8] == key and row[8][0] == [1, 0, 512]]
     assert not {batch for batch, _p, _x in regular[8]} & set(WIDE_DECODE_BATCHES)
     wide = [row for row in rows if row[:8] == key and row[8][0][0] in WIDE_DECODE_BATCHES]
+    assert len(regular[8]) == 154
     builds = {(row[8][0][0], tuple(x for _b, _p, x in row[8])) for row in wide}
     short = tuple(x for x in WIDE_KV_LENGTHS if x < 32768)
-    assert builds == {
-        (batch, xs) for batch in WIDE_DECODE_BATCHES for xs in (short, (32768,), (65536,), (131072,))
-    }
+    assert builds == {(batch, xs) for batch in WIDE_DECODE_BATCHES for xs in (short, (32768,), (65536,), (131072,))}
     assert all(len({batch for batch, _p, _x in row[8]}) == 1 for row in wide)
     # One case filter per wide batch, on the rows' first point, selects the wide builds alone.
     filters = [f"'bfloat16', 'none', '{FP8}', [[{batch}, 0, " for batch in WIDE_DECODE_BATCHES]
     selected = [row for row in rows if any(fragment in str(row) for fragment in filters)]
     assert selected == wide and sum(len(row[8]) for row in selected) == 52
+
+
+def test_the_wide_key_takes_the_regular_batches_past_the_kv_budget_on_builds_of_their_own():
+    """On the declared key, the regular batches also take the contexts the decode KV-token
+    budget leaves out, up to 131072, each point in a build of its own; no other key does."""
+    op_plan = plan("qwen38_module", "sglang", 103)
+    beyond = [
+        case
+        for case in op_plan.cases
+        if (case.component, case.phase) == ("qsa", "generation")
+        and case.batch_size not in WIDE_DECODE_BATCHES
+        and case.batch_size * case.x > 4194304
+    ]
+    assert {(case.tp_size, case.kv_cache_dtype, case.indexer_dtype) for case in beyond} == {WIDE_KEY}
+    points = sorted((case.batch_size, case.x) for case in beyond)
+    assert points == [(40, 131072), (48, 131072), (64, 131072), (96, 65536), (96, 131072), (128, 65536), (128, 131072)]
+    key = ["qsa", "generation", "target", 1, "fp8", "bfloat16", "none", FP8]
+    solo = [row[8] for row in op_plan.rows if row[:8] == key and len(row[8]) == 1 and row[8][0][0] < 192]
+    assert sorted((batch, x) for ((batch, _p, x),) in solo) == points
 
 
 def test_wide_decode_batches_may_not_repeat_a_decode_batch():

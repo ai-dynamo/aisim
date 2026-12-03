@@ -67,6 +67,9 @@ common_case_values:
     # (op_plans._sglang_qwen38_rows), so the rows above keep their build and their
     # values. A point the KV pool cannot hold is refused before allocation and
     # recorded.
+    # On the same key the regular batches also take the contexts the KV-token budget
+    # leaves out, up to the cap: a verify at 24-32 requests reads 96-128 query rows,
+    # often past x 32768, where the budget stops batches 96 and 128.
     qsa_generation_wide_batch_sizes: [192, 256, 384, 512]
     # The wide points stop at x 131072: at 262144 a point fills 50-134M cache tokens
     # through the layer's own prefill before it is timed, and the reader holds the
