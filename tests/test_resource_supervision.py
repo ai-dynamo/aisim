@@ -986,6 +986,71 @@ time.sleep(30)
         unrelated.wait()
 
 
+def test_sigterm_cancels_the_run_and_stops_the_owned_process_tree(tmp_path):
+    import os
+    import signal
+    import subprocess
+    import time
+
+    import aisim.supervision as supervision
+
+    owned = tmp_path / "pid"
+    report = tmp_path / "report.json"
+    worker = tmp_path / "worker.py"
+    worker.write_text(f"""
+import os, time
+from pathlib import Path
+Path({str(owned)!r}).write_text(str(os.getpid()))
+time.sleep(30)
+""")
+    supervisor = tmp_path / "supervisor.py"
+    supervisor.write_text(f"""
+import json, sys
+from pathlib import Path
+from aisim.config.common import ResourceConfig
+from aisim.supervision import run_process
+policy = ResourceConfig(cpu_limit=1, reserve_memory_gb=0.0, reserve_memory_fraction=0.0)
+result = run_process([sys.executable, {str(worker)!r}], policy=policy, timeout=30)
+Path({str(report)!r}).write_text(json.dumps(result))
+""")
+    package_root = str(Path(supervision.__file__).resolve().parent.parent)
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, [package_root, os.environ.get("PYTHONPATH")]))}
+    process = subprocess.Popen([sys.executable, str(supervisor)], env=env)
+    try:
+        deadline = time.monotonic() + 20
+        while not owned.exists() or not owned.read_text():
+            assert process.poll() is None, "supervisor exited before its worker started"
+            assert time.monotonic() < deadline, "worker did not start"
+            time.sleep(0.05)
+        worker_pid = int(owned.read_text())
+        process.send_signal(signal.SIGTERM)
+        assert process.wait(timeout=20) == 0
+        result = json.loads(report.read_text())
+        assert result["status"] == "cancelled"
+        assert result["reason"] == "execution cancelled"
+        assert result["termination_complete"] is True
+        assert not psutil.pid_exists(worker_pid) or psutil.Process(worker_pid).status() == psutil.STATUS_ZOMBIE
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+
+
+def test_run_process_restores_the_previous_sigterm_handler(tmp_path):
+    import signal
+
+    def previous(signum, frame):
+        pass
+
+    original = signal.signal(signal.SIGTERM, previous)
+    try:
+        result = _run_script(tmp_path, "pass")
+        assert result["status"] == "completed"
+        assert signal.getsignal(signal.SIGTERM) is previous
+    finally:
+        signal.signal(signal.SIGTERM, original)
+
+
 def test_sdk_completes_real_recommendation_and_preserves_resource_evidence():
     from aisim.config import CoreRecommendationConfig
     from aisim.recommend import run_recommendation
