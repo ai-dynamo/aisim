@@ -36,6 +36,7 @@ from typing import ClassVar
 
 from aisim_core.sdk import config
 from aisim_core.sdk.config_builders import normalize_nextn
+from aisim_core.sdk.models.helpers import calc_vllm_swa_batch_cap
 from aisim_core.sdk.speculation.base import NullScheme
 from aisim_core.sdk.speculation.mtp import MTPScheme
 
@@ -678,3 +679,54 @@ class BaseModel:
             else:
                 hi = mid
         return lo
+
+    def _vllm_swa_batch_capacity(
+        self,
+        kv_budget_bytes: float,
+        *,
+        window_size: int,
+        swa_per_token: float,
+        global_per_token: float,
+    ) -> int | None:
+        """Token count assuming the use of vLLM block-aligned SWA, or ``None``
+        if vLLM or a max sequence length isn't specified.
+
+        For a given memory budget, returns the effective token capacity when
+        the model runs on vLLM AND ``max_model_len`` is set; returns ``None``
+        otherwise so the caller falls back to its idealized inverse. Subclasses
+        compute the model-specific ``swa_per_token`` and ``global_per_token``
+        byte rates and call this function to perform the token calculation.
+
+        vLLM v0.14.0 ``SlidingWindowSpec`` reserves blocks based on the maximum
+        tokens a single request can present to SWA layers in any iteration:
+        ``sliding_window - 1`` previously cached tokens plus up to
+        ``max_num_batched_tokens`` new tokens, capped at ``max_model_len``.
+
+        When ``ModelConfig.kv_block_size`` is unset, the reservation uses 16
+        tokens per block — vLLM's common default and the same fallback the
+        scalar estimator uses when neither ``kv_block_size`` nor
+        ``scheduler_block_size`` is supplied. A configured positive
+        ``kv_block_size`` is preserved unchanged.
+        """
+        if getattr(self, "_backend_name", None) != "vllm":
+            return None
+        max_model_len = getattr(self.config, "max_model_len", None)
+        if not max_model_len or window_size < 1:
+            return None
+
+        # SlidingWindowSpec reserves a per-request window that is not striped
+        # across DCP ranks; refuse rather than silently under-count the pool.
+        dcp = int(getattr(self.config, "dcp_size", 1) or 1)
+        if dcp > 1:
+            raise NotImplementedError(
+                f"vLLM SlidingWindowSpec KV capacity does not account for decode context parallelism (dcp_size={dcp})"
+            )
+
+        configured_block = getattr(self.config, "kv_block_size", None)
+        # Unset -> vLLM's usual 16-token block; never invent a different default.
+        block_size = 16 if configured_block is None else int(configured_block)
+        max_batched = getattr(self.config, "max_num_batched_tokens", None) or max_model_len
+
+        return calc_vllm_swa_batch_cap(
+            window_size, max_batched, max_model_len, global_per_token, swa_per_token, block_size, kv_budget_bytes
+        )

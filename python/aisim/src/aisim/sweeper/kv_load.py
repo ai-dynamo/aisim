@@ -60,6 +60,7 @@ def _per_rank_capacity_tokens(
     fpm_profile_json: str | None = None,
     worker_type: str = "aggregated",
     context_length: int | None = None,
+    kv_block_size: int | None = None,
     model_controls: tuple[tuple[str, str | int | bool], ...] = (),
 ) -> int:
     tokens = estimate_kv_tokens(
@@ -74,6 +75,7 @@ def _per_rank_capacity_tokens(
         memory_fraction=memory_fraction,
         nextn=nextn,
         **({"context_length": context_length} if context_length is not None else {}),
+        **({"kv_block_size": kv_block_size} if kv_block_size is not None else {}),
         **(
             {"fpm_profile": json.loads(fpm_profile_json), "worker_type": worker_type}
             if fpm_profile_json is not None
@@ -156,6 +158,8 @@ def _role_capacity_tokens(
             worker_type="aggregated" if role == "agg" else role,
             # The role's own context first, then the global one, as its deployment resolves max_model_len.
             context_length=sample.get(f"{role}_context_length") or sample.get("context_length"),
+            # Same resolved page size deploy/rematerialize use (vLLM default 64).
+            kv_block_size=block_size,
             nextn=int(resolved.get("nextn", sample.get("aic_nextn")) or 0),
             model_controls=tuple(model_controls.items()),
         )

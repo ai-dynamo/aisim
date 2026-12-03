@@ -161,6 +161,106 @@ def test_resolve_backend_version_missing(monkeypatch):
         resolve_backend_version("nosuch_sku", "trtllm")
 
 
+def test_feasible_shape_tokens_always_forwards_context_and_block_size(monkeypatch):
+    """No-profile feasibility must pass context_length and kv_block_size like kv_load."""
+    seen = []
+
+    def fake(*args, **kwargs):
+        seen.append(kwargs)
+        return {"total_kv_size_tokens": 100_000}
+
+    monkeypatch.setattr(kv_estimate_mod, "estimate_kv_cache", fake)
+    shape = ParallelShape(tp=2, dp=1, moe_tp=1, moe_ep=2)
+    feasible = feasible_shape_tokens(
+        [shape],
+        model_name="m",
+        hardware_sku="hw",
+        backend="vllm",
+        backend_version="0.19.0",
+        max_seq_len=2048,
+        kv_block_size=64,
+    )
+    assert feasible[shape] == 100_000
+    assert seen[0]["context_length"] == 2048
+    assert seen[0]["kv_block_size"] == 64
+
+
+def test_feasible_gpt_oss_swa_matches_kv_load_capacity(tmp_path, monkeypatch):
+    """No-profile SWA feasibility capacity equals kv_load for the same shape/context/block."""
+    from aisim.config.engine import resolve_block_size
+    from aisim.sweeper import kv_load as kv_load_mod
+    from aisim.sweeper.config import Workload
+    from aisim.sweeper.kv_load import resolve_kv_load
+    from aisim.sweeper.parallel_enum import ReplicaParallelConfig
+    from aisim_core.sdk import memory
+
+    gib = 1 << 30
+    kv_budget_bytes = 8 * gib
+
+    class _StubBackend:
+        def _get_memory_usage(self, *a, **k):
+            return {"weights": 0.0, "activations": 0.0, "others": 0.0, "nccl": 0.0, "kvcache": 0.0}
+
+    class _StubDB:
+        def __init__(self):
+            self.backend = "vllm"
+            self.version = "0.19.0"
+            self.system_spec = {"gpu": {"mem_capacity": kv_budget_bytes}}
+
+    monkeypatch.setattr(memory, "get_backend", lambda backend: _StubBackend())
+    monkeypatch.setattr(memory.perf_database, "get_database", lambda *a, **k: _StubDB())
+
+    shape = ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1)
+    model_name = "openai/gpt-oss-120b"
+    context_length = 128
+    block_size = resolve_block_size("vllm", None)
+    common = dict(
+        model_name=model_name,
+        hardware_sku="h200_sxm",
+        backend="vllm",
+        backend_version="0.19.0",
+        max_num_tokens=8192,
+        max_batch_size=256,
+        memory_fraction=1.0,
+    )
+    feasible = feasible_shape_tokens(
+        [shape],
+        max_seq_len=context_length,
+        kv_block_size=block_size,
+        **common,
+    )
+    systems_root = tmp_path / "systems"
+    systems_root.mkdir()
+    sample = {
+        "deployment_mode": "agg",
+        "model_name": model_name,
+        "hardware_sku": "h200_sxm",
+        "backend": "vllm",
+        "aic_nextn": None,
+        "context_length": context_length,
+        "agg_block_size": None,
+        "agg_max_num_batched_tokens": 8192,
+        "agg_max_num_seqs": 256,
+        "agg_gpu_memory_utilization": 1.0,
+        "forward_pass_estimators": {"agg": {"config": {"systems_paths": [str(systems_root)]}}},
+    }
+    kv_load_mod._per_rank_capacity_tokens.cache_clear()
+    try:
+        load = resolve_kv_load(
+            sample,
+            workload=Workload(isl=32, osl=32, kv_load_ratio=1.0, request_count=1),
+            parallel_config=ReplicaParallelConfig(shape, replicas=1),
+            ratio=1.0,
+            backend_version="0.19.0",
+        )
+    finally:
+        kv_load_mod._per_rank_capacity_tokens.cache_clear()
+
+    # Feasibility returns raw estimate tokens; load floors to whole engine pages.
+    assert shape in feasible
+    assert (feasible[shape] // block_size) * block_size == load.role_capacity_tokens["agg"] == 93_184
+
+
 # --- integration: real AIC Core estimate ---
 
 

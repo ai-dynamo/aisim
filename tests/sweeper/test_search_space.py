@@ -237,7 +237,9 @@ def test_runner_incompatible_backend_is_removed_before_perf_lookup(monkeypatch):
         max_seq_len=None,
         role_runtime=None,
         role_max_seq_len=None,
+        role_kv_block_size=None,
         systems_paths=None,
+        **kwargs,
     ):
         calls.append((deployment_mode, backend))
         return [_DISAGG_DP1_CFG]
@@ -275,7 +277,9 @@ def test_heterogeneous_disagg_enumerates_each_role_on_its_effective_hardware(mon
         max_seq_len=None,
         role_runtime=None,
         role_max_seq_len=None,
+        role_kv_block_size=None,
         systems_paths=None,
+        **kwargs,
     ):
         calls.append((hardware, deployment_mode, backend_version, role_runtime, role_max_seq_len, worker_type))
         return [_AGG_CFG if hardware == "h200_sxm" else _DP8_CFG]
@@ -918,6 +922,7 @@ def test_infeasible_mode_is_skipped_while_viable_mode_remains(monkeypatch):
         max_seq_len=None,
         role_runtime=None,
         role_max_seq_len=None,
+        role_kv_block_size=None,
         systems_paths=None,
     ):
         if deployment_mode == "disagg":
@@ -967,6 +972,7 @@ def test_backend_without_perf_database_is_dropped(monkeypatch):
         max_seq_len=None,
         role_runtime=None,
         role_max_seq_len=None,
+        role_kv_block_size=None,
         systems_paths=None,
     ):
         if backend == "vllm":
@@ -1114,3 +1120,124 @@ def test_explicit_pin_rejects_invalid_dimensions(field, value, role):
     pin = shape if mode == "agg" else {"prefill": {"tp": 1}, "decode": {"tp": 1}, role: shape}
     with pytest.raises(ValueError, match=f"{field} must be a positive integer"):
         _config(deployment_mode=[mode], parallel_configs=[pin])
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        ({"agg_block_size": 32}, {"agg": 32}),
+        ({"agg_block_size": [64, 32]}, {"agg": 32}),
+    ],
+)
+def test_legal_parallel_configs_forwards_configured_role_block_sizes(monkeypatch, overrides, expected):
+    """Configured role block sizes (min of lists) reach parallel_configs_for."""
+    seen = {}
+
+    def fake_parallel_configs(*args, role_kv_block_size=None, **kwargs):
+        seen["role_kv_block_size"] = role_kv_block_size
+        return [_AGG_CFG]
+
+    monkeypatch.setattr(search_space_module, "parallel_configs_for", fake_parallel_configs)
+    space = _config(backend=["vllm"], gpu_budget=8, **overrides).search_space
+    search_space_module._legal_parallel_configs(
+        space,
+        deployment_mode="agg",
+        backend="vllm",
+        max_seq_len=1024,
+        candidate_configs=None,
+    )
+    assert seen["role_kv_block_size"] == expected
+
+
+def test_disagg_legal_parallel_configs_distinct_blocks_reach_real_consumer(monkeypatch):
+    """Disagg prefill/decode block sizes flow through real parallel_configs_for.
+
+    Feasibility capacity is derived from kv_block_size so a swapped role mapping
+    in model_hw fails (prefill bar cleared only by the larger block).
+    """
+    import aisim.sweeper.model_hw as mh_mod
+
+    monkeypatch.setattr(
+        mh_mod,
+        "resolve_model_hardware",
+        lambda *args, **kwargs: ModelHardware(
+            model_name="model",
+            hardware_sku="hardware",
+            backend="vllm",
+            is_moe=False,
+            mla=False,
+            enable_wideep=False,
+            weight_bytes=1,
+            vram_per_gpu=80,
+            gpus_per_node=8,
+            max_context=8192,
+        ),
+    )
+    seen_blocks = []
+
+    def fake_feasible(shapes, **kwargs):
+        block = kwargs.get("kv_block_size")
+        seen_blocks.append(block)
+        capacity = int(block) * 100
+        max_seq = kwargs["max_seq_len"]
+        return {shape: capacity for shape in shapes if capacity > max_seq}
+
+    monkeypatch.setattr(mh_mod, "feasible_shape_tokens", fake_feasible)
+    candidate = [
+        DisaggParallelConfig(
+            prefill=ReplicaParallelConfig(ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1), replicas=1),
+            decode=ReplicaParallelConfig(ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1), replicas=1),
+        )
+    ]
+    # Real consumer with distinct role blocks; swap must fail the prefill bar.
+    assert mh_mod.parallel_configs_for(
+        "model",
+        "hardware",
+        gpu_budget=2,
+        deployment_mode="disagg",
+        backend="vllm",
+        max_seq_len=None,
+        role_max_seq_len={"prefill": 3000, "decode": 1000},
+        role_kv_block_size={"prefill": 64, "decode": 16},
+        candidate_configs=candidate,
+    )
+    assert seen_blocks == [64, 16]
+    with pytest.raises(NoViableParallelConfig, match="prefill=3000"):
+        mh_mod.parallel_configs_for(
+            "model",
+            "hardware",
+            gpu_budget=2,
+            deployment_mode="disagg",
+            backend="vllm",
+            max_seq_len=None,
+            role_max_seq_len={"prefill": 3000, "decode": 1000},
+            role_kv_block_size={"prefill": 16, "decode": 64},
+            candidate_configs=candidate,
+        )
+
+    # _legal_parallel_configs must forward configured search-space blocks into that consumer.
+    seen_blocks.clear()
+    seen_roles = {}
+
+    def capture_parallel(*args, role_kv_block_size=None, **kwargs):
+        seen_roles["role_kv_block_size"] = role_kv_block_size
+        return mh_mod.parallel_configs_for(*args, role_kv_block_size=role_kv_block_size, **kwargs)
+
+    monkeypatch.setattr(search_space_module, "parallel_configs_for", capture_parallel)
+    space = _config(
+        model_name="model",
+        hardware_sku="hardware",
+        backend=["vllm"],
+        deployment_mode=["disagg"],
+        gpu_budget=2,
+        prefill_block_size=[128, 64],
+        decode_block_size=16,
+    ).search_space
+    search_space_module._legal_parallel_configs(
+        space,
+        deployment_mode="disagg",
+        backend="vllm",
+        max_seq_len=1024,
+        candidate_configs=candidate,
+    )
+    assert seen_roles["role_kv_block_size"] == {"prefill": 64, "decode": 16}

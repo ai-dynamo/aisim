@@ -198,6 +198,94 @@ def _request(**updates) -> SupportRequest:
     return SupportRequest.model_validate(payload)
 
 
+def test_plan_forwards_context_length_and_resolved_block_size(tmp_path, monkeypatch):
+    """support.plan create_plan passes search.context_length and the resolved engine page size.
+
+    Support planning is vLLM-only today, so the resolved size is 64 (same as
+    sweeper load resolution). ``resolve_block_size`` maps sglang→1 and trtllm→32
+    if those frameworks are added later; non-SWA capacity is invariant to the page
+    size, while vLLM hybrid SWA SlidingWindowSpec reservation uses it.
+    """
+    from aisim.config.engine import resolve_block_size
+    from aisim_core.sdk import memory
+
+    captured = {}
+
+    def _capture(*args, **kwargs):
+        captured.update(kwargs)
+        return {
+            "total_kv_size_tokens": 100_000,
+            "total_kv_size_bytes": 100_000 * 1024,
+            "request_peak_cache_bytes": 1024,
+            "memory_source": "declared",
+            "simulation_ready": True,
+            "cache_groups": [],
+        }
+
+    monkeypatch.setattr(memory, "estimate_kv_cache", _capture)
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    (checkpoint / "config.json").write_text(json.dumps({"architectures": ["UnregisteredDecoderForCausalLM"]}))
+    profile = {
+        "schema_version": 1,
+        "model": str(checkpoint),
+        "model_revision": "synthetic-v1",
+        "architecture": "UnregisteredDecoderForCausalLM",
+        "context_length": 4096,
+        "num_experts": 0,
+        "provenance": "Synthetic plan consumer test.",
+        "deployments": [
+            {
+                "system": "h200_sxm",
+                "backend": "vllm",
+                "backend_version": "0.25.1",
+                "tp": 2,
+                "dp": 1,
+                "moe_tp": 1,
+                "moe_ep": 1,
+                "gemm_quant_mode": "fp8",
+                "moe_quant_mode": "fp8",
+                "fmha_quant_mode": "bfloat16",
+                "comm_quant_mode": "half",
+                "kv_cache_dtype": "fp8",
+                "resources": {
+                    "weights_bytes": 100,
+                    "activations_bytes": 20,
+                    "runtime_overhead_bytes": 30,
+                    "comm_overhead_bytes": 50,
+                    "kv_bytes_per_token": 10,
+                    "cache_layout": "linear",
+                    "max_num_tokens": 8192,
+                    "max_batch_size": 256,
+                    "provenance": "Declared synthetic rank-local bounds.",
+                },
+            }
+        ],
+    }
+    request = SupportRequest.model_validate(
+        {
+            "identity": {
+                "model": str(checkpoint),
+                "model_revision": "synthetic-v1",
+                "model_kind": "dense",
+                "framework_version": "0.25.1",
+                "gpu": "h200_sxm",
+                "interconnect": "nvswitch",
+            },
+            "search": {"tensor_parallel": 2, "context_length": 4096},
+            "collection": {"max_num_tokens": 8192, "max_batch_size": 256, "gpu_memory_utilization": 0.9},
+            "workload": {"input_tokens": 64, "output_tokens": 3, "request_count": 1},
+            "fpm_profile": profile,
+        }
+    )
+    create_plan(request, tmp_path / "plan")
+    assert captured["context_length"] == 4096
+    assert captured["kv_block_size"] == resolve_block_size("vllm", None) == 64
+    assert "scheduler_block_size" not in captured
+    assert resolve_block_size("sglang", None) == 1
+    assert resolve_block_size("trtllm", None) == 32
+
+
 @pytest.mark.parametrize(
     "updates",
     [

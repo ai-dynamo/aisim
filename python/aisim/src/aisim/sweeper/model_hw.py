@@ -144,6 +144,7 @@ def parallel_configs_for(
     memory_fraction: float = DEFAULT_MEMORY_FRACTION,
     role_runtime: dict[str, tuple[int, int, float] | tuple[int, int, float, int | None]] | None = None,
     role_max_seq_len: dict[str, int | None] | None = None,
+    role_kv_block_size: dict[str, int | None] | None = None,
     systems_paths: list[str] | None = None,
     fpm_profile: dict[str, Any] | None = None,
     worker_type: str = "aggregated",
@@ -267,9 +268,14 @@ def parallel_configs_for(
         return resolved
 
     def feasible_for(role: str, shapes):
+        from aisim.config.engine import resolve_block_size
+
         profile_role = worker_type if role == "agg" else role
         role_tokens, role_batch, role_memory, fixed_tokens = runtime_for(role)
         role_seq_len = resolved_role_seq_len(role)
+        # Same resolved page size kv_load uses for SWA SlidingWindowSpec capacity.
+        configured_block = None if role_kv_block_size is None else role_kv_block_size.get(role)
+        role_block_size = resolve_block_size(backend, configured_block)
         grouped_shapes = set()
         if profile is not None:
             for shape in dict.fromkeys(shapes):
@@ -330,6 +336,7 @@ def parallel_configs_for(
             max_num_tokens=role_tokens,
             max_batch_size=role_batch,
             memory_fraction=role_memory,
+            kv_block_size=role_block_size,
             **({"fpm_profile": fpm_profile, "worker_type": profile_role} if fpm_profile is not None else {}),
             **({"model_controls": model_controls} if model_controls else {}),
             **({"nextn": nextn} if nextn else {}),

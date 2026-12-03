@@ -51,6 +51,11 @@ pub struct KvCacheEstimateRequest {
     /// by `mem_fraction_static`.
     #[serde(default)]
     pub cuda_graph_reserved_bytes: u64,
+    /// Optional prompt-plus-output bound forwarded as Python `context_length`
+    /// (native `ModelConfig.max_model_len`). Required for vLLM SlidingWindowSpec
+    /// KV capacity; when unset the Python path keeps the idealized SWA inverse.
+    #[serde(default)]
+    pub context_length: Option<u32>,
     /// `None` = raw estimate only; `Some(0.05)` = 5% safety margin.
     pub tolerance_fraction: Option<f64>,
     pub options: KvCacheEstimateOptions,
@@ -332,7 +337,12 @@ fn estimate_kwargs<'py>(
         kwargs.set_item("dcp_size", dcp_size)?;
     }
     if let Some(block_size) = engine.kv_block_size {
+        // Both names: scheduler conversion and native SlidingWindowSpec reservation.
         kwargs.set_item("scheduler_block_size", block_size)?;
+        kwargs.set_item("kv_block_size", block_size)?;
+    }
+    if let Some(context_length) = req.context_length {
+        kwargs.set_item("context_length", context_length)?;
     }
     kwargs.set_item("moe_kernel_source", engine.moe_kernel_source.as_deref())?;
     // EngineConfig's extensible identity carries backend choices that are not
@@ -552,6 +562,80 @@ mod tests {
         );
     }
 
+    /// Missing serialized `context_length` / `cuda_graph_reserved_bytes` default
+    /// to `None` / `0` (migration.md Rust resource and memory literals).
+    #[test]
+    fn request_json_defaults_missing_context_length_and_cuda_graph_reserved() {
+        let req: KvCacheEstimateRequest = serde_json::from_value(serde_json::json!({
+            "engine": {
+                "schema_version": 1,
+                "model_name": "test/model",
+                "system_name": "h200_sxm",
+                "backend": "vllm",
+                "backend_version": "0.32.0",
+                "tp_size": 1,
+                "pp_size": 1,
+                "extra": {}
+            },
+            "max_num_tokens": 8192,
+            "max_batch_size": 256,
+            "kv_cache_memory_fraction": {"OfTotal": 0.9},
+            "gpu_memory_capacity_bytes_override": null,
+            "tolerance_fraction": null,
+            "options": {
+                "allow_naive_fallback": false,
+                "allow_hf_config_download": false
+            }
+        }))
+        .expect("request JSON omitting the new fields must deserialize");
+
+        assert_eq!(req.context_length, None);
+        assert_eq!(req.cuda_graph_reserved_bytes, 0);
+    }
+
+    #[test]
+    fn request_round_trips_context_length() {
+        let mut req: KvCacheEstimateRequest = serde_json::from_value(serde_json::json!({
+            "engine": {
+                "schema_version": 1,
+                "model_name": "test/model",
+                "system_name": "h200_sxm",
+                "backend": "vllm",
+                "backend_version": "0.32.0",
+                "tp_size": 1,
+                "pp_size": 1,
+                "extra": {}
+            },
+            "max_num_tokens": 8192,
+            "max_batch_size": 256,
+            "kv_cache_memory_fraction": {"OfTotal": 0.9},
+            "gpu_memory_capacity_bytes_override": null,
+            "cuda_graph_reserved_bytes": 0,
+            "context_length": 4096,
+            "tolerance_fraction": null,
+            "options": {
+                "allow_naive_fallback": false,
+                "allow_hf_config_download": false
+            }
+        }))
+        .expect("request with context_length must deserialize");
+        assert_eq!(req.context_length, Some(4096));
+
+        let encoded = serde_json::to_value(&req).expect("serialize");
+        assert_eq!(encoded["context_length"], 4096);
+        let round: KvCacheEstimateRequest =
+            serde_json::from_value(encoded).expect("deserialize after serialize");
+        assert_eq!(round.context_length, Some(4096));
+        assert_eq!(round.cuda_graph_reserved_bytes, 0);
+
+        req.context_length = Some(4096);
+        let again = serde_json::from_str::<KvCacheEstimateRequest>(
+            &serde_json::to_string(&req).expect("to_string"),
+        )
+        .expect("string round trip");
+        assert_eq!(again.context_length, Some(4096));
+    }
+
     #[cfg(feature = "python")]
     fn python_forwarding_request() -> KvCacheEstimateRequest {
         use std::collections::BTreeMap;
@@ -600,6 +684,7 @@ mod tests {
             kv_cache_memory_fraction: KvCacheMemoryFraction::OfTotal(0.8),
             gpu_memory_capacity_bytes_override: None,
             cuda_graph_reserved_bytes: 14_559_947_612,
+            context_length: None,
             tolerance_fraction: None,
             options: KvCacheEstimateOptions {
                 allow_naive_fallback: false,
@@ -733,6 +818,8 @@ mod tests {
             let kwargs = estimate_kwargs(py, &req)?;
             assert!(!kwargs.contains("dcp_size")?);
             assert!(!kwargs.contains("scheduler_block_size")?);
+            assert!(!kwargs.contains("kv_block_size")?);
+            assert!(!kwargs.contains("context_length")?);
             Ok(())
         })
         .expect("absent scalar cache options must stay absent");
@@ -813,6 +900,7 @@ mod tests {
             req.engine.parallel.tp_size = 4;
             req.engine.parallel.dcp_size = Some(2);
             req.engine.kv_block_size = Some(64);
+            req.context_length = Some(4096);
             let explicit = estimate_kwargs(py, &req)?;
             assert_eq!(explicit.get_item("dcp_size")?.unwrap().extract::<u32>()?, 2);
             assert_eq!(
@@ -821,6 +909,20 @@ mod tests {
                     .unwrap()
                     .extract::<u32>()?,
                 64
+            );
+            assert_eq!(
+                explicit
+                    .get_item("kv_block_size")?
+                    .unwrap()
+                    .extract::<u32>()?,
+                64
+            );
+            assert_eq!(
+                explicit
+                    .get_item("context_length")?
+                    .unwrap()
+                    .extract::<u32>()?,
+                4096
             );
 
             let breakdown = PyDict::new(py);

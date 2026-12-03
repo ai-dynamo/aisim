@@ -121,6 +121,112 @@ def test_role_runtime_preserves_legacy_three_tuple_contract(monkeypatch):
     assert seen["memory_fraction"] == 0.75
 
 
+@pytest.mark.parametrize(
+    ("configured", "expected"),
+    [
+        (None, 64),  # resolve_block_size("vllm", None)
+        (32, 32),
+    ],
+)
+def test_parallel_configs_forwards_resolved_kv_block_size(monkeypatch, configured, expected):
+    """feasible_for passes resolve_block_size(backend, configured) into feasible_shape_tokens."""
+    monkeypatch.setattr(
+        mh_mod,
+        "resolve_model_hardware",
+        lambda *args, **kwargs: ModelHardware(
+            model_name="model",
+            hardware_sku="hardware",
+            backend="vllm",
+            is_moe=False,
+            mla=False,
+            enable_wideep=False,
+            weight_bytes=1,
+            vram_per_gpu=80,
+            gpus_per_node=8,
+            max_context=2048,
+        ),
+    )
+    seen = {}
+
+    def fake_feasible(shapes, **kwargs):
+        seen["kv_block_size"] = kwargs.get("kv_block_size")
+        return dict.fromkeys(shapes, 4096)
+
+    monkeypatch.setattr(mh_mod, "feasible_shape_tokens", fake_feasible)
+    parallel_configs_for(
+        "model",
+        "hardware",
+        gpu_budget=2,
+        deployment_mode="agg",
+        backend="vllm",
+        max_seq_len=1024,
+        role_kv_block_size={"agg": configured},
+    )
+    assert seen["kv_block_size"] == expected
+
+
+def test_disagg_parallel_configs_distinct_role_block_sizes_drive_feasibility(monkeypatch):
+    """Distinct prefill/decode blocks reach feasible_shape_tokens; swapping them fails.
+
+    Capacity is a function of kv_block_size only. Prefill needs more tokens than
+    decode, so only the larger block can clear the prefill bar. Swapping the
+    role→block mapping in model_hw would leave prefill infeasible.
+    """
+    monkeypatch.setattr(
+        mh_mod,
+        "resolve_model_hardware",
+        lambda *args, **kwargs: ModelHardware(
+            model_name="model",
+            hardware_sku="hardware",
+            backend="vllm",
+            is_moe=False,
+            mla=False,
+            enable_wideep=False,
+            weight_bytes=1,
+            vram_per_gpu=80,
+            gpus_per_node=8,
+            max_context=8192,
+        ),
+    )
+    seen_blocks = []
+
+    def fake_feasible(shapes, **kwargs):
+        block = kwargs.get("kv_block_size")
+        seen_blocks.append(block)
+        # 64 → 6400 tokens; 16 → 1600 tokens. Mirror real feasible_shape_tokens:
+        # only shapes whose capacity exceeds max_seq_len stay.
+        capacity = int(block) * 100
+        max_seq = kwargs["max_seq_len"]
+        return {shape: capacity for shape in shapes if capacity > max_seq}
+
+    monkeypatch.setattr(mh_mod, "feasible_shape_tokens", fake_feasible)
+    configs = parallel_configs_for(
+        "model",
+        "hardware",
+        gpu_budget=2,
+        deployment_mode="disagg",
+        backend="vllm",
+        max_seq_len=None,
+        role_max_seq_len={"prefill": 3000, "decode": 1000},
+        role_kv_block_size={"prefill": 64, "decode": 16},
+    )
+    assert configs
+    assert seen_blocks == [64, 16]
+
+    # Swap role blocks: prefill gets 16 → 1600 < 3000 → no viable disagg config.
+    with pytest.raises(NoViableParallelConfig, match="prefill=3000"):
+        parallel_configs_for(
+            "model",
+            "hardware",
+            gpu_budget=2,
+            deployment_mode="disagg",
+            backend="vllm",
+            max_seq_len=None,
+            role_max_seq_len={"prefill": 3000, "decode": 1000},
+            role_kv_block_size={"prefill": 16, "decode": 64},
+        )
+
+
 @pytest.mark.model(QWEN3_VL_MOE)
 def test_single_gpu_moe_shape_passes_real_kv_feasibility():
     configs = parallel_configs_for(
@@ -189,7 +295,7 @@ def test_none_role_max_seq_len_falls_back_to_default_context(monkeypatch):
     monkeypatch.setattr(
         mh_mod,
         "feasible_shape_tokens",
-        lambda shapes, **kwargs: (seen.update(kwargs) or dict.fromkeys(shapes, 4096)),
+        lambda shapes, **kwargs: seen.update(kwargs) or dict.fromkeys(shapes, 4096),
     )
 
     parallel_configs_for(
