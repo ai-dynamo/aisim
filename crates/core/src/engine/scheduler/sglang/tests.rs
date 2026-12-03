@@ -9442,6 +9442,49 @@ mod shortest_prefill_first {
     /// The scheduler orders the queue only on a pass that may admit, as SGLang reaches
     /// `calc_priority` only then: with the one request slot busy, the queue keeps arrival order.
     #[test]
+    fn the_queue_keeps_its_order_while_min_free_slots_holds_admission() {
+        // Three slots, two running. One free slot is below a minimum of two, so SGLang returns
+        // before `calc_priority` (`scheduler.py:4103-4113`) and the queue keeps arrival order;
+        // without the minimum the pass orders it and the shorter request takes the free slot.
+        for min_free_slots in [None, Some(2)] {
+            let mut args = args(Some("shortest-prefill-first"), 64, 3);
+            args.sglang.as_mut().unwrap().min_free_slots_delay = min_free_slots;
+            let mut core = SglangCore::new(args);
+            for (uuid, start) in [(1, 1000), (2, 2000)] {
+                core.receive(DirectRequest {
+                    uuid: Some(Uuid::from_u128(uuid)),
+                    ..direct_request((start..start + 8).collect(), 20)
+                });
+            }
+            let first = core.execute_pass_internal(None, 0.0);
+            assert_eq!(core.running.len(), 2);
+            core.receive(DirectRequest {
+                uuid: Some(Uuid::from_u128(3)),
+                ..direct_request((3000..3040).collect(), 1)
+            });
+            core.receive(DirectRequest {
+                uuid: Some(Uuid::from_u128(4)),
+                ..direct_request((4000..4004).collect(), 1)
+            });
+
+            let pass = core.execute_pass_internal(None, first.end_ms);
+
+            let admitted = pass
+                .admissions
+                .iter()
+                .map(|admission| admission.uuid.as_u128())
+                .collect::<Vec<_>>();
+            if min_free_slots.is_some() {
+                assert!(admitted.is_empty());
+                assert_eq!(ids(&core.waiting), vec![3, 4]);
+            } else {
+                assert_eq!(admitted, vec![4]);
+                assert_eq!(ids(&core.waiting), vec![3]);
+            }
+        }
+    }
+
+    #[test]
     fn the_queue_is_ordered_only_when_a_pass_may_admit() {
         let mut core = SglangCore::new(args(Some("shortest-prefill-first"), 64, 1));
         core.receive(DirectRequest {

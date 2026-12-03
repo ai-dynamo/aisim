@@ -880,8 +880,9 @@ engine:
 
 On each pass that may admit a request, replay sorts the waiting queue by three
 keys, in order. Like SGLang, it skips the sort while the batch is full, the
-queue is empty or no request slot is free, unless a chunk is in flight, and
-while the prefill/decode interval defers prefill.
+queue is empty, a `min_free_slots_delay` hold applies or no request slot is
+free, unless a chunk is in flight, and while the prefill/decode interval defers
+prefill.
 
 1. A request with at most 32 tokens cached whose start repeats an earlier
    waiting request's goes after all others, as for LPM. Replay compares the

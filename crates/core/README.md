@@ -90,7 +90,7 @@ until that batch is formed. The rank releases the outputs through the same
 `take_due_emissions` path as vLLM `launch`; unset keeps them at the pass end.
 See [SGLang overlap-loop output release](../../docs/replay/engine/workers.md#sglang-overlap-output-release).
 `SglangConfig::schedule_policy` `shortest_prefill_first` models SGLang's
-`--schedule-policy shortest-prefill-first`: the waiting queue is sorted every
-pass by uncached prefill tokens and a continuing chunk is capped to leave room
+`--schedule-policy shortest-prefill-first`: on each pass that may admit, the
+waiting queue is sorted by uncached prefill tokens and a continuing chunk is capped to leave room
 for shorter requests; the default `fifo` keeps arrival order. See
 [SGLang shortest-prefill-first](../../docs/replay/engine/workers.md#sglang-shortest-prefill-first).

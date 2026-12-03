@@ -282,9 +282,9 @@ class SchedulerPredictionConfig(StrictModel):
         default=None,
         description=(
             "SGLang only (--schedule-policy, SGLang default fcfs): the waiting-queue order. shortest_prefill_first "
-            "sorts the queue every pass by uncached prefill tokens (prompt and generated tokens minus the cached "
-            "prefix; duplicate short prefixes last, ties by queue entry), caps a continuing chunk to leave "
-            "room for shorter waiting requests, and admits no second chunk while one is unfinished. Requires "
+            "sorts the queue on each pass that may admit by uncached prefill tokens (prompt and generated tokens "
+            "minus the cached prefix; duplicate short prefixes last, ties by queue entry), caps a continuing chunk to "
+            "leave room for shorter waiting requests, and admits no second chunk while one is unfinished. Requires "
             "kv_cache.prefix_caching; not modeled on a disaggregated decode worker. Unset or fcfs is first come, "
             "first served."
         ),

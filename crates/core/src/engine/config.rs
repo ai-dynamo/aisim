@@ -301,7 +301,7 @@ pub enum SglangSchedulePolicy {
     /// Longest cached-prefix first for bounded waiting queues.
     Lpm,
     /// Shortest uncached prefill first (SGLang `--schedule-policy shortest-prefill-first`). The
-    /// queue is sorted every pass by uncached prefill tokens, and a continuing chunk is capped to
+    /// queue is sorted on each pass that may admit by uncached prefill tokens, and a continuing chunk is capped to
     /// leave room for shorter waiting requests. Requires prefix caching; aggregated and prefill
     /// workers only.
     ShortestPrefillFirst,
