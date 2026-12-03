@@ -597,6 +597,36 @@ def test_mtp_iteration_terms_are_zero_where_not_measured(checkpoint, nextn, data
         estimator.close()
 
 
+def test_nextn2_reads_the_nextn2_draft_qsa_and_iteration_cells(checkpoint):
+    """At nextn 2 the builder runs one single-token draft decode per round and marks its
+    QSA with its depth (``draft_nextn`` 2, which selects the nextn-2 draft QSA cell), and
+    B200 TP1 on its served lane (FlashInfer, BF16 state) prices the nextn-2 iteration row:
+    sampling 271.0 + 24.20, state commit 13.9 + 35.66 and other 65.7 + 0.78 us per
+    request, host idle 108.8 us, extrapolated past the measured 1-22 requests."""
+    path = checkpoint(quant=NVFP4_NVIDIA_QUANT, text=_text_config(mamba_ssm_dtype="bfloat16"))
+    model = build(path, tp=1, nextn=2)
+    scaled = [s["TokenScale"] for s in _specs(model.generation_ops) if "TokenScale" in s]
+    (decode,) = [s for s in scaled if "Qwen38Qsa" in s["op"]]
+    assert (decode["numerator"], decode["denominator"]) == (1, 3)
+    qsa = decode["op"]["Qwen38Qsa"]
+    assert (qsa["role"], qsa["scale_factor"], qsa["draft_nextn"]) == ("mtp_draft", 1, 2)
+    assert {s["draft_nextn"] for s in _kinds(model.generation_ops, "Qwen38Qsa")} == {None}
+    assert {s["nextn"] for s in _kinds(model.generation_ops, "Qwen38MtpIteration")} == {2}
+    names = [*(f"iteration_{name}" for name in MTP_ITERATION_KERNELS), "iteration_host_idle"]
+    kernels = [(271.0, 24.20), (13.9, 35.66), (65.7, 0.78)]
+    estimator = RustForwardPassPerfModel.best_available(_forward_pass_config(path, "b200_sxm", 1, 1, 2, "HYBRID"))
+    try:
+        for requests in (1, 8, 30):
+            detail = estimator.estimate_forward_pass_detailed([_mtp_decode_step(requests, 2)])
+            operations = detail["ranks"][detail["max_rank"]]["operations"]
+            latency = {o["name"]: o["latency_ms"] for o in operations}
+            expected = [(fixed + per_request * requests) / 1000 for fixed, per_request in kernels] + [108.8 / 1000]
+            for name, ms in zip(names, expected, strict=True):
+                assert latency[name] == pytest.approx(ms, rel=1e-12), (name, requests)
+    finally:
+        estimator.close()
+
+
 def test_composed_mixed_step_prices_the_iteration_terms_with_its_decode_work(checkpoint):
     """The agg estimator's composed step with decode requests prices the iteration
     terms once at its running requests (B200 TP1: sampling 278.0 + 25.90 us per
