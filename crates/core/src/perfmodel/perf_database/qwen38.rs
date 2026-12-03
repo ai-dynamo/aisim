@@ -633,7 +633,8 @@ pub(crate) mod tests {
     use crate::perf_database::energy_test_fixtures::{Col, write_parquet};
 
     /// Rows `(component, phase, role, batch, prefix, x, latency)` for the
-    /// TP2 BF16 test geometry.
+    /// TP2 BF16 test geometry. `qsa_indexer` rows record the attention heads
+    /// as 0, as the published rows do.
     pub(crate) fn write_rows(
         path: &Path,
         rows: &[(&'static str, &'static str, &'static str, i64, i64, i64, f64)],
@@ -645,6 +646,14 @@ pub(crate) mod tests {
                 name,
                 rows.iter()
                     .map(|r| if qsa_row(r.0) { qsa_value } else { 0 })
+                    .collect(),
+            )
+        };
+        let head = |name: &'static str, qsa_value: i64| {
+            Col::I64(
+                name,
+                rows.iter()
+                    .map(|r| if r.0 == "qsa" { qsa_value } else { 0 })
                     .collect(),
             )
         };
@@ -662,9 +671,9 @@ pub(crate) mod tests {
                 Col::Str("role", rows.iter().map(|r| r.2).collect()),
                 Col::I64("tp_size", vec![2; n]),
                 Col::I64("hidden_size", vec![2560; n]),
-                int("num_heads", 24),
-                int("num_kv_heads", 2),
-                int("head_dim", 256),
+                head("num_heads", 24),
+                head("num_kv_heads", 2),
+                head("head_dim", 256),
                 int("indexer_n_heads", 4),
                 int("indexer_head_dim", 128),
                 int("indexer_budget", 2048),
