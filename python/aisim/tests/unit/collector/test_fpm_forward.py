@@ -2313,7 +2313,7 @@ def test_explicit_real_config_keeps_unregistered_fp8_moe_bootstrap(monkeypatch, 
 def test_huggingface_config_is_used_when_model_is_not_in_aic_cache(monkeypatch):
     calls = []
 
-    def download(model_path, filename, *, raise_on_404):
+    def download(model_path, filename, *, raise_on_404, files=None):
         calls.append((model_path, filename, raise_on_404))
         if filename == "config.json":
             return _unknown_fp8_moe_config()
@@ -2329,6 +2329,124 @@ def test_huggingface_config_is_used_when_model_is_not_in_aic_cache(monkeypatch):
         ("new-org/New-MoE-Model", "config.json", True),
         ("new-org/New-MoE-Model", "hf_quant_config.json", False),
     ]
+
+
+def test_huggingface_config_and_quant_metadata_come_from_one_commit(monkeypatch, tmp_path):
+    """A refresh that moves the cached pin between the two reads must not pair one commit's geometry with
+    another commit's quantization metadata."""
+    from aisim.sdk import hf_model_files
+    from collector.fpm_forward import model_capability
+
+    repo, sha_a, sha_b = "new-org/New-MoE-Model", "a" * 40, "b" * 40
+    files = {
+        (sha_a, "config.json"): _unknown_fp8_moe_config(),
+        (sha_a, "hf_quant_config.json"): {"quantization": {"quant_algo": "FP8"}},
+        (sha_b, "config.json"): {**_unknown_fp8_moe_config(), "hidden_size": 1},
+        (sha_b, "hf_quant_config.json"): {"quantization": {"quant_algo": "NVFP4"}},
+    }
+
+    class Hub:
+        def resolve_revision(self, _repo, _revision):
+            return sha_a
+
+        def read_file(self, _repo, sha, filename):
+            data = files.get((sha, filename))
+            return None if data is None else json.dumps(data).encode()
+
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path))
+    monkeypatch.delenv("AISIM_DATA_OFFLINE", raising=False)
+    monkeypatch.setattr(hf_model_files, "make_transport", Hub)
+    read = model_capability._download_hf_json
+
+    def download_then_refresh(model_path, filename, **kwargs):
+        data = read(model_path, filename, **kwargs)
+        if filename == "config.json":
+            hf_model_files.ModelFileCache().pin(repo, "main", sha_b, replace=True)  # a concurrent refresh
+        return data
+
+    monkeypatch.setattr(model_capability, "_download_hf_json", download_then_refresh)
+
+    resolved = load_model_config(repo)
+
+    assert resolved.payload["hidden_size"] == _unknown_fp8_moe_config()["hidden_size"]
+    assert resolved.payload["hf_quant_config"]["quantization"]["quant_algo"] == "FP8"
+
+
+def test_a_rejected_huggingface_commit_is_not_pinned(monkeypatch, tmp_path):
+    """A commit whose sidecar contradicts its inline quantization is rejected without being pinned, so a retry
+    after main moves to a corrected commit reads that commit."""
+    from aisim.sdk import hf_model_files
+
+    repo, sha_a, sha_b = "new-org/New-MoE-Model", "a" * 40, "b" * 40
+    quant = {"quantization": {"quant_algo": "FP8"}}
+    files = {
+        (sha_a, "config.json"): {**_unknown_fp8_moe_config(), "hf_quant_config": {"quantization": {}}},
+        (sha_a, "hf_quant_config.json"): quant,
+        (sha_b, "config.json"): _unknown_fp8_moe_config(),
+        (sha_b, "hf_quant_config.json"): quant,
+    }
+    head = {"main": sha_a}
+
+    class Hub:
+        def resolve_revision(self, _repo, revision):
+            return head[revision]
+
+        def read_file(self, _repo, sha, filename):
+            data = files.get((sha, filename))
+            return None if data is None else json.dumps(data).encode()
+
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path))
+    monkeypatch.delenv("AISIM_DATA_OFFLINE", raising=False)
+    monkeypatch.setattr(hf_model_files, "make_transport", Hub)
+
+    with pytest.raises(ValueError, match="conflicting inline hf_quant_config"):
+        load_model_config(repo)
+    assert hf_model_files.ModelFileCache().pinned(repo, "main") is None
+
+    head["main"] = sha_b
+    resolved = load_model_config(repo)
+    assert resolved.payload["hf_quant_config"] == quant
+    assert hf_model_files.ModelFileCache().pinned(repo, "main") == sha_b
+
+
+def test_a_huggingface_commit_the_render_parse_rejects_is_not_pinned(monkeypatch, tmp_path):
+    from aisim.sdk import hf_model_files
+
+    repo, sha_a, sha_b = "new-org/Llama-Clone", "a" * 40, "b" * 40
+    complete = {
+        "architectures": ["LlamaForCausalLM"],
+        "num_hidden_layers": 2,
+        "num_key_value_heads": 2,
+        "hidden_size": 64,
+        "num_attention_heads": 4,
+        "intermediate_size": 128,
+        "vocab_size": 256,
+        "max_position_embeddings": 512,
+    }
+    files = {(sha_a, "config.json"): {k: v for k, v in complete.items() if k != "num_attention_heads"}}
+    files[(sha_b, "config.json")] = complete
+    head = {"main": sha_a}
+
+    class Hub:
+        def resolve_revision(self, _repo, revision):
+            return head[revision]
+
+        def read_file(self, _repo, sha, filename):
+            data = files.get((sha, filename))
+            return None if data is None else json.dumps(data).encode()
+
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path))
+    monkeypatch.delenv("AISIM_DATA_OFFLINE", raising=False)
+    monkeypatch.setattr(hf_model_files, "make_transport", Hub)
+
+    rejected = load_model_config(repo)
+    with pytest.raises(ValueError):
+        rejected.parsed_payload()
+    assert hf_model_files.ModelFileCache().pinned(repo, "main") is None
+
+    head["main"] = sha_b
+    assert load_model_config(repo).parsed_payload()["architecture"] == "LlamaForCausalLM"
+    assert hf_model_files.ModelFileCache().pinned(repo, "main") == sha_b
 
 
 def test_unresolvable_model_config_fails_loudly(monkeypatch):
@@ -2372,7 +2490,7 @@ def test_empty_base_config_with_sibling_quant_config_is_rejected(tmp_path):
 
 
 def test_empty_huggingface_config_with_quant_config_is_rejected(monkeypatch):
-    def download(_model_path, filename, *, raise_on_404):
+    def download(_model_path, filename, *, raise_on_404, files=None):
         if filename == "config.json":
             return {}
         return {"quantization": {"quant_algo": "FP8"}}

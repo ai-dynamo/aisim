@@ -24,6 +24,7 @@ from aisim.sdk.utils import (
     enumerate_ttft_tpot_constraints,
     get_model_config_from_model_path,
 )
+from aisim_core.sdk import hf_model_files
 
 pytestmark = pytest.mark.unit
 
@@ -33,19 +34,26 @@ pytestmark = pytest.mark.unit
     [(None, "main"), ("a" * 40, "a" * 40), ("release/v1", "release%2Fv1")],
 )
 def test_download_hf_config_json_revision(monkeypatch, revision, path_revision):
+    """``_download_hf_json`` resolves the revision once, then fetches the commit; both URLs carry the revision."""
     requests = []
     metadata = {"architectures": ["UnregisteredDecoderForCausalLM"]}
+    sha = "c" * 40
 
     def fetch(request, *, timeout):
         requests.append(request.full_url)
         assert timeout == 30
-        return io.BytesIO(json.dumps(metadata).encode())
+        body = {"sha": sha} if "/api/models/" in request.full_url else metadata
+        return io.BytesIO(json.dumps(body).encode())
 
-    monkeypatch.setattr(utils, "_get_hf_auth_headers", lambda: {})
-    monkeypatch.setattr(utils.urllib.request, "urlopen", fetch)
+    monkeypatch.setattr(hf_model_files.urllib.request, "urlopen", fetch)
+    monkeypatch.setattr(hf_model_files, "make_transport", lambda: hf_model_files.UrllibTransport(headers=dict))
     kwargs = {} if revision is None else {"revision": revision}
     assert utils._download_hf_json("test/model", "config.json", **kwargs) == metadata
-    assert requests == [f"https://huggingface.co/test/model/raw/{path_revision}/config.json"]
+    commit = revision if revision and len(revision) == 40 else sha
+    expected = [f"https://huggingface.co/test/model/raw/{commit}/config.json"]
+    if commit == sha:
+        expected.insert(0, f"https://huggingface.co/api/models/test/model/revision/{path_revision}")
+    assert requests == expected
 
 
 @pytest.mark.parametrize("use_tilde", [False, True])
@@ -1455,7 +1463,10 @@ class TestGetModelConfigFromHFID:
         result = get_model_config_from_model_path(model_id)
 
         assert result["architecture"] == "LlamaForCausalLM"  # architecture
-        mock_download.assert_called_once_with(model_id)
+        files = mock_download_quant.call_args.kwargs["files"]
+        assert isinstance(files, hf_model_files.ModelFiles)  # one commit-scoped session for every read
+        mock_download.assert_called_once_with(model_id, files=files)
+        mock_download_quant.assert_called_once_with(model_id, "hf_quant_config.json", raise_on_404=False, files=files)
 
 
 class TestSafeMkdir:
@@ -2531,7 +2542,7 @@ def test_unpinned_model_info_keeps_selected_hub_geometry(tmp_path, monkeypatch):
         (local / "config.json").write_text(json.dumps(local_config))
         return source
 
-    monkeypatch.setattr(utils, "_download_hf_config", lambda _: deepcopy(_QWEN3VL_HF_CONFIG))
+    monkeypatch.setattr(utils, "_download_hf_config", lambda *_args, **_kwargs: deepcopy(_QWEN3VL_HF_CONFIG))
     monkeypatch.setattr(utils, "_download_hf_json", lambda *args, **kwargs: None)
     with monkeypatch.context() as patch:
         patch.setattr(utils, "_resolved_model_source", select_then_create_shadow)

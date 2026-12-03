@@ -598,9 +598,10 @@ def estimate_kv_bytes_per_token(
 ) -> int:
     """Derive token-only KV bytes/rank, preserving the model's physical layout.
 
-    Kimi's hybrid model owns its token/state split and packed DSA layout. A
-    generic MLA formula cannot represent it; fixed recurrent state is excluded
-    from this token rate and must be configured separately in Replay.
+    Kimi K3 and GLM-5.3-Flash hybrid models own their token/state split and
+    sparse/packed MLA layouts. A generic MLA formula cannot represent them;
+    fixed recurrent state is excluded from this token rate and must be
+    configured separately in Replay.
 
     ``nextn > 0`` adds the draft layers' K/V where the estimator models them
     (``NaiveKVCacheEstimator.draft_kv_bytes_per_token``).
@@ -649,7 +650,7 @@ def estimate_kv_bytes_per_token(
     architectures = raw_config.get("architectures") or []
     architecture = architectures[0] if architectures else None
     kvcache_quant_mode = _quant_mode_name("kvcache", kvcache_quant_mode)
-    if ARCHITECTURE_TO_MODEL_FAMILY.get(architecture) == "KIMIK3":
+    if ARCHITECTURE_TO_MODEL_FAMILY.get(architecture) in ("KIMIK3", "GLM53FLASH"):
         from aisim_core.sdk.config_builders import build_model_config
         from aisim_core.sdk.models import get_model
 
