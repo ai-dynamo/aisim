@@ -362,6 +362,9 @@ def test_mtp_draft_ops_price_extend_and_decodes_explicitly(checkpoint):
     assert (decode["numerator"], decode["denominator"]) == (1, 4)
     assert decode["op"]["Qwen38Qsa"]["role"] == "mtp_draft"
     assert decode["op"]["Qwen38Qsa"]["scale_factor"] == 2
+    # The draft decode's measured QSA cell is read at its depth; the target's has none.
+    assert decode["op"]["Qwen38Qsa"]["draft_nextn"] == 3
+    assert qsa["draft_nextn"] is None and extend_qsa[0]["draft_nextn"] is None
     # The MTP experts of the FP8 checkpoint are FP8 block (the routed MoE
     # sits inside the decode shared/routed overlap).
     assert model._mtp_moe_quant == common.MoEQuantMode.fp8_block
@@ -372,7 +375,8 @@ def test_mtp_draft_ops_price_extend_and_decodes_explicitly(checkpoint):
 
 
 @pytest.mark.parametrize(
-    ("nextn", "kernels", "extend_ms", "decode_ms"), [(3, 26, 67.7e-3, 94.9e-3), (1, 8, 8 * 3e-3, 0.0)]
+    ("nextn", "kernels", "extend_ms", "decode_ms"),
+    [(3, 26, 67.7e-3, 94.9e-3), (2, 26, 85.3e-3, 54.7e-3), (1, 8, 8 * 3e-3, 0.0)],
 )
 @pytest.mark.parametrize("database_mode", ["HYBRID", "SOL"])
 def test_mtp_draft_graphs_price_their_framework_kernels(
@@ -380,10 +384,11 @@ def test_mtp_draft_graphs_price_their_framework_kernels(
 ):
     """Each replay of an MTP draft graph prices its framework kernels and idle gaps once:
     on SGLang 0.5.23 at nextn 3 an nsys-measured per-SKU and per-TP time (B200 TP1: 67.7 us
-    per draft extend, 94.9 us per draft decode graph); otherwise, and for a TP without its own
-    cell, its kernel count at the system's constant latency (3 us in b200_sxm.yaml).
-    Without draft decodes (nextn 1) SGLang skips the 18 top-k capture kernels and there
-    is no draft decode graph. Nothing under SOL."""
+    per draft extend, 94.9 us per draft decode graph), at nextn 2 a CUPTI-measured one (85.3
+    and 54.7 us: one replay of the draft decode graph runs its one decode); otherwise, and for
+    a TP without its own cell, its kernel count at the system's constant latency (3 us in
+    b200_sxm.yaml). Without draft decodes (nextn 1) SGLang skips the 18 top-k capture kernels
+    and there is no draft decode graph. Nothing under SOL."""
     path = checkpoint(quant=NVFP4_NVIDIA_QUANT)
     model = build(path, tp=1, nextn=nextn)
     (glue,) = [s for s in _kinds(model.generation_ops, "Qwen38MtpGraph") if s["name"] == "draft_mtp_extend_glue"]
@@ -444,8 +449,9 @@ def test_mtp_draft_graphs_price_their_framework_kernels(
             latency = {o["name"]: o["latency_ms"] for o in operations}
             assert latency["draft_mtp_extend_glue"] == pytest.approx(extend_ms)
             assert latency.get("draft_mtp_decode_glue", 0.0) == pytest.approx(decode_ms)
-            # One target-verify graph replay per verify forward: measured at nextn 3 only.
-            verify_ms = 291.3e-3 if nextn == 3 and database_mode != "SOL" else 0.0
+            # One target-verify graph replay per verify forward: the nextn-3 cell, which
+            # nextn 2 reads too on B200 TP1.
+            verify_ms = 291.3e-3 if nextn in (2, 3) and database_mode != "SOL" else 0.0
             assert latency["generation_verify_graph"] == pytest.approx(verify_ms)
     finally:
         estimator.close()
