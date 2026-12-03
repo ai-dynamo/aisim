@@ -6625,6 +6625,76 @@ mod tests {
     }
 
     #[test]
+    fn profile_global_idle_commit_survives_a_request_return_and_never_moves_timers_later() {
+        // Tree "a" finishes at 5 s with a timer 100 s out while tree "b" is still running; the
+        // system turns idle at 5.5 s, but b's own timer (12.5 s) is already inside the cap.
+        // Tree "b" wakes at 12.5 s and returns at 14 s; the new idle window starts at 14 s and
+        // its cap ends at 24 s. a's timer (105 s) shifts to 24 s once, and never moves later.
+        let delayed = |id: &str, play: &str, root: &str, delay_ms: f64| {
+            let mut row = profile_row(id, play, delay_ms);
+            row.dependencies = vec![dependency(
+                root,
+                AgenticDependencyTrigger::Completion,
+                delay_ms,
+                AgenticDependencyRelation::Sequence,
+            )];
+            row
+        };
+        let rows = vec![
+            profile_row("a-root", "a", 0.0),
+            delayed("a-next", "a", "a-root", 100_000.0),
+            profile_row("b-root", "b", 0.0),
+            delayed("b-next", "b", "b-root", 7_000.0),
+            // Keeps tree b alive (a pending timer far out) so its play is not replaced.
+            delayed("b-last", "b", "b-next", 500_000.0),
+        ];
+        let mut driver = profile_driver(
+            rows,
+            2,
+            AgenticProfileOptions {
+                duration_seconds: 2_000.0,
+                global_idle_cap_seconds: 10.0,
+                tree_idle_cap_seconds: 300.0,
+                ..Default::default()
+            },
+        );
+        let roots = driver.pop_ready(0.0, 2);
+        let uuid = |id: &str| {
+            roots
+                .iter()
+                .find(|turn| turn.authored_request_id.as_deref() == Some(id))
+                .unwrap()
+                .request_uuid
+        };
+        driver
+            .on_causal_terminal(uuid("a-root"), 5_000.0, ReplayTerminalStatus::Completed)
+            .unwrap();
+        // b is still running: the system is not idle, nothing shifts yet.
+        assert!(!driver.advance_agentic_profile(5_000.0).unwrap());
+        driver
+            .on_causal_terminal(uuid("b-root"), 5_500.0, ReplayTerminalStatus::Completed)
+            .unwrap();
+        // Idle from 5.5 s with a-next at 105 s and b-next at 12.5 s: the earliest (b-next) is
+        // inside the 10 s cap, so nothing moves; b-next wakes at 12.5 s and returns at 14 s.
+        assert!(!driver.advance_agentic_profile(5_500.0).unwrap());
+        driver.advance_agentic_profile(12_500.0).unwrap();
+        let woke = driver.pop_ready(12_500.0, 2);
+        assert_eq!(woke.len(), 1);
+        assert_eq!(woke[0].authored_request_id.as_deref(), Some("b-next"));
+        driver
+            .on_causal_terminal(woke[0].request_uuid, 14_000.0, ReplayTerminalStatus::Completed)
+            .unwrap();
+        // The new idle window starts at 14 s: a-next (still at 105 s) shifts to 24 s, once.
+        assert!(driver.advance_agentic_profile(14_000.0).unwrap());
+        assert_eq!(driver.next_ready_time_ms(), Some(24_000.0));
+        assert!(!driver.advance_agentic_profile(20_000.0).unwrap());
+        assert!(!driver.advance_agentic_profile(24_000.0).unwrap());
+        let woke = driver.pop_ready(24_000.0, 2);
+        assert_eq!(woke.len(), 1);
+        assert_eq!(woke[0].authored_request_id.as_deref(), Some("a-next"));
+    }
+
+    #[test]
     fn profile_global_idle_commit_leaves_a_timer_inside_the_cap_alone() {
         let mut next = profile_row("next", "a", 5_000.0);
         next.dependencies = vec![dependency(
