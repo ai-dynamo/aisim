@@ -463,9 +463,10 @@ fn ensure_consistent_work(work: &RankWork) -> anyhow::Result<()> {
         anyhow::ensure!(
             decode.lengths.len() == decode.batch_size
                 && decode.widths.len() == decode.batch_size
-                && lengths == decode.active_kv_tokens,
+                && lengths == decode.active_kv_tokens
+                && decode.lengths.iter().all(|length| *length > 0),
             "decode work of {} requests and {} KV tokens disagrees with its {} lengths \
-             ({lengths} tokens) and {} widths",
+             ({lengths} tokens, each including its current token) and {} widths",
             decode.batch_size,
             decode.active_kv_tokens,
             decode.lengths.len(),
