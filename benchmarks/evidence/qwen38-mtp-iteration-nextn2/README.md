@@ -149,8 +149,9 @@ that the row replaces with the FPM-implied idle.
 
 The whole decode step, before and after the `nextn` 2 terms: every profiler-free pure-decode FPM record, priced
 through the step scorer's op-level query with its per-request lengths, against its measured iteration wall time. The
-before build is the same model without these terms. The table gives the signed median error and the MAPE. The first
-two rows are held out: 447619 built the 2-12-request GB300 range, and 13-31 requests are interpolated:
+before build is the same model at `nextn` 2 with no iteration or verify-graph term, the draft graphs priced from
+their framework kernels, and the `nextn` 3 draft QSA cell. The table gives the signed median error and the MAPE.
+The first two rows are held out: 447619 built the 2-12-request GB300 range, and 13-31 requests are interpolated:
 
 | Records | Role | Records scored | Before | After |
 | --- | --- | --- | --- | --- |
