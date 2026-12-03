@@ -637,15 +637,19 @@ fn moe_dispatch_sol(op: &MoEDispatchOp, spec: &SystemSpec, x: f64) -> Result<f64
             )));
         }
         DispatchFlavor::CustomAllReduce => match op.backend {
-            // vllm (moe.py:1222-1239): additive.
+            // vllm: additive over `tp_group` (`attn_tp`) and `dp_group` (`attn_dp`),
+            // matching `moe_dispatch.rs`.
             BackendKind::Vllm => {
                 let mut total = 0.0;
-                if attn_tp > 1 {
-                    total += custom_allreduce_sol(spec, num_gpus, volume);
+                if attn_tp > 1 && !(pre && op.attn_ar_modeled) {
+                    total += custom_allreduce_sol(spec, attn_tp, volume);
                 }
                 if attn_dp > 1 {
                     let op_name = if pre { "all_gather" } else { "reduce_scatter" };
-                    total += nccl_sol(spec, num_gpus, op_name, volume * dp, half_bytes);
+                    let dp_bw_scale =
+                        spec.get_p2p_bandwidth(attn_dp) / spec.get_p2p_bandwidth(num_gpus);
+                    total +=
+                        nccl_sol(spec, attn_dp, op_name, volume * dp, half_bytes) * dp_bw_scale;
                 }
                 total
             }
@@ -1094,6 +1098,20 @@ mod tests {
         approx(
             moe_dispatch_sol(&op, &s, 8192.0).unwrap(),
             2.0 * volume * 2.0 / 4.0 * 3.0 / bw * 1000.0,
+        );
+
+        // Inter-node hybrid DP2 x TP8 + EP16: AR(8) stays intra-node while
+        // AG(2) crosses nodes at `inter_node_bw`.
+        let mut hybrid = op.clone();
+        hybrid.moe_ep_size = 16;
+        hybrid.attention_dp_size = 2;
+        let intra = s.get_p2p_bandwidth(8);
+        let inter = s.get_p2p_bandwidth(16);
+        let expected_ar8 = 2.0 * volume * 2.0 / 8.0 * 7.0 / intra * 1000.0;
+        let expected_ag2_inter = 2.0 * (volume * 2.0) * 0.5 / inter * 1000.0;
+        approx(
+            moe_dispatch_sol(&hybrid, &s, 8192.0).unwrap(),
+            expected_ar8 + expected_ag2_inter,
         );
     }
 

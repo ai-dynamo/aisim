@@ -151,13 +151,18 @@ impl MoEDispatchOp {
                 // dispatch latency very differently when attention_dp > 1.
                 //
                 // Python (`operations/moe.py`):
-                //  * vllm (:1003-1020):
+                //  * vllm:
                 //      comm = 0
                 //      if attn_tp > 1 and not (pre and attn_ar_modeled):
-                //          comm += custom_allreduce(num_gpus, volume)
-                //      if attn_dp > 1: comm += nccl(num_gpus, "all_gather" if pre
-                //                                  else "reduce_scatter", volume * dp)
-                //      (both terms can add; Python asserts moe_tp==1 or moe_expert_compute==1)
+                //          comm += custom_allreduce(attn_tp, volume)
+                //      if attn_dp > 1:
+                //          dp_bw_scale = bw(attn_dp) / bw(num_gpus)
+                //          comm += nccl(attn_dp, "all_gather" if pre
+                //                       else "reduce_scatter", volume * dp) * dp_bw_scale
+                //      (attention o_proj and MoE final AR span `tp_group`; vLLM's
+                //      `AgRsAll2AllManager._get_comm_group(is_sequence_parallel=False)`
+                //      returns `dp_group`, which crosses nodes whenever
+                //      `num_gpus = attn_tp * attn_dp > num_gpus_per_node`.)
                 //  * sglang non-deepep pre_dispatch (:1043-1071):
                 //      if combined_tp_dp: nccl(attn_tp, "reduce_scatter", volume)
                 //                       + nccl(num_gpus, "all_gather", volume*dp)
@@ -185,22 +190,31 @@ impl MoEDispatchOp {
                     BackendKind::Vllm => {
                         let mut total = 0.0;
                         // Pre-dispatch AR is a proxy for the attention-output
-                        // all-reduce; skipped when the model prices it itself.
+                        // all-reduce (`tp_group`, size `attn_tp`); post-dispatch
+                        // AR is MoE `_maybe_reduce_final_output` over the same
+                        // `tp_group`. Skipped on pre when the model prices it.
                         if attn_tp > 1 && !(pre && self.attn_ar_modeled) {
                             let ar =
-                                CustomAllReduceOp::new(&self.name, 1.0, self.hidden_size, num_gpus);
+                                CustomAllReduceOp::new(&self.name, 1.0, self.hidden_size, attn_tp);
                             total += ar.query(db, num_tokens)?.latency_ms;
                         }
                         if attn_dp > 1 {
+                            // vLLM `AgRsAll2AllManager._get_comm_group(is_sequence_parallel=False)`
+                            // dispatches/combines over `get_dp_group()` (size `attn_dp`).
+                            // When `num_gpus = attn_tp * attn_dp` exceeds one node while
+                            // `attn_dp` does not, the DP peers still live on different
+                            // nodes, so scale by the fabric bandwidth ratio.
                             let op_name = if pre { "all_gather" } else { "reduce_scatter" };
                             let nccl = NcclOp::new(
                                 &self.name,
                                 1.0,
                                 self.hidden_size as f64,
-                                num_gpus,
+                                attn_dp,
                                 op_name,
                             );
-                            total += nccl.query(db, num_tokens * attn_dp)?.latency_ms;
+                            let dp_bw_scale = db.system_spec.get_p2p_bandwidth(attn_dp)
+                                / db.system_spec.get_p2p_bandwidth(num_gpus);
+                            total += nccl.query(db, num_tokens * attn_dp)?.latency_ms * dp_bw_scale;
                         }
                         total
                     }
@@ -981,5 +995,90 @@ mod tests {
         )
         .expect("NotEnabled early return");
         assert_oracle(&zero, 0.0, Source::Empirical, "not_enabled_zero");
+    }
+
+    /// vLLM hybrid TPxDP+EP: AR runs on `tp_group` (`attn_tp`, staying
+    /// intra-node for TP8 on 8-GPU nodes) while AG/RS runs on `dp_group`
+    /// (`attn_dp`, scaled to inter-node bandwidth when `num_gpus` spans nodes).
+    /// Pure-TP and pure-DP keep their single-group behavior unchanged.
+    #[test]
+    fn vllm_hybrid_tp_dp_scopes_ar_to_tp_and_ag_rs_to_dp() {
+        let root = crate::test_systems::path("");
+        let db = PerfDatabase::load(&root, "b200_sxm", "vllm", "0.24.0").expect("b200 vllm db");
+        let ntok = 32;
+        let hidden = 6144;
+        let intra_to_inter =
+            db.system_spec.get_p2p_bandwidth(2) / db.system_spec.get_p2p_bandwidth(16);
+        assert!(intra_to_inter > 1.0, "16 GPUs must cross 8-GPU b200 nodes");
+
+        let make = |ep: u32, dp: u32, pre: bool, ar_modeled: bool| {
+            let mut op = MoEDispatchOp::new(
+                "moe_dispatch",
+                hidden,
+                8,
+                256,
+                1,
+                ep,
+                dp,
+                pre,
+                BackendKind::Vllm,
+                DispatchFlavor::CustomAllReduce,
+            );
+            op.attn_ar_modeled = ar_modeled;
+            op
+        };
+
+        // Inter-node hybrid DP2 x TP8 + EP16: AR(8) + AG/RS(2) * (intra/inter).
+        let ar8 = CustomAllReduceOp::new("ar", 1.0, hidden, 8)
+            .query(&db, ntok)
+            .unwrap()
+            .latency_ms;
+        let ag2 = NcclOp::new("ag", 1.0, hidden as f64, 2, "all_gather")
+            .query(&db, ntok * 2)
+            .unwrap()
+            .latency_ms;
+        let rs2 = NcclOp::new("rs", 1.0, hidden as f64, 2, "reduce_scatter")
+            .query(&db, ntok * 2)
+            .unwrap()
+            .latency_ms;
+        let pre16 = make(16, 2, true, false).query(&db, ntok).unwrap();
+        let post16 = make(16, 2, false, false).query(&db, ntok).unwrap();
+        let pre16_no_ar = make(16, 2, true, true).query(&db, ntok).unwrap();
+        assert_oracle(
+            &pre16,
+            ar8 + ag2 * intra_to_inter,
+            Source::Silicon,
+            "hybrid_dp2_tp8_pre",
+        );
+        assert_oracle(
+            &post16,
+            ar8 + rs2 * intra_to_inter,
+            Source::Silicon,
+            "hybrid_dp2_tp8_post",
+        );
+        assert_oracle(
+            &pre16_no_ar,
+            ag2 * intra_to_inter,
+            Source::Silicon,
+            "hybrid_dp2_tp8_pre_ar_modeled",
+        );
+
+        // Intra-node hybrid DP2 x TP4 + EP8: AR(4) + AG(2) (no cross-node scale).
+        let ar4 = CustomAllReduceOp::new("ar", 1.0, hidden, 4)
+            .query(&db, ntok)
+            .unwrap()
+            .latency_ms;
+        let pre8 = make(8, 2, true, false).query(&db, ntok).unwrap();
+        assert_oracle(&pre8, ar4 + ag2, Source::Silicon, "hybrid_dp2_tp4_intra");
+
+        // Pure TP (DP1 x TP8) and pure DP (DP8 x TP1) remain unchanged.
+        let pure_tp = make(8, 1, true, false).query(&db, ntok).unwrap();
+        assert_oracle(&pure_tp, ar8, Source::Silicon, "pure_tp8");
+        let ag8 = NcclOp::new("ag", 1.0, hidden as f64, 8, "all_gather")
+            .query(&db, ntok * 8)
+            .unwrap()
+            .latency_ms;
+        let pure_dp = make(8, 8, true, false).query(&db, ntok).unwrap();
+        assert_oracle(&pure_dp, ag8, Source::Silicon, "pure_dp8");
     }
 }
