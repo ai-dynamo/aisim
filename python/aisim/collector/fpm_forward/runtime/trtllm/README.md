@@ -83,15 +83,20 @@ than the minimum. A rank that waits longer than 5 seconds records
 the first repeat after the anchor on both ranks.
 
 The rank that writes its record second publishes the native rank artifact once
-both rank records exist. An exclusive `publish.lock` in the session directory
-lets only one rank publish. The leader publishes alone when its own record
+both rank records exist. A descriptor-held exclusive lock on `publish.lock`
+in the session directory lets only one rank publish. The lock file stays in
+place; closing its descriptor releases ownership even when staging fails,
+without requiring file deletion. The leader publishes alone when its own record
 already names a reason. At shutdown it waits up to 30 seconds for the peer's
 record, then publishes without it, which reports `rank_boundary_mismatch`.
-The lock records ownership only. A completion receipt staged with the final
+The lock guards ownership only. A completion receipt staged with the final
 artifact pair records success when `current` switches. Publication I/O errors
 are logged and retried at most three times per rank, releasing the lock between
 attempts; exhausted retries leave the latency checkpoint readable and serving
-continues. Cleanup and the separate `published.json` diagnostic cannot undo a
-committed generation. Diagnostic writes also have at most three attempts.
+continues. Final rank-record writes have a separate three-attempt budget per
+rank. They retain the completed payload and retry without reopening NVML or
+resampling the window. A rank becomes eligible to publish only after its
+record is installed. Cleanup and the separate `published.json` diagnostic
+cannot undo a committed generation. Diagnostic writes also have at most three attempts.
 The integrated launch and publication
 qualification are tracked separately in AISIM-2520 PR 3.

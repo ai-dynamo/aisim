@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import itertools
 import json
@@ -26,7 +27,8 @@ CONTAINER_SHA256 = re.compile(r"[0-9a-f]{64}")
 # publishes without it.
 PEER_WAIT_S = 30.0
 PEER_POLL_S = 0.05
-# Limit publication I/O failures per rank, including retries in later hooks.
+# Limit final-record and publication I/O failures separately per rank,
+# including retries in later hooks.
 PUBLICATION_ATTEMPTS = 3
 LOGGER = logging.getLogger(__name__)
 # Both ranks meet at the anchor and closing completions so that rank 0 reads
@@ -241,6 +243,9 @@ class Observer:
         self.reason = None
         self.closing = None
         self.finished = False
+        self.record = None
+        self.record_written = False
+        self.record_failures = 0
         self.published = False
         self.publication_failures = 0
 
@@ -403,13 +408,12 @@ class Observer:
             close()
 
     def finish(self, reason):
-        if self.finished:
-            return
-        self.finished = True
-        self.close_energy()
-        write_json(
-            self.scope / f"rank-{self.rank}.json",
-            {
+        if not self.finished:
+            self.finished = True
+            self.close_energy()
+            # Freeze the completed window once. A record-write retry must not
+            # reopen NVML, resample counters or change the terminal reason.
+            self.record = {
                 "rank": self.rank,
                 "sample": asdict(self.sample) if self.sample else None,
                 "anchor": asdict(self.anchor) if self.anchor else None,
@@ -420,13 +424,28 @@ class Observer:
                 "reason": self.reason or reason,
                 "energy_start": self.reading,
                 "energy_end": self.finish_reading,
-            },
-        )
+            }
         self.publish()
 
     def publish(self, *, force=False):
         """Retry failed publication without turning an observation error into a worker crash."""
         if not self.finished or self.published:
+            return
+        while not self.record_written and self.record_failures < PUBLICATION_ATTEMPTS:
+            try:
+                write_json(self.scope / f"rank-{self.rank}.json", self.record)
+            except OSError as error:
+                self.record_failures += 1
+                LOGGER.warning(
+                    "TRT-LLM FPM final rank record write failed (%s/%s): %s",
+                    self.record_failures,
+                    PUBLICATION_ATTEMPTS,
+                    error,
+                )
+            else:
+                self.record_written = True
+                self.record = None
+        if not self.record_written:
             return
         while self.publication_failures < PUBLICATION_ATTEMPTS:
             try:
@@ -440,8 +459,8 @@ class Observer:
                 return
 
     def publication_committed(self):
-        # This receipt switches with the artifact pair; publish.lock only names
-        # an owner, and the separate published.json is diagnostic, not a commit.
+        # This receipt switches with the artifact pair; publish.lock only guards
+        # ownership, and the separate published.json is diagnostic, not a commit.
         try:
             receipt = json.loads((self.directory / PUBLISHED / "current" / "publication.json").read_text())
         except FileNotFoundError:
@@ -453,7 +472,7 @@ class Observer:
 
         The leader also publishes without the peer when its own record carries a
         reason, or when ``force`` is set at shutdown. Rank records are final once
-        written, and an exclusive lock file lets exactly one rank publish.
+        written, and a descriptor-held exclusive lock lets exactly one rank publish.
         """
         if self.publication_committed():
             self.published = True
@@ -468,12 +487,14 @@ class Observer:
             return
         if not peer_path.exists() and not leader["reason"] and not (force and self.rank == 0):
             return
-        lock = self.scope / "publish.lock"
-        try:
-            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-        except FileExistsError:
-            return
-        try:
+        # Keep one stable inode: unlinking a held lock can split ownership
+        # between the old inode and a newly created file. Closing the descriptor
+        # releases ownership even after failed staging or process termination.
+        with (self.scope / "publish.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
             # The other rank may have committed between our first check and
             # acquiring ownership. Never replace that generation on a retry.
             if self.publication_committed():
@@ -497,8 +518,6 @@ class Observer:
                     )
                 else:
                     break
-        finally:
-            lock.unlink(missing_ok=True)
 
     def shutdown(self):
         self.finish("window_below_minimum")
@@ -506,7 +525,12 @@ class Observer:
             # The peer may still be writing its record in its own shutdown.
             deadline = self.clock() + PEER_WAIT_S
             self.publish()
-            while not self.published and self.publication_failures < PUBLICATION_ATTEMPTS and self.clock() < deadline:
+            while (
+                not self.published
+                and self.record_written
+                and self.publication_failures < PUBLICATION_ATTEMPTS
+                and self.clock() < deadline
+            ):
                 self.sleep(PEER_POLL_S)
                 self.publish()
         self.publish(force=self.rank == 0)
