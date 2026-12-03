@@ -88,6 +88,7 @@ from aisim_core.sdk.common import (
     GEMMQuantMode,
     KVCacheQuantMode,
     MoEQuantMode,
+    dsa_kv_cache_bytes_per_token,
     indexer_cache_entry_bytes,
     parse_support_matrix_version,
 )
@@ -115,6 +116,7 @@ from aisim_core.sdk.models.helpers import (
 )
 from aisim_core.sdk.utils import (
     GEMMA4_DEFAULT_INTERMEDIATE_SIZE,
+    _attach_hf_quant_config,
     _attach_inferred_quant_fields,
     _attach_llama4_processor_config,
     _download_hf_config,
@@ -2233,6 +2235,13 @@ class NaiveKVCacheEstimator:
             estimator._set_checkpoint_cache_precision(
                 _attach_inferred_quant_fields(dict(hf_config)), backend, backend_version
             )
+        elif ARCHITECTURE_TO_MODEL_FAMILY.get(architecture) == "DEEPSEEKV32":
+            normalized = _attach_inferred_quant_fields(
+                _attach_hf_quant_config(dict(hf_config), hf_config.get("hf_quant_config"))
+            )
+            inferred_kv = _infer_quant_modes_from_raw_config(normalized, architecture).get("kvcache_quant_mode")
+            if isinstance(inferred_kv, KVCacheQuantMode):
+                estimator.dtype_bytes = inferred_kv.value.memory
         return estimator
 
     def _set_checkpoint_cache_precision(
@@ -2955,8 +2964,24 @@ class NaiveKVCacheEstimator:
                     if swa_queries:
                         swa_dim = parsed["hidden_size"] // layout_integer(swa_queries, "sliding attention query heads")
             types = getattr(extra, "layer_types", ()) or hf_config.get("layer_types") or ()
+            dsa_fields: dict[str, Any] = {}
+            if ARCHITECTURE_TO_MODEL_FAMILY.get(parsed.get("architecture")) == "DEEPSEEKV32":
+                index_head_dim = (extra.get("index_head_dim") if isinstance(extra, dict) else None) or hf_config.get(
+                    "index_head_dim"
+                )
+                layers = parsed.get("layers")
+                if index_head_dim and layers:
+                    release = parse_support_matrix_version(backend_version)
+                    shares_storage = (backend == "vllm" and (release is None or release >= Version("0.24.0rc1"))) or (
+                        backend == "sglang" and (release is None or release >= Version("0.5.18"))
+                    )
+                    full_layers = (
+                        round(layers * _dsa_full_layer_fraction(hf_config, layers)) if shares_storage else layers
+                    )
+                    dsa_fields = {"index_head_dim": int(index_head_dim), "dsa_full_layers": int(full_layers)}
             return {
                 **({"deepseek_v4": extra} if isinstance(extra, DeepSeekV4Config) else {}),
+                **dsa_fields,
                 **cls._recurrent_layout(types),
                 "layers": parsed.get("layers"),
                 "num_attention_heads": parsed.get("n"),
@@ -3095,6 +3120,19 @@ class NaiveKVCacheEstimator:
             if not qk_rope:
                 # MLA but latent width unclear -> fail closed (None; the caller raises).
                 return None
+            index_head_dim = geom.get("index_head_dim")
+            if index_head_dim:
+                full_layers = geom.get("dsa_full_layers")
+                if full_layers is None:
+                    full_layers = int(kv_layers)
+                return dsa_kv_cache_bytes_per_token(
+                    int(kv_layers),
+                    int(full_layers),
+                    int(kv_lora),
+                    int(qk_rope),
+                    int(index_head_dim),
+                    self.dtype_bytes,
+                )
             return int(kv_layers) * (int(kv_lora) + int(qk_rope)) * self.dtype_bytes
 
         if not geom.get("num_kv_heads") or not geom.get("head_dim"):
