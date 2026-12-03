@@ -141,7 +141,7 @@ jobs:
             --system "${FPE_SYSTEM}" --backend "${FPE_BACKEND}" \
             --output-dir "fpe-release-results/${FPE_SYSTEM}/${FPE_BACKEND}" \
             --forward-model op_level --sdk-log-level ERROR --max-workers 8
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
           name: fpe-release-results-${{ inputs.release }}@${{ matrix.shard.system }}-${{ matrix.shard.backend }}
@@ -191,7 +191,7 @@ jobs:
           path: fpe-release-results
       - name: Require complete same-wheel coverage and all required probes
         run: python scripts/fpe/run_release_fpe.py package
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: fpe-support-matrix-web-release-${{ inputs.release }}
           path: fpe-release-web
