@@ -64,8 +64,8 @@ than its mean context. Optional `qsa_indexer` rows (phase `generation`, role
 | `x` | `L_long`, the absolute KV length of that request's 4 rows |
 | `kernel_source` | the kernel's CTAs per row, `ctas16` or `ctas256` |
 
-With them, each target decode QSA op (verify, plain decode and the MTP draft
-extend, which runs the indexer) adds per layer
+With them, at MTP `nextn` 3 each target decode QSA op (the verify and the MTP
+draft extend, which runs the indexer) adds per layer
 
 `max(0, idx(R, L_rest, L_max) - idx(R, L_mean, L_mean))`, with
 `L_rest = max(0, (n * L_mean - L_max) / (n - 1))`
@@ -76,8 +76,8 @@ read at, `L_max` the longest decode request's and `n = R / 4` the requests in
 the rows' layout. `idx` is piecewise linear in `R` over rows on the same side
 of the switch and over the triangular `(L_short, L_long)` grid, and holds the
 boundary value outside them: 37 to 39 rows read 40, more than 512 rows read
-512. The term is 0 without these rows, below the switch and without
-per-request lengths.
+512. The term is 0 without these rows, below the switch, without
+per-request lengths and at any verify width other than 4.
 
 Two choices keep the term from pricing what the `qsa` rows already price:
 
@@ -100,13 +100,11 @@ The term remains an approximation in these ways:
 - The rows time one request's 4 rows at `L_long` and every other row at one
   `L_short`. A spread among the other requests, or several long ones, is
   priced as that layout.
-- The op sees only query rows, so `n` is `R / 4`, the rows' 4 rows per
-  request (MTP verify at `nextn` 3, the measured deployment). Another verify
-  width or plain decode keeps the batch's mean over query rows, with the long
-  request's rows counted as 4, unless `L_rest` is clamped at 0: when `L_max`
-  exceeds `n * L_mean` (for example plain decode at 40 rows, mean 8000,
-  longest 90000), the layout holds more KV than the batch and the term
-  overstates it.
+- The term is measured only at `nextn` 3. The rows time 4 query rows per
+  request, and the op sees only query rows, so `n` is `R / 4`. Reading the
+  rows at another width would extrapolate that layout, so at any other
+  `nextn`, and in plain decode, the engine passes no longest request and the
+  QSA op prices the batch's mean KV length alone, as without these rows.
 - Between grid points `idx` is piecewise linear. The kernel's 1-CTA-per-row
   step from `4 * SMs` rows (592 on B300) is not modeled.
 
@@ -115,8 +113,8 @@ The per-request lengths come from the
 without prefill tokens, one entry per query row like the operation-level
 counters: a verify request's `nextn + 1` rows each at its length, one token
 each. Replay's iteration pricing passes them for every decode-only rank when
-the table has the rows; its per-phase decode pricing passes only the mean and
-gets no term. The AgentX step scorer's operation-level query
+the table has the rows and the deployment runs MTP at `nextn` 3; its
+per-phase decode pricing passes only the mean and gets no term. The AgentX step scorer's operation-level query
 (`scripts/e2e_accuracy/agentx_learned.py`) packs a recorded decode step's
 lists the same way.
 

@@ -3041,8 +3041,11 @@ impl Engine {
     /// Whether a generation op prices with the longest decode request's KV
     /// length ([`RuntimeContext::max_decode_kv`]): a Qwen3.8 target QSA
     /// decode op with measured indexer rows
-    /// ([`crate::operators::qwen38::Qwen38QsaOp::reads_longest_decode_kv`]).
-    /// Callers carry per-request decode lengths only to such an engine.
+    /// ([`crate::operators::qwen38::Qwen38QsaOp::reads_longest_decode_kv`]),
+    /// at the verify width those rows were measured at
+    /// ([`crate::operators::qwen38::indexer_term_measured_at`]: MTP at
+    /// `nextn` 3). Callers carry per-request decode lengths only to such an
+    /// engine.
     pub(crate) fn reads_longest_decode_kv(&self) -> bool {
         fn reads(op: &Op, db: &PerfDatabase) -> bool {
             match op {
@@ -3060,9 +3063,10 @@ impl Engine {
                 _ => false,
             }
         }
-        *self
-            .reads_longest_decode_kv
-            .get_or_init(|| self.generation_ops.iter().any(|op| reads(op, &self.db)))
+        *self.reads_longest_decode_kv.get_or_init(|| {
+            crate::operators::qwen38::indexer_term_measured_at(self.nextn.saturating_add(1))
+                && self.generation_ops.iter().any(|op| reads(op, &self.db))
+        })
     }
 
     /// The longest KV length among a rank's decode requests, from its
@@ -7324,7 +7328,12 @@ pub(crate) mod tests {
     /// (12 layers of the TP2 test geometry), at MTP depth 3 on B300 SGLang
     /// 0.5.23, over `db`.
     pub(crate) fn qwen38_qsa_engine(db: PerfDatabase) -> Engine {
-        let mut config = fixture_engine_config(Some(3));
+        qwen38_qsa_engine_at(db, Some(3))
+    }
+
+    /// [`qwen38_qsa_engine`] at MTP depth `nextn` (`None`: plain decode).
+    fn qwen38_qsa_engine_at(db: PerfDatabase, nextn: Option<u32>) -> Engine {
+        let mut config = fixture_engine_config(nextn);
         config.system_name = "b300_sxm".into();
         config.backend = BackendKind::Sglang;
         config.backend_version = Some("0.5.23".into());
@@ -7405,6 +7414,59 @@ pub(crate) mod tests {
             ms(&engine, &decode_rank_with_lengths(&decode, true)),
             ms(&engine, &decode_rank_with_lengths(&decode, false))
         );
+    }
+
+    /// The `qsa_indexer` rows time MTP verify at `nextn` 3 (4 query rows per
+    /// request): only that verify width reads the longest request. Width 3
+    /// (`nextn` 2) and plain decode price the batch's mean, as without
+    /// indexer rows, and width 4 prices as the op with the longest request.
+    #[test]
+    fn longest_decode_request_is_read_only_at_the_measured_verify_width() {
+        use crate::operators::qwen38::tests::{DECODE_ROWS, INDEXER_ROWS, module_db, qsa};
+        let rows: Vec<_> = DECODE_ROWS.iter().chain(&INDEXER_ROWS).copied().collect();
+        let mut roots = Vec::new();
+        let mut engine_at = |nextn| {
+            let (root, db) = module_db("b300_sxm", &rows);
+            roots.push(root);
+            qwen38_qsa_engine_at(db, nextn)
+        };
+        let ms = |engine: &Engine, metrics: &ForwardPassMetrics| {
+            engine
+                .forward_pass_time_ms(std::slice::from_ref(metrics))
+                .unwrap()
+        };
+        // 40 query rows past the B300 switch (37), one long request.
+        let mut lengths = vec![2048_u64; 36];
+        lengths.extend([65536; 4]);
+        let with_lists = decode_rank_with_lengths(&lengths, true);
+        let without = decode_rank_with_lengths(&lengths, false);
+        let width4 = engine_at(Some(3));
+        let op_ms = |max_decode_kv| {
+            qsa(false)
+                .query(
+                    width4.database(),
+                    &RuntimeContext {
+                        batch_size: 40,
+                        num_tokens: 40,
+                        s: 8396,
+                        max_decode_kv,
+                        ..RuntimeContext::default()
+                    },
+                )
+                .unwrap()
+                .latency_ms
+        };
+        assert!(width4.reads_longest_decode_kv());
+        assert!(op_ms(65536) > op_ms(0));
+        assert_eq!(ms(&width4, &with_lists), op_ms(65536));
+        assert_eq!(ms(&width4, &without), op_ms(0));
+        for nextn in [Some(2), Some(1), Some(4), None] {
+            let engine = engine_at(nextn);
+            assert!(!engine.reads_longest_decode_kv(), "nextn {nextn:?}");
+            assert_eq!(engine.longest_decode_kv(&with_lists.scheduled_requests), 0);
+            assert_eq!(ms(&engine, &with_lists), op_ms(0), "nextn {nextn:?}");
+            assert_eq!(ms(&engine, &without), op_ms(0), "nextn {nextn:?}");
+        }
     }
 
     #[test]

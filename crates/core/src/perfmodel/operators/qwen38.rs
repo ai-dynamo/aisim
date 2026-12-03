@@ -12,7 +12,8 @@
 //!   The TP all-reduce is excluded (`o_proj` uses `reduce_results=False`; the
 //!   layer boundary reduces). Rows: `qwen38_module_perf` component `qsa`,
 //!   plus the optional `qsa_indexer` rows of the decode score kernel, which
-//!   price a batch's longest request past the kernel's CTA switch.
+//!   price a batch's longest request past the kernel's CTA switch at the
+//!   verify width they were measured at (MTP `nextn` 3).
 //! - [`Qwen38PleOp`]: the PLE layer's forward on already gathered n-gram rows
 //!   (key/value projections, grouped norms, gate, dilated short convolution).
 //!   The host-to-device gather of offloaded rows is prefetched on a side
@@ -445,7 +446,10 @@ impl Qwen38QsaOp {
     /// with every other row at one `L_short`, so a spread of the other
     /// lengths, or several long requests, is priced as that layout; `n` is
     /// `R / 4`, the rows' 4 rows per request (MTP verify at `nextn` 3, the
-    /// measured deployment), since the op sees only query rows; `idx` is
+    /// measured deployment), since the op sees only query rows. The engine
+    /// passes `longest_kv` only at that verify width
+    /// ([`indexer_term_measured_at`]); at another one, plain decode
+    /// included, the term is 0. `idx` is
     /// piecewise linear between the grid points and holds outside them
     /// (37-39 rows read 40, more than 512 rows read 512, where the kernel
     /// switches to one CTA per row from `4 * SMs` rows).
@@ -481,7 +485,8 @@ impl Qwen38QsaOp {
     /// ([`RuntimeContext::max_decode_kv`]) on `db`: a target decode op on a
     /// system with a known indexer CTA switch whose key has `qsa_indexer`
     /// rows. A table that fails to load reads nothing here; its QSA query
-    /// reports the failure.
+    /// reports the failure. The engine also requires the measured verify
+    /// width ([`indexer_term_measured_at`]).
     pub fn reads_longest_decode_kv(&self, db: &PerfDatabase) -> bool {
         !self.is_context
             && self.role == "target"
@@ -493,6 +498,16 @@ impl Qwen38QsaOp {
 /// Query rows per request in the `qsa_indexer` rows' layout: the long
 /// request's rows at `L_long` (MTP verify at `nextn` 3).
 const INDEXER_ROWS_PER_REQUEST: u32 = 4;
+
+/// Whether the longest-request indexer term is measured at a decode's verify
+/// width (query rows per request: `nextn + 1` under MTP, 1 for plain
+/// decode). The `qsa_indexer` rows time one layout, 4 rows per request (MTP
+/// verify at `nextn` 3); reading them at another width would extrapolate
+/// that layout, so every other width, plain decode included, prices the
+/// batch's mean KV length alone.
+pub(crate) fn indexer_term_measured_at(verify_width: u32) -> bool {
+    verify_width == INDEXER_ROWS_PER_REQUEST
+}
 
 /// SMs per GPU of the systems whose QSA indexer CTA switch is known. The
 /// system specs carry no SM count, so it is listed here (H200 132, B200 and
