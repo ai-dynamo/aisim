@@ -809,7 +809,10 @@ jobs:
             uv pip check --python "${venv}/bin/python"
             "${venv}/bin/python" "${TOOLS_DIR}/smoke_asserts.py"
             "${venv}/bin/aisim" --help
-            "${venv}/bin/aiconfigurator" version
+            # Release branches through 0.15.0 also install the legacy command.
+            if [[ -e "${venv}/bin/aiconfigurator" ]]; then
+              "${venv}/bin/aiconfigurator" version
+            fi
             echo "smoke OK on Python ${series}"
           done
 
