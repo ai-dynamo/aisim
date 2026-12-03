@@ -78,6 +78,12 @@ pub struct RuntimeContext {
     pub gen_seq_imbalance_correction_scale: f64,
     /// Number of vision-encoder tokens per image (encoder phase only).
     pub num_image_tokens: u32,
+    /// Generation only: the longest per-request KV length of the decode
+    /// batch whose mean is `s`, in the convention of `s`. 0 when the
+    /// per-request lengths are unknown, which every query without request
+    /// detail passes; only an op that reads it (the Qwen3.8 QSA indexer
+    /// term) changes with it.
+    pub max_decode_kv: u32,
 }
 impl Default for RuntimeContext {
     fn default() -> Self {
@@ -90,6 +96,7 @@ impl Default for RuntimeContext {
             seq_imbalance_correction_scale: 1.0,
             gen_seq_imbalance_correction_scale: 1.0,
             num_image_tokens: 0,
+            max_decode_kv: 0,
         }
     }
 }

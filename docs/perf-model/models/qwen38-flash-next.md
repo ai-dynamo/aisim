@@ -40,6 +40,83 @@ requires rows for each operation's key; `HYBRID` prices a missing key at its
 analytical bound, labeled `sol`; `EMPIRICAL` is unsupported. Within a key,
 utilization is interpolated over the measured batch, prefix and work axes.
 
+### QSA indexer CTA switch and the longest request
+
+The indexer's decode score kernel (`kernel_kernel`, `qsa/mqa.py`) runs 256
+CTAs per query row below `ceil(SMs / 4)` rows and 16 from there on: 33 rows
+on H200 (132 SMs), 37 on B200 and B300 (148) and 38 on GB300 (152). The system
+specs carry no SM count, so AISim lists these four systems. A target decode
+QSA query reads only `qsa` rows whose batch lies on the query's side of the
+switch; beyond the last such row the boundary utilization holds. Other
+systems, and the MTP draft decode, which skips the indexer, interpolate across
+it.
+
+Past the switch the kernel's time follows the batch's longest request rather
+than its mean context. Optional `qsa_indexer` rows (phase `generation`, role
+`target`) time the kernel alone, per call and layer. They are keyed like the
+`qsa` rows but without the attention heads (`num_heads`, `num_kv_heads`,
+`head_dim`), which the kernel does not read and the rows record as 0:
+
+| Column | Meaning |
+| --- | --- |
+| `batch_size` | `R`, the query rows (4 per request for MTP verify) |
+| `prefix` | `L_short`, the absolute KV length of all rows but one request's 4 |
+| `x` | `L_long`, the absolute KV length of that request's 4 rows |
+| `kernel_source` | the kernel's CTAs per row, `ctas16` or `ctas256` |
+
+With them, each target decode QSA op (verify, plain decode and the MTP draft
+extend, which runs the indexer) adds per layer
+
+`max(0, idx(R, L_rest, L_max) - idx(R, L_mean, L_mean))`, with
+`L_rest = max(0, (n * L_mean - L_max) / (n - 1))`
+
+when `R` is at or past the switch. `R` is the op's query rows (verify:
+requests times `nextn + 1`), `L_mean` the mean KV length the `qsa` rows are
+read at, `L_max` the longest decode request's and `n = R / 4` the requests in
+the rows' layout. `idx` is piecewise linear in `R` over rows on the same side
+of the switch and over the triangular `(L_short, L_long)` grid, and holds the
+boundary value outside them: 37 to 39 rows read 40, more than 512 rows read
+512. The term is 0 without these rows, below the switch and without
+per-request lengths.
+
+Two choices keep the term from pricing what the `qsa` rows already price:
+
+- `L_rest` keeps the layout's mean at the batch's: the long request's excess
+  over the mean comes out of the other requests. Placing them at `L_mean`
+  would price that excess, `4 * (L_max - L_mean)` KV tokens over the long
+  request's rows, a second time: the `qsa` rows at the batch's mean already
+  include it.
+- Each grid `L_short` curve is measured only from `L_long = L_short` up. Where
+  the next grid `L_short` lies above the query's `L_long`, `idx` interpolates
+  toward the uniform point `(L_long, L_long)` on the diagonal between the two
+  grid values' uniform rows. It does not read that next curve's first point,
+  which would price a uniform length between 32768 and 131072 partly at
+  `(131072, 131072)` and understate the term.
+
+On a recorded B300 TP1 c24 verify step (24 requests, 96 query rows, mean past
+KV 81087, longest 253313) the published B300 rows give 0.1058 ms per layer.
+The term remains an approximation in these ways:
+
+- The rows time one request's 4 rows at `L_long` and every other row at one
+  `L_short`. A spread among the other requests, or several long ones, is
+  priced as that layout.
+- The op sees only query rows, so `n` is `R / 4`, the rows' 4 rows per
+  request (MTP verify at `nextn` 3, the measured deployment). Another verify
+  width or plain decode keeps the batch's mean over query rows, with the long
+  request's rows counted as 4.
+- Between grid points `idx` is piecewise linear. The kernel's 1-CTA-per-row
+  step from `4 * SMs` rows (592 on B300) is not modeled.
+
+The per-request lengths come from the
+`ForwardPassMetrics` lists `extend_lengths` and `past_kv_lengths` of a rank
+without prefill tokens, one entry per query row like the operation-level
+counters: a verify request's `nextn + 1` rows each at its length, one token
+each. Replay's iteration pricing passes them for every decode-only rank when
+the table has the rows; its per-phase decode pricing passes only the mean and
+gets no term. The AgentX step scorer's operation-level query
+(`scripts/e2e_accuracy/agentx_learned.py`) packs a recorded decode step's
+lists the same way.
+
 SGLang offloads the PLE table to pinned host memory for a BF16 model on CUDA
 and prefetches the next PLE layer's rows on a side stream during the previous
 layer. AISim does not price that gather and keeps the table out of device
