@@ -1257,8 +1257,16 @@ table instead, from the repository root:
 aisim predict --stack engine -c examples/cli/fpm-power-predict.yaml \
   --set "engine.model=$FPM_MODEL" \
   --set "engine.ais_perf_model.systems_paths=[\"$FPM_COLLECTION/systems\"]" \
+  --set engine.workers.aggregated.parallelism.moe_tensor=1 \
+  --set engine.workers.aggregated.timing.attention_backend=null \
   --detail energy --output-dir "$FPM_RUN/fpm-power-prediction"
 ```
+
+The three identity settings select the new table's cell. The collector records
+the local model path, `moe_tp=1` and `attention_backend=auto`, while the example
+configuration names the published table's `Qwen/Qwen3-32B-FP8`, `moe_tensor: 2`
+and `attention_backend: default`. Without them the command stops with
+`No FPM cell matches`.
 
 **Expected:** the summary reports `power_w` and `power_coverage` from the new
 collection under its local checkpoint identity. Its values can differ from the
