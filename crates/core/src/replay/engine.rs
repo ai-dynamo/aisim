@@ -541,11 +541,6 @@ impl ReplayEngineConfig {
         }
         match topology {
             ReplayTopology::Aggregated { .. } => {
-                if self.rank.g3_offload.is_some() && self.dp_size != 1 {
-                    return Err(ReplayError::InvalidSpec(
-                        "g3_offload supports only dp_size=1".to_string(),
-                    ));
-                }
                 // vLLM returns a pass's outputs after launching the next one
                 // only with its uniprocess executor: one GPU per engine.
                 if self.rank.launch.is_some()
@@ -564,9 +559,9 @@ impl ReplayEngineConfig {
                 let [prefill_role, decode_role] =
                     [WorkerStage::Prefill, WorkerStage::Decode].map(|stage| self.role(stage));
                 let (prefill, decode) = (&prefill_role.rank, &decode_role.rank);
-                if prefill.g3_offload.is_some() || decode.g3_offload.is_some() {
+                if decode.g3_offload.is_some() {
                     return Err(ReplayError::InvalidSpec(
-                        "g3_offload supports only aggregated replay".to_string(),
+                        "g3_offload supports aggregated and prefill workers only".to_string(),
                     ));
                 }
                 // Decode resumes from the transferred state, so both roles model it.
@@ -969,11 +964,6 @@ impl ReplayEngineFactory {
         if kvcr_config.is_some() && role.prefill_context_parallel_size > 1 {
             return Err(ReplayError::InvalidSpec(
                 "kvcr does not support prefill context parallelism (pcp must be 1)".into(),
-            ));
-        }
-        if g3_config.is_some() && dp_size.get() != 1 {
-            return Err(ReplayError::InvalidSpec(
-                "g3_offload supports only dp_size=1".into(),
             ));
         }
         let g3_block_bytes = role

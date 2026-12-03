@@ -513,7 +513,7 @@ aisim predict --stack engine --config prediction.yaml --output-dir ./pd-predicti
 ## Where engine options are validated
 
 Replay validates the `engine` block before running. Unsupported combinations,
-such as a backend-specific field on another backend or G3 offload in P/D,
+such as a backend-specific field on another backend or G3 offload on a decode worker,
 fail with an error naming the field. They are never silently ignored. For which
 features combine with which backends and topologies, see
 [feature support](../features.md).

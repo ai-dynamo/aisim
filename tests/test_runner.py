@@ -523,7 +523,7 @@ def test_runner_canonical_mtp_g2_takes_either_scope(location, scope):
     assert rank["timing_model"]["config"]["speculation"] == {"kind": "mtp", "params": {"depth": 2}}
 
 
-@pytest.mark.parametrize("field,value", [("g3_offload", {"num_g3_blocks": 16}), ("enable_prefix_caching", False)])
+@pytest.mark.parametrize("field,value", [("enable_prefix_caching", False)])
 def test_runner_canonical_mtp_g2_rejects_unsupported_cache_compositions(field, value):
     deployment = _canonical_speculation_deployment({"kind": "mtp", "params": {"depth": 2}})
     args = {
@@ -533,7 +533,7 @@ def test_runner_canonical_mtp_g2_rejects_unsupported_cache_compositions(field, v
         "aic_nextn_accept_rates": "1,0.5",
         field: value,
     }
-    with pytest.raises(ValueError, match="uniform G1/G2 without G3"):
+    with pytest.raises(ValueError, match="uniform G1/G2"):
         EngineReplayRunnerFactory(runtime=RecordingRuntime()).create(0).run(
             _spec(deployment=replace(deployment, agg_engine_args=args))
         )
@@ -894,13 +894,12 @@ def test_agentic_g2_checks_backend_on_role_without_offload(nested_rank, offload_
 @pytest.mark.parametrize(
     "rank_update,message",
     [
-        ({"g3_offload": {"num_g3_blocks": 8}}, "agentic replay does not support G3 offload"),
         ({"aic_nextn": 1}, "speculative decoding disabled"),
         ({"nextn": 1}, "speculative decoding disabled"),
         ({"speculation": {"type": "ngram"}}, "speculative decoding disabled"),
     ],
 )
-def test_agentic_g2_rejects_g3_and_speculation_on_other_role(nested_rank, rank_update, message):
+def test_agentic_g2_rejects_speculation_on_other_role(nested_rank, rank_update, message):
     spec = _agentic_g2_spec(scopes=("dp_rank_local", None), nested_rank=nested_rank)
     args = spec.backend_deployment.decode_engine_args
     args.get("rank", args).update(rank_update)
@@ -955,15 +954,10 @@ def test_agentic_g2_rejects_unknown_scope():
         capabilities.require_compatible(_agentic_g2_spec(scopes=("future_scope",)))
 
 
-@pytest.mark.parametrize("backend", ["vllm", "sglang"])
-@pytest.mark.parametrize("with_g2", [False, True])
-def test_agentic_rejects_g3_independently_of_g2(backend, with_g2):
-    capabilities = EngineReplayRunnerFactory().capabilities()
-    spec = _agentic_g2_spec(scopes=("dp_rank_local" if with_g2 else None,))
-    spec = replace(spec, backend_deployment=replace(spec.backend_deployment, backend=backend))
+def test_agentic_g2_accepts_g3_on_an_aggregated_worker():
+    spec = _agentic_g2_spec()
     spec.backend_deployment.agg_engine_args["g3_offload"] = {"num_g3_blocks": 8}
-    with pytest.raises(ValueError, match="agentic replay does not support G3 offload"):
-        capabilities.require_compatible(spec)
+    EngineReplayRunnerFactory().capabilities().require_compatible(spec)
 
 
 @pytest.mark.parametrize("warmup", [False, True])

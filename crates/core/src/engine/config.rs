@@ -2314,9 +2314,10 @@ impl EngineConfig {
                 host.connector.is_default(),
                 "g3_offload requires host_offload.connector=offloading_v0_24"
             );
+            // A decode worker starts from the transferred prefix.
             ensure!(
-                self.worker_type == WorkerType::Aggregated,
-                "g3_offload is supported only for worker_type=aggregated"
+                self.worker_type != WorkerType::Decode,
+                "g3_offload supports aggregated and prefill workers only"
             );
         }
         if let Some(kvcr) = &self.kvcr {
@@ -2377,10 +2378,6 @@ impl EngineConfig {
                 ensure!(
                     self.async_scheduling != Some(true),
                     "native_host_offload with MTP requires async_scheduling=false"
-                );
-                ensure!(
-                    self.g3_offload.is_none(),
-                    "native_host_offload with aic_nextn does not support g3_offload"
                 );
                 ensure!(
                     self.kvcr.is_none() || self.worker_type == WorkerType::Aggregated,
@@ -4299,13 +4296,13 @@ mod tests {
             (|config| config.backend = Backend::Sglang, "backend=vllm"),
             (
                 |config| {
-                    config.worker_type = WorkerType::Prefill;
+                    config.worker_type = WorkerType::Decode;
                     config.g3_offload = serde_json::from_value(serde_json::json!(
                         {"scope": "worker_local", "num_g3_blocks": 1}
                     ))
                     .unwrap();
                 },
-                "g3_offload is supported only for worker_type=aggregated",
+                "g3_offload supports aggregated and prefill workers only",
             ),
             (
                 |config| {
@@ -4327,16 +4324,6 @@ mod tests {
                     config.async_scheduling = Some(true);
                 },
                 "requires async_scheduling=false",
-            ),
-            (
-                |config| {
-                    set_canonical_mtp(config, 2);
-                    config.g3_offload = serde_json::from_value(serde_json::json!(
-                        {"scope": "worker_local", "num_g3_blocks": 1}
-                    ))
-                    .unwrap();
-                },
-                "with aic_nextn does not support g3_offload",
             ),
             (
                 |config| {

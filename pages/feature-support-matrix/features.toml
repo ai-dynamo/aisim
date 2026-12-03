@@ -199,7 +199,7 @@ name = "G3 local"
 detail = "Storage per worker"
 doc = "replay/engine/kv-cache.md#g3-offload"
 cells = ["limited", "not_supported", "not_supported", "limited:KVCR-owned disk", "na", "na"]
-note = "g3_offload: aggregated worker with attention DP 1 only; no P/D, agentic traffic, speculation or recommend. KVCR-owned disk (kvcr.g3) holds the blocks KVCR-owned memory evicts, on any attention DP: it needs kvcr.local_g2 and the engine stack or another runner that supports kvcr.g3, and cannot be combined with g3_offload or recommend."
+note = "g3_offload: aggregated or P/D prefill workers with any attention DP; canonical MTP only; agentic traffic on fixed workers; no decode workers, state cache or recommend. KVCR-owned disk (kvcr.g3) holds the blocks KVCR-owned memory evicts, on any attention DP: it needs kvcr.local_g2 and the engine stack or another runner that supports kvcr.g3, and cannot be combined with g3_offload or recommend."
 
 [[sections.rows]]
 name = "G3 shared"
@@ -281,13 +281,13 @@ name = "G2 host offload"
 doc = "replay/engine/kv-cache.md#agentic-g2"
 # crates/core/src/python.rs agentic host-offload checks cover vLLM host_offload; SGLang hicache has no agentic check.
 cells = ["limited", "limited:HiCache", "not_supported"]
-note = "vLLM: static workers of any count and attention DP, local or shared pool (local for a recurrent state cache); canonical MTP, MTP on a hybrid G2, or no speculation; no G3. SGLang HiCache on aggregated workers, under its G2 local limits."
+note = "vLLM: static workers of any count and attention DP, local or shared pool (local for a recurrent state cache); canonical MTP, MTP on a hybrid G2, or no speculation. SGLang HiCache on aggregated workers, under its G2 local limits."
 
 [[sections.rows]]
 name = "G3 offload, KVCR"
 doc = "replay/engine/kv-cache.md#agentic-g2"
 cells = ["limited:KVCR unqualified", "not_supported", "not_supported"]
-note = "g3_offload is rejected for AgentX. KVCR pulls nothing without router hints; KVCR-owned memory and disk (kvcr.local_g2, kvcr.g3) are accepted but are not qualified for AgentX."
+note = "g3_offload under its G3 local limits, below a G2 host offload. KVCR pulls nothing without router hints; KVCR-owned memory and disk (kvcr.local_g2, kvcr.g3) are accepted but are not qualified for AgentX."
 
 [[sections.rows]]
 name = "Speculative decoding"

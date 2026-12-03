@@ -32,7 +32,7 @@ engine:
         capacity: {type: default, memory_fraction: 0.9}
         host_offload:            # optional G2
           num_host_blocks: 4096
-        g3_offload:              # optional G3: aggregated only, requires host_offload
+        g3_offload:              # optional G3: not on decode, requires host_offload
           scope: cluster_shared
           num_g3_blocks: 16384
         # kvcr: {}               # optional KVCR peer fetch: not on decode, requires private host_offload, not with g3_offload
@@ -541,7 +541,7 @@ and a [grouped FPM cache](#other-cache-modes).
 
 Canonical `engine.speculation.kind: mtp` can combine with G2 on aggregated and
 disaggregated vLLM workers, with any `attention_data`, either
-[scope](#g2-scope), prefix caching and no G3. Use explicit fixed KV capacity
+[scope](#g2-scope), prefix caching and optional [G3](#g3-offload). Use explicit fixed KV capacity
 and default timing.
 Scheduling is synchronous. Separate draft models and grouped caches are
 unsupported. See
@@ -626,6 +626,11 @@ These defaults are modeling assumptions, not measured values.
   including blocks written by a worker that has since been removed. With
   `worker_local`, workers cannot read each other's blocks.
 - G3 evicts least recently used blocks that are not being transferred.
+- The `attention_data` ranks of one worker are one G3 client: they read each
+  other's blocks under either scope and divide the worker's read and write
+  bandwidth, so the per-worker limit also bounds a multi-GPU worker.
+- In P/D, G3 belongs to the prefill workers. A decode worker starts from the
+  transferred prefix and rejects `g3_offload`.
 - With `worker_local`, total bandwidth grows with the worker count (16 workers
   at 10 GB/s reach 160 GB/s). `cluster_shared` caps it at the shared limits and
   divides them max-min fairly, as in a [shared G2 pool](#g2-scope).
@@ -638,9 +643,13 @@ The prediction summary includes a `g3_offload` section with lookup hits,
 read/write jobs and bytes, evictions, resident blocks and
 `cross_worker_read_blocks` (blocks read by a worker other than the writer).
 
-Supported: aggregated vLLM with `attention_data: 1`, prefix caching, and either
-G2 scope; fixed or Planner-scaled workers. Rejected: `recommend`, P/D,
-native MTP, and a `host_offload.connector` other than `offloading_v0_24`.
+Supported: vLLM aggregated or prefill workers with any `attention_data`, prefix
+caching and either G2 scope; fixed workers or Planner-scaled aggregated
+workers; canonical MTP
+[as G2 supports it](#supported); [agentic traffic](#agentic-g2) on fixed
+workers. Rejected: `recommend`, decode workers, other speculation, a
+[state cache](#hybrid-g2), `kvcr`, and a `host_offload.connector` other than
+`offloading_v0_24`.
 
 When a request's prefix is larger than G2 can hold, restores can keep evicting
 each other. If the rank makes no progress for 1,024 consecutive restore rounds,
@@ -2000,7 +2009,9 @@ AgentX snapshot, warmup and continuous-profile traffic supports G2 on vLLM with
 static aggregated or prefill/decode workers of any count and `attention_data`,
 with either G2 scope. A role may omit G2. Each role uses canonical MTP, within
 the [combined scope](#supported) above, MTP on a [hybrid G2](#hybrid-g2), or no
-speculation. G3 is not supported.
+speculation. [G3](#g3-offload) is supported below G2 within its own scope.
+Primer and warmup writes finish before the profile starts and stay in G3; the
+`g3_offload` counters cover the profile only.
 An aggregated SGLang worker supports [HiCache](#sglang-hicache) under that
 option's own limits.
 When the replay composition captures engine

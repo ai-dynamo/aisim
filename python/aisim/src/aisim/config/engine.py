@@ -2121,10 +2121,8 @@ def _validate_speculation(engine, *, modes: set[str], backends: set[str]) -> Non
                     _require_block_drop_off(engine.speculation)
             elif worker.scheduler.async_scheduling is True:
                 raise ValueError("mtp speculation with host_offload requires async_scheduling=false")
-            elif backends != {"vllm"} or not cache.prefix_caching or cache.g3_offload is not None:
-                raise ValueError(
-                    "mtp speculation with host_offload requires vllm, prefix_caching=true, and no g3_offload"
-                )
+            elif backends != {"vllm"} or not cache.prefix_caching:
+                raise ValueError("mtp speculation with host_offload requires vllm and prefix_caching=true")
             if role != "aggregated" and cache.kvcr is not None:
                 raise ValueError(f"mtp speculation does not support kv_cache.kvcr on workers.{role}")
         if kind == "ngram" and worker.timing.forward_model != "op_level":
@@ -2338,8 +2336,8 @@ def _validate_prediction_host_offload(engine: EnginePredictionConfig) -> None:
         named_default = worker.kv_cache.host_offload.connector == "offloading_v0_24"
         if not (named_default or role == "aggregated" or names_window_rules):
             raise ValueError(_PD_CONNECTOR_ERROR)
-        if worker.kv_cache.g3_offload is not None and (role != "aggregated" or worker.parallelism.attention_data != 1):
-            raise ValueError("g3_offload is supported only for the aggregated worker with attention_data=1")
+        if worker.kv_cache.g3_offload is not None and role == "decode":
+            raise ValueError("g3_offload supports aggregated and prefill workers only")
         if worker.kv_cache.kvcr is not None and role == "decode":
             raise ValueError("kvcr supports aggregated and prefill workers only")
         if worker.kv_cache.kvcr is not None and worker.parallelism.pipeline > 1:

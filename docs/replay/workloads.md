@@ -419,8 +419,9 @@ of any count and `attention_data`, and an aggregated SGLang worker supports
 [HiCache](engine/kv-cache.md#sglang-hicache). Speculation with G2 is limited to canonical
 MTP with prefix caching, and to MTP on a
 [hybrid G2](engine/kv-cache.md#hybrid-g2) with `engine.speculation.disable_eagle_block_drop`.
-TensorRT-LLM, G3 offload and online
-P/D are rejected. Results are qualified `functional_only`, not hardware
+[G3 offload](engine/kv-cache.md#g3-offload) is supported below G2 on
+aggregated and prefill workers. TensorRT-LLM
+and online P/D are rejected. Results are qualified `functional_only`, not hardware
 accuracy. [Start an AgentX simulation](agentic/quickstart.md) walks through a
 complete run.
 

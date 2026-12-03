@@ -844,8 +844,6 @@ class RunnerCapabilities:
                 rank.get("native_host_offload") is not None for rank in ranks
             ):
                 raise ValueError("agentic replay requires HBM-only KV cache; host offload is unsupported")
-            if any(rank.get("g3_offload") is not None for rank in ranks):
-                raise ValueError("agentic replay does not support G3 offload")
             _require_agentic_g2_scope(spec, roles)
             for rank in ranks:
                 timing = rank.get("timing_model")
