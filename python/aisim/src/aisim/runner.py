@@ -945,11 +945,17 @@ def _materialize_engine_execution_spec(
 
     # Replay-only scheduler fields of the pool that picks attention-DP ranks.
     raw_placement = raw_decode if deployment_mode == "disagg" else raw_engine_args
+    placement_fields = ["load_balance_method"]
+    # Plain synthetic traffic has one request per session, so a pin would be stored and never read.
+    if spec.workload.get("source_type") != "synthetic":
+        placement_fields.append("session_affinity")
     placement_config: dict[str, JSONValue] | None = {
-        name: raw_placement[name]
-        for name in ("load_balance_method", "session_affinity")
-        if raw_placement.get(name) is not None
+        name: raw_placement[name] for name in placement_fields if raw_placement.get(name) is not None
     } or None
+    if deployment_mode == "disagg" and bool(raw_prefill.get("session_affinity")) != bool(
+        raw_decode.get("session_affinity")
+    ):
+        raise ValueError("prefill and decode session_affinity must match: one setting pins both pools")
     execution_spec: dict[str, JSONValue] = {
         "version": 1,
         "topology": topology,
@@ -1567,8 +1573,6 @@ def _materialize_engine_role(
     session_affinity = role_config.pop("session_affinity", False)
     if not isinstance(session_affinity, bool):
         raise ValueError(f"{role} session_affinity must be a boolean, got {session_affinity!r}")
-    if session_affinity and role != "aggregated":
-        raise ValueError(f"{role} session_affinity applies only to the aggregated role")
     model = role_config.pop("aic_model_path", None)
     system = role_config.pop("aic_system", None)
     # Capacity-only input. It has already been consumed by the Python AIC

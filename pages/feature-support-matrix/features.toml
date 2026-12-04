@@ -299,7 +299,7 @@ note = "MTP and EAGLE-family schemes with KV kept in GPU memory; canonical MTP a
 name = "KV-aware routing, Planner"
 doc = "replay/dynamo.md"
 cells = ["not_supported", "not_supported", "not_supported"]
-note = "The engine stack places requests round-robin without conversation affinity; AgentX on the Dynamo stack needs downstream qualification; agentic formats require planner.policy: disabled."
+note = "The engine stack places requests round-robin; scheduler.session_affinity keeps each conversation on its first worker and rank but does not look at cached KV. AgentX on the Dynamo stack needs downstream qualification; agentic formats require planner.policy: disabled."
 
 [[sections]]
 id = "search"

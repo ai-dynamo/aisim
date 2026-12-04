@@ -195,7 +195,10 @@ class SchedulerPredictionConfig(StrictModel):
     )
     session_affinity: StrictBool = Field(
         default=False,
-        description="Aggregated workers only: keep each session on the attention-DP rank of its first request.",
+        description=(
+            "Keep each session on the worker and attention-DP rank of its first request. Disaggregated replay pins "
+            "the prefill and decode pools separately and takes one value for both roles."
+        ),
     )
     launch: PassLaunchConfig | None = Field(
         default=None,
@@ -2197,8 +2200,18 @@ def _validate_prediction_scheduler_backend(engine: EnginePredictionConfig) -> No
                     f"workers.{role}.scheduler.load_balance_method is supported only for aggregated workers "
                     "and the disaggregated decode role"
                 )
-        if worker.scheduler.session_affinity and role != "aggregated":
-            raise ValueError(f"workers.{role}.scheduler.session_affinity is supported only for aggregated workers")
+    # One placement setting pins both pools, so the two roles cannot disagree.
+    # An AFD role has no such field and counts as unset.
+    pinned = {
+        not is_afd_worker(worker) and worker.scheduler.session_affinity
+        for role in ("prefill", "decode")
+        if (worker := getattr(engine.workers, role)) is not None
+    }
+    if len(pinned) > 1:
+        raise ValueError(
+            "workers.prefill.scheduler.session_affinity and workers.decode.scheduler.session_affinity must match: "
+            "disaggregated replay pins a session in both pools"
+        )
 
 
 def _validate_prediction_launch(engine: EnginePredictionConfig) -> None:

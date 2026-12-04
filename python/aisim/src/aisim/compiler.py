@@ -1306,8 +1306,7 @@ def _worker_engine_args(
         # Replay-only: the runner moves it to the aggregated or decode pool's placement.
         payload["load_balance_method"] = worker.scheduler.load_balance_method
     if worker.scheduler.session_affinity:
-        if role != "aggregated":
-            raise ValueError(f"workers.{role}.scheduler.session_affinity is supported only for the aggregated role")
+        # Replay-only: the runner moves it to the placement of the role's pool.
         payload["session_affinity"] = True
     if backend == "sglang":
         if worker.scheduler.scheduler_select_time_ms:
