@@ -11,6 +11,7 @@ import hashlib
 import importlib.metadata
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -313,7 +314,9 @@ def test_fake_engine_answers_the_script_as_lmcache_does():
 
 
 def test_sigterm_stops_the_worker_and_keeps_its_stats(tmp_path):
-    socket_path = tempfile.mktemp(prefix="kvc", dir="/tmp")
+    # A short directory keeps the socket path within the length a Unix socket allows.
+    socket_dir = tempfile.mkdtemp(prefix="kvc", dir="/tmp")
+    socket_path = os.path.join(socket_dir, "s")
     command = [sys.executable, "-m", "aisim.kv_connector", "--engine", "fake", "--block-size", "16"]
     worker = subprocess.Popen([*command, "--socket", socket_path, "--out-dir", str(tmp_path)])
     try:
@@ -329,7 +332,8 @@ def test_sigterm_stops_the_worker_and_keeps_its_stats(tmp_path):
             assert worker.wait(timeout=30) == 1
     finally:
         worker.kill()
-        Path(socket_path + ".lock").unlink(missing_ok=True)
+        worker.wait()
+        shutil.rmtree(socket_dir, ignore_errors=True)
     stats = json.loads((tmp_path / "stats.json").read_text())
     assert "SIGTERM" in stats["error"] and stats["client"] == {"dp_rank": 0}
 

@@ -195,7 +195,7 @@ def claim_socket(socket_path: str) -> int:
     The claim is a lock on ``<socket>.lock``, held until the process exits. Asking a live
     worker by connecting would take its one client slot.
     """
-    lock = os.open(socket_path + ".lock", os.O_CREAT | os.O_RDWR, 0o644)
+    lock = os.open(socket_path + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:

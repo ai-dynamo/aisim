@@ -117,7 +117,7 @@ class _Rank:
         self._next_block = 0
         self._counts: Counter = Counter()
         self._rank = rank
-        self._ops = os.open(options.ops_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+        self._ops = os.open(options.ops_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         # A non-None attention metadata tells the adapter that this step runs a forward.
         self._forward = SimpleNamespace(attn_metadata=object())
 
