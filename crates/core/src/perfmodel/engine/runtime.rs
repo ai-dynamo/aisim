@@ -6000,6 +6000,7 @@ pub(crate) mod tests {
         let db =
             PerfDatabase::load_resolved(&root, "b300_sxm", "sglang", "0.5.21", false, false, true)
                 .unwrap();
+        let wrong_sol_db = db.sol_full_view();
         assert!(invalid(Engine::build(spec.clone(), Arc::new(db))));
         let mut moe = crate::perfmodel::engine::spec::tests::all_op_variants()
             .into_iter()
@@ -6022,16 +6023,37 @@ pub(crate) mod tests {
         let mut unpaired = spec.clone();
         let pair = vec![curve.clone(), moe.clone()];
         let serial = Op::Overlap(OverlapOp::new("serial", pair.clone(), vec![]));
-        unpaired.generation_ops = vec![broken(serial, vec![component.clone()])];
-        assert_eq!(
-            restore(&unpaired)
-                .unwrap()
-                .predict_decode_latency_total(2, 2048)
-                .unwrap(),
-            wrapped_engine
-                .predict_decode_latency_total(2, 2048)
-                .unwrap()
-        );
+        let enclosing = broken(serial, vec![component.clone()]);
+        let other = Op::Elementwise(ElementwiseOp::new("outer", 16384.0));
+        for op in [enclosing.clone(), broken(enclosing, vec![other])] {
+            unpaired.generation_ops = vec![op];
+            let engine = restore(&unpaired).unwrap();
+            assert_eq!(
+                engine.predict_decode_latency_total(2, 2048).unwrap(),
+                wrapped_engine
+                    .predict_decode_latency_total(2, 2048)
+                    .unwrap()
+            );
+            let db = engine.database().sol_full_view();
+            let ctx = RuntimeContext {
+                s: 1025,
+                ..Default::default()
+            };
+            let op = &engine.generation_ops[0];
+            assert_eq!(
+                op.query(&db, &ctx).unwrap(),
+                component.query(&db, &ctx).unwrap()
+            );
+            assert!(matches!(
+                op.query(&wrong_sol_db, &ctx),
+                Err(AicError::InvalidEngineConfig(_))
+            ));
+            let fpm = |op| {
+                crate::operators::fpm_sol::op_sol_latency_ms(op, &db, 1.0, 1.0, 1025.0, 0.0)
+                    .unwrap()
+            };
+            assert_eq!(fpm(op), fpm(&component));
+        }
         for ops in [
             vec![wrapped.generation_ops[0].clone(), moe.clone()],
             vec![curve.clone(), wrapped_moe],

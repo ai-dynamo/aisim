@@ -722,6 +722,23 @@ impl Op {
         ctx: &RuntimeContext,
         past: u32,
     ) -> Result<PerformanceResult, AicError> {
+        // A validated graph trace has no roofline. Report the miss at the leaf
+        // so compound primaries select their nearest effective component fallback.
+        if db.database_mode == crate::common::enums::DatabaseMode::SolFull
+            && let Some(validation) = match self {
+                Op::KimiK31FusedAllReduce(curve) => {
+                    Some(curve.validate_database(&db.silicon_view()))
+                }
+                Op::KimiK31FusedMoe(curve) => Some(curve.validate_database(&db.silicon_view())),
+                _ => None,
+            }
+        {
+            validation?;
+            return Err(AicError::PerfDatabase(format!(
+                "{} graph calibration has no SOL roofline",
+                self.name()
+            )));
+        }
         match self {
             Op::Dsv41Attention(op) => op.query(db, ctx),
             Op::Dsv41Mhc(op) => op.query(db, ctx.num_tokens),
@@ -819,25 +836,6 @@ impl Op {
                 )
             }
             Op::Fallback(op) => {
-                // The trace has no roofline. SOL diagnostics use the sum of its component rooflines.
-                if db.database_mode == crate::common::enums::DatabaseMode::SolFull
-                    && let Some(validation) = match op.primary.without_identity_wrappers() {
-                        Op::KimiK31FusedAllReduce(curve) => {
-                            Some(curve.validate_database(&db.silicon_view()))
-                        }
-                        Op::KimiK31FusedMoe(curve) => {
-                            Some(curve.validate_database(&db.silicon_view()))
-                        }
-                        _ => None,
-                    }
-                {
-                    validation?;
-                    let mut total = PerformanceResult::new(0.0, Source::Sol);
-                    for child in &op.fallback {
-                        total = total.plus(child.query_with_decode_history(db, ctx, past)?);
-                    }
-                    return Ok(total.clamp_non_negative());
-                }
                 // Mirrors Python `FallbackOp.query`: try the primary; on
                 // perf-DB-class failure, sum the fallback chain instead.
                 // (Python additionally caches `primary_unavailable=True` to
@@ -875,9 +873,14 @@ impl Op {
                         for inner in &op.fallback {
                             total = total.plus(inner.query_with_decode_history(db, ctx, past)?);
                         }
-                        // `with_energy` (sol: None) keeps the pre-existing
-                        // composed-result behavior: only the SOURCE semantics
-                        // change in this fix, not the SOL decomposition.
+                        // Keep the complete component roofline for the trace's diagnostic.
+                        if db.database_mode == crate::common::enums::DatabaseMode::SolFull
+                            && crate::operators::kimi_fused_allreduce::needs_component_fallback(
+                                &op.primary,
+                            )
+                        {
+                            return Ok(total.clamp_non_negative());
+                        }
                         Ok(PerformanceResult::with_energy(
                             total.latency_ms,
                             total.energy_wms,
