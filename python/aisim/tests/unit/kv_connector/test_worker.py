@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import ctypes
 import hashlib
 import importlib.metadata
@@ -25,7 +26,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from aisim.kv_connector import numa, object_header
+from aisim.kv_connector import numa, object_header, server
 from aisim.kv_connector.__main__ import main
 from aisim.kv_connector.fake import FakeEngine
 from aisim.kv_connector.rank import _Rank, claim_store
@@ -50,9 +51,9 @@ class Worker:
 
     def __init__(self, tmp_path: Path):
         # Unix socket paths are short; pytest's tmp_path is not.
-        descriptor, self.socket_path = tempfile.mkstemp(prefix="kvc", dir="/tmp")
-        os.close(descriptor)
-        os.unlink(self.socket_path)
+        self._socket_dir = tempfile.TemporaryDirectory(prefix="kvc")
+        self.socket_path = os.path.relpath(os.path.join(self._socket_dir.name, "s"))
+        self._streams = []
         with socket.socket(socket.AF_UNIX) as stale:  # the socket file of a killed worker
             stale.bind(self.socket_path)
         self.out_dir = tmp_path
@@ -61,6 +62,17 @@ class Worker:
         self._thread = threading.Thread(target=self._serve, daemon=True)
         self._thread.start()
         self.stream = self.connect()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        for stream in self._streams:
+            with contextlib.suppress(OSError):
+                stream.close()
+        self._thread.join(timeout=30)
+        assert not self._thread.is_alive(), "the worker did not stop after disconnect"
+        self._socket_dir.cleanup()
 
     def _serve(self):
         self.exit_code = main(
@@ -74,7 +86,10 @@ class Worker:
             try:
                 client = socket.socket(socket.AF_UNIX)
                 client.connect(self.socket_path)
-                return client.makefile("rwb")
+                stream = client.makefile("rwb")
+                client.close()
+                self._streams.append(stream)
+                return stream
             except OSError:  # the worker has not bound yet
                 client.close()
                 time.sleep(0.01)
@@ -88,10 +103,25 @@ class Worker:
         return json.loads(self.stream.readline())
 
     def finish(self):
-        self._thread.join()
+        self._thread.join(timeout=30)
+        assert not self._thread.is_alive(), "the worker did not stop"
         os.unlink(self.socket_path + ".lock")
         rows = [json.loads(line) for line in (self.out_dir / "requests.jsonl").read_text().splitlines()]
         return self.exit_code, json.loads((self.out_dir / "stats.json").read_text()), {row["id"]: row for row in rows}
+
+
+@pytest.fixture
+def worker_factory(tmp_path):
+    with contextlib.ExitStack() as workers:
+        yield lambda: workers.enter_context(Worker(tmp_path))
+
+
+def test_worker_cleanup_after_an_assertion_failure(tmp_path):
+    with pytest.raises(AssertionError, match="intentional failure"), Worker(tmp_path) as worker:
+        assert worker.call("hello", **HELLO) == {"ok": True, "v": 1}
+        raise AssertionError("intentional failure before close")
+    assert not worker._thread.is_alive()
+    assert not os.path.exists(worker._socket_dir.name)
 
 
 @pytest.mark.parametrize(
@@ -102,15 +132,15 @@ class Worker:
         {"op": "lookup", "id": "a", "local": 0, "len": 1},
     ],
 )
-def test_bad_first_message_stops_the_worker(tmp_path, first):
-    worker = Worker(tmp_path)
+def test_bad_first_message_stops_the_worker(worker_factory, first):
+    worker = worker_factory()
     assert "error" in worker.call(**first)
     exit_code, stats, _ = worker.finish()
     assert exit_code == 1 and "error" in stats
 
 
-def test_reused_request_id_and_a_path_that_is_not_a_socket_are_rejected(tmp_path):
-    worker = Worker(tmp_path)
+def test_reused_request_id_and_a_path_that_is_not_a_socket_are_rejected(tmp_path, worker_factory):
+    worker = worker_factory()
     assert worker.call("hello", **HELLO) == {"ok": True, "v": 1}
     worker.send("request", id="a", tokens=[1, 2])
     assert "already in use" in worker.call("request", id="a", tokens=[3])["error"]
@@ -122,8 +152,8 @@ def test_reused_request_id_and_a_path_that_is_not_a_socket_are_rejected(tmp_path
     assert other.read_text() == "keep"
 
 
-def test_second_client_is_refused(tmp_path):
-    worker = Worker(tmp_path)
+def test_second_client_is_refused(tmp_path, worker_factory):
+    worker = worker_factory()
     assert worker.call("hello", **HELLO) == {"ok": True, "v": 1}
     assert "error" in json.loads(worker.connect().readline())
     # A second worker must not take the socket away from the one that serves it.
@@ -133,8 +163,50 @@ def test_second_client_is_refused(tmp_path):
     assert worker.finish()[0] == 0
 
 
+@pytest.mark.parametrize("existing", [False, True])
+def test_claimed_socket_lock_is_private(tmp_path, existing):
+    path = str(tmp_path / "worker.sock")
+    lock_path = Path(path + ".lock")
+    if existing:
+        lock_path.touch()
+        lock_path.chmod(0o644)
+    claim = server.claim_socket(path)
+    try:
+        assert lock_path.stat().st_mode & 0o777 == 0o600
+    finally:
+        os.close(claim)
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_supervisor_creates_a_private_operation_log_before_starting_ranks(tmp_path, monkeypatch, existing):
+    from aisim.kv_connector import supervisor
+
+    ops_path = tmp_path / "ops.jsonl"
+    if existing:
+        ops_path.write_text("previous run\n")
+        ops_path.chmod(0o644)
+    monkeypatch.setenv("PYTHONHASHSEED", "0")
+    monkeypatch.setenv("VLLM_RPC_BASE_PATH", "unused")
+    monkeypatch.setattr(supervisor, "_versions", lambda any_version: {})
+
+    def process(**kwargs):
+        # The supervisor must create it privately before any rank can append to it.
+        assert ops_path.stat().st_mode & 0o777 == 0o600
+        assert ops_path.read_text() == ""
+        return SimpleNamespace(start=lambda: None)
+
+    context = SimpleNamespace(
+        Pipe=lambda: (None, SimpleNamespace(close=lambda: None)),
+        Process=process,
+    )
+    monkeypatch.setattr(supervisor.multiprocessing, "get_context", lambda method: context)
+    monkeypatch.setattr(LMCacheEngine, "_all", lambda self: [{"pid": 123, "logical_g2_bytes": 0, "pool": {}}])
+    engine = LMCacheEngine(SimpleNamespace(ops_path=str(ops_path), tp=1, any_version=False, rank_timeout=1))
+    engine._rpc_dir.cleanup()
+
+
 @pytest.mark.parametrize("transfer_fails", [False, True])
-def test_nixl_save_result_reaches_the_client_after_the_cpu_copy(tmp_path, monkeypatch, transfer_fails):
+def test_nixl_save_result_reaches_the_client_after_the_cpu_copy(tmp_path, monkeypatch, worker_factory, transfer_fails):
     from aisim.kv_connector import fake
 
     copied, stored, operations = [], [], []
@@ -194,7 +266,7 @@ def test_nixl_save_result_reaches_the_client_after_the_cpu_copy(tmp_path, monkey
     engine = FakeEngine(256)
     engine.wait_for_save = supervisor.wait_for_save
     monkeypatch.setattr(fake, "FakeEngine", lambda chunk_size: engine)
-    worker = Worker(tmp_path)
+    worker = worker_factory()
     worker.call("hello", **HELLO)
     worker.send("request", id="a", tokens=[0] * 256)
     worker.call("start_load", step=step(new=[new("a", 0, 0, 256)]))
@@ -214,8 +286,8 @@ def test_nixl_save_result_reaches_the_client_after_the_cpu_copy(tmp_path, monkey
         assert operations[0][0] == "put" and operations[0][1]["bytes"] == 8192
 
 
-def test_round_trip_writes_per_request_and_step_outputs(tmp_path):
-    worker = Worker(tmp_path)
+def test_round_trip_writes_per_request_and_step_outputs(tmp_path, worker_factory):
+    worker = worker_factory()
     worker.call("hello", **HELLO)
     prompt = [token // 256 for token in range(800)]
     worker.send("request", id="a", tokens=prompt[:600])
@@ -256,8 +328,8 @@ def test_round_trip_writes_per_request_and_step_outputs(tmp_path):
 
 
 @pytest.mark.parametrize("failure", [{"error": "kv_connector: no reply"}, {}])
-def test_close_of_a_failed_or_unfinished_run_is_reported_as_a_failure(tmp_path, failure):
-    worker = Worker(tmp_path)
+def test_close_of_a_failed_or_unfinished_run_is_reported_as_a_failure(worker_factory, failure):
+    worker = worker_factory()
     worker.call("hello", **HELLO)
     worker.send("request", id="a", tokens=[0] * 600)
     worker.call("lookup", id="a", local=0, len=600)
@@ -269,8 +341,121 @@ def test_close_of_a_failed_or_unfinished_run_is_reported_as_a_failure(tmp_path, 
     assert exit_code == 1 and stats["error"] == f"the run failed: {expected}" and "engine" in stats
 
 
-def test_engine_error_is_reported_and_stops_the_worker(tmp_path):
-    worker = Worker(tmp_path)
+@pytest.mark.parametrize("interruption", ["disconnect", "sigterm"])
+@pytest.mark.parametrize("completion", ["success", "client_error", "unfinished"])
+def test_interruption_after_close_preserves_the_completed_results(
+    monkeypatch, worker_factory, interruption, completion
+):
+    from aisim.kv_connector import fake
+
+    engine = FakeEngine(256)
+    close_started, allow_close = threading.Event(), threading.Event()
+    original_close = engine.close
+
+    def close(finished):
+        close_started.set()
+        assert allow_close.wait(timeout=30), "the test did not release close"
+        return original_close(finished)
+
+    engine.close = close
+    monkeypatch.setattr(fake, "FakeEngine", lambda chunk_size: engine)
+    if interruption == "sigterm":
+        original_handle = server.Session.handle
+
+        def handle(session, message):
+            reply = original_handle(session, message)
+            if message["op"] == "close":
+                # The signal handler raises this same exception between close and its reply.
+                server._terminate(signal.SIGTERM, None)
+            return reply
+
+        monkeypatch.setattr(server.Session, "handle", handle)
+
+    worker = worker_factory()
+    worker.call("hello", **HELLO)
+    worker.send("request", id="a", tokens=[0] * 600)
+    worker.call("start_load", step=step(new=[new("a", 0, 0, 600)]))
+    if completion != "unfinished":
+        worker.call("wait_for_save")
+    failure = {"error": "the client failed"} if completion == "client_error" else {}
+    try:
+        worker.send("close", finished=["a"], **failure)
+        assert close_started.wait(timeout=30), "the worker did not start close"
+        if interruption == "disconnect":
+            worker.stream.close()  # the close reply must fail after the engine has drained
+    finally:
+        allow_close.set()
+
+    exit_code, stats, rows = worker.finish()
+    assert stats["engine"] == {"stored_chunks": 0 if completion == "unfinished" else 2}
+    assert stats["totals"]["requests"] == 1 and rows["a"]["prompt_len"] == 600
+    if completion == "success":
+        assert exit_code == 0 and "error" not in stats
+    else:
+        expected = failure.get("error", "close before the step's wait_for_save")
+        assert exit_code == 1 and stats["error"] == f"the run failed: {expected}"
+
+
+@pytest.mark.parametrize(
+    ("error", "unreadable"),
+    [
+        (PermissionError("smaps access denied"), [123]),
+        (OSError("smaps read failed"), [123]),
+        (ValueError("smaps has no Pss line"), [123]),
+        (FileNotFoundError("process exited"), []),
+        (ProcessLookupError("process exited"), []),
+    ],
+)
+def test_stats_identify_unreadable_memory_samples(monkeypatch, worker_factory, error, unreadable):
+    from aisim.kv_connector import fake
+
+    engine = FakeEngine(256)
+    engine.pids = (123,)
+    monkeypatch.setattr(fake, "FakeEngine", lambda chunk_size: engine)
+    monkeypatch.setattr(server._MemorySampler, "_run", lambda self: None)
+
+    def read_proc(path, field):
+        if path.startswith("/proc/123/"):
+            if field == "Pss:":
+                raise error
+            return 8192  # do not include half of an unreadable process's sample
+        return {"VmRSS:": 4096, "Pss:": 2048}[field]
+
+    monkeypatch.setattr(server, "_proc_kb", read_proc)
+    worker = worker_factory()
+    worker.call("hello", **HELLO)
+    worker.call("close", finished=[])
+    exit_code, stats, _ = worker.finish()
+    assert exit_code == 0 and "error" not in stats
+    assert stats["memory"] == {
+        "rss_bytes": 4096,
+        "pss_bytes": 2048,
+        "peak_rss_bytes": 4096,
+        "peak_pss_bytes": 2048,
+        "logical_g2_bytes": 0,
+        "unreadable_pids": unreadable,
+    }
+
+
+def test_memory_sampler_keeps_past_gaps_visible_after_recovery(monkeypatch):
+    monkeypatch.setattr(server._MemorySampler, "_run", lambda self: None)
+
+    def unreadable(path, field):
+        if "/123/" in path:
+            raise PermissionError("smaps access denied")
+        return 1024
+
+    monkeypatch.setattr(server, "_proc_kb", unreadable)
+    sampler = server._MemorySampler((123,))
+    assert sampler.report()["unreadable_pids"] == [123]
+    monkeypatch.setattr(server, "_proc_kb", lambda path, field: 1024)
+    report = sampler.report()
+    assert report["rss_bytes"] == report["pss_bytes"] == 2048
+    assert report["unreadable_pids"] == [123]  # an earlier peak may still have missed the rank
+
+
+def test_engine_error_is_reported_and_stops_the_worker(worker_factory):
+    worker = worker_factory()
     worker.call("hello", **HELLO)
     worker.send("request", id="a", tokens=[0] * 600)
     worker.call("lookup", id="a", local=0, len=600)
@@ -315,8 +500,8 @@ def test_fake_engine_answers_the_script_as_lmcache_does():
 
 def test_sigterm_stops_the_worker_and_keeps_its_stats(tmp_path):
     # A short directory keeps the socket path within the length a Unix socket allows.
-    socket_dir = tempfile.mkdtemp(prefix="kvc", dir="/tmp")
-    socket_path = os.path.join(socket_dir, "s")
+    socket_dir = tempfile.mkdtemp(prefix="kvc")
+    socket_path = os.path.relpath(os.path.join(socket_dir, "s"))
     command = [sys.executable, "-m", "aisim.kv_connector", "--engine", "fake", "--block-size", "16"]
     worker = subprocess.Popen([*command, "--socket", socket_path, "--out-dir", str(tmp_path)])
     try:

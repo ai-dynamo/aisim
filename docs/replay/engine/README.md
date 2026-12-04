@@ -413,6 +413,10 @@ python -m aisim.kv_connector --engine fake --socket /run/aisim/kv-0-0.sock \
   `steps.jsonl` (load and save time per pass) and, from the first command,
   `ops.jsonl` (lookups and storage reads and writes). The worker exits with
   status 0 only after a run that the engine closed without a failure.
+  Memory totals omit processes that have exited. `memory.unreadable_pids`
+  lists processes whose memory could not be read or parsed in any sample
+  (`self` means the worker); a nonempty list means the totals and peaks may
+  be incomplete. Memory reporting is `null` on systems without Linux PSS.
 
 Options of the `lmcache` engine:
 

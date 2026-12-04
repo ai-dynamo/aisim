@@ -148,6 +148,7 @@ class _MemorySampler:
     def __init__(self, pids: tuple[int, ...]):
         self._pids = ("self", *pids)
         self._peak = dict.fromkeys(("rss_bytes", "pss_bytes"), 0)
+        self._unreadable: set[str | int] = set()
         self._lock = threading.Lock()
         if Path("/proc/self/smaps_rollup").exists():
             threading.Thread(target=self._run, daemon=True).start()
@@ -161,15 +162,20 @@ class _MemorySampler:
 
     def _sample(self) -> dict[str, int]:
         now = dict.fromkeys(self._peak, 0)
+        unreadable = set()
         for pid in self._pids:
             try:
                 rss = _proc_kb(f"/proc/{pid}/status", "VmRSS:")
                 pss = _proc_kb(f"/proc/{pid}/smaps_rollup", "Pss:")
+            except (FileNotFoundError, ProcessLookupError):
+                continue  # an engine process that exited
             except (OSError, ValueError):
-                continue  # an engine process that exited, is not yet reaped or cannot be read
+                unreadable.add(pid)
+                continue
             now["rss_bytes"] += rss
             now["pss_bytes"] += pss
         with self._lock:
+            self._unreadable.update(unreadable)
             for name, value in now.items():
                 self._peak[name] = max(self._peak[name], value)
         return now
@@ -179,7 +185,12 @@ class _MemorySampler:
         if not self._pids:
             return None
         now = self._sample()
-        return {**now, **{f"peak_{name}": value for name, value in self._peak.items()}}
+        with self._lock:
+            return {
+                **now,
+                **{f"peak_{name}": value for name, value in self._peak.items()},
+                "unreadable_pids": sorted(self._unreadable, key=str),
+            }
 
 
 def _proc_kb(path: str, field: str) -> int:
@@ -198,9 +209,12 @@ def claim_socket(socket_path: str) -> int:
     lock = os.open(socket_path + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
+        os.fchmod(lock, 0o600)  # a lock left by an older worker may have broader permissions
+    except OSError as error:
         os.close(lock)
-        raise RuntimeError(f"another worker is serving {socket_path}") from None
+        if isinstance(error, BlockingIOError):
+            raise RuntimeError(f"another worker is serving {socket_path}") from None
+        raise
     for path in (socket_path, socket_path + _STARTING):
         if os.path.lexists(path) and not stat.S_ISSOCK(os.lstat(path).st_mode):
             os.close(lock)
@@ -246,6 +260,9 @@ def serve(engine, socket_path: str, out_dir: Path, block_size: int) -> int:
                         stream.flush()
                     raise
     except Exception:
+        if session.exit_code is not None:
+            # close already drained the engine and wrote the final results.
+            return session.exit_code
         # No fallback to "miss": report, keep what was measured, and stop.
         session.write_stats(error=traceback.format_exc())
         return 1

@@ -31,7 +31,11 @@ class LMCacheEngine:
         # LMCache's lookup sockets live here instead of piling up in the shared temp directory.
         self._rpc_dir = tempfile.TemporaryDirectory(prefix="aisim-kv-")
         os.environ["VLLM_RPC_BASE_PATH"] = self._rpc_dir.name
-        open(options.ops_path, "w").close()  # ranks append to it
+        ops = os.open(options.ops_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.fchmod(ops, 0o600)  # also secure a log left by an earlier run; ranks append to it
+        finally:
+            os.close(ops)
         self._rank_timeout = options.rank_timeout
         self._pipes = []
         for rank in range(options.tp):
