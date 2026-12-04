@@ -138,6 +138,14 @@ separate end-to-end measurements.
 
 ### Whole-forward latency on GB300 TP8
 
+For op-level decode on the qualified SGLang graph, including the packaged 0.5.21 profile,
+`kimi_k31_fused_allreduce_graph.json` prices the collective time exposed after compute
+overlap at batches 1 and 4 and past lengths of 512–6,144 tokens. Other shapes use component pricing.
+Recompiling without this optional card logs its absence and uses the components.
+The paired `kimi_k31_fused_moe_graph.json` card uses native MXFP4 expert timings.
+The packaged 0.5.21 profile reads these timings from the shared data layer.
+Disabling that layer keeps component MoE pricing. [Four-point validation](https://github.com/ai-dynamo/aisim/pull/1168#issue-contents)
+
 The text-decoder FPM roofline combines gated DSA with KDA state traffic. The
 measured vLLM configuration used FP8 sparse KV, BF16 convolution state and FP32
 recurrent state. SOL transfer requires evidence of FP32 recurrence for every

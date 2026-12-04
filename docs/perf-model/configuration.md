@@ -1712,7 +1712,7 @@ These additional public YAML fields are concrete controls:
 | `engine.enable_eplb`, `wideep_num_slots` | Expert load balancing and redundant expert slots; require compatible MoE execution. Omitted EPLB inherits the snapshot value. |
 | `engine.nextn`, `nextn_accepted` | Compute-side MTP identity and separate expected acceptance assumption; both are required for explicit MTP. |
 | `engine.enable_chunked_prefill` | Override chunked prefill; omission preserves the backend default. |
-| `engine.enable_shared_layer` | Optional shared-data reuse override; explicit `false` disables reuse. Preserved by both AFD pools and their memory preflight. |
+| `engine.enable_shared_layer` | Optional shared-data reuse override; explicit `false` disables reuse. On [Kimi K3.1 GB300 TP8](models/kimi-k31.md#whole-forward-latency-on-gb300-tp8), disabling reuse selects component MoE pricing for the packaged SGLang 0.5.21 profile. Preserved by both AFD pools and their memory preflight. |
 | `engine.strict_provenance` | Fail-closed performance-data provenance validation; defaults to `false` in the canonical model. Preserved by both AFD pools and memory preflight. |
 
 For AFD, the original GEMM/MoE precision request is preserved in saved
