@@ -79,8 +79,7 @@ case in a fresh subprocess, using the standard selection, checkpoint and
 failure accounting. H100/H200 (SM90), B200/GB200 (SM100), and B300/GB300
 (SM103) have native TP1/2/4/8 measurements with FP8 KV and eager forwards.
 The registry admits these SMs; other targeted SMs remain unverified. Grace
-TP8 spans two four-GPU hosts in one NVLink fabric. Graph serving is not
-qualified by these eager measurements.
+TP8 spans two four-GPU hosts in one NVLink fabric.
 
 During decode graph capture the collector places CUDA event nodes immediately
 before and after the native gated attention module. At measurement time each TP
@@ -107,6 +106,13 @@ from its mutable tag alone.
 ## Measured coverage and accuracy limits
 
 ### DSA operations
+
+The [pinned operation dataset](https://huggingface.co/datasets/ai-dynamo/aisim-data/tree/cc10ece6f6690994abc59901512d2f4f4cd04108/data/op-latency)
+provides native CUDA graph decode rows on H100 SXM, H200 SXM, B200 SXM,
+B300 SXM, GB200 and GB300. Each system covers the original 11 decode
+coordinates at TP1/2/4/8. GB300 TP8 also includes batch 1 and 4 at history
+512. The 312 prefill rows use the native eager context path. The manifests
+link the graph timings to their rank samples and runtime provenance.
 
 The November 9 expanded dataset covers H100, H200, B200, GB200 and GB300 at
 TP1/2/4/8, plus B300 TP8. Its 504 new points join the unchanged 72 B300
