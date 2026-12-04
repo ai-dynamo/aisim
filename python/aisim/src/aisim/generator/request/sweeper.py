@@ -16,6 +16,8 @@ from collections.abc import Mapping
 from dataclasses import asdict, is_dataclass, replace
 from typing import Any
 
+from packaging.version import InvalidVersion, Version
+
 from ..context_parallel import ContextParallelUnsupportedError, context_parallel_params
 from .schema import (
     BackendSpec,
@@ -39,6 +41,18 @@ _DEFAULT_GPU_MEMORY_UTILIZATION = {
     "sglang": 0.88,
     "trtllm": 0.9,
     "vllm": 0.9,
+}
+
+# The first backend template that renders a fixed KV capacity. Template
+# selection is a floor match, so an older version would render a template with
+# no line for it and launch with the backend's default memory sizing instead.
+_FIXED_KV_CAPACITY_MIN_VERSIONS = {
+    # cli_args.0.20.1.j2: --num-gpu-blocks-override
+    "vllm": Version("0.20.1"),
+    # cli_args.0.5.11.j2: --max-total-tokens
+    "sglang": Version("0.5.11"),
+    # extra_engine_args.1.3.0rc14.yaml.j2: kv_cache_config.max_tokens
+    "trtllm": Version("1.3.0rc14"),
 }
 
 
@@ -97,6 +111,25 @@ def _positive_float(value: Any, *, path: str) -> float:
     if not math.isfinite(normalized) or normalized <= 0:
         raise SweeperCandidateError(f"{path} must be a positive number")
     return normalized
+
+
+def _require_fixed_kv_capacity_template(backend: str, backend_version: str, *, path: str) -> None:
+    minimum = _FIXED_KV_CAPACITY_MIN_VERSIONS.get(backend)
+    if minimum is None:
+        raise SweeperCandidateError(f"{path} cannot be rendered for backend {backend!r}")
+    text = backend_version.strip()
+    if text.lower().startswith("v") and len(text) > 1:
+        text = text[1:]
+    try:
+        parsed = Version(text)
+    except InvalidVersion:
+        parsed = None
+    if parsed is None or parsed < minimum:
+        raise SweeperCandidateError(
+            f"{path} requires {backend} >= {minimum}, the first generator template that renders a fixed KV "
+            f"capacity; backend_version {backend_version!r} would deploy the backend's default memory sizing "
+            "instead. Use a newer backend_version or a GPU memory utilization candidate"
+        )
 
 
 def _flatten_overrides(overrides: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -194,6 +227,7 @@ def _role_sizing(
                     f"to a token capacity for {backend}; the runtime block size is unknown"
                 )
             extra["kv_cache_max_tokens"] = num_gpu_blocks * tokens_per_block
+        _require_fixed_kv_capacity_template(backend, backend_version, path=blocks_path)
     else:
         if memory_value is None:
             memory_value = _DEFAULT_GPU_MEMORY_UTILIZATION.get(backend)
