@@ -392,14 +392,15 @@ def _run_process(
                     events_truncated = True
                     break
                 target.write(line)
-    if termination.received and status == "completed":
-        # SIGTERM during tree.close() or the event copy arrives after the poll loop;
-        # the caller still asked to stop, so do not report the run as completed.
-        reason, status = "execution cancelled", "cancelled"
     code = process.returncode
     if status == "completed" and code:
         status = "resource_limited" if code == 3 else "failed"
         reason = f"execution process exited with status {code}"
+    if termination.received and status == "completed":
+        # SIGTERM during tree.close() or the event copy arrives after the poll loop;
+        # the caller still asked to stop, so do not report a successful run as completed.
+        # The worker exit is classified first so a resource refusal or failure is kept.
+        reason, status = "execution cancelled", "cancelled"
     report = {
         "schema_version": 1,
         "status": status,

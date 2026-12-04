@@ -1088,6 +1088,40 @@ def test_sigterm_during_finalization_keeps_a_timeout_status(tmp_path, monkeypatc
     assert result["status"] == "timed_out"
 
 
+def test_sigterm_during_finalization_keeps_a_worker_resource_refusal(tmp_path, monkeypatch):
+    import signal
+
+    import aisim.supervision as supervision
+
+    close = supervision.OwnedTree.close
+
+    def close_then_sigterm(self):
+        close(self)
+        signal.raise_signal(signal.SIGTERM)
+
+    monkeypatch.setattr(supervision.OwnedTree, "close", close_then_sigterm)
+    result = _run_script(tmp_path, "raise SystemExit(3)\n")
+    assert result["status"] == "resource_limited"
+    assert result["exit_code"] == 3
+
+
+def test_sigterm_during_finalization_keeps_a_worker_failure(tmp_path, monkeypatch):
+    import signal
+
+    import aisim.supervision as supervision
+
+    close = supervision.OwnedTree.close
+
+    def close_then_sigterm(self):
+        close(self)
+        signal.raise_signal(signal.SIGTERM)
+
+    monkeypatch.setattr(supervision.OwnedTree, "close", close_then_sigterm)
+    result = _run_script(tmp_path, "raise SystemExit(1)\n")
+    assert result["status"] == "failed"
+    assert result["exit_code"] == 1
+
+
 def test_sdk_completes_real_recommendation_and_preserves_resource_evidence():
     from aisim.config import CoreRecommendationConfig
     from aisim.recommend import run_recommendation
