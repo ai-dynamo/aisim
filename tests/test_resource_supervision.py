@@ -1122,6 +1122,37 @@ def test_sigterm_during_finalization_keeps_a_worker_failure(tmp_path, monkeypatc
     assert result["exit_code"] == 1
 
 
+def test_sigterm_during_report_serialization_reports_the_run_as_cancelled(tmp_path, monkeypatch):
+    import signal
+
+    from aisim.config.common import ResourceConfig
+
+    dump = ResourceConfig.model_dump
+    raised = []
+
+    def dump_then_sigterm(self, *args, **kwargs):
+        # The poll loop and cleanup are done; the stop request lands while the report is built.
+        if not raised:
+            raised.append(True)
+            signal.raise_signal(signal.SIGTERM)
+        return dump(self, *args, **kwargs)
+
+    def previous(signum, frame):
+        raise AssertionError("SIGTERM reached the previous handler instead of the supervisor")
+
+    monkeypatch.setattr(ResourceConfig, "model_dump", dump_then_sigterm)
+    original = signal.signal(signal.SIGTERM, previous)
+    try:
+        result = _run_script(tmp_path, "pass")
+        assert raised
+        assert result["status"] == "cancelled"
+        assert result["reason"] == "execution cancelled"
+        assert result["exit_code"] == 0
+        assert signal.getsignal(signal.SIGTERM) is previous
+    finally:
+        signal.signal(signal.SIGTERM, original)
+
+
 def test_sdk_completes_real_recommendation_and_preserves_resource_evidence():
     from aisim.config import CoreRecommendationConfig
     from aisim.recommend import run_recommendation

@@ -278,7 +278,7 @@ def run_process(
     output_lock: int | None = None,
 ) -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="aisim-monitor-") as directory, _TerminationSignal() as termination:
-        return _run_process(
+        report = _run_process(
             command,
             policy=policy,
             timeout=timeout,
@@ -287,6 +287,13 @@ def run_process(
             output_lock=output_lock,
             termination=termination,
         )
+    # The handler stays installed until the context exits, so a SIGTERM that lands after the
+    # poll loop (tree.close(), the event copy, building the report) is only recorded. Act on it
+    # here, once the previous handler is back and nothing else can record one. The worker exit
+    # was already classified, so a timeout, resource refusal or failure is kept.
+    if termination.received and report["status"] == "completed":
+        report["status"], report["reason"] = "cancelled", "execution cancelled"
+    return report
 
 
 def _run_process(
@@ -396,11 +403,6 @@ def _run_process(
     if status == "completed" and code:
         status = "resource_limited" if code == 3 else "failed"
         reason = f"execution process exited with status {code}"
-    if termination.received and status == "completed":
-        # SIGTERM during tree.close() or the event copy arrives after the poll loop;
-        # the caller still asked to stop, so do not report a successful run as completed.
-        # The worker exit is classified first so a resource refusal or failure is kept.
-        reason, status = "execution cancelled", "cancelled"
     report = {
         "schema_version": 1,
         "status": status,
