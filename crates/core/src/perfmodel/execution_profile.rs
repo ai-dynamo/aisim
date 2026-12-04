@@ -483,15 +483,19 @@ mod tests {
 
     #[test]
     fn external_profile_cannot_supply_a_kimi_calibration() {
-        let curve = serde_json::from_value(json!({"KimiK31FusedAllReduce": {
-            "name": "ar", "scale_factor": 1.0, "cells": [{"batch": 1, "past": 512, "exposed_ms": 0.0}]
-        }})).unwrap();
-        assert!(
-            validate_ops(&[curve], &spec(), false)
-                .unwrap_err()
-                .to_string()
-                .contains("unsupported composite")
-        );
+        use crate::perfmodel::engine::spec::tests::all_op_variants;
+
+        for curve in all_op_variants()
+            .into_iter()
+            .filter(|op| matches!(op, Op::KimiK31FusedAllReduce(_) | Op::KimiK31FusedMoe(_)))
+        {
+            assert!(
+                validate_ops(&[curve], &spec(), false)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("unsupported composite")
+            );
+        }
     }
 
     #[test]
