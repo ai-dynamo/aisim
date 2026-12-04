@@ -39,6 +39,10 @@ def test_packaged_moe_scope_uses_the_native_lane_and_requires_its_fused_finalize
         with pytest.raises(InvalidEngineConfigurationError, match="missing or duplicated"):
             moe.apply_kimi_fused_moe(invalid_scope, ar_path, digest, deployment)
     card = json.loads(root.joinpath(moe.PROFILE_NAME).read_bytes())
+    ambiguous = json.dumps(card).replace('"routed_scale":', '"routed_scale": 7, "routed_scale":', 1)
+    (tmp_path / moe.PROFILE_NAME).write_text(ambiguous)
+    with pytest.raises(InvalidEngineConfigurationError, match=rf"{moe.PROFILE_NAME}.*duplicate JSON key.*routed_scale"):
+        moe.apply_kimi_fused_moe(ops, tmp_path / ar._PROFILE_NAME, digest, deployment)
     for change in ({"schema_version": 0}, {"kind": "other"}, {"moe_layers": 91}, {"rows": []}):
         (tmp_path / moe.PROFILE_NAME).write_text(json.dumps({**card, **change}))
         with pytest.raises(InvalidEngineConfigurationError, match="incompatible native"):

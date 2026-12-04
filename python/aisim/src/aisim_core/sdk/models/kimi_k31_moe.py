@@ -5,10 +5,10 @@
 
 from __future__ import annotations
 
-import json
 import logging
 from pathlib import Path
 
+from aisim_core.data.hygiene import json_sidecar_value
 from aisim_core.sdk.errors import InvalidEngineConfigurationError
 
 logger = logging.getLogger(__name__)
@@ -29,12 +29,17 @@ SCOPE = {
 def apply_kimi_fused_moe(ops: list, allreduce_profile: Path, allreduce_digest: str, deployment: dict) -> list:
     """Compile only alongside the matching all-reduce profile which owns finalize and RMSNorm."""
     path = allreduce_profile.with_name(PROFILE_NAME)
-    if not path.is_file():
+    invalid_card = f"incompatible native Kimi MoE calibration in {path}"
+    try:
+        card = json_sidecar_value(path.read_bytes())
+    except FileNotFoundError:
         logger.warning("Using component MoE estimates for Kimi because the native calibration is missing at %s", path)
         return ops
-    card = json.loads(path.read_bytes())
+    except (OSError, ValueError) as exc:
+        raise InvalidEngineConfigurationError(f"{invalid_card}: {exc}") from exc
     if (
-        card.get("schema_version") != 1
+        not isinstance(card, dict)
+        or card.get("schema_version") != 1
         or card.get("kind") != "kimi_k31_moe_fused_compute"
         or card.get("allreduce_profile_sha256") != allreduce_digest
         or card.get("moe_table_version") != deployment["native_version"]
@@ -47,7 +52,7 @@ def apply_kimi_fused_moe(ops: list, allreduce_profile: Path, allreduce_digest: s
         or card.get("moe_layers") != 92
         or not card.get("rows")
     ):
-        raise InvalidEngineConfigurationError(f"incompatible native Kimi MoE calibration in {path}")
+        raise InvalidEngineConfigurationError(invalid_card)
     scope = []
     others = []
     expert = None

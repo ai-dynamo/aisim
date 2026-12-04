@@ -678,8 +678,7 @@ pub(crate) fn moe_kernel_quant_rewrite(raw_quant: String, kernel_source: &str) -
 }
 
 /// Optional selection metadata shared by the query loader and coverage view.
-/// An absent column preserves legacy automatic selection; malformed metadata
-/// is not a coverage miss and must never trigger an estimator fallback.
+/// Without a flag, only the model-specific Kimi SiTU lanes require an exact source.
 pub(crate) fn moe_default_eligible(
     reader: &PerfReader,
     row: &PerfRow,
@@ -687,7 +686,13 @@ pub(crate) fn moe_default_eligible(
     kernel_source_column: Option<usize>,
 ) -> Result<bool, AicError> {
     let Some(column) = column else {
-        return Ok(true);
+        return Ok(!matches!(
+            row.str_optional(kernel_source_column)?,
+            Some(
+                crate::operators::kimi_fused_moe::KERNEL
+                    | "sglang_fused_moe_triton_kimi_k31_situ_cuda_graph"
+            )
+        ));
     };
     let eligible = row.bool_strict(column).map_err(|_| {
         AicError::InvalidPerfData(format!(
