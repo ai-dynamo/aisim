@@ -21,6 +21,7 @@ from scripts.e2e_accuracy.agentx_contract import (
     aggregate,
     canonical,
     cohort,
+    detail_path,
     driver_digest,
     native_completion_qualified,
     score,
@@ -127,7 +128,7 @@ def bundle(run=None):
         "completed_at": "2026-11-02T00:00:00+00:00",
     }
     summary_run = {k: v for k, v in run.items() if k not in {"pairs", "report"}}
-    summary_run["detail_path"] = f"details/{run['id']}.json"
+    summary_run["detail_path"] = detail_path(run)
     files = {
         "summary.json": canonical({"schema": SUMMARY_SCHEMA, "snapshot": snapshot, "runs": [summary_run]}),
         summary_run["detail_path"]: canonical({"schema": SUMMARY_SCHEMA, "snapshot": snapshot, **run}),
@@ -1398,6 +1399,146 @@ def test_publisher_requires_successful_trusted_job_and_exact_driver(
             zipped.writestr(name, content)
     with pytest.raises(ValueError, match="checksum"):
         publisher.prepare(tmp_path, tmp_path / "corrupt")
+
+
+@pytest.mark.parametrize("w1", ["unavailable", "computed"])
+@pytest.mark.parametrize("corruption", [None, "checksum", "disagreement", "accounting", "misplaced"])
+def test_retired_w1_field_rejects_only_an_otherwise_valid_bundle(w1, corruption):
+    """Results written while rule W1 was on main (#1124 until #1169) carry accuracy_metrics.warmup."""
+    from scripts.e2e_accuracy.agentx_metrics import request_metrics
+    from scripts.pages.agentx_pages import RetiredAgentXField
+
+    run = current(result())
+    assert validate_bundle(bundle(run))
+    run["accuracy_metrics"]["warmup"] = (
+        None
+        if w1 == "unavailable"
+        else {"rule": "W1", "window_s": 0.1, "requests": [], "excluded": 0, "excluded_matched": 0}
+        | request_metrics(run["pairs"])
+    )
+    if corruption == "accounting":
+        run["request_errors"]["ttft_ms"]["count"] += 1
+    elif corruption == "misplaced":
+        run["warmup"] = run["accuracy_metrics"].pop("warmup")
+    files = bundle(run)
+    if corruption == "disagreement":
+        detail = json.loads(files[detail_path(run)])
+        detail["accuracy_metrics"]["warmup"] = {"rule": "W1"}
+        files[detail_path(run)] = canonical(detail)
+        seal(files)
+    elif corruption == "checksum":
+        files["summary.json"] += b" "
+    expected = {
+        None: "Retired AgentX field accuracy_metrics.warmup",
+        "checksum": "checksum mismatch",
+        "disagreement": "overview and detail disagree",
+        "accounting": "Request denominator does not reconcile",
+        "misplaced": r"Unexpected public AgentX fields: \['warmup'\]",
+    }[corruption]
+    with pytest.raises(ValueError, match=expected) as error:
+        validate_bundle(files)
+    # The field stays outside the public allowlist, and it cannot hide corruption.
+    assert (error.type is RetiredAgentXField) == (corruption is None)
+
+
+@pytest.mark.parametrize("case", ["older", "latest", "after_removal", "foreign_job"])
+def test_publisher_skips_w1_era_artifacts_after_verifying_their_producer(tmp_path, monkeypatch, capsys, case):
+    from scripts.pages import agentx_pages as publisher
+
+    release = "release/0.14.0"
+    heads = {123: "7" * 40, 124: "6" * 40}
+    # As on 2026-12-03: the W1-era nightly (123) published only the release branch. The next nightly (124), after
+    # the removal, published both branches; under after_removal its release artifact carries the field too.
+    produced = {123: [(release, True)], 124: [("main", False), (release, case == "after_removal")]}
+    if case == "latest":
+        del produced[124]
+    archives, artifacts, jobs = {}, {}, {}
+    for run_id, outputs in produced.items():
+        artifacts[run_id], jobs[run_id] = [], []
+        for index, (branch, retired) in enumerate(outputs):
+            run = current(result())
+            if retired:
+                run["accuracy_metrics"]["warmup"] = None
+            files = bundle(run)
+            for name in files.keys() - {"qualification.json"}:
+                value = json.loads(files[name])
+                value["snapshot"].update(branch=branch, run_id=str(run_id), driver_sha256=driver_digest())
+                files[name] = canonical(value)
+            seal(files)
+            archive = io.BytesIO()
+            with zipfile.ZipFile(archive, "w") as zipped:
+                for name, content in files.items():
+                    zipped.writestr(name, content)
+            identity = run_id * 10 + index
+            archives[identity] = archive.getvalue()
+            key = publisher.artifact_key(branch)
+            artifacts[run_id].append({"id": identity, "name": f"e2e-agentx-web-{key}", "expired": False})
+            jobs[run_id].append(
+                {
+                    "name": f"Qualify AgentX accuracy ({key})",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "run_id": run_id,
+                    "head_sha": "f" * 40 if case == "foreign_job" and retired else heads[run_id],
+                }
+            )
+    runs = {
+        run_id: {
+            "id": run_id,
+            "run_attempt": 1,
+            "event": "schedule",
+            "head_branch": "main",
+            "head_sha": heads[run_id],
+            "path": ".github/workflows/e2e-accuracy.yml",
+            "conclusion": "success",
+            "repository": {"full_name": "ai-dynamo/aisim"},
+            "head_repository": {"full_name": "ai-dynamo/aisim"},
+        }
+        for run_id in produced
+    }
+
+    def api(path, **kwargs):
+        if path.endswith("/zip"):
+            return archives[int(path.split("/")[-2])]
+        if "workflows/" in path:
+            return {"workflow_runs": sorted(runs.values(), key=lambda run: -run["id"])}
+        return runs[int(path.split("/")[2])]
+
+    def git(args, **kwargs):
+        if "for-each-ref" in args:
+            return release + "\n"
+        return (Path(__file__).resolve().parents[1] / args[-1].split(":", 1)[1]).read_bytes()
+
+    def items(path, _):
+        return (artifacts if path.endswith("/artifacts") else jobs)[int(path.split("/")[2])]
+
+    monkeypatch.setattr(publisher, "api", api)
+    monkeypatch.setattr(publisher, "api_items", items)
+    # Only the W1-era head lacks the commit that removed the field.
+    monkeypatch.setattr(
+        publisher, "ancestor", lambda repo, commit, ref: (commit, ref) != (publisher.W1_REMOVED, heads[123])
+    )
+    monkeypatch.setattr(publisher.subprocess, "check_output", git)
+    output = tmp_path / "published"
+    if case in {"after_removal", "foreign_job"}:
+        # A driver after the removal cannot write the field, and the skip still requires the exact producer.
+        expected = "from a driver without rule W1" if case == "after_removal" else "Untrusted AgentX qualification job"
+        with pytest.raises(ValueError, match=expected):
+            publisher.prepare(tmp_path, output)
+        return
+    publisher.prepare(tmp_path, output)
+    assert f"Rejecting AgentX artifact 1230 ({release}) from run 123: Retired AgentX field" in capsys.readouterr().err
+    updates = json.loads((output / "updates.json").read_text())
+    if case == "latest":
+        # The branch's latest update failed; the page keeps any earlier snapshot and says so.
+        assert not (output / publisher.artifact_key(release)).exists()
+        assert updates == {release: {"status": "failed", "run_id": "123"}}
+        return
+    for branch in ("main", release):
+        published = output / publisher.artifact_key(branch)
+        files = {path.relative_to(published).as_posix(): path.read_bytes() for path in published.rglob("*.json")}
+        assert validate_bundle(files)["snapshot"]["run_id"] == "124"
+        assert updates[branch] == {"status": "success", "run_id": "124"}
 
 
 def predict_modules(tmp_path):

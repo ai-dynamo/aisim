@@ -29,6 +29,24 @@ from scripts.e2e_accuracy.benchmark_features import IncompleteSiliconEvidence
 from scripts.e2e_accuracy.benchmark_features import validate as validate_features
 from scripts.pages.prepare_e2e_accuracy_pages import ancestor, api, api_items, artifact_key, strict_json, trusted_run
 
+# The AgentX driver wrote accuracy_metrics.warmup (rule W1, #1124) until this commit removed it (#1169).
+W1_REMOVED = "706ccf349ae3622a9a7d3bd1bde7dffa8b8c16b5"
+
+
+class RetiredAgentXField(ValueError):
+    """An otherwise valid bundle still carries accuracy_metrics.warmup, so it cannot publish."""
+
+
+def drop_retired(rows):
+    """Remove accuracy_metrics.warmup from these results in place; True when any carried it."""
+    found = False
+    for row in rows:
+        metrics = row.get("accuracy_metrics") if isinstance(row, dict) else None
+        if isinstance(metrics, dict) and "warmup" in metrics:
+            del metrics["warmup"]
+            found = True
+    return found
+
 
 def validate_snapshot(snapshot, *, preview=False):
     fields = {
@@ -84,12 +102,16 @@ def validate_bundle(files, *, preview=False):
     validate_snapshot(qualification["snapshot"], preview=preview)
     if set(files) != {*qualification["files"], "qualification.json"}:
         raise ValueError("Uncataloged or missing AgentX files")
+    retired = False
     for name, expected in qualification["files"].items():
         if not re.fullmatch(r"summary\.json|details/[a-z0-9-]+\.json", name):
             raise ValueError("Unsafe AgentX publication path")
         if hashlib.sha256(files[name]).hexdigest() != expected:
             raise ValueError("AgentX publication checksum mismatch")
-        value = validate_public(strict_json(files[name]))
+        value = strict_json(files[name])
+        rows = value.get("runs") if name == "summary.json" and isinstance(value, dict) else [value]
+        retired |= drop_retired(rows if isinstance(rows, list) else [])
+        value = validate_public(value)
         if value.get("snapshot") != qualification["snapshot"] or value.get("schema") != SUMMARY_SCHEMA:
             raise ValueError("Mixed AgentX provenance")
     summary = strict_json(files["summary.json"])
@@ -114,6 +136,7 @@ def validate_bundle(files, *, preview=False):
             key: value for key, value in detail.items() if key not in {"schema", "snapshot", "report", "pairs"}
         }:
             raise ValueError("AgentX overview and detail disagree")
+        drop_retired([detail])
         try:
             validate_result({k: v for k, v in detail.items() if k not in {"schema", "snapshot"}})
         except IncompleteSiliconEvidence as error:
@@ -132,6 +155,9 @@ def validate_bundle(files, *, preview=False):
             or run["coverage"]["measured"] != run["measured_requests"]
         ):
             raise ValueError("AgentX request accounting mismatch")
+    if retired:
+        # Raised last, like incomplete evidence, so the retired field cannot hide corruption.
+        raise RetiredAgentXField(f"Retired AgentX field accuracy_metrics.warmup (rule W1, removed in {W1_REMOVED[:9]})")
     if incomplete_evidence is not None:
         raise incomplete_evidence
     return summary
@@ -202,13 +228,13 @@ def prepare(repo, output):
             files = _archive_files(
                 api(f"actions/artifacts/{artifact['id']}/zip", binary=True, max_bytes=512 * 1024 * 1024)
             )
-            incomplete_evidence = None
+            rejected = None
             try:
                 validate_bundle(files)
-            except IncompleteSiliconEvidence as error:
-                # Verify the exact producer before treating receipt age as a
-                # recoverable rejection of this otherwise valid archive.
-                incomplete_evidence = error
+            except (IncompleteSiliconEvidence, RetiredAgentXField) as error:
+                # Verify the exact producer before treating receipt age or a retired
+                # field as a recoverable rejection of this otherwise valid archive.
+                rejected = error
             summary = strict_json(files["summary.json"])
             snapshot = summary["snapshot"]
             branch, number = snapshot["branch"], snapshot["run_attempt"]
@@ -239,11 +265,14 @@ def prepare(repo, output):
                 raise ValueError("Untrusted AgentX producer")
             if matches[0].get("run_id") != run["id"] or matches[0].get("head_sha") != run["head_sha"]:
                 raise ValueError("Untrusted AgentX qualification job")
-            if incomplete_evidence is not None:
+            if rejected is not None:
+                if isinstance(rejected, RetiredAgentXField) and ancestor(repo, W1_REMOVED, run["head_sha"]):
+                    # Only a driver from before the removal wrote the field; a later one is corrupt.
+                    raise ValueError("Retired AgentX field from a driver without rule W1")
                 if branch not in updates or updates[branch]["run_id"] == str(run["id"]):
                     updates[branch] = {"status": "failed", "run_id": str(run["id"])}
                 print(
-                    f"Rejecting AgentX artifact {artifact['id']} from run {run['id']}: {incomplete_evidence}",
+                    f"Rejecting AgentX artifact {artifact['id']} ({branch}) from run {run['id']}: {rejected}",
                     file=sys.stderr,
                 )
                 continue

@@ -898,6 +898,14 @@ pairs. Curve scores are reconciled against their published numerical series.
 Historical AgentX payloads retain their original driver digest closure. Numerical
 accuracy remains advisory.
 
+Drivers between rule W1 (#1124) and its removal (#1169, `706ccf349`) wrote the
+retired `accuracy_metrics.warmup`, which the allowlist rejects. The publisher
+skips such an artifact with a logged reason, instead of failing the deployment,
+only when the rest of the bundle validates and its exact producer predates the
+removal. It never publishes the artifact. The branch keeps its newest other
+snapshot; when the skipped artifact came from the branch's latest run, the page
+says the update failed and shows the previous results.
+
 AgentX contract tests share the E2E forward-pass-engine, replay, infra, and
 maintainer ownership in `.github/codeowners/areas.yaml`.
 
