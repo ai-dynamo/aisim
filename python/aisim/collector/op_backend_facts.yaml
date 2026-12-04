@@ -4676,6 +4676,12 @@ ops:
     family: moe
     axes: [op_name, moe_dtype]
     facts:
+      - {framework: "sglang", version: "0.0.0.dev1+g41208373c.d20261104", system: "b200_sxm", op_name: "moe", moe_dtype: "w4a8_mxfp4_mxfp8", backends: ["flashinfer_trtllm_gen"], kernel_sources: ["sglang_mxfp4_flashinfer_trtllm_moe_kimi_k31_situ_cuda_graph"]}
+      - {framework: "sglang", version: "0.0.0.dev1+g41208373c.d20261104", system: "b300_sxm", op_name: "moe", moe_dtype: "w4a8_mxfp4_mxfp8", backends: ["flashinfer_trtllm_gen"], kernel_sources: ["sglang_mxfp4_flashinfer_trtllm_moe_kimi_k31_situ_cuda_graph"]}
+      - {framework: "sglang", version: "0.0.0.dev1+g41208373c.d20261104", system: "h100_sxm", op_name: "moe", moe_dtype: "w4a16_mxfp4", backends: ["triton_fused_moe"], kernel_sources: ["sglang_fused_moe_triton_kimi_k31_situ_cuda_graph"]}
+      - {framework: "sglang", version: "0.0.0.dev1+g41208373c.d20261104", system: "h200_sxm", op_name: "moe", moe_dtype: "w4a16_mxfp4", backends: ["triton_fused_moe"], kernel_sources: ["sglang_fused_moe_triton_kimi_k31_situ_cuda_graph"]}
+      - {framework: "sglang", version: "0.0.0.dev1+ge79de62d2.d20261104", system: "gb200", op_name: "moe", moe_dtype: "w4a8_mxfp4_mxfp8", backends: ["flashinfer_trtllm_gen"], kernel_sources: ["sglang_mxfp4_flashinfer_trtllm_moe_kimi_k31_situ_cuda_graph"]}
+      - {framework: "sglang", version: "0.0.0.dev1+ge79de62d2.d20261104", system: "gb300", op_name: "moe", moe_dtype: "w4a8_mxfp4_mxfp8", backends: ["flashinfer_trtllm_gen"], kernel_sources: ["sglang_mxfp4_flashinfer_trtllm_moe_kimi_k31_situ_cuda_graph"]}
       - {framework: "sglang", version: "0.5.10", system: "a100_sxm", op_name: "moe", moe_dtype: "bfloat16", backends: ["triton_fused_moe"], kernel_sources: ["sglang_fused_moe_triton"]}
       - {framework: "sglang", version: "0.5.10", system: "a100_sxm", op_name: "moe", moe_dtype: "int4_wo", backends: ["marlin"], kernel_sources: ["sglang_marlin_moe"]}
       - {framework: "sglang", version: "0.5.10", system: "h100_sxm", op_name: "moe", moe_dtype: "bfloat16", backends: ["triton_fused_moe"], kernel_sources: ["sglang_fused_moe_triton"]}

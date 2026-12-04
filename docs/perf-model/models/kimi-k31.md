@@ -150,9 +150,10 @@ whole-forward measurements.
 
 [Measured scope, four held-out decode points, and data setup](../../../benchmarks/evidence/collector/kimi-k31-fused-ar-gb300-tp8/README.md)
 
-The matching MoE profile uses the exact `0.5.21` SGLang standalone
-`sglang_mxfp4_flashinfer_trtllm_moe` row for the capture batch. The native
-Kimi image uses SiTU activation and defers expert finalization to the
+The matching MoE profile selects the exact standalone SiTU CUDA Graph row
+for the capture batch from the GB300 native SGLang build. Its source is
+`sglang_mxfp4_flashinfer_trtllm_moe_kimi_k31_situ_cuda_graph`. The full
+Kimi forward defers expert finalization to the
 all-reduce kernel. The profile measures the time that routing and both expert
 GEMMs occupy in this deployment relative to the standalone row, the fused
 front projection's exposed time, and the shared branch's exposed time.

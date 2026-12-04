@@ -9,7 +9,7 @@
   "moe_ep_size": 1,
   "moe_kernel_source": "sglang_mxfp4_flashinfer_trtllm_moe_kimi_k31_situ_cuda_graph",
   "moe_layers": 92,
-  "moe_perf_parquet_sha256": "7c5080f9ca91fed83c5bcc5afc91eda9fbfaee2d56031ae3f328ff9a0bba1201",
+  "moe_perf_parquet_sha256": "d78bcac6fd080ee65f143690093e7a747277d8ce9af731b9eca803c14806dde4",
   "moe_table_version": "0.0.0.dev1+ge79de62d2.d20261104",
   "moe_tp_size": 8,
   "n_traces": 144,
