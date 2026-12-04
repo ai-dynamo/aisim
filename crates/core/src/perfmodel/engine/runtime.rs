@@ -5920,7 +5920,16 @@ pub(crate) mod tests {
             ))
         };
         let primary = &spec.generation_ops[0];
+        let component = Op::Elementwise(ElementwiseOp::new("norm", 8192.0));
+        let mixed = Op::Overlap(OverlapOp::new(
+            "mixed",
+            vec![component.clone()],
+            vec![primary.clone()],
+        ));
         for invalid in [
+            broken(primary.clone(), vec![primary.clone()]),
+            broken(primary.clone(), vec![primary.clone(), component]),
+            broken(primary.clone(), vec![mixed]),
             broken(primary.clone(), vec![]),
             broken(primary.clone(), vec![empty.clone()]),
             broken(broken(primary.clone(), vec![]), vec![empty]),
@@ -5930,6 +5939,17 @@ pub(crate) mod tests {
             assert!(matches!(restore(&malformed),
                 Err(AicError::InvalidEngineConfig(s)) if s.contains("requires component operations")));
         }
+        let mut nested = wrapped.clone();
+        nested.generation_ops = vec![broken(primary.clone(), wrapped.generation_ops.clone())];
+        assert_eq!(
+            restore(&nested)
+                .unwrap()
+                .predict_decode_latency_total(2, 2048)
+                .unwrap(),
+            wrapped_engine
+                .predict_decode_latency_total(2, 2048)
+                .unwrap()
+        );
         for (past, expected) in [(6144, 1.25), (6145, component_ms)] {
             let ctx = RuntimeContext {
                 s: past + 1,

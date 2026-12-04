@@ -109,23 +109,30 @@ pub(crate) fn needs_component_fallback(op: &Op) -> bool {
     shape_coverage(op) == ShapeCoverage::KimiCurve
 }
 
-// An empty overlap or a nested conditional with an empty alternate also
-// yields the zero accumulator when it is the only retained component.
-fn has_component(op: &Op) -> bool {
-    match op {
-        Op::Overlap(group) => group
-            .group_a
-            .iter()
-            .chain(&group.group_b)
-            .any(has_component),
-        Op::TokenScale(scale) => has_component(&scale.op),
-        Op::Fallback(group) => {
-            has_component(&group.primary)
-                && (shape_coverage(&group.primary) == ShapeCoverage::Total
-                    || group.fallback.iter().any(has_component))
-        }
-        _ => true,
-    }
+// On a miss, an empty group contributes zero. A sparse child propagates its
+// coverage error even when another child in the sum or overlap has a price.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum MissPath {
+    Empty,
+    Components,
+    Uncovered,
+}
+
+fn miss_path<'a>(ops: impl Iterator<Item = &'a Op>) -> MissPath {
+    use MissPath::*;
+    ops.map(|op| match op {
+        Op::KimiK31FusedAllReduce(_) | Op::KimiK31FusedMoe(_) => Uncovered,
+        Op::Overlap(group) => miss_path(group.group_a.iter().chain(&group.group_b)),
+        Op::TokenScale(scale) => miss_path(std::iter::once(scale.op.as_ref())),
+        Op::Fallback(group) => match miss_path(std::iter::once(group.primary.as_ref())) {
+            Empty => Empty,
+            Components if shape_coverage(&group.primary) == ShapeCoverage::Total => Components,
+            _ => miss_path(group.fallback.iter()),
+        },
+        _ => Components,
+    })
+    .max()
+    .unwrap_or(Empty)
 }
 
 pub(crate) fn validate_spec(spec: &EngineSpec, db: &PerfDatabase) -> Result<(), AicError> {
@@ -163,8 +170,8 @@ pub(crate) fn validate_spec(spec: &EngineSpec, db: &PerfDatabase) -> Result<(), 
                 }
                 _ => {
                     if let Op::Fallback(group) = op
-                        && !group.fallback.iter().any(has_component)
                         && needs_component_fallback(&group.primary)
+                        && miss_path(group.fallback.iter()) != MissPath::Components
                     {
                         return Err(AicError::InvalidEngineConfig(format!(
                             "Kimi graph fallback {} requires component operations for unmeasured shapes",
