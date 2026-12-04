@@ -47,9 +47,15 @@ pub struct MoeTable {
     /// aware; see [`PerfSource`]). Single-primary, no-filter by default
     /// (`MoeTable::new`).
     moe_sources: Vec<PerfSource>,
-    primary_source: Option<(String, PerfSource)>,
-    primary_rows: OnceLock<Result<LoadedMoeGrids, AicError>>,
+    exact_sources: BTreeMap<String, VersionedMoeSource>,
     moe: OnceLock<Result<LoadedMoeGrids, AicError>>,
+}
+
+/// A same-system, same-backend table admitted by the resolver. Loading on demand
+/// keeps exact model calibration reads isolated from the priority-merged grid.
+struct VersionedMoeSource {
+    source: PerfSource,
+    rows: OnceLock<Result<LoadedMoeGrids, AicError>>,
 }
 
 /// Which kernel grid a MoE accessor addresses: the default table or the
@@ -161,24 +167,44 @@ impl MoeTable {
     /// primary `data_root/moe_perf.parquet` when the resolver names no override. No I/O.
     pub fn with_sources(data_root: PathBuf, resolver: &SourceResolver) -> Result<Self, AicError> {
         let sources = resolver.prioritized_sources_for("moe_perf.parquet", &data_root)?;
-        let primary_source = sources
-            .iter()
-            .find(|s| s.channel == "primary")
-            .map(|s| (s.version.clone(), s.source.clone()));
+        let mut exact_sources = BTreeMap::new();
+        if let Some(backend_dir) = data_root.parent() {
+            for resolved in &sources {
+                let path = resolved.source.path();
+                let version_file = backend_dir.join(&resolved.version).join("moe_perf.parquet");
+                let in_moe_family = backend_dir
+                    .parent()
+                    .zip(backend_dir.file_name())
+                    .is_some_and(|(system, backend)| {
+                        path == system
+                            .join("moe")
+                            .join(backend)
+                            .join(&resolved.version)
+                            .join("moe_perf.parquet")
+                    });
+                if path == version_file || in_moe_family {
+                    exact_sources
+                        .entry(resolved.version.clone())
+                        .or_insert_with(|| VersionedMoeSource {
+                            source: resolved.source.clone(),
+                            rows: OnceLock::new(),
+                        });
+                }
+            }
+        }
         let moe_sources = sources.into_iter().map(|s| s.source).collect();
         Ok(Self {
             data_root,
             moe_sources,
-            primary_source,
-            primary_rows: OnceLock::new(),
+            exact_sources,
             moe: OnceLock::new(),
         })
     }
 
     /// One concrete standalone reference point used by a model-specific graph calibration.
-    /// Require a primary artifact and exact row identity, including its reported version.
+    /// Require the admitted artifact for the exact version and the same version in its row.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn exact_primary_latency(
+    pub(crate) fn exact_versioned_latency(
         &self,
         version: &str,
         source: &str,
@@ -197,14 +223,10 @@ impl MoeTable {
                 "the calibrated MoE graph requires its exact {version} {source} {distribution} row at {tokens} tokens"
             ))
         };
-        let (v, primary) = self
-            .primary_source
-            .as_ref()
-            .filter(|(v, _)| v == version)
-            .ok_or_else(missing)?;
-        let grids = self
-            .primary_rows
-            .get_or_init(|| load_moe_parquet(std::slice::from_ref(primary), Some(v)))
+        let lane = self.exact_sources.get(version).ok_or_else(missing)?;
+        let grids = lane
+            .rows
+            .get_or_init(|| load_moe_parquet(std::slice::from_ref(&lane.source), Some(version)))
             .as_ref()
             .map_err(|e| AicError::InvalidPerfData(format!("{}: {e}", missing())))?;
         let shape = MoeShapeKey {
@@ -647,9 +669,10 @@ impl MoeTable {
 /// - Hopper flashinfer-cutlass SM90 mixed-GEMM rows likewise.
 pub(crate) fn moe_kernel_quant_rewrite(raw_quant: String, kernel_source: &str) -> String {
     match (raw_quant.as_str(), kernel_source) {
-        ("w4a8_mxfp4_mxfp8", "sglang_mxfp4_flashinfer_trtllm_moe") => {
-            "w4a8_mxfp4_mxfp8_trtllm".to_string()
-        }
+        (
+            "w4a8_mxfp4_mxfp8",
+            "sglang_mxfp4_flashinfer_trtllm_moe" | crate::operators::kimi_fused_moe::KERNEL,
+        ) => "w4a8_mxfp4_mxfp8_trtllm".to_string(),
         ("w4a16_mxfp4", "sglang_flashinfer_cutlass_moe") => "w4a16_mxfp4_cutlass".to_string(),
         ("w4a16_mxfp4", "sglang_mxfp4_humming_moe") => "w4a16_mxfp4_humming".to_string(),
         _ => raw_quant,
@@ -1063,13 +1086,16 @@ mod tests {
     }
 
     #[test]
-    fn primary_point_requires_row_version_source_batch_and_distribution() {
+    fn exact_point_requires_row_version_source_batch_and_distribution() {
         use crate::perf_database::energy_test_fixtures::{Col, write_parquet};
         let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("0.5.21");
-        std::fs::create_dir(&dir).unwrap();
+        let request = tmp.path().join("data/gb300/sglang/0.5.23");
+        let source = tmp
+            .path()
+            .join("data/gb300/moe/sglang/0.5.21/moe_perf.parquet");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
         write_parquet(
-            &dir.join("moe_perf.parquet"),
+            &source,
             &[
                 Col::Str("version", vec!["0.5.14", "0.5.21", "0.5.21"]),
                 Col::Str("kernel_source", vec!["selected", "other", "selected"]),
@@ -1085,9 +1111,18 @@ mod tests {
                 Col::F64("latency", vec![9.0, 8.0, 1.0]),
             ],
         );
-        let table = MoeTable::new(dir);
+        // A different GPU's vendor table can appear in an injected source list.
+        // Keep it out of the calibrated reference even when it has higher priority.
+        let foreign = tmp
+            .path()
+            .join("data/b300_sxm/moe/sglang/0.5.21/moe_perf.parquet");
+        let resolver = SourceResolver::fixed(PerfDbSources::from([(
+            "moe_perf.parquet".into(),
+            vec![PerfSource(foreign, None), PerfSource(source, None)],
+        )]));
+        let table = MoeTable::with_sources(request, &resolver).unwrap();
         let lookup = |version, source, distribution, b| {
-            table.exact_primary_latency(
+            table.exact_versioned_latency(
                 version,
                 source,
                 "bfloat16",

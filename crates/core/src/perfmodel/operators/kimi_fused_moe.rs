@@ -13,8 +13,8 @@ use crate::operators::{PerformanceResult, RuntimeContext, Source};
 use crate::perf_database::PerfDatabase;
 use serde::{Deserialize, Serialize};
 
-pub(crate) const KERNEL: &str = "sglang_mxfp4_flashinfer_trtllm_moe";
-const VERSION: &str = "0.5.21";
+pub(crate) const KERNEL: &str = "sglang_mxfp4_flashinfer_trtllm_moe_kimi_k31_situ_cuda_graph";
+const VERSION: &str = "0.0.0.dev1+ge79de62d2.d20261104";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,8 +64,7 @@ impl KimiK31FusedMoeOp {
     pub(crate) fn validate_database(&self, db: &PerfDatabase) -> Result<(), AicError> {
         validate_graph_database(self.scale_factor, db)?;
         let e = &self.expert;
-        if db.version != VERSION
-            || e.quant_mode != MoeQuantMode::W4a8Mxfp4Mxfp8Trtllm
+        if e.quant_mode != MoeQuantMode::W4a8Mxfp4Mxfp8Trtllm
             || e.moe_kernel_source.as_deref() != Some(KERNEL)
             || e.workload_distribution != "power_law_1.01"
             || (
@@ -82,7 +81,7 @@ impl KimiK31FusedMoeOp {
             || !e.is_gated
         {
             return Err(AicError::InvalidEngineConfig(
-                "Kimi MoE calibration requires its 92-layer 0.5.21 MXFP4 expert reference".into(),
+                "Kimi MoE calibration requires its 92-layer native SiTU CUDA Graph expert reference".into(),
             ));
         }
         Ok(())
@@ -105,7 +104,7 @@ impl KimiK31FusedMoeOp {
             })?;
         let e = &self.expert;
         let reference = e.scale_factor
-            * db.moe.exact_primary_latency(
+            * db.moe.exact_versioned_latency(
                 VERSION,
                 KERNEL,
                 e.quant_mode.name(),

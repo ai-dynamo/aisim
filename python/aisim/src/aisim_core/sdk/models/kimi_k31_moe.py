@@ -11,7 +11,7 @@ from pathlib import Path
 from aisim_core.sdk.errors import InvalidEngineConfigurationError
 
 PROFILE_NAME = "kimi_k31_fused_moe_graph.json"
-KERNEL = "sglang_mxfp4_flashinfer_trtllm_moe"
+KERNEL = "sglang_mxfp4_flashinfer_trtllm_moe_kimi_k31_situ_cuda_graph"
 OP_NAME = "generation_kimi_fused_moe"
 SCOPE = {
     "generation_router_gemm": "Gemm",
@@ -33,7 +33,7 @@ def apply_kimi_fused_moe(ops: list, allreduce_profile: Path, allreduce_digest: s
         card.get("schema_version") != 1
         or card.get("kind") != "kimi_k31_moe_fused_compute"
         or card.get("allreduce_profile_sha256") != allreduce_digest
-        or card.get("moe_table_version") != "0.5.21"
+        or card.get("moe_table_version") != deployment["native_version"]
         or card.get("moe_kernel_source") != KERNEL
         or any(
             card.get(key) != deployment[key]

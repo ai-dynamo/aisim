@@ -34,7 +34,7 @@ def test_moe_curve_uses_the_native_lane_and_requires_its_fused_finalize(tmp_path
                 **identity,
                 "model_config_sha256": identity["config_sha256"],
                 "allreduce_profile_sha256": digest,
-                "moe_table_version": "0.5.21",
+                "moe_table_version": identity["native_version"],
                 "moe_kernel_source": moe.KERNEL,
                 "moe_layers": 92,
                 "rows": [cell],
@@ -60,6 +60,10 @@ def test_packaged_moe_calibration_matches_the_allreduce_and_replay_scope():
     assert card["allreduce_profile_sha256"] == hashlib.sha256(ar_bytes).hexdigest()
     ar_cells = {(row["batch"], row["past"]) for row in json.loads(ar_bytes)["rows"]}
     assert {(row["batch"], row["past"]) for row in card["rows"]} == ar_cells
+    assert card["moe_table_version"] == card["native_version"]
+    assert card["table_key"]["default_eligible"] is False
+    assert card["table_key"]["kernel_source"] == moe.KERNEL
     for row in card["rows"]:
+        assert row["routed_scale"] == pytest.approx(row["routed_active_ms"] / row["standalone_lane_ms"])
         predicted = row["exposed_front_ms"] + row["routed_scale"] * row["standalone_lane_ms"] + row["shared_exposed_ms"]
         assert predicted == pytest.approx(row["group_union_ms"])
