@@ -16,7 +16,7 @@ reproduction of the prediction.
 |---|---|---|
 | Exclusions `prediction_unsupported:<family or op>` | AISim does not support that op or family | not a fidelity gap: model support, in [`aisim-onboard-model-code`](../../../aisim-onboard-model-code/SKILL.md) |
 | Exclusions `prediction_error:<message>` | the predictor failed | reproduce on CPU at the record's build and debug from the message |
-| A record fails its schema, content-address or artifact check | a broken record | rewrite it with the record writer ([eval records](../../../aisim-onboard-validate/references/evaluate.md)); never edit it by hand |
+| A record fails its schema, content-address or artifact check: the record check of an eval record, or `aisim data validate` on a truth manifest ([rung 0](../ladder.md#rung-0-truth-audit)), such as a `configuration identity hash mismatch` | a broken or edited record: its identity fields are not evidence | an eval record: rewrite it with the record writer ([eval records](../../../aisim-onboard-validate/references/evaluate.md)); a truth record: ask its producer for the original, or re-collect it; never edit either by hand |
 | Record status `partial` or `failed` | an incomplete evaluation | read `status_reason`; its numbers are not the cell's accuracy |
 | An E2E record does not state its host cost, or priced none | TTFT read without host cost | price host cost before reading TTFT ([host](host.md)) |
 | A low scored fraction, or queries without performance data | coverage | which queries missed ([op](op.md), [fpm](fpm.md)); filling data is GPU work |
@@ -40,11 +40,20 @@ reproduction of the prediction.
   can degrade a `SILICON` request to `HYBRID` over a missing linear-attention table
   ([selection and fallback](../../../../../docs/perf-model/configuration.md#selection-and-fallback)).
   Confirm that the estimator you analyze is the one that served.
+- `prediction.json` names an FPM profile's revision (`data_version`) but not the op-latency or
+  host-cost dataset revision. Read those at the commit that predicted:
+  `python/aisim/src/aisim_core/data/op_latency_pin.json` and `host_cost_pin.json`, unless the run
+  set `AISIM_OP_LATENCY_DATASET` or `AISIM_HOST_COST_DATASET`. `AISIM_OP_LATENCY_LOCAL`,
+  `AISIM_HOST_COST_LOCAL` or a systems root (`systems_paths`, `AICONFIGURATOR_SYSTEMS_PATH`) read a
+  local directory instead, which has no revision. `aisim data status` lists the cached
+  revisions. A case-by-case reproduction at those revisions makes them reproduced at your pins
+  ([claims](../../SKILL.md#claims)); otherwise label them inferred.
 - `kv_cache_precision.<role>` gives the KV dtype the prediction used and its source; compare it
   with the dtype the server allocated.
-- Note the data mode of every prediction (measured or interpolated rows, a donor, a fallback) as
+- Note the data mode of every prediction in the classes that
   [the predictor](../../../aisim-onboard-validate/references/scoring.md#the-predictor) requires. A
-  miss that sits only on donor or fallback predictions points at data, not at the model.
+  miss that sits only on donor, extrapolated or fallback predictions points at data, not at the
+  model.
 
 ## Analysis checks
 
@@ -77,7 +86,9 @@ reproduction of the prediction.
 3. **Assumed values.** A value assumed for a setting the run did not record restores coverage, not
    accuracy: label it estimated and list it.
 4. **Versions.** When the truth ran another framework version than the data, label the comparison
-   cross-version. Older runtime data does not validate a newer runtime.
+   cross-version. Older runtime data does not validate a newer runtime. The backend version that
+   replay uses (`engine.backend_version`) follows
+   [configure replay](../../../aisim-onboard-validate/references/scoring.md#configure-replay-from-the-servers-resolved-settings).
 5. **Populations.** Held-out records only; a record marked diagnostic is in-sample. A verified
    status of one population does not carry over to another set of measurements that shares its
    keys.
@@ -97,7 +108,8 @@ Check in this order, and stop at the first difference:
 ## Clears when
 
 Every eval record you read passes the record check
-([eval records](../../../aisim-onboard-validate/references/evaluate.md)), and no pattern in the
+([eval records](../../../aisim-onboard-validate/references/evaluate.md)), every truth manifest
+passes `aisim data validate` ([rung 0](../ladder.md#rung-0-truth-audit)), and no pattern in the
 table above applies to the current records. That means no unsupported or failed prediction, no
 `partial` or `failed` status, no identity mismatch or stale record, and no record that the
 comparison needs is missing. Every E2E record whose TTFT you read states its host cost and priced

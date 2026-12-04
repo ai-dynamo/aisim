@@ -93,5 +93,6 @@ a new op touches:
 | Native operators | The `#[cfg(test)]` module beside the operator; `cargo test --workspace` needs a composed systems root ([development guide](../../../../DEVELOPMENT.md)) |
 | Documentation | `python scripts/ci/check_documentation_links.py` |
 
-Rebuild the native extension after a Rust change (`uv sync --project python/aisim --extra dev`)
-before you run the Python tests.
+Rebuild the native extension after a Rust change (`uv sync --project python/aisim --extra dev`, with
+every other extra the environment uses, as
+[what you need](../../aisim-onboard/SKILL.md#what-you-need) says) before you run the Python tests.

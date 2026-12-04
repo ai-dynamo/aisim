@@ -80,8 +80,9 @@ Per request at **one lane**, where nothing queues in front of the engine:
 - Write the public entry with `aisim_core.data.host_cost.write_unqueued_entry(root,
   framework=..., version=<served version>, system=..., endpoint=..., model=<Hugging Face repo>,
   runs=[{run, requests, base_ms, total_per_input_token_us, r2}], tokenizer_manifest=<the paired
-  host-cost-profile manifest, same framework and system>, method=<how the runs were measured; no
-  hosts or jobs>)`. Per run, take `base_ms` and `total_per_input_token_us` from the script's
+  host-cost-profile manifest, same framework and system>, method={"measure": <how the runs were
+  measured and which runs; no hosts or jobs>, "in_sample": <true when the runs include E2E points
+  you will score>})`. Per run, take `base_ms` and `total_per_input_token_us` from the script's
   `outside_engine_fit` (`base_ms`, `us_per_token`), `r2` from the same fit and `requests` from
   `matched`; never from its `extra_cpu_overhead` block, which already subtracts the tokenizer
   slope. Validate the tree with `aisim_core.data.mirror.validate_tree(..., profile="public")`.

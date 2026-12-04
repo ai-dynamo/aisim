@@ -49,11 +49,9 @@ queueing gap in E2E, not as a step error.
 
 - Keep graph timing apart from graph memory reservation (GAP-004). `cuda_graph_reserved_bytes`
   comes from a source you trust; AISim does not estimate it.
-- **Capacity against scheduler.** Replay once with the runtime's logged KV capacity, as blocks per
-  attention-DP rank at the runtime's block size (`capacity: {type: fixed, blocks: <n>}`;
-  [GPU cache](../../../../../docs/replay/engine/kv-cache.md#gpu-cache-g1)). Agreement clears the
-  scheduler but does not validate the estimator: the fix belongs in the estimator, never in a
-  logged override.
+- **Capacity against scheduler.** Replay once with the runtime's logged KV capacity, set as
+  [rung 3](../ladder.md#rung-3-serving-breakdown) step 7 says. Agreement clears the scheduler but
+  does not validate the estimator: the fix belongs in the estimator, never in a logged override.
 - Static memory pools, workspace dimensions and resident weights each have their own cause
   (GAP-017, GAP-008, GAP-018). Coupled accounting items are fixed together, in one
   [experiment](../../../aisim-gaps-with-gpu/references/experiments.md). When only one of them can

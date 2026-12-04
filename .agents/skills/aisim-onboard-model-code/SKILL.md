@@ -109,6 +109,13 @@ Run these for every requested configuration before you write code. Read
    Add the configuration's other fields (`pp`, `attention_dp`, `moe_tp_size`, `moe_ep_size`,
    `cp_size`, `dcp`, the quantization modes, `speculation`) under the names of the
    [forward-pass API](../../../docs/perf-model/configuration.md#choosing-a-forward-pass-api).
+
+   For an MoE model, set `moe_tp_size` and `moe_ep_size` together, with their product equal to
+   `tp` × `attention_dp` × `cp_size`: for example `"moe_tp_size": 8, "moe_ep_size": 1` for TP8
+   without EP. With neither set, the build takes both as 1, so a wider deployment fails with
+   `Parallelism width mismatch`; with only one set, the check fails with
+   `moe_tp_size and moe_ep_size must be configured together`.
+
    The command exits 1 when an entry does not build. A parser, family or graph error here is
    this step's work. A version or system error is not, even when the message calls it an
    unsupported model:
@@ -142,6 +149,12 @@ Run these for every requested configuration before you write code. Read
    for row in model.static_phase_diagnostics(batch_size=<b>, context_length=<s>, prefill=False):
        print(row["name"], row["source"], row["latency_ms"])
    ```
+
+   Pass the same parallelism fields as in check 1. `prefix` (default 0) is the cached part of
+   `context_length`: a prefill prices `context_length - prefix` new tokens per request
+   ([static phase diagnostics](../../../docs/perf-model/api/python.md#static-phase-diagnostics)).
+   It must not exceed `context_length` (equal returns no rows), and decode takes none; otherwise
+   the call fails with `invalid static phase prefix`.
 
 5. **A whole deployment.** Run `aisim predict --stack engine -c <config> --detail memory,source`
    on a config built from the [quickstart](../../../docs/getting-started/quickstart.md) with the
@@ -264,7 +277,13 @@ or count twice.
    Read the effective settings from the run itself, not from the request
    ([benchmark guidelines](../../../docs/perf-model/collector/README.md#benchmark-guidelines)).
 2. Read the KV capacity the server reports at startup, per attention-DP rank: tokens or blocks,
-   and every pool of a hybrid model.
+   and every pool of a hybrid model. A published end-to-end result records the cache settings its
+   server observed, such as the block count, block size and memory fraction, in its manifest
+   `settings`
+   ([e2e schema](../../../docs/reference/e2e-schema.md#manifest-body-aisim-e2e-manifestv1)).
+   They give this capacity, not the component split of item 4: compare the capacity, say which
+   pools the block count covers (for a hybrid model, whether it includes the recurrent state),
+   and report the component comparison as analytic only.
 3. Compute AISim's estimate with the same settings: `estimate_kv_cache` from `aisim_core.sdk`
    ([KV-cache capacity reservation](../../../docs/perf-model/memory.md#kv-cache-capacity-reservation)),
    or `aisim predict --detail memory`.

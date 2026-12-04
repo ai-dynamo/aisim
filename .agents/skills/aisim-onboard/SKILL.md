@@ -41,12 +41,16 @@ commits and pull requests each need their own; maintainers merge.
 | Optional | The serving configuration you run, existing measurements (E2E results, step captures), accuracy thresholds |
 
 Derive everything else from source metadata before asking: the model's config and card, the
-framework release's serving recipe, and this checkout
+framework's published serving recipes, and this checkout
 ([resolve the target](references/plan.md#resolve-the-target)). Ask only for what none of them give.
 
 The steps need an AISim source checkout: the skills, their scripts and the collectors live there.
 Run the scripts from its root with an interpreter that imports this checkout's `aisim_core` (for
-example `python/aisim/.venv/bin/python`).
+example `python/aisim/.venv/bin/python`). Steps that run tests also need the dev extra in that
+environment: `uv sync --project python/aisim --extra dev`
+([development guide](../../../DEVELOPMENT.md#2-install-development-dependencies)). A sync
+removes every extra it does not name: on a cell that trains a GBDT, add `--extra learned`
+([training environment](../../../docs/perf-model/fpm-self-service/e2e-gbdt.md#before-you-start)).
 
 ## Step 0: plan
 
@@ -68,15 +72,37 @@ Planning uses no GPU. The full procedure is in [plan](references/plan.md).
 | --- | --- | --- |
 | Measures | Kernel time per op; AISim composes the forward pass | Whole forward passes of one deployment |
 | Model code | AISim must build the model (step 1) | Not needed for direct interpolation |
-| Compute | None when published op data covers the model; otherwise one GPU for most op families | None when a published profile matches the deployment exactly; otherwise the deployment's GPUs, through a Kubernetes or Slurm executor |
+| Compute | None when published op data covers the model; otherwise one GPU for most op families | None when a published profile matches the deployment exactly, or when published native step captures of it exist (GBDT training runs on the CPU); otherwise the deployment's GPUs, through a Kubernetes or Slurm executor |
 | Covers | The parallelism and shapes the op tables cover | Only the measured configuration and its query shapes |
 | Frameworks | Those with a collector registry (`python/aisim/collector/<framework>/registry.py`) | What `aisim onboard init --help` lists for self-benchmarking; the guide's other [profiling route](../../../docs/perf-model/fpm-self-service/README.md#choose-a-profiling-route) covers more |
 
-Pick the FPM route when a published profile matches the deployment exactly, or when
-`aisim onboard` supports the framework and worker role and the user can run the deployment's GPUs.
-Pick the op route in every other case. Record why, per cell. Read `aisim onboard init --help` and
-`aisim onboard collect-fpm --help` in this checkout; never assume a framework, worker role or
-executor they do not list.
+Pick the FPM route in these three cases and the op route in every other case; record why, per cell.
+
+- A published profile matches the deployment exactly.
+- Published native step captures of the exact deployment exist, and the user agrees to train a
+  GBDT from them on the CPU. `aisim data fetch --dry-run --category fpm --hardware <system>
+  --model <hf-id>` lists their files under `native-step/`. Review their identity and provenance,
+  then start at step 2 of the
+  [collection and GBDT chapter](../../../docs/perf-model/fpm-self-service/e2e-gbdt.md#2-check-and-prepare-the-data).
+- `aisim onboard` supports the framework and worker role, and the user can run the deployment's
+  GPUs. Read `aisim onboard init --help` and `aisim onboard collect-fpm --help` in this checkout;
+  never assume a framework, worker role or executor they do not list.
+
+Before you pick `aisim onboard` for a cell, check the guide's
+[environment](../../../docs/perf-model/fpm-self-service/implementation.md#prepare-the-environment)
+and
+[executor](../../../docs/perf-model/fpm-self-service/implementation.md#choose-the-collection-executor)
+prerequisites against the user's environment, and record each item:
+
+- a runtime image pinned for the host's CPU architecture, at a framework release the collector
+  has audited: for vLLM, a Dynamo image with `dynamo.vllm.instrumented_scheduler`, at a release
+  that
+  [finalize runtime memory](../../../docs/perf-model/fpm-self-service/implementation.md#finalize-runtime-memory)
+  accepts (the lists are in `python/aisim/collector/fpm_forward/runtime/fpm_memory_observer.py`);
+- the checkpoint at its pinned revision, on storage the allocation mounts;
+- an install of this checkout that runs on the allocation host.
+
+A missing item blocks the cell's FPM route: record what is missing and what would unblock it.
 
 For the FPM route, follow
 [`AGENTS.md`, "FPM model onboarding"](../../../AGENTS.md#fpm-model-onboarding) and all six stages
@@ -101,7 +127,7 @@ runs the optional steps 4 and 5. Skip a step only for a reason the plan records.
 | 3 | [`aisim-onboard-op-data-collect`](../aisim-onboard-op-data-collect/SKILL.md) | Op tables for the target GPU, framework and version, as a local candidate | One GPU for most op families; several GPUs (often a node) for communication ops | The published op tables at the dataset revision this release pins ([default op data](../../../docs/reference/cli.md#default-operation-data)), plus the resolver's donor channels (declared reuse, earlier versions, kernel-matched cross-backend fill); a query outside that coverage fails or falls back, labelled | The plan finds needed op data missing or stale, and a GPU of the target type is available |
 | 4, optional | [`aisim-onboard-cpu-overhead-collect`](../aisim-onboard-cpu-overhead-collect/SKILL.md) | Host CPU time per request before the engine: `engine.tokenization` and `engine.extra_cpu_overhead` | A node of the target system, for its host CPU; the deployment's GPUs for one-lane serving runs | No default yet. Replay prices only what the config sets in `engine.tokenization` and `engine.extra_cpu_overhead`, plus, for a caller that opts in with the endpoint and host CPU (`aisim predict` cannot), a measurement that [no default from a neighbour](../aisim-onboard-cpu-overhead-collect/SKILL.md#rules-for-every-part) allows ([measured CPU overhead](../../../docs/replay/engine/README.md#measured-cpu-overhead)). Without either, predicted TTFT reads low, most on long prompts | TTFT matters and no published measurement matches the deployment |
 | 5, optional | [`aisim-onboard-validate`](../aisim-onboard-validate/SKILL.md) | Predictions scored against measured E2E results, and step records when captures exist, as eval records | CPU with existing results; the deployment's GPUs for new runs | No accuracy evidence: report the predictions as not validated | Before relying on the predictions; cheapest with existing results |
-| FPM | `aisim onboard` ([above](#choose-the-route)) | An accepted FPM profile per configuration, finalized for simulation | See the route table | A published profile when one matches the deployment exactly (`aisim perf-model fetch --list`); otherwise there is no FPM model | The route table picks it |
+| FPM | `aisim onboard` ([above](#choose-the-route)) | An accepted FPM profile per configuration, finalized for simulation, or a GBDT trained from native step captures | See the route table | A published profile when one matches the deployment exactly (`aisim perf-model fetch --list`); otherwise there is no FPM model | The route table picks it |
 
 Each step skill states its own inputs, procedure and hand-off. Code changes in steps 1 and 2 follow
 the [pull request rules](../aisim-onboard-model-code/SKILL.md#pr-rules-for-aisim-code-changes) of
@@ -146,7 +172,9 @@ step 1.
   until their run is done, the FPM route's collection and validation directories (the guide's
   resume and reassessment read them), and a validation run's server and client logs and launch
   command until its result is settled or its gap analysis ends. Keep measurement outputs (op
-  tables, profiles, client results, truth rows) and records. Run logs and results never go in
+  tables, profiles, client results, truth rows) and records. Never delete a log that the
+  collection route keeps (for example the scheduler logs of failed jobs) or that a job record
+  points to; delete only your own copies and scratch output. Run logs and results never go in
   `docs/`.
 - **Publish nothing without authorization.** Uploads, dataset commits, pull requests and dashboards
   each need the user's go-ahead. Data and records leave as a candidate through

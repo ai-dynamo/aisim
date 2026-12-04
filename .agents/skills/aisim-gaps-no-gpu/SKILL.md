@@ -130,6 +130,12 @@ Keep three kinds of claim apart, in the report and in conversation.
 - **Transfer.** A magnitude measured on one model, runtime, CPU, workload or topology does not carry
   over to another without its own measurement.
 - **Coincidence.** A timestamp or a shape that coincides with the error is a lead, not a cause.
+- **Records are claims.** A value read from a manifest, a catalog entry or other metadata is
+  reported elsewhere until the run's own output (server log, image) agrees with it. A record that
+  passes its integrity check was not edited after it was written; its labels are still claims.
+  Such a value never makes a cause `confirmed` by itself. A point whose label differs from its
+  neighbors' while its numbers sit on their trend fits both "the difference does not matter" and
+  "the label is wrong": settle which one before using the point.
 - The confidence words (`suspected`, `supported`, `confirmed`) and the outcome words are defined in
   the [catalog](references/gap-causes.md#status-words).
 

@@ -45,7 +45,7 @@ flowchart TD
     modelCode["aisim-onboard-model-code<br/>step 1: model support, CPU only"]
     collectorCode["aisim-onboard-op-collector-code<br/>step 2: a collector for a new op or shape"]
     dataCollect["aisim-onboard-op-data-collect<br/>step 3: reuse published op data first,<br/>collect only what is missing"]
-    fpmRoute["aisim onboard CLI<br/>a whole-forward FPM profile"]
+    fpmRoute["a whole-forward FPM profile (aisim onboard CLI),<br/>or a GBDT trained on the CPU<br/>from published native step captures"]
     cpuOverhead["aisim-onboard-cpu-overhead-collect<br/>step 4, optional<br/>if skipped: no host CPU time priced"]
     subgraph staticPath["static workloads, such as InferenceX"]
         validateStatic["aisim-onboard-validate<br/>step 5, optional: score the points<br/>if skipped: not validated"]
@@ -130,7 +130,7 @@ hardware for the best fidelity, and says what AISim uses if you skip it.
 | --- | --- | --- |
 | Op latency | Published op-latency tables at the dataset revision this release pins ([default operation data](../../docs/reference/cli.md#default-operation-data)), plus [donor tables](aisim-onboard-op-data-collect/references/reuse-audit.md#donor-channels-how-aisim-resolves-a-table-today) (declared reuse, earlier versions, kernel-matched fill from another framework). Outside that coverage, a query fails or falls back, labelled. | [`aisim-onboard-op-data-collect`](aisim-onboard-op-data-collect/SKILL.md); a new op first needs [`aisim-onboard-op-collector-code`](aisim-onboard-op-collector-code/SKILL.md) |
 | Host CPU overhead | AISim ships no CPU-overhead default yet. Without collected data, replay prices no host CPU time before the engine, and predicted TTFT reads low by about the per-request host cost, which grows with prompt length ([if you skip it](aisim-onboard-cpu-overhead-collect/SKILL.md#if-you-skip-this-step)). | [`aisim-onboard-cpu-overhead-collect`](aisim-onboard-cpu-overhead-collect/SKILL.md) |
-| FPM profile | A published profile (`aisim perf-model fetch --list`), if one matches the deployment exactly and you fetch it. Otherwise there is no FPM model, and the op route applies. | The FPM route of [`aisim-onboard`](aisim-onboard/SKILL.md#choose-the-route) (`aisim onboard`) |
+| FPM profile | A published profile (`aisim perf-model fetch --list`), if one matches the deployment exactly and you fetch it. A GBDT you train on the CPU from published native step captures of the exact deployment, if they exist. Otherwise there is no FPM model, and the op route applies. | The FPM route of [`aisim-onboard`](aisim-onboard/SKILL.md#choose-the-route) (`aisim onboard`) |
 | E2E truth, for validation only | None needed to predict. Validation reuses public results (InferenceX, AgentX) first; without truth, predictions are reported as not validated. | [`aisim-onboard-validate`](aisim-onboard-validate/SKILL.md) |
 
 ## All skills

@@ -26,9 +26,9 @@ time. It needs the user's authorization and runs under the
 | `scripts/fpm_accuracy/write_step_eval_records.py` | Writes the step record ([eval records](evaluate.md)) |
 
 [SGLang serving-step scoring](../../../../scripts/fpm_accuracy/README.md#sglang-serving-step-scoring)
-gives the commands, options and failure modes. For another framework, look in that README for a
-scorer that reads your capture. Without one, the step layer stays an evidence gap; a new scorer
-is its own tooling change.
+gives the commands, options and failure modes. For another framework, look among the scorers that
+[step MAPE](scoring.md#step-mape) lists for one that reads your capture. Without one, the step
+layer stays an evidence gap.
 
 ## Plan the capture
 
@@ -96,7 +96,9 @@ Read each capture's own provenance, not its metadata.
 
 Matching SHAs are not enough: compare the effective settings too. A flag that does not exist in
 the target release, or a setting that differs, makes the capture a different cell. Recapture it,
-or label it and say why. Keep the comparison with the records.
+or label it and say why. A capture that records no image digest or framework source SHA cannot
+be matched to the target runtime: its score validates only the build it names, so say so on its
+records. Keep the comparison with the records.
 
 Carry the provenance into every record you write from the capture: the image digest, the
 framework source SHA, and the environment variables and CLI flags the server ran with as one

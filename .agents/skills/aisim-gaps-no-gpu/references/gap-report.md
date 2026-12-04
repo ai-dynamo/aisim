@@ -49,8 +49,13 @@ Rules for every report:
 | Records | <record IDs, paths, hashes> | <prediction output, record IDs> |
 
 ## Truth audit (rung 0)
+- Records validated: <`aisim data validate` result per truth record; each finding and the point
+  it removes from shared statistics>
 - Mismatches: <field, truth value, prediction value, effect if known>
+- Series differences: <keys that differ at one point of the deployment only, and their reason>
 - Unknowns: <fact, the record or log that would close it>
+- Host cost in-sample: <points whose own runs produced the host-cost fit, from the entry's
+  `provenance.host_cost.method`; or none>
 - Prediction corrected to the run's settings: <yes or no; before and after>
 
 ## Reproduction

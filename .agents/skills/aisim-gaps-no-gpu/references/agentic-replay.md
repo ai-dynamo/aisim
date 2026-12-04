@@ -46,9 +46,11 @@ pins.
 The [truth audit](ladder.md#rung-0-truth-audit) needs these facts too. The same seed or model name
 alone does not make two runs the same experiment.
 
-- **Client.** The load generator and its version, and replay's `traffic.source.client`: `agentx`
-  follows the AgentX client ([Weka client](../../../../docs/replay/workloads.md#weka-client)).
-  Compare with a live run only when the executors match
+- **Client.** The load generator, its version and its source commit or build, and replay's
+  `traffic.source.client`: `agentx` follows the AgentX client
+  ([Weka client](../../../../docs/replay/workloads.md#weka-client)). A fork can report another
+  version than its upstream, so a version string alone does not identify the executor. Compare
+  with a live run only when the executors match
   ([behavioral reference](../../../../docs/replay/agentic/continuous-profiles.md#behavioral-reference)).
 - **Starting state.** The lane count, the seed, the initial cuts and the corpus cursor. AISim's
   snapshot sampler differs from the reference's: replay must import the reference's cuts and
@@ -60,7 +62,13 @@ alone does not make two runs the same experiment.
   nested timestamp basis replay chose (`weka_nested_timestamp_basis`;
   [trace formats](../../../../docs/replay/workloads.md#trace-format-compatibility)).
 - **Prompt rendering.** The chat-template token counts and the frontend version
-  ([chat template](../../../../docs/replay/workloads.md#weka-chat-template)).
+  ([chat template](../../../../docs/replay/workloads.md#weka-chat-template)). Measure the counts
+  with the chat template and tokenizer of the model revision the server loaded. AISim's Python
+  environment has `jinja2` but not `tokenizers` or `transformers`: install them in a separate
+  environment, never in the checkout's, which must keep reproducing the prediction. Template-only
+  counts can still differ from the client's own rendering: after setting them, compare replay's
+  `input_length` in `requests.jsonl` with the truth's input tokens per request, and report what
+  remains.
 
 How replay takes these settings is in
 [configure replay](../../aisim-onboard-validate/references/scoring.md#configure-replay-from-the-servers-resolved-settings).
@@ -80,9 +88,9 @@ Then qualify both runs before reading a number:
 In a closed loop the two cohorts differ: a faster or slower response changes which turns are
 issued and which finish before the deadline. Keep each side's complete cohort.
 
-- The acceptance statistic and its population come from the user and the
-  [scoring rules](../../aisim-onboard-validate/references/scoring.md#score). The AgentX metrics use
-  uniquely matched requests
+- The acceptance statistic, its population and its truth basis are fixed before any score
+  ([freeze the comparison](../../aisim-onboard-validate/references/scoring.md#freeze-the-comparison)).
+  The AgentX metrics use uniquely matched requests
   ([accuracy and accounting](../../../../pages/e2e-accuracy/README.md#accuracy-and-accounting)).
   Read both complete cohorts beside the matched pairs: the pairs leave out every request that
   only one side issued or finished, so they never replace either cohort in the analysis.

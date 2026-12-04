@@ -30,11 +30,22 @@ them here.
 
 Is the measurement the thing AISim predicts? Read the truth run's own provenance: its launch
 command, server log, client output and image. Metadata fields that describe a run are claims about
-it; when they disagree with the run's own output, the run's output wins. Use the rows of the
+it ([records are claims](../SKILL.md#claims)); when they disagree with the run's own output, the
+run's output wins. Use the rows of the
 [benchmark guidelines](../../../../docs/perf-model/collector/README.md#benchmark-guidelines) as the
 list of facts a measurement must state. A fact the run did not record stays unknown; never fill it
 with a default.
 
+0. **Record integrity.** Before reading a truth record that has a `manifest.json`, validate it
+   offline inside its dataset tree, where its artifact paths resolve:
+   `aisim data validate <entry directory or manifest.json>` checks the schema, the hash of
+   `identity` against `configuration_id`, and each artifact's size, SHA-256 and row count
+   ([validate a dataset](../../../../docs/reference/cli.md#validate-dataset)). Read the record only
+   when the output shows `"ok": true` and `"manifests"` above 0; reading the JSON by hand checks
+   nothing. A `configuration identity hash mismatch` means that the identity (framework version,
+   parallelism, precision, deployment, settings) changed after the record was written. Then read
+   none of its identity fields as fact: report the point as an evidence gap, ask the producer for
+   the original record or the server log, and set no prediction input from it.
 1. **Runtime and model.** The image digest; the framework version and source commit read inside
    the image or from the server log, with any local patch or build suffix. A nightly or custom
    build is not its nearest release. The revisions of the checkpoint, any draft model and the
@@ -68,13 +79,19 @@ with a default.
    (attention and its variants, linear attention, MoE, quantized GEMM, embeddings, speculative
    decoding). Each difference is a caveat on that point; it becomes a cause only when a check ties
    it to the error.
+9. **Series consistency.** When several points share one deployment, diff their prediction
+   configurations and their truth manifests key by key, leaving out paths and the per-point load
+   fields (lanes, cursors, selections). A key that differs at one point only is a lead for that
+   point before any statistic: a missing host-cost block, another `engine.backend_version` or
+   estimator setting, another framework version or commit. An error that looks like its
+   neighbors' does not clear it.
 
 | Finding | Action |
 |---|---|
-| The prediction's inputs differ from the truth run's effective settings | correct the prediction's configuration with the values the run's provenance shows, rerun on CPU, and report both predictions; this is not an AISim fix |
-| The truth ran something other than what it claims (runtime, flags, workload, boundary) | a non-model cause for that point; the settling measurement is a re-collection on the intended runtime (aisim-gaps-with-gpu); the user decides whether to accept the cause |
+| The prediction's inputs differ from the truth run's effective settings, or from the other points of the same deployment without a recorded reason | correct the prediction's configuration with the values the run's provenance shows, or, for an input the run does not record (such as host cost), with the other points' values. `engine.backend_version` follows [its own rule](../../aisim-onboard-validate/references/scoring.md#configure-replay-from-the-servers-resolved-settings). Rerun on CPU and report both predictions. Use the corrected prediction for every later rung and statistic at that point. This is not an AISim fix |
+| The truth ran, or is recorded as running, something other than the deployment under test (runtime, flags, workload, boundary) | a non-model cause for that point. Check the record first (item 0 above, and the run's own logs): a label that fails its record check or contradicts the run's output is unconfirmed. The settling measurement is a re-collection on the intended runtime (aisim-gaps-with-gpu); the user decides whether to accept the cause. Until then, keep the point out of every statistic used for a shared cause, or report each such statistic with and without it |
 | A fact the comparison needs is unknown | an evidence gap in the report; name the record or log that would close it |
-| No mismatch | rung 1, except a TTFT miss that is constant per request: rung 3. Without step records of the failing point, name a step capture there as rung 1's settling measurement (aisim-gaps-with-gpu), then run rung 3 on CPU under its [entry rule](#rung-3-serving-breakdown) |
+| No mismatch | rung 1, except a TTFT miss that is constant per request ([host fit](triage-statistics.md#host-fit)): rung 3. Without step records of the failing point, name a step capture there as rung 1's settling measurement (aisim-gaps-with-gpu), then run rung 3 on CPU under its [entry rule](#rung-3-serving-breakdown) |
 
 <!-- example -->
 From one earlier campaign's third round: 5 E2E points had run a nightly runtime. Re-collecting them
@@ -126,8 +143,9 @@ other batches: read them as a neighbor, not as the point.
 Rung 3 reads the serving layer after rung 1 has shown that the failing point's own steps pass, or
 that their error does not explain the miss
 ([side error](triage-statistics.md#side-error-and-propagation)). This holds for a TPOT miss and for
-a TTFT miss that grows with prompt tokens. A TTFT miss that is constant per request needs no step
-check first. Without step records of the failing point, still run the checks below on CPU, but:
+a TTFT miss that grows with prompt tokens. A TTFT miss that is constant per request
+([host fit](triage-statistics.md#host-fit)) needs no step check first. Without step records of the
+failing point, still run the checks below on CPU, but:
 
 - mark each serving finding (host, prefix, queue, acceptance) as resting on unverified steps:
   TTFT, queue time and TPOT all inherit step time;
@@ -163,11 +181,15 @@ Everything here is replay on CPU and reading. Read the workload's reference alon
 6. **Queue and admission.** Measured queue time against replay's `first_admit_ms` minus
    `tokenized_ms` (or minus `arrival_time_ms` when the record has no `tokenized_ms`), on the same
    boundary.
-7. **KV capacity.** Replay once with the runtime's logged KV capacity, as blocks per attention-DP
-   rank at the runtime's block size
+7. **KV capacity.** Replay once with the runtime's logged KV capacity, as usable blocks per
+   attention-DP rank at the runtime's block size
    (`engine.workers.<role>.kv_cache.capacity: {type: fixed, blocks: <n>}`,
-   [KV cache](../../../../docs/replay/engine/kv-cache.md#gpu-cache-g1)). If the miss closes, the
-   scheduler is cleared and capacity estimation owns it ([memory](components/memory.md)).
+   [KV cache](../../../../docs/replay/engine/kv-cache.md#gpu-cache-g1)). Subtract the blocks the
+   runtime reserves: vLLM's block count includes one null block that no request uses, and
+   replay's pool has none. A hybrid model's recurrent state takes blocks from the same pool: set
+   `state_cache` as well, so that replay charges each request's state against those blocks
+   ([state cache](../../../../docs/replay/engine/kv-cache.md#state-cache)). If the miss closes,
+   the scheduler is cleared and capacity estimation owns it ([memory](components/memory.md)).
 8. **Speculative acceptance.** Compare the measured accepted length per round with what replay
    used, plus the base token ([acceptance](triage-statistics.md#acceptance)). Replay takes the
    acceptance that the benchmark pinned or measured, as configuring replay requires.

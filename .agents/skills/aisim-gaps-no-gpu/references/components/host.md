@@ -33,7 +33,7 @@ Read the [host fit](../triage-statistics.md#host-fit) first.
 | What you see | Likely cause | Next check |
 |---|---|---|
 | Missing TTFT grows with input tokens, at a per-token cost like measured tokenizer costs | tokenization and prefix-cache hashing | whether `engine.tokenization` was priced; whether measured data exists for this deployment key, and at which framework version |
-| A constant part of TTFT is missing | the request path: HTTP, client, frontend (GAP-014) | the client against the server TTFT boundary in the truth; whether `engine.extra_cpu_overhead` was priced |
+| A constant part of TTFT is missing | the request path: HTTP, client, frontend (GAP-014); at points whose priced host cost was fitted on their own requests (in-sample), the engine side instead | the client against the server TTFT boundary in the truth; whether `engine.extra_cpu_overhead` was priced, and from which runs; if in-sample, [rung 1](../ladder.md#rung-1-step-on-its-own-batches) on the prefill side |
 | Client TPOT is tiny while TTFT grows | shared API CPU work buffers ready outputs (GAP-024) | the server-ready against the client-receipt clocks, where the truth recorded both |
 | `host_gap` owns a step's difference (per-family records) | launch, synchronization or scheduler CPU between kernels | the eager against the graph path and rank waiting (GAP-007; [step](step.md)) |
 | The TTFT miss is far larger than host cost could carry ([host-cost bound](../triage-statistics.md#host-fit)) | host is not the main owner | price host cost anyway, then prefill, prefix and queue ([serving](serving.md)) |
@@ -65,6 +65,21 @@ Read the [host fit](../triage-statistics.md#host-fit) first.
   [host CPU overhead](../../../aisim-onboard-validate/references/scoring.md#host-cpu-overhead) of
   `aisim-onboard-validate` says. A different CPU count or affinity is measured, never corrected
   with a blanket multiplier.
+- **Read the entry, not only its values.** `measured_overhead(...).provenance` names each block's
+  entry by `configuration_id`; `catalog/host-cost/index.json` of the host-cost revision maps it to
+  the entry's manifest ([host-cost data](../../../../../docs/reference/host-cost-schema.md)). Read
+  its `identity.effective_settings.cpu_model`, and in the `engine.extra_cpu_overhead` entry,
+  `provenance.host_cost.method`: it says which runs produced the fit (published entries state
+  `measure` and `in_sample`). Points whose own runs produced the fit are in-sample: label them as
+  **No tuning** below says. Their time outside the engine was fitted on the same requests, so a
+  mean TTFT residual left there points at the engine side (prefill, admission) before the request
+  path.
+- **Serving CPU not recorded.** The lookup matches the CPU string the caller passes, and neither
+  its result nor replay's output shows whether that CPU served the truth. When the truth did not
+  record its CPU, a value looked up for an assumed CPU is estimated, as
+  [host CPU overhead](../../../aisim-onboard-validate/references/scoring.md#host-cpu-overhead)
+  says for another CPU: name the assumed CPU on every number that uses it, keep the replay without
+  host cost beside it, and list the serving CPU as an evidence gap.
 - **Replay with and without it.** When measured data applies, at the served or a reused version,
   replay on CPU with it and without it and compare TTFT per request. The vLLM tokenizer
   measurement includes prefix-cache hashing, so it overstates the cost when prefix caching is off.

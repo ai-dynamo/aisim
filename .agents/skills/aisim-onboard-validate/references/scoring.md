@@ -20,7 +20,11 @@ covers only the layers you scored: state each unscored layer as an evidence gap.
   limits, chunked prefill, graph mode and reservation, offload and speculative decoding. Use the
   measured effective settings, not defaults inferred from another framework version. Keep
   unknowns unknown.
-- Agree on cells and thresholds before looking at scores. Thresholds and substitutions follow the
+- Agree on cells and thresholds before looking at scores, and with them each metric's acceptance
+  statistic (mean, median or a named percentile, with its estimator), its population and its
+  truth basis: the benchmark's own request accounting, or a declared variant that names and
+  counts the requests it leaves out. Never switch any of them after seeing the scores; report
+  other statistics beside the declared one, labelled. Thresholds and substitutions follow the
   [rules for every step](../../aisim-onboard/SKILL.md#rules-for-every-step).
 - Keep calibration or training data apart from validation data; keep a held-out campaign or
   temporal split when fitting. Selecting an artifact by its validation score is exploration, not an
@@ -40,15 +44,23 @@ admission). Verify signatures at the checkout under test.
   estimate path. Replay models scheduling and KV admission that the analytical estimate does not.
 - When replay is unsupported or fails for a cell, report that outcome. Do not fall back to an
   analytical estimate, and do not relabel one as replay.
-- Verify that the loaded native extension matches the Python checkout before scoring. Record the
-  replay's effective KV capacity and whether it was measured, supplied or estimated.
+- Verify that the loaded native extension matches the Python checkout before scoring.
+  `json.loads(aisim._runtime._build_source_files_json())` gives the SHA-256 of each native build
+  input at build time: `Cargo.toml`, `Cargo.lock`, `crates/core/Cargo.toml`,
+  `crates/core/build.rs` and every file under `crates/core/src/`. Compare it with the same files
+  in the checkout, as `_verify_native_build` in `scripts/afd_parity.py` does; any difference
+  means rebuild first. Record the replay's effective KV capacity and whether it was measured,
+  supplied or estimated.
 - Distinguish operation-level replay from replay with a whole-forward (FPM) model and an explicit
   artifact. Keep scheduling, workload and memory settings matched across methods. Pin the timing
   estimation mode, since an adaptive mode can switch timing sources silently; when the timing
   source is in question, replay the cell with both models and all else unchanged.
-- Record the data mode of every prediction: measured or interpolated silicon rows, declared
-  donor reuse (naming the donor), or a fallback on a silicon miss. Count fallback predictions
-  separately and never report them as silicon accuracy.
+- Record the data mode of every prediction with the source classes of the
+  [reuse audit](../../aisim-onboard-op-data-collect/references/reuse-audit.md#decide-per-row): the
+  target's own measured or interpolated rows; a donor channel (declared donor, earlier version or
+  cross-backend), naming the donor version or backend; extrapolated rows; or a fallback on a
+  silicon miss. Count donor, extrapolated and fallback predictions separately, and never report
+  them as silicon accuracy of the requested version.
 
 This rule is for end-to-end predictions; it does not replace step validation.
 
@@ -64,6 +76,19 @@ page for each field.
   unexplained rank disagreements.
 - KV precision is the dtype the worker allocated its KV cache with. Do not let AISim infer it from
   the checkpoint's quantization.
+- To replay with the KV capacity the server resolved, set it in usable blocks per attention-DP
+  rank at the runtime's block size (`kv_cache.capacity: {type: fixed, blocks: <n>}`,
+  [GPU cache](../../../../docs/replay/engine/kv-cache.md#gpu-cache-g1)): subtract the blocks the
+  runtime reserves. vLLM's block count includes one null block that holds no request's data, and
+  replay's pool has none; `derive_manual_geometry` below subtracts it.
+- A hybrid model with recurrent state also needs the per-request state that replay reserves
+  ([state cache](../../../../docs/replay/engine/kv-cache.md#state-cache)). `state_cache: {}`
+  infers it only for the models that page names, and needs fixed capacity or an FPM profile that
+  records runtime memory. Otherwise set `state_cache.bytes_per_request`, `block_size`,
+  `bytes_per_token` and a fixed `capacity` from the cache groups the run resolved (block size,
+  page size, state dtype, usable block count), and label the geometry as derived on every record.
+  `derive_manual_geometry` in `scripts/e2e_accuracy/agentx_inputs.py` is a reviewed mapping for
+  one vLLM 0.31.0 cache layout.
 - Speculative decoding uses the method and draft depth the server resolved. Take the acceptance
   length the benchmark pinned or measured, and check that it lies between one and the draft depth
   plus one. Replay's `engine.nextn_accepted` (or `engine.speculation.expected_accepted_tokens`)
@@ -71,8 +96,28 @@ page for each field.
   checked acceptance length minus one
   ([speculative decoding](../../../../docs/replay/engine/speculation.md#mtp)). A missing or
   out-of-range value makes the point unscorable; never default it.
-- `engine.backend_version` selects performance data. Keep it apart from the runtime version the
-  server ran ([backend versions](../../../../docs/replay/engine/README.md#backend-versions)).
+- `engine.backend_version` selects performance data, and for a vLLM grouped cache the release
+  whose prefix and transfer rules replay applies. Keep it apart from the runtime version the
+  server ran ([backend versions](../../../../docs/replay/engine/README.md#backend-versions)); with
+  an FPM profile it is the profile's literal version. Otherwise use the served version when it is
+  a queryable slot. When it is not, use `current` or the slot the user names, fixed before any
+  score, label every number cross-version, and replay another slot only as a labelled
+  sensitivity run.
+- To reproduce a published evaluation, replay with the settings it recorded, its performance-data
+  version and Weka client included, and label that replay a reproduction. The reviewed AgentX
+  policies in `scripts/e2e_accuracy/agentx_inputs.py` pin their version in
+  `prediction_database_version` and set no client, so they replay with the default `recorded`. A
+  pinned version outside the slots needs `AIC_ALLOW_UNLISTED_VERSIONS=1`, which lifts the slot
+  check without qualifying the version: never use it for the prediction under validation.
+- For operation-level timing, before any score, price one prefill and one decode step of the cell
+  at the chosen `engine.backend_version` with `static_phase_diagnostics`
+  ([static phase diagnostics](../../../../docs/perf-model/api/python.md#static-phase-diagnostics)),
+  with and without each kernel selector the configuration sets, such as `attention_backend` or
+  `moe_kernel_source`. An operation that a selector moves far beyond what the kernel change can
+  explain, or that prices far above its SOL estimate, is a pricing defect: hand its rows to
+  [`aisim-gaps-no-gpu`](../../aisim-gaps-no-gpu/SKILL.md). Keep the resolved setting in the
+  scored configuration, or agree on another queryable version with the user before any score. A
+  replay without the setting is a labelled diagnostic, never the headline result.
 - Read replay's configuration diagnostics: a setting the parser accepts may still be unmodeled.
   List each resolved setting that no replay field consumes as not modeled, with its point. A
   setting with a replay meaning that replay cannot represent makes the point unsupported; never
@@ -81,7 +126,24 @@ page for each field.
   ([Weka client](../../../../docs/replay/workloads.md#weka-client)), using the lane, snapshot,
   warmup and profile settings the run recorded
   ([agentic load controls](../../../../docs/replay/workloads.md#agentic-load-controls)). Replay
-  the observed output lengths, and key silicon rows like replay request IDs.
+  the observed output lengths, and key silicon rows like replay request IDs. Set
+  `traffic.source.chat_template` from the served model's template
+  ([chat template](../../../../docs/replay/workloads.md#weka-chat-template)), measured as the
+  [agentic audit](../../aisim-gaps-no-gpu/references/agentic-replay.md#audit-the-agentic-run)
+  says, or list the template tokens as not modeled, with the measured input-length difference.
+  Record the client and the template on every record.
+- A public AgentX truth (`aisim data fetch --category e2e --purpose full-evidence`) holds
+  per-request rows, metrics and observed settings. It lacks the snapshot, harness and cache
+  receipts that `scripts/e2e_accuracy/agentx_inputs.py` needs; the accuracy CI reads those from a
+  private dataset
+  ([E2E accuracy campaigns](../../../../docs/ci/accuracy.md#e2e-accuracy-campaigns)).
+  Recover only what the public rows determine, such as the initial plays, lane order, corpus
+  cursor and output lengths. Prepare the corpus with the collection's own script, for the Qwen
+  collection `normalize.py --prepare-corpus`
+  ([its README](../../../../benchmarks/evidence/accuracy/qwen-weka/README.md#normalization-and-hf)).
+  Record each recovered input as a truth `Assumption` with status `estimated` and its derivation.
+  Name every input the truth did not record, such as the snapshot cut times, as a replay
+  difference on every record.
 - InferenceX AgentX points kept as raw evidence in the layout that
   `scripts/e2e_accuracy/agentx_cache_points.py` reads (dataset manifest schema
   `aisim.inferencex-agentic-raw/v1`;
@@ -126,8 +188,9 @@ predicted TTFT reads low, more so on long prompts.
   - the serving CPU model, the CPUs each server process may use (count and affinity), and the
     frontend, as the truth recorded them; a fact it did not record stays unknown.
 
-  A value measured on another CPU, or filled from another framework version by the lookup's
-  closest-version reuse, is estimated, not verified; name the donor version on the record.
+  A value measured on another CPU, or on a CPU assumed to be the serving one when the truth
+  recorded none, or filled from another framework version by the lookup's closest-version reuse,
+  is estimated, not verified; name any assumed CPU and donor version on the record.
 - Tokenization and extra CPU overhead sit before the engine. Keep `engine.detokenization` the same
   in the replays without and with host cost, compare TPOT between them, and explain any shift
   before you report either.
@@ -138,9 +201,13 @@ The measured side is the producer's forward-pass boundary for each observed step
 side prices **that same scheduled work** (requests, new and cached tokens, decode KV, per-rank
 identity, graph mode), never the simulator's own schedule. Joining steps by index across separate
 runs is invalid. In this repository, `scripts/fpm_accuracy/score_sglang_steps.py` (`score`, `merge`)
-and `scripts/fpm_accuracy/run_fpm_accuracy.py` implement these rules; prefer them over new scripts.
-Capturing new steps, the pinned scorer build and the timing configuration it reads are in
-[step capture](step-capture.md).
+and `scripts/fpm_accuracy/run_fpm_accuracy.py` implement these rules. `score_steps` in
+`scripts/e2e_accuracy/agentx_learned.py` scores the held-out seed-7 steps of the published
+captures that its `STEP_CAPTURES` lists, Dynamo-native vLLM captures included: decode and prefill
+steps, not mixed ones. Prefer them over new scripts. A new scorer is its own tooling change, and
+for operation-level timing it follows replay's query convention (`op_level_query` in
+`agentx_learned.py`). Capturing new steps, capture provenance, the pinned scorer build and the
+timing configuration it reads are in [step capture](step-capture.md).
 
 - For each step with measured latency `y > 0` and prediction `p` in the same units:
   `APE = 100 * |p - y| / y`, `signed_error = 100 * (p - y) / y`.

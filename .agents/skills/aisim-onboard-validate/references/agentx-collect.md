@@ -21,6 +21,9 @@ Use the existing [Qwen collection](../../../../benchmarks/evidence/accuracy/qwen
 and its `collect.py`, `receipt_probe.py`, and `normalize.py` as a starting point
 when they match the task. They are a version-specific example, not defaults for
 another model/backend. Preserve the requested workload and framework version.
+The README's outcome sections are that campaign's history: a published truth can
+hold points they report as not collected, converted later from other outputs, as
+its manifest's `evidence_gaps` record (for the Qwen truth, lanes 8, 10, 13 and 14).
 Replay and score the points as
 [scoring](scoring.md#configure-replay-from-the-servers-resolved-settings) describes; for gap
 diagnosis, use [agentic replay](../../aisim-gaps-no-gpu/references/agentic-replay.md) of

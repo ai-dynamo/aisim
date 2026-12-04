@@ -128,6 +128,23 @@ Missing TTFT per request: `m = measured_ttft_ms - predicted_ttft_ms`. Uncached t
 | `c2` established and larger than host-like per-token costs | prefill is under-priced | [rung 1](ladder.md#rung-1-step-on-its-own-batches), prefill side |
 | nothing established | not host and not prefill-shaped | [prefix and queue deltas](#prefix-and-queue-deltas), then [serving](components/serving.md) |
 
+**Several coefficients established.** Read them in this order, and refit after each step:
+
+1. Host cost: priced, with its source read ([host](components/host.md)).
+2. `c2`, fitted only on the requests whose measured cached tokens and replay's
+   `first_admission_reused_input_tokens` differ by less than one block. A hit on one side and a
+   miss on the other puts a whole prefill into `m` and inflates `c2`.
+3. What remains.
+
+On long cached histories, prefill work that grows with the cached context also loads on `c1`, so
+`c1` is host-like only when it matches the measured per-token host cost of this deployment.
+
+**Constant per request.** The [ladder](ladder.md#rung-0-truth-audit) sends a TTFT miss that is
+constant per request to rung 3. At the median request, compare `|c0|` with
+`|c1 * median(input_tokens) + c2 * median(u)|`, counting only established coefficients. The miss
+is constant per request when `c0` is established and is the larger term; report both terms.
+Otherwise it grows with prompt tokens.
+
 **Host-cost bound.** When the replay priced no host cost, bound what host cost could carry: the
 measured per-token and fixed host costs of this deployment (or of the nearest comparable one,
 labelled estimated) at the median input length. If the bound is a small share of the median

@@ -277,7 +277,12 @@ The smoke is a GPU job: run it through the
 [job contract](../aisim-onboard/references/gpu-jobs.md#job-contract), and record its
 [GPU time](../aisim-onboard/references/gpu-jobs.md#record-gpu-time-automatic-from-the-job-record).
 After the GPU-free plan ([static population](#static-population) and
-`collector/collect.py --plan-only`), run the targeted smoke on one system per GPU generation.
+`collector/collect.py --plan-only` with the plan selector of the new cases), run the targeted
+smoke on one system per GPU generation. Without a selector `--plan-only` exits 2
+([step 4](../aisim-onboard-op-data-collect/SKILL.md#4-audit-reuse-then-plan) of
+`aisim-onboard-op-data-collect`). For a model case file, pass `--model-cases <file>`, or
+`--model-path <hf-id>` when the file lists that id. A model path that matches no case file plans
+base op cases only, so check that the printed `model_cases_paths` names the new file.
 
 Run inside the exact target framework image and record the installed package
 version. Include representative cases for every material branch, not merely the

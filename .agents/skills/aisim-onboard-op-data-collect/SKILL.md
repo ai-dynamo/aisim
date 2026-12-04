@@ -29,7 +29,8 @@ is authoritative over anything restated here. For a new collector operation, use
 [`aisim-onboard-op-collector-code`](../aisim-onboard-op-collector-code/SKILL.md).
 
 Paths below are relative to `python/aisim/`, and commands run from there, unless they start
-with `docs/`, `crates/`, `examples/`, `scripts/` or `.agents/` (repository root).
+with `docs/`, `crates/`, `examples/`, `scripts/` or `.agents/` (repository root). `collect.py`
+runs from a task-owned working directory instead ([Prepare](#1-prepare)).
 
 ## Goal
 
@@ -37,9 +38,10 @@ Deliver traceable operation timing coverage for one `(GPU system, framework, fra
 and the requested case matrix: reuse qualified measurements, collect what changed or is missing,
 fix collector failures, and verify that AISim consumers read the result.
 
-- **Data leaves as an aisim-data candidate.** The repository carries no operation tables; the
-  collector stages finalized tables under `src/aisim_core/systems/data/` (untracked). Hand them
-  to [`aisim-dev-publish-aisim-data`](../aisim-dev-publish-aisim-data/SKILL.md), which builds,
+- **Data leaves as an aisim-data candidate.** The repository carries no operation tables.
+  `collect.py` writes finalized tables and `collection_meta.yaml` into its working directory, and
+  step 7 copies the accepted ones to a staging data root outside the checkout. Hand them to
+  [`aisim-dev-publish-aisim-data`](../aisim-dev-publish-aisim-data/SKILL.md), which builds,
   audits and stages the `data/op-latency/` candidate. Never commit measured tables to the AISim
   repository.
 - **Collector code** (fixes, `collector/skips.py` entries, version routes, system specs) goes to
@@ -59,7 +61,8 @@ the reuse audit.
 - A query outside that coverage fails with a coverage error (such as `PerfDataNotAvailableError`),
   or uses a fallback where the configuration allows one (for example the `HYBRID` database mode).
   Fallbacks are labelled: `prediction_provenance` names the estimator and database mode, and
-  `aisim predict --detail source` names each op's source.
+  `aisim predict --detail source` names each op's source class, not the table or donor version
+  that served it ([step 4](#4-audit-reuse-then-plan)).
 - Step 4 below maps what the default already serves for your queries, without GPU time.
 - Collecting needs one GPU for most ops. Communication ops need several GPUs, some several nodes;
   without them, reuse the published communication tables, which resolve through fewer channels.
@@ -91,11 +94,18 @@ scope and its GPU-hours.
 
 Establish these before collecting:
 
-- AISim checkout and branch (collector code is pinned by commit).
+- AISim checkout and its full commit SHA: collector code is pinned by commit. Stage that commit
+  for the job ([run each job](../aisim-onboard/references/gpu-jobs.md#run-each-job), item 2) and
+  set `AISIM_COLLECTOR_REF` to the SHA in the job. Without it, a run from a copy without `.git`
+  (such as a `git archive` of the commit), or in an image without git, records
+  `collector_ref: unknown` in `collection_meta.yaml`.
 - Target framework and exact version: `sglang`, `vllm` or `trtllm`. Treat "all three" as an
   ordered queue.
-- Runtime image: the `collector/framework_manifest.yaml` pin for each (framework, op family),
-  by digest for each platform. A hand-typed tag is a review finding.
+- Runtime image: the `collector/framework_manifest.yaml` pin for each (framework, op family). The
+  pin is a multi-architecture index digest, and `collection_meta.yaml` records that digest; record
+  the child digest for the host's CPU architecture beside the run
+  ([resolve the target](../aisim-onboard/references/plan.md#resolve-the-target), item 3). A
+  hand-typed tag is a review finding.
 - Target system name, such as `b200_sxm`, and whether AISim already has its system spec.
 - Target ops: the ones the approved plan lists. Start narrow, then expand within that scope.
 - The frozen scope: the phases, dtypes and state dtypes, graph or eager timing and fused work the
@@ -122,6 +132,14 @@ roots. Clean only task-owned workers and containers; never kill or restart anoth
 restart the container daemon, or run a global prune. If another workload blocks the run,
 report it.
 
+The collector's checkpoint and finalize writers need an atomic no-replace rename (`renameat2`
+with `RENAME_NOREPLACE`, in `collector/helper.py`). A Lustre or NFS mount may refuse it: each
+module then fails with `ModuleCollectionFailure` (`Atomic no-replace rename is unsupported by
+this filesystem`) and collects nothing. On such storage, put the working and checkpoint
+directories on node-local disk, copy them to the persistent root before the job ends, and end the
+job with the collector's exit code
+([GPU time](../aisim-onboard/references/gpu-jobs.md#record-gpu-time-automatic-from-the-job-record)).
+
 When the runtime root is read-only, mount every framework JIT or cache location the selected
 path may create (DeepGEMM `DG_JIT_CACHE_DIR`, TensorRT-LLM, TileLang, Triton/TorchInductor,
 CUDA, FlashInfer). A family-wide `EROFS` failure while creating one of these is runner
@@ -131,26 +149,34 @@ in a fresh namespace. Treat an OOM as unclassified until the same case fails on 
 ## 1. Prepare
 
 ```bash
-export PYTHONPATH="$PWD"
-export COLLECTOR_LOG_DIR="$PWD/collector_logs/<backend>/<version>/<op>"
-export COLLECTOR_CHECKPOINT_DIR="$PWD/collector_checkpoints"
-mkdir -p "$COLLECTOR_LOG_DIR" "$COLLECTOR_CHECKPOINT_DIR/<backend>/<version>/<op>"
+export PYTHONPATH=<checkout>/python/aisim     # collector code at the pinned commit
+export AISIM_COLLECTOR_REF=<full commit SHA>  # see Required inputs
+RUN=<task-owned directory outside the checkout>; CKPT="$RUN/checkpoints"
+C=<checkout>/python/aisim/collector/collect.py
+mkdir -p "$RUN"/{smoke,cases,limit,sweep} "$CKPT"
 ```
 
-Container pattern (adapt the mounts to the launcher):
+`collect.py` writes its finalized tables (`<table>_perf.parquet`), `collection_meta.yaml` and its
+logs (`<ops>_<timestamp>/`, or `model_cases_full_<timestamp>/` with `--model-cases-full`) into
+its working directory, and finalization merges into a table already there. It reads no checkpoint
+or log directory variable: without `--checkpoint-dir` it uses `.collector_checkpoint` in the
+working directory. Give each run in step 5 its own working and checkpoint directory.
+
+Container pattern (adapt the mounts to the launcher; mount the checkout and `$RUN` at the same
+paths, and set the variables above inside the container):
 
 ```bash
 docker run --rm --gpus all --ipc=host --network host \
   --ulimit memlock=-1 --ulimit stack=67108864 \
-  -v "$PWD:/workspace" -w /workspace <runtime-image@digest> bash
+  -v <checkout>:<checkout> -v "$RUN:$RUN" -w "$RUN" <runtime-image@digest> bash
 ```
 
-Inside the container, record the installed framework version (`importlib.metadata.version`
-of `tensorrt_llm`, `sglang` or `vllm`) and source revision, the Torch and CUDA versions, the
-versions of the kernel libraries the selected paths load, and which providers actually loaded;
-never trust only the image tag. If the local
-environment lacks framework packages, run framework-dependent smoke tests in the container
-instead of changing the host.
+Inside the container, record the installed framework version (`importlib.metadata.version` of
+`tensorrt_llm`, `sglang` or `vllm`) and source revision (read as item 3 of
+[resolve the target](../aisim-onboard/references/plan.md#resolve-the-target) says), the Torch and
+CUDA versions, the versions of the kernel libraries the selected paths load, and which providers
+actually loaded; never trust only the image tag. If the local environment lacks framework
+packages, run framework-dependent smoke tests in the container instead of changing the host.
 
 ## 2. Add or validate the system spec
 
@@ -182,11 +208,21 @@ intra-node and PCIe bandwidth, NCCL version and other memory. Prefer values from
 
 ## 4. Audit reuse, then plan
 
-Snapshot coverage by real queries at the current pins, without GPU time: run the requested cells
-through `aisim predict --stack engine -c <config> --detail source`, and load
-`aisim.sdk.perf_database.get_database(...)` once with `shared_layer=False` and once with the
-default, reading `db.data_provenance` per table. Record which channel and donor version serve each
-needed table and op. A table file that exists is not query coverage.
+Snapshot coverage by real queries at the current pins, without GPU time:
+
+- Run the requested cells through `aisim predict --stack engine -c <config> --detail source`. It
+  tags each op `silicon`, `empirical`, `estimated`, `sol` or `mixed`. `silicon` also covers donor
+  rows and values interpolated or extrapolated from measured rows.
+- Load `aisim.sdk.perf_database.get_database(...)` once with `shared_layer=False` (the primary
+  channel alone) and once with the default. Fetch each needed table from both with
+  `fetch_table_view(db, "<attribute>")` from `aisim_core.sdk.engine_table_view`, for example
+  `"_gemm_data"` (`VIEW_KEY_LAYERS` there lists the attributes). A view holds the table's rows by
+  key: a key that only the default view holds comes from a donor.
+- The first fetch also fills `db.data_provenance`, which is empty until then. Per table, it lists
+  the admitted channels and versions in priority order, not the one that served a query.
+
+Record which channel and donor version serve each needed table and op key. A table file that
+exists is not query coverage.
 
 Read the [reuse audit](references/reuse-audit.md) before any GPU time: map how AISim resolves
 each needed table today (donor channels), decide per row between reuse, bounded spot-checks,
@@ -196,11 +232,25 @@ Record the decisions per GPU in one coverage table; H100 does not qualify H200.
 Collect only what the question needs (`python/aisim/.claude/rules/collector/overview.md`,
 "Collection cost"): a fix runs the affected ops and cases on one system per SM generation; a
 full plan is for a new system or a family whose kernels changed at a pin bump; the other
-families declare reuse. `--plan-only --sm <sm> --plan-table DIR` lists every planned case
-(GPU-free). Recommended order: `gemm`, `moe`, attention and MLA, module-level ops, then
-communication ops (multi-GPU, often a full node). For each op, track: collector file, table,
+families declare reuse. Recommended order: `gemm`, `moe`, attention and MLA, module-level ops,
+then communication ops (multi-GPU, often a full node). For each op, track: collector file, table,
 planned cases, smoke status, full status, rows, unique keys, duplicate-key status, consumer
 check and unsupported notes.
+
+`--plan-only` lists a plan without a GPU. It needs the plan selector the run will use:
+`--model-cases-full` (base cases plus every model case file) or `--model-path <hf-id>` (one
+model's plan). With `--sm <sm>`, `--plan-table DIR` writes one CSV row per case. A run with no
+selector runs the backend registry directly, which is not the full plan
+([upgrade guide](../../../docs/perf-model/collector/upgrade.md), step 4).
+
+A model's own plan can lack keys the model queries. Before collecting from one, check that its
+`--plan-table` CSV holds each key the cells query: for a GEMM, its N, K and dtype from the
+model's per-rank op graph
+([model code](../aisim-onboard-model-code/SKILL.md#per-rank-and-per-phase-graph-checks)).
+Collect a key that only the full plan holds with an exact `--case-filter` on a
+`--model-cases-full` run. Report a key that no plan holds to step 2,
+[`aisim-onboard-op-collector-code`](../aisim-onboard-op-collector-code/SKILL.md), which owns
+model cases.
 
 A "collect only missing data" mode decides missingness by its own rule, often table presence,
 and skips stale tables during a refresh. Read how it decides before enabling it.
@@ -208,11 +258,20 @@ and skips stale tables during a refresh. Read how it decides before enabling it.
 ## 5. Smoke, then collect
 
 ```bash
-python3 collector/collect.py --backend <backend> --ops <op> --sm <sm> --smoke
-python3 collector/collect.py --backend <backend> --ops <op> --sm <sm> --shuffle --limit 100
-python3 collector/collect.py --backend <backend> --ops <op> --sm <sm> \
-  --checkpoint-dir "$COLLECTOR_CHECKPOINT_DIR/<backend>/<version>/<op>" --resume
+cd "$RUN/smoke" && python3 "$C" --backend <backend> --ops <op> --sm <sm> <plan> --smoke \
+  --checkpoint-dir "$CKPT/<op>-smoke"
+cd "$RUN/limit" && python3 "$C" --backend <backend> --ops <op> --sm <sm> <plan> \
+  --shuffle --limit 100 --checkpoint-dir "$CKPT/<op>-limit"
+cd "$RUN/sweep" && python3 "$C" --backend <backend> --ops <op> --sm <sm> <plan> \
+  --checkpoint-dir "$CKPT/<op>" --resume
 ```
+
+`<plan>` is the plan selector of [step 4](#4-audit-reuse-then-plan). `--smoke` samples four
+random cases per op from the whole plan (`--shuffle --limit 4`): it shows that the collector runs
+end to end in this image on this GPU, but it need not reach the planned keys, dtypes or boundary
+shapes. The [smoke gate](references/reuse-audit.md#smoke-versus-spot-check) also needs them: run
+them with exact `--case-filter` strings in `$RUN/cases`, with a checkpoint directory of their
+own, before the sweep.
 
 - To run exact cases, pass each case's full string as its own `--case-filter`, for example
   `--case-filter "['fp8_block', 64, 32, 4096]"`; take fragments from a smoke checkpoint and
@@ -229,6 +288,21 @@ python3 collector/collect.py --backend <backend> --ops <op> --sm <sm> \
   release; it is not a reuse spot-check and does not limit how much communication data to collect.
 - Record the GPU clocks and power limits every sweep ran with. Follow the cluster's clock-locking
   rule, and say when clocks were not controlled.
+- To add rows to a table the dataset already publishes for this version (a refresh or a
+  re-collection), copy that version directory's `*_perf.parquet` tables and `collection_meta.yaml`
+  from the default systems root ([step 8](#8-verify-that-aisim-consumes-the-data)) into the
+  sweep's working directory before the run. Finalization then merges the new rows into each
+  table, keeping the newest row per identity key (every column but the measured metrics), and
+  adds the run to the sidecar's collection history. The collector refuses to finalize there when
+  the runtime identity (framework, version, image, digest, source commit) differs from the
+  sidecar's, when the sidecar's `provenance` is `legacy`, or when a schema 1 sidecar holds a
+  table entry with only a status or a row summary. It checks this only at finalization, after the
+  sweep: check the copied sidecar and the run's pin before the run. Seed one working directory
+  per version directory: a working directory holds one `collection_meta.yaml`. A schema change,
+  such as power columns the published table lacks, overwrites the table instead, with a
+  `schema mismatch` warning: check that the merged table keeps at least the published row count.
+  A key whose `kernel_source` changed keeps its old row beside the new one; explain it in the
+  duplicate-key scan.
 
 For the full plan on several GPUs, use the checked-in launcher instead of a hand-written one:
 
@@ -282,20 +356,21 @@ result. Always verify by content:
 1. Count rows per expected op family; an op with zero rows and no `collector/skips.py`
    entry is a failure regardless of status. Any `ModuleCollectionFailure` means that op
    collected nothing.
-2. Compare collected against planned counts (`--plan-only --sm <sm>`); a large shortfall
-   means the run died early.
-3. Accept a table only when it is finalized as parquet under
-   `src/aisim_core/systems/data/<system>/<family>/<backend>/<version>/` (the family from
-   `collector/op_backend_catalog.yaml`), non-empty with the expected schema, with the expected
-   framework, version and device, finite plausible latencies (zero only where the table derives
-   a clamped difference, such as `computescale_perf.parquet`), plausible power, no unexplained
-   duplicate keys, coverage comparable to the nearest system, and every missing case explained
-   by a skip entry or a recorded failure.
+2. Compare collected against planned counts (`--plan-only --sm <sm>` with the run's plan
+   selector); a large shortfall means the run died early.
+3. Accept a table only when it is finalized as parquet in the run's working directory, non-empty
+   with the expected schema, with the expected framework, version and device, finite plausible
+   latencies (zero only where the table derives a clamped difference, such as
+   `computescale_perf.parquet`), plausible power, no unexplained duplicate keys, coverage
+   comparable to the nearest system, and every missing case explained by a skip entry or a
+   recorded failure. Copy each accepted table and its `collection_meta.yaml` to
+   `<staging data root>/<system>/<family>/<backend>/<version>/`, outside the checkout (the family
+   from `collector/op_backend_catalog.yaml`).
 4. Never disable a strict-provenance policy, invent an `approved_by` identity, or mark new
    measurements as legacy to get a table through metadata checks; fix the metadata or keep the
    table out. Combine several jobs' outputs, or add rows to an existing table, only through the
-   supported finalize or merge path, which keeps existing rows, per-event provenance and
-   sidecars; never replace a table with a partial one.
+   supported finalize or merge path ([step 5](#5-smoke-then-collect)), which keeps existing rows,
+   per-event provenance and sidecars; never replace a table with a partial one.
 5. Op rows come only from the collector. Never write a value measured from a serving trace
    into an op table: keep it as a model constant with its source, or add a collector for it.
 6. Compare against the previous release and a sibling system:
@@ -307,17 +382,23 @@ result. Always verify by content:
 ## 8. Verify that AISim consumes the data
 
 Compose a local systems root with the new tables: `python scripts/ci/compose_systems_root.py`
-prints the path of the default root; copy it, add the new tables under
+prints the path of the default root; copy it, put the staged tables under
 `data/<system>/<family>/<backend>/<version>/` (with any declared-reuse `reuse.yaml`), and point
 `AICONFIGURATOR_SYSTEMS_PATH` at the copy
 ([default operation data](../../../docs/reference/cli.md#default-operation-data)). A complete
-local dataset-layout tree can instead be read through `AISIM_OP_LATENCY_LOCAL`. Then:
+local dataset-layout tree can instead be read through `AISIM_OP_LATENCY_LOCAL`. A staged table
+replaces the published table of the same name. Never stage a table that holds only the new rows
+in place of a published one: donors or interpolation would then price the keys it lacks, still
+tagged `silicon`. Collect such rows in a seeded working directory instead
+([step 5](#5-smoke-then-collect)). Then:
 
 - `pytest tests/unit/sdk/test_common.py tests/unit/sdk/database tests/unit/collector -q`.
 - Load the database with
   `aisim.sdk.perf_database.get_database("<system>", "<backend>", "<version>", systems_paths=<root>)`,
   once with `shared_layer=False` (primary only) and once with the default shared layer, and
-  inspect which donors serve the originally missing queries.
+  compare their table views for the originally missing keys, as in
+  [step 4](#4-audit-reuse-then-plan): a key that only the default view holds still comes from a
+  donor.
 - Run `aisim predict --stack engine -c <config>` for representative models on this system and
   backend (examples under `examples/cli/`). A `PerfDataNotAvailableError` or a query served only
   by an unqualified fallback means coverage is not closed; collect the missing op or report the

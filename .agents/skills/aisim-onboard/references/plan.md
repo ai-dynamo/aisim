@@ -18,16 +18,33 @@ unstated values from supplied configs instead of defaulting them.
    layout, speculative decoding (a draft model or MTP layers), context length, and the checkpoint
    per precision with its quantization exclusions. Record the repository ID and the resolved full
    commit of each checkpoint and tokenizer; a moving label such as `main` is not a pin.
-2. **Serving recipe.** From the framework release: the recipe per GPU (parallelism, deployment,
-   worker roles, flags). When the release ships no recipe for a GPU, ask the user for the
-   configuration they serve, or scope that GPU out.
+2. **Serving recipe.** From the framework's published serving recipes (for vLLM, the
+   `vllm-project/recipes` repository) and the model card's serving section, each at a pinned
+   revision: the recipe per GPU (parallelism, deployment, worker roles, flags). A recipe that
+   names no GPU is a candidate for each GPU it fits; record its source. When no source gives a
+   configuration for a GPU, ask the user for the configuration they serve, or scope that GPU out.
+   A published truth's resolved settings describe that run: use them to match validation, and as
+   the user's configuration only when the user agrees.
 3. **Runtime.** One runtime per (GPU, framework). Read the image from the registry: its
    reference, its multi-architecture index digest and the child digest for each CPU architecture
    (amd64, arm64). A tag or a metadata field is not a pin. Grace-based systems, such as `gb200`
    and `gb300`, have arm64 hosts and run the arm64 child. Read the framework version and full
-   source SHA inside the image, with any local patch or custom-build suffix. Never label a custom
-   or nightly build with its nearest release. Keep the runtime version apart from the version of
-   the op data.
+   source SHA inside the image, with any local patch or custom-build suffix, before the first
+   measured run: from the image itself, or in the job's first step.
+   - Version: `importlib.metadata.version(<package>)`.
+   - SHA: `vcs_info.commit_id` in the package's `direct_url.json`
+     (`importlib.metadata.distribution(<package>).read_text("direct_url.json")`) when it records
+     VCS info. Otherwise read the source tree the image ships: `git -C <dir> rev-parse HEAD`, or
+     `<dir>/.git/HEAD` and the ref it names when the image has no git. SGLang images keep it in
+     `/sgl-workspace/sglang`. `git -C <dir> status --porcelain` shows local changes. A vLLM
+     release wheel records no VCS info, but `__commit_id__` in `vllm/_version.py` can name an
+     abbreviated commit: `g`, then the commit's first hex digits (`gdb9527a46` in 0.31.0, commit
+     `db9527a46`). Record it as abbreviated, never extended
+     ([full SHAs](../SKILL.md#rules-for-every-step)). With no full source, the full SHA stays
+     unknown.
+
+   Never label a custom or nightly build with its nearest release. Keep the runtime version apart
+   from the version of the op data.
 4. **AISim.** This checkout's full SHA (`git rev-parse HEAD`) and whether the tree has local
    changes (`git status --porcelain`); a result from a changed tree names its diff as well as the
    commit. Run the `aisim` CLI (`<python> -m aisim`) and the scripts with an interpreter that
@@ -63,20 +80,38 @@ route, the plan has no GPU steps: it reuses published data and existing results 
    If the script says to fetch the catalog with `aisim_core.data.fetch`, use `snapshot_download` as
    in item 1 instead: `fetch` does not download the coverage shards.
 
-   Pass `--prediction-fingerprint <fingerprint>` for each current `PredictionIdentity`, built with
-   the current predictor's `code_version`, spec and profile hashes. Without a matching fingerprint
-   the helper requires re-evaluation, even if the system spec is unchanged. The output groups cells
-   into `reuse` (data and complete accuracy evidence with a matching fingerprint), `evaluate_only`
-   (data, but no complete evidence or no matching fingerprint), `recollect_or_reevaluate` (`stale`:
-   the system spec changed since the last record) and `collect` (`missing`). A row can combine
-   several framework versions and configurations (`multi_version`), and its tier belongs to one
-   latest record. A model listed under `not_in_catalog` has never appeared in the catalog: treat its
-   cells as unknown.
+   Pass `--prediction-fingerprint <fingerprint>` when the catalog lists an accuracy record for the
+   cell (`acc_prediction_fingerprint` is not null). Build the `PredictionIdentity` of the
+   predictor you would run now, as
+   [eval records, step 2](../../aisim-onboard-validate/references/evaluate.md#steps) says. From
+   the record you want to match, take only its `code_path`, its `data_pins` keys and the kind of
+   its `code_version` (a full commit SHA, or a release or behavior version). Take every value
+   from your own build, data and system spec: a `code_version` of that kind, the `data_pins`
+   digests and the `spec_sha256`. Pass that identity's fingerprint. Never pass the catalog's
+   `acc_prediction_fingerprint`, and never build with a digest or version copied from the record:
+   a match through a copied value proves nothing. Without a record, or when you cannot build the
+   identity, omit the flag and say so in the plan: every `have` row then groups as
+   `evaluate_only`, and the plan reuses no accuracy. Without a matching fingerprint the helper
+   requires re-evaluation, even if the system spec is unchanged.
+
+   The output groups cells into `reuse` (data and complete accuracy evidence with a matching
+   fingerprint), `evaluate_only` (data, but no complete evidence or no matching fingerprint),
+   `recollect_or_reevaluate` (`stale`: the system spec changed since the last record) and
+   `collect` (`missing`). A row can combine several framework versions and configurations
+   (`multi_version`), and its tier belongs to one latest record. A model listed under
+   `not_in_catalog` has never appeared in the catalog: treat its cells as unknown.
 3. **Published data.** `aisim data status` shows the dataset revision AISim reads.
    `aisim data fetch --dry-run` plans a selection and downloads only catalog and manifest files:
    - op tables: `--hardware <system> --framework <fw> --framework-version <version>`;
-   - FPM profiles, E2E truth and eval records: `--category fpm` (or `e2e`, `eval`) with
-     `--hardware <system> --model <hf-id>`.
+   - FPM profiles and native step captures: `--category fpm --hardware <system> --model <hf-id>`;
+   - E2E truth and eval records: `--category e2e` (or `eval`) `--purpose full-evidence` with
+     `--hardware <system> --model <hf-id>`. The default purpose, `prediction`, has no data for
+     these categories, and `data fetch` does not support `validation` or `results` yet.
+
+   Selectors match exactly, so spell them as the catalog does. Exit 2 with `selection matched no
+   catalog entries` means the revision publishes nothing under those values, and
+   `dataset has no '<category>' category` means it has no such category. Record both as none
+   published at that revision, not as an error.
 
    `aisim perf-model fetch --list` lists the FPM profiles this package pins.
 4. **Host CPU overhead.** Check whether the pinned host-cost data holds a measurement for the
@@ -84,7 +119,12 @@ route, the plan has no GPU steps: it reuses published data and existing results 
    [measured CPU overhead](../../../../docs/replay/engine/README.md#measured-cpu-overhead)).
    Which measurement replay uses, a closest-version reuse included, follows
    [no default from a neighbour](../../aisim-onboard-cpu-overhead-collect/SKILL.md#rules-for-every-part);
-   record such a reuse.
+   record such a reuse. The lookup needs the serving host's CPU model and the request endpoint:
+   take both from the user's deployment, or ask. Without them, report what the host-cost data
+   holds for the system and model: the framework versions, endpoints, `cpu_model` and
+   `tokenizer_key` values in `catalog/host-cost/index.json` at the revision in
+   `python/aisim/src/aisim_core/data/host_cost_pin.json` (download it as item 1 does). Never pick
+   a host CPU for the user.
 5. **Measured results.** Look for public E2E results before planning a run, as
    [`aisim-onboard-validate`](../../aisim-onboard-validate/SKILL.md) describes, and ask the user for
    their own measurements and step captures.
@@ -107,7 +147,8 @@ route, the plan has no GPU steps: it reuses published data and existing results 
   exact identity. A `have` status, an unchanged spec or a `submitted` record is not evidence.
 - **Op data.** Decide per table with the
   [reuse audit](../../aisim-onboard-op-data-collect/references/reuse-audit.md).
-- **FPM profile.** A profile serves only the identity it measured.
+- **FPM profile or step captures.** A profile, or a GBDT trained from captures, serves only the
+  identity it measured.
 - **Measured results.** Reuse them only under the match rules of
   [`aisim-onboard-validate`](../../aisim-onboard-validate/SKILL.md).
 

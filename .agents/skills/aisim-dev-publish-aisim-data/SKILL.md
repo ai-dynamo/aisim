@@ -167,14 +167,17 @@ Nothing changes for other users: AISim keeps reading the dataset revisions its p
 
 ### Op-latency tables
 
-The collector stages finalized tables under
-`python/aisim/src/aisim_core/systems/data/<system>/<family>/<backend>/<version>/` (untracked; the
-repository carries no operation tables). The collecting step's quality gates and consumer check
-come first ([op data collection](../aisim-onboard-op-data-collect/SKILL.md)).
+The collecting step's quality gates and consumer check come first
+([op data collection](../aisim-onboard-op-data-collect/SKILL.md)). Its quality gates copy the
+accepted tables and their `collection_meta.yaml` to
+`<staging data root>/<system>/<family>/<backend>/<version>/`, outside the checkout
+([step 7](../aisim-onboard-op-data-collect/SKILL.md#7-quality-gates-judge-content-not-status),
+item 3). The repository carries no operation tables.
 
 1. Prepare a systems tree `<tree>` that holds only the collected tables under
    `data/<system>/<family>/<backend>/<version>/` (with any declared-reuse `reuse.yaml`), beside the
-   `perf_data_reuse_manifest.yaml` and `query_versions.yaml` the run used.
+   `perf_data_reuse_manifest.yaml` and `query_versions.yaml` the run used. `<tree>/data/` can be
+   the staging data root itself.
 2. Build and audit with the same `--systems-dir`. Without it, both commands read the packaged
    systems tree: they then agree with each other while the build omits the new measurements.
 

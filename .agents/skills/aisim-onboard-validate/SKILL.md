@@ -38,8 +38,9 @@ skill does not authorize GPU jobs, uploads, pull requests or promotion.
 | Thresholds | The user or an approved plan. Without one, report "measured, no threshold" |
 | A launcher, only for new runs | The user's collection skill or instructions, under the [job contract](../aisim-onboard/references/gpu-jobs.md#job-contract) |
 
-Put the SHA-256 of every local file the replay reads in the record's `data_pins`
-([eval records](references/evaluate.md)).
+Pin every input the replay reads in the record's `data_pins`: published data read at its pinned
+revision by the SHA-256 of its pin file, any other file by its own SHA-256
+([eval records](references/evaluate.md#steps), step 2).
 
 ## Choose the evidence
 
@@ -49,7 +50,7 @@ Take the cheapest option that answers the question. Collect only what no reuse c
 | --- | --- | --- | --- |
 | A current eval record for the exact identity and predictor | No | A reused score | The reuse rules of the [plan](../aisim-onboard/references/plan.md) |
 | Public end-to-end results (InferenceX, AgentX points) | No | TTFT and TPOT truth | [Reuse rules](references/scoring.md#reuse-existing-end-to-end-measurements) |
-| Existing step captures (published, or earlier held-out ones) | No | Step truth | [Step MAPE](references/scoring.md#step-mape) |
+| Existing step captures (published, or earlier held-out ones) | No | Step truth | [Check each capture's provenance](references/step-capture.md#check-provenance-before-scoring) against the target runtime, then score [step MAPE](references/scoring.md#step-mape) |
 | A few new end-to-end points | Yes | TTFT and TPOT truth | [Collect a few points](references/scoring.md#collect-a-few-points); AgentX: [AgentX truth](references/agentx-collect.md) |
 | New step captures | Yes | Step truth | [Step capture](references/step-capture.md) |
 | FPM route | Yes, for the guide's runs | Collection quality and matched serving | Run [stage 6](../../../docs/perf-model/fpm-self-service/implementation.md#6-validate-and-use-the-model) with the validation policy that the [FPM route](../aisim-onboard/SKILL.md#choose-the-route) of `aisim-onboard` describes. Then score and record its serving results here ([scoring](references/scoring.md), [eval records](references/evaluate.md)). The no-GPU rows above apply to the FPM route too |

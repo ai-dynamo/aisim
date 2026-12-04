@@ -53,6 +53,10 @@ GPU job. Do not improvise cluster access, accounts, partitions, namespaces or st
 A route that cannot return the scheduler's record leaves `gpu_time` `declared` (values the user
 stated) or unknown; say so in the plan.
 
+When the route has its own submit command, submit through it: it may set the job name, log paths
+and `--parsable` itself, and refuse them as `sbatch` options. The other commands below still
+observe, account and release the job, unless the route gives its own.
+
 Slurm, for example:
 
 ```bash
@@ -79,18 +83,24 @@ kubectl delete job <name>                                          # release, af
 
 ## Run each job
 
-1. Name every job with one pattern for the whole onboarding, `<run>-<step>-<what>`, so its GPU time
-   is easy to find. Save the job ID as `<cluster>:<job id>` as soon as the job is submitted. Use
-   that form wherever you record the job: beside the GPU-time output (the helper's provenance
-   holds bare job IDs, with no cluster), in the hand-off, and in every recheck before a retry. Job
-   IDs and cluster names are private run evidence: keep them out of public text, as
+1. Name every job by the route's naming rule. When the route has none, use one pattern for the
+   whole onboarding, `<run>-<step>-<what>`, so its GPU time is easy to find. Save the job ID as
+   `<cluster>:<job id>` as soon as the job is submitted. Use that form wherever you record the
+   job: beside the GPU-time output (the helper's provenance holds bare job IDs, with no cluster),
+   in the hand-off, and in every recheck before a retry. Job IDs and cluster names are private run
+   evidence: keep them out of public text, as
    [`aisim-dev-publish-aisim-data`](../../aisim-dev-publish-aisim-data/SKILL.md#rules) says.
 2. Run the image by the digests that [resolve the target](plan.md#resolve-the-target) pinned, and
    check the digest after import. Check CPU architecture support (for example arm64 hosts)
    separately from amd64 hosts instead of assuming one tag runs on both. Hash every other staged
    runtime input (manifests, wheels, scripts) and verify the hashes inside the job.
-3. Smoke first: a small shape and one client request. Check that rank, step, token-count and timing
-   fields exist and that exported client metrics are complete. Then the measured run.
+3. Smoke first, at the smallest scope that runs the job's path. For a serving run, a small shape
+   and one client request: check that rank, step, token-count and timing fields exist and that
+   exported client metrics are complete. For op collection, the smoke of
+   [`aisim-onboard-op-data-collect`](../../aisim-onboard-op-data-collect/SKILL.md#5-smoke-then-collect).
+   For `aisim onboard`, the guide's
+   [readiness smoke](../../../../docs/perf-model/fpm-self-service/implementation.md#check-timing-readiness-before-full-collection).
+   Then the measured run.
 4. Before the measured run, answer each
    [benchmark guidelines](../../../../docs/perf-model/collector/README.md#benchmark-guidelines) row
    in the run's manifest: observed (not requested) settings, workload, warmup count and cache state,
@@ -144,6 +154,11 @@ python/aisim/.venv/bin/python $S k8s --job job.json --pods pods.json --gpu-type 
   `-j <id>,<id>,...`). Completed jobs in one call must have the same GPU count. Failed and
   cancelled jobs become `failed` attempts and requeued jobs `retried` attempts, not part of the
   result. Queue wait is excluded by construction.
+- The helper classifies jobs by the scheduler state only. A job the scheduler reports `COMPLETED`
+  whose outputs failed the checks of [monitor to completion](#monitor-to-completion) still counts
+  in the result: the total is right, but not its split. Name that job and the check it failed
+  beside the output, and never edit the saved record. Make each job script exit with the measured
+  command's exit code, so the scheduler state agrees with the outputs.
 - The helper refuses a Slurm record with no `COMPLETED` job, and a Kubernetes Job that did not
   complete. Keep that saved record and its job IDs, and report that GPU time as unknown; never
   type it.

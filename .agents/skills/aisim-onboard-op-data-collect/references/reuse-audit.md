@@ -97,6 +97,26 @@ op key, phase, dtype and state dtype, source, donor, action, status (`planned`, 
 | `missing` | No table serves the query |
 | `unclassified` | The source is not known yet |
 
+No tool in this checkout reports this class per query: op source tags and `db.data_provenance`
+do not ([step 4](../SKILL.md#4-audit-reuse-then-plan) says what each shows). Classify each key
+from the two table views of step 4. A view key also holds the batch, token or context axis (a
+GEMM's m, an attention table's batch and `isl`); the rest is the op key and its dtypes:
+
+- The target's own view holds the op key, and the query's axis value lies inside the range of
+  those rows: `measured`.
+- Only the default view holds the op key: a donor class, by the same range rule.
+  `db.data_provenance` lists the admitted channels in priority order; the first whose table
+  holds the op key serves it.
+- The query's axis value lies beyond the range of the rows that price it, such as a prompt
+  longer than their largest `isl`: `extrapolated`, in either view.
+- Neither view holds the op key: `interpolated` when it lies between the serving table's op
+  keys, `extrapolated` when it lies beyond them.
+- A key you did not check: `unclassified`.
+
+The context and generation attention views fold the rows of every `kernel_source` lane into one
+table, and the first row wins: they show that some lane holds a key, not that the lane the query
+selects does.
+
 Decide per GPU; one GPU never qualifies another. Expand failing or inconclusive regions first. A
 broader recollection than requested is a cost and scope choice that needs authorization.
 

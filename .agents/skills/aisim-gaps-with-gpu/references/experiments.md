@@ -189,13 +189,13 @@ analysis of `aisim-gaps-no-gpu`.
    [scoring rules](../../aisim-onboard-validate/references/scoring.md) of
    `aisim-onboard-validate`: engine replay only for end-to-end, the same statistic against the same
    statistic, exclusions counted.
-4. Score every truth basis that the user or the approved plan declares for a metric. A basis is one
-   accounting of the truth: the benchmark's own request accounting, or a declared variant of it
-   that names and counts the requests it leaves out, such as warm-up requests. Without a declared
-   variant, the benchmark's own accounting is the only basis. The basis they name decides the
-   rules, never one chosen after the scores; report every other basis beside it, with the same
-   cells and statistics. A basis that cannot be computed is reported unavailable, with its reason,
-   and is never replaced with another basis.
+4. Score every truth basis that the user or the approved plan declares for a metric. A basis is an
+   accounting of the truth as
+   [freeze the comparison](../../aisim-onboard-validate/references/scoring.md#freeze-the-comparison)
+   defines it, such as one that leaves out warm-up requests. Without a declared variant, the
+   benchmark's own accounting is the only basis. The basis they name decides the rules; report
+   every other basis beside it, with the same cells and statistics. A basis that cannot be
+   computed is reported unavailable, with its reason, and is never replaced with another basis.
 5. Check that the cells that must not move reproduce exactly.
 6. Run the repository's regression and parity tests for the changed path
    ([`aisim-dev-replay-parity`](../../aisim-dev-replay-parity/SKILL.md) for replay semantics, and

@@ -20,7 +20,9 @@ can check. Library names are in the
 | End-to-end truth with point statistics only | The library | Point and statistic |
 
 - End-to-end: one record per truth metric (TTFT, TPOT) per cell. A cell's TTFT and TPOT records
-  carry the same points and request IDs. This checkout has no end-to-end record writer script.
+  carry the same points and request IDs. This checkout has no end-to-end record writer script:
+  build each record with the library as the [steps](#steps) say, and use the library calls of
+  `scripts/fpm_accuracy/write_step_eval_records.py` as an example.
 - The record schema has no metric field. Name each end-to-end record's truth metric in a truth
   `Assumption` named `metric`, with value `ttft_ms` or `tpot_ms` and status `verified`. This is
   how a reader tells a cell's TTFT and TPOT records apart.
@@ -47,11 +49,17 @@ can check. Library names are in the
 2. Pin the prediction identity with
    `PredictionIdentity.build(code_path, data_pins, spec_sha256, code_version=...)`. `code_path`
    names the prediction path, never a commit SHA (the step writer uses `op_model_step`).
-   `data_pins` are SHA-256 of the exact profiles and tables used. `code_version` changes whenever
-   estimation logic changes. The fingerprint hashes `code_path`, `code_version`, `data_pins` and
-   `spec_sha256`. With a release or behavior version as `code_version`, unrelated commits leave it
-   unchanged. The step writer sets `code_version` to the full commit SHA, so its records match only
-   a prediction at that exact commit.
+   `data_pins` are SHA-256 of the exact profiles and tables used. Published data read at the
+   revision of its pin file (`python/aisim/src/aisim_core/data/op_latency_pin.json`,
+   `host_cost_pin.json`) is pinned by the SHA-256 of that pin file, as the step writer does: the
+   revision fixes every table. This holds only when no local root or other revision replaced it
+   ([default operation data](../../../../docs/reference/cli.md#default-operation-data),
+   [measured CPU overhead](../../../../docs/replay/engine/README.md#measured-cpu-overhead)). Hash
+   local or unpublished files one by one. `code_version` changes whenever estimation logic
+   changes. The fingerprint hashes `code_path`, `code_version`, `data_pins` and `spec_sha256`.
+   With a release or behavior version as `code_version`, unrelated commits leave it unchanged.
+   The step writer sets `code_version` to the full commit SHA, so its records match only a
+   prediction at that exact commit.
 3. Reuse an existing record instead of writing a new one only when the
    [plan's reuse rules](../../aisim-onboard/references/plan.md) allow it. Retry failed or partial
    records after fixing their cause; keep the earlier attempt and set the new record's

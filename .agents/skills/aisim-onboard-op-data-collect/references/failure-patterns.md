@@ -58,7 +58,8 @@ dry run or subprocess failure must raise instead, so failed coverage stays visib
 
 ## Latency and schema check
 
-Run from `python/aisim/` on one staged version directory:
+Run on one staged version directory
+([quality gates](../SKILL.md#7-quality-gates-judge-content-not-status), item 3):
 
 ```bash
 python3 - <<'PY'
@@ -68,7 +69,7 @@ from pathlib import Path
 import pyarrow.parquet as pq
 
 ZERO_LATENCY_FILES = {"computescale_perf.parquet"}
-root = Path("src/aisim_core/systems/data/<system>/<family>/<backend>/<version>")
+root = Path("<staging data root>/<system>/<family>/<backend>/<version>")
 failed = False
 paths = sorted(root.glob("*_perf.parquet"))
 if not paths:
