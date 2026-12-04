@@ -2006,6 +2006,31 @@ def _worker_command(command: list[str], environment: dict[str, str] | None):
     return ["python3", "-I", "-S", "-c", bootstrap, *command], {"stdin_text": json.dumps(environment)}
 
 
+_RUN_SCRIPT_EXPORT_RE = re.compile(r"^export ([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.MULTILINE)
+
+
+def _reject_shadowed_worker_environment(run_script: str, names: set[str]) -> None:
+    """Fail closed when run.sh would overwrite a worker-delivered environment value.
+
+    Private ``extra_env`` entries reach the engine through the worker process
+    environment, before run.sh runs. When the last ``export`` of the same name
+    in run.sh assigns a literal (for example a hardware-fact NCCL setting), it
+    would silently replace the caller's value. An export that expands a shell
+    variable (``${NAME:-default}`` or a saved copy of the inherited value)
+    keeps the caller's value and is allowed.
+    """
+    last = dict(_RUN_SCRIPT_EXPORT_RE.findall(run_script))
+    shadowed = sorted(name for name in names if name in last and "$" not in last[name])
+    if shadowed:
+        raise ValueError(
+            "extra_env cannot override "
+            + ", ".join(shadowed)
+            + ": the generated run.sh sets it from the target hardware/deployment facts after the "
+            "worker environment is applied. Remove the entry, or change the rendered deployment "
+            "(for example the topology) that sets it"
+        )
+
+
 def _write_runtime_environment(cell_dir: Path, overrides: dict[str, Any]) -> None:
     # This script is sourced before version detection and preflight as well as by the gate.
     lines = ["# Generated Collector deployment environment."]
@@ -2059,22 +2084,33 @@ def _render_cell(
     smoke: bool = False,
     resolve_environment: bool = True,
     worker_environment: dict[str, str] | None = None,
+    check_worker_environment: bool = True,
 ) -> dict[str, Any]:
     if getattr(plan, "backend", "vllm") == "sglang":
         # The Generator's FPM target renders Dynamo vLLM cells only. The SGLang builder asks this function for the
         # vLLM render of the same cell and translates it.
         from . import sglang_fpm_builder
 
-        return sglang_fpm_builder.render_cell(
+        artifacts = sglang_fpm_builder.render_cell(
             plan,
             cell,
             cell_dir,
             generator_overrides,
             smoke=smoke,
             render_vllm_cell=partial(
-                _render_cell, resolve_environment=resolve_environment, worker_environment=worker_environment
+                _render_cell,
+                resolve_environment=resolve_environment,
+                worker_environment=worker_environment,
+                check_worker_environment=False,
             ),
         )
+        # Check the translated launcher: it may restore a worker-delivered value after its exports.
+        archive = archive_generator_overrides(generator_overrides)
+        _reject_shadowed_worker_environment(
+            (cell_dir / FPM_RUN_SCRIPT_FILENAME).read_text(),
+            {item["name"] for item in archive["K8sConfig"]["extra_env"] if "value_from_env" in item},
+        )
+        return artifacts
     from aisim.generator.api import generate_from_request
     from aisim.generator.naive import build_naive_generator_params
     from aisim.generator.request import from_legacy_params
@@ -2142,6 +2178,8 @@ def _render_cell(
     if errors:
         raise ValueError(f"invalid GeneratorRequest for {cell.cell_id}: {errors}")
     artifacts = generate_from_request(request, output_dir=str(cell_dir))
+    if check_worker_environment:
+        _reject_shadowed_worker_environment((cell_dir / FPM_RUN_SCRIPT_FILENAME).read_text(), set(references))
     # Both renderings retain the same digest-bound launch evidence.
     archived = archive_generator_overrides(params)
     if references:
