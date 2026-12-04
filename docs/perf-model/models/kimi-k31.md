@@ -77,8 +77,8 @@ The model case declaration retains TP1/2/4/8 (96/48/24/12 local heads).
 The native full-node adapter owns its visible GPU group and runs each selected
 case in a fresh subprocess, using the standard selection, checkpoint and
 failure accounting. H100/H200 (SM90), B200/GB200 (SM100), and B300/GB300
-(SM103) have native TP1/2/4/8 measurements with FP8 KV and eager forwards.
-The registry admits these SMs; other targeted SMs remain unverified. Grace
+(SM103) have native TP1/2/4/8 measurements with FP8 KV, eager prefill and
+CUDA graph decode. The registry admits these SMs. Grace
 TP8 spans two four-GPU hosts in one NVLink fabric.
 
 During decode graph capture the collector places CUDA event nodes immediately
@@ -107,12 +107,14 @@ from its mutable tag alone.
 
 ### DSA operations
 
-The [pinned operation dataset](https://huggingface.co/datasets/ai-dynamo/aisim-data/tree/cc10ece6f6690994abc59901512d2f4f4cd04108/data/op-latency)
+The [pinned operation dataset](https://huggingface.co/datasets/ai-dynamo/aisim-data/tree/e5e998aca50175005e703c353d60cadefc7aaa87/data/op-latency)
 provides native CUDA graph decode rows on H100 SXM, H200 SXM, B200 SXM,
 B300 SXM, GB200 and GB300. Each system covers the original 11 decode
 coordinates at TP1/2/4/8. GB300 TP8 also includes batch 1 and 4 at history
-512. The 312 prefill rows use the native eager context path. The manifests
-link the graph timings to their rank samples and runtime provenance.
+512. The 312 prefill rows use the native eager context path. The strict
+native Rust `silicon` lookup reproduces the published latency at all 578
+coordinates. The manifests link graph timings to rank samples and runtime
+provenance.
 
 The November 9 expanded dataset covers H100, H200, B200, GB200 and GB300 at
 TP1/2/4/8, plus B300 TP8. Its 504 new points join the unchanged 72 B300
@@ -129,9 +131,9 @@ At publication, strict-provenance, exact native Rust `silicon` lookups covered a
 against SemiAnalysis, full-model qualification, or current-head CI evidence.
 
 The November campaign used one dummy-initialized DSA layer, eager execution, CP=1,
-DCP=1 and no speculation. Systems beyond the six listed above, serving graph/overlap
-behavior and SemiAnalysis configurations requiring speculation or context
-parallelism remain outside this operation-level measurement scope.
+DCP=1 and no speculation. The decode refresh measures that layer inside native
+CUDA graph replay. Full-model request latency and overlap between layers require
+separate end-to-end measurements.
 
 ### Whole-forward latency on GB300 TP8
 
