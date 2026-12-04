@@ -44,9 +44,9 @@ from scripts.release.package_identity import installed_distribution, runtime_mod
 SCHEMA = "aisim.sglang-step-accuracy/v2"
 PHASES = ("prefill", "decode", "mixed", "verify", "draft", "draft_extend")
 # SGLang records one iteration per scheduler step. With speculation on, an iteration holds several forward passes.
-# The AISimLab step phases are per forward pass (EXTEND -> prefill, TARGET_VERIFY -> verify, the draft worker's decode
-# -> draft, DRAFT_EXTEND -> draft_extend): each is the recording's device time of one category against the
-# estimator's operations whose names match a pattern (``estimate_forward_pass_detailed``).
+# The step phases of the ``aisim-eval/v1`` step records are per forward pass (EXTEND -> prefill, TARGET_VERIFY ->
+# verify, the draft worker's decode -> draft, DRAFT_EXTEND -> draft_extend): each is the recording's device time of
+# one category against the estimator's operations whose names match a pattern (``estimate_forward_pass_detailed``).
 # SGLang 0.5.23 times the draft extend that follows a prefill on the target's timer (``_draft_extend_for_prefill``
 # runs the draft model eagerly), so it is part of the ``extend`` category: a prefill forward is priced with the
 # draft prefill ops too.

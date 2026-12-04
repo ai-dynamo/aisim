@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Step eval records: C1 per-case Parquet, C3 inputs, C6 exclusions and the written record."""
+"""Step eval records: per-case Parquet, step inputs, exclusion reasons and the written record."""
 
 import gzip
 import hashlib

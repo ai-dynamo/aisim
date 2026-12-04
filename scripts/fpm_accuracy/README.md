@@ -256,7 +256,7 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   round is one recorded iteration), mixed steps, and the `verify`, `draft` and `draft_extend` parts of each scored
   speculative round are scored separately, with MAPE, standard error `std / sqrt(n)`,
   signed bias, median and p90, and bins by decode requests and prefill tokens. Idle heartbeats are not steps.
-- Phases are per forward pass, as AISimLab defines them. Without speculation an iteration is one forward pass
+- Phases are per forward pass, as in the `aisim-eval/v1` step records. Without speculation an iteration is one forward pass
   (`prefill`, `decode`, `mixed`). With speculation an iteration holds several, so the scorer reports two levels: the
   `phases` (forward level) are `prefill` (the `extend` device-time category), `verify` (`target_verify`), `draft`
   (`eagle_draft`, the draft decodes of one iteration summed into one case) and `draft_extend`
@@ -277,7 +277,7 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
 - Every `--pairs-out` row carries a unique `case_id` and the step's `phase`, `batch_size`, `num_tokens`,
   `context_len`, `lanes`, `verify_width` (the verification width SGLang records as `spec_num_draft_tokens`, 4 for 3
   speculative steps: the draft tokens plus the verified root) and `accept_length` (the mean of the recorded accept
-  lengths). `write_step_eval_records.py` renames the last two to the AISimLab step inputs `num_draft_tokens` and
+  lengths). `write_step_eval_records.py` renames the last two to the `aisim-eval/v1` step inputs `num_draft_tokens` and
   `accept_len` in the record's `inputs_json`.
 - `--gate` takes the nominal gate; a phase passes up to the gate plus one point, and the result keeps both.
 - Decode counters are packed by the verification width (the speculative depth plus one: `nextn`, or the depth of
@@ -329,8 +329,7 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   (`inputs.drop_shifted`) next to `phase_ops`; `--min-steps` is `min_steps` in the result. `runtime.scorer` names the scorer
   file's SHA-256 and, in a git checkout, its commit and whether the file differed from it; `runtime.distribution` names the
   installed AISim distribution (the version does not name a commit).
-- `write_step_eval_records.py` turns a cell's `--pairs-out` rows into an `aisim-eval/v1` record (AISimLab producer
-  conventions: per-case Parquet, step `inputs_json`, `prediction_unsupported:`/`prediction_error:` exclusions). It
+- `write_step_eval_records.py` turns a cell's `--pairs-out` rows into an `aisim-eval/v1` record (its layout: per-case Parquet, step `inputs_json`, `prediction_unsupported:`/`prediction_error:` exclusions). It
   needs the AISim runtime, and writes only held-out profiling results unless `--allow-diagnostic` is given. Forward
   passes of iterations that were dropped, invalid or unavailable are counted, not left out. It refuses a pairs file
   that is not the one the result wrote (SHA-256 and window), shards the manifest does not list with the same
@@ -403,7 +402,6 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   | `aisim_core.data.validate` (PR validation) | Re-verification needs a predictor factory for the record; none is registered for `op_model_step` (`no_predictor` fails closed), so a step record is not attested `verified` there. |
   | `aisim-benchmark-plan` (`plan_catalog.py`) | Counts only `verified` or `qualified` accuracy with a matching prediction fingerprint as reusable, so a cell that has only step records is listed under `evaluate_only`. |
   | `aisim-benchmark-evaluate` (`check_eval_record.py`) | Without `--predictor` it loads the record, checks that its file name is its content hash and reports its `gpu_time` findings. |
-  | AISimLab (`aisimlab doctor --lint`, an external tool) | Lints the records against its producer conventions. |
 - `merge` pools distinct cells of one seed and window exactly from their sums, a micro average over steps with its
   denominators. It refuses calibration-seed or warm-up inputs without `--allow-diagnostic`, inputs that scored
   the same shard under two labels (compared by the digest of the file, and by that of the decompressed rows where the
