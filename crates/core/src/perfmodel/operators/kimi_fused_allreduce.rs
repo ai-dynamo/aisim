@@ -49,11 +49,6 @@ fn curve_cells<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<ExposedCell
 /// A saved spec can be supplied directly without passing through the Python
 /// model compiler. Keep its declared deployment consistent with this curve.
 pub(crate) fn validate_spec(spec: &EngineSpec) -> Result<(), AicError> {
-    fn uses_curve(op: &Op) -> bool {
-        matches!(op, Op::KimiK31FusedAllReduce(_) | Op::KimiK31FusedMoe(_))
-            || matches!(op, Op::Fallback(group) if matches!(group.primary.as_ref(), Op::KimiK31FusedAllReduce(_) | Op::KimiK31FusedMoe(_)))
-    }
-
     fn primary(op: &Op) -> &Op {
         match op {
             Op::Fallback(group) => group.primary.as_ref(),
@@ -85,8 +80,13 @@ pub(crate) fn validate_spec(spec: &EngineSpec) -> Result<(), AicError> {
     let engine = &spec.engine;
     let map = &engine.parallel;
     let quant = &engine.quantization;
-    if spec.context_ops.iter().any(uses_curve)
-        || (spec.generation_ops.iter().any(uses_curve)
+    let context_uses_curve = spec
+        .context_ops
+        .iter()
+        .map(primary)
+        .any(|op| matches!(op, Op::KimiK31FusedAllReduce(_) | Op::KimiK31FusedMoe(_)));
+    if context_uses_curve
+        || ((comm.is_some() || moe.is_some())
             && !(map.tp_size == 8
                 && map.pp_size == 1
                 && map.moe_tp_size == Some(8)
