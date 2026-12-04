@@ -119,6 +119,7 @@ def test_replay_prices_only_the_pinned_kernel():
 
 @pytest.mark.parametrize(("environment", "expected"), [({"VLLM_MXFP4_USE_MARLIN": "1"}, MARLIN), ({}, None)])
 def test_resolved_kernel_reaches_the_replay_timing_config(environment, expected):
+    pytest.importorskip("aisim._runtime")
     from aisim.runner import _materialize_engine_role
 
     args = engine_args(deployment(resolve("0.21.0", environment)), "aggregated", "0.32.0")
