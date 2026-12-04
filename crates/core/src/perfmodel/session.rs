@@ -623,7 +623,7 @@ pub(crate) fn query_generation_op(
     prefix: u32,
     x_override: Option<u32>,
 ) -> Result<PerformanceResult, AicError> {
-    op.query(
+    op.query_with_decode_history(
         db,
         &generation_op_runtime(
             batch_size,
@@ -633,6 +633,7 @@ pub(crate) fn query_generation_op(
             prefix,
             x_override,
         ),
+        kv_seq_tokens.saturating_sub(1),
     )
 }
 

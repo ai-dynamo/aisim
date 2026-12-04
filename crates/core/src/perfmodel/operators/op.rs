@@ -386,6 +386,7 @@ impl Op {
         }
     }
 
+    /// Peel shape-preserving wrappers around a single primary.
     pub(super) fn without_identity_wrappers(&self) -> &Op {
         let mut op = self;
         loop {

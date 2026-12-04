@@ -3746,7 +3746,7 @@ impl Engine {
     }
 
     /// Evaluate an index-addressed sublist of the compiled GENERATION op list
-    /// at the decode-step shape (see [`Self::evaluate_context_ops`]).
+    /// at the decode-step shape. `s` includes the current decode token.
     #[allow(clippy::too_many_arguments)]
     pub fn evaluate_generation_ops(
         &self,
@@ -3782,6 +3782,24 @@ impl Engine {
         Ok(strip_per_op_metadata(out.into_values()))
     }
 
+    fn validate_ad_hoc_ops(ops: &[Op]) -> Result<(), AicError> {
+        fn contains_kimi_curve(op: &Op) -> bool {
+            matches!(op, Op::KimiK31FusedAllReduce(_) | Op::KimiK31FusedMoe(_))
+                || op
+                    .child_groups()
+                    .into_iter()
+                    .flatten()
+                    .any(contains_kimi_curve)
+        }
+        Self::reject_sd_round_ops(ops)?;
+        if ops.iter().any(contains_kimi_curve) {
+            return Err(AicError::InvalidEngineConfig(
+                "Kimi graph calibration requires a qualified compiled decode op".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Evaluate an ad-hoc op list (a JSON array of `OpSpec` objects, the same
     /// externally-tagged encoding `EngineSpec` uses) against this engine's
     /// database. Serves op lists that are deliberately NOT in the compiled
@@ -3797,25 +3815,12 @@ impl Engine {
         imbalance_correction_scale: f64,
         x_override: Option<u32>,
     ) -> Result<Vec<PerOpValue>, AicError> {
-        fn contains_kimi_curve(op: &Op) -> bool {
-            matches!(op, Op::KimiK31FusedAllReduce(_) | Op::KimiK31FusedMoe(_))
-                || op
-                    .child_groups()
-                    .into_iter()
-                    .flatten()
-                    .any(contains_kimi_curve)
-        }
         self.check_profile_phase(is_context)?;
         self.reject_full_round_surface("ad-hoc operation queries")?;
         let ops: Vec<Op> = serde_json::from_str(ops_json).map_err(|e| {
             AicError::InvalidEngineConfig(format!("evaluate_ops_json: invalid op list JSON: {e}"))
         })?;
-        Self::reject_sd_round_ops(&ops)?;
-        if ops.iter().any(contains_kimi_curve) {
-            return Err(AicError::InvalidEngineConfig(
-                "Kimi graph calibration requires a qualified compiled decode op".into(),
-            ));
-        }
+        Self::validate_ad_hoc_ops(&ops)?;
         let mut out = PerOpFold::new(if is_context { "context" } else { "generation" });
         for op in &ops {
             let r = if is_context {
@@ -3923,7 +3928,7 @@ impl Engine {
                 "evaluate_ops_sol_json: invalid op list JSON: {e}"
             ))
         })?;
-        Self::reject_sd_round_ops(&ops)?;
+        Self::validate_ad_hoc_ops(&ops)?;
         let sol_db = self.db.sol_full_view();
         let mut out = PerOpSolFold::default();
         for op in &ops {
@@ -5901,26 +5906,46 @@ pub(crate) mod tests {
                 .unwrap(),
             last_two
         );
-        let fallback = crate::operators::FallbackOp::new(
-            "fused",
-            Op::TokenScale(crate::operators::op::TokenScaleOp {
-                op: Box::new(spec.generation_ops[0].clone()),
-                numerator: 1,
-                denominator: 1,
-            }),
-            vec![Op::Elementwise(ElementwiseOp::new("norm", 8192.0))],
-        );
+        let norm = ElementwiseOp::new("norm", 8192.0);
+        let component_ms = norm.query(engine.database(), 1).unwrap().latency_ms;
+        let fallback =
+            crate::operators::FallbackOp::new("fused", curve.clone(), vec![Op::Elementwise(norm)]);
         let mut wrapped = spec.clone();
         wrapped.generation_ops = vec![Op::Fallback(fallback)];
-        let row = restore(&wrapped)
-            .unwrap()
+        let wrapped_engine = restore(&wrapped).unwrap();
+        for (past, expected) in [(6144, 1.25), (6145, component_ms)] {
+            let indexed = wrapped_engine
+                .evaluate_generation_ops(&[0], 1, past + 1, 1.0, 0, None)
+                .unwrap();
+            assert_eq!(indexed[0].1, expected);
+            assert_eq!(
+                wrapped_engine.predict_decode_latency(1, past, 2).unwrap(),
+                expected
+            );
+        }
+        let row = wrapped_engine
             .static_phase_diagnostics(1, 1024, 0, false)
             .unwrap()
             .remove(0);
         assert_eq!(row.latency_ms, 0.75);
-        let sol = row.details.sol.unwrap();
+        let sol = row.details.sol.as_ref().unwrap();
         assert!(sol.memory_ms > 0.0);
         assert_eq!((sol.latency_ms, sol.math_ms), (sol.memory_ms, 0.0));
+
+        let Op::Fallback(group) = &mut wrapped.generation_ops[0] else {
+            unreachable!()
+        };
+        group.primary = Box::new(Op::TokenScale(crate::operators::op::TokenScaleOp {
+            op: Box::new(spec.generation_ops[0].clone()),
+            numerator: 1,
+            denominator: 1,
+        }));
+        let wrapped_row = restore(&wrapped)
+            .unwrap()
+            .static_phase_diagnostics(1, 1024, 0, false)
+            .unwrap()
+            .remove(0);
+        assert_eq!(wrapped_row, row);
 
         let invalid =
             |r: Result<Engine, AicError>| matches!(r, Err(AicError::InvalidEngineConfig(_)));
@@ -5982,19 +6007,24 @@ pub(crate) mod tests {
         wrong_tp.engine.parallel.tp_size = 4;
         assert!(invalid(restore(&wrong_tp)));
 
-        let injected = serde_json::to_string(&wrong_tp.generation_ops).unwrap();
         wrong_tp.generation_ops.clear();
         wrong_tp.engine.model_name = TEST_MODEL.into();
         wrong_tp.engine.parallel.moe_tp_size = Some(4);
         let engine = restore(&wrong_tp).unwrap();
-        for ad_hoc in [
-            injected,
-            serde_json::to_string(&unpaired.generation_ops).unwrap(),
-        ] {
-            let error = engine
-                .evaluate_ops_json(&ad_hoc, false, 1, 1024, 0, 1.0, None)
-                .unwrap_err();
-            assert!(matches!(error, AicError::InvalidEngineConfig(_)));
+        for op in &wrapped.generation_ops {
+            let injected = serde_json::to_string(std::slice::from_ref(op)).unwrap();
+            for error in [
+                engine
+                    .evaluate_ops_json(&injected, false, 1, 1024, 0, 1.0, None)
+                    .unwrap_err(),
+                engine
+                    .evaluate_ops_sol_json(&injected, false, 1, 1024, 0, 1.0, None)
+                    .unwrap_err(),
+            ] {
+                assert!(
+                    matches!(error, AicError::InvalidEngineConfig(msg) if msg.contains("qualified compiled decode op"))
+                );
+            }
         }
     }
 

@@ -78,14 +78,17 @@ def apply_kimi_fused_allreduce(generation_ops: list, engine: dict, systems_root:
         or engine["extra"].get("wideep_num_slots")
     ):
         return generation_ops
-    path = Path(systems_root) / "profiles/kimi_k31/gb300/sglang" / engine["backend_version"] / _PROFILE_NAME
-    if not path.is_file():
-        return generation_ops
     if engine["model_name"] != "moonshotai/Kimi-K3.1-Pro":
         config = Path(engine["model_name"]) / "config.json"
         if not config.is_file() or hashlib.sha256(config.read_bytes()).hexdigest() != _CONFIG_SHA256:
             return generation_ops
 
+    path = Path(systems_root) / "profiles/kimi_k31/gb300/sglang" / engine["backend_version"] / _PROFILE_NAME
+    if not path.is_file():
+        logger.warning(
+            "Using component all-reduce estimates for Kimi because the native calibration is missing at %s", path
+        )
+        return generation_ops
     encoded = path.read_bytes()
     card = json.loads(encoded)
     if (
