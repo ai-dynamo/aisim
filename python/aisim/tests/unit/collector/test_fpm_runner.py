@@ -6184,3 +6184,79 @@ def test_slurm_private_delivery_requires_explicit_shared_root(tmp_path, monkeypa
     assert root.stat().st_mode & 0o777 == 0o700
     delivery.cleanup()
     assert not Path(delivery.name).exists()
+
+
+def test_render_cell_rejects_private_environment_that_run_script_would_overwrite(tmp_path):
+    # Private extra_env reaches the engine through the worker process environment,
+    # before run.sh exports the hardware facts; a fact export would silently win.
+    cell = _cell()
+    plan = _plan(cell)
+    plan.system = "gb200"
+    overrides = {
+        "K8sConfig": {"k8s_image": "synthetic:image", "extra_env": [{"name": "NCCL_NVLS_ENABLE", "value": "0"}]}
+    }
+    shadowed = tmp_path / "shadowed"
+    shadowed.mkdir()
+    with pytest.raises(ValueError, match="extra_env cannot override NCCL_NVLS_ENABLE"):
+        _render_cell(plan, cell, shadowed, overrides, worker_environment={})
+
+    allowed = tmp_path / "allowed"
+    allowed.mkdir()
+    worker_environment = {}
+    overrides["K8sConfig"]["extra_env"] = [{"name": "NCCL_DEBUG", "value": "INFO"}]
+    _render_cell(plan, cell, allowed, overrides, worker_environment=worker_environment)
+    assert worker_environment["NCCL_DEBUG"] == "INFO"
+
+
+def test_shadowed_worker_environment_ignores_exports_that_keep_the_inherited_value():
+    script = 'export NCCL_P2P_LEVEL=NVL\nexport DYN_FPM_WORKER_ID="${DYN_FPM_WORKER_ID:-fpm}"\n'
+    fpm_runner._reject_shadowed_worker_environment(script, {"DYN_FPM_WORKER_ID", "HF_TOKEN"})
+    with pytest.raises(ValueError, match="NCCL_P2P_LEVEL"):
+        fpm_runner._reject_shadowed_worker_environment(script, {"NCCL_P2P_LEVEL"})
+
+
+@pytest.mark.parametrize(
+    ("name", "pod_value", "private_value"),
+    [("DYN_FPM_WORKER_ID", "pod-id", "private-id"), ("HF_HOME", "/cache/$tenant", "/private-cache")],
+)
+def test_render_cell_rejects_pod_environment_that_shadows_private_input(tmp_path, name, pod_value, private_value):
+    overrides = {
+        "K8sConfig": {
+            "k8s_image": "synthetic:image",
+            "worker_extra_pod_spec": {"mainContainer": {"env": [{"name": name, "value": pod_value}]}},
+            "extra_env": [{"name": name, "value": private_value}],
+        }
+    }
+    with pytest.raises(ValueError, match=f"extra_env cannot override {name}"):
+        _render_cell(_plan(_cell()), _cell(), tmp_path, overrides, worker_environment={})
+
+
+@pytest.mark.parametrize(
+    ("script", "preserved"),
+    [
+        ('export PRIVATE="${PRIVATE:-default}"', True),
+        ('export PRIVATE=pod\nexport PRIVATE="${PRIVATE:-default}"', False),
+        ('saved="${PRIVATE}"\nexport PRIVATE=pod\nexport PRIVATE="${saved}"', True),
+        ('export PRIVATE=pod\nsaved="${PRIVATE}"\nexport PRIVATE="${saved}"', False),
+        ('saved="${PRIVATE}"\nsaved=pod\nexport PRIVATE="${saved}"', False),
+        ("export PRIVATE='/cache/$tenant'", False),
+        (r'export PRIVATE="\$PRIVATE"', False),
+        ('export PRIVATE="${OTHER:-default}"', False),
+        ('export PRIVATE="${PRIVATE}-suffix"', False),
+        ('export PRIVATE="${PRIVATE:-default}-${OTHER:-suffix}"', False),
+    ],
+)
+def test_worker_environment_validation_matches_shell_assignment_order(script, preserved):
+    observed = subprocess.run(
+        ["bash", "-c", script + '\nprintf %s "$PRIVATE"'],
+        env={"PRIVATE": "private-value"},
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert (observed.stdout == "private-value") is preserved
+    if preserved:
+        fpm_runner._reject_shadowed_worker_environment(script, {"PRIVATE"})
+    else:
+        with pytest.raises(ValueError, match="extra_env cannot override PRIVATE"):
+            fpm_runner._reject_shadowed_worker_environment(script, {"PRIVATE"})

@@ -20,6 +20,6 @@ identity but executes a W4A16 dequant kernel family is recorded exactly so
 (the `moe quant->kernel` arrow in results); admission never equates
 "checkpoint loads" with "precision measured". Kernels no taxonomy rule labels are the
 record's `unclassified_kernels`; covering them is the coverage-gap step. End-to-end accuracy
-is the `aic-silicon-align` skill and the e2e accuracy CI, not a harness step.
+is checked by the `aisim-onboard-validate` skill and the e2e accuracy CI, not a harness step.
 
 `components/gates.py grade --sm <sm> --repo <repo> --results <job dirs>` exits 0 when the path gates that name the repo are aligned.

@@ -837,7 +837,8 @@ Raw traces, token arrays, local paths, and logs remain private. Only explicit
 numerical projections and approved source links enter the public payload.
 
 New `self_collected` publications require exactly the eight silicon feature rows
-from the [collection skill](../../.agents/skills/aisim-agentx-collect/SKILL.md).
+from the [AgentX collection guide](../../.agents/skills/aisim-onboard-validate/references/agentx-collect.md)
+of the `aisim-onboard-validate` skill.
 Configured states must be resolved, including evidenced `not_applicable` values;
 observed use may remain unknown. Enabled sub-block reuse requires positive
 `match_granularity_tokens` and `block_size`, hybrid caching requires `cache_types`,
