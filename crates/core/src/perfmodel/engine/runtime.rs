@@ -5886,7 +5886,11 @@ pub(crate) mod tests {
         assert_eq!(engine.predict_decode_latency_total(1, 1024).unwrap(), 0.75);
         let fallback = crate::operators::FallbackOp::new(
             "fused",
-            curve,
+            Op::TokenScale(crate::operators::op::TokenScaleOp {
+                op: Box::new(curve),
+                numerator: 1,
+                denominator: 1,
+            }),
             vec![Op::Elementwise(ElementwiseOp::new("norm", 8192.0))],
         );
         let mut wrapped = spec.clone();
@@ -5907,10 +5911,19 @@ pub(crate) mod tests {
             PerfDatabase::load_resolved(&root, "b300_sxm", "sglang", "0.5.21", false, false, true)
                 .unwrap();
         assert!(invalid(Engine::build(spec.clone(), Arc::new(db))));
-        let moe = crate::perfmodel::engine::spec::tests::all_op_variants()
+        let mut moe = crate::perfmodel::engine::spec::tests::all_op_variants()
             .into_iter()
-            .find(|op| matches!(op, Op::KimiK31FusedMoe(_)))
+            .find_map(|op| match op {
+                Op::KimiK31FusedMoe(moe) => Some(moe),
+                _ => None,
+            })
             .unwrap();
+        moe.expert.scale_factor = 92.0;
+        moe.expert.moe_kernel_source = Some(crate::operators::kimi_fused_moe::KERNEL.into());
+        moe.cells[0].past = 1024;
+        let moe = Op::KimiK31FusedMoe(moe);
+        wrapped.generation_ops.push(moe.clone());
+        restore(&wrapped).expect("identity-wrapped all-reduce owns the matching MoE finalize");
         let mut unpaired = spec.clone();
         unpaired.generation_ops = vec![Op::Overlap(OverlapOp::new("overlap", vec![], vec![moe]))];
         assert!(

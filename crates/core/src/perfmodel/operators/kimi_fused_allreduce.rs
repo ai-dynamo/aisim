@@ -74,17 +74,14 @@ fn covers_finalize(op: &Op, moe: &KimiK31FusedMoeOp) -> bool {
         matches!(op, Op::KimiK31FusedAllReduce(ar)
         if ar.cells.iter().map(|r| (r.batch, r.past)).eq(moe.cells.iter().map(|r| (r.batch, r.past))))
     };
-    match op {
-        Op::Fallback(group) => matches_curve(&group.primary),
+    match op.without_identity_token_scale() {
+        Op::Fallback(group) => matches_curve(group.primary.without_identity_token_scale()),
         Op::Overlap(group) => group
             .group_a
             .iter()
             .chain(&group.group_b)
             .any(|op| covers_finalize(op, moe)),
-        Op::TokenScale(scale) if scale.numerator == scale.denominator => {
-            covers_finalize(&scale.op, moe)
-        }
-        _ => matches_curve(op),
+        op => matches_curve(op),
     }
 }
 

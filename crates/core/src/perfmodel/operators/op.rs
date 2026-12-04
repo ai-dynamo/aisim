@@ -385,6 +385,17 @@ impl Op {
         }
     }
 
+    pub(super) fn without_identity_token_scale(&self) -> &Op {
+        let mut op = self;
+        while let Op::TokenScale(scale) = op
+            && scale.numerator != 0
+            && scale.numerator == scale.denominator
+        {
+            op = &scale.op;
+        }
+        op
+    }
+
     pub(crate) fn child_groups(&self) -> [&[Op]; 2] {
         match self {
             Op::Fallback(o) => [std::slice::from_ref(o.primary.as_ref()), &o.fallback],
@@ -788,7 +799,7 @@ impl Op {
             Op::Fallback(op) => {
                 // The trace has no roofline. SOL diagnostics use the sum of its component rooflines.
                 if db.database_mode == crate::common::enums::DatabaseMode::SolFull
-                    && let Some(validation) = match op.primary.as_ref() {
+                    && let Some(validation) = match op.primary.without_identity_token_scale() {
                         Op::KimiK31FusedAllReduce(curve) => {
                             Some(curve.validate_database(&db.silicon_view()))
                         }

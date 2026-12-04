@@ -6,9 +6,12 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 
 from aisim_core.sdk.errors import InvalidEngineConfigurationError
+
+logger = logging.getLogger(__name__)
 
 PROFILE_NAME = "kimi_k31_fused_moe_graph.json"
 KERNEL = "sglang_mxfp4_flashinfer_trtllm_moe_kimi_k31_situ_cuda_graph"
@@ -27,6 +30,7 @@ def apply_kimi_fused_moe(ops: list, allreduce_profile: Path, allreduce_digest: s
     """Compile only alongside the matching all-reduce profile which owns finalize and RMSNorm."""
     path = allreduce_profile.with_name(PROFILE_NAME)
     if not path.is_file():
+        logger.warning("Using component MoE estimates for Kimi because the native calibration is missing at %s", path)
         return ops
     card = json.loads(path.read_bytes())
     if (

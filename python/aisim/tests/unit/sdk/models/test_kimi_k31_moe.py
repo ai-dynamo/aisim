@@ -14,7 +14,7 @@ from aisim_core.sdk.models import kimi_k31_moe as moe
 pytestmark = pytest.mark.unit
 
 
-def test_packaged_moe_scope_uses_the_native_lane_and_requires_its_fused_finalize():
+def test_packaged_moe_scope_uses_the_native_lane_and_requires_its_fused_finalize(tmp_path, caplog):
     root = files("aisim_core").joinpath("systems/profiles/kimi_k31/gb300/sglang/0.5.21")
     ar_path = root.joinpath(ar._PROFILE_NAME)
     ar_bytes = ar_path.read_bytes()
@@ -31,5 +31,7 @@ def test_packaged_moe_scope_uses_the_native_lane_and_requires_its_fused_finalize
     assert {(row["batch"], row["past"]) for row in primary["cells"]} == {
         (row["batch"], row["past"]) for row in deployment["rows"]
     }
+    assert moe.apply_kimi_fused_moe(ops, tmp_path / ar._PROFILE_NAME, digest, deployment) is ops
+    assert str(tmp_path / moe.PROFILE_NAME) in caplog.text
     with pytest.raises(InvalidEngineConfigurationError, match="incompatible native"):
         moe.apply_kimi_fused_moe(ops, ar_path, "different all-reduce boundary", deployment)
