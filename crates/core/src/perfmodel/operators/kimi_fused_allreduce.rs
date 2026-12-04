@@ -67,32 +67,33 @@ fn qualified_model(name: &str) -> bool {
         })
 }
 
-// The deferred finalize must run whenever MoE uses a calibrated coordinate.
-// A communication curve hidden on a conditional fallback branch cannot guarantee that.
-fn covers_finalize(op: &Op, moe: &KimiK31FusedMoeOp) -> bool {
-    let matches_curve = |op: &Op| {
-        matches!(op, Op::KimiK31FusedAllReduce(ar)
-        if ar.cells.iter().map(|r| (r.batch, r.past)).eq(moe.cells.iter().map(|r| (r.batch, r.past))))
-    };
-    match op.without_identity_token_scale() {
-        Op::Fallback(group) => matches_curve(group.primary.without_identity_token_scale()),
-        Op::Overlap(group) => group
-            .group_a
-            .iter()
-            .chain(&group.group_b)
-            .any(|op| covers_finalize(op, moe)),
-        op => matches_curve(op),
+// Only a primary consisting of the curve itself is certain to succeed at its
+// calibrated coordinates. A sibling in a compound primary could trigger fallback.
+fn is_curve_primary(op: &Op) -> bool {
+    match op.without_identity_wrappers() {
+        Op::Fallback(f) => is_curve_primary(&f.primary),
+        Op::KimiK31FusedAllReduce(_) | Op::KimiK31FusedMoe(_) => true,
+        _ => false,
     }
 }
 
 pub(crate) fn validate_spec(spec: &EngineSpec, db: &PerfDatabase) -> Result<(), AicError> {
-    fn visit(
-        ops: &[Op],
+    #[derive(Default)]
+    struct Curves<'a> {
+        allreduce: Vec<(&'a KimiK31FusedAllReduceOp, &'a [Op])>,
+        moe: Vec<(&'a KimiK31FusedMoeOp, &'a [Op])>,
+    }
+
+    fn visit<'a>(
+        ops: &'a [Op],
         decode: bool,
         spec: &EngineSpec,
         db: &PerfDatabase,
+        serial_group: &'a [Op],
+        curves: &mut Curves<'a>,
     ) -> Result<(), AicError> {
         for op in ops {
+            let op = op.without_identity_wrappers();
             match op {
                 Op::KimiK31FusedAllReduce(_) | Op::KimiK31FusedMoe(_)
                     if !decode || !qualified_deployment(spec, db) =>
@@ -101,47 +102,67 @@ pub(crate) fn validate_spec(spec: &EngineSpec, db: &PerfDatabase) -> Result<(), 
                         "Kimi graph calibration requires its native Kimi-K3.1-Pro GB300 TP8 decode deployment".into(),
                     ));
                 }
-                Op::KimiK31FusedAllReduce(ar) => ar.validate_database(db)?,
+                Op::KimiK31FusedAllReduce(ar) => {
+                    ar.validate_database(db)?;
+                    curves.allreduce.push((ar, serial_group));
+                }
                 Op::KimiK31FusedMoe(moe) => {
-                    if !spec
-                        .generation_ops
-                        .iter()
-                        .any(|op| covers_finalize(op, moe))
-                    {
-                        return Err(AicError::InvalidEngineConfig(
-                            "Kimi deferred-finalize MoE requires matching fused all-reduce coordinates".into(),
-                        ));
-                    }
                     moe.validate_database(db)?;
+                    curves.moe.push((moe, serial_group));
                 }
                 _ => {
-                    let preserves_shape = match op {
-                        Op::Fallback(_) | Op::Overlap(_) => true,
-                        Op::TokenScale(scale) => {
-                            scale.numerator != 0 && scale.numerator == scale.denominator
+                    let preserves_shape = matches!(op, Op::Fallback(_) | Op::Overlap(_));
+                    for (i, group) in op.child_groups().into_iter().enumerate() {
+                        if group.is_empty() {
+                            continue;
                         }
-                        _ => false,
-                    };
-                    for group in op.child_groups().into_iter().filter(|g| !g.is_empty()) {
-                        visit(group, decode && preserves_shape, spec, db)?;
+                        // Both sides of a nonempty overlap compete under max. A
+                        // fallback arm executes conditionally. Neither can pay
+                        // the finalize cost on behalf of a different serial arm.
+                        let additive = match op {
+                            Op::Overlap(g) => g.group_a.is_empty() || g.group_b.is_empty(),
+                            Op::Fallback(g) => i == 0 && is_curve_primary(&g.primary),
+                            _ => false,
+                        };
+                        let scope = if additive { serial_group } else { group };
+                        visit(group, decode && preserves_shape, spec, db, scope, curves)?;
                     }
                 }
             }
         }
         Ok(())
     }
-    visit(&spec.generation_ops, true, spec, db)?;
-    visit(&spec.context_ops, false, spec, db)?;
+    let mut curves = Curves::default();
+    let mut validate = |ops, decode| visit(ops, decode, spec, db, ops, &mut curves);
+    validate(&spec.generation_ops, true)?;
+    validate(&spec.context_ops, false)?;
     if let Some(vision) = &spec.vision {
         for ops in [
             &vision.patch_ops,
             &vision.transformer_ops,
             &vision.output_ops,
         ] {
-            visit(ops, false, spec, db)?;
+            validate(ops, false)?;
         }
     }
-    Ok(())
+    if curves.moe.is_empty() {
+        return Ok(());
+    }
+    if let ([(ar, ar_group)], [(moe, moe_group)]) =
+        (curves.allreduce.as_slice(), curves.moe.as_slice())
+        && std::ptr::eq(*ar_group, *moe_group)
+        && ar.scale_factor == moe.scale_factor
+        && ar
+            .cells
+            .iter()
+            .map(|r| (r.batch, r.past))
+            .eq(moe.cells.iter().map(|r| (r.batch, r.past)))
+    {
+        return Ok(());
+    }
+    Err(AicError::InvalidEngineConfig(
+        "Kimi deferred-finalize MoE requires one serial all-reduce/MoE pair with matching scale and coordinates".into(),
+    ))
 }
 
 fn qualified_deployment(spec: &EngineSpec, db: &PerfDatabase) -> bool {

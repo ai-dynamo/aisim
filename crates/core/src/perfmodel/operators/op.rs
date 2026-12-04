@@ -386,15 +386,22 @@ impl Op {
         }
     }
 
-    pub(super) fn without_identity_token_scale(&self) -> &Op {
+    pub(super) fn without_identity_wrappers(&self) -> &Op {
         let mut op = self;
-        while let Op::TokenScale(scale) = op
-            && scale.numerator != 0
-            && scale.numerator == scale.denominator
-        {
-            op = &scale.op;
+        loop {
+            op = match op {
+                Op::TokenScale(scale)
+                    if scale.numerator != 0 && scale.numerator == scale.denominator =>
+                {
+                    &scale.op
+                }
+                Op::Overlap(group) => match (group.group_a.as_slice(), group.group_b.as_slice()) {
+                    ([only], []) | ([], [only]) => only,
+                    _ => return op,
+                },
+                _ => return op,
+            };
         }
-        op
     }
 
     pub(crate) fn child_groups(&self) -> [&[Op]; 2] {
@@ -811,7 +818,7 @@ impl Op {
             Op::Fallback(op) => {
                 // The trace has no roofline. SOL diagnostics use the sum of its component rooflines.
                 if db.database_mode == crate::common::enums::DatabaseMode::SolFull
-                    && let Some(validation) = match op.primary.without_identity_token_scale() {
+                    && let Some(validation) = match op.primary.without_identity_wrappers() {
                         Op::KimiK31FusedAllReduce(curve) => {
                             Some(curve.validate_database(&db.silicon_view()))
                         }

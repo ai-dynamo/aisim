@@ -107,13 +107,14 @@ from its mutable tag alone.
 
 ### DSA operations
 
-The [pinned operation dataset](https://huggingface.co/datasets/ai-dynamo/aisim-data/tree/e5e998aca50175005e703c353d60cadefc7aaa87/data/op-latency)
+The [pinned operation dataset](https://huggingface.co/datasets/ai-dynamo/aisim-data/tree/f8fa028b6baab37fa6e427ab9cf8d9769f4a57e9/data/op-latency)
 provides native CUDA graph decode rows on H100 SXM, H200 SXM, B200 SXM,
 B300 SXM, GB200 and GB300. Each system covers the original 11 decode
-coordinates at TP1/2/4/8. GB300 TP8 also includes batch 1 and 4 at history
-512. The 312 prefill rows use the native eager context path. The strict
-native Rust `silicon` lookup reproduces the published latency at all 578
-coordinates. The manifests link graph timings to rank samples and runtime
+coordinates at TP1/2/4/8. GB300 and B300 SXM also include TP8 at batch 1 and 4
+with history 512. The 312 prefill rows use the native eager context path. The strict
+native Rust `silicon` lookup reproduced the 578 coordinates in the preceding
+[DSA release](https://huggingface.co/datasets/ai-dynamo/aisim-data/tree/e5e998aca50175005e703c353d60cadefc7aaa87/data/op-latency).
+The manifests link graph timings to rank samples and runtime
 provenance.
 
 The November 9 expanded dataset covers H100, H200, B200, GB200 and GB300 at

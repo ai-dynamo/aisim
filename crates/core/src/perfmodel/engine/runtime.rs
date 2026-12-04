@@ -5904,7 +5904,7 @@ pub(crate) mod tests {
         let fallback = crate::operators::FallbackOp::new(
             "fused",
             Op::TokenScale(crate::operators::op::TokenScaleOp {
-                op: Box::new(curve),
+                op: Box::new(spec.generation_ops[0].clone()),
                 numerator: 1,
                 denominator: 1,
             }),
@@ -5946,11 +5946,35 @@ pub(crate) mod tests {
         wrapped.generation_ops.push(moe.clone());
         restore(&wrapped).expect("identity-wrapped all-reduce owns the matching MoE finalize");
         let mut unpaired = spec.clone();
-        unpaired.generation_ops = vec![Op::Overlap(OverlapOp::new("overlap", vec![], vec![moe]))];
-        assert!(
-            matches!(restore(&unpaired), Err(AicError::InvalidEngineConfig(msg))
-            if msg.contains("requires matching fused all-reduce coordinates"))
-        );
+        let conditional = Op::Fallback(crate::operators::FallbackOp::new(
+            "conditional",
+            Op::Elementwise(ElementwiseOp::new("norm", 8192.0)),
+            vec![curve.clone()],
+        ));
+        let mut scaled = curve.clone();
+        scaled.set_scale_factor(2.0);
+        for ops in [
+            vec![Op::Overlap(OverlapOp::new(
+                "nested",
+                vec![],
+                vec![moe.clone()],
+            ))],
+            vec![moe.clone(), moe.clone(), curve.clone()],
+            vec![moe.clone(), curve.clone(), curve.clone()],
+            vec![moe.clone(), scaled],
+            vec![moe.clone(), conditional],
+            vec![Op::Overlap(OverlapOp::new(
+                "parallel",
+                vec![moe],
+                vec![curve],
+            ))],
+        ] {
+            unpaired.generation_ops = ops;
+            assert!(
+                matches!(restore(&unpaired), Err(AicError::InvalidEngineConfig(msg))
+                if msg.contains("one serial all-reduce/MoE pair"))
+            );
+        }
         let mut other_model = spec.clone();
         other_model.engine.model_name = TEST_MODEL.into();
         assert!(invalid(restore(&other_model)));

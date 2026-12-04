@@ -1179,8 +1179,24 @@ mod tests {
         };
         let expected_sol = component.query(&diagnostic, &ctx).unwrap().sol.unwrap();
         assert!(expected_sol.math_ms > 0.0 && expected_sol.mem_ms > 0.0);
-        let op = Op::Fallback(FallbackOp::new("moe", fused, vec![component]));
+        let primary = Op::Overlap(crate::operators::OverlapOp::new(
+            "wrapped",
+            vec![],
+            vec![fused],
+        ));
+        let op = Op::Fallback(FallbackOp::new("moe", primary, vec![component]));
         assert_eq!(op.query(&diagnostic, &ctx).unwrap().sol, Some(expected_sol));
+        let ar = Op::KimiK31FusedAllReduce(serde_json::from_str(
+            r#"{"name":"ar","scale_factor":1,"cells":[{"batch":1,"past":512,"exposed_ms":0.75},{"batch":1,"past":2048,"exposed_ms":1.25}]}"#,
+        ).unwrap());
+        // The 50 ms MoE and 0.75 ms finalize add only in the serial arm.
+        for (a, b, expected) in [
+            (vec![op.clone(), ar.clone()], vec![], 50.75),
+            (vec![op.clone()], vec![ar], 50.0),
+        ] {
+            let layout = Op::Overlap(crate::operators::OverlapOp::new("layout", a, b));
+            assert_eq!(layout.query(&db, &ctx).unwrap().latency_ms, expected);
+        }
         // At the endpoints, 92 layers at 1 ms give 1 + 46 + 3 and 2 + 138 + 4.
         // The midpoint is 97 ms. Outside the bracket the standalone component costs 92 × 8 ms.
         // Static decode's 2049-token attention length has 2048 cached tokens.

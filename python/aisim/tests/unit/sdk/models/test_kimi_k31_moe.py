@@ -35,3 +35,11 @@ def test_packaged_moe_scope_uses_the_native_lane_and_requires_its_fused_finalize
     assert str(tmp_path / moe.PROFILE_NAME) in caplog.text
     with pytest.raises(InvalidEngineConfigurationError, match="incompatible native"):
         moe.apply_kimi_fused_moe(ops, ar_path, "different all-reduce boundary", deployment)
+    for invalid_scope in (ops[1:], [*ops, ops[0]]):
+        with pytest.raises(InvalidEngineConfigurationError, match="missing or duplicated"):
+            moe.apply_kimi_fused_moe(invalid_scope, ar_path, digest, deployment)
+    card = json.loads(root.joinpath(moe.PROFILE_NAME).read_bytes())
+    for change in ({"schema_version": 0}, {"kind": "other"}, {"moe_layers": 91}, {"rows": []}):
+        (tmp_path / moe.PROFILE_NAME).write_text(json.dumps({**card, **change}))
+        with pytest.raises(InvalidEngineConfigurationError, match="incompatible native"):
+            moe.apply_kimi_fused_moe(ops, tmp_path / ar._PROFILE_NAME, digest, deployment)
