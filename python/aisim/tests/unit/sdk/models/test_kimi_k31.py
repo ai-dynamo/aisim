@@ -108,8 +108,13 @@ def test_k31_gb300_compiles_shipped_allreduce_profile(tmp_path, k31_config, monk
     path = custom_root / profile
     path.parent.mkdir(parents=True)
     deployment = {**wire["engine"], "backend_version": "0.5.21"}
-    for key in ("native_version", "native_image_digest", "config_sha256"):
+    for key in ("native_version", "native_image_digest", "config_sha256", "generation_inventory_sha256"):
         path.write_text(json.dumps({**card, key: "mismatch"}))
+        with pytest.raises(InvalidEngineConfigurationError, match="incompatible native Kimi all-reduce"):
+            apply_kimi_fused_allreduce(components, deployment, str(custom_root))
+    row_without_latency = {k: v for k, v in card["rows"][0].items() if k != "exposed_ms"}
+    for payload in ("{", json.dumps({**card, "rows": [row_without_latency]})):
+        path.write_text(payload)
         with pytest.raises(InvalidEngineConfigurationError, match="incompatible native Kimi all-reduce"):
             apply_kimi_fused_allreduce(components, deployment, str(custom_root))
     # The incompatible card is present in both slots. These gates must run before loading it.
@@ -118,8 +123,15 @@ def test_k31_gb300_compiles_shipped_allreduce_profile(tmp_path, k31_config, monk
         assert apply_kimi_fused_allreduce(components, {**deployment, **change}, str(custom_root)) is components
 
     # Match each inventory digest so these cases reach the component-scope checks.
-    path.write_text(json.dumps({**card, "generation_inventory_sha256": generation_inventory_digest(components)}))
+    digest = generation_inventory_digest(components)
+    path.write_text(json.dumps({**card, "generation_inventory_sha256": digest.upper()}))
     assert apply_kimi_fused_allreduce(components, deployment, str(custom_root))[-1] == fused
+    native = {**deployment, "backend_version": card["native_version"]}
+    native_slot = path.parent.parent / card["native_version"]
+    assert apply_kimi_fused_allreduce(components, native, str(custom_root)) is components
+    assert str(native_slot / path.name) in caplog.text
+    native_slot.symlink_to(path.parent, target_is_directory=True)
+    assert apply_kimi_fused_allreduce(components, native, str(custom_root))[-1] == fused
     kind, payload = next(iter(components[0].items()))
     for ops in (
         components[1:],

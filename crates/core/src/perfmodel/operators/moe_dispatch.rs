@@ -761,12 +761,20 @@ mod tests {
         dispatch.moe_tp_size = 8;
         dispatch.moe_ep_size = 1;
         dispatch.scale_factor = 3.0;
-        let collective = CustomAllReduceOp::new("ar", 3.0, dispatch.hidden_size, 8);
-        let expected = collective.query(&db, 64).unwrap();
-        assert!(expected.sol.is_some());
+        // B200 intra-node bandwidth is 900 GB/s per rank. Each half-precision
+        // message crosses seven of eight ring segments in each of two passes.
+        let bytes_per_rank = 64 * 7168 * 2 * 2 * 7 / 8;
+        let expected_ms = 3.0 * f64::from(bytes_per_rank) / 900e9 * 1000.0;
         for pre in [true, false] {
             dispatch.pre_dispatch = pre;
-            assert_eq!(dispatch.query(&db, 64).unwrap(), expected);
+            let result = dispatch.query(&db, 64).unwrap();
+            assert!(
+                (result.latency_ms - expected_ms).abs() < 1e-12,
+                "{result:?}"
+            );
+            assert_eq!(result.source, Source::Sol);
+            assert_eq!(result.sol, Some(SolComponents::new(0.0, 0.0)));
+            assert_eq!(result.energy_wms, 0.0);
         }
     }
 

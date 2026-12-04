@@ -5913,7 +5913,35 @@ pub(crate) mod tests {
         let mut wrapped = spec.clone();
         wrapped.generation_ops = vec![Op::Fallback(fallback)];
         let wrapped_engine = restore(&wrapped).unwrap();
+        let empty = Op::Overlap(OverlapOp::new("empty", vec![], vec![]));
+        let broken = |primary, components| {
+            Op::Fallback(crate::operators::FallbackOp::new(
+                "fused", primary, components,
+            ))
+        };
+        let primary = &spec.generation_ops[0];
+        for invalid in [
+            broken(primary.clone(), vec![]),
+            broken(primary.clone(), vec![empty.clone()]),
+            broken(broken(primary.clone(), vec![]), vec![empty]),
+        ] {
+            let mut malformed = wrapped.clone();
+            malformed.generation_ops = vec![invalid];
+            assert!(matches!(restore(&malformed),
+                Err(AicError::InvalidEngineConfig(s)) if s.contains("requires component operations")));
+        }
         for (past, expected) in [(6144, 1.25), (6145, component_ms)] {
+            let ctx = RuntimeContext {
+                s: past + 1,
+                ..Default::default()
+            };
+            assert_eq!(
+                wrapped.generation_ops[0]
+                    .query(wrapped_engine.database(), &ctx)
+                    .unwrap()
+                    .latency_ms,
+                expected
+            );
             let indexed = wrapped_engine
                 .evaluate_generation_ops(&[0], 1, past + 1, 1.0, 0, None)
                 .unwrap();

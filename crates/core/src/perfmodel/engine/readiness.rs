@@ -14,6 +14,7 @@ use crate::common::enums::{
 use crate::config::PerfSource;
 use crate::operators::Op;
 use crate::operators::fpm_forward::{FpmForwardOp, FpmInterpolation, FpmPhase};
+use crate::operators::kimi_fused_allreduce::needs_component_fallback;
 use crate::perf_database::moe::MoeKernel;
 use crate::perf_database::{PerfDatabase, kernel_source_ok, parquet_loader::PerfReader};
 
@@ -269,34 +270,6 @@ pub(super) fn validate_glm53_sources<'a>(
 struct Availability<'a> {
     db: &'a PerfDatabase,
     tables: HashMap<String, bool>,
-}
-
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-enum ShapeCoverage {
-    Total,
-    Table,
-    KimiCurve,
-}
-
-/// Outside its measured shapes a curve requires a working fallback. Either
-/// branch of a nested Fallback can cover all shapes, whereas every child of
-/// an overlap or a sequential group must cover a shape to price the group.
-fn shape_coverage(op: &Op) -> ShapeCoverage {
-    use ShapeCoverage::*;
-    let combined = |ops: &[Op]| ops.iter().map(shape_coverage).max().unwrap_or(Total);
-    match op {
-        Op::KimiK31FusedAllReduce(_) => KimiCurve,
-        Op::Embedding(_) | Op::Elementwise(_) | Op::P2P(_) => Total,
-        Op::CustomAllReduce(comm) if comm.tp_size <= 1 => Total,
-        Op::Nccl(comm) if comm.num_gpus <= 1 => Total,
-        Op::Overlap(group) => combined(&group.group_a).max(combined(&group.group_b)),
-        Op::TokenScale(scale) => shape_coverage(&scale.op),
-        Op::Fallback(group) => match (shape_coverage(&group.primary), combined(&group.fallback)) {
-            (Total, _) | (_, Total) => Total,
-            (primary, fallback) => primary.max(fallback),
-        },
-        _ => Table,
-    }
 }
 
 impl Availability<'_> {
@@ -616,7 +589,7 @@ impl Availability<'_> {
                     self.op(&group.primary)
                 };
                 return match primary {
-                    Ok(()) if shape_coverage(&group.primary) != ShapeCoverage::KimiCurve => Ok(()),
+                    Ok(()) if !needs_component_fallback(&group.primary) => Ok(()),
                     Err(error) if !error.is_missing_perf_data() => Err(error),
                     _ => group.fallback.iter().try_for_each(|child| self.op(child)),
                 };

@@ -141,6 +141,7 @@ pub const ENGINE_CONFIG_SCHEMA_VERSION: u32 = 1;
 //   Legacy JSON leaves FPM state precision unrecorded; v31 bincode is rejected.
 //   Kimi fused all-reduce appends tag 51 under v32. Both readers round-trip
 //   earlier v32 op encodings byte for byte. A pre-tag-51 reader rejects tag 51 at decode.
+//   engine::spec::tests::legacy_v32_engine_spec_matches_frozen_bytes pins a pre-tag-51 encoding.
 pub const ENGINE_SPEC_SCHEMA_VERSION: u32 = 32;
 
 /// Static engine identity and setup information carried by an
