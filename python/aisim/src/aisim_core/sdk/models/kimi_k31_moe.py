@@ -6,6 +6,9 @@
 from __future__ import annotations
 
 import logging
+import math
+import re
+import sys
 from pathlib import Path
 
 from aisim_core.data.hygiene import json_sidecar_value
@@ -24,6 +27,27 @@ SCOPE = {
     "generation_shared_act_gate": "Elementwise",
     "generation_shared_down_gemm": "Gemm",
 }
+
+
+def _curve_cell(row: dict, invalid_card: str) -> dict:
+    if not isinstance(row, dict) or not all(
+        type(row.get(key)) is int and 0 < row[key] < 2**32 for key in ("batch", "past")
+    ):
+        raise InvalidEngineConfigurationError(invalid_card)
+    for key in ("exposed_front_ms", "shared_exposed_ms", "routed_scale", "standalone_lane_ms", "routed_active_ms"):
+        value = row.get(key)
+        if type(value) not in (float, int) or not 0 <= value <= sys.float_info.max:
+            raise InvalidEngineConfigurationError(f"{invalid_card}: invalid {key}")
+    reference, scale = row["standalone_lane_ms"], row["routed_scale"]
+    if (
+        reference <= 0
+        or scale <= 0
+        or not math.isclose(scale, float(row["routed_active_ms"]) / float(reference), rel_tol=1e-12)
+    ):
+        raise InvalidEngineConfigurationError(f"{invalid_card}: routed_scale disagrees with the fitted reference")
+    cell = {key: row[key] for key in ("batch", "past", "exposed_front_ms", "shared_exposed_ms", "routed_scale")}
+    cell["reference"] = {"StandaloneLaneMs": reference}
+    return cell
 
 
 def apply_kimi_fused_moe(ops: list, allreduce_profile: Path, allreduce_digest: str, deployment: dict) -> list:
@@ -50,7 +74,10 @@ def apply_kimi_fused_moe(ops: list, allreduce_profile: Path, allreduce_digest: s
         )
         or card.get("model_config_sha256") != deployment["config_sha256"]
         or card.get("moe_layers") != 92
-        or not card.get("rows")
+        or not isinstance(card.get("moe_perf_parquet_sha256"), str)
+        or not re.fullmatch(r"[0-9a-fA-F]{64}", card["moe_perf_parquet_sha256"])
+        or not isinstance(card.get("rows"), list)
+        or not card["rows"]
     ):
         raise InvalidEngineConfigurationError(invalid_card)
     scope = []
@@ -75,8 +102,7 @@ def apply_kimi_fused_moe(ops: list, allreduce_profile: Path, allreduce_digest: s
             }
     if expert is None or {next(iter(op.values()))["name"] for op in scope} != SCOPE.keys() or len(scope) != len(SCOPE):
         raise InvalidEngineConfigurationError("missing or duplicated Kimi MoE graph components")
-    fields = ("batch", "past", "exposed_front_ms", "routed_scale", "shared_exposed_ms")
-    cells = [{key: row[key] for key in fields} for row in card["rows"]]
+    cells = [_curve_cell(row, invalid_card) for row in card["rows"]]
     cells.sort(key=lambda row: (row["batch"], row["past"]))
     primary = {"KimiK31FusedMoe": {"name": OP_NAME, "scale_factor": 1.0, "expert": expert, "cells": cells}}
     return [*others, {"Fallback": {"name": OP_NAME, "primary": primary, "fallback": scope}}]

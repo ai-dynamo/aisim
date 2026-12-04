@@ -1007,6 +1007,9 @@ pub(crate) mod tests {
                     "power_law_1.01",
                 ),
                 cells: vec![crate::operators::kimi_fused_moe::MoeCell {
+                    reference: crate::operators::kimi_fused_moe::MoeReference::StandaloneLaneMs(
+                        92.0,
+                    ),
                     batch: 1,
                     past: 512,
                     exposed_front_ms: 1.0,

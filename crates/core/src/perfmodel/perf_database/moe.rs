@@ -1144,7 +1144,7 @@ mod tests {
 
     #[test]
     fn kimi_fused_moe_exact_interpolated_and_component_fallback() {
-        use crate::operators::kimi_fused_moe::{KERNEL, KimiK31FusedMoeOp, MoeCell};
+        use crate::operators::kimi_fused_moe::{KERNEL, KimiK31FusedMoeOp, MoeCell, MoeReference};
         use crate::operators::{FallbackOp, MoeOp, Op, RuntimeContext, Source};
         use crate::perf_database::PerfDatabase;
         use crate::perf_database::energy_test_fixtures::{Col, write_parquet};
@@ -1217,6 +1217,7 @@ mod tests {
             ..expert.clone()
         });
         let cell = |past, exposed_front_ms, routed_scale, shared_exposed_ms| MoeCell {
+            reference: MoeReference::StandaloneLaneMs(92.0),
             batch: 1,
             past,
             exposed_front_ms,
@@ -1262,7 +1263,15 @@ mod tests {
         reject_expert(|expert| expert.attention_dp_size = 2);
         reject_expert(|expert| expert.is_context = true);
         reject_expert(|expert| expert.is_gated = false);
+        reject_cells(|rows| rows[0].reference = MoeReference::StandaloneLaneMs(10.0));
         fused.validate_readiness(&db).unwrap();
+        let mut stale = fused.clone();
+        for cell in &mut stale.cells {
+            cell.reference = MoeReference::StandaloneLaneMs(93.0);
+        }
+        assert!(
+            matches!(stale.validate_readiness(&db), Err(AicError::InvalidPerfData(s)) if s.contains("expected 93 ms"))
+        );
         let mut missing_batch = fused.clone();
         missing_batch.cells.push(MoeCell {
             batch: 4,
@@ -1276,7 +1285,7 @@ mod tests {
         let component_roofline = roofline(&component).unwrap();
         let diagnostic = db.sol_full_view();
         let ctx = RuntimeContext {
-            s: 512,
+            s: 513,
             ..Default::default()
         };
         let expected_sol = component.query(&diagnostic, &ctx).unwrap().sol.unwrap();
@@ -1295,10 +1304,42 @@ mod tests {
             vec![],
             vec![moe],
         ));
-        let op = Op::Fallback(FallbackOp::new("moe", primary, vec![component]));
+        let op = Op::Fallback(FallbackOp::new("moe", primary, vec![component.clone()]));
         assert_eq!(op.query(&diagnostic, &ctx).unwrap().sol, Some(expected_sol));
         // The FPM roofline also prices the retained expert for a silicon-only primary.
         assert_eq!(roofline(&op).unwrap(), component_roofline);
+        // Restore the pair in its own native slot. Only batch 1 has a graph cell.
+        let decode_engine = |ops| {
+            let identity = serde_json::from_value(serde_json::json!({
+                "schema_version": 1, "model_name": "moonshotai/Kimi-K3.1-Pro",
+                "system_name": "gb300", "backend": "sglang", "backend_version": version,
+                "tp_size": 8, "pp_size": 1, "moe_tp_size": 8, "enable_shared_layer": false,
+                "weight_dtype": "bfloat16", "activation_dtype": "bfloat16", "kv_cache_dtype": "fp8",
+                "moe_dtype": "w4a8_mxfp4_mxfp8", "extra": {"attention_backend":"flashmla","comm_quant_mode":"half"}
+            })).unwrap();
+            let spec = crate::perfmodel::engine::spec::EngineSpec::new(identity, vec![], ops);
+            let engine = crate::perfmodel::engine::Engine::from_spec_bytes(
+                &spec.to_bincode().unwrap(),
+                root,
+            )
+            .unwrap();
+            engine
+                .validate_forward_pass_readiness(crate::ForwardPassWorkerType::Decode)
+                .unwrap();
+            engine
+        };
+        let norm = Op::Elementwise(crate::operators::ElementwiseOp::new("norm", 8192.0));
+        let finalize = Op::Fallback(FallbackOp::new("finalize", ar.clone(), vec![norm.clone()]));
+        let native = decode_engine(vec![op.clone(), finalize]);
+        let components = decode_engine(vec![component, norm]);
+        assert_eq!(native.predict_decode_latency_total(1, 512).unwrap(), 50.75);
+        let fallback_ms = components.predict_decode_latency_total(2, 2 * 512).unwrap();
+        assert!(fallback_ms.is_finite() && fallback_ms > 0.0);
+        assert_eq!(
+            native.predict_decode_latency_total(2, 2 * 512).unwrap(),
+            fallback_ms
+        );
+
         // The 50 ms MoE and 0.75 ms finalize add only in the serial arm.
         for (a, b, expected) in [
             (vec![op.clone(), ar.clone()], vec![], 50.75),
@@ -1314,17 +1355,21 @@ mod tests {
             .query_with_decode_history(&db, &RuntimeContext { s: 2049, ..ctx }, 2048)
             .unwrap();
         assert_eq!((upper.latency_ms, upper.source), (144.0, Source::Estimated));
-        for (s, ms, source) in [
+        for (past, ms, source) in [
             (512, 50.0, Source::Estimated),
             (1280, 97.0, Source::Estimated),
             (2049, 736.0, Source::Silicon),
         ] {
             let ctx = RuntimeContext {
-                s,
+                s: past + 1,
                 ..Default::default()
             };
             let result = op.query(&db, &ctx).unwrap();
-            assert_eq!((result.latency_ms, result.source), (ms, source), "past={s}");
+            assert_eq!(
+                (result.latency_ms, result.source),
+                (ms, source),
+                "past={past}"
+            );
         }
     }
 

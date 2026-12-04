@@ -85,6 +85,8 @@ compatibility. Recompile saved engines when updating the paired runtime.
 
 Schema 32 appends Kimi fused all-reduce (tag 51) and fused MoE (tag 52) while
 preserving existing op encodings. An older v32 reader rejects an unknown tag during decoding.
+Tag 52 stores the fitted standalone expert time in every cell. Recompile specs from
+the pre-release tag-52 preview that omitted this reference.
 
 Schema 29 adds an optional `vision` section to `EngineSpec`: the vision tower
 compiled under `ForwardPassPerfModelConfig::encoder_parallel`, priced by

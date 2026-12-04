@@ -317,7 +317,10 @@ def _chunked_prefill_key(ctx_tokens: int, gen_tokens: int, isl: int, osl: int, p
 
 
 # One full-model decode forward at batch 1 with 1,024 past tokens.
-_KIMI_K31_GB300_OPS = {"kimi_k31_gb300_tp8::fused_allreduce_ms": "generation_kimi_fused_allreduce"}
+_KIMI_K31_GB300_OPS = {
+    "kimi_k31_gb300_tp8::fused_allreduce_ms": "generation_kimi_fused_allreduce",
+    "kimi_k31_gb300_tp8::fused_moe_ms": "generation_kimi_fused_moe",
+}
 
 
 def _kimi_k31_gb300_references() -> dict[str, float]:

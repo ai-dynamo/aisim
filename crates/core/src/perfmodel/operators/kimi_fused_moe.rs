@@ -17,9 +17,17 @@ pub(crate) const KERNEL: &str = "sglang_mxfp4_flashinfer_trtllm_moe_kimi_k31_sit
 const VERSION: &str = "0.0.0.dev1+ge79de62d2.d20261104";
 const MOE_LAYERS: u32 = 92;
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum MoeReference {
+    /// Standalone expert latency summed over the calibrated MoE layers.
+    StandaloneLaneMs(f64),
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MoeCell {
+    // The reference tag (0) precedes the positive batch from pre-release cells.
+    pub reference: MoeReference,
     pub batch: u32,
     pub past: u32,
     pub exposed_front_ms: f64,
@@ -46,7 +54,10 @@ fn cells<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<MoeCell>, D::Erro
 fn validate_cells(rows: &[MoeCell]) -> Result<(), AicError> {
     if rows.is_empty()
         || rows.iter().any(|c| {
-            c.batch == 0
+            let MoeReference::StandaloneLaneMs(ms) = c.reference;
+            !ms.is_finite()
+                || ms <= 0.0
+                || c.batch == 0
                 || c.past == 0
                 || !c.exposed_front_ms.is_finite()
                 || c.exposed_front_ms < 0.0
@@ -55,12 +66,13 @@ fn validate_cells(rows: &[MoeCell]) -> Result<(), AicError> {
                 || !c.shared_exposed_ms.is_finite()
                 || c.shared_exposed_ms < 0.0
         })
-        || rows
-            .windows(2)
-            .any(|v| (v[0].batch, v[0].past) >= (v[1].batch, v[1].past))
+        || rows.windows(2).any(|v| {
+            (v[0].batch, v[0].past) >= (v[1].batch, v[1].past)
+                || (v[0].batch == v[1].batch && v[0].reference != v[1].reference)
+        })
     {
         return Err(AicError::InvalidPerfData(
-            "invalid or unordered Kimi MoE graph cells".into(),
+            "invalid or unordered Kimi MoE graph cells or inconsistent batch references".into(),
         ));
     }
     Ok(())
@@ -93,9 +105,10 @@ impl KimiK31FusedMoeOp {
         validate_cells(&self.cells)
     }
 
-    fn expert_latency(&self, db: &PerfDatabase, batch: u32) -> Result<f64, AicError> {
+    fn reference_latency(&self, db: &PerfDatabase, cell: &MoeCell) -> Result<f64, AicError> {
         let e = &self.expert;
-        db.moe.exact_versioned_latency(
+        let batch = cell.batch;
+        let per_layer = db.moe.exact_versioned_latency(
             VERSION,
             KERNEL,
             e.quant_mode.name(),
@@ -107,14 +120,23 @@ impl KimiK31FusedMoeOp {
             e.moe_tp_size,
             e.moe_ep_size,
             batch,
-        )
+        )?;
+        let observed = per_layer * e.scale_factor;
+        let MoeReference::StandaloneLaneMs(expected) = cell.reference;
+        if !observed.is_finite() || (observed - expected).abs() > 8.0 * f64::EPSILON * expected {
+            return Err(AicError::InvalidPerfData(format!(
+                "Kimi MoE batch {batch} standalone reference expected {expected} ms, loaded {observed} ms over {} layers",
+                e.scale_factor
+            )));
+        }
+        Ok(observed)
     }
 
     pub(crate) fn validate_readiness(&self, db: &PerfDatabase) -> Result<(), AicError> {
         self.validate_database(db)?;
         // The card pins one native expert reference per batch, shared by all its histories.
         for rows in self.cells.chunk_by(|a, b| a.batch == b.batch) {
-            self.expert_latency(db, rows[0].batch)?;
+            self.reference_latency(db, &rows[0])?;
         }
         Ok(())
     }
@@ -134,7 +156,7 @@ impl KimiK31FusedMoeOp {
                     self.name, ctx.batch_size, ctx.s
                 ))
             })?;
-        let reference = self.expert.scale_factor * self.expert_latency(db, ctx.batch_size)?;
+        let reference = self.reference_latency(db, lo)?;
         let price =
             |c: &MoeCell| c.exposed_front_ms + c.routed_scale * reference + c.shared_exposed_ms;
         let ms = self.scale_factor * ((1.0 - w) * price(lo) + w * price(hi));

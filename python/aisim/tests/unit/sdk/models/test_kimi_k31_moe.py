@@ -43,7 +43,17 @@ def test_packaged_moe_scope_uses_the_native_lane_and_requires_its_fused_finalize
     (tmp_path / moe.PROFILE_NAME).write_text(ambiguous)
     with pytest.raises(InvalidEngineConfigurationError, match=rf"{moe.PROFILE_NAME}.*duplicate JSON key.*routed_scale"):
         moe.apply_kimi_fused_moe(ops, tmp_path / ar._PROFILE_NAME, digest, deployment)
-    for change in ({"schema_version": 0}, {"kind": "other"}, {"moe_layers": 91}, {"rows": []}):
+    assert [c["reference"] for c in primary["cells"]] == [
+        {"StandaloneLaneMs": row["standalone_lane_ms"]} for row in card["rows"]
+    ]
+    for change in (
+        {"schema_version": 0},
+        {"kind": "other"},
+        {"moe_layers": 91},
+        {"rows": []},
+        {"moe_perf_parquet_sha256": "invalid"},
+        {"rows": [{**card["rows"][0], "standalone_lane_ms": 1.0}]},
+    ):
         (tmp_path / moe.PROFILE_NAME).write_text(json.dumps({**card, **change}))
         with pytest.raises(InvalidEngineConfigurationError, match="incompatible native"):
             moe.apply_kimi_fused_moe(ops, tmp_path / ar._PROFILE_NAME, digest, deployment)
