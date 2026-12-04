@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -10,6 +11,8 @@ from aisim_core.sdk.errors import InvalidEngineConfigurationError
 from aisim_core.sdk.models import kimi_k31_allreduce as ar
 
 pytestmark = pytest.mark.unit
+
+PROFILE_PATH = Path("profiles/kimi_k31/gb300/sglang/0.5.21") / ar._PROFILE_NAME
 
 
 def test_calibration_only_replaces_qualified_graph_scope(tmp_path):
@@ -37,21 +40,10 @@ def test_calibration_only_replaces_qualified_graph_scope(tmp_path):
     ops = [*covered, *others]
     root = str(tmp_path)
     assert ar.apply_kimi_fused_allreduce(ops, engine, root) is ops
-    card = {
-        "schema_version": 1,
-        "native_version": ar._NATIVE_VERSION,
-        "generation_inventory_sha256": ar.generation_inventory_digest(ops),
-        "model": "moonshotai/Kimi-K3.1-Pro",
-        "config_sha256": ar._CONFIG_SHA256,
-        "native_image_digest": "sha256:3c2b577c398ea3557009b2001fac542473443e86997deb8360bf85a980cda240",
-        "execution_mode": "cuda_graph",
-        "hardware": "GB300 TP8 NVL72",
-        "checkpoint": "d9e99b0792a5e93b78ea9bea62a68167e36ddd9e",
-        "sglang_commit": "afcd7d6b487a9cbe73e25941971b4cc107e6f9ae",
-        "counts": ar._KERNEL_COUNTS,
-        "rows": [{"batch": 1, "past": 512, "exposed_ms": 1.0, "calls": 279}],
-    }
-    path = tmp_path / "profiles/kimi_k31/gb300/sglang/0.5.21" / ar._PROFILE_NAME
+    card = json.loads((PACKAGED_SYSTEMS_DIR / PROFILE_PATH).read_bytes())
+    card["generation_inventory_sha256"] = ar.generation_inventory_digest(ops)
+    card["rows"] = [{"batch": 1, "past": 512, "exposed_ms": 1.0, "calls": 279}]
+    path = tmp_path / PROFILE_PATH
     path.parent.mkdir(parents=True)
     path.write_text(json.dumps(card))
     new = ar.apply_kimi_fused_allreduce(ops, engine, root)
@@ -82,8 +74,7 @@ def test_calibration_only_replaces_qualified_graph_scope(tmp_path):
 
 
 def test_shipped_profile_prices_only_exposed_collective_intervals():
-    path = PACKAGED_SYSTEMS_DIR / "profiles/kimi_k31/gb300/sglang/0.5.21" / ar._PROFILE_NAME
-    profile = json.loads(path.read_bytes())
+    profile = json.loads((PACKAGED_SYSTEMS_DIR / PROFILE_PATH).read_bytes())
     assert profile["n_traces"] == 6 * 3 * 8
     assert profile["counts"] == ar._KERNEL_COUNTS
     cells = {(row["batch"], row["past"]): row for row in profile["rows"]}
