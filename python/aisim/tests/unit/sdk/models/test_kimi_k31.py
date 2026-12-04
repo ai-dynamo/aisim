@@ -6,6 +6,7 @@
 import json
 import pickle
 from copy import deepcopy
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -14,9 +15,10 @@ from aisim_core import _native
 from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
 from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel, common, config, engine, memory
 from aisim_core.sdk.config_builders import resolve_dspark_nextn, resolve_nextn_auto
+from aisim_core.sdk.errors import InvalidEngineConfigurationError
 from aisim_core.sdk.models import get_model
 from aisim_core.sdk.models.helpers import attention_op_keys, resolve_kimi_k3_moe_arch_mode
-from aisim_core.sdk.models.kimi_k31_allreduce import apply_kimi_fused_allreduce
+from aisim_core.sdk.models.kimi_k31_allreduce import apply_kimi_fused_allreduce, generation_inventory_digest
 from aisim_core.sdk.speculation.base import SpeculationConfig
 from aisim_core.sdk.utils import _parse_hf_config_json, get_model_config_from_model_path
 
@@ -100,8 +102,36 @@ def test_k31_gb300_compiles_shipped_allreduce_profile(tmp_path, k31_config, monk
     assert len(components) == 7
     cells = fused["Fallback"]["primary"]["KimiK31FusedAllReduce"]["cells"]
     assert [(c["batch"], c["past"]) for c in cells] == [(b, s) for b in (1, 4) for s in (512, 2048, 6144)]
+    profile = Path("profiles/kimi_k31/gb300/sglang/0.5.21/kimi_k31_fused_allreduce_graph.json")
+    card = json.loads((PACKAGED_SYSTEMS_DIR / profile).read_bytes())
+    custom_root = tmp_path / "custom"
+    path = custom_root / profile
+    path.parent.mkdir(parents=True)
+    deployment = {**wire["engine"], "backend_version": "0.5.21"}
+    for key in ("native_version", "native_image_digest", "config_sha256"):
+        path.write_text(json.dumps({**card, key: "mismatch"}))
+        with pytest.raises(InvalidEngineConfigurationError, match="incompatible native Kimi all-reduce"):
+            apply_kimi_fused_allreduce(components, deployment, str(custom_root))
+    # The incompatible card is present in both slots. These gates must run before loading it.
+    (path.parent.parent / "0.5.20").symlink_to(path.parent, target_is_directory=True)
+    for change in ({"model_name": checkpoint}, {"backend_version": "0.5.20"}, {"tp_size": 4}):
+        assert apply_kimi_fused_allreduce(components, {**deployment, **change}, str(custom_root)) is components
+
+    # Match each inventory digest so these cases reach the component-scope checks.
+    path.write_text(json.dumps({**card, "generation_inventory_sha256": generation_inventory_digest(components)}))
+    assert apply_kimi_fused_allreduce(components, deployment, str(custom_root))[-1] == fused
+    kind, payload = next(iter(components[0].items()))
+    for ops in (
+        components[1:],
+        [*components[1:], components[1]],
+        [{"Gemm": payload}, *components[1:]],
+        [{kind: {**payload, "scale_factor": 0}}, *components[1:]],
+    ):
+        path.write_text(json.dumps({**card, "generation_inventory_sha256": generation_inventory_digest(ops)}))
+        assert apply_kimi_fused_allreduce(ops, deployment, str(custom_root)) is ops
     assert apply_kimi_fused_allreduce(components, wire["engine"], str(PACKAGED_SYSTEMS_DIR)) is components
     assert "generation inventory SHA-256" in caplog.text
+    caplog.clear()
     assert apply_kimi_fused_allreduce(components, wire["engine"], str(tmp_path)) is components
     assert "native calibration is missing" in caplog.text
     wrapped = _native.op_from_spec_json(json.dumps(fused))
