@@ -83,18 +83,22 @@ def _specs(model, phase):
 def test_k31_gb300_compiles_shipped_allreduce_profile(tmp_path, k31_config, monkeypatch, caplog):
     checkpoint = _write_checkpoint(tmp_path, k31_config)
     monkeypatch.setattr("aisim_core.sdk.models.helpers._resolve_model_checkpoint", lambda *_: (checkpoint, None))
-    spec = engine.compile_engine(
-        "moonshotai/Kimi-K3.1-Pro",
-        "gb300",
-        "sglang",
-        "0.5.21",
-        systems_path=str(PACKAGED_SYSTEMS_DIR),
-        tp_size=8,
-        moe_tp_size=8,
-        moe_quant_mode="w4a8_mxfp4_mxfp8",
-        attention_backend="flashmla",
-    )
-    wire = json.loads(_native.engine_spec_json_from_bincode(spec))
+
+    def compile_wire(version, root):
+        spec = engine.compile_engine(
+            "moonshotai/Kimi-K3.1-Pro",
+            "gb300",
+            "sglang",
+            version,
+            systems_path=str(root),
+            tp_size=8,
+            moe_tp_size=8,
+            moe_quant_mode="w4a8_mxfp4_mxfp8",
+            attention_backend="flashmla",
+        )
+        return json.loads(_native.engine_spec_json_from_bincode(spec))
+
+    wire = compile_wire("0.5.21", PACKAGED_SYSTEMS_DIR)
     (fused,) = [
         op for op in wire["generation_ops"] if "KimiK31FusedAllReduce" in op.get("Fallback", {}).get("primary", {})
     ]
@@ -103,10 +107,23 @@ def test_k31_gb300_compiles_shipped_allreduce_profile(tmp_path, k31_config, monk
     cells = fused["Fallback"]["primary"]["KimiK31FusedAllReduce"]["cells"]
     assert [(c["batch"], c["past"]) for c in cells] == [(b, s) for b in (1, 4) for s in (512, 2048, 6144)]
     profile = Path("profiles/kimi_k31/gb300/sglang/0.5.21/kimi_k31_fused_allreduce_graph.json")
-    card = json.loads((PACKAGED_SYSTEMS_DIR / profile).read_bytes())
+    shipped = (PACKAGED_SYSTEMS_DIR / profile).read_bytes()
+    card = json.loads(shipped)
     custom_root = tmp_path / "custom"
     path = custom_root / profile
     path.parent.mkdir(parents=True)
+    (custom_root / "gb300.yaml").symlink_to(PACKAGED_SYSTEMS_DIR / "gb300.yaml")
+    path.write_bytes(shipped)
+    native_slot = path.parent.parent / card["native_version"]
+    missing = compile_wire(card["native_version"], custom_root)
+    assert fused not in missing["generation_ops"] and all(op in missing["generation_ops"] for op in components)
+    assert str(native_slot / path.name) in caplog.text
+    native_slot.symlink_to(path.parent, target_is_directory=True)
+    native = compile_wire(card["native_version"], custom_root)
+    assert native["engine"]["backend_version"] == card["native_version"]
+    assert native.get("afd_plan") is None
+    assert fused in native["generation_ops"]
+    assert native["context_ops"] == missing["context_ops"] == wire["context_ops"]
     deployment = {**wire["engine"], "backend_version": "0.5.21"}
     for key in ("native_version", "native_image_digest", "config_sha256", "generation_inventory_sha256"):
         path.write_text(json.dumps({**card, key: "mismatch"}))
@@ -126,12 +143,6 @@ def test_k31_gb300_compiles_shipped_allreduce_profile(tmp_path, k31_config, monk
     digest = generation_inventory_digest(components)
     path.write_text(json.dumps({**card, "generation_inventory_sha256": digest.upper()}))
     assert apply_kimi_fused_allreduce(components, deployment, str(custom_root))[-1] == fused
-    native = {**deployment, "backend_version": card["native_version"]}
-    native_slot = path.parent.parent / card["native_version"]
-    assert apply_kimi_fused_allreduce(components, native, str(custom_root)) is components
-    assert str(native_slot / path.name) in caplog.text
-    native_slot.symlink_to(path.parent, target_is_directory=True)
-    assert apply_kimi_fused_allreduce(components, native, str(custom_root))[-1] == fused
     kind, payload = next(iter(components[0].items()))
     for ops in (
         components[1:],

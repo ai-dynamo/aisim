@@ -1687,13 +1687,45 @@ mod tests {
         }))
         .unwrap();
         let child = crate::operators::CustomAllReduceOp::new("ar", 1.0, 3584, 8);
-        let fallback = FallbackOp::new("fallback", curve, vec![Op::CustomAllReduce(child)]);
-        let error = validate(&db, [&Op::Fallback(fallback)].into_iter()).unwrap_err();
+        let norm = crate::operators::ElementwiseOp::new("norm", 8192.0);
+        let mut group = FallbackOp::new(
+            "fallback",
+            curve,
+            vec![Op::CustomAllReduce(child), Op::Elementwise(norm)],
+        );
+        let fallback = Op::Fallback(group.clone());
+        let error = validate(&db, [&fallback].into_iter()).unwrap_err();
         let message = error.to_string();
         assert!(
             message.contains("custom_allreduce_perf.parquet"),
             "{message}"
         );
+        // Both diagnostics use the TP8 ring bound and the norm's memory traffic,
+        // even at a measured coordinate and with no silicon component table.
+        let ctx = crate::operators::RuntimeContext {
+            s: 513,
+            ..Default::default()
+        };
+        let ring_ms =
+            2.0 * (7.0 / 8.0) * (3584.0 * 2.0) / db.system_spec.get_p2p_bandwidth(8) * 1000.0;
+        let expected_ms = ring_ms + 8192.0 / db.system_spec.gpu.mem_bw * 1000.0;
+        let diagnostic = db.sol_full_view();
+        let result = fallback.query(&diagnostic, &ctx).unwrap();
+        assert_eq!(
+            (result.source, result.latency_ms),
+            (crate::operators::Source::Sol, expected_ms)
+        );
+        let roofline =
+            |op| crate::operators::fpm_sol::op_sol_latency_ms(op, &db, 1.0, 1.0, 512.0, 0.0);
+        assert!(
+            matches!(roofline(&group.primary), Err(AicError::PerfDatabase(s)) if s == "the Kimi fused all-reduce curve has no SOL model")
+        );
+        assert_eq!(roofline(&fallback).unwrap(), expected_ms);
+
+        // A child that needs measured data even in SOL_FULL propagates its miss.
+        group.fallback.push(dsv4_op("Csa", true, 2));
+        assert!(matches!(Op::Fallback(group).query(&diagnostic, &ctx),
+            Err(AicError::PerfDatabase(s)) if s.contains("sparse tables")));
     }
 
     /// A GEMM table with `fp8_static` rows prices `fp8_static` directly, so
