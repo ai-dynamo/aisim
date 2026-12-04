@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) const KERNEL: &str = "sglang_mxfp4_flashinfer_trtllm_moe_kimi_k31_situ_cuda_graph";
 const VERSION: &str = "0.0.0.dev1+ge79de62d2.d20261104";
+const MOE_LAYERS: u32 = 92;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -80,7 +81,7 @@ impl KimiK31FusedMoeOp {
                 e.moe_tp_size,
                 e.moe_ep_size,
             ) != (3584, 3072, 16, 896, 8, 1)
-            || e.scale_factor != 92.0
+            || e.scale_factor != f64::from(MOE_LAYERS)
             || e.attention_dp_size.max(1) != 1
             || e.is_context
             || !e.is_gated
@@ -144,4 +145,15 @@ impl KimiK31FusedMoeOp {
         }
         Ok(PerformanceResult::new(ms, Source::Estimated))
     }
+}
+
+#[test]
+fn packaged_moe_card_matches_the_native_reference() {
+    let path = crate::test_systems::path(
+        "profiles/kimi_k31/gb300/sglang/0.5.21/kimi_k31_fused_moe_graph.json",
+    );
+    let card: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(card["moe_kernel_source"], KERNEL);
+    assert_eq!(card["moe_table_version"], VERSION);
+    assert_eq!(card["moe_layers"], MOE_LAYERS);
 }
