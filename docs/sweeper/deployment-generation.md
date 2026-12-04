@@ -148,9 +148,11 @@ values before writing artifacts.
 A fixed KV capacity (`{role}_num_gpu_blocks`) renders as
 `--num-gpu-blocks-override` on vLLM >= 0.20.1, `--max-total-tokens` on
 SGLang >= 0.5.11 and `kv_cache_config.max_tokens` on TRT-LLM >= 1.3.0rc14.
-Older backend versions resolve to a flag template with no line for it, so the
-bridge rejects such a candidate instead of deploying the backend's default
-memory sizing.
+The unversioned SGLang template, selected by `current` and by versions older
+than every versioned SGLang template, also renders `--max-total-tokens`; the
+unversioned vLLM and TRT-LLM templates do not. When the template a backend
+version selects has no line for the capacity, the bridge rejects the candidate
+instead of deploying the backend's default memory sizing.
 
 A trace workload has no fixed request length, so the bridge lowers it without
 ISL/OSL. It rejects lengths supplied for a trace, whether on the workload or
