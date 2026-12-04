@@ -684,6 +684,17 @@ impl Op {
         db: &PerfDatabase,
         ctx: &RuntimeContext,
     ) -> Result<PerformanceResult, AicError> {
+        self.query_with_decode_history(db, ctx, ctx.s)
+    }
+
+    /// The Kimi graph is indexed by KV history before the decode token.
+    /// Component operators retain the caller's sequence-length convention.
+    pub(crate) fn query_with_decode_history(
+        &self,
+        db: &PerfDatabase,
+        ctx: &RuntimeContext,
+        past: u32,
+    ) -> Result<PerformanceResult, AicError> {
         match self {
             Op::Dsv41Attention(op) => op.query(db, ctx),
             Op::Dsv41Mhc(op) => op.query(db, ctx.num_tokens),
@@ -695,7 +706,7 @@ impl Op {
             Op::Glm53Router(op) => op.query(db, ctx.num_tokens),
             Op::Glm53Ffn(op) => op.query(db, ctx),
             Op::MeasuredComposite(op) => op.query(db, ctx),
-            Op::KimiK31FusedAllReduce(op) => op.query(db, ctx),
+            Op::KimiK31FusedAllReduce(op) => op.query(db, &RuntimeContext { s: past, ..*ctx }),
             Op::Glm53Primitive(op) => op.query(db, ctx),
             Op::TokenScale(op) => {
                 let scaled = RuntimeContext {
@@ -703,7 +714,7 @@ impl Op {
                     num_tokens: op.scale_tokens(ctx.num_tokens)?,
                     ..*ctx
                 };
-                op.op.query(db, &scaled)
+                op.op.query_with_decode_history(db, &scaled, past)
             }
             Op::Gemm(op) => op.query(db, ctx.num_tokens, None),
             Op::Embedding(op) => op.query(db, ctx.num_tokens),
@@ -764,11 +775,11 @@ impl Op {
                 // legs) source-NEUTRAL instead of poisoning the tag to Mixed.
                 let mut total_a = PerformanceResult::new(0.0, Source::Empirical);
                 for inner in &op.group_a {
-                    total_a = total_a.plus(inner.query(db, ctx)?);
+                    total_a = total_a.plus(inner.query_with_decode_history(db, ctx, past)?);
                 }
                 let mut total_b = PerformanceResult::new(0.0, Source::Empirical);
                 for inner in &op.group_b {
-                    total_b = total_b.plus(inner.query(db, ctx)?);
+                    total_b = total_b.plus(inner.query_with_decode_history(db, ctx, past)?);
                 }
                 let latency_ms = total_a.latency_ms.max(total_b.latency_ms);
                 let energy_wms = total_a.energy_wms + total_b.energy_wms;
@@ -787,7 +798,7 @@ impl Op {
                     curve.validate_database(&db.silicon_view())?;
                     let mut total = PerformanceResult::new(0.0, Source::Sol);
                     for child in &op.fallback {
-                        total = total.plus(child.query(db, ctx)?);
+                        total = total.plus(child.query_with_decode_history(db, ctx, past)?);
                     }
                     return Ok(total.clamp_non_negative());
                 }
@@ -812,7 +823,7 @@ impl Op {
                     } else {
                         db
                     };
-                match op.primary.query(primary_db, ctx) {
+                match op.primary.query_with_decode_history(primary_db, ctx, past) {
                     // Primary result passes through verbatim — its energy
                     // rides along (Python returns `self._primary.query(...)`).
                     Ok(r) => Ok(r),
@@ -826,7 +837,7 @@ impl Op {
                         // `plus`'s zero-identity rule.
                         let mut total = PerformanceResult::new(0.0, Source::Empirical);
                         for inner in &op.fallback {
-                            total = total.plus(inner.query(db, ctx)?);
+                            total = total.plus(inner.query_with_decode_history(db, ctx, past)?);
                         }
                         // `with_energy` (sol: None) keeps the pre-existing
                         // composed-result behavior: only the SOURCE semantics
