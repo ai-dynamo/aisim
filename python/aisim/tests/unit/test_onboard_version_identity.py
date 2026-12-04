@@ -1206,6 +1206,67 @@ def test_runtime_version_probe_maps_x86_hardware_arch(monkeypatch):
     assert manifests[0]["spec"]["nodeSelector"]["kubernetes.io/arch"] == "amd64"
 
 
+@pytest.mark.parametrize(
+    "gpu,arch",
+    [("b300", "amd64"), ("b300_sxm", "amd64"), ("gb300", "arm64"), ("h100_pcie", "amd64")],
+)
+def test_runtime_version_probe_family_alias_does_not_select_another_gpu_product(monkeypatch, gpu, arch):
+    from aisim.support import versioning
+
+    manifests = []
+    monkeypatch.setattr(versioning, "_run", _probe_manifest_run(manifests))
+    versioning.detect_runtime_versions(FPMDeployment(image="synthetic:image"), gpu=gpu)
+    spec = manifests[0]["spec"]
+    # Family facts establish CPU architecture, not a sibling GPU's product label.
+    assert spec["nodeSelector"] == {"kubernetes.io/arch": arch}
+    if arch == "arm64":
+        assert {"key": "kubernetes.io/arch", "operator": "Equal", "value": "arm64", "effect": "NoSchedule"} in spec[
+            "tolerations"
+        ]
+
+
+@pytest.mark.parametrize(
+    "gpu,product",
+    [
+        ("h100_sxm", "NVIDIA-H100-SXM5-80GB"),
+        ("h200_sxm", "NVIDIA-H200"),
+        ("b200_sxm", "NVIDIA-B200"),
+        ("gb200_sxm", "NVIDIA-GB200"),
+        ("h20_3e", "NVIDIA-H20-3e"),
+        ("rtx_pro_6000_server", "NVIDIA-RTX-PRO-6000-Blackwell-Server-Edition"),
+    ],
+)
+def test_runtime_version_probe_retains_exact_product_aliases(monkeypatch, gpu, product):
+    from aisim.support import versioning
+
+    manifests = []
+    monkeypatch.setattr(versioning, "_run", _probe_manifest_run(manifests))
+    versioning.detect_runtime_versions(FPMDeployment(image="synthetic:image"), gpu=gpu)
+    assert manifests[0]["spec"]["nodeSelector"]["nvidia.com/gpu.product"] == product
+
+
+@pytest.mark.parametrize("gpu", ["h100_sxm", "h200_sxm", "gb200"])
+def test_runtime_version_probe_without_pvc_tolerates_gpu_taint(monkeypatch, gpu):
+    from aisim.support import versioning
+
+    manifests = []
+    monkeypatch.setattr(versioning, "_run", _probe_manifest_run(manifests))
+    versioning.detect_runtime_versions(FPMDeployment(image="synthetic:image"), gpu=gpu)
+    spec = manifests[0]["spec"]
+    assert "volumes" not in spec
+    assert "nvidia.com/gpu" not in spec["containers"][0]["resources"]["requests"]
+    assert "nvidia.com/gpu.product" in spec["nodeSelector"]
+    assert spec["tolerations"].count({"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"}) == 1
+    if gpu == "h200_sxm":
+        assert {"key": "nvidia.com/gpu", "operator": "Equal", "value": "true", "effect": "NoSchedule"} in spec[
+            "tolerations"
+        ]
+    if gpu == "gb200":
+        assert {"key": "kubernetes.io/arch", "operator": "Equal", "value": "arm64", "effect": "NoSchedule"} in spec[
+            "tolerations"
+        ]
+
+
 @pytest.mark.parametrize("gpu", [None, "unknown_system"])
 def test_runtime_version_probe_without_hardware_facts_is_unconstrained(monkeypatch, gpu):
     from aisim.support import versioning

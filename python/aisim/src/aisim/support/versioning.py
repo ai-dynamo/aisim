@@ -33,6 +33,16 @@ _DEFAULT_PROBE_TIMEOUT_SECONDS = 900
 _IMAGE_PULL_FAILURES = {"ErrImagePull", "ImagePullBackOff", "InvalidImageName", "ErrImageNeverPull"}
 _STARTING = {"ContainerCreating", "PodInitializing"}
 _KUBERNETES_ARCH = {"x86_64": "amd64", "amd64": "amd64", "arm64": "arm64", "aarch64": "arm64"}
+# These aliases identify the profile's exact GPU product. Other family aliases
+# can share architecture/tolerations, but cannot share a product node selector.
+_PROBE_PRODUCT_ALIASES = {
+    "h100_sxm": "h100",
+    "h200_sxm": "h200",
+    "h20_3e": "h20",
+    "b200_sxm": "b200",
+    "gb200_sxm": "gb200",
+    "rtx_pro_6000_server": "sm120",
+}
 
 
 def _probe_timeout_seconds() -> int:
@@ -49,7 +59,8 @@ def _probe_scheduling(gpu: str | None) -> tuple[dict[str, str], list[dict]]:
 
     The probe must run on a node that can execute the collection image: an
     arm64-only digest never starts on an amd64 node of a mixed-arch cluster.
-    Reusing the collection worker's selector also pre-pulls the image there.
+    An exact product selector also pre-pulls the image on the worker nodes.
+    Family aliases retain architecture without selecting a different product.
     """
     if not gpu:
         return {}, []
@@ -59,15 +70,24 @@ def _probe_scheduling(gpu: str | None) -> tuple[dict[str, str], list[dict]]:
 
     facts = Path(request_resolution.__file__).with_name("hardware.yaml")
     profiles = (yaml.safe_load(facts.read_text(encoding="utf-8")) or {}).get("profiles") or {}
-    profile = profiles.get(request_resolution.hardware_key_for_system(gpu))
+    hardware_key = request_resolution.hardware_key_for_system(gpu)
+    profile = profiles.get(hardware_key)
     if not isinstance(profile, dict):
         return {}, []
     selector = {}
     arch = _KUBERNETES_ARCH.get(str(profile.get("arch") or "").lower())
     if arch:
         selector["kubernetes.io/arch"] = arch
-    selector.update({str(key): str(value) for key, value in (profile.get("node_selector") or {}).items()})
-    return selector, [dict(item) for item in profile.get("tolerations") or ()]
+    if _PROBE_PRODUCT_ALIASES.get(gpu, gpu) == hardware_key:
+        selector.update({str(key): str(value) for key, value in (profile.get("node_selector") or {}).items()})
+    tolerations = [dict(item) for item in profile.get("tolerations") or ()]
+    if selector:
+        # This GPU-free Pod does not benefit from admission's GPU-request
+        # toleration, even when its selector places it on a tainted GPU node.
+        gpu_toleration = {"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"}
+        if gpu_toleration not in tolerations:
+            tolerations.append(gpu_toleration)
+    return selector, tolerations
 
 
 def _probe_wait_headline(status: dict, image: str, timeout: int) -> str | None:
