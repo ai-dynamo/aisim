@@ -225,6 +225,7 @@ pub enum Op {
     /// AFD A-side cross-EP local HBM reduce-add (Python `AFDCombine`).
     AfdCombine(AfdCombineOp),
     /// Whole-decode exposed communication from a qualified Kimi graph trace.
+    /// Tag 51 preserves existing v32 encodings. Older readers reject this new tag on decode.
     KimiK31FusedAllReduce(crate::operators::kimi_fused_allreduce::KimiK31FusedAllReduceOp),
     KimiK31FusedMoe(crate::operators::kimi_fused_moe::KimiK31FusedMoeOp),
 }
