@@ -227,6 +227,8 @@ pub enum Op {
     /// Whole-decode exposed communication from a qualified Kimi graph trace.
     /// Tag 51 preserves existing v32 encodings. Older readers reject this new tag on decode.
     KimiK31FusedAllReduce(crate::operators::kimi_fused_allreduce::KimiK31FusedAllReduceOp),
+    /// Whole-decode MoE compute from a qualified Kimi graph trace.
+    /// Tag 52 preserves existing v32 encodings. Older v32 readers reject this new tag on decode.
     KimiK31FusedMoe(crate::operators::kimi_fused_moe::KimiK31FusedMoeOp),
 }
 
