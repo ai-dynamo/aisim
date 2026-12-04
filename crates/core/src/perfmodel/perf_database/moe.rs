@@ -1183,6 +1183,11 @@ mod tests {
         assert_eq!(op.query(&diagnostic, &ctx).unwrap().sol, Some(expected_sol));
         // At the endpoints, 92 layers at 1 ms give 1 + 46 + 3 and 2 + 138 + 4.
         // The midpoint is 97 ms. Outside the bracket the standalone component costs 92 × 8 ms.
+        // Static decode's 2049-token attention length has 2048 cached tokens.
+        let upper = op
+            .query_with_decode_history(&db, &RuntimeContext { s: 2049, ..ctx }, 2048)
+            .unwrap();
+        assert_eq!((upper.latency_ms, upper.source), (144.0, Source::Estimated));
         for (s, ms, source) in [
             (512, 50.0, Source::Estimated),
             (1280, 97.0, Source::Estimated),

@@ -2257,7 +2257,15 @@ impl Engine {
         while i < upper {
             // Python `s = isl + i + 1`. NOTE the `+1` — distinct from the FPM
             // bridge's `context_length = isl + i` packing convention.
-            let s = runtime.isl + i + 1;
+            let past = runtime.isl + i;
+            let ctx = generation_op_runtime(
+                bs,
+                runtime.beam_width,
+                past + 1,
+                runtime.gen_seq_imbalance_correction_scale,
+                0,
+                None,
+            );
             let repeat_count = stride.min(upper - i);
             // Per-step name fold FIRST (Python's per-iteration dict), with
             // the phase-dict source merge (mismatch -> Mixed, no
@@ -2267,10 +2275,8 @@ impl Engine {
                 Some(plan),
                 op_memo,
                 &self.db,
-                bs,
-                runtime.beam_width,
-                s,
-                runtime.gen_seq_imbalance_correction_scale,
+                &ctx,
+                past,
                 false,
                 |index, op, r| {
                     let r = r.into_owned();
@@ -4538,10 +4544,8 @@ impl Engine {
                 Some(&self.generation_plan),
                 Some(op_memo),
                 &self.db,
-                n_decode,
-                1,
+                &runtime,
                 kv_per_req,
-                1.0,
                 false,
                 |index, op, result| {
                     let slot = Some(self.generation_plan.name_slot(index));
@@ -5876,14 +5880,27 @@ pub(crate) mod tests {
             ("comm_quant_mode".into(), "half".into()),
         ]);
         let curve = Op::KimiK31FusedAllReduce(serde_json::from_str(
-            r#"{"name":"ar","scale_factor":1,"cells":[{"batch":1,"past":1024,"exposed_ms":0.75}]}"#,
+            r#"{"name":"ar","scale_factor":1,"cells":[{"batch":1,"past":1024,"exposed_ms":0.75},{"batch":1,"past":6144,"exposed_ms":1.25}]}"#,
         ).unwrap());
         let op = Op::Overlap(OverlapOp::new("overlap", vec![], vec![curve.clone()]));
         let spec = EngineSpec::new(config, vec![], vec![op]);
         let root = systems_root();
         let restore = |s: &EngineSpec| Engine::from_spec_bytes(&s.to_bincode().unwrap(), &root);
         let engine = restore(&spec).unwrap();
-        assert_eq!(engine.predict_decode_latency_total(1, 1024).unwrap(), 0.75);
+        for (past, expected) in [(1024, 0.75), (6144, 1.25)] {
+            assert_eq!(
+                engine.predict_decode_latency_total(1, past).unwrap(),
+                expected
+            );
+            assert_eq!(engine.predict_decode_latency(1, past, 2).unwrap(), expected);
+        }
+        let last_two = engine.predict_decode_latency_total(1, 6143).unwrap() + 1.25;
+        assert_eq!(
+            engine
+                .run_generation_phase(&runtime(1, 6143, 3), 1)
+                .unwrap(),
+            last_two
+        );
         let fallback = crate::operators::FallbackOp::new(
             "fused",
             Op::TokenScale(crate::operators::op::TokenScaleOp {
@@ -5897,7 +5914,7 @@ pub(crate) mod tests {
         wrapped.generation_ops = vec![Op::Fallback(fallback)];
         let row = restore(&wrapped)
             .unwrap()
-            .static_phase_diagnostics(1, 1023, 0, false)
+            .static_phase_diagnostics(1, 1024, 0, false)
             .unwrap()
             .remove(0);
         assert_eq!(row.latency_ms, 0.75);
@@ -5921,6 +5938,10 @@ pub(crate) mod tests {
         moe.expert.scale_factor = 92.0;
         moe.expert.moe_kernel_source = Some(crate::operators::kimi_fused_moe::KERNEL.into());
         moe.cells[0].past = 1024;
+        moe.cells.push(crate::operators::kimi_fused_moe::MoeCell {
+            past: 6144,
+            ..moe.cells[0].clone()
+        });
         let moe = Op::KimiK31FusedMoe(moe);
         wrapped.generation_ops.push(moe.clone());
         restore(&wrapped).expect("identity-wrapped all-reduce owns the matching MoE finalize");
