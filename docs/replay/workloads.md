@@ -428,7 +428,10 @@ These controls only shape the workload. Forward-pass timing comes from the
 worker's `timing` settings like any other workload; see
 [performance-model configuration](../perf-model/configuration.md). Replaying an
 AgentX trace also does not enable conversation affinity: on the `engine` stack,
-placement stays round-robin.
+placement stays round-robin unless the workers set
+[`scheduler.session_affinity`](engine/workers.md#session-affinity). With several
+workers or attention-DP ranks, round-robin placement sends the turns of one
+conversation to different prefix caches.
 
 <a id="agentic-lanes"></a>
 

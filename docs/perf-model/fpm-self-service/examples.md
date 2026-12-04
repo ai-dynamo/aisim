@@ -15,13 +15,16 @@ each example; replace deployment placeholders with inspected runtime facts.
 | --- | --- | --- |
 | [A: Kimi K3 TP8+DCP8](#example-a-onboard-the-collected-kimi-k3-tp8dcp8-profile) | An existing version-6 timing pair with retained resource provenance | CPU import, SDK query and Replay; no GPU collection |
 | [B: MiniMax-M2.7 TP4](#example-b-collect-a-minimax-m27-tp4-profile) | A pinned local model config and a prepared target runtime | Four-H200 aggregated collection, quality checks, memory finalization and Replay |
-| [C: Native P/D capture](#example-c-collect-native-fpm-with-separate-prefill-and-decode-workers) | Your instrumented vLLM or SGLang deployment and workload | Capture and check each role independently, with real KV transfer |
+| [C: Native P/D capture](#example-c-collect-native-fpm-with-separate-prefill-and-decode-workers) | Your instrumented vLLM, SGLang or TRT-LLM deployment and workload | Capture and check each role independently, with real KV transfer |
 | [D: Native aggregated capture](#example-d-collect-native-fpm-from-an-aggregated-worker) | Your aggregated deployment or completed native files | Shared capture requirements and a pinned SGLang worker recipe |
 | [E: SGLang self-benchmark](#example-e-collect-an-sglang-profile-with-the-collector) | A stock SGLang 0.5.22 or 0.5.23 image and a model the collector resolves | One-H200 collection with the collector entry point, pair check and SDK query; no guided `onboard` commands |
+| [F: Qwen3-32B-FP8 TP2 with power](#example-f-collect-a-qwen3-32b-fp8-tp2-profile-with-measured-power) | A pinned local checkpoint and the public Dynamo vLLM 0.34.0 image | Two-H200 aggregated collection on Slurm with measured power, then a watts prediction; no memory finalization |
 
 For end-to-end offline profiling with your own workload, use the
 [E2E-to-GBDT walkthrough](e2e-gbdt.md). Examples C and D provide native capture
-settings for that route; Examples A, B and E use self-benchmark timing tables.
+settings for that route; Examples A, B, E and F use self-benchmark timing tables.
+For TRT-LLM, aggregated or P/D, the [TRT-LLM setup page](native-trtllm-setup.md)
+holds the launch commands and capture checks.
 
 The examples illustrate different supported routes. Their model, topology,
 runtime and memory values are not defaults for another deployment. Use separate
@@ -761,7 +764,7 @@ artifact recovery or cleanup after interruption, follow
 ## Example C: collect native FPM with separate prefill and decode workers
 
 Use your own cluster, deployment tools and workload client. Start from a working
-vLLM or SGLang deployment with **real KV transfer**, then enable native capture
+vLLM, SGLang or TRT-LLM deployment with **real KV transfer**, then enable native capture
 on every relevant serving worker. A frontend or HTTP trace alone does not
 contain the engine measurements needed for training.
 
@@ -789,6 +792,7 @@ into a different serving role.
 | --- | --- |
 | vLLM | Verify its native instrumented scheduler is active on both roles. Record the actual connector and transfer settings. Decode admission can carry prefill work; account for trainer exclusions. |
 | SGLang | Enable forward-pass metrics and verify scheduled-prefill accounting. The pinned producer below needs its native counter correction. Use serial scheduling for this qualified timing path; give the roles separate GPUs and reachable KV-transfer endpoints. |
+| TRT-LLM | Keep serial scheduling on the PyTorch worker and check its labels against raw engine stats on both roles. Verify a completed request's NIXL transfer on every decode rank. The [TRT-LLM setup page](native-trtllm-setup.md) has the commands. |
 
 Before collecting your workload, complete a short request with multiple output
 tokens. Require native busy rows from both roles and evidence of completed KV
@@ -811,8 +815,8 @@ Replay support or resource capacity; retain those checks separately.
 
 An aggregated worker handles prefill and decode in one serving configuration.
 Use the same [capture and smoke checks](#example-c-collect-native-fpm-with-separate-prefill-and-decode-workers)
-with role `aggregated` and a persistent `aggregated/fpm` output prefix. Both
-vLLM and SGLang require verified native instrumentation. Keep pure-prefill,
+with role `aggregated` and a persistent `aggregated/fpm` output prefix. vLLM,
+SGLang and TRT-LLM all require verified native instrumentation. Keep pure-prefill,
 pure-decode and mixed observations under the original aggregated identity.
 
 Run your own workload and retain its session semantics, arrival schedule,
@@ -1121,3 +1125,154 @@ The collector README states each of these where it applies:
   checkpoints, and a DEP prefill cell can need `--fpm-gpu-memory-utilization`
   ([refused pure TP cells](../../../python/aisim/collector/README.md#pure-tp-cells-that-sglang-refuses-to-build),
   [DEP cells](../../../python/aisim/collector/README.md#dep-cells)).
+
+## Example F: collect a Qwen3-32B-FP8 TP2 profile with measured power
+
+This example collects a whole-forward table with measured GPU power:
+Qwen/Qwen3-32B-FP8 as one aggregated TP2 worker on two H200 GPUs, with vLLM
+0.34.0 on Slurm. [The published H200 profile](../power.md#try-the-published-h200-profile)
+was collected with these inputs. The stages are those of
+[Example B](#example-b-collect-a-minimax-m27-tp4-profile); this example gives
+the inputs and states what differs. Its values belong to this campaign and are
+not defaults for another model.
+
+### F1. Prepare the campaign
+
+Use a local checkpoint of `Qwen/Qwen3-32B-FP8` at revision
+`aa55da1ecc13d006e8b8e4f54579b1ea8c3db2df`, in a directory that the container
+mounts at the same path. The request then names the model by that path.
+Collection records this exact path as the table's `model_path`; F4 uses the
+same `FPM_MODEL` for prediction because table selection does not alias it to
+the Hugging Face model ID.
+
+```bash
+export FPM_RUN=/absolute/new/path/qwen3-32b-h200-tp2
+export FPM_MODELS=/absolute/path/to/models
+export FPM_MODEL="$FPM_MODELS/Qwen3-32B-FP8"
+export FPM_VLLM_VERSION=0.34.0
+mkdir -p "$(dirname "$FPM_RUN")"
+mkdir "$FPM_RUN"
+aisim onboard checkpoint --file "$FPM_RUN/onboarding-checkpoint.json"
+printf 'fmha_quant_mode: bfloat16\nkv_cache_dtype: bfloat16\n' \
+  > "$FPM_RUN/resource-overrides.yaml"
+
+init_args=(
+  --model "$FPM_MODEL"
+  --model-config "$FPM_MODEL/config.json"
+  --model-revision aa55da1ecc13d006e8b8e4f54579b1ea8c3db2df
+  --framework-version "$FPM_VLLM_VERSION"
+  --resource-overrides "$FPM_RUN/resource-overrides.yaml"
+  --gpu h200_sxm --interconnect nvswitch
+  --worker-type aggregated
+  --tensor-parallel 2 --attention-data-parallel 1
+  --context-length 40960 --max-num-tokens 8192 --max-batch-size 256
+  --gpu-memory-utilization 0.90 --prefill-cudagraph-policy runtime
+)
+aisim onboard init "${init_args[@]}" --output "$FPM_RUN/draft-request.yaml"
+```
+
+Save the draft, review and accept the profile, then create `request.yaml` as
+in [B1](#b1-prepare-the-campaign), using configuration key `tp2` in place of
+`tp4` in the checkpoint commands. Keep this example's `init_args` for both
+draft and final requests. The request measures power by default; see the
+[collection requirement](../power.md#collection-requirement).
+
+### F2. Plan and preview on Slurm
+
+```bash
+export FPM_COLLECTION="$FPM_RUN/collection"
+aisim onboard plan \
+  --config "$FPM_RUN/request.yaml" --output-dir "$FPM_COLLECTION"
+
+deployment_args=(
+  --executor slurm
+  --cpus-per-task 16 --cpu-bind cores
+  --image /absolute/path/to/vllm-runtime.sqsh
+  --container-mount "$FPM_MODELS:$FPM_MODELS:ro"
+  --dynamo-version c2dba18c6db916153db553925e1da51ccda0ef99
+  --transport nvlink
+)
+collect_args=(
+  --config "$FPM_COLLECTION/request.yaml"
+  --output-dir "$FPM_COLLECTION"
+  "${deployment_args[@]}"
+)
+aisim onboard collect-fpm "${collect_args[@]}"
+```
+
+The image is
+`nvcr.io/nvidia/ai-dynamo/vllm-runtime-nightly@sha256:62d85e8a01c7739bc271bdb59f14b44b43ce2b581799ac51bd1083caf53f9653`
+(Dynamo `c2dba18`, vLLM 0.34.0). Import it once into a SquashFS file with your
+cluster's container tool and pass that file. Its self-benchmark accepts the
+power window.
+
+Run this preview and the commands of F3 inside an allocation with one node, two
+H200 GPUs and 16 CPUs; see the
+[executor requirements](implementation.md#choose-the-collection-executor). Two
+more things must be in place on that node:
+
+- **Operation data.** `collect-fpm` reads the default operation-latency data
+  and downloads it on first use. Without network access, prefetch it and set
+  `AISIM_DATA_CACHE` and `AISIM_DATA_OFFLINE=1`; see
+  [offline use](../../reference/cli.md#air-gapped-and-offline-use).
+- **Kernel caches.** The engine compiles FlashInfer kernels under the home
+  directory when it first starts. A full or read-only home directory fails the
+  engine with `No space left on device` or `CUDA error: invalid argument`. In
+  that case export `FLASHINFER_WORKSPACE_BASE` and `TRTLLM_DG_CACHE_DIR` to a
+  writable directory before `collect-fpm`: the Slurm step inherits that
+  environment.
+
+### F3. Run smoke, then formal collection
+
+Run the commands of [B3](#b3-run-smoke-then-formal-collection): smoke, the
+readiness check on `collection/runtime-resolved`, then the formal run.
+
+**Expected from smoke** (15 to 20 minutes): both cells pass and readiness
+reports `status: ready`. Each cell also lists two `warnings`:
+
+```text
+CPU affinity: scheduler CPU observations missing for DP ranks [0]
+CPU affinity: worker CPU observations missing for ranks [(0, 0, 0), (0, 1, 0)]
+```
+
+The collector has no worker and scheduler observers for vLLM 0.34.0, so these
+records cannot exist and do not block. `execution.status` stays `incomplete`.
+The launcher's record is still required: a missing record or a CPU pool smaller
+than requested blocks the full collection.
+
+Smoke measures no power. The formal run, about two and a quarter hours for the
+published table, adds the power window to every point. It publishes a schema-8
+pair with a `power_w` column under `systems/data/h200_sxm/vllm/0.34.0/`. Inspect
+the pair as in [B4](#b4-inspect-the-published-pair).
+
+### F4. Predict watts from the table
+
+`onboard finalize` resolves runtime memory for vLLM 0.27.0, 0.32.0 and 0.33.0
+only. The memory of this campaign therefore stays pending, and the generated
+`predict/pilot.yaml` stops with `FPM memory is pending runtime profiling`. Use
+the example configuration of the published profile with the campaign's own
+table instead, from the repository root:
+
+```bash
+aisim predict --stack engine -c examples/cli/fpm-power-predict.yaml \
+  --set "engine.model=$FPM_MODEL" \
+  --set "engine.ais_perf_model.systems_paths=[\"$FPM_COLLECTION/systems\"]" \
+  --set engine.workers.aggregated.parallelism.moe_tensor=1 \
+  --set engine.workers.aggregated.timing.attention_backend=null \
+  --detail energy --output-dir "$FPM_RUN/fpm-power-prediction"
+```
+
+The three identity settings select the new table's cell. The collector records
+the local model path, `moe_tp=1` and `attention_backend=auto`, while the example
+configuration names the published table's `Qwen/Qwen3-32B-FP8`, `moe_tensor: 2`
+and `attention_backend: default`. Without them the command stops with
+`No FPM cell matches`.
+
+**Expected:** the summary reports `power_w` and `power_coverage` from the new
+collection under its local checkpoint identity. Its values can differ from the
+published profile's 546.13 W per GPU at 100% coverage. To use that profile with
+its `Qwen/Qwen3-32B-FP8` identity, follow the
+[published-profile instructions](../power.md#try-the-published-h200-profile).
+These watts are development data until they are
+compared with measured GPU power end to end; see
+[measured validation](../power.md#measured-validation).

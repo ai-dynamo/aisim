@@ -21,9 +21,10 @@ from typing import TYPE_CHECKING, Optional
 from aisim_core.sdk import common, config
 from aisim_core.sdk.utils import (
     _get_language_quantization_config,
+    _get_model_config_from_resolved_path,
     _load_model_config_from_model_path,
     _normalize_quant_algo,
-    get_model_config_from_model_path,
+    _resolve_model_checkpoint,
     parse_compressed_tensors_quant,
     validate_fp8_moe_shard,
 )
@@ -636,8 +637,13 @@ def validate_trtllm_large_ep(
         )
 
 
+def _get_model_info(model_path: str, *, model_revision: str | None = None) -> dict:
+    model_path, model_revision = _resolve_model_checkpoint(model_path, model_revision)
+    return _get_resolved_model_info(model_path, model_revision=model_revision)
+
+
 @cache
-def _get_model_info(model_path: str) -> dict:
+def _get_resolved_model_info(model_path: str, *, model_revision: str | None = None) -> dict:
     """
     Get model configuration info from model path.
 
@@ -649,12 +655,14 @@ def _get_model_info(model_path: str) -> dict:
         plus the derived MoE fields "num_shared_experts" and "num_moe_layers"
         (both 0 for dense models).
     """
-    # Shallow-copy: get_model_config_from_model_path is @cache'd, so mutating
-    # its return value would poison every other caller's dict.
-    info = dict(get_model_config_from_model_path(model_path))
+    # Derived fields belong to this cache, not to the shared parsed config.
+    info = dict(_get_model_config_from_resolved_path(model_path, model_revision=model_revision))
     info["num_shared_experts"] = _derive_num_shared_experts(info)
     info["num_moe_layers"] = _derive_num_moe_layers(info)
     return info
+
+
+_get_model_info.cache_clear = _get_resolved_model_info.cache_clear
 
 
 def _moe_source_config(info: dict) -> dict:
