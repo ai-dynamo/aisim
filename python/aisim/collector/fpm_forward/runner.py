@@ -2006,21 +2006,29 @@ def _worker_command(command: list[str], environment: dict[str, str] | None):
     return ["python3", "-I", "-S", "-c", bootstrap, *command], {"stdin_text": json.dumps(environment)}
 
 
-_RUN_SCRIPT_EXPORT_RE = re.compile(r"^export ([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.MULTILINE)
+_RUN_SCRIPT_ASSIGNMENT_RE = re.compile(r"^(?:export )?([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.MULTILINE)
+_RUN_SCRIPT_INHERITED_RE = re.compile(
+    r'"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)(?::-(?:[^{}"]|\$\{[^{}"]*\})*)?\}|([A-Za-z_][A-Za-z0-9_]*))"'
+)
 
 
 def _reject_shadowed_worker_environment(run_script: str, names: set[str]) -> None:
     """Fail closed when run.sh would overwrite a worker-delivered environment value.
 
     Private ``extra_env`` entries reach the engine through the worker process
-    environment, before run.sh runs. When the last ``export`` of the same name
-    in run.sh assigns a literal (for example a hardware-fact NCCL setting), it
-    would silently replace the caller's value. An export that expands a shell
-    variable (``${NAME:-default}`` or a saved copy of the inherited value)
-    keeps the caller's value and is allowed.
+    environment, before run.sh runs. Track the origin of values through the
+    generated script's assignments, including saved copies used by SGLang.
+    Only whole-value, double-quoted references (with an optional default) can
+    preserve an inherited value. Literals, including quoted dollar signs, and
+    other expressions count as overwrites. A later reference to an already
+    overwritten variable cannot restore the caller's value.
     """
-    last = dict(_RUN_SCRIPT_EXPORT_RE.findall(run_script))
-    shadowed = sorted(name for name in names if name in last and "$" not in last[name])
+    origins: dict[str, str | None] = {name: name for name in names}
+    for name, value in _RUN_SCRIPT_ASSIGNMENT_RE.findall(run_script):
+        inherited = _RUN_SCRIPT_INHERITED_RE.fullmatch(value)
+        source = (inherited[1] or inherited[2]) if inherited else None
+        origins[name] = origins.get(source)
+    shadowed = sorted(name for name in names if origins[name] != name)
     if shadowed:
         raise ValueError(
             "extra_env cannot override "
