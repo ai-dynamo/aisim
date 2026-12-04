@@ -2,13 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Write one ``aisim-eval/v1`` step record per capture configuration from ``score_sglang_steps`` per-step rows.
 
-The record layout follows the AISimLab producer conventions: predictor identity (P1), the cell identity of the
-published step-capture configuration (P2), a per-case Parquet of predictions (C1), the step ``inputs_json`` keys (C3)
-and ``prediction_unsupported:`` / ``prediction_error:`` exclusion reasons (C6). Only forward-pass rows enter the truth
+The record follows the ``aisim-eval/v1`` layout (``aisim_core.data.eval``): predictor identity, the cell identity of the
+published step-capture configuration, a per-case Parquet of predictions, the step ``inputs_json`` keys
+and ``prediction_unsupported:`` / ``prediction_error:`` exclusion reasons. Only forward-pass rows enter the truth
 table, one case per forward pass of one worker; the whole-iteration wall time stays in the scorer result. Cases whose
 measurement is unusable (``invalid``, ``dropped``) are counted in the ``truth_drops`` assumption, not scored as zero.
-The record is self-contained as AISimLab reads it: its truth artifacts are the truth table beside it, and the captured
-steps are named by the published configuration's ID and the dataset revision, not copied.
+The record is self-contained for an ``aisim-eval/v1`` reader: its truth artifacts are the truth table beside it, and the
+captured steps are named by the published configuration's ID and the dataset revision, not copied.
 
 Usage::
 
@@ -327,8 +327,8 @@ def check_identity(timing_config, identity):
 def op_latency_pin(pin_bytes):
     """``(op data pin, revision)`` from the bytes of ``op_latency_pin.json`` as it is at the record's code version.
 
-    The ``op`` data pin is the SHA-256 of that file (the AISimLab rule shared with the E2E records, so a step and an
-    E2E record of one attempt carry the same pin). The revision it names must be a full commit.
+    The ``op`` data pin is the SHA-256 of that file (the same rule as for the ``aisim-eval/v1`` E2E records, so a step
+    and an E2E record of one attempt carry the same pin). The revision it names must be a full commit.
     """
     revision = json.loads(pin_bytes)["revision"]
     if not isinstance(revision, str) or len(revision) != 40 or any(c not in "0123456789abcdef" for c in revision):
@@ -337,7 +337,7 @@ def op_latency_pin(pin_bytes):
 
 
 def step_inputs(row):
-    """The C3 ``inputs_json`` keys of one forward-pass row."""
+    """The step ``inputs_json`` keys of one forward-pass row."""
     return {
         "phase": row["phase"],
         "batch_size": row["batch_size"],
@@ -378,7 +378,7 @@ def build_cases(rows):
 
 
 def per_case_table(per_case, path):
-    """The C1 findings artifact and its bytes."""
+    """The per-case Parquet findings artifact and its bytes."""
     table = pa.table(
         {
             "case_id": pa.array([c for c, _ in per_case], pa.string()),
