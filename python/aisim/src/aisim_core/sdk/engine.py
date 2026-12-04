@@ -168,6 +168,7 @@ from aisim_core.sdk.rust_engine_step import (
 # - 31 (Kimi K3.1 DSA): DsaModuleOp records the sparse attention backend and
 #   cache layout. Legacy JSON defaults apply; v30 binary specs require recompilation.
 # - 32 (KDA FPM state precision): observed recurrent dtype appended to KdaOp.
+#   Kimi fused all-reduce appends tag 51. Earlier v32 readers reject this tag on decode.
 # Single owner: the Rust crate constant. Python re-exports it for
 # diagnostics/tests instead of declaring a twin to keep in sync.
 # Schema 30 adds P2P fabric selectors and independent AFD F-node width.
