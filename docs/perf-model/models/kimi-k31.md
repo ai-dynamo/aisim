@@ -144,7 +144,7 @@ overlap at batches 1 and 4 and past lengths of 512–6,144 tokens. Other shapes 
 Recompiling without this optional card logs its absence and uses the components.
 The paired `kimi_k31_fused_moe_graph.json` card uses native MXFP4 expert timings.
 The packaged 0.5.21 profile reads these timings from the shared data layer.
-Disabling that layer keeps component MoE pricing. [Four-point validation](https://github.com/ai-dynamo/aisim/pull/1168#issue-contents)
+Disabling that layer keeps component MoE pricing. [Four-point validation](https://github.com/ai-dynamo/aisim/blob/dbefe703be8b380798515e3358a1f4aa7ca68220/benchmarks/evidence/collector/kimi-k31-moe-gb300-tp8/gb300-tp8-graph-refresh.json)
 
 The text-decoder FPM roofline combines gated DSA with KDA state traffic. The
 measured vLLM configuration used FP8 sparse KV, BF16 convolution state and FP32

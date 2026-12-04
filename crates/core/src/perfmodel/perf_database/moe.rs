@@ -83,9 +83,8 @@ pub struct MoeSiblingSlice {
 }
 
 /// Parallel grids split by `kernel_source`. `default` and `low_latency`
-/// contain default-eligible rows (all legacy rows when the metadata column is
-/// absent), while `by_kernel_source` retains every named lane for an exact
-/// user-selected lookup.
+/// contain rows accepted by `moe_default_eligible`. `by_kernel_source` retains
+/// every named lane for an exact user-selected lookup.
 struct LoadedMoeGrids {
     default: MoeGrids,
     low_latency: MoeGrids,
