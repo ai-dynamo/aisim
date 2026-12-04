@@ -14,7 +14,7 @@ pytestmark = pytest.mark.unit
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 # The skill lives in the repository's .agents/skills; the Docker test stage copies it under the package root.
-SKILL = Path(".agents", "skills", "aisim-adapt-server-config")
+SKILL = Path(".agents", "skills", "aisim-dev-adapt-server-config")
 SKILL_ROOT = next(
     (root / SKILL for root in Path(__file__).resolve().parents if (root / SKILL).is_dir()),
     REPO_ROOT / SKILL,
