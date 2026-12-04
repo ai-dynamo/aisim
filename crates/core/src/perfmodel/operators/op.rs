@@ -786,6 +786,25 @@ impl Op {
                 )
             }
             Op::Fallback(op) => {
+                // The trace has no roofline. SOL diagnostics use the sum of its component rooflines.
+                if db.database_mode == crate::common::enums::DatabaseMode::SolFull
+                    && let Some(validation) = match op.primary.as_ref() {
+                        Op::KimiK31FusedAllReduce(curve) => {
+                            Some(curve.validate_database(&db.silicon_view()))
+                        }
+                        Op::KimiK31FusedMoe(curve) => {
+                            Some(curve.validate_database(&db.silicon_view()))
+                        }
+                        _ => None,
+                    }
+                {
+                    validation?;
+                    let mut total = PerformanceResult::new(0.0, Source::Sol);
+                    for child in &op.fallback {
+                        total = total.plus(child.query(db, ctx)?);
+                    }
+                    return Ok(total.clamp_non_negative());
+                }
                 // Mirrors Python `FallbackOp.query`: try the primary; on
                 // perf-DB-class failure, sum the fallback chain instead.
                 // (Python additionally caches `primary_unavailable=True` to

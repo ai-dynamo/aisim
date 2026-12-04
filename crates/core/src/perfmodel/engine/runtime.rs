@@ -3791,12 +3791,25 @@ impl Engine {
         imbalance_correction_scale: f64,
         x_override: Option<u32>,
     ) -> Result<Vec<PerOpValue>, AicError> {
+        fn contains_kimi_curve(op: &Op) -> bool {
+            matches!(op, Op::KimiK31FusedAllReduce(_) | Op::KimiK31FusedMoe(_))
+                || op
+                    .child_groups()
+                    .into_iter()
+                    .flatten()
+                    .any(contains_kimi_curve)
+        }
         self.check_profile_phase(is_context)?;
         self.reject_full_round_surface("ad-hoc operation queries")?;
         let ops: Vec<Op> = serde_json::from_str(ops_json).map_err(|e| {
             AicError::InvalidEngineConfig(format!("evaluate_ops_json: invalid op list JSON: {e}"))
         })?;
         Self::reject_sd_round_ops(&ops)?;
+        if ops.iter().any(contains_kimi_curve) {
+            return Err(AicError::InvalidEngineConfig(
+                "Kimi graph calibration requires a qualified compiled decode op".into(),
+            ));
+        }
         let mut out = PerOpFold::new(if is_context { "context" } else { "generation" });
         for op in &ops {
             let r = if is_context {
@@ -5865,12 +5878,28 @@ pub(crate) mod tests {
         let curve = Op::KimiK31FusedAllReduce(serde_json::from_str(
             r#"{"name":"ar","scale_factor":1,"cells":[{"batch":1,"past":1024,"exposed_ms":0.75}]}"#,
         ).unwrap());
-        let op = Op::Overlap(OverlapOp::new("overlap", vec![], vec![curve]));
+        let op = Op::Overlap(OverlapOp::new("overlap", vec![], vec![curve.clone()]));
         let spec = EngineSpec::new(config, vec![], vec![op]);
         let root = systems_root();
         let restore = |s: &EngineSpec| Engine::from_spec_bytes(&s.to_bincode().unwrap(), &root);
         let engine = restore(&spec).unwrap();
         assert_eq!(engine.predict_decode_latency_total(1, 1024).unwrap(), 0.75);
+        let fallback = crate::operators::FallbackOp::new(
+            "fused",
+            curve,
+            vec![Op::Elementwise(ElementwiseOp::new("norm", 8192.0))],
+        );
+        let mut wrapped = spec.clone();
+        wrapped.generation_ops = vec![Op::Fallback(fallback)];
+        let row = restore(&wrapped)
+            .unwrap()
+            .static_phase_diagnostics(1, 1023, 0, false)
+            .unwrap()
+            .remove(0);
+        assert_eq!(row.latency_ms, 0.75);
+        let sol = row.details.sol.unwrap();
+        assert!(sol.memory_ms > 0.0);
+        assert_eq!((sol.latency_ms, sol.math_ms), (sol.memory_ms, 0.0));
 
         let invalid =
             |r: Result<Engine, AicError>| matches!(r, Err(AicError::InvalidEngineConfig(_)));
@@ -5894,6 +5923,21 @@ pub(crate) mod tests {
         let mut wrong_tp = spec;
         wrong_tp.engine.parallel.tp_size = 4;
         assert!(invalid(restore(&wrong_tp)));
+
+        let injected = serde_json::to_string(&wrong_tp.generation_ops).unwrap();
+        wrong_tp.generation_ops.clear();
+        wrong_tp.engine.model_name = TEST_MODEL.into();
+        wrong_tp.engine.parallel.moe_tp_size = Some(4);
+        let engine = restore(&wrong_tp).unwrap();
+        for ad_hoc in [
+            injected,
+            serde_json::to_string(&unpaired.generation_ops).unwrap(),
+        ] {
+            let error = engine
+                .evaluate_ops_json(&ad_hoc, false, 1, 1024, 0, 1.0, None)
+                .unwrap_err();
+            assert!(matches!(error, AicError::InvalidEngineConfig(_)));
+        }
     }
 
     #[test]

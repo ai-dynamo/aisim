@@ -78,7 +78,8 @@ def _specs(model, phase):
     return json.loads(engine._ops_json(getattr(model, f"{phase}_ops")))
 
 
-def test_k31_gb300_compiles_shipped_allreduce_profile(tmp_path, k31_config, monkeypatch, caplog):
+@pytest.mark.parametrize("shared_layer", [True, False])
+def test_k31_gb300_compiles_shipped_allreduce_profile(tmp_path, k31_config, monkeypatch, caplog, shared_layer):
     checkpoint = _write_checkpoint(tmp_path, k31_config)
     monkeypatch.setattr("aisim_core.sdk.models.helpers._resolve_model_checkpoint", lambda *_: (checkpoint, None))
     spec = engine.compile_engine(
@@ -87,12 +88,15 @@ def test_k31_gb300_compiles_shipped_allreduce_profile(tmp_path, k31_config, monk
         "sglang",
         "0.5.21",
         systems_path=str(PACKAGED_SYSTEMS_DIR),
+        shared_layer=shared_layer,
         tp_size=8,
         moe_tp_size=8,
         moe_quant_mode="w4a8_mxfp4_mxfp8",
         attention_backend="flashmla",
     )
     wire = json.loads(_native.engine_spec_json_from_bincode(spec))
+    moe_ops = [op for op in wire["generation_ops"] if "KimiK31FusedMoe" in op.get("Fallback", {}).get("primary", {})]
+    assert len(moe_ops) == int(shared_layer)
     (fused,) = [
         op for op in wire["generation_ops"] if "KimiK31FusedAllReduce" in op.get("Fallback", {}).get("primary", {})
     ]

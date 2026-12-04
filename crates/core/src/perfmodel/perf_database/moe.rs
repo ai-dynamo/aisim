@@ -1172,7 +1172,15 @@ mod tests {
             expert,
             cells: vec![cell(512, 1.0, 0.5, 3.0), cell(2048, 2.0, 1.5, 4.0)],
         });
+        let diagnostic = db.sol_full_view();
+        let ctx = RuntimeContext {
+            s: 512,
+            ..Default::default()
+        };
+        let expected_sol = component.query(&diagnostic, &ctx).unwrap().sol.unwrap();
+        assert!(expected_sol.math_ms > 0.0 && expected_sol.mem_ms > 0.0);
         let op = Op::Fallback(FallbackOp::new("moe", fused, vec![component]));
+        assert_eq!(op.query(&diagnostic, &ctx).unwrap().sol, Some(expected_sol));
         // At the endpoints, 92 layers at 1 ms give 1 + 46 + 3 and 2 + 138 + 4.
         // The midpoint is 97 ms. Outside the bracket the standalone component costs 92 × 8 ms.
         for (s, ms, source) in [
