@@ -5928,7 +5928,7 @@ pub(crate) mod tests {
         ));
         for invalid in [
             broken(primary.clone(), vec![primary.clone()]),
-            broken(primary.clone(), vec![primary.clone(), component]),
+            broken(primary.clone(), vec![primary.clone(), component.clone()]),
             broken(primary.clone(), vec![mixed]),
             broken(primary.clone(), vec![]),
             broken(primary.clone(), vec![empty.clone()]),
@@ -6016,9 +6016,34 @@ pub(crate) mod tests {
             ..moe.cells[0].clone()
         });
         let moe = Op::KimiK31FusedMoe(moe);
-        wrapped.generation_ops.push(moe.clone());
+        let wrapped_moe = broken(moe.clone(), vec![component.clone()]);
+        wrapped.generation_ops.push(wrapped_moe.clone());
         restore(&wrapped).expect("identity-wrapped all-reduce owns the matching MoE finalize");
         let mut unpaired = spec.clone();
+        let pair = vec![curve.clone(), moe.clone()];
+        let serial = Op::Overlap(OverlapOp::new("serial", pair.clone(), vec![]));
+        unpaired.generation_ops = vec![broken(serial, vec![component.clone()])];
+        assert_eq!(
+            restore(&unpaired)
+                .unwrap()
+                .predict_decode_latency_total(2, 2048)
+                .unwrap(),
+            wrapped_engine
+                .predict_decode_latency_total(2, 2048)
+                .unwrap()
+        );
+        for ops in [
+            vec![wrapped.generation_ops[0].clone(), moe.clone()],
+            vec![curve.clone(), wrapped_moe],
+            pair.clone(),
+            vec![broken(component, pair)],
+        ] {
+            unpaired.generation_ops = ops;
+            assert!(
+                matches!(restore(&unpaired), Err(AicError::InvalidEngineConfig(msg))
+                if msg.contains("requires component operations"))
+            );
+        }
         let conditional = Op::Fallback(crate::operators::FallbackOp::new(
             "conditional",
             Op::Elementwise(ElementwiseOp::new("norm", 8192.0)),

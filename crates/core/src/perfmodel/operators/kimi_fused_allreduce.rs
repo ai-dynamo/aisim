@@ -138,8 +138,8 @@ fn miss_path<'a>(ops: impl Iterator<Item = &'a Op>) -> MissPath {
 pub(crate) fn validate_spec(spec: &EngineSpec, db: &PerfDatabase) -> Result<(), AicError> {
     #[derive(Default)]
     struct Curves<'a> {
-        allreduce: Vec<(&'a KimiK31FusedAllReduceOp, &'a [Op])>,
-        moe: Vec<(&'a KimiK31FusedMoeOp, &'a [Op])>,
+        allreduce: Vec<(&'a KimiK31FusedAllReduceOp, &'a [Op], bool)>,
+        moe: Vec<(&'a KimiK31FusedMoeOp, &'a [Op], bool)>,
     }
 
     fn visit<'a>(
@@ -148,6 +148,7 @@ pub(crate) fn validate_spec(spec: &EngineSpec, db: &PerfDatabase) -> Result<(), 
         spec: &EngineSpec,
         db: &PerfDatabase,
         serial_group: &'a [Op],
+        component_fallback: bool,
         curves: &mut Curves<'a>,
     ) -> Result<(), AicError> {
         for op in ops {
@@ -162,22 +163,27 @@ pub(crate) fn validate_spec(spec: &EngineSpec, db: &PerfDatabase) -> Result<(), 
                 }
                 Op::KimiK31FusedAllReduce(ar) => {
                     ar.validate_database(db)?;
-                    curves.allreduce.push((ar, serial_group));
+                    curves
+                        .allreduce
+                        .push((ar, serial_group, component_fallback));
                 }
                 Op::KimiK31FusedMoe(moe) => {
                     moe.validate_database(db)?;
-                    curves.moe.push((moe, serial_group));
+                    curves.moe.push((moe, serial_group, component_fallback));
                 }
                 _ => {
-                    if let Op::Fallback(group) = op
-                        && needs_component_fallback(&group.primary)
-                        && miss_path(group.fallback.iter()) != MissPath::Components
-                    {
-                        return Err(AicError::InvalidEngineConfig(format!(
-                            "Kimi graph fallback {} requires component operations for unmeasured shapes",
-                            group.name
-                        )));
-                    }
+                    let covers_primary = if let Op::Fallback(group) = op {
+                        let covered = miss_path(group.fallback.iter()) == MissPath::Components;
+                        if !covered && needs_component_fallback(&group.primary) {
+                            return Err(AicError::InvalidEngineConfig(format!(
+                                "Kimi graph fallback {} requires component operations for unmeasured shapes",
+                                group.name
+                            )));
+                        }
+                        covered
+                    } else {
+                        false
+                    };
                     let preserves_shape = matches!(op, Op::Fallback(_) | Op::Overlap(_));
                     for (i, group) in op.child_groups().into_iter().enumerate() {
                         if group.is_empty() {
@@ -192,7 +198,18 @@ pub(crate) fn validate_spec(spec: &EngineSpec, db: &PerfDatabase) -> Result<(), 
                             _ => false,
                         };
                         let scope = if additive { serial_group } else { group };
-                        visit(group, decode && preserves_shape, spec, db, scope, curves)?;
+                        // A missing primary can run this fallback. A missing
+                        // alternate can only be caught by a further ancestor.
+                        let covered = component_fallback || (i == 0 && covers_primary);
+                        visit(
+                            group,
+                            decode && preserves_shape,
+                            spec,
+                            db,
+                            scope,
+                            covered,
+                            curves,
+                        )?;
                     }
                 }
             }
@@ -200,7 +217,7 @@ pub(crate) fn validate_spec(spec: &EngineSpec, db: &PerfDatabase) -> Result<(), 
         Ok(())
     }
     let mut curves = Curves::default();
-    let mut validate = |ops, decode| visit(ops, decode, spec, db, ops, &mut curves);
+    let mut validate = |ops, decode| visit(ops, decode, spec, db, ops, false, &mut curves);
     validate(&spec.generation_ops, true)?;
     validate(&spec.context_ops, false)?;
     if let Some(vision) = &spec.vision {
@@ -215,7 +232,7 @@ pub(crate) fn validate_spec(spec: &EngineSpec, db: &PerfDatabase) -> Result<(), 
     if curves.moe.is_empty() {
         return Ok(());
     }
-    if let ([(ar, ar_group)], [(moe, moe_group)]) =
+    if let ([(ar, ar_group, ar_covered)], [(moe, moe_group, moe_covered)]) =
         (curves.allreduce.as_slice(), curves.moe.as_slice())
         && std::ptr::eq(*ar_group, *moe_group)
         && ar.scale_factor == moe.scale_factor
@@ -225,6 +242,11 @@ pub(crate) fn validate_spec(spec: &EngineSpec, db: &PerfDatabase) -> Result<(), 
             .map(|r| (r.batch, r.past))
             .eq(moe.cells.iter().map(|r| (r.batch, r.past)))
     {
+        if !ar_covered || !moe_covered {
+            return Err(AicError::InvalidEngineConfig(
+                "Kimi deferred-finalize pair requires component operations for unmeasured shapes of both curves".into(),
+            ));
+        }
         return Ok(());
     }
     Err(AicError::InvalidEngineConfig(
