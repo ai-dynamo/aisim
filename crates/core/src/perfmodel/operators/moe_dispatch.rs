@@ -269,7 +269,12 @@ impl MoEDispatchOp {
                         } else if attn_tp > 1 {
                             let ar =
                                 CustomAllReduceOp::new(&self.name, 1.0, self.hidden_size, num_gpus);
-                            ar.query(db, num_tokens)?.latency_ms
+                            let result = ar.query(db, num_tokens)?;
+                            // Pure TP dispatch consists of this one collective.
+                            if db.database_mode == DatabaseMode::SolFull {
+                                return Ok(result.scaled(self.scale_factor));
+                            }
+                            result.latency_ms
                         } else if attn_dp > 1 {
                             let op_name = if pre { "all_gather" } else { "reduce_scatter" };
                             let nccl = NcclOp::new(
