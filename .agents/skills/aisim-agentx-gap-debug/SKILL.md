@@ -99,12 +99,15 @@ For optional behavior, check default-off parity and deterministic enabled behavi
 With fixed exogenous arrivals, a client-output-only change should preserve physical
 GPU/KV evidence; subsequent GPU batches can legitimately change in closed-loop
 replay because client feedback changes future arrivals. Keep host-cost qualification
-separate; use the existing [replay performance skill](../aisim-replay-performance/SKILL.md)
-when changing execution code, and the [replay parity skill](../../../python/aisim/.agents/skills/aisim-replay-parity/SKILL.md)
+separate; use the existing [host performance skill](../aisim-host-performance/SKILL.md)
+when changing execution code, and the [replay parity skill](../aisim-replay-parity/SKILL.md)
 for affected semantics.
 
 For a new measurement, pin the candidate's executable config, source/native identity,
-input hashes and analysis version before launch. Preserve the full chosen workload,
+input hashes and analysis version before launch. Launch it through the collection skill
+or instructions the user names (ask if none was named) under the
+[job contract](../aisim-benchmark/references/collect.md#job-contract); collect AgentX
+silicon with [`aisim-agentx-collect`](../aisim-agentx-collect/SKILL.md). Preserve the full chosen workload,
 including warmup and drain. Scope extrapolation explicitly and report every affected
 query; do not silently switch estimators or enlarge coverage to make a run pass.
 

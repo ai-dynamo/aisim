@@ -164,14 +164,28 @@ shared:
     owners: [forward-pass-engine, infra, maintainers]
   - glob: skills/
     owners: [maintainers]
-  - glob: .agents/skills/aisim-fpe-performance/
+  # Host performance covers both FPE prediction and engine replay: the owners of both.
+  - glob: .agents/skills/aisim-host-performance/
+    owners: [forward-pass-engine, replay, mocker, maintainers]
+  - glob: .claude/skills/aisim-host-performance
+    owners: [forward-pass-engine, replay, mocker, maintainers]
+  # Former package-level skills keep the owners of python/aisim/.
+  - glob: .agents/skills/aisim-replay-parity/
     owners: [forward-pass-engine, maintainers]
-  - glob: .claude/skills/aisim-fpe-performance
+  - glob: .claude/skills/aisim-replay-parity
     owners: [forward-pass-engine, maintainers]
-  - glob: .agents/skills/aisim-replay-performance/
-    owners: [replay, mocker, maintainers]
-  - glob: .claude/skills/aisim-replay-performance
-    owners: [replay, mocker, maintainers]
+  - glob: .agents/skills/aisim-adapt-server-config/
+    owners: [forward-pass-engine, maintainers]
+  - glob: .claude/skills/aisim-adapt-server-config
+    owners: [forward-pass-engine, maintainers]
+  - glob: .agents/skills/aisim-op-collect/
+    owners: [forward-pass-engine, maintainers]
+  - glob: .claude/skills/aisim-op-collect
+    owners: [forward-pass-engine, maintainers]
+  - glob: .agents/skills/aisim-collector-op-development/
+    owners: [forward-pass-engine, maintainers]
+  - glob: .claude/skills/aisim-collector-op-development
+    owners: [forward-pass-engine, maintainers]
   - glob: .agents/skills/aisim-agentx-collect/
     owners: [replay, forward-pass-engine, infra, maintainers]
   - glob: .claude/skills/aisim-agentx-collect
@@ -187,22 +201,6 @@ shared:
   - glob: .agents/skills/aisim-benchmark/
     owners: [forward-pass-engine, infra, maintainers]
   - glob: .claude/skills/aisim-benchmark
-    owners: [forward-pass-engine, infra, maintainers]
-  - glob: .agents/skills/aisim-benchmark-plan/
-    owners: [forward-pass-engine, infra, maintainers]
-  - glob: .claude/skills/aisim-benchmark-plan
-    owners: [forward-pass-engine, infra, maintainers]
-  - glob: .agents/skills/aisim-benchmark-collect/
-    owners: [forward-pass-engine, infra, maintainers]
-  - glob: .claude/skills/aisim-benchmark-collect
-    owners: [forward-pass-engine, infra, maintainers]
-  - glob: .agents/skills/aisim-benchmark-evaluate/
-    owners: [forward-pass-engine, infra, maintainers]
-  - glob: .claude/skills/aisim-benchmark-evaluate
-    owners: [forward-pass-engine, infra, maintainers]
-  - glob: .agents/skills/aisim-benchmark-publish/
-    owners: [forward-pass-engine, infra, maintainers]
-  - glob: .claude/skills/aisim-benchmark-publish
     owners: [forward-pass-engine, infra, maintainers]
   - glob: python/aisim/tools/simulation_perf_gate/
     owners: [replay, forward-pass-engine, infra, maintainers]

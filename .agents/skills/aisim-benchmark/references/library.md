@@ -3,7 +3,7 @@ SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All 
 SPDX-License-Identifier: Apache-2.0
 -->
 
-# Library functions the skills call
+# Library functions the benchmark flow calls
 
 All names below were checked with `grep` on this branch under
 `python/aisim/src/aisim_core/data/`. Run with that package on the path
@@ -27,7 +27,7 @@ re-implementing it.
 | Dataset integrity | `aisim_core.data.check_dataset` (all indexed categories; E2E through `load_e2e`) |
 | System spec sync | `systems.check_published_systems`, `systems.publish_system_spec` |
 
-Not on this branch: a Hugging Face publish function. Do not call or imitate one; see the publish skill for what
+Not on this branch: a Hugging Face publish function. Do not call or imitate one; see the [publish stage](publish.md) for what
 to do instead. `aisim data fetch` exists and is supported: it downloads and verifies selected dataset files into
 the local cache (`aisim data fetch --help`, `docs/reference/cli.md`) and never uploads.
 

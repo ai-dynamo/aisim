@@ -24,6 +24,12 @@ Collect the tokenizer first: the unqueued measurement subtracts its slope.
 This skill does not authorize a GPU allocation beyond the campaign's recorded plan, an upload or a
 dataset publish. Ask before spending more.
 
+The job launcher and the result destination are the user's choice. Run jobs through the collection
+skill or instructions the user names; ask if none was named. The launcher must meet the
+[job contract](../aisim-benchmark/references/collect.md#job-contract). Ask where the public rows
+and the private evidence go; stage public rows with the
+[publish stage](../aisim-benchmark/references/publish.md).
+
 ## Rules for every part
 
 - **One deployment key.** Coefficients belong to one (framework, framework version, endpoint,
@@ -31,8 +37,9 @@ dataset publish. Ask before spending more.
 - **No default from a neighbour.** A deployment that has not been measured has no coefficient. A
   missing framework version may reuse the closest collected version only through an explicit
   declaration that names the donor version.
-- **Evidence stays private.** Fitted numbers and CPU facts may be public. Host names, Slurm job
-  IDs, node load and local paths go to `aisim-data-internal`, never to `docs/` or the public dataset.
+- **Evidence stays private.** Fitted numbers and CPU facts may be public. Host names, job IDs,
+  node load and local paths go to a private location the user names, never to `docs/` or the
+  public dataset.
 - **Validate on replay.** Replay the E2E points without and with the new coefficients and report,
   per lane, TTFT e2e error (request-average) and per-request quantile error (p5–p95), unsigned with
   bootstrap standard error, plus TPOT e2e error to show it did not move. Mark any point whose own

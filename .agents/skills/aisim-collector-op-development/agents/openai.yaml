@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+interface:
+  display_name: "AISim Collector Op Development"
+  short_description: "Add collector ops with consumer-aligned cases"
+  default_prompt: "Use $aisim-collector-op-development to add an AISim collector op with consumer-aligned cases and validation."

@@ -15,6 +15,10 @@ Produce a reproducible silicon bundle whose eight configured feature settings
 are resolved from the actual serving deployment. Read the collection's existing
 recipe and budget first. This skill does not authorize a GPU allocation, restart
 a stopped campaign, enlarge a sweep, upload evidence, or publish a dataset.
+Run the pilot and the sweep through the collection skill or instructions the user
+names; ask if none was named. The launcher must meet the
+[job contract](../aisim-benchmark/references/collect.md#job-contract), and every job's
+GPU time is recorded from its scheduler record.
 
 Use the existing [Qwen collection](../../../benchmarks/evidence/accuracy/qwen-weka/README.md)
 and its `collect.py`, `receipt_probe.py`, and `normalize.py` as a starting point
@@ -41,8 +45,8 @@ still the configuration used by each measured profile.
 
 Each feature record uses `aisimulate.benchmark.features.v1` and has `id`, `state`,
 `parameters`, `observed`, and `evidence`. Store exactly the eight rows below. If an
-existing normalizer emits a broader inventory, use the worker to project these
-rows into `features.json`; preserve the other dimensions in its workload artifact.
+existing normalizer emits a broader inventory, project these rows into
+`features.json`; preserve the other dimensions in its workload artifact.
 Configured state is
 `enabled`, `disabled`, `not_applicable`, or `unknown`; every resolved state needs
 SHA-256 and JSON-pointer references to retained evidence. Never put schema versions
@@ -68,8 +72,7 @@ values even when AISim cannot simulate them. Do not clamp to simulator limits.
 
 For a direct native launch, retain a complete recipe with its actual `engine`,
 `frontend.type`, `frontend.enable_multiple_frontends`, roles and launched arguments.
-The dataset worker can recognize a native single-role deployment from that
-evidence. Do not manufacture a native topology receipt for a deployment that
+That evidence is what lets intake recognize a native single-role deployment. Do not manufacture a native topology receipt for a deployment that
 actually includes Dynamo, an external router, or unrecorded wrappers.
 
 If a framework does not expose an effective field, capture the consumer's runtime
@@ -99,28 +102,33 @@ continuous-profile boundary and tool delays.
 
 1. Before the full sweep, inspect a small authorized pilot's complete feature
    receipt and verify every referenced hash/pointer against the raw evidence.
-2. Run the dataset worker's strict feature check from an
-   `aisim-hf-dataset-ci` checkout:
+2. Run the strict feature check from the repository root:
 
    ```sh
-   python -m ci.benchmark_features /absolute/path/to/features.json
+   python -c 'import json, sys; from scripts.e2e_accuracy.benchmark_features import validate; validate(json.load(open(sys.argv[1])), require_complete=True)' /absolute/path/to/features.json
    ```
 
    This checks feature completeness, not the existence of referenced payloads.
-   The worker's full bundle validation checks artifact hashes and JSON pointers.
-   A new active self-collected intake must pass both checks. Historical/failed
-   evidence may retain unknowns and must remain explicitly unqualified.
+   Verify every referenced artifact hash and JSON pointer against the retained
+   evidence, then run the [publish stage](../aisim-benchmark/references/publish.md)
+   gates on the bundle. A new active self-collected intake must pass both checks.
+   Historical/failed evidence may retain unknowns and must remain explicitly unqualified.
 3. Verify the pilot's request accounting, measurement boundaries and, if the task
    requires it, native replay qualification before releasing the rest of the
    authorized sweep. Keep failed attempts and their original qualification state.
-4. Hand off silicon evidence, actual settings, source provenance and pinned
-   upstream corpus references to the dataset worker. Keep simulation configs,
+4. Stage silicon evidence, actual settings, source provenance and pinned
+   upstream corpus references as a candidate through the
+   [publish stage](../aisim-benchmark/references/publish.md), for the destination
+   the user names. Keep simulation configs,
    predictions, performance database versions, support verdicts and generated
    replay artifacts outside silicon bundles. Raw prompts, token arrays, streams
    and logs stay private; public numerical projections use the existing allowlist.
 
-The canonical storage/intake contract lives in the dataset worker's
-[`docs/agentx-schema.md`](https://gitlab-master.nvidia.com/dl/ai-dynamo/aisim-hf-dataset-ci/-/blob/simonec/agentx-e2e-intake/docs/agentx-schema.md).
-Use bundle-relative references and stable corpus descriptor IDs so self-collected
-bundles can later move unchanged to `nvidia/aisim-dataset/data/e2e/`.
-Downloaded official AgentX evidence remains separate in the private cache.
+The storage contract is the dataset layout that the AgentX accuracy CI reads
+([`scripts/e2e_accuracy/agentx_contract.py`](../../../scripts/e2e_accuracy/agentx_contract.py),
+[AgentX dashboard contract](../../../pages/e2e-accuracy/README.md#agentx-beta)): each
+self-collected run is a bundle at `data/e2e/agentx/self-collected/.../<run id>/manifest.json`,
+listed in the `catalog/e2e/agentx.json` index, with pinned upstream corpora in
+`data/e2e/agentx/corpus.json`. Use bundle-relative references and stable corpus
+descriptor IDs so a bundle moves unchanged into that layout. Downloaded official
+AgentX evidence (`data/e2e/agentx/official/`) stays separate and private.

@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+interface:
+  display_name: "AISim Adapt Server Config (legacy)"
+  short_description: "Convert serving configs into legacy AIC requests"
+  default_prompt: "Use $aisim-adapt-server-config to convert this serving configuration into validated AIC estimate requests for the legacy cli_estimate path."

@@ -23,7 +23,7 @@ fit is `aisim_core.host_cost.fit`; storage is the `host-cost` category
 ## Before the run
 
 1. Freeze scope: frameworks and versions (Dynamo 1.6.0: vLLM 0.31.0, SGLang 0.5.21, TRT-LLM 1.3.0rc29),
-   tokenizer families, systems. Read `collector/host_cpu/config.py` and `slurm/clusters.json`.
+   tokenizer families, systems. Read `collector/host_cpu/config.py`.
 2. Audit each framework's request path from the installed source in its image: where the request
    arrival is stamped relative to chat-template rendering and tokenization, tokenizer worker defaults,
    and whether prompt hashing happens before scheduling. Write the map to
@@ -35,25 +35,37 @@ fit is `aisim_core.host_cost.fit`; storage is the `host-cost` category
 
 ## Run
 
-One Slurm job per system, on one GPU node: `slurm/collect.sbatch` runs the frameworks in order, each
-in its pinned image, looping every tokenizer. Keep the job inside the partition's wall limit and
-record each job's id. `entries.txt` gives each entry's wall seconds for the ledger.
+One job per system, on one of that system's GPU nodes (its host CPU is what is measured), launched
+through the collection skill or instructions the user names under the
+[job contract](../../aisim-benchmark/references/collect.md#job-contract). Each job runs the
+frameworks in order, each in its pinned image, looping every tokenizer with
+`collector/host_cpu/slurm/run_entries.sh` (which calls `python -m collector.host_cpu.run` per entry
+and appends each entry's wall seconds to `entries.txt`). On Slurm, `collector/host_cpu/slurm/collect.sbatch`
+is a ready launcher for that loop; on another scheduler, run the same script once per framework image.
+Keep each job inside its wall limit and record each job's ID.
 
 ## After the run
 
 1. Stage: `python -m collector.host_cpu.stage --campaign <dir> --output <public root> --evidence <reports>
-   --internal <internal root>` merges the runs, fits, gates and writes each entry. Rejected entries (fewer
-   than 60 requests, r below 0.98, more than 5% dropped) are recorded in `failed.md`, never averaged in.
-2. Keep cluster facts internal. The public entry names the tokenizer by its Hugging Face repository and
-   keeps only CPU facts; host names, Slurm job IDs, node load, local paths and the Slurm records go to
-   `evidence/<entry>/` under `--internal`, for `aisim-data-internal`. `write_entry` refuses a local path
-   as the model and job IDs in `gpu_time`.
-3. Ledger: `collector/host_cpu/ledger.py` combines `sacct` and `entries.txt`. Per-entry cost plus the
-   unattributed remainder must equal the Slurm allocation. Record the grand total GPU-hours.
+   [--internal <private root>]` merges the runs, fits, gates and writes each entry. Rejected entries
+   (the gate in `stage.py`: a fit that fails, r below 0.98, more than 5% of requests dropped as
+   outliers) are recorded in `failed.md`, never averaged in. `stage.py` reads each job's Slurm record (`sacct.txt` beside
+   `job.txt` and `entries.txt`) for its ledger. With another scheduler, do the same steps with the
+   library: merge runs with `collector.host_cpu.merge`, apply the same gate, and write each entry with
+   `aisim_core.data.host_cost.write_entry(..., gpu_time=...)`, taking `gpu_time` from
+   `record_gpu_time.py` (or `declared`/unknown when the scheduler keeps no record); say that the ledger
+   was not automated.
+2. Keep cluster facts private. The public entry names the tokenizer by its Hugging Face repository and
+   keeps only CPU facts; host names, job IDs, node load, local paths and the scheduler records go to
+   `evidence/<entry>/` under `--internal`, a private root the user names (omit it to keep them only in
+   the campaign directory). `write_entry` refuses a local path as the model and job IDs in `gpu_time`.
+3. Ledger: on Slurm, `collector/host_cpu/ledger.py` combines `sacct` and `entries.txt`; per-entry cost
+   plus the unattributed remainder must equal the allocation. Record the grand total GPU-hours.
 4. Validate the public tree with `aisim_core.data.mirror.validate_tree(..., profile="public")`: the
-   redaction scan refuses host names, job IDs, node load and local paths. Validate the internal tree's
+   redaction scan refuses host names, job IDs, node load and local paths. Validate a private tree's
    `evidence/` with `aisim_core.data.evidence.check_evidence`.
-5. Rows go to `aisim-data`; the run reports and Slurm records go to `aisim-data-internal`, never to
+5. Public rows go to the dataset the user names (for `ai-dynamo/aisim-data`, through the publish stage);
+   run reports and scheduler records go only to the private location the user names, never to
    `docs/` or the public dataset.
 
 ## Using a result
