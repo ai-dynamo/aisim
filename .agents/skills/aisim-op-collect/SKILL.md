@@ -117,7 +117,9 @@ docker run --rm --gpus all --ipc=host --network host \
 ```
 
 Inside the container, record the installed framework version (`importlib.metadata.version`
-of `tensorrt_llm`, `sglang` or `vllm`); never trust only the image tag. If the local
+of `tensorrt_llm`, `sglang` or `vllm`) and source revision, the Torch and CUDA versions, the
+versions of the kernel libraries the selected paths load, and which providers actually loaded;
+never trust only the image tag. If the local
 environment lacks framework packages, run framework-dependent smoke tests in the container
 instead of changing the host.
 
@@ -164,6 +166,9 @@ communication ops (multi-GPU, often a full node). For each op, track: collector 
 planned cases, smoke status, full status, rows, unique keys, duplicate-key status, consumer
 check and unsupported notes.
 
+A "collect only missing data" mode decides missingness by its own rule, often table presence,
+and skips stale tables during a refresh. Read how it decides before enabling it.
+
 ## 5. Smoke, then collect
 
 ```bash
@@ -175,13 +180,19 @@ python3 collector/collect.py --backend <backend> --ops <op> --sm <sm> \
 
 - To run exact cases, pass each case's full string as its own `--case-filter`, for example
   `--case-filter "['fp8_block', 64, 32, 4096]"`; take fragments from a smoke checkpoint and
-  check the log's `--case-filter kept N/M` against the planned count.
+  check the log's `--case-filter kept N/M` against the planned count. `--plan-only` ignores
+  `--case-filter`, so only a run shows what a filter keeps.
 - `collect.py` exits 0 when individual cases fail; it exits non-zero only when a whole module
   fails (`ModuleCollectionFailure`). Judge a run by its checkpoint's done and failed lists and
   its row counts, never by the exit code or the scheduler state.
 - `--resume` skips passed **and** failed cases; add `--resume-retry-failed` to retry failures.
-  Before resuming, confirm the runtime, collector and plan identities still match.
-- `--shuffle --limit N` uses a fixed seed, but it is a sample, not an exact case set.
+  Before resuming, confirm the runtime, collector and plan identities still match, and reconcile
+  the checkpoint's done list with the rows actually written: either can hold cases the other
+  lacks. Schedule only what is truly missing.
+- `--shuffle --limit N` uses a fixed seed, but it is a sample, not an exact case set. It checks a
+  release; it is not a reuse spot-check and does not limit how much communication data to collect.
+- Record the GPU clocks and power limits every sweep ran with. Follow the cluster's clock-locking
+  rule, and say when clocks were not controlled.
 
 For the full plan on several GPUs, use the checked-in launcher instead of a hand-written one:
 
@@ -219,6 +230,9 @@ classified failure is no change.
   first, then an upstream bug report with image, version, SM, minimal repro and traceback.
 - Never reduce benchmark repetitions or dimensions to pass, and never add side-by-side
   version fork modules.
+- Moving a collector's `__compat__` pin is not enough on its own. Check constructors, metadata,
+  selector behavior, tensor and state lifetime, layouts, output buffers and the timed interval
+  against the new release, and keep a focused regression test for each changed contract.
 
 After a fix: `pytest tests/unit/collector -q`, then the smoke, then the resumed run.
 [Failure patterns](references/failure-patterns.md) lists starting hypotheses per framework.
@@ -241,7 +255,14 @@ result. Always verify by content:
    a clamped difference, such as `computescale_perf.parquet`), plausible power, no unexplained
    duplicate keys, coverage comparable to the nearest system, and every missing case explained
    by a skip entry or a recorded failure.
-4. Compare against the previous release and a sibling system:
+4. Never disable a strict-provenance policy, invent an `approved_by` identity, or mark new
+   measurements as legacy to get a table through metadata checks; fix the metadata or keep the
+   table out. Combine several jobs' outputs, or add rows to an existing table, only through the
+   supported finalize or merge path, which keeps existing rows, per-event provenance and
+   sidecars; never replace a table with a partial one.
+5. Op rows come only from the collector. Never write a value measured from a serving trace
+   into an op table: keep it as a model constant with its source, or add a collector for it.
+6. Compare against the previous release and a sibling system:
    `python3 collector/opharness/components/run_diff.py tables <staging data root> --base <composed root>/data [--sibling <system>]`,
    and `run_diff.py failures <result dirs> --base <previous run>` for the failure set.
 
@@ -260,6 +281,8 @@ Compose a systems root with the new tables (publish stage, "Before handing off")
   backend (examples under `examples/cli/`). A `PerfDataNotAvailableError` or a query served only
   by an unqualified fallback means coverage is not closed; collect the missing op or report the
   path as unsupported.
+- A new table can change which donor serves other requested versions or backends. Rerun their
+  affected queries and tests and inspect the new provenance before handing off.
 
 ## 9. Hand off
 
@@ -272,6 +295,8 @@ Compose a systems root with the new tables (publish stage, "Before handing off")
   push or open a PR only when authorized. Before marking a PR ready, run
   `python -m pytest -c pytest.ini tests/unit tests/golden -q` and `ruff check` plus
   `ruff format --check` on changed files.
+- **Resume:** for every unfinished or partial run, hand off the exact resume command, its
+  checkpoint, output and log roots, and the runtime, collector and plan identities it must match.
 - **Report:** separate collected data, accepted reuse (with its proof and original provenance),
   collector fixes, `collector/skips.py` entries added, changed or deleted, failure counts per
   consumer key with the unavailable keys, the comparison with the previous run, whether measured

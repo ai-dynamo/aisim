@@ -66,6 +66,9 @@ timed region, timed ranks. Keep raw tool output unmodified with its hash, comman
 Pin the image by digest for each platform; check CPU-architecture support (for example aarch64
 hosts) separately from x86 hosts instead of assuming one tag runs on both.
 
+Plan enough independent runs or seeds per cell to show run-to-run noise, and report the spread
+beside each value: one run cannot separate a model error from measurement variation.
+
 Prefer one instrumented serving campaign that yields both step observations and client TTFT/TPOT
 when its overhead and trace contract are understood; otherwise run matched separate campaigns.
 FPM-table collection is calibration data unless a declared independent split makes it validation
@@ -77,6 +80,11 @@ evidence.
   cells: reconcile scheduled, completed and failed cells against the frozen matrix.
 - An unreachable scheduler or a monitoring timeout is unknown, not failed. Recheck the same job
   before any retry, and never queue a duplicate.
+- When a pipeline dispatches child pipelines or scheduler jobs, track each level to its own
+  terminal state. A green parent means dispatch only, and a pending manual publish step does not
+  mean collection is still running.
+- Launch long collections from an immutable tag or full commit SHA, not a moving branch: CI that
+  cancels on new pushes can cancel queued collection jobs.
 - On a repeated identical failure, keep the evidence and fix the cause before retrying. Routine
   in-scope retries stay within the existing authorization; more GPU time does not.
 - If compute is unavailable, finish the resolved configs and commands and report which cells

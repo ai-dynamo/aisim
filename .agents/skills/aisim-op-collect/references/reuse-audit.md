@@ -30,7 +30,8 @@ qualify nccl-tests rows.
 
 The shared layer (channels 2 to 4) is on in the default `SILICON` and `HYBRID` database modes;
 `get_database(..., shared_layer=False)` shows the primary channel alone. Switching modes is not
-needed to admit reuse.
+needed to admit reuse. Check which reuse-manifest fields the resolver actually reads: annotations
+it ignores, such as a list of systems, record inventory and restrict nothing.
 
 ## Declared reuse
 
@@ -44,6 +45,9 @@ needed to admit reuse.
   strata need, or withhold the declaration. Do not claim row-level enforcement.
 - Reuse never relabels the donor's runtime as a new measurement. Keep the donor's provenance
   and the proof of qualification with the candidate.
+- Some tables or labels are deliberately absent because their absence changes which backend
+  path a query routes to. A declaration, merge or new table must not add them back without
+  checking that routing.
 
 ## Decide per row
 
@@ -52,6 +56,12 @@ dependencies. Matching wrappers, labels, manifest tiers or nominal versions do n
 builds, timing boundaries or coverage; an adjacent-release diff cannot qualify an older donor.
 Keep correlated geometry, quantization and scales, phase, strides, padding, layout, state dtype,
 graph mode, fusion and topology together.
+
+A row measured for another model at the same system, framework, version and persisted key is
+measured data for every model that queries that key; only rows served from another version,
+another backend or a declared donor count as reuse. A donor qualifies only for the keys and the
+interpolation range it covers: a query outside its measured batch, token or context range is
+extrapolation and needs collection or an accepted gap.
 
 | Evidence | Decision |
 | --- | --- |
@@ -82,6 +92,9 @@ and scope choice that needs authorization.
   and outliers. A noisy probe cannot approve reuse; an isolated failure cannot reject a whole dtype.
   Reject reuse for a changed contract or a repeatable systematic difference even when aggregates
   pass. A fresh run of an unverified old image is diagnostic, not the original donor runtime.
+- A timing difference between target and donor does not by itself show a framework-code change:
+  image, driver, clocks and noise can cause it. Attribute a cause only from a source or build
+  diff.
 
 ## Numerical checks
 
@@ -105,4 +118,5 @@ Every intended smoke case succeeds or has a reviewed unsupported scope before th
 Report planned cases, attempted, passed, failed, unsupported and unattempted cases, emitted rows
 and unique keys separately, with denominators: one case can emit many rows. Keep reused counts out
 of fresh totals; keep smoke-only results and successful rows from partial runs distinct. A full
-attempt with known gaps is not full successful coverage.
+attempt with known gaps is not full successful coverage. Report donor subsets that were not
+probed as unqualified, not as proven non-reusable.

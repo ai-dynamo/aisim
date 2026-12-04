@@ -14,7 +14,9 @@ run it and state the other as an evidence gap.
 
 - Resolve the model and quantization artifacts, system, backend source and image digest, predictor
   checkout and native build, and the performance-data revision. Record uncommitted code and the
-  runtime version separately from the selected data version.
+  runtime version separately from the selected data version. Read the runtime version and source
+  revision inside the image, with any local patch or custom-build suffix; never label a custom or
+  nightly build with its nearest release.
 - Match parallelism (TP/PP/EP/DP) and node topology, the precision of each component and of the KV
   or state cache, workload and tokenization, arrival or concurrency policy, cache state, scheduler
   limits, chunked prefill, graph mode and reservation, offload and speculative decoding. Use the
@@ -43,7 +45,14 @@ when auditing admission). Verify signatures at the checkout under test.
 - Verify that the loaded native extension matches the Python checkout before scoring. Record the
   replay's effective KV capacity and whether it was measured, supplied or estimated.
 - Distinguish operation-level replay from replay with a whole-forward (FPM) model and an explicit
-  artifact. Keep scheduling, workload and memory settings matched across methods.
+  artifact. Keep scheduling, workload and memory settings matched across methods. Pin the timing
+  estimation mode, since an adaptive mode can switch timing sources silently; when the timing
+  source is in question, replay the cell with both models and all else unchanged.
+- Read replay's configuration diagnostics: a setting the parser accepts may still be unmodelled.
+  Record each unsupported or ignored setting and each reconstruction limit with the cell.
+- Record the data mode of every prediction: measured or interpolated silicon rows, declared
+  donor reuse (naming the donor), or a fallback on a silicon miss. Count fallback predictions
+  separately and never report them as silicon accuracy.
 
 This rule is for end-to-end predictions; it does not replace step validation.
 
@@ -65,10 +74,18 @@ and `scripts/fpm_accuracy/run_fpm_accuracy.py` implement these rules; prefer the
 - Report all, prefill, decode and mixed steps separately (per forward pass for speculative
   decoding), by workload cell, with signed bias and large-error examples.
 - **Ranks.** With attention DP, require every rank at an iteration; the observed step is the slowest
-  rank, dummy ranks included. Never sum simultaneous rank times or drop dummy-rank timing.
+  rank, dummy ranks included. Never sum simultaneous rank times or drop dummy-rank timing. Label
+  the step's workload with the evaluator's representative-rank rule, not a hand-picked rank, and
+  re-read the rank contract for every new trace format.
 - **Reconstruction.** When step identity is inferred from aggregate logs instead of recorded, report
-  exact and inferred steps separately. Unresolved lifecycle identity is unavailable evidence, not an
-  interpolation miss.
+  exact, inferred and exact-after-inference steps separately. Without request ids, reconstruction
+  holds only with fixed input and output lengths, end-of-sequence ignored, prefix caching off, a
+  stable scheduler order and speculation off. Extra generation tokens beyond the decode count fix
+  the step's recompute coordinate, not which request owns it. Unresolved lifecycle identity, or a
+  reconstructed KV length beyond the observed capacity, is unavailable evidence, not an
+  interpolation miss; never fabricate KV histories to raise coverage.
+- **Scorer build.** Score one baseline or experiment with one pinned scorer build and record it;
+  never merge results from different scorer builds.
 - **Leakage.** Prediction inputs exclude the observed latency; an online regressor predicts a step
   before learning it. Compare predictors on the same ordered membership, and also on their common
   successful set when their coverage differs.
@@ -86,7 +103,14 @@ Look for public measurements before collecting, for example
 [InferenceX](https://github.com/SemiAnalysisAI/InferenceX) results and recipes. Reuse a measurement
 only when model, checkpoint precision, GPU and topology, backend and runtime version and workload
 match, and record its source URL, artifact ID and hash, source commit, runtime image and metric
-units. Older runtime data does not validate a newer runtime. Collect only the gaps, preferring the
+units. Pin the benchmark repository at the revision that produced a reused result; for a new run
+from its recipe, pin the recipe's current revision. Retrieve each reused result's backing config,
+run identity, metrics file and server logs, fetching only the files the matched cells need; do
+not assume one file layout across releases, and never match on a dashboard view or summary table
+alone. Import InferenceX results with `python/aisim/src/aisim_core/data/infx_ingest.py`; an
+importer fix is its own tooling PR. Older runtime data does not validate a newer runtime. When no
+public recipe applies, use the framework's own benchmark recipe, otherwise an explicit custom
+campaign, and state why. Collect only the gaps, preferring the
 same recipe's benchmark client, flags, workload and measurement semantics; adapt only cluster
 plumbing (storage, namespace, allocation) and record each change. A modified run is not an
 official result. Reused TTFT/TPOT does not satisfy step validation.
@@ -95,7 +119,8 @@ official result. Reused TTFT/TPOT does not satisfy step validation.
 
 Replay the measured experiment: the original workload or trace, arrival timing or concurrency,
 actual input and output lengths, warmup, error counts and the measurement window. Mean ISL and OSL
-alone are not a matched workload.
+alone are not a matched workload. Replay the observed output lengths, leave the corpus otherwise
+unchanged, and record every override with its hash.
 
 ### Reconcile metrics before computing errors
 
@@ -105,7 +130,10 @@ alone are not a matched workload.
 - **TPOT.** Verify the producer's definition. Commonly, per request,
   `(last_token_time - first_token_time) / (output_tokens - 1)` for requests with more than one output
   token, then the mean over requests. Token-weighted ITL, latency divided by OSL and reciprocal
-  throughput are different metrics. Speculative bursts follow the benchmark's own accounting.
+  throughput are different metrics. Speculative bursts follow the benchmark's own accounting:
+  replay the acceptance length the benchmark pinned or measured, after checking it lies between
+  one and the draft depth plus one. A missing or out-of-range value makes the point unscorable;
+  never default it.
 - Single-token, failed and cancelled requests need explicit inclusion rules; undefined TPOT is not
   zero. Match actual output lengths, not requested OSL.
 - Compare mean to mean and a percentile to the same percentile; never infer percentiles from means.
