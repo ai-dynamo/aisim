@@ -28,7 +28,7 @@
 //! table in `perf_database::trtllm_alltoall`; large-EP expert compute in
 //! `perf_database::moe_expert_compute`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -102,27 +102,23 @@ struct MoeGrids {
     quants_in_load_order: Vec<String>,
 }
 
-fn insert_moe_row(
-    index: &mut MoeIndex<MoeShapeKey, BTreeMap<u32, LeafValue>>,
+fn moe_row_entry<'a>(
+    index: &'a mut MoeIndex<MoeShapeKey, BTreeMap<u32, LeafValue>>,
     quants_in_load_order: &mut Vec<String>,
     quant: &str,
     distribution: &str,
     shape: MoeShapeKey,
     num_tokens: u32,
-    value: LeafValue,
-) {
+) -> Entry<'a, u32, LeafValue> {
     if !quants_in_load_order
         .iter()
         .any(|existing| existing == quant)
     {
         quants_in_load_order.push(quant.to_owned());
     }
-    // First-seen value wins within both the legacy merged grid and an exact
-    // lane, including across priority-ordered shared-layer sources.
     index
         .entry(quant.to_owned(), distribution.to_owned(), shape)
         .entry(num_tokens)
-        .or_insert(value);
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -228,7 +224,9 @@ impl MoeTable {
             .rows
             .get_or_init(|| load_moe_parquet(std::slice::from_ref(&lane.source), Some(version)))
             .as_ref()
-            .map_err(|e| AicError::InvalidPerfData(format!("{}: {e}", missing())))?;
+            .map_err(|e| {
+                AicError::InvalidPerfData(format!("cannot load exact {version} MoE table: {e}"))
+            })?;
         let shape = MoeShapeKey {
             topk,
             num_experts,
@@ -759,10 +757,7 @@ fn load_moe_parquet(
             }
             let default_eligible =
                 moe_default_eligible(&reader, &row, default_eligible_col, kernel_source_col)?;
-            let kernel_source = row
-                .str_optional(kernel_source_col)?
-                .unwrap_or("")
-                .to_string();
+            let kernel_source = row.str_optional(kernel_source_col)?.unwrap_or("");
             // Kernel-specific mxfp4 remaps (mirror Python `load_moe_data`):
             // the collector logs two distinct kernels under one `moe_dtype`;
             // route them to dedicated quant modes so DeepSeek-V4 modeling can
@@ -773,7 +768,7 @@ fn load_moe_parquet(
             //  - Hopper flashinfer cutlass SM90 mixed-GEMM:
             //    w4a16_mxfp4 + sglang_flashinfer_cutlass_moe
             //      -> w4a16_mxfp4_cutlass
-            let quant = moe_kernel_quant_rewrite(row.str_owned(moe_dtype_col)?, &kernel_source);
+            let quant = moe_kernel_quant_rewrite(row.str_owned(moe_dtype_col)?, kernel_source);
             let distribution = row.str_owned(distribution_col)?;
             let shape = MoeShapeKey {
                 topk: row.u32(topk_col)?,
@@ -793,30 +788,42 @@ fn load_moe_parquet(
             let value = LeafValue::with_power(latency, power);
             let num_tokens = row.u32(num_tokens_col)?;
             if default_eligible {
-                insert_moe_row(
+                moe_row_entry(
                     target,
                     target_quants,
                     &quant,
                     &distribution,
                     shape,
                     num_tokens,
-                    value,
-                );
+                )
+                .or_insert(value);
             }
             if !kernel_source.is_empty() {
                 let source_index = kernel_source_indices
-                    .entry(kernel_source.clone())
+                    .entry(kernel_source.to_owned())
                     .or_default();
-                let source_quants = kernel_source_quants.entry(kernel_source).or_default();
-                insert_moe_row(
+                let source_quants = kernel_source_quants
+                    .entry(kernel_source.to_owned())
+                    .or_default();
+                let entry = moe_row_entry(
                     source_index,
                     source_quants,
                     &quant,
                     &distribution,
                     shape,
                     num_tokens,
-                    value,
                 );
+                if let (Some(version), Entry::Occupied(existing)) = (required_version, &entry)
+                    && existing.get().latency != latency
+                {
+                    return Err(AicError::InvalidPerfData(format!(
+                        "conflicting MoE latencies in {} for {version} {kernel_source} {quant} {distribution} \
+                         {shape:?} at {num_tokens} tokens: {} and {latency} ms",
+                        path.display(),
+                        existing.get().latency,
+                    )));
+                }
+                entry.or_insert(value);
             }
         }
     }
@@ -1083,6 +1090,51 @@ mod tests {
                 .low_latency_available()
                 .expect("moe_perf.parquet must load")
         );
+    }
+
+    #[test]
+    fn exact_versioned_moe_rejects_conflicting_latencies_in_either_order() {
+        use crate::perf_database::energy_test_fixtures::{Col, write_parquet};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("1.0");
+        std::fs::create_dir(&root).unwrap();
+        for prices in [vec![1.0], vec![1.0, 1.0], vec![1.0, 9.0], vec![9.0, 1.0]] {
+            let n = prices.len();
+            let mut columns = vec![
+                Col::Str("version", vec!["1.0"; n]),
+                Col::Str("kernel_source", vec!["kernel"; n]),
+                Col::Str("moe_dtype", vec!["fp8"; n]),
+                Col::Str("distribution", vec!["uniform"; n]),
+                Col::F64("latency", prices.clone()),
+            ];
+            for field in [
+                "num_tokens",
+                "hidden_size",
+                "inter_size",
+                "topk",
+                "num_experts",
+                "moe_tp_size",
+                "moe_ep_size",
+            ] {
+                columns.push(Col::I64(field, vec![1; n]));
+            }
+            write_parquet(&root.join("moe_perf.parquet"), &columns);
+            let table = MoeTable::new(root.clone());
+            let merged = table
+                .slice_points_for_kernel_source("kernel", "fp8", "uniform", 1, 1, 1, 1, 1, 1)
+                .unwrap();
+            assert_eq!(merged, [(1, prices[0])]);
+            let reference = table
+                .exact_versioned_latency("1.0", "kernel", "fp8", "uniform", 1, 1, 1, 1, 1, 1, 1);
+            if prices.first() == prices.last() {
+                assert_eq!(reference.unwrap(), prices[0]);
+            } else {
+                assert!(
+                    matches!(reference, Err(AicError::InvalidPerfData(s)) if s.contains("conflicting MoE latencies"))
+                );
+            }
+        }
     }
 
     #[test]
