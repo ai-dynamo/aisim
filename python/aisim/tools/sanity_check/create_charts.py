@@ -14,6 +14,7 @@ import math
 import os
 import subprocess
 import sys
+import tempfile
 import textwrap
 from collections import defaultdict
 from pathlib import Path
@@ -285,41 +286,54 @@ class SkippedSiliconPoints:
         return wrapped
 
 
+def cli_smoke_config(system: str, backend: str, backend_version: str) -> dict:
+    """The smoke search: aggregated deployments of the default model within 16 GPUs, priced
+    from this system/backend/version. Eight seeded trials; it passes when one is selected."""
+    return {
+        "traffic": {
+            "source": {"type": "synthetic", "input_tokens": 1024, "output_tokens": 128},
+            "load": {"type": "concurrency", "concurrency": 10},
+            "stop": {"requests": 100},
+        },
+        "engine": {
+            "mode": "aggregated",
+            "model": "Qwen/Qwen3-32B",
+            "hardware": system,
+            "backend": backend,
+            "backend_version": backend_version,
+            "workers": {"aggregated": {"parallelism": {"preset": "default"}}},
+        },
+        "optimization": {"target": "throughput_per_gpu", "constraints": {"max_candidate_gpus": 16}},
+        "optimizer": {"algorithm": "random", "max_trials": 8, "parallelism": 1, "seed": 42},
+    }
+
+
 def run_cli_smoke_test(system: str, backend: str, backend_version: str) -> tuple[list[str], bool, str, str]:
-    """Run aiconfigurator cli default for the given system/backend/version. Returns (cmd, success, stdout, stderr)."""
-    cmd = [
-        "aiconfigurator",
-        "cli",
-        "default",
-        "--backend",
-        backend,
-        "--backend-version",
-        backend_version,
-        "--system",
-        system,
-        "--model",
-        "Qwen/Qwen3-32B",
-        "--total-gpus",
-        "16",
-    ]
-    try:
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=240,
-        )
-        return (cmd, result.returncode == 0, result.stdout or "", result.stderr or "")
-    except subprocess.TimeoutExpired as e:
-        out = getattr(e, "stdout", None) or ""
-        err = getattr(e, "stderr", None) or ""
-        if isinstance(out, bytes):
-            out = out.decode("utf-8", errors="replace")
-        if isinstance(err, bytes):
-            err = err.decode("utf-8", errors="replace")
-        return (cmd, False, out, err + "\n(Command timed out after 240s)")
-    except Exception as e:
-        return (cmd, False, "", str(e))
+    """Run aisim recommend for the given system/backend/version. Returns (cmd, success, stdout, stderr)."""
+    with tempfile.TemporaryDirectory() as workdir:
+        config_path = os.path.join(workdir, "smoke.yaml")
+        with open(config_path, "w", encoding="utf-8") as f:
+            yaml.safe_dump(cli_smoke_config(system, backend, backend_version), f, sort_keys=False)
+        cmd = [sys.executable, "-m", "aisim", "recommend", "--stack", "engine", "--config", config_path]
+        cmd += ["--output-dir", os.path.join(workdir, "out")]
+        try:
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=240,
+            )
+            return (cmd, result.returncode == 0, result.stdout or "", result.stderr or "")
+        except subprocess.TimeoutExpired as e:
+            out = getattr(e, "stdout", None) or ""
+            err = getattr(e, "stderr", None) or ""
+            if isinstance(out, bytes):
+                out = out.decode("utf-8", errors="replace")
+            if isinstance(err, bytes):
+                err = err.decode("utf-8", errors="replace")
+            return (cmd, False, out, err + "\n(Command timed out after 240s)")
+        except Exception as e:
+            return (cmd, False, "", str(e))
 
 
 def should_run_cli_smoke_test(system: str, backend: str, backend_version: str) -> tuple[bool, str]:
@@ -536,7 +550,7 @@ def create_charts(
             f.write(f"- CLI smoke test Skipped ⚠️: {skip_reason}\n")
             return
 
-    # Smoke test: run aiconfigurator cli default for this system/backend/version
+    # Smoke test: a small aisim recommend search on this system/backend/version
     smoke_cmd, smoke_ok, smoke_stdout, smoke_stderr = run_cli_smoke_test(system, backend, backend_version)
     with open(output_md_file, "a") as f:
         if smoke_ok:
@@ -554,9 +568,12 @@ def create_charts(
                 else smoke_stderr
             )
             cmd_str = " ".join(smoke_cmd)
-            f.write("\n\n<details><summary>command / stdout / stderr</summary>\n\n")
+            f.write("\n\n<details><summary>command / config / stdout / stderr</summary>\n\n")
             f.write("```text\n")
             f.write("command:\n" + cmd_str + "\n\n")
+            # the command names a temporary file: print what it held
+            smoke_config = cli_smoke_config(system, backend, backend_version)
+            f.write("config:\n" + yaml.safe_dump(smoke_config, sort_keys=False) + "\n")
             if out_trunc:
                 f.write("stdout:\n" + out_trunc + "\n")
             if err_trunc:
