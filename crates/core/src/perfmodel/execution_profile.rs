@@ -373,6 +373,7 @@ fn validate_ops(ops: &[Op], spec: &EngineSpec, context: bool) -> Result<(), AicE
             }
             Op::Fallback(_)
             | Op::TokenScale(_)
+            | Op::KimiK31FusedAllReduce(_)
             | Op::FpmForward(_)
             | Op::Vision(_)
             | Op::Dsv41Stage(_)
@@ -477,6 +478,19 @@ mod tests {
         ];
         validate_ops(&generation, &spec, false)
             .expect("generation CSA and HCA modules share generation_attention");
+    }
+
+    #[test]
+    fn external_profile_cannot_supply_a_kimi_calibration() {
+        let curve = serde_json::from_value(json!({"KimiK31FusedAllReduce": {
+            "name": "ar", "scale_factor": 1.0, "cells": [{"batch": 1, "past": 512, "exposed_ms": 0.0}]
+        }})).unwrap();
+        assert!(
+            validate_ops(&[curve], &spec(), false)
+                .unwrap_err()
+                .to_string()
+                .contains("unsupported composite")
+        );
     }
 
     #[test]

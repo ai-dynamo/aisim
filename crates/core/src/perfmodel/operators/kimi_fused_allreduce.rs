@@ -11,6 +11,8 @@ use crate::perf_database::PerfDatabase;
 use crate::perfmodel::DataType;
 use crate::perfmodel::engine::spec::EngineSpec;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::path::Path;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,6 +33,11 @@ pub struct KimiK31FusedAllReduceOp {
 
 fn curve_cells<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<ExposedCell>, D::Error> {
     let cells = Vec::<ExposedCell>::deserialize(d)?;
+    validate_cells(&cells).map_err(serde::de::Error::custom)?;
+    Ok(cells)
+}
+
+fn validate_cells(cells: &[ExposedCell]) -> Result<(), AicError> {
     if cells.is_empty()
         || cells
             .iter()
@@ -39,57 +46,111 @@ fn curve_cells<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<ExposedCell
             .windows(2)
             .any(|c| (c[0].batch, c[0].past) >= (c[1].batch, c[1].past))
     {
-        return Err(serde::de::Error::custom(
-            "expected finite, nonnegative Kimi all-reduce cells sorted by unique (batch, past)",
-        ));
-    }
-    Ok(cells)
-}
-
-/// A saved spec can be supplied directly without passing through the Python
-/// model compiler. Keep its declared deployment consistent with this curve.
-pub(crate) fn validate_spec(spec: &EngineSpec) -> Result<(), AicError> {
-    fn uses_curve(op: &Op) -> bool {
-        matches!(op, Op::KimiK31FusedAllReduce(_))
-            || matches!(op, Op::Fallback(group) if matches!(group.primary.as_ref(), Op::KimiK31FusedAllReduce(_)))
-    }
-
-    let engine = &spec.engine;
-    let map = &engine.parallel;
-    let quant = &engine.quantization;
-    if spec.context_ops.iter().any(uses_curve)
-        || (spec.generation_ops.iter().any(uses_curve)
-            && !(map.tp_size == 8
-                && map.pp_size == 1
-                && map.moe_tp_size == Some(8)
-                && [
-                    map.moe_ep_size,
-                    map.attention_dp_size,
-                    map.cp_size,
-                    map.dcp_size,
-                ]
-                .into_iter()
-                .all(|size| size.unwrap_or(1) == 1)
-                && quant.weight_dtype == Some(DataType::Bfloat16)
-                && quant.activation_dtype == Some(DataType::Bfloat16)
-                && quant.kv_cache_dtype == Some(DataType::Fp8)
-                && quant.moe_dtype == Some(DataType::W4a8Mxfp4Mxfp8)
-                && engine.database_mode == DatabaseMode::Silicon
-                && engine
-                    .speculative
-                    .as_ref()
-                    .and_then(|s| s.nextn)
-                    .unwrap_or(0)
-                    == 0
-                && engine.extra.get("attention_backend").map(String::as_str) == Some("flashmla")
-                && engine.extra.get("comm_quant_mode").map(String::as_str) == Some("half")
-                && spec.afd_plan.is_none()))
-    {
-        return Err(AicError::InvalidEngineConfig(
-            "Kimi fused all-reduce requires its native TP8 single-token decode deployment".into(),
+        return Err(AicError::InvalidPerfData(
+            "expected finite, nonnegative Kimi all-reduce cells sorted by unique (batch, past)"
+                .into(),
         ));
     }
     Ok(())
+}
+
+fn qualified_model(name: &str) -> bool {
+    if name == "moonshotai/Kimi-K3.1-Pro" {
+        return true;
+    }
+    let config = Path::new(name).join("config.json");
+    config.is_file()
+        && std::fs::read(config).is_ok_and(|bytes| {
+            format!("{:x}", Sha256::digest(bytes))
+                == "d95037631e3f23bf527a9f476f25209b231b46853a84877b9c56d5672b8d1202"
+        })
+}
+
+pub(crate) fn validate_spec(spec: &EngineSpec, db: &PerfDatabase) -> Result<(), AicError> {
+    fn visit(
+        ops: &[Op],
+        decode: bool,
+        spec: &EngineSpec,
+        db: &PerfDatabase,
+    ) -> Result<(), AicError> {
+        for op in ops {
+            if let Op::KimiK31FusedAllReduce(curve) = op {
+                if !decode || !qualified_deployment(spec, db) {
+                    return Err(AicError::InvalidEngineConfig(
+                        "Kimi fused all-reduce requires its native Kimi-K3.1-Pro GB300 TP8 decode deployment".into(),
+                    ));
+                }
+                curve.validate_database(db)?;
+            } else {
+                let preserves_shape = match op {
+                    Op::Fallback(_) | Op::Overlap(_) => true,
+                    Op::TokenScale(scale) => {
+                        scale.numerator != 0 && scale.numerator == scale.denominator
+                    }
+                    _ => false,
+                };
+                for group in op.child_groups().into_iter().filter(|g| !g.is_empty()) {
+                    visit(group, decode && preserves_shape, spec, db)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    visit(&spec.generation_ops, true, spec, db)?;
+    visit(&spec.context_ops, false, spec, db)?;
+    if let Some(vision) = &spec.vision {
+        for ops in [
+            &vision.patch_ops,
+            &vision.transformer_ops,
+            &vision.output_ops,
+        ] {
+            visit(ops, false, spec, db)?;
+        }
+    }
+    Ok(())
+}
+
+fn qualified_deployment(spec: &EngineSpec, db: &PerfDatabase) -> bool {
+    let engine = &spec.engine;
+    let map = &engine.parallel;
+    let quant = &engine.quantization;
+    let extra = |key| engine.extra.get(key).map(String::as_str);
+    engine.system_name == db.system
+        && engine.backend.as_str() == db.backend
+        && engine.backend_version.as_deref() == Some(db.version.as_str())
+        && engine.database_mode == DatabaseMode::Silicon
+        && matches!(engine.forward_model.as_deref(), None | Some("op_level"))
+        && !engine.decoder_replay
+        && engine.kv_block_size.is_none()
+        && engine.moe_kernel_source.as_deref().unwrap_or("").is_empty()
+        && map.tp_size == 8
+        && map.pp_size == 1
+        && map.moe_tp_size == Some(8)
+        && [
+            map.moe_ep_size,
+            map.attention_dp_size,
+            map.cp_size,
+            map.dcp_size,
+        ]
+        .into_iter()
+        .all(|size| size.unwrap_or(1) == 1)
+        && quant.weight_dtype == Some(DataType::Bfloat16)
+        && quant.activation_dtype == Some(DataType::Bfloat16)
+        && quant.kv_cache_dtype == Some(DataType::Fp8)
+        && quant.moe_dtype == Some(DataType::W4a8Mxfp4Mxfp8)
+        && engine
+            .speculative
+            .as_ref()
+            .and_then(|s| s.nextn)
+            .unwrap_or(0)
+            == 0
+        && extra("attention_backend") == Some("flashmla")
+        && extra("comm_quant_mode") == Some("half")
+        && extra("enable_eplb").unwrap_or("false") == "false"
+        && extra("moe_backend").unwrap_or("").is_empty()
+        && extra("wideep_num_slots").unwrap_or("").is_empty()
+        && spec.afd_plan.is_none()
+        && qualified_model(&engine.model_name)
 }
 
 impl KimiK31FusedAllReduceOp {
@@ -110,11 +171,11 @@ impl KimiK31FusedAllReduceOp {
                 "0.5.21" | "0.0.0.dev1+ge79de62d2.d20261104"
             )
         {
-            return Err(AicError::PerfDatabase(
+            return Err(AicError::InvalidEngineConfig(
                 "Kimi all-reduce curve requires its GB300 NVL72 SGLang graph data view".into(),
             ));
         }
-        Ok(())
+        validate_cells(&self.cells)
     }
 
     fn lookup(&self, batch: u32, past: u32) -> Option<(f64, Source)> {

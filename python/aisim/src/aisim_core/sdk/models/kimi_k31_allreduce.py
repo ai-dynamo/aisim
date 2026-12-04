@@ -7,9 +7,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from pathlib import Path
 
 from aisim_core.sdk.errors import InvalidEngineConfigurationError
+
+logger = logging.getLogger(__name__)
 
 _NATIVE_VERSION = "0.0.0.dev1+ge79de62d2.d20261104"
 _PROFILE_NAME = "kimi_k31_fused_allreduce_graph.json"
@@ -52,10 +55,6 @@ def apply_kimi_fused_allreduce(generation_ops: list, engine: dict, systems_root:
         "tp_size": 8,
         "pp_size": 1,
         "moe_tp_size": 8,
-        "moe_ep_size": 1,
-        "attention_dp_size": 1,
-        "cp_size": 1,
-        "dcp_size": 1,
         "database_mode": "SILICON",
         "moe_dtype": "w4a8_mxfp4_mxfp8",
         "weight_dtype": "bfloat16",
@@ -65,6 +64,7 @@ def apply_kimi_fused_allreduce(generation_ops: list, engine: dict, systems_root:
     if (
         not systems_root
         or any(engine.get(k) != v for k, v in expected.items())
+        or any(engine.get(k) not in (None, 1) for k in ("moe_ep_size", "attention_dp_size", "cp_size", "dcp_size"))
         or engine.get("backend_version") not in ("0.5.21", _NATIVE_VERSION)
         or engine.get("forward_model") not in (None, "op_level")
         or engine.get("nextn")
@@ -86,20 +86,6 @@ def apply_kimi_fused_allreduce(generation_ops: list, engine: dict, systems_root:
         if not config.is_file() or hashlib.sha256(config.read_bytes()).hexdigest() != _CONFIG_SHA256:
             return generation_ops
 
-    scope = []
-    others = []
-    for op in generation_ops:
-        kind, payload = next(iter(op.items()))
-        name = payload.get("name")
-        if name in _FUSED_OPS:
-            if _FUSED_OPS[name] != (kind, payload["scale_factor"]):
-                return generation_ops
-            scope.append(op)
-        else:
-            others.append(op)
-    if len(scope) != len(_FUSED_OPS) or {next(iter(op.values()))["name"] for op in scope} != _FUSED_OPS.keys():
-        return generation_ops
-
     card = json.loads(path.read_text())
     if (
         card.get("schema_version") != 1
@@ -117,8 +103,31 @@ def apply_kimi_fused_allreduce(generation_ops: list, engine: dict, systems_root:
         or any(row.get("calls") != sum(_KERNEL_COUNTS.values()) for row in card["rows"])
     ):
         raise InvalidEngineConfigurationError(f"incompatible native Kimi all-reduce calibration in {path}")
-    if card["generation_inventory_sha256"] != generation_inventory_digest(generation_ops):
+    digest = generation_inventory_digest(generation_ops)
+    if digest != card["generation_inventory_sha256"]:
+        logger.warning(
+            "Using component all-reduce estimates for Kimi because the generation inventory SHA-256 is %s "
+            "and the calibration in %s requires %s",
+            digest,
+            path,
+            card["generation_inventory_sha256"],
+        )
         return generation_ops
+
+    scope = []
+    others = []
+    for op in generation_ops:
+        kind, payload = next(iter(op.items()))
+        name = payload.get("name")
+        if name in _FUSED_OPS:
+            if _FUSED_OPS[name] != (kind, payload["scale_factor"]):
+                return generation_ops
+            scope.append(op)
+        else:
+            others.append(op)
+    if len(scope) != len(_FUSED_OPS) or {next(iter(op.values()))["name"] for op in scope} != _FUSED_OPS.keys():
+        return generation_ops
+
     cells = [{key: row[key] for key in ("batch", "past", "exposed_ms")} for row in card["rows"]]
     cells.sort(key=lambda row: (row["batch"], row["past"]))
     primary = {"KimiK31FusedAllReduce": {"name": _NAME, "scale_factor": 1.0, "cells": cells}}

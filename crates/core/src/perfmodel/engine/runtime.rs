@@ -1366,7 +1366,7 @@ impl Engine {
                 "fpm_fmha_dtype requires forward_model='fpm'".into(),
             ));
         }
-        crate::operators::kimi_fused_allreduce::validate_spec(&spec)?;
+        crate::operators::kimi_fused_allreduce::validate_spec(&spec, &db)?;
         Self::validate_engine_database_mode(spec.engine.database_mode)?;
         Self::validate_engine_database_mode(db.database_mode)?;
         if spec.engine.database_mode != db.database_mode {
@@ -5839,6 +5839,51 @@ pub(crate) mod tests {
             .expect("formula-only empirical mode must not require a perf-data directory");
 
         assert_eq!(engine.database().database_mode, DatabaseMode::Empirical);
+    }
+
+    #[test]
+    fn saved_kimi_allreduce_rejects_wrong_model_database_or_tensor_parallelism() {
+        use crate::operators::OverlapOp;
+        use crate::perfmodel::DataType::*;
+
+        let mut config = fixture_engine_config(None);
+        config.model_name = "moonshotai/Kimi-K3.1-Pro".into();
+        config.system_name = "gb300".into();
+        config.backend = BackendKind::Sglang;
+        config.backend_version = Some("0.5.21".into());
+        config.tolerate_dirless_version = true;
+        config.parallel.moe_tp_size = Some(8);
+        config.parallel.moe_ep_size = Some(1);
+        config.quantization.weight_dtype = Some(Bfloat16);
+        config.quantization.activation_dtype = Some(Bfloat16);
+        config.quantization.kv_cache_dtype = Some(Fp8);
+        config.quantization.moe_dtype = Some(W4a8Mxfp4Mxfp8);
+        config.extra = BTreeMap::from([
+            ("attention_backend".into(), "flashmla".into()),
+            ("comm_quant_mode".into(), "half".into()),
+        ]);
+        let curve = Op::KimiK31FusedAllReduce(serde_json::from_str(
+            r#"{"name":"ar","scale_factor":1,"cells":[{"batch":1,"past":1024,"exposed_ms":0.75}]}"#,
+        ).unwrap());
+        let op = Op::Overlap(OverlapOp::new("overlap", vec![], vec![curve]));
+        let spec = EngineSpec::new(config, vec![], vec![op]);
+        let root = systems_root();
+        let restore = |s: &EngineSpec| Engine::from_spec_bytes(&s.to_bincode().unwrap(), &root);
+        let engine = restore(&spec).unwrap();
+        assert_eq!(engine.predict_decode_latency_total(1, 1024).unwrap(), 0.75);
+
+        let invalid =
+            |r: Result<Engine, AicError>| matches!(r, Err(AicError::InvalidEngineConfig(_)));
+        let db =
+            PerfDatabase::load_resolved(&root, "b300_sxm", "sglang", "0.5.21", false, false, true)
+                .unwrap();
+        assert!(invalid(Engine::build(spec.clone(), Arc::new(db))));
+        let mut other_model = spec.clone();
+        other_model.engine.model_name = TEST_MODEL.into();
+        assert!(invalid(restore(&other_model)));
+        let mut wrong_tp = spec;
+        wrong_tp.engine.parallel.tp_size = 4;
+        assert!(invalid(restore(&wrong_tp)));
     }
 
     #[test]
