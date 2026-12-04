@@ -287,11 +287,7 @@ python -m scripts.e2e_accuracy.agentx_cache_points run --root DIR --point POINT_
   IDs (`weka:<namespace>:request:outer:N[:inner:M]`), unmatched or failed requests keep
   their reason. The result carries the unsigned per-request TTFT and TPOT error (mean,
   analytic and bootstrap standard errors, median) and `request_metrics`' request-mean and
-  quantile errors with bootstrap standard errors; silicon TPOT under 1 ms is excluded and counted.
-  `warmup_metrics` repeats the request metrics without the warm-up requests of rule W1 (see
-  [AgentX warm-up exclusion](../../pages/e2e-accuracy/README.md#agentx-warm-up-exclusion-rule-w1)); the official
-  `request_metrics` never apply it, and `warmup_metrics` is `null` when the run did not complete, the silicon rows
-  cannot support W1 (no issue times) or W1 fails its validity check V1. Its `result.json` (schema
+  quantile errors with bootstrap standard errors; silicon TPOT under 1 ms is excluded and counted. Its `result.json` (schema
   `aisim.inferencex-agentx-point-result/draft`) is an intermediate record, not the
   published `aisim-eval/v1` record.
 

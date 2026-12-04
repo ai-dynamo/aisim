@@ -273,17 +273,14 @@ fn validate_public_agentic_engine(
     };
     for (_, role) in &roles {
         ensure!(
-            role.rank.g3_offload.is_none(),
-            "agentic replay does not support G3 offload"
-        );
-        ensure!(
             matches!(role.rank.backend, Backend::Vllm | Backend::Sglang),
             "agentic replay supports only vLLM and SGLang backends"
         );
     }
     // Once any role enables G2 these checks apply to every role, also one
     // without G2. The preparation barrier, deadlines and telemetry cover every
-    // worker, rank and pool client, so any static fleet qualifies.
+    // worker, rank and pool client, so any static fleet qualifies. G3 needs
+    // G2, so it takes these checks and the engine's own G3 scope.
     if roles
         .iter()
         .any(|(_, role)| role.rank.native_host_offload.is_some())
@@ -5978,7 +5975,7 @@ mod tests {
                     (
                         "/spec/engine/decode/rank/g3_offload",
                         serde_json::json!({"scope": "worker_local", "num_g3_blocks": 8}),
-                        "G3",
+                        "g3_offload",
                     ),
                 ] {
                     let mut invalid = pd.clone();

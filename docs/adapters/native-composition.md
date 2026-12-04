@@ -46,8 +46,8 @@ Each pool can use different worker counts and attention-DP sizes. Draining or
 removing a worker clears only the pins in its pool.
 
 A conflicting explicit attention-DP rank returns an error. Pins last for the
-replay, with no TTL or KV-based initial placement. This native descriptor is
-not a prediction-YAML field.
+replay, with no TTL or KV-based initial placement. Prediction YAML sets it with
+[`workers.<role>.scheduler.session_affinity`](../replay/engine/workers.md#session-affinity).
 For custom Rust composition, use `RoundRobinComposition::default()` and set its
 `session_affinity` and `load_balance_method` fields.
 
