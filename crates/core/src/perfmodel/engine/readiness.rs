@@ -703,7 +703,7 @@ impl Availability<'_> {
                 }
             }
             KimiK31FusedAllReduce(op) => op.validate_database(self.db),
-            KimiK31FusedMoe(op) => op.validate_database(self.db),
+            KimiK31FusedMoe(op) => op.validate_readiness(self.db),
             MeasuredComposite(op) => {
                 op.validate()?;
                 op.validate_database(self.db)
@@ -1721,6 +1721,25 @@ mod tests {
         assert!(
             message.contains("custom_allreduce_perf.parquet"),
             "{message}"
+        );
+
+        let mut moe = crate::perfmodel::engine::spec::tests::all_op_variants()
+            .into_iter()
+            .find(|op| matches!(op, Op::KimiK31FusedMoe(_)))
+            .unwrap();
+        assert!(matches!(
+            validate(&db, [&moe].into_iter()),
+            Err(AicError::InvalidEngineConfig(_))
+        ));
+        let Op::KimiK31FusedMoe(curve) = &mut moe else {
+            unreachable!()
+        };
+        curve.expert.scale_factor = 92.0;
+        curve.expert.moe_kernel_source = Some(crate::operators::kimi_fused_moe::KERNEL.into());
+        assert!(shape_coverage(&moe) == ShapeCoverage::KimiCurve);
+        let wrapped = Op::Fallback(FallbackOp::new("moe", moe, vec![]));
+        assert!(
+            matches!(validate(&db, [&wrapped].into_iter()), Err(AicError::InvalidPerfData(s)) if s.contains("at 1 tokens"))
         );
     }
 

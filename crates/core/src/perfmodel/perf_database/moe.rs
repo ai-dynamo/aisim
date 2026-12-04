@@ -1166,12 +1166,57 @@ mod tests {
             routed_scale,
             shared_exposed_ms,
         };
-        let fused = Op::KimiK31FusedMoe(KimiK31FusedMoeOp {
+        let fused = KimiK31FusedMoeOp {
             name: "generation_kimi_fused_moe".into(),
             scale_factor: 1.0,
             expert,
             cells: vec![cell(512, 1.0, 0.5, 3.0), cell(2048, 2.0, 1.5, 4.0)],
+        };
+        let reject_cells = |change: fn(&mut Vec<MoeCell>)| {
+            let mut op = fused.clone();
+            change(&mut op.cells);
+            let err = op.validate_database(&db).unwrap_err();
+            assert!(matches!(err, AicError::InvalidPerfData(_)), "{err}");
+        };
+        reject_cells(Vec::clear);
+        reject_cells(|rows| rows.reverse());
+        reject_cells(|rows| rows[1].past = rows[0].past);
+        reject_cells(|rows| rows[0].batch = 0);
+        reject_cells(|rows| rows[0].past = 0);
+        reject_cells(|rows| rows[0].exposed_front_ms = f64::NAN);
+        reject_cells(|rows| rows[0].exposed_front_ms = -1.0);
+        reject_cells(|rows| rows[0].shared_exposed_ms = f64::INFINITY);
+        reject_cells(|rows| rows[0].shared_exposed_ms = -1.0);
+        reject_cells(|rows| rows[0].routed_scale = f64::NAN);
+        reject_cells(|rows| rows[0].routed_scale = 0.0);
+        reject_cells(|rows| rows[0].routed_scale = -1.0);
+
+        let reject_expert = |change: fn(&mut MoeOp)| {
+            let mut op = fused.clone();
+            change(&mut op.expert);
+            let err = op.validate_database(&db).unwrap_err();
+            assert!(matches!(err, AicError::InvalidEngineConfig(_)), "{err}");
+        };
+        reject_expert(|expert| expert.quant_mode = MoeQuantMode::Fp8Block);
+        reject_expert(|expert| expert.moe_kernel_source = None);
+        reject_expert(|expert| expert.workload_distribution = "uniform".into());
+        reject_expert(|expert| expert.hidden_size = 4096);
+        reject_expert(|expert| expert.scale_factor = 91.0);
+        reject_expert(|expert| expert.attention_dp_size = 2);
+        reject_expert(|expert| expert.is_context = true);
+        reject_expert(|expert| expert.is_gated = false);
+        fused.validate_readiness(&db).unwrap();
+        let mut missing_batch = fused.clone();
+        missing_batch.cells.push(MoeCell {
+            batch: 4,
+            ..fused.cells[0].clone()
         });
+        assert!(
+            matches!(missing_batch.validate_readiness(&db), Err(AicError::InvalidPerfData(s)) if s.contains("at 4 tokens"))
+        );
+        let roofline =
+            |op: &Op| crate::operators::fpm_sol::op_sol_latency_ms(op, &db, 1.0, 1.0, 512.0, 0.0);
+        let component_roofline = roofline(&component).unwrap();
         let diagnostic = db.sol_full_view();
         let ctx = RuntimeContext {
             s: 512,
@@ -1179,16 +1224,24 @@ mod tests {
         };
         let expected_sol = component.query(&diagnostic, &ctx).unwrap().sol.unwrap();
         assert!(expected_sol.math_ms > 0.0 && expected_sol.mem_ms > 0.0);
-        let primary = Op::Overlap(crate::operators::OverlapOp::new(
-            "wrapped",
-            vec![],
-            vec![fused],
-        ));
-        let op = Op::Fallback(FallbackOp::new("moe", primary, vec![component]));
-        assert_eq!(op.query(&diagnostic, &ctx).unwrap().sol, Some(expected_sol));
         let ar = Op::KimiK31FusedAllReduce(serde_json::from_str(
             r#"{"name":"ar","scale_factor":1,"cells":[{"batch":1,"past":512,"exposed_ms":0.75},{"batch":1,"past":2048,"exposed_ms":1.25}]}"#,
         ).unwrap());
+        let moe = Op::KimiK31FusedMoe(fused);
+        for curve in [&ar, &moe] {
+            assert!(
+                matches!(roofline(curve), Err(AicError::PerfDatabase(s)) if s.contains("component SOL"))
+            );
+        }
+        let primary = Op::Overlap(crate::operators::OverlapOp::new(
+            "wrapped",
+            vec![],
+            vec![moe],
+        ));
+        let op = Op::Fallback(FallbackOp::new("moe", primary, vec![component]));
+        assert_eq!(op.query(&diagnostic, &ctx).unwrap().sol, Some(expected_sol));
+        // The FPM roofline also prices the retained expert for a silicon-only primary.
+        assert_eq!(roofline(&op).unwrap(), component_roofline);
         // The 50 ms MoE and 0.75 ms finalize add only in the serial arm.
         for (a, b, expected) in [
             (vec![op.clone(), ar.clone()], vec![], 50.75),

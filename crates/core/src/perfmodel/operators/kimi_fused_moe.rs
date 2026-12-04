@@ -92,6 +92,32 @@ impl KimiK31FusedMoeOp {
         validate_cells(&self.cells)
     }
 
+    fn expert_latency(&self, db: &PerfDatabase, batch: u32) -> Result<f64, AicError> {
+        let e = &self.expert;
+        db.moe.exact_versioned_latency(
+            VERSION,
+            KERNEL,
+            e.quant_mode.name(),
+            &e.workload_distribution,
+            e.topk,
+            e.num_experts,
+            e.hidden_size,
+            e.inter_size,
+            e.moe_tp_size,
+            e.moe_ep_size,
+            batch,
+        )
+    }
+
+    pub(crate) fn validate_readiness(&self, db: &PerfDatabase) -> Result<(), AicError> {
+        self.validate_database(db)?;
+        // The card pins one native expert reference per batch, shared by all its histories.
+        for rows in self.cells.chunk_by(|a, b| a.batch == b.batch) {
+            self.expert_latency(db, rows[0].batch)?;
+        }
+        Ok(())
+    }
+
     pub fn query(
         &self,
         db: &PerfDatabase,
@@ -107,21 +133,7 @@ impl KimiK31FusedMoeOp {
                     self.name, ctx.batch_size, ctx.s
                 ))
             })?;
-        let e = &self.expert;
-        let reference = e.scale_factor
-            * db.moe.exact_versioned_latency(
-                VERSION,
-                KERNEL,
-                e.quant_mode.name(),
-                &e.workload_distribution,
-                e.topk,
-                e.num_experts,
-                e.hidden_size,
-                e.inter_size,
-                e.moe_tp_size,
-                e.moe_ep_size,
-                ctx.batch_size,
-            )?;
+        let reference = self.expert.scale_factor * self.expert_latency(db, ctx.batch_size)?;
         let price =
             |c: &MoeCell| c.exposed_front_ms + c.routed_scale * reference + c.shared_exposed_ms;
         let ms = self.scale_factor * ((1.0 - w) * price(lo) + w * price(hi));
