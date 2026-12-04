@@ -711,7 +711,7 @@ impl Op {
         db: &PerfDatabase,
         ctx: &RuntimeContext,
     ) -> Result<PerformanceResult, AicError> {
-        self.query_with_decode_history(db, ctx, ctx.s)
+        self.query_with_decode_history(db, ctx, ctx.s.saturating_sub(1))
     }
 
     /// The Kimi graph is indexed by KV history before the decode token.

@@ -1225,6 +1225,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn legacy_v32_engine_spec_matches_frozen_bytes() {
+        use sha2::{Digest, Sha256};
+
+        let spec: EngineSpec = serde_json::from_value(serde_json::json!({
+            "schema_version": 32,
+            "engine": {
+                "schema_version": 1, "model_name": "moonshotai/Kimi-K3.1-Pro",
+                "system_name": "gb300", "backend": "sglang", "tp_size": 8, "pp_size": 1
+            },
+            "context_ops": [],
+            "generation_ops": [{"Elementwise": {"name": "norm", "scale_factor": 1, "bytes_per_token": 8192}}]
+        }))
+        .unwrap();
+        // SHA-256 of this complete EngineSpec written by the v32 reader/writer at 9d743d1af.
+        let bytes = spec.to_bincode().unwrap();
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&bytes)),
+            "045cb4007cdcd10dd26bdea4e4d006b21671c878ddf937a690d16d72ac5f0b75"
+        );
+        assert_eq!(EngineSpec::from_bincode(&bytes).unwrap(), spec);
+    }
+
+    #[test]
     fn every_op_variant_round_trips_through_bincode() {
         for op in all_op_variants() {
             let bytes = bincode::serialize(&op).expect("serialize op");

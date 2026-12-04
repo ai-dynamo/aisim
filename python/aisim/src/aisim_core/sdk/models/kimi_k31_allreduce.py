@@ -8,8 +8,11 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
+import sys
 from pathlib import Path
 
+from aisim_core.data.hygiene import json_sidecar_value
 from aisim_core.sdk.errors import InvalidEngineConfigurationError
 
 logger = logging.getLogger(__name__)
@@ -40,6 +43,18 @@ def generation_inventory_digest(generation_ops: list) -> str:
     # The exposure depends on other streams. Include the entire op inventory
     # (DSA layout and projection precisions, MoE routing and layer masks).
     return hashlib.sha256(json.dumps(generation_ops, separators=(",", ":"), sort_keys=True).encode()).hexdigest()
+
+
+def _valid_row(row: object) -> bool:
+    if not isinstance(row, dict):
+        return False
+    latency = row.get("exposed_ms")
+    return (
+        row.get("calls") == sum(_KERNEL_COUNTS.values())
+        and all(type(row.get(key)) is int and 0 < row[key] < 2**32 for key in ("batch", "past"))
+        and type(latency) in (int, float)
+        and 0 <= latency <= sys.float_info.max
+    )
 
 
 def apply_kimi_fused_allreduce(generation_ops: list, engine: dict, systems_root: str | None) -> list:
@@ -84,17 +99,23 @@ def apply_kimi_fused_allreduce(generation_ops: list, engine: dict, systems_root:
             return generation_ops
 
     path = Path(systems_root) / "profiles/kimi_k31/gb300/sglang" / engine["backend_version"] / _PROFILE_NAME
-    if not path.is_file():
+    invalid_card = f"incompatible native Kimi all-reduce calibration in {path}"
+    try:
+        encoded = path.read_bytes()
+        card = json_sidecar_value(encoded)
+    except FileNotFoundError:
         logger.warning(
             "Using component all-reduce estimates for Kimi because the native calibration is missing at %s", path
         )
         return generation_ops
-    encoded = path.read_bytes()
-    card = json.loads(encoded)
+    except (OSError, ValueError) as exc:
+        raise InvalidEngineConfigurationError(f"{invalid_card}: {exc}") from exc
     if (
-        card.get("schema_version") != 1
+        not isinstance(card, dict)
+        or card.get("schema_version") != 1
         or card.get("native_version") != _NATIVE_VERSION
-        or not card.get("generation_inventory_sha256")
+        or not isinstance(card.get("generation_inventory_sha256"), str)
+        or not re.fullmatch(r"[0-9a-fA-F]{64}", card["generation_inventory_sha256"])
         or card.get("model") != "moonshotai/Kimi-K3.1-Pro"
         or card.get("config_sha256") != _CONFIG_SHA256
         or card.get("native_image_digest") != "sha256:3c2b577c398ea3557009b2001fac542473443e86997deb8360bf85a980cda240"
@@ -103,12 +124,14 @@ def apply_kimi_fused_allreduce(generation_ops: list, engine: dict, systems_root:
         or card.get("sglang_commit") != "afcd7d6b487a9cbe73e25941971b4cc107e6f9ae"
         or card.get("checkpoint") != "d9e99b0792a5e93b78ea9bea62a68167e36ddd9e"
         or card.get("counts") != _KERNEL_COUNTS
-        or not card.get("rows")
-        or any(row.get("calls") != sum(_KERNEL_COUNTS.values()) for row in card["rows"])
+        or not isinstance(card.get("rows"), list)
+        or not card["rows"]
+        or not all(_valid_row(row) for row in card["rows"])
+        or len({(row["batch"], row["past"]) for row in card["rows"]}) != len(card["rows"])
     ):
-        raise InvalidEngineConfigurationError(f"incompatible native Kimi all-reduce calibration in {path}")
+        raise InvalidEngineConfigurationError(invalid_card)
     digest = generation_inventory_digest(generation_ops)
-    if digest != card["generation_inventory_sha256"]:
+    if digest != card["generation_inventory_sha256"].lower():
         logger.warning(
             "Using component all-reduce estimates for Kimi because the generation inventory SHA-256 is %s "
             "and the calibration in %s requires %s",

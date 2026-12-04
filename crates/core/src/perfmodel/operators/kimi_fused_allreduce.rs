@@ -77,6 +77,57 @@ fn is_curve_primary(op: &Op) -> bool {
     }
 }
 
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum ShapeCoverage {
+    Total,
+    Table,
+    KimiCurve,
+}
+
+/// Outside its measured shapes a curve requires a working fallback. Either
+/// branch of a nested Fallback can cover all shapes, whereas every child of
+/// an overlap or a sequential group must cover a shape to price the group.
+fn shape_coverage(op: &Op) -> ShapeCoverage {
+    use ShapeCoverage::*;
+    let combined = |ops: &[Op]| ops.iter().map(shape_coverage).max().unwrap_or(Total);
+    match op {
+        Op::KimiK31FusedAllReduce(_) | Op::KimiK31FusedMoe(_) => KimiCurve,
+        Op::Embedding(_) | Op::Elementwise(_) | Op::P2P(_) => Total,
+        Op::CustomAllReduce(comm) if comm.tp_size <= 1 => Total,
+        Op::Nccl(comm) if comm.num_gpus <= 1 => Total,
+        Op::Overlap(group) => combined(&group.group_a).max(combined(&group.group_b)),
+        Op::TokenScale(scale) => shape_coverage(&scale.op),
+        Op::Fallback(group) => match (shape_coverage(&group.primary), combined(&group.fallback)) {
+            (Total, _) | (_, Total) => Total,
+            (primary, fallback) => primary.max(fallback),
+        },
+        _ => Table,
+    }
+}
+
+pub(crate) fn needs_component_fallback(op: &Op) -> bool {
+    shape_coverage(op) == ShapeCoverage::KimiCurve
+}
+
+// An empty overlap or a nested conditional with an empty alternate also
+// yields the zero accumulator when it is the only retained component.
+fn has_component(op: &Op) -> bool {
+    match op {
+        Op::Overlap(group) => group
+            .group_a
+            .iter()
+            .chain(&group.group_b)
+            .any(has_component),
+        Op::TokenScale(scale) => has_component(&scale.op),
+        Op::Fallback(group) => {
+            has_component(&group.primary)
+                && (shape_coverage(&group.primary) == ShapeCoverage::Total
+                    || group.fallback.iter().any(has_component))
+        }
+        _ => true,
+    }
+}
+
 pub(crate) fn validate_spec(spec: &EngineSpec, db: &PerfDatabase) -> Result<(), AicError> {
     #[derive(Default)]
     struct Curves<'a> {
@@ -111,6 +162,15 @@ pub(crate) fn validate_spec(spec: &EngineSpec, db: &PerfDatabase) -> Result<(), 
                     curves.moe.push((moe, serial_group));
                 }
                 _ => {
+                    if let Op::Fallback(group) = op
+                        && !group.fallback.iter().any(has_component)
+                        && needs_component_fallback(&group.primary)
+                    {
+                        return Err(AicError::InvalidEngineConfig(format!(
+                            "Kimi graph fallback {} requires component operations for unmeasured shapes",
+                            group.name
+                        )));
+                    }
                     let preserves_shape = matches!(op, Op::Fallback(_) | Op::Overlap(_));
                     for (i, group) in op.child_groups().into_iter().enumerate() {
                         if group.is_empty() {
