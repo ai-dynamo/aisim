@@ -97,6 +97,9 @@ def test_k31_gb300_compiles_shipped_allreduce_profile(tmp_path, k31_config, monk
         op for op in wire["generation_ops"] if "KimiK31FusedAllReduce" in op.get("Fallback", {}).get("primary", {})
     ]
     components = fused["Fallback"]["fallback"]
+    assert len(components) == 7
+    cells = fused["Fallback"]["primary"]["KimiK31FusedAllReduce"]["cells"]
+    assert [(c["batch"], c["past"]) for c in cells] == [(b, s) for b in (1, 4) for s in (512, 2048, 6144)]
     assert apply_kimi_fused_allreduce(components, wire["engine"], str(PACKAGED_SYSTEMS_DIR)) is components
     assert "generation inventory SHA-256" in caplog.text
     wrapped = _native.op_from_spec_json(json.dumps(fused))

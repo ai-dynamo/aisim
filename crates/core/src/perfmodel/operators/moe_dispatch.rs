@@ -753,6 +753,23 @@ mod tests {
         op
     }
 
+    #[test]
+    fn pure_tp_dispatch_preserves_the_scaled_collective_roofline() {
+        let db = b200_sglang_db().sol_full_view();
+        let mut dispatch = cp_dispatch(false, false);
+        dispatch.attn_cp_size = 1;
+        dispatch.moe_tp_size = 8;
+        dispatch.moe_ep_size = 1;
+        dispatch.scale_factor = 3.0;
+        let collective = CustomAllReduceOp::new("ar", 3.0, dispatch.hidden_size, 8);
+        let expected = collective.query(&db, 64).unwrap();
+        assert!(expected.sol.is_some());
+        for pre in [true, false] {
+            dispatch.pre_dispatch = pre;
+            assert_eq!(dispatch.query(&db, 64).unwrap(), expected);
+        }
+    }
+
     /// Decode combine under CP mirrors Python moe.py:1324-1330: each rank holds
     /// its owned experts' partial outputs for all (replicated) tokens, combined
     /// via `custom_allreduce(half, num_gpus, num_tokens * hidden)`. It must NOT
