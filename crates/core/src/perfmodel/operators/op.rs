@@ -385,6 +385,20 @@ impl Op {
         }
     }
 
+    pub(crate) fn child_groups(&self) -> [&[Op]; 2] {
+        match self {
+            Op::Fallback(o) => [std::slice::from_ref(o.primary.as_ref()), &o.fallback],
+            Op::Overlap(o) => [&o.group_a, &o.group_b],
+            Op::TokenScale(o) => [std::slice::from_ref(o.op.as_ref()), &[]],
+            Op::Dsv41Stage(o) => [&o.children, &[]],
+            Op::FpmForward(o) => [&o.sol_ops, &[]],
+            Op::Glm53Attention(o) => [&o.measured, &[]],
+            Op::Glm53Ffn(o) => [&o.children, &o.measured],
+            Op::Glm53Primitive(o) => [&o.children, &o.measured],
+            _ => [&[], &[]],
+        }
+    }
+
     /// Stable op name (Python `op._name`). Used by session code to filter
     /// (e.g. context-attention exclusion in mix-step composition) and for
     /// debugging.

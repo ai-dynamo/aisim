@@ -38,6 +38,11 @@ pub struct KimiK31FusedMoeOp {
 
 fn cells<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<MoeCell>, D::Error> {
     let rows = Vec::<MoeCell>::deserialize(d)?;
+    validate_cells(&rows).map_err(serde::de::Error::custom)?;
+    Ok(rows)
+}
+
+fn validate_cells(rows: &[MoeCell]) -> Result<(), AicError> {
     if rows.is_empty()
         || rows.iter().any(|c| {
             c.batch == 0
@@ -53,11 +58,11 @@ fn cells<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<MoeCell>, D::Erro
             .windows(2)
             .any(|v| (v[0].batch, v[0].past) >= (v[1].batch, v[1].past))
     {
-        return Err(serde::de::Error::custom(
-            "invalid or unordered Kimi MoE graph cells",
+        return Err(AicError::InvalidPerfData(
+            "invalid or unordered Kimi MoE graph cells".into(),
         ));
     }
-    Ok(rows)
+    Ok(())
 }
 
 impl KimiK31FusedMoeOp {
@@ -84,7 +89,7 @@ impl KimiK31FusedMoeOp {
                 "Kimi MoE calibration requires its 92-layer native SiTU CUDA Graph expert reference".into(),
             ));
         }
-        Ok(())
+        validate_cells(&self.cells)
     }
 
     pub fn query(

@@ -271,6 +271,34 @@ struct Availability<'a> {
     tables: HashMap<String, bool>,
 }
 
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum ShapeCoverage {
+    Total,
+    Table,
+    KimiCurve,
+}
+
+/// Outside its measured shapes a curve requires a working fallback. Either
+/// branch of a nested Fallback can cover all shapes, whereas every child of
+/// an overlap or a sequential group must cover a shape to price the group.
+fn shape_coverage(op: &Op) -> ShapeCoverage {
+    use ShapeCoverage::*;
+    let combined = |ops: &[Op]| ops.iter().map(shape_coverage).max().unwrap_or(Total);
+    match op {
+        Op::KimiK31FusedAllReduce(_) | Op::KimiK31FusedMoe(_) => KimiCurve,
+        Op::Embedding(_) | Op::Elementwise(_) | Op::P2P(_) => Total,
+        Op::CustomAllReduce(comm) if comm.tp_size <= 1 => Total,
+        Op::Nccl(comm) if comm.num_gpus <= 1 => Total,
+        Op::Overlap(group) => combined(&group.group_a).max(combined(&group.group_b)),
+        Op::TokenScale(scale) => shape_coverage(&scale.op),
+        Op::Fallback(group) => match (shape_coverage(&group.primary), combined(&group.fallback)) {
+            (Total, _) | (_, Total) => Total,
+            (primary, fallback) => primary.max(fallback),
+        },
+        _ => Table,
+    }
+}
+
 impl Availability<'_> {
     fn has(&mut self, name: &str) -> Result<bool, AicError> {
         if let Some(found) = self.tables.get(name) {
@@ -587,18 +615,11 @@ impl Availability<'_> {
                 } else {
                     self.op(&group.primary)
                 };
-                match primary {
-                    Ok(()) => return Ok(()),
-                    Err(error)
-                        if error.is_missing_perf_data() || matches!(error, AicError::Io { .. }) =>
-                    {
-                        for child in &group.fallback {
-                            self.op(child)?;
-                        }
-                        return Ok(());
-                    }
-                    Err(error) => return Err(error),
-                }
+                return match primary {
+                    Ok(()) if shape_coverage(&group.primary) != ShapeCoverage::KimiCurve => Ok(()),
+                    Err(error) if !error.is_missing_perf_data() => Err(error),
+                    _ => group.fallback.iter().try_for_each(|child| self.op(child)),
+                };
             }
             TokenScale(scale) => return self.op(&scale.op),
             FpmForward(fpm) => return validate_fpm(self.db, fpm),
@@ -1679,6 +1700,28 @@ mod tests {
                 mode == DatabaseMode::Sol
             );
         }
+    }
+
+    #[test]
+    fn kimi_curve_requires_ready_children_for_unmeasured_shapes() {
+        let root = tempfile::tempdir().unwrap();
+        let spec = crate::test_systems::path("gb300.yaml");
+        std::fs::copy(spec, root.path().join("gb300.yaml")).unwrap();
+        std::fs::create_dir_all(root.path().join("data/gb300/sglang/0.5.21")).unwrap();
+        let db = PerfDatabase::load(root.path(), "gb300", "sglang", "0.5.21").unwrap();
+        let curve: Op = serde_json::from_value(serde_json::json!({
+            "KimiK31FusedAllReduce": {"name": "fused_ar", "scale_factor": 1.0,
+                "cells": [{"batch": 1, "past": 512, "exposed_ms": 0.05}]}
+        }))
+        .unwrap();
+        let child = crate::operators::CustomAllReduceOp::new("ar", 1.0, 3584, 8);
+        let fallback = FallbackOp::new("fallback", curve, vec![Op::CustomAllReduce(child)]);
+        let error = validate(&db, [&Op::Fallback(fallback)].into_iter()).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("custom_allreduce_perf.parquet"),
+            "{message}"
+        );
     }
 
     /// A GEMM table with `fp8_static` rows prices `fp8_static` directly, so

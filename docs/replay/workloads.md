@@ -419,8 +419,9 @@ of any count and `attention_data`, and an aggregated SGLang worker supports
 [HiCache](engine/kv-cache.md#sglang-hicache). Speculation with G2 is limited to canonical
 MTP with prefix caching, and to MTP on a
 [hybrid G2](engine/kv-cache.md#hybrid-g2) with `engine.speculation.disable_eagle_block_drop`.
-TensorRT-LLM, G3 offload and online
-P/D are rejected. Results are qualified `functional_only`, not hardware
+[G3 offload](engine/kv-cache.md#g3-offload) is supported below G2 on
+aggregated and prefill workers. TensorRT-LLM
+and online P/D are rejected. Results are qualified `functional_only`, not hardware
 accuracy. [Start an AgentX simulation](agentic/quickstart.md) walks through a
 complete run.
 
@@ -428,7 +429,10 @@ These controls only shape the workload. Forward-pass timing comes from the
 worker's `timing` settings like any other workload; see
 [performance-model configuration](../perf-model/configuration.md). Replaying an
 AgentX trace also does not enable conversation affinity: on the `engine` stack,
-placement stays round-robin.
+placement stays round-robin unless the workers set
+[`scheduler.session_affinity`](engine/workers.md#session-affinity). With several
+workers or attention-DP ranks, round-robin placement sends the turns of one
+conversation to different prefix caches.
 
 <a id="agentic-lanes"></a>
 

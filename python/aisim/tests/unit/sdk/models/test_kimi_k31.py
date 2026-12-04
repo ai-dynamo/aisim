@@ -4,15 +4,19 @@
 """K3.1's sparse attention must retain the K3 backbone without borrowing dense MLA."""
 
 import json
+import pickle
 from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
 
+from aisim_core import _native
+from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
 from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel, common, config, engine, memory
 from aisim_core.sdk.config_builders import resolve_dspark_nextn, resolve_nextn_auto
 from aisim_core.sdk.models import get_model
 from aisim_core.sdk.models.helpers import attention_op_keys, resolve_kimi_k3_moe_arch_mode
+from aisim_core.sdk.models.kimi_k31_allreduce import apply_kimi_fused_allreduce
 from aisim_core.sdk.speculation.base import SpeculationConfig
 from aisim_core.sdk.utils import _parse_hf_config_json, get_model_config_from_model_path
 
@@ -72,6 +76,34 @@ def test_kimi_rank_memory_requires_pipeline_stage_geometry(tmp_path, k31_config,
 
 def _specs(model, phase):
     return json.loads(engine._ops_json(getattr(model, f"{phase}_ops")))
+
+
+def test_k31_gb300_compiles_shipped_allreduce_profile(tmp_path, k31_config, monkeypatch, caplog):
+    checkpoint = _write_checkpoint(tmp_path, k31_config)
+    monkeypatch.setattr("aisim_core.sdk.models.helpers._resolve_model_checkpoint", lambda *_: (checkpoint, None))
+    spec = engine.compile_engine(
+        "moonshotai/Kimi-K3.1-Pro",
+        "gb300",
+        "sglang",
+        "0.5.21",
+        systems_path=str(PACKAGED_SYSTEMS_DIR),
+        tp_size=8,
+        moe_tp_size=8,
+        moe_quant_mode="w4a8_mxfp4_mxfp8",
+        attention_backend="flashmla",
+    )
+    wire = json.loads(_native.engine_spec_json_from_bincode(spec))
+    (fused,) = [
+        op for op in wire["generation_ops"] if "KimiK31FusedAllReduce" in op.get("Fallback", {}).get("primary", {})
+    ]
+    components = fused["Fallback"]["fallback"]
+    assert apply_kimi_fused_allreduce(components, wire["engine"], str(PACKAGED_SYSTEMS_DIR)) is components
+    assert "generation inventory SHA-256" in caplog.text
+    wrapped = _native.op_from_spec_json(json.dumps(fused))
+    assert json.loads(pickle.loads(pickle.dumps(wrapped._primary))._spec_json()) == fused["Fallback"]["primary"]
+    for op in (wrapped, pickle.loads(pickle.dumps(wrapped))):
+        assert json.loads(op._primary._spec_json()) == fused["Fallback"]["primary"]
+        assert [json.loads(child._spec_json()) for child in op._fallback] == components
 
 
 @pytest.mark.parametrize("explicit", [None, common.KVCacheQuantMode.bfloat16])

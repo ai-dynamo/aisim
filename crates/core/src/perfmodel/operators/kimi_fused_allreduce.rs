@@ -6,11 +6,14 @@
 
 use crate::AicError;
 use crate::common::enums::DatabaseMode;
+use crate::operators::kimi_fused_moe::KimiK31FusedMoeOp;
 use crate::operators::{Op, PerformanceResult, RuntimeContext, Source};
 use crate::perf_database::PerfDatabase;
 use crate::perfmodel::DataType;
 use crate::perfmodel::engine::spec::EngineSpec;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::path::Path;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,6 +34,11 @@ pub struct KimiK31FusedAllReduceOp {
 
 fn curve_cells<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<ExposedCell>, D::Error> {
     let cells = Vec::<ExposedCell>::deserialize(d)?;
+    validate_cells(&cells).map_err(serde::de::Error::custom)?;
+    Ok(cells)
+}
+
+fn validate_cells(cells: &[ExposedCell]) -> Result<(), AicError> {
     if cells.is_empty()
         || cells
             .iter()
@@ -39,85 +47,147 @@ fn curve_cells<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<ExposedCell
             .windows(2)
             .any(|c| (c[0].batch, c[0].past) >= (c[1].batch, c[1].past))
     {
-        return Err(serde::de::Error::custom(
-            "expected finite, nonnegative Kimi all-reduce cells sorted by unique (batch, past)",
-        ));
-    }
-    Ok(cells)
-}
-
-/// A saved spec can be supplied directly without passing through the Python
-/// model compiler. Keep its declared deployment consistent with this curve.
-pub(crate) fn validate_spec(spec: &EngineSpec) -> Result<(), AicError> {
-    fn primary(op: &Op) -> &Op {
-        match op {
-            Op::Fallback(group) => group.primary.as_ref(),
-            _ => op,
-        }
-    }
-    let mut comm = None;
-    let mut moe = None;
-    for op in spec.generation_ops.iter().map(primary) {
-        match op {
-            Op::KimiK31FusedAllReduce(ar) => comm = Some(ar),
-            Op::KimiK31FusedMoe(m) => moe = Some(m),
-            _ => {}
-        }
-    }
-    if let Some(m) = moe
-        && !comm.is_some_and(|ar| {
-            ar.cells
-                .iter()
-                .map(|r| (r.batch, r.past))
-                .eq(m.cells.iter().map(|r| (r.batch, r.past)))
-        })
-    {
-        return Err(AicError::InvalidEngineConfig(
-            "Kimi deferred-finalize MoE requires matching fused all-reduce coordinates".into(),
-        ));
-    }
-
-    let engine = &spec.engine;
-    let map = &engine.parallel;
-    let quant = &engine.quantization;
-    let context_uses_curve = spec
-        .context_ops
-        .iter()
-        .map(primary)
-        .any(|op| matches!(op, Op::KimiK31FusedAllReduce(_) | Op::KimiK31FusedMoe(_)));
-    if context_uses_curve
-        || ((comm.is_some() || moe.is_some())
-            && !(map.tp_size == 8
-                && map.pp_size == 1
-                && map.moe_tp_size == Some(8)
-                && [
-                    map.moe_ep_size,
-                    map.attention_dp_size,
-                    map.cp_size,
-                    map.dcp_size,
-                ]
-                .into_iter()
-                .all(|size| size.unwrap_or(1) == 1)
-                && quant.weight_dtype == Some(DataType::Bfloat16)
-                && quant.activation_dtype == Some(DataType::Bfloat16)
-                && quant.kv_cache_dtype == Some(DataType::Fp8)
-                && quant.moe_dtype == Some(DataType::W4a8Mxfp4Mxfp8)
-                && engine.database_mode == DatabaseMode::Silicon
-                && engine
-                    .speculative
-                    .as_ref()
-                    .and_then(|s| s.nextn)
-                    .unwrap_or(0)
-                    == 0
-                && engine.extra.get("attention_backend").map(String::as_str) == Some("flashmla")
-                && engine.extra.get("comm_quant_mode").map(String::as_str) == Some("half")
-                && spec.afd_plan.is_none()))
-    {
-        return Err(AicError::InvalidEngineConfig(
-            "Kimi fused all-reduce requires its native TP8 single-token decode deployment".into(),
+        return Err(AicError::InvalidPerfData(
+            "expected finite, nonnegative Kimi all-reduce cells sorted by unique (batch, past)"
+                .into(),
         ));
     }
     Ok(())
+}
+
+fn qualified_model(name: &str) -> bool {
+    if name == "moonshotai/Kimi-K3.1-Pro" {
+        return true;
+    }
+    let config = Path::new(name).join("config.json");
+    config.is_file()
+        && std::fs::read(config).is_ok_and(|bytes| {
+            format!("{:x}", Sha256::digest(bytes))
+                == "d95037631e3f23bf527a9f476f25209b231b46853a84877b9c56d5672b8d1202"
+        })
+}
+
+// The deferred finalize must run whenever MoE uses a calibrated coordinate.
+// A communication curve hidden on a conditional fallback branch cannot guarantee that.
+fn covers_finalize(op: &Op, moe: &KimiK31FusedMoeOp) -> bool {
+    let matches_curve = |op: &Op| {
+        matches!(op, Op::KimiK31FusedAllReduce(ar)
+        if ar.cells.iter().map(|r| (r.batch, r.past)).eq(moe.cells.iter().map(|r| (r.batch, r.past))))
+    };
+    match op {
+        Op::Fallback(group) => matches_curve(&group.primary),
+        Op::Overlap(group) => group
+            .group_a
+            .iter()
+            .chain(&group.group_b)
+            .any(|op| covers_finalize(op, moe)),
+        Op::TokenScale(scale) if scale.numerator == scale.denominator => {
+            covers_finalize(&scale.op, moe)
+        }
+        _ => matches_curve(op),
+    }
+}
+
+pub(crate) fn validate_spec(spec: &EngineSpec, db: &PerfDatabase) -> Result<(), AicError> {
+    fn visit(
+        ops: &[Op],
+        decode: bool,
+        spec: &EngineSpec,
+        db: &PerfDatabase,
+    ) -> Result<(), AicError> {
+        for op in ops {
+            match op {
+                Op::KimiK31FusedAllReduce(_) | Op::KimiK31FusedMoe(_)
+                    if !decode || !qualified_deployment(spec, db) =>
+                {
+                    return Err(AicError::InvalidEngineConfig(
+                        "Kimi graph calibration requires its native Kimi-K3.1-Pro GB300 TP8 decode deployment".into(),
+                    ));
+                }
+                Op::KimiK31FusedAllReduce(ar) => ar.validate_database(db)?,
+                Op::KimiK31FusedMoe(moe) => {
+                    if !spec
+                        .generation_ops
+                        .iter()
+                        .any(|op| covers_finalize(op, moe))
+                    {
+                        return Err(AicError::InvalidEngineConfig(
+                            "Kimi deferred-finalize MoE requires matching fused all-reduce coordinates".into(),
+                        ));
+                    }
+                    moe.validate_database(db)?;
+                }
+                _ => {
+                    let preserves_shape = match op {
+                        Op::Fallback(_) | Op::Overlap(_) => true,
+                        Op::TokenScale(scale) => {
+                            scale.numerator != 0 && scale.numerator == scale.denominator
+                        }
+                        _ => false,
+                    };
+                    for group in op.child_groups().into_iter().filter(|g| !g.is_empty()) {
+                        visit(group, decode && preserves_shape, spec, db)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    visit(&spec.generation_ops, true, spec, db)?;
+    visit(&spec.context_ops, false, spec, db)?;
+    if let Some(vision) = &spec.vision {
+        for ops in [
+            &vision.patch_ops,
+            &vision.transformer_ops,
+            &vision.output_ops,
+        ] {
+            visit(ops, false, spec, db)?;
+        }
+    }
+    Ok(())
+}
+
+fn qualified_deployment(spec: &EngineSpec, db: &PerfDatabase) -> bool {
+    let engine = &spec.engine;
+    let map = &engine.parallel;
+    let quant = &engine.quantization;
+    let extra = |key| engine.extra.get(key).map(String::as_str);
+    engine.system_name == db.system
+        && engine.backend.as_str() == db.backend
+        && engine.backend_version.as_deref() == Some(db.version.as_str())
+        && engine.database_mode == DatabaseMode::Silicon
+        && matches!(engine.forward_model.as_deref(), None | Some("op_level"))
+        && !engine.decoder_replay
+        && engine.kv_block_size.is_none()
+        && engine.moe_kernel_source.as_deref().unwrap_or("").is_empty()
+        && map.tp_size == 8
+        && map.pp_size == 1
+        && map.moe_tp_size == Some(8)
+        && [
+            map.moe_ep_size,
+            map.attention_dp_size,
+            map.cp_size,
+            map.dcp_size,
+        ]
+        .into_iter()
+        .all(|size| size.unwrap_or(1) == 1)
+        && quant.weight_dtype == Some(DataType::Bfloat16)
+        && quant.activation_dtype == Some(DataType::Bfloat16)
+        && quant.kv_cache_dtype == Some(DataType::Fp8)
+        && quant.moe_dtype == Some(DataType::W4a8Mxfp4Mxfp8)
+        && engine
+            .speculative
+            .as_ref()
+            .and_then(|s| s.nextn)
+            .unwrap_or(0)
+            == 0
+        && extra("attention_backend") == Some("flashmla")
+        && extra("comm_quant_mode") == Some("half")
+        && extra("enable_eplb").unwrap_or("false") == "false"
+        && extra("moe_backend").unwrap_or("").is_empty()
+        && extra("wideep_num_slots").unwrap_or("").is_empty()
+        && spec.afd_plan.is_none()
+        && qualified_model(&engine.model_name)
 }
 
 pub(super) fn validate_graph_database(
@@ -125,9 +195,7 @@ pub(super) fn validate_graph_database(
     db: &PerfDatabase,
 ) -> Result<(), AicError> {
     if !scale_factor.is_finite() || scale_factor <= 0.0 {
-        return Err(AicError::InvalidPerfData(
-            "invalid Kimi all-reduce scale".into(),
-        ));
+        return Err(AicError::InvalidPerfData("invalid Kimi graph scale".into()));
     }
     if db.database_mode != DatabaseMode::Silicon
         || db.backend != "sglang"
@@ -140,8 +208,8 @@ pub(super) fn validate_graph_database(
             "0.5.21" | "0.0.0.dev1+ge79de62d2.d20261104"
         )
     {
-        return Err(AicError::PerfDatabase(
-            "Kimi all-reduce curve requires its GB300 NVL72 SGLang graph data view".into(),
+        return Err(AicError::InvalidEngineConfig(
+            "Kimi calibration requires its GB300 NVL72 SGLang graph data view".into(),
         ));
     }
     Ok(())
@@ -177,7 +245,8 @@ pub(super) fn bracket<T>(
 
 impl KimiK31FusedAllReduceOp {
     pub(crate) fn validate_database(&self, db: &PerfDatabase) -> Result<(), AicError> {
-        validate_graph_database(self.scale_factor, db)
+        validate_graph_database(self.scale_factor, db)?;
+        validate_cells(&self.cells)
     }
     fn lookup(&self, batch: u32, past: u32) -> Option<(f64, Source)> {
         let (lo, hi, w) = bracket(&self.cells, |c| (c.batch, c.past), batch, past)?;

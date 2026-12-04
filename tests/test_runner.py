@@ -523,7 +523,7 @@ def test_runner_canonical_mtp_g2_takes_either_scope(location, scope):
     assert rank["timing_model"]["config"]["speculation"] == {"kind": "mtp", "params": {"depth": 2}}
 
 
-@pytest.mark.parametrize("field,value", [("g3_offload", {"num_g3_blocks": 16}), ("enable_prefix_caching", False)])
+@pytest.mark.parametrize("field,value", [("enable_prefix_caching", False)])
 def test_runner_canonical_mtp_g2_rejects_unsupported_cache_compositions(field, value):
     deployment = _canonical_speculation_deployment({"kind": "mtp", "params": {"depth": 2}})
     args = {
@@ -533,7 +533,7 @@ def test_runner_canonical_mtp_g2_rejects_unsupported_cache_compositions(field, v
         "aic_nextn_accept_rates": "1,0.5",
         field: value,
     }
-    with pytest.raises(ValueError, match="uniform G1/G2 without G3"):
+    with pytest.raises(ValueError, match="uniform G1/G2"):
         EngineReplayRunnerFactory(runtime=RecordingRuntime()).create(0).run(
             _spec(deployment=replace(deployment, agg_engine_args=args))
         )
@@ -894,13 +894,12 @@ def test_agentic_g2_checks_backend_on_role_without_offload(nested_rank, offload_
 @pytest.mark.parametrize(
     "rank_update,message",
     [
-        ({"g3_offload": {"num_g3_blocks": 8}}, "agentic replay does not support G3 offload"),
         ({"aic_nextn": 1}, "speculative decoding disabled"),
         ({"nextn": 1}, "speculative decoding disabled"),
         ({"speculation": {"type": "ngram"}}, "speculative decoding disabled"),
     ],
 )
-def test_agentic_g2_rejects_g3_and_speculation_on_other_role(nested_rank, rank_update, message):
+def test_agentic_g2_rejects_speculation_on_other_role(nested_rank, rank_update, message):
     spec = _agentic_g2_spec(scopes=("dp_rank_local", None), nested_rank=nested_rank)
     args = spec.backend_deployment.decode_engine_args
     args.get("rank", args).update(rank_update)
@@ -955,15 +954,10 @@ def test_agentic_g2_rejects_unknown_scope():
         capabilities.require_compatible(_agentic_g2_spec(scopes=("future_scope",)))
 
 
-@pytest.mark.parametrize("backend", ["vllm", "sglang"])
-@pytest.mark.parametrize("with_g2", [False, True])
-def test_agentic_rejects_g3_independently_of_g2(backend, with_g2):
-    capabilities = EngineReplayRunnerFactory().capabilities()
-    spec = _agentic_g2_spec(scopes=("dp_rank_local" if with_g2 else None,))
-    spec = replace(spec, backend_deployment=replace(spec.backend_deployment, backend=backend))
+def test_agentic_g2_accepts_g3_on_an_aggregated_worker():
+    spec = _agentic_g2_spec()
     spec.backend_deployment.agg_engine_args["g3_offload"] = {"num_g3_blocks": 8}
-    with pytest.raises(ValueError, match="agentic replay does not support G3 offload"):
-        capabilities.require_compatible(spec)
+    EngineReplayRunnerFactory().capabilities().require_compatible(spec)
 
 
 @pytest.mark.parametrize("warmup", [False, True])
@@ -4002,6 +3996,90 @@ def test_tokenization_requires_capability_and_offline_replay() -> None:
         replace(engine, supported_execution_modes=("offline", "online")).require_compatible(
             replace(spec, execution_mode="online")
         )
+
+
+def _kv_connector_prediction(connector: dict | None = None, **engine) -> CorePredictionConfig:
+    engine = {
+        "model": "example/model",
+        "hardware": "h200_sxm",
+        "context_length": 1024,
+        "workers": {"aggregated": {}},
+        "kv_connector": {"endpoint": "/run/kv-{worker}-{dp_rank}.sock", **(connector or {})},
+        **engine,
+    }
+    return CorePredictionConfig.model_validate({"engine": engine})
+
+
+def test_kv_connector_reaches_the_rank_and_requires_an_online_capable_runner() -> None:
+    spec = prediction_to_replay_spec(_kv_connector_prediction(), execution_mode="online")
+
+    assert spec.backend_deployment.agg_engine_args["kv_connector"] == {
+        "endpoint": "/run/kv-{worker}-{dp_rank}.sock",
+        "timeout_ms": 30_000,
+    }
+    engine = EngineReplayRunnerFactory(runtime=RecordingRuntime()).capabilities()
+    assert not engine.supports_kv_connector
+    online = replace(engine, supported_execution_modes=("offline", "online"))
+    with pytest.raises(ValueError, match="does not support engine.kv_connector"):
+        online.require_compatible(spec)
+    online = replace(online, supports_kv_connector=True)
+    online.require_compatible(spec)
+    with pytest.raises(ValueError, match="engine.kv_connector requires online execution"):
+        online.require_compatible(replace(spec, execution_mode="offline"))
+
+
+def _aggregated(**worker) -> dict:
+    return {"workers": {"aggregated": worker}}
+
+
+@pytest.mark.parametrize(
+    ("connector", "engine", "message"),
+    [
+        ({}, {"backend": "sglang"}, "only for backend=vllm"),
+        ({}, {"mode": "disaggregated", "workers": {"prefill": {}, "decode": {}}}, "aggregated language workers only"),
+        ({}, {"nextn": 1, "nextn_accepted": 0.5}, "speculative decoding"),
+        ({}, _aggregated(kv_cache={"prefix_caching": False}), "requires prefix_caching=true"),
+        ({}, _aggregated(parallelism={"prefill_context": 2}), "pipeline or context parallelism"),
+        (
+            {},
+            _aggregated(
+                scheduler={
+                    "launch": {
+                        "decode_ms": 5,
+                        "piecewise_ms": 50,
+                        "eager_ms": 150,
+                        "max_cudagraph_capture_size": 512,
+                        "eager_queue_fraction": 0.4,
+                    }
+                }
+            ),
+            "cannot be combined with scheduler.launch",
+        ),
+        (
+            {},
+            _aggregated(kv_cache={"bytes_per_token": 16, "host_offload": {"num_host_blocks": 16}}),
+            "cannot be combined with host_offload",
+        ),
+        ({"endpoint": "/run/kv-{dp_rank}.sock"}, _aggregated(parallelism={"replicas": 2}), "needs {worker}"),
+        ({"endpoint": "/run/kv-{worker}.sock"}, _aggregated(parallelism={"attention_data": 2}), "needs {dp_rank}"),
+        (
+            {"endpoint": "/run/kv-{worker}{dp_rank}.sock"},
+            _aggregated(parallelism={"replicas": 12, "attention_data": 11}),
+            "maps two ranks to the same socket path",
+        ),
+    ],
+)
+def test_prediction_rejects_unsupported_kv_connector(connector, engine, message) -> None:
+    with pytest.raises(ValidationError, match=message):
+        _kv_connector_prediction(connector, **engine)
+
+
+def test_kv_connector_accepts_distinct_socket_paths_for_multiple_digit_ranks() -> None:
+    endpoint = "/run/kv-{worker}-{dp_rank}.sock"
+    config = _kv_connector_prediction(
+        {"endpoint": endpoint}, **_aggregated(parallelism={"replicas": 12, "attention_data": 11})
+    )
+    assert config.engine.kv_connector.endpoint == endpoint
 
 
 def test_native_replay_tokenizes_on_the_placed_worker() -> None:

@@ -1086,64 +1086,106 @@ mod tests {
     }
 
     #[test]
-    fn exact_point_requires_row_version_source_batch_and_distribution() {
+    fn kimi_fused_moe_exact_interpolated_and_component_fallback() {
+        use crate::operators::kimi_fused_moe::{KERNEL, KimiK31FusedMoeOp, MoeCell};
+        use crate::operators::{FallbackOp, MoeOp, Op, RuntimeContext, Source};
+        use crate::perf_database::PerfDatabase;
         use crate::perf_database::energy_test_fixtures::{Col, write_parquet};
+
+        let version = "0.0.0.dev1+ge79de62d2.d20261104";
+        let standalone = "sglang_mxfp4_flashinfer_trtllm_moe";
+        let distribution = "power_law_1.01";
+        let quant = MoeQuantMode::W4a8Mxfp4Mxfp8Trtllm;
         let tmp = tempfile::tempdir().unwrap();
-        let request = tmp.path().join("data/gb300/sglang/0.5.23");
-        let source = tmp
-            .path()
-            .join("data/gb300/moe/sglang/0.5.21/moe_perf.parquet");
+        let root = tmp.path();
+        std::fs::copy(
+            crate::test_systems::path("gb300.yaml"),
+            root.join("gb300.yaml"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("data/gb300/sglang/0.5.21")).unwrap();
+        let parquet =
+            |gpu: &str| root.join(format!("data/{gpu}/moe/sglang/{version}/moe_perf.parquet"));
+        let source = parquet("gb300");
         std::fs::create_dir_all(source.parent().unwrap()).unwrap();
         write_parquet(
             &source,
             &[
-                Col::Str("version", vec!["0.5.14", "0.5.21", "0.5.21"]),
-                Col::Str("kernel_source", vec!["selected", "other", "selected"]),
-                Col::Str("moe_dtype", vec!["bfloat16"; 3]),
+                Col::Str("version", vec!["0.5.14", version, version]),
+                Col::Str("kernel_source", vec![KERNEL, standalone, KERNEL]),
+                Col::Str("moe_dtype", vec!["w4a8_mxfp4_mxfp8"; 3]),
                 Col::I64("num_tokens", vec![1; 3]),
-                Col::I64("hidden_size", vec![128; 3]),
-                Col::I64("inter_size", vec![64; 3]),
-                Col::I64("topk", vec![2; 3]),
-                Col::I64("num_experts", vec![8; 3]),
+                Col::I64("hidden_size", vec![3584; 3]),
+                Col::I64("inter_size", vec![3072; 3]),
+                Col::I64("topk", vec![16; 3]),
+                Col::I64("num_experts", vec![896; 3]),
                 Col::I64("moe_tp_size", vec![8; 3]),
                 Col::I64("moe_ep_size", vec![1; 3]),
-                Col::Str("distribution", vec!["uniform"; 3]),
+                Col::Str("distribution", vec![distribution; 3]),
                 Col::F64("latency", vec![9.0, 8.0, 1.0]),
             ],
         );
-        // A different GPU's vendor table can appear in an injected source list.
-        // Keep it out of the calibrated reference even when it has higher priority.
-        let foreign = tmp
-            .path()
-            .join("data/b300_sxm/moe/sglang/0.5.21/moe_perf.parquet");
-        let resolver = SourceResolver::fixed(PerfDbSources::from([(
+        // The injected foreign path cannot supply the calibrated reference, even at higher priority.
+        let sources = PerfDbSources::from([(
             "moe_perf.parquet".into(),
-            vec![PerfSource(foreign, None), PerfSource(source, None)],
-        )]));
-        let table = MoeTable::with_sources(request, &resolver).unwrap();
-        let lookup = |version, source, distribution, b| {
-            table.exact_versioned_latency(
-                version,
-                source,
-                "bfloat16",
-                distribution,
-                2,
-                8,
-                128,
-                64,
-                8,
-                1,
-                b,
-            )
+            vec![
+                PerfSource(parquet("b300_sxm"), None),
+                PerfSource(source, None),
+            ],
+        )]);
+        let db =
+            PerfDatabase::load_with_sources(root, "gb300", "sglang", "0.5.21", &sources).unwrap();
+        let table = &db.moe;
+        let dtype = quant.name();
+        let lookup = |version, source, dist, b| {
+            table
+                .exact_versioned_latency(version, source, dtype, dist, 16, 896, 3584, 3072, 8, 1, b)
         };
-        assert_eq!(lookup("0.5.21", "selected", "uniform", 1).unwrap(), 1.0);
         for missing in [
-            lookup("0.5.14", "selected", "uniform", 1),
-            lookup("0.5.21", "missing", "uniform", 1),
-            lookup("0.5.21", "selected", "power_law_1.01", 1),
-            lookup("0.5.21", "selected", "uniform", 2),
+            lookup("0.5.14", KERNEL, distribution, 1),
+            lookup(version, "missing", distribution, 1),
+            lookup(version, KERNEL, "uniform", 1),
+            lookup(version, KERNEL, distribution, 2),
         ] {
             assert!(matches!(missing, Err(AicError::InvalidPerfData(_))));
+        }
+
+        let expert = MoeOp {
+            moe_kernel_source: Some(KERNEL.into()),
+            scale_factor: 92.0,
+            ..MoeOp::new("expert", 3584, 3072, 16, 896, 8, 1, quant, distribution)
+        };
+        let component = Op::Moe(MoeOp {
+            moe_kernel_source: Some(standalone.into()),
+            ..expert.clone()
+        });
+        let cell = |past, exposed_front_ms, routed_scale, shared_exposed_ms| MoeCell {
+            batch: 1,
+            past,
+            exposed_front_ms,
+            routed_scale,
+            shared_exposed_ms,
+        };
+        let fused = Op::KimiK31FusedMoe(KimiK31FusedMoeOp {
+            name: "generation_kimi_fused_moe".into(),
+            scale_factor: 1.0,
+            expert,
+            cells: vec![cell(512, 1.0, 0.5, 3.0), cell(2048, 2.0, 1.5, 4.0)],
+        });
+        let op = Op::Fallback(FallbackOp::new("moe", fused, vec![component]));
+        // At the endpoints, 92 layers at 1 ms give 1 + 46 + 3 and 2 + 138 + 4.
+        // The midpoint is 97 ms. Outside the bracket the standalone component costs 92 × 8 ms.
+        for (s, ms, source) in [
+            (512, 50.0, Source::Estimated),
+            (1280, 97.0, Source::Estimated),
+            (2049, 736.0, Source::Silicon),
+        ] {
+            let ctx = RuntimeContext {
+                s,
+                ..Default::default()
+            };
+            let result = op.query(&db, &ctx).unwrap();
+            assert_eq!((result.latency_ms, result.source), (ms, source), "past={s}");
         }
     }
 
