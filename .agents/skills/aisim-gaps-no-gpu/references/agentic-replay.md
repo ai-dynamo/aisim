@@ -144,8 +144,9 @@ Use this order as a map, then find each event in the backend's own records:
 client dispatch -> input processing -> engine admission -> GPU passes -> output processing -> visible response
 ```
 
-- TTFT and TPOT run between the reference client's first and last **visible** response events,
-  as its pinned source defines them
+- TTFT runs from the request's dispatch to the reference client's first **visible** response
+  event, and TPOT between its first and last visible response events, as its pinned source
+  defines them
   ([behavioral reference](../../../../docs/replay/agentic/continuous-profiles.md#behavioral-reference)).
   The TPOT definition and the percentiles follow
   [reconcile metrics](../../aisim-onboard-validate/references/scoring.md#reconcile-metrics-before-computing-errors).

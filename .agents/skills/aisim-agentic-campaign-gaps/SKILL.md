@@ -148,8 +148,10 @@ and the subject `gap:<key>`, track it:
 An evidence gap is a target whose verdict is `insufficient`: too few usable cases to judge it. It
 is tracked like a gap, with the same key, records and states, but it uses no attempt budget and is
 never `stopped`. It closes when a usable record lands (a collection, then a `reeval`), never by
-editing records; the target then reads `pass`, or `fail` as a gap. When it cannot close, the
-orchestrator asks the owner for `accept_cause` or a scope `decision`.
+editing records; the target then reads `pass`, or `fail` as a gap. On a target with nothing left,
+[M1](references/loop.md#m1-pick-and-triage) step 2 opens no experiment, a collection included:
+the orchestrator asks the owner for an extension first. When it cannot close, the orchestrator
+asks the owner for `accept_cause` or a scope `decision`.
 
 ## Scorecard: which gap next
 

@@ -14,7 +14,8 @@ campaign order and approvals. Card shape and the loop around it:
 
 Until S8 nothing reaches a dataset repository, with one exception: the owner may approve one
 stage's files early through a `promotion` approval on a promotion plan limited to those files,
-which then follows steps 2 to 8 of this card.
+which then follows steps 2 to 8 of this card for those files only. Every other file entry waits
+for S8.
 
 ## Inputs
 

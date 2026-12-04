@@ -209,7 +209,7 @@ can judge the `reported` rules.
 | Outcome | Effect |
 | --- | --- |
 | `approve` | the experiment goes to M8 with its rule results |
-| `changes` | the author makes the changes as a `rework`, a new experiment that names this one, and proposes a decision for this one |
+| `changes` | the author makes the changes as a `rework`, a new experiment that names this one, and proposes `not_kept` for this one: it is never `kept` as reviewed |
 | `refuted` | final: the experiment is `not_kept`, the change is dropped and the claim withdrawn; a change already kept is undone by a `revert` |
 
 ## M8 Decide
@@ -218,7 +218,7 @@ Owner: orchestrator, on the gap session's proposal.
 
 | Status | Means | Counts as an attempt | Allowed when |
 | --- | --- | --- | --- |
-| `kept` | the change stays; its records define the kept build of the gates it scored | yes | every `must_hold` rule passes, the cells that must not move reproduce exactly (checked in M6, [keep or revert](../../aisim-gaps-with-gpu/references/experiments.md#7-keep-or-revert)), and the review is not `refuted`; against a failed rule or a moved cell only with an owner override |
+| `kept` | the change stays; its records define the kept build of the gates it scored | yes | every `must_hold` rule passes, the cells that must not move reproduce exactly (checked in M6, [keep or revert](../../aisim-gaps-with-gpu/references/experiments.md#7-keep-or-revert)), and the review is `approve`; against a failed rule or a moved cell only with an owner override |
 | `not_kept` | the change is dropped | yes | always |
 | `held` | scored, neither kept nor dropped; waits for the owner's ruling | yes | the compensation rule, or another question for the owner |
 | `no_count` | counts against no budget, for example a superseded or invalid run | no | on an attempt, only with an owner override |

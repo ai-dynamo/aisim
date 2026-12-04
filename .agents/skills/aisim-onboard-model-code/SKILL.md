@@ -134,19 +134,21 @@ Run these for every requested configuration before you write code. Read
    or graph error is still this step. A missing table or missing data is for the data steps.
 3. **Always set `estimation_mode: op_level`.** Under the default `auto`, an architecture AISim
    cannot build can still report `ok, not ready` through an untrained regression model.
-4. **Per op and phase.** Build the model and price one static phase (`prefill=True` for the
-   context phase). Each row is one op, with its latency and source tag (`silicon`, `sol` and
-   others):
+4. **Per op and phase.** Build the model from the configuration check 1 used, every field it set
+   included, and price one static phase (`prefill=True` for the context phase, `False` for
+   decode). Each row is one op, with its latency and source tag (`silicon`, `sol` and others):
 
    ```python
    from aisim_core.sdk import RustForwardPassPerfModel
 
    model = RustForwardPassPerfModel.best_available({
+       # the configuration of check 1, every field it set included
        "model": "<model id or absolute local path>", "system": "<system>",
-       "backend": "<backend>", "worker_type": "decode", "tp": <tp>,
-       "estimation_mode": "op_level",
+       "backend": "<backend>", "backend_version": "<version>", "tp": <tp>,
+       "worker_type": "<worker type of check 1>", "estimation_mode": "op_level",
    })
-   for row in model.static_phase_diagnostics(batch_size=<b>, context_length=<s>, prefill=False):
+   rows = model.static_phase_diagnostics(batch_size=<b>, context_length=<s>, prefill=<phase>)
+   for row in rows:
        print(row["name"], row["source"], row["latency_ms"])
    ```
 

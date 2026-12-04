@@ -36,7 +36,8 @@ it: [the stage loop](../SKILL.md#the-stage-loop).
    - Steps the user writes down because no collection skill exists become a Finding on the S0
      run.
    - With no route, the plan has no GPU stages: it reuses published data and truth only, says so,
-     and the owner decides at the `plan` approval.
+     and the owner decides at the `plan` approval. S1 then sets the runtime rows from the reused
+     data's provenance and serves nothing ([S1-3](stage-1-runtime.md#exit-criteria)).
 4. **Choose the route per cell** (`op` or `fpm`) with the
    [route table](../../aisim-onboard/SKILL.md#choose-the-route), and record why.
 5. **Find what already exists** and decide reuse, as

@@ -15,7 +15,7 @@ queueing gap in E2E, not as a step error.
 |---|---|---|
 | AISim says the configuration fits, but silicon runs out of memory or admits fewer requests | KV cache, temporary workspace, fragmentation or graph reservation | the [memory ledger](#memory-ledger); for an out-of-memory run, its allocation failures first |
 | Replay admission differs although the runtime logged a usable KV capacity | the effective capacity was lost or misread (GAP-005) | replay with the logged capacity |
-| Measured throughput over per-user speed gives a lower concurrency than configured | admission or memory, not kernel speed | the consistency arithmetic below |
+| The measured concurrency (request throughput × mean request latency) is lower than configured | admission or memory, not kernel speed | the consistency arithmetic below |
 | Predicted KV capacity includes bytes the runtime holds for graphs | graph memory reservation (GAP-004) | the runtime's graph allocation |
 | KV capacity too low with a large workspace | workspace dimensions (GAP-008) | the dimensions in the allocation formula |
 | Capacity off on a backend with a static memory pool | the static-pool contract (GAP-017) | pre- and post-load free memory against the static fraction |
@@ -27,9 +27,11 @@ queueing gap in E2E, not as a step error.
    `aisim predict ... --detail memory --format json`
    ([prediction details](../../../../../docs/reference/cli.md#prediction-details)). If it does not
    reproduce, the gap is a configuration difference, not fidelity.
-2. **Consistency arithmetic.** Throughput = concurrency × per-user speed. Derive the effective
-   concurrency from the measurement; a gap against the configured concurrency points at admission
-   or memory.
+2. **Consistency arithmetic.** By Little's law, the effective concurrency is the completed-request
+   throughput times the mean request latency (arrival to last token), both over one steady-state
+   window without warm-up or drain. A concurrency below the configured one points at admission or
+   memory. A per-user decode speed does not stand in for the latency: it leaves out the time in
+   prefill, queues and the frontend, so a fully admitted workload would look limited.
 3. **Engine memory lines.** Read the truth run's server log: weight memory, KV tokens or blocks,
    maximum concurrency, graph memory. Compare them with AISim's `memory_breakdown` per rank and
    component by component, in the same units (bytes, or tokens or blocks at the runtime's block

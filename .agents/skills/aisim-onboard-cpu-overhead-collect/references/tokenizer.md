@@ -83,9 +83,12 @@ record each job's ID.
 ## Using a result
 
 Replay reads an entry only as [SKILL.md](../SKILL.md#if-you-skip-this-step) describes. To set
-`engine.tokenization` by hand from a staged tree, use `lookup(load_entries(root), framework=...,
-version=..., tokenizer=..., cpu_model=..., endpoint=...).engine_tokenization()`
-(`aisim_core.host_cost.lookup`). Pass `endpoint`, or any endpoint matches. `lookup` does not match
-the GPU system, and it reuses another framework version the way
-[no default from a neighbour](../SKILL.md#rules-for-every-part) describes for replay: report its
-`reused_version`, or pass `allow_version_reuse=False` to require the exact version.
+`engine.tokenization` by hand from a staged tree, keep only the entries of the deployment's GPU
+system, then look up: `lookup([e for e in load_entries(root) if e.system == "<system>"],
+framework=..., version=..., tokenizer=..., cpu_model=..., endpoint=...).engine_tokenization()`
+(`aisim_core.host_cost.lookup`). `lookup` itself does not match the system, so without that filter
+it can return another system's coefficients, which
+[no default from a neighbour](../SKILL.md#rules-for-every-part) forbids. Pass `endpoint`, or any
+endpoint matches. `lookup` reuses another framework version the way that rule describes for
+replay: report its `reused_version`, or pass `allow_version_reuse=False` to require the exact
+version.

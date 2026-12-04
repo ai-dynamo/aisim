@@ -40,10 +40,10 @@ around it: [the stage loop](../SKILL.md#the-stage-loop).
    the non-default flags of its runtime row (step 7), and the flags its own precision, parallelism
    and deployment set. Every other recipe flag stays unset. This table says which flags exist,
    and S4 compares each capture against it. Use a cheap subagent for the source reading.
-6. **Smoke serve** each GPU and variant with the recipe's flags and speculation on, through the
-   collection route, within S1's GPU share: a chat request, a long prefill and a small concurrent
-   decode. Record every job, and one Finding per result (works, or fails and why); then delete the
-   raw output.
+6. **Smoke serve** each GPU and variant that a GPU stage uses, with speculation on and the
+   recipe's flags that exist in the pinned release (step 5), through the collection route, within
+   S1's GPU share: a chat request, a long prefill and a small concurrent decode. Record every job,
+   and one Finding per result (works, or fails and why); then delete the raw output.
 7. **Ask the owner to set the runtime rows.** Record the pin and flag tables as a Finding, then
    request a `decision` with the rows, citing that Finding. A row holds: hardware, framework,
    version, framework SHA (40-hex), image index digest (`sha256:` and 64 hex digits), and the
@@ -71,7 +71,8 @@ flags: {enable_chunked_prefill: true, max_num_batched_tokens: 8192}
   the framework version, its full 40-hex SHA, the image index digest, and the non-default flags
   or an explicit "none" backed by the flag table.
 - **S1-2** A Finding holds the pin table and the flag table behind every runtime row.
-- **S1-3** Every GPU and variant has a smoke-serve Finding: it works, or it fails and why.
+- **S1-3** Every GPU and variant that a GPU stage uses has a smoke-serve Finding: it works, or it
+  fails and why. A plan with no GPU stages serves nothing.
 - **S1-4** Every nightly or other release that existing truth ran on has a caveat Finding, or the
   plan reuses no such truth.
 

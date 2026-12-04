@@ -39,8 +39,11 @@ Per request at **one lane**, where nothing queues in front of the engine:
    measured, never scaled.
 2. Confirm engine step timestamps exist for each step. The SGLang FPM step hooks record
    `host_scheduled_at_s` and `host_emitted_at_s`; the recorder keeps the clock pair that maps
-   them to wall time. For an engine without per-step host timestamps, use engine-side per-request
-   timestamps (arrival, first scheduled) instead and say so.
+   them to wall time. The fit needs, per request, when its first prefill step was scheduled and
+   when its last prefill step was emitted. For an engine without per-step host timestamps, take
+   both from engine-side per-request timestamps instead and say so. An arrival time replaces
+   neither: it would count queueing or prefill compute as CPU overhead. When the engine records
+   no such pair, this measurement does not apply: say so.
 3. Use capture runs that are **not** the E2E points you will score. Fitting on the scored points
    makes the TTFT check in-sample; if unavoidable, mark those points in-sample in every report.
 

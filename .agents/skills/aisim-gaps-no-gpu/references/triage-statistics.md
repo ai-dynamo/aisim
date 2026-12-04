@@ -44,13 +44,21 @@ def ols(columns, y):
     """Fit y = b0 + b1*x1 + ...; return coefficients, standard errors and R^2."""
     y = np.asarray(y, dtype=float)
     x = np.column_stack([np.ones(len(y)), *[np.asarray(c, dtype=float) for c in columns]])
-    beta, *_ = np.linalg.lstsq(x, y, rcond=None)
+    beta, _, rank, _ = np.linalg.lstsq(x, y, rcond=None)
+    if rank < x.shape[1] or len(y) <= x.shape[1]:
+        raise ValueError("dependent columns or too few rows: coefficients are not identifiable")
     resid = y - x @ beta
     sigma2 = resid @ resid / (len(y) - x.shape[1])
-    se = np.sqrt(np.diag(sigma2 * np.linalg.pinv(x.T @ x)))
+    se = np.sqrt(np.diag(sigma2 * np.linalg.inv(x.T @ x)))
     r2 = 1.0 - (resid @ resid) / ((y - y.mean()) @ (y - y.mean()))
     return beta, se, r2
 ```
+
+- A refused fit, such as one whose input length never varies, has no coefficients: report them
+  as unknown.
+- The standard errors assume independent rows. In an agentic workload the turns of one
+  conversation share residuals: fit one row per conversation (its means), or use
+  conversation-clustered standard errors; otherwise read each standard error as a lower bound.
 
 ## Per-phase residual fit
 
@@ -84,8 +92,11 @@ included, and report both.
 - Side error, time-weighted: `S = 100 * sum(p - y) / sum(y)` over the steps of the side.
 - `E` is the signed error of the matching E2E metric: TTFT for the prefill side, TPOT for the
   decode side.
-- The expected E2E error is `S`. With speculative decoding, the expected TPOT error is
-  `100 * ((1 + S / 100) * R - 1)`, with `R` from [acceptance](#acceptance).
+- The side's steps are only part of the E2E metric. Let `f` be their time-weighted share of it
+  over the side's requests: prefill step time over TTFT, or decode step time over decode time.
+  The expected E2E error is `f * S`; with speculative decoding, the expected TPOT error is
+  `100 * ((1 + f * S / 100) * R - 1)`, with `R` from [acceptance](#acceptance). Without
+  per-request step times `f` is unknown: report `S` and leave the ownership open.
 - When the expected error has the sign of `E` and explains most of it, the step model owns the E2E
   error: go to [rung 1](ladder.md#rung-1-step-on-its-own-batches) on that side. Report the ratio.
 
@@ -126,7 +137,8 @@ Missing TTFT per request: `m = measured_ttft_ms - predicted_ttft_ms`. Uncached t
 | `c1` established, at a per-token cost like measured tokenizer costs for this framework, tokenizer and CPU | tokenization and prefix-cache hashing | [host](components/host.md) |
 | `c0` established | the request path: HTTP, client, frontend (GAP-014) | [host](components/host.md) |
 | `c2` established and larger than host-like per-token costs | prefill is under-priced | [rung 1](ladder.md#rung-1-step-on-its-own-batches), prefill side |
-| nothing established | not host and not prefill-shaped | [prefix and queue deltas](#prefix-and-queue-deltas), then [serving](components/serving.md) |
+| nothing established, each coefficient bounded well below the host-like and prefill-like costs | not host and not prefill-shaped | [prefix and queue deltas](#prefix-and-queue-deltas), then [serving](components/serving.md) |
+| nothing established, with wide standard errors | inconclusive: neither host nor prefill is ruled out | report the fit as inconclusive and name the data that would separate them: more requests, or more spread in input and cached tokens |
 
 **Several coefficients established.** Read them in this order, and refit after each step:
 

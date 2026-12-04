@@ -176,8 +176,8 @@ measurement. When the error grows with concurrency, check queueing in this order
    ([replay telemetry](../../../../docs/getting-started/understand-results.md#replay-telemetry)),
    against the server's queue times or the waiting counts in its log
    ([prefix and queue deltas](triage-statistics.md#prefix-and-queue-deltas)). With point
-   statistics only, derive the effective concurrency from throughput and per-user speed
-   ([memory ledger](components/memory.md#memory-ledger)).
+   statistics only, derive the effective concurrency from the request throughput and the mean
+   request latency ([memory ledger](components/memory.md#memory-ledger)).
 4. **Tokenizer queue.** The server's tokenizer workers against `engine.tokenization.workers`. With
    one worker, a closed loop's first burst is tokenized one prompt at a time; with the block
    unset, replay has no tokenizer queue
