@@ -19,7 +19,6 @@ from aisim_core.sdk.errors import InvalidEngineConfigurationError
 from aisim_core.sdk.models import get_model
 from aisim_core.sdk.models.helpers import attention_op_keys, resolve_kimi_k3_moe_arch_mode
 from aisim_core.sdk.models.kimi_k31_allreduce import (
-    _NATIVE_VERSION,
     apply_kimi_fused_allreduce,
     generation_inventory_digest,
 )
@@ -84,37 +83,27 @@ def _specs(model, phase):
     return json.loads(engine._ops_json(getattr(model, f"{phase}_ops")))
 
 
-@pytest.mark.parametrize(
-    ("version", "shared_layer", "expect_moe"),
-    [("0.5.21", True, True), ("0.5.21", False, False), (_NATIVE_VERSION, False, True)],
-)
-def test_k31_gb300_compiles_shipped_allreduce_profile(
-    tmp_path, k31_config, monkeypatch, caplog, version, shared_layer, expect_moe
-):
+def test_k31_gb300_compiles_shipped_allreduce_profile(tmp_path, k31_config, monkeypatch, caplog):
     checkpoint = _write_checkpoint(tmp_path, k31_config)
     monkeypatch.setattr("aisim_core.sdk.models.helpers._resolve_model_checkpoint", lambda *_: (checkpoint, None))
-    root = PACKAGED_SYSTEMS_DIR
-    if version == _NATIVE_VERSION:
-        root = tmp_path
-        profiles = "profiles/kimi_k31/gb300/sglang"
-        (root / profiles).mkdir(parents=True)
-        (root / profiles / version).symlink_to(PACKAGED_SYSTEMS_DIR / profiles / "0.5.21")
-        (root / "gb300.yaml").symlink_to(PACKAGED_SYSTEMS_DIR / "gb300.yaml")
-    spec = engine.compile_engine(
-        "moonshotai/Kimi-K3.1-Pro",
-        "gb300",
-        "sglang",
-        version,
-        systems_path=str(root),
-        shared_layer=shared_layer,
-        tp_size=8,
-        moe_tp_size=8,
-        moe_quant_mode="w4a8_mxfp4_mxfp8",
-        attention_backend="flashmla",
-    )
-    wire = json.loads(_native.engine_spec_json_from_bincode(spec))
-    moe_ops = [op for op in wire["generation_ops"] if "KimiK31FusedMoe" in op.get("Fallback", {}).get("primary", {})]
-    assert len(moe_ops) == int(expect_moe)
+
+    def compile_wire(version, root, shared_layer=False):
+        spec = engine.compile_engine(
+            "moonshotai/Kimi-K3.1-Pro",
+            "gb300",
+            "sglang",
+            version,
+            systems_path=str(root),
+            shared_layer=shared_layer,
+            tp_size=8,
+            moe_tp_size=8,
+            moe_quant_mode="w4a8_mxfp4_mxfp8",
+            attention_backend="flashmla",
+        )
+        return json.loads(_native.engine_spec_json_from_bincode(spec))
+
+    wire = compile_wire("0.5.21", PACKAGED_SYSTEMS_DIR, shared_layer=True)
+    (moe,) = [op for op in wire["generation_ops"] if "KimiK31FusedMoe" in op.get("Fallback", {}).get("primary", {})]
     (fused,) = [
         op for op in wire["generation_ops"] if "KimiK31FusedAllReduce" in op.get("Fallback", {}).get("primary", {})
     ]
@@ -123,10 +112,30 @@ def test_k31_gb300_compiles_shipped_allreduce_profile(
     cells = fused["Fallback"]["primary"]["KimiK31FusedAllReduce"]["cells"]
     assert [(c["batch"], c["past"]) for c in cells] == [(b, s) for b in (1, 4) for s in (512, 2048, 6144)]
     profile = Path("profiles/kimi_k31/gb300/sglang/0.5.21/kimi_k31_fused_allreduce_graph.json")
-    card = json.loads((PACKAGED_SYSTEMS_DIR / profile).read_bytes())
+    shipped = (PACKAGED_SYSTEMS_DIR / profile).read_bytes()
+    card = json.loads(shipped)
     custom_root = tmp_path / "custom"
     path = custom_root / profile
     path.parent.mkdir(parents=True)
+    (custom_root / "gb300.yaml").symlink_to(PACKAGED_SYSTEMS_DIR / "gb300.yaml")
+    path.write_bytes(shipped)
+    native_slot = path.parent.parent / card["native_version"]
+    missing = compile_wire(card["native_version"], custom_root)
+    assert fused not in missing["generation_ops"] and all(op in missing["generation_ops"] for op in components)
+    assert str(native_slot / path.name) in caplog.text
+    native_slot.mkdir()
+    (native_slot / path.name).symlink_to(path)
+    native_ar = compile_wire(card["native_version"], custom_root)
+    for ar_only in (native_ar, compile_wire("0.5.21", PACKAGED_SYSTEMS_DIR)):
+        assert fused in ar_only["generation_ops"] and moe not in ar_only["generation_ops"]
+        assert all(op in ar_only["generation_ops"] for op in moe["Fallback"]["fallback"])
+    moe_card = (PACKAGED_SYSTEMS_DIR / profile).with_name("kimi_k31_fused_moe_graph.json")
+    (native_slot / moe_card.name).symlink_to(moe_card)
+    native = compile_wire(card["native_version"], custom_root)
+    assert native["engine"]["backend_version"] == card["native_version"]
+    assert native.get("afd_plan") is None
+    assert fused in native["generation_ops"] and moe in native["generation_ops"]
+    assert native["context_ops"] == missing["context_ops"] == wire["context_ops"]
     deployment = {**wire["engine"], "backend_version": "0.5.21"}
     for key in ("native_version", "native_image_digest", "config_sha256", "generation_inventory_sha256"):
         path.write_text(json.dumps({**card, key: "mismatch"}))
@@ -146,12 +155,6 @@ def test_k31_gb300_compiles_shipped_allreduce_profile(
     digest = generation_inventory_digest(components)
     path.write_text(json.dumps({**card, "generation_inventory_sha256": digest.upper()}))
     assert apply_kimi_fused_allreduce(components, deployment, str(custom_root))[-1] == fused
-    native = {**deployment, "backend_version": card["native_version"]}
-    native_slot = path.parent.parent / card["native_version"]
-    assert apply_kimi_fused_allreduce(components, native, str(custom_root)) is components
-    assert str(native_slot / path.name) in caplog.text
-    native_slot.symlink_to(path.parent, target_is_directory=True)
-    assert apply_kimi_fused_allreduce(components, native, str(custom_root))[-1] == fused
     kind, payload = next(iter(components[0].items()))
     for ops in (
         components[1:],
@@ -161,17 +164,16 @@ def test_k31_gb300_compiles_shipped_allreduce_profile(
     ):
         path.write_text(json.dumps({**card, "generation_inventory_sha256": generation_inventory_digest(ops)}))
         assert apply_kimi_fused_allreduce(ops, deployment, str(custom_root)) is ops
-    assert apply_kimi_fused_allreduce(components, wire["engine"], str(root)) is components
+    assert apply_kimi_fused_allreduce(components, wire["engine"], str(PACKAGED_SYSTEMS_DIR)) is components
     assert "generation inventory SHA-256" in caplog.text
     caplog.clear()
-    assert apply_kimi_fused_allreduce(components, wire["engine"], str(tmp_path / "empty")) is components
+    assert apply_kimi_fused_allreduce(components, wire["engine"], str(tmp_path)) is components
     assert "native calibration is missing" in caplog.text
-    for scope in [fused, *moe_ops]:
-        wrapped = _native.op_from_spec_json(json.dumps(scope))
-        assert json.loads(pickle.loads(pickle.dumps(wrapped._primary))._spec_json()) == scope["Fallback"]["primary"]
-        for op in (wrapped, pickle.loads(pickle.dumps(wrapped))):
-            assert json.loads(op._primary._spec_json()) == scope["Fallback"]["primary"]
-            assert [json.loads(child._spec_json()) for child in op._fallback] == scope["Fallback"]["fallback"]
+    wrapped = _native.op_from_spec_json(json.dumps(fused))
+    assert json.loads(pickle.loads(pickle.dumps(wrapped._primary))._spec_json()) == fused["Fallback"]["primary"]
+    for op in (wrapped, pickle.loads(pickle.dumps(wrapped))):
+        assert json.loads(op._primary._spec_json()) == fused["Fallback"]["primary"]
+        assert [json.loads(child._spec_json()) for child in op._fallback] == components
 
 
 @pytest.mark.parametrize("explicit", [None, common.KVCacheQuantMode.bfloat16])
