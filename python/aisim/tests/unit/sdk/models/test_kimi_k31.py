@@ -102,6 +102,8 @@ def test_k31_gb300_compiles_shipped_allreduce_profile(tmp_path, k31_config, monk
     assert [(c["batch"], c["past"]) for c in cells] == [(b, s) for b in (1, 4) for s in (512, 2048, 6144)]
     assert apply_kimi_fused_allreduce(components, wire["engine"], str(PACKAGED_SYSTEMS_DIR)) is components
     assert "generation inventory SHA-256" in caplog.text
+    assert apply_kimi_fused_allreduce(components, wire["engine"], str(tmp_path)) is components
+    assert "native calibration is missing" in caplog.text
     wrapped = _native.op_from_spec_json(json.dumps(fused))
     assert json.loads(pickle.loads(pickle.dumps(wrapped._primary))._spec_json()) == fused["Fallback"]["primary"]
     for op in (wrapped, pickle.loads(pickle.dumps(wrapped))):
