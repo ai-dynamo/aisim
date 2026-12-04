@@ -95,8 +95,8 @@ Engine spec schema 32 stores `KdaOp.recurrent_state_dtype` in the KDA
 operation's `recurrent_state_dtype` field. The Python native binding exposes
 the recorded value as `KDAKernel._recurrent_state_dtype`. When upgrading
 from schema 31 or rolling back to it, regenerate saved binary engine specs
-from their model configuration using the destination version. The Kimi K3.1
-fused all-reduce uses the appended v32 operator tag 51.
+from their model configuration using the destination version. Kimi K3.1
+appends fused all-reduce at tag 51 and fused MoE at tag 52.
 
 ## Hybrid FPM/OP deprecation and migration
 
