@@ -6022,6 +6022,18 @@ pub(crate) mod tests {
         restore(&wrapped).expect("identity-wrapped all-reduce owns the matching MoE finalize");
         let mut unpaired = spec.clone();
         let pair = vec![curve.clone(), moe.clone()];
+        let router = Op::Gemm(GemmOp::new("router", 8, 16, GemmQuantMode::Bfloat16));
+        let expert = Op::Gemm(GemmOp::new("expert", 32, 16, GemmQuantMode::Bfloat16));
+        let weighted = Op::Overlap(OverlapOp::new(
+            "serial",
+            vec![curve.clone(), moe.clone(), router.clone()],
+            vec![],
+        ));
+        let complete = broken(weighted, vec![router.clone(), expert]);
+        assert_eq!(
+            broken(complete, vec![router]).weight_bytes(),
+            (8.0 + 32.0) * 16.0 * 2.0
+        );
         let serial = Op::Overlap(OverlapOp::new("serial", pair.clone(), vec![]));
         let enclosing = broken(serial, vec![component.clone()]);
         let other = Op::Elementwise(ElementwiseOp::new("outer", 16384.0));

@@ -169,11 +169,22 @@ def test_k31_gb300_compiles_shipped_allreduce_profile(tmp_path, k31_config, monk
     caplog.clear()
     assert apply_kimi_fused_allreduce(components, wire["engine"], str(tmp_path)) is components
     assert "native calibration is missing" in caplog.text
-    wrapped = _native.op_from_spec_json(json.dumps(fused))
-    assert json.loads(pickle.loads(pickle.dumps(wrapped._primary))._spec_json()) == fused["Fallback"]["primary"]
-    for op in (wrapped, pickle.loads(pickle.dumps(wrapped))):
-        assert json.loads(op._primary._spec_json()) == fused["Fallback"]["primary"]
-        assert [json.loads(child._spec_json()) for child in op._fallback] == components
+    for spec in (fused, moe):
+        wrapped = _native.op_from_spec_json(json.dumps(spec))
+        assert json.loads(pickle.loads(pickle.dumps(wrapped._primary))._spec_json()) == spec["Fallback"]["primary"]
+        for op in (wrapped, pickle.loads(pickle.dumps(wrapped))):
+            assert json.loads(op._primary._spec_json()) == spec["Fallback"]["primary"]
+            assert [json.loads(child._spec_json()) for child in op._fallback] == spec["Fallback"]["fallback"]
+
+    moe_components = moe["Fallback"]["fallback"]
+    gemm = next(op for op in moe_components if "Gemm" in op)
+    serial = [fused["Fallback"]["primary"], moe["Fallback"]["primary"], gemm]
+    primary = {"Overlap": {"name": "serial", "group_a": serial, "group_b": []}}
+    fallback = [*components, *moe_components, gemm]
+    wrapped = _native.op_from_spec_json(
+        json.dumps({"Fallback": {"name": "paired", "primary": primary, "fallback": fallback}})
+    )
+    assert wrapped.get_weights() == sum(child.get_weights() for child in wrapped._fallback)
 
 
 @pytest.mark.parametrize("explicit", [None, common.KVCacheQuantMode.bfloat16])

@@ -318,7 +318,21 @@ impl Op {
     /// `_weight_bytes` WITHOUT the scale_factor multiply); every non-zero
     /// family multiplies its own scale_factor inside its `weight_bytes`.
     pub fn weight_bytes(&self) -> f64 {
-        match self {
+        self.weight_bytes_with_coverage().0
+    }
+
+    // A trace-only MoE op needs its component branch to account for resident
+    // weights. Keep the known bytes and whether they cover the entire subtree.
+    fn weight_bytes_with_coverage(&self) -> (f64, bool) {
+        fn sum(ops: &[Op]) -> (f64, bool) {
+            ops.iter()
+                .map(Op::weight_bytes_with_coverage)
+                .fold((0.0, true), |(total, complete), (bytes, covered)| {
+                    (total + bytes, complete && covered)
+                })
+        }
+
+        let bytes = match self {
             Op::Dsv41Attention(o) => o.weight_bytes(),
             Op::Dsv41Mhc(o) => o.weight_bytes(),
             Op::Dsv41Engram(o) => o.weight_bytes(),
@@ -330,9 +344,9 @@ impl Op {
             Op::Glm53Ffn(o) => o.weight_bytes(),
             Op::MeasuredComposite(o) => o.weight_bytes,
             Op::KimiK31FusedAllReduce(_) => 0.0,
-            Op::KimiK31FusedMoe(_) => 0.0,
+            Op::KimiK31FusedMoe(_) => return (0.0, false),
             Op::Glm53Primitive(o) => o.weight_bytes(),
-            Op::TokenScale(o) => o.op.weight_bytes(),
+            Op::TokenScale(o) => return o.op.weight_bytes_with_coverage(),
             Op::Gemm(o) => o.weights_bytes(),
             Op::Embedding(o) => o.weights_bytes(),
             Op::Moe(o) => o.weight_bytes(),
@@ -342,20 +356,18 @@ impl Op {
             Op::DsaContext(o) | Op::DsaGeneration(o) => o.weight_bytes(),
             Op::Dsv4Context(o) | Op::Dsv4Generation(o) => o.weight_bytes(),
             Op::FpmForward(o) => o.weight_bytes,
-            // Python FallbackOp.get_weights: primary wins when positive,
-            // else the granular fallback chain sums.
             Op::Fallback(o) => {
-                let primary = o.primary.weight_bytes();
-                if primary > 0.0 {
-                    primary
-                } else {
-                    o.fallback.iter().map(Op::weight_bytes).sum()
+                let (primary, complete) = o.primary.weight_bytes_with_coverage();
+                if (complete && primary > 0.0) || (!complete && o.fallback.is_empty()) {
+                    return (primary, complete);
                 }
+                return sum(&o.fallback);
             }
-            // Python OverlapOp.get_weights: both groups sum (unlike latency's max).
+            // Both overlap groups own resident weights, even when their work overlaps.
             Op::Overlap(o) => {
-                o.group_a.iter().map(Op::weight_bytes).sum::<f64>()
-                    + o.group_b.iter().map(Op::weight_bytes).sum::<f64>()
+                let (a, complete_a) = sum(&o.group_a);
+                let (b, complete_b) = sum(&o.group_b);
+                return (a + b, complete_a && complete_b);
             }
             Op::Elementwise(_)
             | Op::ContextAttention(_)
@@ -385,7 +397,8 @@ impl Op {
             | Op::AfdFReduceScatter(_)
             | Op::AfdCombine(_)
             | Op::MoeAllToAll(_) => 0.0,
-        }
+        };
+        (bytes, true)
     }
 
     /// Peel shape-preserving wrappers around a single primary.
