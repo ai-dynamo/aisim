@@ -113,7 +113,7 @@ Field tables on these pages use the following columns:
 | `engine.tokenization` | Unset (off) | predict only | Optional `workers` (positive integer, default `1`), `base_ms` and `per_input_token_us` (finite and non-negative, default `0`). Tokenizes each request on its worker before the engine; see [Request tokenization](#tokenization). A caller that opts in to [measured CPU overhead](#measured-cpu-overhead) fills it when unset. Aggregated and disaggregated token replay on `--stack engine` only; online replay, worker scaling, AFD, encoder pools and SGLang frontend stages (which already price the tokenizer) are rejected. |
 | `engine.extra_cpu_overhead` | Unset (off) | predict only | Optional `base_ms` and `per_input_token_us` (finite and non-negative, default `0`). Delays every request before the engine by `base_ms + per_input_token_us × input tokens` without queueing; see [Extra CPU overhead](#extra-cpu-overhead). Filled like `engine.tokenization` by [measured CPU overhead](#measured-cpu-overhead). Same replay support and rejections as `engine.tokenization`. |
 | `engine.detokenization` | Unset (off) | predict only | Optional `workers` (positive integer, default `1`), `base_ms` and `per_output_us` (finite and non-negative, default `0`). Detokenizes each pass's outputs on the worker that emits tokens before the client receives them; see [Response detokenization](#detokenization). Aggregated and disaggregated token replay on `--stack engine` only; online replay, worker scaling, AFD, encoder pools and `traffic.load.agentic_profile` are rejected. |
-| `engine.kv_connector` | Unset (off) | predict only | `endpoint` (required Unix socket path; may contain `{worker}` and `{dp_rank}`; expanded paths must be unique) and `timeout_ms` (positive integer, default `30000`, for each complete reply). Replies are limited to 64 KiB, including the newline. Lets an external KV cache manager supply prompt tokens to the simulated engine; see [External KV manager](#kv-connector). One aggregated vLLM worker role with prefix caching, in online execution on a runner that declares the capability; `--stack engine`, `host_offload`, `g3_offload`, `kvcr`, `state_cache`, `scheduler.launch`, pipeline or context parallelism and speculative decoding are rejected. |
+| `engine.kv_connector` | Unset (off) | predict only | Exactly one of `launch` (AISim starts the connector workers; `out_dir` required) and `endpoint` (Unix socket path of workers you start; may contain `{worker}` and `{dp_rank}`; expanded paths must be unique), and `timeout_ms` (positive integer, default `30000`, for each complete reply). Replies are limited to 64 KiB, including the newline. Lets an external KV cache manager supply prompt tokens to the simulated engine; see [External KV manager](#kv-connector). One aggregated vLLM worker role with prefix caching, in online execution on a runner that declares the capability; `--stack engine`, `host_offload`, `g3_offload`, `kvcr`, `state_cache`, `scheduler.launch`, pipeline or context parallelism and speculative decoding are rejected. |
 
 <a id="tokenization"></a>
 
@@ -347,7 +347,10 @@ manager and performs its real lookups, loads and saves.
 ```yaml
 engine:
   kv_connector:
-    endpoint: /run/aisim/kv-{worker}-{dp_rank}.sock
+    launch:
+      out_dir: kv-workers
+      hash_seed: 0
+      args: [--lmcache-config, lmcache.yaml]
     timeout_ms: 30000
 ```
 
@@ -369,19 +372,32 @@ Because loads and saves take real time, the block requires online execution
 on a runner that declares support for it; `--stack engine` and offline
 execution reject it.
 
-Every attention-DP rank of every replica connects to its own socket when the
-engine starts. `{worker}` is replaced with the replica's worker ID and
-`{dp_rank}` with the rank; the endpoint needs `{worker}` with more than one
-replica and `{dp_rank}` with `attention_data` above 1. The expanded paths must
-be distinct: concatenating `{worker}{dp_rank}` can map different ranks to the
-same socket, so use a separator such as `{worker}-{dp_rank}`. AISim does not start
-the workers: the connector worker is a separate program that speaks the
-engine's connector protocol, and one must be listening on each socket before
-the run starts.
+Every attention-DP rank of every replica has its own connector worker. With
+`launch`, `predict` starts them before the run and stops them after it:
 
-Start one worker for each replica and attention-DP rank. The first command
-runs vLLM's LMCache connector and LMCache, which must be installed; the second
-is an in-memory stand-in:
+| `launch` field | Default | Meaning |
+| --- | --- | --- |
+| `out_dir` | Required | Directory for the workers' output; worker `{worker}-{dp_rank}` writes its files and `worker.log` under `<out_dir>/{worker}-{dp_rank}`. |
+| `args` | `[]` | Further [worker options](#kv-connector-worker), such as `--lmcache-config` or `--engine fake`. AISim passes `--socket`, `--out-dir`, `--block-size`, `--model` (`engine.model`) and `--tp` (`parallelism.tensor`); a value given here replaces the last two. |
+| `hash_seed` | Unset | `PYTHONHASHSEED` of every worker; the `lmcache` engine needs the deployment's value here or in the environment. |
+| `python` | The interpreter running AISim | Interpreter of an environment that has vLLM, LMCache and AISim installed. |
+| `startup_timeout_s` | `300` | Seconds until every worker must accept connections; importing vLLM and LMCache can take a minute. |
+
+A worker that does not start, or does not start in time, fails the prediction
+with the end of its `worker.log`.
+
+With `endpoint`, you start the workers, and one must be listening on each
+socket before the run starts. `{worker}` is replaced with the replica's worker
+ID and `{dp_rank}` with the rank; the endpoint needs `{worker}` with more than
+one replica and `{dp_rank}` with `attention_data` above 1. The expanded paths
+must be distinct: concatenating `{worker}{dp_rank}` can map different ranks to
+the same socket, so use a separator such as `{worker}-{dp_rank}`.
+
+<a id="kv-connector-worker"></a>
+
+The worker is a separate program that speaks the engine's connector protocol.
+The first command runs vLLM's LMCache connector and LMCache, which must be
+installed; the second is an in-memory stand-in:
 
 ```bash
 PYTHONHASHSEED=0 python -m aisim.kv_connector --socket /run/aisim/kv-0-0.sock \
@@ -402,11 +418,11 @@ python -m aisim.kv_connector --engine fake --socket /run/aisim/kv-0-0.sock \
   `enable_pd`, `nixl_async_put`, a NIXL pool (`nixl_pool_size` above 0) and
   storage other than the CPU pool and NIXL (`local_disk`, `remote_url`,
   storage plugins) are rejected. The `lmcache` engine runs on Linux.
-- The socket file appears when the worker accepts connections; wait for it
-  before starting the run. Delete a socket file that an interrupted worker
-  left before starting the next one, so that the wait cannot see the old
-  file. Do not test readiness by connecting: the worker serves the one client
-  that connects.
+- With `endpoint`: the socket file appears when the worker accepts
+  connections; wait for it before starting the run. Delete a socket file that
+  an interrupted worker left before starting the next one, so that the wait
+  cannot see the old file. Do not test readiness by connecting: the worker
+  serves the one client that connects.
 - Give each worker its own `--out-dir`; a worker overwrites the files of an
   earlier run there. It receives `stats.json` (versions, pool layout, totals, memory, the
   error if any), `requests.jsonl` (hit, loaded and saved tokens per request),

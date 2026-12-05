@@ -6,8 +6,12 @@
 import json
 import math
 import pickle
+import socket
 from dataclasses import fields, replace
+from pathlib import Path
+from types import SimpleNamespace
 
+import psutil
 import pytest
 from pydantic import ValidationError
 
@@ -17,6 +21,7 @@ from aisim.cli_args import build_parser
 from aisim.compiler import prediction_to_replay_spec
 from aisim.config.cli import CorePredictionConfig
 from aisim.config.traffic import SyntheticSource
+from aisim.predict import PredictionExecutionError, run_prediction
 from aisim.replay.config import ReplayCliConfig, ReplayOutputConfig
 from aisim.runner import (
     EngineReplayRunner,
@@ -4066,6 +4071,7 @@ def _aggregated(**worker) -> dict:
             _aggregated(kv_cache={"bytes_per_token": 16, "host_offload": {"num_host_blocks": 16}}),
             "cannot be combined with host_offload",
         ),
+        ({"launch": {"out_dir": "kv"}}, {}, "exactly one of endpoint and launch"),
         ({"endpoint": "/run/kv-{dp_rank}.sock"}, _aggregated(parallelism={"replicas": 2}), "needs {worker}"),
         ({"endpoint": "/run/kv-{worker}.sock"}, _aggregated(parallelism={"attention_data": 2}), "needs {dp_rank}"),
         (
@@ -4086,6 +4092,57 @@ def test_kv_connector_accepts_distinct_socket_paths_for_multiple_digit_ranks() -
         {"endpoint": endpoint}, **_aggregated(parallelism={"replicas": 12, "attention_data": 11})
     )
     assert config.engine.kv_connector.endpoint == endpoint
+
+
+class _ConnectingRunner:
+    """Connects to every launched worker as the engine would, then fails the run."""
+
+    def run(self, spec, *, output_requirements=None):
+        endpoint = spec.backend_deployment.agg_engine_args["kv_connector"]["endpoint"]
+        self.sockets = [endpoint.replace("{worker}", str(worker)).replace("{dp_rank}", "0") for worker in range(2)]
+        self.workers = [child for child in psutil.Process().children() if "aisim.kv_connector" in child.cmdline()]
+        for path in self.sockets:
+            with socket.socket(socket.AF_UNIX) as client:
+                client.connect(path)
+        raise RuntimeError("the run stops here")
+
+    def close(self) -> None:
+        pass
+
+
+def _launched_prediction(runner, out_dir, *args: str) -> None:
+    config = _kv_connector_prediction(
+        {"endpoint": None, "launch": {"out_dir": str(out_dir), "args": list(args)}},
+        **_aggregated(parallelism={"replicas": 2}),
+    )
+    with pytest.raises(ValueError, match="starts its workers in predict only"):
+        prediction_to_replay_spec(config, execution_mode="online")
+    capabilities = replace(
+        EngineReplayRunnerFactory(runtime=RecordingRuntime()).capabilities(),
+        supported_execution_modes=("offline", "online"),
+        supports_kv_connector=True,
+    )
+    factory = SimpleNamespace(capabilities=lambda: capabilities, create=lambda _: runner)
+    run_prediction(config, stack="engine", runner_factory=factory, execution_mode="online")
+
+
+def test_launched_kv_connector_workers_serve_the_run_and_leave_with_it(tmp_path) -> None:
+    runner = _ConnectingRunner()
+    with pytest.raises(PredictionExecutionError, match="the run stops here"):
+        _launched_prediction(runner, tmp_path, "--engine", "fake")
+
+    assert len(runner.workers) == 2
+    assert not any(worker.is_running() for worker in runner.workers)
+    assert not Path(runner.sockets[0]).parent.exists()
+    for name in ("0-0", "1-0"):
+        assert "client disconnected" in json.loads((tmp_path / name / "stats.json").read_text())["error"]
+
+
+def test_a_launched_kv_connector_worker_that_fails_to_start_stops_the_run(tmp_path) -> None:
+    runner = _ConnectingRunner()
+    with pytest.raises(PredictionExecutionError, match="(?s)worker 0-0 exited with status 2; see .*invalid choice"):
+        _launched_prediction(runner, tmp_path, "--engine", "nope")
+    assert not hasattr(runner, "sockets")
 
 
 def test_native_replay_tokenizes_on_the_placed_worker() -> None:

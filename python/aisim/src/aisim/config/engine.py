@@ -1098,9 +1098,24 @@ class DetokenizationConfig(StrictModel):
         return bool(self.base_ms or self.per_output_us)
 
 
+class KvConnectorLaunchConfig(StrictModel):
+    out_dir: str = Field(min_length=1)
+    args: list[str] = Field(default_factory=list)
+    python: str | None = Field(default=None, min_length=1)
+    hash_seed: int | None = Field(default=None, ge=0, le=4294967295)
+    startup_timeout_s: float = Field(default=300.0, gt=0, allow_inf_nan=False)
+
+
 class KvConnectorConfig(StrictModel):
-    endpoint: str = Field(min_length=1)
+    endpoint: str | None = Field(default=None, min_length=1)
+    launch: KvConnectorLaunchConfig | None = None
     timeout_ms: PositiveInt = 30_000
+
+    @model_validator(mode="after")
+    def _one_source(self) -> KvConnectorConfig:
+        if (self.endpoint is None) == (self.launch is None):
+            raise ValueError("engine.kv_connector needs exactly one of endpoint and launch")
+        return self
 
 
 class EstimatorPolicyConfig(StrictModel):
@@ -2357,6 +2372,8 @@ def _validate_prediction_kv_connector(engine: EnginePredictionConfig) -> None:
     parallel = worker.parallelism
     if parallel.pipeline > 1 or (parallel.prefill_context or 1) > 1 or (parallel.decode_context or 1) > 1:
         raise ValueError("engine.kv_connector does not support pipeline or context parallelism")
+    if connector.endpoint is None:
+        return  # launched workers get their own sockets
     # Every attention-DP rank of every replica talks to its own connector worker.
     for size, placeholder in (
         (worker.parallelism.replicas, "{worker}"),
