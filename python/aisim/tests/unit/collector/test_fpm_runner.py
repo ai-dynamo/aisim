@@ -6260,3 +6260,46 @@ def test_worker_environment_validation_matches_shell_assignment_order(script, pr
     else:
         with pytest.raises(ValueError, match="extra_env cannot override PRIVATE"):
             fpm_runner._reject_shadowed_worker_environment(script, {"PRIVATE"})
+
+
+@pytest.mark.parametrize("delivered", ["private-value", ""])
+@pytest.mark.parametrize(
+    "script",
+    [
+        'export PRIVATE="${PRIVATE:-default}"',
+        'export PRIVATE="${PRIVATE}"',
+        'export PRIVATE="$PRIVATE"',
+        'saved="${PRIVATE}"\nexport PRIVATE="${saved:-default}"',
+        'saved="${PRIVATE:-default}"\nexport PRIVATE="${saved}"',
+    ],
+)
+def test_worker_environment_validation_treats_empty_values_as_bash_does(script, delivered):
+    # Bash applies a ``:-`` default to an empty value as well as an unset one.
+    observed = subprocess.run(
+        ["bash", "-c", script + '\nprintf %s "$PRIVATE"'],
+        env={"PRIVATE": delivered},
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    empty = {"PRIVATE"} if delivered == "" else set()
+    if observed.stdout == delivered:
+        fpm_runner._reject_shadowed_worker_environment(script, {"PRIVATE"}, empty)
+    else:
+        with pytest.raises(ValueError, match="extra_env cannot override PRIVATE"):
+            fpm_runner._reject_shadowed_worker_environment(script, {"PRIVATE"}, empty)
+
+
+@pytest.mark.parametrize("value", ["", "private-id"])
+def test_render_cell_rejects_an_empty_private_value_that_run_script_defaults(tmp_path, value):
+    # run.sh exports DYN_FPM_WORKER_ID="${DYN_FPM_WORKER_ID:-...}", which replaces an empty value.
+    overrides = {
+        "K8sConfig": {"k8s_image": "synthetic:image", "extra_env": [{"name": "DYN_FPM_WORKER_ID", "value": value}]}
+    }
+    worker_environment = {}
+    if value:
+        _render_cell(_plan(_cell()), _cell(), tmp_path, overrides, worker_environment=worker_environment)
+        assert worker_environment["DYN_FPM_WORKER_ID"] == value
+    else:
+        with pytest.raises(ValueError, match="extra_env cannot override DYN_FPM_WORKER_ID"):
+            _render_cell(_plan(_cell()), _cell(), tmp_path, overrides, worker_environment=worker_environment)

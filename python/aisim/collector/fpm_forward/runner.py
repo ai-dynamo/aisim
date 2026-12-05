@@ -2008,11 +2008,13 @@ def _worker_command(command: list[str], environment: dict[str, str] | None):
 
 _RUN_SCRIPT_ASSIGNMENT_RE = re.compile(r"^(?:export )?([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.MULTILINE)
 _RUN_SCRIPT_INHERITED_RE = re.compile(
-    r'"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)(?::-(?:[^{}"]|\$\{[^{}"]*\})*)?\}|([A-Za-z_][A-Za-z0-9_]*))"'
+    r'"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)(:-(?:[^{}"]|\$\{[^{}"]*\})*)?\}|([A-Za-z_][A-Za-z0-9_]*))"'
 )
 
 
-def _reject_shadowed_worker_environment(run_script: str, names: set[str]) -> None:
+def _reject_shadowed_worker_environment(
+    run_script: str, names: set[str], empty: set[str] | frozenset[str] = frozenset()
+) -> None:
     """Fail closed when run.sh would overwrite a worker-delivered environment value.
 
     Private ``extra_env`` entries reach the engine through the worker process
@@ -2022,12 +2024,19 @@ def _reject_shadowed_worker_environment(run_script: str, names: set[str]) -> Non
     preserve an inherited value. Literals, including quoted dollar signs, and
     other expressions count as overwrites. A later reference to an already
     overwritten variable cannot restore the caller's value.
+
+    ``empty`` names the private entries whose delivered value is the empty
+    string. Bash applies a ``${NAME:-default}`` default to an empty value as
+    well as an unset one, so such a default overwrites those entries.
     """
     origins: dict[str, str | None] = {name: name for name in names}
     for name, value in _RUN_SCRIPT_ASSIGNMENT_RE.findall(run_script):
         inherited = _RUN_SCRIPT_INHERITED_RE.fullmatch(value)
-        source = (inherited[1] or inherited[2]) if inherited else None
-        origins[name] = origins.get(source)
+        source = (inherited[1] or inherited[3]) if inherited else None
+        origin = origins.get(source)
+        if origin in empty and inherited[2] is not None:
+            origin = None
+        origins[name] = origin
     shadowed = sorted(name for name in names if origins[name] != name)
     if shadowed:
         raise ValueError(
@@ -2099,6 +2108,8 @@ def _render_cell(
         # vLLM render of the same cell and translates it.
         from . import sglang_fpm_builder
 
+        # Collect the delivered private values to check them against the translated launcher.
+        delivered: dict[str, str] = {}
         artifacts = sglang_fpm_builder.render_cell(
             plan,
             cell,
@@ -2108,15 +2119,18 @@ def _render_cell(
             render_vllm_cell=partial(
                 _render_cell,
                 resolve_environment=resolve_environment,
-                worker_environment=worker_environment,
+                worker_environment=delivered,
                 check_worker_environment=False,
             ),
         )
+        if worker_environment is not None:
+            worker_environment.update(delivered)
         # Check the translated launcher: it may restore a worker-delivered value after its exports.
         archive = archive_generator_overrides(generator_overrides)
         _reject_shadowed_worker_environment(
             (cell_dir / FPM_RUN_SCRIPT_FILENAME).read_text(),
             {item["name"] for item in archive["K8sConfig"]["extra_env"] if "value_from_env" in item},
+            {name for name, value in delivered.items() if value == ""},
         )
         return artifacts
     from aisim.generator.api import generate_from_request
@@ -2146,6 +2160,11 @@ def _render_cell(
     # staged file. Keep the effective values (including adapter PYTHONPATH)
     # solely for the already-verified worker process.
     entries = overrides["K8sConfig"]["extra_env"]
+    empty = (
+        {item["name"] for item in entries if item["name"] in references and item.get("value") == ""}
+        if resolve_environment
+        else set()
+    )
     if worker_environment is not None and resolve_environment:
         worker_environment.update({item["name"]: item["value"] for item in entries if item["name"] in references})
     overrides["K8sConfig"]["extra_env"] = [item for item in entries if item["name"] not in references]
@@ -2187,7 +2206,7 @@ def _render_cell(
         raise ValueError(f"invalid GeneratorRequest for {cell.cell_id}: {errors}")
     artifacts = generate_from_request(request, output_dir=str(cell_dir))
     if check_worker_environment:
-        _reject_shadowed_worker_environment((cell_dir / FPM_RUN_SCRIPT_FILENAME).read_text(), set(references))
+        _reject_shadowed_worker_environment((cell_dir / FPM_RUN_SCRIPT_FILENAME).read_text(), set(references), empty)
     # Both renderings retain the same digest-bound launch evidence.
     archived = archive_generator_overrides(params)
     if references:
