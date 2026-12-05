@@ -237,6 +237,27 @@ def resolve_checkpoint_quantization(
     elif algorithm == "mxfp8":
         if cfg.get("weight_block_size") != [1, 32]:
             raise QuantizationMappingError("MXFP8 scale layout is unresolved", details=detail)
+        if backend == "vllm" and hardware in {"h100", "h200"}:
+            # Hopper has no MX-scaled FP8 MMA. vLLM's MXFP8 linear and MoE
+            # oracles skip their SM100 entries and run weight-only kernels
+            # (MXFP8 weights, BF16 activations): Marlin in vLLM 0.1.dev17492+g454b47db8
+            # (vllm/vllm-openai:minimax-m3) and Humming in 0.32.0, which moves
+            # Humming ahead of Marlin on SM90 (quantization/utils/humming/priority.py).
+            # fp8_block rows time FP8 tensor-core kernels instead.
+            raise QuantizationMappingError(
+                "vLLM runs MXFP8 on Hopper as weight-only Marlin/Humming kernels, "
+                "which no predictor profile represents",
+                kind="unsupported_predictor_representation",
+                details=detail,
+            )
+        if hardware in {"h100", "h200"}:
+            # The SDK refuses fp8_block timing for plain MXFP8 outside the SM100
+            # family on every backend (_reject_unmodeled_mxfp8); exclude the row here too.
+            raise QuantizationMappingError(
+                f"{backend} has no verified MXFP8 kernel mapping on Hopper",
+                kind="unsupported_predictor_representation",
+                details=detail,
+            )
         gemm_algo = moe_algo = "mxfp8"
     elif algorithm in {"nvfp4", "w4a16_nvfp4"} and not groups:
         gemm_algo = moe_algo = algorithm

@@ -1,0 +1,13 @@
+# 1x H100 80GB HBM3, MiniMax-M3-MXFP8 config truncated to 4 layers, dummy weights (m3_probe.py)
+# vllm/vllm-openai:minimax-m3@sha256:630c39b136d07d0140da154e5186c1cd339bbd0082d91a2811081468e39beead (tag pushed 2026-06-12T11:30Z; InferenceX run 27513434236 started 2026-06-14)
+(EngineCore pid=1422) INFO 12-01 23:36:13 [core.py:113] Initializing a V1 LLM engine (v0.1.dev17492+g454b47db8) ...
+(EngineCore pid=1422) INFO 12-01 23:36:16 [__init__.py:747] Using MarlinMxfp8LinearKernel for MXFP8 GEMM
+(EngineCore pid=1422) INFO 12-01 23:36:16 [mxfp8.py:132] Using 'MARLIN' MxFp8 MoE backend.
+# vllm==0.32.0 wheel
+(EngineCore pid=2175) INFO 12-01 23:33:03 [core.py:133] Initializing a V1 LLM engine (v0.32.0) ...
+(EngineCore pid=2175) INFO 12-01 23:33:06 [__init__.py:982] Using HummingMxfp8LinearKernel for MXFP8 GEMM
+(EngineCore pid=2175) INFO 12-01 23:33:07 [mxfp8.py:139] Using 'HUMMING' MxFp8 MoE backend.
+# 1x B200, driver 615.71.09, vllm==0.32.0 wheel (torch 2.13.0, FlashInfer 0.7.0.post1), same probe
+(EngineCore pid=1308) INFO 12-02 01:42:00 [core.py:133] Initializing a V1 LLM engine (v0.32.0) ...
+(EngineCore pid=1308) INFO 12-02 01:42:03 [__init__.py:982] Using FlashInferCutedslMxfp8LinearKernel for MXFP8 GEMM
+(EngineCore pid=1308) INFO 12-02 01:42:12 [mxfp8.py:139] Using 'FLASHINFER_TRTLLM' MxFp8 MoE backend.

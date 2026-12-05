@@ -2024,6 +2024,52 @@ class TestParseCompressedTensorsQuant:
         assert overrides["gemm_quant_mode"] == common.GEMMQuantMode.fp8_block
         assert overrides["moe_quant_mode"] == common.MoEQuantMode.fp8_block
 
+    def test_plain_mxfp8_checkpoint_maps_to_fp8_block_lanes(self):
+        """A plain MXFP8 checkpoint uses the mixed-precision MXFP8 approximation for every layer.
+
+        Mirrors MiniMaxAI/MiniMax-M3-MXFP8 (issue #979), whose `quant_method: mxfp8`
+        raised "Unsupported quant algorithm: mxfp8". MXFP8 is a weight format, so
+        KV and FMHA keep their declared or default precision.
+        """
+        from aisim.sdk import common
+        from aisim.sdk.models import _infer_quant_modes_from_raw_config
+        from aisim.sdk.utils import _attach_inferred_quant_fields
+
+        raw_config = _attach_inferred_quant_fields(
+            {
+                "quantization_config": {
+                    "quant_method": "mxfp8",
+                    "activation_scheme": "dynamic",
+                    "weight_block_size": [1, 32],
+                    "ignored_layers": ["lm_head", "model.embed_tokens"],
+                },
+            }
+        )
+
+        overrides = _infer_quant_modes_from_raw_config(raw_config)
+
+        assert raw_config["quant_algo"] == "mxfp8"
+        assert overrides == {
+            "gemm_quant_mode": common.GEMMQuantMode.fp8_block,
+            "moe_quant_mode": common.MoEQuantMode.fp8_block,
+        }
+
+    @pytest.mark.parametrize(
+        ("kv_cache_quant_algo", "kvcache", "fmha"),
+        [("FP8", "fp8", "fp8"), ("none", "bfloat16", "bfloat16")],
+    )
+    def test_plain_mxfp8_keeps_the_declared_kv_precision(self, kv_cache_quant_algo, kvcache, fmha):
+        from aisim.sdk import common
+        from aisim.sdk.models import _infer_quant_modes_from_raw_config
+
+        overrides = _infer_quant_modes_from_raw_config(
+            {"quant_algo": "mxfp8", "kv_cache_quant_algo": kv_cache_quant_algo.lower()}
+        )
+
+        assert overrides["gemm_quant_mode"] == common.GEMMQuantMode.fp8_block
+        assert overrides["kvcache_quant_mode"] == common.KVCacheQuantMode[kvcache]
+        assert overrides["fmha_quant_mode"] == common.FMHAQuantMode[fmha]
+
     def test_expert_dtype_fp4_is_deepseek_v4_specific(self):
         from aisim.sdk import common
         from aisim.sdk.models import _infer_quant_modes_from_raw_config

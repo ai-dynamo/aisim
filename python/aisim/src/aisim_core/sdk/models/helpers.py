@@ -954,6 +954,15 @@ def _infer_quant_modes_from_raw_config(raw_config: dict, architecture: str | Non
     elif quant_algo == "fp8_block":
         overrides["gemm_quant_mode"] = common.GEMMQuantMode.fp8_block
         overrides["moe_quant_mode"] = common.MoEQuantMode.fp8_block
+    elif quant_algo == "mxfp8":
+        # A plain `quant_method: mxfp8` checkpoint (E4M3 weights, one E8M0
+        # scale per 32 elements) takes the same fp8_block approximation as
+        # the MXFP8 layers of a mixed-precision checkpoint (owner decision
+        # 2026-08-09, _infer_mixed_precision_quant_modes). Like that path, it
+        # leaves KV cache and FMHA at their declared or default precision: the
+        # FP8 KV/FMHA rule below keys on fp8, fp8_block and nvfp4 weights only.
+        overrides["gemm_quant_mode"] = common.GEMMQuantMode.fp8_block
+        overrides["moe_quant_mode"] = common.MoEQuantMode.fp8_block
     elif quant_algo == "nvfp4":
         overrides["gemm_quant_mode"] = common.GEMMQuantMode.nvfp4
         overrides["moe_quant_mode"] = common.MoEQuantMode.nvfp4
