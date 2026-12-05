@@ -49,7 +49,11 @@ def _dsa_full_layer_fraction(raw_config: dict, num_layers: int) -> float:
     freq = int(raw_config.get("index_topk_freq", 1) or 1)
     pattern = raw_config.get("index_topk_pattern")
     offset = raw_config.get("index_skip_topk_offset")
+    indexer_types = raw_config.get("indexer_types")
     if freq <= 1 and not pattern:
+        if isinstance(indexer_types, list) and len(indexer_types) == int(num_layers) and "shared" in indexer_types:
+            n_full = sum(1 for kind in indexer_types if kind != "shared")
+            return n_full / int(num_layers) if num_layers else 1.0
         return 1.0
 
     def _skips(lid: int) -> bool:
@@ -865,10 +869,13 @@ class DeepSeekV32Model(BaseModel):
         kv_lora_rank = extra.get("kv_lora_rank", 512)
         qk_rope_head_dim = extra.get("qk_rope_head_dim", 64)
         index_head_dim = extra.get("index_head_dim", 128)
-        return (
-            self._num_layers
-            * seq_len
-            * common.dsa_kv_cache_entry_bytes(
-                kv_lora_rank, qk_rope_head_dim, index_head_dim, self.config.kvcache_quant_mode.value.memory
-            )
+        full_frac = float(extra.get("dsa_full_layer_fraction", 1.0))
+        num_full_indexer_layers = round(self._num_layers * full_frac)
+        return seq_len * common.dsa_kv_cache_bytes_per_token(
+            self._num_layers,
+            num_full_indexer_layers,
+            kv_lora_rank,
+            qk_rope_head_dim,
+            index_head_dim,
+            self.config.kvcache_quant_mode.value.memory,
         )

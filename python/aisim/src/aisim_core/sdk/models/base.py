@@ -369,12 +369,17 @@ class BaseModel:
             inner._dcp_size = dcp
             # DSA: the indexer's per-rank top-k candidates are merged across the
             # DCP group before the sparse attention (priced in _dcp_attn_comm_ops).
+            # Skip-indexer (reuse) layers reuse the global merged top-k buffer
+            # without running `_merge_dcp_topk_global`, so only `full_frac` of
+            # layers pay the top-k pack/all-gather/merge.
             topk = 0
+            dsa_full_frac = 1.0
             if isinstance(inner, _core.GenerationDSAModule):
                 from aisim_core.sdk.operations.dsa import DSA_MODEL_DIMS
 
                 topk = int(DSA_MODEL_DIMS.get(str(inner._architecture), {}).get("index_topk", 0) or 0)
-            return inner, (dims, float(inner._scale_factor), topk)
+                dsa_full_frac = float(inner._full_frac)
+            return inner, (dims, float(inner._scale_factor), topk, dsa_full_frac)
 
         return self._through_fallback(op, leaf)
 
@@ -393,7 +398,15 @@ class BaseModel:
         return self._through_fallback(op, leaf)
 
     def _dcp_attn_comm_ops(
-        self, name: str, scale: float, *, n_local: int, q_dim: int, v_dim: int, dsa_topk: int = 0
+        self,
+        name: str,
+        scale: float,
+        *,
+        n_local: int,
+        q_dim: int,
+        v_dim: int,
+        dsa_topk: int = 0,
+        dsa_full_frac: float = 1.0,
     ) -> list:
         """The per-layer DCP collectives that accompany one decode attention op."""
         import aisim_core.sdk.operations as ops
@@ -403,13 +416,13 @@ class BaseModel:
         comm_quant_mode = self.config.comm_quant_mode
         gathered_heads = n_local * dcp
 
-        def nccl(suffix: str, kind: str, elements_per_token: int, dtype=comm_quant_mode):
+        def nccl(suffix: str, kind: str, elements_per_token: int, dtype=comm_quant_mode, op_scale: float = scale):
             # The NCCL table is keyed by the collective's whole buffer (nccl-tests
             # `size`: the all-gather receive buffer, the reduce-scatter input, the
             # all-to-all per-rank buffer), matching `context_cp_all_gather`.
             return ops.NCCL(
                 f"{name}_dcp_{suffix}",
-                scale,
+                op_scale,
                 kind,
                 num_elements_per_token=elements_per_token,
                 num_gpus=dcp,
@@ -425,14 +438,16 @@ class BaseModel:
             fmha = self.config.fmha_quant_mode
             q_dtype = common.CommQuantMode.fp8 if fmha is not None and fmha.value.memory == 1 else comm_quant_mode
             collectives.append(nccl("q_all_gather", "all_gather", gathered_heads * q_dim, q_dtype))
-        if dsa_topk > 0:
+        if dsa_topk > 0 and dsa_full_frac > 0.0:
             # DSA indexer under DCP (vLLM `_merge_dcp_topk_global`): each rank
             # packs its (score, id) fp32 candidates, one all-gather over the
             # group, then a stable top-k over the dcp * topk merged entries.
+            # Skip-indexer layers reuse the already-merged global top-k buffer.
+            topk_scale = scale * dsa_full_frac
             packed = dsa_topk * 4  # (fp32 score, int32 id) per candidate, in half-elements
-            collectives.append(ops.ElementWise(f"{name}_dcp_topk_pack", scale, dsa_topk * 4, packed))
-            collectives.append(nccl("topk_all_gather", "all_gather", packed * dcp))
-            collectives.append(ops.ElementWise(f"{name}_dcp_topk_merge", scale, packed * dcp, dsa_topk * 2))
+            collectives.append(ops.ElementWise(f"{name}_dcp_topk_pack", topk_scale, dsa_topk * 4, packed))
+            collectives.append(nccl("topk_all_gather", "all_gather", packed * dcp, op_scale=topk_scale))
+            collectives.append(ops.ElementWise(f"{name}_dcp_topk_merge", topk_scale, packed * dcp, dsa_topk * 2))
         # Partial-output merge (vllm/v1/attention/ops/dcp.py). Both styles pay
         # the collectives AND the elementwise passes around them; the latter
         # are launch/latency-bound at decode batch sizes but add up over the
@@ -519,9 +534,17 @@ class BaseModel:
             rewritten.append(op)
             if found is None:
                 continue
-            (n_local, q_dim, v_dim), scale, dsa_topk = found
+            (n_local, q_dim, v_dim), scale, dsa_topk, dsa_full_frac = found
             rewritten.extend(
-                self._dcp_attn_comm_ops(op._name, scale, n_local=n_local, q_dim=q_dim, v_dim=v_dim, dsa_topk=dsa_topk)
+                self._dcp_attn_comm_ops(
+                    op._name,
+                    scale,
+                    n_local=n_local,
+                    q_dim=q_dim,
+                    v_dim=v_dim,
+                    dsa_topk=dsa_topk,
+                    dsa_full_frac=dsa_full_frac,
+                )
             )
             touched += 1
         if touched == 0:
