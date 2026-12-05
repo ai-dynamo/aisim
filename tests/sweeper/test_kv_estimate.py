@@ -137,6 +137,88 @@ def test_feasible_shape_tokens_skips_and_logs_illegal_tp(monkeypatch, caplog):
     ) in caplog.text
 
 
+def _reject_data_parallel_and_tp16(model_path, system, backend, *, tp_size, attention_dp_size, **kwargs):
+    # Mirrors the memory estimator wrapping a model builder that has no contract for a shape.
+    if attention_dp_size != 1:
+        try:
+            raise NotImplementedError("model m requires attention_dp_size=1 ")
+        except NotImplementedError as cause:
+            raise ValueError(
+                "unsupported model/backend/GPU for KV-cache estimation: "
+                f"model={model_path}, backend={backend}, gpu_sku={system}: {cause}"
+            ) from cause
+    return _reject_tp16(model_path, system, backend, tp_size=tp_size, **kwargs)
+
+
+def test_feasible_shape_tokens_skips_and_logs_shapes_the_model_builder_refuses(monkeypatch, caplog):
+    monkeypatch.setattr(kv_estimate_mod, "estimate_kv_cache", _reject_data_parallel_and_tp16)
+    caplog.set_level("WARNING", logger="aisim.sweeper.kv_estimate")
+    dp2 = ParallelShape(tp=2, dp=2, moe_tp=1, moe_ep=4)
+    tp4 = ParallelShape(tp=4, dp=1, moe_tp=1, moe_ep=4)
+
+    # The refused shape comes first: one refusal must not end the enumeration.
+    feasible = feasible_shape_tokens([dp2, tp4], max_seq_len=25000, **_COMMON)
+
+    assert feasible == {tp4: 40000}
+    assert (
+        "Skipped 1 parallel shape(s) that m cannot be split into (backend=trtllm): "
+        "tp=2 dp=2 moe_tp=1 moe_ep=4: model m requires attention_dp_size=1"
+    ) in caplog.text
+
+
+def test_feasible_shape_tokens_counts_a_shape_without_kv_budget_as_estimated(monkeypatch):
+    def fake(model_path, system, backend, *, tp_size, attention_dp_size, **kwargs):
+        if attention_dp_size == 1:
+            raise ValueError("no KV budget: ...")
+        return _reject_data_parallel_and_tp16(
+            model_path, system, backend, tp_size=tp_size, attention_dp_size=attention_dp_size, **kwargs
+        )
+
+    monkeypatch.setattr(kv_estimate_mod, "estimate_kv_cache", fake)
+    shapes = [ParallelShape(tp=2, dp=2, moe_tp=1, moe_ep=4), ParallelShape(tp=4, dp=1, moe_tp=1, moe_ep=4)]
+
+    # The model was built for the second shape, so the first refusal is about the shape.
+    assert feasible_shape_tokens(shapes, max_seq_len=1024, **_COMMON) == {}
+
+
+@pytest.mark.parametrize(
+    "shapes",
+    [
+        [ParallelShape(tp=1, dp=2, moe_tp=1, moe_ep=2), ParallelShape(tp=2, dp=2, moe_tp=1, moe_ep=4)],
+        # A tensor-parallel size the model cannot be split into does not show that it can be built.
+        [ParallelShape(tp=16, dp=1, moe_tp=1, moe_ep=16), ParallelShape(tp=2, dp=2, moe_tp=1, moe_ep=4)],
+    ],
+    ids=["every-shape-refused", "refused-and-illegal-tp"],
+)
+def test_feasible_shape_tokens_raises_the_refusal_when_no_shape_can_be_estimated(monkeypatch, caplog, shapes):
+    monkeypatch.setattr(kv_estimate_mod, "estimate_kv_cache", _reject_data_parallel_and_tp16)
+    caplog.set_level("WARNING", logger="aisim.sweeper.kv_estimate")
+
+    with pytest.raises(
+        ValueError,
+        match=r"^unsupported model/backend/GPU for KV-cache estimation: .*: model m requires attention_dp_size=1 $",
+    ) as excinfo:
+        feasible_shape_tokens(shapes, max_seq_len=1024, **_COMMON)
+
+    assert not isinstance(excinfo.value, IllegalParallelShape)
+    assert isinstance(excinfo.value.__cause__, NotImplementedError)
+    assert "Skipped" not in caplog.text
+
+
+def test_feasible_shape_tokens_propagates_other_errors_after_an_estimated_shape(monkeypatch):
+    def fake(model_path, system, backend, *, tp_size, **kwargs):
+        if tp_size == 2:
+            raise ValueError("incompatible memory fraction")
+        return {"total_kv_size_tokens": tp_size * 10000}
+
+    monkeypatch.setattr(kv_estimate_mod, "estimate_kv_cache", fake)
+    shapes = [ParallelShape(tp=4, dp=1, moe_tp=1, moe_ep=4), ParallelShape(tp=2, dp=1, moe_tp=1, moe_ep=2)]
+
+    with pytest.raises(ValueError, match="incompatible") as excinfo:
+        feasible_shape_tokens(shapes, max_seq_len=1024, **_COMMON)
+    assert not isinstance(excinfo.value, IllegalParallelShape)
+
+
 def test_feasible_shape_tokens_resolves_version_when_missing(monkeypatch):
     monkeypatch.setattr(
         "aisim.sweeper.kv_estimate.get_latest_database_version",

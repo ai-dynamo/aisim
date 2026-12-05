@@ -53,6 +53,10 @@ logger = logging.getLogger(__name__)
 # of the model, so enumeration skips the shape instead of aborting.
 _TP_DIVISIBILITY = re.compile(r"divisible by (tp_size|tensor parallel size)")
 
+# The memory estimator reports a model builder's refusal under this prefix and
+# chains the builder's own error as ``__cause__``.
+_MODEL_BUILD_FAILURE = "unsupported model/backend/GPU for KV-cache estimation"
+
 
 class NoPerfDatabase(RuntimeError):
     """No perf database for this ``(hardware_sku, backend)`` — cannot estimate KV cache."""
@@ -69,6 +73,13 @@ class IllegalParallelShape(ValueError):
 def _shape_label(shape: ParallelShape) -> str:
     label = f"tp={shape.tp} dp={shape.dp} moe_tp={shape.moe_tp} moe_ep={shape.moe_ep}"
     return label if shape.pp == 1 else f"{label} pp={shape.pp}"
+
+
+def _model_build_failure(exc: ValueError) -> str | None:
+    """The model builder's own reason when the estimator could not build the model, else ``None``."""
+    if exc.__cause__ is None or not str(exc).startswith(_MODEL_BUILD_FAILURE):
+        return None
+    return str(exc.__cause__).strip()
 
 
 def memory_fraction_kind(backend: str) -> str:
@@ -261,12 +272,21 @@ def feasible_shape_tokens(
     that OOM (no KV budget), fall short, or that the model cannot be split into
     are omitted; the last two are logged with the reason. Estimates are computed
     once per distinct shape, so repeated shapes across replica counts are free.
+
+    A model builder can also refuse a shape outright, for example a model with no
+    data-parallel attention contract. That is a property of the shape only when the
+    model can be estimated in another shape of the same enumeration: the refused
+    shapes are then skipped and logged like the ones above. When no shape can be
+    estimated, the first refusal is raised unchanged, because it may equally be a
+    property of the request (an unsupported backend, option or pinned shape).
     """
     if backend_version is None:
         backend_version = resolve_backend_version(hardware_sku, backend, systems_paths=systems_paths)
     feasible: dict[ParallelShape, int] = {}
     illegal: dict[ParallelShape, str] = {}
     short: list[ParallelShape] = []
+    build_failures: list[ValueError] = []
+    estimated = False
     for shape in dict.fromkeys(shapes):  # dedup, preserve first-seen order
         try:
             tokens = estimate_kv_tokens(
@@ -287,17 +307,31 @@ def feasible_shape_tokens(
         except IllegalParallelShape as exc:
             illegal[shape] = str(exc)
             continue
+        except ValueError as exc:
+            reason = _model_build_failure(exc)
+            if reason is None:
+                raise
+            illegal[shape] = reason
+            build_failures.append(exc)
+            continue
+        estimated = True
         if tokens is not None and tokens > max_seq_len:
             feasible[shape] = tokens
         elif tokens is not None:
             short.append(shape)
+    if build_failures and not estimated:
+        raise build_failures[0]
     if illegal:
+        # One refusal usually covers many shapes, so list the shapes once per reason.
+        shapes_by_reason: dict[str, list[str]] = {}
+        for shape, reason in illegal.items():
+            shapes_by_reason.setdefault(reason, []).append(_shape_label(shape))
         logger.warning(
             "Skipped %d parallel shape(s) that %s cannot be split into (backend=%s): %s",
             len(illegal),
             model_name,
             backend,
-            "; ".join(f"{_shape_label(shape)}: {reason}" for shape, reason in illegal.items()),
+            "; ".join(f"{', '.join(labels)}: {reason}" for reason, labels in shapes_by_reason.items()),
         )
     if short:
         logger.warning(
