@@ -379,6 +379,96 @@ the workers: the connector worker is a separate program that speaks the
 engine's connector protocol, and one must be listening on each socket before
 the run starts.
 
+Start one worker for each replica and attention-DP rank. The first command
+runs vLLM's LMCache connector and LMCache, which must be installed; the second
+is an in-memory stand-in:
+
+```bash
+PYTHONHASHSEED=0 python -m aisim.kv_connector --socket /run/aisim/kv-0-0.sock \
+  --out-dir kv-0-0 --block-size 16 --lmcache-config lmcache.yaml \
+  --model Qwen/Qwen3-8B --tp 1
+python -m aisim.kv_connector --engine fake --socket /run/aisim/kv-0-0.sock \
+  --out-dir kv-0-0 --block-size 16
+```
+
+- The second command keeps prompt prefixes in chunks of `--chunk-size` tokens
+  (default `256`).
+- The first command runs on LMCache 0.5.6 and vLLM 0.31.x and stops on other
+  versions unless `--any-version` is given.
+- LMCache names stored objects with Python's hash: the first command needs
+  `PYTHONHASHSEED` set to the deployment's value, the same for every worker.
+- `lmcache.yaml` is the deployment's LMCache configuration. `save_decode_cache`,
+  `use_layerwise`, `enable_blending`, `enable_async_loading`, `enable_p2p`,
+  `enable_pd`, `nixl_async_put`, a NIXL pool (`nixl_pool_size` above 0) and
+  storage other than the CPU pool and NIXL (`local_disk`, `remote_url`,
+  storage plugins) are rejected. The `lmcache` engine runs on Linux.
+- The socket file appears when the worker accepts connections; wait for it
+  before starting the run. Delete a socket file that an interrupted worker
+  left before starting the next one, so that the wait cannot see the old
+  file. Do not test readiness by connecting: the worker serves the one client
+  that connects.
+- Give each worker its own `--out-dir`; a worker overwrites the files of an
+  earlier run there. It receives `stats.json` (versions, pool layout, totals, memory, the
+  error if any), `requests.jsonl` (hit, loaded and saved tokens per request),
+  `steps.jsonl` (load and save time per pass) and, from the first command,
+  `ops.jsonl` (lookups and storage reads and writes). The worker exits with
+  status 0 only after a run that the engine closed without a failure.
+  Memory totals omit processes that have exited. `memory.unreadable_pids`
+  lists processes whose memory could not be read or parsed in any sample
+  (`self` means the worker); a nonempty list means the totals and peaks may
+  be incomplete. Memory reporting is `null` on systems without Linux PSS.
+
+Options of the `lmcache` engine:
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--model` | None | Model directory, or a Hugging Face ID whose `config.json` is already in the local cache; nothing is downloaded. Supplies the model name and the KV geometry as vLLM derives them. |
+| `--model-name`, `--num-layers`, `--num-kv-heads`, `--head-dim`, `--kv-dtype` | From `--model` | Override single values; all five are required without `--model`. |
+| `--tp` | `1` | Tensor-parallel size; the worker runs one LMCache engine per TP rank. |
+| `--d2h-gbps`, `--h2d-gbps` | `37.4`, `77.3` | Bandwidth of the GPU-to-host copy of a save and the host-to-GPU copy of a load, in GB/s; `0` removes the wait. The defaults come from one measured deployment (Qwen3-8B at TP 1 on B200); set them for another model, TP size or GPU. |
+| `--real-pool` | Off | Back the whole LMCache CPU pool with memory instead of the virtual pool. |
+| `--numa-node` | `auto` | `auto`, `off` or a NUMA node number: the node that the worker's CPUs and memory are bound to. `auto` binds nothing when a `--real-pool` pool does not fit the node's free memory. |
+| `--no-verify` | Off | Skip the header check of loaded objects. |
+| `--existing-store` | Off | Save into a NIXL store that holds objects no connector worker wrote, or that has no directory to inspect. |
+| `--rank-timeout` | `300` | Seconds the worker waits for one TP rank's reply before it stops with an error. |
+| `--any-version` | Off | Run on other LMCache and vLLM versions. |
+
+The worker has no GPU and moves no KV data: a GPU copy is a wait of bytes
+divided by bandwidth, and stored objects carry synthetic content with the real
+names and sizes. Each object starts with a header that identifies it, and a
+load fails the run when the header does not match; a store that a real
+deployment filled has no headers and needs `--no-verify`.
+
+Saves write these synthetic objects into the NIXL store that the LMCache
+configuration names, under the real names, where a serving deployment would
+load them as KV data. The worker therefore starts without further options
+only on a `nixl_path` directory that was empty when a connector worker first
+used it; it records that in a file named `.aisim-kv-connector` in the
+directory, so later runs and other workers share the store, and a directory
+that replaces it is checked again. A directory that already holds other
+objects, and a NIXL store without a directory, need `--existing-store`. The
+option only states that no serving deployment reads the store; the worker
+cannot check that. To compare against
+a reference run, start from an empty store directory, as the reference did.
+
+By default the CPU pool is virtual: it has LMCache's configured size, but all
+objects share one object-sized body of memory, so the worker holds about one
+object per TP rank instead of the whole pool. This needs LMCache's fixed-size
+pool (NIXL storage with `nixl_buffer_device: cpu`); other configurations need
+`--real-pool`. Storage reads and writes are
+faster on the virtual pool than on real memory; use `--real-pool` when their
+timing matters. LMCache's `local_cpu_use_hugepages` is honored.
+
+On a host with more than one NUMA node the worker binds its CPUs and memory to
+one node at start-up, because a pool on another node than the worker's CPUs
+makes loads and saves slower and less repeatable. `--numa-node auto` takes the
+allowed node with the most free memory; `off` leaves placement to the
+launcher. `auto` leaves the worker unbound when the system refuses the
+binding or a `--real-pool` pool does not fit the node;
+`stats.json` records the node or the reason.
+If CPU binding fails after memory binding, the worker restores its previous
+memory policy; failure to restore it stops the worker.
+
 Two parts of vLLM's behavior are approximated. A resumed request is reported
 to the manager as vLLM's V2 model runner reports it, like a new request.
 Generated tokens are placeholders, since AISim produces no token IDs: reuse
