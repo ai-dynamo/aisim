@@ -15,6 +15,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Iterable, Sequence
 from contextlib import ExitStack
@@ -178,6 +179,35 @@ def close_pool(pool) -> None:
         terminate_pool(pool, workers=workers)
 
 
+class _TerminationSignal:
+    """Record SIGTERM so the supervisor cancels the run and closes its owned process tree.
+
+    The execution process runs in its own session, so the default SIGTERM action
+    (exit without unwinding) would leave it running. systemd, Slurm, ``timeout``
+    and a plain ``kill`` all send SIGTERM.
+    """
+
+    def __init__(self) -> None:
+        self.received = False
+        self._previous: Any = None
+        self._installed = False
+
+    def __enter__(self) -> _TerminationSignal:
+        # Only the main thread may install handlers; SDK callers in other threads keep their own.
+        if threading.current_thread() is threading.main_thread():
+            self._previous = signal.signal(signal.SIGTERM, self._handle)
+            self._installed = True
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        if self._installed:
+            signal.signal(signal.SIGTERM, self._previous)
+
+    def _handle(self, signum: int, frame: Any) -> None:
+        # The polling loop acts on the flag; raising here could interrupt OwnedTree.close().
+        self.received = True
+
+
 class OwnedTree:
     def __init__(self, process: subprocess.Popen):
         self.process = process
@@ -247,15 +277,23 @@ def run_process(
     events_output: str | None = None,
     output_lock: int | None = None,
 ) -> dict[str, Any]:
-    with tempfile.TemporaryDirectory(prefix="aisim-monitor-") as directory:
-        return _run_process(
+    with tempfile.TemporaryDirectory(prefix="aisim-monitor-") as directory, _TerminationSignal() as termination:
+        report = _run_process(
             command,
             policy=policy,
             timeout=timeout,
             events_output=events_output,
             directory=Path(directory),
             output_lock=output_lock,
+            termination=termination,
         )
+    # The handler stays installed until the context exits, so a SIGTERM that lands after the
+    # poll loop (tree.close(), the event copy, building the report) is only recorded. Act on it
+    # here, once the previous handler is back and nothing else can record one. The worker exit
+    # was already classified, so a timeout, resource refusal or failure is kept.
+    if termination.received and report["status"] == "completed":
+        report["status"], report["reason"] = "cancelled", "execution cancelled"
+    return report
 
 
 def _run_process(
@@ -266,12 +304,14 @@ def _run_process(
     events_output: str | None,
     directory: Path,
     output_lock: int | None = None,
+    termination: _TerminationSignal | None = None,
 ) -> dict[str, Any]:
     """Run an owned process tree under one fixed budget and live host headroom.
 
     RSS polling is best effort on macOS. Preallocation guards remain mandatory.
     stdout/stderr are inherited rather than accumulated in parent memory.
     """
+    termination = termination or _TerminationSignal()
     host = budget = None
     try:
         host = discover_host()
@@ -310,6 +350,9 @@ def _run_process(
     init_started = started
     try:
         while True:
+            if termination.received:
+                reason, status = "execution cancelled", "cancelled"
+                break
             current = discover_host()
             rss = current.process_memory_bytes + tree.sample()
             peak = max(peak, rss)
