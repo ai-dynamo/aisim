@@ -1088,6 +1088,75 @@ def test_a_campaign_with_a_stated_serving_cpu_qualifies(tmp_path, monkeypatch):
         run_agentx_accuracy.qualify(Namespace(**{**vars(args), "shard_count": 2, "output": tmp_path / "mixed"}))
 
 
+def test_a_published_campaign_identifies_a_wheel_without_the_legacy_api(tmp_path, monkeypatch):
+    from argparse import Namespace
+
+    from scripts.e2e_accuracy import run_agentx_accuracy, run_e2e_accuracy
+
+    # AgentX is replay only: the evaluated wheel needs the runtime, not the legacy CLI.
+    members = {"aisim/_runtime.py": b"runtime", "aisim/runner.py": b"runner", "aisim_core/__init__.py": b"core"}
+    installed = tmp_path / "site-packages"
+    wheel = tmp_path / "aisim-test.whl"
+    with zipfile.ZipFile(wheel, "w") as archive:
+        for name, content in members.items():
+            archive.writestr(name, content)
+            (installed / name).parent.mkdir(parents=True, exist_ok=True)
+            (installed / name).write_bytes(content)
+    distribution = SimpleNamespace(
+        locate_file=lambda name: installed / name, version="test", files=list(members), metadata={"Name": "aisim"}
+    )
+    monkeypatch.setattr(run_e2e_accuracy, "installed_distribution", lambda: distribution)
+    original_import = run_e2e_accuracy.importlib.import_module
+    imported = []
+
+    def import_from_wheel(name, *args, **kwargs):
+        if name.split(".")[0] != "aisim":
+            return original_import(name, *args, **kwargs)
+        imported.append(name)
+        return SimpleNamespace(__file__=str(installed / (name.replace(".", "/") + ".py")))
+
+    monkeypatch.setattr(run_e2e_accuracy.importlib, "import_module", import_from_wheel)
+    assert run_e2e_accuracy.wheel_identity(wheel)["baseline_api"] is None
+
+    run = current(result())
+    run["simulation_features"] = simulation_record()
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    silicon_inputs(inputs, run)
+    monkeypatch.setattr(run_agentx_accuracy, "run_one", lambda *args: run)
+    monkeypatch.setattr(run_agentx_accuracy, "learned_supported", lambda: False)
+    wheel_sha256 = hashlib.sha256(wheel.read_bytes()).hexdigest()
+    args = {
+        "inputs": inputs,
+        "output": tmp_path / "shards",
+        "shard_count": 1,
+        "shard_index": 0,
+        "point_timeout": 1,
+        "branch": "main",
+        "commit": "a" * 40,
+        "revision": "b" * 40,
+        "wheel": wheel,
+        "wheel_sha256": wheel_sha256,
+        "run_id": "123",
+        "run_attempt": 1,
+        "preview": False,
+        "learned_workdir": None,
+        "serving_host_cpu": None,
+    }
+    imported.clear()
+    run_agentx_accuracy.campaign(Namespace(**args))
+    assert imported == ["aisim._runtime", "aisim.runner"]
+    shard = json.loads((args["output"] / "shard-0.json").read_text())
+    assert shard["snapshot"]["wheel_sha256"] == wheel_sha256
+    assert [item["id"] for item in shard["runs"]] == [run["id"]]
+    # The identity check itself is unchanged: another wheel or a tampered runtime is refused.
+    with pytest.raises(ValueError, match="differs from the evaluated wheel"):
+        run_agentx_accuracy.campaign(Namespace(**{**args, "wheel_sha256": "c" * 64}))
+    (installed / "aisim/runner.py").write_bytes(b"tampered")
+    with pytest.raises(ValueError, match="differs from qualified wheel"):
+        run_agentx_accuracy.campaign(Namespace(**args))
+
+
 @pytest.mark.parametrize(
     "problem",
     [
