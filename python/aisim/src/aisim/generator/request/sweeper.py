@@ -11,6 +11,7 @@ does not import Sweeper or Dynamo implementation types.
 from __future__ import annotations
 
 import copy
+import functools
 import math
 from collections.abc import Mapping
 from dataclasses import asdict, is_dataclass, replace
@@ -39,6 +40,21 @@ _DEFAULT_GPU_MEMORY_UTILIZATION = {
     "sglang": 0.88,
     "trtllm": 0.9,
     "vllm": 0.9,
+}
+
+# The flag template family per backend and the context key whose rendering
+# emits a fixed KV capacity. Template selection is a floor match that falls back
+# to the unversioned template, so whether a version can render the capacity
+# depends on the template it selects, not on a single version floor: SGLang's
+# unversioned template (``current`` and versions older than every versioned
+# template) renders ``--max-total-tokens``, while vLLM's and TRT-LLM's do not.
+_FIXED_KV_CAPACITY_TEMPLATES = {
+    # cli_args.0.20.1.j2 and newer: --num-gpu-blocks-override
+    "vllm": ("cli_args", ".j2", "vllm['num-gpu-blocks-override']"),
+    # cli_args.j2 and cli_args.0.5.11.j2 and newer: --max-total-tokens
+    "sglang": ("cli_args", ".j2", "sglang['max-total-tokens']"),
+    # extra_engine_args.1.3.0rc14.yaml.j2 and newer: kv_cache_config.max_tokens
+    "trtllm": ("extra_engine_args", ".yaml.j2", "kv_cache_config.max_tokens }}"),
 }
 
 
@@ -97,6 +113,40 @@ def _positive_float(value: Any, *, path: str) -> float:
     if not math.isfinite(normalized) or normalized <= 0:
         raise SweeperCandidateError(f"{path} must be a positive number")
     return normalized
+
+
+@functools.cache
+def _fixed_kv_capacity_template(backend: str, backend_version: str) -> tuple[str | None, bool, str | None]:
+    """Return the selected flag template, whether it renders a fixed KV capacity, and the first capable version."""
+    from ..rendering.engine import _TEMPLATE_ROOT, _parse_template_version, _select_versioned_template
+
+    prefix, suffix, marker = _FIXED_KV_CAPACITY_TEMPLATES[backend]
+    candidates = sorted((_TEMPLATE_ROOT / backend).glob(f"{prefix}*{suffix}"))
+    renders = {path.name for path in candidates if marker in path.read_text(encoding="utf-8")}
+    selected = _select_versioned_template(candidates, prefix, suffix, backend_version)
+    capable_versions = [
+        version
+        for version in (_parse_template_version(name[len(prefix) + 1 : -len(suffix)]) for name in renders)
+        if version is not None
+    ]
+    first = str(min(capable_versions)) if capable_versions else None
+    if selected is None:
+        return None, False, first
+    return selected.name, selected.name in renders, first
+
+
+def _require_fixed_kv_capacity_template(backend: str, backend_version: str, *, path: str) -> None:
+    if backend not in _FIXED_KV_CAPACITY_TEMPLATES:
+        raise SweeperCandidateError(f"{path} cannot be rendered for backend {backend!r}")
+    template, renders, first = _fixed_kv_capacity_template(backend, backend_version)
+    if renders:
+        return
+    newer = f"{backend} >= {first}" if first else f"a newer {backend} backend_version"
+    raise SweeperCandidateError(
+        f"{path} requires a {backend} template that renders a fixed KV capacity; backend_version "
+        f"{backend_version!r} selects {template or 'no template'}, which does not, so the deployment would use the "
+        f"backend's default memory sizing instead. Use {newer} or a GPU memory utilization candidate"
+    )
 
 
 def _flatten_overrides(overrides: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -194,6 +244,7 @@ def _role_sizing(
                     f"to a token capacity for {backend}; the runtime block size is unknown"
                 )
             extra["kv_cache_max_tokens"] = num_gpu_blocks * tokens_per_block
+        _require_fixed_kv_capacity_template(backend, backend_version, path=blocks_path)
     else:
         if memory_value is None:
             memory_value = _DEFAULT_GPU_MEMORY_UTILIZATION.get(backend)
