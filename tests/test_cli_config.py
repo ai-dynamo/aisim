@@ -1071,6 +1071,84 @@ def test_disagg_mixed_parallel_presets_preserve_each_role_semantics(pinned_role,
         assert expected.total_gpus == 3
 
 
+@pytest.mark.model("Qwen/Qwen3-32B-FP8")
+def test_disagg_cartesian_parallel_presets_filter_over_budget_pairs() -> None:
+    from aisim.sweeper.model_hw import NoViableParallelConfig
+    from aisim.sweeper.search_space import enumerate_branches
+
+    def entry(replicas: int, tensor: int = 4) -> dict[str, int]:
+        return {
+            "replicas": replicas,
+            "tensor": tensor,
+            "pipeline": 1,
+            "attention_data": 1,
+            "moe_tensor": 1,
+            "moe_expert": 1,
+        }
+
+    def build_config(
+        prefill_presets: list[dict[str, int]],
+        decode_presets: list[dict[str, int]],
+        *,
+        max_gpus: int,
+        min_gpus: int | None = None,
+    ) -> CoreRecommendationConfig:
+        constraints: dict[str, int] = {"max_candidate_gpus": max_gpus}
+        if min_gpus is not None:
+            constraints["min_candidate_gpus"] = min_gpus
+        return CoreRecommendationConfig.model_validate(
+            {
+                "engine": {
+                    "mode": "disaggregated",
+                    "model": "Qwen/Qwen3-32B-FP8",
+                    "hardware": "h200_sxm",
+                    "backend": "vllm",
+                    "context_length": 4096,
+                    "workers": {
+                        "prefill": {"parallelism": {"preset": prefill_presets}},
+                        "decode": {"parallelism": {"preset": decode_presets}},
+                    },
+                },
+                "optimization": {"constraints": constraints},
+            }
+        )
+
+    presets = [entry(1), entry(2), entry(3)]
+    lowered = recommendation_to_sweeper(build_config(presets, presets, max_gpus=16))
+    assert lowered.search_space.flat_parallel_modes == ["disagg"]
+    assert len(lowered.search_space.parallel_configs_by_mode["disagg"]) == 9
+
+    (branch,) = enumerate_branches(lowered, max_seq_len=4096)
+    assert [(cfg.prefill.replicas, cfg.decode.replicas) for cfg in branch.parallel_configs] == [
+        (1, 1),
+        (1, 2),
+        (1, 3),
+        (2, 1),
+        (2, 2),
+        (3, 1),
+    ]
+
+    exact_16 = recommendation_to_sweeper(build_config(presets, presets, min_gpus=16, max_gpus=16))
+    (exact_branch,) = enumerate_branches(exact_16, max_seq_len=4096)
+    assert [(cfg.prefill.replicas, cfg.decode.replicas) for cfg in exact_branch.parallel_configs] == [
+        (1, 3),
+        (2, 2),
+        (3, 1),
+    ]
+
+    # When every Cartesian pair exceeds max_candidate_gpus, enumerate_branches
+    # still raises NoViableParallelConfig naming the smallest required GPU count.
+    all_over = recommendation_to_sweeper(build_config([entry(3), entry(2)], [entry(3), entry(2)], max_gpus=12))
+    with pytest.raises(NoViableParallelConfig, match="used_gpus=16 exceeds gpu_budget=12"):
+        enumerate_branches(all_over, max_seq_len=4096)
+
+    # When every pair within max_candidate_gpus falls below min_candidate_gpus,
+    # enumerate_branches raises NoViableParallelConfig naming min_gpu_budget.
+    all_under = recommendation_to_sweeper(build_config([entry(1)], [entry(1)], min_gpus=12, max_gpus=16))
+    with pytest.raises(NoViableParallelConfig, match="used_gpus=8 is below min_gpu_budget=12"):
+        enumerate_branches(all_under, max_seq_len=4096)
+
+
 def test_backend_specific_block_size_validation() -> None:
     with pytest.raises(ValidationError, match="require block_size >= 2"):
         CorePredictionConfig.model_validate(

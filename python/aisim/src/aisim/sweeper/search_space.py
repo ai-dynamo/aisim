@@ -1083,13 +1083,39 @@ def enumerate_branches(
         # each backend contributes its full enumerated menu.
         raw_pinned = ss.parallel_configs_by_mode.get(deployment_mode, ss.parallel_configs)
         pinned = [_parse_parallel_entry(e, deployment_mode) for e in raw_pinned] if raw_pinned else None
-        for candidate in pinned or ():
-            if candidate.total_gpus > ss.gpu_budget:
+        if pinned is not None and deployment_mode == "disagg" and deployment_mode in ss.flat_parallel_modes:
+            # Disaggregated recommend presets are authored per role and lowered as
+            # their Cartesian product; filter out cross-role pairs outside the GPU
+            # budget and fail only when no pair fits.
+            in_max_budget = [c for c in pinned if c.total_gpus <= ss.gpu_budget]
+            if not in_max_budget:
+                candidate = min(pinned, key=lambda c: c.total_gpus)
                 raise NoViableParallelConfig(
                     f"pinned parallel config {candidate}: used_gpus={candidate.total_gpus} exceeds "
                     f"gpu_budget={ss.gpu_budget} (optimization.constraints.max_candidate_gpus in recommend); "
                     "remove this preset or increase the GPU budget"
                 )
+            if ss.min_gpu_budget is not None:
+                in_budget = [c for c in in_max_budget if c.total_gpus >= ss.min_gpu_budget]
+                if not in_budget:
+                    candidate = max(in_max_budget, key=lambda c: c.total_gpus)
+                    raise NoViableParallelConfig(
+                        f"pinned parallel config {candidate}: used_gpus={candidate.total_gpus} is below "
+                        f"min_gpu_budget={ss.min_gpu_budget} "
+                        "(optimization.constraints.min_candidate_gpus in recommend); "
+                        "adjust this preset or lower min_candidate_gpus"
+                    )
+                pinned = in_budget
+            else:
+                pinned = in_max_budget
+        else:
+            for candidate in pinned or ():
+                if candidate.total_gpus > ss.gpu_budget:
+                    raise NoViableParallelConfig(
+                        f"pinned parallel config {candidate}: used_gpus={candidate.total_gpus} exceeds "
+                        f"gpu_budget={ss.gpu_budget} (optimization.constraints.max_candidate_gpus in recommend); "
+                        "remove this preset or increase the GPU budget"
+                    )
         raw_custom = ss.parallel_custom_configs_by_mode.get(deployment_mode, {})
         custom_by_role = {
             role: tuple(_replica_from_dict(entry) for entry in entries) for role, entries in raw_custom.items()
