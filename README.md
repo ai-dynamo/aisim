@@ -355,50 +355,25 @@ and `--format table|json`. See the [AISim CLI User Guide](docs/reference/cli.md)
 complete schema, traffic models, search domains, presets, outputs, and error
 contract.
 
-## AIConfigurator compatibility CLI
+## Migrate from the AIConfigurator CLI
 
-The `aisim` wheel preserves the established `aiconfigurator` command for
-workflows that have not yet moved to the unified CLI. AISim 0.13.0 keeps
-this compatibility surface, while new prediction and search integrations
-should start with `aisim predict` and `aisim recommend`.
+Use `aisim predict` and `aisim recommend` in place of the legacy
+`aiconfigurator` command. The
+[AIC migration guide](docs/aic-backward-compatibility/migration.md) maps each
+AIC command and input to its AISim counterpart.
 
-Support queries default to the backend's current version slot. The example
-below currently reports `NO` for both modes because that slot lacks certification
-for this model; generating a starting configuration does not certify support.
-The displayed result and the expected output in `scripts/readme/readme_commands.json`
-track the current slot and certification data; update them together when that data changes.
+These AIC workflows have no unified `aisim` command. They remain available
+through the legacy `aiconfigurator` command in AISim 0.13.0:
 
-<!-- readme-check: legacy-cli -->
-```bash
-# Check whether a model/system combination is supported.
-aiconfigurator cli support \
-  --model-path Qwen/Qwen3-32B-FP8 \
-  --system h200_sxm
-
-# Generate a starting deployment configuration.
-aiconfigurator cli generate \
-  --model-path Qwen/Qwen3-32B-FP8 \
-  --total-gpus 8 \
-  --system h200_sxm
-```
-
-The compatibility CLI preserves six workflows:
-
-| Mode | Purpose |
+| AIC workflow | In AISim |
 |---|---|
-| `default` | Compare aggregated and disaggregated candidates and select a strong starting point |
-| `estimate` | Estimate one explicitly configured deployment |
-| `recommend` | Find the minimum GPU count and configuration for a load target and SLA |
-| `exp` | Run custom experiments from YAML |
-| `generate` | Generate deployment artifacts without a parameter sweep |
-| `support` | Check model and system coverage |
+| Deployment files (`generate`, `--save-dir`) | Use the generator API. Follow the [deployment-generation recipe](docs/sweeper/deployment-generation.md). |
+| Static estimates (fixed batch, prefill-only, decode-only) and the fixed cached-token assumption (`--prefix`) | No unified equivalent. `aisim predict` simulates serving traffic. |
+| Support queries (`support`) | No unified support-query command. |
+| Named experiment files (`exp`) | No equivalent. Run each experiment as its own `aisim predict` or `aisim recommend`. |
 
-Read the [Legacy AIC CLI User Guide](docs/aic-backward-compatibility/cli.md) for
-command examples and the [package overview](python/aisim/README.md)
-for installation and current AISim workflows. The
-[AIC migration guide](docs/aic-backward-compatibility/migration.md)
-explains which AIC workflows map to `predict` or `recommend` and which ones
-must continue using the compatibility command for now.
+Static estimates, the fixed cached-token assumption, and support queries get
+no unified replacement. They go away with the `aiconfigurator` command.
 
 ## AIConfigurator repository transition
 
@@ -410,9 +385,10 @@ requests in this repository.
 
 The `aiconfigurator` compatibility command remains available from the
 `aisim` wheel through 0.13.0. It is targeted for removal in AISim 0.14.0,
-after every remaining AIC workflow has a verified replacement in the unified
-`aisim` CLI. Until then, use the compatibility command for the workflows
-identified in the migration guide.
+after the workflows retained in AISim have verified replacements in the unified
+`aisim` CLI or generator API. Unsupported workflows will be removed without
+replacements. Until then, the compatibility command remains available for the
+workflows identified in the migration guide.
 
 ## Experimental status and validation boundary
 
@@ -438,7 +414,7 @@ APIs:
 - [AIC-compatible modeled-power contract (semantics only)](docs/perf-model/power.md)
 - [Replay SDK and artifact contract](crates/core/src/replay/README.md)
 - [Sweeper SDK](docs/sweeper/README.md)
-- [Legacy CLI reference](docs/aic-backward-compatibility/cli.md)
+- [Deployment generator API](docs/sweeper/deployment-generation.md)
 
 ### Whole-forward FPM data
 
@@ -571,7 +547,7 @@ python -m pip check
 
 After pulling native Rust changes, rebuild the editable installation with
 `uv pip install --reinstall-package aisim -e ./python/aisim`.
-Run the command in the environment that owns your `aiconfigurator` executable.
+Run the command in the environment that owns your `aisim` executable.
 
 Current performance profiles are checked-in Parquet files, so normal builds
 and usage do not require Git LFS. Install Git LFS and run `git lfs pull` only
