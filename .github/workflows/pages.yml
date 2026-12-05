@@ -48,11 +48,9 @@ on:
       - ".github/workflows/fpm-accuracy.yml"
       - ".github/workflows/fpm-accuracy-branch.yml"
       - "pages/index.html"
-      - "pages/support-matrix/**"
       - "pages/e2e-accuracy/**"
       - "pages/fpe-support-matrix/**"
       - "pages/feature-support-matrix/**"
-      - "python/aisim/src/aisim_core/systems/support_matrix/**"
       - "python/aisim/src/aisim_core/systems/fpe_support_matrix/**"
   push:
     branches: [main]
@@ -79,11 +77,9 @@ on:
       - ".github/workflows/fpm-accuracy.yml"
       - ".github/workflows/fpm-accuracy-branch.yml"
       - "pages/index.html"
-      - "pages/support-matrix/**"
       - "pages/e2e-accuracy/**"
       - "pages/fpe-support-matrix/**"
       - "pages/feature-support-matrix/**"
-      - "python/aisim/src/aisim_core/systems/support_matrix/**"
       - "python/aisim/src/aisim_core/systems/fpe_support_matrix/**"
 
 permissions:

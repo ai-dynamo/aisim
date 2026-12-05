@@ -17,7 +17,6 @@ so migrating an AIC fixed-batch estimate is not a command-name substitution.
 | Continue `default`, `estimate`, `recommend`, `exp`, `generate` or `support` | [Compatibility CLI](cli.md) |
 | Configure AIC tasks and advanced search | [Advanced tuning](cli.md#advanced-tuning) |
 | Import Dynamo recipes or InferenceX records into AIC estimates | [Configuration import](configuration-import.md) |
-| Interpret the legacy matrix and curated model roster | [AIC support matrix](support-matrix.md) |
 
 For AISim 0.13, install `aisim` instead of the standalone
 `aiconfigurator` and `aiconfigurator-core` distributions. Python imports use
