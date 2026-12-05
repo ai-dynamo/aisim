@@ -1153,6 +1153,131 @@ def test_sigterm_during_report_serialization_reports_the_run_as_cancelled(tmp_pa
         signal.signal(signal.SIGTERM, original)
 
 
+def _supervisor_sigterm_worker(tmp_path):
+    """A stub execution process that sends SIGTERM to its supervisor and waits to be stopped."""
+    owned = tmp_path / "worker.pid"
+    script = tmp_path / "sigterm_supervisor.py"
+    script.write_text(f"""
+import json, os, signal, time
+from pathlib import Path
+budget = json.loads(os.environ["_AISIM_SUPERVISED_BUDGET"])
+Path({str(owned)!r}).write_text(str(os.getpid()))
+Path(budget["ready_path"]).touch()
+os.kill(budget["supervisor_pid"], signal.SIGTERM)
+time.sleep(30)
+""")
+    return script, owned
+
+
+def _assert_stopped(owned):
+    pid = int(owned.read_text())
+    assert not psutil.pid_exists(pid) or psutil.Process(pid).status() == psutil.STATUS_ZOMBIE
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+def test_predict_cli_exits_130_and_records_cancellation_when_the_supervisor_gets_sigterm(tmp_path, monkeypatch, capsys):
+    import signal
+
+    from aisim import supervision
+
+    script, owned = _supervisor_sigterm_worker(tmp_path)
+    run_process = supervision.run_process
+    commands = []
+
+    def run_stub_worker(command, **kwargs):
+        commands.append(command)
+        return run_process([sys.executable, str(script)], **kwargs)
+
+    monkeypatch.setattr(supervision, "run_process", run_stub_worker)
+    previous = signal.getsignal(signal.SIGTERM)
+    assert supervision.main(_cli_arguments(tmp_path)) == 130
+    assert [command[2] for command in commands] == ["aisim.resource_worker"]
+    report = json.loads((tmp_path / "output/resource-runtime.json").read_text())
+    assert report["status"] == "cancelled"
+    assert report["reason"] == "execution cancelled"
+    assert report["termination_complete"] is True
+    assert "aisim: execution cancelled" in capsys.readouterr().err
+    _assert_stopped(owned)
+    assert signal.getsignal(signal.SIGTERM) is previous
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+def test_warmup_support_probe_exits_130_and_keeps_outputs_when_the_supervisor_gets_sigterm(
+    tmp_path, monkeypatch, capsys
+):
+    from aisim import cli_args, supervision
+
+    raw = {
+        "engine": {"model": "example/model", "hardware": "h200_sxm", "workers": {"aggregated": {}}},
+        "traffic": {
+            "source": {"type": "trace", "paths": ["corpus"], "format": "weka"},
+            "load": {
+                "type": "trace_timestamps",
+                "agentic_lanes": 2,
+                "agentic_snapshot": {"seed": 42},
+                "agentic_warmup": True,
+                "agentic_warmup_policy": "live_trajectory_v1",
+                "agentic_profile": {},
+            },
+        },
+    }
+    monkeypatch.setattr(cli_args, "_load_mapping", lambda _: raw)
+    monkeypatch.setattr(supervision, "_installed_names", lambda _: ["legacy"])
+    script, owned = _supervisor_sigterm_worker(tmp_path)
+    run_process = supervision.run_process
+    commands = []
+
+    def run_stub_probe(command, **kwargs):
+        commands.append(command)
+        return run_process([sys.executable, str(script)], **kwargs)
+
+    monkeypatch.setattr(supervision, "run_process", run_stub_probe)
+    output = tmp_path / "output"
+    output.mkdir()
+    prior = output / "prediction.json"
+    prior.write_text("previous valid results")
+    code = supervision.main(
+        ["predict", "--config", "unused.yaml", "--stack", "legacy", "--output-dir", str(output), "--overwrite"]
+    )
+    assert code == 130
+    # Only the probe ran; the cancelled probe stops the command before cleanup and execution.
+    assert len(commands) == 1 and "warmup-support" in commands[0]
+    assert list(output.iterdir()) == [prior]
+    assert prior.read_text() == "previous valid results"
+    assert "aisim: execution cancelled" in capsys.readouterr().err
+    _assert_stopped(owned)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+def test_sdk_recommendation_raises_keyboard_interrupt_when_the_supervisor_gets_sigterm(tmp_path, monkeypatch):
+    import signal
+
+    from aisim import supervision
+    from aisim.config import CoreRecommendationConfig
+    from aisim.recommend import run_recommendation
+    from aisim.runner import EngineReplayRunnerFactory
+
+    path = Path("tests/e2e/configs/unified_cli/recommend/engine/01-default-preset-throughput.yaml")
+    raw = yaml.safe_load(path.read_text())
+    raw["optimizer"].update(max_trials=1, parallelism=1)
+    config = CoreRecommendationConfig.model_validate(raw)
+    script, owned = _supervisor_sigterm_worker(tmp_path)
+    run_process = supervision.run_process
+    commands = []
+
+    def run_stub_worker(command, **kwargs):
+        commands.append(command)
+        return run_process([sys.executable, str(script)], **kwargs)
+
+    monkeypatch.setattr(supervision, "run_process", run_stub_worker)
+    previous = signal.getsignal(signal.SIGTERM)
+    with pytest.raises(KeyboardInterrupt):
+        run_recommendation(config, stack="engine", runner_factory=EngineReplayRunnerFactory(), show_progress=False)
+    assert [command[2:4] for command in commands] == [["aisim.resource_worker", "recommend"]]
+    _assert_stopped(owned)
+    assert signal.getsignal(signal.SIGTERM) is previous
+
+
 def test_sdk_completes_real_recommendation_and_preserves_resource_evidence():
     from aisim.config import CoreRecommendationConfig
     from aisim.recommend import run_recommendation
