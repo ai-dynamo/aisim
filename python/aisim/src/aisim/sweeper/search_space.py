@@ -468,6 +468,19 @@ def _runtime_by_role(search_space, backend: str, mode: str) -> dict[str, tuple[i
     return {role: _role_runtime(search_space, backend, role) for role in roles}
 
 
+def _configured_block_size(search_space, role: str) -> int | None:
+    """Configured role block size for KV feasibility (min when the search lists several)."""
+    configured = getattr(search_space, f"{role}_block_size")
+    values = configured if isinstance(configured, list) else [configured]
+    concrete = [int(value) for value in values if value is not None]
+    return min(concrete) if concrete else None
+
+
+def _block_size_by_role(search_space, mode: str) -> dict[str, int | None]:
+    roles = ("agg",) if mode == "agg" else ("prefill", "decode")
+    return {role: _configured_block_size(search_space, role) for role in roles}
+
+
 def _context_by_role(search_space, mode: str, max_seq_len: int | None) -> dict[str, int] | None:
     if mode == "agg":
         return None
@@ -523,6 +536,7 @@ def _heterogeneous_disagg_configs(
                     if getattr(search_space, f"{role}_context_length") is not None or max_seq_len is not None
                     else None
                 ),
+                role_kv_block_size={"agg": _configured_block_size(search_space, role)},
                 **_engine_memory_kwargs(search_space),
                 **_estimator_root_kwargs(search_space, role, backend),
                 **(
@@ -770,6 +784,7 @@ def _legal_parallel_configs(search_space, deployment_mode, backend, max_seq_len,
         max_seq_len=max_seq_len,
         role_runtime=_runtime_by_role(search_space, backend, deployment_mode),
         role_max_seq_len=_context_by_role(search_space, deployment_mode, max_seq_len),
+        role_kv_block_size=_block_size_by_role(search_space, deployment_mode),
         **_engine_memory_kwargs(search_space),
         **_estimator_root_kwargs(search_space, role, backend),
         **(
@@ -923,6 +938,7 @@ def _afd_roles_branch(config, mode, max_seq_len, runner_capabilities):
                 role_max_seq_len={"agg": getattr(ss, f"{legacy_role}_context_length") or max_seq_len}
                 if legacy_role != "agg"
                 else None,
+                role_kv_block_size={"agg": _configured_block_size(ss, legacy_role)},
                 **_engine_memory_kwargs(ss),
                 **_estimator_root_kwargs(ss, legacy_role, backend),
                 **({"candidate_configs": pinned} if pinned else {}),

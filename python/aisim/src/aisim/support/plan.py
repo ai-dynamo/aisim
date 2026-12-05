@@ -531,10 +531,15 @@ def _plan_documents(
             "self-benchmark generates and measures the feasible grid. Initialization and planning do not launch GPUs."
         )
     if request.fpm_profile is not None:
+        from aisim.config.engine import resolve_block_size
         from aisim_core.sdk.memory import estimate_kv_cache
 
         deployment = request.profile_deployment()
         scheduler = request.scheduler_limits()
+        # Match sweeper load resolution: backend default page size when unset.
+        # Support planning is vLLM-only today (64); resolve_block_size also maps
+        # sglang→1 and trtllm→32 if framework support expands.
+        kv_block_size = resolve_block_size(request.identity.framework, None)
         estimate = (
             estimate_kv_cache(
                 request.identity.model,
@@ -552,6 +557,7 @@ def _plan_documents(
                 moe_ep_size=deployment.moe_ep,
                 fpm_profile=request.fpm_profile,
                 context_length=request.search.context_length,
+                kv_block_size=kv_block_size,
                 **({"worker_type": request.worker_type} if request.worker_type is not None else {}),
             )
             if deployment.resources.memory_ready

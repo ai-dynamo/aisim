@@ -318,6 +318,16 @@ for that worker. When neither is supplied, Sweeper leaves its runtime limit
 unset. See [worker context limits](../replay/engine/workers.md#context-limits)
 for fallback and validation rules.
 
+For native KV sizing of hybrid sliding-window models on vLLM, that same
+`max_model_len` (together with `max_num_batched_tokens`) enables block-aligned
+SlidingWindowSpec capacity via `calc_vllm_swa_batch_cap`. Sweeper load
+resolution, shape feasibility, and support planning forward `context_length`
+with the resolved engine page size (vLLM **64** by default). A bare
+`estimate_kv_tokens` call that omits `kv_block_size` still uses the native
+**16**-token SWA default. Without a context bound the estimator keeps the
+idealized SWA inverse. See
+[native vLLM SlidingWindowSpec token capacity](../perf-model/memory.md#native-vllm-slidingwindowspec-token-capacity).
+
 Each engine role also has lists for `max_num_batched_tokens` and `max_num_seqs`, plus pinned block
 size, GPU-memory-utilization, prefix-caching, and `<role>_forward_model` fields (`op_level` by default,
 or `fpm` for whole-forward timing from a collected FPM cell). Set `<role>_fpm_parquet_path` to the

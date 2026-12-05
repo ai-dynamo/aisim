@@ -97,12 +97,73 @@ encoded by `mem_fraction_static`. Native estimates return it as
 `memory_breakdown.cuda_graph_reserved_bytes`; naive fallback estimates apply it
 but keep `memory_breakdown=None` because the other components are unavailable.
 
-The Rust `KvCacheEstimateRequest` exposes the same field. Engine replay accepts
-the value in its engine arguments and carries it through native AIC capacity
-rematerialization, so the Python estimator and native scheduler use the same
-rank-local KV capacity. The `aisim predict` YAML exposes it at
-`engine.workers.<role>.kv_cache.capacity.cuda_graph_reserved_bytes`. This API
-does not estimate the reservation; callers must supply a value from a source
+The same APIs also accept optional positive integers `context_length` and
+`kv_block_size`. `context_length` is forwarded into the native model build as
+`ModelConfig.max_model_len`. `kv_block_size` is the tokens-per-block value for
+native SlidingWindowSpec reservation; when it is omitted,
+`scheduler_block_size` is used so `estimate_kv_cache` and
+`estimate_num_gpu_blocks` agree for the same block size. Invalid values
+(`0`, negative, boolean, non-integer) raise before any naive fallback.
+
+`ModelConfig` also carries optional positive integers `max_model_len`,
+`max_num_batched_tokens`, and `kv_block_size`. The estimator sets
+`max_num_batched_tokens` from the caller's `max_num_tokens` (the per-iteration
+token budget). An unset `max_model_len` leaves the idealized hybrid-SWA inverse
+in place; omitting only `kv_block_size` still uses the block-aligned path with
+its default block size once `max_model_len` is set.
+
+### Native vLLM SlidingWindowSpec token capacity
+
+For hybrid sliding-window models on **vLLM** (gpt-oss, Gemma 4 mix, Muse
+Glimmer, Step-3.7, and other callers of
+`BaseModel._vllm_swa_batch_capacity`), when `max_model_len` is set the native
+estimator uses `calc_vllm_swa_batch_cap` instead of the idealized
+window-capped byte inverse. Non-vLLM backends, or vLLM without
+`max_model_len`, keep `get_kvcache_max_tokens`. Decode context parallelism
+with `dcp_size > 1` is rejected on this SlidingWindowSpec path
+(`NotImplementedError` on the model; `estimate_kv_cache` surfaces it as a
+context-parallelism `ValueError` so naive fallback cannot hide it).
+
+The reservation matches vLLM's per-request SlidingWindowSpec block count for
+one iteration budget (not the async double-batch pool bound below):
+
+```text
+swa_seq_tokens = min(W - 1 + max_num_batched_tokens, max_model_len)
+swa_reservation = (ceil(swa_seq_tokens / block_size) + 1) * block_size
+effective_per_token = global_per_token
+    + swa_per_token * swa_reservation / max_model_len
+capacity_tokens = floor(kv_budget_bytes / effective_per_token)
+```
+
+Here `W` is the model sliding window, `block_size` is `kv_block_size` (or
+`scheduler_block_size` when that is omitted), and the per-token rates are the
+model's global-layer and SWA-layer byte rates. This uses **one** copy of
+`max_num_batched_tokens`. The FPM / replay async-scheduling pool bound later
+in this page instead uses `2 * max_num_tokens` inside
+`ceil(min(W - 1 + 2 * max_num_tokens, max_model_len) / block_size_tokens) + 1`
+because two in-flight batches can retain window blocks at once. Do not treat
+those formulas as interchangeable.
+
+Rust `KvCacheEstimateRequest` forwards optional `context_length` and, when
+`engine.kv_block_size` is set, both `scheduler_block_size` and `kv_block_size`.
+AIC scalar capacity kwargs forward `context_length` from the rank's
+`max_model_len` and `scheduler_block_size` only (`estimate_num_gpu_blocks`
+rejects a direct `kv_block_size` kwarg and re-forwards the scheduler size).
+The grouped-budget `estimate_kv_cache` path sets `kv_block_size` after removing
+`scheduler_block_size`. Callers that omit `context_length` keep the idealized
+SWA inverse even on vLLM. Sweeper load resolution (`kv_load`), shape
+feasibility (`feasible_shape_tokens` / `model_hw`), and support `plan.py` pass
+`context_length` together with the engine's resolved page size
+(`resolve_block_size`: vLLM **64**, SGLang **1**, TRT-LLM **32**). Callers that
+omit `kv_block_size` / `scheduler_block_size` still fall back to the native
+SWA default of **16** tokens per block.
+
+The Rust `KvCacheEstimateRequest` also exposes `cuda_graph_reserved_bytes`.
+Engine replay accepts the value in its engine arguments and carries it through
+native AIC capacity rematerialization, so the Python estimator and native
+scheduler use the same rank-local KV capacity. The `aisim predict` YAML exposes
+it at `engine.workers.<role>.kv_cache.capacity.cuda_graph_reserved_bytes`. This
+API does not estimate the reservation; callers must supply a value from a source
 they trust.
 
 Serialized Rust requests and estimates that omit the field remain compatible

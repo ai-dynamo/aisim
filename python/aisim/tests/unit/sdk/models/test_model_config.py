@@ -54,6 +54,13 @@ def test_model_config_rejects_unknown_kernel_backend(field, value):
         config.ModelConfig(**{field: value})
 
 
+@pytest.mark.parametrize("field", ["max_model_len", "max_num_batched_tokens", "kv_block_size"])
+@pytest.mark.parametrize("value", [0, -1, True, 1.5, "8"])
+def test_model_config_rejects_invalid_swa_capacity_fields(field, value):
+    with pytest.raises(ValueError, match=f"{field} must be a positive integer"):
+        config.ModelConfig(**{field: value})
+
+
 def test_build_model_config_preserves_existing_positional_arguments():
     speculation = SpeculationConfig(kind="mtp", params={"depth": 2})
     model_config = build_model_config(
@@ -1105,6 +1112,39 @@ class TestGptOssHybridKVCache:
         assert bf16 == pytest.approx(self._expected_bytes(seq_len, bytes_per_elem=2), rel=1e-9)
 
 
+class TestMOEModelKVCache:
+    """MOE / gpt-oss KV capacity helpers beyond the hybrid byte layout."""
+
+    MODEL = "openai/gpt-oss-120b"
+
+    def test_vllm_swa_capacity_rejects_dcp_greater_than_one(self):
+        """vLLM SlidingWindowSpec capacity must not silently ignore DCP striping."""
+        # gpt-oss has 8 KV heads; dcp=2 requires tp/kv_heads >= 2 → tp_size >= 16.
+        model_config = config.ModelConfig(
+            tp_size=16,
+            moe_tp_size=16,
+            moe_ep_size=1,
+            dcp_size=2,
+            max_model_len=4096,
+            max_num_batched_tokens=8192,
+        )
+        model = get_model(self.MODEL, model_config, backend_name="vllm")
+        with pytest.raises(NotImplementedError, match="SlidingWindowSpec"):
+            model.get_kvcache_batch_capacity(1e12, max_batch_size=256)
+
+    def test_vllm_swa_capacity_allows_dcp_one(self):
+        model_config = config.ModelConfig(
+            tp_size=16,
+            moe_tp_size=16,
+            moe_ep_size=1,
+            dcp_size=1,
+            max_model_len=4096,
+            max_num_batched_tokens=8192,
+        )
+        model = get_model(self.MODEL, model_config, backend_name="vllm")
+        assert model.get_kvcache_batch_capacity(1e12, max_batch_size=256) > 0
+
+
 class TestGetKvcacheMaxTokens:
     """``Model.get_kvcache_max_tokens`` -- the capacity-sizing inverse of
     ``get_kvcache_bytes_per_sequence``.
@@ -1257,6 +1297,17 @@ class TestQuantizationModes:
 
         assert model_config.kvcache_quant_mode == common.KVCacheQuantMode.fp8
         assert model_config.fmha_quant_mode == common.FMHAQuantMode.bfloat16
+
+    @pytest.mark.parametrize("backend_name", ["vllm", "sglang"])
+    def test_deepseek_v41_keeps_fp8_kvcache_on_vllm_and_sglang(self, backend_name):
+        model_config = config.ModelConfig()
+        models._apply_model_quant_defaults(
+            model_config,
+            {},
+            "DeepseekV41ForCausalLM",
+            backend_name,
+        )
+        assert model_config.kvcache_quant_mode == common.KVCacheQuantMode.fp8
 
 
 class TestMOEModelFP8BlockQuantizationValidation:

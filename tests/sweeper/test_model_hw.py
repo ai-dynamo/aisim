@@ -121,6 +121,50 @@ def test_role_runtime_preserves_legacy_three_tuple_contract(monkeypatch):
     assert seen["memory_fraction"] == 0.75
 
 
+@pytest.mark.parametrize(
+    ("configured", "expected"),
+    [
+        (None, 64),  # resolve_block_size("vllm", None)
+        (32, 32),
+    ],
+)
+def test_parallel_configs_forwards_resolved_kv_block_size(monkeypatch, configured, expected):
+    """feasible_for passes resolve_block_size(backend, configured) into feasible_shape_tokens."""
+    monkeypatch.setattr(
+        mh_mod,
+        "resolve_model_hardware",
+        lambda *args, **kwargs: ModelHardware(
+            model_name="model",
+            hardware_sku="hardware",
+            backend="vllm",
+            is_moe=False,
+            mla=False,
+            enable_wideep=False,
+            weight_bytes=1,
+            vram_per_gpu=80,
+            gpus_per_node=8,
+            max_context=2048,
+        ),
+    )
+    seen = {}
+
+    def fake_feasible(shapes, **kwargs):
+        seen["kv_block_size"] = kwargs.get("kv_block_size")
+        return dict.fromkeys(shapes, 4096)
+
+    monkeypatch.setattr(mh_mod, "feasible_shape_tokens", fake_feasible)
+    parallel_configs_for(
+        "model",
+        "hardware",
+        gpu_budget=2,
+        deployment_mode="agg",
+        backend="vllm",
+        max_seq_len=1024,
+        role_kv_block_size={"agg": configured},
+    )
+    assert seen["kv_block_size"] == expected
+
+
 @pytest.mark.model(QWEN3_VL_MOE)
 def test_single_gpu_moe_shape_passes_real_kv_feasibility():
     configs = parallel_configs_for(
@@ -189,7 +233,7 @@ def test_none_role_max_seq_len_falls_back_to_default_context(monkeypatch):
     monkeypatch.setattr(
         mh_mod,
         "feasible_shape_tokens",
-        lambda shapes, **kwargs: (seen.update(kwargs) or dict.fromkeys(shapes, 4096)),
+        lambda shapes, **kwargs: seen.update(kwargs) or dict.fromkeys(shapes, 4096),
     )
 
     parallel_configs_for(
