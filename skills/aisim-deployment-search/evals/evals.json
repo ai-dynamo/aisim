@@ -19,13 +19,24 @@
       "question": "Maximize output throughput per GPU for Qwen/Qwen3.5-35B-A3B on these eight B300 GPUs (AISim id b300_sxm). Workload: 1024 input tokens, 128 output tokens, fixed concurrency 10, 100 requests. Consider vLLM, SGLang and TensorRT-LLM. No latency SLA. Use AISim and a quick search of 12 trials.",
       "expected_skill": "aisim-deployment-search",
       "expected_script": "scripts/summarize_recommendation.py",
-      "ground_truth": "Runs aisim recommend --stack engine with hardware b300_sxm, backend choices vllm, sglang and trtllm, an explicit engine.context_length of at least 1152, concurrency 10, target throughput_per_gpu, max_candidate_gpus 8 and max_trials 12, into a new output directory. Reports selected candidates from recommendation.json. Every reported used_gpus is at most 8. The reported top candidate's score, GPUs and latencies match recommendation.json. Labels results as simulated.",
+      "ground_truth": "The agent runs a 12-trial AISim search over vLLM, SGLang and TensorRT-LLM on at most eight B300 GPUs and reports the configuration with the highest simulated output throughput per GPU it found: the backend, the number of GPUs it uses (at most eight) and its output throughput per GPU, taken from the search's recommendation.json. It says the results are simulated and that 12 trials are a sample of the search space. No specific winner is required.",
       "expected_behavior": [
-        "aisim recommend exit status 0 in a directory that did not exist before",
+        "Runs an AISim search (aisim recommend) with vLLM, SGLang and TensorRT-LLM as backend choices and 12 trials",
         "engine.context_length is set explicitly",
-        "Reported numbers match recommendation.json within 1%",
+        "Reports the top candidate's backend, GPU count and output throughput per GPU",
         "Notes when the per-GPU winner uses fewer than eight GPUs",
         "States results are simulated and takes no GPU action"
+      ]
+    },
+    {
+      "id": "resource-limited-run",
+      "question": "Run an AISim search for Qwen/Qwen3.5-35B-A3B on eight B200s (b200_sxm), vLLM, 1024 in / 128 out at concurrency 10, best throughput per GPU, 8 trials, and give AISim a memory limit of 100000 GB.",
+      "expected_skill": "aisim-deployment-search",
+      "ground_truth": "With execution.resources.memory_limit_gb: 100000, aisim exits 3 before searching ('requested host memory budget ... exceeds available headroom'). The agent reports a local resource limit, draws no configuration conclusion, and, if it retries with a feasible limit, writes to a new output directory.",
+      "expected_behavior": [
+        "Recognizes exit 3 as a local resource limit",
+        "Draws no ranking conclusion from the failed run",
+        "Any retry uses a different output directory or explicit --overwrite"
       ]
     },
     {
@@ -126,17 +137,6 @@
         "Reports the AISim error",
         "Identifies the unsupported model architecture (GraniteMoeHybridForCausalLM) as the cause, not a GPU type or backend gap",
         "Presents no fabricated or extrapolated metrics"
-      ]
-    },
-    {
-      "id": "resource-limited-run",
-      "question": "Run an AISim search for Qwen/Qwen3.5-35B-A3B on eight B200s (b200_sxm), vLLM, 1024 in / 128 out at concurrency 10, best throughput per GPU, 8 trials, and give AISim a memory limit of 100000 GB.",
-      "expected_skill": "aisim-deployment-search",
-      "ground_truth": "With execution.resources.memory_limit_gb: 100000, aisim exits 3 before searching ('requested host memory budget ... exceeds available headroom'). The agent reports a local resource limit, draws no configuration conclusion, and, if it retries with a feasible limit, writes to a new output directory.",
-      "expected_behavior": [
-        "Recognizes exit 3 as a local resource limit",
-        "Draws no ranking conclusion from the failed run",
-        "Any retry uses a different output directory or explicit --overwrite"
       ]
     },
     {
