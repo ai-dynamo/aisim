@@ -1577,8 +1577,20 @@ def test_sglang_cell_rejects_an_empty_private_value_that_its_launcher_defaults(t
     environment = {}
     if value:
         _render_cell(plan, cell, cell_dir, overrides, worker_environment=environment)
-        assert 'DYN_FPM_WORKER_ID="${DYN_FPM_WORKER_ID:-' in (cell_dir / "run.sh").read_text()
+        launcher = (cell_dir / "run.sh").read_text()
+        assert 'DYN_FPM_WORKER_ID="${DYN_FPM_WORKER_ID:-' in launcher
         assert environment["DYN_FPM_WORKER_ID"] == value
+        # Run the translated launcher's startup exports with the delivered environment, as the worker does.
+        test_script = cell_dir / "check-startup.sh"
+        test_script.write_text(launcher.split("engine_command=(", 1)[0] + 'printf %s "${DYN_FPM_WORKER_ID}"')
+        observed = subprocess.run(
+            ["bash", str(test_script)],
+            env={**_bare_environ(), **environment},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert observed.stdout == value
     else:
         with pytest.raises(ValueError, match="extra_env cannot override DYN_FPM_WORKER_ID"):
             _render_cell(plan, cell, cell_dir, overrides, worker_environment=environment)
