@@ -53,6 +53,25 @@ logger = logging.getLogger(__name__)
 # of the model, so enumeration skips the shape instead of aborting.
 _TP_DIVISIBILITY = re.compile(r"divisible by (tp_size|tensor parallel size)")
 
+# A model builder also rejects *data-parallel attention*, which the sweeper
+# enumerates by default (GLM-5.3-Flash and DeepSeek-V4.1 require
+# attention_dp_size=1). The rejection arrives wrapped as "unsupported
+# model/backend/GPU for KV-cache estimation: ..." and says either
+# "data-parallel attention is not supported" or
+# "requires attention_dp_size=1". Like the TP case above, it is a property of
+# this shape, so drop it instead of aborting an enumeration that also contains
+# feasible tensor-parallel shapes. Match the builder's requirement wording only:
+# a positivity error such as "cp_size must be a positive integer, got 0" is a
+# bad-input error and must propagate. Pipeline and context parallelism never
+# reach here because ``ParallelShape.pp`` is pinned to 1 and it has no ``cp``.
+# Combination-level rejections (an unsupported backend, MegaMoE, an unsupported
+# nextn) do not match and still surface.
+_SHAPE_TOPOLOGY_REJECTION = re.compile(
+    r"data-parallel attention"
+    r"|requires attention_dp_size\s*=\s*1\b",
+    re.IGNORECASE,
+)
+
 
 class NoPerfDatabase(RuntimeError):
     """No perf database for this ``(hardware_sku, backend)`` — cannot estimate KV cache."""
@@ -63,7 +82,11 @@ class NoGroupedKVCapacity(ValueError):
 
 
 class IllegalParallelShape(ValueError):
-    """The model cannot be split into this parallel shape (e.g. heads % tp != 0)."""
+    """The model cannot be modelled as this parallel shape.
+
+    Either a sharded dimension does not divide (e.g. heads % tp != 0) or the
+    builder rejects the topology outright (e.g. data-parallel attention).
+    """
 
 
 def _shape_label(shape: ParallelShape) -> str:
@@ -197,7 +220,7 @@ def estimate_kv_tokens(
     """Per-rank KV-cache capacity (in tokens) for ``shape``, or ``None`` when the
     shape leaves no KV budget (weights + activations already fill VRAM -> OOM).
 
-    Raises :class:`IllegalParallelShape` when the model cannot be split into
+    Raises :class:`IllegalParallelShape` when the model cannot be modelled as
     ``shape``. Genuine estimation errors (bad inputs, unsupported model) propagate.
     """
     try:
@@ -230,9 +253,11 @@ def estimate_kv_tokens(
         #    shard the model's (FP8 block-)quantized MoE dims (e.g. MiniMax-M2.5 moe_tp=8:
         #    moe_intermediate_size 1536 / 8 not divisible by weight_block_size 128). This is a
         #    property of *this shape*, not the model, so the enumerator should just drop it.
+        #  - a model builder rejects the shape's topology (data-parallel attention)
+        #    or a sharded dimension that does not divide (see the two regexes above).
         if "no KV budget" in msg or "Invalid quantized MoE configuration" in msg:
             return None
-        if _TP_DIVISIBILITY.search(msg):
+        if _TP_DIVISIBILITY.search(msg) or _SHAPE_TOPOLOGY_REJECTION.search(msg):
             raise IllegalParallelShape(str(exc.__cause__ or exc).strip()) from exc
         raise
     return int(est["total_kv_size_tokens"])
@@ -258,7 +283,7 @@ def feasible_shape_tokens(
     """Map each *feasible* shape to its KV-cache token capacity.
 
     A shape is feasible iff ``estimate_kv_tokens(shape) > max_seq_len``. Shapes
-    that OOM (no KV budget), fall short, or that the model cannot be split into
+    that OOM (no KV budget), fall short, or that the model cannot be modelled as
     are omitted; the last two are logged with the reason. Estimates are computed
     once per distinct shape, so repeated shapes across replica counts are free.
     """
@@ -293,7 +318,7 @@ def feasible_shape_tokens(
             short.append(shape)
     if illegal:
         logger.warning(
-            "Skipped %d parallel shape(s) that %s cannot be split into (backend=%s): %s",
+            "Skipped %d parallel shape(s) that %s cannot be modelled as (backend=%s): %s",
             len(illegal),
             model_name,
             backend,
