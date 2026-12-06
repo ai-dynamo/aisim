@@ -18,6 +18,9 @@ import pytest
 import yaml
 
 from aisim.generator.api import generate_backend_artifacts
+from aisim.generator.builders.dgd_model import DGDService
+from aisim.generator.builders.fpm_builder import _resolve_topology
+from aisim.sdk.config_adapter import AdapterOverrides, DynamoRecipeSource, adapt_config
 
 _VERSIONS = {"vllm": "0.20.1", "sglang": "0.5.11", "trtllm": "1.3.0rc23"}
 
@@ -56,13 +59,17 @@ def _params(total_gpus: int, gpus_per_node: int = 8) -> dict:
     }
 
 
-def _worker(backend: str, params: dict) -> dict:
+def _k8s_deploy(backend: str, params: dict) -> str:
     artifacts = generate_backend_artifacts(
         copy.deepcopy(params), backend, backend_version=_VERSIONS[backend], deployment_target="dynamo-j2"
     )
+    return artifacts["k8s_deploy.yaml"]
+
+
+def _worker(backend: str, params: dict) -> dict:
     dgd = next(
         doc
-        for doc in yaml.safe_load_all(artifacts["k8s_deploy.yaml"])
+        for doc in yaml.safe_load_all(_k8s_deploy(backend, params))
         if isinstance(doc, dict) and doc.get("kind") == "DynamoGraphDeployment"
     )
     return next(svc for svc in dgd["spec"]["services"].values() if svc.get("componentType") == "worker")
@@ -101,3 +108,53 @@ def test_multinode_worker_that_does_not_split_over_its_nodes_emits_no_dgd(caplog
 
     assert "k8s_deploy.yaml" not in artifacts
     assert "9 worker GPUs do not split evenly over 2 nodes of 8 GPUs" in caplog.text
+
+
+@pytest.mark.parametrize("backend", sorted(_VERSIONS))
+def test_multinode_worker_efa_resource_is_per_node(backend):
+    # The EFA request follows the per-Pod GPU count, not the worker total.
+    params = _params(total_gpus=16)
+    params["K8sConfig"]["transport"] = "efa"
+    params["NodeConfig"]["system_name"] = "b200_sxm"
+    worker = _worker(backend, params)
+
+    assert worker["multinode"] == {"nodeCount": 2}
+    assert worker["resources"]["limits"]["gpu"] == "8"
+    assert worker["resources"]["limits"]["custom"] == {"vpc.amazonaws.com/efa": "8"}
+
+
+def test_fpm_topology_reads_the_dgd_gpu_limit_per_node():
+    worker = DGDService(resources={"limits": {"gpu": "8"}}, multinode={"nodeCount": 2})
+    context = {"NodeConfig": {"num_gpus_per_node": 8}}
+
+    topology = _resolve_topology(context, worker, ["--tensor-parallel-size", "16"])
+
+    assert topology["node_count"] == 2
+    assert topology["gpus_per_node"] == 8
+    assert topology["total_gpus"] == 16
+
+
+def test_fpm_topology_rejects_a_per_node_limit_above_the_node_size():
+    # A total-style limit (16 on 8-GPU nodes) is now read as 16 per node.
+    worker = DGDService(resources={"limits": {"gpu": "16"}}, multinode={"nodeCount": 2})
+    context = {"NodeConfig": {"num_gpus_per_node": 8}}
+
+    with pytest.raises(ValueError, match="per-node GPU count exceeds"):
+        _resolve_topology(context, worker, ["--tensor-parallel-size", "32"])
+
+
+def test_generated_multinode_dgd_reads_back_as_its_total_gpus():
+    # Round trip: the DGD config adapter multiplies the per-Pod limit by
+    # nodeCount, so a generated TP16 worker reads back as 16 GPUs, not 32.
+    # vLLM only: the adapter does not read the generated sglang and trtllm
+    # worker commands (shell parameter expansion), independent of this limit.
+    deployment = _k8s_deploy("vllm", _params(total_gpus=16))
+
+    outcome = adapt_config(
+        DynamoRecipeSource(deployment),
+        AdapterOverrides(isl=1024, osl=256, concurrency=16, system_name="h200_sxm"),
+    ).outcomes[0]
+
+    assert outcome.request is not None, outcome
+    assert outcome.request.topology.worker.gpus_per_replica == 16
+    assert outcome.request.topology.worker.tp_size == 16
