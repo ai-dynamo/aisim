@@ -202,6 +202,21 @@ class AgenticProfileOptions(StrictModel):
         return self
 
 
+class ClientTurnaround(StrictModel):
+    """Closed-loop client delay between a slot's response and its next request.
+
+    Each delay is ``base_ms + U[0, jitter_ms)``, drawn from a stream seeded by
+    ``traffic.load.seed``; it is client time, outside every request's latency.
+    """
+
+    base_ms: NonNegativeFloat = 0.0
+    jitter_ms: NonNegativeFloat = 0.0
+
+    @property
+    def active(self) -> bool:
+        return bool(self.base_ms or self.jitter_ms)
+
+
 class TrafficPredictionLoad(StrictModel):
     agentic_warmup_policy: Literal["repeated_prefixes", "live_trajectory_v1", "primers_only"] = "repeated_prefixes"
 
@@ -210,6 +225,9 @@ class TrafficPredictionLoad(StrictModel):
         result = handler(self)
         if self.agentic_warmup_policy == "repeated_prefixes":
             result.pop("agentic_warmup_policy", None)
+        # Keep saved configurations without a turnaround byte-for-byte unchanged.
+        if self.client_turnaround is None:
+            result.pop("client_turnaround", None)
         return result
 
     type: Literal[
@@ -227,6 +245,7 @@ class TrafficPredictionLoad(StrictModel):
     agentic_snapshot: AgenticSnapshotOptions | None = None
     agentic_warmup: bool = Field(default=False, strict=True)
     agentic_profile: AgenticProfileOptions | None = None
+    client_turnaround: ClientTurnaround | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -308,6 +327,7 @@ def _validate_load_fields(load) -> None:
             "agentic_lanes",
             "agentic_snapshot",
             "agentic_profile",
+            "client_turnaround",
         )
         if getattr(load, name, None) is not None
     }
@@ -316,7 +336,7 @@ def _validate_load_fields(load) -> None:
     if load.agentic_warmup_policy != "repeated_prefixes":
         used.add("agentic_warmup_policy")
     allowed = {
-        "concurrency": {"concurrency"},
+        "concurrency": {"concurrency", "client_turnaround", "seed"},
         "poisson": {"requests_per_second", "sessions_per_second", "seed"},
         "constant_rate": {"requests_per_second", "sessions_per_second"},
         "kv_capacity_fraction": {"fraction"},
@@ -332,6 +352,8 @@ def _validate_load_fields(load) -> None:
     unexpected = used - allowed
     if unexpected:
         raise ValueError(f"traffic.load.type={load.type!r} does not accept {sorted(unexpected)}")
+    if load.type == "concurrency" and load.seed is not None and getattr(load, "client_turnaround", None) is None:
+        raise ValueError("traffic.load.seed with concurrency load seeds client_turnaround; set client_turnaround")
     required = {
         "concurrency": ("concurrency",),
         "poisson": (),

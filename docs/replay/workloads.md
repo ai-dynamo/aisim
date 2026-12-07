@@ -69,7 +69,10 @@ the current SA convention.
 | `traffic.load.concurrency` | `10` | `-` | `-` | Positive integer; explicit domains are allowed in `recommend`. |
 | `traffic.load.requests_per_second` | `null` | `-` | `-` | Positive; synthetic request open-loop load only. |
 | `traffic.load.sessions_per_second` | `null` | `-` | `-` | Positive; synthetic session open-loop load only. |
-| `traffic.load.seed` | `42` | `x` | `-` | Nonnegative; `poisson` only. |
+| `traffic.load.seed` | `42` | `x` | `-` | Nonnegative; seeds `poisson` arrivals, or the `client_turnaround` jitter with `concurrency` (which requires `client_turnaround`). |
+| `traffic.load.client_turnaround` | `null` (unset) | `x` | `-` | Optional object; `concurrency` load only, with `synthetic`, `synthetic-session`, or `trace` sources. `predict --stack engine` only. Unset or all zeros keeps resubmission at the completion instant. See [client turnaround](#client-turnaround). |
+| `traffic.load.client_turnaround.base_ms` | `0` | `x` | `-` | Nonnegative finite fixed client delay between a request's response and its slot's next request. |
+| `traffic.load.client_turnaround.jitter_ms` | `0` | `x` | `-` | Nonnegative finite width of the uniform jitter added to `base_ms`. |
 | `traffic.load.fraction` | `null` | `-` | `-` | Positive finite number; `kv_capacity_fraction` only and may exceed `1`. |
 | `traffic.load.speedup` | `1` | `-` | `-` | Positive; trace timestamp load only. |
 | `traffic.load.agentic_lanes` | `null` | `x` | `-` | Positive integer; `weka`, `agentic_mooncake`, or agentic `dynamo` timestamp replay only. |
@@ -167,6 +170,40 @@ concurrency for `concurrency` and resolved `kv_capacity_fraction` traffic, reque
 For `synthetic-session`, a session with four turns contributes four requests but only one unit to the
 load and stopping condition.
 
+<a id="client-turnaround"></a>
+
+### Client turnaround
+
+By default, a closed-loop slot sends its next request at the instant the previous one reaches its
+terminal state. A real client takes a little time to process the response and issue the next request.
+AIPerf at closed-loop concurrency, for example, was measured taking a median of 3.6 ms (p10 2.2 ms,
+p90 4.0 ms) between a response and the slot's next request. `traffic.load.client_turnaround` models
+that delay:
+
+```yaml
+traffic:
+  load:
+    type: concurrency
+    concurrency: 64
+    client_turnaround:
+      base_ms: 2.2
+      jitter_ms: 1.8
+```
+
+Each time a slot's request completes or is rejected, its next request becomes ready
+`base_ms + U[0, jitter_ms)` milliseconds later. This applies both to a session's next turn, after
+the turn's `inter_turn_delay_ms` or authored delay, and to a new session or request that takes the
+freed slot. The first `concurrency` requests still go out at time zero. The delay is client time: a
+request's arrival is the moment it is sent, so TTFT and end-to-end latency exclude the turnaround,
+but the run lasts longer and throughput falls accordingly.
+
+The jitter is drawn from a deterministic stream seeded by `traffic.load.seed` (default `42`), in the
+order slots free up. It draws from no engine random stream. Unset, `{}`, and all-zero turnarounds
+produce exactly the timing of a run without the field. The field also applies to trace sources with
+`load.type: concurrency`. It is not valid for open-loop or trace-timestamp load, whose arrival times
+are fixed by the schedule. It is supported only with `predict --stack engine`, not in recommendation
+inputs.
+
 `sessions_per_second` controls the arrival rate of new sessions. For a multi-turn session, it schedules
 the first turn; later turns follow that session's completion and `inter_turn_delay_ms` rules and do not
 count as new load arrivals. `requests_per_second` schedules independent single requests.
@@ -204,7 +241,9 @@ input; only a numeric trace-load field can be a domain.
 Mooncake session traces it scales both first-turn arrival timestamps and inter-turn delays. For
 agentic traces it scales root-node timestamps and the combined dependency delay and tool wait.
 `speedup` is deliberately rejected with `load.type: concurrency`: concurrency replaces authored
-first-arrival pacing, and inter-turn or dependency delays remain unscaled.
+first-arrival pacing, and inter-turn or dependency delays remain unscaled. With `load.type: concurrency`,
+[`client_turnaround`](#client-turnaround) adds a client delay after each completion before the
+slot's next request.
 
 <a id="same-timestamp-admission"></a>
 

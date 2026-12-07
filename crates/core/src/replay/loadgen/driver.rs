@@ -147,6 +147,60 @@ struct ConcurrencyState {
     max_active_sessions: usize,
     next_pending_session: usize,
     active_sessions: usize,
+    turnaround: Option<ClientTurnaround>,
+    turnaround_draws: u64,
+}
+
+/// Closed-loop client turnaround: the client delay between a slot's request
+/// reaching its terminal state and the slot's next request being sent, as an
+/// AIPerf client takes a few milliseconds to issue the next request. Each
+/// delay is `base_ms + U[0, jitter_ms)`, drawn from a stream seeded by `seed`
+/// in the order slots free up.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientTurnaround {
+    #[serde(default)]
+    pub base_ms: f64,
+    #[serde(default)]
+    pub jitter_ms: f64,
+    #[serde(default = "default_client_turnaround_seed")]
+    pub seed: u64,
+}
+
+fn default_client_turnaround_seed() -> u64 {
+    42
+}
+
+impl ClientTurnaround {
+    /// Whether every turnaround is zero, today's immediate resubmission.
+    pub fn is_zero(&self) -> bool {
+        self.base_ms == 0.0 && self.jitter_ms == 0.0
+    }
+
+    fn validate(&self) -> Result<()> {
+        for (name, value) in [("base_ms", self.base_ms), ("jitter_ms", self.jitter_ms)] {
+            if !(value.is_finite() && value >= 0.0) {
+                bail!("client_turnaround.{name} must be finite and non-negative, got {value}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Delay number `draw` (zero-based) of the stream: SplitMix64 of the seed
+    /// and the draw index, so it does not depend on any engine RNG stream.
+    fn delay_ms(&self, draw: u64) -> f64 {
+        if self.jitter_ms == 0.0 {
+            return self.base_ms;
+        }
+        let mut z = self
+            .seed
+            .wrapping_add(draw.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let uniform = (z >> 11) as f64 * (1.0 / (1u64 << 53) as f64);
+        self.base_ms + self.jitter_ms * uniform
+    }
 }
 
 #[derive(Debug)]
@@ -483,25 +537,46 @@ impl ConcurrencyState {
             max_active_sessions,
             next_pending_session: 0,
             active_sessions: 0,
+            turnaround: None,
+            turnaround_draws: 0,
         }
     }
 
+    /// The client's delay before a freed slot sends its next request; zero,
+    /// without consuming a draw, when no turnaround is configured.
+    fn next_turnaround_ms(&mut self) -> f64 {
+        let Some(turnaround) = self.turnaround else {
+            return 0.0;
+        };
+        let delay = turnaround.delay_ms(self.turnaround_draws);
+        self.turnaround_draws += 1;
+        delay
+    }
+
+    /// Fill free slots with pending sessions. The initial fill sends at once;
+    /// a slot freed by a finished session waits for the client turnaround.
     fn activate_pending(
         &mut self,
         sessions: &mut [SessionRuntime],
         ready_sessions: &mut BinaryHeap<ReadySession>,
         now_ms: f64,
+        after_turnaround: bool,
     ) {
         while self.active_sessions < self.max_active_sessions
             && self.next_pending_session < sessions.len()
         {
             let session_index = self.next_pending_session;
             self.next_pending_session += 1;
+            let ready_at_ms = if after_turnaround {
+                now_ms + self.next_turnaround_ms()
+            } else {
+                now_ms
+            };
             let session = &mut sessions[session_index];
             let turn_index = session.next_turn_index;
-            session.next_ready_at_ms = Some(now_ms);
+            session.next_ready_at_ms = Some(ready_at_ms);
             ready_sessions.push(ReadySession {
-                ready_at_ms: now_ms,
+                ready_at_ms,
                 session_index,
                 turn_index,
             });
@@ -516,7 +591,7 @@ impl ConcurrencyState {
         now_ms: f64,
     ) {
         self.active_sessions = self.active_sessions.saturating_sub(1);
-        self.activate_pending(sessions, ready_sessions, now_ms);
+        self.activate_pending(sessions, ready_sessions, now_ms, true);
     }
 }
 
@@ -2772,9 +2847,22 @@ impl WorkloadDriver {
             ready_sessions,
         };
         if let SchedulingPolicy::Concurrency(state) = &mut driver.policy {
-            state.activate_pending(&mut driver.sessions, &mut driver.ready_sessions, 0.0);
+            state.activate_pending(&mut driver.sessions, &mut driver.ready_sessions, 0.0, false);
         }
         Ok(driver)
+    }
+
+    /// Delay each closed-loop request after the slot's previous request ends
+    /// by the client turnaround: a session's next turn after its inter-turn
+    /// delay, and a new session after the slot's last session. The first
+    /// requests of the run are sent at once. Requires concurrency load.
+    pub fn set_client_turnaround(&mut self, turnaround: ClientTurnaround) -> Result<()> {
+        turnaround.validate()?;
+        let SchedulingPolicy::Concurrency(state) = &mut self.policy else {
+            bail!("client_turnaround requires closed-loop concurrency load");
+        };
+        state.turnaround = (!turnaround.is_zero()).then_some(turnaround);
+        Ok(())
     }
 
     /// Use stable monotonically increasing UUIDs for canonical replay.
@@ -3584,8 +3672,15 @@ impl WorkloadDriver {
                     .context("workload turn index overflow")?;
                 let has_more_turns = self.policy.schedules_sequential_turns()
                     && next_turn_index < session.turns.len();
-                let next_ready_at_ms = has_more_turns
-                    .then(|| now_ms + session.turns[next_turn_index].delay_after_previous_ms);
+                let delay_after_previous_ms =
+                    has_more_turns.then(|| session.turns[next_turn_index].delay_after_previous_ms);
+                let next_ready_at_ms = delay_after_previous_ms.map(|delay| {
+                    let turnaround = match &mut self.policy {
+                        SchedulingPolicy::Concurrency(state) => state.next_turnaround_ms(),
+                        SchedulingPolicy::Trace | SchedulingPolicy::Agentic(_) => 0.0,
+                    };
+                    now_ms + delay + turnaround
+                });
                 (next_turn_index, next_ready_at_ms, !has_more_turns)
             }
             TurnOutcome::Cancelled | TurnOutcome::Failed => (session.turns.len(), None, true),
@@ -4328,6 +4423,93 @@ mod tests {
         assert!(!driver.is_drained(), "B still in flight");
         driver.on_complete(b0[0].request_uuid, 30.0).unwrap();
         assert!(driver.is_drained());
+    }
+
+    /// The client turnaround delays a slot's next request, both a session's
+    /// next turn (after its think time) and a newly activated session, by
+    /// `base + U[0, jitter)`. The first requests go out at once.
+    #[test]
+    fn client_turnaround_delays_each_closed_loop_resubmission() {
+        let turnaround = ClientTurnaround {
+            base_ms: 2.0,
+            jitter_ms: 1.5,
+            seed: 7,
+        };
+        let mut driver = WorkloadDriver::new_concurrency(two_session_trace(), 1, 1).unwrap();
+        driver.set_client_turnaround(turnaround).unwrap();
+        let a0 = driver.pop_ready(0.0, usize::MAX);
+        assert_eq!(a0.len(), 1, "the initial fill is not delayed");
+        driver.on_complete(a0[0].request_uuid, 10.0).unwrap();
+        // Session A's next turn: completion + 5 ms think time + turnaround.
+        let ready_a1 = driver.next_ready_time_ms().unwrap();
+        let delay = ready_a1 - 15.0;
+        assert!((2.0..3.5).contains(&delay), "turn delay {delay}");
+        assert!((delay - turnaround.delay_ms(0)).abs() < 1e-9);
+        assert!(driver.pop_ready(15.0, usize::MAX).is_empty());
+        let a1 = driver.pop_ready(ready_a1, usize::MAX);
+        assert_eq!(a1.len(), 1);
+        driver.on_complete(a1[0].request_uuid, 30.0).unwrap();
+        // Session B takes the freed slot after one more turnaround.
+        let ready_b0 = driver.next_ready_time_ms().unwrap();
+        let delay = ready_b0 - 30.0;
+        assert!((2.0..3.5).contains(&delay), "session delay {delay}");
+        assert!((delay - turnaround.delay_ms(1)).abs() < 1e-9);
+        assert!(driver.pop_ready(30.0, usize::MAX).is_empty());
+        assert_eq!(driver.pop_ready(ready_b0, usize::MAX).len(), 1);
+    }
+
+    #[test]
+    fn client_turnaround_draws_stay_in_range_and_zero_keeps_exact_timing() {
+        let turnaround = ClientTurnaround {
+            base_ms: 2.2,
+            jitter_ms: 1.8,
+            seed: 42,
+        };
+        let draws: Vec<f64> = (0..10_000).map(|draw| turnaround.delay_ms(draw)).collect();
+        assert!(draws.iter().all(|delay| (2.2..4.0).contains(delay)));
+        let mean = draws.iter().sum::<f64>() / draws.len() as f64;
+        assert!((mean - 3.1).abs() < 0.02, "mean {mean}");
+        let other_seed = ClientTurnaround {
+            seed: 43,
+            ..turnaround
+        };
+        assert_ne!(draws[0], other_seed.delay_ms(0));
+        let fixed = ClientTurnaround {
+            base_ms: 3.0,
+            jitter_ms: 0.0,
+            seed: 42,
+        };
+        assert!((0..100).all(|draw| fixed.delay_ms(draw) == 3.0));
+
+        // An absent or zero turnaround resubmits at the completion instant,
+        // and only closed-loop load accepts one.
+        for configured in [
+            None,
+            Some(ClientTurnaround {
+                base_ms: 0.0,
+                jitter_ms: 0.0,
+                seed: 1,
+            }),
+        ] {
+            let mut driver = WorkloadDriver::new_concurrency(two_session_trace(), 1, 1).unwrap();
+            if let Some(turnaround) = configured {
+                driver.set_client_turnaround(turnaround).unwrap();
+            }
+            let a0 = driver.pop_ready(0.0, usize::MAX);
+            driver.on_complete(a0[0].request_uuid, 10.0).unwrap();
+            assert_eq!(driver.next_ready_time_ms(), Some(15.0));
+            let a1 = driver.pop_ready(15.0, usize::MAX);
+            driver.on_complete(a1[0].request_uuid, 20.0).unwrap();
+            assert_eq!(driver.next_ready_time_ms(), Some(20.0));
+        }
+        let mut open_loop = WorkloadDriver::new_trace(two_session_trace(), 1).unwrap();
+        assert!(open_loop.set_client_turnaround(turnaround).is_err());
+        let mut driver = WorkloadDriver::new_concurrency(two_session_trace(), 1, 1).unwrap();
+        let negative = ClientTurnaround {
+            base_ms: -1.0,
+            ..turnaround
+        };
+        assert!(driver.set_client_turnaround(negative).is_err());
     }
 
     #[test]

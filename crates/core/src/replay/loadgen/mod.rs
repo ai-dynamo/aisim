@@ -23,7 +23,7 @@ use rand08::{RngCore, SeedableRng};
 pub use driver::{
     AGENTIC_LIFECYCLE_SCHEMA_V1, AgenticLifecycleEvent, AgenticLifecycleEventKind,
     AgenticLifecycleTranscript, AgenticOutputFeedback, AgenticRuntimeFeedback,
-    AgenticTerminalFeedback, WorkloadDriver,
+    AgenticTerminalFeedback, ClientTurnaround, WorkloadDriver,
 };
 pub use dynamo::DynamoRequestTrace;
 pub use generated::GeneratedRequests;

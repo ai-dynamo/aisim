@@ -79,6 +79,7 @@ _RUNTIME_TRAFFIC_FIELDS = frozenset(
         "arrival_interval_ms",
         "arrival_seed",
         "concurrency",
+        "client_turnaround",
         "num_request_ratio",
         "kv_load_ratio",
         "max_sim_time_ms",
@@ -169,6 +170,7 @@ class EngineReplayRunnerFactory:
             supports_deferred_encoder_overlay=True,
             supports_native_epd=True,
             supports_cached_prefix_tokens=True,
+            supports_client_turnaround=True,
             supports_mtp_expected_acceptance=True,
             supports_generic_speculation=True,
             supports_mtp_host_offload=True,
@@ -1190,6 +1192,10 @@ def _startup_delay_ms(payload: Mapping[str, JSONValue]) -> float:
 
 def _materialize_requests(spec: ReplaySpec, trace_block_size: int) -> tuple[list[dict[str, JSONValue]], int | None]:
     workload = spec.workload
+    if workload.get("client_turnaround"):
+        # Materialized request lists carry fixed arrivals; only the workload
+        # driver resubmits closed-loop requests after a client turnaround.
+        raise ValueError("client_turnaround requires workload-driver traffic (workload.source_type)")
     trace_path = workload.get("trace_path")
     if trace_path is not None:
         if not isinstance(trace_path, str) or not trace_path:

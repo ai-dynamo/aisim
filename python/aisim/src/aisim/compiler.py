@@ -1437,6 +1437,17 @@ def _resolve_kv_bytes_per_token(
     )
 
 
+def _client_turnaround(workload: dict[str, JSONValue], load) -> None:
+    """Emit the closed-loop client turnaround only when it delays anything, so default payloads stay unchanged."""
+    turnaround = load.client_turnaround
+    if turnaround is not None and turnaround.active:
+        workload["client_turnaround"] = {
+            "base_ms": turnaround.base_ms,
+            "jitter_ms": turnaround.jitter_ms,
+            "seed": load.seed if load.seed is not None else 42,
+        }
+
+
 def _traffic(
     config: CorePredictionConfig,
 ) -> tuple[dict[str, JSONValue], int | None]:
@@ -1464,6 +1475,7 @@ def _traffic(
             workload["weka_chat_template"] = source.chat_template.model_dump(mode="json")
         if load.type == "concurrency":
             workload["replay_concurrency"] = load.concurrency
+            _client_turnaround(workload, load)
         else:
             workload["arrival_speedup_ratio"] = load.speedup or 1.0
             if load.agentic_lanes is not None:
@@ -1504,6 +1516,7 @@ def _traffic(
     if load.type == "concurrency":
         concurrency = load.concurrency
         workload["concurrency"] = concurrency
+        _client_turnaround(workload, load)
         load_unit = float(concurrency or 0)
     elif load.type == "poisson":
         rate = load.requests_per_second or load.sessions_per_second

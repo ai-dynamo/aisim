@@ -479,6 +479,7 @@ class RunnerCapabilities:
     supports_deferred_encoder_overlay: bool = False
     supports_mtp_host_offload: bool = False
     supports_kv_connector: bool = field(default=False, kw_only=True)
+    supports_client_turnaround: bool = field(default=False, kw_only=True)
 
     supports_agentic_primers_only: bool = False
     supports_weka_chat_template: bool = False
@@ -585,6 +586,8 @@ class RunnerCapabilities:
                     raise ValueError(f"runner does not support engine model controls {unsupported}; use --stack engine")
         if spec.workload.get("cached_prefix_tokens") and not self.supports_cached_prefix_tokens:
             raise ValueError("runner does not support cached_prefix_tokens; use --stack engine")
+        if spec.workload.get("client_turnaround") and not self.supports_client_turnaround:
+            raise ValueError("runner does not support traffic.load.client_turnaround; use --stack engine")
         for role, args in (
             ("aggregated", deployment.agg_engine_args),
             ("prefill", deployment.prefill_engine_args),
