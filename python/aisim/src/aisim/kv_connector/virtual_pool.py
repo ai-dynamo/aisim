@@ -54,8 +54,13 @@ def map_virtual(size: int, object_bytes: int, hugepages: bool = False) -> int:
     bytes. The pool is contiguous and ordinary to its users: NIXL registers and reads it like
     any buffer. It costs the body once plus one page per object that was ever written: 4 KiB,
     or 2 MiB with ``hugepages``, where all of them are in use from the start. The mapping lives
-    until the process exits.
+    until the process exits. Without hugepages, the host must use 4 KiB base pages.
     """
+    if not hugepages and mmap.PAGESIZE != SMALL_PAGE:
+        raise ValueError(
+            f"a virtual pool needs {SMALL_PAGE}-byte host pages, but this host uses {mmap.PAGESIZE}-byte "
+            "pages: this host needs --real-pool"
+        )
     page = HUGE_PAGE if hugepages else SMALL_PAGE
     objects, body = size // object_bytes, object_bytes - page
     if size % object_bytes or object_bytes % page or body <= 0:

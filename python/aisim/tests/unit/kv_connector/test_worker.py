@@ -11,6 +11,7 @@ import ctypes
 import hashlib
 import importlib.metadata
 import json
+import mmap
 import os
 import shutil
 import signal
@@ -26,7 +27,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from aisim.kv_connector import numa, object_header, server
+from aisim.kv_connector import numa, object_header, server, virtual_pool
 from aisim.kv_connector.__main__ import main
 from aisim.kv_connector.fake import FakeEngine
 from aisim.kv_connector.rank import _Rank, claim_store
@@ -568,6 +569,7 @@ linux_only = pytest.mark.skipif(sys.platform != "linux", reason="the pools use L
 
 
 @linux_only
+@pytest.mark.skipif(mmap.PAGESIZE != SMALL_PAGE, reason="the non-hugepage virtual pool requires 4 KiB host pages")
 def test_virtual_pool_gives_each_object_a_private_header_page_over_one_shared_body():
     def pss():
         line = next(
@@ -590,6 +592,29 @@ def test_virtual_pool_gives_each_object_a_private_header_page_over_one_shared_bo
     assert pss() - before < objects * object_bytes // 8  # one body, the header pages, and this test's copies
     with pytest.raises(ValueError, match="needs --real-pool"):
         map_virtual(objects * object_bytes + SMALL_PAGE, object_bytes)
+
+
+@linux_only
+@pytest.mark.parametrize("host_page", [16384, 65536])
+def test_virtual_pool_rejects_larger_host_pages_before_mapping(monkeypatch, host_page):
+    monkeypatch.setattr(mmap, "PAGESIZE", host_page)
+    monkeypatch.setattr(virtual_pool, "_mmap", lambda *args: pytest.fail("unsupported host reached mmap"))
+    with pytest.raises(ValueError, match=f"host uses {host_page}-byte pages:.*--real-pool"):
+        map_virtual(4 * 262144, 262144)
+
+
+@linux_only
+@pytest.mark.parametrize("host_page", [16384, 65536])
+def test_virtual_pool_hugepages_accepts_larger_base_pages(monkeypatch, host_page):
+    monkeypatch.setattr(mmap, "PAGESIZE", host_page)
+
+    def unavailable(count):
+        assert count == 5  # Four private header hugepages and one shared body hugepage.
+        raise OSError("test hugepage pool is unavailable")
+
+    monkeypatch.setattr(virtual_pool, "_need_hugepages", unavailable)
+    with pytest.raises(OSError, match="test hugepage pool is unavailable"):
+        map_virtual(8 * HUGE_PAGE, 2 * HUGE_PAGE, hugepages=True)
 
 
 TWO_NODES = {0: ({0, 1}, 100), 1: ({4, 5}, 300)}

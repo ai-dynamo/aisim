@@ -476,6 +476,9 @@ pool (NIXL storage with `nixl_buffer_device: cpu`); other configurations need
 `--real-pool`. Storage reads and writes are
 faster on the virtual pool than on real memory; use `--real-pool` when their
 timing matters. LMCache's `local_cpu_use_hugepages` is honored.
+Without hugepages, the virtual pool requires 4 KiB host pages. On hosts with
+larger base pages, startup fails with the detected page size and asks for
+`--real-pool`; the hugepage virtual pool does not have this restriction.
 
 On a host with more than one NUMA node the worker binds its CPUs and memory to
 one node at start-up, because a pool on another node than the worker's CPUs
