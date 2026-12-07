@@ -3865,6 +3865,36 @@ fn a_flush_fails_the_run_on_another_backend(
     );
 }
 
+/// HiCache and Mamba keep stores that a flush cannot reset. Their ordinary
+/// workloads succeed, but a flush must fail the run both inside the initial
+/// two-ms prefill pass (0.5 ms) and after the request has completed (20 ms).
+#[rstest::rstest]
+#[case::hicache(serde_json::json!({"hicache": {"num_host_blocks": 32}}))]
+#[case::mamba_cache(serde_json::json!({"mamba_cache": {"max_states": 4}}))]
+fn a_flush_fails_the_run_on_an_unsupported_sglang_cache(
+    #[case] sglang: serde_json::Value,
+    #[values(false, true)] host_loop: bool,
+    #[values(0.5, 20.0)] at_ms: f64,
+) {
+    let spec = spec_with(Backend::Sglang, false, 1, 2.0, |rank| {
+        rank.enable_prefix_caching = true;
+        rank.kv_cache_bytes_per_token = Some(250_000);
+        rank.sglang = serde_json::from_value(sglang).unwrap();
+        rank.sglang.host_loop = host_loop;
+    });
+    let source = || Canceller::default().submit(0.0, prompted(1, 7, 2));
+    let report = run_external(spec.clone(), source()).unwrap();
+    assert_eq!(
+        record(&report, 1).terminal_status,
+        ReplayTerminalStatus::Completed
+    );
+    let error = run_external(spec, source().flush(at_ms)).unwrap_err();
+    assert!(
+        matches!(&error, ReplayError::Engine(message) if message.contains("a cache flush is not modeled")),
+        "{error:?}"
+    );
+}
+
 /// Under SGLang `host_loop: true`, cancelling a running request while a forward
 /// is in flight keeps the rank non-drained until the next iteration observes
 /// that forward. Because `on_quiescent` waits for observation (t = 80) instead

@@ -1057,17 +1057,23 @@ impl SglangCore {
             .is_some_and(|host| host.has_deferred_cancellation(uuid))
     }
 
+    /// Validate capability independently of whether the rank is busy.
+    pub(crate) fn validate_cache_flush(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.kv_manager.models_flush_cache(),
+            "a cache flush is not modeled with the SGLang host cache (hicache), Mamba cache or \
+             Belady eviction"
+        );
+        Ok(())
+    }
+
     /// SGLang v0.5.22 `Scheduler.flush_cache`: when the scheduler is fully
     /// idle, drop every cached page and return the page allocator to its
     /// initial state; otherwise change nothing and report failure. The
     /// admission ratio needs no reset here: the next pass of an idle group
     /// starts a new wave, which resets it.
     fn flush_cache(&mut self) -> anyhow::Result<bool> {
-        anyhow::ensure!(
-            self.kv_manager.models_flush_cache(),
-            "a cache flush is not modeled with the SGLang host cache (hicache), Mamba cache or \
-             Belady eviction"
-        );
+        self.validate_cache_flush()?;
         if !self.is_fully_idle() {
             return Ok(false);
         }

@@ -384,10 +384,10 @@ impl RankEngine for SchedulerRank {
             );
         }
         if command == Command::FlushCache {
-            ensure!(
-                matches!(self.core, EngineCore::Sglang(_)),
-                "a cache flush is modeled only for backend=sglang"
-            );
+            let EngineCore::Sglang(core) = &self.core else {
+                anyhow::bail!("a cache flush is modeled only for backend=sglang");
+            };
+            core.validate_cache_flush()?;
             if context.pass_in_flight {
                 // A pass in flight owns its batch even after the core has
                 // released the requests it completed; SGLang flushes only
@@ -1706,6 +1706,82 @@ mod tests {
             &config,
         )
         .unwrap()
+    }
+
+    /// Belady cannot use an external Replay source, but native callers can
+    /// flush a rank with an attached oracle. Rejection must be independent of
+    /// pass state and leave the committed batch and its KV events intact.
+    #[test]
+    fn a_flush_rejects_belady_while_idle_and_during_a_pass() {
+        use crate::engine::belady::{BeladyOracle, input_sequence_hashes};
+
+        let config = EngineConfig {
+            backend: Backend::Sglang,
+            enable_prefix_caching: true,
+            emit_kv_events: true,
+            ..rank_config(WorkerType::Aggregated)
+        };
+        let mut rank = SchedulerRank::new(
+            RankIdentity {
+                worker_id: 0,
+                dp_rank: 0,
+                dp_size: NonZeroU32::MIN,
+            },
+            &config,
+        )
+        .unwrap();
+        let request_id = Uuid::from_u128(90_003);
+        rank.set_belady_oracle(
+            BeladyOracle::new(vec![(
+                request_id,
+                input_sequence_hashes(&[1, 2, 3, 4], config.block_size),
+            )])
+            .unwrap(),
+        );
+        let idle_error = rank
+            .apply_command_effects(
+                Command::FlushCache,
+                CommandContext {
+                    now_ms: 0.0,
+                    pass_in_flight: false,
+                },
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            idle_error
+                .to_string()
+                .contains("a cache flush is not modeled")
+        );
+        assert!(rank.is_drained());
+
+        let mut pending = start_request_pass(&mut rank, request_id, vec![5]);
+        let before = rank.metrics();
+        let pending_before = pending.effects.clone();
+        let error = rank
+            .apply_command_effects(
+                Command::FlushCache,
+                CommandContext {
+                    now_ms: 1.0,
+                    pass_in_flight: true,
+                },
+                Some(&mut pending),
+            )
+            .unwrap_err();
+        assert_eq!(error.to_string(), idle_error.to_string());
+        assert_eq!(rank.metrics(), before);
+        assert_eq!(pending.effects, pending_before);
+        let completion = rank.complete_pass(pending, 10.0).unwrap();
+        assert_eq!(completion.outputs.len(), 1);
+        assert_eq!(completion.outputs[0].request_id, request_id);
+        assert!(completion.outputs[0].completed);
+        assert!(
+            completion
+                .kv_events
+                .iter()
+                .all(|event| { !matches!(event.data, crate::engine::KvEventData::Cleared) })
+        );
+        assert!(rank.is_drained());
     }
 
     fn host_rank(observer: Arc<HostEventCapture>) -> SchedulerRank {
