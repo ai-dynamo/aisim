@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 
 from .numa import bind, node_option
-from .server import claim_socket, serve
+from .server import claim_socket, clear_reports, serve
 
 _GEOMETRY = ("num_layers", "num_kv_heads", "head_dim", "kv_dtype")
 
@@ -91,6 +91,7 @@ def main(argv: list[str] | None = None) -> int:
     # The socket file tells the client that the engine is ready; one left by a killed worker must not.
     claim = claim_socket(args.socket)
     try:
+        clear_reports(args.out_dir)
         if args.engine == "fake":
             from .fake import FakeEngine
 
@@ -101,6 +102,7 @@ def main(argv: list[str] | None = None) -> int:
             args.ops_path = str(args.out_dir / "ops.jsonl")
             # Before the rank processes exist: they inherit it.
             placement = bind(args.numa_node, need_kb=_real_pool_kb(args))
+            args.bound_numa_node = placement["node"]
             engine = LMCacheEngine(args)
             engine.setup["numa"] = placement
         return serve(engine, args.socket, args.out_dir, args.block_size)

@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 class _Request:
     tokens: list[int]
     prompt_len: int
+    length: int = 0
     keys: list[int] = field(default_factory=list)
     hit: int | None = None
     computed: int = 0
@@ -34,8 +35,8 @@ class FakeEngine:
         self._extend(self._requests[request_id], len(tokens))
 
     def _extend(self, request: _Request, length: int) -> None:
-        """Pad with placeholder output tokens up to ``length`` and key the new full chunks."""
-        request.tokens.extend([0] * (length - len(request.tokens)))
+        """Track generated length, but key only the prompt tokens whose identity is known."""
+        request.length = length
         for end in range((len(request.keys) + 1) * self._chunk, len(request.tokens) + 1, self._chunk):
             previous = request.keys[-1] if request.keys else 0
             request.keys.append(hash((previous, tuple(request.tokens[end - self._chunk : end]))))
@@ -54,7 +55,7 @@ class FakeEngine:
 
     def _external(self, request: _Request, local: int) -> int:
         # A full hit leaves the last token to compute, as vLLM needs its logits.
-        return max(request.hit - local - (request.hit == len(request.tokens)), 0)
+        return max(request.hit - local - (request.hit == request.length), 0)
 
     def start_load(self, step: dict) -> tuple[float, dict[str, int]]:
         self._finish(step["finished"])

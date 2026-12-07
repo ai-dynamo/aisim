@@ -425,9 +425,12 @@ python -m aisim.kv_connector --engine fake --socket /run/aisim/kv-0-0.sock \
   an interrupted worker left before starting the next one, so that the wait
   cannot see the old file. Do not test readiness by connecting: the worker
   serves the one client that connects.
-- Give each worker its own `--out-dir`; a worker overwrites the files of an
-  earlier run there. It receives `stats.json` (versions, pool layout, totals, memory, the
-  error if any), `requests.jsonl` (hit, loaded and saved tokens per request),
+- Give each worker its own `--out-dir`; a worker clears the files of an
+  earlier run before starting its engine. Launched workers also clear them before
+  spawning, so an argument error cannot leave successful results from a previous
+  attempt. Reports have owner-only permissions. It receives `stats.json`
+  (versions, pool layout, totals, memory, the error if any), `requests.jsonl`
+  (hit, loaded and saved tokens per request),
   `steps.jsonl` (load and save time per pass) and, from the first command,
   `ops.jsonl` (lookups and storage reads and writes). The worker exits with
   status 0 only after a run that the engine closed without a failure.
@@ -479,6 +482,10 @@ timing matters. LMCache's `local_cpu_use_hugepages` is honored.
 Without hugepages, the virtual pool requires 4 KiB host pages. On hosts with
 larger base pages, startup fails with the detected page size and asks for
 `--real-pool`; the hugepage virtual pool does not have this restriction.
+For a NUMA-bound worker, hugepage admission checks the bound node as well as the
+host. Linux exposes hugepage reservations only globally, so the check conservatively
+subtracts all host reservations from that node's free pages. Reserve enough pages
+on the selected node before startup; free pages on other nodes cannot back its pool.
 
 On a host with more than one NUMA node the worker binds its CPUs and memory to
 one node at start-up, because a pool on another node than the worker's CPUs
@@ -496,6 +503,8 @@ Generated tokens are placeholders, since AISim produces no token IDs: reuse
 of generated tokens' KV by a later turn (LMCache `save_decode_cache`) and a
 resumed request's loads past the chunk boundary that follows its prompt are
 not modeled.
+The fake engine keys only known prompt tokens, so placeholder output tokens
+cannot create cache hits on resume.
 
 `timeout_ms` bounds the time to receive each complete reply, including all loads
 or all saves of one pass. Receiving part of a reply does not restart the deadline.

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import hashlib
 import json
@@ -17,12 +18,29 @@ import struct
 import threading
 import time
 import traceback
+import uuid
 from collections import Counter
 from pathlib import Path
 
 PROTOCOL_VERSION = 1
 _SAMPLE_SECONDS = 1.0
-_STARTING = ".starting"
+
+
+def clear_reports(out_dir: Path) -> None:
+    """Invalidate previous results before any part of a new attempt can fail."""
+    for name in ("stats.json", "requests.jsonl", "steps.jsonl", "ops.jsonl"):
+        (out_dir / name).unlink(missing_ok=True)
+
+
+def _private_report(path: Path):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.ftruncate(fd, 0)
+        return os.fdopen(fd, "w")
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 class Session:
@@ -38,8 +56,8 @@ class Session:
         self._totals: Counter = Counter()
         self._memory = _MemorySampler(engine.pids)
         (out_dir / "stats.json").unlink(missing_ok=True)  # a killed run must not leave an older run's stats
-        self._requests_file = (out_dir / "requests.jsonl").open("w")
-        self._steps_file = (out_dir / "steps.jsonl").open("w")
+        self._requests_file = _private_report(out_dir / "requests.jsonl")
+        self._steps_file = _private_report(out_dir / "steps.jsonl")
         self.exit_code: int | None = None  # set by close
 
     def handle(self, message: dict) -> dict | None:
@@ -135,7 +153,8 @@ class Session:
         if memory is not None:
             memory["logical_g2_bytes"] = self._engine.logical_g2_bytes
         stats = {"client": self._client, **self._engine.setup, "totals": dict(self._totals), "memory": memory, **extra}
-        (self._out_dir / "stats.json").write_text(json.dumps(stats, indent=2) + "\n")
+        with _private_report(self._out_dir / "stats.json") as report:
+            report.write(json.dumps(stats, indent=2) + "\n")
 
 
 class _MemorySampler:
@@ -215,12 +234,36 @@ def claim_socket(socket_path: str) -> int:
         if isinstance(error, BlockingIOError):
             raise RuntimeError(f"another worker is serving {socket_path}") from None
         raise
-    for path in (socket_path, socket_path + _STARTING):
-        if os.path.lexists(path) and not stat.S_ISSOCK(os.lstat(path).st_mode):
-            os.close(lock)
-            raise RuntimeError(f"{path} exists and is not a socket")
-        Path(path).unlink(missing_ok=True)
+    if os.path.lexists(socket_path) and not stat.S_ISSOCK(os.lstat(socket_path).st_mode):
+        os.close(lock)
+        raise RuntimeError(f"{socket_path} exists and is not a socket")
+    Path(socket_path).unlink(missing_ok=True)
     return lock
+
+
+def _listen(listener: socket.socket, socket_path: str) -> None:
+    # A unique sibling stays within the advertised endpoint's pathname length. bind() refuses
+    # occupied names; neither claiming an endpoint nor cleanup removes another worker's staging.
+    endpoint = Path(socket_path)
+    for _ in range(128):
+        staging = endpoint.with_name(uuid.uuid4().hex[: min(12, len(endpoint.name.encode()))])
+        if staging == endpoint:
+            continue
+        try:
+            listener.bind(str(staging))
+        except OSError as error:
+            if error.errno == errno.EADDRINUSE:
+                continue
+            raise
+        break
+    else:
+        raise RuntimeError(f"cannot find an unused staging socket beside {socket_path}")
+    try:
+        listener.listen()
+        os.rename(staging, endpoint)
+    except BaseException:
+        staging.unlink(missing_ok=True)
+        raise
 
 
 class _Terminated(Exception):
@@ -239,9 +282,7 @@ def serve(engine, socket_path: str, out_dir: Path, block_size: int) -> int:
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
             # The path is the readiness signal, so it appears only once a connect can succeed.
-            listener.bind(socket_path + _STARTING)
-            listener.listen()
-            os.rename(socket_path + _STARTING, socket_path)
+            _listen(listener, socket_path)
             connection, _ = listener.accept()
             threading.Thread(target=_refuse_more_clients, args=(listener,), daemon=True).start()
             with connection, connection.makefile("rwb") as stream:

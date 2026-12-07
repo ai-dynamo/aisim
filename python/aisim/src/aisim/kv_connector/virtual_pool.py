@@ -14,6 +14,7 @@ from pathlib import Path
 SMALL_PAGE = 4096
 HUGE_PAGE = 2 << 20
 _HUGE_POOL = Path("/sys/kernel/mm/hugepages/hugepages-2048kB")
+_NODES = Path("/sys/devices/system/node")
 
 # CPython builds against old headers lack these constants and os.memfd_create.
 _MAP_FIXED = 0x10
@@ -36,17 +37,28 @@ def _mmap(address: int | None, length: int, prot: int, flags: int, fd: int, what
     return mapped
 
 
-def _need_hugepages(count: int) -> None:
+def _need_hugepages(count: int, numa_node: int | None = None) -> None:
     # Checked before mapping: the kernel's own failure is a bare ENOMEM.
     if not _HUGE_POOL.exists():
         raise OSError("use_hugepages is set but this host has no 2 MiB hugepage pool")
     # Pages another mapping has reserved (another TP rank's pool, for one) are still counted as free.
-    free = int((_HUGE_POOL / "free_hugepages").read_text()) - int((_HUGE_POOL / "resv_hugepages").read_text())
+    reserved = int((_HUGE_POOL / "resv_hugepages").read_text())
+    free = int((_HUGE_POOL / "free_hugepages").read_text()) - reserved
+    location = "host"
+    if numa_node is not None:
+        node_pool = _NODES / f"node{numa_node}/hugepages/hugepages-2048kB"
+        # Linux exposes reservations only globally. Conservatively charge all of them to the
+        # bound node; pages on another node cannot back a pool under strict MPOL_BIND.
+        node_free = int((node_pool / "free_hugepages").read_text()) - reserved
+        free = min(free, node_free)
+        location = f"bound NUMA node {numa_node}"
     if free < count:
-        raise OSError(f"use_hugepages is set but the pool needs {count} free 2 MiB hugepages and the host has {free}")
+        raise OSError(
+            f"use_hugepages is set but the pool needs {count} free 2 MiB hugepages and the {location} has {free}"
+        )
 
 
-def map_virtual(size: int, object_bytes: int, hugepages: bool = False) -> int:
+def map_virtual(size: int, object_bytes: int, hugepages: bool = False, *, numa_node: int | None = None) -> int:
     """Map a pool of ``size`` bytes for fixed objects of ``object_bytes`` and return its address.
 
     Every object gets a private first page, whose first 4 KiB identify it, and shares the rest
@@ -72,7 +84,7 @@ def map_virtual(size: int, object_bytes: int, hugepages: bool = False) -> int:
     if (limit := int(Path("/proc/sys/vm/max_map_count").read_text())) < 2 * objects + 4096:
         raise OSError(f"a virtual pool of {objects} objects needs {2 * objects} mappings; vm.max_map_count is {limit}")
     if hugepages:
-        _need_hugepages(objects + body // HUGE_PAGE)
+        _need_hugepages(objects + body // HUGE_PAGE, numa_node)
 
     fd = _libc.memfd_create(b"aisim-kv-pool", _MFD_CLOEXEC | (_MFD_HUGE_2MB if hugepages else 0))
     if fd < 0:
@@ -95,9 +107,9 @@ def map_virtual(size: int, object_bytes: int, hugepages: bool = False) -> int:
     return base
 
 
-def map_hugepages(size: int) -> int:
+def map_hugepages(size: int, *, numa_node: int | None = None) -> int:
     """Map ``size`` real bytes on 2 MiB hugepages and return the address."""
     if size % HUGE_PAGE:
         raise ValueError(f"a hugepage pool must be a multiple of 2 MiB, not {size} bytes")
-    _need_hugepages(size // HUGE_PAGE)
+    _need_hugepages(size // HUGE_PAGE, numa_node)
     return _mmap(None, size, _RW, _ANONYMOUS | _MAP_HUGE_2MB, -1, "the hugepage pool")

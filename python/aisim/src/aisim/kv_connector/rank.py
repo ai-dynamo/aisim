@@ -39,6 +39,8 @@ def claim_store(config, existing_store: bool) -> None:
     which a file in the directory records: a directory that replaces it starts over.
     """
     extra = config.extra_config or {}
+    if extra.get("enable_nixl_storage") and extra.get("nixl_pool_size", 0):
+        raise RuntimeError("the worker supports the dynamic NIXL backend only: set nixl_pool_size to 0")
     if existing_store or not extra.get("enable_nixl_storage"):
         return
     # LMCache's dynamic NIXL backend, the one the worker supports, takes the string as one
@@ -174,12 +176,14 @@ class _Rank:
                 if shm_name:
                     raise RuntimeError("a shared-memory pool (shm_name) needs --real-pool")
                 # LMCache would allocate and zero the whole pool; here only the headers are real.
-                address = map_virtual(size, object_bytes, use_hugepages)
+                address = map_virtual(
+                    size, object_bytes, use_hugepages, numa_node=getattr(options, "bound_numa_node", None)
+                )
                 page = HUGE_PAGE if use_hugepages else SMALL_PAGE
                 self._pool.update(object_bytes=object_bytes, objects=size // object_bytes, header_page_bytes=page)
             elif use_hugepages:
                 # Off CUDA, LMCache answers this with ordinary pages and a warning.
-                address = map_hugepages(size)
+                address = map_hugepages(size, numa_node=getattr(options, "bound_numa_node", None))
             if address is None:
                 buffer = allocate(size, numa_mapping, shm_name)
             else:

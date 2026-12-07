@@ -58,6 +58,8 @@ class Workers:
         launch = self._launch
         if launch is None:
             return
+        from .server import clear_reports
+
         engine = self.config.engine
         worker = engine.workers.aggregated
         parallel = worker.parallelism
@@ -69,6 +71,7 @@ class Workers:
         for name in (f"{w}-{d}" for w in range(parallel.replicas) for d in range(parallel.attention_data)):
             out_dir = Path(launch.out_dir, name)
             out_dir.mkdir(parents=True, exist_ok=True)
+            clear_reports(out_dir)
             socket = self._sockets / f"{name}.sock"
             # The launch arguments come last, so they override the values taken from the engine.
             command = [launch.python or sys.executable, "-m", "aisim.kv_connector"]

@@ -140,6 +140,139 @@ def test_worker_cleanup_after_an_assertion_failure(tmp_path):
     assert not os.path.exists(worker._socket_dir.name)
 
 
+@pytest.mark.parametrize("length", [8, 12])
+def test_resumed_fake_hits_do_not_include_unknown_generated_tokens(length):
+    engine = FakeEngine(4)
+    engine.request("stored", [1] * 4 + [0] * 8)
+    engine.start_load(step(new=[new("stored", 0, 0, 12)]))
+    assert engine.wait_for_save()[1] == {"stored": 12}
+    engine.request("resumed", [1] * 4)
+    assert engine.lookup("resumed", local=0, length=length) == (4, 4)
+    # The full-hit last-token rule still uses the actual sequence length.
+    engine.request("full", [1] * 4)
+    assert engine.lookup("full", local=0, length=4) == (3, 4)
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_result_files_are_private_even_when_reopened(tmp_path, existing):
+    names = ("requests.jsonl", "steps.jsonl", "stats.json")
+    if existing:
+        for name in names:
+            path = tmp_path / name
+            path.write_text("previous report")
+            path.chmod(0o644)
+    previous = os.umask(0o022)
+    try:
+        session = server.Session(FakeEngine(4), tmp_path, 16)
+        session.handle({"op": "hello", **HELLO})
+        session.handle({"op": "request", "id": "private", "tokens": [1, 2, 3, 4]})
+        session.handle({"op": "close", "finished": ["private"]})
+    finally:
+        os.umask(previous)
+    assert all((tmp_path / name).stat().st_mode & 0o777 == 0o600 for name in names)
+    assert json.loads((tmp_path / "requests.jsonl").read_text())["id"] == "private"
+
+
+def test_failed_engine_startup_clears_reports_only_after_claim(tmp_path, monkeypatch):
+    from aisim.kv_connector import supervisor
+
+    names = ("stats.json", "requests.jsonl", "steps.jsonl", "ops.jsonl")
+    for name in names:
+        (tmp_path / name).write_text("previous successful attempt")
+
+    def fail(options):
+        raise RuntimeError("LMCache version check failed")
+
+    monkeypatch.setattr(supervisor, "LMCacheEngine", fail)
+    with tempfile.TemporaryDirectory(prefix="kvc") as directory:
+        path = str(Path(directory) / "s")
+        args = [
+            "--socket",
+            path,
+            "--out-dir",
+            str(tmp_path),
+            "--block-size",
+            "16",
+            "--model",
+            "test/model",
+            "--lmcache-config",
+            "unused.yaml",
+            "--numa-node",
+            "off",
+        ]
+        claim = server.claim_socket(path)
+        try:
+            with pytest.raises(RuntimeError, match="another worker is serving"):
+                main(args)
+            assert all((tmp_path / name).read_text() == "previous successful attempt" for name in names)
+        finally:
+            os.close(claim)
+        with pytest.raises(RuntimeError, match="LMCache version check failed"):
+            main(args)
+    assert not any((tmp_path / name).exists() for name in names)
+
+
+def test_socket_claim_does_not_remove_another_workers_starting_endpoint():
+    with tempfile.TemporaryDirectory(prefix="kvc") as directory:
+        path = str(Path(directory) / "s")
+        other = path + ".starting"
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(other)
+            listener.listen()
+            claim = server.claim_socket(path)
+            try:
+                with socket.socket(socket.AF_UNIX) as client:
+                    client.connect(other)
+                    connection, _ = listener.accept()
+                    connection.close()
+            finally:
+                os.close(claim)
+
+
+@pytest.mark.parametrize("long_name", [False, True])
+def test_socket_readiness_staging_fits_the_public_path_and_preserves_occupied_names(monkeypatch, long_name):
+    with tempfile.TemporaryDirectory(prefix="kvc") as directory:
+        name = "s" * (103 - len(directory.encode()) - 1) if long_name else "s"
+        path = str(Path(directory) / name)
+        occupied = Path(directory) / ("a" * min(12, len(name)))
+        candidates = iter(["a" * 32, "b" * 32])
+        monkeypatch.setattr(server.uuid, "uuid4", lambda: SimpleNamespace(hex=next(candidates)))
+        with (
+            socket.socket(socket.AF_UNIX) as other,
+            socket.socket(socket.AF_UNIX) as listener,
+            socket.socket(socket.AF_UNIX) as reused,
+        ):
+            other.bind(str(occupied))
+            other.listen()
+            rename = os.rename
+            published = []
+
+            def publish(staging, endpoint):
+                rename(staging, endpoint)
+                # Another listener can use the staging name immediately after publication.
+                reused.bind(str(staging))
+                reused.listen()
+                published.append(str(staging))
+
+            monkeypatch.setattr(os, "rename", publish)
+
+            class ReadyListener:
+                def bind(self, staging):
+                    assert len(staging.encode()) <= len(path.encode())
+                    listener.bind(staging)
+
+                def listen(self):
+                    assert not Path(path).exists()
+                    listener.listen()
+
+            server._listen(ReadyListener(), path)
+            for endpoint, accepting in ((path, listener), (str(occupied), other), (published[0], reused)):
+                with socket.socket(socket.AF_UNIX) as client:
+                    client.connect(endpoint)
+                    connection, _ = accepting.accept()
+                    connection.close()
+
+
 @pytest.mark.parametrize(
     "first",
     [
@@ -429,6 +562,8 @@ def test_stats_identify_unreadable_memory_samples(monkeypatch, worker_factory, e
     engine.pids = (123,)
     monkeypatch.setattr(fake, "FakeEngine", lambda chunk_size: engine)
     monkeypatch.setattr(server._MemorySampler, "_run", lambda self: None)
+    exists = Path.exists
+    monkeypatch.setattr(Path, "exists", lambda path: str(path) == "/proc/self/smaps_rollup" or exists(path))
 
     def read_proc(path, field):
         if path.startswith("/proc/123/"):
@@ -455,6 +590,8 @@ def test_stats_identify_unreadable_memory_samples(monkeypatch, worker_factory, e
 
 def test_memory_sampler_keeps_past_gaps_visible_after_recovery(monkeypatch):
     monkeypatch.setattr(server._MemorySampler, "_run", lambda self: None)
+    exists = Path.exists
+    monkeypatch.setattr(Path, "exists", lambda path: str(path) == "/proc/self/smaps_rollup" or exists(path))
 
     def unreadable(path, field):
         if "/123/" in path:
@@ -608,8 +745,9 @@ def test_virtual_pool_rejects_larger_host_pages_before_mapping(monkeypatch, host
 def test_virtual_pool_hugepages_accepts_larger_base_pages(monkeypatch, host_page):
     monkeypatch.setattr(mmap, "PAGESIZE", host_page)
 
-    def unavailable(count):
+    def unavailable(count, numa_node):
         assert count == 5  # Four private header hugepages and one shared body hugepage.
+        assert numa_node is None
         raise OSError("test hugepage pool is unavailable")
 
     monkeypatch.setattr(virtual_pool, "_need_hugepages", unavailable)
@@ -657,6 +795,7 @@ def test_numa_binding_decision(choice, nodes, refused, bound, outcome):
 @pytest.mark.parametrize("choice", ["auto", 1])
 @pytest.mark.parametrize(("previous_mode", "previous_mask"), [(0, 0), (3, 3)])
 def test_numa_affinity_failure_restores_the_previous_memory_policy(monkeypatch, choice, previous_mode, previous_mask):
+    monkeypatch.setattr(os, "uname", lambda: SimpleNamespace(machine="x86_64"), raising=False)
     policy = [previous_mode, previous_mask]
 
     def syscall(number, *args):
@@ -683,6 +822,7 @@ def test_numa_affinity_failure_restores_the_previous_memory_policy(monkeypatch, 
 
 
 def test_numa_failed_memory_policy_restore_cannot_report_an_unbound_worker(monkeypatch):
+    monkeypatch.setattr(os, "uname", lambda: SimpleNamespace(machine="x86_64"), raising=False)
     calls = []
 
     def syscall(number, *args):
@@ -725,7 +865,7 @@ def test_hugepage_pools_fail_loudly_when_the_host_cannot_back_them():
     with pytest.raises(ValueError, match="needs --real-pool"):
         map_virtual(4 * (HUGE_PAGE + SMALL_PAGE), HUGE_PAGE + SMALL_PAGE, hugepages=True)
     free = Path("/sys/kernel/mm/hugepages/hugepages-2048kB/free_hugepages")
-    free_pages = int(free.read_text()) if free.exists() else 0
+    free_pages = int(free.read_text()) - int(free.with_name("resv_hugepages").read_text()) if free.exists() else 0
     if free_pages >= 5:
         # Two objects of two hugepages: a private header hugepage each, and one shared body.
         pool = (ctypes.c_uint8 * (4 * HUGE_PAGE)).from_address(map_virtual(4 * HUGE_PAGE, 2 * HUGE_PAGE, True))
@@ -740,6 +880,25 @@ def test_hugepage_pools_fail_loudly_when_the_host_cannot_back_them():
             map_virtual(4 * HUGE_PAGE, 2 * HUGE_PAGE, hugepages=True)
         with pytest.raises(OSError, match="use_hugepages is set but"):
             map_hugepages(2 * HUGE_PAGE)
+
+
+@pytest.mark.parametrize(("node_free", "reserved", "allowed"), [(0, 0, False), (5, 1, True), (5, 4, False)])
+def test_hugepage_preflight_uses_the_bound_nodes_capacity(tmp_path, monkeypatch, node_free, reserved, allowed):
+    host = tmp_path / "host"
+    node = tmp_path / "node1/hugepages/hugepages-2048kB"
+    host.mkdir()
+    node.mkdir(parents=True)
+    (host / "free_hugepages").write_text("100")
+    (host / "resv_hugepages").write_text(str(reserved))
+    (node / "free_hugepages").write_text(str(node_free))
+    monkeypatch.setattr(virtual_pool, "_HUGE_POOL", host)
+    monkeypatch.setattr(virtual_pool, "_NODES", tmp_path)
+    virtual_pool._need_hugepages(3)  # the host-wide count alone would admit every case
+    if allowed:
+        virtual_pool._need_hugepages(3, numa_node=1)
+    else:
+        with pytest.raises(OSError, match="bound NUMA node 1"):
+            virtual_pool._need_hugepages(3, numa_node=1)
 
 
 def test_saves_need_a_store_of_the_workers_own_or_an_explicit_flag(tmp_path):
@@ -762,6 +921,28 @@ def test_saves_need_a_store_of_the_workers_own_or_an_explicit_flag(tmp_path):
             claim_store(foreign, False)
         claim_store(foreign, True)
     assert sorted(path.name for path in own.iterdir()) == ["object"]
+
+
+@pytest.mark.parametrize("existing_store", [False, True])
+def test_static_nixl_pool_is_rejected_before_any_store_is_touched(tmp_path, existing_store):
+    served, empty = tmp_path / "served", tmp_path / "empty"
+    served.mkdir()
+    empty.mkdir()
+    (served / "object").write_text("real KV data")
+    config = SimpleNamespace(
+        extra_config={
+            "enable_nixl_storage": True,
+            "nixl_backend": "POSIX",
+            "nixl_path": f"{served},{empty}",
+            "nixl_pool_size": 1,
+        }
+    )
+    with pytest.raises(RuntimeError, match="dynamic NIXL backend only"):
+        claim_store(config, existing_store)
+    assert [path.name for path in served.iterdir()] == ["object"]
+    assert (served / "object").read_text() == "real KV data"
+    assert not list(empty.iterdir())
+    assert not (tmp_path / "served,empty").exists()
 
 
 G3 = """save_unfull_chunk: false
