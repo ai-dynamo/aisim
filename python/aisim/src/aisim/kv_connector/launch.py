@@ -62,7 +62,10 @@ class Workers:
             command = [launch.python or sys.executable, "-m", "aisim.kv_connector"]
             command += ["--socket", str(socket), "--out-dir", str(out_dir)]
             command += ["--block-size", str(resolve_block_size(engine.backend, worker.kv_cache.block_size))]
-            command += ["--model", engine.model, "--tp", str(parallel.tensor), *launch.args]
+            command += ["--model", engine.model, "--tp", str(parallel.tensor), "--engine", launch.engine]
+            if launch.lmcache_config is not None:
+                command += ["--lmcache-config", launch.lmcache_config]
+            command += launch.args
             with open(out_dir / "worker.log", "wb") as log:
                 process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, env=env)
             self._processes.append(process)

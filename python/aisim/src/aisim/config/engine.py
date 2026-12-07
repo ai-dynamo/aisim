@@ -1100,10 +1100,18 @@ class DetokenizationConfig(StrictModel):
 
 class KvConnectorLaunchConfig(StrictModel):
     out_dir: str = Field(min_length=1)
+    engine: Literal["lmcache", "fake"] = "lmcache"
+    lmcache_config: str | None = Field(default=None, min_length=1)
     args: list[str] = Field(default_factory=list)
     python: str | None = Field(default=None, min_length=1)
     hash_seed: int | None = Field(default=None, ge=0, le=4294967295)
     startup_timeout_s: float = Field(default=300.0, gt=0, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def _lmcache_needs_its_config(self) -> KvConnectorLaunchConfig:
+        if (self.engine == "lmcache") != (self.lmcache_config is not None):
+            raise ValueError("engine.kv_connector.launch needs lmcache_config with engine=lmcache and only then")
+        return self
 
 
 class KvConnectorConfig(StrictModel):

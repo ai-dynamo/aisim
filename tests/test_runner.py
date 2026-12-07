@@ -4071,7 +4071,8 @@ def _aggregated(**worker) -> dict:
             _aggregated(kv_cache={"bytes_per_token": 16, "host_offload": {"num_host_blocks": 16}}),
             "cannot be combined with host_offload",
         ),
-        ({"launch": {"out_dir": "kv"}}, {}, "exactly one of endpoint and launch"),
+        ({"launch": {"out_dir": "kv", "engine": "fake"}}, {}, "exactly one of endpoint and launch"),
+        ({"endpoint": None, "launch": {"out_dir": "kv"}}, {}, "needs lmcache_config with engine=lmcache"),
         ({"endpoint": "/run/kv-{dp_rank}.sock"}, _aggregated(parallelism={"replicas": 2}), "needs {worker}"),
         ({"endpoint": "/run/kv-{worker}.sock"}, _aggregated(parallelism={"attention_data": 2}), "needs {dp_rank}"),
         (
@@ -4112,7 +4113,7 @@ class _ConnectingRunner:
 
 def _launched_prediction(runner, out_dir, *args: str) -> None:
     config = _kv_connector_prediction(
-        {"endpoint": None, "launch": {"out_dir": str(out_dir), "args": list(args)}},
+        {"endpoint": None, "launch": {"out_dir": str(out_dir), "engine": "fake", "args": list(args)}},
         **_aggregated(parallelism={"replicas": 2}),
     )
     with pytest.raises(ValueError, match="starts its workers in predict only"):
@@ -4129,7 +4130,7 @@ def _launched_prediction(runner, out_dir, *args: str) -> None:
 def test_launched_kv_connector_workers_serve_the_run_and_leave_with_it(tmp_path) -> None:
     runner = _ConnectingRunner()
     with pytest.raises(PredictionExecutionError, match="the run stops here"):
-        _launched_prediction(runner, tmp_path, "--engine", "fake")
+        _launched_prediction(runner, tmp_path)
 
     assert len(runner.workers) == 2
     assert not any(worker.is_running() for worker in runner.workers)
@@ -4140,8 +4141,8 @@ def test_launched_kv_connector_workers_serve_the_run_and_leave_with_it(tmp_path)
 
 def test_a_launched_kv_connector_worker_that_fails_to_start_stops_the_run(tmp_path) -> None:
     runner = _ConnectingRunner()
-    with pytest.raises(PredictionExecutionError, match="(?s)worker 0-0 exited with status 2; see .*invalid choice"):
-        _launched_prediction(runner, tmp_path, "--engine", "nope")
+    with pytest.raises(PredictionExecutionError, match="(?s)worker 0-0 exited with status 2; see .*must be positive"):
+        _launched_prediction(runner, tmp_path, "--chunk-size", "0")
     assert not hasattr(runner, "sockets")
 
 
