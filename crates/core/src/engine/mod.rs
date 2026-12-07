@@ -11,6 +11,7 @@ pub(crate) mod belady;
 mod cache;
 mod common;
 mod config;
+mod external_kv_connector;
 pub(crate) mod fitted_timing;
 pub(crate) mod g3_offload;
 pub mod generalized;
@@ -53,12 +54,16 @@ pub use config::{
     SlidingWindowStateConfig, StateCacheConfig, TrtllmCapacityPolicy, TrtllmConfig, WorkerType,
 };
 pub(crate) use config::{MAX_PIPELINE_FILL_PASSES, afd_total_gpus};
+pub use external_kv_connector::{KvConnector, KvConnectorConfig};
 pub use fitted_timing::{FittedIterationTiming, missing_iteration_stores};
 pub use g3_offload::{G3IoStats, G3Stats};
 pub use handoff::{
     HandoffId, HandoffTransferTiming, TransferTimingMode, prefill_handoff_delay_ms,
     transfer_delay_ms,
 };
+pub(crate) use kv_manager::GroupedPrefixRules;
+#[cfg(feature = "python")]
+pub(crate) use kv_manager::VllmRuleVersion;
 pub use kvcr::{KvcrG3Stats, KvcrLocalG2Stats, KvcrPullCounts, KvcrStats};
 pub use protocol::{
     Admission, CacheTierAttribution, Command, CommandEffects, CommandResult, DecodeAcceptance,

@@ -137,7 +137,14 @@ pub const ENGINE_CONFIG_SCHEMA_VERSION: u32 = 1;
 // - 31 (Kimi K3.1 DSA): DsaModuleOp carries an optional explicit sparse
 //   attention backend/cache layout at its tail. JSON defaults preserve legacy
 //   operators; positional bincode payloads from v30 must be rejected.
-pub const ENGINE_SPEC_SCHEMA_VERSION: u32 = 31;
+// - 32 (KDA FPM state precision): KdaOp carries the observed recurrent dtype.
+//   Legacy JSON leaves FPM state precision unrecorded; v31 bincode is rejected.
+//   Kimi fused all-reduce appends tag 51 under v32. Both readers round-trip
+//   earlier v32 op encodings byte for byte. A pre-tag-51 reader rejects tag 51 at decode.
+//   engine::spec::tests::legacy_v32_engine_spec_matches_frozen_bytes pins a pre-tag-51 encoding.
+//   Fused MoE appends tag 52 by the same rule. The preceding reader round-trips
+//   tag 51 and rejects tag 52. The newer reader can decode both. Tag 52 requires a fitted cell reference.
+pub const ENGINE_SPEC_SCHEMA_VERSION: u32 = 32;
 
 /// Static engine identity and setup information carried by an
 /// [`crate::perfmodel::engine::spec::EngineSpec`].

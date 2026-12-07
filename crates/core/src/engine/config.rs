@@ -28,9 +28,11 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::engine::common::speculative::normalize_conditional_accept_rates;
 use crate::engine::handoff::TransferTimingMode;
 use crate::engine::host_offload::HostPolicy;
-use crate::engine::kv_manager::{GroupedPrefixRules, SourceReleaseOrder, VllmRuleVersion};
+use crate::engine::kv_manager::{
+    GroupedPrefixRules, GroupedTransferRules, SourceReleaseOrder, VllmRuleVersion,
+};
 use crate::engine::timing::{TimingModel, TimingModelConfig, built_in_timing_model};
-use crate::perfmodel::FpmCacheGroup;
+use crate::perfmodel::{FpmCacheGroup, FpmCacheKind};
 
 const DEFAULT_MAX_PREFILL_TOKENS: usize = 16_384;
 const DEFAULT_CHUNKED_PREFILL_SIZE: usize = 8_192;
@@ -1469,9 +1471,9 @@ pub struct EngineConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kv_cache_capacity_bytes: Option<u64>,
     /// vLLM release whose grouped-cache rules this rank follows. A rank with
-    /// `kv_cache_groups` and `enable_prefix_caching` must set it to `0.31.0`,
-    /// `0.32.0` or `0.33.0`. A grouped rank with prefix caching off does not
-    /// read it.
+    /// `kv_cache_groups` and `enable_prefix_caching`, and a grouped prefill or
+    /// decode rank, must set it to `0.31.0`, `0.32.0` or `0.33.0`. A grouped
+    /// aggregated rank with prefix caching off ignores this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vllm_version: Option<String>,
     /// Optional framework-native host-offload simulation.
@@ -1482,6 +1484,9 @@ pub struct EngineConfig {
     /// Optional KVCR peer G2 fetch. Replay-owned.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kvcr: Option<crate::engine::KvcrConfig>,
+    /// Optional external KV manager reached through a connector worker.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kv_connector: Option<crate::engine::KvConnectorConfig>,
     /// Optional manual vLLM G1 token/state cache configuration.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state_cache: Option<StateCacheConfig>,
@@ -1597,6 +1602,8 @@ struct EngineConfigWire {
     #[serde(default)]
     kvcr: Option<crate::engine::KvcrConfig>,
     #[serde(default)]
+    kv_connector: Option<crate::engine::KvConnectorConfig>,
+    #[serde(default)]
     kv_transfer_bandwidth: Option<f64>,
     #[serde(default)]
     kv_transfer_timing_mode: TransferTimingMode,
@@ -1666,6 +1673,7 @@ impl<'de> Deserialize<'de> for EngineConfig {
             native_host_offload: wire.native_host_offload,
             g3_offload: wire.g3_offload,
             kvcr: wire.kvcr,
+            kv_connector: wire.kv_connector,
             state_cache: wire.state_cache,
             prefix_match_unit: wire.prefix_match_unit,
             kv_transfer_bandwidth: wire.kv_transfer_bandwidth,
@@ -1719,6 +1727,7 @@ impl Default for EngineConfig {
             native_host_offload: None,
             g3_offload: None,
             kvcr: None,
+            kv_connector: None,
             state_cache: None,
             prefix_match_unit: None,
             kv_transfer_bandwidth: None,
@@ -1842,6 +1851,71 @@ impl EngineConfig {
         }
     }
 
+    /// The gate of a grouped prefill or decode rank. `VllmCore` construction
+    /// builds `GroupedTransferRules` for such a rank to price its handoff. The
+    /// rules follow vLLM 0.31.0, 0.32.0 and 0.33.0, read the marker and the
+    /// transfer bytes of every group, and count the handoff in full-attention
+    /// blocks of one size.
+    fn validate_grouped_transfer(&self) -> Result<()> {
+        // The transfer rules name their own versions, so a later row of the
+        // rule table of prefix caching does not open P/D alone.
+        let version = self
+            .vllm_version
+            .as_deref()
+            .and_then(VllmRuleVersion::parse);
+        ensure!(
+            matches!(
+                version,
+                Some(
+                    VllmRuleVersion::V0_31_0 | VllmRuleVersion::V0_32_0 | VllmRuleVersion::V0_33_0
+                )
+            ),
+            "kv_cache_groups with worker_type=prefill or decode require vllm_version 0.31.0, 0.32.0 or 0.33.0"
+        );
+        // vLLM 0.33.0 applies the interval without data parallelism (v0.33
+        // `sched/scheduler.py:396-425`, `:780-791`), with prefix caching on
+        // or off. Replay applies it only for an attention DP size above 1.
+        ensure!(
+            version != Some(VllmRuleVersion::V0_33_0) || self.prefill_schedule_interval == 1,
+            "kv_cache_groups with worker_type=prefill or decode on vLLM 0.33.0 require prefill_schedule_interval=1; vLLM 0.33.0 holds prefills at attention DP size 1 too, and replay does not model that"
+        );
+        ensure!(
+            self.kv_cache_groups.iter().all(|group| {
+                group.prefix_cacheable.is_some() && group.transfer_bytes_per_block.is_some()
+            }),
+            "kv_cache_groups with worker_type=prefill or decode require every group to declare prefix_cacheable and transfer_bytes_per_block; supply connector transfer bytes for each group from evidence for this vLLM version"
+        );
+        // A sliding-window attention group that opts out of prefix caching
+        // is a bounded replay window (`SlidingWindowMLASpec`, V31
+        // `kvi:949-955`, V32 `kvi:968-974`). Its transfer rule is not
+        // modeled: vLLM 0.32.0 leaves one prompt token to the decode rank
+        // for it (V32 `nixl/base_scheduler.py:103-107`, `:379-394`), and
+        // vLLM 0.31.0 floors the loaded tokens to a block and computes the
+        // window again (V31 `sched:963-972`, `:3087-3094`). A ring is a state
+        // group.
+        ensure!(
+            !self.kv_cache_groups.iter().any(|group| {
+                group.kind == FpmCacheKind::Attention
+                    && group.sliding_window.is_some()
+                    && group.prefix_cacheable == Some(false)
+            }),
+            "kv_cache_groups with worker_type=prefill or decode do not model a sliding-window attention group with prefix_cacheable=false; describe a ring buffer as a state group with blocks_per_request: 1 and prefix_cacheable: false, and replay a bounded replay window on an aggregated rank with prefix caching off"
+        );
+        let rules = GroupedTransferRules::new(&self.kv_cache_groups)?;
+        if self.worker_type == WorkerType::Prefill
+            && let Some(rate) = self.kv_transfer_bandwidth.filter(|&rate| rate > 0.0)
+        {
+            // Even the first nonempty handoff must have a representable duration.
+            // Replay also checks the actual source payload at the handoff boundary.
+            ensure!(
+                (rate * 1e9).is_finite()
+                    && super::transfer_delay_ms(rules.payload_bytes(1, 0) as f64, rate).is_finite(),
+                "grouped kv_transfer_bandwidth produces an unrepresentable transfer duration"
+            );
+        }
+        Ok(())
+    }
+
     /// The grouped prefix-caching gate. Every group declares whether it
     /// caches, the pool has one page size, the hash unit and the vLLM
     /// version are set, the rule table accepts the groups, and the pool
@@ -1912,6 +1986,24 @@ impl EngineConfig {
             "kv_cache_groups with enable_prefix_caching=true need capacity for the full prompt of max_model_len plus the state blocks of one request"
         );
         Ok(())
+    }
+
+    /// Whether vLLM would run this engine's KV connector steps in the engine
+    /// process while it keeps a second batch committed. vLLM steps its worker
+    /// in process only with one rank in all: one tensor-parallel and one
+    /// attention-DP rank (pipeline parallelism is not modeled). A connector
+    /// load or save then blocks the engine thread. An engine whose driver
+    /// does not state the tensor-parallel size is taken to use worker
+    /// processes.
+    pub(crate) fn kv_connector_runs_in_process(
+        &self,
+        tensor_parallel_size: Option<u32>,
+        dp_size: u32,
+    ) -> bool {
+        self.kv_connector.is_some()
+            && tensor_parallel_size == Some(1)
+            && dp_size == 1
+            && self.max_concurrent_batches() == 2
     }
 
     fn validate_state_cache(&self) -> Result<()> {
@@ -2248,8 +2340,8 @@ impl EngineConfig {
             );
         } else {
             ensure!(
-                self.backend == Backend::Vllm && self.worker_type == WorkerType::Aggregated,
-                "kv_cache_groups currently require backend=vllm and worker_type=aggregated"
+                self.backend == Backend::Vllm,
+                "kv_cache_groups currently require backend=vllm"
             );
             ensure!(
                 self.native_host_offload.is_none() && self.g3_offload.is_none(),
@@ -2265,8 +2357,7 @@ impl EngineConfig {
             );
             ensure!(
                 self.kv_cache_bytes_per_token.is_none()
-                    && self.kv_transfer_bytes_per_token.is_none()
-                    && self.kv_transfer_bandwidth.is_none(),
+                    && self.kv_transfer_bytes_per_token.is_none(),
                 "kv_cache_groups cannot use linear cache or KV transfer byte geometry"
             );
             ensure!(
@@ -2278,6 +2369,9 @@ impl EngineConfig {
             for group in &self.kv_cache_groups {
                 group.validate()?;
                 ensure!(names.insert(&group.name), "duplicate KV cache group name");
+            }
+            if self.worker_type != WorkerType::Aggregated {
+                self.validate_grouped_transfer()?;
             }
             if self.enable_prefix_caching {
                 self.validate_grouped_prefix_caching()?;
@@ -2293,9 +2387,10 @@ impl EngineConfig {
                 host.connector.is_default(),
                 "g3_offload requires host_offload.connector=offloading_v0_24"
             );
+            // A decode worker starts from the transferred prefix.
             ensure!(
-                self.worker_type == WorkerType::Aggregated,
-                "g3_offload is supported only for worker_type=aggregated"
+                self.worker_type != WorkerType::Decode,
+                "g3_offload supports aggregated and prefill workers only"
             );
         }
         if let Some(kvcr) = &self.kvcr {
@@ -2319,6 +2414,40 @@ impl EngineConfig {
             ensure!(
                 self.worker_type != WorkerType::Decode,
                 "kvcr supports aggregated and prefill workers only"
+            );
+        }
+        if let Some(kv_connector) = &self.kv_connector {
+            kv_connector.validate()?;
+            ensure!(
+                self.backend == Backend::Vllm,
+                "kv_connector is supported only for backend=vllm"
+            );
+            ensure!(
+                self.worker_type == WorkerType::Aggregated,
+                "kv_connector is supported only for worker_type=aggregated"
+            );
+            ensure!(
+                self.enable_prefix_caching,
+                "kv_connector requires enable_prefix_caching=true"
+            );
+            // The external manager is the only tier below G1.
+            ensure!(
+                self.native_host_offload.is_none() && self.g3_offload.is_none(),
+                "kv_connector cannot be combined with native_host_offload or g3_offload"
+            );
+            // Externally loaded tokens are folded into scalar token blocks only.
+            ensure!(
+                self.state_cache.is_none() && self.kv_cache_groups.is_empty(),
+                "kv_connector requires a scalar uniform FullAttention KV pool"
+            );
+            ensure!(
+                self.aic_nextn.is_none(),
+                "kv_connector does not support speculative decoding"
+            );
+            // `launch` times vLLM's engine loop without a connector step in it.
+            ensure!(
+                self.launch.is_none(),
+                "kv_connector cannot be combined with launch"
             );
         }
         self.validate_host_offload_speculation()?;
@@ -2356,10 +2485,6 @@ impl EngineConfig {
                 ensure!(
                     self.async_scheduling != Some(true),
                     "native_host_offload with MTP requires async_scheduling=false"
-                );
-                ensure!(
-                    self.g3_offload.is_none(),
-                    "native_host_offload with aic_nextn does not support g3_offload"
                 );
                 ensure!(
                     self.kvcr.is_none() || self.worker_type == WorkerType::Aggregated,
@@ -2417,12 +2542,14 @@ impl EngineConfig {
         );
         // Only the prefill source prices the handoff, so a positive bandwidth
         // needs payload bytes rather than the topology's fallback latency.
+        // Cache groups carry their own transfer bytes.
         ensure!(
             self.worker_type != WorkerType::Prefill
                 || self
                     .kv_transfer_bandwidth
                     .is_none_or(|bandwidth| bandwidth <= 0.0)
-                || self.kv_transfer_bytes_per_token.is_some(),
+                || self.kv_transfer_bytes_per_token.is_some()
+                || !self.kv_cache_groups.is_empty(),
             "kv_transfer_bandwidth requires kv_transfer_bytes_per_token on prefill workers"
         );
         match &self.timing_model {
@@ -3247,7 +3374,7 @@ mod tests {
             (
                 "worker_type",
                 serde_json::json!("decode"),
-                "worker_type=aggregated",
+                "kv_cache_groups with worker_type=prefill or decode require vllm_version 0.31.0, 0.32.0 or 0.33.0",
             ),
             (
                 "enable_prefix_caching",
@@ -3606,6 +3733,33 @@ mod tests {
     }
 
     #[test]
+    fn grouped_aggregated_rank_without_prefix_caching_ignores_the_version() {
+        let wire = |version: Option<&str>| {
+            let mut wire = glm_prefix_wire(version, None);
+            wire["enable_prefix_caching"] = false.into();
+            wire.as_object_mut().unwrap().remove("prefix_match_unit");
+            wire
+        };
+        for version in [None, Some("0.30.0"), Some("0.33.0")] {
+            validates(wire(version));
+        }
+        // Transfer and prefix caching each require a supported version.
+        for role in ["prefill", "decode"] {
+            let mut wire = glm_pd_wire(role);
+            wire["vllm_version"] = "0.30.0".into();
+            assert_eq!(
+                validation_error(wire),
+                "kv_cache_groups with worker_type=prefill or decode require vllm_version 0.31.0, 0.32.0 or 0.33.0",
+                "{role}"
+            );
+        }
+        assert_eq!(
+            validation_error(glm_prefix_wire(Some("0.30.0"), None)),
+            "kv_cache_groups with enable_prefix_caching=true require vllm_version 0.31.0, 0.32.0 or 0.33.0"
+        );
+    }
+
+    #[test]
     fn grouped_prefix_caching_refuses_a_startup_count_above_usize() {
         // Two full-attention groups of two-token blocks need 2^63 blocks each
         // for a max_model_len of u64::MAX. vLLM sums Python integers, which
@@ -3665,10 +3819,16 @@ mod tests {
     }
 
     #[test]
-    fn grouped_prefix_caching_refuses_convolution_groups() {
-        // The grouped rule table has no rule for a convolution group, so the
-        // gate refuses it with prefix caching on, whatever the capacity. Cold
-        // replay keeps the group.
+    fn grouped_prefix_caching_accepts_convolution_groups() {
+        // The grouped rule table takes a convolution group as a sliding
+        // window, and the startup check counts its admission cap:
+        // cdiv(min(window - 1 + tokens in flight, max_model_len), block) + 1
+        // (v0.31.0 kv_cache_interface.py:859-866, v0.32.0 :878-885, v0.33.0
+        // :937-944). Two batches of 8 tokens are 16 tokens in flight, so the
+        // one group needs cdiv(min(3 + 16, 128), 4) + 1 = 6 blocks: 6 pages
+        // validate and 5 are refused with the capacity text. A convolution
+        // group that opts out of prefix caching beside a cacheable group has
+        // no rule. Cold replay keeps the group.
         let wire = |prefix_caching: bool, version: &str, pages: u64| {
             let mut wire = serde_json::json!({
                 "backend": "vllm",
@@ -3689,15 +3849,313 @@ mod tests {
             wire
         };
         for version in ["0.31.0", "0.32.0", "0.33.0"] {
-            for pages in [8, 32] {
-                assert_eq!(
-                    validation_error(wire(true, version, pages)),
-                    "grouped prefix caching does not support convolution cache groups; turn prefix caching off to replay them cold",
-                    "{version} at {pages} pages"
-                );
+            for pages in [6, 32] {
+                validates(wire(true, version, pages));
             }
+            assert_eq!(
+                validation_error(wire(true, version, 5)),
+                "kv_cache_groups with enable_prefix_caching=true need capacity for the full prompt of max_model_len plus the state blocks of one request",
+                "{version}"
+            );
+            let mut opted_out = wire(true, version, 64);
+            opted_out["kv_cache_groups"][0]["prefix_cacheable"] = false.into();
+            opted_out["kv_cache_groups"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({
+                    "name": "full", "kind": "attention", "num_layers": 1,
+                    "block_size_tokens": 4, "page_size_bytes": 64, "prefix_cacheable": true
+                }));
+            assert_eq!(
+                validation_error(opted_out),
+                "kv_cache_groups with enable_prefix_caching=true do not model a convolution group with prefix_cacheable=false; turn prefix caching off to replay it cold",
+                "{version}"
+            );
         }
         validates(wire(false, "", 8));
+    }
+
+    #[test]
+    fn grouped_prefix_caching_refuses_more_groups_than_a_cache_key_can_name() {
+        // A cache key of block mode holds the group position in 16 bits. Byte
+        // mode has no key, so prefix caching off keeps any group count.
+        let wire = |groups: usize, prefix_caching: bool| {
+            let groups: Vec<_> = (0..groups)
+                .map(|i| {
+                    serde_json::json!({
+                        "name": format!("g{i}"), "kind": "attention", "num_layers": 1,
+                        "block_size_tokens": 16, "page_size_bytes": 1, "prefix_cacheable": true
+                    })
+                })
+                .collect();
+            let mut wire = serde_json::json!({
+                "backend": "vllm",
+                "enable_prefix_caching": prefix_caching,
+                "max_model_len": 16,
+                "kv_cache_capacity_bytes": 65_537,
+                "kv_cache_groups": groups,
+            });
+            if prefix_caching {
+                wire["prefix_match_unit"] = 16.into();
+                wire["vllm_version"] = "0.31.0".into();
+            }
+            wire
+        };
+        validates(wire(65_536, true));
+        assert_eq!(
+            validation_error(wire(65_537, true)),
+            "kv_cache_groups with enable_prefix_caching=true support at most 65536 groups; use fewer groups, or turn prefix caching off to replay them cold"
+        );
+        validates(wire(65_537, false));
+    }
+
+    /// `glm_groups_wire` with the bytes that the connector reads for one
+    /// block of each GLM-5.3-Flash group at TP 4 on `version`: attention, ring
+    /// and four KDA states. A live run measured the attention value and the
+    /// sum of the other five groups
+    /// (`benchmarks/evidence/nixl-pd-transfer-bytes-20261115/`). The split of
+    /// that sum is a reading of the connector code. The 0.33.0 groups hold
+    /// one checkpoint block at alignment 16, and a log of each group
+    /// measured their bytes
+    /// ([0.33.0 measurements](https://github.com/ai-dynamo/aisim/blob/e347f817d4921f99010298cd9a0a63a4d395c092/benchmarks/evidence/nixl-pd-transfer-bytes-20261117/README.md)). The gate
+    /// reads neither these bytes nor the `num_layers` of this wire.
+    fn glm_transfer_groups_wire(version: &str) -> serde_json::Value {
+        let mut groups = glm_groups_wire((version == "0.33.0").then_some(1));
+        let bytes = match version {
+            "0.31.0" => [
+                13_045_120, 13_045_120, 9_768_960, 9_768_960, 9_768_960, 9_768_960,
+            ],
+            "0.32.0" | "0.33.0" => [
+                21_978_496, 92_288, 9_768_960, 9_768_960, 9_768_960, 9_768_960,
+            ],
+            _ => unreachable!("no measured GLM-5.3-Flash transfer bytes"),
+        };
+        for (group, bytes) in groups.as_array_mut().unwrap().iter_mut().zip(bytes) {
+            group["transfer_bytes_per_block"] = bytes.into();
+        }
+        groups
+    }
+
+    /// A GLM-shaped rank of `role` with prefix caching off. The groups give
+    /// the handoff payload, so it sets a bandwidth and no
+    /// `kv_transfer_bytes_per_token`.
+    fn glm_pd_wire(role: &str) -> serde_json::Value {
+        serde_json::json!({
+            "backend": "vllm",
+            "worker_type": role,
+            "enable_prefix_caching": false,
+            "vllm_version": "0.31.0",
+            "kv_cache_capacity_bytes": 128 * GLM_PAGE,
+            "kv_cache_groups": glm_transfer_groups_wire("0.31.0"),
+            "kv_transfer_bandwidth": 50.0,
+        })
+    }
+
+    /// A sliding-window attention group of the GLM block and page.
+    fn sliding_window_wire(prefix_cacheable: bool) -> serde_json::Value {
+        serde_json::json!({
+            "name": "window", "kind": "attention", "num_layers": 1,
+            "block_size_tokens": 2176, "page_size_bytes": GLM_PAGE, "sliding_window": 4096,
+            "prefix_cacheable": prefix_cacheable, "transfer_bytes_per_block": GLM_PAGE
+        })
+    }
+
+    #[test]
+    fn grouped_prefill_bandwidth_must_fit_the_timing_divisor() {
+        for rate in [0.0, 1.0, 1e-310, 1e300] {
+            let mut wire = glm_pd_wire("prefill");
+            wire["kv_transfer_bandwidth"] = rate.into();
+            let rank: EngineConfig = serde_json::from_value(wire).unwrap();
+            if matches!(rate, 1e-310 | 1e300) {
+                assert!(
+                    rank.validate()
+                        .unwrap_err()
+                        .to_string()
+                        .contains("unrepresentable transfer duration")
+                );
+            } else {
+                rank.validate().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_pd_configuration_validates_its_transfer_geometry() {
+        let version = "kv_cache_groups with worker_type=prefill or decode require vllm_version 0.31.0, 0.32.0 or 0.33.0";
+        let declare = "kv_cache_groups with worker_type=prefill or decode require every group to declare prefix_cacheable and transfer_bytes_per_block; supply connector transfer bytes for each group from evidence for this vLLM version";
+        let one_block = "kv_cache_groups with worker_type=prefill or decode require one block_size_tokens across full-attention groups";
+        let byte_geometry = "kv_cache_groups cannot use linear cache or KV transfer byte geometry";
+        let replay_window = "kv_cache_groups with worker_type=prefill or decode do not model a sliding-window attention group with prefix_cacheable=false; describe a ring buffer as a state group with blocks_per_request: 1 and prefix_cacheable: false, and replay a bounded replay window on an aggregated rank with prefix caching off";
+        type Refusal = (fn(&mut serde_json::Value), &'static str);
+        let refusals: [Refusal; 18] = [
+            (
+                |wire| wire["kv_cache_groups"][1]["prefill_checkpoint_blocks"] = 1.into(),
+                "grouped FPM cache P/D cannot transfer a prefill checkpoint block on a state group with prefix_cacheable=false",
+            ),
+            (
+                |wire| {
+                    wire.as_object_mut().unwrap().remove("vllm_version");
+                },
+                version,
+            ),
+            (|wire| wire["vllm_version"] = "0.30.0".into(), version),
+            // With prefix caching on, the rule of the role fires before the
+            // version rule of prefix caching.
+            (
+                |wire| {
+                    wire["enable_prefix_caching"] = true.into();
+                    wire["prefix_match_unit"] = 2176.into();
+                    wire["max_model_len"] = 131_072.into();
+                    wire.as_object_mut().unwrap().remove("vllm_version");
+                },
+                version,
+            ),
+            // The per-group check runs first, so a malformed group keeps its
+            // own text.
+            (
+                |wire| wire["kv_cache_groups"][0]["transfer_bytes_per_block"] = 0.into(),
+                "invalid engine config: transfer_bytes_per_block must be positive and at most 2**53",
+            ),
+            (
+                |wire| {
+                    wire["kv_cache_groups"][1]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("transfer_bytes_per_block");
+                },
+                declare,
+            ),
+            (
+                |wire| {
+                    wire["kv_cache_groups"][2]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("prefix_cacheable");
+                },
+                declare,
+            ),
+            // Each state group owns and transfers one steady-state block per request.
+            (
+                |wire| wire["kv_cache_groups"][2]["blocks_per_request"] = 2.into(),
+                "grouped FPM cache P/D requires blocks_per_request=1 for every state group",
+            ),
+            (
+                |wire| wire["kv_cache_groups"][1]["blocks_per_request"] = 2.into(),
+                "grouped FPM cache P/D requires blocks_per_request=1 for every state group",
+            ),
+            (
+                |wire| {
+                    wire["kv_cache_groups"][1]["blocks_per_request"] = 2.into();
+                    wire["enable_prefix_caching"] = true.into();
+                    wire["prefix_match_unit"] = 2176.into();
+                    wire["max_model_len"] = 131_072.into();
+                },
+                "grouped FPM cache P/D requires blocks_per_request=1 for every state group",
+            ),
+            // Full-attention groups must agree on the block size used to count missing pages.
+            (
+                |wire| {
+                    wire["kv_cache_groups"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(serde_json::json!({
+                            "name": "mla_64", "kind": "attention", "num_layers": 1,
+                            "block_size_tokens": 64, "page_size_bytes": GLM_PAGE,
+                            "prefix_cacheable": true, "transfer_bytes_per_block": GLM_PAGE
+                        }));
+                },
+                one_block,
+            ),
+            // A bounded replay window, with prefix caching off and on.
+            (
+                |wire| {
+                    wire["kv_cache_groups"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(sliding_window_wire(false));
+                },
+                replay_window,
+            ),
+            (
+                |wire| {
+                    wire["enable_prefix_caching"] = true.into();
+                    wire["prefix_match_unit"] = 2176.into();
+                    wire["max_model_len"] = 131_072.into();
+                    wire["kv_cache_groups"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(sliding_window_wire(false));
+                },
+                replay_window,
+            ),
+            (
+                |wire| wire["kv_transfer_bytes_per_token"] = 5995.into(),
+                byte_geometry,
+            ),
+            (
+                |wire| wire["kv_cache_bytes_per_token"] = 1.into(),
+                byte_geometry,
+            ),
+            (
+                |wire| wire["backend"] = "sglang".into(),
+                "kv_cache_groups currently require backend=vllm",
+            ),
+            // The rank checks of every worker type refuse speculative decoding
+            // and host offload on a grouped rank.
+            (
+                |wire| wire["aic_nextn"] = 1.into(),
+                "kv_cache_groups currently do not support speculative decoding",
+            ),
+            (
+                |wire| wire["native_host_offload"] = serde_json::json!({"num_host_blocks": 1}),
+                "kv_cache_groups currently support only HBM without host or G3 offload",
+            ),
+        ];
+        for role in ["prefill", "decode"] {
+            // A positive bandwidth needs no kv_transfer_bytes_per_token.
+            validates(glm_pd_wire(role));
+            // The measured bytes of vLLM 0.32.0, above the page of the wire.
+            let mut v32 = glm_pd_wire(role);
+            v32["vllm_version"] = "0.32.0".into();
+            v32["kv_cache_groups"] = glm_transfer_groups_wire("0.32.0");
+            validates(v32);
+            // The measured bytes of vLLM 0.33.0, with prefix caching off and on.
+            let mut v33 = glm_pd_wire(role);
+            v33["vllm_version"] = "0.33.0".into();
+            v33["kv_cache_groups"] = glm_transfer_groups_wire("0.33.0");
+            validates(v33.clone());
+            v33["enable_prefix_caching"] = true.into();
+            v33["prefix_match_unit"] = 2176.into();
+            v33["max_model_len"] = 131_072.into();
+            validates(v33);
+            // A vLLM 0.33.0 rank whose groups hold no transfer bytes gets the text of the markers.
+            let mut unmarked = glm_pd_wire(role);
+            unmarked["vllm_version"] = "0.33.0".into();
+            unmarked["kv_cache_groups"] = glm_groups_wire(Some(1));
+            assert_eq!(validation_error(unmarked), declare, "{role}");
+            let mut prefix_caching = glm_pd_wire(role);
+            prefix_caching["enable_prefix_caching"] = true.into();
+            prefix_caching["prefix_match_unit"] = 2176.into();
+            prefix_caching["max_model_len"] = 131_072.into();
+            validates(prefix_caching);
+            // A sliding-window group that takes part in prefix caching. The
+            // ring of the GLM groups is a state group.
+            let mut window = glm_pd_wire(role);
+            window["kv_cache_groups"]
+                .as_array_mut()
+                .unwrap()
+                .push(sliding_window_wire(true));
+            validates(window);
+            for (index, (mutate, expected)) in refusals.iter().enumerate() {
+                let mut wire = glm_pd_wire(role);
+                mutate(&mut wire);
+                assert_eq!(validation_error(wire), *expected, "{role} case {index}");
+            }
+        }
+        // A bandwidth is harmless without a prefill or decode role.
+        let mut aggregated = glm_pd_wire("aggregated");
+        aggregated["kv_transfer_bandwidth"] = 1.0.into();
+        validates(aggregated);
     }
 
     #[test]
@@ -3756,12 +4214,55 @@ mod tests {
             wire["prefill_schedule_interval"] = 2.into();
             validates(wire);
         }
-        // A grouped rank with prefix caching off does not read the version.
+        // A grouped aggregated rank with prefix caching off has no rule that
+        // depends on the version.
         let mut off = glm_prefix_wire(Some("0.33.0"), Some(1));
         off["enable_prefix_caching"] = false.into();
         off.as_object_mut().unwrap().remove("prefix_match_unit");
         off["prefill_schedule_interval"] = 2.into();
         validates(off);
+    }
+
+    #[test]
+    fn grouped_pd_rank_on_vllm_0330_refuses_a_prefill_schedule_interval_above_one() {
+        // vLLM 0.33.0 applies the interval without data parallelism (v0.33
+        // sched:396-425, :780-791), with prefix caching on or off. Replay
+        // applies it only for an attention DP size above 1.
+        let interval = "kv_cache_groups with worker_type=prefill or decode on vLLM 0.33.0 require prefill_schedule_interval=1; vLLM 0.33.0 holds prefills at attention DP size 1 too, and replay does not model that";
+        for role in ["prefill", "decode"] {
+            for prefix_caching in [false, true] {
+                let mut wire = glm_pd_wire(role);
+                wire["vllm_version"] = "0.33.0".into();
+                wire["kv_cache_groups"] = glm_transfer_groups_wire("0.33.0");
+                if prefix_caching {
+                    wire["enable_prefix_caching"] = true.into();
+                    wire["prefix_match_unit"] = 2176.into();
+                    wire["max_model_len"] = 131_072.into();
+                }
+                wire["prefill_schedule_interval"] = 2.into();
+                assert_eq!(
+                    validation_error(wire.clone()),
+                    interval,
+                    "{role} {prefix_caching}"
+                );
+                wire["prefill_schedule_interval"] = 1.into();
+                validates(wire);
+            }
+            // The interval comes before the markers.
+            let mut unmarked = glm_pd_wire(role);
+            unmarked["vllm_version"] = "0.33.0".into();
+            unmarked["kv_cache_groups"] = glm_groups_wire(Some(1));
+            unmarked["prefill_schedule_interval"] = 2.into();
+            assert_eq!(validation_error(unmarked), interval, "{role}");
+            // The rows of 0.31.0 and 0.32.0 keep the interval.
+            for version in ["0.31.0", "0.32.0"] {
+                let mut wire = glm_pd_wire(role);
+                wire["vllm_version"] = version.into();
+                wire["kv_cache_groups"] = glm_transfer_groups_wire(version);
+                wire["prefill_schedule_interval"] = 2.into();
+                validates(wire);
+            }
+        }
     }
 
     #[test]
@@ -3951,13 +4452,13 @@ mod tests {
             (|config| config.backend = Backend::Sglang, "backend=vllm"),
             (
                 |config| {
-                    config.worker_type = WorkerType::Prefill;
+                    config.worker_type = WorkerType::Decode;
                     config.g3_offload = serde_json::from_value(serde_json::json!(
                         {"scope": "worker_local", "num_g3_blocks": 1}
                     ))
                     .unwrap();
                 },
-                "g3_offload is supported only for worker_type=aggregated",
+                "g3_offload supports aggregated and prefill workers only",
             ),
             (
                 |config| {
@@ -3979,16 +4480,6 @@ mod tests {
                     config.async_scheduling = Some(true);
                 },
                 "requires async_scheduling=false",
-            ),
-            (
-                |config| {
-                    set_canonical_mtp(config, 2);
-                    config.g3_offload = serde_json::from_value(serde_json::json!(
-                        {"scope": "worker_local", "num_g3_blocks": 1}
-                    ))
-                    .unwrap();
-                },
-                "with aic_nextn does not support g3_offload",
             ),
             (
                 |config| {
@@ -4173,6 +4664,101 @@ mod tests {
         let kvcr = config.kvcr.as_mut().unwrap();
         kvcr.local_g2 = Some(KvcrLocalG2Config::new(4));
         change(kvcr.g3.insert(KvcrG3Config::new(8)));
+    }
+
+    #[test]
+    fn kv_connector_parses_and_rejects_unsupported_combinations() {
+        let mut wire = serde_json::to_value(EngineConfig::default()).unwrap();
+        assert!(wire.get("kv_connector").is_none());
+        wire["kv_connector"] = serde_json::json!({"endpoint": "/run/kv-{worker}.sock"});
+        let base: EngineConfig = serde_json::from_value(wire).unwrap();
+        assert_eq!(
+            base.kv_connector,
+            Some(crate::engine::KvConnectorConfig {
+                endpoint: "/run/kv-{worker}.sock".into(),
+                timeout_ms: 30_000,
+            })
+        );
+        base.validate().unwrap();
+
+        // In process only with a connector, one rank in all and a queued batch.
+        let synchronous = EngineConfig {
+            async_scheduling: Some(false),
+            ..base.clone()
+        };
+        assert!(base.kv_connector_runs_in_process(Some(1), 1));
+        assert!(!base.kv_connector_runs_in_process(Some(2), 1));
+        assert!(!base.kv_connector_runs_in_process(Some(1), 2));
+        assert!(!base.kv_connector_runs_in_process(None, 1));
+        assert!(!synchronous.kv_connector_runs_in_process(Some(1), 1));
+        assert!(!EngineConfig::default().kv_connector_runs_in_process(Some(1), 1));
+
+        let cases: &[InvalidHostConfigCase] = &[
+            (
+                |config| config.kv_connector.as_mut().unwrap().endpoint.clear(),
+                "kv_connector.endpoint must be nonempty",
+            ),
+            (
+                |config| config.kv_connector.as_mut().unwrap().timeout_ms = 0,
+                "kv_connector.timeout_ms must be positive",
+            ),
+            (
+                |config| config.backend = Backend::Trtllm,
+                "kv_connector is supported only for backend=vllm",
+            ),
+            (
+                |config| config.worker_type = WorkerType::Prefill,
+                "kv_connector is supported only for worker_type=aggregated",
+            ),
+            (
+                |config| config.enable_prefix_caching = false,
+                "kv_connector requires enable_prefix_caching=true",
+            ),
+            (
+                |config| {
+                    let host = native_host_offload_config();
+                    config.block_size = host.block_size;
+                    config.kv_cache_bytes_per_token = host.kv_cache_bytes_per_token;
+                    config.native_host_offload = host.native_host_offload;
+                },
+                "kv_connector cannot be combined with native_host_offload or g3_offload",
+            ),
+            (
+                |config| {
+                    config.kv_cache_bytes_per_token = Some(1024);
+                    config.state_cache = Some(StateCacheConfig {
+                        bytes_per_request: 1024,
+                        sliding_window: None,
+                        num_speculative_states: None,
+                        prefill_checkpoint: false,
+                        junction_checkpoints: false,
+                    });
+                },
+                "kv_connector requires a scalar uniform FullAttention KV pool",
+            ),
+            (
+                |config| set_canonical_mtp(config, 1),
+                "kv_connector does not support speculative decoding",
+            ),
+            (
+                |config| {
+                    config.launch = Some(PassLaunchConfig {
+                        decode_ms: 5.0,
+                        piecewise_ms: 50.0,
+                        eager_ms: 150.0,
+                        max_cudagraph_capture_size: 512,
+                        eager_queue_fraction: 0.4,
+                    });
+                },
+                "kv_connector cannot be combined with launch",
+            ),
+        ];
+        for &(mutate, expected) in cases {
+            let mut config = base.clone();
+            mutate(&mut config);
+            let error = config.validate().unwrap_err().to_string();
+            assert!(error.contains(expected), "{expected:?} not in {error:?}");
+        }
     }
 
     #[test]

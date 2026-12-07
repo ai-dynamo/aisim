@@ -446,7 +446,8 @@ shared synthetic knobs carried by `ReplaySpec.workload`.
 Profile controls are concrete workload values, not search dimensions. The built-in Engine runner
 supports profiles on offline aggregated or P/D vLLM/SGLang replay with HBM-only KV cache.
 vLLM also supports local or shared [G2 host offload](../replay/engine/kv-cache.md) on static
-workers of any count and attention DP. G3 remains unsupported;
+workers of any count and attention DP, with optional
+[G3](../replay/engine/kv-cache.md#g3-offload) below it;
 speculative decoding follows the narrower [engine SD constraints](../replay/engine/speculation.md).
 Warmup is optional: `repeated_prefixes` retains the saved snapshot frontier,
 `live_trajectory_v1` advances it, and `primers_only` sends only the primers.
