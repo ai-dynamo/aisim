@@ -4096,9 +4096,9 @@ def test_kv_connector_accepts_distinct_socket_paths_for_multiple_digit_ranks() -
     assert config.engine.kv_connector.endpoint == endpoint
 
 
-@pytest.mark.parametrize("flag", ["--socket", "--out-dir"])
+@pytest.mark.parametrize("flag", ["--socket", "--out-dir", "--tp"])
 @pytest.mark.parametrize("equals", [False, True])
-def test_kv_connector_rejects_launcher_path_overrides(flag, equals) -> None:
+def test_kv_connector_rejects_launcher_option_overrides(flag, equals) -> None:
     args = [f"{flag}=shared"] if equals else [flag, "shared"]
     with pytest.raises(ValidationError, match=f"cannot override launcher-owned {flag}"):
         _kv_connector_prediction(

@@ -1109,10 +1109,11 @@ class KvConnectorLaunchConfig(StrictModel):
 
     @field_validator("args")
     @classmethod
-    def _preserve_worker_paths(cls, args: list[str]) -> list[str]:
+    def _preserve_launcher_options(cls, args: list[str]) -> list[str]:
+        # The engine configuration and the launch fields are the one source of these.
         for arg in args:
             option = arg.partition("=")[0]
-            if option in ("--socket", "--out-dir"):
+            if option in ("--socket", "--out-dir", "--block-size", "--tp", "--engine", "--lmcache-config"):
                 raise ValueError(f"engine.kv_connector.launch.args cannot override launcher-owned {option}")
         return args
 
