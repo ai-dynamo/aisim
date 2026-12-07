@@ -712,7 +712,7 @@ def test_public_probe_partial_resume_recovers_saved_policy_before_validation(
     monkeypatch.setattr(
         versioning,
         "detect_runtime_versions",
-        lambda deployment: {"backend_version": launch["identity"]["framework_version"]},
+        lambda deployment, **__: {"backend_version": launch["identity"]["framework_version"]},
     )
     if checkpoint_policy:
         assert _import(checkpoint, index, tmp_path / "drafts", configurations=["tp2"]) == 0
@@ -4455,7 +4455,9 @@ def test_deepseek_v41_completed_probe_resumes_with_resolved_eager_policy(tmp_pat
     executions = []
     monkeypatch.setattr(runner, "_cell_runner", lambda p, c, _m, d: _SyntheticExecutor(p, c, d, executions))
     monkeypatch.setattr(
-        versioning, "detect_runtime_versions", lambda _: {"backend_version": launch["identity"]["framework_version"]}
+        versioning,
+        "detect_runtime_versions",
+        lambda _, **__: {"backend_version": launch["identity"]["framework_version"]},
     )
     output = tmp_path / "deepseek-probe"
     command = [
@@ -4482,7 +4484,9 @@ def test_deepseek_v41_completed_probe_resumes_with_resolved_eager_policy(tmp_pat
         command.extend(["--image", "fixture:changed-image"])
     elif change == "model_digest":
         _write(model, {**config, "revision_marker": "changed"})
-    monkeypatch.setattr(versioning, "detect_runtime_versions", lambda _: pytest.fail("resume must not detect again"))
+    monkeypatch.setattr(
+        versioning, "detect_runtime_versions", lambda _, **__: pytest.fail("resume must not detect again")
+    )
     monkeypatch.setattr(runner, "_cell_runner", lambda *_: pytest.fail("resume must not launch a worker"))
     assert cli.main([*command, "--resume"]) == int(change is not None)
     state = _load(checkpoint).configurations["tp2"]
@@ -4523,7 +4527,9 @@ def test_completed_probe_resume_needs_no_delivery_credential_or_detection(tmp_pa
         accept=[],
     )
     monkeypatch.setattr(
-        versioning, "detect_runtime_versions", lambda *_: {"backend_version": launch["identity"]["framework_version"]}
+        versioning,
+        "detect_runtime_versions",
+        lambda *_, **__: {"backend_version": launch["identity"]["framework_version"]},
     )
     executions = []
     monkeypatch.setattr(runner, "_cell_runner", lambda p, c, _m, d: _SyntheticExecutor(p, c, d, executions))
@@ -4557,7 +4563,7 @@ def test_completed_probe_resume_needs_no_delivery_credential_or_detection(tmp_pa
         _write(observations, saved)
         original = observations.read_bytes()
     monkeypatch.delenv("HF_TOKEN")
-    monkeypatch.setattr(versioning, "detect_runtime_versions", lambda *_: pytest.fail("resume must reuse first"))
+    monkeypatch.setattr(versioning, "detect_runtime_versions", lambda *_, **__: pytest.fail("resume must reuse first"))
     assert cli.main([*command, "--resume"]) == int(changed_context)
     result = _load(checkpoint).configurations["tp2"].history[-1]["result"]
     if changed_context:
@@ -4605,7 +4611,7 @@ def test_pending_probe_preview_then_execute_reuses_output_directory(tmp_path, mo
         "--output-dir",
         str(output),
     ]
-    monkeypatch.setattr(versioning, "detect_runtime_versions", lambda *_: pytest.fail("preview must not detect"))
+    monkeypatch.setattr(versioning, "detect_runtime_versions", lambda *_, **__: pytest.fail("preview must not detect"))
     assert cli.main(command) == 1
     assert not output.exists()
     preview = _load(checkpoint).configurations["tp2"].history[-1]
@@ -4620,7 +4626,7 @@ def test_pending_probe_preview_then_execute_reuses_output_directory(tmp_path, mo
     assert "HF_TOKEN requires the original value" in str(failed["diagnostics"])
     monkeypatch.setenv("HF_TOKEN", token)
 
-    def detect(deployment):
+    def detect(deployment, **_):
         for entry in environment:
             assert entry in deployment.extra_env
         return {"backend_version": "0.27.0"}
@@ -4642,7 +4648,9 @@ def test_pending_probe_preview_then_execute_reuses_output_directory(tmp_path, mo
     assert set(json.loads((output / "probe-plan.json").read_text())["configurations"]) == {"incomplete"}
     checkpoint.write_bytes(pending_checkpoint)
     monkeypatch.delenv("HF_TOKEN")
-    monkeypatch.setattr(versioning, "detect_runtime_versions", lambda *_: pytest.fail("completed probe must be reused"))
+    monkeypatch.setattr(
+        versioning, "detect_runtime_versions", lambda *_, **__: pytest.fail("completed probe must be reused")
+    )
     assert cli.main([*command, "--execute", "--resume"]) == 0
     assert len(executions) == 2
     for path in output.rglob("*"):
@@ -4682,7 +4690,7 @@ def test_pending_probe_version_detection_reports_unresolved_environment(tmp_path
         monkeypatch.delenv("HF_TOKEN", raising=False)
     else:
         monkeypatch.setenv("HF_TOKEN", value)
-    monkeypatch.setattr(versioning, "detect_runtime_versions", lambda *_: pytest.fail("unresolved environment"))
+    monkeypatch.setattr(versioning, "detect_runtime_versions", lambda *_, **__: pytest.fail("unresolved environment"))
     output = tmp_path / "unresolved"
     assert (
         cli.main(
@@ -4734,7 +4742,7 @@ def test_probe_execute_names_the_missing_observer_for_a_detected_patch_release(t
     ]
 
     # The detected version equals the requested one, so the launch identity holds no runtime version.
-    monkeypatch.setattr(versioning, "detect_runtime_versions", lambda *_: {"backend_version": "0.33.1"})
+    monkeypatch.setattr(versioning, "detect_runtime_versions", lambda *_, **__: {"backend_version": "0.33.1"})
     with pytest.raises(SystemExit, match="2"):
         cli.main([*command, "--execute"])
     error = capsys.readouterr().err
@@ -4742,7 +4750,7 @@ def test_probe_execute_names_the_missing_observer_for_a_detected_patch_release(t
     assert "requires target-container version detection" not in error
 
     # A detected version that differs from the requested one is named the same way.
-    monkeypatch.setattr(versioning, "detect_runtime_versions", lambda *_: {"backend_version": "0.33.2"})
+    monkeypatch.setattr(versioning, "detect_runtime_versions", lambda *_, **__: {"backend_version": "0.33.2"})
     with pytest.raises(SystemExit, match="2"):
         cli.main([*command, "--execute"])
     error = capsys.readouterr().err
@@ -4750,7 +4758,7 @@ def test_probe_execute_names_the_missing_observer_for_a_detected_patch_release(t
     assert "requires target-container version detection" not in error
 
     # Without --execute nothing is detected, and the preview stays pending.
-    monkeypatch.setattr(versioning, "detect_runtime_versions", lambda *_: pytest.fail("preview must not detect"))
+    monkeypatch.setattr(versioning, "detect_runtime_versions", lambda *_, **__: pytest.fail("preview must not detect"))
     assert cli.main(command) == 1
     preview = _load(checkpoint).configurations["tp2"].history[-1]
     assert preview["result"]["status"] == "pending_runtime_version"
@@ -4782,7 +4790,7 @@ def _probe_with_local_observer(tmp_path, monkeypatch, *, requested, detected):
         expected_revision=state.revision,
         accept=[],
     )
-    monkeypatch.setattr(versioning, "detect_runtime_versions", lambda *_: {"backend_version": detected})
+    monkeypatch.setattr(versioning, "detect_runtime_versions", lambda *_, **__: {"backend_version": detected})
     executions = []
     monkeypatch.setattr(runner, "_cell_runner", lambda p, c, _m, d: _SyntheticExecutor(p, c, d, executions))
 
@@ -4854,7 +4862,7 @@ def test_probe_execute_compares_the_local_observer_with_the_detected_version_of_
         patch[name] = {"draft_request": draft, "inputs": {"collection_deployment": deployment}}
     save_checkpoint(checkpoint, patch={"configurations": patch}, expected_revision=state.revision, accept=[])
     monkeypatch.setattr(
-        versioning, "detect_runtime_versions", lambda deployment: {"backend_version": images[deployment.image]}
+        versioning, "detect_runtime_versions", lambda deployment, **__: {"backend_version": images[deployment.image]}
     )
     executions = []
     monkeypatch.setattr(runner, "_cell_runner", lambda p, c, _m, d: _SyntheticExecutor(p, c, d, executions))
@@ -4900,7 +4908,7 @@ def test_mixed_known_and_pending_probe_preview_records_every_configuration(tmp_p
         draft["identity"]["framework_version"] = label
         patches[name] = {"draft_request": draft}
     save_checkpoint(checkpoint, patch={"configurations": patches}, expected_revision=state.revision, accept=[])
-    monkeypatch.setattr(versioning, "detect_runtime_versions", lambda *_: pytest.fail("preview must not detect"))
+    monkeypatch.setattr(versioning, "detect_runtime_versions", lambda *_, **__: pytest.fail("preview must not detect"))
     monkeypatch.setattr(runner, "_cell_runner", lambda *_: pytest.fail("preview must not launch workers"))
     output = tmp_path / "mixed-probe"
 
@@ -5535,7 +5543,7 @@ def test_first_public_probe_delivers_literal_token_without_export(tmp_path, monk
     )
     delivered = []
 
-    def detect(deployment):
+    def detect(deployment, **_):
         assert all(entry in deployment.extra_env for entry in environment)
         return {"backend_version": "0.27.0"}
 

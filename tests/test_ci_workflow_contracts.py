@@ -4169,6 +4169,25 @@ def test_release_qualification_pins_source_and_tooling_across_all_jobs():
     assert "if" not in upload  # Never publish a partially failed qualification.
 
 
+def test_release_probes_restore_the_prepared_wheels_dataset_offline():
+    jobs = _workflow("fpe-release-qualify.yml")["jobs"]
+    prepare = jobs["prepare"]
+    discover = next(s for s in prepare["steps"] if s.get("id") == "discover")
+    upload = next(s for s in prepare["steps"] if s.get("id") == "upload-data")
+    assert discover["run"].index("run_release_fpe.py discover") < discover["run"].index("pack --no-download")
+    assert upload["if"] == "steps.discover.outputs.has_dataset == 'true'"
+    assert prepare["outputs"]["op-latency-artifact"] == "${{ steps.upload-data.outputs.artifact-id }}"
+
+    steps = jobs["generate"]["steps"]
+    restore = next(s for s in steps if "artifact-ids" in s.get("with", {}))
+    probe = next(s for s in steps if "run_release_fpe.py probe" in s.get("run", ""))
+    assert restore["with"]["artifact-ids"] == "${{ needs.prepare.outputs.op-latency-artifact }}"
+    assert steps.index(restore) < steps.index(probe)
+    assert probe["run"].index("op_latency_handoff.py unpack") < probe["run"].index("run_release_fpe.py probe")
+    assert probe["env"]["AISIM_DATA_CACHE"] == discover["env"]["AISIM_DATA_CACHE"]
+    assert probe["env"]["AISIM_DATA_OFFLINE"] == "1"
+
+
 def test_release_artifact_handoffs_cannot_mix_versions():
     import fnmatch
 

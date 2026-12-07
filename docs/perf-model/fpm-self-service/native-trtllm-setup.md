@@ -386,13 +386,16 @@ response and no idle record lies after both that response and the last
 smoke pass, and when no pass follows the boundary. Nothing then marks where
 the smoke ends or where the workload begins.
 
-The boundary above is for the smoke requests only. Your workload client's
-own warmup and drain are a separate choice: step 2 asks you to state with
-the scores whether their passes are included. Say how many passes that is
-too, as a count or a share. The measured runs kept them, and both evidence
-folders count them
-([2 December](../../../benchmarks/evidence/fpm_trtllm_agentx_iterlatency_20261202/README.md#captures),
-[25 November](../../../benchmarks/evidence/fpm_trtllm_agentx_bc_20261126/provenance.md#workload-and-provenance)).
+The boundary above is for the smoke requests only. If your workload client
+has a warmup phase of its own, leave its passes out as well and say how many
+they are. With several load tiers in one capture, each tier's warmup sits
+inside the trace file; give the file one line range per stretch you keep
+([step 2](e2e-gbdt.md#2-check-and-prepare-the-data)). State with the scores
+whether the drain passes are included. The 2 December runs leave the warmup
+out and keep the drain
+([counts](../../../benchmarks/evidence/fpm_trtllm_agentx_iterlatency_20261202/README.md#captures)).
+The 25 November runs kept both
+([counts](../../../benchmarks/evidence/fpm_trtllm_agentx_bc_20261126/provenance.md#workload-and-provenance)).
 
 ## Train, evaluate and update online
 

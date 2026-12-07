@@ -1436,6 +1436,9 @@ pub struct EngineConfig {
     /// Optional KVCR peer G2 fetch. Replay-owned.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kvcr: Option<crate::engine::KvcrConfig>,
+    /// Optional external KV manager reached through a connector worker.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kv_connector: Option<crate::engine::KvConnectorConfig>,
     /// Optional manual vLLM G1 token/state cache configuration.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state_cache: Option<StateCacheConfig>,
@@ -1551,6 +1554,8 @@ struct EngineConfigWire {
     #[serde(default)]
     kvcr: Option<crate::engine::KvcrConfig>,
     #[serde(default)]
+    kv_connector: Option<crate::engine::KvConnectorConfig>,
+    #[serde(default)]
     kv_transfer_bandwidth: Option<f64>,
     #[serde(default)]
     kv_transfer_timing_mode: TransferTimingMode,
@@ -1620,6 +1625,7 @@ impl<'de> Deserialize<'de> for EngineConfig {
             native_host_offload: wire.native_host_offload,
             g3_offload: wire.g3_offload,
             kvcr: wire.kvcr,
+            kv_connector: wire.kv_connector,
             state_cache: wire.state_cache,
             prefix_match_unit: wire.prefix_match_unit,
             kv_transfer_bandwidth: wire.kv_transfer_bandwidth,
@@ -1673,6 +1679,7 @@ impl Default for EngineConfig {
             native_host_offload: None,
             g3_offload: None,
             kvcr: None,
+            kv_connector: None,
             state_cache: None,
             prefix_match_unit: None,
             kv_transfer_bandwidth: None,
@@ -1931,6 +1938,24 @@ impl EngineConfig {
             "kv_cache_groups with enable_prefix_caching=true need capacity for the full prompt of max_model_len plus the state blocks of one request"
         );
         Ok(())
+    }
+
+    /// Whether vLLM would run this engine's KV connector steps in the engine
+    /// process while it keeps a second batch committed. vLLM steps its worker
+    /// in process only with one rank in all: one tensor-parallel and one
+    /// attention-DP rank (pipeline parallelism is not modeled). A connector
+    /// load or save then blocks the engine thread. An engine whose driver
+    /// does not state the tensor-parallel size is taken to use worker
+    /// processes.
+    pub(crate) fn kv_connector_runs_in_process(
+        &self,
+        tensor_parallel_size: Option<u32>,
+        dp_size: u32,
+    ) -> bool {
+        self.kv_connector.is_some()
+            && tensor_parallel_size == Some(1)
+            && dp_size == 1
+            && self.max_concurrent_batches() == 2
     }
 
     fn validate_state_cache(&self) -> Result<()> {
@@ -2314,9 +2339,10 @@ impl EngineConfig {
                 host.connector.is_default(),
                 "g3_offload requires host_offload.connector=offloading_v0_24"
             );
+            // A decode worker starts from the transferred prefix.
             ensure!(
-                self.worker_type == WorkerType::Aggregated,
-                "g3_offload is supported only for worker_type=aggregated"
+                self.worker_type != WorkerType::Decode,
+                "g3_offload supports aggregated and prefill workers only"
             );
         }
         if let Some(kvcr) = &self.kvcr {
@@ -2340,6 +2366,40 @@ impl EngineConfig {
             ensure!(
                 self.worker_type != WorkerType::Decode,
                 "kvcr supports aggregated and prefill workers only"
+            );
+        }
+        if let Some(kv_connector) = &self.kv_connector {
+            kv_connector.validate()?;
+            ensure!(
+                self.backend == Backend::Vllm,
+                "kv_connector is supported only for backend=vllm"
+            );
+            ensure!(
+                self.worker_type == WorkerType::Aggregated,
+                "kv_connector is supported only for worker_type=aggregated"
+            );
+            ensure!(
+                self.enable_prefix_caching,
+                "kv_connector requires enable_prefix_caching=true"
+            );
+            // The external manager is the only tier below G1.
+            ensure!(
+                self.native_host_offload.is_none() && self.g3_offload.is_none(),
+                "kv_connector cannot be combined with native_host_offload or g3_offload"
+            );
+            // Externally loaded tokens are folded into scalar token blocks only.
+            ensure!(
+                self.state_cache.is_none() && self.kv_cache_groups.is_empty(),
+                "kv_connector requires a scalar uniform FullAttention KV pool"
+            );
+            ensure!(
+                self.aic_nextn.is_none(),
+                "kv_connector does not support speculative decoding"
+            );
+            // `launch` times vLLM's engine loop without a connector step in it.
+            ensure!(
+                self.launch.is_none(),
+                "kv_connector cannot be combined with launch"
             );
         }
         self.validate_host_offload_speculation()?;
@@ -2377,10 +2437,6 @@ impl EngineConfig {
                 ensure!(
                     self.async_scheduling != Some(true),
                     "native_host_offload with MTP requires async_scheduling=false"
-                );
-                ensure!(
-                    self.g3_offload.is_none(),
-                    "native_host_offload with aic_nextn does not support g3_offload"
                 );
                 ensure!(
                     self.kvcr.is_none() || self.worker_type == WorkerType::Aggregated,
@@ -4299,13 +4355,13 @@ mod tests {
             (|config| config.backend = Backend::Sglang, "backend=vllm"),
             (
                 |config| {
-                    config.worker_type = WorkerType::Prefill;
+                    config.worker_type = WorkerType::Decode;
                     config.g3_offload = serde_json::from_value(serde_json::json!(
                         {"scope": "worker_local", "num_g3_blocks": 1}
                     ))
                     .unwrap();
                 },
-                "g3_offload is supported only for worker_type=aggregated",
+                "g3_offload supports aggregated and prefill workers only",
             ),
             (
                 |config| {
@@ -4327,16 +4383,6 @@ mod tests {
                     config.async_scheduling = Some(true);
                 },
                 "requires async_scheduling=false",
-            ),
-            (
-                |config| {
-                    set_canonical_mtp(config, 2);
-                    config.g3_offload = serde_json::from_value(serde_json::json!(
-                        {"scope": "worker_local", "num_g3_blocks": 1}
-                    ))
-                    .unwrap();
-                },
-                "with aic_nextn does not support g3_offload",
             ),
             (
                 |config| {
@@ -4521,6 +4567,101 @@ mod tests {
         let kvcr = config.kvcr.as_mut().unwrap();
         kvcr.local_g2 = Some(KvcrLocalG2Config::new(4));
         change(kvcr.g3.insert(KvcrG3Config::new(8)));
+    }
+
+    #[test]
+    fn kv_connector_parses_and_rejects_unsupported_combinations() {
+        let mut wire = serde_json::to_value(EngineConfig::default()).unwrap();
+        assert!(wire.get("kv_connector").is_none());
+        wire["kv_connector"] = serde_json::json!({"endpoint": "/run/kv-{worker}.sock"});
+        let base: EngineConfig = serde_json::from_value(wire).unwrap();
+        assert_eq!(
+            base.kv_connector,
+            Some(crate::engine::KvConnectorConfig {
+                endpoint: "/run/kv-{worker}.sock".into(),
+                timeout_ms: 30_000,
+            })
+        );
+        base.validate().unwrap();
+
+        // In process only with a connector, one rank in all and a queued batch.
+        let synchronous = EngineConfig {
+            async_scheduling: Some(false),
+            ..base.clone()
+        };
+        assert!(base.kv_connector_runs_in_process(Some(1), 1));
+        assert!(!base.kv_connector_runs_in_process(Some(2), 1));
+        assert!(!base.kv_connector_runs_in_process(Some(1), 2));
+        assert!(!base.kv_connector_runs_in_process(None, 1));
+        assert!(!synchronous.kv_connector_runs_in_process(Some(1), 1));
+        assert!(!EngineConfig::default().kv_connector_runs_in_process(Some(1), 1));
+
+        let cases: &[InvalidHostConfigCase] = &[
+            (
+                |config| config.kv_connector.as_mut().unwrap().endpoint.clear(),
+                "kv_connector.endpoint must be nonempty",
+            ),
+            (
+                |config| config.kv_connector.as_mut().unwrap().timeout_ms = 0,
+                "kv_connector.timeout_ms must be positive",
+            ),
+            (
+                |config| config.backend = Backend::Trtllm,
+                "kv_connector is supported only for backend=vllm",
+            ),
+            (
+                |config| config.worker_type = WorkerType::Prefill,
+                "kv_connector is supported only for worker_type=aggregated",
+            ),
+            (
+                |config| config.enable_prefix_caching = false,
+                "kv_connector requires enable_prefix_caching=true",
+            ),
+            (
+                |config| {
+                    let host = native_host_offload_config();
+                    config.block_size = host.block_size;
+                    config.kv_cache_bytes_per_token = host.kv_cache_bytes_per_token;
+                    config.native_host_offload = host.native_host_offload;
+                },
+                "kv_connector cannot be combined with native_host_offload or g3_offload",
+            ),
+            (
+                |config| {
+                    config.kv_cache_bytes_per_token = Some(1024);
+                    config.state_cache = Some(StateCacheConfig {
+                        bytes_per_request: 1024,
+                        sliding_window: None,
+                        num_speculative_states: None,
+                        prefill_checkpoint: false,
+                        junction_checkpoints: false,
+                    });
+                },
+                "kv_connector requires a scalar uniform FullAttention KV pool",
+            ),
+            (
+                |config| set_canonical_mtp(config, 1),
+                "kv_connector does not support speculative decoding",
+            ),
+            (
+                |config| {
+                    config.launch = Some(PassLaunchConfig {
+                        decode_ms: 5.0,
+                        piecewise_ms: 50.0,
+                        eager_ms: 150.0,
+                        max_cudagraph_capture_size: 512,
+                        eager_queue_fraction: 0.4,
+                    });
+                },
+                "kv_connector cannot be combined with launch",
+            ),
+        ];
+        for &(mutate, expected) in cases {
+            let mut config = base.clone();
+            mutate(&mut config);
+            let error = config.validate().unwrap_err().to_string();
+            assert!(error.contains(expected), "{expected:?} not in {error:?}");
+        }
     }
 
     #[test]

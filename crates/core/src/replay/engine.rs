@@ -541,11 +541,6 @@ impl ReplayEngineConfig {
         }
         match topology {
             ReplayTopology::Aggregated { .. } => {
-                if self.rank.g3_offload.is_some() && self.dp_size != 1 {
-                    return Err(ReplayError::InvalidSpec(
-                        "g3_offload supports only dp_size=1".to_string(),
-                    ));
-                }
                 // vLLM returns a pass's outputs after launching the next one
                 // only with its uniprocess executor: one GPU per engine.
                 if self.rank.launch.is_some()
@@ -564,9 +559,9 @@ impl ReplayEngineConfig {
                 let [prefill_role, decode_role] =
                     [WorkerStage::Prefill, WorkerStage::Decode].map(|stage| self.role(stage));
                 let (prefill, decode) = (&prefill_role.rank, &decode_role.rank);
-                if prefill.g3_offload.is_some() || decode.g3_offload.is_some() {
+                if decode.g3_offload.is_some() {
                     return Err(ReplayError::InvalidSpec(
-                        "g3_offload supports only aggregated replay".to_string(),
+                        "g3_offload supports aggregated and prefill workers only".to_string(),
                     ));
                 }
                 // Decode resumes from the transferred state, so both roles model it.
@@ -931,6 +926,12 @@ impl ReplayEngineFactory {
         });
         let g3_config = role.rank.g3_offload.take();
         let kvcr_config = role.rank.kvcr.take();
+        if role.rank.kv_connector.is_some() {
+            // Loads and saves take real time, which only a wall-clock pass driver spends.
+            return Err(ReplayError::InvalidSpec(
+                "kv_connector requires online execution".into(),
+            ));
+        }
         let pipeline_size = pipeline_parallel_size(&role.rank.timing_model)?;
         if kvcr_config.is_some() && pipeline_size > 1 {
             return Err(ReplayError::InvalidSpec(
@@ -969,11 +970,6 @@ impl ReplayEngineFactory {
         if kvcr_config.is_some() && role.prefill_context_parallel_size > 1 {
             return Err(ReplayError::InvalidSpec(
                 "kvcr does not support prefill context parallelism (pcp must be 1)".into(),
-            ));
-        }
-        if g3_config.is_some() && dp_size.get() != 1 {
-            return Err(ReplayError::InvalidSpec(
-                "g3_offload supports only dp_size=1".into(),
             ));
         }
         let g3_block_bytes = role
@@ -1897,6 +1893,30 @@ mod belady_tests {
                 .build(0)
                 .is_ok()
         );
+    }
+}
+
+#[cfg(test)]
+mod kv_connector_tests {
+    use super::*;
+
+    #[test]
+    fn offline_replay_rejects_a_kv_connector() {
+        let config = ReplayEngineConfig {
+            rank: EngineConfig {
+                kv_connector: Some(crate::engine::KvConnectorConfig {
+                    endpoint: "/run/kv.sock".into(),
+                    timeout_ms: 30_000,
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let error = ReplayEngineFactory::new()
+            .role_factory(&config, WorkerStage::Aggregated, false)
+            .err()
+            .expect("offline replay has no driver for connector loads and saves");
+        assert!(error.to_string().contains("requires online execution"));
     }
 }
 

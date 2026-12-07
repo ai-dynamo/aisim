@@ -300,7 +300,8 @@ A static or disaggregated FPM run over a schema-6 or 7 table now reports
 One schema-8 table with measured power is published: Qwen/Qwen3-32B-FP8 on
 H200 SXM, TP2, vLLM 0.34.0. It is development data. Its watts have not been
 compared with measured GPU power end to end, so `fetch` needs
-`--allow-unqualified`.
+`--allow-unqualified`. To collect such a table yourself, follow
+[Example F](fpm-self-service/examples.md#example-f-collect-a-qwen3-32b-fp8-tp2-profile-with-measured-power).
 
 Fetch the profile. The command prints the local folder and the
 `systems_paths` line for it:

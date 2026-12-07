@@ -1563,3 +1563,34 @@ def test_repeated_constants_equal_their_sources():
     assert builder._MIN_SAMPLE_CAP == 2
     with pytest.raises(ValueError, match="prefill_max_new_token_samples"):
         grid.SampleCaps(prefill_max_new_token_samples=builder._MIN_SAMPLE_CAP - 1)
+
+
+@pytest.mark.parametrize("value", ["", "private-id"])
+def test_sglang_cell_rejects_an_empty_private_value_that_its_launcher_defaults(tmp_path, monkeypatch, value):
+    # The translated launcher keeps run.sh's DYN_FPM_WORKER_ID="${DYN_FPM_WORKER_ID:-...}" export, and bash
+    # applies that default to an empty value too.
+    overrides = _with_environment(("DYN_FPM_WORKER_ID", value))
+    plan = _plan(tmp_path, monkeypatch, generator_overrides=overrides)
+    cell = _cell(plan, "prefill")
+    cell_dir = tmp_path / "worker"
+    cell_dir.mkdir()
+    environment = {}
+    if value:
+        _render_cell(plan, cell, cell_dir, overrides, worker_environment=environment)
+        launcher = (cell_dir / "run.sh").read_text()
+        assert 'DYN_FPM_WORKER_ID="${DYN_FPM_WORKER_ID:-' in launcher
+        assert environment["DYN_FPM_WORKER_ID"] == value
+        # Run the translated launcher's startup exports with the delivered environment, as the worker does.
+        test_script = cell_dir / "check-startup.sh"
+        test_script.write_text(launcher.split("engine_command=(", 1)[0] + 'printf %s "${DYN_FPM_WORKER_ID}"')
+        observed = subprocess.run(
+            ["bash", str(test_script)],
+            env={**_bare_environ(), **environment},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert observed.stdout == value
+    else:
+        with pytest.raises(ValueError, match="extra_env cannot override DYN_FPM_WORKER_ID"):
+            _render_cell(plan, cell, cell_dir, overrides, worker_environment=environment)

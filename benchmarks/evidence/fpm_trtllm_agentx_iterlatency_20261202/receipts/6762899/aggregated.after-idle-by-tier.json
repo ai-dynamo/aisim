@@ -1,16 +1,17 @@
 {
   "role": "aggregated",
-  "selected_passes": 251982,
+  "client_warmup_excluded": true,
+  "selected_passes": 251758,
   "parts": [
     {
       "part": "before the first tier",
-      "passes": 224,
-      "after_idle": 1,
-      "after_idle_with_label_of_1s_or_more": 1,
-      "label_seconds": 304.675169467926,
-      "after_idle_label_seconds": 278.34100365638733,
-      "after_idle_share_of_label_time_pct": 91.35664194180059,
-      "largest_after_idle_label_seconds": 278.34100365638733
+      "passes": 0,
+      "after_idle": 0,
+      "after_idle_with_label_of_1s_or_more": 0,
+      "label_seconds": 0,
+      "after_idle_label_seconds": 0,
+      "after_idle_share_of_label_time_pct": null,
+      "largest_after_idle_label_seconds": null
     },
     {
       "part": "seed42-c15 sending",

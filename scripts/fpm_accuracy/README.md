@@ -401,8 +401,8 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   | `aisim_core.data.mirror.validate_tree` | The record sits at its identity path, each truth and finding artifact (the truth table and the per-case Parquet) verifies, and a superseding record is not of a lower tier. A changed file is `eval-record-invalid`. |
   | `aisim_core.data.promote` | The closure needs every file the record names and the configuration it evaluated (`truth.configuration_ids`) in the same selection; internal to public promotion also needs the public label and approvals. |
   | `aisim_core.data.validate` (PR validation) | Re-verification needs a predictor factory for the record; none is registered for `op_model_step` (`no_predictor` fails closed), so a step record is not attested `verified` there. |
-  | `aisim-benchmark-plan` (`plan_catalog.py`) | Counts only `verified` or `qualified` accuracy with a matching prediction fingerprint as reusable, so a cell that has only step records is listed under `evaluate_only`. |
-  | `aisim-benchmark-evaluate` (`check_eval_record.py`) | Without `--predictor` it loads the record, checks that its file name is its content hash and reports its `gpu_time` findings. |
+  | `aisim-onboard` plan (`scripts/plan_catalog.py`) | Counts only `verified` or `qualified` accuracy with a matching prediction fingerprint as reusable, so a cell that has only step records is listed under `evaluate_only`. |
+  | `aisim-onboard-validate` record check (`scripts/check_eval_record.py`) | Without `--predictor` it loads the record, checks that its file name is its content hash and reports its `gpu_time` findings. |
   | AISimLab (`aisimlab doctor --lint`, an external tool) | Lints the records against its producer conventions. |
 - `merge` pools distinct cells of one seed and window exactly from their sums, a micro average over steps with its
   denominators. It refuses calibration-seed or warm-up inputs without `--allow-diagnostic`, inputs that scored

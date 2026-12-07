@@ -195,7 +195,10 @@ class SchedulerPredictionConfig(StrictModel):
     )
     session_affinity: StrictBool = Field(
         default=False,
-        description="Aggregated workers only: keep each session on the attention-DP rank of its first request.",
+        description=(
+            "Keep each session on the worker and attention-DP rank of its first request. Disaggregated replay pins "
+            "the prefill and decode pools separately and takes one value for both roles."
+        ),
     )
     launch: PassLaunchConfig | None = Field(
         default=None,
@@ -1095,6 +1098,44 @@ class DetokenizationConfig(StrictModel):
         return bool(self.base_ms or self.per_output_us)
 
 
+class KvConnectorLaunchConfig(StrictModel):
+    out_dir: str = Field(min_length=1)
+    engine: Literal["lmcache", "fake"] = "lmcache"
+    lmcache_config: str | None = Field(default=None, min_length=1)
+    args: list[str] = Field(default_factory=list)
+    python: str | None = Field(default=None, min_length=1)
+    hash_seed: int | None = Field(default=None, ge=0, le=4294967295)
+    startup_timeout_s: float = Field(default=300.0, gt=0, allow_inf_nan=False)
+
+    @field_validator("args")
+    @classmethod
+    def _preserve_launcher_options(cls, args: list[str]) -> list[str]:
+        # The engine configuration and the launch fields are the one source of these.
+        for arg in args:
+            option = arg.partition("=")[0]
+            if option in ("--socket", "--out-dir", "--block-size", "--tp", "--engine", "--lmcache-config"):
+                raise ValueError(f"engine.kv_connector.launch.args cannot override launcher-owned {option}")
+        return args
+
+    @model_validator(mode="after")
+    def _lmcache_needs_its_config(self) -> KvConnectorLaunchConfig:
+        if (self.engine == "lmcache") != (self.lmcache_config is not None):
+            raise ValueError("engine.kv_connector.launch needs lmcache_config with engine=lmcache and only then")
+        return self
+
+
+class KvConnectorConfig(StrictModel):
+    endpoint: str | None = Field(default=None, min_length=1)
+    launch: KvConnectorLaunchConfig | None = None
+    timeout_ms: PositiveInt = 30_000
+
+    @model_validator(mode="after")
+    def _one_source(self) -> KvConnectorConfig:
+        if (self.endpoint is None) == (self.launch is None):
+            raise ValueError("engine.kv_connector needs exactly one of endpoint and launch")
+        return self
+
+
 class EstimatorPolicyConfig(StrictModel):
     nextn: NonNegativeInt = Field(default=0, le=5)
     nextn_accepted: NonNegativeFloat | None = None
@@ -1276,6 +1317,7 @@ class EnginePredictionConfig(EstimatorPolicyConfig):
     tokenization: TokenizationConfig | None = None
     extra_cpu_overhead: ExtraCpuOverheadConfig | None = None
     detokenization: DetokenizationConfig | None = None
+    kv_connector: KvConnectorConfig | None = None
 
     @field_validator("model", "hardware")
     @classmethod
@@ -1333,6 +1375,7 @@ class EnginePredictionConfig(EstimatorPolicyConfig):
             speculative=bool(self.nextn) or self.speculation is not None,
         )
         _validate_prediction_host_offload(self)
+        _validate_prediction_kv_connector(self)
         _validate_prediction_hicache(self)
         _validate_prediction_state_cache(self)
         _validate_backend_block_sizes(backends={self.backend}, modes={self.mode}, workers=self.workers)
@@ -2121,10 +2164,8 @@ def _validate_speculation(engine, *, modes: set[str], backends: set[str]) -> Non
                     _require_block_drop_off(engine.speculation)
             elif worker.scheduler.async_scheduling is True:
                 raise ValueError("mtp speculation with host_offload requires async_scheduling=false")
-            elif backends != {"vllm"} or not cache.prefix_caching or cache.g3_offload is not None:
-                raise ValueError(
-                    "mtp speculation with host_offload requires vllm, prefix_caching=true, and no g3_offload"
-                )
+            elif backends != {"vllm"} or not cache.prefix_caching:
+                raise ValueError("mtp speculation with host_offload requires vllm and prefix_caching=true")
             if role != "aggregated" and cache.kvcr is not None:
                 raise ValueError(f"mtp speculation does not support kv_cache.kvcr on workers.{role}")
         if kind == "ngram" and worker.timing.forward_model != "op_level":
@@ -2190,8 +2231,18 @@ def _validate_prediction_scheduler_backend(engine: EnginePredictionConfig) -> No
                     f"workers.{role}.scheduler.load_balance_method is supported only for aggregated workers "
                     "and the disaggregated decode role"
                 )
-        if worker.scheduler.session_affinity and role != "aggregated":
-            raise ValueError(f"workers.{role}.scheduler.session_affinity is supported only for aggregated workers")
+    # One placement setting pins both pools, so the two roles cannot disagree.
+    # An AFD role has no such field and counts as unset.
+    pinned = {
+        not is_afd_worker(worker) and worker.scheduler.session_affinity
+        for role in ("prefill", "decode")
+        if (worker := getattr(engine.workers, role)) is not None
+    }
+    if len(pinned) > 1:
+        raise ValueError(
+            "workers.prefill.scheduler.session_affinity and workers.decode.scheduler.session_affinity must match: "
+            "disaggregated replay pins a session in both pools"
+        )
 
 
 def _validate_prediction_launch(engine: EnginePredictionConfig) -> None:
@@ -2314,6 +2365,47 @@ def _validate_prediction_hicache(engine: EnginePredictionConfig) -> None:
             raise ValueError("hicache cannot be combined with host_offload")
 
 
+def _validate_prediction_kv_connector(engine: EnginePredictionConfig) -> None:
+    connector = engine.kv_connector
+    if connector is None:
+        return
+    worker = engine.workers.aggregated
+    if engine.mode != "aggregated" or is_afd_worker(worker) or engine.workers.encoder is not None:
+        raise ValueError("engine.kv_connector supports aggregated language workers only")
+    if engine.backend != "vllm":
+        raise ValueError("engine.kv_connector is supported only for backend=vllm")
+    cache = worker.kv_cache
+    if not cache.prefix_caching:
+        raise ValueError("engine.kv_connector requires prefix_caching=true")
+    if any(tier is not None for tier in (cache.host_offload, cache.g3_offload, cache.kvcr, cache.state_cache)):
+        raise ValueError("engine.kv_connector cannot be combined with host_offload, g3_offload, kvcr or state_cache")
+    if engine.nextn or engine.speculation is not None:
+        raise ValueError("engine.kv_connector does not support speculative decoding")
+    if worker.scheduler.launch is not None:
+        raise ValueError("engine.kv_connector cannot be combined with scheduler.launch")
+    # Pipeline and prefill context parallelism add worker ranks that the tensor-parallel size does not
+    # state; the connector is not validated with decode context parallelism.
+    parallel = worker.parallelism
+    if parallel.pipeline > 1 or (parallel.prefill_context or 1) > 1 or (parallel.decode_context or 1) > 1:
+        raise ValueError("engine.kv_connector does not support pipeline or context parallelism")
+    if connector.endpoint is None:
+        return  # launched workers get their own sockets
+    # Every attention-DP rank of every replica talks to its own connector worker.
+    for size, placeholder in (
+        (worker.parallelism.replicas, "{worker}"),
+        (worker.parallelism.attention_data, "{dp_rank}"),
+    ):
+        if size > 1 and placeholder not in connector.endpoint:
+            raise ValueError(f"engine.kv_connector.endpoint needs {placeholder} to give each rank its own socket")
+    paths = {
+        connector.endpoint.replace("{worker}", str(worker_index)).replace("{dp_rank}", str(dp_rank))
+        for worker_index in range(parallel.replicas)
+        for dp_rank in range(parallel.attention_data)
+    }
+    if len(paths) != parallel.replicas * parallel.attention_data:
+        raise ValueError("engine.kv_connector.endpoint maps two ranks to the same socket path")
+
+
 def _validate_prediction_host_offload(engine: EnginePredictionConfig) -> None:
     configured = _workers_with_host_offload(engine.workers)
     if not configured:
@@ -2338,8 +2430,8 @@ def _validate_prediction_host_offload(engine: EnginePredictionConfig) -> None:
         named_default = worker.kv_cache.host_offload.connector == "offloading_v0_24"
         if not (named_default or role == "aggregated" or names_window_rules):
             raise ValueError(_PD_CONNECTOR_ERROR)
-        if worker.kv_cache.g3_offload is not None and (role != "aggregated" or worker.parallelism.attention_data != 1):
-            raise ValueError("g3_offload is supported only for the aggregated worker with attention_data=1")
+        if worker.kv_cache.g3_offload is not None and role == "decode":
+            raise ValueError("g3_offload supports aggregated and prefill workers only")
         if worker.kv_cache.kvcr is not None and role == "decode":
             raise ValueError("kvcr supports aggregated and prefill workers only")
         if worker.kv_cache.kvcr is not None and worker.parallelism.pipeline > 1:
