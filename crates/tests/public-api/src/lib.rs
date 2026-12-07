@@ -1420,6 +1420,110 @@ mod tests {
     }
 
     #[test]
+    fn external_workload_sources_cancel_requests_through_the_public_api() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use aisim_core::replay::{
+            DirectRequest, ReplayEngineFactory, ReplaySpec, ReplayTerminalStatus, ReplayTopology,
+            ReplayWorkloadSource, Replayer,
+        };
+        use uuid::Uuid;
+
+        const ONLY: Uuid = Uuid::from_u128(1);
+
+        /// Submits one request and cancels it on its first output token.
+        #[derive(Default)]
+        struct Abort {
+            started: bool,
+            cancel: bool,
+            ended: Rc<RefCell<Vec<ReplayTerminalStatus>>>,
+        }
+
+        impl ReplayWorkloadSource for Abort {
+            fn next_wakeup_ms(&mut self) -> Option<f64> {
+                (!self.started).then_some(0.0)
+            }
+
+            fn pop_ready(
+                &mut self,
+                _now_ms: f64,
+                _cluster_in_flight: usize,
+            ) -> anyhow::Result<Vec<DirectRequest>> {
+                if std::mem::replace(&mut self.started, true) {
+                    return Ok(Vec::new());
+                }
+                Ok(vec![DirectRequest {
+                    tokens: vec![1, 2, 3, 4],
+                    max_output_tokens: 8,
+                    uuid: Some(ONLY),
+                    ..Default::default()
+                }])
+            }
+
+            fn pop_cancellations(&mut self, _now_ms: f64) -> anyhow::Result<Vec<Uuid>> {
+                Ok(if std::mem::take(&mut self.cancel) {
+                    vec![ONLY]
+                } else {
+                    Vec::new()
+                })
+            }
+
+            fn on_output_token(
+                &mut self,
+                _request_id: Uuid,
+                _token_id: u32,
+                _now_ms: f64,
+            ) -> anyhow::Result<()> {
+                self.cancel = true;
+                Ok(())
+            }
+
+            fn on_causal_terminal(
+                &mut self,
+                _request_id: Uuid,
+                _now_ms: f64,
+                status: ReplayTerminalStatus,
+            ) -> anyhow::Result<()> {
+                self.ended.borrow_mut().push(status);
+                Ok(())
+            }
+
+            fn is_drained(&self) -> bool {
+                self.started && !self.ended.borrow().is_empty()
+            }
+        }
+
+        let spec = ReplaySpec {
+            version: 1,
+            topology: ReplayTopology::aggregated(1),
+            engine: Default::default(),
+            adapters: Default::default(),
+            max_sim_time_ms: None,
+            max_in_flight: None,
+            record_per_request: true,
+            sla: Default::default(),
+            encoder: None,
+            requests: Vec::new(),
+        };
+        let factory =
+            ReplayEngineFactory::with_timing_model(std::sync::Arc::new(LatencyOnlyProvider));
+        let ended = Rc::new(RefCell::new(Vec::new()));
+        let report = Replayer::new(spec, factory)
+            .unwrap()
+            .run_with_source(Box::new(Abort {
+                ended: ended.clone(),
+                ..Default::default()
+            }))
+            .unwrap();
+        // The client left after its first token: one terminal, and it is a
+        // cancellation with that one token.
+        assert_eq!(*ended.borrow(), [ReplayTerminalStatus::Canceled]);
+        assert_eq!(report.request_counts.completed_requests, 0);
+        assert_eq!(report.per_request[0].output_length, 1);
+    }
+
+    #[test]
     fn state_snapshots_save_and_restore_through_the_canonical_constructor() {
         use aisim_core::engine::EngineLaunchConfig;
         use aisim_core::{

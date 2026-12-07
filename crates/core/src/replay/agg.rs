@@ -107,6 +107,9 @@ where
     profile_cancel_started: bool,
     profile_canceled_requests: usize,
     profile_unsettled_requests: usize,
+    /// Requests an external source cancelled inside a committed pass, with
+    /// their scheduler. Each becomes quiescent when that pass completes.
+    canceled_in_pass: Vec<(usize, Uuid)>,
 }
 
 impl<PlacementPolicyImpl, Observation, Metadata>
@@ -173,6 +176,7 @@ where
             profile_cancel_started: false,
             profile_canceled_requests: 0,
             profile_unsettled_requests: 0,
+            canceled_in_pass: Vec::new(),
             encoder: None,
         })
     }
@@ -1215,6 +1219,7 @@ where
             let completed = self.apply_worker_completions()?;
             changed |= completed;
             if completed {
+                self.settle_canceled_in_pass()?;
                 // Pass completion can expose another deadline at this timestamp.
                 changed |= self.settle_internal_work(&mut consecutive_internal_steps)?;
             }
@@ -1230,6 +1235,7 @@ where
             }
             changed |= self.release_encoded_arrivals()?;
             changed |= self.release_ready_arrivals()?;
+            changed |= self.cancel_source_requests()?;
             changed |= self.release_tokenized()?;
             if self.admission.holds_passes() {
                 continue;
@@ -1411,59 +1417,106 @@ where
         self.profile_cancel_started = true;
         let requests = self.admission.agentic_profile_pending_request_ids();
         for uuid in requests {
-            let state = self
-                .requests
-                .get(&uuid)
-                .context("profile cancellation lost request state")?;
-            let scheduler_id = state.scheduler_id();
-            // A request still being tokenized has not reached its engine.
-            let tokenizing = self
-                .tokenization
-                .as_mut()
-                .is_some_and(|tokenization| tokenization.cancel(uuid));
-            let busy = if tokenizing {
-                false
-            } else if let Some(scheduler_id) = scheduler_id {
-                self.engine.request_has_committed_pass(scheduler_id, uuid)?
-            } else {
-                false
-            };
-            if tokenizing {
-            } else if let Some(scheduler_id) = scheduler_id {
-                let effects = self.engine.apply_command(
-                    scheduler_id,
-                    Command::CancelRequest {
-                        request_id: uuid,
-                        discard_pending_output: true,
-                    },
-                    self.now_ms,
-                )?;
-                self.apply_engine_observations(
-                    effects.engine_events,
-                    KvIngestBoundary::SchedulerCommand,
-                )?;
-            } else if !self.placement.cancel_pending(uuid) {
-                bail!("profile queued request {uuid} was absent from its router");
-            }
-            self.collector
-                .on_terminal(uuid, self.now_ms, ReplayTerminalStatus::Canceled);
-            self.admission.defer_causal_terminal(
-                uuid,
-                self.now_ms,
-                ReplayTerminalStatus::Canceled,
-            )?;
-            if busy {
+            if self.cancel_request(uuid)?.is_some() {
                 self.profile_unsettled_requests += 1;
+            }
+            self.profile_canceled_requests += 1;
+        }
+        Ok(true)
+    }
+
+    /// End one live request for its client at the current instant. Returns
+    /// the scheduler that still holds engine state for it; without one the
+    /// request is quiescent and the workload has been told.
+    fn cancel_request(&mut self, uuid: Uuid) -> anyhow::Result<Option<usize>> {
+        let state = self
+            .requests
+            .get(&uuid)
+            .context("cancellation lost request state")?;
+        let scheduler_id = state.scheduler_id();
+        // A request still being tokenized has not reached its engine.
+        let tokenizing = self
+            .tokenization
+            .as_mut()
+            .is_some_and(|tokenization| tokenization.cancel(uuid));
+        let busy = if tokenizing {
+            None
+        } else if let Some(scheduler_id) = scheduler_id {
+            let effects = self.engine.apply_command(
+                scheduler_id,
+                Command::CancelRequest {
+                    request_id: uuid,
+                    discard_pending_output: true,
+                },
+                self.now_ms,
+            )?;
+            self.apply_engine_observations(
+                effects.engine_events,
+                KvIngestBoundary::SchedulerCommand,
+            )?;
+            self.engine
+                .request_holds_engine_state(scheduler_id, uuid)?
+                .then_some(scheduler_id)
+        } else if !self.placement.cancel_pending(uuid) {
+            bail!("queued request {uuid} was absent from its router");
+        } else {
+            None
+        };
+        self.collector
+            .on_terminal(uuid, self.now_ms, ReplayTerminalStatus::Canceled);
+        self.admission
+            .defer_causal_terminal(uuid, self.now_ms, ReplayTerminalStatus::Canceled)?;
+        if busy.is_none() {
+            self.admission.defer_quiescent(uuid, self.now_ms)?;
+        }
+        self.requests.remove(&uuid);
+        self.progress.inc_completed();
+        let placements = self.placement.request_terminal(uuid, self.now_ms)?;
+        self.dispatch_placements(placements)?;
+        Ok(busy)
+    }
+
+    /// Apply the cancellations an external source asked for in its steps at
+    /// this instant. A request no longer live reached its terminal first.
+    fn cancel_source_requests(&mut self) -> anyhow::Result<bool> {
+        let canceled = self.admission.take_source_cancellations();
+        if canceled.is_empty() {
+            return Ok(false);
+        }
+        if self.encoder.is_some() {
+            return Err(crate::replay::ReplayError::WorkloadSource(
+                "cancelled a request in a run with an encoder pool, which cannot release a \
+                 request it is encoding"
+                    .to_string(),
+            )
+            .into());
+        }
+        let mut changed = false;
+        for uuid in canceled {
+            if !self.requests.contains_key(&uuid) {
+                continue;
+            }
+            if let Some(scheduler_id) = self.cancel_request(uuid)? {
+                self.canceled_in_pass.push((scheduler_id, uuid));
+            }
+            changed = true;
+        }
+        Ok(changed)
+    }
+
+    /// Tell the workload that the requests cancelled inside a pass which has
+    /// now completed no longer hold engine state.
+    fn settle_canceled_in_pass(&mut self) -> anyhow::Result<()> {
+        let mut still_committed = Vec::new();
+        for (scheduler_id, uuid) in std::mem::take(&mut self.canceled_in_pass) {
+            if self.engine.request_holds_engine_state(scheduler_id, uuid)? {
+                still_committed.push((scheduler_id, uuid));
             } else {
                 self.admission.defer_quiescent(uuid, self.now_ms)?;
             }
-            self.requests.remove(&uuid);
-            self.profile_canceled_requests += 1;
-            self.progress.inc_completed();
-            let placements = self.placement.request_terminal(uuid, self.now_ms)?;
-            self.dispatch_placements(placements)?;
         }
-        Ok(true)
+        self.canceled_in_pass = still_committed;
+        Ok(())
     }
 
     fn finish_agentic_preparation(&mut self) -> anyhow::Result<bool> {

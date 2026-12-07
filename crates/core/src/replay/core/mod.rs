@@ -77,7 +77,8 @@ pub trait AdmissionSource {
 /// Replay owns the clock. The next instant is the earliest of the next engine
 /// event and the source's next wakeup ([`Self::next_wakeup_ms`]), a request to
 /// be stepped then that may produce nothing: empty steps are legal. A step is
-/// one [`Self::pop_ready`] call. Each instant `t` runs four phases:
+/// one [`Self::pop_ready`] call followed by one [`Self::pop_cancellations`]
+/// call. Each instant `t` runs four phases:
 ///
 /// 1. **Wakeup step**, only if `t` is the source's wakeup or feedback awaits
 ///    it: Replay steps the source once, before engine work at `t` settles. Its
@@ -95,13 +96,15 @@ pub trait AdmissionSource {
 ///    started and none that has.
 ///
 /// An instant whose only activity is an empty wakeup step leaves engine
-/// state untouched, so idle wakeups never change engine timing.
+/// state untouched, so idle wakeups never change engine timing. A step that
+/// cancels a request is not empty.
 ///
 /// Progress rules: after every step at `t` the next wakeup is `None` or finite
 /// and strictly later than `t`; a source not drained, with nothing in flight
 /// and no wakeup, has stalled. Both fail the run with
 /// `ReplayError::WorkloadSource`, as do an error the source returns, a reused
-/// request `uuid` and an out-of-range rank. A per-instant step budget
+/// request `uuid`, an out-of-range rank and the cancellation of a request the
+/// source never submitted. A per-instant step budget
 /// (`Replayer::with_max_source_steps_per_instant`, default 1,000,000) bounds
 /// steps at one instant; exceeding it, which only a reaction loop can, fails
 /// with `ReplayError::ResourceLimited` naming the budget and the instant.
@@ -134,6 +137,27 @@ pub trait ReplayWorkloadSource {
     /// its concurrency, so a source that bounds its in-flight work counts its
     /// own outstanding submissions rather than gating on this argument.
     fn pop_ready(&mut self, now_ms: f64, cluster_in_flight: usize) -> Result<Vec<DirectRequest>>;
+
+    /// The requests whose client leaves at `now_ms`, possibly none. Replay
+    /// calls it right after every `pop_ready`, at the same instant. Defaults
+    /// to none.
+    ///
+    /// Each id must be one this source submitted. A request already at its
+    /// client-visible terminal is ignored, as a client's abort can race a
+    /// completion. Any other ends at `now_ms` with
+    /// `on_causal_terminal(.., ReplayTerminalStatus::Canceled)` and reports no
+    /// further `on_output_token`, including the output of a pass that had
+    /// committed it; `on_quiescent` follows at once, or at that pass's
+    /// completion boundary.
+    ///
+    /// Like the step's requests, its cancellations take effect after the
+    /// engine events due at this instant, so an output or a terminal the
+    /// engine delivers at `now_ms` comes first. A request may be submitted
+    /// and cancelled in one step. A run with an encoder pool refuses
+    /// cancellations.
+    fn pop_cancellations(&mut self, _now_ms: f64) -> Result<Vec<Uuid>> {
+        Ok(Vec::new())
+    }
 
     /// One client-visible output token, produced at replay instant `now_ms`.
     fn on_output_token(&mut self, request_id: Uuid, token_id: u32, now_ms: f64) -> Result<()>;

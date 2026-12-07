@@ -538,7 +538,8 @@ impl RankEngine for SchedulerRank {
             .scheduled_at_ms
             .take()
             .ok_or_else(|| anyhow!("scheduler rank has no scheduled pass to resolve"))?;
-        let pass = self.core.resolve_pass(iteration)?;
+        let mut pass = self.core.resolve_pass(iteration)?;
+        let observed_requests = std::mem::take(&mut pass.observed_requests);
         if self.tracks_attention_dp_wait && iteration.is_none() {
             self.phase_priced_forward_ns = match self.core {
                 // A supplied scheduler reports no phase times. Its pass has
@@ -577,6 +578,7 @@ impl RankEngine for SchedulerRank {
                 started_at_ms,
                 end_without_selection_ms,
                 effects: completion_effects,
+                observed_requests,
             },
         })
     }
@@ -695,6 +697,15 @@ impl RankEngine for SchedulerRank {
 
     fn is_drained(&self) -> bool {
         self.core.is_drained() && self.held_outputs.as_ref().is_none_or(HeldOutputs::is_empty)
+    }
+
+    fn holds_cancelled_request(
+        &self,
+        pending_pass: Option<&Self::PendingPass>,
+        request_id: Uuid,
+    ) -> bool {
+        self.core.has_deferred_cancellation(request_id)
+            || pending_pass.is_some_and(|pending| pending.observed_requests.contains(&request_id))
     }
 
     fn next_emission_ms(&self) -> Option<f64> {

@@ -1028,6 +1028,14 @@ impl SglangCore {
             && !self.kv_manager.has_host_work()
     }
 
+    /// Whether the host loop's forward in flight ran the cancelled request,
+    /// or keeps its KV, and has not been observed yet.
+    pub(crate) fn has_deferred_cancellation(&self, uuid: Uuid) -> bool {
+        self.host
+            .as_ref()
+            .is_some_and(|host| host.has_deferred_cancellation(uuid))
+    }
+
     pub(crate) fn waiting_for_external_command(&self) -> bool {
         (self.is_empty() && self.prefill_rounds_remaining == 0 && !self.scheduler_is_drained())
             || (self.config.worker_type == WorkerType::Prefill
@@ -1740,6 +1748,7 @@ impl SglangCore {
         // Under the host loop, this pass observes the forward the previous one launched.
         let observed_ready_ms = self.last_forward_ready_ms.take();
         self.last_forward_ms = None;
+        let mut observed_requests = Vec::new();
         let (end_ms, mut output_signals, observed_forward, launch) = match &mut self.host {
             Some(host) => {
                 debug_assert!(
@@ -1756,6 +1765,9 @@ impl SglangCore {
                         chunk_commits.append(&mut decode.cache_commits);
                         chunk_commits
                     },
+                    // The requests with model work in this pass, which excludes
+                    // cache-only completions and rejections.
+                    launched_requests: committed_requests.clone(),
                     ..Default::default()
                 });
                 let (end_ms, observed) = host.observe(selected_ms);
@@ -1808,7 +1820,12 @@ impl SglangCore {
                         tokens,
                     );
                 }
+                // The forward observed here ran these requests or kept their KV.
+                // The pass accounts for them until it completes, which matters
+                // for one that is cancelled before then.
+                observed_requests = observed.launched_requests;
                 for mut request in observed.cancelled_requests {
+                    observed_requests.push(request.uuid);
                     let releases_kv = request.kv_lease.is_active();
                     cleanup_completed_request(
                         &mut request,
@@ -2011,6 +2028,7 @@ impl SglangCore {
         let result = EnginePassResult {
             forward_time: ForwardTime::default(),
             committed_requests,
+            observed_requests,
             // The forward's end is set when it is priced; `now_ms` holds its place.
             end_ms: now_ms,
             end_without_selection_ms: None,

@@ -447,6 +447,18 @@ pub trait RankEngine: Sized {
     /// Whether this rank owns no request, pass, or internal work.
     fn is_drained(&self) -> bool;
 
+    /// Whether this rank still accounts for the cancelled `request_id`
+    /// beyond the committed requests of its pass in flight: a forward that
+    /// ran the request has not been observed, or `pending_pass`, the rank's
+    /// pass in flight, observes that forward. The default accounts for none.
+    fn holds_cancelled_request(
+        &self,
+        _pending_pass: Option<&Self::PendingPass>,
+        _request_id: uuid::Uuid,
+    ) -> bool {
+        false
+    }
+
     /// Earliest time at which outputs held past their pass's completion leave
     /// the rank. Unlike internal deadlines it is not masked by a pass in flight:
     /// vLLM returns a pass's outputs while the next pass runs. A command can set

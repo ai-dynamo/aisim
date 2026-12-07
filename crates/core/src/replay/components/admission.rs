@@ -161,6 +161,11 @@ struct ExternalSource {
     /// The last release admitted a reaction, which placement has not yet
     /// dispatched to a worker.
     reaction_admitted: bool,
+    /// Submitted requests whose client-visible terminal has not been reported.
+    open: FxHashSet<Uuid>,
+    /// Cancellations from the source's steps, held until the runtime applies
+    /// them after releasing those steps' arrivals.
+    cancellations: Vec<Uuid>,
 }
 
 impl ExternalSource {
@@ -182,6 +187,8 @@ impl ExternalSource {
             feedback_pending: false,
             scheduled: Vec::new(),
             reaction_admitted: false,
+            open: FxHashSet::default(),
+            cancellations: Vec::new(),
         }
     }
 
@@ -199,7 +206,7 @@ impl ExternalSource {
     }
 
     /// Holds submissions until native arrivals are released. Returns whether
-    /// a step ran and submitted nothing.
+    /// a step ran and neither submitted nor cancelled anything.
     fn wakeup_step(&mut self, now_ms: f64, cluster_in_flight: usize) -> Result<bool> {
         self.observe(now_ms);
         if !self.started {
@@ -220,7 +227,7 @@ impl ExternalSource {
             return Ok(false);
         }
         let submitted = self.step(now_ms, cluster_in_flight)?;
-        let empty = submitted.is_empty();
+        let empty = submitted.is_empty() && self.cancellations.is_empty();
         if self.scheduled.is_empty() {
             self.scheduled = submitted;
         } else {
@@ -281,6 +288,19 @@ impl ExternalSource {
                     request.kv_hints.map(|hints| hints.source_dp_rank),
                 )
                 .map_err(|message| source_failure(format!("request {uuid} {message}")))?;
+            self.open.insert(uuid);
+        }
+        for uuid in self
+            .source
+            .pop_cancellations(now_ms)
+            .map_err(workload_source_boundary)?
+        {
+            if !self.issued.contains(&uuid) {
+                return Err(source_failure(format!(
+                    "cancelled request {uuid}, which it never submitted"
+                )));
+            }
+            self.cancellations.push(uuid);
         }
         self.wakeup_ms = self.source.next_wakeup_ms();
         if let Some(wakeup) = self.wakeup_ms
@@ -300,6 +320,11 @@ impl ExternalSource {
     }
 
     fn on_output_token(&mut self, uuid: Uuid, token_id: u32, now_ms: f64) -> Result<()> {
+        // The client of a cancelled request has left: the output of a pass
+        // that had committed it is not client-visible.
+        if !self.open.contains(&uuid) {
+            return Ok(());
+        }
         self.feedback(now_ms);
         self.source
             .on_output_token(uuid, token_id, now_ms)
@@ -312,6 +337,7 @@ impl ExternalSource {
         now_ms: f64,
         status: ReplayTerminalStatus,
     ) -> Result<()> {
+        self.open.remove(&uuid);
         self.feedback(now_ms);
         self.source
             .on_causal_terminal(uuid, now_ms, status)
@@ -439,6 +465,16 @@ impl<Metadata: ReplayAdmissionMetadata> AdmissionQueue<Metadata> {
         match &mut self.source {
             AdmissionSource::External(external) => external.wakeup_step(now_ms, cluster_in_flight),
             _ => Ok(false),
+        }
+    }
+
+    /// The cancellations an external source asked for in its steps so far, in
+    /// order. Call after releasing arrivals, so that every cancelled request
+    /// has been admitted; one no longer live reached its terminal first.
+    pub(crate) fn take_source_cancellations(&mut self) -> Vec<Uuid> {
+        match &mut self.source {
+            AdmissionSource::External(external) => std::mem::take(&mut external.cancellations),
+            _ => Vec::new(),
         }
     }
 

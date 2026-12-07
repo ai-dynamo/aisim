@@ -6933,6 +6933,63 @@ mod host_loop_passes {
         assert!(second.output_signals[0].completed);
         assert_eq!(second.output_signals[0].uuid, uuid);
     }
+
+    #[test]
+    fn cancelled_chunked_prefill_frees_kv_at_once_and_is_observed_later() {
+        // SGLang `process_pending_chunked_abort`: an abort that reaches a request between
+        // its prefill chunks releases its KV at the top of the next scheduling step, before
+        // the next batch is formed, and the chunk already launched is drained when its
+        // result is resolved. 12 blocks of 4 tokens; the 40-token prompt runs in 16-token
+        // chunks and locks 32 tokens once chunk 1 is launched, which leaves no room for a
+        // 16-token newcomer (16 + 1 + 4 = 21 > 16).
+        let mut args = test_args(12, 4, 16);
+        args.sglang.as_mut().unwrap().host_loop = true;
+        args.perf_model = crate::engine::common::perf_model::PerfModel::External {
+            timing: Arc::new(FixedTiming {
+                prefill_ms: 20.0,
+                decode_ms: 4.0,
+            }),
+        }
+        .into();
+        let mut core = SglangCore::new(args);
+        let first = core.receive(direct_request((0..40).collect(), 1));
+
+        // Iteration 0 launches chunk 0 (GPU 0..20); iteration 1 launches chunk 1
+        // (GPU 20..40) and observes chunk 0 at 20.
+        assert_eq!(core.execute_hidden_pass(0.0).end_ms, 0.0);
+        assert_eq!(core.execute_hidden_pass(0.0).end_ms, 20.0);
+        assert_eq!(core.kv_manager.cache().protected_size, 32);
+
+        core.apply_command_effects_at(
+            SchedulerCommand::CancelRequest { request_id: first },
+            true,
+            Some(21.0),
+        )
+        .unwrap();
+        // The pages are free at once; the forward that runs chunk 1 is still owed
+        // its observation, so the rank is not drained.
+        assert_eq!(core.kv_manager.cache().protected_size, 0);
+        assert!(core.has_deferred_cancellation(first));
+        assert!(!core.is_drained());
+
+        // The next iteration admits a newcomer into the freed pages and observes chunk 1.
+        let newcomer = core.receive(direct_request((100..116).collect(), 1));
+        let observing = core.execute_hidden_pass(21.0);
+        assert_eq!(observing.end_ms, 40.0);
+        assert_eq!(observing.admissions.len(), 1);
+        assert_eq!(observing.admissions[0].uuid, newcomer);
+        assert_eq!(observing.observed_requests, vec![first]);
+        assert!(!core.has_deferred_cancellation(first));
+
+        let done = core.execute_hidden_pass(observing.end_ms);
+        assert!(
+            done.output_signals
+                .iter()
+                .any(|s| s.uuid == newcomer && s.completed)
+        );
+        assert_eq!(done.observed_requests, vec![newcomer]);
+        assert!(core.is_drained());
+    }
 }
 
 mod vision_batches {
