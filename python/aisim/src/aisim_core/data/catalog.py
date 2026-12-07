@@ -21,7 +21,9 @@ inputs is byte-for-byte stable up to Parquet writer determinism.
 Cell status:
 
 * ``have``    data (manifest) or eval evidence exists and its latest accuracy
-              record, if any, was made against the current system spec.
+              record, if any, was made against the current system spec. A record
+              the producer marked ``diagnostic`` (see ``aisim_core.data.eval.is_diagnostic``)
+              is counted in ``n_eval_records`` but is never the latest accuracy.
 * ``stale``   the latest accuracy record used a different ``spec_sha256`` than
               the system's current packaged spec (calibration changed since).
 * ``missing`` the cell is expected but has no data. Expected cells are every
@@ -49,7 +51,7 @@ import pyarrow as pa
 from pydantic import BaseModel, ConfigDict, Field
 
 from aisim_core.data import CategoryIndex, DatasetIndex, Manifest, _verified_bytes, path_component
-from aisim_core.data.eval import EvalRecord, Layer, current_records, record_files
+from aisim_core.data.eval import EvalRecord, Layer, current_records, is_diagnostic, record_files
 from aisim_core.data.hygiene import bounded_json_bytes, json_sidecar_value
 from aisim_core.data.parquet import read_parquet, write_parquet
 from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR, packaged_system_specs, spec_file_sha256
@@ -111,7 +113,7 @@ class CatalogRowV1(_Row):
     n_configs: int = Field(ge=0)  # manifests in the category index
     n_evidence_gaps: int = Field(ge=0)  # summed manifest evidence gaps
     n_eval_records: int = Field(ge=0)  # current (non-superseded) eval records
-    acc_mape_pct: float | None = None  # last accuracy; null = never evaluated
+    acc_mape_pct: float | None = None  # last accuracy; null = never evaluated or only diagnostic records
     acc_coverage: float | None = None
     acc_n_scored: int | None = Field(default=None, ge=0)
     acc_tier: str | None = None
@@ -248,7 +250,9 @@ def _read_eval_cells(root: Path, cells: dict[tuple, _Cell]) -> None:
 
 
 def _latest_accuracy(records: list[EvalRecord]) -> EvalRecord | None:
-    scored = [r for r in records if r.results.mape_pct is not None and r.status == "complete"]
+    """The newest complete scored record, leaving out diagnostics (a calibration-seed or warm-up score is never the
+    cell's accuracy, however new); a cell whose only records are diagnostics has no accuracy."""
+    scored = [r for r in records if r.results.mape_pct is not None and r.status == "complete" and not is_diagnostic(r)]
     return max(scored, key=lambda r: (_instant(r.created_at), r.record_id), default=None)
 
 

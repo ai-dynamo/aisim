@@ -269,7 +269,12 @@ impl MoEDispatchOp {
                         } else if attn_tp > 1 {
                             let ar =
                                 CustomAllReduceOp::new(&self.name, 1.0, self.hidden_size, num_gpus);
-                            ar.query(db, num_tokens)?.latency_ms
+                            let result = ar.query(db, num_tokens)?;
+                            // Pure TP dispatch consists of this one collective.
+                            if db.database_mode == DatabaseMode::SolFull {
+                                return Ok(result.scaled(self.scale_factor));
+                            }
+                            result.latency_ms
                         } else if attn_dp > 1 {
                             let op_name = if pre { "all_gather" } else { "reduce_scatter" };
                             let nccl = NcclOp::new(
@@ -746,6 +751,31 @@ mod tests {
         op.attn_cp_size = 8;
         op.is_context = is_context;
         op
+    }
+
+    #[test]
+    fn pure_tp_dispatch_preserves_the_scaled_collective_roofline() {
+        let db = b200_sglang_db().sol_full_view();
+        let mut dispatch = cp_dispatch(false, false);
+        dispatch.attn_cp_size = 1;
+        dispatch.moe_tp_size = 8;
+        dispatch.moe_ep_size = 1;
+        dispatch.scale_factor = 3.0;
+        // B200 intra-node bandwidth is 900 GB/s per rank. Each half-precision
+        // message crosses seven of eight ring segments in each of two passes.
+        let bytes_per_rank = 64 * 7168 * 2 * 2 * 7 / 8;
+        let expected_ms = 3.0 * f64::from(bytes_per_rank) / 900e9 * 1000.0;
+        for pre in [true, false] {
+            dispatch.pre_dispatch = pre;
+            let result = dispatch.query(&db, 64).unwrap();
+            assert!(
+                (result.latency_ms - expected_ms).abs() < 1e-12,
+                "{result:?}"
+            );
+            assert_eq!(result.source, Source::Sol);
+            assert_eq!(result.sol, Some(SolComponents::new(0.0, 0.0)));
+            assert_eq!(result.energy_wms, 0.0);
+        }
     }
 
     /// Decode combine under CP mirrors Python moe.py:1324-1330: each rank holds

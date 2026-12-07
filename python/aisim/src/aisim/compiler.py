@@ -1270,6 +1270,10 @@ def _worker_engine_args(
         payload["g3_offload"] = cache.g3_offload.model_dump(mode="json")
     if cache.kvcr is not None:
         payload["kvcr"] = cache.kvcr.model_dump(mode="json")
+    if engine.kv_connector is not None:
+        if engine.kv_connector.endpoint is None:
+            raise ValueError("engine.kv_connector.launch starts its workers in predict only")
+        payload["kv_connector"] = engine.kv_connector.model_dump(mode="json", exclude={"launch"})
     if engine.kv_transfer is not None:
         transfer = engine.kv_transfer
         if transfer.bandwidth_gb_per_second is not None:
@@ -1305,8 +1309,7 @@ def _worker_engine_args(
         # Replay-only: the runner moves it to the aggregated or decode pool's placement.
         payload["load_balance_method"] = worker.scheduler.load_balance_method
     if worker.scheduler.session_affinity:
-        if role != "aggregated":
-            raise ValueError(f"workers.{role}.scheduler.session_affinity is supported only for the aggregated role")
+        # Replay-only: the runner moves it to the placement of the role's pool.
         payload["session_affinity"] = True
     if backend == "sglang":
         if worker.scheduler.scheduler_select_time_ms:

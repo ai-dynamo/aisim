@@ -238,10 +238,10 @@ mod tests {
         // v29: EngineSpec carries the optional vision section (SGLang VL host loop).
         // v30: append native AFD communication ops and source-ordered pool plan.
         // v31: DsaModuleOp carries the physical attention backend identity.
-        // v32: KdaOp carries recurrent_state_dtype.
+        // v32: KdaOp carries recurrent_state_dtype. Kimi fused all-reduce and MoE append op tags 51 and 52.
         // v33: append the Qwen3.8 QSA/PLE/HC module ops, the prefill host
-        //     floor, the MTP graph term and the TokenSwitch token-count
-        //     branch; GdnOp gained the
+        //     floor, the MTP graph term, the TokenSwitch token-count branch
+        //     and the MTP iteration term (tags 53 to 59); GdnOp gained the
         //     tail-appended SGLang linear_attention_backend lane and the
         //     verify-phase draft_tokens and verify, ReplaySSM and prefill
         //     lane selectors.

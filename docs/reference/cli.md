@@ -110,7 +110,8 @@ terminal `init` only prints the notice, so scripts set `HF_TOKEN`. `--offline` s
 revision its size and how many files of the whole op-latency database are cached or missing (computed offline).
 `model_configs` reports the Hugging Face model-config cache: its path, the number of models and its size.
 
-`aisim data clear` removes every cached revision, the cached model configs and the init config after asking for confirmation. Pass
+`aisim data clear` removes every cached revision, the op tables built from them, the cached model configs and the
+init config after asking for confirmation. The next prediction downloads the data again, or fails when offline. Pass
 `--yes` to skip the question; without a terminal it exits `2` unless `--yes` is given.
 
 <a id="model-configs"></a>

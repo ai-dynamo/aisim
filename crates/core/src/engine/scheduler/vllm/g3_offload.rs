@@ -68,6 +68,9 @@ impl HeldPrefix {
 pub(super) struct VllmG3OffloadAdapter {
     registry: SharedG3Tier,
     worker: usize,
+    /// This rank's completion queue; sibling attention-DP ranks submit as
+    /// the same worker.
+    client: u32,
     stages: BTreeMap<u64, G3StagingState>,
     attempted_at: f64,
     attempted: FxHashSet<(Uuid, HostBlockKey)>,
@@ -79,9 +82,11 @@ pub(super) struct VllmG3OffloadAdapter {
 
 impl VllmG3OffloadAdapter {
     pub(super) fn new(registry: SharedG3Tier, worker: usize) -> Self {
+        let client = registry.lock().unwrap().new_client();
         Self {
             registry,
             worker,
+            client,
             stages: BTreeMap::new(),
             attempted_at: 0.0,
             attempted: FxHashSet::default(),
@@ -102,7 +107,7 @@ impl VllmG3OffloadAdapter {
     /// their G3 write completes; blocks G3 declines are released now.
     pub(super) fn store(&mut self, tier: &mut HostTier, keys: &[HostBlockKey], now: f64) {
         let mut registry = self.registry.lock().unwrap();
-        let job = registry.submit(self.worker, Direction::Write, keys, now);
+        let job = registry.submit_as(self.worker, self.client, Direction::Write, keys, now);
         // G3 accepts an ordered subsequence of `keys`, so one pass finds the rest.
         let mut accepted = job
             .map_or(&[][..], |job| registry.job_keys(job))
@@ -199,7 +204,9 @@ impl VllmG3OffloadAdapter {
         let Some(reservation) = reservation else {
             return deferred;
         };
-        let Some(job) = registry.submit(self.worker, Direction::Read, &missing, now) else {
+        let Some(job) =
+            registry.submit_as(self.worker, self.client, Direction::Read, &missing, now)
+        else {
             tier.cancel_external(reservation);
             return deferred;
         };
@@ -227,7 +234,7 @@ impl VllmG3OffloadAdapter {
     pub(super) fn advance(&mut self, tier: &mut HostTier, now: f64) -> bool {
         let (done, completion_epoch) = {
             let mut registry = self.registry.lock().unwrap();
-            let done = registry.take_completed(self.worker, now);
+            let done = registry.take_completed_of(self.worker, self.client, now);
             (done, registry.completion_epoch)
         };
         let progressed = !done.is_empty() || completion_epoch != self.observed_completion_epoch;
@@ -275,7 +282,7 @@ impl VllmG3OffloadAdapter {
         if registry.completion_epoch != self.observed_completion_epoch {
             Some(registry.current_time_ms())
         } else {
-            registry.next_deadline(self.worker)
+            registry.next_deadline_of(self.client)
         }
     }
 }

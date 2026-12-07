@@ -111,6 +111,10 @@ pub(crate) fn op_sol_latency_ms(
             let ratio = f64::from(o.numerator) / f64::from(o.denominator);
             op_sol_latency_ms(&o.op, db, x * ratio, batch * ratio, s, prefix)
         }
+        // The silicon-only primaries use the retained components for the FPM roofline.
+        Op::KimiK31FusedAllReduce(_) | Op::KimiK31FusedMoe(_) => Err(AicError::PerfDatabase(
+            "Kimi fused all-reduce and MoE calibrations use component SOL models".into(),
+        )),
         // `Op::query`'s branch choice at the SOL token count.
         Op::TokenSwitch(o) => {
             o.validate()?;

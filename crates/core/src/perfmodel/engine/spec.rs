@@ -999,7 +999,43 @@ pub(crate) mod tests {
                 f_moe_ep_size: 4,
                 comm_quant_mode: CommQuantMode::Half,
             }),
-            // Appended AFTER AfdCombine (schema 33): Qwen3.8-Flash-Next modules.
+            OpSpec::KimiK31FusedAllReduce(
+                crate::operators::kimi_fused_allreduce::KimiK31FusedAllReduceOp {
+                    name: "generation_kimi_fused_allreduce".into(),
+                    scale_factor: 1.0,
+                    cells: vec![crate::operators::kimi_fused_allreduce::ExposedCell {
+                        batch: 1,
+                        past: 512,
+                        exposed_ms: 0.25,
+                    }],
+                },
+            ),
+            OpSpec::KimiK31FusedMoe(crate::operators::kimi_fused_moe::KimiK31FusedMoeOp {
+                name: "generation_kimi_fused_moe".into(),
+                scale_factor: 1.0,
+                expert: crate::operators::moe::MoeOp::new(
+                    "expert",
+                    3584,
+                    3072,
+                    16,
+                    896,
+                    8,
+                    1,
+                    crate::common::enums::MoeQuantMode::W4a8Mxfp4Mxfp8Trtllm,
+                    "power_law_1.01",
+                ),
+                cells: vec![crate::operators::kimi_fused_moe::MoeCell {
+                    reference: crate::operators::kimi_fused_moe::MoeReference::StandaloneLaneMs(
+                        92.0,
+                    ),
+                    batch: 1,
+                    past: 512,
+                    exposed_front_ms: 1.0,
+                    routed_scale: 0.9,
+                    shared_exposed_ms: 0.0,
+                }],
+            }),
+            // Appended AFTER KimiK31FusedMoe (schema 33): Qwen3.8-Flash-Next modules.
             OpSpec::Qwen38Qsa(crate::operators::qwen38::tests::qsa(false)),
             OpSpec::Qwen38Ple(crate::operators::qwen38::tests::ple("pinned")),
             OpSpec::Qwen38Hc(crate::operators::qwen38::tests::hc("combine_and_normalize")),
@@ -1080,6 +1116,8 @@ pub(crate) mod tests {
                 | OpSpec::Glm53Router(_)
                 | OpSpec::Glm53Ffn(_)
                 | OpSpec::Glm53Primitive(_)
+                | OpSpec::KimiK31FusedMoe(_)
+                | OpSpec::KimiK31FusedAllReduce(_)
                 | OpSpec::MeasuredComposite(_)
                 | OpSpec::Dsv41Linear(_)
                 | OpSpec::AfdTransfer(_)
@@ -1233,39 +1271,86 @@ pub(crate) mod tests {
             vec![47, 48, 49, 50],
             "AFD appended indices moved"
         );
-        // Qwen3.8-Flash-Next modules append after the AFD variants.
+        // Kimi K3.1 fused all-reduce and MoE append tags 51 and 52 under v32.
+        assert_eq!(
+            index_of(&all_op_variants()[51]),
+            51,
+            "Kimi fused all-reduce index moved"
+        );
+        assert_eq!(
+            index_of(&all_op_variants()[52]),
+            52,
+            "Kimi fused MoE index moved"
+        );
+        // Qwen3.8-Flash-Next modules append after the Kimi variants (schema 33).
         assert_eq!(
             all_op_variants()
                 .iter()
-                .skip(51)
+                .skip(53)
                 .take(5)
                 .map(index_of)
                 .collect::<Vec<_>>(),
-            vec![51, 52, 53, 54, 55],
+            vec![53, 54, 55, 56, 57],
             "Qwen3.8 appended indices moved"
         );
         // The token-count switch appends after them, in the same schema 33.
         assert_eq!(
-            index_of(&all_op_variants()[56]),
-            56,
+            index_of(&all_op_variants()[58]),
+            58,
             "TokenSwitch index moved"
         );
-        assert!(matches!(all_op_variants()[56], OpSpec::TokenSwitch(_)));
+        assert!(matches!(all_op_variants()[58], OpSpec::TokenSwitch(_)));
         // The MTP decode-iteration term appends after it, in the same schema 33.
         assert_eq!(
-            index_of(&all_op_variants()[57]),
-            57,
+            index_of(&all_op_variants()[59]),
+            59,
             "Qwen38MtpIteration index moved"
         );
         assert!(matches!(
-            all_op_variants()[57],
+            all_op_variants()[59],
             OpSpec::Qwen38MtpIteration(_)
         ));
         assert_eq!(
-            58,
+            60,
             all_op_variants().len(),
             "all_op_variants() must cover exactly the pinned variant count"
         );
+    }
+
+    #[test]
+    fn v33_engine_spec_matches_frozen_bytes() {
+        use sha2::{Digest, Sha256};
+
+        let spec = |schema_version: u32| -> EngineSpec {
+            serde_json::from_value(serde_json::json!({
+                "schema_version": schema_version,
+                "engine": {
+                    "schema_version": 1, "model_name": "moonshotai/Kimi-K3.1-Pro",
+                    "system_name": "gb300", "backend": "sglang", "tp_size": 8, "pp_size": 1
+                },
+                "context_ops": [],
+                "generation_ops": [{"Elementwise": {"name": "norm", "scale_factor": 1, "bytes_per_token": 8192}}]
+            }))
+            .unwrap()
+        };
+        // SHA-256 of this complete EngineSpec written by the v33 reader/writer.
+        // Ops appended under v33 must leave it unchanged. Until v33 this test
+        // pinned the v32 encoding (045cb400...0b75, written at 9d743d1af);
+        // v33 refuses that version before decoding its ops.
+        let bytes = spec(33).to_bincode().unwrap();
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&bytes)),
+            "7879780dee73f22cb76b7d9cacc68c4fdd3dc93094a8f4c2b3477c506e534cbc"
+        );
+        assert_eq!(EngineSpec::from_bincode(&bytes).unwrap(), spec(33));
+        assert!(matches!(
+            EngineSpec::from_bincode(&spec(32).to_bincode().unwrap()),
+            Err(AicError::UnsupportedSchemaVersion {
+                got: 32,
+                expected: 33,
+                ..
+            })
+        ));
     }
 
     #[test]

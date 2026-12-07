@@ -175,6 +175,8 @@ pub(crate) fn wrap_op(py: Python<'_>, op: Op) -> PyResult<Py<PyAny>> {
         | Op::Glm53Router(_)
         | Op::Glm53Ffn(_)
         | Op::Glm53Primitive(_)
+        | Op::KimiK31FusedAllReduce(_)
+        | Op::KimiK31FusedMoe(_)
         | Op::Qwen38Qsa(_)
         | Op::Qwen38Ple(_)
         | Op::Qwen38Hc(_)

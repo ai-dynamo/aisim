@@ -344,4 +344,4 @@ for both roles.
 - Links are per rank. Ranks that share a NIC or a switch uplink do not
   contend beyond their own links.
 - vLLM P/D can be combined with G2 host offload; see
-  [KV cache](kv-cache.md#host-offload-g2). G3 offload is aggregated-only.
+  [KV cache](kv-cache.md#host-offload-g2). G3 offload belongs to the prefill workers.

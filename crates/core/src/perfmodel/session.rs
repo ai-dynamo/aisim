@@ -141,13 +141,16 @@ fn shared_query(
     index: usize,
     op: &Op,
     ctx: &RuntimeContext,
+    past: u32,
 ) -> Result<PerformanceResult, AicError> {
     match (op_memo, op) {
         (Some(op_memo), Op::Dsv41Stage(stage)) if !stage.is_context => {
             op_memo.query_stage(db, list, index, stage, ctx)
         }
-        (Some(op_memo), _) => op_memo.query(db, list, index, ctx, || op.query(db, ctx)),
-        (None, _) => op.query(db, ctx),
+        (Some(op_memo), _) => op_memo.query(db, list, index, ctx, || {
+            op.query_with_decode_history(db, ctx, past)
+        }),
+        (None, _) => op.query_with_decode_history(db, ctx, past),
     }
 }
 
@@ -428,7 +431,7 @@ pub(crate) fn run_context_ops_planned<'a>(
                 seq_imbalance_correction_scale,
                 None,
             );
-            shared_query(op_memo, db, OpList::Context, index, op, &ctx)
+            shared_query(op_memo, db, OpList::Context, index, op, &ctx, ctx.s)
         })?;
         if op.is_prefill_host_floor() {
             floor = Some((index, op, result.latency_ms, result.source));
@@ -574,16 +577,21 @@ pub(crate) fn run_generation_ops_step_beamed_with<'a>(
     only_generation_attention: bool,
     mut on_op: impl FnMut(&'a Op, PerformanceResult),
 ) -> Result<f64, AicError> {
+    let ctx = generation_op_runtime(
+        batch_size,
+        beam_width,
+        kv_seq_tokens,
+        gen_seq_imbalance_correction_scale,
+        0,
+        None,
+    );
     run_generation_ops_step_planned(
         ops,
         None,
         None,
         db,
-        batch_size,
-        beam_width,
-        kv_seq_tokens,
-        0,
-        gen_seq_imbalance_correction_scale,
+        &ctx,
+        kv_seq_tokens.saturating_sub(1),
         only_generation_attention,
         |_, op, result| on_op(op, result.into_owned()),
     )
@@ -591,7 +599,7 @@ pub(crate) fn run_generation_ops_step_beamed_with<'a>(
 
 /// [`run_generation_ops_step_beamed_with`] over an op list with its
 /// [`OpListPlan`], reusing `op_memo`'s results when given one. The sink also
-/// receives each op's index in `ops`. `max_decode_kv` is the longest
+/// receives each op's index in `ops`. `ctx.max_decode_kv` is the longest
 /// request's KV length when the caller knows it, else 0
 /// ([`RuntimeContext::max_decode_kv`]).
 #[allow(clippy::too_many_arguments)]
@@ -600,36 +608,22 @@ pub(crate) fn run_generation_ops_step_planned<'a>(
     plan: Option<&OpListPlan>,
     op_memo: Option<&OpMemo>,
     db: &PerfDatabase,
-    batch_size: u32,
-    beam_width: u32,
-    kv_seq_tokens: u32,
-    max_decode_kv: u32,
-    gen_seq_imbalance_correction_scale: f64,
+    ctx: &RuntimeContext,
+    past: u32,
     only_generation_attention: bool,
     mut on_op: impl FnMut(usize, &'a Op, Cow<'_, PerformanceResult>),
 ) -> Result<f64, AicError> {
     let mut memo = QueryMemo::new(plan, ops);
-    let ctx = RuntimeContext {
-        max_decode_kv,
-        ..generation_op_runtime(
-            batch_size,
-            beam_width,
-            kv_seq_tokens,
-            gen_seq_imbalance_correction_scale,
-            0,
-            None,
-        )
-    };
     // Keep attention-only walks and plans with within-step sharing on their existing path.
     let row = op_memo
         .filter(|_| !only_generation_attention && plan.is_some_and(|p| p.query_slots() == 0))
-        .map(|memo| memo.decode_row(&ctx));
+        .map(|memo| memo.decode_row(ctx));
     let mut total = 0.0_f64;
     for (index, op) in ops.iter().enumerate() {
         if only_generation_attention && !op.is_generation_attention() {
             continue;
         }
-        let price = || shared_query(op_memo, db, OpList::Generation, index, op, &ctx);
+        let price = || shared_query(op_memo, db, OpList::Generation, index, op, ctx, past);
         let result = match row.as_ref().and_then(|row| row[index].as_ref()) {
             Some(slot) => Cow::Borrowed(slot.get_or_price(db, price)?),
             None => memo.query(index, price)?,
@@ -658,7 +652,7 @@ pub(crate) fn query_generation_op(
     prefix: u32,
     x_override: Option<u32>,
 ) -> Result<PerformanceResult, AicError> {
-    op.query(
+    op.query_with_decode_history(
         db,
         &generation_op_runtime(
             batch_size,
@@ -668,6 +662,7 @@ pub(crate) fn query_generation_op(
             prefix,
             x_override,
         ),
+        kv_seq_tokens.saturating_sub(1),
     )
 }
 
@@ -782,7 +777,7 @@ pub(crate) fn get_mix_step_ops<'a>(
             continue;
         }
         let result = memo.query(index, || {
-            shared_query(op_memo, db, OpList::Context, index, op, &ctx)
+            shared_query(op_memo, db, OpList::Context, index, op, &ctx, ctx.s)
         })?;
         total += result.latency_ms;
         on_op(true, index, op, &ctx, result, 1.0);
@@ -822,7 +817,7 @@ pub(crate) fn get_mix_step_ops<'a>(
             max_decode_kv: 0,
         };
         let result = memo.query(index, || {
-            shared_query(op_memo, db, OpList::Context, index, op, &ctx)
+            shared_query(op_memo, db, OpList::Context, index, op, &ctx, ctx.s)
         })?;
         total += result.latency_ms / scale_factor;
         on_op(true, index, op, &ctx, result, scale_factor);
@@ -853,7 +848,15 @@ pub(crate) fn get_mix_step_ops<'a>(
                 max_decode_kv: 0,
             };
             let result = memo.query(index, || {
-                shared_query(op_memo, db, OpList::Generation, index, op, &ctx)
+                shared_query(
+                    op_memo,
+                    db,
+                    OpList::Generation,
+                    index,
+                    op,
+                    &ctx,
+                    kv_per_decode_req,
+                )
             })?;
             total += result.latency_ms;
             on_op(false, index, op, &ctx, result, 1.0);
@@ -957,8 +960,8 @@ mod tests {
                     format!("{:?}", stage.query(&db, &ctx).unwrap_err()),
                     expected
                 );
-                let error =
-                    shared_query(Some(&memo), &db, OpList::Generation, 0, &op, &ctx).unwrap_err();
+                let error = shared_query(Some(&memo), &db, OpList::Generation, 0, &op, &ctx, s)
+                    .unwrap_err();
                 assert_eq!(format!("{error:?}"), expected);
                 assert_eq!(memo.stage_children.len(), 1);
                 let key = OpMemo::key(OpList::Generation, 0, ctx.num_tokens);

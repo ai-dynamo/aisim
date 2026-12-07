@@ -9,7 +9,6 @@ import csv
 import hashlib
 import json
 import logging
-import os
 import random
 import re
 from copy import deepcopy
@@ -6490,7 +6489,9 @@ def test_grouped_plan_of_evidence_without_rules_under_another_label_names_the_ve
 
 @reads_saved_config
 @pytest.mark.parametrize("label", ["custom-vllm", "0.33.0", "0.30.0"])
-def test_grouped_plan_with_modeled_evidence_under_another_label_is_cold(grouped_case, tmp_path, capsys, label):
+def test_grouped_plan_with_modeled_evidence_under_another_label_is_cold(
+    grouped_case, tmp_path, capsys, monkeypatch, label
+):
     # The evidence is of vLLM 0.32.0, which has grouped rules, but replay would take the rules of the label. The plan
     # stays cold and says why, and so does the plan that the runtime resolution of collect-fpm writes.
     from aisim.support import versioning
@@ -6508,16 +6509,17 @@ def test_grouped_plan_with_modeled_evidence_under_another_label_is_cold(grouped_
     # The request of the runtime resolution has no observed version yet; the step detects vLLM 0.32.0 on the image.
     stderr, _files = _onboarding_plan(profile, tmp_path / "label", capsys, label)
     request = SupportRequest.from_yaml(tmp_path / "label" / "request.yaml")
-    original = versioning.detect_runtime_versions
-    versioning.detect_runtime_versions = lambda deployment: {"backend_version": "0.32.0"}
-    try:
-        resolved, root = versioning.resolve_runtime_request(
-            request,
-            FPMDeployment(image="registry.example/image:1"),
-            tmp_path / "label" / "collection",
-        )
-    finally:
-        versioning.detect_runtime_versions = original
+
+    def detect(deployment, *, gpu):
+        assert gpu == request.identity.gpu
+        return {"backend_version": "0.32.0"}
+
+    monkeypatch.setattr(versioning, "detect_runtime_versions", detect)
+    resolved, root = versioning.resolve_runtime_request(
+        request,
+        FPMDeployment(image="registry.example/image:1"),
+        tmp_path / "label" / "collection",
+    )
     assert resolved.identity.runtime_framework_version == "0.32.0"
     worker = yaml.safe_load((root / "predict/pilot.yaml").read_text())["engine"]["workers"]["aggregated"]
     assert worker["kv_cache"]["prefix_caching"] is False
@@ -7844,22 +7846,12 @@ def _glm_shaped_profile(profile, version):
 
 
 @pytest.mark.parametrize("version", ["0.31.0", "0.32.0", "0.33.0"])
-def test_glm_shaped_grouped_profile_replays_a_multi_turn_trace_with_hits(grouped_case, tmp_path, monkeypatch, version):
+def test_glm_shaped_grouped_profile_replays_a_multi_turn_trace_with_hits(
+    grouped_case, tmp_path, monkeypatch, supervised_child_budget, version
+):
     # A trace has no known host memory peak, so the CLI replays it only in a supervised child. Model the
     # supervisor context of that child, as test_unified_cli.py does.
-    monkeypatch.setenv(
-        "_AISIM_SUPERVISED_BUDGET",
-        json.dumps(
-            {
-                "supervisor_pid": os.getpid(),
-                "memory_limit_bytes": 4_000_000_000,
-                "cpu_limit": 1,
-                "reserved_host_memory_bytes": 1_000_000_000,
-                "events_path": str(tmp_path / "events.jsonl"),
-                "ready_path": str(tmp_path / "ready"),
-            }
-        ),
-    )
+    monkeypatch.setenv("_AISIM_SUPERVISED_BUDGET", supervised_child_budget)
     profile, root = grouped_case
     profile = _glm_shaped_profile(profile, version)
     (Path(profile["model"]) / "config.json").write_text(json.dumps({"architectures": [profile["architecture"]]}))

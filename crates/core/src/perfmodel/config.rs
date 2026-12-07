@@ -139,11 +139,18 @@ pub const ENGINE_CONFIG_SCHEMA_VERSION: u32 = 1;
 //   operators; positional bincode payloads from v30 must be rejected.
 // - 32 (KDA FPM state precision): KdaOp carries the observed recurrent dtype.
 //   Legacy JSON leaves FPM state precision unrecorded; v31 bincode is rejected.
+//   Kimi fused all-reduce appends tag 51 under v32. Both readers round-trip
+//   earlier v32 op encodings byte for byte. A pre-tag-51 reader rejects tag 51 at decode.
+//   A frozen-bytes test pinned a pre-tag-51 encoding until schema 33.
+//   Fused MoE appends tag 52 by the same rule. The preceding reader round-trips
+//   tag 51 and rejects tag 52. The newer reader can decode both. Tag 52 requires a fitted cell reference.
 // - 33 (Qwen3.8-Flash-Next; claimed 32 on its branch while main's KDA
 //   state precision took 32, renumbered at merge): append the Qwen38Qsa, Qwen38Ple and Qwen38Hc
-//   module variants, the Qwen38PrefillHost eager-prefill host floor, the
-//   Qwen38MtpGraph MTP and target-verify graph term (variant 55) and the
-//   TokenSwitch token-count branch (variant 56). The
+//   module variants (tags 53 to 55; they claimed 51 to 53 on this branch
+//   while main's Kimi fused all-reduce and MoE took tags 51 and 52 under v32,
+//   renumbered at merge), the Qwen38PrefillHost eager-prefill host floor
+//   (tag 56), the Qwen38MtpGraph MTP and target-verify graph term (tag 57)
+//   and the TokenSwitch token-count branch (tag 58). The
 //   same schema also gives `GdnOp` a
 //   tail-appended `linear_attention_backend` and, for the SGLang MTP
 //   target-verify phase, `draft_tokens`, `linear_attention_verify_backend`,
@@ -157,9 +164,11 @@ pub const ENGINE_CONFIG_SCHEMA_VERSION: u32 = 1;
 //   gives `Qwen38PrefillHostOp` a tail-appended `cuda_graph_backend_prefill`
 //   (positional) and `EngineConfig` the engine-wide SGLang
 //   `cuda_graph_backend_prefill` for identity. The same schema
-//   appends the Qwen38MtpIteration MTP decode-iteration term (variant 57),
+//   appends the Qwen38MtpIteration MTP decode-iteration term (tag 59),
 //   after TokenSwitch, and gives `Qwen38QsaOp` a tail-appended `draft_nextn`
 //   (positional; the serde default covers JSON only).
+//   engine::spec::tests::v33_engine_spec_matches_frozen_bytes pins a v33
+//   encoding without the appended tags, and that v32 is refused.
 pub const ENGINE_SPEC_SCHEMA_VERSION: u32 = 33;
 
 /// Static engine identity and setup information carried by an
