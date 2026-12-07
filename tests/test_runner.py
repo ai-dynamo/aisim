@@ -4102,6 +4102,7 @@ class _ConnectingRunner:
         endpoint = spec.backend_deployment.agg_engine_args["kv_connector"]["endpoint"]
         self.sockets = [endpoint.replace("{worker}", str(worker)).replace("{dp_rank}", "0") for worker in range(2)]
         self.workers = [child for child in psutil.Process().children() if "aisim.kv_connector" in child.cmdline()]
+        self.commands = [worker.cmdline() for worker in self.workers]
         for path in self.sockets:
             with socket.socket(socket.AF_UNIX) as client:
                 client.connect(path)
@@ -4115,6 +4116,7 @@ def _launched_prediction(runner, out_dir, *args: str) -> None:
     config = _kv_connector_prediction(
         {"endpoint": None, "launch": {"out_dir": str(out_dir), "engine": "fake", "args": list(args)}},
         **_aggregated(parallelism={"replicas": 2}),
+        kvcache_quant_mode="fp8",
     )
     with pytest.raises(ValueError, match="starts its workers in predict only"):
         prediction_to_replay_spec(config, execution_mode="online")
@@ -4133,6 +4135,8 @@ def test_launched_kv_connector_workers_serve_the_run_and_leave_with_it(tmp_path)
         _launched_prediction(runner, tmp_path)
 
     assert len(runner.workers) == 2
+    # The worker sizes KV objects with the engine's KV quantization.
+    assert all(command[command.index("--kv-dtype") + 1] == "uint8" for command in runner.commands)
     assert not any(worker.is_running() for worker in runner.workers)
     assert not Path(runner.sockets[0]).parent.exists()
     for name in ("0-0", "1-0"):

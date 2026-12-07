@@ -17,12 +17,15 @@ from pathlib import Path
 
 import psutil
 
+from ..compiler import _kv_geometry_controls
 from ..config.engine import resolve_block_size
 from ..supervision import terminate_processes
 
 # How long a worker may take to leave after a finished run and after a failed one.
 _CLOSE_SECONDS = 30.0
 _LEAVE_SECONDS = 1.0
+# The torch dtype with the element size of each KV quantization; vLLM stores an fp8 cache as bytes.
+_KV_DTYPES = {"bfloat16": "bfloat16", "fp8": "uint8", "int8": "int8"}
 
 
 class Workers:
@@ -36,6 +39,11 @@ class Workers:
         self.finished = False  # set once the run has returned
         if self._launch is None:
             return
+        # Unset, the worker takes the dtype of the checkpoint, as the engine does.
+        quantization = _kv_geometry_controls(config.engine, config.engine.workers.aggregated)["kvcache_quant_mode"]
+        if quantization is not None and quantization not in _KV_DTYPES:
+            raise ValueError(f"engine.kv_connector.launch does not support kvcache_quant_mode={quantization}")
+        self._kv_dtype = _KV_DTYPES.get(quantization)
         # Not under the output directory: a Unix socket path holds about 100 bytes.
         self._sockets = Path(tempfile.gettempdir(), f"aisim-kvs-{uuid.uuid4().hex[:8]}")
         endpoint = str(self._sockets / "{worker}-{dp_rank}.sock")
@@ -65,6 +73,8 @@ class Workers:
             command += ["--model", engine.model, "--tp", str(parallel.tensor), "--engine", launch.engine]
             if launch.lmcache_config is not None:
                 command += ["--lmcache-config", launch.lmcache_config]
+            if self._kv_dtype is not None:
+                command += ["--kv-dtype", self._kv_dtype]
             command += launch.args
             with open(out_dir / "worker.log", "wb") as log:
                 process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, env=env)

@@ -380,7 +380,7 @@ Every attention-DP rank of every replica has its own connector worker. With
 | `out_dir` | Required | Directory for the workers' output; worker `{worker}-{dp_rank}` writes its files and `worker.log` under `<out_dir>/{worker}-{dp_rank}`. |
 | `engine` | `lmcache` | `lmcache` runs vLLM's LMCache connector and LMCache, which must be installed; `fake` is an in-memory stand-in. |
 | `lmcache_config` | Required with `lmcache` | The deployment's LMCache configuration file. |
-| `args` | `[]` | Further [worker options](#kv-connector-worker), such as `--real-pool`. AISim passes `--socket`, `--out-dir`, `--block-size`, `--model` (`engine.model`) and `--tp` (`parallelism.tensor`); a value given here replaces the last two. |
+| `args` | `[]` | Further [worker options](#kv-connector-worker), such as `--real-pool`. AISim passes `--socket`, `--out-dir`, `--block-size`, `--model` (`engine.model`), `--tp` (`parallelism.tensor`) and, when `kvcache_quant_mode` is set, `--kv-dtype` (`bfloat16`, `uint8` for `fp8`, `int8`; other modes are rejected); a value given here replaces the last three. |
 | `hash_seed` | Unset | `PYTHONHASHSEED` of every worker; the `lmcache` engine needs the deployment's value here or in the environment. |
 | `python` | The interpreter running AISim | Interpreter of an environment that has vLLM, LMCache and AISim installed. |
 | `startup_timeout_s` | `300` | Seconds until every worker must accept connections; importing vLLM and LMCache can take a minute. |
