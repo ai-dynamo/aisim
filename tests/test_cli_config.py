@@ -651,6 +651,122 @@ def test_prediction_rejects_non_boolean_async_scheduling(value) -> None:
         CorePredictionConfig.model_validate({"engine": engine})
 
 
+def _turnaround_traffic(source: dict, load: dict) -> dict:
+    stop = {"synthetic": {"requests": 8}, "synthetic-session": {"sessions": 4}}.get(source["type"])
+    return {"source": source, "load": load} | ({"stop": stop} if stop else {})
+
+
+_TURNAROUND_SOURCES = [
+    {"type": "synthetic", "input_tokens": 64, "output_tokens": 8},
+    {
+        "type": "synthetic-session",
+        "new_input_tokens_per_turn": 64,
+        "output_tokens_per_turn": 8,
+        "session": {"turns": 2},
+    },
+    {"type": "trace", "paths": ["trace.jsonl"], "format": "mooncake"},
+]
+
+
+@pytest.mark.parametrize("source", _TURNAROUND_SOURCES, ids=["synthetic", "synthetic-session", "trace"])
+def test_client_turnaround_compiles_for_closed_loop_load(source) -> None:
+    from aisim.compiler import _traffic
+
+    turnaround = {"base_ms": 2.2, "jitter_ms": 1.8}
+    load = {"type": "concurrency", "concurrency": 4, "client_turnaround": turnaround}
+    config = CorePredictionConfig.model_validate({"engine": _engine(), "traffic": _turnaround_traffic(source, load)})
+    assert config.model_dump(mode="json")["traffic"]["load"]["client_turnaround"] == turnaround
+    workload, _ = _traffic(config)
+    assert workload["client_turnaround"] == {**turnaround, "seed": 42}
+
+    seeded = CorePredictionConfig.model_validate(
+        {
+            "engine": _engine(),
+            "traffic": _turnaround_traffic(source, {**load, "seed": 7}),
+        }
+    )
+    assert _traffic(seeded)[0]["client_turnaround"]["seed"] == 7
+
+    # Absent and zero turnarounds leave the saved config and payload unchanged.
+    plain_load = {"type": "concurrency", "concurrency": 4}
+    plain = CorePredictionConfig.model_validate(
+        {"engine": _engine(), "traffic": _turnaround_traffic(source, plain_load)}
+    )
+    assert "client_turnaround" not in plain.model_dump()["traffic"]["load"]
+    assert "client_turnaround" not in plain.model_dump(mode="json")["traffic"]["load"]
+    zero = CorePredictionConfig.model_validate(
+        {
+            "engine": _engine(),
+            "traffic": _turnaround_traffic(source, {**plain_load, "client_turnaround": {}}),
+        }
+    )
+    assert _traffic(zero)[0] == _traffic(plain)[0]
+
+
+@pytest.mark.parametrize(
+    ("source", "load", "match"),
+    [
+        (
+            _TURNAROUND_SOURCES[0],
+            {
+                "type": "poisson",
+                "requests_per_second": 2.0,
+                "client_turnaround": {"base_ms": 1.0},
+            },
+            "does not accept",
+        ),
+        (
+            _TURNAROUND_SOURCES[2],
+            {"type": "trace_timestamps", "client_turnaround": {"base_ms": 1.0}},
+            "does not accept",
+        ),
+        (
+            _TURNAROUND_SOURCES[0],
+            {
+                "type": "concurrency",
+                "concurrency": 4,
+                "client_turnaround": {"base_ms": -1.0},
+            },
+            "greater than or equal to 0",
+        ),
+        (
+            _TURNAROUND_SOURCES[0],
+            {
+                "type": "concurrency",
+                "concurrency": 4,
+                "client_turnaround": {"jitter_ms": -0.5},
+            },
+            "greater than or equal to 0",
+        ),
+        (
+            _TURNAROUND_SOURCES[0],
+            {
+                "type": "concurrency",
+                "concurrency": 4,
+                "client_turnaround": {"base_ms": 1.0, "median_ms": 3.6},
+            },
+            "median_ms",
+        ),
+        (
+            _TURNAROUND_SOURCES[0],
+            {"type": "concurrency", "concurrency": 4, "seed": 7},
+            "set client_turnaround",
+        ),
+    ],
+    ids=[
+        "poisson",
+        "trace-timestamps",
+        "negative-base",
+        "negative-jitter",
+        "unknown-field",
+        "seed-alone",
+    ],
+)
+def test_client_turnaround_rejects_invalid_load(source, load, match) -> None:
+    with pytest.raises(ValidationError, match=match):
+        CorePredictionConfig.model_validate({"engine": _engine(), "traffic": _turnaround_traffic(source, load)})
+
+
 def test_prediction_accepts_trtllm_disaggregated_dp1() -> None:
     config = CorePredictionConfig.model_validate(
         {

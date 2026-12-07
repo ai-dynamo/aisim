@@ -9,11 +9,11 @@ use anyhow::{Context, Result, anyhow, ensure};
 use serde::Deserialize;
 
 use super::loadgen::{
-    AgenticProfileOptions, AgenticSnapshotOptions, AgenticWarmupPolicy, ArrivalSpec, DelaySpec,
-    DynamoRequestTrace, LengthSpec, SyntheticImages, SyntheticTraceSpec, Trace,
-    ValidatedAgenticGraph, WekaChatTemplate, WekaClient, WekaImportOptions,
-    WekaNestedTimestampBasis, WekaResolvedTimestampBasis, WorkloadDriver, load_agentic_mooncake,
-    load_weka_agentic_graph_cached,
+    AgenticProfileOptions, AgenticSnapshotOptions, AgenticWarmupPolicy, ArrivalSpec,
+    ClientTurnaround, DelaySpec, DynamoRequestTrace, LengthSpec, SyntheticImages,
+    SyntheticTraceSpec, Trace, ValidatedAgenticGraph, WekaChatTemplate, WekaClient,
+    WekaImportOptions, WekaNestedTimestampBasis, WekaResolvedTimestampBasis, WorkloadDriver,
+    load_agentic_mooncake, load_weka_agentic_graph_cached,
 };
 use super::{ReplayRoleConfig, ReplayRuntimeInput};
 
@@ -103,6 +103,9 @@ pub struct TrafficSpec {
     pub(crate) arrival_seed: Option<u64>,
     #[serde(default)]
     pub(crate) concurrency: Option<usize>,
+    /// Closed-loop client delay before a freed slot's next request.
+    #[serde(default)]
+    pub(crate) client_turnaround: Option<ClientTurnaround>,
     // Relative load: a request count per unit of load, and a share of KV capacity.
     #[serde(default)]
     pub(crate) num_request_ratio: Option<f64>,
@@ -505,7 +508,18 @@ pub fn build_traffic(
     } else {
         traffic.concurrency
     };
+    let turnaround = traffic.client_turnaround;
     let mut built = build_workload(traffic, options)?;
+    if let Some(turnaround) = turnaround {
+        ensure!(
+            max_in_flight.is_some(),
+            "client_turnaround requires concurrency load"
+        );
+        let ReplayRuntimeInput::Workload(driver) = &mut built.input else {
+            return Err(anyhow!("client_turnaround requires a workload driver"));
+        };
+        driver.set_client_turnaround(turnaround)?;
+    }
     built.max_in_flight = max_in_flight;
     Ok(built)
 }
@@ -1235,6 +1249,62 @@ mod tests {
         // Without a role to size it from, the fraction is not silently dropped.
         synthetic.as_object_mut().unwrap().remove("concurrency");
         assert!(replay_error(synthetic).contains("requires TrafficBuildOptions::with_kv_capacity"));
+    }
+
+    #[test]
+    fn client_turnaround_spaces_closed_loop_resubmissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let trace = write_trace(&dir, &MOONCAKE_SESSION);
+        let ready_at = |spec: &serde_json::Value| -> Vec<f64> {
+            replay(spec.clone())
+                .iter()
+                .map(|request| request.ready_at_ms)
+                .collect()
+        };
+        let turnaround = serde_json::json!({"base_ms": 2.0, "jitter_ms": 0.0, "seed": 3});
+        // Each request completes when it is admitted, so every later request
+        // waits exactly one turnaround after the one before it.
+        let mut synthetic = serde_json::json!({"source_type": "synthetic",
+            "load_type": "concurrency", "isl": 64, "osl": 8, "request_count": 3,
+            "concurrency": 1});
+        assert_eq!(ready_at(&synthetic), [0.0, 0.0, 0.0]);
+        synthetic["client_turnaround"] = serde_json::json!({"base_ms": 0.0, "jitter_ms": 0.0});
+        assert_eq!(ready_at(&synthetic), [0.0, 0.0, 0.0]);
+        synthetic["client_turnaround"] = turnaround.clone();
+        assert_eq!(ready_at(&synthetic), [0.0, 2.0, 4.0]);
+        let mut session = serde_json::json!({"source_type": "synthetic-session",
+            "load_type": "concurrency", "isl": 64, "osl": 8, "request_count": 1,
+            "turns_per_session": 3, "concurrency": 1, "inter_turn_delay_ms": 1.0,
+            "client_turnaround": turnaround.clone()});
+        assert_eq!(ready_at(&session), [0.0, 3.0, 6.0]);
+        session["client_turnaround"]["jitter_ms"] = 1.0.into();
+        let jittered = ready_at(&session);
+        for pair in jittered.windows(2) {
+            assert!((3.0..4.0).contains(&(pair[1] - pair[0])), "{jittered:?}");
+        }
+        assert_eq!(jittered, ready_at(&session), "the draws are deterministic");
+        let replayed = serde_json::json!({"source_type": "trace", "load_type": "concurrency",
+            "trace_path": trace, "trace_format": "mooncake", "replay_concurrency": 1,
+            "client_turnaround": turnaround.clone()});
+        assert!(
+            ready_at(&replayed)
+                .iter()
+                .skip(1)
+                .all(|ready| *ready >= 2.0)
+        );
+
+        let open_loop = serde_json::json!({"source_type": "synthetic", "load_type": "poisson",
+            "request_rate": 2.0, "isl": 64, "osl": 8, "request_count": 3,
+            "client_turnaround": turnaround});
+        assert!(replay_error(open_loop).contains("client_turnaround requires concurrency"));
+        for invalid in [
+            serde_json::json!({"base_ms": -1.0}),
+            serde_json::json!({"jitter_ms": "1"}),
+            serde_json::json!({"base_ms": 1.0, "extra": 0}),
+        ] {
+            synthetic["client_turnaround"] = invalid;
+            assert!(try_replay(synthetic.clone(), TrafficBuildOptions::new(64)).is_err());
+        }
     }
 
     #[test]

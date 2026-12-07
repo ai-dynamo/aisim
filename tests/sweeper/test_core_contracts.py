@@ -237,6 +237,20 @@ def test_runner_capabilities_preserve_existing_positional_constructor():
     )
 
 
+def test_runner_capabilities_gate_client_turnaround():
+    spec = ReplaySpec(
+        backend_deployment=_deployment(),
+        workload={"isl": 128, "osl": 32, "concurrency": 2, "client_turnaround": {"base_ms": 2.0, "jitter_ms": 1.0}},
+        goal={},
+    )
+    topologies = (("vllm", "agg"),)
+    with pytest.raises(ValueError, match="client_turnaround; use --stack engine"):
+        RunnerCapabilities(supported_backend_topologies=topologies).require_compatible(spec)
+    RunnerCapabilities(supported_backend_topologies=topologies, supports_client_turnaround=True).require_compatible(
+        spec
+    )
+
+
 @pytest.mark.parametrize(
     "args",
     [
