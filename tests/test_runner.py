@@ -4161,10 +4161,11 @@ def test_a_launched_kv_connector_worker_that_fails_to_start_stops_the_run(tmp_pa
         _launched_prediction(runner, tmp_path, args=["--chunk-size", "0"])
     assert not hasattr(runner, "sockets")
 
-    python = _script(tmp_path / "python", 'echo "$$" >> "$0.pids"; exec sleep 60')
+    python = _script(tmp_path / "python", "exec sleep 60")
+    before = set(psutil.Process().children(recursive=True))
     with pytest.raises(PredictionExecutionError, match="worker 0-0 was not ready after 0.2 s; see"):
         _launched_prediction(runner, tmp_path, python=python, startup_timeout_s=0.2)
-    assert not any(psutil.pid_exists(int(pid)) for pid in Path(python + ".pids").read_text().split())
+    assert set(psutil.Process().children(recursive=True)) <= before
 
 
 def test_native_replay_tokenizes_on_the_placed_worker() -> None:
