@@ -3621,6 +3621,9 @@ where
         if !self.admission.take_source_cache_flush() {
             return Ok(false);
         }
+        // Same-step arrivals must own their destination reservations before
+        // idle checks, even when there were no cancellations to settle them.
+        self.drive_pending_actions()?;
         let mut ranks = Vec::new();
         for (scheduler_id, flushed, events) in self.prefill_engine.flush_caches(self.now_ms)? {
             self.apply_prefill_observations(events, KvIngestBoundary::SchedulerCommand)?;

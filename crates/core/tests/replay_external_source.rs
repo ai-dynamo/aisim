@@ -3791,6 +3791,49 @@ fn a_flush_is_refused_while_a_request_runs_and_leaves_the_cache() {
     }
 }
 
+/// Same-step arrivals must reserve their destination before a flush. A
+/// redundant cancellation of an already completed request must not change
+/// either rank's refusal or discard the cached prefix of an earlier request.
+#[rstest::rstest]
+fn a_same_step_disagg_arrival_refuses_a_flush(
+    #[values(false, true)] host_loop: bool,
+    #[values(false, true)] redundant_cancel: bool,
+) {
+    let mut spec = caching_spec(true, 1);
+    spec.engine["prefill"] = serde_json::json!({"rank": spec.engine["rank"]});
+    spec.engine["prefill"]["rank"]["sglang"]["host_loop"] = host_loop.into();
+    let requests = || {
+        Canceller::default()
+            .submit(0.0, prompted(1, 7, 2))
+            .submit(10.0, prompted(2, 9, 2))
+            .submit(30.0, prompted(3, 7, 2))
+    };
+    let unflushed = run_external(spec.clone(), requests()).unwrap();
+    let mut source = requests().flush(10.0);
+    if redundant_cancel {
+        source = source.cancel(10.0, [1]);
+    }
+    let log = source.log();
+    let report = run_external(spec, source).unwrap();
+    assert_eq!(
+        log.borrow().flushes,
+        [(
+            10.0,
+            vec![(WorkerStage::Prefill, false), (WorkerStage::Decode, false)]
+        )]
+    );
+    assert_eq!(report.request_counts.completed_requests, 3);
+    assert_eq!(log.borrow().terminals.len(), 3);
+    assert_eq!(log.borrow().quiescent.len(), 3);
+    assert_eq!(record(&report, 3).reused_input_tokens, 4);
+    for ordinal in 1..=3 {
+        assert_eq!(
+            serde_json::to_value(record(&report, ordinal)).unwrap(),
+            serde_json::to_value(record(&unflushed, ordinal)).unwrap()
+        );
+    }
+}
+
 /// A weight update in an RL rollout, with its cache flush. Six requests arrive
 /// at 10 on two workers, whose prefill passes are under way at 10.5, when the
 /// source cancels them all and asks for a flush. The two ranks running those
