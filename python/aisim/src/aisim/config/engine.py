@@ -1107,6 +1107,15 @@ class KvConnectorLaunchConfig(StrictModel):
     hash_seed: int | None = Field(default=None, ge=0, le=4294967295)
     startup_timeout_s: float = Field(default=300.0, gt=0, allow_inf_nan=False)
 
+    @field_validator("args")
+    @classmethod
+    def _preserve_worker_paths(cls, args: list[str]) -> list[str]:
+        for arg in args:
+            option = arg.partition("=")[0]
+            if option in ("--socket", "--out-dir"):
+                raise ValueError(f"engine.kv_connector.launch.args cannot override launcher-owned {option}")
+        return args
+
     @model_validator(mode="after")
     def _lmcache_needs_its_config(self) -> KvConnectorLaunchConfig:
         if (self.engine == "lmcache") != (self.lmcache_config is not None):

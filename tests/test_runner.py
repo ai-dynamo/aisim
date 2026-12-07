@@ -4096,6 +4096,17 @@ def test_kv_connector_accepts_distinct_socket_paths_for_multiple_digit_ranks() -
     assert config.engine.kv_connector.endpoint == endpoint
 
 
+@pytest.mark.parametrize("flag", ["--socket", "--out-dir"])
+@pytest.mark.parametrize("equals", [False, True])
+def test_kv_connector_rejects_launcher_path_overrides(flag, equals) -> None:
+    args = [f"{flag}=shared"] if equals else [flag, "shared"]
+    with pytest.raises(ValidationError, match=f"cannot override launcher-owned {flag}"):
+        _kv_connector_prediction(
+            {"endpoint": None, "launch": {"out_dir": "kv", "engine": "fake", "args": args}},
+            **_aggregated(parallelism={"replicas": 2}),
+        )
+
+
 class _ConnectingRunner:
     """Connects to every launched worker as the engine would, then fails the run."""
 
@@ -4141,12 +4152,16 @@ def test_launched_kv_connector_workers_serve_the_run_and_leave_with_it(tmp_path)
     runner = _ConnectingRunner()
     python = _script(tmp_path / "python", f'touch "{tmp_path}/used"; exec "{sys.executable}" "$@"')
     with pytest.raises(PredictionExecutionError, match="the run stops here"):
-        _launched_prediction(runner, tmp_path, python=python, hash_seed=7)
+        _launched_prediction(runner, tmp_path, python=python, hash_seed=7, args=["--chunk-size", "4"])
 
     assert (tmp_path / "used").exists()
     assert runner.hash_seeds == ["7", "7"]
 
     assert len(runner.workers) == 2
+    assert all(command[-2:] == ["--chunk-size", "4"] for command in runner.commands)
+    assert {command[command.index("--out-dir") + 1] for command in runner.commands} == {
+        str(tmp_path / name) for name in ("0-0", "1-0")
+    }
     # The worker sizes KV objects with the engine's KV quantization.
     assert all(command[command.index("--kv-dtype") + 1] == "uint8" for command in runner.commands)
     assert not any(worker.is_running() for worker in runner.workers)

@@ -18,7 +18,7 @@ from pathlib import Path
 import psutil
 
 from ..compiler import _kv_geometry_controls
-from ..config.engine import resolve_block_size
+from ..config.engine import fpm_profile_deployment, resolve_block_size
 from ..supervision import terminate_processes
 
 # How long a worker may take to leave after a finished run and after a failed one.
@@ -39,8 +39,12 @@ class Workers:
         self.finished = False  # set once the run has returned
         if self._launch is None:
             return
-        # Unset, the worker takes the dtype of the checkpoint, as the engine does.
-        quantization = _kv_geometry_controls(config.engine, config.engine.workers.aggregated)["kvcache_quant_mode"]
+        engine = config.engine
+        worker = engine.workers.aggregated
+        quantization = _kv_geometry_controls(engine, worker)["kvcache_quant_mode"]
+        if quantization is None and engine.fpm_profile is not None:
+            quantization = fpm_profile_deployment(engine, worker, "aggregated").kv_cache_dtype
+        # Without an override or profile, the worker takes the checkpoint dtype, as the engine does.
         if quantization is not None and quantization not in _KV_DTYPES:
             raise ValueError(f"engine.kv_connector.launch does not support kvcache_quant_mode={quantization}")
         self._kv_dtype = _KV_DTYPES.get(quantization)

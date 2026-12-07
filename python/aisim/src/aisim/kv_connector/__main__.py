@@ -34,7 +34,7 @@ def _real_pool_kb(args) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="python -m aisim.kv_connector", description=__doc__)
+    parser = argparse.ArgumentParser(prog="python -m aisim.kv_connector", description=__doc__, allow_abbrev=False)
     parser.add_argument("--socket", required=True, help="Unix socket path to listen on")
     parser.add_argument("--out-dir", required=True, type=Path, help="directory for stats and per-request files")
     parser.add_argument("--engine", choices=("lmcache", "fake"), default="lmcache")

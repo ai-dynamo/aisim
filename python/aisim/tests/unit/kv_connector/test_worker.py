@@ -116,6 +116,21 @@ def worker_factory(tmp_path):
         yield lambda: workers.enter_context(Worker(tmp_path))
 
 
+@pytest.mark.parametrize("flag", ["--sock", "--s", "--out-d", "--out"])
+@pytest.mark.parametrize("equals", [False, True])
+def test_worker_rejects_abbreviated_options_before_creating_files(tmp_path, capsys, flag, equals):
+    out_dir = tmp_path / "results"
+    socket_path = str(tmp_path / "worker.sock")
+    args = ["--engine", "fake", "--socket", socket_path, "--out-dir", str(out_dir), "--block-size", "16"]
+    extra = [f"{flag}=shared"] if equals else [flag, "shared"]
+    with pytest.raises(SystemExit) as error:
+        main(args + extra)
+    assert error.value.code == 2
+    assert "unrecognized arguments" in capsys.readouterr().err
+    assert not out_dir.exists()
+    assert not Path(socket_path).exists()
+
+
 def test_worker_cleanup_after_an_assertion_failure(tmp_path):
     with pytest.raises(AssertionError, match="intentional failure"), Worker(tmp_path) as worker:
         assert worker.call("hello", **HELLO) == {"ok": True, "v": 1}
