@@ -153,8 +153,8 @@ pub trait ReplayWorkloadSource {
     /// Like the step's requests, its cancellations take effect after the
     /// engine events due at this instant, so an output or a terminal the
     /// engine delivers at `now_ms` comes first. A request may be submitted
-    /// and cancelled in one step. A run with an encoder pool refuses
-    /// cancellations.
+    /// and cancelled in one step. A run with an encoder pool supports no
+    /// cancellation and fails at the first one, whatever the request's state.
     fn pop_cancellations(&mut self, _now_ms: f64) -> Result<Vec<Uuid>> {
         Ok(Vec::new())
     }

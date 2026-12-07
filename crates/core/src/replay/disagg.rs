@@ -2540,6 +2540,18 @@ where
         {
             return Ok(());
         }
+        // A request its external source cancelled while its handoff was still
+        // open keeps its place in the decode pass in flight: `CancelDestination`
+        // reaches the worker between passes. That pass's output is not
+        // client-visible and the request does not complete. The cancelled
+        // handoff frees the decode route and retires the request.
+        if self.admission.is_external()
+            && self.flow.requests.get(&signal.uuid).is_some_and(|state| {
+                state.terminal_status() == Some(ReplayTerminalStatus::Canceled)
+            })
+        {
+            return Ok(());
+        }
         if let Some(token_id) = signal.token_id {
             self.admission
                 .defer_output_token(signal.uuid, token_id, self.now_ms)?;
@@ -3227,7 +3239,7 @@ where
             let completed = self.apply_worker_completions()?;
             changed |= completed;
             if completed {
-                self.settle_canceled_in_pass()?;
+                changed |= self.settle_canceled_in_pass()?;
                 // Pass completion can expose another deadline at this timestamp.
                 changed |= settle(self)?;
             }
@@ -3254,11 +3266,15 @@ where
                 continue;
             }
             changed |= self.drive_prefill_workers()?;
+            // A pass that completes at once schedules no completion, so a
+            // cancelled request it released is settled here.
+            changed |= self.settle_canceled_in_pass()?;
             // Prefill reactions must reach placement before decode starts.
             if self.admission.holds_passes() {
                 continue;
             }
             changed |= self.drive_decode_workers()?;
+            changed |= self.settle_canceled_in_pass()?;
             // Settle current feedback before observers run, without moving native
             // tick boundaries for feedback that emerges in a later drain iteration.
             if self.admission.holds_passes() {
@@ -3633,7 +3649,12 @@ where
 
     /// Finish the requests cancelled inside a pass or overlap forward which
     /// has now completed, telling the workload they hold no engine state.
-    fn settle_canceled_in_pass(&mut self) -> Result<()> {
+    /// Returns whether any did.
+    fn settle_canceled_in_pass(&mut self) -> Result<bool> {
+        if self.canceled_in_pass.is_empty() && self.deferred_prefill_quiescence.is_empty() {
+            return Ok(false);
+        }
+        let mut settled = false;
         let mut still_committed = Vec::new();
         for (scheduler_id, uuid) in std::mem::take(&mut self.canceled_in_pass) {
             if self
@@ -3643,6 +3664,7 @@ where
                 still_committed.push((scheduler_id, uuid));
             } else {
                 self.finish_logical_request(uuid, false)?;
+                settled = true;
             }
         }
         self.canceled_in_pass = still_committed;
@@ -3662,8 +3684,9 @@ where
         self.deferred_prefill_quiescence = still_held;
         for uuid in released {
             self.notify_quiescent(uuid)?;
+            settled = true;
         }
-        Ok(())
+        Ok(settled)
     }
 
     fn finish_agentic_preparation(&mut self) -> Result<bool> {

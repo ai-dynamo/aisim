@@ -323,8 +323,9 @@ Like the step's submissions, a step's cancellations take effect after the
 engine work due at that instant has settled. An output or a completion that
 the engine delivers at the instant of the cancellation therefore comes first.
 A request may be submitted and cancelled in one step. A run with an encoder
-pool refuses cancellations with `WorkloadSource`, because the pool cannot
-release a request it is encoding.
+pool supports no cancellation: the pool cannot release a request it is
+encoding, so the run fails with `WorkloadSource` at the first one, also when
+that request is already at its terminal.
 
 In-tree workload import and snapshot
 APIs live under `replay::loadgen`; see [workloads](../workloads.md#agentic-load-controls) and

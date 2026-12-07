@@ -1219,7 +1219,7 @@ where
             let completed = self.apply_worker_completions()?;
             changed |= completed;
             if completed {
-                self.settle_canceled_in_pass()?;
+                changed |= self.settle_canceled_in_pass()?;
                 // Pass completion can expose another deadline at this timestamp.
                 changed |= self.settle_internal_work(&mut consecutive_internal_steps)?;
             }
@@ -1241,6 +1241,10 @@ where
                 continue;
             }
             changed |= self.drive_ready_workers()?;
+            // A pass that completes at once, such as a zero-duration pass that
+            // observes a host-loop forward, schedules no completion. A cancelled
+            // request it released is settled here, and only that is progress.
+            changed |= self.settle_canceled_in_pass()?;
             // Settle current feedback before observers run, without moving native
             // tick boundaries for feedback that emerges in a later drain iteration.
             if self.admission.holds_passes() {
@@ -1505,18 +1509,23 @@ where
     }
 
     /// Tell the workload that the requests cancelled inside a pass which has
-    /// now completed no longer hold engine state.
-    fn settle_canceled_in_pass(&mut self) -> anyhow::Result<()> {
+    /// now completed no longer hold engine state. Returns whether any did.
+    fn settle_canceled_in_pass(&mut self) -> anyhow::Result<bool> {
+        if self.canceled_in_pass.is_empty() {
+            return Ok(false);
+        }
+        let mut settled = false;
         let mut still_committed = Vec::new();
         for (scheduler_id, uuid) in std::mem::take(&mut self.canceled_in_pass) {
             if self.engine.request_holds_engine_state(scheduler_id, uuid)? {
                 still_committed.push((scheduler_id, uuid));
             } else {
                 self.admission.defer_quiescent(uuid, self.now_ms)?;
+                settled = true;
             }
         }
         self.canceled_in_pass = still_committed;
-        Ok(())
+        Ok(settled)
     }
 
     fn finish_agentic_preparation(&mut self) -> anyhow::Result<bool> {

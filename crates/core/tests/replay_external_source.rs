@@ -2859,10 +2859,12 @@ impl TimingModel for EncoderTiming {
 }
 
 /// An encoder pool cannot release a request it is encoding, so a run with one
-/// refuses a cancellation instead of leaving the request in flight.
+/// supports no cancellation. It fails at the first one: at 0.5 ms, while the
+/// request is in flight, and equally at 500 ms, long after the request has
+/// finished.
 #[test]
 fn a_run_with_an_encoder_pool_refuses_cancellations() {
-    for disaggregated in [false, true] {
+    for (disaggregated, cancel_ms) in [(false, 0.5), (true, 0.5), (false, 500.0), (true, 500.0)] {
         let mut spec = spec_with(Backend::Sglang, disaggregated, 1, 2.0, |rank| {
             rank.timing_model = TimingModelConfig::External {
                 provider: "aic".to_string(),
@@ -2890,7 +2892,7 @@ fn a_run_with_an_encoder_pool_refuses_cancellations() {
             ReplayEngineFactory::with_timing_model(timing.clone()).with_encoder_timing(timing);
         let source = Canceller::default()
             .submit(0.0, direct_request(1, 6, None))
-            .cancel(0.5, [1]);
+            .cancel(cancel_ms, [1]);
         let error = Replayer::new(spec, factory)
             .unwrap()
             .run_with_source(Box::new(source))
@@ -2898,7 +2900,7 @@ fn a_run_with_an_encoder_pool_refuses_cancellations() {
         assert!(
             matches!(&error, ReplayError::WorkloadSource(message)
                 if message.contains("encoder pool")),
-            "disaggregated={disaggregated}: {error:?}"
+            "disaggregated={disaggregated}, cancel_ms={cancel_ms}: {error:?}"
         );
     }
 }
@@ -3183,6 +3185,98 @@ fn a_host_loop_cancellation_waits_for_a_forward_that_keeps_its_kv() {
         .map(|(_, at_ms)| *at_ms)
         .collect();
     assert_eq!(settled, [60.0]);
+}
+
+/// A pass that completes at once schedules no completion. With a 0 ms decode
+/// under SGLang's `host_loop`, the first decode forward is launched by the
+/// pass that ends at 20 ms and takes no time, so the pass that observes it
+/// starts and completes at 20 ms. A request cancelled at 10 ms is settled by
+/// that pass, at 20 ms, and the source is not left waiting.
+#[test]
+fn a_host_loop_cancellation_settles_after_a_pass_that_completes_at_once() {
+    let spec = spec_with(Backend::Sglang, false, 1, 20.0, |rank| {
+        rank.timing_model = TimingModelConfig::Fixed {
+            prefill_ms: 20.0,
+            decode_ms: 0.0,
+        };
+        rank.sglang.host_loop = true;
+    });
+    let source = Canceller::default()
+        .submit(0.0, direct_request(1, 6, None))
+        .cancel(10.0, [1]);
+    let log = source.log();
+    run_external(spec, source).unwrap();
+    let log = log.borrow();
+
+    assert_eq!(log.terminals, [(1, 10.0, ReplayTerminalStatus::Canceled)]);
+    assert_eq!(log.quiescent, [(1, 20.0)]);
+}
+
+/// On a disaggregated topology a request can decode while its handoff is
+/// still open: the prefill worker releases the source between its passes.
+/// With a 2 ms prefill pass, a 1 ms handoff and 1 ms decode passes, request 1
+/// starts decoding at 3 ms, and its first decode pass ends at 4 ms. Request 2
+/// keeps the prefill worker in a pass from 2.5 to 4.5 ms, so request 1's
+/// source is not released before then.
+///
+/// Cancelled at 3.5 ms, inside its first decode pass, request 1 reports no
+/// output: that pass's token is not client-visible, and the report records
+/// no output and no completion for the request, also when that pass would
+/// have completed it. Only request 2, with eight input tokens and one
+/// output, is counted. On vLLM the request is quiescent at 4.5 ms, when the
+/// prefill pass ends and `CancelSource` reaches its worker.
+#[test]
+fn a_cancellation_with_an_open_handoff_reports_no_decode_output_or_completion() {
+    for backend in [Backend::Vllm, Backend::Sglang] {
+        for outputs in [6, 1] {
+            let case = format!("{backend:?}, outputs={outputs}");
+            let source = Canceller::default()
+                .submit(0.0, direct_request(1, outputs, None))
+                .submit(2.5, direct_request(2, 1, None))
+                .cancel(3.5, [1]);
+            let log = source.log();
+            let report = run_external(spec(backend, true), source).unwrap();
+            let log = log.borrow();
+
+            assert!(
+                !log.tokens.iter().any(|(id, _)| *id == 1),
+                "{case}: {:?}",
+                log.tokens
+            );
+            let terminals: Vec<_> = log.terminals.iter().filter(|(id, ..)| *id == 1).collect();
+            assert_eq!(
+                terminals,
+                [&(1, 3.5, ReplayTerminalStatus::Canceled)],
+                "{case}"
+            );
+            let settled: Vec<f64> = log
+                .quiescent
+                .iter()
+                .filter(|(id, _)| *id == 1)
+                .map(|(_, at_ms)| *at_ms)
+                .collect();
+            if backend == Backend::Vllm {
+                assert_eq!(settled, [4.5], "{case}");
+            } else {
+                assert_eq!(settled.len(), 1, "{case}: {settled:?}");
+            }
+            let cancelled = record(&report, 1);
+            assert_eq!(
+                cancelled.terminal_status,
+                ReplayTerminalStatus::Canceled,
+                "{case}"
+            );
+            assert_eq!(cancelled.output_length, 0, "{case}");
+            assert_eq!(
+                record(&report, 2).terminal_status,
+                ReplayTerminalStatus::Completed,
+                "{case}"
+            );
+            assert_eq!(report.request_counts.completed_requests, 1, "{case}");
+            assert_eq!(report.request_counts.total_input_tokens, 8, "{case}");
+            assert_eq!(report.request_counts.total_output_tokens, 1, "{case}");
+        }
+    }
 }
 
 /// A disaggregated SGLang topology with one prefill and one decode worker.
