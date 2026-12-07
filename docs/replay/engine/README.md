@@ -230,8 +230,12 @@ version, endpoint, host CPU and tokenizer:
   terms are the measured totals less the tokenizer's, so the two stages
   reproduce the measured total. A measured total smaller than its paired
   tokenizer stage cannot be split this way and is refused with an error.
-- A field the config sets, including an explicit zero, always wins; only unset
-  fields are filled.
+- A stage the config sets always wins as a whole; only a stage the config
+  leaves out is filled. A coefficient omitted inside a stage you set keeps its
+  default of `0` and is not taken from the measurement, so
+  `extra_cpu_overhead: {base_ms: 0}` turns the unqueued stage off and
+  `extra_cpu_overhead: {base_ms: 1}` has no per-token cost. To change one
+  coefficient and keep the other as measured, set both.
 - An uncollected backend version reuses the closest collected one (at or
   below it, else the nearest above). An omitted `engine.backend_version` is
   the `current` default and resolves the way replay resolves it for the
