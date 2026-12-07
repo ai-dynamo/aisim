@@ -10,8 +10,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use rustc_hash::FxHashMap;
 use uuid::Uuid;
 
+use super::ReplayCacheFlush;
 use super::components::EncoderPool;
-use super::spec::EncoderSpec;
+use super::spec::{EncoderSpec, WorkerStage};
 use crate::engine::TimingModel;
 
 #[cfg(test)]
@@ -3264,6 +3265,7 @@ where
             changed |= self.release_encoded_arrivals()?;
             changed |= self.release_ready_arrivals()?;
             changed |= self.cancel_source_requests()?;
+            changed |= self.flush_source_caches()?;
             changed |= self.release_tokenized()?;
             // Submit arrivals released at this boundary before a worker commits
             // its next pass. The engine still enforces async batch eligibility.
@@ -3610,6 +3612,44 @@ where
         // handoff's completion then reports quiescence.
         self.drive_pending_actions()?;
         Ok(changed)
+    }
+
+    /// Apply the cache flush an external source asked for in its steps at this
+    /// instant, hand the flush's KV events to the placement policies, and tell
+    /// the source how each rank answered.
+    fn flush_source_caches(&mut self) -> Result<bool> {
+        if !self.admission.take_source_cache_flush() {
+            return Ok(false);
+        }
+        let mut ranks = Vec::new();
+        for (scheduler_id, flushed, events) in self.prefill_engine.flush_caches(self.now_ms)? {
+            self.apply_prefill_observations(events, KvIngestBoundary::SchedulerCommand)?;
+            let (worker_id, dp_rank) = self
+                .prefill_engine
+                .rank_identity(scheduler_id)
+                .context("flushed prefill scheduler has no rank identity")?;
+            ranks.push(ReplayCacheFlush {
+                stage: WorkerStage::Prefill,
+                worker_id,
+                dp_rank,
+                flushed,
+            });
+        }
+        for (scheduler_id, flushed, events) in self.decode_engine.flush_caches(self.now_ms)? {
+            self.apply_auxiliary_decode_observations(events, KvIngestBoundary::SchedulerCommand)?;
+            let (worker_id, dp_rank) = self
+                .decode_engine
+                .rank_identity(scheduler_id)
+                .context("flushed decode scheduler has no rank identity")?;
+            ranks.push(ReplayCacheFlush {
+                stage: WorkerStage::Decode,
+                worker_id,
+                dp_rank,
+                flushed,
+            });
+        }
+        self.admission.on_source_cache_flush(self.now_ms, &ranks)?;
+        Ok(true)
     }
 
     /// End a request whose handoff has completed, so that only its decode

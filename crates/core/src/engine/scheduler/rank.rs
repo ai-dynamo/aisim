@@ -333,6 +333,7 @@ impl SchedulerRank {
             Command::CancelDestination { handoff_id } => {
                 CoreCommand::CancelDestination { handoff_id }
             }
+            Command::FlushCache => CoreCommand::FlushCache,
         }
     }
 
@@ -381,6 +382,22 @@ impl RankEngine for SchedulerRank {
                     || request.cache_salt.as_deref().is_none_or(str::is_empty),
                 "cache_salt is supported only for backend=sglang"
             );
+        }
+        if command == Command::FlushCache {
+            ensure!(
+                matches!(self.core, EngineCore::Sglang(_)),
+                "a cache flush is modeled only for backend=sglang"
+            );
+            if context.pass_in_flight {
+                // A pass in flight owns its batch even after the core has
+                // released the requests it completed; SGLang flushes only
+                // when idle.
+                return map_command_effects(
+                    CoreCommandEffects::new(CoreCommandResult::Noop),
+                    self.metrics(),
+                    false,
+                );
+            }
         }
         let pending_suppression = pending_output_suppression(&command, &self.handoff_requests);
         let handoff_update = handoff_tracking_update(&command);
@@ -832,7 +849,9 @@ fn handoff_tracking_update(command: &Command) -> HandoffTrackingUpdate {
         Command::CancelRequest { request_id, .. } => {
             HandoffTrackingUpdate::RemoveRequest(*request_id)
         }
-        Command::Submit(_) | Command::ActivateDestination { .. } => HandoffTrackingUpdate::None,
+        Command::Submit(_) | Command::ActivateDestination { .. } | Command::FlushCache => {
+            HandoffTrackingUpdate::None
+        }
     }
 }
 

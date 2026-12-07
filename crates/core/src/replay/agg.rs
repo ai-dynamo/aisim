@@ -37,7 +37,7 @@ use crate::engine::{Command, KvHintSource, LifecycleEvent};
 use crate::replay::engine::ReplayRoleFactory;
 use crate::replay::loadgen::{AgenticPreparationTransition, ReplayRequestPayload};
 use crate::replay::protocol::{DirectRequest, ForwardPassSnapshot, OutputSignal};
-use crate::replay::{ReplayCaptureOptions, ReplayRequestPool};
+use crate::replay::{ReplayCacheFlush, ReplayCaptureOptions, ReplayRequestPool, WorkerStage};
 use crate::replay::{ReplayTerminalStatus, TraceCollector};
 use anyhow::{Context, bail};
 use rustc_hash::FxHashMap;
@@ -1238,6 +1238,7 @@ where
             changed |= self.release_encoded_arrivals()?;
             changed |= self.release_ready_arrivals()?;
             changed |= self.cancel_source_requests()?;
+            changed |= self.flush_source_caches()?;
             changed |= self.release_tokenized()?;
             if self.admission.holds_passes() {
                 continue;
@@ -1508,6 +1509,31 @@ where
             changed = true;
         }
         Ok(changed)
+    }
+
+    /// Apply the cache flush an external source asked for in its steps at this
+    /// instant, hand the flush's KV events to the placement policy, and tell
+    /// the source how each rank answered.
+    fn flush_source_caches(&mut self) -> anyhow::Result<bool> {
+        if !self.admission.take_source_cache_flush() {
+            return Ok(false);
+        }
+        let mut ranks = Vec::new();
+        for (scheduler_id, flushed, events) in self.engine.flush_caches(self.now_ms)? {
+            self.apply_engine_observations(events, KvIngestBoundary::SchedulerCommand)?;
+            let (worker_id, dp_rank) = self
+                .engine
+                .rank_identity(scheduler_id)
+                .context("flushed scheduler has no rank identity")?;
+            ranks.push(ReplayCacheFlush {
+                stage: WorkerStage::Aggregated,
+                worker_id,
+                dp_rank,
+                flushed,
+            });
+        }
+        self.admission.on_source_cache_flush(self.now_ms, &ranks)?;
+        Ok(true)
     }
 
     /// Tell the workload that the requests cancelled inside a pass which has

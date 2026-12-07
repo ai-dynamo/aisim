@@ -5,6 +5,7 @@
 // Source: https://github.com/sgl-project/sglang/tree/94602c9c2b7cbdb8efd5c52802dac6a1c180089e
 // HiCache residency adapts SGLang v0.5.22 (baa9befa381511cd4d56f83980951e5a45fffc6d); see THIRD_PARTY_NOTICES.md.
 // SWA prefix reuse adapts v0.5.21 (e00930c5489053f26d86b179cee0d087f846acbb); see THIRD_PARTY_NOTICES.md.
+// The cache flush reset adapts v0.5.22 (baa9befa381511cd4d56f83980951e5a45fffc6d); see THIRD_PARTY_NOTICES.md.
 
 //! Radix-tree KV cache for SGLang engine simulation.
 //!
@@ -283,6 +284,38 @@ impl RadixCache {
             evictable_size: 0,
             protected_size: 0,
         }
+    }
+
+    /// Whether [`Self::reset`] models this cache. A host tier and a Belady
+    /// oracle keep state of their own, which it does not reset.
+    pub(crate) fn models_reset(&self) -> bool {
+        self.hicache.is_none() && self.belady.is_none()
+    }
+
+    /// Return to a new cache's state with the same capacity and settings, as
+    /// SGLang v0.5.22 `RadixCache.reset()` and
+    /// `token_to_kv_pool_allocator.clear()` do. Every page must be free or
+    /// cached and unlocked.
+    pub(crate) fn reset(&mut self) {
+        assert!(
+            self.models_reset() && self.mamba_checkpoints == 0,
+            "radix reset with a host tier, a Belady oracle or Mamba checkpoints"
+        );
+        assert_eq!(self.protected_size, 0, "radix reset with locked pages");
+        assert_eq!(
+            self.available_tokens() + self.evictable_size,
+            self.total_tokens(),
+            "radix reset with pages outside the cache"
+        );
+        let mut fresh = Self::new(self.total_tokens(), self.page_size);
+        #[cfg(test)]
+        {
+            fresh.test_now = self.test_now;
+        }
+        if let Some(swa) = &self.swa {
+            fresh.enable_swa_prefix(swa.max_pages, swa.page_span);
+        }
+        *self = fresh;
     }
 
     /// Track DeepSeek-V4 SWA reuse on SWA pages of `page_span` cache pages, keeping at most
@@ -1637,6 +1670,29 @@ mod tests {
         oracle.retire_requests([Uuid::from_u128(1)]);
         assert_eq!(cache.evict(1).1, vec![KvPageId(0)]);
         assert_eq!(cache.prefix_match_len(&[2]), 1);
+    }
+
+    /// A reset frees every page and keeps the SWA setting. A cache with a
+    /// host tier or a Belady oracle is one it does not model.
+    #[test]
+    fn reset_returns_to_a_new_cache_with_the_same_settings() {
+        let mut cache = RadixCache::new(8, 1);
+        cache.enable_swa_prefix(3, 2);
+        let pages = cache.page_pool.allocate(2).unwrap();
+        cache.insert(&[1, 2], &pages);
+        assert_eq!((cache.available_tokens(), cache.evictable_size), (6, 2));
+        assert!(cache.models_reset());
+        cache.reset();
+        assert_eq!((cache.available_tokens(), cache.evictable_size), (8, 0));
+        assert_eq!(cache.nodes.len(), 1);
+        assert_eq!((cache.swa_max_pages(), cache.swa_page_span()), (3, 2));
+
+        let mut with_oracle = RadixCache::new(8, 1);
+        with_oracle.set_belady_oracle(oracle_for_prompts(&[&[1]]));
+        assert!(!with_oracle.models_reset());
+        let mut with_host_tier = RadixCache::new(8, 1);
+        with_host_tier.enable_hicache();
+        assert!(!with_host_tier.models_reset());
     }
 
     #[test]

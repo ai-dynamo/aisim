@@ -402,6 +402,13 @@ impl SglangCore {
     ) -> anyhow::Result<SchedulerCommandEffects> {
         command.ensure_handoff_role(self.config.worker_type)?;
         match command {
+            SchedulerCommand::FlushCache => {
+                Ok(SchedulerCommandEffects::new(if self.flush_cache()? {
+                    SchedulerCommandResult::Applied
+                } else {
+                    SchedulerCommandResult::Noop
+                }))
+            }
             SchedulerCommand::Submit(mut request) => {
                 let uuid = request.uuid.unwrap_or_else(Uuid::new_v4);
                 request.uuid = Some(uuid);
@@ -1007,12 +1014,26 @@ impl SglangCore {
     /// still inside the frontend pools do not count: they wake the core through
     /// its internal deadline rather than through a pass.
     fn scheduler_is_drained(&self) -> bool {
+        self.owns_no_request() && self.prefill_rounds_remaining == 0
+    }
+
+    /// Whether the scheduler owns no request, unobserved forward or handoff.
+    fn owns_no_request(&self) -> bool {
         self.is_empty()
-            && self.prefill_rounds_remaining == 0
             && self.source_holds.is_empty()
             && self.pending_destinations.is_empty()
             && self.destination_holds.is_empty()
             && self.active_destination_handoffs.is_empty()
+    }
+
+    /// SGLang `is_fully_idle`, which gates `flush_cache`. Unlike
+    /// [`Self::is_drained`] it does not look at an armed prefill/decode
+    /// interval: the remaining rounds of that countdown are idle iterations
+    /// of the scheduler loop, not work.
+    fn is_fully_idle(&self) -> bool {
+        self.owns_no_request()
+            && self.frontend.as_ref().is_none_or(FrontendRuntime::is_empty)
+            && !self.kv_manager.has_host_work()
     }
 
     pub(crate) fn is_ready(&self) -> bool {
@@ -1034,6 +1055,24 @@ impl SglangCore {
         self.host
             .as_ref()
             .is_some_and(|host| host.has_deferred_cancellation(uuid))
+    }
+
+    /// SGLang v0.5.22 `Scheduler.flush_cache`: when the scheduler is fully
+    /// idle, drop every cached page and return the page allocator to its
+    /// initial state; otherwise change nothing and report failure. The
+    /// admission ratio needs no reset here: the next pass of an idle group
+    /// starts a new wave, which resets it.
+    fn flush_cache(&mut self) -> anyhow::Result<bool> {
+        anyhow::ensure!(
+            self.kv_manager.models_flush_cache(),
+            "a cache flush is not modeled with the SGLang host cache (hicache), Mamba cache or \
+             Belady eviction"
+        );
+        if !self.is_fully_idle() {
+            return Ok(false);
+        }
+        self.kv_manager.flush_cache();
+        Ok(true)
     }
 
     pub(crate) fn waiting_for_external_command(&self) -> bool {

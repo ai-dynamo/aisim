@@ -40,6 +40,8 @@ pub enum SchedulerCommand {
     CancelDestination {
         handoff_id: HandoffId,
     },
+    /// SGLang `/flush_cache`; see [`crate::engine::Command::FlushCache`].
+    FlushCache,
 }
 
 impl SchedulerCommand {
@@ -55,7 +57,7 @@ impl SchedulerCommand {
             Self::ReserveDestination { .. } => ("ReserveDestination", WorkerType::Decode),
             Self::ActivateDestination { .. } => ("ActivateDestination", WorkerType::Decode),
             Self::CancelDestination { .. } => ("CancelDestination", WorkerType::Decode),
-            Self::Submit(_) | Self::CancelRequest { .. } => return Ok(()),
+            Self::Submit(_) | Self::CancelRequest { .. } | Self::FlushCache => return Ok(()),
         };
         match (worker_type, role) {
             (WorkerType::Decode, WorkerType::Prefill) => bail!(

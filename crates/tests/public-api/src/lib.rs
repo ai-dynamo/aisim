@@ -1524,6 +1524,106 @@ mod tests {
     }
 
     #[test]
+    fn external_workload_sources_flush_caches_through_the_public_api() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use aisim_core::replay::{
+            DirectRequest, ReplayCacheFlush, ReplayEngineFactory, ReplaySpec, ReplayTopology,
+            ReplayWorkloadSource, Replayer, WorkerStage,
+        };
+
+        /// Asks for one cache flush at the first instant and submits nothing.
+        #[derive(Default)]
+        struct Flush {
+            asked: bool,
+            answers: Rc<RefCell<Vec<ReplayCacheFlush>>>,
+        }
+
+        impl ReplayWorkloadSource for Flush {
+            fn next_wakeup_ms(&mut self) -> Option<f64> {
+                (!self.asked).then_some(0.0)
+            }
+
+            fn pop_ready(
+                &mut self,
+                _now_ms: f64,
+                _cluster_in_flight: usize,
+            ) -> anyhow::Result<Vec<DirectRequest>> {
+                Ok(Vec::new())
+            }
+
+            fn pop_cache_flush(&mut self, _now_ms: f64) -> anyhow::Result<bool> {
+                Ok(!std::mem::replace(&mut self.asked, true))
+            }
+
+            fn on_cache_flush(
+                &mut self,
+                _now_ms: f64,
+                ranks: &[ReplayCacheFlush],
+            ) -> anyhow::Result<()> {
+                self.answers.borrow_mut().extend_from_slice(ranks);
+                Ok(())
+            }
+
+            fn on_output_token(
+                &mut self,
+                _request_id: uuid::Uuid,
+                _token_id: u32,
+                _now_ms: f64,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            fn on_causal_terminal(
+                &mut self,
+                _request_id: uuid::Uuid,
+                _now_ms: f64,
+                _status: aisim_core::replay::ReplayTerminalStatus,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            fn is_drained(&self) -> bool {
+                self.asked
+            }
+        }
+
+        let spec = ReplaySpec {
+            version: 1,
+            topology: ReplayTopology::aggregated(1),
+            engine: serde_json::json!({"rank": {"backend": "sglang"}}),
+            adapters: Default::default(),
+            max_sim_time_ms: None,
+            max_in_flight: None,
+            record_per_request: true,
+            sla: Default::default(),
+            encoder: None,
+            requests: Vec::new(),
+        };
+        let factory =
+            ReplayEngineFactory::with_timing_model(std::sync::Arc::new(LatencyOnlyProvider));
+        let answers = Rc::new(RefCell::new(Vec::new()));
+        Replayer::new(spec, factory)
+            .unwrap()
+            .run_with_source(Box::new(Flush {
+                answers: answers.clone(),
+                ..Default::default()
+            }))
+            .unwrap();
+        // The one idle SGLang rank flushes.
+        assert_eq!(
+            *answers.borrow(),
+            [ReplayCacheFlush {
+                stage: WorkerStage::Aggregated,
+                worker_id: 0,
+                dp_rank: 0,
+                flushed: true,
+            }]
+        );
+    }
+
+    #[test]
     fn state_snapshots_save_and_restore_through_the_canonical_constructor() {
         use aisim_core::engine::EngineLaunchConfig;
         use aisim_core::{

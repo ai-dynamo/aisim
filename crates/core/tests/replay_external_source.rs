@@ -11,20 +11,22 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use aisim_core::engine::{
-    Backend, EncoderShape, EngineConfig, TimingModel, TimingModelConfig, VisionShape,
+    Backend, EncoderShape, EngineConfig, KvEvent, KvEventData, TimingModel, TimingModelConfig,
+    VisionShape,
 };
 use aisim_core::replay::loadgen::{
     AgenticSnapshotOptions, ReplayRequestPayload, WorkloadDriver, load_agentic_mooncake,
 };
 use aisim_core::replay::{
     AgenticRuntimeIdentity, AggregatedRoundRobinPlacement, CURRENT_REPLAY_SPEC_VERSION,
-    DirectRequest, EncoderSpec, NoEngineEvents, NoReplayMetadata, PerRequestRecord, Placement,
+    DirectRequest, EncoderSpec, EngineEventBatch, NoReplayMetadata, PerRequestRecord, Placement,
     PlacementDecision, PlacementEffects, PlacementPolicy, PoolRoundRobinPlacement,
-    ReplayCaptureOptions, ReplayComposition, ReplayDeterminism, ReplayEngineConfig,
-    ReplayEngineFactory, ReplayError, ReplayReport, ReplayRequestContext, ReplayResult,
-    ReplayRuntimeInput, ReplayScalingDecision, ReplayScalingPolicy, ReplayScalingSnapshot,
-    ReplaySpec, ReplayTelemetrySampleKind, ReplayTerminalStatus, ReplayTopology,
-    ReplayWorkloadSource, Replayer, RoundRobinComposition, WorkerPoolSpec, WorkerTopology,
+    ReplayCacheFlush, ReplayCaptureOptions, ReplayComposition, ReplayDeterminism,
+    ReplayEngineConfig, ReplayEngineFactory, ReplayEngineObservation, ReplayError, ReplayReport,
+    ReplayRequestContext, ReplayResult, ReplayRuntimeInput, ReplayScalingDecision,
+    ReplayScalingPolicy, ReplayScalingSnapshot, ReplaySpec, ReplayTelemetrySampleKind,
+    ReplayTerminalStatus, ReplayTopology, ReplayWorkloadSource, Replayer, RoundRobinComposition,
+    WorkerPoolSpec, WorkerStage, WorkerTopology,
 };
 use uuid::Uuid;
 
@@ -2053,17 +2055,26 @@ struct CancelLog {
     quiescent: Vec<(u128, f64)>,
     /// `(instant, cluster_in_flight)` of every step.
     steps: Vec<(f64, usize)>,
+    /// `(instant, each rank's stage and whether it flushed)` of every cache
+    /// flush the source asked for.
+    flushes: Vec<(f64, Vec<(WorkerStage, bool)>)>,
 }
 
-/// Submits and cancels requests at scripted instants, and cancels in reaction
-/// to a request's n-th output token. Drained once every request is quiescent.
+/// Submits and cancels requests and asks for cache flushes at scripted
+/// instants, and cancels in reaction to a request's n-th output token. With
+/// `retry_flush` it asks again for a flush that a rank refused, each time a
+/// request becomes quiescent. Drained once every request is quiescent.
 #[derive(Default)]
 struct Canceller {
     submissions: VecDeque<(f64, DirectRequest)>,
     cancellations: VecDeque<(f64, Vec<u128>)>,
+    flushes: VecDeque<f64>,
     /// `(request, n, cancelled)`: cancel `cancelled` on `request`'s n-th token.
     on_token: Vec<(u128, usize, Vec<u128>)>,
     due: Vec<Uuid>,
+    flush_due: bool,
+    retry_flush: bool,
+    flush_refused: bool,
     live: usize,
     log: Rc<RefCell<CancelLog>>,
 }
@@ -2091,6 +2102,16 @@ impl Canceller {
         self
     }
 
+    fn flush(mut self, at_ms: f64) -> Self {
+        self.flushes.push_back(at_ms);
+        self
+    }
+
+    fn retry_flush(mut self) -> Self {
+        self.retry_flush = true;
+        self
+    }
+
     fn log(&self) -> Rc<RefCell<CancelLog>> {
         self.log.clone()
     }
@@ -2100,10 +2121,11 @@ impl ReplayWorkloadSource for Canceller {
     fn next_wakeup_ms(&mut self) -> Option<f64> {
         let submission = self.submissions.front().map(|(at_ms, _)| *at_ms);
         let cancellation = self.cancellations.front().map(|(at_ms, _)| *at_ms);
-        match (submission, cancellation) {
-            (Some(left), Some(right)) => Some(left.min(right)),
-            (left, right) => left.or(right),
-        }
+        let flush = self.flushes.front().copied();
+        [submission, cancellation, flush]
+            .into_iter()
+            .flatten()
+            .reduce(f64::min)
     }
 
     fn pop_ready(&mut self, now_ms: f64, in_flight: usize) -> anyhow::Result<Vec<DirectRequest>> {
@@ -2125,11 +2147,31 @@ impl ReplayWorkloadSource for Canceller {
             let (_, requests) = self.cancellations.pop_front().unwrap();
             self.due.extend(requests.into_iter().map(Uuid::from_u128));
         }
+        while self.flushes.front().is_some_and(|at_ms| *at_ms <= now_ms) {
+            self.flushes.pop_front();
+            self.flush_due = true;
+        }
         Ok(ready)
     }
 
     fn pop_cancellations(&mut self, _now_ms: f64) -> anyhow::Result<Vec<Uuid>> {
         Ok(std::mem::take(&mut self.due))
+    }
+
+    fn pop_cache_flush(&mut self, _now_ms: f64) -> anyhow::Result<bool> {
+        Ok(std::mem::take(&mut self.flush_due))
+    }
+
+    fn on_cache_flush(&mut self, now_ms: f64, ranks: &[ReplayCacheFlush]) -> anyhow::Result<()> {
+        self.flush_refused = self.retry_flush && ranks.iter().any(|rank| !rank.flushed);
+        self.log.borrow_mut().flushes.push((
+            now_ms,
+            ranks
+                .iter()
+                .map(|rank| (rank.stage, rank.flushed))
+                .collect(),
+        ));
+        Ok(())
     }
 
     fn on_output_token(&mut self, request: Uuid, _token: u32, now_ms: f64) -> anyhow::Result<()> {
@@ -2179,13 +2221,16 @@ impl ReplayWorkloadSource for Canceller {
         );
         log.quiescent.push((request, now_ms));
         self.live -= 1;
+        self.flush_due |= std::mem::take(&mut self.flush_refused);
         Ok(())
     }
 
     fn is_drained(&self) -> bool {
         self.submissions.is_empty()
             && self.cancellations.is_empty()
+            && self.flushes.is_empty()
             && self.due.is_empty()
+            && !self.flush_due
             && self.live == 0
     }
 }
@@ -2356,9 +2401,39 @@ fn a_cancellation_reaches_a_request_queued_behind_another() {
     }
 }
 
+/// The KV events of one observation, each with the stage of its rank.
+#[derive(Default)]
+struct KvBatch(Vec<(WorkerStage, KvEvent)>);
+
+impl EngineEventBatch for KvBatch {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn append(&mut self, mut other: Self) {
+        self.0.append(&mut other.0);
+    }
+}
+
+struct KvObservation;
+
+impl ReplayEngineObservation for KvObservation {
+    type Batch = KvBatch;
+    const CAPTURE_ENGINE_KV_EVENTS: bool = true;
+
+    fn observe_engine_events(
+        stage: WorkerStage,
+        _worker_id: usize,
+        _dp_rank: u32,
+        events: Vec<KvEvent>,
+    ) -> KvBatch {
+        KvBatch(events.into_iter().map(|event| (stage, event)).collect())
+    }
+}
+
 /// Round-robin placement that lists the requests it has placed and not yet
-/// been told to release. With `holds` it queues the first request it is asked
-/// to place and never releases it.
+/// been told to release, and the KV events it has observed. With `holds` it
+/// queues the first request it is asked to place and never releases it.
 struct Watched<P> {
     inner: P,
     placed: usize,
@@ -2366,6 +2441,7 @@ struct Watched<P> {
     routed: Rc<RefCell<Vec<Uuid>>>,
     /// The instants at which the runtime advanced this router's clock.
     advanced: Rc<RefCell<Vec<f64>>>,
+    observed: Rc<RefCell<Vec<(WorkerStage, KvEvent)>>>,
 }
 
 impl<P> Watched<P> {
@@ -2374,6 +2450,7 @@ impl<P> Watched<P> {
         holds: bool,
         routed: Rc<RefCell<Vec<Uuid>>>,
         advanced: Rc<RefCell<Vec<f64>>>,
+        observed: Rc<RefCell<Vec<(WorkerStage, KvEvent)>>>,
     ) -> Self {
         Self {
             inner,
@@ -2381,6 +2458,7 @@ impl<P> Watched<P> {
             held: None,
             routed,
             advanced,
+            observed,
         }
     }
 
@@ -2393,10 +2471,10 @@ impl<P> Watched<P> {
 
 impl<P> PlacementPolicy<ReplayRequestPayload> for Watched<P>
 where
-    P: PlacementPolicy<ReplayRequestPayload, Metadata = (), Observation = ()>,
+    P: PlacementPolicy<ReplayRequestPayload, Metadata = (), Observation = KvBatch>,
 {
     type Metadata = ();
-    type Observation = ();
+    type Observation = KvBatch;
 
     fn place(
         &mut self,
@@ -2421,7 +2499,10 @@ where
         })
     }
 
-    fn observe(&mut self, observation: (), now_ms: f64) -> anyhow::Result<Vec<Placement>> {
+    fn observe(&mut self, observation: KvBatch, now_ms: f64) -> anyhow::Result<Vec<Placement>> {
+        self.observed
+            .borrow_mut()
+            .extend(observation.0.iter().cloned());
         self.inner.observe(observation, now_ms)
     }
 
@@ -2488,20 +2569,22 @@ where
     }
 }
 
-/// Watches the router of the aggregated or the decode pool. With `holds` the
-/// aggregated or the prefill pool's router holds the first request.
+/// Watches the router of the aggregated or the decode pool, and the KV events
+/// every router observes. With `holds` the aggregated or the prefill pool's
+/// router holds the first request.
 #[derive(Default)]
 struct WatchedComposition {
     holds: bool,
     routed: Rc<RefCell<Vec<Uuid>>>,
     advanced: Rc<RefCell<Vec<f64>>>,
+    observed: Rc<RefCell<Vec<(WorkerStage, KvEvent)>>>,
 }
 
 impl ReplayComposition for WatchedComposition {
     type Metadata = NoReplayMetadata;
-    type Observation = NoEngineEvents;
-    type AggregatedPlacement = Watched<AggregatedRoundRobinPlacement<()>>;
-    type DisaggregatedPlacement = Watched<PoolRoundRobinPlacement<()>>;
+    type Observation = KvObservation;
+    type AggregatedPlacement = Watched<AggregatedRoundRobinPlacement<KvBatch>>;
+    type DisaggregatedPlacement = Watched<PoolRoundRobinPlacement<KvBatch>>;
 
     fn create_aggregated_placement(
         &mut self,
@@ -2513,6 +2596,7 @@ impl ReplayComposition for WatchedComposition {
             self.holds,
             self.routed.clone(),
             self.advanced.clone(),
+            self.observed.clone(),
         ))
     }
 
@@ -2529,12 +2613,14 @@ impl ReplayComposition for WatchedComposition {
                 self.holds,
                 Rc::default(),
                 Rc::default(),
+                self.observed.clone(),
             ),
             Watched::new(
                 PoolRoundRobinPlacement::new(decode_topology),
                 false,
                 self.routed.clone(),
                 self.advanced.clone(),
+                self.observed.clone(),
             ),
         ))
     }
@@ -3552,4 +3638,574 @@ fn a_host_loop_disagg_prefill_cancellation_waits_for_observation_before_quiescen
         *quiescent_ms, 40.0,
         "disagg prefill host-loop cancellation must wait until observation at 40 ms, got {quiescent_ms}"
     );
+}
+
+/// SGLang ranks that cache prefixes and publish their KV events.
+fn caching_spec(disaggregated: bool, workers: usize) -> ReplaySpec {
+    spec_with(Backend::Sglang, disaggregated, workers, 2.0, |rank| {
+        rank.enable_prefix_caching = true;
+        rank.emit_kv_events = true;
+    })
+}
+
+/// A request for the eight-token prompt `prompt`.
+fn prompted(ordinal: u128, prompt: u32, outputs: usize) -> DirectRequest {
+    DirectRequest {
+        tokens: vec![prompt; 8],
+        ..direct_request(ordinal, outputs, None)
+    }
+}
+
+fn stored_or_cleared(data: &KvEventData) -> &'static str {
+    match data {
+        KvEventData::Stored(_) => "stored",
+        KvEventData::Removed { .. } => "removed",
+        KvEventData::Cleared => "cleared",
+    }
+}
+
+/// A flush on idle engines drops their caches. Without it the second request
+/// for the same eight-token prompt reuses the prompt's first four-token page;
+/// with it, nothing. Every rank answers that it flushed, and the router
+/// observes one `Cleared` between the two requests' stored blocks. The decode
+/// rank of a disaggregated SGLang worker keeps no radix cache and publishes
+/// nothing.
+#[test]
+fn a_flush_on_idle_engines_makes_the_same_prompt_miss_the_cache() {
+    for disaggregated in [false, true] {
+        let pair = || {
+            Canceller::default()
+                .submit(0.0, prompted(1, 7, 2))
+                .submit(10.0, prompted(2, 7, 2))
+        };
+        let unflushed = run_external(caching_spec(disaggregated, 1), pair()).unwrap();
+        assert_eq!(record(&unflushed, 2).reused_input_tokens, 4);
+
+        let composition = WatchedComposition::default();
+        let observed = composition.observed.clone();
+        let source = pair().flush(6.0);
+        let log = source.log();
+        let report = Replayer::with_composition(
+            caching_spec(disaggregated, 1),
+            ReplayEngineFactory::new(),
+            composition,
+        )
+        .unwrap()
+        .run_with_source(Box::new(source))
+        .unwrap();
+        assert_eq!(record(&report, 2).reused_input_tokens, 0);
+        let (caching, ranks): (_, &[_]) = if disaggregated {
+            (
+                WorkerStage::Prefill,
+                &[(WorkerStage::Prefill, true), (WorkerStage::Decode, true)],
+            )
+        } else {
+            (WorkerStage::Aggregated, &[(WorkerStage::Aggregated, true)])
+        };
+        let log = log.borrow();
+        assert_eq!(log.flushes, [(6.0, ranks.to_vec())]);
+        // The answer is feedback: the source is stepped again at that instant.
+        assert_eq!(
+            log.steps.iter().filter(|(at_ms, _)| *at_ms == 6.0).count(),
+            2
+        );
+        let observed: Vec<_> = observed
+            .borrow()
+            .iter()
+            .map(|(stage, event)| (*stage, event.event_id, stored_or_cleared(&event.data)))
+            .collect();
+        assert_eq!(
+            observed,
+            [
+                (caching, 0, "stored"),
+                (caching, 1, "cleared"),
+                (caching, 2, "stored")
+            ]
+        );
+    }
+}
+
+/// A disaggregated SGLang decode rank that keeps a radix cache publishes its
+/// blocks, and its flush reaches the decode router like the prefill rank's
+/// reaches the prefill router.
+#[test]
+fn a_flush_reaches_a_decode_rank_that_keeps_a_radix_cache() {
+    let mut spec = caching_spec(true, 1);
+    spec.engine["rank"]["sglang"]["disaggregation_decode_enable_radix_cache"] = true.into();
+    let composition = WatchedComposition::default();
+    let observed = composition.observed.clone();
+    let source = Canceller::default()
+        .submit(0.0, prompted(1, 7, 2))
+        .flush(6.0);
+    Replayer::with_composition(spec, ReplayEngineFactory::new(), composition)
+        .unwrap()
+        .run_with_source(Box::new(source))
+        .unwrap();
+    let observed = observed.borrow();
+    for stage in [WorkerStage::Prefill, WorkerStage::Decode] {
+        let of_stage: Vec<_> = observed
+            .iter()
+            .filter(|(of, _)| *of == stage)
+            .map(|(_, event)| stored_or_cleared(&event.data))
+            .collect();
+        assert_eq!(of_stage.last(), Some(&"cleared"), "{stage:?}: {of_stage:?}");
+        assert!(of_stage.contains(&"stored"), "{stage:?}: {of_stage:?}");
+        assert_eq!(
+            of_stage.iter().filter(|kind| **kind == "cleared").count(),
+            1,
+            "{stage:?}: {of_stage:?}"
+        );
+    }
+}
+
+/// SGLang refuses a flush while it holds a request. Request 2 arrives at 10
+/// and is inside its prefill pass at 10.5, with its destination reserved on a
+/// disaggregated topology: no rank flushes, request 2 runs as without the
+/// flush, and at 30 request 3 still finds the first page of request 1's
+/// prompt.
+#[test]
+fn a_flush_is_refused_while_a_request_runs_and_leaves_the_cache() {
+    for disaggregated in [false, true] {
+        let three = || {
+            Canceller::default()
+                .submit(0.0, prompted(1, 7, 2))
+                .submit(10.0, prompted(2, 9, 6))
+                .submit(30.0, prompted(3, 7, 2))
+        };
+        let unflushed = run_external(caching_spec(disaggregated, 1), three()).unwrap();
+        let source = three().flush(10.5);
+        let log = source.log();
+        let report = run_external(caching_spec(disaggregated, 1), source).unwrap();
+        let log = log.borrow();
+        let [(at_ms, ranks)] = log.flushes.as_slice() else {
+            panic!("one flush: {:?}", log.flushes);
+        };
+        assert_eq!(*at_ms, 10.5);
+        assert_eq!(ranks.len(), if disaggregated { 2 } else { 1 });
+        assert!(ranks.iter().all(|(_, flushed)| !flushed), "{ranks:?}");
+        assert_eq!(record(&report, 3).reused_input_tokens, 4);
+        assert_eq!(
+            serde_json::to_value(record(&report, 2)).unwrap(),
+            serde_json::to_value(record(&unflushed, 2)).unwrap()
+        );
+    }
+}
+
+/// A weight update in an RL rollout, with its cache flush. Six requests arrive
+/// at 10 on two workers, whose prefill passes are under way at 10.5, when the
+/// source cancels them all and asks for a flush. The two ranks running those
+/// passes refuse. The passes end at 12, the last requests become quiescent,
+/// the source asks again and every rank flushes. At 30 request 3 finds
+/// nothing of request 1's prompt.
+#[test]
+fn a_flush_after_cancelling_everything_waits_for_the_pass_under_way() {
+    for disaggregated in [false, true] {
+        let wave = (11..=16).fold(
+            Canceller::default().submit(0.0, prompted(1, 7, 2)),
+            |source, ordinal| source.submit(10.0, prompted(ordinal, ordinal as u32, 6)),
+        );
+        let source = wave
+            .cancel(10.5, 11..=16)
+            .flush(10.5)
+            .retry_flush()
+            .submit(30.0, prompted(3, 7, 2));
+        let log = source.log();
+        let report = run_external(caching_spec(disaggregated, 2), source).unwrap();
+        let log = log.borrow();
+        // A request not yet in a pass is quiescent at once; the others when
+        // their prefill pass ends.
+        let mut settled = Vec::new();
+        for ordinal in 11..=16 {
+            assert_eq!(ended_ms(&log, ordinal), 10.5, "{ordinal}");
+            let (_, at_ms) = log.quiescent.iter().find(|(id, _)| *id == ordinal).unwrap();
+            settled.push(*at_ms);
+        }
+        assert!(
+            settled.iter().all(|at_ms| [10.5, 12.0].contains(at_ms)),
+            "{settled:?}"
+        );
+        assert!(settled.contains(&12.0), "{settled:?}");
+        let [(10.5, refused), (12.0, flushed)] = log.flushes.as_slice() else {
+            panic!("a refused flush and its retry: {:?}", log.flushes);
+        };
+        let running = if disaggregated {
+            WorkerStage::Prefill
+        } else {
+            WorkerStage::Aggregated
+        };
+        assert_eq!(
+            refused
+                .iter()
+                .filter(|rank| **rank == (running, false))
+                .count(),
+            2,
+            "{refused:?}"
+        );
+        assert_eq!(flushed.len(), if disaggregated { 4 } else { 2 });
+        assert!(flushed.iter().all(|(_, flushed)| *flushed), "{flushed:?}");
+        assert_eq!(record(&report, 3).reused_input_tokens, 0);
+    }
+}
+
+/// Only SGLang models a cache flush. On another backend the flush fails the
+/// run, whether its rank is inside a pass, at 0.5, or idle, at 20.
+#[rstest::rstest]
+fn a_flush_fails_the_run_on_another_backend(
+    #[values(Backend::Vllm, Backend::Trtllm)] backend: Backend,
+    #[values(false, true)] disaggregated: bool,
+    #[values(0.5, 20.0)] at_ms: f64,
+) {
+    let source = Canceller::default()
+        .submit(0.0, direct_request(1, 6, None))
+        .flush(at_ms);
+    let error = run_external(spec(backend, disaggregated), source).unwrap_err();
+    assert!(
+        matches!(&error, ReplayError::Engine(message) if message.contains("backend=sglang")),
+        "{error:?}"
+    );
+}
+
+/// Under SGLang `host_loop: true`, cancelling a running request while a forward
+/// is in flight keeps the rank non-drained until the next iteration observes
+/// that forward. Because `on_quiescent` waits for observation (t = 80) instead
+/// of firing when the earlier pass finishes (t = 70), retrying a refused flush
+/// on quiescence succeeds on the first retry and clears the radix cache.
+#[test]
+fn a_host_loop_flush_after_cancelling_waits_for_observation() {
+    let spec = spec_with(Backend::Sglang, false, 1, 20.0, |rank| {
+        rank.enable_prefix_caching = true;
+        rank.emit_kv_events = true;
+        rank.timing_model = TimingModelConfig::Fixed {
+            prefill_ms: 20.0,
+            decode_ms: 10.0,
+        };
+        rank.sglang.host_loop = true;
+    });
+
+    // Without a flush, request 3 reuses the first four-token page of request 1.
+    let baseline = Canceller::default()
+        .submit(0.0, prompted(1, 7, 2))
+        .submit(50.0, prompted(2, 9, 6))
+        .cancel(60.0, [2])
+        .submit(100.0, prompted(3, 7, 2));
+    let unflushed = run_external(spec.clone(), baseline).unwrap();
+    assert_eq!(record(&unflushed, 3).reused_input_tokens, 4);
+
+    let source = Canceller::default()
+        .submit(0.0, prompted(1, 7, 2))
+        .submit(50.0, prompted(2, 9, 6))
+        .cancel(60.0, [2])
+        .flush(60.0)
+        .retry_flush()
+        .submit(100.0, prompted(3, 7, 2));
+    let log = source.log();
+    let report = run_external(spec, source).unwrap();
+    let log = log.borrow();
+
+    assert_eq!(ended_ms(&log, 2), 60.0);
+    let (_, quiescent_ms) = log
+        .quiescent
+        .iter()
+        .find(|(id, _)| *id == 2)
+        .expect("request 2 became quiescent");
+    assert_eq!(*quiescent_ms, 80.0);
+    assert_eq!(
+        log.flushes,
+        [
+            (60.0, vec![(WorkerStage::Aggregated, false)]),
+            (80.0, vec![(WorkerStage::Aggregated, true)]),
+        ]
+    );
+    assert_eq!(record(&report, 3).reused_input_tokens, 0);
+}
+
+/// Under SGLang's `host_loop`, a flush retried at a cancelled request's
+/// quiescence succeeds whichever forward the cancellation interrupted. The
+/// four cases are those of
+/// `a_host_loop_cancellation_is_quiescent_once_its_last_forward_is_observed`:
+/// an intermediate prefill chunk in flight (cancelled at 10 and 25 ms), the
+/// final chunk in flight (45 ms), and a pass that only observes the last
+/// decode (unchunked, 45 ms). The flush asked with the cancellation is
+/// refused, because a pass is in flight; the retry at quiescence finds the
+/// rank drained, and a second request with the same prompt reuses nothing.
+#[test]
+fn a_host_loop_flush_retried_at_quiescence_finds_the_rank_drained() {
+    for (chunked, cancel_ms, quiescent_ms) in [
+        (true, 10.0, 40.0),
+        (true, 25.0, 60.0),
+        (true, 45.0, 80.0),
+        (false, 45.0, 50.0),
+    ] {
+        let case = format!("chunked={chunked} cancel_ms={cancel_ms}");
+        let spec = spec_with(Backend::Sglang, false, 1, 20.0, |rank| {
+            rank.enable_prefix_caching = true;
+            rank.emit_kv_events = true;
+            rank.timing_model = TimingModelConfig::Fixed {
+                prefill_ms: 20.0,
+                decode_ms: 10.0,
+            };
+            rank.sglang.host_loop = true;
+            if chunked {
+                rank.sglang.max_prefill_tokens = 8;
+                rank.sglang.chunked_prefill_size = 8;
+            }
+        });
+        let long = |ordinal: u128| DirectRequest {
+            tokens: (0..32).collect(),
+            ..direct_request(ordinal, 4, None)
+        };
+
+        // Without a flush, request 2 reuses pages that request 1 left cached.
+        let baseline = Canceller::default()
+            .submit(0.0, long(1))
+            .cancel(cancel_ms, [1])
+            .submit(200.0, long(2));
+        let unflushed = run_external(spec.clone(), baseline).unwrap();
+        assert!(record(&unflushed, 2).reused_input_tokens > 0, "{case}");
+
+        let source = Canceller::default()
+            .submit(0.0, long(1))
+            .cancel(cancel_ms, [1])
+            .flush(cancel_ms)
+            .retry_flush()
+            .submit(200.0, long(2));
+        let log = source.log();
+        let report = run_external(spec, source).unwrap();
+        let log = log.borrow();
+
+        assert_eq!(
+            log.flushes,
+            [
+                (cancel_ms, vec![(WorkerStage::Aggregated, false)]),
+                (quiescent_ms, vec![(WorkerStage::Aggregated, true)]),
+            ],
+            "{case}"
+        );
+        assert_eq!(record(&report, 2).reused_input_tokens, 0, "{case}");
+    }
+}
+
+/// SGLang's `is_fully_idle` does not look at an armed prefill/decode
+/// interval, so a flush succeeds while that countdown still runs. With
+/// `prefill_decode_interval = 2`, request 1's prefill arms two rounds without
+/// prefill and its one decode pass uses the first; the second is still owed
+/// when the request completes at 30 ms. The flush asked at that instant
+/// drops the cache, and request 2, with the same prompt, reuses nothing.
+#[test]
+fn a_flush_ignores_an_armed_prefill_decode_interval() {
+    for host_loop in [false, true] {
+        let spec = spec_with(Backend::Sglang, false, 1, 20.0, |rank| {
+            rank.enable_prefix_caching = true;
+            rank.emit_kv_events = true;
+            rank.timing_model = TimingModelConfig::Fixed {
+                prefill_ms: 20.0,
+                decode_ms: 10.0,
+            };
+            rank.sglang.host_loop = host_loop;
+            rank.prefill_decode_interval = 2;
+        });
+
+        let baseline = Canceller::default()
+            .submit(0.0, prompted(1, 7, 2))
+            .submit(200.0, prompted(2, 7, 2));
+        let unflushed = run_external(spec.clone(), baseline).unwrap();
+        assert_eq!(
+            record(&unflushed, 2).reused_input_tokens,
+            4,
+            "host_loop={host_loop}"
+        );
+
+        let source = Canceller::default()
+            .submit(0.0, prompted(1, 7, 2))
+            .flush(30.0)
+            .submit(200.0, prompted(2, 7, 2));
+        let log = source.log();
+        let report = run_external(spec, source).unwrap();
+        let log = log.borrow();
+
+        assert_eq!(ended_ms(&log, 1), 30.0, "host_loop={host_loop}");
+        assert_eq!(
+            log.flushes,
+            [(30.0, vec![(WorkerStage::Aggregated, true)])],
+            "host_loop={host_loop}"
+        );
+        assert_eq!(
+            record(&report, 2).reused_input_tokens,
+            0,
+            "host_loop={host_loop}"
+        );
+    }
+}
+
+/// An armed prefill/decode interval does not refuse a flush after a
+/// cancellation either. With `prefill_decode_interval = 2` under the host
+/// loop, chunk 0 of a 32-token prompt arms two rounds without prefill; the
+/// first of them observes the chunk at 20 ms. Cancelled at 10 ms, the request
+/// is quiescent at 20 ms with one round still owed, and the flush retried
+/// then drops the cache.
+#[test]
+fn a_host_loop_flush_at_quiescence_ignores_an_armed_prefill_decode_interval() {
+    let spec = spec_with(Backend::Sglang, false, 1, 20.0, |rank| {
+        rank.enable_prefix_caching = true;
+        rank.emit_kv_events = true;
+        rank.timing_model = TimingModelConfig::Fixed {
+            prefill_ms: 20.0,
+            decode_ms: 10.0,
+        };
+        rank.sglang.host_loop = true;
+        rank.sglang.max_prefill_tokens = 8;
+        rank.sglang.chunked_prefill_size = 8;
+        rank.prefill_decode_interval = 2;
+    });
+    let long = |ordinal: u128| DirectRequest {
+        tokens: (0..32).collect(),
+        ..direct_request(ordinal, 4, None)
+    };
+
+    let baseline = Canceller::default()
+        .submit(0.0, long(1))
+        .cancel(10.0, [1])
+        .submit(200.0, long(2));
+    let unflushed = run_external(spec.clone(), baseline).unwrap();
+    assert!(record(&unflushed, 2).reused_input_tokens > 0);
+
+    let source = Canceller::default()
+        .submit(0.0, long(1))
+        .cancel(10.0, [1])
+        .flush(10.0)
+        .retry_flush()
+        .submit(200.0, long(2));
+    let log = source.log();
+    let report = run_external(spec, source).unwrap();
+    let log = log.borrow();
+
+    assert_eq!(
+        log.quiescent.iter().find(|(id, _)| *id == 1),
+        Some(&(1, 20.0))
+    );
+    assert_eq!(
+        log.flushes,
+        [
+            (10.0, vec![(WorkerStage::Aggregated, false)]),
+            (20.0, vec![(WorkerStage::Aggregated, true)]),
+        ]
+    );
+    assert_eq!(record(&report, 2).reused_input_tokens, 0);
+}
+
+/// On a disaggregated topology with `prefill.host_loop = true`, a flush
+/// retried at quiescence succeeds after a request is cancelled between its
+/// prefill chunks. The 32-token prompt runs in 8-token chunks; cancelled at
+/// 25 ms, the request is quiescent at 60 ms, when the chunk in flight has
+/// been observed (see
+/// `a_host_loop_disagg_mid_chunk_cancellation_waits_for_observation_before_quiescence`).
+/// The flush asked with the cancellation is refused by the prefill rank,
+/// which has a pass in flight; the retry at 60 ms flushes both ranks, and a
+/// second request with the same prompt reuses nothing.
+#[test]
+fn a_host_loop_disagg_flush_after_a_mid_chunk_cancellation_finds_the_ranks_drained() {
+    let spec = disagg_prefill_host_loop_spec(|rank| {
+        rank.enable_prefix_caching = true;
+        rank.emit_kv_events = true;
+    });
+    let long = |ordinal: u128| DirectRequest {
+        tokens: (0..32).collect(),
+        ..direct_request(ordinal, 2, None)
+    };
+
+    let baseline = Canceller::default()
+        .submit(0.0, long(1))
+        .cancel(25.0, [1])
+        .submit(200.0, long(2));
+    let unflushed = run_external(spec.clone(), baseline).unwrap();
+    assert!(record(&unflushed, 2).reused_input_tokens > 0);
+
+    let source = Canceller::default()
+        .submit(0.0, long(1))
+        .cancel(25.0, [1])
+        .flush(25.0)
+        .retry_flush()
+        .submit(200.0, long(2));
+    let log = source.log();
+    let report = run_external(spec, source).unwrap();
+    let log = log.borrow();
+
+    assert_eq!(
+        log.quiescent.iter().find(|(id, _)| *id == 1),
+        Some(&(1, 60.0))
+    );
+    let [(25.0, at_cancel), (60.0, at_quiescence)] = log.flushes.as_slice() else {
+        panic!("expected flushes at 25 and 60: {:?}", log.flushes);
+    };
+    assert!(
+        at_cancel.contains(&(WorkerStage::Prefill, false)),
+        "{at_cancel:?}"
+    );
+    assert_eq!(
+        at_quiescence.as_slice(),
+        [(WorkerStage::Prefill, true), (WorkerStage::Decode, true)]
+    );
+    assert_eq!(record(&report, 2).reused_input_tokens, 0);
+}
+
+/// On disaggregated SGLang with `prefill.host_loop = true`, cancelling two
+/// back-to-back prefills leaves the second request's KV deferred in
+/// `host.in_flight` until observation at t = 140. A flush requested at cancel
+/// (t = 110) and retried when request 2 settles (t = 120) is refused on
+/// prefill; retrying again when request 3 becomes quiescent (t = 140) flushes
+/// every rank and clears the prefill radix cache.
+#[test]
+fn a_host_loop_disagg_flush_after_cancelling_prefill_waits_for_observation() {
+    let spec = disagg_prefill_host_loop_spec(|rank| {
+        rank.enable_prefix_caching = true;
+        rank.emit_kv_events = true;
+    });
+
+    let baseline = Canceller::default()
+        .submit(0.0, prompted(1, 7, 2))
+        .submit(100.0, prompted(2, 8, 2))
+        .submit(100.0, prompted(3, 9, 2))
+        .cancel(110.0, [2, 3])
+        .submit(160.0, prompted(4, 7, 2));
+    let unflushed = run_external(spec.clone(), baseline).unwrap();
+    assert_eq!(record(&unflushed, 4).reused_input_tokens, 4);
+
+    let source = Canceller::default()
+        .submit(0.0, prompted(1, 7, 2))
+        .submit(100.0, prompted(2, 8, 2))
+        .submit(100.0, prompted(3, 9, 2))
+        .cancel(110.0, [2, 3])
+        .flush(110.0)
+        .retry_flush()
+        .submit(160.0, prompted(4, 7, 2));
+    let log = source.log();
+    let report = run_external(spec, source).unwrap();
+    let log = log.borrow();
+
+    let (_, q2_ms) = log
+        .quiescent
+        .iter()
+        .find(|(id, _)| *id == 2)
+        .expect("request 2 became quiescent");
+    let (_, q3_ms) = log
+        .quiescent
+        .iter()
+        .find(|(id, _)| *id == 3)
+        .expect("request 3 became quiescent");
+    assert_eq!(*q2_ms, 120.0);
+    assert_eq!(*q3_ms, 140.0);
+
+    let [(110.0, at_cancel), (120.0, at_q2), (140.0, at_q3)] = log.flushes.as_slice() else {
+        panic!("expected flushes at 110, 120, and 140: {:?}", log.flushes);
+    };
+    assert!(
+        at_cancel.contains(&(WorkerStage::Prefill, false)),
+        "{at_cancel:?}"
+    );
+    assert!(at_q2.contains(&(WorkerStage::Prefill, false)), "{at_q2:?}");
+    assert_eq!(
+        at_q3.as_slice(),
+        [(WorkerStage::Prefill, true), (WorkerStage::Decode, true)]
+    );
+    assert_eq!(record(&report, 4).reused_input_tokens, 0);
 }
