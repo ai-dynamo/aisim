@@ -7,6 +7,7 @@ import json
 import math
 import pickle
 import socket
+import sys
 from dataclasses import fields, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -4103,6 +4104,7 @@ class _ConnectingRunner:
         self.sockets = [endpoint.replace("{worker}", str(worker)).replace("{dp_rank}", "0") for worker in range(2)]
         self.workers = [child for child in psutil.Process().children() if "aisim.kv_connector" in child.cmdline()]
         self.commands = [worker.cmdline() for worker in self.workers]
+        self.hash_seeds = [worker.environ()["PYTHONHASHSEED"] for worker in self.workers]
         for path in self.sockets:
             with socket.socket(socket.AF_UNIX) as client:
                 client.connect(path)
@@ -4112,9 +4114,15 @@ class _ConnectingRunner:
         pass
 
 
-def _launched_prediction(runner, out_dir, *args: str) -> None:
+def _script(path: Path, body: str) -> str:
+    path.write_text(f"#!/bin/sh\n{body}\n")
+    path.chmod(0o755)
+    return str(path)
+
+
+def _launched_prediction(runner, out_dir, **launch) -> None:
     config = _kv_connector_prediction(
-        {"endpoint": None, "launch": {"out_dir": str(out_dir), "engine": "fake", "args": list(args)}},
+        {"endpoint": None, "launch": {"out_dir": str(out_dir), "engine": "fake", **launch}},
         **_aggregated(parallelism={"replicas": 2}),
         kvcache_quant_mode="fp8",
     )
@@ -4131,8 +4139,12 @@ def _launched_prediction(runner, out_dir, *args: str) -> None:
 
 def test_launched_kv_connector_workers_serve_the_run_and_leave_with_it(tmp_path) -> None:
     runner = _ConnectingRunner()
+    python = _script(tmp_path / "python", f'touch "{tmp_path}/used"; exec "{sys.executable}" "$@"')
     with pytest.raises(PredictionExecutionError, match="the run stops here"):
-        _launched_prediction(runner, tmp_path)
+        _launched_prediction(runner, tmp_path, python=python, hash_seed=7)
+
+    assert (tmp_path / "used").exists()
+    assert runner.hash_seeds == ["7", "7"]
 
     assert len(runner.workers) == 2
     # The worker sizes KV objects with the engine's KV quantization.
@@ -4146,8 +4158,13 @@ def test_launched_kv_connector_workers_serve_the_run_and_leave_with_it(tmp_path)
 def test_a_launched_kv_connector_worker_that_fails_to_start_stops_the_run(tmp_path) -> None:
     runner = _ConnectingRunner()
     with pytest.raises(PredictionExecutionError, match="(?s)worker 0-0 exited with status 2; see .*must be positive"):
-        _launched_prediction(runner, tmp_path, "--chunk-size", "0")
+        _launched_prediction(runner, tmp_path, args=["--chunk-size", "0"])
     assert not hasattr(runner, "sockets")
+
+    python = _script(tmp_path / "python", 'echo "$$" >> "$0.pids"; exec sleep 60')
+    with pytest.raises(PredictionExecutionError, match="worker 0-0 was not ready after 0.2 s; see"):
+        _launched_prediction(runner, tmp_path, python=python, startup_timeout_s=0.2)
+    assert not any(psutil.pid_exists(int(pid)) for pid in Path(python + ".pids").read_text().split())
 
 
 def test_native_replay_tokenizes_on_the_placed_worker() -> None:
