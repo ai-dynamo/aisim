@@ -52,6 +52,11 @@ pub fn engine_seed_offset(identity: RankIdentity) -> Result<u64> {
 pub struct SchedulerRank {
     core: EngineCore,
     handoff_requests: HashMap<HandoffId, Uuid>,
+    /// `handoff_requests` by request: a finished or cancelled request drops
+    /// its handoffs by key, without a scan of every tracked handoff. Boxed
+    /// so that `SchedulerRank` keeps its size.
+    #[allow(clippy::box_collection)]
+    request_handoffs: Box<HashMap<Uuid, Vec<HandoffId>>>,
     /// The timing provider every rank of the logical engine shares.
     timing: Arc<dyn TimingModel>,
     dp_rank: u32,
@@ -241,6 +246,7 @@ impl SchedulerRank {
         Ok(Self {
             core,
             handoff_requests: HashMap::new(),
+            request_handoffs: Box::default(),
             timing,
             dp_rank: identity.dp_rank,
             group_pricing: config.decode_speedup_ratio == 1.0,
@@ -394,8 +400,7 @@ impl RankEngine for SchedulerRank {
             self.apply_handoff_tracking_update(handoff_update);
         }
         for request_id in &effects.retired_requests {
-            self.handoff_requests
-                .retain(|_, tracked_request| tracked_request != request_id);
+            self.forget_request_handoffs(*request_id);
         }
         map_command_effects(
             effects,
@@ -548,8 +553,7 @@ impl RankEngine for SchedulerRank {
             .unwrap_or((end_ms - pending.started_at_ms).max(0.0));
         for output in &pending.effects.outputs {
             if output.completed {
-                self.handoff_requests
-                    .retain(|_, request_id| *request_id != output.request_id);
+                self.forget_request_handoffs(output.request_id);
             }
         }
         // vLLM `launch`: the engine loop returns this pass's outputs once it
@@ -675,14 +679,58 @@ impl SchedulerRank {
         match update {
             HandoffTrackingUpdate::None => {}
             HandoffTrackingUpdate::Insert(handoff_id, request_id) => {
-                self.handoff_requests.insert(handoff_id, request_id);
+                // A handoff id that is tracked again first leaves the list of
+                // the request it was tracked for.
+                if let Some(previous) = self.handoff_requests.insert(handoff_id, request_id) {
+                    self.unlink_request_handoff(previous, handoff_id);
+                }
+                self.request_handoffs
+                    .entry(request_id)
+                    .or_default()
+                    .push(handoff_id);
             }
             HandoffTrackingUpdate::RemoveHandoff(handoff_id) => {
-                self.handoff_requests.remove(&handoff_id);
+                if let Some(request_id) = self.handoff_requests.remove(&handoff_id) {
+                    self.unlink_request_handoff(request_id, handoff_id);
+                }
             }
-            HandoffTrackingUpdate::RemoveRequest(request_id) => self
+            HandoffTrackingUpdate::RemoveRequest(request_id) => {
+                self.forget_request_handoffs(request_id);
+            }
+        }
+    }
+
+    /// Stop tracking every handoff of a finished or cancelled request.
+    fn forget_request_handoffs(&mut self, request_id: Uuid) {
+        for handoff_id in self
+            .request_handoffs
+            .remove(&request_id)
+            .unwrap_or_default()
+        {
+            let tracked = self.handoff_requests.remove(&handoff_id);
+            debug_assert_eq!(
+                tracked,
+                Some(request_id),
+                "request index lists a handoff that is not tracked for its request"
+            );
+        }
+        // Debug builds still run the scan that the index replaces.
+        debug_assert!(
+            !self
                 .handoff_requests
-                .retain(|_, tracked_request| *tracked_request != request_id),
+                .values()
+                .any(|tracked| *tracked == request_id),
+            "request index missed a tracked handoff"
+        );
+    }
+
+    /// Drop one handoff from its request's entry in the request index.
+    fn unlink_request_handoff(&mut self, request_id: Uuid, handoff_id: HandoffId) {
+        if let Some(handoffs) = self.request_handoffs.get_mut(&request_id) {
+            handoffs.retain(|tracked| *tracked != handoff_id);
+            if handoffs.is_empty() {
+                self.request_handoffs.remove(&request_id);
+            }
         }
     }
 }
@@ -2374,6 +2422,158 @@ mod tests {
                 .any(|output| output.request_id == request_id && output.completed)
         );
         assert!(!rank.handoff_requests.contains_key(&handoff_id));
+    }
+
+    #[test]
+    fn cancel_that_retires_a_request_clears_its_other_handoff_tracking() {
+        let mut rank = rank_for_worker(WorkerType::Decode);
+        let first_handoff = HandoffId::from(Uuid::from_u128(95_001));
+        let second_handoff = HandoffId::from(Uuid::from_u128(95_002));
+        let request_id = Uuid::from_u128(95_003);
+        let reserve = |handoff_id| Command::ReserveDestination {
+            handoff_id,
+            request: Request {
+                cache_salt: None,
+                request_id,
+                tokens: vec![1, 2, 3, 4],
+                max_output_tokens: 1,
+                output_token_ids: Some(vec![5]),
+                session_id: None,
+                images: Vec::new(),
+                kv_hint: None,
+            },
+        };
+        let idle = CommandContext {
+            now_ms: 0.0,
+            pass_in_flight: false,
+        };
+        rank.apply_command_effects(reserve(first_handoff), idle, None)
+            .unwrap();
+        rank.apply_command_effects(
+            Command::ActivateDestination {
+                handoff_id: first_handoff,
+            },
+            idle,
+            None,
+        )
+        .unwrap();
+        // The pass in flight carries the request's final output, so the
+        // scheduler accepts a second reservation for the same request.
+        let pass = rank.execute_pass(0.0).unwrap();
+        let mut pending = pass.pending;
+        let mid_pass = CommandContext {
+            now_ms: 1.0,
+            pass_in_flight: true,
+        };
+        rank.apply_command_effects(reserve(second_handoff), mid_pass, Some(&mut pending))
+            .unwrap();
+        assert_eq!(rank.handoff_requests.get(&first_handoff), Some(&request_id));
+        assert_eq!(
+            rank.handoff_requests.get(&second_handoff),
+            Some(&request_id)
+        );
+
+        // Cancelling the second reservation drops that final output and
+        // retires the request, so no later completion clears the first one.
+        let cancellation = rank
+            .apply_command_effects(
+                Command::CancelDestination {
+                    handoff_id: second_handoff,
+                },
+                mid_pass,
+                Some(&mut pending),
+            )
+            .unwrap();
+        assert!(cancellation.suppressed_pending_output);
+        assert_eq!(cancellation.retired_requests, vec![request_id]);
+        assert!(rank.handoff_requests.is_empty());
+    }
+
+    #[test]
+    fn request_index_drops_the_same_handoffs_as_the_scan_it_replaces() {
+        let mut rank = rank_for_worker(WorkerType::Decode);
+        let mut reference: HashMap<HandoffId, Uuid> = HashMap::new();
+        let mut moved_between_requests = false;
+        let mut several_per_request = false;
+        let mut rng = 0x9e37_79b9_7f4a_7c15_u64;
+        for _ in 0..20_000 {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            // 64 handoffs over 16 requests: a request holds several handoffs,
+            // and a handoff is tracked again for another request.
+            let handoff_id = HandoffId::from(Uuid::from_u128(u128::from((rng >> 33) % 64)));
+            let request_id = Uuid::from_u128(1_000 + u128::from((rng >> 20) % 16));
+            let update = match (rng >> 60) % 5 {
+                0..=2 => {
+                    let previous = reference.insert(handoff_id, request_id);
+                    moved_between_requests |= previous.is_some_and(|tracked| tracked != request_id);
+                    HandoffTrackingUpdate::Insert(handoff_id, request_id)
+                }
+                3 => {
+                    reference.remove(&handoff_id);
+                    HandoffTrackingUpdate::RemoveHandoff(handoff_id)
+                }
+                _ => {
+                    reference.retain(|_, tracked| *tracked != request_id);
+                    HandoffTrackingUpdate::RemoveRequest(request_id)
+                }
+            };
+            rank.apply_handoff_tracking_update(update);
+            assert_eq!(rank.handoff_requests, reference);
+            // The index lists every tracked handoff once, under its request,
+            // and keeps no entry for a request without handoffs.
+            let indexed: HashMap<HandoffId, Uuid> = rank
+                .request_handoffs
+                .iter()
+                .flat_map(|(request_id, handoffs)| {
+                    handoffs.iter().map(|handoff_id| (*handoff_id, *request_id))
+                })
+                .collect();
+            assert_eq!(indexed, reference);
+            let listed: usize = rank.request_handoffs.values().map(Vec::len).sum();
+            assert_eq!(listed, reference.len());
+            assert!(rank.request_handoffs.values().all(|list| !list.is_empty()));
+            several_per_request |= rank.request_handoffs.values().any(|list| list.len() > 1);
+        }
+        assert!(moved_between_requests && several_per_request);
+    }
+
+    #[test]
+    #[ignore = "explicit release-mode handoff tracking timing"]
+    fn handoff_tracking_large_table_benchmark() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const N: u128 = 100_000;
+        const CALLS: u128 = 200;
+        let mut rank = rank_for_worker(WorkerType::Decode);
+        for i in 0..N {
+            rank.apply_handoff_tracking_update(HandoffTrackingUpdate::Insert(
+                HandoffId::from(Uuid::from_u128(i)),
+                Uuid::from_u128(N + i),
+            ));
+        }
+        // Finished requests spread over the table, one tracked handoff each.
+        let finished = |call: u128| Uuid::from_u128(N + call * (N / CALLS));
+        let mut scanned = rank.handoff_requests.clone();
+        let start = Instant::now();
+        for call in 0..CALLS {
+            let request_id = black_box(finished(call));
+            scanned.retain(|_, tracked| *tracked != request_id);
+        }
+        let reference = start.elapsed();
+        let start = Instant::now();
+        for call in 0..CALLS {
+            rank.forget_request_handoffs(black_box(finished(call)));
+        }
+        let optimized = start.elapsed();
+        assert_eq!(rank.handoff_requests, scanned);
+        assert_eq!(scanned.len(), (N - CALLS) as usize);
+        eprintln!(
+            "handoff_tracking_benchmark entries={N} calls={CALLS} reference_s={} optimized_s={}",
+            reference.as_secs_f64(),
+            optimized.as_secs_f64()
+        );
     }
 
     #[test]
