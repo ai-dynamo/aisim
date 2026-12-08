@@ -173,11 +173,12 @@ Synthetic traffic has no warmup field, and an AIPerf closed-loop run with
 `--warmup-request-count N` needs none. AIPerf runs its warmup requests as a
 separate phase and starts profiling only after every warmup request has
 returned (its warmup phase waits for in-flight requests without a time limit,
-and the profiling phase starts after it unless it is `seamless`). Profiling
-therefore starts from an engine with no running requests and sends its first
-`concurrency` requests at once, as replay does at time zero. Set
-`traffic.stop.requests` to the profiled request count, `--request-count`, and
-leave the warmup out. Its only lasting effect is on a prefix cache that
+and the profiling phase starts after it unless it is `seamless`). In this
+case, profiling starts with no running requests. Without a profiling
+concurrency ramp, AIPerf sends its first `concurrency` requests at once, as
+replay does at time zero. For `source.type: synthetic`, set
+`traffic.stop.requests` to AIPerf's profiled `--request-count` and leave the
+warmup out. Its only lasting effect is on a prefix cache that
 synthetic prompts could hit. Replay's throughput divides the profiled output
 tokens by the time from zero to the last response, which is AIPerf's
 profiling duration. A `seamless` profiling phase, which starts while warmup
