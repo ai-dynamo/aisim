@@ -258,6 +258,8 @@ def _state_capacity_resolver(
                 state_bytes = size["bytes_per_request"]
             else:
                 page_tokens, token_bytes = resolve_block_size(backend, block_size), worker.kv_cache.bytes_per_token
+                if page_tokens < 2:
+                    continue
                 state_bytes = state.bytes_per_request
             state_pages = StateCacheConfig(bytes_per_request=state_bytes).state_blocks(page_tokens, token_bytes)
             # Explicit recurrent geometry reserves the selected scratch copies,
@@ -269,7 +271,7 @@ def _state_capacity_resolver(
                 else 1
             )
             capacities.append(max(0, worker.kv_cache.capacity.blocks - state_pages * copies) * page_tokens)
-        return max(capacities)
+        return max(capacities, default=0)
 
     return lambda backend, role, shape: capacity(backend, role, shape.tp, shape.pp)
 

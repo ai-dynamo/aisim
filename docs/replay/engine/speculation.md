@@ -32,7 +32,7 @@ verification round, including draft operations for schemes that model them.
 | `engine.speculation.draft_config` | Unset | Rejected | Resolved draft geometry retained with the cost identity. See the [cost configuration](../../perf-model/configuration.md#speculative-decoding-configuration) for checkpoint requirements. |
 | `engine.speculation.expected_accepted_tokens` | Required for registered-scheme input | Rejected | Expected accepted draft tokens per round, excluding the base token, in `[0, resolved draft depth]`. |
 | `engine.speculation.num_speculative_tokens` | Required for flat ngram input | fixed | Integer from 1 to 5. |
-| `engine.speculation.acceptance_rates` | Required for ngram or an MTP depth search | fixed | Exactly one conditional acceptance probability per draft position up to the largest depth, each in `[0, 1]`. |
+| `engine.speculation.acceptance_rates` | Required for ngram and MTP depth search. Optional for MTP prediction. | fixed | One conditional acceptance probability per draft position, each in `[0, 1]`. A depth search supplies rates through its largest depth. |
 | `engine.speculation.seed` | `42` | fixed | Unsigned 64-bit sampling seed. |
 | `engine.speculation.disable_eagle_block_drop` | `false` | Fixed for MTP | Registered schemes only. Prefix-cache hits keep their last matched block; see [prefix caching](#prefix-caching). |
 | `engine.nextn` | `0` (off) | fixed | MTP/EAGLE draft tokens, 0 to 5. For a measured SD-round FPM profile, must equal its recorded draft depth. AFD decode communication also uses the model’s MTP work scale. |
@@ -70,6 +70,10 @@ capacity. Legacy `nextn` and flat ngram keep their existing capacity paths.
 For a full draft-ready round, `expected_accepted_tokens: 1.5` means one draft
 token is always accepted and a second is accepted with probability 0.5, before
 clipping to the remaining output length. The base token is additional.
+For fixed MTP, you can also supply `acceptance_rates` with one conditional
+probability per draft position. Then `expected_accepted_tokens` must equal the
+sum of the cumulative products of those rates. For example, rates
+`[0.5, 0.5, 0.25]` give `0.5 + 0.25 + 0.0625 = 0.8125` accepted drafts.
 Acceptance and `seed` control progress;
 they are excluded from the cost configuration passed to
 `ForwardPassPerfModel::best_available`. The scheme parameters and resolved draft
@@ -128,9 +132,10 @@ it does not retry OP. Select `estimation_mode: op_level` explicitly for OP
 timing. See
 [engine replay timing](../../perf-model/configuration.md#engine-replay-timing).
 An explicit `fpm_learned` artifact trained on MTP-on step captures also accepts
-MTP (`nextn: N` or `kind: mtp` with `depth: N`) on vLLM or SGLang workers. It
-prices each speculative decode step as one measured round and requires the
-artifact's recorded training depth (`metadata.nextn`) to equal N; an artifact
+MTP (`nextn: N` or `kind: mtp` with `depth: N`) through depth 5 on vLLM or
+SGLang workers. Select operation-level timing for MTP depths 6 and 7. The
+learned estimator prices each speculative decode step as one measured round.
+The artifact's recorded training depth (`metadata.nextn`) must equal N. An artifact
 trained without MTP is rejected. Each decode request is queried at its verify
 width: SGLang supplies `nextn + 1` for every request, while vLLM supplies each
 request's scheduled query width, which can be smaller at token or context

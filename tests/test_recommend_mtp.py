@@ -8,7 +8,7 @@ from pydantic import ValidationError
 
 from aisim import EngineReplayRunnerFactory
 from aisim.config import CorePredictionConfig, CoreRecommendationConfig
-from aisim.config.engine import MtpDepthSearch
+from aisim.config.engine import MtpDepthSearch, SchemeSpeculationConfig
 from aisim.predict import run_prediction
 from aisim.recommend import _state_capacity_resolver, recommendation_to_sweeper, run_recommendation
 from aisim.sweeper.model_hw import NoViableParallelConfig
@@ -133,12 +133,39 @@ def test_explicit_state_capacity_reserves_working_and_speculative_pages(depths, 
     assert resolver("vllm", "aggregated", ParallelShape(tp=8, dp=1, moe_tp=8, moe_ep=1)) == expected_tokens
 
 
+@pytest.mark.parametrize("block_sizes", [[1, 64], [64], [1]], ids=["mixed", "valid", "invalid"])
+def test_explicit_state_block_size_search_skips_invalid_geometry(block_sizes):
+    raw = _kimi_recommendation(context=256).model_dump(mode="json")
+    raw["engine"]["speculation"] = {"kind": "mtp", "depth": {"choices": [0]}, "acceptance_rates": []}
+    raw["engine"]["workers"]["aggregated"]["kv_cache"].update(
+        block_size={"choices": block_sizes}, bytes_per_token=8, state_cache={"bytes_per_request": 4096}
+    )
+    if block_sizes == [1]:
+        with pytest.raises(ValidationError, match="aggregated KV block_size has no value supported"):
+            CoreRecommendationConfig.model_validate(raw)
+        return
+
+    config = CoreRecommendationConfig.model_validate(raw)
+    smart = recommendation_to_sweeper(config)
+    resolver = _state_capacity_resolver(config, smart)
+    branches = enumerate_branches(smart, max_seq_len=256, fixed_capacity_resolver=resolver)
+    assert len(branches) == 1
+    assert {parallel.shape.tp for parallel in branches[0].parallel_configs} == {4, 8}
+
+
 @pytest.mark.parametrize("mode", ["aggregated", "disaggregated"])
 @pytest.mark.parametrize("backend", ["sglang", {"choices": ["vllm", "sglang"]}])
 def test_state_cache_mtp_search_rejects_unsupported_backend_before_sampling(mode, backend):
     raw = _kimi_recommendation(mode=mode).model_dump(mode="json")
     raw["engine"].update(backend=backend, backend_version=None)
     with pytest.raises(ValidationError, match="state_cache requires backend=vllm"):
+        CoreRecommendationConfig.model_validate(raw)
+
+
+def test_state_cache_mtp_search_requires_absolute_load():
+    raw = _kimi_recommendation().model_dump(mode="json")
+    raw["traffic"]["load"] = {"type": "kv_capacity_fraction", "fraction": 0.5}
+    with pytest.raises(ValidationError, match="hybrid state-cache recommendation requires an absolute traffic load"):
         CoreRecommendationConfig.model_validate(raw)
 
 
@@ -152,6 +179,18 @@ def test_depth_curve_is_conditional_and_excludes_bonus():
         MtpDepthSearch(kind="mtp", depth={"choices": [0, 3]}, acceptance_rates=[1])
     with pytest.raises(ValidationError):
         MtpDepthSearch(kind="mtp", depth={"choices": [8]}, acceptance_rates=[1] * 8)
+
+
+@pytest.mark.parametrize(
+    "rates, error",
+    [
+        ([0.5], "one conditional probability per draft position"),
+        ([0.5, 0.5, 0.25], "expected_accepted_tokens must match the MTP acceptance curve"),
+    ],
+)
+def test_fixed_mtp_prediction_validates_acceptance_curve(rates, error):
+    with pytest.raises(ValidationError, match=error):
+        SchemeSpeculationConfig(kind="mtp", params={"depth": 3}, acceptance_rates=rates, expected_accepted_tokens=1.0)
 
 
 @pytest.mark.parametrize("hybrid", [False, True], ids=["attention", "hybrid-offload"])
