@@ -8,12 +8,9 @@ last_synced = "c8aee02f0887547a334c3d6cd192c42757e4b40e"
 # These are stable mirror boundaries. Keep AISim-specific integration
 # changes outside them so an upstream diff can be path-rewritten mechanically.
 [[mirror]]
-source = "src/aiconfigurator/sdk"
-target = "python/aisim/src/aisim/sdk"
-
-[[mirror]]
 source = "src/aiconfigurator/generator"
 target = "python/aisim/src/aisim/generator"
+exclude = ["module_bridge.py"]
 
 [[mirror]]
 source = "aic-core/src/aiconfigurator_core"
@@ -47,8 +44,16 @@ target = "crates/core/tests/perfmodel"
 source = "aic-core/rust/aiconfigurator-core/parity_tests"
 target = "crates/core/parity_tests/perfmodel"
 
-# Changes under these upstream paths affect the combined build or repository
-# policy and must be adapted deliberately instead of copied into a mirror.
+# Retired APIs, the combined build and repository policy must be reviewed
+# deliberately instead of copied into a mirror.
+[[manual]]
+source = "src/aiconfigurator/sdk"
+reason = "AISim retired the AIC SDK, including config_adapter; do not recreate it in the wheel. Adapt relevant changes to surviving AISim APIs or the released-adapter test fixture."
+
+[[manual]]
+source = "src/aiconfigurator/generator/module_bridge.py"
+reason = "The Task bridge was retired with the AIC SDK. Review relevant changes against generator/request/sweeper.py and generator/api.py instead."
+
 [[manual]]
 source = "pyproject.toml"
 reason = "AISim has one wheel manifest and a combined dependency set."
@@ -84,4 +89,4 @@ reason = "AISim generates CODEOWNERS from .github/codeowners/areas.yaml."
 # Package consolidation moves entrypoints and removes redundant resource aliases.
 [[manual]]
 source = "src/aiconfigurator"
-reason = "Review application imports against the two canonical packages; SDK and generator directory patches are mapped above. The cli package, main.py and deprecation.py have no AISim target because AISim removed the aiconfigurator command, and redundant resource aliases are removed."
+reason = "Review application imports against the two canonical packages; only the maintained generator paths are mirrored above. The SDK, generator/module_bridge.py, cli package, main.py and deprecation.py have no AISim target because AISim retired the AIC SDK and aiconfigurator command, and redundant resource aliases are removed."
