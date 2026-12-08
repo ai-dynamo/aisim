@@ -582,6 +582,22 @@ pub struct PassCompletionEffects {
     pub decode_acceptance: DecodeAcceptance,
 }
 
+impl PassCompletionEffects {
+    /// Drop a cancelled request's outputs and the lifecycle events of those
+    /// outputs; true when an output was dropped.
+    pub fn discard_request(&mut self, request_id: Uuid) -> bool {
+        let before = self.outputs.len();
+        self.outputs
+            .retain(|output| output.request_id != request_id);
+        self.lifecycle_events.retain(|event| match *event {
+            LifecycleEvent::SourceHeld { request_id: id, .. }
+            | LifecycleEvent::DestinationReserved { request_id: id, .. }
+            | LifecycleEvent::TtftMilestone { request_id: id, .. } => id != request_id,
+        });
+        before != self.outputs.len()
+    }
+}
+
 /// Retained completion effects of an eagerly executed engine pass.
 #[doc(hidden)]
 pub struct PendingPass {
