@@ -12,8 +12,8 @@ use std::collections::BinaryHeap;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
-use rand::SeedableRng;
 use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
 use uuid::Uuid;
@@ -147,8 +147,7 @@ struct ConcurrencyState {
     max_active_sessions: usize,
     next_pending_session: usize,
     active_sessions: usize,
-    turnaround: Option<ClientTurnaround>,
-    turnaround_draws: u64,
+    turnaround: Option<TurnaroundSampler>,
 }
 
 /// Closed-loop client turnaround: the client delay between a slot's request
@@ -172,7 +171,8 @@ fn default_client_turnaround_seed() -> u64 {
 }
 
 impl ClientTurnaround {
-    /// Whether every turnaround is zero, today's immediate resubmission.
+    /// Whether every turnaround is zero, so the next request is sent at the
+    /// instant the previous one ends.
     pub fn is_zero(&self) -> bool {
         self.base_ms == 0.0 && self.jitter_ms == 0.0
     }
@@ -185,21 +185,30 @@ impl ClientTurnaround {
         }
         Ok(())
     }
+}
 
-    /// Delay number `draw` (zero-based) of the stream: SplitMix64 of the seed
-    /// and the draw index, so it does not depend on any engine RNG stream.
-    fn delay_ms(&self, draw: u64) -> f64 {
-        if self.jitter_ms == 0.0 {
-            return self.base_ms;
+/// Draws client turnarounds from a stream the driver owns, so turning jitter
+/// on never shifts the arrival, output-token or engine random streams.
+#[derive(Debug)]
+struct TurnaroundSampler {
+    base_ms: f64,
+    jitter_ms: f64,
+    rng: StdRng,
+}
+
+impl TurnaroundSampler {
+    fn new(turnaround: ClientTurnaround) -> Self {
+        Self {
+            base_ms: turnaround.base_ms,
+            jitter_ms: turnaround.jitter_ms,
+            rng: StdRng::seed_from_u64(turnaround.seed),
         }
-        let mut z = self
-            .seed
-            .wrapping_add(draw.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^= z >> 31;
-        let uniform = (z >> 11) as f64 * (1.0 / (1u64 << 53) as f64);
-        self.base_ms + self.jitter_ms * uniform
+    }
+
+    /// The next delay, `base_ms + U[0, jitter_ms)`: `random::<f64>()` is
+    /// uniform on [0, 1), so the delay never reaches `base_ms + jitter_ms`.
+    fn next_delay_ms(&mut self) -> f64 {
+        self.base_ms + self.jitter_ms * self.rng.random::<f64>()
     }
 }
 
@@ -538,19 +547,15 @@ impl ConcurrencyState {
             next_pending_session: 0,
             active_sessions: 0,
             turnaround: None,
-            turnaround_draws: 0,
         }
     }
 
     /// The client's delay before a freed slot sends its next request; zero,
     /// without consuming a draw, when no turnaround is configured.
     fn next_turnaround_ms(&mut self) -> f64 {
-        let Some(turnaround) = self.turnaround else {
-            return 0.0;
-        };
-        let delay = turnaround.delay_ms(self.turnaround_draws);
-        self.turnaround_draws += 1;
-        delay
+        self.turnaround
+            .as_mut()
+            .map_or(0.0, TurnaroundSampler::next_delay_ms)
     }
 
     /// Fill free slots with pending sessions. The initial fill sends at once;
@@ -2861,7 +2866,7 @@ impl WorkloadDriver {
         let SchedulingPolicy::Concurrency(state) = &mut self.policy else {
             bail!("client_turnaround requires closed-loop concurrency load");
         };
-        state.turnaround = (!turnaround.is_zero()).then_some(turnaround);
+        state.turnaround = (!turnaround.is_zero()).then(|| TurnaroundSampler::new(turnaround));
         Ok(())
     }
 
@@ -4435,6 +4440,7 @@ mod tests {
             jitter_ms: 1.5,
             seed: 7,
         };
+        let mut reference = TurnaroundSampler::new(turnaround);
         let mut driver = WorkloadDriver::new_concurrency(two_session_trace(), 1, 1).unwrap();
         driver.set_client_turnaround(turnaround).unwrap();
         let a0 = driver.pop_ready(0.0, usize::MAX);
@@ -4444,7 +4450,7 @@ mod tests {
         let ready_a1 = driver.next_ready_time_ms().unwrap();
         let delay = ready_a1 - 15.0;
         assert!((2.0..3.5).contains(&delay), "turn delay {delay}");
-        assert!((delay - turnaround.delay_ms(0)).abs() < 1e-9);
+        assert!((delay - reference.next_delay_ms()).abs() < 1e-9);
         assert!(driver.pop_ready(15.0, usize::MAX).is_empty());
         let a1 = driver.pop_ready(ready_a1, usize::MAX);
         assert_eq!(a1.len(), 1);
@@ -4453,7 +4459,7 @@ mod tests {
         let ready_b0 = driver.next_ready_time_ms().unwrap();
         let delay = ready_b0 - 30.0;
         assert!((2.0..3.5).contains(&delay), "session delay {delay}");
-        assert!((delay - turnaround.delay_ms(1)).abs() < 1e-9);
+        assert!((delay - reference.next_delay_ms()).abs() < 1e-9);
         assert!(driver.pop_ready(30.0, usize::MAX).is_empty());
         assert_eq!(driver.pop_ready(ready_b0, usize::MAX).len(), 1);
     }
@@ -4465,7 +4471,8 @@ mod tests {
             jitter_ms: 1.8,
             seed: 42,
         };
-        let draws: Vec<f64> = (0..10_000).map(|draw| turnaround.delay_ms(draw)).collect();
+        let mut sampler = TurnaroundSampler::new(turnaround);
+        let draws: Vec<f64> = (0..10_000).map(|_| sampler.next_delay_ms()).collect();
         assert!(draws.iter().all(|delay| (2.2..4.0).contains(delay)));
         let mean = draws.iter().sum::<f64>() / draws.len() as f64;
         assert!((mean - 3.1).abs() < 0.02, "mean {mean}");
@@ -4473,13 +4480,14 @@ mod tests {
             seed: 43,
             ..turnaround
         };
-        assert_ne!(draws[0], other_seed.delay_ms(0));
+        assert_ne!(draws[0], TurnaroundSampler::new(other_seed).next_delay_ms());
         let fixed = ClientTurnaround {
             base_ms: 3.0,
             jitter_ms: 0.0,
             seed: 42,
         };
-        assert!((0..100).all(|draw| fixed.delay_ms(draw) == 3.0));
+        let mut fixed = TurnaroundSampler::new(fixed);
+        assert!((0..100).all(|_| fixed.next_delay_ms() == 3.0));
 
         // An absent or zero turnaround resubmits at the completion instant,
         // and only closed-loop load accepts one.
