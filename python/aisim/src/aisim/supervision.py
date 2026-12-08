@@ -285,7 +285,9 @@ def run_process(
     events_output: str | None = None,
     output_lock: int | None = None,
 ) -> dict[str, Any]:
-    with tempfile.TemporaryDirectory(prefix="aisim-monitor-") as directory, _TerminationSignal() as termination:
+    # The handler is installed first so it stays in place while the monitor directory is removed;
+    # a stop request during that removal is recorded instead of reaching the previous handler.
+    with _TerminationSignal() as termination, tempfile.TemporaryDirectory(prefix="aisim-monitor-") as directory:
         report = _run_process(
             command,
             policy=policy,

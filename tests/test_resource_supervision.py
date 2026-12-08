@@ -1259,8 +1259,44 @@ def test_sigterm_during_report_serialization_reports_the_run_as_cancelled(tmp_pa
         signal.signal(signal.SIGTERM, original)
 
 
-def _supervisor_sigterm_worker(tmp_path):
-    """A stub execution process that sends SIGTERM to its supervisor and waits to be stopped."""
+@pytest.mark.parametrize(
+    "script,timeout,status",
+    [("pass", 5, "cancelled"), ("import time\ntime.sleep(30)\n", 0.5, "timed_out")],
+    ids=["completed", "timed-out"],
+)
+def test_sigterm_during_monitor_directory_cleanup_reaches_the_supervisor(
+    tmp_path, monkeypatch, script, timeout, status
+):
+    import signal
+    import tempfile
+
+    cleanup = tempfile.TemporaryDirectory.cleanup
+    raised = []
+
+    def cleanup_then_sigterm(self):
+        cleanup(self)
+        # The worker exited and its exit was classified; the stop request lands while the monitor directory goes.
+        if Path(self.name).name.startswith("aisim-monitor-") and not raised:
+            raised.append(True)
+            signal.raise_signal(signal.SIGTERM)
+
+    def previous(signum, frame):
+        raise AssertionError("SIGTERM reached the previous handler during monitor directory cleanup")
+
+    monkeypatch.setattr(tempfile.TemporaryDirectory, "cleanup", cleanup_then_sigterm)
+    original = signal.signal(signal.SIGTERM, previous)
+    try:
+        result = _run_script(tmp_path, script, timeout=timeout)
+        assert raised
+        # A completed run becomes cancelled; an already-selected timeout is kept.
+        assert result["status"] == status
+        assert signal.getsignal(signal.SIGTERM) is previous
+    finally:
+        signal.signal(signal.SIGTERM, original)
+
+
+def _supervisor_sigterm_worker(tmp_path, signal_name="SIGTERM"):
+    """A stub execution process that sends ``signal_name`` to its supervisor and waits to be stopped."""
     owned = tmp_path / "worker.pid"
     script = tmp_path / "sigterm_supervisor.py"
     script.write_text(f"""
@@ -1269,7 +1305,7 @@ from pathlib import Path
 budget = json.loads(os.environ["_AISIM_SUPERVISED_BUDGET"])
 Path({str(owned)!r}).write_text(str(os.getpid()))
 Path(budget["ready_path"]).touch()
-os.kill(budget["supervisor_pid"], signal.SIGTERM)
+os.kill(budget["supervisor_pid"], signal.{signal_name})
 time.sleep(30)
 """)
     return script, owned
@@ -1281,12 +1317,15 @@ def _assert_stopped(owned):
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
-def test_predict_cli_exits_130_and_records_cancellation_when_the_supervisor_gets_sigterm(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("signal_name", ["SIGTERM", "SIGHUP"])
+def test_predict_cli_exits_130_and_records_cancellation_when_the_supervisor_gets_sigterm(
+    tmp_path, monkeypatch, capsys, signal_name
+):
     import signal
 
     from aisim import supervision
 
-    script, owned = _supervisor_sigterm_worker(tmp_path)
+    script, owned = _supervisor_sigterm_worker(tmp_path, signal_name)
     run_process = supervision.run_process
     commands = []
 
@@ -1295,7 +1334,7 @@ def test_predict_cli_exits_130_and_records_cancellation_when_the_supervisor_gets
         return run_process([sys.executable, str(script)], **kwargs)
 
     monkeypatch.setattr(supervision, "run_process", run_stub_worker)
-    previous = signal.getsignal(signal.SIGTERM)
+    previous = signal.getsignal(getattr(signal, signal_name))
     assert supervision.main(_cli_arguments(tmp_path)) == 130
     assert [command[2] for command in commands] == ["aisim.resource_worker"]
     report = json.loads((tmp_path / "output/resource-runtime.json").read_text())
@@ -1304,12 +1343,13 @@ def test_predict_cli_exits_130_and_records_cancellation_when_the_supervisor_gets
     assert report["termination_complete"] is True
     assert "aisim: execution cancelled" in capsys.readouterr().err
     _assert_stopped(owned)
-    assert signal.getsignal(signal.SIGTERM) is previous
+    assert signal.getsignal(getattr(signal, signal_name)) is previous
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+@pytest.mark.parametrize("signal_name", ["SIGTERM", "SIGHUP"])
 def test_warmup_support_probe_exits_130_and_keeps_outputs_when_the_supervisor_gets_sigterm(
-    tmp_path, monkeypatch, capsys
+    tmp_path, monkeypatch, capsys, signal_name
 ):
     from aisim import cli_args, supervision
 
@@ -1329,7 +1369,7 @@ def test_warmup_support_probe_exits_130_and_keeps_outputs_when_the_supervisor_ge
     }
     monkeypatch.setattr(cli_args, "_load_mapping", lambda _: raw)
     monkeypatch.setattr(supervision, "_installed_names", lambda _: ["legacy"])
-    script, owned = _supervisor_sigterm_worker(tmp_path)
+    script, owned = _supervisor_sigterm_worker(tmp_path, signal_name)
     run_process = supervision.run_process
     commands = []
 
@@ -1355,7 +1395,10 @@ def test_warmup_support_probe_exits_130_and_keeps_outputs_when_the_supervisor_ge
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
-def test_sdk_recommendation_raises_keyboard_interrupt_when_the_supervisor_gets_sigterm(tmp_path, monkeypatch):
+@pytest.mark.parametrize("signal_name", ["SIGTERM", "SIGHUP"])
+def test_sdk_recommendation_raises_keyboard_interrupt_when_the_supervisor_gets_sigterm(
+    tmp_path, monkeypatch, signal_name
+):
     import signal
 
     from aisim import supervision
@@ -1367,7 +1410,7 @@ def test_sdk_recommendation_raises_keyboard_interrupt_when_the_supervisor_gets_s
     raw = yaml.safe_load(path.read_text())
     raw["optimizer"].update(max_trials=1, parallelism=1)
     config = CoreRecommendationConfig.model_validate(raw)
-    script, owned = _supervisor_sigterm_worker(tmp_path)
+    script, owned = _supervisor_sigterm_worker(tmp_path, signal_name)
     run_process = supervision.run_process
     commands = []
 
@@ -1376,12 +1419,12 @@ def test_sdk_recommendation_raises_keyboard_interrupt_when_the_supervisor_gets_s
         return run_process([sys.executable, str(script)], **kwargs)
 
     monkeypatch.setattr(supervision, "run_process", run_stub_worker)
-    previous = signal.getsignal(signal.SIGTERM)
+    previous = signal.getsignal(getattr(signal, signal_name))
     with pytest.raises(KeyboardInterrupt):
         run_recommendation(config, stack="engine", runner_factory=EngineReplayRunnerFactory(), show_progress=False)
     assert [command[2:4] for command in commands] == [["aisim.resource_worker", "recommend"]]
     _assert_stopped(owned)
-    assert signal.getsignal(signal.SIGTERM) is previous
+    assert signal.getsignal(getattr(signal, signal_name)) is previous
 
 
 def test_sdk_completes_real_recommendation_and_preserves_resource_evidence():
