@@ -13,7 +13,7 @@ latency the engine returned:
 - latency-only (v7, all-null v8) pairs publish ``None`` with latency unchanged;
 - unpowered low-KV decode rows (D2/D8) reduce coverage by the latency of
   the queries that touch them;
-- a draft-scheme static run withholds watts at full coverage;
+- static and aggregate draft-scheme runs withhold watts even when coverage passes the gate;
 - Replay and unified ``aisim predict``/``recommend`` publish schema-8 FPM
   power for one attention-DP rank and for several, while a fitted
   regression role restored from a snapshot remains latency-only.
@@ -208,8 +208,7 @@ def test_static_coverage_binding_and_adapter_scale_only_powered_query_latencies(
 def test_draft_scheme_static_cli_estimate_withholds_watts_at_full_coverage(fpm_power_root):
     """Step 5b for a run configured by name, where coverage alone would publish watts.
 
-    An aggregate run withholds for the aggregate rule (D10) first, so only a
-    static or disaggregated route can show the draft-scheme rule.
+    Aggregate runs also exercise the draft-scheme gate, as covered below.
     """
     from aisim_core.sdk.speculation import SpeculationConfig
 
@@ -230,6 +229,60 @@ def test_draft_scheme_static_cli_estimate_withholds_watts_at_full_coverage(fpm_p
     result = summary.get_result_dict()
     assert result["power_w"] is None
     assert result["ttft"] > 0 and result["tpot"] > 0
+
+
+def test_aggregate_draft_scheme_withholds_watts_above_coverage_gate(fpm_power_root):
+    """A powered target publishes 450 W; adding EAGLE-3 withholds watts despite sufficient coverage."""
+    from aisim_core.sdk.backends.factory import get_backend
+    from aisim_core.sdk.config import RuntimeConfig
+    from aisim_core.sdk.speculation import SpeculationConfig
+
+    plain = _qwen_fpm()
+    rows = _agg_rows(plain)
+    decode = next(row for row in rows if row["workload_kind"] == "decode")
+    # Extend the target grid to cover ordinary decode and one- or
+    # two-request EAGLE-3 batches (four verification tokens per request).
+    rows += [
+        dict(
+            decode,
+            cell_id=f"fpm-aggregate-draft-{batch}-{kv}",
+            batch_size=batch,
+            total_kv_read_tokens=kv,
+            latency_ms=5.0 + kv / 1024,
+        )
+        for batch in (4, 8)
+        for kv in (2, 512, 1024, 2048, 4096)
+    ]
+    database = fpm_power_root(plain, lambda row: 450.0, rows=rows)
+    speculation = SpeculationConfig(
+        kind=_EAGLE3["method"], params=_EAGLE3["params"], draft_config=_EAGLE3["draft_config"]
+    )
+    with pytest.warns(FutureWarning, match="Hybrid FPM/OP"):
+        draft = _qwen_fpm(speculation=speculation)
+
+    def run(model):
+        # The deleted sweep's selected row used batch 1. Its EAGLE-3
+        # coverage clears 0.9, isolating the draft gate from the coverage gate.
+        runtime = RuntimeConfig(batch_size=1, beam_width=1, isl=512, osl=64)
+        return get_backend(BACKEND).run_agg(model, database, runtime, ctx_tokens=512)
+
+    published = run(plain)
+    assert published.get_power_data_coverage() == pytest.approx(1.0)
+    assert published.get_result_dict()["power_w"] == pytest.approx(450.0)
+    assert published.get_e2e_power_avg() == pytest.approx(450.0)
+
+    withheld = run(draft)
+    assert 0.9 <= withheld.get_power_data_coverage() < 1.0
+    assert withheld.has_sufficient_power_data()
+    assert any(
+        name.startswith("draft_") and energy > 0
+        for group in withheld.get_aggregate_energy_breakdown().values()
+        for name, energy in group.per_op_energy_wms.items()
+    )
+    assert withheld.get_result_dict()["power_w"] is None
+    assert withheld.get_e2e_power_avg() is None
+    assert withheld.get_result_dict()["ttft"] > 0
+    assert withheld.get_result_dict()["tpot"] > 0
 
 
 def _rewrite_as_schema(database, rows: list[dict], schema_version: int) -> None:

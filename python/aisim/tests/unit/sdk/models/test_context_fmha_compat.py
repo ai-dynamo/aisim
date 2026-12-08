@@ -14,6 +14,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
+from tools.support_matrix.support_matrix import MatrixTask
 
 import aisim_core.sdk.models.helpers as helpers
 from aisim_core.sdk import common, config, memory, models, perf_database
@@ -330,7 +331,7 @@ def test_estimate_path_data_fallback_reaches_the_built_context_ops():
     assert attention["fmha_quant_mode"] == "bfloat16"
 
 
-def test_trtllm_large_ep_context_fmha_capability_is_judged_on_the_granular_table():
+def test_trtllm_large_ep_context_fmha_capability_is_judged_on_the_granular_table(monkeypatch):
     """The granular context_mla table carries only a bfloat16 fmha slice under the fp8
     KV cache while the module table keeps its fp8 slice: the granular key reports
     bfloat16 only, because the merged list's module-only fp8 rows cannot serve the
@@ -369,18 +370,21 @@ def test_trtllm_large_ep_context_fmha_capability_is_judged_on_the_granular_table
     # A context worker re-runs the TRT-LLM resolver on the built ModelConfig: a
     # bfloat16 the data fallback chose must survive it, or the fp8 lookup it
     # would cause misses.
-    mc = config.ModelConfig(
-        moe_tp_size=1,
-        moe_ep_size=1,
-        gemm_quant_mode=common.GEMMQuantMode.nvfp4,
-        moe_quant_mode=common.MoEQuantMode.nvfp4,
-        kvcache_quant_mode=common.KVCacheQuantMode.fp8,
-        fmha_quant_mode=common.FMHAQuantMode.bfloat16,
-        system="gb200",
-        num_gpus_per_node=4,
-        _gemm_quant_mode_is_explicit=True,
-        _fmha_quant_mode_from_data=True,
+    monkeypatch.setattr(MatrixTask, "_database", lambda self: database)
+    task = MatrixTask(
+        serving_mode="agg",
+        model_path="deepseek-ai/DeepSeek-V3",
+        system_name="gb200",
+        backend_name="trtllm",
+        backend_version=database.version,
+        total_gpus=8,
+        database_mode="SILICON",
+        transfer_policy=None,
     )
+    mc = task.build_model_config(role="agg", parallel=(1, 1, 2, 1, 2, 1))
+    assert mc.moe_comm_backend is not None
+    assert mc.fmha_quant_mode == common.FMHAQuantMode.bfloat16
+    assert mc._fmha_quant_mode_from_data is True
     helpers.resolve_trtllm_mla_compute(mc, "deepseek-ai/DeepSeek-V3", "trtllm", load_system_spec("gb200"))
     assert mc.fmha_quant_mode == common.FMHAQuantMode.bfloat16
 
