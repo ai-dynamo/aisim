@@ -377,7 +377,8 @@ def _run_process(
             if not ready_path.exists() and time.monotonic() - cap_started > wall_cap:
                 reason, status = (
                     (
-                        f"execution initialization exceeded its absolute wall cap of {wall_cap:g}s while making progress; "
+                        f"execution initialization exceeded its absolute wall cap of {wall_cap:g}s "
+                        "while making progress; "
                         "raise execution.resources.initialization_timeout_seconds if the input needs longer"
                     ),
                     "timed_out",
