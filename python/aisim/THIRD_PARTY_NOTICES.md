@@ -582,6 +582,22 @@ The selected decoder’s cache checks use the vLLM v0.33.0 dtype declarations, S
 
 The Gemma 4 cache geometry in `src/aisim_core/sdk/utils.py` adapts vLLM’s [v0.31.0rc1 expert width selection](https://github.com/vllm-project/vllm/blob/ee09ef4a60bcf8bba3d8cd2e32e584a460c0c459/vllm/model_executor/models/gemma4.py), release-specific global config reads and per-layer selection of KV heads and head dimensions. AISim represents one shape for each attention layer type. Copyright contributors to the vLLM project, the vLLM team, Google Inc. and the HuggingFace Inc. team. [v0.27.1 flat fields](https://github.com/vllm-project/vllm/blob/6e448d0ea9bf3d88d898b65449ca6dc2aec170ac/vllm/model_executor/models/gemma4.py), [v0.28.0rc1 per-layer configuration adapter](https://github.com/vllm-project/vllm/blob/cd6ae1e0a08845eb4e186ca7fdbb25cfc7008014/vllm/transformers_utils/configs/gemma4.py), [v0.32.0 per-layer attention](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/model_executor/models/gemma4.py), [Apache License, Version 2.0](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/LICENSE).
 
+The hybrid-SWA batch capacity helper `calc_vllm_swa_batch_cap` in
+`src/aisim_core/sdk/models/helpers.py` and its caller
+`BaseModel._vllm_swa_batch_capacity` in `src/aisim_core/sdk/models/base.py` are
+a modified adaptation of the per-request SWA block reservation in vLLM v0.14.0
+`SlidingWindowSpec.max_memory_usage_bytes`
+(`min(sliding_window - 1 + max_num_batched_tokens, max_model_len)`, then
+`(cdiv(num_tokens, block_size) + 1) * page_size`). AISim keeps that reservation
+in tokens and amortizes it over `max_model_len` against global- versus
+sliding-layer byte rates; it does not vendor the upstream file. Regression
+coverage lives in `tests/unit/sdk/models/test_calc_vllm_swa_batch_cap.py` and
+`tests/unit/sdk/test_memory_estimation.py`. Copyright contributors to the vLLM
+project. Licensed under Apache-2.0. Immutable source:
+[v0.14.0 `vllm/v1/kv_cache_interface.py`](https://github.com/vllm-project/vllm/blob/b17039bccc17b94a2ea107272ad7bc93508708df/vllm/v1/kv_cache_interface.py)
+(`b17039bccc17b94a2ea107272ad7bc93508708df`).
+[Apache License, Version 2.0](https://github.com/vllm-project/vllm/blob/b17039bccc17b94a2ea107272ad7bc93508708df/LICENSE).
+
 The sparse MLA cache rules in `src/aisim_core/sdk/memory/kv_cache.py` adapt the [v0.33.0 sparse attention dtype selection](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/model_executor/layers/attention/mla_attention.py), the [DeepSeek V3.2 BF16 override](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/model_executor/models/config.py), the [SM120 automatic cache format introduced in v0.24.0rc1](https://github.com/vllm-project/vllm/blob/7b3d595eb197d714052ce296cc8b124f0dc8af31/vllm/model_executor/layers/attention/mla_attention.py) and the GLM override [introduced in v0.32.0](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/model_executor/models/config.py) to determine the rank-local transfer format. Copyright contributors to the vLLM project. Licensed under the [Apache License, Version 2.0](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/LICENSE).
 
 The selected decoder adapts vLLM's [per-tensor validation in v0.14.0](https://github.com/vllm-project/vllm/blob/b17039bccc17b94a2ea107272ad7bc93508708df/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py), [per-head validation in v0.15.0rc1](https://github.com/vllm-project/vllm/blob/58996f3589434d99c320e6ee2460a231135f9641/vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py), [NVFP4 dtype in v0.20.0rc1](https://github.com/vllm-project/vllm/blob/5a532c7e0b8b07d9715e64e3ca3546d7b9e5b35a/vllm/config/cache.py), [sparse index allocation in v0.24.0rc1](https://github.com/vllm-project/vllm/blob/7b3d595eb197d714052ce296cc8b124f0dc8af31/vllm/model_executor/models/deepseek_v2.py) and [FP8 block refinement in v0.29.0rc1](https://github.com/vllm-project/vllm/blob/33898f832c53c3e98999e0ec2c689f61ee92a9bc/vllm/model_executor/layers/fused_moe/oracle/fp8.py) to estimate storage without instantiating the runtime. Copyright contributors to the vLLM project. Licensed under the [Apache License, Version 2.0](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/LICENSE).

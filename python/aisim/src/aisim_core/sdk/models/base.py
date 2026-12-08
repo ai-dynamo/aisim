@@ -701,6 +701,13 @@ class BaseModel:
         tokens a single request can present to SWA layers in any iteration:
         ``sliding_window - 1`` previously cached tokens plus up to
         ``max_num_batched_tokens`` new tokens, capped at ``max_model_len``.
+        Immutable upstream source for that reservation:
+
+        https://github.com/vllm-project/vllm/blob/b17039bccc17b94a2ea107272ad7bc93508708df/vllm/v1/kv_cache_interface.py
+
+        Copyright contributors to the vLLM project (Apache-2.0); this wiring and
+        ``calc_vllm_swa_batch_cap`` are a modified adaptation — see
+        ``THIRD_PARTY_NOTICES.md``.
 
         When ``ModelConfig.kv_block_size`` is unset, the reservation uses 16
         tokens per block — vLLM's common default and the same fallback the

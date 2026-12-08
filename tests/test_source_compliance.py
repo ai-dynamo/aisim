@@ -114,6 +114,34 @@ def test_wheel_local_legal_file_matches_root(name):
     assert packaged.read_bytes() == canonical.read_bytes()
 
 
+def test_gemma_swa_evidence_logs_disable_text_and_whitespace_checks():
+    """Pinned startup logs stay byte-identical under checkout and git diff --check."""
+    attrs = (ROOT / ".gitattributes").read_text().splitlines()
+    required = {
+        "benchmarks/evidence/gemma-4-31b-swa-kv-20261207/gemma-4-31b-it-logs.txt",
+        "benchmarks/evidence/gemma-4-31b-swa-kv-20261207/gemma-4-31b-it-nvfp4-logs.txt",
+    }
+    seen = set()
+    for line in attrs:
+        path, _, rest = line.partition(" ")
+        if path not in required:
+            continue
+        tokens = set(rest.split())
+        assert "-text" in tokens, line
+        assert "-whitespace" in tokens, line
+        seen.add(path)
+    assert seen == required
+
+
+def test_vllm_swa_python_reservation_port_is_listed_in_third_party_notices():
+    notice = (ROOT / "THIRD_PARTY_NOTICES.md").read_text()
+    assert "src/aisim_core/sdk/models/helpers.py" in notice
+    assert "src/aisim_core/sdk/models/base.py" in notice
+    assert "calc_vllm_swa_batch_cap" in notice
+    assert "b17039bccc17b94a2ea107272ad7bc93508708df" in notice
+    assert "SlidingWindowSpec" in notice
+
+
 @pytest.mark.parametrize("name", PACKAGED_README_ROOT_LINKS)
 def test_packaged_readme_links_root_governance_to_github(name):
     readme = (PACKAGE_ROOT / "README.md").read_text()

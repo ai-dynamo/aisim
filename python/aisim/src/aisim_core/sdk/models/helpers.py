@@ -1580,6 +1580,16 @@ def calc_vllm_swa_batch_cap(
     """
     Calculate the max number of tokens in the KV Cache for a  model using SWA
     assuming that vLLM is being used as the backend.
+
+    The SWA block reservation
+    ``(ceil(min(window - 1 + max_batched, max_model_len) / block_size) + 1) *
+    block_size`` is a modified adaptation of vLLM v0.14.0
+    ``SlidingWindowSpec.max_memory_usage_bytes``:
+
+    https://github.com/vllm-project/vllm/blob/b17039bccc17b94a2ea107272ad7bc93508708df/vllm/v1/kv_cache_interface.py
+
+    Copyright contributors to the vLLM project. Licensed under Apache-2.0.
+    See ``THIRD_PARTY_NOTICES.md``.
     """
     budget = float(kv_budget_bytes)
     if budget <= 0.0:
@@ -1587,6 +1597,8 @@ def calc_vllm_swa_batch_cap(
     if max_model_len <= 0 or block_size <= 0:
         raise ValueError("max_model_len and block_size must be positive")
 
+    # Adapted from vLLM SlidingWindowSpec.max_memory_usage_bytes at
+    # b17039bccc17b94a2ea107272ad7bc93508708df (v0.14.0).
     swa_seq_tokens = min(window_size - 1 + max_batched, max_model_len)
     swa_reservation = (math.ceil(swa_seq_tokens / block_size) + 1) * block_size
 
