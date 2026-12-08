@@ -409,6 +409,60 @@ def test_liveness_counts_cpu_across_the_owned_process_tree(tmp_path):
     assert result["status"] == "completed"
 
 
+def test_cpu_progress_survives_a_descendant_exit(tmp_path):
+    # The recommend parse pool exits child-by-child while the parent finalizes:
+    # an exited descendant must not subtract its contribution from progress.
+    result = _run_script(
+        tmp_path,
+        "import subprocess, sys, time\n"
+        "child = 'import time\\nend = time.monotonic() + 1\\nwhile time.monotonic() < end:\\n    pass\\n'\n"
+        "proc = subprocess.Popen([sys.executable, '-c', child])\n"
+        "end = time.monotonic() + 2\n"
+        "while time.monotonic() < end:\n"
+        "    pass\n"
+        "proc.wait()\n"
+        "from aisim.supervision import mark_execution_ready\n"
+        "mark_execution_ready()\n",
+        policy=_policy(initialization_timeout_seconds=1.0),
+        timeout=8,
+    )
+    assert result["status"] == "completed"
+
+
+def test_tree_cpu_accounting_keeps_an_exited_descendants_contribution(tmp_path):
+    import subprocess
+    import time
+
+    from aisim.supervision import OwnedTree
+
+    script = tmp_path / "parent.py"
+    script.write_text(
+        "import subprocess, sys\n"
+        "end = __import__('time').monotonic() + 0.1\n"
+        "while __import__('time').monotonic() < end:\n"
+        "    pass\n"
+        "child = 'import time\\nend = time.monotonic() + 0.4\\nwhile time.monotonic() < end:\\n    pass\\n'\n"
+        "proc = subprocess.Popen([sys.executable, '-c', child])\n"
+        "proc.wait()\n"
+    )
+    process = subprocess.Popen([sys.executable, str(script)])
+    tree = OwnedTree(process)
+    try:
+        time.sleep(0.2)
+        tree.sample()  # first sight records baselines only
+        time.sleep(0.15)
+        tree.sample()
+        high = tree.cpu_seconds
+        assert high > 0.15  # both the parent and the child were working
+        process.wait(timeout=10)
+        tree.sample()
+        assert tree.cpu_seconds >= high  # an exit must not erase accrued progress
+    finally:
+        if process.poll() is None:
+            process.terminate()
+        process.wait()
+
+
 def test_the_initialization_wall_cap_stops_a_worker_that_never_finishes(tmp_path, monkeypatch):
     from aisim import supervision
 

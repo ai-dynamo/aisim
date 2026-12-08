@@ -51,9 +51,6 @@ _THREAD_VARIABLES = (
     "TF_NUM_INTEROP_THREADS",
 )
 _POLL_SECONDS = 0.05
-# Waiting for initialization only needs coarse supervision; poll fast once the
-# worker reports readiness.
-_INIT_POLL_SECONDS = 0.5
 _GRACE_SECONDS = 2.0
 # A candidate retains the complete calibrated estimator identity in several
 # public fields. Layer-wise routing profiles can exceed 1 MiB per candidate.
@@ -209,6 +206,9 @@ class OwnedTree:
         self.process = process
         self.root = psutil.Process(process.pid)
         self.known: dict[tuple[int, float], psutil.Process] = {}
+        # Per-identity CPU baselines: cpu_seconds accumulates deltas so a
+        # descendant that exits keeps its contribution to progress.
+        self.cpu_baselines: dict[tuple[int, float], float] = {}
         self.cpu_seconds = 0.0
 
     def sample(self) -> int:
@@ -222,18 +222,22 @@ class OwnedTree:
             except psutil.NoSuchProcess:
                 pass
         rss = 0
-        cpu = 0.0
         for identity, process in list(self.known.items()):
             try:
                 if not _live(process):
                     self.known.pop(identity)
+                    self.cpu_baselines.pop(identity, None)
                     continue
                 rss += process.memory_info().rss
                 times = process.cpu_times()
-                cpu += times.user + times.system
+                now_cpu = times.user + times.system
+                baseline = self.cpu_baselines.get(identity)
+                if baseline is not None:
+                    self.cpu_seconds += max(0.0, now_cpu - baseline)
+                self.cpu_baselines[identity] = now_cpu
             except psutil.NoSuchProcess:
                 self.known.pop(identity, None)
-        self.cpu_seconds = cpu
+                self.cpu_baselines.pop(identity, None)
         return rss
 
     def close(self) -> None:
@@ -396,8 +400,7 @@ def _run_process(
                 break
             if process.poll() is not None:
                 break
-            # Coarse polling while only waiting for initialization; fast once running.
-            time.sleep(_POLL_SECONDS if ready_path.exists() else _INIT_POLL_SECONDS)
+            time.sleep(_POLL_SECONDS)
     except KeyboardInterrupt:
         reason, status = "execution cancelled", "cancelled"
     except (psutil.Error, OSError, ResourceLimitError) as exc:

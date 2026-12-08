@@ -89,8 +89,16 @@ reaped before another batch can start. Persistent pressure produces an explicit
 `resource_limited` candidate and the sweep continues with other candidates.
 A sudden jump past the supervisor limit stops the entire execution tree.
 A run that is not ready within `initialization_timeout_seconds` is stopped with
-exit status 124; that deadline restarts after a first-use download of the
-default operation data.
+exit status 124. That deadline restarts while the owned process tree keeps
+accumulating CPU time — initialization that is making progress, such as parsing
+a large trace, is not treated as a hang — and after a first-use download of the
+default operation data. Initialization stays bounded by an absolute wall cap of
+four times `initialization_timeout_seconds`, which stops a worker that never
+finishes regardless of progress; both the deadline and the cap restart while a
+first-use download is active. The timeout message names the setting to raise and
+the last checkpoint event. During recommendation evaluation, worker-wave
+readiness keeps its own fixed deadline, reported as
+`worker initialization timed out`.
 
 `resource-runtime.json` records observed peak RSS, effective budgets and the
 termination outcome. Fields that could not be observed because resource discovery

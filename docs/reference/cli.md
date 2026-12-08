@@ -957,7 +957,7 @@ Pass --allow-unqualified to fetch the profile anyway.
 | `1` | Execution failure, or a completed recommendation that selects no configuration and has zero resource-limited candidates. |
 | `2` | CLI syntax, YAML parsing, schema, domain, override, or unsupported-combination error. |
 | `3` | Resource refusal, including a partial recommendation containing resource-limited candidates. |
-| `124` | Supervisor initialization or shutdown timeout. |
+| `124` | Supervisor initialization (including the initialization wall cap) or shutdown timeout. |
 | `130` | Interrupted by the user. |
 
 `perf-model` uses only `0`, `1`, `2` and `130`, with the meanings listed under
