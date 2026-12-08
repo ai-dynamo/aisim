@@ -24,6 +24,7 @@ commands, API explanations and online-update formulas.
 | Declare model, topology, precision and resource inputs | [Request](#create-the-request), [local config](#start-from-a-local-model-config), [resource metadata](#provide-identity-and-resource-metadata) |
 | Launch and resume GPU measurements | [Plan and collect](#plan-preview-and-explicitly-execute), [executors](#choose-the-collection-executor), [campaign orchestration](#orchestrate-independent-collection-campaigns) |
 | Understand what the benchmark measures | [Scheduler mechanics, sweep dimensions and timing](#how-self-benchmarking-works) |
+| Measure rank 0 of a multi-GPU TRT-LLM layout on one GPU | [TRT-LLM fake-rank step tables](#collect-trt-llm-fake-rank-step-tables-on-one-gpu) |
 | Inspect timing data and resolve resources | [Published pair](#validate-and-install-the-fpm-profile), [runtime probe](#resolve-cache-geometry-with-a-runtime-probe), [finalization](#finalize-runtime-memory) |
 | Load timings and run simulation | [Canonical SDK](#construct-and-check-the-performance-model), [Replay configuration](#configure-replay), [ordinary configs](#run-the-generated-ordinary-configurations), [execution route](#choose-the-model-execution-route) |
 | Assess collection, coverage and serving accuracy | [Collection and serving validation](#validate-collection-and-serving-accuracy), [trace coverage](#validate-fpm-query-coverage-with-agentx-replay), [accuracy interpretation](#interpret-coverage-and-accuracy) |
@@ -1573,6 +1574,252 @@ New collection campaigns request KV preparation in both phases by default: `DYN_
 Decode warm-up still depends on the deployed runtime's eligibility and available cache capacity. An enabled switch does not prove real KV was used for every point: inspect raw `kv_seed_regime`, warm-up eligibility, skip reasons and fallback evidence. The current formal table labels ordinary prefill seeding `n/a` for a cell without an execution identity. Retain the raw artifacts to distinguish `real_prefix` from `fake_prefix`. No successful collection establishes prediction accuracy by itself.
 
 Benchmark prefix seeding and replay cache reuse have different purposes. The collector may retain prefixes to prepare timing points outside the measured forward pass. Cold replay starts from an empty cache. A profile of `backend_version` 0.31.0, 0.32.0 or 0.33.0 with prefix-caching evidence of that version can turn `prefix_caching` on in its plan. The plan of a grouped profile that records vLLM 0.33.0 as the version of its evidence, as the runtime probe import does, can turn it on under the label `0.33.0`, and `validate-fpm` keeps it off. Do not copy that replay flag into benchmark launches. Smoke sampling is diagnostic and uses small caps; it does not establish the formal runtime capture list or point count.
+
+## Collect TRT-LLM fake-rank step tables on one GPU
+
+The fake-rank collector measures the step time of rank 0 of a k-GPU TRT-LLM
+layout on one GPU. One TRT-LLM process is built as rank 0 of the layout: it
+shards the weights and sizes its buffers as rank 0 of the k-GPU deployment
+does, and every collective is replaced by a local stand-in of the same
+shape. It is a manual route outside `aisim onboard`, whose collector launches
+vLLM and SGLang workers. All files are under `python/aisim/collector/fpm_forward/`:
+
+| File | Runs in | Role |
+| --- | --- | --- |
+| [`runtime/trtllm_fake_rank_session.py`](../../../python/aisim/collector/fpm_forward/runtime/trtllm_fake_rank_session.py) | TRT-LLM image | One session: layout, engine settings, workloads and `[bench]` markers |
+| [`runtime/trtllm_fake_rank_shim.py`](../../../python/aisim/collector/fpm_forward/runtime/trtllm_fake_rank_shim.py) | TRT-LLM image | Patches TRT-LLM so that one process is rank 0 of the layout |
+| [`runtime/trtllm_fake_rank_collectives.py`](../../../python/aisim/collector/fpm_forward/runtime/trtllm_fake_rank_collectives.py) | Both | Registry of stubbed, refused and passthrough `trtllm` collective ops, and the call audit |
+| [`runtime/trtllm_fake_rank_layout.py`](../../../python/aisim/collector/fpm_forward/runtime/trtllm_fake_rank_layout.py) | Both | Layout from its sizes: world size, attention TP or DP, MoE TP x EP |
+| [`trtllm_fake_rank.py`](../../../python/aisim/collector/fpm_forward/trtllm_fake_rank.py) | AISim environment | Session logs to rows and a schema-7 FPM pair |
+
+### What a fake-rank row measures
+
+A row is one executor loop's device time on rank 0:
+`prev_device_step_time` from TRT-LLM's `print_iter_log`, which the next loop
+reports. The builder checks the pairing by `loop_sequence`. Weight shards,
+attention, MoE expert compute and per-rank buffers are those of rank 0 of the
+layout. Coordinates are rank 0's per-rank iteration totals
+(`iteration_totals_balanced_v1`): prefill `(batch_size, total_prefill_tokens,
+total_kv_read_tokens)`, decode `(batch_size, total_kv_read_tokens)`. Decode
+batch size is generation tokens divided by draft tokens + 1. TRT-LLM logs only
+the step's total cached tokens, so the KV read of each prefill chunk is
+rebuilt from the known prompt lengths in first-come order. An instance whose
+chunks do not add up gives no prefill rows. Per coordinate the row keeps one
+real sample, the upper median, and records `measurement_reduction` and
+`source_sample_count`.
+
+The builder drops these loops and counts each in `build_report`:
+
+- warm-up loops, and loops outside a workload;
+- loops that schedule nothing;
+- loops that leave the engine idle;
+- the first three decode loops of each workload instance;
+- loops that started with no request in flight and are more than 1.25x slower
+  than the fastest sample at their coordinate;
+- samples more than 3x the median of their coordinate (prefill and mixed
+  loops use their neighbours within ±25% of scheduled tokens);
+- a prefill that costs more than a longer prefill at the same batch and KV
+  read.
+
+Mixed loops (prefill beside decode) go to `rows.jsonl` but not to the table:
+the loader reads prefill and decode rows only.
+
+### What a fake-rank row does not measure
+
+- **Collectives.** A stand-in moves no data and does no reduction:
+  - all-reduce returns its input;
+  - all-gather returns k copies of rank 0's rows;
+  - reduce-scatter returns rank 0's slice.
+
+  The step excludes collective time.
+- **Cross-rank skew.** Every rank is a copy of rank 0, so the step has no
+  wait for the slowest rank.
+- **Load imbalance.** Request imbalance across attention-DP ranks and skewed
+  expert routing across EP ranks are absent. For attention DP every request
+  is placed on rank 0, and the gathers make every other rank hold the same
+  load.
+- **Unlisted communication.** Only `trtllm::` ops pass through the stub
+  registry:
+  - an op without an entry whose name looks like a collective is refused
+    when called;
+  - a model kernel that communicates under another name is not detected;
+  - a C++ kernel that calls a collective directly, not through the
+    dispatcher, also bypasses the stubs. `autotuned_allreduce` has its own
+    entry for this reason.
+- **Multi-node layouts.** A layout is one node of k GPUs.
+
+The sidecar's `fake_rank` block records these limits with the evidence:
+
+- the layout and measured rank;
+- `collectives_in_latency: false`;
+- the stub registry;
+- each session's audit of stubbed and refused calls;
+- the engine settings, and each session's TRT-LLM version and log SHA-256.
+
+The audit counts calls that reach the dispatcher. A CUDA-graph replay calls no
+Python, so a captured stand-in counts once per capture.
+
+Rows from this collector leave out collective time. To price a k-GPU step,
+pair them with a model that adds the step's collectives from another source.
+Adding collectives back to these rows in Replay is a separate change. A table
+used on its own prices a step without collective time or cross-rank effects.
+
+### Refusals and the TRT-LLM version
+
+The shim patches private TRT-LLM internals:
+
+- `_ParallelConfig.to_mapping`, `Distributed.get` and
+  `PyExecutor._pop_from_waiting_queue`;
+- `get_allreduce_workspace`, `MNNVLAllReduce.is_mnnvl` and `AllReduce.forward`;
+- the CUDA kernels of the `trtllm` collective ops.
+
+`VERIFIED_TRTLLM` in the shim lists each build these were checked against:
+
+- TRT-LLM `1.4.0rc6.dev202612040007`, commit
+  `7a44720abe0f72f78f45a9db4cf95d1d443aec77`;
+- image `nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc6.dev202612040007@sha256:fd6ded81b7a06f035b576fc8df58c450b4337190325c38ccf761cacb89fe8131`.
+
+A session on any other build is refused. With `--allow-unverified-trtllm` the
+session runs, its provenance records `trtllm_verified: false`, and the builder
+refuses its table unless given the same flag. To add a build, read the patched
+symbols in its source, run the smoke below with the flag, compare the results
+with a verified build, and add the build to `VERIFIED_TRTLLM`.
+
+The session refuses before the engine runs (exit 2) when:
+
+- the layout is invalid;
+- the engine settings set a parallel size;
+- `TLLM_WORKER_USE_SINGLE_PROCESS` is not `1`;
+- `TLLM_LOG_LEVEL` hides INFO;
+- the build is unverified, or TRT-LLM runs without MPI.
+
+It refuses after starting (exit 3) when:
+
+- a refused or unregistered collective is called;
+- the executor never used the fake distributed layer;
+- no collective went through a stand-in.
+
+`AllReduce` with a fused epilogue (residual add with RMSNorm, MoE finalize) is
+refused: the epilogue is rank-local compute the step must keep.
+
+The builder refuses a table (exit 2) for a session that:
+
+- did not finish with an audited `done` marker;
+- ran an unverified build;
+- called a refused collective;
+- made no stubbed call on more than one rank;
+- used speculative decoding;
+- differs from the other sessions in layout or engine settings.
+
+It also refuses to write into a directory that already holds an FPM pair. On
+this revision the loader reads speculative-round rows for vLLM only, so a
+TRT-LLM MTP table would be mislabeled. `--rows-only` still writes
+`rows.jsonl` and `build-report.json` for any session.
+
+### Run a session
+
+Run a session inside the TRT-LLM image. Start the session script by its path,
+so that Python finds its sibling modules; `-m` and `-I` do not find them.
+AISim is not needed in the image. Give the layout as `--layout tp<k>`,
+`tep<k>` or `dep<k>`, or as `--world-size`, `--attention tp|dp`, `--moe-tp`
+and `--moe-ep`. `--engine-config` holds the `tensorrt_llm.LLM` keyword
+arguments without parallel sizes. `--plan` lists the workloads; the script's
+docstring describes the `batch`, `closed`, `mixed` and `profile` kinds.
+
+```bash
+python3 runtime/trtllm_fake_rank_session.py \
+  --model /models/<checkpoint> --engine-config engine.yaml --plan plan.json \
+  --layout tep4 --seed 0 --out out/tep4 2>&1 | tee out/tep4.log
+```
+
+The output directory holds:
+
+- `events.jsonl`, the markers;
+- `session-manifest.json`, with:
+  - the layout, engine settings, plan SHA-256, seed and token-ID range;
+  - the `TLLM*`, `TRTLLM*`, `NCCL*` and `CUDA_VISIBLE_DEVICES` environment;
+  - the shim's patch report, TRT-LLM version, KV capacity, start and finish
+    times, status, and stub audit.
+
+The log is the measurement: keep it unchanged with its SHA-256. Take GPU time
+from the job record (one GPU) and record it with the data under
+`benchmarks/evidence/`, following the
+[benchmark guidelines](../collector/README.md#benchmark-guidelines).
+
+### Build the table
+
+Run the builder in the AISim environment, from `python/aisim`:
+
+```bash
+python -m collector.fpm_forward.trtllm_fake_rank build \
+  --log out/tep4.log --out tables/<system>/trtllm/<version> \
+  --model-path <model path the prediction queries> --model-config /models/<checkpoint>/config.json \
+  --system <system> --gemm-quant-mode <mode> --kv-cache-dtype <dtype> \
+  --moe-quant-mode <mode> --fmha-quant-mode "" --comm-quant-mode ""
+```
+
+Several `--log` files of one layout and engine settings combine into one
+table. The identity flags must equal what the prediction's model
+configuration queries (`FPMForwardOp`). The topology columns come from the
+layout:
+
+- attention DP writes `tp=1, dp=k`;
+- attention TP writes `tp=k, dp=1`;
+- MoE sizes are written as given.
+
+`--backend-version` defaults to the sessions' TRT-LLM version. Every row's
+`cell_id` is `trtllm_fake_rank_v1:<layout>:rank0`.
+
+### Smoke on one GPU
+
+This smoke runs the tp2 decode sweep of
+`nvidia/Qwen3.8-Flash-Next-NVFP4` (revision
+`fc694b54fb0174e0913e6adf86691ef85a4ead47`) on one GB300 with the verified
+image. It uses MTP, so it checks the session and the rows, not a table:
+
+```bash
+cat > engine.yaml <<'EOF'
+trust_remote_code: true
+modeling_v2: require
+max_batch_size: 256
+max_num_tokens: 16384
+max_seq_len: 10240
+enable_chunked_prefill: true
+cuda_graph_config:
+  enable_padding: true
+  batch_sizes: [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 160, 192, 224, 256]
+moe_config: {backend: TRTLLM}
+kv_cache_config: {free_gpu_memory_fraction: 0.9, mamba_ssm_cache_dtype: bfloat16, enable_block_reuse: false, dtype: fp8}
+speculative_config: {decoding_type: MTP, max_draft_len: 3}
+sparse_attention_config: {algorithm: qsa, index_share_for_mtp_iteration: true}
+EOF
+cat > plan.json <<'EOF'
+{"workloads": [
+  {"kind": "batch", "batches": [8], "isl": 8192, "osl": 8},
+  {"kind": "batch", "batches": [1, 2, 4, 8, 16, 32, 64, 96, 128, 160, 192, 224, 256], "isl": 8192, "osl": 160}
+]}
+EOF
+TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=1.635858 python3 runtime/trtllm_fake_rank_session.py \
+  --model <checkpoint directory> --engine-config engine.yaml --plan plan.json \
+  --layout tp2 --seed 322 --token-id-range 1000 240000 --out smoke-tp2 2>&1 | tee smoke-tp2.log
+```
+
+The session must exit 0. Its `done` marker must show:
+
+- `status: done`;
+- nonzero `allreduce` and `allgather` counts;
+- `dist.get`;
+- no `refused:` entry.
+
+Then extract the rows in the AISim environment:
+
+```bash
+python -m collector.fpm_forward.trtllm_fake_rank build --rows-only --log smoke-tp2.log --out smoke-tp2-rows
+```
+
+Compare its decode rows, by batch size, with those of an earlier session of
+the same plan and engine settings on a verified build. Record the comparison
+and the GPU time under `benchmarks/evidence/`.
 
 ## Resolve cache geometry with a runtime probe
 
