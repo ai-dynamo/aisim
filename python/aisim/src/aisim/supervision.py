@@ -344,7 +344,7 @@ def _run_process(
     shutdown_started: float | None = None
     init_started = started
     cap_started = started
-    last_tree_cpu = 0.0
+    renewed_tree_cpu = 0.0
     try:
         while True:
             current = discover_host()
@@ -360,12 +360,14 @@ def _run_process(
                 # A first-use dataset download is a transfer, not a hung start: the deadline restarts when it ends.
                 init_started = time.monotonic()
                 cap_started = init_started
-            elif not ready_path.exists() and tree.cpu_seconds - last_tree_cpu >= _LIVENESS_CPU_SECONDS:
+            elif not ready_path.exists() and tree.cpu_seconds - renewed_tree_cpu >= _LIVENESS_CPU_SECONDS:
                 # CPU progress across the owned tree means the worker is initializing
                 # (e.g. parsing a large trace), not hung: restart the deadline while
-                # it lasts. The wall cap below keeps a spinning worker bounded.
+                # it lasts. The comparison baseline only moves on renewal, so a worker
+                # earning less than the threshold in one poll still accumulates across
+                # polls. The wall cap below keeps a spinning worker bounded.
                 init_started = time.monotonic()
-            last_tree_cpu = tree.cpu_seconds
+                renewed_tree_cpu = tree.cpu_seconds
             if not ready_path.exists() and time.monotonic() - init_started > policy.initialization_timeout_seconds:
                 event = _last_checkpoint_event(events_path)
                 detail = f"; last checkpoint: {event}" if event else ""

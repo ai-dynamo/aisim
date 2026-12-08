@@ -438,22 +438,25 @@ def test_tree_cpu_accounting_keeps_an_exited_descendants_contribution(tmp_path):
     script = tmp_path / "parent.py"
     script.write_text(
         "import subprocess, sys\n"
-        "end = __import__('time').monotonic() + 0.1\n"
-        "while __import__('time').monotonic() < end:\n"
-        "    pass\n"
-        "child = 'import time\\nend = time.monotonic() + 0.4\\nwhile time.monotonic() < end:\\n    pass\\n'\n"
+        "child = 'import time\\nend = time.monotonic() + 1\\nwhile time.monotonic() < end:\\n    pass\\n'\n"
         "proc = subprocess.Popen([sys.executable, '-c', child])\n"
         "proc.wait()\n"
     )
     process = subprocess.Popen([sys.executable, str(script)])
     tree = OwnedTree(process)
     try:
-        time.sleep(0.2)
+        # Sample until a positive contribution is observed; do not require CPU
+        # time to exceed the observation interval, only that work happened.
+        deadline = time.monotonic() + 10
         tree.sample()  # first sight records baselines only
-        time.sleep(0.15)
-        tree.sample()
-        high = tree.cpu_seconds
-        assert high > 0.15  # both the parent and the child were working
+        high = 0.0
+        while time.monotonic() < deadline:
+            time.sleep(0.1)
+            tree.sample()
+            if tree.cpu_seconds > 0:
+                high = tree.cpu_seconds
+                break
+        assert high > 0  # the tree did real work
         process.wait(timeout=10)
         tree.sample()
         assert tree.cpu_seconds >= high  # an exit must not erase accrued progress
@@ -461,6 +464,26 @@ def test_tree_cpu_accounting_keeps_an_exited_descendants_contribution(tmp_path):
         if process.poll() is None:
             process.terminate()
         process.wait()
+
+
+def test_subthreshold_cpu_progress_accumulates_until_a_stall(tmp_path):
+    # A worker earning less than the per-poll threshold under contention still
+    # makes progress: increments accumulate across polls until they renew the
+    # deadline, and a real stall afterwards still stops the run.
+    result = _run_script(
+        tmp_path,
+        "import time\n"
+        "for _ in range(15):\n"
+        "    end = time.monotonic() + 0.003\n"
+        "    while time.monotonic() < end:\n"
+        "        pass\n"
+        "    time.sleep(0.05)\n"
+        "time.sleep(30)\n",
+        policy=_policy(initialization_timeout_seconds=0.5),
+    )
+    assert result["status"] == "timed_out"
+    assert "execution initialization timed out" in result["reason"]
+    assert result["wall_seconds"] > 1.0  # survived many deadlines on accumulated progress
 
 
 def test_the_initialization_wall_cap_stops_a_worker_that_never_finishes(tmp_path, monkeypatch):
