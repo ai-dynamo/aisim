@@ -2079,7 +2079,10 @@ def _manual_state_cache(rank: Mapping[str, JSONValue], backend: str, role: str) 
             kvcr=rank.get("kvcr") is not None,
         )
     if rank.get("g3_offload") is not None:
-        raise ValueError("state_cache does not support g3_offload")
+        if state_cache.sliding_window is not None:
+            raise ValueError("a sliding-window state_cache does not support g3_offload")
+        if not isinstance(host, dict):
+            raise ValueError("state_cache with g3_offload requires native_host_offload")
     # Only prefill and decode roles transfer KV.
     transfer = ("kv_transfer_bytes_per_token", "kv_transfer_bandwidth") if role == "aggregated" else ()
     conflicts = [

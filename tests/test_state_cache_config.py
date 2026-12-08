@@ -153,6 +153,53 @@ def test_manual_geometry_rejects_unusable_capacity(overrides, error):
         KvCachePredictionConfig.model_validate({**KV, **overrides})
 
 
+G3 = {"scope": "worker_local", "num_g3_blocks": 8}
+HOST_V0_32 = {"num_host_blocks": 8, "connector": "offloading_v0_32"}
+
+
+def test_recurrent_state_accepts_g3_offload_behind_the_v0_32_connector(forbid_estimators):
+    # vLLM's tiering spec writes recurrent states through to its secondary tiers.
+    cache = {**KV, "prefix_match_unit": 64, "host_offload": HOST_V0_32, "g3_offload": G3}
+    KvCachePredictionConfig.model_validate(cache)
+    public = _public(prefix_match_unit=64, host_offload=HOST_V0_32, g3_offload=G3)
+    spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(public))
+    rank = spec.backend_deployment.agg_engine_args
+    assert rank["g3_offload"]["num_g3_blocks"] == 8
+    assert rank["native_host_offload"]["connector"] == "offloading_v0_32"
+    # The direct engine path checks the same rule, and that G3 has a G2 above it.
+    raw = {**RANK, "prefix_match_unit": 64, "native_host_offload": HOST_V0_32, "g3_offload": G3}
+    runner._manual_state_cache(raw, "vllm", "aggregated")
+    without_g2 = {key: value for key, value in raw.items() if key != "native_host_offload"}
+    with pytest.raises(ValueError, match="state_cache with g3_offload requires native_host_offload"):
+        _materialize_engine_role("vllm", "", {}, without_g2, "aggregated")
+
+
+def test_sliding_window_state_rejects_g3_offload(forbid_estimators):
+    # A window checkpoint occupies several G2 blocks, which a G3 promotion cannot reserve.
+    error = "a sliding-window state_cache does not support g3_offload"
+    with pytest.raises(ValidationError, match=error):
+        KvCachePredictionConfig.model_validate(
+            {**KV, "state_cache": WINDOW, "host_offload": HOST_V0_32, "g3_offload": G3}
+        )
+    window = {**STATE, "sliding_window": {"lookahead_tokens": 0}}
+    raw = {**RANK, "state_cache": window, "native_host_offload": HOST_V0_32, "g3_offload": G3}
+    with pytest.raises(ValueError, match=error):
+        runner._manual_state_cache(raw, "vllm", "aggregated")
+
+
+def test_inferred_state_family_decides_g3_offload(auto_k3_payload, auto_dsv4_payload, forbid_estimators):
+    # The family of an inferred state is known only after sizing: Kimi K3's
+    # recurrent state takes G3, DeepSeek V4's sliding window does not.
+    auto_k3_payload["engine"]["workers"]["aggregated"]["kv_cache"].update(
+        block_size=768, prefix_match_unit=768, host_offload=HOST_V0_32, g3_offload=G3
+    )
+    spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(auto_k3_payload))
+    assert spec.backend_deployment.agg_engine_args["g3_offload"]["num_g3_blocks"] == 8
+    auto_dsv4_payload["engine"]["workers"]["aggregated"]["kv_cache"].update(host_offload=HOST_V0_32, g3_offload=G3)
+    with pytest.raises(ValueError, match="a sliding-window state_cache does not support g3_offload"):
+        prediction_to_replay_spec(CorePredictionConfig.model_validate(auto_dsv4_payload))
+
+
 @pytest.mark.parametrize("connector", ["offloading_v0_24", "offloading_v0_32"])
 def test_sliding_window_state_accepts_host_offload(connector, auto_k3_payload, forbid_estimators):
     host_offload = {"num_host_blocks": 8, "connector": connector}
@@ -303,7 +350,6 @@ def test_direct_engine_manual_geometry_does_not_estimate_or_replace_shared_field
         {"gpu_memory_utilization": 0.9},
         {"cuda_graph_reserved_bytes": 1},
         {"native_host_offload": {"num_host_blocks": 8}},
-        {"g3_offload": {"scope": "worker_local", "num_g3_blocks": 8}},
         {"kv_transfer_bytes_per_token": 16},
         {"kv_transfer_bandwidth": 0.0},
         {"kv_transfer_timing_mode": "destination_missing"},

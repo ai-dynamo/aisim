@@ -90,8 +90,10 @@ pub(crate) enum HostPolicy {
     FreeQueue,
     /// A block is ranked when its store is admitted and keeps its rank while
     /// pending or pinned; only [`HostTier::touch`] re-ranks it. Victims are the
-    /// lowest-ranked resident, unpinned blocks. External reservations (G3,
-    /// KVCR) are not planned on such a tier.
+    /// lowest-ranked resident, unpinned blocks. Since the order also holds
+    /// pending and pinned blocks, a G3 promotion's external plan passes over
+    /// them ([`HostTier::plan_reserve_unless`]). KVCR does not plan on such a
+    /// tier: it requires `offloading_v0_24`.
     Ranked,
 }
 
@@ -1026,7 +1028,16 @@ impl HostTier {
                 && self
                     .lru
                     .oldest_after(plan.cursor)
-                    .any(|(_, key)| !plan.protected.contains(&key)))
+                    .any(|(_, key)| !plan.protected.contains(&key) && self.evictable(key)))
+    }
+
+    /// A resident block no transfer pins. Outside a [`HostPolicy::Ranked`]
+    /// tier every block in the LRU is one; a ranked tier also orders pending
+    /// stores and pinned blocks, which an external plan must pass over.
+    fn evictable(&self, key: HostBlockKey) -> bool {
+        self.entries
+            .get(&key)
+            .is_some_and(|entry| entry.state == EntryState::Resident && entry.load_pins == 0)
     }
 
     /// [`Self::plan_reserve`] that also never evicts a block `in_use`.
@@ -1043,16 +1054,14 @@ impl HostTier {
             if self.config.eviction == HostEviction::Caller {
                 return false;
             }
-            // Outside a ranked tier, which is never planned on, the LRU holds
-            // exactly the resident, unpinned blocks, so each block past the
-            // cursor is a candidate; earlier ones are victims or protected.
-            // Planning borrows the tier immutably, so the cursor node stays
-            // linked until the plan is applied.
-            let Some((node, victim)) = self
-                .lru
-                .oldest_after(plan.cursor)
-                .find(|(_, key)| !plan.protected.contains(key) && !in_use(*key))
-            else {
+            // Blocks before the cursor are victims, protected, in use, or (in
+            // a ranked tier, whose order also holds pending stores and pinned
+            // blocks) not evictable; none of that changes while the plan is
+            // built. Planning borrows the tier immutably, so the cursor node
+            // stays linked until the plan is applied.
+            let Some((node, victim)) = self.lru.oldest_after(plan.cursor).find(|(_, key)| {
+                !plan.protected.contains(key) && !in_use(*key) && self.evictable(*key)
+            }) else {
                 return false;
             };
             debug_assert!(self.entries.get(&victim).is_some_and(|entry| {
@@ -1109,15 +1118,26 @@ impl HostTier {
         meta: Option<Vec<HostBlockMeta>>,
         now: f64,
     ) -> TransferId {
+        let meta = meta.map(|meta| meta.into_iter().map(Some).collect());
+        self.reserve_planned_optional_meta(client, owner, plan, meta, now)
+    }
+
+    /// [`Self::reserve_planned`] with metadata per reserved key, so a
+    /// promotion can mix blocks with metadata and hybrid state keys without.
+    pub(crate) fn reserve_planned_optional_meta(
+        &mut self,
+        client: u64,
+        owner: Uuid,
+        plan: ExternalPlan,
+        meta: Option<Vec<Option<HostBlockMeta>>>,
+        now: f64,
+    ) -> TransferId {
         assert!(
             !plan.reserved.is_empty(),
             "an external plan reserves a block"
         );
         let now_ms = self.prepare_mutation(now);
-        let meta = match meta {
-            Some(meta) => meta.into_iter().map(Some).collect(),
-            None => vec![None; plan.reserved.len()],
-        };
+        let meta = meta.unwrap_or_else(|| vec![None; plan.reserved.len()]);
         assert_eq!(meta.len(), plan.reserved.len());
         let units = (plan.reserved.len(), 1);
         self.admit(
@@ -1224,7 +1244,10 @@ impl HostTier {
             assert_eq!(entry.state, EntryState::PendingStore { transfer_id: id });
             entry.state = EntryState::Resident;
             entry.kvcr_origin = kvcr_origin;
-            if entry.load_pins == 0 {
+            // A ranked tier ranked the entry when its reservation was
+            // admitted and keeps that rank, as a native store's completion
+            // does (`touch_cohort`); the others order it from now on.
+            if entry.load_pins == 0 && self.config.policy != HostPolicy::Ranked {
                 self.lru.touch(&mut entry.lru_slot, *key);
             }
         }
@@ -3818,6 +3841,53 @@ pub(crate) mod tests {
             load(&mut tier, &[a, c], now);
             assert_eq!(tier.lru_order(), loaded, "{policy:?}");
         }
+    }
+
+    #[test]
+    fn an_external_plan_on_a_ranked_tier_evicts_only_resident_unpinned_blocks() {
+        // A ranked (vLLM 0.32) tier keeps pending stores and pinned blocks in
+        // its order. A G3 promotion's plan must pass over them: A is pinned by
+        // a load, C is still being stored, so only B can make room.
+        let mut tier = policy_tier(3, HostPolicy::Ranked);
+        let (a, b, c) = (key(1), key(2), key(3));
+        let mut now = make_resident(&mut tier, &[a], 0.0);
+        now = make_resident(&mut tier, &[b], now);
+        tier.pin_external(&[a]);
+        assert!(matches!(
+            tier.prepare_store(C, request_id(), &[c], None, now),
+            StoreOutcome::Prepared { .. }
+        ));
+        assert_eq!(tier.submit_prepared_stores(C, now), 1);
+        assert_eq!(tier.lru_order(), [a, b, c]);
+        let mut plan = tier.plan_external(&[], now);
+        assert!(matches!(tier.lookup(c), Lookup::Pending { .. }));
+        assert!(tier.plan_has_room(&plan));
+        assert!(tier.plan_reserve(&mut plan, key(10)));
+        assert_eq!(plan.victims(), [b]);
+        assert!(!tier.plan_has_room(&plan));
+        assert!(!tier.plan_reserve(&mut plan, key(11)));
+        tier.reserve_planned(C, request_id(), plan, None, now);
+        assert!(tier.is_resident(a) && !tier.is_resident(b));
+        assert!(matches!(tier.lookup(c), Lookup::Pending { .. }));
+    }
+
+    #[test]
+    fn a_ranked_tier_keeps_an_external_reservation_s_rank_when_it_completes() {
+        // vLLM 0.32 ranks a promoted block when its write is prepared. A slow
+        // G3 read that completes after a newer store must not re-rank it
+        // newest: the next store evicts the older promotion, not the store.
+        let mut tier = policy_tier(2, HostPolicy::Ranked);
+        let (a, b, c) = (key(1), key(2), key(3));
+        let StoreOutcome::Prepared { transfer_id, .. } =
+            tier.reserve_external(C, request_id(), &[a], None, 0.0)
+        else {
+            panic!("an empty pool takes the promotion")
+        };
+        let now = make_resident(&mut tier, &[b], 0.0);
+        tier.complete_external(transfer_id);
+        assert_eq!(tier.lru_order(), [a, b]);
+        make_resident(&mut tier, &[c], now);
+        assert!(!tier.is_resident(a) && tier.is_resident(b) && tier.is_resident(c));
     }
 
     #[test]

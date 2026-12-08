@@ -2012,9 +2012,17 @@ impl EngineConfig {
                     );
                 }
             }
+            // vLLM's tiering spec cascades a hybrid model's recurrent states to
+            // its secondary tiers like attention blocks. Replay keeps them in
+            // G3 as one block per slot; a sliding-window checkpoint occupies
+            // several G2 blocks, which a G3 promotion cannot reserve.
             ensure!(
-                self.g3_offload.is_none(),
-                "state_cache does not support g3_offload"
+                self.g3_offload.is_none() || state_cache.sliding_window.is_none(),
+                "a sliding-window state_cache does not support g3_offload"
+            );
+            ensure!(
+                self.g3_offload.is_none() || self.native_host_offload.is_some(),
+                "state_cache with g3_offload requires native_host_offload"
             );
             ensure!(
                 self.prefix_match_unit.is_none()
@@ -2335,9 +2343,11 @@ impl EngineConfig {
                 .native_host_offload
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("g3_offload requires native_host_offload"))?;
+            // vLLM's tiering spec runs behind the `OffloadingConnector`;
+            // `SimpleCPUOffloadConnector` has no secondary tiers.
             ensure!(
-                host.connector.is_default(),
-                "g3_offload requires host_offload.connector=offloading_v0_24"
+                host.connector != G2Connector::SimpleCpuV032,
+                "g3_offload requires host_offload.connector=offloading_v0_24 or offloading_v0_32"
             );
             // A decode worker starts from the transferred prefix.
             ensure!(
@@ -3083,7 +3093,7 @@ mod tests {
             (
                 "g3_offload",
                 serde_json::json!({"scope": "worker_local", "num_g3_blocks": 8}),
-                "g3_offload",
+                "state_cache with g3_offload requires native_host_offload",
             ),
         ] {
             let mut input = state_cache_config_json();
@@ -4405,13 +4415,13 @@ mod tests {
             (
                 |config| {
                     config.native_host_offload.as_mut().unwrap().connector =
-                        G2Connector::OffloadingV032;
+                        G2Connector::SimpleCpuV032;
                     config.g3_offload = serde_json::from_value(serde_json::json!(
                         {"scope": "worker_local", "num_g3_blocks": 1}
                     ))
                     .unwrap();
                 },
-                "g3_offload requires host_offload.connector=offloading_v0_24",
+                "g3_offload requires host_offload.connector=offloading_v0_24 or offloading_v0_32",
             ),
         ];
         for &(mutate, expected) in cases {

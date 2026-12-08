@@ -114,6 +114,9 @@ pub(crate) struct G3Tier {
     queues: Vec<Vec<Completion>>,
     last_job_id: u64,
     pub(crate) completion_epoch: u64,
+    /// Changes whenever a key joins or leaves a pool, so a reader of
+    /// [`Self::contains`] can tell that its answers still hold.
+    pub(crate) membership_epoch: u64,
     pub stats: G3Stats,
 }
 
@@ -157,6 +160,7 @@ impl G3Tier {
             queues: Vec::new(),
             last_job_id: 0,
             completion_epoch: 0,
+            membership_epoch: 0,
             stats: G3Stats::default(),
         };
         for worker in 0..workers {
@@ -209,6 +213,7 @@ impl G3Tier {
         self.workers.remove(&worker);
         if self.config.scope == G3Scope::WorkerLocal {
             self.pools.remove(&worker);
+            self.membership_epoch += 1;
         }
         Ok(())
     }
@@ -310,6 +315,7 @@ impl G3Tier {
                 lru.remove(&mut entry.lru_slot);
                 self.stats.evictions += 1;
             }
+            self.membership_epoch += 1;
             for key in &keys {
                 let entry = Entry {
                     pending: true,

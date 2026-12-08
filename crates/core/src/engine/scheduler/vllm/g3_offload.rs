@@ -4,7 +4,6 @@
 //! G3 writes own G2 source pins; promotions own pending G2 destinations.
 //! Request termination detaches from admitted promotions rather than aborting I/O.
 use super::host_offload::{MAX_RESTORE_ROUNDS_WITHOUT_PROGRESS, RestoreRounds};
-use super::kvcr::planned_meta;
 use crate::engine::g3_offload::{Direction, Probe, SharedG3Tier};
 use crate::engine::host_offload::{
     ExternalPlan, HostBlockKey, HostBlockMeta, HostTier, Lookup, TransferId,
@@ -27,9 +26,13 @@ struct G3StagingState {
 pub(super) struct HeldPrefix {
     /// The [`HostTier::lookup_epoch`] the keys were read at.
     epoch: u64,
-    /// How many keys were read: a suffix of the request's prompt blocks,
-    /// which its length identifies.
+    /// How many keys were read, and the first of them. Without a hybrid
+    /// state the keys are a suffix of the request's prompt blocks, which the
+    /// length identifies; a hybrid list (blocks, then a boundary's state
+    /// slots) also needs its first key, because a deeper start with a deeper
+    /// boundary keeps the length.
     keys_len: usize,
+    first: Option<HostBlockKey>,
     len: usize,
     /// Whether any of the `len` keys was pending.
     pending: bool,
@@ -40,6 +43,7 @@ impl HeldPrefix {
         let mut held = Self {
             epoch: tier.lookup_epoch(),
             keys_len: keys.len(),
+            first: keys.first().copied(),
             ..Self::default()
         };
         for key in keys {
@@ -57,12 +61,62 @@ impl HeldPrefix {
     /// them. Returns how many leading keys G2 holds and whether one of those
     /// is pending.
     pub(super) fn refresh(&mut self, tier: &HostTier, keys: &[HostBlockKey]) -> (usize, bool) {
-        if (self.epoch, self.keys_len) != (tier.lookup_epoch(), keys.len()) {
+        if (self.epoch, self.keys_len, self.first)
+            != (tier.lookup_epoch(), keys.len(), keys.first().copied())
+        {
             *self = Self::read(tier, keys);
         }
         debug_assert_eq!(*self, Self::read(tier, keys));
         (self.len, self.pending)
     }
+}
+
+/// The deepest boundary a hybrid request could restore from G2 and G3 at its
+/// latest [`VllmG3OffloadAdapter::stage`], with the tier states it was found
+/// in. A blocked queue head stages on every pass; while neither tier gained
+/// or lost a key and the request's block keys are the same, the search is
+/// not repeated. The default is no reading.
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct RecoverableBoundary {
+    reading: Option<BoundaryReading>,
+}
+
+#[derive(Debug, PartialEq)]
+struct BoundaryReading {
+    g2_epoch: u64,
+    g3_epoch: u64,
+    keys_len: usize,
+    first: Option<HostBlockKey>,
+    blocks: usize,
+}
+
+/// A hybrid request's G3 promotion: the state keys of a boundary, and the
+/// request's memo of its deepest recoverable boundary.
+pub(super) struct HybridStage<'a> {
+    pub(super) state_keys: &'a dyn Fn(HostBlockKey) -> Vec<HostBlockKey>,
+    pub(super) boundary: &'a mut RecoverableBoundary,
+}
+
+/// Metadata for each `planned` key, in order: a planned subsequence of `keys`,
+/// whose first `meta.len()` entries are blocks with metadata. Later keys (a
+/// hybrid state's slots) have none.
+fn planned_optional_meta(
+    keys: &[HostBlockKey],
+    meta: &[HostBlockMeta],
+    planned: &[HostBlockKey],
+) -> Vec<Option<HostBlockMeta>> {
+    let mut planned = planned.iter().peekable();
+    let out = keys
+        .iter()
+        .enumerate()
+        .filter(|(_, key)| planned.next_if(|planned| **planned == **key).is_some())
+        .map(|(index, _)| meta.get(index).cloned())
+        .collect();
+    debug_assert!(
+        planned.next().is_none(),
+        "planned keys follow `keys` in order"
+    );
+    out
 }
 
 pub(super) struct VllmG3OffloadAdapter {
@@ -125,6 +179,12 @@ impl VllmG3OffloadAdapter {
     /// Promote, as one G2 reservation, the leading `keys` G2 lacks and G3
     /// holds. Return true only when a concrete pending transfer can wake the
     /// lookup.
+    ///
+    /// With `state_keys` (a hybrid model's recurrent state at a block
+    /// boundary, one key per slot), a G2 hit ends at the deepest boundary that
+    /// holds the attention prefix and every slot of its state. The promotion
+    /// then stops at the deepest boundary whose prefix and state G2 and G3
+    /// hold between them, and brings that state back with the blocks.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn stage(
         &mut self,
@@ -135,19 +195,41 @@ impl VllmG3OffloadAdapter {
         held: &mut HeldPrefix,
         keys: &[HostBlockKey],
         meta: Option<&[HostBlockMeta]>,
+        hybrid: Option<HybridStage<'_>>,
         now: f64,
     ) -> bool {
         if now > self.attempted_at {
             self.attempted_at = now;
             self.attempted.clear();
         }
+        let hybrid_keys;
+        let (keys, meta) = match hybrid {
+            None => (keys, meta),
+            Some(HybridStage {
+                state_keys,
+                boundary,
+            }) => {
+                let blocks = self.recoverable_boundary(tier, keys, state_keys, boundary);
+                hybrid_keys = if blocks == 0 {
+                    Vec::new()
+                } else {
+                    let mut all = keys[..blocks].to_vec();
+                    all.extend(state_keys(keys[blocks - 1]));
+                    all
+                };
+                // `meta` follows the blocks; the trailing state keys have none.
+                (&hybrid_keys[..], meta.map(|meta| &meta[..blocks]))
+            }
+        };
         let (held_len, mut deferred) = held.refresh(tier, keys);
         let (mut plan, mut no_room) = (None::<ExternalPlan>, None);
         let mut registry = self.registry.lock().unwrap();
         // Like vLLM's tiering manager, which reserves each promoted block with
         // its own `prepare_write([key])`, a promotion protects only the blocks
         // it reserves: it may evict a later G2 hit of this same prefix, which
-        // the walk then sees as missing.
+        // the walk then sees as missing. vLLM's CPU tier protects only the
+        // keys of the write (`protected = set(keys)` in its `_prepare_store`),
+        // so the same holds for a hybrid boundary state that only G2 holds.
         for key in keys[held_len..].iter().copied() {
             match tier.planned_lookup(plan.as_ref(), key) {
                 Lookup::Hit => {}
@@ -195,8 +277,9 @@ impl VllmG3OffloadAdapter {
             .map(|plan| plan.reserved().to_vec())
             .unwrap_or_default();
         let reservation = plan.map(|plan| {
-            let meta = meta.map(|meta| planned_meta(keys, meta, &missing));
-            tier.reserve_planned(client, owner, plan, meta, now)
+            // State keys carry no router identity: only blocks have metadata.
+            let meta = meta.map(|meta| planned_optional_meta(keys, meta, &missing));
+            tier.reserve_planned_optional_meta(client, owner, plan, meta, now)
         });
         if let Some(key) = no_room {
             tier.note_external_capacity_retry(owner, key, now);
@@ -229,6 +312,57 @@ impl VllmG3OffloadAdapter {
         );
         self.epoch += 1;
         true
+    }
+
+    /// The deepest block count `n` such that G2 and G3 between them hold
+    /// `keys[..n]` and every key of the state at `keys[n - 1]`, or 0. Searched
+    /// again only when G2's lookup epoch, G3's membership or the keys changed
+    /// since `boundary`'s reading. Read-only: it touches neither tier's
+    /// recency nor G3's lookup counters.
+    fn recoverable_boundary(
+        &self,
+        tier: &HostTier,
+        keys: &[HostBlockKey],
+        state_keys: &dyn Fn(HostBlockKey) -> Vec<HostBlockKey>,
+        boundary: &mut RecoverableBoundary,
+    ) -> usize {
+        let registry = self.registry.lock().unwrap();
+        let search = || {
+            let held = |key: HostBlockKey| {
+                !matches!(tier.lookup(key), Lookup::Miss) || registry.contains(self.worker, key)
+            };
+            let run = keys.iter().take_while(|key| held(**key)).count();
+            (1..=run)
+                .rev()
+                .find(|&blocks| state_keys(keys[blocks - 1]).into_iter().all(held))
+                .unwrap_or(0)
+        };
+        let identity = (
+            tier.lookup_epoch(),
+            registry.membership_epoch,
+            keys.len(),
+            keys.first().copied(),
+        );
+        let fresh = boundary.reading.as_ref().is_some_and(|reading| {
+            (
+                reading.g2_epoch,
+                reading.g3_epoch,
+                reading.keys_len,
+                reading.first,
+            ) == identity
+        });
+        if !fresh {
+            boundary.reading = Some(BoundaryReading {
+                g2_epoch: identity.0,
+                g3_epoch: identity.1,
+                keys_len: identity.2,
+                first: identity.3,
+                blocks: search(),
+            });
+        }
+        let blocks = boundary.reading.as_ref().unwrap().blocks;
+        debug_assert_eq!(blocks, search());
+        blocks
     }
 
     pub(super) fn advance(&mut self, tier: &mut HostTier, now: f64) -> bool {
@@ -344,7 +478,7 @@ mod tests {
             now: f64,
         ) -> bool {
             let (restore, held) = (&mut Default::default(), &mut Default::default());
-            self.stage(tier, C, owner, restore, held, keys, None, now)
+            self.stage(tier, C, owner, restore, held, keys, None, None, now)
         }
     }
 
@@ -355,6 +489,155 @@ mod tests {
         r.take_completed(0, now);
         tier.tick(C, now);
         now
+    }
+
+    /// The two slots of a recurrent state at the boundary that ends at `prefix`.
+    fn two_slots(prefix: HostBlockKey) -> Vec<HostBlockKey> {
+        (0..2)
+            .map(|slot| HostBlockKey::state(prefix.sequence_hash(), slot))
+            .collect()
+    }
+
+    fn stage_hybrid(
+        g3: &mut VllmG3OffloadAdapter,
+        tier: &mut HostTier,
+        keys: &[HostBlockKey],
+        now: f64,
+    ) -> bool {
+        let (restore, held) = (&mut Default::default(), &mut Default::default());
+        let slots: &dyn Fn(HostBlockKey) -> Vec<HostBlockKey> = &two_slots;
+        let boundary = &mut RecoverableBoundary::default();
+        g3.stage(
+            tier,
+            C,
+            Uuid::nil(),
+            restore,
+            held,
+            keys,
+            None,
+            Some(HybridStage {
+                state_keys: slots,
+                boundary,
+            }),
+            now,
+        )
+    }
+
+    #[test]
+    fn a_hybrid_promotion_stops_at_the_deepest_boundary_with_every_state_slot() {
+        // G3 holds A, B and C, both slots of the state at B, and only slot 0
+        // of the state at C. A hit could end at B, not C, so the promotion is
+        // A, B and B's state, in one read of four blocks.
+        let (mut g3, mut tier, registry) = fixture(8);
+        let [a, b, c] = [1, 2, 3].map(HostBlockKey::new);
+        let mut stored = vec![a, b, c];
+        stored.extend(two_slots(b));
+        stored.push(two_slots(c)[0]);
+        let now = seed_secondary(&registry, &mut tier, &stored);
+        assert!(stage_hybrid(&mut g3, &mut tier, &[a, b, c], now));
+        for key in [a, b].into_iter().chain(two_slots(b)) {
+            assert!(
+                matches!(tier.lookup(key), Lookup::Pending { .. }),
+                "{key:?}"
+            );
+        }
+        assert_eq!(tier.lookup(c), Lookup::Miss);
+        assert_eq!(tier.lookup(two_slots(c)[0]), Lookup::Miss);
+        g3.advance(&mut tier, now + 10.0);
+        for key in [a, b].into_iter().chain(two_slots(b)) {
+            assert_eq!(tier.lookup(key), Lookup::Hit, "{key:?}");
+        }
+        let stats = registry.lock().unwrap().snapshot();
+        assert_eq!(stats.read.completed_jobs, 1);
+        assert_eq!(stats.read.completed_bytes, 4_000_000);
+    }
+
+    #[test]
+    fn a_hybrid_prefix_without_a_complete_state_is_not_promoted() {
+        // Blocks alone cannot resume a recurrent model, so G3 reads nothing.
+        let (mut g3, mut tier, registry) = fixture(8);
+        let [a, b] = [1, 2].map(HostBlockKey::new);
+        let now = seed_secondary(&registry, &mut tier, &[a, b, two_slots(b)[0]]);
+        assert!(!stage_hybrid(&mut g3, &mut tier, &[a, b], now));
+        assert_eq!(registry.lock().unwrap().snapshot().read.submitted_jobs, 0);
+        assert_eq!(tier.lookup(a), Lookup::Miss);
+    }
+
+    #[test]
+    fn a_hybrid_promotion_reads_only_what_g2_lacks() {
+        // G2 still holds the state at B; G3 restores the evicted blocks.
+        let (mut g3, mut tier, registry) = fixture(8);
+        let [a, b] = [1, 2].map(HostBlockKey::new);
+        for key in two_slots(b) {
+            seed(&mut tier, key);
+        }
+        let now = seed_secondary(&registry, &mut tier, &[a, b]);
+        assert!(stage_hybrid(&mut g3, &mut tier, &[a, b], now));
+        g3.advance(&mut tier, now + 10.0);
+        for key in [a, b].into_iter().chain(two_slots(b)) {
+            assert_eq!(tier.lookup(key), Lookup::Hit, "{key:?}");
+        }
+        assert_eq!(
+            registry.lock().unwrap().snapshot().read.completed_bytes,
+            2_000_000
+        );
+    }
+
+    #[test]
+    fn a_held_prefix_reads_again_when_the_first_key_moves() {
+        // Two hybrid lists of one length at one G2 epoch: a deeper start with
+        // a deeper boundary. The memo must not reuse the first list's count.
+        let (_, mut tier, _) = fixture(8);
+        let [a, b, c] = [1, 2, 3].map(HostBlockKey::new);
+        seed(&mut tier, a);
+        let mut held = HeldPrefix::default();
+        assert_eq!(held.refresh(&tier, &[a, b]), (1, false));
+        assert_eq!(held.refresh(&tier, &[b, c]), (0, false));
+    }
+
+    #[test]
+    fn the_boundary_memo_follows_g3_membership() {
+        // G2 is unchanged throughout; G3 gaining the state at B makes B
+        // recoverable, so the memoized 0 must not be reused.
+        let (g3, tier, registry) = fixture(8);
+        let [a, b] = [1, 2].map(HostBlockKey::new);
+        let mut boundary = RecoverableBoundary::default();
+        let now = {
+            let mut r = registry.lock().unwrap();
+            r.submit(1, Direction::Write, &[a, b], 0.0).unwrap();
+            r.take_completed(1, 10.0);
+            10.0
+        };
+        assert_eq!(
+            g3.recoverable_boundary(&tier, &[a, b], &two_slots, &mut boundary),
+            0
+        );
+        assert_eq!(
+            g3.recoverable_boundary(&tier, &[a, b], &two_slots, &mut boundary),
+            0
+        );
+        {
+            let mut r = registry.lock().unwrap();
+            r.submit(1, Direction::Write, &two_slots(b), now).unwrap();
+        }
+        assert_eq!(
+            g3.recoverable_boundary(&tier, &[a, b], &two_slots, &mut boundary),
+            2
+        );
+    }
+
+    #[test]
+    fn optional_meta_follows_the_planned_blocks_and_leaves_states_bare() {
+        let [a, b, s] = [1, 2, 3].map(HostBlockKey::new);
+        let meta = |position| HostBlockMeta {
+            cache_salt: None,
+            parent: None,
+            tokens_hash: 0,
+            position,
+            session_id: None,
+        };
+        let planned = planned_optional_meta(&[a, b, s], &[meta(0), meta(1)], &[b, s]);
+        assert_eq!(planned, vec![Some(meta(1)), None]);
     }
 
     #[test]
@@ -450,7 +733,17 @@ mod tests {
         let mut held = HeldPrefix::default();
         let mut stage = |g3: &mut VllmG3OffloadAdapter, tier: &mut HostTier, now: f64| {
             let restore = &mut Default::default();
-            g3.stage(tier, C, Uuid::nil(), restore, &mut held, &[a, b], None, now)
+            g3.stage(
+                tier,
+                C,
+                Uuid::nil(),
+                restore,
+                &mut held,
+                &[a, b],
+                None,
+                None,
+                now,
+            )
         };
 
         seed(&mut tier, a);
@@ -733,7 +1026,17 @@ mod tests {
         let (mut restore, mut held) = (RestoreRounds::default(), HeldPrefix::default());
         let mut stage =
             |g3: &mut VllmG3OffloadAdapter, tier: &mut HostTier, restore: &mut _, now| {
-                g3.stage(tier, C, Uuid::nil(), restore, &mut held, &[a, b], None, now)
+                g3.stage(
+                    tier,
+                    C,
+                    Uuid::nil(),
+                    restore,
+                    &mut held,
+                    &[a, b],
+                    None,
+                    None,
+                    now,
+                )
             };
         // Rank progress before round 10 starts the count over.
         let rounds = 10 + MAX_RESTORE_ROUNDS_WITHOUT_PROGRESS;

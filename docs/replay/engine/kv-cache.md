@@ -419,7 +419,7 @@ aisim predict --stack engine --config host-offload-prediction.yaml --capture-per
 | `latency_to_first_byte_ms` | `0.0` | Fixed delay before each transfer starts moving bytes. |
 | `shared_d2h_bandwidth_gbps` | `80.0` | Total GPU→host bandwidth of the pool. `cluster_shared` only. |
 | `shared_h2d_bandwidth_gbps` | `80.0` | Total host→GPU bandwidth of the pool. `cluster_shared` only. |
-| `connector` | `offloading_v0_24` | vLLM connector whose rules G2 follows: `offloading_v0_24`, `offloading_v0_32` or `simple_cpu_v0_32`. The last two need the aggregated worker, `dp_rank_local` and no `g3_offload` or `kvcr`, except that a sliding-window [state cache](#state-cache) takes `offloading_v0_32` on prefill and decode workers too; see [connector profiles](#g2-connector-profiles). |
+| `connector` | `offloading_v0_24` | vLLM connector whose rules G2 follows: `offloading_v0_24`, `offloading_v0_32` or `simple_cpu_v0_32`. The last two need the aggregated worker, `dp_rank_local` and no `kvcr`, except that a sliding-window [state cache](#state-cache) takes `offloading_v0_32` on prefill and decode workers too. `g3_offload` takes either offloading connector, not `simple_cpu_v0_32`; see [connector profiles](#g2-connector-profiles). |
 
 `recommend` keeps `host_offload` fixed; its size and bandwidth are not searched.
 
@@ -631,6 +631,16 @@ These defaults are modeling assumptions, not measured values.
   bandwidth, so the per-worker limit also bounds a multi-GPU worker.
 - In P/D, G3 belongs to the prefill workers. A decode worker starts from the
   transferred prefix and rejects `g3_offload`.
+- With a recurrent [state cache](#hybrid-g2) (a hybrid model, which needs
+  `host_offload.connector: offloading_v0_32`), G3 also keeps the states G2
+  stores, one block per state slot, as vLLM's tiering spec cascades every key
+  its CPU tier stores to its secondary tiers. A G2 hit ends at the deepest
+  block boundary that holds the prefix and every slot of its state, so a G3
+  promotion stops at the deepest boundary whose prefix and state G2 and G3
+  hold between them, and brings that state back with the blocks. A prefix
+  without a complete state is not promoted. Like a block, a state that G2
+  still holds is not protected from the promotion, which can evict it and
+  read it again.
 - With `worker_local`, total bandwidth grows with the worker count (16 workers
   at 10 GB/s reach 160 GB/s). `cluster_shared` caps it at the shared limits and
   divides them max-min fairly, as in a [shared G2 pool](#g2-scope).
@@ -647,9 +657,15 @@ Supported: vLLM aggregated or prefill workers with any `attention_data`, prefix
 caching and either G2 scope; fixed workers or Planner-scaled aggregated
 workers; canonical MTP
 [as G2 supports it](#supported); [agentic traffic](#agentic-g2) on fixed
-workers. Rejected: `recommend`, decode workers, other speculation, a
-[state cache](#hybrid-g2), `kvcr`, and a `host_offload.connector` other than
-`offloading_v0_24`.
+workers; a recurrent [state cache](#hybrid-g2) with a manual or inferred
+geometry on an aggregated worker, whose G2 follows `offloading_v0_32` and so
+has `scope: dp_rank_local`. `host_offload.connector: offloading_v0_32` is
+aggregated-only and rank-local, so a prefill worker's G3, or one below a
+cluster-shared G2, follows `offloading_v0_24`.
+Rejected: `recommend`, decode workers, other speculation, a sliding-window
+state cache, an [observed Mamba pool](#other-cache-modes) (an FPM profile with
+`cache_layout: mamba_align`, which supports HBM replay only), `kvcr`, and
+`host_offload.connector: simple_cpu_v0_32`.
 
 When a request's prefix is larger than G2 can hold, restores can keep evicting
 each other. If the rank makes no progress for 1,024 consecutive restore rounds,
@@ -1187,9 +1203,10 @@ EAGLE block drop.
 This explicit mode models full-state scratch storage, not ReplaySSM or
 RecoverSSM rings or temporary records.
 
-Rejected: `recommend`, G3 offload, G2 for a recurrent state except as a
-[hybrid G2](#hybrid-g2), G2 for a sliding-window state with `kvcr` or a
-`host_offload.connector` other than `offloading_v0_24`, and speculative
+Rejected: `recommend`, G3 offload for a sliding-window state (a recurrent
+state takes [G3](#g3-offload) behind a hybrid G2), G2 for a recurrent state
+except as a [hybrid G2](#hybrid-g2), G2 for a sliding-window state with `kvcr`
+or `host_offload.connector: simple_cpu_v0_32`, and speculative
 sub-block matching without an explicit full-state scratch count.
 
 ## Other cache modes
@@ -1197,6 +1214,7 @@ sub-block matching without an explicit full-state scratch count.
 - **Observed Mamba pools.** An FPM profile with `cache_layout: mamba_align`
   supplies the shared pool and state reservations for aggregated vLLM; see
   [memory accounting](../../perf-model/memory.md#observed-mamba-align-pools).
+  It supports HBM replay only: no `host_offload` or `g3_offload`.
 - **Grouped caches.** Some whole-forward (FPM) profiles describe several KV
   groups, such as sliding-window and full attention, sharing one byte budget.
   Replay then allocates each group separately. A `state` group holds a fixed

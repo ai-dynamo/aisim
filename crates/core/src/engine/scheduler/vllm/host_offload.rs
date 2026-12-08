@@ -183,6 +183,8 @@ pub(super) struct VllmHostRequestState {
     restore_rounds: RestoreRounds,
     /// What the latest G3 or KVCR staging found in G2.
     g3_held: super::g3_offload::HeldPrefix,
+    /// A hybrid request's memo of its deepest boundary G2 and G3 could restore.
+    g3_boundary: super::g3_offload::RecoverableBoundary,
     next_store_block: usize,
     latest_store: Option<TransferId>,
     load: Option<LoadState>,
@@ -272,6 +274,7 @@ impl VllmHostRequestState {
             kv_hint,
             restore_rounds: RestoreRounds::default(),
             g3_held: Default::default(),
+            g3_boundary: Default::default(),
             next_store_block: 0,
             latest_store: None,
             load: None,
@@ -477,8 +480,10 @@ pub(super) struct VllmHostOffloadAdapter {
     rules: ConnectorRules,
     /// Set when G1 has a state cache: G2 keeps its states too.
     hybrid: Option<HybridStates>,
-    /// Stores in flight that copy sliding-window checkpoints only: with no
-    /// token block they carry no G1 source dependency.
+    /// Stores in flight that copy only a sliding-window checkpoint's states:
+    /// with no token block they carry no G1 source dependency. G3 still takes
+    /// their keys. (A recurrent state's boundary hand-off attaches its own G1
+    /// source dependency and is not one of these.)
     checkpoint_stores: FxHashSet<TransferId>,
     /// The rank publishes G2 residency as `HostPinned` KV events.
     publishes_residency: bool,
@@ -729,19 +734,36 @@ impl VllmHostOffloadAdapter {
             HostLookup::Miss
         } else if let Some(g3) = g3
             && !request.restore_rounds.bypassed()
-            && g3.stage(
-                &mut tier,
-                host.id(),
-                request.owner,
-                &mut request.restore_rounds,
-                &mut request.g3_held,
-                &request.block_keys[base_g1_blocks..request.prompt_blocks],
-                request
-                    .block_meta
-                    .as_deref()
-                    .map(|meta| &meta[base_g1_blocks..request.prompt_blocks]),
-                now_ms,
-            )
+            && {
+                // A hybrid hit cannot pass `end`, so G3 promotes no further,
+                // and it brings back the state at the boundary it resumes at.
+                let g3_end = if hybrid.is_some() {
+                    end
+                } else {
+                    request.prompt_blocks
+                };
+                let state_keys = hybrid.map(|hybrid| move |prefix| hybrid.keys(prefix));
+                let hybrid_stage = state_keys
+                    .as_ref()
+                    .map(|keys| super::g3_offload::HybridStage {
+                        state_keys: keys as &dyn Fn(HostBlockKey) -> Vec<HostBlockKey>,
+                        boundary: &mut request.g3_boundary,
+                    });
+                g3.stage(
+                    &mut tier,
+                    host.id(),
+                    request.owner,
+                    &mut request.restore_rounds,
+                    &mut request.g3_held,
+                    &request.block_keys[base_g1_blocks..g3_end],
+                    request
+                        .block_meta
+                        .as_deref()
+                        .map(|meta| &meta[base_g1_blocks..g3_end]),
+                    hybrid_stage,
+                    now_ms,
+                )
+            }
         {
             HostLookup::Deferred
         } else if let Some(kvcr) = kvcr
@@ -995,13 +1017,15 @@ impl VllmHostOffloadAdapter {
             if self.hold_load_keys {
                 self.completed_stores.insert(*transfer_id, *at_ms);
             }
-            if self.checkpoint_stores.remove(transfer_id) {
-                continue;
+            // A state-only store has no G1 source dependency. Its states are
+            // written through to G3 like blocks, as vLLM's tiering manager
+            // cascades every key the CPU tier stores.
+            if !self.checkpoint_stores.remove(transfer_id) {
+                assert!(kv_manager.satisfy_native_source_dependency(
+                    source_dependency(*transfer_id),
+                    retain_source_read,
+                ));
             }
-            assert!(kv_manager.satisfy_native_source_dependency(
-                source_dependency(*transfer_id),
-                retain_source_read,
-            ));
             if let Some(g3) = &mut self.g3 {
                 g3.store(&mut tier, blocks, now_ms);
             }
@@ -4560,6 +4584,94 @@ mod tests {
                 "{connector:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_recurrent_state_handoff_reaches_g3_and_is_then_unpinned() {
+        // The one-token turn publishes its prefill checkpoint at 20 in a
+        // boundary hand-off. G3 takes the state's two slots like blocks, and
+        // G2 holds their source pins only until G3's write completes.
+        use crate::engine::g3_offload::G3Tier;
+        use crate::engine::{G3OffloadConfig, G3Scope};
+        let mut core = VllmCore::new(hybrid_args(G2Connector::OffloadingV032, 16));
+        let registry = G3Tier::new(
+            G3OffloadConfig {
+                scope: G3Scope::WorkerLocal,
+                num_g3_blocks: 64,
+                latency_to_first_byte_ms: 0.0,
+                read_bandwidth_gbps: 1.0,
+                write_bandwidth_gbps: 1.0,
+                shared_read_bandwidth_gbps: 1.0,
+                shared_write_bandwidth_gbps: 1.0,
+            },
+            1,
+            64,
+        )
+        .unwrap();
+        core.set_g3_offload(registry.clone(), 0);
+        core.receive(DirectRequest {
+            tokens: (0..22).collect(),
+            max_output_tokens: 1,
+            uuid: Some(Uuid::from_u128(1)),
+            arrival_timestamp_ms: Some(0.0),
+            ..Default::default()
+        });
+        run_to_idle(&mut core, &mut 0.0);
+        let (_, _, host) = request(Uuid::nil(), (0..22).collect());
+        let tier = core.host_offload().unwrap().host.lock();
+        let g3 = registry.lock().unwrap();
+        for slot in 0..2 {
+            let state = HostBlockKey::state(host.block_keys[4].sequence_hash(), slot);
+            assert_eq!(tier.lookup(state), Lookup::Hit, "slot {slot}");
+            assert_eq!(tier.pins(state), 0, "slot {slot}");
+            assert!(g3.contains(0, state), "slot {slot}");
+        }
+        assert!(g3.contains(0, host.block_keys[4]));
+    }
+
+    #[test]
+    fn a_state_only_store_is_written_through_to_g3_and_then_unpinned() {
+        // A store that copies states and no token block has no G1 source
+        // dependency (`checkpoint_stores`). G3 still takes its keys, and G2
+        // keeps each key's held source pin until G3's write of it completes.
+        use crate::engine::g3_offload::G3Tier;
+        use crate::engine::{G3OffloadConfig, G3Scope};
+        let mut adapter = adapter(4);
+        let registry = G3Tier::new(
+            G3OffloadConfig {
+                scope: G3Scope::WorkerLocal,
+                num_g3_blocks: 8,
+                latency_to_first_byte_ms: 0.0,
+                read_bandwidth_gbps: 1.0,
+                write_bandwidth_gbps: 1.0,
+                shared_read_bandwidth_gbps: 1.0,
+                shared_write_bandwidth_gbps: 1.0,
+            },
+            2,
+            1_000_000,
+        )
+        .unwrap();
+        adapter.set_g3(registry.clone(), 1);
+        let (_, _, host) = request(Uuid::nil(), (0..8).collect());
+        let state = HostBlockKey::state(host.block_keys[1].sequence_hash(), 0);
+        let StoreOutcome::Prepared { transfer_id, .. } =
+            adapter
+                .host
+                .lock()
+                .prepare_store(C, Uuid::nil(), &[state], None, 0.0)
+        else {
+            panic!("an empty pool takes the state")
+        };
+        adapter.checkpoint_stores.insert(transfer_id);
+        assert_eq!(adapter.host.lock().submit_prepared_stores(C, 0.0), 1);
+        let stored = adapter.host.lock().transfer_deadline(transfer_id).unwrap();
+        let mut manager = G1Manager::new_with_caching(2, 4, KvEventPublishers::default(), 0, true);
+        adapter.advance(&mut manager, stored);
+        assert!(registry.lock().unwrap().contains(1, state));
+        assert_eq!(adapter.host.lock().pins(state), 1);
+        adapter.advance(&mut manager, stored + 10.0);
+        assert_eq!(adapter.host.lock().pins(state), 0);
+        assert_eq!(adapter.host.lock().lookup(state), Lookup::Hit);
     }
 
     #[test]
