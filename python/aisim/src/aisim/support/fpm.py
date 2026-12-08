@@ -325,9 +325,10 @@ def run_fpm(
             print(EXTERNAL_SYSTEM_COLLECTION, file=sys.stderr)
         if resume or (root.exists() and any(root.iterdir())):
             check_plan(request, root)
-        if request.fpm_profile is not None:
+        if request.fpm_profile is not None and request.system_spec is None:
             # A prediction profile can be valid for historical timings while
             # its precision is incompatible with a new native campaign.
+            # External systems require their own launcher, not packaged collector admission.
             _report_dropped_points(_resolve_execution(command)[1][0])
         preview = list(command)
         for index, argument in enumerate(preview):

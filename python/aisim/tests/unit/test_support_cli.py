@@ -645,6 +645,32 @@ def _local_collection_command(tmp_path, *, with_profile=False, observed_version=
     return ["onboard", "collect-fpm", "-c", str(request_path), "--output-dir", str(root), "--execute"]
 
 
+def test_external_system_profile_preview_does_not_require_packaged_hardware(tmp_path, capsys):
+    source = tmp_path / "hardware.yaml"
+    source.write_text("gpu: {sm_version: 99, mem_capacity: 1073741824}\nnode: {num_gpus_per_node: 2}\n")
+    command = _local_collection_command(
+        tmp_path, with_profile=True, runtime_observed=False, gpu="sample_gpu", system_spec=source
+    )
+    source.unlink()
+    root = tmp_path / "plan"
+    assert SupportRequest.from_yaml(root / "request.yaml").fpm_profile is not None
+    before = {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    command.remove("--execute")
+    capsys.readouterr()
+
+    assert cli.main(command) == 0
+
+    preview = capsys.readouterr()
+    arguments = shlex.split(preview.out)
+    assert arguments[arguments.index("--gpu") + 1] == "sample_gpu"
+    assert arguments[arguments.index("--fpm-model-profile") + 1] == str(root / "fpm-model-profile.json")
+    assert "--plan-only" in arguments
+    assert "separately qualified launcher" in preview.err
+    assert {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()} == before
+    assert not (root / "fpm-checkpoint").exists()
+    assert not (root / "fpm-artifacts").exists()
+
+
 @pytest.mark.parametrize("with_profile", [False, True], ids=["generic", "profile"])
 def test_plan_guides_both_collection_executors_without_launching_workers(tmp_path, monkeypatch, capsys, with_profile):
     def unexpected_launch(*args, **kwargs):
