@@ -23,7 +23,7 @@ used directly, not wrapped.
 | Path | What it does |
 |---|---|
 | `targets.yaml` | the probe roster's overlay: per-model generate args (each with its fact), dummy overrides, owner exclusions, topologies. Versions and images come from `collector/framework_manifest.yaml` (`probe_driver.load_targets`) |
-| `components/probe_driver.py` | a campaign for one system: golden `cli generate` render -> `probe.serving` shards -> raws -> `records.jsonl` |
+| `components/probe_driver.py` | a campaign for one system: golden render through the generator API (`components/naive_render.py`) -> `probe.serving` shards -> raws -> `records.jsonl` |
 | `components/probes/` | in-container probes: in-process for tp1, the real server (`probe_*_server.py`) for tp>1 |
 | `components/dummies.py`, `fetch_inputs.py` | depth-cut, width-true dummy checkpoints from fetched configs |
 | `components/kernel_taxonomy.yaml` | kernel name -> backend label and role, one file for every SM (`sms:` scopes a rule) |
@@ -70,6 +70,13 @@ pipeline (the `aisim-onboard-op-data-collect` skill). Nothing generated is commi
 
 - **Workspace.** `AIS_PROBE_WORKSPACE` (default `collector/opharness/workspace/`,
   git-ignored) holds `configs/`, `dummy_models/`, `campaigns/<name>/` and `results/`.
+- **Golden renders.** A golden render is the generator's naive render
+  (`aisim.generator.api.generate_naive_config`), not a command: `probe_driver.py` runs
+  `components/naive_render.py` with the interpreter `AIS_GENERATOR_PYTHON` names (default
+  `<workspace>/venv_ais/bin/python`, an environment built with `uv sync`) on the generator
+  source `AIS_GENERATOR_SRC` names (default this checkout's `src`). `AIS_GENERATOR_CLI`,
+  which named the `aiconfigurator` console script, is no longer read: `--emit-shards`
+  stops when it is set.
 - **Releases.** A gate runs at the release its op is collected with
   (`collector/framework_manifest.yaml`: the framework default or a family pin, e.g. vLLM
   gemm/moe/kda at 0.31.0 next to a 0.30.0 default). `probe.trace_case` refuses any other
