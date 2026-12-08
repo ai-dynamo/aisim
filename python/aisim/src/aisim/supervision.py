@@ -410,7 +410,11 @@ def _run_process(
                     break
                 target.write(line)
     code = process.returncode
-    if status == "completed" and code:
+    if status == "completed" and code and code < 0 and termination.received:
+        # The stop request reached the worker too (systemd and Slurm signal the whole unit) and it
+        # died from it before the loop-top check saw the flag: the run was stopped, not failed.
+        reason, status = "execution cancelled", "cancelled"
+    elif status == "completed" and code:
         status = "resource_limited" if code == 3 else "failed"
         reason = f"execution process exited with status {code}"
     report = {

@@ -1228,6 +1228,61 @@ def test_sigterm_during_finalization_keeps_a_worker_failure(tmp_path, monkeypatc
     assert result["exit_code"] == 1
 
 
+def _sigterm_when_the_worker_exit_is_observed(monkeypatch):
+    import signal
+    import subprocess
+
+    poll = subprocess.Popen.poll
+    sent = []
+
+    def poll_then_sigterm(self):
+        code = poll(self)
+        if code is not None and not sent:
+            # The loop-top check already ran; the stop request lands as the worker exit is observed.
+            sent.append(True)
+            signal.raise_signal(signal.SIGTERM)
+        return code
+
+    monkeypatch.setattr(subprocess.Popen, "poll", poll_then_sigterm)
+    return sent
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+def test_worker_killed_by_the_same_sigterm_reports_the_run_as_cancelled(tmp_path, monkeypatch):
+    import signal
+
+    sent = _sigterm_when_the_worker_exit_is_observed(monkeypatch)
+    previous = signal.getsignal(signal.SIGTERM)
+    result = _run_script(tmp_path, "import os, signal\nos.kill(os.getpid(), signal.SIGTERM)\n")
+    assert sent
+    assert result["status"] == "cancelled"
+    assert result["reason"] == "execution cancelled"
+    assert result["exit_code"] == -signal.SIGTERM
+    assert signal.getsignal(signal.SIGTERM) is previous
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+def test_worker_killed_by_a_signal_without_a_stop_request_still_fails(tmp_path):
+    import signal
+
+    result = _run_script(tmp_path, "import os, signal\nos.kill(os.getpid(), signal.SIGTERM)\n")
+    assert result["status"] == "failed"
+    assert result["exit_code"] == -signal.SIGTERM
+
+
+@pytest.mark.parametrize(
+    "stop_request",
+    [False, pytest.param(True, marks=pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals"))],
+)
+def test_worker_exit_status_one_still_fails(tmp_path, monkeypatch, stop_request):
+    if stop_request:
+        _sigterm_when_the_worker_exit_is_observed(monkeypatch)
+    result = _run_script(tmp_path, "raise SystemExit(1)\n")
+    assert result["status"] == "failed"
+    assert result["reason"] == "execution process exited with status 1"
+    assert result["exit_code"] == 1
+
+
 def test_sigterm_during_report_serialization_reports_the_run_as_cancelled(tmp_path, monkeypatch):
     import signal
 
