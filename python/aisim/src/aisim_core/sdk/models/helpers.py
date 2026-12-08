@@ -1602,6 +1602,12 @@ def calc_vllm_swa_batch_cap(
     swa_seq_tokens = min(window_size - 1 + max_batched, max_model_len)
     swa_reservation = (math.ceil(swa_seq_tokens / block_size) + 1) * block_size
 
+    # Amortize the SWA block reservation over deployment length. Do not round
+    # ``max_model_len`` up to a whole-block span here: this helper estimates
+    # hybrid pool token capacity from SlidingWindowSpec's SWA reservation, not
+    # FullAttentionSpec's ``cdiv(max_model_len, block_size)`` page count. Block-
+    # aligning the denominator is a separate fidelity change and is a no-op for
+    # the pinned Gemma evidence (max_model_len=262144, block_size=16).
     effective_per_token = global_per_token + swa_per_token * swa_reservation / max_model_len
     if effective_per_token <= 0.0:
         return 0
