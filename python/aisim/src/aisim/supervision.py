@@ -300,10 +300,20 @@ def run_process(
     # The handler stays installed until the context exits, so a SIGTERM that lands after the
     # poll loop (tree.close(), the event copy, building the report) is only recorded. Act on it
     # here, once the previous handler is back and nothing else can record one. The worker exit
-    # was already classified, so a timeout, resource refusal or failure is kept.
-    if termination.received and report["status"] == "completed":
+    # was already classified, so a timeout, resource refusal or ordinary failure is kept.
+    if termination.received and _stopped_by_the_same_request(report):
         report["status"], report["reason"] = "cancelled", "execution cancelled"
     return report
+
+
+def _stopped_by_the_same_request(report: dict[str, Any]) -> bool:
+    if report["status"] == "completed":
+        return True
+    # systemd and Slurm signal the whole unit, in no fixed order. A worker that died from a
+    # signal was stopped by the same request even when the supervisor's copy arrived only after
+    # the poll loop saw the exit, so the run was stopped, not failed.
+    code = report.get("exit_code")
+    return report["status"] == "failed" and code is not None and code < 0
 
 
 def _run_process(
@@ -410,11 +420,7 @@ def _run_process(
                     break
                 target.write(line)
     code = process.returncode
-    if status == "completed" and code and code < 0 and termination.received:
-        # The stop request reached the worker too (systemd and Slurm signal the whole unit) and it
-        # died from it before the loop-top check saw the flag: the run was stopped, not failed.
-        reason, status = "execution cancelled", "cancelled"
-    elif status == "completed" and code:
+    if status == "completed" and code:
         status = "resource_limited" if code == 3 else "failed"
         reason = f"execution process exited with status {code}"
     report = {

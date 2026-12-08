@@ -1262,6 +1262,34 @@ def test_worker_killed_by_the_same_sigterm_reports_the_run_as_cancelled(tmp_path
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+def test_worker_killed_before_the_supervisor_receives_the_same_sigterm_reports_the_run_as_cancelled(
+    tmp_path, monkeypatch
+):
+    import signal
+    import tempfile
+
+    cleanup = tempfile.TemporaryDirectory.cleanup
+    sent = []
+
+    def cleanup_then_sigterm(self):
+        cleanup(self)
+        # The worker died from its copy first and its exit was already classified as a failure;
+        # the supervisor's copy lands only while the monitor directory is removed.
+        if Path(self.name).name.startswith("aisim-monitor-") and not sent:
+            sent.append(True)
+            signal.raise_signal(signal.SIGTERM)
+
+    monkeypatch.setattr(tempfile.TemporaryDirectory, "cleanup", cleanup_then_sigterm)
+    previous = signal.getsignal(signal.SIGTERM)
+    result = _run_script(tmp_path, "import os, signal\nos.kill(os.getpid(), signal.SIGTERM)\n")
+    assert sent
+    assert result["status"] == "cancelled"
+    assert result["reason"] == "execution cancelled"
+    assert result["exit_code"] == -signal.SIGTERM
+    assert signal.getsignal(signal.SIGTERM) is previous
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
 def test_worker_killed_by_a_signal_without_a_stop_request_still_fails(tmp_path):
     import signal
 
