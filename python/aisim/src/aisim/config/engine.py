@@ -1718,6 +1718,8 @@ class EngineRecommendationConfig(EstimatorPolicyConfig):
                     raise ValueError(f"{field} search requires an aggregated {backend} worker")
             cache = worker.kv_cache
             if cache.state_cache is not None:
+                if backends != {"vllm"} or not modes <= {"aggregated", "disaggregated"}:
+                    raise ValueError("state_cache requires backend=vllm and mode=aggregated or disaggregated")
                 if not isinstance(self.speculation, MtpDepthSearch):
                     raise ValueError("state_cache currently supports prediction only or an MTP depth search")
                 if cache.state_cache.num_speculative_states is not None:

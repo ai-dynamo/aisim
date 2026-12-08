@@ -1172,9 +1172,11 @@ def enumerate_branches(
             legal = []
             for domain, topologies, _ in scheduler_domains:
                 try:
-                    legal.extend(_legal_parallel_configs(
-                        domain, deployment_mode, backend, shared_context, topologies, fixed_capacity_resolver
-                    ))
+                    legal.extend(
+                        _legal_parallel_configs(
+                            domain, deployment_mode, backend, shared_context, topologies, fixed_capacity_resolver
+                        )
+                    )
                 except (NoPerfDatabase, NoViableParallelConfig):
                     continue
             legal = [

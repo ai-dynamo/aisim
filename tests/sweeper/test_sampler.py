@@ -1037,7 +1037,8 @@ def test_min_gpus_orders_topology_coverage_across_interval_arms(algorithm, batch
         assert sampler.suggest(1) == []
 
 
-def test_interval_min_gpus_orders_pending_retries_and_prunes_them_after_qualification():
+@pytest.mark.parametrize("qualify", [False, True])
+def test_interval_min_gpus_orders_pending_retries_and_prunes_them_after_qualification(qualify):
     sampler = make_branch_sampler(_interval_min_gpus_branch(continuous=True), study_id="s", seed=11)
     first = sampler.suggest(7)
     for item in first:
@@ -1047,6 +1048,19 @@ def test_interval_min_gpus_orders_pending_retries_and_prunes_them_after_qualific
     sampler.retry(eight)
     # A pending large retry must not move ahead of another arm's smaller shape.
     assert sampler.suggest(1)[0].parallel_config.total_gpus == 1
-    sampler.observe(one, {"objective": -1.0})
-    sampler.retry(eight)  # A late timeout cannot reintroduce an over-bound shape.
-    assert {item.parallel_config.total_gpus for item in sampler.suggest(8)} == {1}
+    retry_arm = sampler._samplers[eight.handle.arm_index]
+    assert len(retry_arm._retries) == 1
+    assert retry_arm._retries[0].selection == eight.selection
+    if qualify:
+        sampler.observe(one, {"objective": -1.0})
+        sampler.retry(eight)  # A late timeout cannot reintroduce an over-bound shape.
+        later = sampler.suggest(8)
+        assert len(later) == 8
+        assert {item.parallel_config.total_gpus for item in later} == {1}
+    else:
+        later = sampler.suggest(6)
+        # The other arm's smaller shapes precede the retry, which then yields
+        # its arm's slot back to fresh exploration under the retry protocol.
+        assert [item.parallel_config.total_gpus for item in later] == [2, 4, 8, 2, 4, 8]
+        assert later[2].selection == eight.selection
+    assert not retry_arm._retries

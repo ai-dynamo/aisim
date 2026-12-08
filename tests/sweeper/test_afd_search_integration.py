@@ -111,6 +111,29 @@ def test_saved_afd_search_does_not_invent_ordinary_estimator_overrides(mode, afd
     assert restored.search_space.role_estimator_controls == smart.search_space.role_estimator_controls
 
 
+def test_afd_interval_search_is_rejected_but_fixed_interval_survives_replay_compilation():
+    raw = recommendation("aggregated", ("aggregated",))
+    worker = raw["engine"]["workers"]["aggregated"]
+    worker["scheduler"] = {"prefill_decode_interval": {"choices": [0, 4]}}
+    with pytest.raises(ValidationError, match="prefill_decode_interval search is unsupported for AFD"):
+        CoreRecommendationConfig.model_validate(raw)
+
+    worker["scheduler"]["prefill_decode_interval"] = 4
+    config = CoreRecommendationConfig.model_validate(raw)
+    smart = recommendation_to_sweeper(config)
+    (branch,) = enumerate_branches(smart, max_seq_len=2048)
+    suggestion = RandomBranchSampler(branch, seed=7).suggest(1)[0]
+    sample = unroll_sample(
+        search_space=smart.search_space, selection=suggestion.selection, parallel_config=suggestion.parallel_config
+    )
+    deployment = build_backend_deployment(sample, backend_version="0.5.14")
+    spec = ReplaySpec(backend_deployment=deployment, workload=smart.workload.model_dump(), goal={})
+    saved = CorePredictionConfig.model_validate(_candidate_prediction(config, sample, spec, adapter_sections={}))
+    recompiled = prediction_to_replay_spec(saved)
+    execution = _materialize_engine_execution_spec(recompiled, trace_block_size=1, record_per_request=False)
+    assert execution["spec"]["engine"]["rank"]["prefill_decode_interval"] == 4
+
+
 @pytest.mark.parametrize(("mode", "afd_roles"), COMBINATIONS)
 def test_explicit_legacy_fpm_selection_on_afd_is_rejected_instead_of_overwritten(mode, afd_roles):
     smart = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(recommendation(mode, afd_roles)))
