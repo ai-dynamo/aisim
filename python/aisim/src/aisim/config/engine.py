@@ -2238,7 +2238,7 @@ def _validate_speculation(engine, *, modes: set[str], backends: set[str]) -> Non
                 raise ValueError("mtp speculation with host_offload requires async_scheduling=false")
             elif backends != {"vllm"} or not cache.prefix_caching:
                 raise ValueError("mtp speculation with host_offload requires vllm and prefix_caching=true")
-            if role != "aggregated" and cache.kvcr is not None:
+            if role != "aggregated" and getattr(cache, "kvcr", None) is not None:
                 raise ValueError(f"mtp speculation does not support kv_cache.kvcr on workers.{role}")
         if kind == "ngram" and worker.timing.forward_model != "op_level":
             raise ValueError(f"{kind} speculation requires op_level timing")

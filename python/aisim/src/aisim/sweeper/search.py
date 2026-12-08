@@ -774,6 +774,25 @@ def _materialize_one(
 
             # Predict resolves hybrid state geometry for this topology and draft depth.
             compiled = prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction_config))
+            deployment = compiled.backend_deployment
+            for role, args in (
+                ("aggregated", deployment.agg_engine_args),
+                ("prefill", deployment.prefill_engine_args),
+                ("decode", deployment.decode_engine_args),
+            ):
+                if args is None or (state := args.get("state_cache")) is None:
+                    continue
+                # Enumeration keeps a topology if any depth/page size can fit.
+                # Reuse prediction's resolved rank-local sizing for this trial,
+                # reserving its working state and explicit scratch copies.
+                state_blocks = deployment.performance_model_metadata[role]["state_cache"]["state_blocks"]
+                reserved_blocks = state_blocks * (1 + state.get("num_speculative_states", 0))
+                capacity_tokens = max(0, args["num_gpu_blocks"] - reserved_blocks) * args["block_size"]
+                if capacity_tokens < args["max_model_len"]:
+                    raise InfeasibleKVCapacity(
+                        f"workers.{role} hybrid KV capacity {capacity_tokens} tokens per rank "
+                        f"cannot hold context_length={args['max_model_len']}"
+                    )
             replay_spec = replace(replay_spec, backend_deployment=compiled.backend_deployment)
             runner_factory.capabilities().require_compatible(replay_spec)
         if encoder is not None and prediction_config_factory is not None:

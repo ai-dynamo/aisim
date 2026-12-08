@@ -133,6 +133,65 @@ def test_explicit_state_capacity_reserves_working_and_speculative_pages(depths, 
     assert resolver("vllm", "aggregated", ParallelShape(tp=8, dp=1, moe_tp=8, moe_ep=1)) == expected_tokens
 
 
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+def test_disaggregated_mtp_search_accepts_host_offload_without_kvcr(role):
+    raw = _kimi_recommendation(mode="disaggregated").model_dump(mode="json")
+    for worker in raw["engine"]["workers"].values():
+        if worker is not None:
+            worker["kv_cache"].pop("state_cache")
+    raw["engine"]["workers"][role]["kv_cache"]["host_offload"] = {"num_host_blocks": 32}
+    config = CoreRecommendationConfig.model_validate(raw)
+    saved = CoreRecommendationConfig.model_validate_json(config.model_dump_json())
+    assert saved.engine.speculation.depth.choices == [0, 1]
+    assert getattr(saved.engine.workers, role).kv_cache.host_offload.num_host_blocks == 32
+
+
+@pytest.mark.parametrize("role", ["aggregated", "prefill", "decode"])
+@pytest.mark.parametrize("context", [3072, 3300], ids=["exact-fit", "insufficient"])
+def test_selected_hybrid_geometry_must_hold_role_context(role, context):
+    mode = "aggregated" if role == "aggregated" else "disaggregated"
+    raw = _kimi_recommendation(mode=mode, context=3072).model_dump(mode="json")
+    raw["engine"]["model"] = "Qwen/Qwen3-30B-A3B"
+    for worker in raw["engine"]["workers"].values():
+        if worker is not None:
+            # Capacity is per rank, even with multiple attention-DP ranks.
+            worker["parallelism"]["preset"] = [
+                {"replicas": 1, "tensor": 1, "pipeline": 1, "attention_data": 2, "moe_tensor": 1, "moe_expert": 2}
+            ]
+            worker["kv_cache"].update(bytes_per_token=8, state_cache={"bytes_per_request": 4096})
+    worker = raw["engine"]["workers"][role]
+    worker["kv_cache"]["block_size"] = {"choices": [64, 128]}
+    if role == "aggregated":
+        raw["engine"]["context_length"] = context
+    else:
+        worker["context_length"] = context
+    raw["optimizer"]["max_trials"] = 4
+    config = CoreRecommendationConfig.model_validate(raw)
+    result = run_recommendation(
+        config,
+        stack="engine",
+        runner_factory=EngineReplayRunnerFactory(determinism="canonical_v1"),
+        show_progress=False,
+    )
+    pairs = set()
+    prefix = "agg" if role == "aggregated" else role
+    for candidate in result.candidates:
+        depth, block_size = candidate.config["mtp_depth"], candidate.config[f"{prefix}_block_size"]
+        pairs.add((depth, block_size))
+        # 64 * 64 tokens minus eight pages for the working state and eight
+        # more for depth one's scratch state leaves 3584/3072 tokens per rank.
+        if context == 3300 and (depth, block_size) == (1, 64):
+            assert candidate.status == CandidateStatus.INFEASIBLE
+            assert f"workers.{role}" in candidate.reason
+            assert "3072" in candidate.reason and "3300" in candidate.reason
+            assert candidate.prediction_config is None
+        else:
+            assert candidate.status == CandidateStatus.FEASIBLE, candidate.reason
+            saved = CorePredictionConfig.model_validate(candidate.prediction_config)
+            assert getattr(saved.engine.workers, role).kv_cache.block_size == block_size
+    assert pairs == {(depth, block_size) for depth in (0, 1) for block_size in (64, 128)}
+
+
 @pytest.mark.parametrize("block_sizes", [[1, 64], [64], [1]], ids=["mixed", "valid", "invalid"])
 def test_explicit_state_block_size_search_skips_invalid_geometry(block_sizes):
     raw = _kimi_recommendation(context=256).model_dump(mode="json")
