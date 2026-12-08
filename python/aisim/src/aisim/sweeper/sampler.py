@@ -659,7 +659,7 @@ class SmallestFirstBranchSampler(RandomBranchSampler):
             suggestion = self._retries[0]
             backend, parallel = suggestion.selection["backend"], suggestion.parallel_config
         elif self._arms:
-            backend, parallel, _, _ = self._arms[0]
+            backend, parallel, *_ = self._arms[0]
         else:
             return None
         return self._visits.get((backend, parallel), 0), parallel.total_gpus
