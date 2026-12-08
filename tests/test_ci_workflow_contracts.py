@@ -1966,6 +1966,16 @@ def test_exact_target_checks_bind_expressions_through_step_environments() -> Non
                 assert expression not in step.get("run", "")
 
 
+def test_platform_dockerfile_local_copy_sources_exist() -> None:
+    """Check every stage, including the final test stage skipped by wheel-out."""
+    dockerfile = (REPOSITORY_ROOT / "python/aisim/docker/Dockerfile").read_text()
+    for line in dockerfile.splitlines():
+        if not line.startswith("COPY ") or "--from=" in line:
+            continue
+        for source in shlex.split(line)[1:-1]:
+            assert (REPOSITORY_ROOT / source).exists(), f"Docker build context is missing COPY source: {source}"
+
+
 def test_platform_wheel_build_and_verifiers_cover_collector_payload() -> None:
     dockerfile = (REPOSITORY_ROOT / "python" / "aisim" / "docker" / "Dockerfile").read_text()
     release_verifier = (REPOSITORY_ROOT / "python" / "aisim" / "tools" / "verify_release_wheels.py").read_text()
