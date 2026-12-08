@@ -2137,6 +2137,51 @@ def test_prediction_gate_collects_static_grid_only_and_keeps_pre_harness_fallbac
     assert "predates the prediction-regression harness" in collect_commands
 
 
+@pytest.mark.parametrize(
+    ("new_status", "exit_code", "summary"),
+    [
+        ("OK", 0, "**No differences.**"),
+        ("DATA_MISS", 1, "| REGRESSION | 1 | **blocking** |"),
+    ],
+)
+def test_prediction_gate_report_runs_without_site_packages(tmp_path: Path, new_status, exit_code, summary) -> None:
+    for side, status in (("old", "OK"), ("new", new_status)):
+        combo = tmp_path / side / "h200_sxm/trtllm/1.3.0rc10.csv"
+        combo.parent.mkdir(parents=True)
+        value = "10.0" if status == "OK" else ""
+        combo.write_text(
+            "model,tp,pp,adp,moe_tp,moe_ep,quant,phase,bs,isl,status,value_ms,err\n"
+            f"org/model,1,1,1,,,default,ctx,1,128,{status},{value},\n"
+        )
+    # A snapshot from before retirement can still contain these files.
+    for filename in ("tier2.csv", "silicon_accuracy.csv"):
+        (tmp_path / "old" / filename).write_text("retired input must be ignored\n")
+    report_dir = tmp_path / "report"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-S",
+            str(REPOSITORY_ROOT / "python/aisim/tools/prediction_regression_gate/report.py"),
+            "--old",
+            str(tmp_path / "old"),
+            "--new",
+            str(tmp_path / "new"),
+            "--report-dir",
+            str(report_dir),
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == exit_code, result.stderr
+    assert "Compared 1 rows across 1 combos." in result.stdout
+    assert summary in result.stdout
+    assert (report_dir / "summary.md").read_text() == result.stdout
+    assert (report_dir / "drift_report.csv").is_file()
+
+
 def test_prediction_gate_resolves_base_for_push_and_manual_callers(tmp_path: Path) -> None:
     resolve_step = _workflow("prediction-regression-gate.yml")["jobs"]["refs"]["steps"][0]
     script = resolve_step["run"]
