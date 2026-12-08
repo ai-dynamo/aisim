@@ -1044,7 +1044,8 @@ Path({str(report)!r}).write_text(json.dumps(result))
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
-def test_inherited_ignored_sighup_keeps_the_run_going(tmp_path):
+@pytest.mark.parametrize("signal_name", ["SIGTERM", "SIGHUP"])
+def test_inherited_ignored_signal_keeps_the_run_going(tmp_path, signal_name):
     import os
     import signal
     import subprocess
@@ -1069,16 +1070,18 @@ from aisim.config.common import ResourceConfig
 from aisim.supervision import run_process
 policy = ResourceConfig(cpu_limit=1, reserve_memory_gb=0.0, reserve_memory_fraction=0.0)
 result = run_process([sys.executable, {str(worker)!r}], policy=policy, timeout=30)
-result["sighup_ignored_after"] = signal.getsignal(signal.SIGHUP) is signal.SIG_IGN
+result["ignored_after"] = signal.getsignal(signal.{signal_name}) is signal.SIG_IGN
 Path({str(report)!r}).write_text(json.dumps(result))
 """)
     package_root = str(Path(supervision.__file__).resolve().parent.parent)
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, [package_root, os.environ.get("PYTHONPATH")]))}
-    # nohup starts the command with SIGHUP ignored; preexec_fn reproduces that disposition.
+    signum = getattr(signal, signal_name)
+    # nohup starts the command with SIGHUP ignored (a launcher can do the same for SIGTERM);
+    # preexec_fn reproduces that disposition.
     process = subprocess.Popen(
         [sys.executable, str(supervisor)],
         env=env,
-        preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN),
+        preexec_fn=lambda: signal.signal(signum, signal.SIG_IGN),
     )
     try:
         deadline = time.monotonic() + 20
@@ -1086,15 +1089,53 @@ Path({str(report)!r}).write_text(json.dumps(result))
             assert process.poll() is None, "supervisor exited before its worker started"
             assert time.monotonic() < deadline, "worker did not start"
             time.sleep(0.05)
-        process.send_signal(signal.SIGHUP)
+        process.send_signal(signum)
         assert process.wait(timeout=30) == 0
         result = json.loads(report.read_text())
         assert result["status"] == "completed"
-        assert result["sighup_ignored_after"] is True
+        assert result["ignored_after"] is True
     finally:
         if process.poll() is None:
             process.kill()
             process.wait()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+def test_run_process_off_the_main_thread_leaves_signal_handlers_alone(tmp_path):
+    import signal
+    import threading
+    import time
+
+    from aisim.supervision import _TerminationSignal
+
+    def previous(signum, frame):
+        pass
+
+    original = {signum: signal.signal(signum, previous) for signum in _TerminationSignal.SIGNALS}
+    outcome = {}
+
+    def run():
+        try:
+            outcome["result"] = _run_script(tmp_path, "import time\ntime.sleep(0.5)\n")
+        except BaseException as error:  # surfaced by the assertions below
+            outcome["error"] = error
+
+    try:
+        # signal.signal() raises ValueError off the main thread; the run must not try.
+        thread = threading.Thread(target=run)
+        thread.start()
+        while thread.is_alive():
+            for signum in _TerminationSignal.SIGNALS:
+                assert signal.getsignal(signum) is previous
+            time.sleep(0.01)
+        thread.join()
+        assert "error" not in outcome, outcome.get("error")
+        assert outcome["result"]["status"] == "completed"
+        for signum in _TerminationSignal.SIGNALS:
+            assert signal.getsignal(signum) is previous
+    finally:
+        for signum, handler in original.items():
+            signal.signal(signum, handler)
 
 
 def test_run_process_restores_the_previous_sigterm_handler(tmp_path):
