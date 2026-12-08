@@ -104,6 +104,18 @@ mod tests {
     }
 
     #[test]
+    fn depth_seven_accepts_all_drafts_when_the_budget_allows() {
+        let curve = Some("1,1,1,1,1,1,1");
+        let mut sampler = SpeculativeDecodeSampler::new(
+            normalize_conditional_accept_rates(7, curve).unwrap(),
+            42,
+        );
+        assert_eq!(sampler.sample_accepted_tokens(), 8);
+        assert_eq!(sampler.sample_accepted_tokens_up_to(7), 7);
+        assert!(normalize_conditional_accept_rates(8, curve).is_err());
+    }
+
+    #[test]
     fn unscheduled_drafts_do_not_advance_the_rng() {
         let rates = vec![0.7, 0.5, 0.2];
         let mut clipped = SpeculativeDecodeSampler::new(rates.clone(), 42);
