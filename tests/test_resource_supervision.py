@@ -466,33 +466,51 @@ def test_tree_cpu_accounting_keeps_an_exited_descendants_contribution(tmp_path):
         process.wait()
 
 
-def test_subthreshold_cpu_progress_accumulates_until_a_stall(tmp_path):
-    # A worker earning less than the per-poll threshold under contention still
-    # makes progress: increments accumulate across polls until they renew the
-    # deadline, and a real stall afterwards still stops the run.
-    result = _run_script(
-        tmp_path,
-        "import time\n"
-        "for _ in range(15):\n"
-        "    end = time.monotonic() + 0.003\n"
-        "    while time.monotonic() < end:\n"
-        "        pass\n"
-        "    time.sleep(0.05)\n"
-        "time.sleep(30)\n",
-        policy=_policy(initialization_timeout_seconds=0.5),
-    )
+def test_subthreshold_cpu_progress_accumulates_until_a_stall(tmp_path, monkeypatch):
+    from aisim import supervision
+
+    # Linux reports CPU time in 0.01 s ticks, so real sub-threshold bursts are
+    # not reliably observable there: drive the supervisor with controlled
+    # samples instead, and let a real sleeping worker stand in for the process.
+    real_tree = supervision.OwnedTree
+
+    class _ScriptedCpuTree:
+        def __init__(self, process):
+            self.tree = real_tree(process)
+            self.cpu_seconds = 0.0
+            self.increments = [0.005] * 16  # below the threshold in any one poll
+
+        def sample(self):
+            rss = self.tree.sample()
+            if self.increments:
+                self.cpu_seconds += self.increments.pop()
+            return rss
+
+        def close(self):
+            self.tree.close()
+
+    monkeypatch.setattr(supervision, "OwnedTree", _ScriptedCpuTree)
+    result = _run_script(tmp_path, "import time; time.sleep(30)", policy=_policy(initialization_timeout_seconds=1.0))
     assert result["status"] == "timed_out"
     assert "execution initialization timed out" in result["reason"]
-    assert result["wall_seconds"] > 1.0  # survived many deadlines on accumulated progress
+    # The scripted progress spans many deadlines-worth of polls; only
+    # accumulation across polls keeps the run alive past the first deadline,
+    # and the stall afterwards still stops it before the wall cap.
+    assert result["wall_seconds"] > 1.3
 
 
 def test_the_initialization_wall_cap_stops_a_worker_that_never_finishes(tmp_path, monkeypatch):
     from aisim import supervision
 
     monkeypatch.setattr(supervision, "_INITIALIZATION_WALL_CAP_MULTIPLE", 2.0)
-    result = _run_script(tmp_path, "while True:\n    pass\n", policy=_policy(initialization_timeout_seconds=0.5))
+    result = _run_script(
+        tmp_path,
+        "from aisim.supervision import checkpoint\ncheckpoint('trace_load', {'requests': 10})\nwhile True:\n    pass\n",
+        policy=_policy(initialization_timeout_seconds=0.5),
+    )
     assert result["status"] == "timed_out"
     assert "absolute wall cap" in result["reason"]
+    assert "last checkpoint: trace_load" in result["reason"]
 
 
 def test_initialization_timeout_names_the_last_checkpoint_and_the_setting(tmp_path):
