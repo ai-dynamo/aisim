@@ -9,6 +9,7 @@ import os
 import posixpath
 import sys
 import zipfile
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -28,6 +29,7 @@ from scripts.e2e_accuracy.agentx_contract import (
 )
 from scripts.e2e_accuracy.run_agentx_accuracy import artifact, normalize_native
 from scripts.pages.agentx_pages import unpack, validate_bundle
+from scripts.release import package_identity
 
 
 @pytest.fixture(autouse=True)
@@ -201,6 +203,86 @@ def test_macro_points_micro_requests_and_no_error_of_means():
     assert combined["coverage"]["measured"] == 4
 
 
+@pytest.mark.parametrize("namespace", ["aisim", "aisimulate"])
+@pytest.mark.parametrize("pinned", [False, True])
+def test_predict_completes_without_the_legacy_sdk_alias(tmp_path, monkeypatch, namespace, pinned):
+    """Exercise the worker and real namespace resolver with only the canonical database module available."""
+    version = "0.31.0"
+    config = {"engine": {"backend": "vllm", "hardware": "b300_sxm"}, "op_data_probe": None}
+    if pinned:
+        config["prediction_database_version"] = version
+    path = tmp_path / "input.json"
+    path.write_text(json.dumps(config))
+    output = tmp_path / "replay"
+    output.mkdir()
+    events = []
+
+    @dataclass
+    class Spec:
+        backend_deployment: dict
+
+    def latest(*, system, backend):
+        assert not pinned, "A reviewed pin must not query the current database slot"
+        assert (system, backend) == ("b300_sxm", "vllm")
+        events.append("database")
+        return version
+
+    def parse(value):
+        assert value == {"engine": {**config["engine"], "backend_version": version}}
+        return SimpleNamespace(engine=SimpleNamespace(**value["engine"]), model_dump=lambda **_: value)
+
+    native = {"telemetry": {"requests": []}}
+
+    def replay(spec, output_requirements):
+        assert spec.backend_deployment == {"backend_version": version}
+        assert output_requirements == {
+            "include_raw_report": True,
+            "capture_per_request": True,
+            "capture_telemetry": True,
+        }
+        events.append("replay")
+        return SimpleNamespace(metadata={"native_report": native})
+
+    runner = SimpleNamespace(run=replay, close=lambda: events.append("close"))
+    modules = {
+        namespace: SimpleNamespace(
+            ReplayOutputRequirements=lambda **kwargs: kwargs,
+            CorePredictionConfig=SimpleNamespace(model_validate=parse),
+            EngineReplayRunnerFactory=lambda: SimpleNamespace(
+                capabilities=lambda: SimpleNamespace(require_compatible=lambda _: None), create=lambda **_: runner
+            ),
+        ),
+        namespace + ".compiler": SimpleNamespace(
+            prediction_to_replay_spec=lambda parsed: Spec({"backend_version": parsed.engine.backend_version})
+        ),
+        namespace + "_core.sdk.perf_database": SimpleNamespace(get_latest_database_version=latest),
+        namespace + ".replay.dashboard": SimpleNamespace(build_replay_dashboard_data=lambda *a, **k: {"fixture": True}),
+    }
+    imported = []
+    original_import = package_identity.importlib.import_module
+
+    def import_module(name, *args, **kwargs):
+        if name.split(".")[0] not in {"aisim", "aisim_core", "aisimulate", "aisimulate_core"}:
+            return original_import(name, *args, **kwargs)
+        imported.append(name)
+        if name in modules:
+            return modules[name]
+        root = name.split(".")[0]
+        raise ModuleNotFoundError(name, name=root if root not in modules else name)
+
+    monkeypatch.setattr(package_identity.importlib, "import_module", import_module)
+    monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "0")
+    result = agentx_predict.predict(path, output)
+    assert result["outcome"] == "completed"
+    assert result["prediction_backend_version"] == version
+    assert events == (["database"] if not pinned else []) + ["replay", "close"]
+    assert namespace + "_core.sdk.perf_database" in imported
+    assert not any(name in imported for name in ("aisim.sdk.perf_database", "aisimulate.sdk.perf_database"))
+    assert json.loads((output / "native.json").read_text()) == native
+    assert json.loads((output / "dashboard.json").read_text()) == {"fixture": True}
+    assert json.loads((output / "resolved-config.json").read_text())["engine"]["backend_version"] == version
+
+
 @pytest.mark.parametrize("backend,version", [("sglang", "0.5.21"), ("vllm", "0.31.0")])
 def test_reviewed_database_pin_overrides_current_slot_and_never_borrows_data(tmp_path, monkeypatch, backend, version):
     config = tmp_path / "config.json"
@@ -237,7 +319,7 @@ def test_reviewed_database_pin_overrides_current_slot_and_never_borrows_data(tmp
         "aisim_core": SimpleNamespace(),
         "aisim.compiler": SimpleNamespace(prediction_to_replay_spec=lambda value: value),
         # No get_latest_database_version: the reviewed pin must take precedence.
-        "aisim.sdk.perf_database": SimpleNamespace(),
+        "aisim_core.sdk.perf_database": SimpleNamespace(),
         "aisim.replay.dashboard": SimpleNamespace(),
         # The predictor reads operation data from the default systems root; point it at the fixture
         # instead of downloading the pinned dataset.
@@ -323,7 +405,7 @@ def test_measured_cpu_overhead_needs_the_stated_serving_host_cpu(tmp_path, monke
         ),
         "aisim_core": SimpleNamespace(),
         "aisim.compiler": SimpleNamespace(prediction_to_replay_spec=compile_spec),
-        "aisim.sdk.perf_database": SimpleNamespace(),
+        "aisim_core.sdk.perf_database": SimpleNamespace(),
         "aisim.replay.dashboard": SimpleNamespace(),
         "aisim_core.data.default_systems": SimpleNamespace(default_systems_path=lambda: tmp_path / "systems"),
     }
@@ -372,7 +454,7 @@ def stubbed_host_cost_predict(tmp_path, monkeypatch, *, compiled, engine=None, l
         "aisim.compiler": SimpleNamespace(
             prediction_to_replay_spec=with_lookup if lookup_parameter else without_lookup
         ),
-        "aisim.sdk.perf_database": SimpleNamespace(),
+        "aisim_core.sdk.perf_database": SimpleNamespace(),
         "aisim.replay.dashboard": SimpleNamespace(build_replay_dashboard_data=lambda *a, **k: {}),
         "aisim_core.data.default_systems": SimpleNamespace(default_systems_path=lambda: tmp_path / "systems"),
     }
@@ -561,7 +643,7 @@ def test_optional_wheel_feature_capabilities_report_unsupported(tmp_path, monkey
         "aisim": api,
         "aisim_core": SimpleNamespace(),
         "aisim.compiler": SimpleNamespace(prediction_to_replay_spec=lambda _: {}),
-        "aisim.sdk.perf_database": SimpleNamespace(),
+        "aisim_core.sdk.perf_database": SimpleNamespace(),
         "aisim.replay.dashboard": SimpleNamespace(),
         "aisim_core.sdk.utils": SimpleNamespace()
         if missing == "lookup"
@@ -1489,7 +1571,7 @@ def predict_modules(tmp_path):
         "aisim": api,
         "aisim_core": SimpleNamespace(),
         "aisim.compiler": SimpleNamespace(prediction_to_replay_spec=lambda value: value),
-        "aisim.sdk.perf_database": SimpleNamespace(),
+        "aisim_core.sdk.perf_database": SimpleNamespace(),
         "aisim.replay.dashboard": SimpleNamespace(),
         "aisim_core.data.default_systems": SimpleNamespace(default_systems_path=lambda: tmp_path / "systems"),
     }

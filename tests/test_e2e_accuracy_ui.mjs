@@ -836,7 +836,8 @@ test("a snapshot from a wheel without the legacy CLI is accepted and labeled", a
   assert.equal(app.run("state.data.totals.aic.points"), 0);
   assert.equal(app.run("state.data.totals.aisim.points"), 2);
   const provenance = app.element("provenance-content").innerHTML;
-  assert.match(provenance, /AIC \(legacy CLI\) source:.*aisim\/commit\/d{40}.*no legacy CLI in this wheel; AIC results are unsupported/);
+  assert.match(provenance, /AIC \(legacy CLI\) source:.*aisim\/commit\/d{40}.*No CLI entry point recorded\. All published AIC points are unsupported\./);
+  assert.doesNotMatch(provenance, /no legacy CLI in this wheel/);
   assert.doesNotMatch(provenance, /bundled aiconfigurator CLI/);
   app.set("topology", data.models[0].workloads[0].gpus[0].topologies[0]);
   assert.match(app.run("pointTable(topology)"), /success \/ unsupported/);

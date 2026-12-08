@@ -823,6 +823,20 @@ def _summary_without_baseline() -> dict[str, object]:
     return _branch_summary(*_inputs_without_baseline())
 
 
+@pytest.mark.parametrize(
+    "entry", ["aiconfigurator.main:main", "aisimulate.legacy_cli.entrypoint:main", "aisim.legacy_cli.entrypoint:main"]
+)
+def test_historical_baseline_metadata_can_publish_the_same_source_as_a_wheel_without_the_cli(entry):
+    predictions, metadata, coverage = _inputs_without_baseline()
+    for document in (predictions, metadata, coverage):
+        runtime = document["aic_run"]["runtime"]
+        runtime.pop("baseline_api")
+        runtime.pop("config_adapter")
+        runtime["cli_entry_point"] = entry
+    # The public summary cannot distinguish CLI absence from a historical producer's incomplete metadata.
+    assert _branch_summary(predictions, metadata, coverage) == _summary_without_baseline()
+
+
 def test_wheel_without_legacy_cli_publishes_replay_and_unsupported_aic() -> None:
     summary = _summary_without_baseline()
     with_baseline = _branch_summary(*_qualified_inputs())
