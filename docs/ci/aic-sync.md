@@ -11,8 +11,9 @@ two canonical Python packages:
 
 | Upstream AIConfigurator path | Stable AISim mirror |
 | --- | --- |
-| `src/aiconfigurator/sdk/` | `python/aisim/src/aisim/sdk/` |
-| `src/aiconfigurator/generator/` | `python/aisim/src/aisim/generator/` |
+| `src/aiconfigurator/sdk/` | manual review only; the AIC SDK is retired |
+| `src/aiconfigurator/generator/` (except `module_bridge.py`) | `python/aisim/src/aisim/generator/` |
+| `src/aiconfigurator/generator/module_bridge.py` | manual review only; the Task bridge is retired |
 | `aic-core/src/aiconfigurator_core/` | `python/aisim/src/aisim_core/` |
 | `tests/` | `python/aisim/tests/` |
 | `collector/`, `tools/` | matching folders under `python/aisim/` |
@@ -21,8 +22,14 @@ two canonical Python packages:
 | `aic-core/rust/aiconfigurator-core/tests/` | `crates/core/tests/perfmodel/` |
 | `aic-core/rust/aiconfigurator-core/parity_tests/` | `crates/core/parity_tests/perfmodel/` |
 
-The patch renderer maps directory paths, not Python imports. Review application
-changes in the manual report. Upstream `src/aiconfigurator/cli/`, root `main.py`
+The patch renderer maps directory paths, not Python imports. Each mirror's
+optional `exclude` list contains literal upstream paths relative to that mirror;
+excluded paths must also have a `[[manual]]` entry so their changes remain visible.
+The retired SDK (including `config_adapter/`) and `generator/module_bridge.py`
+never enter generated patches, including upstream additions. Review their
+changes in the manual report against surviving APIs, such as
+`generator.request.from_sweeper_candidate` and `generator.api.generate_from_request`,
+or the released-adapter test fixture. Upstream `src/aiconfigurator/cli/`, root `main.py`
 and `deprecation.py` have no AISim target because AISim removed the
 `aiconfigurator` command; their changes appear only in that report. Removed
 resource aliases must not be restored. Update imported code to use

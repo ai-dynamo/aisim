@@ -161,8 +161,6 @@ target = "mapped"
 
 
 def test_repository_ledger_maps_original_packages_without_restoring_old_names(tmp_path: Path) -> None:
-    import tomllib
-
     _git(tmp_path, "init")
     _git(tmp_path, "config", "user.name", "AISim test")
     _git(tmp_path, "config", "user.email", "aisim-test@nvidia.com")
@@ -173,19 +171,22 @@ def test_repository_ledger_maps_original_packages_without_restoring_old_names(tm
         (root / "fixture.txt").write_text("base\n")
     paths = {
         "aic-core/src/aiconfigurator_core/sdk/engine.py": "python/aisim/src/aisim_core/sdk/engine.py",
-        "src/aiconfigurator/sdk/task_v2.py": "python/aisim/src/aisim/sdk/task_v2.py",
         "src/aiconfigurator/generator/api.py": "python/aisim/src/aisim/generator/api.py",
     }
-    # AISim removed the `aiconfigurator` command, so the upstream command package has no mirror.
-    unmapped = "src/aiconfigurator/cli/main.py"
-    for source in (*paths, unmapped):
+    # The retired command, SDK and Task bridge have no mirror.
+    unmapped = (
+        "src/aiconfigurator/cli/main.py",
+        "src/aiconfigurator/sdk/task_v2.py",
+        "src/aiconfigurator/generator/module_bridge.py",
+    )
+    for source in (*paths, *unmapped):
         path = tmp_path / source
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("before\n")
     _git(tmp_path, "add", ".")
     _git(tmp_path, "-c", "commit.gpgsign=false", "commit", "-m", "base")
     base = _git(tmp_path, "rev-parse", "HEAD")
-    for source in (*paths, unmapped):
+    for source in (*paths, *unmapped):
         (tmp_path / source).write_text("after\n")
     (tmp_path / "src/aiconfigurator/main.py").write_text("entrypoint\n")
     _git(tmp_path, "add", ".")
@@ -199,6 +200,73 @@ def test_repository_ledger_maps_original_packages_without_restoring_old_names(tm
     for destination in paths.values():
         assert f"+++ b/{destination}".encode() in patch
     assert b"python/aisim/src/aiconfigurator" not in patch
-    assert b"cli/main.py" not in patch
     assert "src/aiconfigurator/main.py" in report.read_text()
-    assert unmapped in report.read_text()
+    for source in unmapped:
+        assert source.removeprefix("src/aiconfigurator/").encode() not in patch
+        assert source in report.read_text()
+
+
+@pytest.mark.parametrize("added", [False, True], ids=["retired-edits", "retired-additions"])
+def test_mixed_sync_applies_only_maintained_core_changes(tmp_path: Path, added: bool) -> None:
+    """Retired edits must neither block core updates nor recreate wheel paths."""
+    _git(tmp_path, "init")
+    _git(tmp_path, "config", "user.name", "AISim test")
+    _git(tmp_path, "config", "user.email", "aisim-test@nvidia.com")
+    ledger = tomllib.loads(SYNC.LEDGER.read_text())
+    for mapping in ledger["mirror"]:
+        source = tmp_path / mapping["source"]
+        source.mkdir(parents=True, exist_ok=True)
+        (source / "fixture.txt").write_text("unchanged\n")
+    core_target = "python/aisim/src/aisim_core/sdk/step_estimate.py"
+    core_source = tmp_path / "aic-core/src/aiconfigurator_core/sdk/step_estimate.py"
+    core_source.parent.mkdir(parents=True, exist_ok=True)
+    core_before = (ROOT / core_target).read_bytes()
+    core_source.write_bytes(core_before)
+    retired = (
+        "src/aiconfigurator/sdk/config_adapter/new.py" if added else "src/aiconfigurator/sdk/task_v2.py",
+        "src/aiconfigurator/generator/module_bridge.py",
+    )
+    if not added:
+        for name in retired:
+            path = tmp_path / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("before\n")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "-c", "commit.gpgsign=false", "commit", "-m", "base")
+    base = _git(tmp_path, "rev-parse", "HEAD")
+    core_after = core_before + b"\n# Synthetic upstream core update.\n"
+    core_source.write_bytes(core_after)
+    for name in retired:
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("after\n")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "-c", "commit.gpgsign=false", "commit", "-m", "mixed upstream update")
+    head = _git(tmp_path, "rev-parse", "HEAD")
+
+    with pytest.raises(SYNC.ManualChangesRequired, match="src/aiconfigurator"):
+        SYNC.render(tmp_path, base, head)
+    report = tmp_path / "manual.md"
+    patch = SYNC.render(tmp_path, base, head, manual_report=report)
+    assert patch.count(b"diff --git ") == 1
+    assert f"+++ b/{core_target}".encode() in patch
+    assert b"python/aisim/src/aisim/sdk/" not in patch
+    assert b"module_bridge.py" not in patch
+    for name in retired:
+        status = "A" if added else "M"
+        assert f"`{status}\t{name}`" in report.read_text()
+
+    # Model the post-retirement checkout: only the maintained core file exists.
+    destination = tmp_path / "destination"
+    destination.mkdir()
+    _git(destination, "init")
+    core_file = destination / core_target
+    core_file.parent.mkdir(parents=True)
+    core_file.write_bytes(core_before)
+    _git(destination, "add", ".")
+    patch_path = tmp_path / "mixed.patch"
+    patch_path.write_bytes(patch)
+    _git(destination, "apply", "--cached", "--check", str(patch_path))
+    _git(destination, "apply", "--cached", str(patch_path))
+    assert _git(destination, "diff", "--cached", "--name-only") == core_target
+    assert subprocess.check_output(("git", "-C", str(destination), "show", f":{core_target}")) == core_after
