@@ -180,28 +180,32 @@ def close_pool(pool) -> None:
 
 
 class _TerminationSignal:
-    """Record SIGTERM so the supervisor cancels the run and closes its owned process tree.
+    """Record SIGTERM and SIGHUP so the supervisor cancels the run and closes its owned process tree.
 
-    The execution process runs in its own session, so the default SIGTERM action
-    (exit without unwinding) would leave it running. systemd, Slurm, ``timeout``
-    and a plain ``kill`` all send SIGTERM.
+    The execution process runs in its own session, so the default action of
+    either signal (exit without unwinding) would leave it running. systemd,
+    Slurm, ``timeout`` and a plain ``kill`` send SIGTERM; closing the SSH session
+    or terminal that runs the supervisor in the foreground sends SIGHUP, which
+    the worker in its own session never receives.
     """
+
+    SIGNALS = tuple(getattr(signal, name) for name in ("SIGTERM", "SIGHUP") if hasattr(signal, name))
 
     def __init__(self) -> None:
         self.received = False
-        self._previous: Any = None
-        self._installed = False
+        self._previous: dict[int, Any] = {}
 
     def __enter__(self) -> _TerminationSignal:
         # Only the main thread may install handlers; SDK callers in other threads keep their own.
         if threading.current_thread() is threading.main_thread():
-            self._previous = signal.signal(signal.SIGTERM, self._handle)
-            self._installed = True
+            for signum in self.SIGNALS:
+                self._previous[signum] = signal.signal(signum, self._handle)
         return self
 
     def __exit__(self, *exc: object) -> None:
-        if self._installed:
-            signal.signal(signal.SIGTERM, self._previous)
+        for signum, previous in self._previous.items():
+            signal.signal(signum, previous)
+        self._previous.clear()
 
     def _handle(self, signum: int, frame: Any) -> None:
         # The polling loop acts on the flag; raising here could interrupt OwnedTree.close().

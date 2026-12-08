@@ -986,7 +986,14 @@ time.sleep(30)
         unrelated.wait()
 
 
-def test_sigterm_cancels_the_run_and_stops_the_owned_process_tree(tmp_path):
+@pytest.mark.parametrize(
+    "signal_name",
+    [
+        "SIGTERM",
+        pytest.param("SIGHUP", marks=pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")),
+    ],
+)
+def test_sigterm_cancels_the_run_and_stops_the_owned_process_tree(tmp_path, signal_name):
     import os
     import signal
     import subprocess
@@ -1023,7 +1030,7 @@ Path({str(report)!r}).write_text(json.dumps(result))
             assert time.monotonic() < deadline, "worker did not start"
             time.sleep(0.05)
         worker_pid = int(owned.read_text())
-        process.send_signal(signal.SIGTERM)
+        process.send_signal(getattr(signal, signal_name))
         assert process.wait(timeout=20) == 0
         result = json.loads(report.read_text())
         assert result["status"] == "cancelled"
@@ -1039,16 +1046,20 @@ Path({str(report)!r}).write_text(json.dumps(result))
 def test_run_process_restores_the_previous_sigterm_handler(tmp_path):
     import signal
 
+    from aisim.supervision import _TerminationSignal
+
     def previous(signum, frame):
         pass
 
-    original = signal.signal(signal.SIGTERM, previous)
+    original = {signum: signal.signal(signum, previous) for signum in _TerminationSignal.SIGNALS}
     try:
         result = _run_script(tmp_path, "pass")
         assert result["status"] == "completed"
-        assert signal.getsignal(signal.SIGTERM) is previous
+        for signum in _TerminationSignal.SIGNALS:
+            assert signal.getsignal(signum) is previous
     finally:
-        signal.signal(signal.SIGTERM, original)
+        for signum, handler in original.items():
+            signal.signal(signum, handler)
 
 
 def test_sigterm_during_finalization_reports_the_run_as_cancelled(tmp_path, monkeypatch):
