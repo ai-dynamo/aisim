@@ -51,11 +51,21 @@ _THREAD_VARIABLES = (
     "TF_NUM_INTEROP_THREADS",
 )
 _POLL_SECONDS = 0.05
+# Waiting for initialization only needs coarse supervision; poll fast once the
+# worker reports readiness.
+_INIT_POLL_SECONDS = 0.5
 _GRACE_SECONDS = 2.0
 # A candidate retains the complete calibrated estimator identity in several
 # public fields. Layer-wise routing profiles can exceed 1 MiB per candidate.
 _CHECKPOINT_RECORD_BYTES = 8 * 1024 * 1024
 _CHECKPOINT_TOTAL_BYTES = 64 * 1024 * 1024
+# A worker that keeps accumulating CPU time is initializing (e.g. parsing a
+# large trace), not hung: the initialization deadline restarts while the owned
+# tree keeps making progress. Liveness must not make initialization unbounded,
+# so an absolute wall cap - a multiple of the configured deadline - still stops
+# a worker that spins without ever finishing.
+_LIVENESS_CPU_SECONDS = 0.01
+_INITIALIZATION_WALL_CAP_MULTIPLE = 4.0
 
 
 def in_supervised_process() -> bool:
@@ -91,6 +101,22 @@ def mark_shutdown() -> None:
     budget = runtime_budget()
     if budget is not None:
         Path(budget["ready_path"]).write_text("shutdown")
+
+
+def _last_checkpoint_event(events_path: Path) -> str | None:
+    """Name the last worker checkpoint event, for an initialization timeout message."""
+    try:
+        with events_path.open("rb") as target:
+            last = None
+            for line in target:
+                if line.strip():
+                    last = line
+            if last is None:
+                return None
+            return str(json.loads(last).get("event", "?"))
+    except (OSError, ValueError):
+        # A partial final write must not mask the timeout it explains.
+        return None
 
 
 def _live(process: psutil.Process) -> bool:
@@ -183,6 +209,7 @@ class OwnedTree:
         self.process = process
         self.root = psutil.Process(process.pid)
         self.known: dict[tuple[int, float], psutil.Process] = {}
+        self.cpu_seconds = 0.0
 
     def sample(self) -> int:
         try:
@@ -195,14 +222,18 @@ class OwnedTree:
             except psutil.NoSuchProcess:
                 pass
         rss = 0
+        cpu = 0.0
         for identity, process in list(self.known.items()):
             try:
                 if not _live(process):
                     self.known.pop(identity)
                     continue
                 rss += process.memory_info().rss
+                times = process.cpu_times()
+                cpu += times.user + times.system
             except psutil.NoSuchProcess:
                 self.known.pop(identity, None)
+        self.cpu_seconds = cpu
         return rss
 
     def close(self) -> None:
@@ -308,6 +339,8 @@ def _run_process(
     status = "completed"
     shutdown_started: float | None = None
     init_started = started
+    cap_started = started
+    last_tree_cpu = 0.0
     try:
         while True:
             current = discover_host()
@@ -322,8 +355,33 @@ def _run_process(
             if download_path.exists():
                 # A first-use dataset download is a transfer, not a hung start: the deadline restarts when it ends.
                 init_started = time.monotonic()
+                cap_started = init_started
+            elif not ready_path.exists() and tree.cpu_seconds - last_tree_cpu >= _LIVENESS_CPU_SECONDS:
+                # CPU progress across the owned tree means the worker is initializing
+                # (e.g. parsing a large trace), not hung: restart the deadline while
+                # it lasts. The wall cap below keeps a spinning worker bounded.
+                init_started = time.monotonic()
+            last_tree_cpu = tree.cpu_seconds
             if not ready_path.exists() and time.monotonic() - init_started > policy.initialization_timeout_seconds:
-                reason, status = "execution initialization timed out", "timed_out"
+                event = _last_checkpoint_event(events_path)
+                detail = f"; last checkpoint: {event}" if event else ""
+                reason, status = (
+                    (
+                        f"execution initialization timed out after {policy.initialization_timeout_seconds:g}s{detail}; "
+                        "raise execution.resources.initialization_timeout_seconds if the input needs longer"
+                    ),
+                    "timed_out",
+                )
+                break
+            wall_cap = _INITIALIZATION_WALL_CAP_MULTIPLE * policy.initialization_timeout_seconds
+            if not ready_path.exists() and time.monotonic() - cap_started > wall_cap:
+                reason, status = (
+                    (
+                        f"execution initialization exceeded its absolute wall cap of {wall_cap:g}s while making progress; "
+                        "raise execution.resources.initialization_timeout_seconds if the input needs longer"
+                    ),
+                    "timed_out",
+                )
                 break
             if ready_path.exists() and ready_path.read_text() == "shutdown":
                 shutdown_started = shutdown_started or time.monotonic()
@@ -337,7 +395,8 @@ def _run_process(
                 break
             if process.poll() is not None:
                 break
-            time.sleep(_POLL_SECONDS)
+            # Coarse polling while only waiting for initialization; fast once running.
+            time.sleep(_POLL_SECONDS if ready_path.exists() else _INIT_POLL_SECONDS)
     except KeyboardInterrupt:
         reason, status = "execution cancelled", "cancelled"
     except (psutil.Error, OSError, ResourceLimitError) as exc:

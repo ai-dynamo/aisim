@@ -357,7 +357,7 @@ Path({str(output)!r}).write_text(json.dumps({{key: os.environ[key] for key in ke
 def test_initialization_has_a_separate_deadline(tmp_path):
     result = _run_script(tmp_path, "import time; time.sleep(30)", policy=_policy(initialization_timeout_seconds=0.2))
     assert result["status"] == "timed_out"
-    assert result["reason"] == "execution initialization timed out"
+    assert "execution initialization timed out" in result["reason"]
 
 
 def test_a_dataset_download_restarts_the_initialization_deadline(tmp_path):
@@ -377,8 +377,58 @@ time.sleep(30)
         policy=_policy(initialization_timeout_seconds=1.0),
     )
     assert result["status"] == "timed_out"
-    assert result["reason"] == "execution initialization timed out"
+    assert "execution initialization timed out" in result["reason"]
     assert result["wall_seconds"] > 2.0  # 1.5 s of download, then a fresh 1 s deadline
+
+
+def test_cpu_progress_restarts_the_initialization_deadline(tmp_path):
+    result = _run_script(
+        tmp_path,
+        "import time\n"
+        "end = time.monotonic() + 3\n"
+        "while time.monotonic() < end:\n"
+        "    pass\n"
+        "from aisim.supervision import mark_execution_ready\n"
+        "mark_execution_ready()\n",
+        policy=_policy(initialization_timeout_seconds=1.0),
+    )
+    assert result["status"] == "completed"
+
+
+def test_liveness_counts_cpu_across_the_owned_process_tree(tmp_path):
+    result = _run_script(
+        tmp_path,
+        "import subprocess, sys\n"
+        "child = 'import time\\nend = time.monotonic() + 3\\nwhile time.monotonic() < end:\\n    pass\\n'\n"
+        "subprocess.Popen([sys.executable, '-c', child]).wait()\n"
+        "from aisim.supervision import mark_execution_ready\n"
+        "mark_execution_ready()\n",
+        policy=_policy(initialization_timeout_seconds=1.0),
+        timeout=8,
+    )
+    assert result["status"] == "completed"
+
+
+def test_the_initialization_wall_cap_stops_a_worker_that_never_finishes(tmp_path, monkeypatch):
+    from aisim import supervision
+
+    monkeypatch.setattr(supervision, "_INITIALIZATION_WALL_CAP_MULTIPLE", 2.0)
+    result = _run_script(tmp_path, "while True:\n    pass\n", policy=_policy(initialization_timeout_seconds=0.5))
+    assert result["status"] == "timed_out"
+    assert "absolute wall cap" in result["reason"]
+
+
+def test_initialization_timeout_names_the_last_checkpoint_and_the_setting(tmp_path):
+    result = _run_script(
+        tmp_path,
+        "from aisim.supervision import checkpoint\n"
+        "checkpoint('trace_load', {'requests': 10})\n"
+        "import time; time.sleep(30)\n",
+        policy=_policy(initialization_timeout_seconds=0.5),
+    )
+    assert result["status"] == "timed_out"
+    assert "last checkpoint: trace_load" in result["reason"]
+    assert "raise execution.resources.initialization_timeout_seconds" in result["reason"]
 
 
 def test_child_exit_code_is_preserved(tmp_path):
