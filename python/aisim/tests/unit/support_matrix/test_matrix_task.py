@@ -10,7 +10,8 @@ The expected values were recorded on the shipped perf data from the AIC ``Task``
 from collections import Counter
 
 import pytest
-from tools.support_matrix.support_matrix import SupportMatrix, _get_test_constraints
+from tools.support_matrix.fpe_support_matrix import STATUS_BUILD_FAILED, build_probe_plans
+from tools.support_matrix.support_matrix import SupportMatrix, TestConstraints, _get_test_constraints
 
 pytestmark = pytest.mark.unit
 
@@ -171,7 +172,47 @@ def test_matrix_cell_topologies_and_model_configs(model, cell, mode, role):
     assert (len(topologies), sizes, dict(outcomes)) == CELLS[model, cell, mode, role]
 
 
+def test_large_ep_topology_resolves_deepep_and_the_one_gpu_topology_stays_fused():
+    # The outcome counts of a cell survive a swap between two of its topologies, so pin two.
+    task = _create_task("deepseek-ai/DeepSeek-R1", H200_SGLANG, "agg")
+    large_ep = task.build_model_config(role="agg", parallel=(1, 1, 16, 1, 16, 1))
+    fused = task.build_model_config(role="agg", parallel=(1, 1, 1, 1, 1, 1))
+    assert large_ep.moe_comm_backend == {"context": "deepep_ht", "generation": "deepep_ll"}
+    assert not fused.moe_comm_backend
+
+
 @pytest.mark.parametrize("mode", ["agg", "disagg"])
 def test_native_fp4_deepseek_v4_is_rejected_on_hopper(mode):
     with pytest.raises(ValueError, match=r"not supported on Hopper systems\. Use sgl-project/DeepSeek-V4-Pro-FP8"):
         _create_task("deepseek-ai/DeepSeek-V4-Pro", H200_SGLANG, mode)
+
+
+# total_gpus -> (roles, planning status, planning error) of each plan of a dense cell. Disaggregated
+# serving needs two workers: under that budget the mode is one failed row, never a worker topology.
+SMALL_BUDGETS = {
+    1: [
+        (("agg",), "", ""),
+        (("prefill", "decode"), STATUS_BUILD_FAILED, "total_gpus must be greater than 2 for disagg, got 1"),
+    ],
+    0: [(("prefill", "decode"), STATUS_BUILD_FAILED, "total_gpus must be greater than 2 for disagg, got 0")],
+    -1: [
+        (("agg",), STATUS_BUILD_FAILED, "total_gpus of agg must be no smaller than 0, got -1"),
+        (("prefill", "decode"), STATUS_BUILD_FAILED, "total_gpus must be greater than 2 for disagg, got -1"),
+    ],
+}
+
+
+@pytest.mark.parametrize("total_gpus", SMALL_BUDGETS)
+def test_gpu_budget_under_the_minimum_fails_the_serving_mode(total_gpus):
+    system, backend, version = GB200_TRTLLM
+    plans = build_probe_plans(
+        models={"Qwen/Qwen3-32B"},
+        systems={system},
+        backends={backend},
+        backend_versions={version},
+        constraints_for_model=lambda _model: TestConstraints(
+            total_gpus=total_gpus, isl=256, osl=256, prefix=128, ttft=1500.0, tpot=50.0
+        ),
+    )
+    rows = [(plan.roles, plan.planning_status, plan.planning_error_message) for plan in plans]
+    assert rows == SMALL_BUDGETS[total_gpus]

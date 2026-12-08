@@ -784,6 +784,12 @@ class MatrixTask:
             and perf_database.is_blackwell_system(self._system)
         )
         cp_list = [1, 2, 4, 8] if self._supports_cp() else [1]
+        # Disaggregated serving needs a GPU for each of its two workers.
+        if self.serving_mode == "agg":
+            if self.total_gpus < 0:
+                raise ValueError(f"total_gpus of agg must be no smaller than 0, got {self.total_gpus}")
+        elif self.total_gpus < 2:
+            raise ValueError(f"total_gpus must be greater than 2 for disagg, got {self.total_gpus}")
         for role, lists in self._lists.items():
             if large_pp:
                 for dim, extra in _LARGE_PIPELINE_PARALLEL_LISTS.items():
