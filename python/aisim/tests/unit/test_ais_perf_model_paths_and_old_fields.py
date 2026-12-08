@@ -948,6 +948,22 @@ def test_saved_prediction_config_states_the_key_and_reads_back(config_dir):
     assert _dump(CorePredictionConfig.from_yaml(saved)) == _dump(config)
 
 
+def test_saved_prediction_config_writes_a_relative_path_of_a_field_as_an_absolute_path(config_dir):
+    # A dump is not tied to a folder: the path in the field starts at the working directory, and the file is
+    # saved in another folder, where a relative path would name another file.
+    profile = {"fpm_interpolation": {"fpm_parquet_path": "profiles/forward.parquet"}}
+    fields = {"estimation_mode": "fpm_interpolation", "estimator_config": profile}
+    config = CorePredictionConfig.model_validate(_mapping("predict", fields))
+    mapping = prediction_mapping(config)
+    saved = config_dir / "saved.yaml"
+    saved.write_text(yaml.safe_dump(mapping))
+
+    from_cwd = {"fpm_interpolation": {"fpm_parquet_path": str(Path.cwd() / "profiles" / "forward.parquet")}}
+    assert _dump(config)["engine"]["estimator_config"] == profile
+    assert mapping["engine"]["ais_perf_model"] == {"estimation_mode": "fpm_interpolation", "estimator_config": from_cwd}
+    assert _dump(CorePredictionConfig.from_yaml(saved))["engine"]["estimator_config"] == from_cwd
+
+
 def test_saved_prediction_config_keeps_the_fields_the_key_cannot_describe(config_dir):
     fields = {"systems_paths": [str(config_dir / "perf-data")], "workers": {"aggregated": {"timing": FIXED_TIMING}}}
     config = CorePredictionConfig.model_validate(_mapping("predict", fields))
@@ -976,7 +992,7 @@ def _child_in_process(command, *, policy, events_output, output_lock=None):
     return {"status": "completed", "exit_code": cli.main(command[command.index("cli") + 1 :])}
 
 
-def test_onboarding_reads_the_replay_configs_it_writes(request, monkeypatch, tmp_path):
+def test_onboarding_reads_the_replay_configs_it_writes(request, monkeypatch, tmp_path, capsys):
     *_, validation_output = request.getfixturevalue("_replay_validation_case")
     predictions: list[str] = []
 
@@ -1005,6 +1021,16 @@ def test_onboarding_reads_the_replay_configs_it_writes(request, monkeypatch, tmp
     assert parent_cli(_argv("predict", replay_config, tmp_path / "by-hand", ())) == 0
     CorePredictionConfig.from_yaml(replay_config)
     CorePredictionConfig.from_yaml(matched_config)
+
+    # An override cannot add the key to such a file: its estimator fields are per worker, where validation
+    # refuses the key next to them. An override can name a field of the file.
+    key = ("engine.ais_perf_model.fallback_policy=deny",)
+    with pytest.raises(SystemExit) as refused_key:
+        parent_cli(_argv("predict", replay_config, tmp_path / "key", key))
+    assert refused_key.value.code == 2
+    assert "engine.ais_perf_model cannot be combined with old estimator fields" in capsys.readouterr().err
+    field = ("engine.workers.aggregated.timing.fallback_policy=deny",)
+    assert parent_cli(_argv("predict", replay_config, tmp_path / "field", field)) == 0
 
     # A copy in a folder of the person's own is a file onboarding does not look at, so it has to be converted.
     own_copy = tmp_path / "own" / "predict.yaml"

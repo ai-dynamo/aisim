@@ -394,6 +394,12 @@ The following rules apply:
 - `engine.ais_perf_model.<key>` changes one perf-model config, or creates it. A list of
   configs can only be replaced as a whole. See
   [Unified perf-model input](../perf-model/configuration.md#unified-perf-model-input).
+- An [old estimator field](../perf-model/configuration.md#old-estimator-fields), such as
+  `engine.estimation_mode`, is refused with exit code `2`. Set
+  `engine.ais_perf_model.<key>` instead. A configuration written by
+  `aisim onboard` is the exception: an old field given with `--set` is accepted
+  there, and `engine.ais_perf_model` cannot be set on it; see
+  [Limits in this release](../perf-model/configuration.md#limits-in-this-release).
 
 <a id="choose-an-execution-stack"></a>
 
@@ -904,15 +910,18 @@ Without `--output`, `migrate` prints the plan and writes nothing: the new
   `cannot_convert`), the new `ais_perf_model` value, the `removed` fields,
   `notes`, `problems` and the `output` file.
 
-Do not migrate a replay configuration written by `aisim onboard`.
-`onboard` compares that file with the workload it reviewed, and rejects the
-converted file:
+Do not migrate a replay or plan configuration written by `aisim onboard`.
+`onboard` compares a replay configuration with the record it keeps of that
+file (`validation.json`, or `recipe.json` for `matched/predict.yaml`), and a
+plan configuration (`predict/pilot.yaml`, `recommend/<name>.yaml`) with the
+plan. It rejects the converted file, for example:
 
 ```text
-replay configuration differs from the reviewed direct-FPM workload
+validation evidence changed: /srv/aisim-validation/predict.yaml
+generated plan input /srv/aisim-support/predict/pilot.yaml was modified or missing; choose a new output directory
 ```
 
-The unchanged replay configuration is read as it is, old fields included; see
+The unchanged configuration is read as it is, old fields included; see
 [Limits in this release](../perf-model/configuration.md#limits-in-this-release).
 
 ### `perf-model fetch`
@@ -980,6 +989,14 @@ recommendation.yaml: router.prefill_load_model.type:
 ```
 
 Unsupported stack, backend, or policy combinations are reported as errors.
+
+A configuration file that writes an
+[old estimator field](../perf-model/configuration.md#old-estimator-fields) is
+refused, and the error names the fix:
+
+```text
+prediction.yaml: old estimator fields are no longer accepted: engine.estimation_mode. Run 'aisim perf-model migrate prediction.yaml' to convert the file to engine.ais_perf_model.
+```
 
 An unavailable timing model reports the rejected architecture, backend version,
 or estimator selection reasons. Missing performance measurements during replay

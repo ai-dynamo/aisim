@@ -190,7 +190,7 @@ def test_migrate_help_says_what_to_know_before_converting_a_file(capsys):
     assert "as JSON when FILE ends with .json, as YAML otherwise" in text
     assert "another file that exists is replaced only with --overwrite" in text
     assert "Comments and formatting of the original file are not kept." in text
-    assert "Do not convert a replay config that 'aisim onboard' wrote" in text
+    assert "Do not convert a replay or plan config that 'aisim onboard' wrote" in text
 
 
 def test_check_help_says_what_ok_not_ready_means(capsys):

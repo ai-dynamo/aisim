@@ -12,6 +12,7 @@ from dynamo.replay.simulation import DynamoReplayRunnerFactory
 from pydantic import ValidationError
 
 from aisim.sweeper import SmartSearchConfig, Sweeper
+from aisim_core.ais_perf_model import AisPerfModelError
 
 
 def main() -> None:
@@ -28,7 +29,7 @@ def main() -> None:
         parser.error(f"could not read {args.config}: {exc}")
     except yaml.YAMLError as exc:
         parser.error(f"malformed YAML in {args.config}: {exc}")
-    except ValidationError as exc:
+    except (ValidationError, AisPerfModelError) as exc:
         parser.error(f"invalid config {args.config}: {exc}")
     candidates = result.selected_candidates
     if not candidates:

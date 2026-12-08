@@ -1244,6 +1244,46 @@ def test_another_model_revision_than_the_configured_profile_is_reported(
     assert (recipe["status"], recipe["issues"]) == ("incomplete", ANOTHER_REVISION)
 
 
+def test_matched_config_whose_prediction_failed_keeps_its_record_in_the_incomplete_recipe(
+    serving_case, tmp_path, monkeypatch
+):
+    predicted = []
+
+    def failed_prediction(command):
+        predicted.append(Path(command[command.index("--config") + 1]))
+        return 1
+
+    monkeypatch.setattr("aisim.support.validation._predict_generated_config", failed_prediction)
+
+    recipe = _prepared_again(serving_case, tmp_path / "failed")
+
+    (matched_config,) = predicted
+    assert matched_config == tmp_path / "failed/matched/predict.yaml"
+    assert recipe["issues"] == ["ordinary prediction on frozen target-tokenized requests did not finish"]
+    assert (recipe["status"], recipe["command_arguments"]) == ("incomplete", None)
+    # The file states the estimator fields as preparation wrote them. A person who predicts from it again,
+    # to see why the prediction failed, did not write them.
+    assert "ais_perf_model" not in yaml.safe_load(matched_config.read_text())["engine"]
+    CorePredictionConfig.from_yaml(matched_config)
+    # The record of the config is all that is kept of the matched workload, and the recipe cannot be run.
+    assert recipe["matched_workload"] == {"prediction_config": serving._identity(matched_config)}
+    with pytest.raises(ValueError, match="preparation is incomplete"):
+        serving.run_serving_benchmark(tmp_path / "failed/recipe.json", aiperf_python=Path("python"))
+
+
+def test_matched_workload_that_fails_before_its_config_is_written_leaves_no_record(serving_case, tmp_path, monkeypatch):
+    def failed_materialization(recipe, output, python):
+        raise ValueError("native AIPerf request materialization failed")
+
+    monkeypatch.setattr(serving, "_materialize_payloads", failed_materialization)
+
+    recipe = _prepared_again(serving_case, tmp_path / "failed")
+
+    assert (recipe["status"], recipe["issues"]) == ("incomplete", ["native AIPerf request materialization failed"])
+    assert not (tmp_path / "failed/matched/predict.yaml").exists()
+    assert "matched_workload" not in recipe
+
+
 def _systems_paths_on_the_timing(folder):
     return {"workers": {"aggregated": {"timing": {**STRICT_DIRECT_FPM, "systems_paths": [str(folder / "systems")]}}}}
 

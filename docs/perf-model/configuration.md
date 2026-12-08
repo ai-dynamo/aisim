@@ -1424,16 +1424,21 @@ field. The file is refused, and the error says to remove the field; see
   that was not selected.
 - **Files written by `aisim onboard`.** The replay configurations and the
   plan configurations that `aisim onboard` writes still use the estimator
-  fields. Such a file is read as it is, with or without `--set` overrides,
-  while it is unchanged and the record that `onboard` keeps of it is in
-  place. This holds for the `predict.yaml` next to its `validation.json`, for
-  the `matched/predict.yaml` that serving validation writes in the folder of
-  its `recipe.json`, and for the `predict/pilot.yaml` and
-  `recommend/<name>.yaml` of a plan next to its `support-plan.json`. Do not
-  migrate such a file: `onboard` rejects it once it is changed. A copy in
-  another folder, or a file that was changed, is refused like any other
-  configuration file that writes an old field. So is a file in a copy of a
-  whole plan folder: the plan names its files by their full path, and
+  fields. Such a file is read as it is while it is unchanged and the record
+  that `onboard` keeps of it is in place, also when `--set` changes other
+  settings or the estimator fields of the file. This holds for the
+  `predict.yaml` next to its `validation.json`, for the `matched/predict.yaml`
+  that serving validation writes in the folder of its `recipe.json`, and for
+  the `predict/pilot.yaml` and `recommend/<name>.yaml` of a plan next to its
+  `support-plan.json`. `--set` cannot add `engine.ais_perf_model` to such a
+  file: the file states its estimator fields for the worker, and validation
+  refuses the key next to them (see
+  [Old and new fields together](#old-and-new-fields-together)). Do not
+  migrate such a file: `onboard` rejects it once it is changed. To use the
+  key, migrate a copy in another folder and edit the copy. An unconverted
+  copy in another folder, or a file that was changed, is refused like any
+  other configuration file that writes an old field. So is a file in a copy
+  of a whole plan folder: the plan names its files by their full path, and
   `onboard` rejects the copied plan.
 - **Simulated router.** The key sets the simulated engines. A `router`
   section is read only by the router adapter of a serving-stack integration;

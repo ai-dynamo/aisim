@@ -163,7 +163,8 @@ The CLI prints the resulting root. The equivalent SDK call is
 `materialize_fpm_profile("kimi_k3_fpm", key, allow_unqualified=True)` from
 `aisim_core.sdk.fpm_dataset`. Both interfaces also accept an explicit
 manifest file path. Supply the returned root in `systems_paths` when constructing
-the canonical performance model or in `engine.systems_paths` for prediction.
+the canonical performance model or in `engine.ais_perf_model.systems_paths` for
+prediction.
 See [Example A](examples.md#a1-import-the-measured-pair) for the complete Kimi
 identity, resource settings and Replay input; a key alone does not configure them.
 

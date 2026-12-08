@@ -537,9 +537,9 @@ rejected with an error listing the accepted versions. Set
 `engine.backend_version: current` or use a version in that list.
 See [the support-matrix version boundary](../../perf-model/support-matrix.md#versions-the-cli-accepts).
 
-With `engine.fpm_profile`, set `engine.backend_version` to the literal version
-recorded by the selected deployment, such as `0.33.0`. This also applies when
-a catalog alias resolves to that version.
+With `engine.ais_perf_model.fpm_profile`, set `engine.backend_version` to the
+literal version recorded by the selected deployment, such as `0.33.0`. This
+also applies when a catalog alias resolves to that version.
 
 <a id="worker-roles"></a>
 

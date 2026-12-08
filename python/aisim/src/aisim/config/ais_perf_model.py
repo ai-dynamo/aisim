@@ -1222,10 +1222,12 @@ def _written_by_onboard(source: str | os.PathLike[str]) -> bool:
     record: a replay config with its path, size and SHA-256 in a report, and
     a config of a plan with its path and its SHA-256 in the plan. The same
     comparison is made here, so this holds exactly for a file that onboarding
-    accepts now and would reject once it is converted. A copy of a whole plan
-    folder is not such a file: its plan names the files of the folder it was
-    written in, and onboarding rejects the copy. A file or a record that
-    cannot be read gives False.
+    accepts now and would reject once it is converted. It also holds for the
+    matched config of a serving preparation whose prediction failed: the
+    incomplete recipe keeps the record, and onboarding does not read that
+    file again. A copy of a whole plan folder is not such a file: its plan
+    names the files of the folder it was written in, and onboarding rejects
+    the copy. A file or a record that cannot be read gives False.
     """
     try:
         path = os.path.realpath(source)
@@ -1307,11 +1309,12 @@ def reject_old_keys(
     back to its default: the file still states it. The error is an
     ``AisPerfModelError`` that lists every old field and names the fix.
 
-    A config that ``aisim onboard`` wrote is read as it is, with any
-    override: onboarding still writes these fields and rejects the converted
-    file. So is a config read inside ``own_config``. A config the key cannot
-    describe yet has no old fields, and neither has the file when an override
-    turns it into such a config.
+    A config that ``aisim onboard`` wrote is read as it is, also with an
+    override that names its fields: onboarding still writes these fields and
+    rejects the converted file. An override cannot add the key to such a
+    file. A config read inside ``own_config`` is read as it is too. A config
+    the key cannot describe yet has no old fields, and neither has the file
+    when an override turns it into such a config.
 
     Call this after validation, and only where a person wrote the input. A
     model validator must never call it: AISim keeps the estimator settings in

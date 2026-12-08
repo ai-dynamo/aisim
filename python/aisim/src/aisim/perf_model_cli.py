@@ -123,8 +123,8 @@ def _add_migrate_parser(actions: Any) -> None:
             "--output. When that file is a symbolic link to a file in another folder, or CONFIG is such a "
             "link to FILE, a relative path is written as an absolute path, because it would start at a "
             "different folder for each name of the file. "
-            "Do not convert a replay config that 'aisim onboard' wrote: onboard compares that file "
-            "with the workload it reviewed and rejects the converted file."
+            "Do not convert a replay or plan config that 'aisim onboard' wrote: onboard compares that "
+            "file with its record of it and rejects the converted file."
         ),
     )
     migrate.add_argument("config", metavar="CONFIG", help="A predict, recommend or search config file.")
