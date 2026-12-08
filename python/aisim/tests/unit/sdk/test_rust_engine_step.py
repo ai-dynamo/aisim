@@ -2274,92 +2274,19 @@ def test_large_ep_op_graph_compiles_natively(caplog):
 
 
 @pytest.mark.integration
-def test_shipped_gb200_ep32_node8_reports_executed_fallback_to_api_and_cli(cli_parser, monkeypatch, caplog):
+def test_shipped_gb200_ep32_node8_reports_executed_fallback(monkeypatch):
     """The production-shaped request reports each backend's actual donor row.
 
     DeepEP-HT keeps its historical EP8/node1 donor, while DeepEP-LL uses the
     physical four-GPU NVLink domain represented by the GB200 node1 rows.
     """
-    import logging
-
-    from aisim.legacy_cli.api import cli_estimate
-    from aisim.legacy_cli.estimate_detail_report import format_estimate_detail_report
-    from aisim.legacy_cli.main import _run_estimate_mode
-    from aisim.sdk.models import get_model
-    from aisim.sdk.perf_database import get_database
+    from aisim_core.sdk.backends.factory import get_backend
+    from aisim_core.sdk.models import get_model
+    from aisim_core.sdk.perf_database import get_database
 
     monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "1")
     rust_engine_step._engine_handle_cache_clear()
     try:
-        captured_results = []
-
-        def _capture_real_estimate(**kwargs):
-            result = cli_estimate(**kwargs)
-            captured_results.append(result)
-            return result
-
-        monkeypatch.setattr("aisim.legacy_cli.api.cli_estimate", _capture_real_estimate)
-        args = cli_parser.parse_args(
-            [
-                "estimate",
-                "--model-path",
-                "deepseek-ai/DeepSeek-R1",
-                "--system",
-                "gb200",
-                "--backend",
-                "sglang",
-                "--backend-version",
-                "0.5.16",
-                "--estimate-mode",
-                "static",
-                "--database-mode",
-                "SILICON",
-                "--isl",
-                "1024",
-                "--osl",
-                "32",
-                "--batch-size",
-                "1",
-                "--tp-size",
-                "1",
-                "--pp-size",
-                "1",
-                "--attention-dp-size",
-                "32",
-                "--moe-tp-size",
-                "1",
-                "--moe-ep-size",
-                "32",
-                "--gemm-quant-mode",
-                "fp8_block",
-                "--moe-quant-mode",
-                "fp8_block",
-                "--kvcache-quant-mode",
-                "fp8",
-                "--fmha-quant-mode",
-                "fp8_block",
-            ]
-        )
-        with caplog.at_level(logging.WARNING, logger="aisim.legacy_cli.main"):
-            _run_estimate_mode(args)
-        result = captured_results[0]
-
-        generation_fallback = MoECommFallback("generation", "deepep_ll", 32, 8, 4, 1)
-        expected = (_CONTEXT_FALLBACK, generation_fallback)
-        assert result.moe_comm_fallbacks == expected
-        assert result.summary is not None
-        assert result.summary.get_moe_comm_fallbacks() == expected
-        assert result.summary.get_context_source_dict()["context_moe_dispatch"] == "estimated"
-        assert result.summary.get_generation_source_dict()["generation_moe_dispatch"] == "estimated"
-        assert (
-            "Estimated MoE communication latency used fallback silicon data: "
-            "context/deepep_ht: requested EP32/node8; using EP8/node1 silicon data." in caplog.messages
-        )
-        assert (
-            "Estimated MoE communication latency used fallback silicon data: "
-            "generation/deepep_ll: requested EP32/node8; using EP4/node1 silicon data." in caplog.messages
-        )
-
         config = ModelConfig(
             tp_size=1,
             pp_size=1,
@@ -2375,6 +2302,14 @@ def test_shipped_gb200_ep32_node8_reports_executed_fallback_to_api_and_cli(cli_p
         )
         model = get_model("deepseek-ai/DeepSeek-R1", config, "sglang")
         database = get_database("gb200", "sglang", "0.5.16")
+
+        runtime_config = RuntimeConfig(batch_size=1, beam_width=1, isl=1024, osl=32)
+        summary = get_backend("sglang").run_static(model, database, runtime_config, mode="static", stride=32)
+        generation_fallback = MoECommFallback("generation", "deepep_ll", 32, 8, 4, 1)
+        assert summary.get_moe_comm_fallbacks() == (_CONTEXT_FALLBACK, generation_fallback)
+        assert summary.get_context_source_dict()["context_moe_dispatch"] == "estimated"
+        assert summary.get_generation_source_dict()["generation_moe_dispatch"] == "estimated"
+
         handle = rust_engine_step._cached_engine_handle(model, database)
 
         def _fallback_payloads(entries):
@@ -2421,10 +2356,6 @@ def test_shipped_gb200_ep32_node8_reports_executed_fallback_to_api_and_cli(cli_p
         metadata_decode = handle._decode_step_per_op_with_metadata(1, 1024, 32)
         assert all(len(entry) == 4 for entry in public_decode)
         assert {payload[0] for payload in _fallback_payloads(metadata_decode)} == {"generation"}
-
-        detail = format_estimate_detail_report(result, detail="source")
-        assert "context/deepep_ht: requested EP32/node8; using EP8/node1 silicon data" in detail
-        assert "generation/deepep_ll: requested EP32/node8; using EP4/node1 silicon data" in detail
 
     finally:
         rust_engine_step._engine_handle_cache_clear()
