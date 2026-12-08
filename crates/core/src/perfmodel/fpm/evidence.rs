@@ -28,6 +28,12 @@ pub enum FpmQueryResolution {
     CrossBatchInterpolation,
     /// Prefill fallback that interpolates KV at each supported token count first.
     KvFirstInterpolation,
+    /// Decode at the nearest larger measured batch, because the query's total
+    /// past KV lies beyond every smaller measured batch's curve.
+    UpperBatchHold,
+    /// Decode at the start of the query batch's own measured curve, because
+    /// the query's total past KV lies below it.
+    KvFloorHold,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -144,6 +150,8 @@ mod tests {
                 "kv_first_interpolation",
                 4,
             ),
+            (FpmQueryResolution::UpperBatchHold, "upper_batch_hold", 5),
+            (FpmQueryResolution::KvFloorHold, "kv_floor_hold", 6),
         ] {
             let json = serde_json::to_string(&resolution).unwrap();
             assert_eq!(json, format!("\"{name}\""));

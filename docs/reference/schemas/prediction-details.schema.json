@@ -1426,7 +1426,9 @@
             "within_curve_interpolation",
             "cross_kv_interpolation",
             "cross_batch_interpolation",
-            "kv_first_interpolation"
+            "kv_first_interpolation",
+            "upper_batch_hold",
+            "kv_floor_hold"
           ]
         },
         "latency_ms": {

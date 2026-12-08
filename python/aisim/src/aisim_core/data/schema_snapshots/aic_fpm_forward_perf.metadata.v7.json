@@ -733,6 +733,34 @@
         "properties": {
           "measurement_policy": {
             "enum": [
+              "trtllm_iter_device_step_v1"
+            ]
+          }
+        },
+        "required": [
+          "measurement_policy"
+        ]
+      },
+      "then": {
+        "properties": {
+          "backend": {
+            "const": "trtllm"
+          },
+          "timing_scope": {
+            "const": "model_step_cuda"
+          }
+        },
+        "required": [
+          "backend",
+          "timing_scope"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "measurement_policy": {
+            "enum": [
               "vllm_native_ar_model_step_cuda_v1",
               "vllm_native_fpm_model_step_cuda_v1"
             ]
@@ -816,7 +844,8 @@
         "vllm_native_fpm_prefix_seed_median_v1",
         "sglang_native_fpm_radix_seed_median_v1",
         "vllm_native_fpm_model_step_cuda_v1",
-        "vllm_native_ar_model_step_cuda_v1"
+        "vllm_native_ar_model_step_cuda_v1",
+        "trtllm_iter_device_step_v1"
       ],
       "title": "Measurement Policy",
       "type": "string"

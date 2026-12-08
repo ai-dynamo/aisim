@@ -1199,8 +1199,10 @@ pub(crate) enum IterationDispatch {
     /// whole-model FPM with operation-level draft tails.
     Unsupported,
     /// Whole-model FPM at exact per-rank iteration totals, decode KV excluding
-    /// each request's current token. A measured SD-round profile prices
-    /// exactly one rank; a mixed rank is its prefill plus a full decode round.
+    /// each request's current token. `sd_round` marks a measured SD-round
+    /// profile that prices exactly one rank (vLLM); a TensorRT-LLM round
+    /// prices every attention-DP rank. A mixed rank is its prefill plus a full
+    /// decode round.
     WholeModel { sd_round: bool },
     /// An operation graph over packed decode counters: `verify_width` decode
     /// tokens per request, each at its full context length. `mixed` when one
@@ -1244,6 +1246,11 @@ pub struct Engine {
     /// Vision tower ops and their layout over the `tp_size` ranks, when compiled.
     vision: Option<VisionSpec>,
     tp_size: u32,
+    /// Serving backend label (`vllm`, `sglang` or `trtllm`).
+    backend: &'static str,
+    /// Iteration-level controls of whole-model FPM: CUDA-graph padding.
+    /// `None` prices measured lookups alone.
+    fpm_iteration: Option<Arc<crate::perfmodel::fpm::iteration::FpmIterationControls>>,
     /// [`EngineSpec::content_sha256`] of the spec this engine was built from.
     /// The engine keeps no spec bytes, so state snapshots record this value.
     spec_sha256: String,
@@ -1417,6 +1424,7 @@ impl Engine {
             }
         }
         let spec_sha256 = spec.content_sha256()?;
+        let fpm_iteration = Self::fpm_iteration_controls(&spec)?;
         Ok(Engine {
             legacy_profile: spec.engine.extra.contains_key("execution_profile_phase")
                 && match spec
@@ -1478,6 +1486,8 @@ impl Engine {
             fpm_execution_profile,
             vision: spec.vision,
             tp_size: spec.engine.parallel.tp_size,
+            backend: spec.engine.backend.as_str(),
+            fpm_iteration,
         })
     }
 
@@ -1644,29 +1654,39 @@ impl Engine {
         let config = &spec.engine;
         let parallel = &config.parallel;
         let tp = parallel.tp_size;
+        let dp = parallel.attention_dp_size.unwrap_or(1);
         let moe_tp = parallel.moe_tp_size.unwrap_or(1);
         let moe_ep = parallel.moe_ep_size.unwrap_or(1);
-        if config.backend != crate::BackendKind::Vllm
-            || config.forward_model.as_deref() != Some("fpm")
+        let shape = [
+            tp,
+            parallel.pp_size,
+            dp,
+            moe_tp,
+            moe_ep,
+            parallel.cp_size.unwrap_or(1),
+        ];
+        if !matches!(
+            config.backend,
+            crate::BackendKind::Vllm | crate::BackendKind::Trtllm
+        ) || config.forward_model.as_deref() != Some("fpm")
             || config.database_mode != DatabaseMode::Silicon
             || config.decoder_replay
             || config.moe_kernel_source.is_some()
-            || tp == 0
-            || parallel.pp_size != 1
-            || parallel.attention_dp_size.unwrap_or(1) != 1
-            || parallel.cp_size.unwrap_or(1) != 1
-            || parallel.dcp_size.unwrap_or(1) != 1
-            || moe_ep != 1
-            || (moe_tp != 1 && moe_tp != tp)
+            || !crate::perfmodel::fpm::execution::sd_round_topology_supported(
+                config.backend.as_str(),
+                shape,
+                parallel.dcp_size.unwrap_or(1) != 1,
+            )
             || nextn != binding.execution_profile.num_draft_tokens
         {
             return Err(AicError::InvalidEngineConfig(
-                "full SD-round FPM requires matching nextn, SILICON vLLM TP with DP1/PP1/CP1 and no EP/decoder replay"
+                "full SD-round FPM requires matching nextn and SILICON vLLM pure TP (DP1/PP1/CP1, no EP), \
+                 or TensorRT-LLM TP/TEP/DEP with PP1/CP1, and no decoder replay"
                     .into(),
             ));
         }
         let selector = binding.selector()?;
-        let topology = [tp, 1, 1, moe_tp, moe_ep, 1].map(|value| value.to_string());
+        let topology = [tp, 1, dp, moe_tp, moe_ep, 1].map(|value| value.to_string());
         for (op, count) in [
             (prefill, spec.context_ops.len()),
             (decode, spec.generation_ops.len()),
@@ -1816,7 +1836,10 @@ impl Engine {
                     IterationDispatch::Unsupported
                 } else {
                     IterationDispatch::WholeModel {
-                        sd_round: self.fpm_execution_profile.is_some(),
+                        sd_round: self.fpm_execution_profile.is_some()
+                            && !crate::perfmodel::fpm::execution::sd_round_allows_attention_dp(
+                                self.backend,
+                            ),
                     }
                 }
             }
@@ -3997,6 +4020,10 @@ impl Engine {
         mut coverage: Option<&mut FpmQueryCoverage>,
     ) -> Result<crate::ForwardPassEstimate, AicError> {
         self.check_iteration(metrics_by_rank)?;
+        let planned = self.plan_fpm_pass(metrics_by_rank);
+        let metrics_by_rank = planned
+            .as_ref()
+            .map_or(metrics_by_rank, |pass| pass.ranks.as_slice());
         let mut max_latency = 0.0_f64;
         let mut max_rank = None;
         let mut ranks = Vec::new();
@@ -4063,6 +4090,10 @@ impl Engine {
         mut coverage: Option<&mut FpmQueryCoverage>,
     ) -> Result<NativeIteration, AicError> {
         self.check_iteration(metrics_by_rank)?;
+        let planned = self.plan_fpm_pass(metrics_by_rank);
+        let metrics_by_rank = planned
+            .as_ref()
+            .map_or(metrics_by_rank, |pass| pass.ranks.as_slice());
         let lone = metrics_by_rank.len() == 1 && self.fpm_split().is_none();
         let mut latency_ms = 0.0_f64;
         let mut ranks = Vec::with_capacity(metrics_by_rank.len());
@@ -4080,6 +4111,62 @@ impl Engine {
         Ok(NativeIteration { latency_ms, ranks })
     }
 
+    /// CUDA-graph padding of a whole-model FPM pass, when configured.
+    fn plan_fpm_pass(
+        &self,
+        metrics_by_rank: &[ForwardPassMetrics],
+    ) -> Option<crate::perfmodel::fpm::iteration::PlannedPass> {
+        self.fpm_iteration
+            .as_ref()
+            .map(|controls| controls.plan(metrics_by_rank))
+    }
+
+    /// Parse the whole-model FPM iteration controls from the spec's
+    /// estimator configuration.
+    fn fpm_iteration_controls(
+        spec: &EngineSpec,
+    ) -> Result<Option<Arc<crate::perfmodel::fpm::iteration::FpmIterationControls>>, AicError> {
+        let Some(raw) = spec.engine.extra.get("estimator_config") else {
+            return Ok(None);
+        };
+        let value: serde_json::Value = serde_json::from_str(raw).map_err(|error| {
+            AicError::InvalidEngineConfig(format!("invalid estimator_config: {error}"))
+        })?;
+        let Some(options) = value.get("fpm_interpolation") else {
+            return Ok(None);
+        };
+        let cuda_graph = options
+            .get("cuda_graph")
+            .filter(|value| !value.is_null())
+            .map(|value| serde_json::from_value::<crate::FpmCudaGraph>(value.clone()))
+            .transpose()
+            .map_err(|error| {
+                AicError::InvalidEngineConfig(format!(
+                    "invalid estimator_config.fpm_interpolation.cuda_graph: {error}"
+                ))
+            })?;
+        let Some(cuda_graph) = cuda_graph else {
+            return Ok(None);
+        };
+        let whole_model = matches!(
+            (spec.context_ops.as_slice(), spec.generation_ops.as_slice()),
+            ([Op::FpmForward(_)], [Op::FpmForward(_)])
+        );
+        if !whole_model {
+            return Err(AicError::InvalidEngineConfig(
+                "fpm_interpolation.cuda_graph requires a direct whole-model FPM engine \
+                 without operation-level draft tails"
+                    .into(),
+            ));
+        }
+        cuda_graph.validate()?;
+        Ok(Some(Arc::new(
+            crate::perfmodel::fpm::iteration::FpmIterationControls {
+                cuda_graph: Some(cuda_graph),
+            },
+        )))
+    }
+
     fn check_iteration(&self, metrics_by_rank: &[ForwardPassMetrics]) -> Result<(), AicError> {
         self.require_common_profile()?;
         if metrics_by_rank.is_empty() {
@@ -4087,7 +4174,10 @@ impl Engine {
                 "at least one attention-DP rank metric required".to_string(),
             ));
         }
-        if self.fpm_execution_profile.is_some() && metrics_by_rank.len() != 1 {
+        if self.fpm_execution_profile.is_some()
+            && metrics_by_rank.len() != 1
+            && !crate::perfmodel::fpm::execution::sd_round_allows_attention_dp(self.backend)
+        {
             return Err(AicError::InvalidForwardPassMetrics(
                 "full SD-round FPM requires exactly one attention-DP rank".into(),
             ));
@@ -8105,6 +8195,275 @@ pub(crate) mod tests {
                 .to_string()
                 .contains("exactly one attention-DP rank")
         );
+    }
+
+    /// A measured-round engine whose decode rows end at a capped
+    /// per-request context: batch 1 reads 2048..8192 KV tokens (6, 7, 9 ms),
+    /// batch 8 reads 4096..16384 (40, 42, 44 ms).
+    fn capped_context_round_engine(tmp: &std::path::Path) -> Engine {
+        use crate::perf_database::fpm_forward::tests::{NativeCudaSampleSpec, RowSpec, write_pair};
+        let spec = full_round_spec(tmp);
+        let selector: &'static str =
+            Box::leak(full_round_binding().selector().unwrap().into_boxed_str());
+        let row = |kind, batch, prefill, kv, latency| RowSpec {
+            workload_kind: kind,
+            batch_size: batch,
+            total_prefill_tokens: prefill,
+            total_kv_read_tokens: kv,
+            latency_ms: latency,
+            execution: Some(["", selector, "none", "text"]),
+            kv_seed_regime: (kv > 0 || kind != "prefill").then_some("real_kv"),
+            native_cuda: Some(NativeCudaSampleSpec {
+                policy: crate::perf_database::fpm_forward::FPM_NATIVE_CUDA_MEASUREMENT_POLICY,
+                scope: "model_step_cuda",
+                reduction: "single_sample",
+                source_sample_count: 1,
+            }),
+            ..RowSpec::default()
+        };
+        let rows = vec![
+            row("prefill", 1, 256, 0, 11.0),
+            row("prefill", 1, 512, 0, 17.0),
+            row("decode", 1, 0, 2048, 6.0),
+            row("decode", 1, 0, 4096, 7.0),
+            row("decode", 1, 0, 8192, 9.0),
+            row("decode", 8, 0, 4096, 40.0),
+            row("decode", 8, 0, 8192, 42.0),
+            row("decode", 8, 0, 16384, 44.0),
+        ];
+        write_pair(tmp, &rows);
+        Engine::from_spec_bytes(&spec.to_bincode().unwrap(), tmp).unwrap()
+    }
+
+    #[test]
+    fn decode_holds_price_capped_context_queries_as_labelled_upper_bounds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = capped_context_round_engine(tmp.path());
+        let decode = |batch, kv| {
+            [ForwardPassMetrics {
+                scheduled_requests: crate::ScheduledRequestMetrics {
+                    num_decode_requests: batch,
+                    sum_decode_kv_tokens: kv,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }]
+        };
+        let mut coverage = FpmQueryCoverage::default();
+        let mut price = |batch, kv| {
+            let estimate = engine
+                .forward_pass_estimate(&decode(batch, kv), true, Some(&mut coverage))
+                .unwrap();
+            (
+                estimate.latency_ms.unwrap(),
+                estimate.ranks[0].queries[0].resolution.clone(),
+            )
+        };
+        use crate::FpmQueryResolution as R;
+        // Decode past every smaller batch's KV takes the next larger batch:
+        // batch 1 ends at 8192, so batch 4 at 12288 reads batch 8 (43 ms).
+        assert_eq!(price(4, 12288), (43.0, R::UpperBatchHold));
+        // Below batch 8's first KV (4096) the curve's start is held: 40 ms.
+        assert_eq!(price(8, 2048), (40.0, R::KvFloorHold));
+        // Batch 4 at 3072: batch 1 covers it, batch 8 starts above it (4096),
+        // so batch 8 is read at its start: 6.5 + (40 - 6.5) * 3 / 7.
+        let (latency, resolution) = price(4, 3072);
+        assert!((latency - (6.5 + (40.0 - 6.5) * 3.0 / 7.0)).abs() < 1e-9);
+        assert_eq!(resolution, R::KvFloorHold);
+        // Within batch 1's curve the two-sided bracket is unchanged.
+        let (latency, resolution) = price(4, 6144);
+        assert_eq!(resolution, R::CrossBatchInterpolation);
+        assert!((latency - (8.0 + (41.0 - 8.0) * 3.0 / 7.0)).abs() < 1e-9);
+        // Holds are counted, with their latency, apart from interpolations.
+        assert_eq!((coverage.decode.held, coverage.decode.unsupported), (3, 0));
+        let held_ms = 43.0 + 40.0 + 6.5 + (40.0 - 6.5) * 3.0 / 7.0;
+        assert!((coverage.decode.held_ms - held_ms).abs() < 1e-9);
+        assert_eq!(coverage.decode.interpolated, 1);
+        assert!((coverage.decode.interpolated_ms - latency).abs() < 1e-12);
+        // Any other missing bracket stays unsupported: batch 16 has no
+        // larger measured batch.
+        assert!(
+            engine
+                .forward_pass_estimate(&decode(16, 20000), true, None)
+                .is_err()
+        );
+    }
+
+    /// A TensorRT-LLM MTP round measured on one attention-DP rank of a DEP2
+    /// layout (TP1, DP2, MoE EP2), with `estimator_config` iteration controls.
+    fn trtllm_dep_round_engine(tmp: &std::path::Path, estimator_config: Option<&str>) -> Engine {
+        use crate::perf_database::fpm_forward::tests::{
+            NativeCudaSampleSpec, RowSpec, write_pair_with,
+        };
+        let mut binding = full_round_binding();
+        binding.execution_profile.method = crate::FpmSpeculativeMethod::Mtp;
+        binding.execution_profile.draft_model = "org/model-a".into();
+        binding.execution_profile.draft_revision = binding.model_revision.clone();
+        let selector: &'static str = Box::leak(binding.selector().unwrap().into_boxed_str());
+        let mut spec = full_round_spec(tmp);
+        spec.engine.backend = BackendKind::Trtllm;
+        spec.engine.parallel.tp_size = 1;
+        spec.engine.parallel.attention_dp_size = Some(2);
+        spec.engine.parallel.moe_tp_size = Some(1);
+        spec.engine.parallel.moe_ep_size = Some(2);
+        spec.engine.extra.insert(
+            "fpm_execution_profile".into(),
+            serde_json::to_string(&binding).unwrap(),
+        );
+        if let Some(config) = estimator_config {
+            spec.engine
+                .extra
+                .insert("estimator_config".into(), config.into());
+        }
+        for op in spec.context_ops.iter_mut().chain(&mut spec.generation_ops) {
+            let Op::FpmForward(op) = op else {
+                unreachable!()
+            };
+            for (index, value) in [(5, "1"), (7, "2"), (8, "1"), (9, "2")] {
+                op.match_identity[index] = value.into();
+            }
+            op.match_identity[16] = selector.into();
+        }
+        let rows: Vec<_> = [
+            ("prefill", 1, 256, 0, 11.0),
+            ("prefill", 1, 512, 0, 17.0),
+            ("prefill", 1, 256, 128, 13.0),
+            ("prefill", 1, 512, 128, 19.0),
+            ("decode", 1, 0, 4096, 7.0),
+            ("decode", 1, 0, 8192, 9.0),
+            ("decode", 4, 0, 4096, 31.0),
+            ("decode", 4, 0, 8192, 33.0),
+        ]
+        .into_iter()
+        .map(|(kind, batch, prefill, kv, latency)| RowSpec {
+            workload_kind: kind,
+            batch_size: batch,
+            total_prefill_tokens: prefill,
+            total_kv_read_tokens: kv,
+            latency_ms: latency,
+            backend: "trtllm",
+            tp: 1,
+            dp: Some(2),
+            moe_tp: Some(1),
+            moe_ep: Some(2),
+            execution: Some(["", selector, "none", "text"]),
+            kv_seed_regime: (kv > 0).then_some("real_kv"),
+            native_cuda: Some(NativeCudaSampleSpec {
+                policy: crate::perf_database::fpm_forward::FPM_TRTLLM_ITER_DEVICE_STEP_POLICY,
+                scope: "model_step_cuda",
+                reduction: "single_sample",
+                source_sample_count: 1,
+            }),
+            ..RowSpec::default()
+        })
+        .collect();
+        write_pair_with(tmp, &rows, |metadata| {
+            metadata.insert("backend".into(), "trtllm".into());
+        });
+        Engine::from_spec_bytes(&spec.to_bincode().unwrap(), tmp).unwrap()
+    }
+
+    #[test]
+    fn trtllm_round_prices_every_attention_dp_rank_and_takes_the_slowest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = trtllm_dep_round_engine(tmp.path(), None);
+        let rank = |prefill_tokens, decode, kv| ForwardPassMetrics {
+            scheduled_requests: crate::ScheduledRequestMetrics {
+                num_prefill_requests: u32::from(prefill_tokens > 0),
+                sum_prefill_tokens: prefill_tokens,
+                sum_prefill_kv_tokens: if prefill_tokens > 0 { 128 } else { 0 },
+                num_decode_requests: decode,
+                sum_decode_kv_tokens: kv,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // Each rank's complete round from its own measured row.
+        let estimate = engine
+            .forward_pass_estimate(&[rank(0, 1, 4096), rank(0, 4, 4096)], true, None)
+            .unwrap();
+        assert_eq!(estimate.latency_ms, Some(31.0));
+        assert_eq!(estimate.max_rank, Some(1));
+        assert_eq!(
+            estimate
+                .ranks
+                .iter()
+                .map(|rank| rank.latency_ms)
+                .collect::<Vec<_>>(),
+            [7.0, 31.0]
+        );
+        // A mixed rank is its prefill plus a full round (13 + 7); the pass
+        // takes the slowest rank.
+        let mixed = [rank(256, 1, 4096), rank(0, 1, 8192)];
+        assert_eq!(engine.forward_pass_time_ms(&mixed).unwrap(), 20.0);
+        let native = engine
+            .forward_pass_ranks(&mixed, RankDetail::Values, None)
+            .unwrap();
+        assert_eq!(native.latency_ms, 20.0);
+        // An idle rank costs nothing.
+        assert_eq!(
+            engine
+                .forward_pass_time_ms(&[rank(0, 4, 8192), ForwardPassMetrics::default()])
+                .unwrap(),
+            33.0
+        );
+        // Batch 3 interpolates between the measured rounds when no graph is
+        // captured for it.
+        let eager = engine
+            .forward_pass_time_ms(&[rank(0, 3, 4096), rank(0, 1, 4096)])
+            .unwrap();
+        assert!((eager - (7.0 + (31.0 - 7.0) * 2.0 / 3.0)).abs() < 1e-9);
+
+        // With padding every busy rank replays the batch-4 graph.
+        let padded = trtllm_dep_round_engine(
+            tmp.path(),
+            Some(
+                r#"{"fpm_interpolation": {"method": "direct", "cuda_graph": {"batch_sizes": [1, 4], "enable_padding": true}}}"#,
+            ),
+        );
+        let estimate = padded
+            .forward_pass_estimate(&[rank(0, 3, 4096), rank(0, 1, 4096)], true, None)
+            .unwrap();
+        assert_eq!(estimate.latency_ms, Some(31.0));
+        assert_eq!(
+            estimate
+                .ranks
+                .iter()
+                .map(|rank| rank.queries[0].query.batch_size)
+                .collect::<Vec<_>>(),
+            [4.0, 4.0]
+        );
+        // Any prefill row makes the pass eager at its own shape.
+        assert_eq!(padded.forward_pass_time_ms(&mixed).unwrap(), 20.0);
+    }
+
+    #[test]
+    fn trtllm_round_topology_and_cuda_graph_controls_are_validated() {
+        use crate::perfmodel::fpm::execution::sd_round_topology_supported;
+        // TRT-LLM rounds keep tp * dp == moe_tp * moe_ep; vLLM stays pure TP.
+        assert!(sd_round_topology_supported(
+            "trtllm",
+            [1, 1, 2, 1, 2, 1],
+            false
+        ));
+        assert!(!sd_round_topology_supported(
+            "vllm",
+            [1, 1, 2, 1, 2, 1],
+            false
+        ));
+        for config in [
+            r#"{"fpm_interpolation": {"cuda_graph": {"batch_sizes": [4, 2]}}}"#,
+            r#"{"fpm_interpolation": {"cuda_graph": {"batch_sizes": [1], "pad": true}}}"#,
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut spec = full_round_spec(tmp.path());
+            spec.engine
+                .extra
+                .insert("estimator_config".into(), config.into());
+            let error =
+                Engine::from_spec_bytes(&spec.to_bincode().unwrap(), tmp.path()).unwrap_err();
+            assert!(error.to_string().contains("cuda_graph"), "{error}");
+        }
     }
 
     #[test]

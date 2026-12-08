@@ -86,6 +86,7 @@ pub use fpm::{
 // crate-internal validation helper. Re-exported at the crate root so existing
 // `crate::ForwardPassMetrics` / `crate::FPM_VERSION` references (in `py.rs`,
 // `engine/runtime.rs`) keep resolving after the types moved into `fpm`.
+pub use fpm::FpmCudaGraph;
 pub(crate) use fpm::validate_forward_pass_metrics;
 pub use fpm::{
     FPM_SPECULATIVE_ROUND_PREFIX, FpmExecutionBinding, FpmExecutionKind, FpmExecutionProfile,

@@ -57,7 +57,14 @@ NATIVE_MEDIAN_POLICIES = {
         "sglang_native_fpm_rank0_device_timer_wall_time",
     ),
 }
-NATIVE_CUDA_POLICIES = {"vllm_native_fpm_model_step_cuda_v1", "vllm_native_ar_model_step_cuda_v1"}
+# Model-step CUDA row contracts, keyed by policy with the backend each one binds.
+NATIVE_CUDA_POLICY_BACKENDS = {
+    "vllm_native_fpm_model_step_cuda_v1": "vllm",
+    "vllm_native_ar_model_step_cuda_v1": "vllm",
+    # TensorRT-LLM iteration-log device step time; AR or measured speculative-round rows.
+    "trtllm_iter_device_step_v1": "trtllm",
+}
+NATIVE_CUDA_POLICIES = set(NATIVE_CUDA_POLICY_BACKENDS)
 ROLE_LEGACY_MANIFEST = "legacy-configuration-manifest"
 PREDICTION_ROLES = (ROLE_LIBRARY, ROLE_METADATA)
 EVALUATION_ROLES = ("measurement-data", "measurement-manifest", "measurement-provenance")
@@ -109,7 +116,9 @@ def _v7_metadata_schema(schema: dict[str, Any]) -> None:
         ([policy], {"backend": backend, "warmup_repeats": 5, "measurement_repeats": 10})
         for policy, (backend, _, _) in NATIVE_MEDIAN_POLICIES.items()
     ]
-    rules.append((sorted(NATIVE_CUDA_POLICIES), {"backend": "vllm", "timing_scope": "model_step_cuda"}))
+    for backend in sorted(set(NATIVE_CUDA_POLICY_BACKENDS.values())):
+        policies = sorted(policy for policy, bound in NATIVE_CUDA_POLICY_BACKENDS.items() if bound == backend)
+        rules.append((policies, {"backend": backend, "timing_scope": "model_step_cuda"}))
     schema["allOf"] = [
         {
             "if": {"required": ["measurement_policy"], "properties": {"measurement_policy": {"enum": policies}}},
@@ -202,6 +211,7 @@ class FpmLibraryMetadataV7(FpmLibraryMetadata):
         "sglang_native_fpm_radix_seed_median_v1",
         "vllm_native_fpm_model_step_cuda_v1",
         "vllm_native_ar_model_step_cuda_v1",
+        "trtllm_iter_device_step_v1",
     ]
     system: str
     backend: str
@@ -402,9 +412,12 @@ def check_effective_measurement_policy(
         if (metadata.get("warmup_repeats"), metadata.get("measurement_repeats")) != (5, 10):
             raise FpmContractError("FPM median sidecar requires 5 warm-up and 10 measurement repeats")
     elif policy in NATIVE_CUDA_POLICIES and (
-        metadata["backend"] != "vllm" or metadata.get("timing_scope") != "model_step_cuda"
+        metadata["backend"] != NATIVE_CUDA_POLICY_BACKENDS[policy] or metadata.get("timing_scope") != "model_step_cuda"
     ):
-        raise FpmContractError("native CUDA FPM sidecar requires vllm and timing_scope=model_step_cuda")
+        raise FpmContractError(
+            f"native CUDA FPM policy {policy!r} requires backend {NATIVE_CUDA_POLICY_BACKENDS[policy]!r} "
+            "and timing_scope=model_step_cuda"
+        )
 
 
 # --------------------------------------------------------------------------- schema-6 recovery

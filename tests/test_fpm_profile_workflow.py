@@ -1253,6 +1253,8 @@ def test_profile_search_space_rejects_custom_timing(profile, role, timing):
         },
         {"encoder": {"hardware_sku": "h200_sxm"}},
         {"backend": ["sglang"]},
+        # TensorRT-LLM profiles serve aggregated workers only.
+        {"deployment_mode": ["disagg"], "backend": ["trtllm"]},
     ],
 )
 def test_profile_search_space_rejects_unsupported_providers(profile, updates):

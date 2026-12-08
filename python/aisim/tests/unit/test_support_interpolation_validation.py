@@ -203,7 +203,8 @@ def test_native_holdout_is_graph_independent_and_removes_all_coordinates(holdout
     assert report["serving_accuracy"] == "not_assessed"
     assert report["source_artifacts_unchanged"]
     assert before == {path: path.read_bytes() for path in before}
-    assert report["native_query_coverage"]["queries"] == {
+    queries = report["native_query_coverage"]["queries"]
+    assert {key: queries[key] for key in ("measured", "interpolated", "unsupported")} == {
         "measured": 0,
         "interpolated": 18,
         "unsupported": 0,

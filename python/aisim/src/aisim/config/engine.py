@@ -1678,7 +1678,7 @@ def fpm_profile_deployment(engine, worker: WorkerPredictionConfig, role: str):
         model=engine.model,
         system=worker.hardware or engine.hardware,
         backend=engine.backend,
-        backend_version=requested_backend_version(engine.backend_version, "vllm"),
+        backend_version=requested_backend_version(engine.backend_version, engine.backend),
         worker_type=role,
         tp_size=parallel.tensor,
         pp_size=parallel.pipeline,
@@ -1726,18 +1726,27 @@ def _validate_fpm_profile(engine, modes: set[str], backends: set[str]) -> None:
         return
     if engine.model != profile.model:
         raise ValueError("engine.model must match engine.fpm_profile.model")
-    if backends != {"vllm"} or has_afd(engine.workers) or engine.workers.encoder is not None:
-        raise ValueError("FPM profiles support vLLM aggregated/disaggregated decoder workers without AFD or encoders")
-    backend_version = requested_backend_version(engine.backend_version, "vllm")
+    if (
+        backends not in ({"vllm"}, {"trtllm"})
+        or has_afd(engine.workers)
+        or engine.workers.encoder is not None
+        or (backends == {"trtllm"} and modes != {"aggregated"})
+    ):
+        raise ValueError(
+            "FPM profiles support vLLM aggregated/disaggregated or TensorRT-LLM aggregated decoder workers "
+            "without AFD or encoders"
+        )
+    (backend,) = backends
+    backend_version = requested_backend_version(engine.backend_version, backend)
     if (
         backend_version is None
         or not backend_version.strip()
         or backend_version.strip() in {"current", "previous", "next"}
     ):
-        raise ValueError("engine.fpm_profile requires a literal engine.backend_version for vllm")
+        raise ValueError(f"engine.fpm_profile requires a literal engine.backend_version for {backend}")
     backend_version = backend_version.strip()
     if isinstance(engine.backend_version, dict):
-        engine.backend_version = {**engine.backend_version, "vllm": backend_version}
+        engine.backend_version = {**engine.backend_version, backend: backend_version}
     else:
         engine.backend_version = backend_version
     if not any(deployment.backend_version == backend_version for deployment in profile.deployments):
@@ -1761,6 +1770,8 @@ def _validate_fpm_profile(engine, modes: set[str], backends: set[str]) -> None:
                 max_num_tokens=worker.scheduler.max_batched_tokens,
                 max_batch_size=worker.scheduler.max_sequences,
             )
+            if backend == "trtllm" and deployment.resources.cache_layout != "linear":
+                raise ValueError("TensorRT-LLM FPM profiles support a linear cache only")
             if deployment.resources.cache_layout == "mamba_align":
                 cache = worker.kv_cache
                 if not cache.prefix_caching:

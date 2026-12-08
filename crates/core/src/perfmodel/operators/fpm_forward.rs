@@ -609,7 +609,9 @@ impl FpmForwardOp {
             cell_ids,
             coords,
             purpose,
-            result.as_ref().map(|(_, kind)| *kind),
+            result
+                .as_ref()
+                .map(|(result, kind)| (*kind, result.latency_ms)),
         );
         result.map(|(result, _)| result)
     }
@@ -772,10 +774,12 @@ impl FpmForwardOp {
                 "FPM direct interpolation produced an invalid latency ({latency}) at {coords:?}"
             )));
         }
-        let coverage_resolution = if resolution == FpmQueryResolution::ExactLookup {
-            DirectFpmResolution::Measured
-        } else {
-            DirectFpmResolution::Interpolated
+        let coverage_resolution = match resolution {
+            FpmQueryResolution::ExactLookup => DirectFpmResolution::Measured,
+            FpmQueryResolution::UpperBatchHold | FpmQueryResolution::KvFloorHold => {
+                DirectFpmResolution::Held
+            }
+            _ => DirectFpmResolution::Interpolated,
         };
         let power = if cell.has_power_column {
             support
@@ -841,13 +845,25 @@ impl FpmForwardOp {
         coords: &[f64],
         baseline: bool,
     ) -> Result<(PerformanceResult, DirectFpmResolution), AicError> {
-        let (lo_row, hi_row) = self.direct_decode_rows(cell, coords)?;
+        let (lo_row, hi_row, hold) = self.direct_decode_rows(cell, coords)?;
+        // A KV-floor hold evaluates a row whose curve starts above the query
+        // KV at that start.
+        let query_kv = |row: u32| {
+            let start = *cell.direct_decode[&row]
+                .keys()
+                .next()
+                .expect("nonempty measured curve");
+            match hold {
+                Some(FpmQueryResolution::KvFloorHold) => coords[1].max(start as f64),
+                _ => coords[1],
+            }
+        };
         let row_value = |row: u32| {
             let curve = &cell.direct_decode[&row];
             if baseline {
                 *curve.values().next().expect("nonempty measured curve")
             } else {
-                direct_curve_value(curve, coords[1]).expect("row coverage checked")
+                direct_curve_value(curve, query_kv(row)).expect("row coverage checked")
             }
         };
         let lo_ms = row_value(lo_row);
@@ -869,7 +885,7 @@ impl FpmForwardOp {
             let kv = if baseline {
                 *curve.keys().next().expect("nonempty measured curve") as f64
             } else {
-                coords[1]
+                query_kv(row)
             };
             support.extend(
                 direct_curve_support(curve, kv, |kv| {
@@ -882,7 +898,9 @@ impl FpmForwardOp {
                 }),
             );
         }
-        let resolution = if lo_row != hi_row {
+        let resolution = if let Some(hold) = hold {
+            hold
+        } else if lo_row != hi_row {
             FpmQueryResolution::CrossBatchInterpolation
         } else if support.len() == 1 {
             FpmQueryResolution::ExactLookup
@@ -894,11 +912,21 @@ impl FpmForwardOp {
 
     /// One shared coverage decision for decode queries and their mixed-pass
     /// baseline. Neither can include a curve the other cannot evaluate.
+    ///
+    /// Without a two-sided bracket, a query whose total past KV lies beyond
+    /// the end of every smaller in-regime batch's curve takes the nearest
+    /// larger covered batch, flagged `held`. Per-request context is capped,
+    /// so a smaller batch cannot reach the KV total of a near-full larger one;
+    /// the larger batch's time is an upper bound, as padding to it would be.
+    /// A query below the start of its own batch's curve (padding lowers the
+    /// KV per slot) takes that curve's first point, also an upper bound; so
+    /// does the nearest larger batch of a bracket whose smaller side covers
+    /// the query but whose larger side's curve starts above it.
     fn direct_decode_rows(
         &self,
         cell: &FpmForwardCell,
         coords: &[f64],
-    ) -> Result<(u32, u32), AicError> {
+    ) -> Result<(u32, u32, Option<FpmQueryResolution>), AicError> {
         let (batch, kv) = (coords[0], coords[1]);
         if !batch.is_finite() || batch.fract() != 0.0 || batch < 1.0 || batch > u32::MAX as f64 {
             return Err(self.direct_coverage_err(
@@ -913,7 +941,19 @@ impl FpmForwardOp {
             .and_then(|curve| direct_curve_value(curve, kv))
             .is_some()
         {
-            return Ok((batch as u32, batch as u32));
+            return Ok((batch as u32, batch as u32, None));
+        }
+        if let Some(curve) = cell.direct_decode.get(&(batch as u32))
+            && curve
+                .keys()
+                .next()
+                .is_some_and(|&start| kv.is_finite() && kv < start as f64)
+        {
+            return Ok((
+                batch as u32,
+                batch as u32,
+                Some(FpmQueryResolution::KvFloorHold),
+            ));
         }
         let regime = |position: f64| {
             cell.direct_decode_rungs
@@ -943,8 +983,51 @@ impl FpmForwardOp {
             .map(|&(_, row)| row)
             .filter(|&row| (row as f64) > batch)
             .min();
-        if let Some(rows) = lower.zip(upper) {
-            return Ok(rows);
+        if let Some((lo, hi)) = lower.zip(upper) {
+            return Ok((lo, hi, None));
+        }
+        let starts_above = |row: u32| {
+            cell.direct_decode[&row]
+                .keys()
+                .next()
+                .is_some_and(|&start| kv < start as f64)
+        };
+        if let Some(lo) = lower
+            && upper.is_none()
+            && let Some(hi) = cell
+                .direct_decode
+                .keys()
+                .copied()
+                .filter(|&row| {
+                    (row as f64) > batch
+                        && ((row as f64).log2() - batch.log2()).abs() <= 2.0
+                        && regime(row as f64) == query_regime
+                })
+                .min()
+            && starts_above(hi)
+        {
+            return Ok((lo, hi, Some(FpmQueryResolution::KvFloorHold)));
+        }
+        let mut smaller = cell
+            .direct_decode
+            .range(..batch.ceil() as u32)
+            .filter(|&(&row, _)| {
+                (row as f64) < batch
+                    && ((row as f64).log2() - batch.log2()).abs() <= 2.0
+                    && regime(row as f64) == query_regime
+            })
+            .peekable();
+        if let Some(upper) = upper
+            && lower.is_none()
+            && smaller.peek().is_some()
+            && smaller.all(|(_, curve)| {
+                curve
+                    .keys()
+                    .next_back()
+                    .is_some_and(|&end| (end as f64) < kv)
+            })
+        {
+            return Ok((upper, upper, Some(FpmQueryResolution::UpperBatchHold)));
         }
         Err(self.direct_coverage_err(
             cell,

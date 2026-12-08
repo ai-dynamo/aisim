@@ -21,6 +21,11 @@ from aisim_core.sdk.fpm_profile import load_fpm_profile
 pytestmark = pytest.mark.unit
 
 
+def _lookup_counts(counts):
+    """The lookup counts of a coverage block, without its latency sums and holds."""
+    return {key: counts[key] for key in ("measured", "interpolated", "unsupported")}
+
+
 @pytest.fixture
 def phase_roots(tmp_path, monkeypatch):
     """Use real metadata, Parquet loading, compilation and native root selection."""
@@ -202,7 +207,11 @@ def test_sglang_schema6_supports_direct_timing_without_serving_resources(phase_r
             )
             == 3.0
         )
-        assert model.fpm_query_coverage()["queries"] == {"measured": 1, "interpolated": 0, "unsupported": 0}
+        assert _lookup_counts(model.fpm_query_coverage()["queries"]) == {
+            "measured": 1,
+            "interpolated": 0,
+            "unsupported": 0,
+        }
         with pytest.raises(PerfDataNotAvailableError):
             model.estimate_forward_pass_time_ms(
                 {"scheduled_requests": {"num_prefill_requests": 1, "sum_prefill_tokens": 1}}

@@ -331,6 +331,12 @@ priced at the configured depth. Query coverage and a measured serving
 comparison remain separate checks.
 
 The recorded usable pool is already net of draft/graph allocations. Do not add
-another reservation or scalar capacity override. This path requires vLLM pure
-TP, PP1/DP1/CP1, no recorded DCP, linear cache and HBM-only replay. It does not
-enable grouped-cache or offload SD, nor expand guided `onboard` collection.
+another reservation or scalar capacity override. This path requires PP1/CP1, no
+recorded DCP, linear cache and HBM-only replay. A vLLM profile also requires
+pure TP with DP1. A TensorRT-LLM profile (`backend: trtllm`, MTP rounds) admits
+TP, TEP and attention-DP layouts with `tp * dp == moe_tp * moe_ep`; each
+attention-DP iteration prices every rank's round and takes the slowest.
+Decode-only passes can be looked up at the captured CUDA-graph batch through
+the [FPM iteration controls](../../perf-model/configuration.md#fpm-iteration-controls).
+It does not enable grouped-cache or offload SD, nor expand guided `onboard`
+collection.

@@ -3516,7 +3516,7 @@ fn resolve_role_timing(
             config.backend != "sglang",
             "SGLang FPM profiles support standalone forward-pass timing only"
         );
-        if config.backend != "vllm" || config.pp != 1 {
+        if !matches!(config.backend.as_str(), "vllm" | "trtllm") || config.pp != 1 {
             return Ok(None);
         }
         let resources = config.estimator_request(worker_type)?.fpm_resources()?;

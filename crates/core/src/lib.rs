@@ -42,6 +42,7 @@ pub use replay::{ReplayReport, ReplaySpec, Replayer};
 // engine configuration remains available as `engine::EngineConfig` and under
 // the explicit `ReplayEngineConfig` alias above.
 pub use perfmodel::EngineConfig;
+pub use perfmodel::FpmCudaGraph;
 pub use perfmodel::{
     AfdExecutionPlan, AfdLayerTemplate, AfdPhasePlan, AfdPipelineLayout, AfdPoolRole,
     AfdRoutingLocation,
