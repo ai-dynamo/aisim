@@ -646,6 +646,9 @@ from aisim_core.sdk import EngineHandle, estimate_kv_cache
 
 Resource lookup must use `importlib.resources.files("aisim_core")` for
 `model_configs/` and `systems/`. The old `aic-core/` source symlinks are removed.
+The wheel no longer ships `aisim_core/systems/silicon_sample.csv`, because
+nothing in AISim reads it any more. If you read that file directly, keep a copy
+from a 0.15.0 wheel before you upgrade.
 
 The `aisim` package owns orchestration, configuration adapters, Replay,
 Sweeper, the generator, and `_runtime`. `aisim_core` owns the
@@ -659,9 +662,15 @@ metadata does not load the native extension.
 ### Imports from `aisim.sdk`
 
 AISim 0.15.0 is the last release that ships the `aisim.sdk` package. Apart from
-the AIC SDK modules, every module in it was an alias of the core module with the
-same name. Only the import path changes: `aisim_core.sdk.<module>` is the same
-module, with the same names, registries, and caches.
+the AIC SDK modules, every module in it stood for the core module with the same
+name, and only the import path changes. A leaf module, such as
+`aisim.sdk.perf_database`, was an alias: `aisim_core.sdk.perf_database` is the
+same module object, with the same names, registries, and caches. The six
+packages (`aisim.sdk.memory`, `models`, `models.blocks`, `operations`,
+`speculation`, and `work_delta`) were facades: separate package objects that
+forwarded every attribute to the core package. The classes and functions they
+exported are the core objects, but code that inspects a package's `__name__` or
+`__path__` now sees the `aisim_core.sdk` values.
 
 | Import through 0.15.0 | Import now |
 |---|---|
