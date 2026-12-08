@@ -1183,6 +1183,21 @@ def _sets_key(raw: Any, kind: str) -> bool:
     return isinstance(section, Mapping) and section.get(KEY) is not None
 
 
+def _key_describes(raw: Any, kind: str) -> bool:
+    """Whether ``ais_perf_model`` can describe a config mapping; False for a mapping that cannot be read."""
+    section = raw.get(_section(kind)) if isinstance(raw, Mapping) else None
+    if not isinstance(section, Mapping):
+        return False
+    try:
+        if kind == "search":
+            from aisim.sweeper.ais_perf_model import uncovered_reason_search
+
+            return uncovered_reason_search(section) is None
+        return uncovered_reason(section, kind) is None
+    except AisPerfModelError:
+        return False
+
+
 # Where ``aisim onboard`` records a replay config it wrote: the report, as a path from the folder
 # of the config, and the keys that lead to the record in it.
 _ONBOARD_RECORDS = (
@@ -1190,8 +1205,13 @@ _ONBOARD_RECORDS = (
     (os.path.join(os.pardir, "recipe.json"), ("matched_workload", "prediction_config")),
 )
 # The plan of ``aisim onboard plan``, as a path from the folder of a config the plan holds
-# (``predict/pilot.yaml``, ``recommend/<name>.yaml``), and the key of its file hashes.
-_ONBOARD_PLAN = (os.path.join(os.pardir, "support-plan.json"), "generated_files_sha256")
+# (``predict/pilot.yaml``, ``recommend/<name>.yaml``), the key of its file hashes, and the keys of
+# ``outputs`` that list the full paths of those configs.
+_ONBOARD_PLAN = (
+    os.path.join(os.pardir, "support-plan.json"),
+    "generated_files_sha256",
+    ("prediction_configs", "recommendation_configs"),
+)
 
 
 def _written_by_onboard(source: str | os.PathLike[str]) -> bool:
@@ -1200,10 +1220,12 @@ def _written_by_onboard(source: str | os.PathLike[str]) -> bool:
     The file itself carries no mark. Onboarding records each config it writes
     near the file and later rejects the file when it differs from that
     record: a replay config with its path, size and SHA-256 in a report, and
-    a config of a plan with its SHA-256 in the plan. The same comparison is
-    made here, so this holds exactly for a file that onboarding accepts now
-    and would reject once it is converted. A file or a record that cannot be
-    read gives False.
+    a config of a plan with its path and its SHA-256 in the plan. The same
+    comparison is made here, so this holds exactly for a file that onboarding
+    accepts now and would reject once it is converted. A copy of a whole plan
+    folder is not such a file: its plan names the files of the folder it was
+    written in, and onboarding rejects the copy. A file or a record that
+    cannot be read gives False.
     """
     try:
         path = os.path.realpath(source)
@@ -1221,11 +1243,13 @@ def _written_by_onboard(source: str | os.PathLike[str]) -> bool:
                 return True
         except (OSError, ValueError, LookupError, TypeError, RecursionError):
             continue
-    plan, key = _ONBOARD_PLAN
+    plan, hashes_key, outputs = _ONBOARD_PLAN
     try:
-        hashes = _json_at(os.path.join(folder, plan), (key,))
-        # The plan names its files by their path from the folder of the plan, with forward slashes.
-        recorded = hashes[f"{os.path.basename(folder)}/{os.path.basename(path)}"]
+        saved = _json_at(os.path.join(folder, plan), ())
+        if not any(os.path.realpath(listed) == path for name in outputs for listed in saved["outputs"][name]):
+            return False
+        # The hashes name the files by their path from the folder of the plan, with forward slashes.
+        recorded = saved[hashes_key][f"{os.path.basename(folder)}/{os.path.basename(path)}"]
         return isinstance(recorded, str) and recorded == hashlib.sha256(_content(path)).hexdigest()
     except (OSError, ValueError, LookupError, TypeError, RecursionError):
         return False
@@ -1279,22 +1303,27 @@ def reject_old_keys(
     in the file are fixed by converting the file; old fields that only an
     override added are fixed by overriding the new key. Old fields next to a
     key that is already set, in the run or in the file, are fixed by removing
-    them. The error is an ``AisPerfModelError`` that lists every old field
-    and names the fix.
+    them. An old field of the file is refused also when an override sets it
+    back to its default: the file still states it. The error is an
+    ``AisPerfModelError`` that lists every old field and names the fix.
 
     A config that ``aisim onboard`` wrote is read as it is, with any
     override: onboarding still writes these fields and rejects the converted
     file. So is a config read inside ``own_config``. A config the key cannot
-    describe yet has no old fields.
+    describe yet has no old fields, and neither has the file when an override
+    turns it into such a config.
 
     Call this after validation, and only where a person wrote the input. A
     model validator must never call it: AISim keeps the estimator settings in
     these fields, and the mappings it builds and dumps state them.
     """
-    old = written_old_keys(raw, kind)
-    if not old or _OWN_CONFIG.get():
+    if _OWN_CONFIG.get():
         return
-    in_file = old if file_raw is None else written_old_keys(file_raw, kind)
+    old = written_old_keys(raw, kind)
+    in_file = old if file_raw is None or file_raw is raw else written_old_keys(file_raw, kind)
+    if not old and not (in_file and _key_describes(raw, kind)):
+        return
+    old = [*old, *(path for path in in_file if path not in old)]
     name = f"{_section(kind)}.{KEY}"
     if _sets_key(raw, kind):
         # Validation accepts old fields next to the key only when they repeat it, and migrate does not merge them.

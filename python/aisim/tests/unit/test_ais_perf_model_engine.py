@@ -16,6 +16,7 @@ import dataclasses
 import hashlib
 import itertools
 import json
+import shutil
 import sys
 import types
 import warnings
@@ -2136,6 +2137,8 @@ def test_reject_old_keys_says_to_remove_old_fields_that_repeat_the_key(kind):
 
 # One old field that repeats ``EST``, alone, next to the key, and next to a key that is null.
 OLD_FIELD = {"estimation_mode": "op_level"}
+# What an override leaves when it sets that field back to its default.
+DEFAULT_FIELD = {"estimation_mode": "auto"}
 KEY_AND_OLD_FIELD = {**OLD_FIELD, "ais_perf_model": EST}
 NULL_KEY_AND_OLD_FIELD = {**OLD_FIELD, "ais_perf_model": None}
 MIGRATE_FIX = "Run 'aisim perf-model migrate c.yaml' to convert the file to engine.ais_perf_model"
@@ -2153,6 +2156,9 @@ SET_FIX = "Set engine.ais_perf_model.<key> with --set instead"
         (KEY_AND_OLD_FIELD, KEY_AND_OLD_FIELD, REMOVE_FIX),
         (KEY_AND_OLD_FIELD, NULL_KEY_AND_OLD_FIELD, REMOVE_FROM_FILE_FIX),
         ({"ais_perf_model": EST}, NULL_KEY_AND_OLD_FIELD, SET_FIX),
+        (OLD_FIELD, DEFAULT_FIELD, MIGRATE_FIX),
+        (KEY_AND_OLD_FIELD, {**DEFAULT_FIELD, "ais_perf_model": EST}, REMOVE_FIX),
+        (KEY_AND_OLD_FIELD, {**DEFAULT_FIELD, "ais_perf_model": None}, REMOVE_FROM_FILE_FIX),
     ],
     ids=[
         "a null key next to an old field",
@@ -2161,6 +2167,9 @@ SET_FIX = "Set engine.ais_perf_model.<key> with --set instead"
         "the key and an old field in the file",
         "the key and an old field in the file, the key removed by an override",
         "the key in the file, replaced with an old field by overrides",
+        "an old field in the file, set back to its default by an override",
+        "the key and an old field in the file, the field set back to its default by an override",
+        "the key and an old field in the file, both taken out of the run by overrides",
     ],
 )
 def test_reject_old_keys_ends_with_the_fix_for_where_the_key_is_set(in_file, in_run, fix):
@@ -2265,14 +2274,28 @@ def test_reject_old_keys_refuses_a_copy_of_a_replay_config_in_another_folder(tmp
     assert _refused(copy_of_it)
 
 
-def _plan(root: Path, *configs: Path, **changes: Any) -> Path:
-    """Save the plan onboarding keeps in ``root``: the SHA-256 of each config, by its path from ``root``."""
+def _plan(root: Path, *configs: Path, outputs: Any = None, **changes: Any) -> Path:
+    """Save the plan onboarding keeps in ``root``.
+
+    The plan lists the full path of each config under ``outputs``, and its
+    SHA-256 by its path from ``root``. ``outputs`` replaces the list of
+    paths, and ``changes`` replaces hashes.
+    """
     hashes: dict[str, Any] = {
         config.relative_to(root).as_posix(): hashlib.sha256(config.read_bytes()).hexdigest() for config in configs
     }
     hashes.update(changes)
+    if outputs is None:
+        outputs = {
+            "prediction_configs": [str(config) for config in configs if config.parent.name == "predict"],
+            "recommendation_configs": [str(config) for config in configs if config.parent.name == "recommend"],
+        }
     plan = root / "support-plan.json"
-    plan.write_text(json.dumps({"schema_version": "aisimulate-support-plan/v2", "generated_files_sha256": hashes}))
+    plan.write_text(
+        json.dumps(
+            {"schema_version": "aisimulate-support-plan/v2", "outputs": outputs, "generated_files_sha256": hashes}
+        )
+    )
     return plan
 
 
@@ -2299,6 +2322,14 @@ def test_reject_old_keys_refuses_a_file_that_a_plan_does_not_name(tmp_path):
 
     plan = _plan(root, pilot)
     assert not _refused(pilot)
+    no_paths = {"prediction_configs": [], "recommendation_configs": []}
+    for outputs in (no_paths, {**no_paths, "prediction_configs": str(pilot)}, {**no_paths, "prediction_configs": [3]}):
+        _plan(root, pilot, outputs=outputs)
+        assert _refused(pilot), f"a plan whose outputs are {outputs}"
+    _plan(root, pilot, outputs={})
+    assert _refused(pilot), "a plan that lists no outputs"
+    _plan(root, pilot)
+    assert not _refused(pilot)
     other = root / "predict" / "other.yaml"
     other.write_text(pilot.read_text())
     assert _refused(other), "the plan does not name the file"
@@ -2317,6 +2348,19 @@ def test_reject_old_keys_refuses_a_file_that_a_plan_does_not_name(tmp_path):
     assert _refused(pilot), "a folder in place of the plan"
 
 
+def test_reject_old_keys_refuses_a_copy_of_a_whole_plan_folder(tmp_path):
+    # The plan lists its configs by their full path, and onboarding rejects a plan that is not in its folder.
+    root = tmp_path / "plan"
+    pilot = _replay_config(root / "predict", "pilot.yaml")
+    search = _replay_config(root / "recommend", "pilot.yaml")
+    _plan(root, pilot, search)
+    shutil.copytree(root, tmp_path / "copy")
+
+    assert not _refused(pilot)
+    assert _refused(tmp_path / "copy" / "predict" / "pilot.yaml")
+    assert _refused(tmp_path / "copy" / "recommend" / "pilot.yaml")
+
+
 def test_reject_old_keys_reads_a_replay_config_that_onboarding_wrote_with_any_override(tmp_path):
     # Onboarding writes the old fields, so the key cannot be added to its file: an override can only name them.
     config = _replay_config(tmp_path / "run")
@@ -2326,6 +2370,7 @@ def test_reject_old_keys_reads_a_replay_config_that_onboarding_wrote_with_any_ov
 
     rules.reject_old_keys({"engine": old}, "predict", source=config, file_raw={"engine": old})
     rules.reject_old_keys({"engine": more}, "predict", source=config, file_raw={"engine": old})
+    rules.reject_old_keys({"engine": plain}, "predict", source=config, file_raw={"engine": old})
     # A file without old fields is not one that onboarding wrote the fields into.
     assert _fix({"engine": old}, source=config, file_raw={"engine": plain}) == SET_FIX
 
@@ -2356,6 +2401,13 @@ def test_reject_old_keys_reads_what_aisim_runs_on_a_file_of_its_own(tmp_path):
 )
 def test_reject_old_keys_accepts_a_config_without_old_fields(engine):
     rules.reject_old_keys({"engine": engine}, "predict", source="p.yaml")
+
+
+def test_reject_old_keys_reads_a_file_that_an_override_turns_into_a_config_the_key_cannot_describe():
+    file_raw = {"engine": _engine("aggregated", **OLD_FIELD)}
+    raw = {"engine": _afd_engine("predict", "aggregated", "aggregated", **OLD_FIELD)}
+
+    rules.reject_old_keys(raw, "predict", source="c.yaml", file_raw=file_raw)
 
 
 def test_validating_a_config_never_refuses_old_fields():

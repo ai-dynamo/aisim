@@ -62,7 +62,7 @@ Every materialized or capability-gated candidate attempt has one record when ret
 | `candidate_id` | Stable within the result, formatted `candidate-NNNNNN`. |
 | `status` | `feasible`, `infeasible`, `unsupported`, `timed_out`, `failed`, or `resource_limited`. |
 | `config` | Concrete backend, topology, engine knobs, load, and adapter configuration available at the terminal status. |
-| `prediction_config` | Concrete public `aisim predict` configuration when produced by the unified CLI. For a selected candidate, the CLI writes the estimator settings under `engine.ais_perf_model`, as in its `recommendations/NNNN.yaml`. Any other candidate holds them in the estimator fields; see [Old estimator fields](../perf-model/configuration.md#old-estimator-fields). |
+| `prediction_config` | Concrete public `aisim predict` configuration when produced by the unified CLI. For a selected candidate, the CLI writes the estimator settings under `engine.ais_perf_model`, as in its `recommendations/NNNN.yaml`. Any other candidate holds them in the estimator fields, and so does a selected candidate that the key cannot describe: one with an AFD worker, an encoder pool, or fixed or polynomial timing; see [Limits in this release](../perf-model/configuration.md#limits-in-this-release). |
 | `used_gpus` | Provisioned GPU count, or `null` if materialization failed before it was known. Unit: GPUs. |
 | `score` | Scalar score normalized so larger is better; for a Pareto row it is the first objective's raw value. |
 | `metrics` | Normalized replay metrics in natural units for every attempt that completed replay, including attempts later classified infeasible. Empty only when no valid replay report exists. |

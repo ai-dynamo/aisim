@@ -1432,7 +1432,9 @@ field. The file is refused, and the error says to remove the field; see
   `recommend/<name>.yaml` of a plan next to its `support-plan.json`. Do not
   migrate such a file: `onboard` rejects it once it is changed. A copy in
   another folder, or a file that was changed, is refused like any other
-  configuration file that writes an old field.
+  configuration file that writes an old field. So is a file in a copy of a
+  whole plan folder: the plan names its files by their full path, and
+  `onboard` rejects the copied plan.
 - **Simulated router.** The key sets the simulated engines. A `router`
   section is read only by the router adapter of a serving-stack integration;
   the `engine` stack rejects a configuration that has one. The adapter defines
@@ -1519,6 +1521,9 @@ shows the old and the new spelling of one search side by side.
   `Set engine.ais_perf_model.<key> with --set instead.` in place of the
   `migrate` command. When the file also has an old field, the error names
   every old field and ends with the `migrate` command.
+- An old field of the file is refused also when `--set` gives it its default
+  value for the run, as in `--set engine.estimation_mode=auto` on a file with
+  `estimation_mode: op_level`. The file still writes the field.
 - When the configuration also sets `ais_perf_model`, the error ends with
   `engine.ais_perf_model is already set, so remove the old fields.` When the
   file holds the key and old fields, and `--set engine.ais_perf_model=null`

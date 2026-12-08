@@ -68,6 +68,8 @@ LOADERS = {"predict": CorePredictionConfig, "recommend": CoreRecommendationConfi
 # The estimator settings every test uses: written as old engine fields, or kept in a template file.
 OLD_FIELDS = {"estimation_mode": "op_level", "fallback_policy": "allow"}
 OLD_PATHS = "engine.estimation_mode, engine.fallback_policy"
+# Overrides that set both fields back to their defaults.
+DEFAULT_OVERRIDES = ("engine.estimation_mode=auto", "engine.fallback_policy=deny")
 # One relative path to a template file and one relative path to a perf data folder.
 ENTRY = {"from": "templates/perf.yaml", "systems_paths": ["perf-data"]}
 FIXED_TIMING = {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0}
@@ -251,6 +253,21 @@ def test_parent_fix_is_migrate_when_the_file_and_an_override_state_old_fields(co
     error = parent.refuse(capsys, "predict", path, "engine.estimation_mode=fpm_interpolation")
 
     assert error.endswith(f"error: {path}: {_refusal(_migrate_fix(path))}\n")
+
+
+def test_parent_refuses_old_fields_of_the_file_that_overrides_set_back_to_their_defaults(config_dir, parent, capsys):
+    # The file still states the fields; the overrides only take them out of this run.
+    path = _write(config_dir / "old.yaml", OLD_FIELDS)
+
+    error = parent.refuse(capsys, "predict", path, *DEFAULT_OVERRIDES)
+
+    assert error.endswith(f"error: {path}: {_refusal(_migrate_fix(path))}\n")
+
+
+def test_parent_runs_a_file_of_default_values_with_overrides_that_repeat_them(config_dir, parent):
+    path = _write(config_dir / "defaults.yaml", {"estimation_mode": "auto", "fallback_policy": "deny"})
+
+    assert parent.run("predict", path, *DEFAULT_OVERRIDES) == 0
 
 
 @pytest.mark.parametrize(

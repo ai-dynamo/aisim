@@ -142,13 +142,21 @@ if __name__ == "__main__":
   candidate outcomes. A returned result does not imply that every candidate succeeded.
 - `selected_candidate_ids` and `selected_candidates`: selected ledger IDs and
   corresponding `Candidate` objects in the same order. Each selected candidate's
-  `prediction_config` can be used for a prediction: pass it to
-  `CorePredictionConfig.model_validate`. It holds the estimator settings in
-  the estimator fields, which a configuration file no longer writes. To save
-  it as a configuration file, write the mapping that
+  `prediction_config` can be used for a prediction. Without adapter blocks,
+  pass it to `CorePredictionConfig.model_validate`. With adapter blocks it
+  also holds the sections of the adapters, which `CorePredictionConfig`
+  rejects: split it first with
+  `aisim.config.common.split_config_sections(candidate.prediction_config, command="predict")`,
+  which returns the core mapping and the adapter sections, and validate the
+  core mapping. The configuration holds the estimator settings in the
+  estimator fields, which a configuration file no longer writes. To save it
+  as a configuration file, write the mapping that
   `aisim.config.cli.prediction_mapping` returns for the validated
-  configuration. That mapping states `engine.ais_perf_model`, as the
-  candidate files of `aisim recommend` do.
+  configuration; pass the adapter sections as its `adapter_configs` to keep
+  them in the file. That mapping states `engine.ais_perf_model`, as the
+  candidate files of `aisim recommend` do, unless the key cannot describe
+  the configuration; see
+  [Limits in this release](perf-model/configuration.md#limits-in-this-release).
 - `execution_resources`: host-resource supervision evidence for this run.
 
 Call `result.to_json()` to serialize the sweep result. Without output adapters,
