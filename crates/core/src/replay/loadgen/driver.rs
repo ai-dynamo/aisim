@@ -996,10 +996,16 @@ impl WorkloadDriver {
         let play_count = state.plays.len();
         self.release_live_dependents_by_events()?;
         if options.burst_phase_starts {
-            if let Some(preparation) = &mut self.agentic_preparation {
-                preparation.burst_primers();
+            let live_warmup = self
+                .agentic_preparation
+                .as_mut()
+                .is_some_and(|preparation| {
+                    preparation.burst_primers();
+                    preparation.uses_live_policy()
+                });
+            if !live_warmup {
+                self.burst_initial_frontier();
             }
-            self.burst_initial_frontier();
         }
         self.agentic_profile = Some(AgenticProfileState {
             options,
@@ -1743,8 +1749,7 @@ impl WorkloadDriver {
         Ok(())
     }
 
-    // Shift each saved frontier by its first ready turn. Live warmup
-    // recomputes this anchor at the profiling handoff.
+    // Shift each saved frontier by its first ready turn.
     fn burst_initial_frontier(&mut self) {
         let SchedulingPolicy::Agentic(state) = &mut self.policy else {
             unreachable!()
@@ -1840,25 +1845,21 @@ impl WorkloadDriver {
                 .max(0.0)
                 / self.agentic_speedup;
             if *node == AgenticNodeState::Ready {
-                first = first.min(offset);
                 if let Some(first_by_play) = &mut first_by_play {
                     let first = &mut first_by_play[state.node_to_play[index]];
                     *first = first.min(offset);
+                } else {
+                    first = first.min(offset);
                 }
             }
             offsets.push((index, offset));
         }
-        if !first.is_finite() {
-            first = 0.0;
-        }
         for (index, at) in &mut offsets {
-            let anchor = if let Some(first_by_play) = &first_by_play {
-                let first = first_by_play[state.node_to_play[*index]];
-                // A lane with only blocked work has no eligible phase anchor.
-                if first.is_finite() { first } else { 0.0 }
-            } else {
-                first
-            };
+            let first = first_by_play
+                .as_ref()
+                .map_or(first, |by_play| by_play[state.node_to_play[*index]]);
+            // Blocked work cannot anchor a phase.
+            let anchor = if first.is_finite() { first } else { 0.0 };
             *at = now_ms + (*at - anchor).max(0.0);
             if !at.is_finite() {
                 bail!("live warmup handoff timer overflow");
