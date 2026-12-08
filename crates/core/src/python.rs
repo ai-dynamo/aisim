@@ -2652,6 +2652,11 @@ fn aic_capacity_kwargs<'py>(
         kwargs.set_item("nextn", config.nextn)?;
     }
     kwargs.set_item("systems_path", config.systems_path.as_deref())?;
+    // Omitted stays Python's default. An explicit rank value, including false,
+    // selects the sliding-window in-flight count.
+    if let Some(async_scheduling) = role.rank.async_scheduling {
+        kwargs.set_item("async_scheduling", async_scheduling)?;
+    }
     Ok(kwargs)
 }
 
@@ -8393,14 +8398,25 @@ mod tests {
                     .unwrap(),
                 4096
             );
+            assert!(kwargs.get_item("async_scheduling").unwrap().is_none());
+            role.rank.async_scheduling = Some(false);
+            let sync = aic_capacity_kwargs(py, &config, &role).unwrap();
+            assert_eq!(
+                sync.get_item("async_scheduling")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<bool>()
+                    .unwrap(),
+                false
+            );
 
-            // Prefer a live scalar call: kwargs above must be accepted. Missing
+            // The live scalar call must see async_scheduling=false. Missing
             // optional Python deps in bare embed-python hosts are allowed; the
             // Python unit suite covers the real estimate_num_gpu_blocks hop.
             let result = py.import("aisim_core.sdk.memory").and_then(|memory| {
                 memory
                     .getattr("estimate_num_gpu_blocks")?
-                    .call(("openai/gpt-oss-120b", "h200_sxm", "vllm"), Some(&kwargs))
+                    .call(("openai/gpt-oss-120b", "h200_sxm", "vllm"), Some(&sync))
             });
             match result {
                 Ok(_) => {}
@@ -8547,6 +8563,26 @@ def capture(*args, **kwargs):
                     .unwrap(),
                 4096
             );
+            role.rank.async_scheduling = Some(false);
+            let budget = estimate_aic_grouped_budget(&config, &role)
+                .expect("grouped budget wrapper should forward async_scheduling");
+            assert_eq!(budget.total_kv_size_bytes, 4 << 30);
+            let captured = locals
+                .get_item("captured")
+                .unwrap()
+                .unwrap()
+                .cast_into::<PyDict>()
+                .unwrap();
+            assert_eq!(
+                captured
+                    .get_item("async_scheduling")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<bool>()
+                    .unwrap(),
+                false
+            );
+            assert!(captured.get_item("scheduler_block_size").unwrap().is_none());
         });
     }
 
@@ -8696,6 +8732,18 @@ def capture(*args, **kwargs):
             );
             assert_eq!(role.rank.aic_nextn, Some(3));
             assert_eq!(role.rank.async_scheduling, Some(false));
+            Python::attach(|py| {
+                let kwargs = aic_capacity_kwargs(py, &aic_config(), &role).unwrap();
+                assert_eq!(
+                    kwargs
+                        .get_item("async_scheduling")
+                        .unwrap()
+                        .unwrap()
+                        .extract::<bool>()
+                        .unwrap(),
+                    false
+                );
+            });
             assert_eq!(
                 crate::engine::normalize_conditional_accept_rates(
                     3,

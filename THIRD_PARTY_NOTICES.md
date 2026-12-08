@@ -588,14 +588,21 @@ The hybrid-SWA batch capacity helper `calc_vllm_swa_batch_cap` in
 a modified adaptation of the per-request SWA block reservation in vLLM v0.14.0
 `SlidingWindowSpec.max_memory_usage_bytes`
 (`min(sliding_window - 1 + max_num_batched_tokens, max_model_len)`, then
-`(cdiv(num_tokens, block_size) + 1) * page_size`). AISim keeps that reservation
-in tokens and amortizes it over `max_model_len` against global- versus
-sliding-layer byte rates; it does not vendor the upstream file. Regression
-coverage lives in `tests/unit/sdk/models/test_calc_vllm_swa_batch_cap.py` and
+`(cdiv(num_tokens, block_size) + 1) * page_size`). On v0.26.0 and later the
+same helper multiplies `max_num_batched_tokens` by vLLM's PP=1 in-flight count
+from `max_in_flight_tokens`: two batches when async scheduling is on, one when
+it is off. AISim keeps that reservation in tokens and amortizes it over
+`max_model_len` against global- versus sliding-layer byte rates; it does not
+vendor the upstream files. Regression coverage lives in
+`tests/unit/sdk/models/test_calc_vllm_swa_batch_cap.py` and
 `tests/unit/sdk/test_memory_estimation.py`. Copyright contributors to the vLLM
-project. Licensed under Apache-2.0. Immutable source:
+project. Licensed under Apache-2.0. Immutable sources:
 [v0.14.0 `vllm/v1/kv_cache_interface.py`](https://github.com/vllm-project/vllm/blob/b17039bccc17b94a2ea107272ad7bc93508708df/vllm/v1/kv_cache_interface.py)
-(`b17039bccc17b94a2ea107272ad7bc93508708df`).
+(`b17039bccc17b94a2ea107272ad7bc93508708df`),
+[v0.26.0 `vllm/config/vllm.py`](https://github.com/vllm-project/vllm/blob/568afb3a13806beb53bb2e6bd518269357b237c0/vllm/config/vllm.py)
+(`568afb3a13806beb53bb2e6bd518269357b237c0`), and
+[v0.32.0 `vllm/config/vllm.py`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/config/vllm.py)
+(`5df63a7203cdb9328d824a27b682e77c7b9928be`).
 [Apache License, Version 2.0](https://github.com/vllm-project/vllm/blob/b17039bccc17b94a2ea107272ad7bc93508708df/LICENSE).
 
 The sparse MLA cache rules in `src/aisim_core/sdk/memory/kv_cache.py` adapt the [v0.33.0 sparse attention dtype selection](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/model_executor/layers/attention/mla_attention.py), the [DeepSeek V3.2 BF16 override](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/model_executor/models/config.py), the [SM120 automatic cache format introduced in v0.24.0rc1](https://github.com/vllm-project/vllm/blob/7b3d595eb197d714052ce296cc8b124f0dc8af31/vllm/model_executor/layers/attention/mla_attention.py) and the GLM override [introduced in v0.32.0](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/model_executor/models/config.py) to determine the rank-local transfer format. Copyright contributors to the vLLM project. Licensed under the [Apache License, Version 2.0](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/LICENSE).

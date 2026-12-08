@@ -19,6 +19,8 @@ from fnmatch import fnmatchcase
 from functools import cache
 from typing import TYPE_CHECKING, Optional
 
+from packaging.version import Version
+
 from aisim_core.sdk import common, config
 from aisim_core.sdk.utils import (
     _get_language_quantization_config,
@@ -1568,6 +1570,41 @@ def mtp_scale_factor(nextn: int, num_layers: int) -> float:
     return (nextn + num_layers) / num_layers
 
 
+# vLLM multiplies the sliding-window startup admission by
+# max_concurrent_batches starting at v0.26.0 (max_in_flight_tokens). At PP=1
+# that count is 2 when async scheduling is on and 1 when it is off. Releases
+# before v0.26.0 add one max_num_batched_tokens. An omitted or unparseable
+# release keeps this helper's historical single-batch reservation.
+_VLLM_SWA_TWO_BATCH_RELEASE = Version("0.26.0")
+
+
+def _positive_count(name: str, value: object) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
+
+
+def _finite_nonnegative_rate(name: str, value: object) -> float:
+    """A per-token byte rate. Zero is an absent layer group; anything else must be a real rate."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite nonnegative number, got {value!r}")
+    rate = float(value)
+    if not math.isfinite(rate) or rate < 0.0:
+        raise ValueError(f"{name} must be a finite nonnegative number, got {value!r}")
+    return rate
+
+
+def vllm_swa_in_flight_batches(backend_version: str | None, async_scheduling: bool | None) -> int:
+    """In-flight batches for the vLLM sliding-window startup reservation at PP=1."""
+    if async_scheduling is not None and not isinstance(async_scheduling, bool):
+        raise ValueError(f"async_scheduling must be a bool or None, got {async_scheduling!r}")
+    if async_scheduling is False:
+        return 1
+    release = common.parse_support_matrix_version(backend_version)
+    if release is not None and release >= _VLLM_SWA_TWO_BATCH_RELEASE:
+        return 2
+    return 1
+
+
 def calc_vllm_swa_batch_cap(
     window_size: int,
     max_batched: int,
@@ -1576,33 +1613,58 @@ def calc_vllm_swa_batch_cap(
     swa_per_token: float,
     block_size: int,
     kv_budget_bytes: float,
+    *,
+    backend_version: str | None = None,
+    async_scheduling: bool | None = None,
 ) -> int:
     """
     Calculate the max number of tokens in the KV Cache for a  model using SWA
     assuming that vLLM is being used as the backend.
 
     The SWA block reservation
-    ``(ceil(min(window - 1 + max_batched, max_model_len) / block_size) + 1) *
+    ``(ceil(min(window - 1 + batches * max_batched, max_model_len) / block_size) + 1) *
     block_size`` is a modified adaptation of vLLM v0.14.0
-    ``SlidingWindowSpec.max_memory_usage_bytes``:
+    ``SlidingWindowSpec.max_memory_usage_bytes``. ``batches`` is 1 before
+    vLLM v0.26.0 and for synchronous scheduling. On v0.26.0 and later, including
+    v0.32.0, async scheduling at PP=1 uses two in-flight batches
+    (``max_in_flight_tokens``). An omitted async flag follows that default.
+    An omitted or unparseable release keeps one batch.
 
     https://github.com/vllm-project/vllm/blob/b17039bccc17b94a2ea107272ad7bc93508708df/vllm/v1/kv_cache_interface.py
+    https://github.com/vllm-project/vllm/blob/568afb3a13806beb53bb2e6bd518269357b237c0/vllm/config/vllm.py
+    https://github.com/vllm-project/vllm/blob/v0.32.0/vllm/config/vllm.py
 
     Copyright contributors to the vLLM project. Licensed under Apache-2.0.
     See ``THIRD_PARTY_NOTICES.md``.
     """
+    _positive_count("window_size", window_size)
+    _positive_count("max_batched", max_batched)
+    _positive_count("max_model_len", max_model_len)
+    _positive_count("block_size", block_size)
+    # Reject a bad flag before the empty-budget return, so callers cannot hide it.
+    batches = vllm_swa_in_flight_batches(backend_version, async_scheduling)
     budget = float(kv_budget_bytes)
     if budget <= 0.0:
         return 0
-    if max_model_len <= 0 or block_size <= 0:
-        raise ValueError("max_model_len and block_size must be positive")
 
-    # Adapted from vLLM SlidingWindowSpec.max_memory_usage_bytes at
-    # b17039bccc17b94a2ea107272ad7bc93508708df (v0.14.0).
-    swa_seq_tokens = min(window_size - 1 + max_batched, max_model_len)
+    # Block rounding is adapted from vLLM SlidingWindowSpec.max_memory_usage_bytes
+    # at b17039bccc17b94a2ea107272ad7bc93508708df (v0.14.0). The in-flight
+    # multiplier is max_in_flight_tokens from v0.26.0
+    # (568afb3a13806beb53bb2e6bd518269357b237c0) through v0.32.0.
+    swa_seq_tokens = min(window_size - 1 + batches * max_batched, max_model_len)
     swa_reservation = (math.ceil(swa_seq_tokens / block_size) + 1) * block_size
 
-    effective_per_token = global_per_token + swa_per_token * swa_reservation / max_model_len
+    # Amortize the SWA block reservation over deployment length. Do not round
+    # ``max_model_len`` up to a whole-block span here: this helper estimates
+    # hybrid pool token capacity from SlidingWindowSpec's SWA reservation, not
+    # FullAttentionSpec's ``cdiv(max_model_len, block_size)`` page count. Block-
+    # aligning the denominator is a separate fidelity change and is a no-op for
+    # the pinned Gemma evidence (max_model_len=262144, block_size=16).
+    # Each rate is checked on its own: a negative global rate must not disappear
+    # into a still-positive SWA term, and zero is a layer group the model lacks.
+    global_rate = _finite_nonnegative_rate("global_per_token", global_per_token)
+    swa_rate = _finite_nonnegative_rate("swa_per_token", swa_per_token)
+    effective_per_token = global_rate + swa_rate * swa_reservation / max_model_len
     if effective_per_token <= 0.0:
         return 0
     return int(budget / effective_per_token)

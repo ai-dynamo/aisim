@@ -97,13 +97,16 @@ encoded by `mem_fraction_static`. Native estimates return it as
 `memory_breakdown.cuda_graph_reserved_bytes`; naive fallback estimates apply it
 but keep `memory_breakdown=None` because the other components are unavailable.
 
-The same APIs also accept optional positive integers `context_length` and
-`kv_block_size`. `context_length` is forwarded into the native model build as
-`ModelConfig.max_model_len`. `kv_block_size` is the tokens-per-block value for
-native SlidingWindowSpec reservation; when it is omitted,
-`scheduler_block_size` is used so `estimate_kv_cache` and
-`estimate_num_gpu_blocks` agree for the same block size. Invalid values
-(`0`, negative, boolean, non-integer) raise before any naive fallback.
+Both `estimate_kv_cache` and `estimate_num_gpu_blocks` accept an optional
+positive integer `context_length`. It is forwarded into the native model build
+as `ModelConfig.max_model_len`. Only `estimate_kv_cache` accepts
+`kv_block_size`, the tokens-per-block value for native SlidingWindowSpec
+reservation. `estimate_num_gpu_blocks` does not accept `kv_block_size`. It
+accepts `scheduler_block_size` and forwards that size into the native
+reservation internally. When `estimate_kv_cache` omits `kv_block_size`, it
+uses `scheduler_block_size` for the same reservation so the two calls agree
+on one block size. Invalid values (`0`, negative, boolean, non-integer) raise
+before any naive fallback.
 
 `ModelConfig` also carries optional positive integers `max_model_len`,
 `max_num_batched_tokens`, and `kv_block_size`. The estimator sets
@@ -124,11 +127,21 @@ with `dcp_size > 1` is rejected on this SlidingWindowSpec path
 (`NotImplementedError` on the model; `estimate_kv_cache` surfaces it as a
 context-parallelism `ValueError` so naive fallback cannot hide it).
 
-The reservation matches vLLM's per-request SlidingWindowSpec block count for
-one iteration budget (not the async double-batch pool bound below):
+The reservation matches vLLM's per-request SlidingWindowSpec block count. The
+number of in-flight batches follows the resolved vLLM release and
+`async_scheduling` (`estimate_kv_cache` and `estimate_num_gpu_blocks` forward
+that flag onto `ModelConfig`). The token count is a synthetic capacity from
+the byte budget, not a measured vLLM cache total.
 
 ```text
-swa_seq_tokens = min(W - 1 + max_num_batched_tokens, max_model_len)
+batches = 1
+    when async_scheduling is false,
+    or the resolved release is older than 0.26.0,
+    or the release is omitted or unparseable
+batches = 2
+    when the resolved release is 0.26.0 or newer, including 0.32.0,
+    and async_scheduling is true or omitted (vLLM's default at PP=1)
+swa_seq_tokens = min(W - 1 + batches * max_num_batched_tokens, max_model_len)
 swa_reservation = (ceil(swa_seq_tokens / block_size) + 1) * block_size
 effective_per_token = global_per_token
     + swa_per_token * swa_reservation / max_model_len
@@ -137,21 +150,31 @@ capacity_tokens = floor(kv_budget_bytes / effective_per_token)
 
 Here `W` is the model sliding window, `block_size` is `kv_block_size` (or
 `scheduler_block_size` when that is omitted), and the per-token rates are the
-model's global-layer and SWA-layer byte rates. This uses **one** copy of
-`max_num_batched_tokens`. The FPM / replay async-scheduling pool bound later
-in this page instead uses `2 * max_num_tokens` inside
-`ceil(min(W - 1 + 2 * max_num_tokens, max_model_len) / block_size_tokens) + 1`
-because two in-flight batches can retain window blocks at once. Do not treat
-those formulas as interchangeable.
+model's global-layer and SWA-layer byte rates. A direct call to
+`calc_vllm_swa_batch_cap` that omits `backend_version` keeps one batch, which
+is this helper's historical result. The estimator stores the database's
+resolved release on the model, so a fleet `current` pin of 0.32.0 uses two
+batches unless `async_scheduling` is false. `pp_size` greater than 1 raises
+`NotImplementedError` from the model and `ValueError` from `estimate_kv_cache`.
+The PP=1 reservation is unchanged. The grouped FPM pool bound later
+in this page still prices `2 * max_num_tokens` inside its own page count. That
+bound and this token-capacity formula are separate calculations.
 
-Rust `KvCacheEstimateRequest` forwards optional `context_length` and, when
-`engine.kv_block_size` is set, both `scheduler_block_size` and `kv_block_size`.
-AIC scalar capacity kwargs forward `context_length` from the rank's
-`max_model_len` and `scheduler_block_size` only (`estimate_num_gpu_blocks`
-rejects a direct `kv_block_size` kwarg and re-forwards the scheduler size).
-The grouped-budget `estimate_kv_cache` path sets `kv_block_size` after removing
-`scheduler_block_size`. Callers that omit `context_length` keep the idealized
-SWA inverse even on vLLM. Sweeper load resolution (`kv_load`), shape
+Rust `KvCacheEstimateRequest` forwards optional `context_length`, optional
+`async_scheduling` when it is set, and, when `engine.kv_block_size` is set,
+both `scheduler_block_size` and `kv_block_size`. An omitted `async_scheduling`
+stays off the keyword dict and keeps Python's default. AIC scalar capacity
+kwargs forward `context_length` from the rank's `max_model_len`,
+`scheduler_block_size`, and `async_scheduling` when the rank sets it
+(`estimate_num_gpu_blocks` rejects a direct `kv_block_size` kwarg and
+re-forwards the scheduler size). The grouped-budget `estimate_kv_cache` path
+sets `kv_block_size` after removing `scheduler_block_size` and keeps
+`async_scheduling`. `aisim.capacity.estimate_num_gpu_blocks` accepts the same
+flag. Python preflight and native rematerialization both pass the rank value,
+including `scheduler.async_scheduling: false` and the synchronous setting an
+ngram draft forces before the estimate. On vLLM 0.26.0 and later that false
+value reserves one in-flight batch. Callers that omit `context_length` keep
+the idealized SWA inverse even on vLLM. Sweeper load resolution (`kv_load`), shape
 feasibility (`feasible_shape_tokens` / `model_hw`), and support `plan.py` pass
 `context_length` together with the engine's resolved page size
 (`resolve_block_size`: vLLM **64**, SGLang **1**, TRT-LLM **32**). Callers that

@@ -1263,6 +1263,12 @@ def _validate_max_model_len(value: int | None, *, param_name: str = "max_model_l
         raise ValueError(f"{param_name} must be a positive integer, got {value!r}")
 
 
+def _validate_async_scheduling(async_scheduling: bool | None) -> None:
+    """Reject anything other than omitted, on, or off before a model build or fallback."""
+    if async_scheduling is not None and not isinstance(async_scheduling, bool):
+        raise ValueError(f"async_scheduling must be a bool or None, got {async_scheduling!r}")
+
+
 # --------------------------------------------------------------------------- #
 # Shared scalar budget math.
 #
@@ -1408,6 +1414,7 @@ class KVCacheEstimator:
         systems_path: str | None = None,
         max_model_len: int | None = None,
         kv_block_size: int | None = None,
+        async_scheduling: bool | None = None,
         colocated_encoder: bool = False,
         reserved_bytes: int = 0,
         encoder_parallel: str | None = None,
@@ -1492,6 +1499,8 @@ class KVCacheEstimator:
         if kv_block_size is not None:
             _validate_max_model_len(kv_block_size, param_name="kv_block_size")
             model_config.kv_block_size = kv_block_size
+        _validate_async_scheduling(async_scheduling)
+        model_config.async_scheduling = async_scheduling
         # Capacity needs model/system metadata, including when external FPM
         # timing has no backend data directory.
         database = perf_database.get_database(
@@ -3873,6 +3882,7 @@ def estimate_kv_cache(
     request_occupancy_tokens: int | None = None,
     scheduler_block_size: int | None = None,
     kv_block_size: int | None = None,
+    async_scheduling: bool | None = None,
     colocated_encoder: bool = False,
     reserved_bytes: int = 0,
     encoder_parallel: str | None = None,
@@ -3920,6 +3930,11 @@ def estimate_kv_cache(
             ``estimate_num_gpu_blocks`` agree on the same block size.
         kv_block_size: optional tokens per KV block for the native model path (vLLM
             SlidingWindowSpec reservation). When unset, ``scheduler_block_size`` is used.
+        async_scheduling: vLLM async scheduling for the sliding-window reservation.
+            ``None`` follows vLLM's default. On a resolved release of v0.26.0 or
+            later, including v0.32.0, that default reserves two in-flight batches
+            at PP=1. ``False`` reserves one batch on every release. The resulting
+            token count is a synthetic capacity, not a measured vLLM cache total.
         tolerance_fraction: optional safety margin in ``[0, 1)``; when set,
             ``tolerance_adjusted`` is populated with ``floor(raw * (1 - t))``
             bytes and the recomputed token count. ``None`` -> raw estimate only.
@@ -3981,8 +3996,10 @@ def estimate_kv_cache(
     # prefer an explicit kv_block_size, otherwise reuse scheduler_block_size.
     if kv_block_size is None and scheduler_block_size is not None:
         kv_block_size = int(scheduler_block_size)
-    # Reject before from_request so allow_naive_fallback cannot hide bad values.
+    # Reject before the FPM branch and from_request so allow_naive_fallback
+    # cannot hide a bad scheduler flag, and an FPM profile cannot skip it.
     _validate_max_model_len(kv_block_size, param_name="kv_block_size")
+    _validate_async_scheduling(async_scheduling)
     fraction = float(memory_fraction_value)
     is_of_free = memory_fraction_kind == "of_free"
 
@@ -4166,6 +4183,7 @@ def estimate_kv_cache(
             systems_path=systems_path,
             max_model_len=context_length,
             kv_block_size=kv_block_size,
+            async_scheduling=async_scheduling,
             colocated_encoder=colocated_encoder,
             reserved_bytes=reserved_bytes,
             encoder_parallel=encoder_parallel,
@@ -4408,6 +4426,11 @@ def estimate_kv_cache(
                     f"context parallelism is not supported for KV-cache estimation of this model/backend "
                     f"(model={model_path}, backend={backend}, cp_size={cp_size}, dcp_size={dcp_size}): {exc}"
                 ) from exc
+            if int(pp_size) > 1 and "pipeline parallelism" in str(exc):
+                raise ValueError(
+                    f"pipeline parallelism is not supported for vLLM SlidingWindowSpec KV capacity "
+                    f"(model={model_path}, backend={backend}, pp_size={pp_size}): {exc}"
+                ) from exc
             raise
 
     # Apply the tolerance margin (no-op when `tolerance_fraction` is None),
@@ -4459,6 +4482,7 @@ def estimate_num_gpu_blocks(
     fpm_profile: dict | str | FpmModelProfile | None = None,
     worker_type: str = "aggregated",
     context_length: int | None = None,
+    async_scheduling: bool | None = None,
     colocated_encoder: bool = False,
     reserved_bytes: int = 0,
     encoder_parallel: str | None = None,
@@ -4531,6 +4555,7 @@ def estimate_num_gpu_blocks(
         fpm_profile=fpm_profile,
         worker_type=worker_type,
         context_length=context_length,
+        async_scheduling=async_scheduling,
         kv_block_size=int(scheduler_block_size),
         colocated_encoder=colocated_encoder,
         reserved_bytes=reserved_bytes,

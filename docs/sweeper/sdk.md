@@ -325,7 +325,10 @@ resolution, shape feasibility, and support planning forward `context_length`
 with the resolved engine page size (vLLM **64** by default). A bare
 `estimate_kv_tokens` call that omits `kv_block_size` still uses the native
 **16**-token SWA default. Without a context bound the estimator keeps the
-idealized SWA inverse. See
+idealized SWA inverse. A vLLM SlidingWindowSpec shape with pipeline width
+greater than 1 has no priced reservation. `estimate_kv_tokens` treats that
+rejection as shape infeasibility and omits the shape, so the rest of the
+enumeration continues. See
 [native vLLM SlidingWindowSpec token capacity](../perf-model/memory.md#native-vllm-slidingwindowspec-token-capacity).
 
 Each engine role also has lists for `max_num_batched_tokens` and `max_num_seqs`, plus pinned block

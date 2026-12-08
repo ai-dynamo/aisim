@@ -61,6 +61,7 @@ def _per_rank_capacity_tokens(
     worker_type: str = "aggregated",
     context_length: int | None = None,
     kv_block_size: int | None = None,
+    async_scheduling: bool | None = None,
     model_controls: tuple[tuple[str, str | int | bool], ...] = (),
 ) -> int:
     tokens = estimate_kv_tokens(
@@ -76,6 +77,7 @@ def _per_rank_capacity_tokens(
         nextn=nextn,
         **({"context_length": context_length} if context_length is not None else {}),
         **({"kv_block_size": kv_block_size} if kv_block_size is not None else {}),
+        async_scheduling=async_scheduling,
         **(
             {"fpm_profile": json.loads(fpm_profile_json), "worker_type": worker_type}
             if fpm_profile_json is not None
@@ -129,6 +131,21 @@ def _role_capacity_tokens(
             if resolved.get(name, sample.get(name)) is not None
             and not (name == "enable_eplb" and resolved.get(name, sample.get(name)) is False)
         }
+        from ..capacity import resolve_ngram_async_scheduling
+
+        scheduling = {
+            "speculation": sample.get("speculation"),
+            "timing_model": sample.get(f"{role}_timing_model"),
+        }
+        if scheduling["speculation"] is None and isinstance(resolved, dict) and resolved.get("speculation") is not None:
+            scheduling["speculation"] = resolved["speculation"]
+        for name in ("async_scheduling", f"{role}_async_scheduling"):
+            if name in sample:
+                scheduling["async_scheduling"] = sample[name]
+                break
+        # Same ngram rule materialize applies. The resolved mode is an argument of
+        # the cached scalar estimate, so async and synchronous loads do not collide.
+        resolve_ngram_async_scheduling(scheduling)
         vision = sample.get(f"{role}_vision")
         if vision is not None:
             # The runtime deducts the tower weights and the embedding cache from the
@@ -160,6 +177,7 @@ def _role_capacity_tokens(
             context_length=sample.get(f"{role}_context_length") or sample.get("context_length"),
             # Same resolved page size deploy/rematerialize use (vLLM default 64).
             kv_block_size=block_size,
+            async_scheduling=scheduling.get("async_scheduling"),
             nextn=int(resolved.get("nextn", sample.get("aic_nextn")) or 0),
             model_controls=tuple(model_controls.items()),
         )

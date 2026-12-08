@@ -53,7 +53,11 @@ The supported `aisim_core::perfmodel` Rust surface is grouped as follows:
   types;
 - KV-cache estimation: `estimate_kv_cache`, `KvCacheEstimateRequest`,
   `KvCacheEstimateOptions`, `KvCacheMemoryFraction`, and estimate/result/error
-  types;
+  types. A vLLM SlidingWindowSpec request with `pp_size` greater than 1 is a
+  contract rejection: Python raises `ValueError` (`pipeline parallelism is not
+  supported for vLLM SlidingWindowSpec`) and Rust returns
+  `KvCacheEstimateError::Unsupported` with that message. It does not return an
+  estimate. `pp_size` of 1 still returns a capacity;
 - FPM profile cache resources: `FpmCacheGroup`, `FpmCacheKind`, `FpmCacheLayout`, `FpmMambaCacheMode`,
   `FpmResourceConfig`, `FpmRuntimeMemoryConfig`, `FpmCacheBudgetRequest`, `FpmCacheBudget`, and
   `FpmCacheBudgetAdjusted`, through the canonical model/config budget method;

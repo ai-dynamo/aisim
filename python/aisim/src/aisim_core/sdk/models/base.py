@@ -697,11 +697,17 @@ class BaseModel:
         compute the model-specific ``swa_per_token`` and ``global_per_token``
         byte rates and call this function to perform the token calculation.
 
-        vLLM v0.14.0 ``SlidingWindowSpec`` reserves blocks based on the maximum
-        tokens a single request can present to SWA layers in any iteration:
-        ``sliding_window - 1`` previously cached tokens plus up to
-        ``max_num_batched_tokens`` new tokens, capped at ``max_model_len``.
-        Immutable upstream source for that reservation:
+        vLLM ``SlidingWindowSpec`` reserves blocks based on the maximum tokens a
+        single request can present to SWA layers in any iteration:
+        ``sliding_window - 1`` previously cached tokens plus one or two copies of
+        ``max_num_batched_tokens``, capped at ``max_model_len``. Releases before
+        v0.26.0, synchronous scheduling, and an omitted or unparseable release
+        use one copy. v0.26.0 and later, including v0.32.0, use two copies at
+        PP=1 when async scheduling is on or omitted (vLLM's default). ``pp_size``
+        greater than 1 raises ``NotImplementedError`` rather than using the PP=1
+        count. The model's resolved backend version and
+        ``ModelConfig.async_scheduling`` select that count. Immutable upstream
+        source for the block reservation:
 
         https://github.com/vllm-project/vllm/blob/b17039bccc17b94a2ea107272ad7bc93508708df/vllm/v1/kv_cache_interface.py
 
@@ -728,6 +734,13 @@ class BaseModel:
             raise NotImplementedError(
                 f"vLLM SlidingWindowSpec KV capacity does not account for decode context parallelism (dcp_size={dcp})"
             )
+        # vLLM's in-flight count at PP>1 is pp_size or pp_size+1, depending on
+        # the scheduler generation. This helper prices PP=1 only.
+        pp = int(getattr(self.config, "pp_size", 1) or 1)
+        if pp > 1:
+            raise NotImplementedError(
+                f"vLLM SlidingWindowSpec KV capacity does not account for pipeline parallelism (pp_size={pp})"
+            )
 
         configured_block = getattr(self.config, "kv_block_size", None)
         # Unset -> vLLM's usual 16-token block; never invent a different default.
@@ -735,5 +748,13 @@ class BaseModel:
         max_batched = getattr(self.config, "max_num_batched_tokens", None) or max_model_len
 
         return calc_vllm_swa_batch_cap(
-            window_size, max_batched, max_model_len, global_per_token, swa_per_token, block_size, kv_budget_bytes
+            window_size,
+            max_batched,
+            max_model_len,
+            global_per_token,
+            swa_per_token,
+            block_size,
+            kv_budget_bytes,
+            backend_version=getattr(self, "_backend_version", None),
+            async_scheduling=getattr(self.config, "async_scheduling", None),
         )

@@ -40,6 +40,18 @@ def test_estimate_kv_tokens_returns_capacity(monkeypatch):
     assert estimate_kv_tokens(sh, **_COMMON) == 123456
 
 
+def test_estimate_kv_tokens_skips_vllm_swa_pipeline_parallelism(monkeypatch):
+    def boom(*a, **k):
+        raise ValueError(
+            "pipeline parallelism is not supported for vLLM SlidingWindowSpec KV capacity "
+            "(model=openai/gpt-oss-120b, backend=vllm, pp_size=2)"
+        )
+
+    monkeypatch.setattr(kv_estimate_mod, "estimate_kv_cache", boom)
+    shape = ParallelShape(tp=1, pp=2, dp=1, moe_tp=1, moe_ep=1)
+    assert estimate_kv_tokens(shape, **_COMMON) is None
+
+
 def test_estimate_kv_tokens_oom_returns_none(monkeypatch):
     def boom(*a, **k):
         raise ValueError("no KV budget: non-KV memory (361903882240 bytes) meets/exceeds the KV-cacheable budget")

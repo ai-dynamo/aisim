@@ -56,6 +56,10 @@ pub struct KvCacheEstimateRequest {
     /// KV capacity; when unset the Python path keeps the idealized SWA inverse.
     #[serde(default)]
     pub context_length: Option<u32>,
+    /// vLLM async scheduling for the sliding-window reservation. `None` keeps
+    /// Python's default. `Some(false)` reserves one in-flight batch.
+    #[serde(default)]
+    pub async_scheduling: Option<bool>,
     /// `None` = raw estimate only; `Some(0.05)` = 5% safety margin.
     pub tolerance_fraction: Option<f64>,
     pub options: KvCacheEstimateOptions,
@@ -344,6 +348,9 @@ fn estimate_kwargs<'py>(
     if let Some(context_length) = req.context_length {
         kwargs.set_item("context_length", context_length)?;
     }
+    if let Some(async_scheduling) = req.async_scheduling {
+        kwargs.set_item("async_scheduling", async_scheduling)?;
+    }
     kwargs.set_item("moe_kernel_source", engine.moe_kernel_source.as_deref())?;
     // EngineConfig's extensible identity carries backend choices that are not
     // typed fields on the legacy Mocker request. Preserve explicit choices:
@@ -590,6 +597,7 @@ mod tests {
         .expect("request JSON omitting the new fields must deserialize");
 
         assert_eq!(req.context_length, None);
+        assert_eq!(req.async_scheduling, None);
         assert_eq!(req.cuda_graph_reserved_bytes, 0);
     }
 
@@ -685,6 +693,7 @@ mod tests {
             gpu_memory_capacity_bytes_override: None,
             cuda_graph_reserved_bytes: 14_559_947_612,
             context_length: None,
+            async_scheduling: None,
             tolerance_fraction: None,
             options: KvCacheEstimateOptions {
                 allow_naive_fallback: false,
@@ -820,6 +829,16 @@ mod tests {
             assert!(!kwargs.contains("scheduler_block_size")?);
             assert!(!kwargs.contains("kv_block_size")?);
             assert!(!kwargs.contains("context_length")?);
+            assert!(!kwargs.contains("async_scheduling")?);
+            req.async_scheduling = Some(false);
+            let scheduled = estimate_kwargs(py, &req)?;
+            assert_eq!(
+                scheduled
+                    .get_item("async_scheduling")?
+                    .unwrap()
+                    .extract::<bool>()?,
+                false
+            );
             Ok(())
         })
         .expect("absent scalar cache options must stay absent");

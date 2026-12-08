@@ -1648,7 +1648,13 @@ def test_gemma4_31b_swa_capacity_pins_measured_log_residuals(
         kv_block_size=16,  # assumption; not printed in the startup logs
     )
     # Packaged NVIDIA 31B-IT-NVFP4 text geometry (same 50 SWA / 10 global layout).
+    # Construction uses 0.32.0 so the packaged Gemma shapes stay fixed. The
+    # hash-pinned startup logs are vLLM 0.24.0 with async scheduling enabled,
+    # which reserves one in-flight batch. Point the capacity path at that release.
     model = get_model("nvidia/Gemma-4-31B-IT-NVFP4", model_config, "vllm", "0.32.0")
+    assert model._backend_version == "0.32.0"
+    model._backend_version = "0.24.0"
+    model.config.async_scheduling = True
     capacity = model.get_kvcache_batch_capacity(budget_gib * (1 << 30), 256)
     assert capacity == expected_tokens
     residual = abs(capacity - measured_tokens)
@@ -7289,6 +7295,99 @@ def test_estimate_kv_cache_rejects_invalid_context_length_and_kv_block_size(monk
         )
 
 
+@pytest.mark.parametrize("value", ["yes", 1, 0, 1.0])
+def test_estimate_kv_cache_rejects_invalid_async_scheduling_before_fallback_and_fpm(monkeypatch, value):
+    def _never(*args, **kwargs):
+        raise AssertionError("invalid async_scheduling must not build a model or fall back")
+
+    monkeypatch.setattr(memory.KVCacheEstimator, "from_request", classmethod(_never))
+    monkeypatch.setattr(memory.NaiveKVCacheEstimator, "from_model_path", classmethod(_never))
+    monkeypatch.setattr(memory, "_load_fpm_timing_profile", _never)
+    common = dict(
+        model_path="foo/bar",
+        system="h200_sxm",
+        backend="vllm",
+        max_num_tokens=8192,
+        max_batch_size=256,
+        memory_fraction_kind="of_total",
+        memory_fraction_value=0.9,
+        async_scheduling=value,
+    )
+    with pytest.raises(ValueError, match="async_scheduling must be a bool or None"):
+        memory.estimate_kv_cache(**common, allow_naive_fallback=True)
+    with pytest.raises(ValueError, match="async_scheduling must be a bool or None"):
+        memory.estimate_kv_cache(**common, fpm_profile={"model": "foo/bar"})
+
+
+def test_ngram_resolution_forces_one_swa_batch_through_capacity(monkeypatch):
+    """An ngram draft forces async scheduling off before the capacity estimate."""
+    from aisim.runner import _materialize_engine_role
+    from aisim_core.sdk.models.helpers import calc_vllm_swa_batch_cap
+
+    captured = {}
+
+    def _capture(**kwargs):
+        captured.update(kwargs)
+        return 4
+
+    monkeypatch.setattr("aisim.capacity.estimate_num_gpu_blocks", _capture)
+    role = _materialize_engine_role(
+        "vllm",
+        "0.32.0",
+        {},
+        {
+            "aic_backend": "vllm",
+            "aic_model_path": "openai/gpt-oss-20b",
+            "aic_system": "h200_sxm",
+            "backend_version": "0.32.0",
+            "speculation": {
+                "kind": "ngram",
+                "num_speculative_tokens": 1,
+                "acceptance_rates": [0.5],
+            },
+        },
+        "aggregated",
+    )
+    assert captured["async_scheduling"] is False
+    assert role["rank"]["async_scheduling"] is False
+    budget = 16 * 1024 * 1024
+    one = calc_vllm_swa_batch_cap(
+        128,
+        8192,
+        131072,
+        1.0,
+        5.0,
+        16,
+        budget,
+        backend_version="0.32.0",
+        async_scheduling=captured["async_scheduling"],
+    )
+    assert one == 12_729_364
+
+
+@pytest.mark.parametrize("value", [None, False, True])
+def test_estimate_kv_cache_accepts_async_scheduling_bool_or_none(monkeypatch, value):
+    seen = {}
+
+    def _reached(cls, *args, **kwargs):
+        seen["async_scheduling"] = kwargs.get("async_scheduling", "missing")
+        raise ValueError("passed-validation")
+
+    monkeypatch.setattr(memory.KVCacheEstimator, "from_request", classmethod(_reached))
+    with pytest.raises(ValueError, match="passed-validation"):
+        memory.estimate_kv_cache(
+            "foo/bar",
+            "h200_sxm",
+            "vllm",
+            max_num_tokens=8192,
+            max_batch_size=256,
+            memory_fraction_kind="of_total",
+            memory_fraction_value=0.9,
+            async_scheduling=value,
+        )
+    assert seen["async_scheduling"] is value
+
+
 @pytest.mark.parametrize("value", [0, -1, True, 1.5, "8"])
 def test_estimate_kv_cache_rejects_zero_kv_block_size_before_naive_fallback(monkeypatch, value):
     def _never(*args, **kwargs):
@@ -8171,9 +8270,9 @@ def test_vllm_swa_load_capacity_matches_rematerialized_replay_blocks(tmp_path, m
     """
     from aisim.capacity import materialize_aic_num_gpu_blocks
     from aisim.config.engine import resolve_block_size
+    from aisim.sweeper import kv_load as kv_load_mod
     from aisim.sweeper.config import Workload
     from aisim.sweeper.kv_load import resolve_kv_load
-    from aisim.sweeper import kv_load as kv_load_mod
     from aisim.sweeper.parallel_enum import ParallelShape, ReplicaParallelConfig
     from aisim_core.sdk.models.helpers import calc_vllm_swa_batch_cap
 
@@ -8282,6 +8381,314 @@ def test_vllm_swa_load_capacity_matches_rematerialized_replay_blocks(tmp_path, m
     assert load_tokens == expected_64 == 93_184
     assert expected_16 == 109_632
     assert expected_16 > expected_64
+
+
+def test_vllm_032_ngram_load_capacity_matches_replay(tmp_path, monkeypatch):
+    """vLLM 0.32 ngram load tokens equal replay's synchronous reservation.
+
+    The 0.19 case above stays on one batch either way. On 0.32 an omitted flag
+    is two batches, and an ngram draft forces one. The scalar cache key includes
+    that mode, so a later non-ngram load does not reuse the ngram result.
+    Explicit true is left true for the Runner to reject.
+    """
+    from aisim.capacity import materialize_aic_num_gpu_blocks, resolve_ngram_async_scheduling
+    from aisim.config.engine import resolve_block_size
+    from aisim.sweeper import kv_load as kv_load_mod
+    from aisim.sweeper.config import Workload
+    from aisim.sweeper.kv_load import resolve_kv_load
+    from aisim.sweeper.parallel_enum import ParallelShape, ReplicaParallelConfig
+
+    explicit = {"speculation": {"kind": "ngram"}, "async_scheduling": True}
+    resolve_ngram_async_scheduling(explicit)
+    assert explicit["async_scheduling"] is True
+    nested_only = {"timing_model": {"config": {"speculation": {"kind": "ngram"}}}}
+    resolve_ngram_async_scheduling(nested_only)
+    assert nested_only["async_scheduling"] is False
+
+    kv_budget_bytes = 8 * _GIB
+    context_length = 32_768
+    max_num_tokens = 8192
+    max_batch_size = 256
+    block_size = resolve_block_size("vllm", None)
+    model_name = "openai/gpt-oss-120b"
+    ngram = {"kind": "ngram", "params": {"num_speculative_tokens": 1}}
+
+    class _StubBackend:
+        def _get_memory_usage(self, *a, **k):
+            return {"weights": 0.0, "activations": 0.0, "others": 0.0, "nccl": 0.0, "kvcache": 0.0}
+
+    class _StubDB:
+        def __init__(self):
+            self.backend = "vllm"
+            self.version = "0.32.0"
+            self.system_spec = {"gpu": {"mem_capacity": kv_budget_bytes}}
+
+    monkeypatch.setattr(memory, "get_backend", lambda backend: _StubBackend())
+    monkeypatch.setattr(memory.perf_database, "get_database", lambda *a, **k: _StubDB())
+
+    def sample(speculation):
+        return {
+            "deployment_mode": "agg",
+            "model_name": model_name,
+            "hardware_sku": "h200_sxm",
+            "backend": "vllm",
+            "aic_nextn": None,
+            "context_length": context_length,
+            "agg_block_size": None,
+            "agg_max_num_batched_tokens": max_num_tokens,
+            "agg_max_num_seqs": max_batch_size,
+            "agg_gpu_memory_utilization": 1.0,
+            "speculation": speculation,
+            "forward_pass_estimators": {"agg": {"config": {"systems_paths": [str(tmp_path)]}}},
+        }
+
+    def load_tokens(speculation):
+        resolution = resolve_kv_load(
+            sample(speculation),
+            workload=Workload(isl=32, osl=32, kv_load_ratio=1.0, request_count=1),
+            parallel_config=ReplicaParallelConfig(ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1), replicas=1),
+            ratio=1.0,
+            backend_version="0.32.0",
+        )
+        return resolution.role_capacity_tokens["agg"]
+
+    def replay_tokens(payload):
+        materialized = materialize_aic_num_gpu_blocks(payload)
+        return materialized, int(materialized["num_gpu_blocks"]) * block_size
+
+    payload = {
+        "aic_model_path": model_name,
+        "aic_system": "h200_sxm",
+        "aic_backend": "vllm",
+        "aic_backend_version": "0.32.0",
+        "aic_tp_size": 1,
+        "block_size": block_size,
+        "max_num_batched_tokens": max_num_tokens,
+        "max_num_seqs": max_batch_size,
+        "gpu_memory_utilization": 1.0,
+        "max_model_len": context_length,
+        "worker_type": "aggregated",
+        "speculation": ngram,
+    }
+    explicit_payload = {**payload, "async_scheduling": True}
+    nested_payload = {key: value for key, value in payload.items() if key != "speculation"}
+    nested_payload["timing_model"] = {
+        "type": "external",
+        "provider": "aic",
+        "config": {"speculation": ngram},
+    }
+    kv_load_mod._per_rank_capacity_tokens.cache_clear()
+    try:
+        ngram_load = load_tokens(ngram)
+        ngram_materialized, ngram_replay = replay_tokens(payload)
+        # No cache clear: a key that drops the scheduling mode would reuse the ngram capacity.
+        default_load = load_tokens(None)
+        explicit_materialized, explicit_replay = replay_tokens(explicit_payload)
+        nested_materialized, nested_replay = replay_tokens(nested_payload)
+    finally:
+        kv_load_mod._per_rank_capacity_tokens.cache_clear()
+
+    assert ngram_load == ngram_replay == 185_536
+    assert ngram_materialized["async_scheduling"] is False
+    assert default_load == 154_688
+    assert explicit_materialized["async_scheduling"] is True
+    assert explicit_replay == default_load
+    assert nested_materialized["async_scheduling"] is False
+    assert nested_replay == ngram_load
+
+
+def test_sync_scheduler_reserves_one_swa_batch_through_preflight_and_rematerialization(monkeypatch, tmp_path):
+    """scheduler.async_scheduling false reaches preflight and the rank Rust rematerializes.
+
+    Bundled gpt-oss-120b, BF16 KV, context 32,768, batch budget 8,192, 64-token
+    blocks, and an 8 GiB KV budget. vLLM 0.32 with the flag omitted reserves two
+    batches (154,688 usable tokens). Synchronous scheduling reserves one
+    (185,536). The rank keeps the flag so native rematerialization uses the same
+    count as EngineConfig::max_concurrent_batches.
+    """
+    from aisim.capacity import materialize_aic_num_gpu_blocks
+    from aisim.compiler import _worker_engine_args
+    from aisim.config.engine import EnginePredictionConfig
+    from aisim.runner import _materialize_engine_role
+    from aisim_core.sdk.models.helpers import calc_vllm_swa_batch_cap
+
+    kv_budget_bytes = 8 * _GIB
+    context_length = 32_768
+    max_num_tokens = 8192
+    block_size = 64
+    built = {}
+    real_get_model = memory.get_model
+
+    def _capture_get_model(*args, **kwargs):
+        model = real_get_model(*args, **kwargs)
+        built["model"] = model
+        return model
+
+    class _StubBackend:
+        def _get_memory_usage(self, *a, **k):
+            return {"weights": 0.0, "activations": 0.0, "others": 0.0, "nccl": 0.0, "kvcache": 0.0}
+
+    class _StubDB:
+        def __init__(self):
+            self.backend = "vllm"
+            self.version = "0.32.0"
+            self.system_spec = {"gpu": {"mem_capacity": kv_budget_bytes}}
+
+    monkeypatch.setattr(memory, "get_model", _capture_get_model)
+    monkeypatch.setattr(memory, "get_backend", lambda backend: _StubBackend())
+    monkeypatch.setattr(memory.perf_database, "get_database", lambda *a, **k: _StubDB())
+
+    def _ready_timing(*args):
+        request = args[-1]
+
+        class _Ready:
+            def diagnostics(self):
+                return {
+                    "readiness": "ready",
+                    "provenance": {
+                        "config": {
+                            "model": request["model"],
+                            "system": request["system"],
+                            "backend": request["backend"],
+                            "backend_version": request["backend_version"],
+                            "worker_type": request["worker_type"],
+                            "tp": request["tp"],
+                            "pp": request["pp"],
+                            "attention_dp": request["attention_dp"],
+                            "moe_tp_size": request.get("moe_tp_size"),
+                            "moe_ep_size": request.get("moe_ep_size"),
+                            "cp_size": request.get("cp_size"),
+                            "dcp": request.get("dcp"),
+                            "fpm_profile": request.get("fpm_profile"),
+                            "gemm_quant_mode": request.get("gemm_quant_mode"),
+                            "moe_quant_mode": request.get("moe_quant_mode"),
+                            "fmha_quant_mode": request.get("fmha_quant_mode"),
+                            "kvcache_quant_mode": request.get("kvcache_quant_mode"),
+                            "comm_quant_mode": request.get("comm_quant_mode"),
+                            "systems_paths": request.get("systems_paths") or [],
+                        }
+                    },
+                }
+
+            def close(self):
+                return None
+
+        return _Ready()
+
+    monkeypatch.setattr("aisim_core.sdk.RustForwardPassPerfModel.best_available", _ready_timing)
+
+    engine = EnginePredictionConfig.model_validate(
+        {
+            "model": "openai/gpt-oss-120b",
+            "hardware": "h200_sxm",
+            "backend": "vllm",
+            "backend_version": "0.32.0",
+            "context_length": context_length,
+            "systems_paths": [str(tmp_path)],
+            "workers": {
+                "aggregated": {
+                    "scheduler": {"async_scheduling": False},
+                    "kv_cache": {"capacity": {"memory_fraction": 1.0}},
+                }
+            },
+        }
+    )
+    worker = engine.workers.aggregated
+    assert worker is not None
+    payload = _worker_engine_args(engine, worker, "aggregated", transfer_bytes_per_token=None)
+    assert payload["async_scheduling"] is False
+    assert payload["max_model_len"] == context_length
+    assert payload["block_size"] == block_size
+    assert payload["max_num_batched_tokens"] == max_num_tokens
+    assert payload["gpu_memory_utilization"] == 1.0
+
+    sync = materialize_aic_num_gpu_blocks(dict(payload))
+    omitted = dict(payload)
+    omitted.pop("async_scheduling")
+    default_async = materialize_aic_num_gpu_blocks(omitted)
+
+    model = built["model"]
+    assert model._backend_version == "0.32.0"
+    bytes_per_elem = model.config.kvcache_quant_mode.value.memory
+    num_kv_heads_per_gpu = (model._num_kv_heads + model.config.tp_size - 1) // model.config.tp_size
+    per_layer = num_kv_heads_per_gpu * model._head_size * 2 * bytes_per_elem
+    num_swa = model._num_layers // model._GPTOSS_ATTN_SCALE_FACTOR
+    num_global = model._num_layers - num_swa
+    rates = (num_global * per_layer, num_swa * per_layer)
+
+    def usable(async_scheduling):
+        raw = calc_vllm_swa_batch_cap(
+            model._GPTOSS_WINDOW_SIZE,
+            max_num_tokens,
+            context_length,
+            *rates,
+            block_size,
+            float(kv_budget_bytes),
+            backend_version="0.32.0",
+            async_scheduling=async_scheduling,
+        )
+        return (raw // block_size) * block_size
+
+    assert usable(False) == 185_536
+    assert usable(None) == 154_688
+    assert int(sync["num_gpu_blocks"]) * block_size == 185_536
+    assert int(default_async["num_gpu_blocks"]) * block_size == 154_688
+
+    role = _materialize_engine_role("vllm", "0.32.0", {}, payload, "aggregated")
+    assert role["num_gpu_blocks_is_explicit"] is False
+    assert role["rank"]["async_scheduling"] is False
+    assert role["rank"]["max_model_len"] == context_length
+    assert role["rank"]["num_gpu_blocks"] * block_size == 185_536
+    # The same kwargs native aic_capacity_kwargs forwards into estimate_num_gpu_blocks.
+    assert (
+        memory.estimate_num_gpu_blocks(
+            "openai/gpt-oss-120b",
+            "h200_sxm",
+            "vllm",
+            backend_version="0.32.0",
+            scheduler_block_size=block_size,
+            max_num_tokens=max_num_tokens,
+            max_batch_size=payload["max_num_seqs"],
+            memory_fraction_kind="of_total",
+            memory_fraction_value=1.0,
+            context_length=context_length,
+            async_scheduling=False,
+        )
+        * block_size
+        == 185_536
+    )
+
+
+def test_estimate_kv_cache_rejects_vllm_swa_pipeline_parallelism(monkeypatch):
+    """vLLM SWA with max_model_len and pp_size>1 is a ValueError; pp_size=1 still sizes."""
+
+    class _StubBackend:
+        def _get_memory_usage(self, *a, **k):
+            return {"weights": 10.0, "activations": 1.0, "others": 1.0, "nccl": 1.0, "kvcache": 0.0}
+
+    class _StubDB:
+        def __init__(self):
+            self.backend = "vllm"
+            self.version = "0.32.0"
+            self.system_spec = {"gpu": {"mem_capacity": 100 * _GIB}}
+
+    monkeypatch.setattr(memory, "get_backend", lambda backend: _StubBackend())
+    monkeypatch.setattr(memory.perf_database, "get_database", lambda *a, **k: _StubDB())
+    common = dict(
+        model_path="openai/gpt-oss-120b",
+        system="h200_sxm",
+        backend="vllm",
+        backend_version="0.32.0",
+        max_num_tokens=8192,
+        max_batch_size=256,
+        memory_fraction_kind="of_total",
+        memory_fraction_value=1.0,
+        context_length=4096,
+        allow_naive_fallback=True,
+    )
+    with pytest.raises(ValueError, match="pipeline parallelism is not supported for vLLM SlidingWindowSpec"):
+        memory.estimate_kv_cache(**common, pp_size=2)
+    assert memory.estimate_kv_cache(**common, pp_size=1)["total_kv_size_tokens"] > 0
 
 
 def test_estimate_kv_cache_rejects_vllm_swa_dcp_greater_than_one(monkeypatch):

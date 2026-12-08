@@ -193,6 +193,10 @@ class ModelConfig:
     # KV cache block size in tokens (vLLM's --block-size). Set by the KV-cache
     # estimator so the SWA reservation rounds to the same blocks the scheduler uses.
     kv_block_size: int | None = field(default=None, kw_only=True)
+    # vLLM async scheduling. None follows vLLM's default (on when the release
+    # allows it). With the resolved backend version, the sliding-window capacity
+    # path uses this to choose one or two in-flight batches at PP=1.
+    async_scheduling: bool | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         validate_parallel_size("cp_size", self.cp_size)
@@ -214,6 +218,8 @@ class ModelConfig:
             isinstance(self.kv_block_size, bool) or not isinstance(self.kv_block_size, int) or self.kv_block_size <= 0
         ):
             raise ValueError(f"kv_block_size must be a positive integer, got {self.kv_block_size!r}")
+        if self.async_scheduling is not None and not isinstance(self.async_scheduling, bool):
+            raise ValueError(f"async_scheduling must be a bool or None, got {self.async_scheduling!r}")
         self.moe_backend = normalize_kernel_backend(self.moe_backend, common.MoEBackend, "moe_backend")
         self.attention_backend = normalize_kernel_backend(
             self.attention_backend,

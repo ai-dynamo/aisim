@@ -194,13 +194,17 @@ def estimate_kv_tokens(
     model_controls: dict[str, str | int | bool] | None = None,
     context_length: int | None = None,
     kv_block_size: int | None = None,
+    async_scheduling: bool | None = None,
 ) -> int | None:
     """Per-rank KV-cache capacity (in tokens) for ``shape``, or ``None`` when the
-    shape leaves no KV budget (weights + activations already fill VRAM -> OOM).
+    shape leaves no KV budget (weights + activations already fill VRAM -> OOM)
+    or vLLM SlidingWindowSpec cannot price ``pp`` greater than 1.
 
     ``kv_block_size`` is the engine's resolved tokens-per-block. Load resolution
     and rematerialization must share it so vLLM SlidingWindowSpec reservation
     matches replay; omitting it leaves native SWA on the model-path default.
+    ``async_scheduling`` is the same mode replay prices. ``False`` is one
+    in-flight batch; ``None`` keeps the estimator default.
 
     Raises :class:`IllegalParallelShape` when the model cannot be split into
     ``shape``. Genuine estimation errors (bad inputs, unsupported model) propagate.
@@ -227,6 +231,7 @@ def estimate_kv_tokens(
             **({"fpm_profile": fpm_profile, "worker_type": worker_type} if fpm_profile is not None else {}),
             **({"context_length": context_length} if context_length is not None else {}),
             **({"kv_block_size": kv_block_size} if kv_block_size is not None else {}),
+            async_scheduling=async_scheduling,
         )
     except ValueError as exc:
         msg = str(exc)
@@ -236,7 +241,13 @@ def estimate_kv_tokens(
         #    shard the model's (FP8 block-)quantized MoE dims (e.g. MiniMax-M2.5 moe_tp=8:
         #    moe_intermediate_size 1536 / 8 not divisible by weight_block_size 128). This is a
         #    property of *this shape*, not the model, so the enumerator should just drop it.
-        if "no KV budget" in msg or "Invalid quantized MoE configuration" in msg:
+        #  - vLLM SlidingWindowSpec PP>1: the reservation is PP=1 only, so that width is
+        #    infeasible for this model rather than a sweep-wide failure.
+        if (
+            "no KV budget" in msg
+            or "Invalid quantized MoE configuration" in msg
+            or "pipeline parallelism is not supported for vLLM SlidingWindowSpec" in msg
+        ):
             return None
         if _TP_DIVISIBILITY.search(msg):
             raise IllegalParallelShape(str(exc.__cause__ or exc).strip()) from exc
@@ -265,8 +276,9 @@ def feasible_shape_tokens(
     """Map each *feasible* shape to its KV-cache token capacity.
 
     A shape is feasible iff ``estimate_kv_tokens(shape) > max_seq_len``. Shapes
-    that OOM (no KV budget), fall short, or that the model cannot be split into
-    are omitted; the last two are logged with the reason. Estimates are computed
+    that OOM (no KV budget), cannot price vLLM SlidingWindowSpec at ``pp`` > 1,
+    fall short, or that the model cannot be split into are omitted; the last two
+    are logged with the reason. Estimates are computed
     once per distinct shape, so repeated shapes across replica counts are free.
 
     Always forwards ``context_length=max_seq_len`` (and optional ``kv_block_size``)

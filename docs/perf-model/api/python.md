@@ -234,14 +234,16 @@ capacity APIs. Relevant optional parameters:
 | Parameter | Meaning |
 | --- | --- |
 | `context_length` | Positive prompt-plus-output bound; becomes native `ModelConfig.max_model_len`. |
-| `kv_block_size` | Positive tokens per KV block for native SlidingWindowSpec reservation. |
-| `scheduler_block_size` | Tokens per scheduler block; used for GPU-block conversion and, when `kv_block_size` is omitted, as the native block size. |
+| `kv_block_size` | `estimate_kv_cache` only. Positive tokens per KV block for native SlidingWindowSpec reservation. |
+| `scheduler_block_size` | Tokens per scheduler block. The scalar `estimate_num_gpu_blocks` API does not accept `kv_block_size`; it forwards `scheduler_block_size` into the native reservation and the block conversion. `estimate_kv_cache` uses this size when `kv_block_size` is omitted. |
+| `async_scheduling` | vLLM async scheduling for the sliding-window reservation. `None` follows vLLM's default. `False` reserves one in-flight batch at PP=1. |
 
 `ModelConfig` accepts the same optional positive integers `max_model_len`,
-`max_num_batched_tokens`, and `kv_block_size` (or leave them unset). Invalid
-values raise `ValueError`. On vLLM hybrid SWA models with `max_model_len`
-set, capacity uses `calc_vllm_swa_batch_cap` (exported from
-`aisim_core.sdk.models.helpers`). That path rejects `dcp_size > 1`. The
+`max_num_batched_tokens`, and `kv_block_size` (or leave them unset), plus
+`async_scheduling` (`None` by default). Invalid values raise `ValueError`. On
+vLLM hybrid SWA models with `max_model_len` set, capacity uses
+`calc_vllm_swa_batch_cap` (exported from `aisim_core.sdk.models.helpers`).
+That path rejects `dcp_size > 1` and `pp_size > 1`. The
 reservation formula, its difference from the async pool bound
 (`2 * max_num_tokens`), and Rust forwarding are documented under
 [GPU memory and cache capacity](../memory.md#native-vllm-slidingwindowspec-token-capacity).

@@ -26,7 +26,12 @@ from aisim_core._native import (
 )
 from aisim_core.sdk.rust_engine_step import UNKNOWN_IDENTITY
 
-from .capacity import materialize_aic_num_gpu_blocks, reject_pipeline_parallelism, resolve_model_context_length
+from .capacity import (
+    materialize_aic_num_gpu_blocks,
+    reject_pipeline_parallelism,
+    resolve_model_context_length,
+    resolve_ngram_async_scheduling,
+)
 from .config.common import ENGINE_MODEL_CONTROL_FIELDS, is_active_engine_model_control
 from .config.engine import StateCacheConfig, _validate_hybrid_host_offload
 from .power import normalize_power_summary, power_metadata
@@ -1533,6 +1538,9 @@ def _materialize_engine_role(
             timing_only_width = pipeline_width not in (None, 1) and role_config.get("aic_pp_size") is None
             if timing_only_width:
                 role_config["aic_pp_size"] = pipeline_width
+            # Ngram drafts force synchronous scheduling. Resolve that before
+            # the capacity estimate so the SWA reservation uses one batch.
+            resolve_ngram_async_scheduling(role_config)
             role_config = materialize_aic_num_gpu_blocks(
                 role_config,
                 **({"memory_diagnostics": role_memory} if role_memory is not None else {}),

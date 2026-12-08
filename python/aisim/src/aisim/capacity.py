@@ -65,10 +65,39 @@ def reject_pipeline_parallelism(role: str, *sizes: object, backend: str | None =
         )
 
 
+def resolve_ngram_async_scheduling(rank: dict[str, Any]) -> None:
+    """Turn async scheduling off for an ngram draft before capacity is priced.
+
+    An omitted flag or an explicit false becomes false. An explicit true stays
+    true so the Runner can reject it. Invalid non-bool values are left for that
+    check. The kind may sit on ``speculation`` or under
+    ``timing_model.config.speculation``.
+    """
+    kind = None
+    speculation = rank.get("speculation")
+    if isinstance(speculation, Mapping):
+        kind = speculation.get("kind")
+    if kind is None:
+        timing = rank.get("timing_model")
+        config = timing.get("config") if isinstance(timing, Mapping) else None
+        canonical = config.get("speculation") if isinstance(config, Mapping) else None
+        if isinstance(canonical, Mapping):
+            kind = canonical.get("kind")
+    if kind != "ngram":
+        return
+    current = rank.get("async_scheduling")
+    if current is None or current is False:
+        rank["async_scheduling"] = False
+
+
 def materialize_aic_num_gpu_blocks(
     raw: dict[str, Any], *, memory_diagnostics: dict[str, Any] | None = None
 ) -> dict[str, Any]:
     """Return engine arguments with rank-local AIC KV capacity materialized."""
+
+    # Before profile and scalar lowering, so compiled and sweep-deployed specs
+    # price the same one-batch reservation the Runner uses for an ngram draft.
+    resolve_ngram_async_scheduling(raw)
 
     canonical_result = None
 
@@ -354,6 +383,7 @@ def materialize_aic_num_gpu_blocks(
         # Most models do not use context_length in their KV Cache calculation,
         # so it's safe to pass it in as a catch-all for models that do use it
         context_length=lowered.get("max_model_len"),
+        async_scheduling=lowered.get("async_scheduling"),
         colocated_encoder=bool(lowered.get("vision", False)),
         reserved_bytes=_vision_cache_bytes(lowered) if lowered.get("vision") else 0,
         encoder_parallel=_vision_encoder_parallel(lowered) if lowered.get("vision") else None,
@@ -412,6 +442,7 @@ def _materialize_profile_cache_groups(raw: dict[str, Any], diagnostics: dict[str
         max_num_tokens=raw.get("max_num_batched_tokens", _DEFAULT_MAX_NUM_BATCHED_TOKENS),
         max_batch_size=raw.get("max_num_seqs", _DEFAULT_MAX_NUM_SEQUENCES),
         context_length=raw.get("max_model_len"),
+        async_scheduling=raw.get("async_scheduling"),
         memory_fraction_kind="of_total",
         memory_fraction_value=raw.get("gpu_memory_utilization", DEFAULT_GPU_MEMORY_UTILIZATION),
         cuda_graph_reserved_bytes=raw.get("cuda_graph_reserved_bytes", 0),
@@ -482,6 +513,7 @@ def estimate_num_gpu_blocks(
     fpm_profile: dict[str, Any] | None = None,
     worker_type: str = "aggregated",
     context_length: int | None = None,
+    async_scheduling: bool | None = None,
     nextn: int | None = None,
     colocated_encoder: bool = False,
     reserved_bytes: int = 0,
@@ -569,6 +601,7 @@ def estimate_num_gpu_blocks(
             cuda_graph_reserved_bytes=cuda_graph_reserved_bytes,
             **({"fpm_profile": fpm_profile, "worker_type": worker_type} if fpm_profile is not None else {}),
             **({"context_length": context_length} if context_length is not None else {}),
+            async_scheduling=async_scheduling,
             colocated_encoder=colocated_encoder,
             reserved_bytes=reserved_bytes,
             encoder_parallel=encoder_parallel,
