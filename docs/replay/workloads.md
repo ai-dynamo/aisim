@@ -167,6 +167,24 @@ concurrency for `concurrency` and resolved `kv_capacity_fraction` traffic, reque
 For `synthetic-session`, a session with four turns contributes four requests but only one unit to the
 load and stopping condition.
 
+<a id="aiperf-warmup"></a>
+
+Synthetic traffic has no warmup field, and an AIPerf closed-loop run with
+`--warmup-request-count N` needs none. AIPerf runs its warmup requests as a
+separate phase and starts profiling only after every warmup request has
+returned (its warmup phase waits for in-flight requests without a time limit,
+and the profiling phase starts after it unless it is `seamless`). Profiling
+therefore starts from an engine with no running requests and sends its first
+`concurrency` requests at once, as replay does at time zero. Set
+`traffic.stop.requests` to the profiled request count, `--request-count`, and
+leave the warmup out. Its only lasting effect is on a prefix cache that
+synthetic prompts could hit. Replay's throughput divides the profiled output
+tokens by the time from zero to the last response, which is AIPerf's
+profiling duration. A `seamless` profiling phase, which starts while warmup
+requests are still running, is not modeled. This follows
+[AIPerf 32a2493ff](https://github.com/ai-dynamo/aiperf/tree/32a2493ffb0e6a071c5eb5e95762113d81224723)
+`timing/phase_orchestrator.py`, `timing/config.py` and `metrics/types/benchmark_duration_metric.py`, and AIPerf 0.13.0.
+
 `sessions_per_second` controls the arrival rate of new sessions. For a multi-turn session, it schedules
 the first turn; later turns follow that session's completion and `inter_turn_delay_ms` rules and do not
 count as new load arrivals. `requests_per_second` schedules independent single requests.

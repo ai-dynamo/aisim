@@ -17,6 +17,8 @@
 // Synchronous KV-connector scheduling additionally adapted from vLLM v0.31.0,
 // commit db9527a46873454610df6dbedf79a36d6bf1a7f6, the same two files; see
 // THIRD_PARTY_NOTICES.md.
+// TensorRT-LLM 7a44720abe0f72f78f45a9db4cf95d1d443aec77 MTP first-token and
+// whole-round rules adapted (Apache-2.0); see THIRD_PARTY_NOTICES.md.
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -294,7 +296,9 @@ enum ScheduleOutcome {
         admission: Option<AdmissionEvent>,
     },
     Blocked,
-    /// This request cannot use the remaining budget; later running requests may.
+    /// This request cannot use the remaining budget; later running requests
+    /// may (a grouped alignment split, or a TensorRT-LLM draft round that does
+    /// not fit whole).
     SkippedForAlignment,
     Rejected,
     /// The request preempted itself with this many computed tokens.
@@ -3456,9 +3460,12 @@ impl VllmCore {
             adapter.note_pass_start();
         }
         self.state.compact_running();
-        // With async scheduling vLLM forms this pass while the previous one
-        // runs, and processes the previous pass's outputs only afterwards,
-        // unless that pass ran nothing or ended before now.
+        // With async scheduling, vLLM and TensorRT-LLM form this pass while
+        // the previous one runs and process its outputs afterwards, unless
+        // that pass ran nothing or ended before now.
+        // TODO: Extract the shared batch queue and completion handling when
+        // vLLM and TensorRT-LLM implement a common scheduler interface. Keep
+        // framework-specific scheduling policy in each implementation.
         let previous_in_flight =
             self.args.max_concurrent_batches > 1 && self.last_pass_end_ms == Some(now_ms);
         // vLLM frees skipped blocks on the processed token count, so a block
@@ -5049,6 +5056,17 @@ impl VllmCore {
             },
             |work| (work.query_tokens, None),
         );
+        // TensorRT-LLM stops its generation phase at a round that does not
+        // fit whole and still schedules context chunks FCFS with the budget
+        // left. Every later generation round costs the same 1 + nextn tokens,
+        // so skipping this one skips the rest of the phase.
+        if mtp.is_none()
+            && draft_tokens > 0
+            && policy::verification_round_is_whole(self.args.scheduling_policy())
+            && desired_tokens.saturating_add(draft_tokens) > *token_budget
+        {
+            return Ok(ScheduleOutcome::SkippedForAlignment);
+        }
         // Speculative positions consume scheduler budget but are not committed
         // sequence/KV state until verification accepts them.
         let scheduled_drafts = mtp.map_or_else(
@@ -5478,11 +5496,10 @@ impl VllmCore {
         self.args.worker_type == WorkerType::Prefill
             || self.args.worker_type == WorkerType::Decode
                 && work.is_some_and(|work| work.price_prefill)
+            // vLLM and TensorRT-LLM both sample the first token from the last
+            // prompt chunk, with or without speculation: TensorRT-LLM's
+            // one-model MTP heads draft in that same forward.
             || (self.args.worker_type == WorkerType::Aggregated
-                && policy::first_token_uses_prefill_forward(
-                    self.args.scheduling_policy(),
-                    self.speculative_sampler.is_some(),
-                )
                 && request.sequence.generated_tokens() == 0
                 && work.is_some_and(|work| work.prompt_tokens > 0))
     }
@@ -5659,10 +5676,17 @@ impl VllmCore {
             let work = scheduled.get(&uuid);
             let native = work.is_some_and(|work| work.native_mtp);
             let draft_tokens = work.map_or(0, |work| work.draft_tokens);
+            let first_token_from_prefill = self.is_first_token_from_prefill(request, work);
             let limit = if native {
                 draft_tokens + 1
             } else {
-                policy::speculative_burst_limit(scheduling_policy, worker_type, nextn, draft_tokens)
+                policy::speculative_burst_limit(
+                    scheduling_policy,
+                    worker_type,
+                    nextn,
+                    draft_tokens,
+                    first_token_from_prefill,
+                )
             };
             let remaining =
                 policy::remaining_generation_tokens(&request.sequence, self.args.max_model_len);
@@ -5693,8 +5717,7 @@ impl VllmCore {
                     && work.is_some_and(|work| {
                         work.prompt_tokens == 0 && !work.terminal_after_schedule
                     }),
-                decode_length: (!self.is_first_token_from_prefill(request, work))
-                    .then(|| request.sequence.len()),
+                decode_length: (!first_token_from_prefill).then(|| request.sequence.len()),
                 burst: 0,
             });
         }

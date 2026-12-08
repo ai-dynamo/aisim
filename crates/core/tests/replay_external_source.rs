@@ -155,7 +155,7 @@ fn spec_with(
         prefill_ms,
         decode_ms: 1.0,
     };
-    if backend == Backend::Vllm && prefill_ms == 0.0 {
+    if matches!(backend, Backend::Vllm | Backend::Trtllm) && prefill_ms == 0.0 {
         rank.async_scheduling = Some(false);
     }
     tune(&mut rank);
@@ -1792,4 +1792,24 @@ fn passes_start_in_ascending_worker_order_and_reactions_join_only_later_ones() {
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[test]
+fn trtllm_adp_placement_requires_aggregated_trtllm_workers() {
+    for (backend, disaggregated) in topologies() {
+        let mut spec = spec(backend, disaggregated);
+        spec.adapters.placement.config = serde_json::json!({"load_balance_method": "trtllm_adp"});
+        let result = Replayer::new(spec, ReplayEngineFactory::new());
+        if backend == Backend::Trtllm && !disaggregated {
+            assert!(result.is_ok(), "{backend:?} {disaggregated}");
+        } else {
+            let error = result.err().unwrap().to_string();
+            assert!(
+                error.contains(
+                    "trtllm_adp is supported only for aggregated workers with backend=trtllm"
+                ),
+                "{backend:?} {disaggregated}: {error}"
+            );
+        }
+    }
 }

@@ -180,17 +180,18 @@ class SchedulerPredictionConfig(StrictModel):
     async_scheduling: StrictBool | None = Field(
         default=None,
         description=(
-            "vLLM only: model vLLM's --async-scheduling, under which an arrival at a busy engine misses the "
-            "batch vLLM has already queued. Replay defaults to async scheduling unless it uses ngram drafts "
-            "or combines MTP and G2 host offload without a recurrent state cache."
+            "Model vLLM's --async-scheduling or TensorRT-LLM's PyExecutor overlap scheduler. An arrival at a busy "
+            "engine misses the batch already committed. vLLM defaults to async scheduling except with ngram "
+            "drafts or MTP and G2 without a recurrent state cache. TensorRT-LLM defaults to on for aggregated and "
+            "decode workers and off for prefill workers. False mirrors disable_overlap_scheduler: true."
         ),
     )
-    load_balance_method: Literal["round_robin", "total_tokens"] = Field(
+    load_balance_method: Literal["round_robin", "total_tokens", "trtllm_adp"] = Field(
         default="round_robin",
         description=(
             "Aggregated workers and SGLang PD decode: how a request picks its attention-DP rank (SGLang "
             "--load-balance-method). total_tokens sends it to the rank holding the fewest tokens; round_robin takes "
-            "ranks in turn."
+            "ranks in turn; trtllm_adp (aggregated TensorRT-LLM only) follows TensorRT-LLM's DefaultADPRouter."
         ),
     )
     session_affinity: StrictBool = Field(
@@ -2212,17 +2213,27 @@ def _validate_prediction_scheduler_backend(engine: EnginePredictionConfig) -> No
             ("prefill_decode_interval", "sglang", 0),
             ("chunked_prefill_size", "sglang", None),
             ("scheduler_select_time_ms", "sglang", 0.0),
-            ("async_scheduling", "vllm", None),
             ("launch", "vllm", None),
         ):
             if engine.backend != backend and getattr(worker.scheduler, field) != default:
                 raise ValueError(f"workers.{role}.scheduler.{field} is supported only for backend={backend}")
+        if engine.backend not in ("vllm", "trtllm") and worker.scheduler.async_scheduling is not None:
+            raise ValueError(
+                f"workers.{role}.scheduler.async_scheduling is supported only for backend=vllm or backend=trtllm"
+            )
         if (
             worker.scheduler.scheduler_select_time_ms
             and isinstance(worker, HostWorkerPredictionConfig)
             and worker.host_loop
         ):
             raise ValueError(f"workers.{role}.scheduler.scheduler_select_time_ms requires host_loop=false")
+        if worker.scheduler.load_balance_method == "trtllm_adp" and (
+            engine.backend != "trtllm" or role != "aggregated"
+        ):
+            raise ValueError(
+                f"workers.{role}.scheduler.load_balance_method=trtllm_adp is supported only for aggregated "
+                "workers with backend=trtllm"
+            )
         if worker.scheduler.load_balance_method != "round_robin" and role != "aggregated":
             if engine.backend != "sglang":
                 raise ValueError(f"workers.{role}.scheduler.load_balance_method is supported only for backend=sglang")

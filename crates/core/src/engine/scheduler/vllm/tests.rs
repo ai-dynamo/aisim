@@ -5,6 +5,8 @@
 // Modified Rust simulation of vLLM b3563fc65ae0f5359802593d78e7ea097e1fed31
 // scheduling contracts and of the v0.28.0 (2cf0a6915ce544dc493a0990f2ea38d81601128a)
 // async-scheduling batch queue; immutable sources and license: THIRD_PARTY_NOTICES.md.
+// TensorRT-LLM 7a44720abe0f72f78f45a9db4cf95d1d443aec77 overlap-scheduler and MTP
+// cases adapted (Apache-2.0); see THIRD_PARTY_NOTICES.md.
 
 use rstest::rstest;
 use uuid::Uuid;
@@ -689,26 +691,93 @@ mod speculative_scheduling {
         })
     }
 
+    /// Both engines sample the first token from the last prompt chunk and
+    /// price no decode forward for it. TensorRT-LLM's one-model MTP heads
+    /// draft in that forward, so the next pass verifies a full round.
     #[rstest]
-    #[case::vllm(EngineType::Vllm, 1, 7.0)]
-    #[case::trtllm_unchanged(EngineType::Trtllm, 4, 18.0)]
-    fn first_prefill_has_no_drafts_and_no_extra_vllm_forward(
-        #[case] engine: EngineType,
-        #[case] output: usize,
-        #[case] expected_ms: f64,
-    ) {
+    #[case::vllm(EngineType::Vllm)]
+    #[case::trtllm(EngineType::Trtllm)]
+    fn first_prefill_has_no_drafts_and_no_extra_forward(#[case] engine: EngineType) {
         let mut core = core(engine);
         let timing = attach_probe(&mut core);
         submit(&mut core, 1, 4, 12);
         let mut collector = crate::engine::trace::TraceCollector::default();
         let first = core.execute_pass(&mut collector, 0.0);
-        assert_eq!(first.output_signals.len(), output);
-        assert_eq!(first.end_ms, expected_ms);
-        let calls = usize::from(engine == EngineType::Trtllm);
-        assert_eq!(timing.0.lock().unwrap().len(), calls);
+        assert_eq!(first.output_signals.len(), 1);
+        assert_eq!(first.end_ms, 7.0);
+        assert!(timing.0.lock().unwrap().is_empty());
         let second = core.execute_pass(&mut collector, first.end_ms);
         assert_eq!(second.output_signals.len(), 4);
         assert_eq!(second.end_ms - first.end_ms, 11.0);
+    }
+
+    /// TensorRT-LLM charges `1 + nextn` budget tokens per generation request
+    /// and gives the rest to context chunks.
+    #[test]
+    fn trtllm_drafts_spend_the_token_budget_before_context_chunks() {
+        let mut core = core(EngineType::Trtllm);
+        let decode = submit(&mut core, 1, 4, 12);
+        let mut collector = crate::engine::trace::TraceCollector::default();
+        let first = core.execute_pass(&mut collector, 0.0);
+        assert_eq!(first.output_signals.len(), 1);
+        let prefill = submit(&mut core, 2, 20, 8);
+        let pass = core.execute_pass(&mut collector, first.end_ms);
+        // 16 tokens: 4 for the verification round, 12 for the new prompt.
+        assert_eq!(core.state.requests[&prefill].num_computed_tokens, 12);
+        assert!(
+            pass.output_signals
+                .iter()
+                .all(|signal| signal.uuid == decode)
+        );
+        assert_eq!(pass.output_signals.len(), 4);
+    }
+
+    /// A round that does not fit whole stops TensorRT-LLM's generation phase
+    /// instead of running with fewer drafts.
+    #[test]
+    fn trtllm_round_that_does_not_fit_waits_for_the_next_pass() {
+        let mut core = core(EngineType::Trtllm);
+        let first = submit(&mut core, 1, 4, 12);
+        let second = submit(&mut core, 2, 4, 12);
+        let mut collector = crate::engine::trace::TraceCollector::default();
+        let pass = core.execute_pass(&mut collector, 0.0);
+        assert_eq!(pass.output_signals.len(), 2);
+        core.args.max_num_batched_tokens = Some(6);
+        let pass = core.execute_pass(&mut collector, pass.end_ms);
+        assert!(
+            pass.output_signals
+                .iter()
+                .all(|signal| signal.uuid == first)
+        );
+        assert_eq!(pass.output_signals.len(), 4);
+        assert_eq!(pass.fpm.unwrap().num_decode_requests, 1);
+        assert_eq!(core.state.requests[&second].sequence.generated_tokens(), 1);
+    }
+
+    /// TensorRT-LLM's stop ends only the generation phase: a prompt already
+    /// in progress still takes the budget left (`scheduler_v2.py`).
+    #[test]
+    fn trtllm_round_that_does_not_fit_leaves_the_budget_to_context_chunks() {
+        let mut core = core(EngineType::Trtllm);
+        let first = submit(&mut core, 1, 4, 12);
+        let second = submit(&mut core, 2, 4, 12);
+        let chunked = submit(&mut core, 3, 30, 4);
+        let mut collector = crate::engine::trace::TraceCollector::default();
+        let pass = core.execute_pass(&mut collector, 0.0);
+        assert_eq!(pass.output_signals.len(), 2);
+        assert_eq!(core.state.requests[&chunked].num_computed_tokens, 8);
+        core.args.max_num_batched_tokens = Some(6);
+        let pass = core.execute_pass(&mut collector, pass.end_ms);
+        // 6 tokens: 4 for the first round; the second round does not fit,
+        // and the in-progress prompt takes the 2 left.
+        assert!(
+            pass.output_signals
+                .iter()
+                .all(|signal| signal.uuid == first)
+        );
+        assert_eq!(pass.output_signals.len(), 4);
+        assert_eq!(core.state.requests[&second].sequence.generated_tokens(), 1);
+        assert_eq!(core.state.requests[&chunked].num_computed_tokens, 10);
     }
 
     #[rstest]
@@ -1280,6 +1349,25 @@ mod async_scheduling_admission {
         core_with_cache(max_concurrent_batches, 64, false)
     }
 
+    /// A TensorRT-LLM rank: with the overlap scheduler on, `EngineConfig`
+    /// gives it two committed batches, as vLLM async scheduling does.
+    fn trtllm_core(max_concurrent_batches: usize, num_gpu_blocks: usize) -> VllmCore {
+        VllmCore::new(
+            MockEngineArgs::builder()
+                .engine_type(EngineType::Trtllm)
+                .block_size(4)
+                .num_gpu_blocks(num_gpu_blocks)
+                .max_num_batched_tokens(Some(64))
+                .max_num_seqs(Some(8))
+                .enable_chunked_prefill(true)
+                .enable_prefix_caching(false)
+                .speedup_ratio(0.0)
+                .max_concurrent_batches(max_concurrent_batches)
+                .build()
+                .unwrap(),
+        )
+    }
+
     /// `num_gpu_blocks` 4-token blocks, with or without a CPU tier.
     fn core_with_cache(
         max_concurrent_batches: usize,
@@ -1374,6 +1462,64 @@ mod async_scheduling_admission {
         let mut core = engine_after_first_pass(2, 32);
         let arrival = arrive(&mut core, 2, 4, pass_in_flight);
         assert_eq!(passes_before_admission(&mut core, &[arrival]), [skipped]);
+    }
+
+    /// TensorRT-LLM's overlap scheduler fetches new requests at the head of
+    /// an iteration, which runs while the previous pass is on the GPU: a
+    /// request that arrives during pass k joins pass k+2, and a closed-loop
+    /// replacement for a request that pass k finished, sent once iteration
+    /// k+1 returns it, joins pass k+3. Without the overlap scheduler it joins
+    /// the next pass.
+    #[rstest]
+    #[case::overlap_mid_pass(2, true, 1)]
+    #[case::overlap_pass_boundary(2, false, 2)]
+    #[case::serial_mid_pass(1, true, 0)]
+    #[case::serial_pass_boundary(1, false, 0)]
+    fn trtllm_overlap_scheduler_admits_an_arrival_after_the_committed_pass(
+        #[case] max_concurrent_batches: usize,
+        #[case] pass_in_flight: bool,
+        #[case] skipped: usize,
+    ) {
+        let mut core = trtllm_core(max_concurrent_batches, 64);
+        let running = arrive(&mut core, 1, 32, false);
+        assert_eq!(pass(&mut core), [running]);
+        let arrival = arrive(&mut core, 2, 4, pass_in_flight);
+        assert_eq!(passes_before_admission(&mut core, &[arrival]), [skipped]);
+    }
+
+    /// The pass that admits W on a TensorRT-LLM rank whose seven blocks hold
+    /// X and R to completion. W arrives while pass 0 runs and fits only once
+    /// R, which finishes in pass 1, has freed its blocks.
+    fn trtllm_pass_admitting_w(max_concurrent_batches: usize) -> usize {
+        let mut core = trtllm_core(max_concurrent_batches, 7);
+        let mut now = 0.0;
+        arrive_with_prompt(&mut core, 1, 4, 12, false);
+        let r = arrive_with_prompt(&mut core, 2, 8, 2, false);
+        assert_eq!(step(&mut core, &mut now).admissions.len(), 2);
+        let w = arrive_with_prompt(&mut core, 3, 8, 4, true);
+        let finished = step(&mut core, &mut now);
+        assert!(
+            finished
+                .output_signals
+                .iter()
+                .any(|signal| signal.uuid == r && signal.completed)
+        );
+        (2..8)
+            .find(|_| {
+                step(&mut core, &mut now)
+                    .admissions
+                    .iter()
+                    .any(|admission| admission.uuid == w)
+            })
+            .expect("W is admitted")
+    }
+
+    #[test]
+    fn trtllm_overlap_frees_a_finished_request_for_pass_k_plus_2() {
+        // The overlap loop terminates a request in `_process_previous_batch`
+        // of the next iteration, after that iteration has scheduled its batch.
+        assert_eq!(trtllm_pass_admitting_w(1), 2);
+        assert_eq!(trtllm_pass_admitting_w(2), 3);
     }
 
     /// A preempted request was admitted long ago: it resumes at the next pass
