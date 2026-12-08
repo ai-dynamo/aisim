@@ -9,8 +9,8 @@ The warmup run fills
 the same native engine cache that will serve the measured suffix. Its input is
 a prepared snapshot, its original prompt identity context, and the selected
 engine configuration. Its output is retained KV state and separate preparation
-evidence. The default `repeated_prefixes` policy preserves the snapshot frontier;
-the opt-in `live_trajectory_v1` policy advances it, and the opt-in
+evidence. The default `repeated_prefixes` policy repeats saved prefixes without
+advancing the plays. The opt-in `live_trajectory_v1` policy advances them, and the opt-in
 `primers_only` policy sends only the primers. The next sections describe the
 backward-compatible default; see [live trajectory policy](#live-trajectory-policy)
 and [primers-only policy](#primers-only-policy) for the alternatives.
