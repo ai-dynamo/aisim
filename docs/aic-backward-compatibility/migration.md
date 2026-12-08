@@ -233,9 +233,17 @@ Unified `predict` exposes two per-role controls under
 `engine.workers.<role>.parallelism`; `recommend` does not sweep them and rejects
 `prefill_context` above one. An AIC experiment that sweeps
 `prefill_cp_candidates` therefore needs a separate `aisim predict` invocation
-for each candidate, with `parallelism.prefill_context` pinned to that value and
-the other deployment settings fixed. One named experiment can require several
-prediction commands.
+for every valid combination of CP and all other applicable search dimensions,
+including tensor parallelism. Pin every searched setting to its value in that
+combination; keep only settings that were not searched fixed across runs.
+
+For example, if `prefill_cp_candidates: [1, 2]` and
+`prefill_tp_candidates: [1, 2]` are swept and all four combinations are valid,
+run predictions with `(prefill_context, tensor)` set to `(1, 1)`, `(1, 2)`,
+`(2, 1)`, and `(2, 2)` under `engine.workers.prefill.parallelism`. Pinning tensor
+parallelism to one would omit two candidates. One named experiment can require
+several prediction commands. Keep the sweep on the legacy `aiconfigurator cli exp`
+command if you do not enumerate all applicable combinations.
 
 | AIC input | Prediction input | Meaning |
 | --- | --- | --- |
@@ -560,7 +568,7 @@ available through the legacy command until its removal, without a unified replac
 | Support queries | Legacy-only until AIC `support` goes away with the `aiconfigurator` command. Estimator coverage alone does not establish end-to-end topology support. |
 | Named experiments | No orchestration equivalent for AIC `exp` files. Serving experiments may require multiple `aisim predict` or `aisim recommend` commands; expand unsupported search dimensions into pinned predictions as in [context parallelism](#context-parallelism). Compatibility-only assumptions above have no unified equivalent. |
 | Pipeline parallelism | Keep PP-dependent workflows on AIC. Unified defaults use PP=1; explicit PP can affect timing, capacity, and GPU accounting but does not establish pipeline scheduling, overlap, or bubble fidelity. |
-| Context-parallel candidate sweeps | Unified `recommend` does not sweep context parallelism. Keep automatic CP sweeps on AIC, or run a pinned `aisim predict` per candidate using the [per-phase controls](#context-parallelism). |
+| Context-parallel candidate sweeps | Unified `recommend` does not sweep context parallelism. Keep automatic CP sweeps on AIC, or run a pinned `aisim predict` for every valid combination of CP and all other applicable search dimensions, including tensor parallelism, using the [per-phase controls](#context-parallelism). |
 | Exact legacy search domains | AIC `*_num_gpu_candidates` describes worker GPU counts. Unified default presets use 1/2/4/8/16 per worker; `max_candidate_gpus` limits the whole deployment. |
 | Context/request-length sweeps | Unified context length, synthetic input length, and output length stay fixed within a search. Use a separate config for each length. |
 | Exhaustive capacity sweeps and legacy ranking | Bayesian/random optimizers sample within `max_trials`; a larger budget does not guarantee exhaustive coverage or AIC ranking semantics. |
