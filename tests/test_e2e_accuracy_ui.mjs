@@ -802,6 +802,79 @@ test("baseline entry point is validated and displayed for both layouts", async (
   }
 });
 
+// What the overview builder publishes for a wheel that has no legacy CLI: an evaluated
+// revision, an AIC source without an entry point, and every AIC point unsupported.
+function withoutLegacyCli() {
+  const data = withTopology();
+  const revision = { branch: "main", commit_sha: "d".repeat(40) };
+  data.snapshot.evaluated_revision = revision;
+  data.snapshot.aic_commit_sha = revision.commit_sha;
+  data.snapshot.aic_source = { repository: "https://github.com/ai-dynamo/aisim", ...revision };
+  const model = data.models[0], workload = model.workloads[0], gpu = workload.gpus[0], topology = gpu.topologies[0];
+  for (const item of [data.totals, model, workload, gpu, topology]) {
+    item.aic = { points: 0, ttft_mape_pct: null, tpot_mape_pct: null, ttft_shape_error_pct: null, tpot_shape_error_pct: null,
+      status_counts: { success: 0, unsupported: item.rows, failed: 0, unknown: 0 }, coverage_pct: 0 };
+  }
+  const metrics = ["ttft_ms", "tpot_ms", "e2e_ms", "output_per_gpu", "total_per_gpu", "interactivity_tok_s"];
+  const missing = [...metrics, "ttft_relative", "tpot_relative", "ttft_error_pct", "tpot_error_pct"];
+  for (const point of topology.points) {
+    point.aic_status = "unsupported";
+    point.aic = { ...Object.fromEntries(missing.map((key) => [key, null])),
+      unavailable_metrics: Object.fromEntries(metrics.map((key) => [key, "prediction_failed"])) };
+  }
+  return data;
+}
+
+test("a snapshot from a wheel without the legacy CLI is accepted and labeled", async () => {
+  const data = withoutLegacyCli();
+  const app = harness(async (path) => path === "./branches.json" ? response({}, 404) : response(data));
+  app.set("valid", data);
+  assert.doesNotThrow(() => app.run("validateSummary(valid)"));
+  await app.run("initialize()");
+  assert.equal(app.element("error-banner").hidden, true);
+  assert.equal(app.run("state.catalog.branches[0].status"), "evaluated");
+  assert.equal(app.run("state.data.totals.aic.points"), 0);
+  assert.equal(app.run("state.data.totals.aisim.points"), 2);
+  const provenance = app.element("provenance-content").innerHTML;
+  assert.match(provenance, /AIC \(legacy CLI\) source:.*aisim\/commit\/d{40}.*no legacy CLI in this wheel; AIC results are unsupported/);
+  assert.doesNotMatch(provenance, /bundled aiconfigurator CLI/);
+  app.set("topology", data.models[0].workloads[0].gpus[0].topologies[0]);
+  assert.match(app.run("pointTable(topology)"), /success \/ unsupported/);
+  // The label needs every AIC point unsupported; one AIC result keeps the historical wording.
+  const partial = withoutLegacyCli();
+  const items = [partial.totals, partial.models[0], partial.models[0].workloads[0], partial.models[0].workloads[0].gpus[0]];
+  const topology = partial.models[0].workloads[0].gpus[0].topologies[0];
+  for (const item of [...items, topology]) {
+    item.aic.points = 1;
+    Object.assign(item.aic.status_counts, { success: 1, unsupported: item.rows - 1 });
+  }
+  Object.assign(topology.points[0], { aic_status: "success",
+    aic: { ttft_relative: 1.2, tpot_relative: 1.1, ttft_error_pct: 20, tpot_error_pct: 10 } });
+  const mixed = harness(async (path) => path === "./branches.json" ? response({}, 404) : response(partial));
+  await mixed.run("initialize()");
+  assert.equal(mixed.element("error-banner").hidden, true);
+  assert.match(mixed.element("provenance-content").innerHTML, /bundled aiconfigurator CLI/);
+});
+
+test("a snapshot from a wheel without the legacy CLI keeps the existing rejections", () => {
+  const app = setup();
+  const rejected = (change, message) => {
+    const invalid = withoutLegacyCli();
+    change(invalid);
+    app.set("invalid", invalid);
+    assert.throws(() => app.run("validateSummary(invalid)"), message);
+  };
+  const point = (data) => data.models[0].workloads[0].gpus[0].topologies[0].points[0];
+  // A stated entry point must still be a known legacy CLI; null is not a way to state its absence.
+  for (const entry of [null, "foreign.main:main", 42]) {
+    rejected((data) => { data.snapshot.aic_source.cli_entry_point = entry; }, /AIC \(legacy CLI\) source/);
+  }
+  rejected((data) => { delete data.snapshot.aic_source; }, /AIC \(legacy CLI\) source/);
+  rejected((data) => { data.snapshot.aic_source.commit_sha = "e".repeat(40); }, /AIC \(legacy CLI\) source/);
+  rejected((data) => { point(data).aic.ttft_relative = 1.1; }, /schema/);
+  rejected((data) => { point(data).aic_status = "success"; }, /schema/);
+});
+
 test("baseline failure keeps successful replay visible and requires missing AIC metrics", () => {
   const data = withTopology();
   const model = data.models[0], workload = model.workloads[0], gpu = workload.gpus[0];
