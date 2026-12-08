@@ -62,6 +62,7 @@ from aisim_core.data.hygiene import (
     yaml_sidecar_value,
 )
 from aisim_core.data.parquet import SCHEMA_METADATA_KEY, ParquetSchemaError, read_parquet
+from aisim_core.data.repos import PUBLIC_REPO
 
 Label = Literal["public", "internal", "restricted"]
 LEDGER_PATH = "mirror/visibility.json"
@@ -367,7 +368,7 @@ def _check_manifest(
     if manifest.category == "fpm" and any(a.role in {ROLE_LIBRARY, ROLE_METADATA} for a in manifest.artifacts):
         from aisim_core.data.fpm_checks import check_fpm_entry
 
-        issues = check_fpm_entry(root, rel)
+        issues = check_fpm_entry(root, rel, dataset_repo=PUBLIC_REPO)
         out.extend(Finding(f.code, f.message, f.path) for f in issues)
         if not issues and any(
             a.role == "measurement-provenance" and a.artifact_schema in LIBRARY_SCHEMA_IDS for a in manifest.artifacts

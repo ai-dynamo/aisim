@@ -243,6 +243,135 @@ pub(super) fn direct_coverage_model(dir: &std::path::Path) -> ForwardPassPerfMod
 }
 
 #[test]
+fn sglang_ordered_decode_prices_native_slot_order_and_padding_exactly() {
+    use crate::operators::fpm_forward::{FpmForwardOp, FpmInterpolation, FpmPhase};
+    use crate::perf_database::fpm_forward::tests::{
+        default_identity, write_sglang_ordered_decode_pair,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    // All three synthetic rows have the same batch and sum of past KV. Their
+    // literal latency inputs are the expected exact prices, with no fit.
+    write_sglang_ordered_decode_pair(
+        dir,
+        &[
+            (r#"{"past_kv_tokens":[63,65],"padded_slots":4}"#, 4, 7.0),
+            (r#"{"past_kv_tokens":[65,63],"padded_slots":4}"#, 4, 8.0),
+            (r#"{"past_kv_tokens":[63,65],"padded_slots":2}"#, 2, 9.0),
+        ],
+    );
+    std::fs::copy(
+        crate::test_systems::path("b200_sxm.yaml"),
+        dir.join("vr_nvl72.yaml"),
+    )
+    .unwrap();
+    // The synthetic system definition reuses the B200 data-directory alias.
+    std::fs::create_dir_all(dir.join("data/b200_sxm/sglang/0.25.1")).unwrap();
+    let mut db = PerfDatabase::load(dir, "vr_nvl72", "sglang", "0.25.1").unwrap();
+    db.set_fpm_forward_for_test(crate::perf_database::FpmForwardTable::new(
+        dir.to_path_buf(),
+        "vr_nvl72",
+        "sglang",
+        "0.25.1",
+    ));
+    let op = |phase: FpmPhase| {
+        Op::FpmForward(FpmForwardOp {
+            name: format!("fpm_forward_{}", phase.as_str()),
+            phase,
+            model_path: "org/model-a".into(),
+            dcp_size: Some(1),
+            match_identity: default_identity(4),
+            original_fmha_quant_mode: None,
+            weight_bytes: 0.0,
+            verify_width: 1,
+            interpolation: FpmInterpolation::Direct,
+            sol_ops: vec![],
+        })
+    };
+    let mut config = fixture_engine_config();
+    config.system_name = "vr_nvl72".into();
+    config.backend = BackendKind::Sglang;
+    config.backend_version = Some("0.25.1".into());
+    let engine = Engine::build(
+        EngineSpec::new(
+            config,
+            vec![op(FpmPhase::Prefill)],
+            vec![op(FpmPhase::Decode)],
+        ),
+        Arc::new(db),
+    )
+    .unwrap();
+    engine
+        .validate_forward_pass_readiness(ForwardPassWorkerType::Decode)
+        .unwrap();
+    let mut model = ForwardPassPerfModel::from_engine(Arc::new(engine), Default::default());
+    let metrics = |past_kv_tokens, padded_slots| ForwardPassMetrics {
+        scheduled_requests: ScheduledRequestMetrics {
+            num_decode_requests: 2,
+            sum_decode_kv_tokens: 128,
+            sglang_ordered_decode: Some(crate::SglangOrderedDecodeRoute {
+                past_kv_tokens,
+                padded_slots,
+            }),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    for (past, padded, expected) in [
+        (vec![63, 65], 4, 7.0),
+        (vec![65, 63], 4, 8.0),
+        (vec![63, 65], 2, 9.0),
+    ] {
+        let input = metrics(past, padded);
+        // The ordinary estimation API must not memoize by aggregate totals.
+        assert_eq!(
+            model
+                .estimate_forward_pass_time_ms(std::slice::from_ref(&input))
+                .unwrap(),
+            Some(expected)
+        );
+        let detailed = model
+            .estimate_forward_pass_detailed(std::slice::from_ref(&input))
+            .unwrap();
+        let query = &detailed.ranks[0].queries[0];
+        assert_eq!(query.resolution, crate::FpmQueryResolution::ExactLookup);
+        assert_eq!(query.latency_ms, expected);
+        assert_eq!(
+            query.query.sglang_ordered_decode,
+            input.scheduled_requests.sglang_ordered_decode
+        );
+        assert_eq!(query.query, query.support[0].coordinates);
+    }
+
+    model.query_coverage = Some(Default::default());
+    let mut missing_route = metrics(vec![63, 65], 4);
+    missing_route.scheduled_requests.sglang_ordered_decode = None;
+    for input in [
+        missing_route,
+        metrics(vec![65, 63], 2),
+        metrics(vec![64, 64], 4),
+    ] {
+        assert!(matches!(
+            model.estimate_forward_pass_time_ms(&[input]),
+            Err(AicError::FpmQueryUnsupported(_))
+        ));
+    }
+    let report = model.fpm_query_coverage().unwrap().unwrap();
+    assert_eq!(report.decode.unsupported, 3);
+    assert_eq!(report.gaps.len(), 3);
+    assert_ne!(
+        report.gaps[1].sglang_ordered_decode,
+        report.gaps[2].sglang_ordered_decode
+    );
+    assert!(matches!(
+        model.estimate_forward_pass_time_ms(&[metrics(vec![63, 65], 1)]),
+        Err(AicError::InvalidForwardPassMetrics(_))
+    ));
+}
+
+#[test]
 fn direct_coverage_records_real_resolutions_and_mixed_baselines() {
     let tmp = tempfile::tempdir().unwrap();
     let model = direct_coverage_model(tmp.path());

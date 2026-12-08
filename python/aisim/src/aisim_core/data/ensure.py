@@ -673,7 +673,14 @@ def _ensure_category(out: EnsuredData, category: str, pin: DataPin, transport: T
     output_dir = cache.root / "materialized" / source_key / entry.configuration_id
     try:
         loaded = _load(
-            loader, category, root, entry, out.config, output_dir, isolate_roots="op-latency" in out.datasets
+            loader,
+            category,
+            root,
+            entry,
+            out.config,
+            output_dir,
+            isolate_roots="op-latency" in out.datasets,
+            dataset_repo=pin.repo,
         )
     except (LoaderError, ValueError) as exc:
         raise MissingDataError(
@@ -934,6 +941,7 @@ def _load(
     output_dir: Path,
     *,
     isolate_roots: bool = False,
+    dataset_repo: str | None = None,
 ):
     manifest_path = entry.manifest.path
     # Preparation saves absolute paths, including for a relative cache; compare and key on the same spelling.
@@ -978,6 +986,7 @@ def _load(
                 config=config,
                 systems_paths=roots,
                 isolate_systems_roots=True,
+                dataset_repo=dataset_repo,
             )
         manifest = read_entry_manifest(root, entry, config, loader)  # then verifies every declared artifact
         # Keyed by content: a configuration ID names an identity, so a dataset republished in place with corrected

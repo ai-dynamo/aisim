@@ -17,6 +17,29 @@ use crate::AicError;
 /// when `version` does not match.
 pub const FPM_VERSION: u32 = 1;
 
+/// Observed request-slot order and padding in an SGLang full Decode graph.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SglangOrderedDecodeRoute {
+    /// Past KV tokens in native slot order, excluding each newly produced token.
+    pub past_kv_tokens: Vec<u32>,
+    pub padded_slots: u32,
+}
+
+impl SglangOrderedDecodeRoute {
+    pub(crate) fn matches_totals(&self, batch: u32, past: u32) -> bool {
+        batch > 0
+            && self.past_kv_tokens.len() == batch as usize
+            && self.padded_slots >= batch
+            && self
+                .past_kv_tokens
+                .iter()
+                .copied()
+                .try_fold(0u32, u32::checked_add)
+                == Some(past)
+    }
+}
+
 /// Metrics for requests scheduled in one forward-pass iteration.
 ///
 /// This mirrors Dynamo ForwardPassMetrics v1 scheduled request telemetry.
@@ -32,6 +55,9 @@ pub struct ScheduledRequestMetrics {
     /// Past KV lengths before this iteration, in the same request order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub past_kv_lengths: Option<Vec<u64>>,
+    /// Exact stock SGLang full-graph Decode route, supplied by the caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sglang_ordered_decode: Option<SglangOrderedDecodeRoute>,
     /// Number of prefill requests, including new requests and chunked-prefill
     /// continuations.
     #[serde(default)]
@@ -156,6 +182,19 @@ pub(crate) fn validate_forward_pass_metrics(metrics: &ForwardPassMetrics) -> Res
                 "extend_lengths and past_kv_lengths must be supplied together".into(),
             ));
         }
+    }
+    if let Some(route) = &scheduled.sglang_ordered_decode
+        && (scheduled.num_prefill_requests != 0
+            || metrics.dp_rank != 0
+            || !route.matches_totals(
+                scheduled.num_decode_requests,
+                scheduled.sum_decode_kv_tokens,
+            ))
+    {
+        return Err(AicError::InvalidForwardPassMetrics(
+            "SGLang ordered Decode requires rank zero, pure Decode and matching slot/KV totals"
+                .into(),
+        ));
     }
     Ok(())
 }

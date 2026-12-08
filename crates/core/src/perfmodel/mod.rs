@@ -91,7 +91,10 @@ pub use fpm::{
     FPM_SPECULATIVE_ROUND_PREFIX, FpmExecutionBinding, FpmExecutionKind, FpmExecutionProfile,
     FpmSpeculativeMethod, FpmTimingScope,
 };
-pub use fpm::{FPM_VERSION, ForwardPassMetrics, QueuedRequestMetrics, ScheduledRequestMetrics};
+pub use fpm::{
+    FPM_VERSION, ForwardPassMetrics, QueuedRequestMetrics, ScheduledRequestMetrics,
+    SglangOrderedDecodeRoute,
+};
 // KV-cache memory API. Top-level surface, not a method on
 // `AicEngine`: estimation runs once at startup, separate from the latency path.
 #[cfg(feature = "python")]

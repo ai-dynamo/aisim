@@ -37,10 +37,13 @@ from aisim_core.data.fpm_library import (
     NATIVE_REQUIRED_COLUMNS_V7,
     ROLE_LIBRARY,
     ROLE_METADATA,
+    SGLANG_ORDERED_DECODE_COORDINATES,
     FpmContractError,
     FpmMeasurementManifest,
     check_effective_measurement_policy,
     check_library_model,
+    check_sglang_ordered_decode_rows,
+    fpm_dataset_repo,
     read_library_metadata,
     recover_reconstructed_metadata,
 )
@@ -59,7 +62,9 @@ class FpmFinding:
         return f"{self.path}: [{self.code}] {self.message}"
 
 
-def check_fpm_entry(root: Path, manifest_path: str, *, include_measurements: bool = False) -> list[FpmFinding]:
+def check_fpm_entry(
+    root: Path, manifest_path: str, *, include_measurements: bool = False, dataset_repo: str | None = None
+) -> list[FpmFinding]:
     """Check one entry manifest against the files under ``root``.
 
     Prediction-tier files (library and sidecar) are always verified. Evaluation-tier files are verified only with
@@ -152,7 +157,8 @@ def check_fpm_entry(root: Path, manifest_path: str, *, include_measurements: boo
     if any(f.code == "hash-mismatch" for f in found):
         return found
     try:
-        columns = set(pq.ParquetFile(_file(root, library.path)).schema_arrow.names)
+        source_table = pq.ParquetFile(_file(root, library.path))
+        columns = set(source_table.schema_arrow.names)
     except (OSError, ValueError) as exc:
         add("library-columns", f"cannot read the library columns: {exc}")
         columns = None
@@ -197,7 +203,7 @@ def check_fpm_entry(root: Path, manifest_path: str, *, include_measurements: boo
         except (OSError, ValueError) as exc:
             add("library-latency", str(exc))
     try:
-        metadata = read_library_metadata(_file(root, sidecar.path))
+        metadata = read_library_metadata(_file(root, sidecar.path), dataset_repo=fpm_dataset_repo(root, dataset_repo))
     except (FpmContractError, ValueError) as exc:
         add("invalid-sidecar", str(exc))
         return found
@@ -227,10 +233,12 @@ def check_fpm_entry(root: Path, manifest_path: str, *, include_measurements: boo
             add("invalid-sidecar", str(exc))
     if not found and effective is not None and columns is not None:
         try:
-            for code, message in _check_row_declarations(_file(root, library.path), effective, manifest, columns):
+            path = _file(root, library.path)
+            check_sglang_ordered_decode_rows(effective, source_table)
+            for code, message in _check_row_declarations(path, effective, manifest, columns):
                 add(code, message)
-            if effective["schema_version"] == 7:
-                finding = _check_execution_rows(_file(root, library.path), columns, effective["measurement_policy"])
+            if effective["schema_version"] == 7 and effective["coordinate_system"] != SGLANG_ORDERED_DECODE_COORDINATES:
+                finding = _check_execution_rows(path, columns, effective["measurement_policy"])
                 if finding is not None:
                     add(*finding)
         except (OSError, ValueError, pa.ArrowException) as exc:
@@ -492,7 +500,12 @@ def check_fpm_dataset(root: Path, *, include_measurements: bool = False) -> list
         except (OSError, ValueError) as exc:
             found.append(FpmFinding("hash-mismatch", entry.manifest.path, f"indexed manifest: {exc}"))
             continue
-        entry_findings = check_fpm_entry(root, entry.manifest.path, include_measurements=include_measurements)
+        entry_findings = check_fpm_entry(
+            root,
+            entry.manifest.path,
+            include_measurements=include_measurements,
+            dataset_repo=dataset.dataset_id,
+        )
         found += entry_findings
         if any(f.code == "invalid-manifest" for f in entry_findings):
             continue  # An unhashable identity is invalid even if the manifest's JSON can be parsed.

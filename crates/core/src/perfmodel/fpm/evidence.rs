@@ -9,6 +9,8 @@ pub struct FpmCoordinates {
     pub batch_size: f64,
     pub total_prefill_tokens: Option<f64>,
     pub total_kv_read_tokens: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sglang_ordered_decode: Option<crate::SglangOrderedDecodeRoute>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

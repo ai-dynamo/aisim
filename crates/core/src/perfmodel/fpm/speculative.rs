@@ -35,6 +35,11 @@ pub(super) fn reference_metrics(
     for rank in metrics {
         validate_forward_pass_metrics(rank)?;
         let original = &rank.scheduled_requests;
+        if original.sglang_ordered_decode.is_some() {
+            return Err(invalid(
+                "SGLang ordered Decode does not support speculative widening",
+            ));
+        }
         // Token-based, like every rank dispatch: a fully prefix-cached prefill
         // computes no fresh token, so its rank is decode-only. Its prefill
         // request and KV metadata pass through unchanged.

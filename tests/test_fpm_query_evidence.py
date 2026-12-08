@@ -664,6 +664,39 @@ def test_prediction_details_preserve_rank_energy(native_prediction_report, field
     assert native_prediction_report == original
 
 
+def test_prediction_details_preserve_ordered_sglang_decode(native_prediction_report):
+    import jsonschema
+
+    operation = native_prediction_report["performance_diagnostics"]["phases"][0]["operations"][0]
+    query = operation["fpm_estimates"][0]["estimate"]["ranks"][0]["queries"][0]
+    coordinates = {
+        "batch_size": 2.0,
+        "total_prefill_tokens": None,
+        "total_kv_read_tokens": 96.0,
+        "sglang_ordered_decode": {"past_kv_tokens": [64, 32], "padded_slots": 4},
+    }
+    query.update(
+        phase="decode",
+        decode_baseline=False,
+        query=deepcopy(coordinates),
+        resolution="exact_lookup",
+        support=[{"coordinates": deepcopy(coordinates), "latency_ms": query["latency_ms"], "weight": 1.0}],
+    )
+    details = build_prediction_details(native_prediction_report, ("source", "time"))
+    schema = json.loads(
+        (Path(__file__).resolve().parents[1] / "docs/reference/schemas/prediction-details.schema.json").read_text()
+    )
+    jsonschema.validate(details, schema)
+    for section in (details["sections"]["source"], details["sections"]["time"]["diagnostics"]):
+        estimates = section["phases"][0]["operations"][0]["fpm_estimates"]
+        observed = estimates[0]["estimate"]["ranks"][0]["queries"][0]
+        assert observed["query"] == observed["support"][0]["coordinates"] == coordinates
+
+    query["query"]["sglang_ordered_decode"]["past_kv_tokens"] = [32, 32]
+    with pytest.raises(ValueError, match="consistent with the decode iteration totals"):
+        build_prediction_details(native_prediction_report, ("source",))
+
+
 @pytest.mark.parametrize("field", ["prefill_energy_wms", "decode_energy_wms"])
 @pytest.mark.parametrize("energy", [-1.0, float("inf"), float("-inf"), float("nan"), None, True, "1"])
 def test_prediction_details_reject_invalid_rank_energy(native_prediction_report, field, energy):

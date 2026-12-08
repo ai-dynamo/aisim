@@ -24,6 +24,11 @@ from aisim_core.data.fpm_library import (
     EVALUATION_ROLES,
     NATIVE_REQUIRED_COLUMNS,
     PREDICTION_ROLES,
+    SGLANG_DEVICE_TIMER_POLICY,
+    SGLANG_DEVICE_TIMER_SCOPE,
+    SGLANG_ORDERED_DECODE_COLUMN,
+    SGLANG_ORDERED_DECODE_COORDINATES,
+    SGLANG_ORDERED_DECODE_PARTITION,
     FpmContractError,
     FpmLibraryMetadata,
     FpmMeasurementManifest,
@@ -232,6 +237,173 @@ def make_entry(root: Path, profile: dict, *, resources=None, with_measurements=F
     }
     (root / MANIFEST).write_text(json.dumps(manifest, indent=2))
     return MANIFEST
+
+
+def _write_ordered_decode_entry(root, repo, routes):
+    from aisim_core.data.promote import register_manifests
+
+    config = {"system": "vr_nvl72", "backend": "sglang", "backend_version": "0.1.0", "model": "fixture/model"}
+    selector = {"dp": 1, "pp": 1, "cp": 1, "dcp": 1, "moe_tp": 2, "moe_ep": 1, "tp": 2}
+    row = {
+        **selector,
+        "model_path": config["model"],
+        "system": config["system"],
+        "backend": config["backend"],
+        "backend_version": config["backend_version"],
+        "workload_kind": "decode",
+        "partition_policy": SGLANG_ORDERED_DECODE_PARTITION,
+        "batch_size": 2,
+        "total_prefill_tokens": 0,
+        "total_kv_read_tokens": 48,
+        "native_total_kv_tokens": 50,
+        "observed_padded_tokens": 4,
+        "latency_ms": 1.0,
+        "weight_quantization": "bfloat16",
+        "gemm_quant_mode": "bfloat16",
+        "moe_quant_mode": "bfloat16",
+        "fmha_quant_mode": "bfloat16",
+        "comm_quant_mode": "bfloat16",
+        "kv_cache_dtype": "bfloat16",
+        "moe_backend": "triton",
+        "attention_backend": "triton",
+        "enable_wideep": False,
+        "enable_eplb": False,
+        "measurement_policy": SGLANG_DEVICE_TIMER_POLICY,
+        "measurement_reduction": "single_sample",
+        "source_sample_count": 1,
+        "timing_scope": SGLANG_DEVICE_TIMER_SCOPE,
+        "observed_graph_mode": "full_decode",
+        "kv_seed_regime": "real_kv",
+        "model_config_sha256": "",
+        "execution_profile": "full",
+        "engram_residency": "none",
+        "input_modality": "text",
+    }
+    path = Path("data/fpm/fixture--model/vr_nvl72/sglang/0.1.0/decode")
+    directory = root / path
+    directory.mkdir(parents=True)
+    rows = [{**row, "cell_id": f"synthetic-{i}", SGLANG_ORDERED_DECODE_COLUMN: route} for i, route in enumerate(routes)]
+    library = directory / "fpm_forward_perf.parquet"
+    pq.write_table(pa.Table.from_pylist(rows), library)
+    metadata = directory / "fpm_forward_perf.metadata.json"
+    metadata.write_text(
+        json.dumps(
+            {
+                "schema_name": "aic_fpm_forward_perf",
+                "schema_version": 7,
+                "row_count": len(rows),
+                "parquet_sha256": _sha(library.read_bytes()),
+                "system": config["system"],
+                "backend": config["backend"],
+                "backend_version": config["backend_version"],
+                "model_paths": [config["model"]],
+                "coordinate_system": SGLANG_ORDERED_DECODE_COORDINATES,
+                "configuration_selector": selector,
+                "measurement_policy": SGLANG_DEVICE_TIMER_POLICY,
+                "serving_role": "decode",
+                "timing_scope": SGLANG_DEVICE_TIMER_SCOPE,
+                "timing_attention_tp_rank": 0,
+                "timing_attention_dp_rank": 0,
+            }
+        )
+    )
+    identity = Identity(
+        hardware=config["system"],
+        framework=config["backend"],
+        framework_version=config["backend_version"],
+        operation_family=None,
+        model=config["model"],
+        effective_settings={},
+        unresolved_identity=None,
+        parallelism={"decode": {"tp": 2, "moe_tp": 2}},
+        parallelism_complete=True,
+    )
+    config_id = configuration_id("fpm", "execution-profile", identity)
+    manifest = (path / "manifest.json").as_posix()
+    (root / manifest).write_text(
+        json.dumps(
+            {
+                "schema_version": "aisim-artifact-manifest/v1",
+                "category": "fpm",
+                "purpose": "execution-profile",
+                "configuration_id": config_id,
+                "identity": identity.model_dump(),
+                "requested_settings": None,
+                "artifacts": [
+                    _artifact(
+                        root,
+                        library.relative_to(root).as_posix(),
+                        "fpm-library",
+                        "parquet",
+                        "aic_fpm_forward_perf/v7",
+                        rows=len(rows),
+                    ),
+                    _artifact(
+                        root,
+                        metadata.relative_to(root).as_posix(),
+                        "fpm-library-metadata",
+                        "json",
+                        "aic_fpm_forward_perf.metadata/v7",
+                    ),
+                ],
+                "provenance": {},
+                "evidence_gaps": [],
+            }
+        )
+    )
+    register_manifests(root, [manifest], repo)
+    return manifest, config_id, {**config, "worker_type": "decode", "tp": 2, "moe_tp_size": 2}
+
+
+def test_ordered_sglang_decode_loads_through_private_catalog_but_cannot_publish(tmp_path, monkeypatch):
+    from aisim_core.data.ensure import DataPin, MissingDataError, ensure_data
+    from aisim_core.data.redaction import check_publishable
+    from aisim_core.data.repos import INTERNAL_REPO, PUBLIC_REPO
+    from aisim_core.sdk import perf_database
+
+    root = tmp_path / "dataset"
+    manifest, config_id, config = _write_ordered_decode_entry(
+        root,
+        INTERNAL_REPO,
+        [
+            '{"past_kv_tokens":[16,32],"padded_slots":4}',
+            '{"past_kv_tokens":[32,16],"padded_slots":4}',
+        ],
+    )
+    assert check_fpm_dataset(root) == []
+    assert any(f.code == "invalid-sidecar" for f in check_publishable(root, [manifest]))
+    systems = tmp_path / "systems"
+    systems.mkdir()
+    (systems / "vr_nvl72.yaml").write_text("node: {}\ngpu: {}\ndata_dir: data/vr_nvl72\n")
+    config["systems_paths"] = [str(systems)]
+    monkeypatch.setattr(perf_database, "get_systems_paths", lambda: [])
+    pin = {"local_root": root, "configuration_id": config_id, "categories": ("fpm",), "cache_dir": tmp_path / "cache"}
+    result = ensure_data(config, DataPin(repo=INTERNAL_REPO, **pin))
+    assert result.datasets["fpm"]["configuration_id"] == config_id
+    assert result.downloaded_bytes == 0
+    with pytest.raises(MissingDataError, match="requires the internal FPM dataset"):
+        ensure_data(config, DataPin(repo=PUBLIC_REPO, **pin))
+
+
+@pytest.mark.parametrize(
+    ("route", "problem"),
+    [
+        ('{"past_kv_tokens":[24,25],"padded_slots":4}', "KV totals disagree"),
+        ('{"past_kv_tokens":[16,32],"padded_slots":2}', "must equal observed_padded_tokens"),
+        ('{"past_kv_tokens":[16,32],"past_kv_tokens":[32,16],"padded_slots":4}', "duplicate JSON key"),
+        ('{"padded_slots":4,"past_kv_tokens":[16, 32]}', "duplicate routes"),
+    ],
+)
+def test_ordered_sglang_decode_refuses_wrong_or_repeated_coordinates(tmp_path, route, problem):
+    from aisim_core.data.repos import INTERNAL_REPO
+
+    root = tmp_path / "dataset"
+    manifest, _, _ = _write_ordered_decode_entry(
+        root, INTERNAL_REPO, ['{"past_kv_tokens":[16,32],"padded_slots":4}', route]
+    )
+    (finding,) = check_fpm_entry(root, manifest)
+    assert finding.code == "library-rows"
+    assert problem in finding.message
 
 
 @pytest.fixture

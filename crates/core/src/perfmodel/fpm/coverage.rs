@@ -44,6 +44,8 @@ pub struct FpmQueryGap {
     pub cell_identity: BTreeMap<String, String>,
     pub cell_ids: Vec<String>,
     pub coordinates: BTreeMap<String, f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sglang_ordered_decode: Option<crate::SglangOrderedDecodeRoute>,
     pub reason: String,
     pub occurrences: u64,
 }
@@ -104,6 +106,18 @@ impl FpmQueryCoverage {
         purpose: FpmQueryPurpose,
         result: Result<DirectFpmResolution, &AicError>,
     ) {
+        self.record_with_route(op, cell_ids, coords, purpose, result, None);
+    }
+
+    pub(crate) fn record_with_route(
+        &mut self,
+        op: &FpmForwardOp,
+        cell_ids: &[String],
+        coords: &[f64],
+        purpose: FpmQueryPurpose,
+        result: Result<DirectFpmResolution, &AicError>,
+        route: Option<&crate::SglangOrderedDecodeRoute>,
+    ) {
         self.queries.record(result);
         match purpose {
             FpmQueryPurpose::MixedDecodeBaseline => &mut self.mixed_decode_baseline,
@@ -133,6 +147,7 @@ impl FpmQueryCoverage {
                 .zip(coords)
                 .map(|(k, v)| ((*k).into(), *v))
                 .collect(),
+            sglang_ordered_decode: route.cloned(),
             reason: error.to_string(),
             occurrences: 0,
         };
@@ -143,6 +158,7 @@ impl FpmQueryCoverage {
                 && entry.cell_identity == gap.cell_identity
                 && entry.cell_ids == gap.cell_ids
                 && entry.coordinates == gap.coordinates
+                && entry.sglang_ordered_decode == gap.sglang_ordered_decode
                 && entry.reason == gap.reason
         }) {
             existing.occurrences += 1;

@@ -53,6 +53,7 @@ from aisim_core.data.fpm_library import (
     FpmContractError,
     ResolvedResources,
     complete_fpm_profile,
+    fpm_dataset_repo,
     missing_memory_fields,
     missing_resource_fields,
     read_library_metadata,
@@ -292,6 +293,7 @@ class FpmLoader(Loader):
         require_resources: bool = False,
         systems_paths: tuple[str, ...] | None = None,
         isolate_systems_roots: bool = False,
+        dataset_repo: str | None = None,
     ) -> FpmData:
         """Verify and stage an entry; ``output_dir`` receives the staged ``systems`` root (library kind).
 
@@ -304,7 +306,14 @@ class FpmLoader(Loader):
         peek = Manifest.model_validate_json(_file(root, manifest_path).read_bytes())
         if any(a.role == ROLE_LIBRARY for a in peek.artifacts):
             return self._load_library(
-                root, manifest_path, output_dir, config, require_resources, systems_paths, isolate_systems_roots
+                root,
+                manifest_path,
+                output_dir,
+                config,
+                require_resources,
+                systems_paths,
+                isolate_systems_roots,
+                fpm_dataset_repo(root, dataset_repo),
             )
         manifest = self.read_manifest(root, manifest_path, config)
         profiles = [a for a in manifest.artifacts if a.role == "fpm-profile"]
@@ -325,6 +334,7 @@ class FpmLoader(Loader):
         require_resources: bool,
         systems_paths: tuple[str, ...] | None,
         isolate_systems_roots: bool = False,
+        dataset_repo: str | None = None,
     ) -> FpmData:
         user_profile = (config or {}).get("fpm_profile")
         if user_profile is not None and not isinstance(user_profile, Mapping):
@@ -357,7 +367,7 @@ class FpmLoader(Loader):
         from aisim_core.data.fpm_library import check_library_model
 
         try:
-            declared = read_library_metadata(sidecar_file)
+            declared = read_library_metadata(sidecar_file, dataset_repo=dataset_repo)
             if library.artifact_schema != f"aic_fpm_forward_perf/v{declared['schema_version']}":
                 raise FpmContractError("FPM manifest library schema differs from the sidecar schema_version")
             models = check_library_model(declared, library_file, identity.model)
@@ -388,6 +398,7 @@ class FpmLoader(Loader):
                 metadata_sha256=sidecar.sha256,
                 artifact_id=library.artifact_id,
                 include_active_roots=not isolate_systems_roots,
+                dataset_repo=dataset_repo,
             )
         except FpmContractError as exc:
             raise LoaderError(str(exc)) from exc
