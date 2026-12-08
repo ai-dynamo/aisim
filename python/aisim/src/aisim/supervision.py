@@ -186,7 +186,8 @@ class _TerminationSignal:
     either signal (exit without unwinding) would leave it running. systemd,
     Slurm, ``timeout`` and a plain ``kill`` send SIGTERM; closing the SSH session
     or terminal that runs the supervisor in the foreground sends SIGHUP, which
-    the worker in its own session never receives.
+    the worker in its own session never receives. A signal the supervisor
+    inherited as ignored (SIGHUP under ``nohup``) stays ignored.
     """
 
     SIGNALS = tuple(getattr(signal, name) for name in ("SIGTERM", "SIGHUP") if hasattr(signal, name))
@@ -199,6 +200,9 @@ class _TerminationSignal:
         # Only the main thread may install handlers; SDK callers in other threads keep their own.
         if threading.current_thread() is threading.main_thread():
             for signum in self.SIGNALS:
+                # Keep an inherited SIG_IGN: a run started under nohup must survive the hangup.
+                if signal.getsignal(signum) is signal.SIG_IGN:
+                    continue
                 self._previous[signum] = signal.signal(signum, self._handle)
         return self
 

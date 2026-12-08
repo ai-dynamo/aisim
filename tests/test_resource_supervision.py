@@ -1043,6 +1043,60 @@ Path({str(report)!r}).write_text(json.dumps(result))
             process.wait()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+def test_inherited_ignored_sighup_keeps_the_run_going(tmp_path):
+    import os
+    import signal
+    import subprocess
+    import time
+
+    import aisim.supervision as supervision
+
+    started = tmp_path / "started"
+    report = tmp_path / "report.json"
+    worker = tmp_path / "worker.py"
+    worker.write_text(f"""
+import time
+from pathlib import Path
+Path({str(started)!r}).write_text("1")
+time.sleep(2)
+""")
+    supervisor = tmp_path / "supervisor.py"
+    supervisor.write_text(f"""
+import json, signal, sys
+from pathlib import Path
+from aisim.config.common import ResourceConfig
+from aisim.supervision import run_process
+policy = ResourceConfig(cpu_limit=1, reserve_memory_gb=0.0, reserve_memory_fraction=0.0)
+result = run_process([sys.executable, {str(worker)!r}], policy=policy, timeout=30)
+result["sighup_ignored_after"] = signal.getsignal(signal.SIGHUP) is signal.SIG_IGN
+Path({str(report)!r}).write_text(json.dumps(result))
+""")
+    package_root = str(Path(supervision.__file__).resolve().parent.parent)
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, [package_root, os.environ.get("PYTHONPATH")]))}
+    # nohup starts the command with SIGHUP ignored; preexec_fn reproduces that disposition.
+    process = subprocess.Popen(
+        [sys.executable, str(supervisor)],
+        env=env,
+        preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN),
+    )
+    try:
+        deadline = time.monotonic() + 20
+        while not started.exists():
+            assert process.poll() is None, "supervisor exited before its worker started"
+            assert time.monotonic() < deadline, "worker did not start"
+            time.sleep(0.05)
+        process.send_signal(signal.SIGHUP)
+        assert process.wait(timeout=30) == 0
+        result = json.loads(report.read_text())
+        assert result["status"] == "completed"
+        assert result["sighup_ignored_after"] is True
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+
+
 def test_run_process_restores_the_previous_sigterm_handler(tmp_path):
     import signal
 

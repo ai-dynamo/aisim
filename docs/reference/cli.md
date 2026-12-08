@@ -957,7 +957,7 @@ Pass --allow-unqualified to fetch the profile anyway.
 | `2` | CLI syntax, YAML parsing, schema, domain, override, or unsupported-combination error. |
 | `3` | Resource refusal, including a partial recommendation containing resource-limited candidates. |
 | `124` | Supervisor initialization or shutdown timeout. |
-| `130` | Interrupted by the user (Ctrl-C), or SIGTERM or SIGHUP cancelled the run. A timeout, resource-limit or failure result the supervisor already selected is kept, so a SIGTERM or SIGHUP that arrives during cleanup does not change it. |
+| `130` | Interrupted by the user (Ctrl-C), or SIGTERM or SIGHUP cancelled the run. A signal AISim inherited as ignored, such as SIGHUP under `nohup`, stays ignored. A timeout, resource-limit or failure result the supervisor already selected is kept, so a SIGTERM or SIGHUP that arrives during cleanup does not change it. |
 
 `perf-model` uses only `0`, `1`, `2` and `130`, with the meanings listed under
 [perf-model tools](#perf-model).
