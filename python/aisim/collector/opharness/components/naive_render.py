@@ -23,6 +23,7 @@ from aisim.generator.api import (
     generate_naive_config,
     load_generator_overrides_from_args,
 )
+from aisim_core.sdk import perf_database
 from aisim_core.sdk.common import DefaultHFModels
 from aisim_core.sdk.utils import get_model_config_from_model_path
 
@@ -51,8 +52,12 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--backend", required=True)
     ap.add_argument("--deployment-target", required=True)
     ap.add_argument("--save-dir", required=True, help="the artifacts land in a new directory under this one")
+    ap.add_argument("--systems-paths", help="comma-separated systems roots, as in the legacy generate command")
     add_generator_override_arguments(ap)
     args = ap.parse_args(argv)
+    # Resolve before the naive generator can swallow a lookup failure and size
+    # against its default GPU capacity instead of the requested system's spec.
+    perf_database.set_systems_paths(args.systems_paths)
     result = generate_naive_config(
         model_path=args.model_path,
         total_gpus=args.total_gpus,

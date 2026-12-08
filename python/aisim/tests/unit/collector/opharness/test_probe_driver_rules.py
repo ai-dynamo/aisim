@@ -318,7 +318,8 @@ def test_golden_facts_status_flags_the_swallowed_resolution_failure(pd):
 # --- golden render: the generator's own naive path, no `aiconfigurator` executable ---
 
 
-def test_golden_render_is_the_generators_naive_render_of_the_run(pd, monkeypatch):
+@pytest.mark.parametrize("backend,version", [("vllm", "0.30.0"), ("sglang", "0.5.21")])
+def test_golden_render_is_the_generators_naive_render_of_the_run(pd, monkeypatch, tmp_path, backend, version):
     """render_golden runs naive_render.py with the interpreter of the generator's environment. What
     lands under golden/ is what the generator's naive path gives for the run's model, GPU count,
     system, release, deployment target and cli_extra_args: every artifact, and the generator
@@ -328,39 +329,83 @@ def test_golden_render_is_the_generators_naive_render_of_the_run(pd, monkeypatch
 
     import aisim
     from aisim.generator.api import generate_naive_config, load_generator_overrides
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from aisim_core.sdk import perf_database
 
     monkeypatch.setattr(pd, "GEN_PYTHON", Path(sys.executable))
     monkeypatch.setattr(pd, "AIS_SRC", str(Path(aisim.__file__).resolve().parents[1]))
-    sets = ['params.agg.extra_cli_args=["--benchmark-mode","agg"]', "params.agg.trust_remote_code=true"]
+    sets = ["params.agg.trust_remote_code=true"]
+    if backend == "vllm":
+        sets.append('params.agg.extra_cli_args=["--benchmark-mode","agg"]')
     run = {
         "repo": "Qwen/Qwen3-32B",
         "tp": 2,
         "system": "l40s",
-        "backend": "vllm",
-        "version": "0.30.0",
-        "cli_extra_args": [arg for s in sets for arg in ("--generator-set", s)],
+        "backend": backend,
+        "version": version,
+        "cli_extra_args": ["--systems-paths", str(PACKAGED_SYSTEMS_DIR)]
+        + [arg for s in sets for arg in ("--generator-set", s)],
     }
     art = pd.render_golden(run, pd.campaign_dir("naive"))
     assert art is not None, run.get("golden_error")
     assert run["golden_facts"] == {"applied": True}
     command = shlex.split((art.parent / "command.txt").read_text().splitlines()[0])
     assert command[:2] == [sys.executable, str(COMPONENTS / "naive_render.py")]  # not the legacy executable
+    assert command[command.index("--save-dir") + 1] == str(art.parent)
+    replay = pd.subprocess.run(command, capture_output=True, text=True, cwd=str(pd.ROOT), timeout=30)
+    assert replay.returncode == 0, replay.stderr
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(PACKAGED_SYSTEMS_DIR)])
     want = generate_naive_config(
         run["repo"],
         run["tp"],
         run["system"],
         run["backend"],
+        output_dir=str(tmp_path / "expected"),
         generated_config_version=run["version"],
         generator_overrides=load_generator_overrides(None, sets),
-        deployment_target=pd.GOLDEN_TARGET["vllm"],
+        deployment_target=pd.GOLDEN_TARGET[backend],
     )
-    assert want["parallelism"]["tp"] == 2  # the model does not fit one L40S: the GPU count reached the sizing
-    assert {name: (art / name).read_text() for name in want["artifacts"]} == want["artifacts"]
+    # The existing sizing reserves 1.5 * 60.83 GiB, exceeding the L40S's
+    # 44.99 GiB, and caps selected TP at the two available GPUs. The swallowed
+    # lookup used 141 GiB instead and selected TP1.
+    assert want["parallelism"]["tp"] == 2
+    if backend == "vllm":
+        assert {name: (art / name).read_text() for name in want["artifacts"]} == want["artifacts"]
+    # The Dynamo target's writer consumes intermediate cli_args_agg into
+    # run_0.sh; compare its emitted tree, which is what the serving probe reads.
+    expected = Path(want["output_dir"])
+    assert {p.relative_to(art): p.read_text() for p in art.rglob("*") if p.is_file()} == {
+        p.relative_to(expected): p.read_text() for p in expected.rglob("*") if p.is_file()
+    }
     assert yaml.safe_load((art / "generator_config.yaml").read_text()) == want["generator_params"]
+    if backend == "sglang":
+        cli = shlex.split(pd.extract_sglang_cli_from_run_sh(art / "run_0.sh"))
+        assert cli[cli.index("--tensor-parallel-size") + 1] == "2"
+
+
+def test_golden_render_refuses_a_cold_offline_cache(pd, monkeypatch, tmp_path):
+    """Missing systems data must refuse the probe, never launch SGLang at a guessed TP1."""
+    import aisim
+
+    monkeypatch.setattr(pd, "GEN_PYTHON", Path(sys.executable))
+    monkeypatch.setattr(pd, "AIS_SRC", str(Path(aisim.__file__).resolve().parents[1]))
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "empty-cache"))
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    monkeypatch.delenv("AISIM_OP_LATENCY_LOCAL", raising=False)
+    monkeypatch.delenv("AISIM_OP_LATENCY_DATASET", raising=False)
+    run = {"repo": "Qwen/Qwen3-32B", "tp": 2, "system": "l40s", "backend": "sglang", "version": "0.5.21"}
+    cdir = pd.campaign_dir("offline")
+    monkeypatch.setattr(pd, "_RENDERED", {})
+    assert pd.render_golden(run, cdir) is None
+    assert "offline: op-latency data" in run["golden_error"]
+    assert not list((cdir / "golden").rglob("run_0.sh"))
 
 
 @pytest.fixture()
-def naive_render():
+def naive_render(monkeypatch):
+    from aisim_core.sdk import perf_database
+
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
     spec = importlib.util.spec_from_file_location("naive_render", COMPONENTS / "naive_render.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -380,7 +425,7 @@ def test_naive_render_makes_the_call_cli_generate_made(naive_render, monkeypatch
     argv = ["--model-path", "Qwen/Qwen3-32B", "--total-gpus", "2", "--system", "b200_sxm", "--backend", "trtllm"]
     argv += ["--deployment-target", "dynamo-python", "--config-template-version", "1.3.0rc29"]
     argv += ["--generator-set", "params.agg.tokens_per_block=128", "--generator-set", "params.agg.kv_cache_dtype=fp8"]
-    naive_render.main([*argv, "--save-dir", str(tmp_path)])
+    naive_render.main([*argv, "--save-dir", str(tmp_path), "--systems-paths", str(tmp_path)])
     assert seen == {
         "model_path": "Qwen/Qwen3-32B",
         "total_gpus": 2,

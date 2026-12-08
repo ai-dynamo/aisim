@@ -18,7 +18,11 @@ family dir of the same (backend, version).
 from __future__ import annotations
 
 import importlib.util
+import os
+import signal
+import subprocess
 import sys
+import time
 import types
 from pathlib import Path
 
@@ -126,13 +130,15 @@ def test_cli_smoke_test_is_an_aisim_recommend_search_on_the_data_version(create_
 
     runs = []
 
-    def fake_run(cmd, capture_output, text, timeout):
-        runs.append((cmd, yaml.safe_load(Path(cmd[cmd.index("--config") + 1]).read_text())))
-        return types.SimpleNamespace(returncode=len(runs) - 1, stdout="ranked", stderr="")
+    real_popen = subprocess.Popen
 
-    monkeypatch.setattr(create_charts_module.subprocess, "run", fake_run)
+    def fake_popen(cmd, **kwargs):
+        runs.append((cmd, yaml.safe_load(Path(cmd[cmd.index("--config") + 1]).read_text())))
+        return real_popen([sys.executable, "-c", f"print('ranked'); raise SystemExit({len(runs) - 1})"], **kwargs)
+
+    monkeypatch.setattr(create_charts_module.subprocess, "Popen", fake_popen)
     cmd, ok, stdout, _stderr = create_charts_module.run_cli_smoke_test("h200_sxm", "sglang", "0.5.14")
-    assert ok and stdout == "ranked"
+    assert ok and stdout == "ranked\n"
     assert cmd[:4] == [sys.executable, "-m", "aisim", "recommend"]
     config = CoreRecommendationConfig.model_validate(runs[0][1])
     engine = config.engine
@@ -146,6 +152,71 @@ def test_cli_smoke_test_is_an_aisim_recommend_search_on_the_data_version(create_
     assert runs[0][1] == create_charts_module.cli_smoke_config("h200_sxm", "sglang", "0.5.14")
     # no configuration selected: recommend exits non-zero and the smoke test fails
     assert create_charts_module.run_cli_smoke_test("h200_sxm", "sglang", "0.5.14")[1] is False
+
+
+@pytest.mark.skipif(os.name != "posix", reason="separate POSIX sessions reproduce the recommendation worker tree")
+@pytest.mark.parametrize("ignore_cancel", [False, True])
+def test_cli_smoke_timeout_waits_for_the_supervised_tree(create_charts_module, monkeypatch, tmp_path, ignore_cancel):
+    """Exercise real supervision and detached descendants, including forced cleanup."""
+    import psutil
+
+    from aisim.supervision import terminate_processes
+
+    ready = tmp_path / "worker-pids"
+    worker = (
+        "import os, subprocess, sys, time; from pathlib import Path; "
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'], start_new_session=True); "
+        f"pending = Path({str(ready.with_suffix('.tmp'))!r}); "
+        "pending.write_text(str(os.getpid()) + ',' + str(child.pid)); "
+        f"pending.replace({str(ready)!r}); "
+        "print('worker started', flush=True); print('worker diagnostic', file=sys.stderr, flush=True); time.sleep(120)"
+    )
+    supervisor = (
+        "import signal, sys; from aisim.supervision import run_process; "
+        "from aisim.config.common import ResourceConfig; "
+        + ("signal.signal(signal.SIGINT, signal.SIG_IGN); " if ignore_cancel else "")
+        + f"run_process([sys.executable, '-c', {worker!r}], policy=ResourceConfig())"
+    )
+    processes = []
+    signals = []
+
+    class SmokeProcess(subprocess.Popen):
+        def communicate(self, input=None, timeout=None):  # noqa: A002 - Popen signature
+            if timeout == 240:
+                deadline = time.monotonic() + 15
+                while not ready.exists() and self.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                assert ready.exists(), "supervised worker did not start"
+                processes.extend(psutil.Process(int(pid)) for pid in ready.read_text().split(","))
+                timeout = 0.05
+            elif timeout == 15:
+                timeout = 0.1 if ignore_cancel else timeout
+            return super().communicate(input=input, timeout=timeout)
+
+        def send_signal(self, sig):
+            signals.append(sig)
+            return super().send_signal(sig)
+
+    def popen(cmd, **kwargs):
+        process = SmokeProcess([sys.executable, "-c", supervisor], **kwargs)
+        processes.append(psutil.Process(process.pid))
+        return process
+
+    monkeypatch.setattr(create_charts_module.subprocess, "Popen", popen)
+    try:
+        cmd, ok, out, err = create_charts_module.run_cli_smoke_test("h200_sxm", "sglang", "0.5.21")
+        assert not ok and "timed out after 240s" in err
+        assert "worker started" in out and "worker diagnostic" in err
+        assert signal.SIGINT in signals
+        assert len(processes) == 3
+        for process in processes:
+            try:
+                assert process.status() in {psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD}
+            except psutil.NoSuchProcess:
+                pass
+        assert not Path(cmd[cmd.index("--config") + 1]).parent.exists()
+    finally:
+        terminate_processes(processes)
 
 
 # --- main()'s changed-file parser: family-first (6-part) paths --------------

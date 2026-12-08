@@ -12,6 +12,7 @@ import functools
 import logging
 import math
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -22,6 +23,7 @@ from pathlib import Path
 import yaml
 
 from aisim.sdk.perf_database import PerfDataNotAvailableError, get_database
+from aisim.supervision import OwnedTree
 
 # Disable interactive backend
 os.environ["MPLBACKEND"] = "agg"
@@ -317,21 +319,34 @@ def run_cli_smoke_test(system: str, backend: str, backend_version: str) -> tuple
         cmd = [sys.executable, "-m", "aisim", "recommend", "--stack", "engine", "--config", config_path]
         cmd += ["--output-dir", os.path.join(workdir, "out")]
         try:
-            result = subprocess.run(
+            with subprocess.Popen(
                 cmd,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                timeout=240,
-            )
-            return (cmd, result.returncode == 0, result.stdout or "", result.stderr or "")
-        except subprocess.TimeoutExpired as e:
-            out = getattr(e, "stdout", None) or ""
-            err = getattr(e, "stderr", None) or ""
-            if isinstance(out, bytes):
-                out = out.decode("utf-8", errors="replace")
-            if isinstance(err, bytes):
-                err = err.decode("utf-8", errors="replace")
-            return (cmd, False, out, err + "\n(Command timed out after 240s)")
+                start_new_session=os.name == "posix",
+            ) as process:
+                tree = OwnedTree(process)
+                try:
+                    out, err = process.communicate(timeout=240)
+                except subprocess.TimeoutExpired:
+                    # The supervisor's SIGINT handler closes its separately
+                    # sessioned workers. Killing it first would orphan them.
+                    tree.sample()
+                    try:
+                        process.send_signal(signal.SIGINT)
+                        try:
+                            process.communicate(timeout=15)
+                        except subprocess.TimeoutExpired:
+                            pass
+                    finally:
+                        tree.close()
+                    out, err = process.communicate()
+                    return (cmd, False, out or "", (err or "") + "\n(Command timed out after 240s)")
+                except BaseException:
+                    tree.close()
+                    raise
+                return (cmd, process.returncode == 0, out or "", err or "")
         except Exception as e:
             return (cmd, False, "", str(e))
 

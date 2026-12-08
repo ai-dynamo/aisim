@@ -128,12 +128,11 @@ def render_golden(run: dict, cdir: Path) -> Path | None:
         gdir = cdir / "golden" / key
         shutil.rmtree(gdir, ignore_errors=True)
         gdir.mkdir(parents=True)
+        cmd += ["--save-dir", str(gdir)]
         env = {**os.environ, "PYTHONPATH": AIS_SRC}
         # cwd = the WORKSPACE: aic-core's safe_mkdir accepts paths under cwd / $HOME / tmp only, so a
         # save dir on another mount rendered every run as a silent 'generator rejects' (2026-09-20).
-        r = subprocess.run(
-            [*cmd, "--save-dir", str(gdir)], capture_output=True, text=True, env=env, timeout=900, cwd=str(ROOT)
-        )
+        r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=900, cwd=str(ROOT))
         output = (r.stdout or "") + (r.stderr or "")
         (gdir / "command.txt").write_text(shlex.join(cmd) + f"\n# exit={r.returncode}\n")
         (gdir / "render.log").write_text(output[-16000:])
