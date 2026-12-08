@@ -1144,6 +1144,12 @@ def test_a_published_campaign_identifies_a_wheel_without_the_legacy_api(tmp_path
         "serving_host_cpu": None,
     }
     imported.clear()
+    # Missing installation metadata must fail qualification before any shard output is created.
+    distribution.files = None
+    with pytest.raises(ValueError, match="does not record its files"):
+        run_agentx_accuracy.campaign(Namespace(**args))
+    assert not args["output"].exists()
+    distribution.files = list(members)
     run_agentx_accuracy.campaign(Namespace(**args))
     assert imported == ["aisim._runtime", "aisim.runner"]
     shard = json.loads((args["output"] / "shard-0.json").read_text())

@@ -1290,7 +1290,7 @@ def test_dump_part_retry_fails_closed_after_three_attempts(monkeypatch):
         ("aiconfigurator.cli.api", "aiconfigurator.sdk.config_adapter", "aisimulate"),
     ],
 )
-def test_wheel_identity_accepts_packaged_predictor_layouts(tmp_path, monkeypatch, api, adapter, application):
+def test_wheel_identity_checks_packaged_predictor_layouts(tmp_path, monkeypatch, api, adapter, application):
     members = {
         f"{application}/_runtime.py": b"runtime",
         f"{application}/runner.py": b"runner",
@@ -1326,6 +1326,12 @@ def test_wheel_identity_accepts_packaged_predictor_layouts(tmp_path, monkeypatch
         else f"{application}.legacy_cli.entrypoint:main",
     }
     assert imported == [f"{application}._runtime", f"{application}.runner", api, adapter]
+    # Matching installed bytes cannot substitute for a complete baseline file record.
+    for missing in (api.replace(".", "/") + ".py", adapter.replace(".", "/") + "/__init__.py"):
+        dist.files = [name for name in members if name != missing]
+        with pytest.raises(ValueError, match="baseline layout differs|matching config adapter"):
+            campaign.wheel_identity(wheel)
+    dist.files = list(members)
     (tmp_path / (api.replace(".", "/") + ".py")).write_bytes(b"tampered")
     with pytest.raises(ValueError, match="differs from qualified wheel"):
         campaign.wheel_identity(wheel)

@@ -224,9 +224,9 @@ def predictor_module_names(files) -> tuple[str, str] | tuple[None, None]:
     return api, adapter
 
 
-def installed_predictor_modules() -> tuple[str, str] | tuple[None, None]:
+def installed_predictor_modules(dist=None) -> tuple[str, str] | tuple[None, None]:
     """Read the baseline layout of the installed wheel from its file record."""
-    files = installed_distribution().files
+    files = (dist if dist is not None else installed_distribution()).files
     if files is None:
         # Without a record, a missing baseline cannot be told from an unreadable installation.
         raise ValueError("installed wheel does not record its files")
@@ -234,7 +234,7 @@ def installed_predictor_modules() -> tuple[str, str] | tuple[None, None]:
 
 
 def wheel_identity(wheel: Path) -> dict:
-    """Check installed runtime AND legacy CLI bytes against the single wheel.
+    """Check the installed baseline layout and runtime bytes against the single wheel.
 
     The baseline fields are ``None`` for a wheel without the legacy CLI.
     """
@@ -243,6 +243,8 @@ def wheel_identity(wheel: Path) -> dict:
     with zipfile.ZipFile(wheel) as archive:
         members = archive.namelist()
         api, adapter = predictor_module_names(members)
+        if installed_predictor_modules(dist) != (api, adapter):
+            raise ValueError("installed baseline layout differs from qualified wheel")
         application = "aisim" if "aisim/runner.py" in members else "aisimulate"
         for member in archive.namelist():
             if member.endswith("/") or not member.startswith(
