@@ -346,20 +346,7 @@ impl RankEngine for SchedulerRank {
             (pending_suppression, pending_pass)
             && (effects.result != CoreCommandResult::Noop || discard_on_noop)
         {
-            let before = pending.effects.outputs.len();
-            pending
-                .effects
-                .outputs
-                .retain(|output| output.request_id != request_id);
-            pending
-                .effects
-                .lifecycle_events
-                .retain(|event| match *event {
-                    LifecycleEvent::SourceHeld { request_id: id, .. }
-                    | LifecycleEvent::DestinationReserved { request_id: id, .. }
-                    | LifecycleEvent::TtftMilestone { request_id: id, .. } => id != request_id,
-                });
-            before != pending.effects.outputs.len()
+            pending.effects.discard_request(request_id)
         } else {
             false
         };
