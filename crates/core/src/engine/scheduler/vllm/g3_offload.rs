@@ -5,12 +5,13 @@
 //! Request termination detaches from admitted promotions rather than aborting I/O.
 use super::host_offload::{MAX_RESTORE_ROUNDS_WITHOUT_PROGRESS, RestoreRounds};
 use super::kvcr::planned_meta;
-use crate::engine::g3_offload::{Direction, Probe, SharedG3Tier};
+use crate::engine::g3_offload::{Direction, G3Tier, Probe, SharedG3Tier};
 use crate::engine::host_offload::{
     ExternalPlan, HostBlockKey, HostBlockMeta, HostTier, Lookup, TransferId,
 };
 use rustc_hash::FxHashSet;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use uuid::Uuid;
 
 struct G3StagingState {
@@ -65,6 +66,10 @@ impl HeldPrefix {
     }
 }
 
+/// Stands for no deadline in [`VllmG3OffloadAdapter::deadline`]: a NaN, which
+/// no tier time is.
+const NO_DEADLINE: u64 = u64::MAX;
+
 pub(super) struct VllmG3OffloadAdapter {
     registry: SharedG3Tier,
     worker: usize,
@@ -78,6 +83,10 @@ pub(super) struct VllmG3OffloadAdapter {
     observed_completion_epoch: u64,
     /// Passes in which this rank scheduled work or emitted output.
     rank_progress: u64,
+    /// Bits of the deadline this rank last read, or [`NO_DEADLINE`].
+    deadline: AtomicU64,
+    /// The tier's epoch when `deadline` was read.
+    deadline_epoch: AtomicU64,
 }
 
 impl VllmG3OffloadAdapter {
@@ -93,6 +102,9 @@ impl VllmG3OffloadAdapter {
             epoch: 0,
             observed_completion_epoch: 0,
             rank_progress: 0,
+            deadline: AtomicU64::new(NO_DEADLINE),
+            // No tier reaches this epoch, so the first read misses.
+            deadline_epoch: AtomicU64::new(u64::MAX),
         }
     }
 
@@ -272,11 +284,37 @@ impl VllmG3OffloadAdapter {
     }
 
     pub(super) fn has_work(&self) -> bool {
-        self.registry.lock().unwrap().has_work(self.worker)
+        self.registry.read().has_work(self.worker)
     }
 
+    /// Replay asks every idle rank several times per timestamp, so the answer
+    /// is kept until the tier is next locked for change. This rank's own
+    /// `observed_completion_epoch` moves only in [`Self::advance`], which
+    /// locks the tier.
     pub(super) fn next_deadline(&self) -> Option<f64> {
-        let registry = self.registry.lock().unwrap();
+        let seen = self.deadline_epoch.load(Ordering::Acquire);
+        if seen == self.registry.epoch() {
+            let bits = self.deadline.load(Ordering::Relaxed);
+            let deadline = (bits != NO_DEADLINE).then(|| f64::from_bits(bits));
+            debug_assert!({
+                let registry = self.registry.read();
+                self.registry.epoch() != seen || self.read_deadline(&registry) == deadline
+            });
+            return deadline;
+        }
+        // The epoch cannot move while this holds the tier.
+        let registry = self.registry.read();
+        let deadline = self.read_deadline(&registry);
+        self.deadline.store(
+            deadline.map_or(NO_DEADLINE, f64::to_bits),
+            Ordering::Relaxed,
+        );
+        self.deadline_epoch
+            .store(self.registry.epoch(), Ordering::Release);
+        deadline
+    }
+
+    fn read_deadline(&self, registry: &G3Tier) -> Option<f64> {
         // A foreign worker may already have consumed the last completion.
         // Retain a dependency notification until this adapter observes it.
         if registry.completion_epoch != self.observed_completion_epoch {
@@ -290,7 +328,6 @@ impl VllmG3OffloadAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::g3_offload::G3Tier;
     use crate::engine::host_offload::StoreOutcome;
     use crate::engine::host_offload::{C, per_rank};
     use crate::engine::{G3OffloadConfig, G3Scope};
@@ -669,6 +706,15 @@ mod tests {
         assert!(g3.next_deadline().is_none());
         assert!(g3.stage_new(&mut tier, Uuid::nil(), &[key], 1.0));
         assert_eq!(g3.stages.len(), 1);
+    }
+
+    #[test]
+    fn deadline_polls_leave_the_epoch_alone() {
+        let (g3, _, registry) = fixture(2);
+        let epoch = registry.epoch();
+        assert!(g3.next_deadline().is_none() && !g3.has_work());
+        assert!(g3.next_deadline().is_none());
+        assert_eq!(registry.epoch(), epoch, "queries keep every kept deadline");
     }
 
     #[test]
