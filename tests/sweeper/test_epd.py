@@ -673,7 +673,7 @@ def test_catalog_uses_aic_geometry_memory_and_identity(monkeypatch):
 
 
 def test_encoder_pool_pricing_loads_neither_the_aic_sweep_nor_the_legacy_command():
-    # `aisim predict` prices an encoder pool with these two calls. Only a fresh interpreter
+    # Exercise analytical overlay and native pool resolution. Only a fresh interpreter
     # shows what they import: other tests may already have loaded the AIC SDK into this one.
     probe = """
 import sys
@@ -712,6 +712,29 @@ report = apply_encoder_overlay(
     ReplaySpec(backend_deployment=deployment, workload=workload, goal={"target": "throughput_per_gpu"}),
 )
 assert pool.latency_ms > 0 and report.metrics["mean_ttft_ms"] == 60.0 + pool.latency_ms
+
+from aisim.config.engine import FrontendMeasurementConfig
+
+(native_pool,) = resolve_encoder_pools(
+    model_name=pool.model,
+    hardware_sku=pool.system,
+    backends=[pool.backend],
+    backend_version=pool.backend_version,
+    context_length=None,
+    encoder=EncoderSearch(
+        mode="native", tp=[1], batch_size=[1], workers=[1],
+        transfer_bandwidth_gb_per_second=50.0,
+        frontend=dict(
+            # Synthetic host cost: this probe checks imports, not serving accuracy.
+            stages=[dict(service_ms=3.0)],
+            measured_for=FrontendMeasurementConfig.for_workload(
+                pool.model, "python", workload["images"], 1
+            ).model_dump(mode="json"),
+        ),
+    ),
+    workload=Workload.model_validate(workload),
+).values()
+assert native_pool.native is not None and native_pool.latency_ms > 0
 legacy = sorted(
     name
     for name in sys.modules
