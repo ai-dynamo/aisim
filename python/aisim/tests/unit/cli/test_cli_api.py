@@ -14,6 +14,7 @@ import pytest
 from aisim.legacy_cli import CLIResult, cli_exp, cli_generate
 from aisim.sdk import common
 from aisim.sdk.errors import NoFeasibleConfigError
+from aisim.sdk.performance_result import MoECommFallback
 
 pytestmark = pytest.mark.unit
 
@@ -78,6 +79,7 @@ class TestCLIEstimateUnit:
 
         captured = {}
         database = SimpleNamespace(version="1.3.0")
+        fallbacks = (MoECommFallback("generation", "nvlink_two_sided", 32, 8, 4, 1),)
 
         def fake_resolve(model_config, **kwargs):
             captured["resolver_config"] = model_config
@@ -104,7 +106,7 @@ class TestCLIEstimateUnit:
                 return 1.0
 
             def get_moe_comm_fallbacks(self):
-                return ()
+                return fallbacks
 
         class FakeSession:
             def __init__(self, model, loaded_database, backend):
@@ -120,7 +122,7 @@ class TestCLIEstimateUnit:
         monkeypatch.setattr(api, "resolve_model_config_moe_comm", fake_resolve)
         monkeypatch.setattr(inference_session, "InferenceSession", FakeSession)
 
-        api._run_static_estimate(
+        result = api._run_static_estimate(
             static_mode="static_gen",
             model_path="deepseek-ai/DeepSeek-R1",
             system_name="gb200",
@@ -158,6 +160,7 @@ class TestCLIEstimateUnit:
             get_model=fake_get_model,
         )
 
+        assert result.moe_comm_fallbacks == fallbacks
         assert captured["built_config"] is captured["resolver_config"]
         assert captured["built_config"].moe_comm_backend["generation"] == "nvlink_two_sided"
         assert captured["resolver_kwargs"] == {

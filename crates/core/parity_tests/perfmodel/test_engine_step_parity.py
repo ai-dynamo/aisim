@@ -712,8 +712,10 @@ def _safe_value(thunk) -> float | _ErrorSentinel:
 # `get_model`, `BaseBackend.run_static` / `run_agg`), so the goldens stay the
 # oracle with no legacy CLI in the loop. What that entry point added on top of
 # the core is part of the frozen surface definition and is written out here:
-# an out-of-memory configuration is the `RuntimeError` record, and a disagg
-# record is the two static phases composed with the constants below.
+# static phases retain numeric latencies even when their summaries flag a
+# capacity OOM; agg and disagg instead record `RuntimeError` for OOM. The GLM-5
+# B200 case at ISL 16384 pins this distinction across all three surfaces. A
+# disagg record is the two static phases composed with the constants below.
 # --------------------------------------------------------------------------- #
 
 # Disagg surface definition, frozen with the goldens: the per-phase latency
