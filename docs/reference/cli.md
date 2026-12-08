@@ -711,7 +711,7 @@ aisim perf-model fetch --list
 | Action | Purpose |
 |---|---|
 | `check` | Build every entry of a perf-model input and report the ones that fail. |
-| `migrate` | Convert the deprecated estimator fields of a configuration file to `ais_perf_model`. |
+| `migrate` | Convert the old estimator fields of a configuration file to `ais_perf_model`. |
 | `fetch` | List published FPM profiles, or download one to the local cache. |
 
 These actions run no simulation and do not take the common options above. Each
@@ -789,10 +789,12 @@ aisim perf-model migrate prediction.yaml --output prediction.new.yaml
 aisim perf-model migrate prediction.yaml --output prediction.new.yaml --overwrite
 ```
 
-`migrate` converts the [deprecated estimator fields](../perf-model/configuration.md#old-estimator-fields)
+`migrate` converts the [old estimator fields](../perf-model/configuration.md#old-estimator-fields)
 of a `predict`, `recommend` or Sweeper search configuration to
 `engine.ais_perf_model` or `search_space.ais_perf_model`. It converts
-AISim configuration files only.
+AISim configuration files only. `predict`, `recommend` and the configuration
+loaders refuse a file that writes an old field, and their error names this
+command.
 
 | Option | Meaning |
 |---|---|
@@ -910,8 +912,7 @@ converted file:
 replay configuration differs from the reviewed direct-FPM workload
 ```
 
-Reading the unchanged replay configuration back prints the deprecation
-warning without the `migrate` command; see
+The unchanged replay configuration is read as it is, old fields included; see
 [Limits in this release](../perf-model/configuration.md#limits-in-this-release).
 
 ### `perf-model fetch`

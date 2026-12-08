@@ -12,7 +12,7 @@ from typing import Any
 
 from pydantic import Field, model_validator
 
-from .ais_perf_model import anchor_paths, reject_repeated_keys, warn_old_keys
+from .ais_perf_model import anchor_paths, reject_old_keys, reject_repeated_keys
 from .common import (
     Choices,
     EvaluationConfig,
@@ -86,12 +86,12 @@ class CorePredictionConfig(StrictModel):
         Relative paths inside ``engine.ais_perf_model`` start at the folder of
         the file. The key written twice, or a key written twice inside it, is
         an error (see ``reject_repeated_keys``). Old estimator fields in the
-        file give one deprecation warning, raised only after the file
-        validated.
+        file are an error too, raised only after the file validated (see
+        ``reject_old_keys``).
         """
         raw = _read_config_file(path, "predict")
         config = cls.model_validate(raw)
-        warn_old_keys(raw, "predict", source=path)
+        reject_old_keys(raw, "predict", source=path)
         return config
 
 
@@ -162,12 +162,12 @@ class CoreRecommendationConfig(StrictModel):
         Relative paths inside ``engine.ais_perf_model`` start at the folder of
         the file. The key written twice, or a key written twice inside it, is
         an error (see ``reject_repeated_keys``). Old estimator fields in the
-        file give one deprecation warning, raised only after the file
-        validated.
+        file are an error too, raised only after the file validated (see
+        ``reject_old_keys``).
         """
         raw = _read_config_file(path, "recommend")
         config = cls.model_validate(raw)
-        warn_old_keys(raw, "recommend", source=path)
+        reject_old_keys(raw, "recommend", source=path)
         return config
 
 
@@ -272,6 +272,14 @@ def prediction_mapping(
     config: CorePredictionConfig,
     adapter_configs: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    data = config.model_dump(mode="python", exclude_none=True)
+    """Return a prediction config as the mapping AISim saves, with the adapter sections added.
+
+    The mapping states the estimator settings under ``engine.ais_perf_model``
+    and not in the fields that hold them in ``config``, so the saved file
+    loads as a config file (see ``saved_mapping``).
+    """
+    from .ais_perf_model_migrate import saved_mapping
+
+    data = saved_mapping(config.model_dump(mode="python", exclude_none=True), "predict")
     data.update(deepcopy(adapter_configs or {}))
     return data

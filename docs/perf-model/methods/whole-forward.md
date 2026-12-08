@@ -435,8 +435,8 @@ estimator_config:
 ```
 
 The rest of the configuration must identify the exact deployment, including its
-complete `fpm_profile`, literal backend version and data roots. CLI prediction
-places these timing controls under `engine.workers.<role>.timing`. Coverage does
+complete `fpm_profile`, literal backend version and data roots. A CLI prediction
+sets these controls in `engine.ais_perf_model`. Coverage does
 not change point selection, interpolation, correction or latency, and it does
 not permit fallback or extrapolation after a missing query.
 

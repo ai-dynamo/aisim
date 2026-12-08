@@ -11,6 +11,7 @@ import yaml
 from pydantic import ValidationError
 
 from aisim.config import CorePredictionConfig, CoreRecommendationConfig
+from aisim.config.ais_perf_model import written_old_keys
 from aisim.config.common import load_config_with_text, split_config_sections
 from aisim.config.engine import (
     EngineRecommendationConfig,
@@ -260,13 +261,18 @@ def test_self_service_replay_template_preserves_learned_timing_after_config_roun
             return values[value]
         return value
 
-    config = CorePredictionConfig.model_validate(replace_placeholders(yaml.safe_load(template.read_text())))
+    raw = replace_placeholders(yaml.safe_load(template.read_text()))
+    # The template states the key, as a config file must, and no old estimator field.
+    assert written_old_keys(raw, "predict") == []
+    config = CorePredictionConfig.model_validate(raw)
+    # A dump holds the settings in the estimator fields and leaves the key out.
     restored = CorePredictionConfig.model_validate_json(config.model_dump_json())
-    assert restored == config
-    timing = restored.engine.workers.aggregated.timing
-    assert timing.estimation_mode == "fpm_learned"
-    assert timing.fallback_policy == "deny"
-    assert timing.estimator_config == {
+    assert restored.model_dump() == config.model_dump()
+    # The one config of the key applies to the one worker, so its settings are engine-level settings.
+    engine = restored.engine
+    assert engine.estimation_mode == "fpm_learned"
+    assert engine.fallback_policy == "deny"
+    assert engine.estimator_config == {
         "fpm_learned": {"artifact_path": str(tmp_path / "aggregated.learned.json"), "adaptation": "frozen"},
         "correction": {"enabled": False},
     }

@@ -21,11 +21,7 @@ from aisim.config import CorePredictionConfig, CoreRecommendationConfig
 from aisim.fpm_profile import load_fpm_profile
 from aisim.support.schema import SupportRequest
 
-pytestmark = [
-    pytest.mark.unit,
-    # Onboarding still writes the old estimator fields into its replay configs, so reading one back warns.
-    pytest.mark.filterwarnings("ignore::aisim_core.ais_perf_model.AisPerfModelDeprecationWarning"),
-]
+pytestmark = pytest.mark.unit
 
 # Original synthetic decoder geometries, not downloaded checkpoints or measurements.
 _SMALL = {

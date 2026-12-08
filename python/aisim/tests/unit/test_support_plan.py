@@ -27,6 +27,7 @@ import pytest
 from pydantic import ValidationError
 
 from aisim.config import CorePredictionConfig, CoreRecommendationConfig
+from aisim.config.common import load_yaml
 from aisim.support.fpm import run_fpm
 from aisim.support.plan import check_plan, create_plan, plan_lock, request_id, validation_id
 from aisim.support.schema import SupportRequest
@@ -35,11 +36,7 @@ from .test_support_serving_validation import materialized_workload  # noqa: F401
 from .test_support_validation import validation_case  # noqa: F401
 from .test_support_validation_workflow import quality_case  # noqa: F401
 
-pytestmark = [
-    pytest.mark.unit,
-    # Onboarding still writes the old estimator fields into its replay configs, so reading one back warns.
-    pytest.mark.filterwarnings("ignore::aisim_core.ais_perf_model.AisPerfModelDeprecationWarning"),
-]
+pytestmark = pytest.mark.unit
 
 
 def _pre_rename_plan(root: Path, case: str) -> SupportRequest:
@@ -676,13 +673,15 @@ if __name__ == "__main__":
             assert "no qualifying samples" in payload["candidates"][0]["reason"]
             assert not exported.exists()
         else:
+            # The candidate states the key and loads as a config file. The settings of its one worker
+            # are engine-level settings.
+            entries = load_yaml(exported)["engine"]["ais_perf_model"]
+            assert [entry["worker_type"] for entry in entries] == ["aggregated"]
             prediction = CorePredictionConfig.from_yaml(exported)
             assert prediction.engine.workers.aggregated.parallelism.replicas == 1
             assert prediction.engine.systems_paths == [str(workdir / "aisim-support/systems")]
-            timing = prediction.engine.workers.aggregated.timing
-            assert timing.estimation_mode == "fpm_interpolation"
-            assert timing.fallback_policy == "deny"
-            assert timing.systems_paths == prediction.engine.systems_paths
+            assert prediction.engine.estimation_mode == "fpm_interpolation"
+            assert prediction.engine.fallback_policy == "deny"
 
 
 def test_collection_bounds_are_independent_of_synthetic_validation(tmp_path):

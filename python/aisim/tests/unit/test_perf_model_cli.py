@@ -36,7 +36,8 @@ import aisim.main as cli
 from aisim import supervision
 from aisim.config import CorePredictionConfig
 from aisim.config import ais_perf_model_migrate as migrate_module
-from aisim_core.ais_perf_model import AisPerfModelDeprecationWarning, load
+from aisim.config.common import load_config_with_text
+from aisim_core.ais_perf_model import AisPerfModelError, load
 from aisim_core.sdk import fpm_dataset
 
 from .sdk.test_dataset_contracts import dataset  # noqa: F401
@@ -118,6 +119,16 @@ def _search(**space_fields: Any) -> dict[str, Any]:
     space = {"model_name": MODEL, "hardware_sku": SYSTEM, "backend": ["vllm"], "deployment_mode": ["agg"]}
     workload = {"isl": 128, "osl": 16, "request_rate": 2, "num_request_ratio": 3}
     return {"search_space": {**space, **space_fields}, "workload": workload}
+
+
+def _as_written(config: Path) -> CorePredictionConfig:
+    """Read a config that states old estimator fields as its text says.
+
+    ``CorePredictionConfig.from_yaml`` refuses such a file. The config model
+    keeps the settings in those fields, so it reads the mapping of the file.
+    """
+    raw, _ = load_config_with_text(config)
+    return CorePredictionConfig.model_validate(raw)
 
 
 def _write(path: Path, value: Any) -> Path:
@@ -509,12 +520,13 @@ def test_migrate_prints_the_plan_and_writes_nothing(tmp_path, monkeypatch, capsy
     assert list(tmp_path.iterdir()) == [config]
 
 
-def test_migrate_output_loads_without_the_deprecation_warning_and_means_the_same(tmp_path, capsys):
+def test_migrate_output_loads_as_a_config_file_and_means_the_same(tmp_path, capsys):
     config = _write(tmp_path / "config.yaml", _predict(**OLD_FIELDS))
     text = config.read_text(encoding="utf-8")
     output = tmp_path / "converted.yaml"
-    with pytest.warns(AisPerfModelDeprecationWarning):
-        original = CorePredictionConfig.from_yaml(config)
+    original = _as_written(config)
+    with pytest.raises(AisPerfModelError, match="old estimator fields are no longer accepted"):
+        CorePredictionConfig.from_yaml(config)
 
     assert _run("migrate", config, "--output", output) == 0
 
@@ -566,8 +578,7 @@ def test_migrate_writes_json_to_a_file_whose_name_ends_with_json(tmp_path, capsy
     raw = _unsorted_predict()
     raw["engine"]["estimator_config"] = {"ridge": ridge}
     config.write_text(json.dumps(raw, indent=2, ensure_ascii=False), encoding="utf-8")
-    with pytest.warns(AisPerfModelDeprecationWarning):
-        original = CorePredictionConfig.from_yaml(config)
+    original = _as_written(config)
     assert _run("migrate", config, "--format", "json") == 0
     plan = json.loads(capsys.readouterr().out)
 
@@ -1293,8 +1304,7 @@ def test_migrate_rewrites_a_relative_path_for_the_folder_of_the_output_file(tmp_
     # The output file is in another folder, at another depth, than the config.
     output = tmp_path / "converted" / "nightly" / "config.yaml"
     output.parent.mkdir(parents=True)
-    with pytest.warns(AisPerfModelDeprecationWarning):
-        original = CorePredictionConfig.from_yaml(config)
+    original = _as_written(config)
 
     assert _run("migrate", config, "--output", output) == 0
     capsys.readouterr()
@@ -1346,8 +1356,7 @@ def test_migrate_through_a_link_in_another_folder_reads_the_same_folder_by_both_
     run_folder = _run_folder_with_a_linked_config(tmp_path)
     data = [str(run_folder / "data")]
     monkeypatch.chdir(run_folder)
-    with pytest.warns(AisPerfModelDeprecationWarning):
-        originals = [CorePredictionConfig.from_yaml(name) for name in ("configs/predict.yaml", "link.yaml")]
+    originals = [_as_written(Path(name)) for name in ("configs/predict.yaml", "link.yaml")]
     assert [original.engine.systems_paths for original in originals] == [data, data]
 
     assert _run("migrate", config, "--output", output) == 0

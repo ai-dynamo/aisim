@@ -76,7 +76,7 @@ domains instead of the single values above; see
 | `engine.workers.<role>.afd`, `engine.workers.encoder` | [Analytical AFD and EPD](analytical.md) |
 | `engine.workers.{aggregated,prefill}.{host_loop, frontend, host_profile, vision}` | [Workers](workers.md#sglang-host-loop-frontend-and-vision); design on [SGLang VL host loop](sglang-vl-host-loop.md) |
 | `engine.ais_perf_model` | [This page](#ais-perf-model); the value format is on [Performance-model configuration](../../perf-model/configuration.md#unified-perf-model-input) |
-| `engine.workers.<role>.timing`, quantization and kernel selectors, and the deprecated estimator fields (`estimation_mode`, `database_mode` and the others listed under [Perf model](#ais-perf-model)) | [Performance-model configuration](../../perf-model/configuration.md) |
+| `engine.workers.<role>.timing`, quantization and kernel selectors, and the estimator fields that hold the settings of `engine.ais_perf_model` (`estimation_mode`, `database_mode` and the others listed under [Perf model](#ais-perf-model)) | [Performance-model configuration](../../perf-model/configuration.md) |
 
 Engine prediction and recommendation accept `auto`, `op_level`,
 `fpm_interpolation`, `fpm_regression`, and `fpm_learned` in their global and
@@ -109,7 +109,7 @@ Field tables on these pages use the following columns:
 | `engine.backend_version` | `current` without an FPM profile | fixed | Selects performance data. Without an FPM profile, use a queryable alias or its version for the hardware and backend. An FPM profile requires the literal version of a matching deployment. A grouped cache with prefix caching enabled or with prefill and decode ranks requires `0.31.0`, `0.32.0` or `0.33.0`. Replay passes this release to the rank as `vllm_version` for its prefix and transfer rules. See [backend versions](#backend-versions) and [grouped caches](kv-cache.md#other-cache-modes). |
 | `engine.context_length` | `max` | fixed | Positive prompt-plus-output token limit, or `max`. With a number, prompts at or above the limit are rejected and generation stops at the limit. `max` applies the model config's maximum on vLLM; SGLang and TensorRT-LLM then run without a limit. |
 | `engine.workers` | Required | Per mode | Role mappings; see [Worker roles](#worker-roles). A role may be `{}` to use all defaults. |
-| `engine.ais_perf_model` | Unset | fixed | One perf-model config, or a list with one config per worker type. Sets the estimator of each worker and replaces the deprecated estimator fields; see [Perf model](#ais-perf-model). Rejected with AFD, an encoder pool, and `fixed` or `polynomial` timing. |
+| `engine.ais_perf_model` | Unset | fixed | One perf-model config, or a list with one config per worker type. Sets the estimator of each worker. A configuration file no longer writes the old estimator fields; see [Perf model](#ais-perf-model). Rejected with AFD, an encoder pool, and `fixed` or `polynomial` timing. |
 | `engine.tokenization` | Unset (off) | predict only | Optional `workers` (positive integer, default `1`), `base_ms` and `per_input_token_us` (finite and non-negative, default `0`). Tokenizes each request on its worker before the engine; see [Request tokenization](#tokenization). A caller that opts in to [measured CPU overhead](#measured-cpu-overhead) fills it when unset. Aggregated and disaggregated token replay on `--stack engine` only; online replay, worker scaling, AFD, encoder pools and SGLang frontend stages (which already price the tokenizer) are rejected. |
 | `engine.extra_cpu_overhead` | Unset (off) | predict only | Optional `base_ms` and `per_input_token_us` (finite and non-negative, default `0`). Delays every request before the engine by `base_ms + per_input_token_us × input tokens` without queueing; see [Extra CPU overhead](#extra-cpu-overhead). Filled like `engine.tokenization` by [measured CPU overhead](#measured-cpu-overhead). Same replay support and rejections as `engine.tokenization`. |
 | `engine.detokenization` | Unset (off) | predict only | Optional `workers` (positive integer, default `1`), `base_ms` and `per_output_us` (finite and non-negative, default `0`). Detokenizes each pass's outputs on the worker that emits tokens before the client receives them; see [Response detokenization](#detokenization). Aggregated and disaggregated token replay on `--stack engine` only; online replay, worker scaling, AFD, encoder pools and `traffic.load.agentic_profile` are rejected. |
@@ -629,12 +629,13 @@ engine:
   directory. A value given with `--set` is not checked, and any other
   repeated key in the file keeps its last value.
 
-In this release the key is another spelling of the estimator fields. Entries
-that agree are the engine-level spelling, entries that differ the per-worker
-spelling. The example above is the same as the three prefill keys under
+Validation writes the key into the estimator fields, where AISim keeps the
+settings. Entries that agree become engine-level fields, entries that differ
+per-worker fields. The example above sets the three prefill keys under
 `engine.workers.prefill.timing` and `estimation_mode: op_level` under
-`engine.workers.decode.timing`. Saved configurations and the candidate YAML
-of `recommend` show those fields, not `ais_perf_model`.
+`engine.workers.decode.timing`. `model_dump()` output shows those fields,
+not `ais_perf_model`. The candidate YAML of `recommend` states
+`ais_perf_model`.
 
 Limits in this release:
 
@@ -649,27 +650,34 @@ Limits in this release:
 The full rules, with the checks for each command, are in
 [Unified perf-model input](../../perf-model/configuration.md#unified-perf-model-input).
 
-### Deprecated estimator fields
+### Old estimator fields
 
-These fields are deprecated. They work as before in this release, and the next
-release removes them. Use `engine.ais_perf_model`.
+A configuration file no longer writes these fields. Use
+`engine.ais_perf_model`.
 
-| Deprecated field | In an entry of `engine.ais_perf_model` |
+| Old field | In an entry of `engine.ais_perf_model` |
 |---|---|
 | `engine.estimation_mode`, `fallback_policy`, `estimator_config`, `systems_paths`, `database_mode`, `transfer_policy`, `fpm_profile` | The same key, in one config or in every entry. |
 | `engine.workers.<role>.timing.estimation_mode`, `fallback_policy`, `estimator_config`, `systems_paths`, `database_mode`, `transfer_policy` | The same key, in the entry for that worker type. |
 | `engine.systems_path`, `engine.workers.<role>.timing.forward_model`, `engine.workers.<role>.timing.fpm_parquet_path` | See the [list of old fields](../../perf-model/configuration.md#old-estimator-fields). |
 
-- A configuration file that writes one of them prints one deprecation warning
-  that lists the fields. A field that only repeats its default does not count.
+- A configuration file that writes one of them is refused, and so is one
+  given with `--set`. `predict` and `recommend` exit with code `2` before
+  they touch the output directory:
+  `old estimator fields are no longer accepted: engine.estimation_mode. Run 'aisim perf-model migrate prediction.yaml' to convert the file to engine.ais_perf_model.`
+  A field that only repeats its default does not count.
 - `aisim perf-model migrate prediction.yaml` shows the converted block
   and writes nothing. Add `--output prediction.yaml` to convert the file in
   place; comments and formatting of the file are not kept. See
   [perf-model tools](../../reference/cli.md#perf-model).
-- An old field next to `engine.ais_perf_model` is an error, unless it holds
-  the value the entries produce.
-- `timing.type`, `timing.prefill_ms` and `timing.decode_ms` are not
-  deprecated.
+- An old field next to `engine.ais_perf_model` is an error, also when it
+  holds the value the entries produce.
+- A configuration with an AFD worker, an encoder pool, or `fixed` or
+  `polynomial` timing keeps the fields, and so does a configuration written
+  by `aisim onboard`; see
+  [Limits in this release](../../perf-model/configuration.md#limits-in-this-release).
+- `timing.type`, `timing.prefill_ms` and `timing.decode_ms` are not old
+  estimator fields.
 
 ## A complete P/D example
 

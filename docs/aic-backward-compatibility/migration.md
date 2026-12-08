@@ -378,8 +378,9 @@ engine:
   hardware: h200_sxm
   backend: vllm
   context_length: 4096
-  estimation_mode: op_level
-  fallback_policy: deny
+  ais_perf_model:
+    estimation_mode: op_level
+    fallback_policy: deny
   kvcache_quant_mode: fp8
   enable_chunked_prefill: true
   workers:

@@ -142,7 +142,13 @@ if __name__ == "__main__":
   candidate outcomes. A returned result does not imply that every candidate succeeded.
 - `selected_candidate_ids` and `selected_candidates`: selected ledger IDs and
   corresponding `Candidate` objects in the same order. Each selected candidate's
-  `prediction_config` can be used for a prediction.
+  `prediction_config` can be used for a prediction: pass it to
+  `CorePredictionConfig.model_validate`. It holds the estimator settings in
+  the estimator fields, which a configuration file no longer writes. To save
+  it as a configuration file, write the mapping that
+  `aisim.config.cli.prediction_mapping` returns for the validated
+  configuration. That mapping states `engine.ais_perf_model`, as the
+  candidate files of `aisim recommend` do.
 - `execution_resources`: host-resource supervision evidence for this run.
 
 Call `result.to_json()` to serialize the sweep result. Without output adapters,

@@ -435,19 +435,19 @@ describes the serving cache. Set each from its own source. The
 [KV-cache reference](../../replay/engine/kv-cache.md) explains the units for
 `bytes_per_token` and capacity.
 
-The worker's timing block selects the trained GBDT explicitly:
+`engine.ais_perf_model` selects the trained GBDT explicitly:
 
 ```yaml
-timing:
-  type: default
-  estimation_mode: fpm_learned
-  fallback_policy: deny
-  estimator_config:
-    fpm_learned:
-      artifact_path: /absolute/path/fpm-run/models/aggregated.learned.json
-      adaptation: frozen
-    correction:
-      enabled: false
+engine:
+  ais_perf_model:
+    estimation_mode: fpm_learned
+    fallback_policy: deny
+    estimator_config:
+      fpm_learned:
+        artifact_path: /absolute/path/fpm-run/models/aggregated.learned.json
+        adaptation: frozen
+      correction:
+        enabled: false
 ```
 
 ```bash
@@ -455,7 +455,8 @@ aisim predict --stack engine --config replay.yaml --output-dir replay-result
 ```
 
 For P/D, use `engine.mode: disaggregated`, separate prefill/decode worker blocks
-and role-matching artifacts. Set each role's resources and
+and a list under `engine.ais_perf_model` with one entry per `worker_type` that
+names the role-matching artifact. Set each role's resources and
 [KV-transfer configuration](../../replay/engine/kv-transfer.md); omitting
 transfer settings models zero transfer delay. Choose a supported
 [request trace format](../../replay/workloads.md) that preserves your workload.

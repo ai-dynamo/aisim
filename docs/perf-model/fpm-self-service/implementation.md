@@ -2401,16 +2401,16 @@ Ordinary `predict` and `recommend` retain their existing defaults when no profil
 Hand off the saved request, pinned model configuration, and plan. Both routes need a canonical checkpoint identity, effective precision and topology, correct weight and KV-cache accounting, and matching whole-forward FPM measurements. Collected timings alone do not establish memory fit.
 
 - **Registered-model/SOL route:** reuse a compatible analytical class or follow the optional developer guide, [Add a model architecture for SOL-assisted FPM](../extending.md), when choosing to add one. Verify its operation graph, memory/cache accounting, and native FPM SOL execution.
-- **Class-independent direct route:** supply the identity/resource profile and configure the worker as shown below. The guided planner selects this route whenever a profile is supplied. No operation graph is constructed for resources, timing, or recommendation candidates.
+- **Class-independent direct route:** supply the identity/resource profile and configure the estimator as shown below. The guided planner selects this route whenever a profile is supplied. No operation graph is constructed for resources, timing, or recommendation candidates.
 
 ```yaml
-timing:
-  type: default
-  estimation_mode: fpm_interpolation
-  fallback_policy: deny
-  estimator_config:
-    fpm_interpolation:
-      method: direct
+engine:
+  ais_perf_model:
+    estimation_mode: fpm_interpolation
+    fallback_policy: deny
+    estimator_config:
+      fpm_interpolation:
+        method: direct
 ```
 
 Within `estimator_config.fpm_interpolation`, `method: auto` retains SOL for a registered architecture and chooses direct for a verified architecture without a registered class when a profile is supplied. Explicit `sol` requires a registered class; explicit `direct` requires a profile and is also valid for registered architectures. Rust validates and selects the method through `RustForwardPassPerfModel.best_available(ForwardPassPerfModelConfig)`, then pins it for queries and exported configurations. A model-construction error does not trigger a silent change of method. The engine's top-level `estimation_mode: auto` retains the normal priority of operation-level estimation, FPM interpolation, then FPM regression; providing a profile does not change that priority.
