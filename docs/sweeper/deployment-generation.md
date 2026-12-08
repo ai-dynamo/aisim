@@ -511,14 +511,22 @@ data-parallel backend. Select `lws` for a cluster with LeaderWorkerSet, or
 `grove` for a cluster with Grove. The Collector exposes the same choice as
 `--fpm-orchestrator`.
 
-For one node, apply the Pod, wait for it to become ready, and stream the script
-into it:
+For a one-node engine launch, apply the Pod, wait for it to become ready, and
+stage both scripts in the same directory before invoking the launcher by path:
 
 ```bash
 kubectl apply -f artifacts/k8s_deploy.yaml
 kubectl wait --for=condition=Ready pod/<pod> --timeout=10m
-kubectl exec -i <pod> -- bash -s < artifacts/run.sh
+kubectl exec <pod> -- mkdir -p /tmp/fpm-launch
+kubectl cp artifacts/run.sh <pod>:/tmp/fpm-launch/run.sh
+kubectl cp artifacts/fpm_env.sh <pod>:/tmp/fpm-launch/fpm_env.sh
+kubectl exec <pod> -- bash /tmp/fpm-launch/run.sh
 ```
+
+`run.sh` locates its sibling `fpm_env.sh` through `BASH_SOURCE[0]`. For a complete
+measurement round with overwrite protection and completion checks, use the
+[collector workflow](../perf-model/fpm-self-service/implementation.md) instead
+of launching the engine alone.
 
 For multiple nodes, the collector stages inputs first and then starts its
 collection runtime concurrently on every workload Pod; the runtime sources
@@ -535,14 +543,14 @@ script derives `<FPM_RUN_ID>-node<N>`, unless the collector supplies a distinct
 value to each process.
 
 With DP greater than one, DP rank 0 uses the configured benchmark output path
-and later DP ranks use `_dp<N>` before the extension. Each node waits for all
-results in its local rank range. Under the current FPM schema-v2 contract, a
-result counts as complete only when it has `status: complete`, `valid: true`,
+and later DP ranks use `_dp<N>` before the extension. The collector runtime on
+each node waits for all results in its local rank range. Under the current FPM
+schema-v2 contract, a result counts as complete only when it has `status: complete`, `valid: true`,
 complete zero-skipped coverage, the requested benchmark mode and point phase,
 and nested FPM samples for the expected DP rank. For `agg`, result points may be
-`prefill` or `decode`. A terminal invalid result stops the script. `run.sh`
-refuses to overwrite any expected benchmark output, so each run must use new
-paths.
+`prefill` or `decode`. A terminal invalid result stops collection. The collector
+runtime refuses to overwrite any expected benchmark output, so each run must
+use new paths. These checks do not run when invoking `run.sh` alone.
 
 ## Validate generated arguments
 

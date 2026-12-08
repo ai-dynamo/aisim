@@ -16,12 +16,19 @@ from aisim_core.sdk.models import (
     resolve_nvfp4_for_system,
 )
 from aisim_core.sdk.perf_database import get_database_view, get_latest_database_version
+from aisim_core.sdk.utils import get_model_config_from_model_path
 
 pytestmark = pytest.mark.unit
 
-_MODEL = "QWEN/QWEN3-32B"
+_MODEL = "Qwen/Qwen3-32B"
 _SYSTEM = "h100_sxm"
 _BACKEND = "trtllm"
+
+
+def test_static_run_model_metadata_available_offline(monkeypatch):
+    """The static-run fixture must resolve its model from the bundled metadata."""
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    assert get_model_config_from_model_path(_MODEL)["raw_config"]["model_type"] == "qwen3"
 
 
 @pytest.fixture(scope="module")
