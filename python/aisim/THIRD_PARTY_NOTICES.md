@@ -268,7 +268,7 @@ The adjacent `materialize_sglang_patch.py` and tests are original orchestration.
 The helper generates a modified full SGLang source file, preserves the upstream
 license and explicit modification marker, and copies the patch and provenance
 beside it. The expected generated SHA256 is
-`80ca324b60beb470b4ea6057fde7ee9553dd32e851e9741831459614e40bee63`.
+`f1d164ebc657edece79640c86ba72b51f58c0949798aea0ad768e2c98d176318`.
 `provenance.json` identifies the original, patch, fixture and license hashes.
 These notices also apply to generated source copies; materialization alone does
 not qualify a runtime or captured labels.
