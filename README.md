@@ -363,14 +363,14 @@ Use `aisim predict` and `aisim recommend` in place of the legacy
 AIC command and input to its AISim counterpart.
 
 These AIC workflows have no unified `aisim` command. They remain available
-through the legacy `aiconfigurator` command in AISim 0.13.0:
+through the legacy `aiconfigurator` command in the current AISim wheel:
 
 | AIC workflow | In AISim |
 |---|---|
-| Deployment files (`generate`, `--save-dir`) | Use the generator API. Follow the [deployment-generation recipe](docs/sweeper/deployment-generation.md). |
+| Deployment files (`generate`, `--save-dir`) | Use `aisim.generator.api.generate_naive_config` for a starting deployment without a sweep, or follow the [deployment-generation recipe](docs/sweeper/deployment-generation.md) for a selected recommendation. |
 | Static estimates (fixed batch, prefill-only, decode-only) and the fixed cached-token assumption (`--prefix`) | No unified equivalent. `aisim predict` simulates serving traffic. |
 | Support queries (`support`) | No unified support-query command. |
-| Named experiment files (`exp`) | No equivalent. Run each experiment as its own `aisim predict` or `aisim recommend`. |
+| Named experiment files (`exp`) | No orchestration equivalent. Serving workflows may need several `aisim predict` or `aisim recommend` commands per experiment; expand context-parallel candidates into [pinned predictions](docs/aic-backward-compatibility/migration.md#context-parallelism). The compatibility-only assumptions listed above have no unified equivalent. |
 
 Static estimates, the fixed cached-token assumption, and support queries get
 no unified replacement. They go away with the `aiconfigurator` command.
@@ -384,10 +384,10 @@ development, releases, issues, and pull requests; open all new issues and pull
 requests in this repository.
 
 The `aiconfigurator` compatibility command remains available from the
-`aisim` wheel through 0.13.0. It is targeted for removal in AISim 0.14.0,
-after the workflows retained in AISim have verified replacements in the unified
-`aisim` CLI or generator API. Unsupported workflows will be removed without
-replacements. Until then, the compatibility command remains available for the
+current `aisim` wheel. Removal is planned after the workflows retained in AISim
+have verified replacements in the unified `aisim` CLI or generator API.
+Unsupported workflows will be removed without replacements. Until then, the
+compatibility command remains available for the
 workflows identified in the migration guide.
 
 ## Experimental status and validation boundary
