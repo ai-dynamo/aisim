@@ -551,23 +551,24 @@ def test_database_mode_is_forwarded_to_view_loader(monkeypatch):
 # communication backend.
 # ---------------------------------------------------------------------------
 
-_H200_SGLANG_LARGE_EP_PATHS = [
-    resolve_op_data_path(str(Path(default_systems_path()) / "data" / "h200_sxm"), "sglang", "0.5.6.post2", filename)
-    for filename in (
-        "wideep_deepep_normal_perf.parquet",
-        "wideep_deepep_ll_perf.parquet",
-        "wideep_context_moe_perf.parquet",
-        "wideep_generation_moe_perf.parquet",
-    )
-]
-h200_large_ep_data_present = pytest.mark.skipif(
-    not all(os.path.exists(path) for path in _H200_SGLANG_LARGE_EP_PATHS),
-    reason="shipped h200_sxm sglang wideEP parquets not present",
-)
+
+@pytest.fixture
+def h200_large_ep_data_present():
+    system_data_root = str(Path(default_systems_path()) / "data" / "h200_sxm")
+    paths = [
+        resolve_op_data_path(system_data_root, "sglang", "0.5.6.post2", filename)
+        for filename in (
+            "wideep_deepep_normal_perf.parquet",
+            "wideep_deepep_ll_perf.parquet",
+            "wideep_context_moe_perf.parquet",
+            "wideep_generation_moe_perf.parquet",
+        )
+    ]
+    if not all(os.path.exists(path) for path in paths):
+        pytest.skip("shipped h200_sxm sglang wideEP parquets not present")
 
 
-@h200_large_ep_data_present
-def test_deepseek_r1_default_search_explores_large_ep(raw_versions):
+def test_deepseek_r1_default_search_explores_large_ep(raw_versions, h200_large_ep_data_present):
     """Positive control: the shipped data covers the DeepSeek-R1 shape, so the default search
     offers large-EP topologies and resolves the DeepEP pair per phase."""
     task = _task(DSR1, "h200_sxm", "sglang", "0.5.14")
@@ -587,8 +588,7 @@ def test_deepseek_r1_default_search_explores_large_ep(raw_versions):
         assert config.num_gpus_per_node == 8
 
 
-@h200_large_ep_data_present
-def test_qwen3_no_coverage_control_stays_fully_fused(raw_versions):
+def test_qwen3_no_coverage_control_stays_fully_fused(raw_versions, h200_large_ep_data_present):
     """Negative control: same system, backend and tables, but no rows for the Qwen3-235B shape.
     The task keeps the fused defaults and no topology takes a communication backend."""
     task = _task(QWEN3_235B, "h200_sxm", "sglang", "0.5.14")

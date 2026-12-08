@@ -631,17 +631,18 @@ def test_disagg_roles_gate_on_their_own_phase(synth_systems):
     role, because the role's model object holds one whole graph and its
     context ops size the memory model even on a decode worker."""
     t = _synth_task("disagg")
-    # ep=32: context-only coverage -> prefill takes it, decode has no
-    # generation rows there and stays fused.
+    # ep=32: prefill has context coverage, but decode must reject the
+    # cross-node topology without generation data.
     assert _resolves(t, "prefill", _tuple(dp=32, moe_ep=32)) == {"context": "deepep_ht"}
-    assert _resolves(t, "decode", _tuple(dp=32, moe_ep=32)) is None
+    with pytest.raises(PerfDataNotAvailableError, match=r"Cross-node EP.*moe_ep=32.*phase\(s\)=generation"):
+        t.build_model_config(role="decode", parallel=_tuple(dp=32, moe_ep=32))
     # ep=16: both phases covered -> both roles carry the full per-phase dict.
     both = {"context": "deepep_ht", "generation": "deepep_ll"}
     assert _resolves(t, "decode", _tuple(dp=16, moe_ep=16)) == both
     assert _resolves(t, "prefill", _tuple(dp=16, moe_ep=16)) == both
 
 
-def test_generation_only_coverage_keeps_decode_fused(synth_systems_generation_only):
+def test_generation_only_coverage_rejects_cross_node_decode(synth_systems_generation_only):
     """Generation collected ahead of context: a decode tuple must NOT resolve a
     generation-only comm backend. Its model would emit a FUSED context span
     whose (÷tp shared experts, router GEMM) weights are what
@@ -649,10 +650,13 @@ def test_generation_only_coverage_keeps_decode_fused(synth_systems_generation_on
     mis-pricing class the disagg-decode capture caught, in the other
     direction."""
     t = _synth_task("disagg")
-    assert _resolves(t, "decode", _tuple(dp=8, moe_ep=8)) is None
-    assert _resolves(t, "decode", _tuple(dp=16, moe_ep=16)) is None
+    local = t.build_model_config(role="decode", parallel=_tuple(dp=8, moe_ep=8))
+    assert local.moe_comm_backend is None
+    with pytest.raises(PerfDataNotAvailableError, match=r"Cross-node EP.*moe_ep=16.*phase\(s\)=context"):
+        t.build_model_config(role="decode", parallel=_tuple(dp=16, moe_ep=16))
     assert _resolves(t, "prefill", _tuple(dp=8, moe_ep=8)) is None
-    # ...and the whole task falls back to the fused ladders/tuples.
+    # The search retains the default ladders, but the exact builder still
+    # rejects unsupported cross-node tuples in those ladders.
     assert t._lists["decode"]["moe_ep_list"] == [1, 2, 4, 8, 16]
     assert all(_resolves(t, "decode", tup) is None for tup in t.iter_parallel("decode"))
 
