@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from aisim_core.data.fpm_layout import physical_path
 
 PUBLIC_REPO = "ai-dynamo/aisim-data"
+INTERNAL_REPO = "ai-dynamo/aisim-data-internal"
 RETIRED_FPM_REPO = "nvidia/aisimulate-fpm-dataset"
 #: retired repository -> successor. The only entries are repositories whose files moved byte-identically.
 SUCCESSORS: dict[str, str] = {RETIRED_FPM_REPO: PUBLIC_REPO}

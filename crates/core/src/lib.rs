@@ -58,7 +58,7 @@ pub use perfmodel::{
     KvCacheEstimateError, KvCacheEstimateOptions, KvCacheEstimateRequest, KvCacheMemoryFraction,
     LEARNED_SCHEMA_VERSION, MemoryBreakdown, ParallelMapping, QuantizationConfig,
     QueuedRequestMetrics, RegressionFeatureWeights, SamplingConfig, ScheduledRequestMetrics,
-    SpeculativeConfig,
+    SglangOrderedDecodeRoute, SpeculativeConfig,
 };
 pub use perfmodel::{
     CorrectionFactorBounds, CorrectionFeatureSpace, FpmInterpolationConfig, FpmInterpolationMethod,

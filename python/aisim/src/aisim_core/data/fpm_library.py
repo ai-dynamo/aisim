@@ -34,6 +34,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator, model_validator
 
+from aisim_core.data.repos import INTERNAL_REPO
 from aisim_core.fpm_profile import FpmDeploymentProfile, FpmResourceProfile
 
 LIBRARY_SCHEMA_NAME = "aic_fpm_forward_perf"
@@ -58,6 +59,19 @@ NATIVE_MEDIAN_POLICIES = {
     ),
 }
 NATIVE_CUDA_POLICIES = {"vllm_native_fpm_model_step_cuda_v1", "vllm_native_ar_model_step_cuda_v1"}
+SGLANG_ORDERED_DECODE_COORDINATES = "iteration_totals_sglang_ordered_decode_v1"
+SGLANG_ORDERED_DECODE_COLUMN = "sglang_ordered_decode_route"
+SGLANG_ORDERED_DECODE_PARTITION = "sglang_ordered_decode_v1"
+SGLANG_DEVICE_TIMER_POLICY = "sglang_native_direct_device_timer_v1"
+SGLANG_DEVICE_TIMER_SCOPE = "sglang_rank0_device_timer_cuda"
+_SGLANG_ORDERED_DECODE_METADATA = {
+    "system": "vr_nvl72",
+    "backend": "sglang",
+    "serving_role": "decode",
+    "timing_scope": SGLANG_DEVICE_TIMER_SCOPE,
+    "timing_attention_tp_rank": 0,
+    "timing_attention_dp_rank": 0,
+}
 ROLE_LEGACY_MANIFEST = "legacy-configuration-manifest"
 PREDICTION_ROLES = (ROLE_LIBRARY, ROLE_METADATA)
 EVALUATION_ROLES = ("measurement-data", "measurement-manifest", "measurement-provenance")
@@ -110,6 +124,12 @@ def _v7_metadata_schema(schema: dict[str, Any]) -> None:
         for policy, (backend, _, _) in NATIVE_MEDIAN_POLICIES.items()
     ]
     rules.append((sorted(NATIVE_CUDA_POLICIES), {"backend": "vllm", "timing_scope": "model_step_cuda"}))
+    rules.append(
+        (
+            [SGLANG_DEVICE_TIMER_POLICY],
+            {"coordinate_system": SGLANG_ORDERED_DECODE_COORDINATES, **_SGLANG_ORDERED_DECODE_METADATA},
+        )
+    )
     schema["allOf"] = [
         {
             "if": {"required": ["measurement_policy"], "properties": {"measurement_policy": {"enum": policies}}},
@@ -119,6 +139,38 @@ def _v7_metadata_schema(schema: dict[str, Any]) -> None:
             },
         }
         for policies, expected in rules
+    ]
+    schema["allOf"].append(
+        {
+            "if": {"properties": {"coordinate_system": {"const": SGLANG_ORDERED_DECODE_COORDINATES}}},
+            "then": {
+                "required": ["configuration_selector"],
+                "properties": {
+                    "measurement_policy": {"const": SGLANG_DEVICE_TIMER_POLICY},
+                    "configuration_selector": {
+                        "required": ["dcp"],
+                        "properties": {axis: {"const": 1} for axis in ("dcp", "dp", "pp", "cp")},
+                    },
+                },
+            },
+        }
+    )
+
+
+def _v7_row_schema(schema: dict[str, Any]) -> None:
+    schema["allOf"] = [
+        {
+            "if": {"properties": {"partition_policy": {"const": SGLANG_ORDERED_DECODE_PARTITION}}},
+            "then": {
+                "required": [SGLANG_ORDERED_DECODE_COLUMN, *_ORDERED_FIXED_ROW_VALUES, *_ORDERED_OBSERVATION_FIELDS],
+                "properties": {
+                    SGLANG_ORDERED_DECODE_COLUMN: {"type": "string"},
+                    **{key: {"const": value} for key, value in _ORDERED_FIXED_ROW_VALUES.items()},
+                    **_ORDERED_OBSERVATION_FIELDS,
+                },
+            },
+            "else": {"properties": {SGLANG_ORDERED_DECODE_COLUMN: {"type": "null"}}},
+        }
     ]
 
 
@@ -193,7 +245,7 @@ class FpmLibraryMetadataV7(FpmLibraryMetadata):
     model_config = ConfigDict(json_schema_extra=_v7_metadata_schema)
 
     schema_version: Literal[7] = Field(description="Library schema version with explicit execution identity.")
-    coordinate_system: Literal["iteration_totals_balanced_v1"]
+    coordinate_system: Literal["iteration_totals_balanced_v1", "iteration_totals_sglang_ordered_decode_v1"]
     measurement_policy: Literal[
         "dynamo_native_single_sample_v1",
         "per_row_single_sample_or_median_of_3",
@@ -202,6 +254,7 @@ class FpmLibraryMetadataV7(FpmLibraryMetadata):
         "sglang_native_fpm_radix_seed_median_v1",
         "vllm_native_fpm_model_step_cuda_v1",
         "vllm_native_ar_model_step_cuda_v1",
+        "sglang_native_direct_device_timer_v1",
     ]
     system: str
     backend: str
@@ -209,8 +262,7 @@ class FpmLibraryMetadataV7(FpmLibraryMetadata):
 
     @model_validator(mode="after")
     def _native_policy(self):
-        if self.measurement_policy in NATIVE_CUDA_POLICIES or self.measurement_policy in NATIVE_MEDIAN_POLICIES:
-            check_effective_measurement_policy(self.model_dump())
+        check_effective_measurement_policy(self.model_dump())
         return self
 
 
@@ -264,10 +316,24 @@ NATIVE_REQUIRED_COLUMNS: tuple[str, ...] = tuple(
 class FpmLibraryRowV7(FpmLibraryRow):
     """Schema-7 columns consumed in addition to the schema-6 row identity."""
 
+    model_config = ConfigDict(json_schema_extra=_v7_row_schema)
+
     model_config_sha256: str
     execution_profile: str
     engram_residency: str
     input_modality: str
+    sglang_ordered_decode_route: str | None = Field(
+        default=None,
+        description="Ordered past-KV token lengths and padded CUDA graph slots for SGLang Decode, as JSON.",
+    )
+
+    @model_validator(mode="after")
+    def _ordered_sglang_decode(self):
+        if self.partition_policy == SGLANG_ORDERED_DECODE_PARTITION:
+            _validate_ordered_decode_row(self.model_dump(), _ORDERED_FIXED_ROW_VALUES)
+        elif self.sglang_ordered_decode_route is not None:
+            raise ValueError(f"{SGLANG_ORDERED_DECODE_COLUMN} requires {SGLANG_ORDERED_DECODE_PARTITION}")
+        return self
 
 
 NATIVE_REQUIRED_COLUMNS_V7 = tuple(
@@ -337,7 +403,19 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return out
 
 
-def read_library_metadata(path: Path) -> dict[str, Any]:
+def fpm_dataset_repo(root: Path, expected: str | None = None) -> str | None:
+    """Resolve the catalog identity. A caller's remote pin cannot opt a mismatched catalog in."""
+    from aisim_core.data import DatasetIndex, _file
+    from aisim_core.data.hygiene import bounded_json_bytes
+
+    try:
+        declared = DatasetIndex.model_validate_json(bounded_json_bytes(_file(root, "catalog/dataset.json"))).dataset_id
+    except (OSError, ValueError):
+        return None
+    return declared if expected is None or declared == expected else None
+
+
+def read_library_metadata(path: Path, *, dataset_repo: str | None = None) -> dict[str, Any]:
     """Read a sidecar strictly and check the library schema name, version and ``resources``."""
     try:
         raw = json.loads(
@@ -360,6 +438,8 @@ def read_library_metadata(path: Path) -> dict[str, Any]:
         )
     if type(version) is not int or version not in SUPPORTED_LIBRARY_VERSIONS:
         raise FpmContractError(f"unsupported FPM library schema version {version!r}; supported: v6, v7")
+    if raw.get("coordinate_system") == SGLANG_ORDERED_DECODE_COORDINATES and dataset_repo != INTERNAL_REPO:
+        raise FpmContractError("Ordered SGLang Decode requires the internal FPM dataset")
     try:
         (FpmLibraryMetadataV7 if version == 7 else FpmLibraryMetadata).model_validate(raw)
     except ValidationError as exc:
@@ -387,7 +467,8 @@ def check_effective_measurement_policy(
     """
     if metadata.get("measurement_policy") is None:
         raise FpmContractError("FPM sidecar measurement_policy is required after reconstruction")
-    if metadata.get("coordinate_system") != "iteration_totals_balanced_v1":
+    coordinates = metadata.get("coordinate_system")
+    if coordinates not in ("iteration_totals_balanced_v1", SGLANG_ORDERED_DECODE_COORDINATES):
         raise FpmContractError("FPM sidecar coordinate_system is required after reconstruction")
     for name, expected in (("system", system), ("backend", backend), ("backend_version", backend_version)):
         declared = metadata.get(name)
@@ -396,7 +477,25 @@ def check_effective_measurement_policy(
         if expected is not None and declared != expected:
             raise FpmContractError(f"FPM sidecar {name} {declared!r} differs from the requested {expected!r}")
     policy = metadata["measurement_policy"]
-    if policy in NATIVE_MEDIAN_POLICIES:
+    if coordinates == SGLANG_ORDERED_DECODE_COORDINATES or policy == SGLANG_DEVICE_TIMER_POLICY:
+        selector = metadata.get("configuration_selector")
+        if (
+            metadata.get("schema_version") != 7
+            or coordinates != SGLANG_ORDERED_DECODE_COORDINATES
+            or policy != SGLANG_DEVICE_TIMER_POLICY
+            or any(
+                type(metadata.get(key)) is not type(expected) or metadata.get(key) != expected
+                for key, expected in _SGLANG_ORDERED_DECODE_METADATA.items()
+            )
+            or not isinstance(selector, Mapping)
+            or type(selector.get("dcp")) is not int
+            or selector["dcp"] != 1
+            or any(type(selector.get(axis, 1)) is not int or selector.get(axis, 1) != 1 for axis in ("dp", "pp", "cp"))
+        ):
+            raise FpmContractError(
+                "Ordered SGLang Decode requires the VR100 v7 DeviceTimer scope, Decode role, and DCP1"
+            )
+    elif policy in NATIVE_MEDIAN_POLICIES:
         if metadata["backend"] != NATIVE_MEDIAN_POLICIES[policy][0]:
             raise FpmContractError(f"FPM median policy {policy!r} requires its native backend")
         if (metadata.get("warmup_repeats"), metadata.get("measurement_repeats")) != (5, 10):
@@ -536,6 +635,7 @@ def stage_fpm_library(
     metadata_sha256: str | None = None,
     artifact_id: str | None = None,
     include_active_roots: bool = True,
+    dataset_repo: str | None = None,
 ) -> StagedFpmLibrary:
     """Stage a library and its sidecar into a ``systems/`` root for ``best_available``.
 
@@ -559,7 +659,7 @@ def stage_fpm_library(
     systems_paths = _stageable_roots(systems_paths, output_dir, include_active=include_active_roots)
     if not parquet.is_file() or not sidecar.is_file():
         raise FpmContractError(f"FPM library {artifact_id or parquet} is not materialized locally")
-    metadata = read_library_metadata(sidecar)
+    metadata = read_library_metadata(sidecar, dataset_repo=dataset_repo)
     actual_parquet_sha256, actual_metadata_sha256 = sha256_file(parquet), sha256_file(sidecar)
     if parquet_sha256 not in (None, actual_parquet_sha256) or metadata_sha256 not in (None, actual_metadata_sha256):
         raise FpmContractError(f"FPM library {artifact_id or parquet} differs from its supplied hash")
@@ -717,16 +817,160 @@ def _overlay_links(build: Path) -> list[list[str]]:
 
 def _check_sidecar_describes_library(metadata: Mapping[str, Any], parquet: Path, parquet_sha256: str) -> None:
     """A declared digest and the row count must describe the staged table, not another one."""
+    import pyarrow as pa
     import pyarrow.parquet as pq
 
     if metadata.get("parquet_sha256") != parquet_sha256:
         raise FpmContractError("FPM sidecar parquet_sha256 differs from the library")
     try:
-        rows = pq.ParquetFile(parquet).metadata.num_rows
+        table = pq.ParquetFile(parquet)
     except Exception as exc:
         raise FpmContractError(f"cannot read the FPM library {parquet}: {exc}") from exc
-    if metadata.get("row_count") != rows:
+    if (rows := table.metadata.num_rows) != metadata.get("row_count"):
         raise FpmContractError(f"FPM sidecar row_count {metadata.get('row_count')} differs from the library ({rows})")
+    try:
+        check_sglang_ordered_decode_rows(metadata, table)
+    except pa.ArrowException as exc:
+        raise FpmContractError(f"cannot read ordered SGLang Decode rows: {exc}") from exc
+
+
+_ORDERED_FIXED_ROW_VALUES = {
+    "system": "vr_nvl72",
+    "backend": "sglang",
+    "partition_policy": SGLANG_ORDERED_DECODE_PARTITION,
+    "timing_scope": SGLANG_DEVICE_TIMER_SCOPE,
+    "measurement_policy": SGLANG_DEVICE_TIMER_POLICY,
+    "workload_kind": "decode",
+    "total_prefill_tokens": 0,
+    "kv_seed_regime": "real_kv",
+    "observed_graph_mode": "full_decode",
+    "model_config_sha256": "",
+    "execution_profile": "full",
+    "engram_residency": "none",
+    "input_modality": "text",
+    "dcp": 1,
+    "dp": 1,
+    "pp": 1,
+    "cp": 1,
+}
+_ORDERED_CELL_FIELDS = {
+    "model_path": str,
+    "tp": int,
+    "moe_tp": int,
+    "moe_ep": int,
+    "gemm_quant_mode": str,
+    "moe_quant_mode": str,
+    "fmha_quant_mode": str,
+    "comm_quant_mode": str,
+    "kv_cache_dtype": str,
+    "moe_backend": str,
+    "attention_backend": str,
+    "enable_wideep": bool,
+    "enable_eplb": bool,
+}
+_ORDERED_OBSERVATION_FIELDS = {
+    "observed_padded_tokens": {"type": "integer", "minimum": 1, "maximum": MAX_WORKLOAD_COORDINATE},
+    "native_total_kv_tokens": {"type": "integer", "minimum": 1, "maximum": MAX_WORKLOAD_COORDINATE},
+    "source_sample_count": {"type": "integer", "minimum": 1, "maximum": MAX_WORKLOAD_COORDINATE},
+    "measurement_reduction": {"enum": ["single_sample", "actual_upper_median"]},
+}
+
+
+def _ordered_route_integer(text: str) -> int:
+    if text == "-0":
+        raise ValueError("negative zero is not a u32")
+    return int(text)
+
+
+def _validate_ordered_decode_row(row: Mapping[str, Any], declared: Mapping[str, Any]) -> tuple[tuple[int, ...], int]:
+    """Check a row and return its exact unsorted lane and padding key."""
+    for name, value in declared.items():
+        if type(row.get(name)) is not type(value) or row[name] != value:
+            raise FpmContractError(f"Ordered SGLang Decode row {name} disagrees with its observation scope")
+    count, reduction = row.get("source_sample_count"), row.get("measurement_reduction")
+    if type(count) is not int or not (
+        (count == 1 and reduction == "single_sample")
+        or (2 <= count <= MAX_WORKLOAD_COORDINATE and reduction == "actual_upper_median")
+    ):
+        raise FpmContractError("Ordered SGLang Decode timing reduction and sample count disagree")
+    raw = row.get(SGLANG_ORDERED_DECODE_COLUMN)
+    try:
+        route = json.loads(
+            raw,
+            parse_int=_ordered_route_integer,
+            parse_constant=_reject_constant,
+            object_pairs_hook=_reject_duplicate_keys,
+        )
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise FpmContractError(f"invalid {SGLANG_ORDERED_DECODE_COLUMN}: {exc}") from exc
+    if not isinstance(route, dict) or route.keys() != {"past_kv_tokens", "padded_slots"}:
+        raise FpmContractError(f"{SGLANG_ORDERED_DECODE_COLUMN} must declare past_kv_tokens and padded_slots")
+    past, padded = route["past_kv_tokens"], route["padded_slots"]
+    width, kv = row["batch_size"], row["total_kv_read_tokens"]
+    if (
+        not isinstance(past, list)
+        or type(width) is not int
+        or not 0 < width == len(past)
+        or any(type(value) is not int or not 0 <= value <= MAX_WORKLOAD_COORDINATE for value in past)
+    ):
+        raise FpmContractError("Ordered SGLang Decode needs one u32 past-KV length per active slot")
+    if (
+        type(padded) is not int
+        or not width <= padded <= MAX_WORKLOAD_COORDINATE
+        or type(row.get("observed_padded_tokens")) is not int
+        or padded != row["observed_padded_tokens"]
+    ):
+        raise FpmContractError("Ordered SGLang Decode padding must equal observed_padded_tokens")
+    native_kv = row.get("native_total_kv_tokens")
+    if (
+        type(kv) is not int
+        or sum(past) != kv
+        or type(native_kv) is not int
+        or not kv + width == native_kv <= MAX_WORKLOAD_COORDINATE
+    ):
+        raise FpmContractError("Ordered SGLang Decode logical and native KV totals disagree")
+    return tuple(past), padded
+
+
+def check_sglang_ordered_decode_rows(metadata: Mapping[str, Any], table) -> None:
+    """Check exact-route columns and rows without changing the existing balanced data contracts."""
+    import pyarrow as pa
+
+    schema = table.schema_arrow
+    present = SGLANG_ORDERED_DECODE_COLUMN in schema.names
+    ordered = metadata.get("coordinate_system") == SGLANG_ORDERED_DECODE_COORDINATES
+    if not ordered:
+        if present:
+            raise FpmContractError(f"{SGLANG_ORDERED_DECODE_COLUMN} requires ordered SGLang Decode coordinates")
+        return
+    if not present:
+        raise FpmContractError(f"Ordered SGLang Decode requires {SGLANG_ORDERED_DECODE_COLUMN}")
+    route = schema.field(SGLANG_ORDERED_DECODE_COLUMN)
+    if route.type != pa.string() or not route.nullable:
+        raise FpmContractError(f"{SGLANG_ORDERED_DECODE_COLUMN} must be nullable UTF8")
+    declared = {**_ORDERED_FIXED_ROW_VALUES, "backend_version": metadata["backend_version"]}
+    for name in _TOPOLOGY:
+        if name in metadata["configuration_selector"]:
+            declared[name] = metadata["configuration_selector"][name]
+    columns = {
+        *declared,
+        *_ORDERED_CELL_FIELDS,
+        SGLANG_ORDERED_DECODE_COLUMN,
+        "batch_size",
+        "total_kv_read_tokens",
+        *_ORDERED_OBSERVATION_FIELDS,
+    }
+    if missing := columns - set(schema.names):
+        raise FpmContractError(f"Ordered SGLang Decode row evidence is missing: {', '.join(sorted(missing))}")
+    keys: set[tuple] = set()
+    for batch in table.iter_batches(batch_size=4096, columns=sorted(columns)):
+        for row in batch.to_pylist():
+            if any(type(row[field]) is not expected for field, expected in _ORDERED_CELL_FIELDS.items()):
+                raise FpmContractError("Ordered SGLang Decode requires a recorded execution cell")
+            key = (*(row[name] for name in _ORDERED_CELL_FIELDS), _validate_ordered_decode_row(row, declared))
+            if key in keys:
+                raise FpmContractError("Ordered SGLang Decode has duplicate routes in a single execution cell")
+            keys.add(key)
 
 
 def check_library_model(metadata: Mapping[str, Any], parquet: Path, model: str | None) -> frozenset[str]:

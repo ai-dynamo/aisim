@@ -756,6 +756,92 @@
           "timing_scope"
         ]
       }
+    },
+    {
+      "if": {
+        "properties": {
+          "measurement_policy": {
+            "enum": [
+              "sglang_native_direct_device_timer_v1"
+            ]
+          }
+        },
+        "required": [
+          "measurement_policy"
+        ]
+      },
+      "then": {
+        "properties": {
+          "backend": {
+            "const": "sglang"
+          },
+          "coordinate_system": {
+            "const": "iteration_totals_sglang_ordered_decode_v1"
+          },
+          "serving_role": {
+            "const": "decode"
+          },
+          "system": {
+            "const": "vr_nvl72"
+          },
+          "timing_attention_dp_rank": {
+            "const": 0
+          },
+          "timing_attention_tp_rank": {
+            "const": 0
+          },
+          "timing_scope": {
+            "const": "sglang_rank0_device_timer_cuda"
+          }
+        },
+        "required": [
+          "coordinate_system",
+          "system",
+          "backend",
+          "serving_role",
+          "timing_scope",
+          "timing_attention_tp_rank",
+          "timing_attention_dp_rank"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "coordinate_system": {
+            "const": "iteration_totals_sglang_ordered_decode_v1"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "configuration_selector": {
+            "properties": {
+              "cp": {
+                "const": 1
+              },
+              "dcp": {
+                "const": 1
+              },
+              "dp": {
+                "const": 1
+              },
+              "pp": {
+                "const": 1
+              }
+            },
+            "required": [
+              "dcp"
+            ]
+          },
+          "measurement_policy": {
+            "const": "sglang_native_direct_device_timer_v1"
+          }
+        },
+        "required": [
+          "configuration_selector"
+        ]
+      }
     }
   ],
   "description": "Schema 7 keeps the explicit execution identity read by the native loader.",
@@ -804,7 +890,10 @@
       "type": "object"
     },
     "coordinate_system": {
-      "const": "iteration_totals_balanced_v1",
+      "enum": [
+        "iteration_totals_balanced_v1",
+        "iteration_totals_sglang_ordered_decode_v1"
+      ],
       "title": "Coordinate System",
       "type": "string"
     },
@@ -816,7 +905,8 @@
         "vllm_native_fpm_prefix_seed_median_v1",
         "sglang_native_fpm_radix_seed_median_v1",
         "vllm_native_fpm_model_step_cuda_v1",
-        "vllm_native_ar_model_step_cuda_v1"
+        "vllm_native_ar_model_step_cuda_v1",
+        "sglang_native_direct_device_timer_v1"
       ],
       "title": "Measurement Policy",
       "type": "string"

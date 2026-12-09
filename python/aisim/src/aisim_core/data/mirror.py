@@ -67,10 +67,10 @@ from aisim_core.data.hygiene import (
     checked_path,
 )
 from aisim_core.data.loaders import LoaderError
+from aisim_core.data.repos import INTERNAL_REPO as INTERNAL_REPO
 from aisim_core.data.schemas import check_snapshots, render_all
 
 VALIDATOR_VERSION = "10"
-INTERNAL_REPO = "ai-dynamo/aisim-data-internal"
 INFX_CACHE_REPO = "ai-dynamo/aisim-infx-cache"
 # Never a promotion source: private caches whose terms forbid public export.
 NEVER_PROMOTED = frozenset({INFX_CACHE_REPO})

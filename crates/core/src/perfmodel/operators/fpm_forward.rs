@@ -148,7 +148,7 @@ impl FpmForwardOp {
         let cell =
             db.fpm_forward
                 .select_cell(&self.match_identity, &self.model_path, self.dcp_size)?;
-        self.reject_speculative_on_ar_cell(cell)?;
+        self.validate_cell_execution(cell)?;
         if let Some(original) = &self.original_fmha_quant_mode {
             if let Some(warning) = cell.fmha_selector_warning(original) {
                 // The perfmodel has no installed logging facade. Emit a visible,
@@ -173,12 +173,7 @@ impl FpmForwardOp {
         self.query_with_coverage(db, ctx, None)
     }
 
-    /// Autoregressive native CUDA cells share the legacy identity but cannot
-    /// price a speculative verify step.
-    pub(crate) fn reject_speculative_on_ar_cell(
-        &self,
-        cell: &FpmForwardCell,
-    ) -> Result<(), AicError> {
+    pub(crate) fn validate_cell_execution(&self, cell: &FpmForwardCell) -> Result<(), AicError> {
         if cell.native_ar_only && self.verify_width > 1 {
             return Err(data_err(format!(
                 "FPM verify_width={} cannot use {} timings for {:?}; collect speculative-round rows with {}",
@@ -187,6 +182,13 @@ impl FpmForwardOp {
                 self.model_path,
                 crate::perf_database::fpm_forward::FPM_NATIVE_CUDA_MEASUREMENT_POLICY,
             )));
+        }
+        if !cell.sglang_ordered_decode.is_empty()
+            && (self.interpolation != FpmInterpolation::Direct || self.verify_width != 1)
+        {
+            return Err(data_err(
+                "SGLang ordered Decode requires direct autoregressive FPM timing".into(),
+            ));
         }
         Ok(())
     }
@@ -257,6 +259,59 @@ impl FpmForwardOp {
         coords: &[f64],
     ) -> Result<PerformanceResult, AicError> {
         self.query_totals_with_coverage(db, coords, None)
+    }
+
+    /// Price the observed slot order and graph padding as one exact Decode pass.
+    pub(crate) fn query_sglang_ordered_decode(
+        &self,
+        db: &PerfDatabase,
+        input: &crate::SglangOrderedDecodeRoute,
+        [batch, past]: [u32; 2],
+        capture: bool,
+        coverage: Option<&mut FpmQueryCoverage>,
+    ) -> Result<(f64, Option<DirectFpmQueryEvidence>), AicError> {
+        let cell = self.select_cell(db)?;
+        let coords = [f64::from(batch), f64::from(past)];
+        let result = cell
+            .sglang_ordered_decode
+            .get(input)
+            .copied()
+            .ok_or_else(|| {
+                self.direct_coverage_err(
+                    cell,
+                    &coords,
+                    "SGLang ordered Decode slots and padding have no exact measurement",
+                )
+            });
+        if let Some(coverage) = coverage {
+            coverage.record_with_route(
+                self,
+                &cell.cell_ids,
+                &coords,
+                FpmQueryPurpose::ForwardPass,
+                result.as_ref().map(|_| DirectFpmResolution::Measured),
+                Some(input),
+            );
+        }
+        let latency_ms = result?;
+        let evidence = capture.then(|| {
+            let mut coordinates = fpm_coordinates(self.phase, &coords);
+            coordinates.sglang_ordered_decode = Some(input.clone());
+            DirectFpmQueryEvidence {
+                phase: self.phase.as_str().into(),
+                model_path: self.model_path.clone(),
+                decode_baseline: false,
+                query: coordinates.clone(),
+                resolution: FpmQueryResolution::ExactLookup,
+                latency_ms,
+                support: vec![FpmMeasurementSupport {
+                    coordinates,
+                    latency_ms,
+                    weight: 1.0,
+                }],
+            }
+        });
+        Ok((latency_ms, evidence))
     }
 
     pub(crate) fn query_totals_with_coverage(
@@ -841,6 +896,13 @@ impl FpmForwardOp {
         coords: &[f64],
         baseline: bool,
     ) -> Result<(PerformanceResult, DirectFpmResolution), AicError> {
+        if !cell.sglang_ordered_decode.is_empty() {
+            return Err(self.direct_coverage_err(
+                cell,
+                coords,
+                "SGLang ordered Decode requires exact slots and graph padding",
+            ));
+        }
         let (lo_row, hi_row) = self.direct_decode_rows(cell, coords)?;
         let row_value = |row: u32| {
             let curve = &cell.direct_decode[&row];
@@ -1074,6 +1136,7 @@ fn fpm_coordinates(phase: FpmPhase, coords: &[f64]) -> FpmCoordinates {
         batch_size: coords[0],
         total_prefill_tokens: (phase == FpmPhase::Prefill).then(|| coords[1]),
         total_kv_read_tokens: coords[coords.len() - 1],
+        sglang_ordered_decode: None,
     }
 }
 

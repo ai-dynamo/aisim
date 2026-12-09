@@ -51,6 +51,7 @@ use sha2::{Digest, Sha256};
 
 use super::parquet_loader::PerfReader;
 use super::perf_interp::{LeafValue, Node, SiteIndex};
+use crate::SglangOrderedDecodeRoute;
 use crate::common::error::AicError;
 
 pub const FPM_FORWARD_BASENAME: &str = "fpm_forward_perf.parquet";
@@ -61,6 +62,11 @@ pub const FPM_FORWARD_SCHEMA_VERSION: u64 = 7;
 pub const FPM_FORWARD_POWER_SCHEMA_VERSION: u64 = 8;
 pub const FPM_FORWARD_COORDINATE_SYSTEM: &str = "iteration_totals_balanced_v1";
 pub const FPM_FORWARD_PARTITION_POLICY: &str = "balanced_v1";
+const SGLANG_ORDERED_DECODE_COORDINATES: &str = "iteration_totals_sglang_ordered_decode_v1";
+const SGLANG_ORDERED_DECODE_PARTITION: &str = "sglang_ordered_decode_v1";
+const SGLANG_ORDERED_DECODE_COLUMN: &str = "sglang_ordered_decode_route";
+const SGLANG_DEVICE_TIMER_POLICY: &str = "sglang_native_direct_device_timer_v1";
+const SGLANG_DEVICE_TIMER_SCOPE: &str = "sglang_rank0_device_timer_cuda";
 /// Legacy single-sample policy. Schema 7 also admits the per-row self-benchmark
 /// contract and the backend-bound native-FPM median contracts below; median
 /// latency is already reduced.
@@ -90,6 +96,8 @@ enum MeasurementPolicy {
     /// Full text autoregressive execution: the complete native vLLM model
     /// step CUDA time, including sampling, with the same sample selection.
     NativeArCudaActualSample,
+    /// Stock attention TP0/DP0 DeviceTimer for SGLang full-graph Decode.
+    SglangOrderedDecodeActualSample,
     /// Schema 8: single-sample latency with a per-row `power_w` column.
     SingleSamplePowerWindow,
 }
@@ -104,6 +112,7 @@ impl MeasurementPolicy {
             Self::SglangNativeFpmMedian => "sglang_native_fpm_radix_seed_median_v1",
             Self::NativeCudaActualSample => FPM_NATIVE_CUDA_MEASUREMENT_POLICY,
             Self::NativeArCudaActualSample => FPM_NATIVE_AR_CUDA_MEASUREMENT_POLICY,
+            Self::SglangOrderedDecodeActualSample => SGLANG_DEVICE_TIMER_POLICY,
             Self::SingleSamplePowerWindow => FPM_FORWARD_POWER_MEASUREMENT_POLICY,
         }
     }
@@ -117,6 +126,7 @@ impl MeasurementPolicy {
             | Self::SglangNativeFpmMedian
             | Self::NativeCudaActualSample
             | Self::NativeArCudaActualSample
+            | Self::SglangOrderedDecodeActualSample
             | Self::SingleSamplePowerWindow => None,
         }
     }
@@ -128,6 +138,7 @@ impl MeasurementPolicy {
             | Self::PerRowFullGrid
             | Self::NativeCudaActualSample
             | Self::NativeArCudaActualSample
+            | Self::SglangOrderedDecodeActualSample
             | Self::SingleSamplePowerWindow => None,
             Self::VllmNativeFpmMedian => Some("glm53flash_prefix_cache_real_seed_v1"),
             Self::SglangNativeFpmMedian => Some("glm53flash_sglang_radix_real_seed_v1"),
@@ -141,6 +152,7 @@ impl MeasurementPolicy {
             | Self::PerRowFullGrid
             | Self::NativeCudaActualSample
             | Self::NativeArCudaActualSample
+            | Self::SglangOrderedDecodeActualSample
             | Self::SingleSamplePowerWindow => None,
             Self::VllmNativeFpmMedian => Some("dynamo_vllm_instrumented_scheduler_fpm_wall_time"),
             Self::SglangNativeFpmMedian => Some("sglang_native_fpm_rank0_device_timer_wall_time"),
@@ -248,6 +260,7 @@ pub struct FpmForwardCell {
     /// Direct decode curves contain genuine measurements only; their bounds
     /// do not inherit the fabricated rows' extrapolated KV ceilings.
     pub direct_decode: BTreeMap<u32, BTreeMap<u32, f64>>,
+    pub(crate) sglang_ordered_decode: BTreeMap<SglangOrderedDecodeRoute, f64>,
     pub direct_decode_rungs: Vec<u32>,
     /// Loaded under the autoregressive native CUDA policy: no speculative timing.
     pub native_ar_only: bool,
@@ -617,9 +630,9 @@ fn validate_sidecar(
             metadata_path.display()
         )));
     }
-    if metadata.get("coordinate_system").and_then(|v| v.as_str())
-        != Some(FPM_FORWARD_COORDINATE_SYSTEM)
-    {
+    let coordinate_system = metadata.get("coordinate_system").and_then(|v| v.as_str());
+    let ordered_decode = coordinate_system == Some(SGLANG_ORDERED_DECODE_COORDINATES);
+    if coordinate_system != Some(FPM_FORWARD_COORDINATE_SYSTEM) && !ordered_decode {
         return Err(structural(format!(
             "unsupported FPM coordinate_system={:?} (expected {FPM_FORWARD_COORDINATE_SYSTEM:?}): {}",
             metadata.get("coordinate_system"),
@@ -648,6 +661,22 @@ fn validate_sidecar(
         (Some("sglang_native_fpm_radix_seed_median_v1"), Some(7), "sglang") => {
             MeasurementPolicy::SglangNativeFpmMedian
         }
+        (Some(SGLANG_DEVICE_TIMER_POLICY), Some(7), "sglang") if ordered_decode => {
+            if system != "vr_nvl72"
+                || metadata.get("serving_role").and_then(|v| v.as_str()) != Some("decode")
+                || metadata.get("timing_scope").and_then(|v| v.as_str())
+                    != Some(SGLANG_DEVICE_TIMER_SCOPE)
+                || ["timing_attention_tp_rank", "timing_attention_dp_rank"]
+                    .into_iter()
+                    .any(|key| metadata.get(key).and_then(|v| v.as_u64()) != Some(0))
+            {
+                return Err(structural(
+                    "SGLang ordered Decode requires VR100 Decode worker CUDA DeviceTimer scope at TP0/DP0"
+                        .into(),
+                ));
+            }
+            MeasurementPolicy::SglangOrderedDecodeActualSample
+        }
         (
             Some(
                 policy @ (FPM_NATIVE_CUDA_MEASUREMENT_POLICY
@@ -675,6 +704,11 @@ fn validate_sidecar(
             )));
         }
     };
+    if ordered_decode && measurement_policy != MeasurementPolicy::SglangOrderedDecodeActualSample {
+        return Err(structural(
+            "SGLang ordered Decode requires its schema-7 DeviceTimer measurement policy".into(),
+        ));
+    }
     if measurement_policy.timing_boundary().is_some() {
         for (key, expected) in [("warmup_repeats", 5), ("measurement_repeats", 10)] {
             if metadata.get(key).and_then(|v| v.as_u64()) != Some(expected) {
@@ -730,6 +764,24 @@ fn validate_sidecar(
                 .transpose()
         })
         .transpose()?;
+    if ordered_decode
+        && (selector_dcp != Some(Some(1))
+            || ["dp", "pp", "cp"].into_iter().any(|axis| {
+                metadata
+                    .get("configuration_selector")
+                    .and_then(|selector| selector.get(axis))
+                    .is_some_and(|value| value.as_u64() != Some(1))
+            })
+            || !metadata
+                .get("row_count")
+                .and_then(|value| value.as_u64())
+                .is_some_and(|count| count > 0))
+    {
+        return Err(structural(
+            "SGLang ordered Decode requires DCP1, DP1/PP1/CP1 and a positive integer row_count"
+                .into(),
+        ));
+    }
     Ok(SidecarContract {
         schema_version: schema_version.unwrap(),
         row_count: json_uint(metadata.get("row_count")),
@@ -761,6 +813,7 @@ struct FpmRow {
     batch_size: u32,
     total_prefill_tokens: u32,
     total_kv_read_tokens: u32,
+    ordered_decode_route: Option<SglangOrderedDecodeRoute>,
     latency_ms: f64,
     /// Schema-8 `power_w` (W per GPU); `None` for a null cell and for v6/v7.
     power_w: Option<f64>,
@@ -799,6 +852,25 @@ fn load_pair(
     let measurement_policy = sidecar.measurement_policy;
 
     let reader = PerfReader::open(parquet_path)?;
+    let ordered_decode = measurement_policy == MeasurementPolicy::SglangOrderedDecodeActualSample;
+    let route_col = reader.col_optional(SGLANG_ORDERED_DECODE_COLUMN);
+    if route_col.is_some() != ordered_decode
+        || route_col.is_some_and(|col| !reader.is_nullable_utf8(col))
+    {
+        return Err(structural(
+            "sglang_ordered_decode_route must be nullable UTF8 and present exactly for an SGLang ordered Decode sidecar"
+                .into(),
+        ));
+    }
+    let graph_columns = if ordered_decode {
+        Some([
+            reader.col("observed_graph_mode")?,
+            reader.col("observed_padded_tokens")?,
+            reader.col("native_total_kv_tokens")?,
+        ])
+    } else {
+        None
+    };
     // Physical row-key columns (collector contract), in order.
     let str_cols = [
         "cell_id",
@@ -890,7 +962,9 @@ fn load_pair(
     };
     let native_cuda_columns = if matches!(
         measurement_policy,
-        MeasurementPolicy::NativeCudaActualSample | MeasurementPolicy::NativeArCudaActualSample
+        MeasurementPolicy::NativeCudaActualSample
+            | MeasurementPolicy::NativeArCudaActualSample
+            | MeasurementPolicy::SglangOrderedDecodeActualSample
     ) {
         Some([
             reader.col("timing_scope")?,
@@ -938,7 +1012,12 @@ fn load_pair(
         if let Some([scope, reduction, count]) = native_cuda_columns {
             let count = row.u32(count)?;
             let reduction = row.str(reduction)?;
-            if row.str(scope)? != "model_step_cuda"
+            let expected_scope = if ordered_decode {
+                SGLANG_DEVICE_TIMER_SCOPE
+            } else {
+                "model_step_cuda"
+            };
+            if row.str(scope)? != expected_scope
                 || !matches!(
                     (reduction, count),
                     ("single_sample", 1) | ("actual_upper_median", 2..)
@@ -1027,10 +1106,15 @@ fn load_pair(
             )));
         }
         let partition_policy = get_str("partition_policy")?;
-        if partition_policy != FPM_FORWARD_PARTITION_POLICY {
+        let expected_partition = if ordered_decode {
+            SGLANG_ORDERED_DECODE_PARTITION
+        } else {
+            FPM_FORWARD_PARTITION_POLICY
+        };
+        if partition_policy != expected_partition {
             return Err(structural(format!(
                 "FPM row {index} has unsupported partition_policy={partition_policy:?} \
-                 (expected {FPM_FORWARD_PARTITION_POLICY:?})"
+                 (expected {expected_partition:?})"
             )));
         }
         let backend_version = get_str("backend_version")?;
@@ -1167,6 +1251,41 @@ fn load_pair(
                 "FPM row {index} dcp disagrees with the sidecar selector"
             )));
         }
+        let ordered_decode_route = if let Some([mode, padded, native_kv]) = graph_columns {
+            let raw = row.str_optional(route_col)?.ok_or_else(|| {
+                structural(format!(
+                    "FPM row {index} is missing its SGLang ordered Decode route"
+                ))
+            })?;
+            if !raw.trim_start().starts_with('{') {
+                return Err(structural(format!(
+                    "FPM row {index} SGLang ordered Decode route must be a JSON object"
+                )));
+            }
+            let route: SglangOrderedDecodeRoute = serde_json::from_str(raw).map_err(|error| {
+                structural(format!(
+                    "FPM row {index} has an invalid SGLang ordered Decode route: {error}"
+                ))
+            })?;
+            if workload_kind != "decode"
+                || !legacy_execution
+                || dcp != Some(1)
+                || get_int("dp")? != 1
+                || get_int("pp")? != 1
+                || get_int("cp")? != 1
+                || !route.matches_totals(batch_size, total_kv_read_tokens)
+                || row.str(mode)? != "full_decode"
+                || row.u32(padded)? != route.padded_slots
+                || total_kv_read_tokens.checked_add(batch_size) != Some(row.u32(native_kv)?)
+            {
+                return Err(structural(format!(
+                    "FPM row {index} SGLang ordered Decode route disagrees with physical graph, topology or KV totals"
+                )));
+            }
+            Some(route)
+        } else {
+            None
+        };
         if let Some(median_policy) = measurement_policy.row_median_policy() {
             let policy = row.str_optional(row_policy_col)?;
             let repeats = row.u32_optional(repeats_col)?;
@@ -1222,13 +1341,18 @@ fn load_pair(
         ];
 
         row_key.push(dcp.map(|value| value.to_string()).unwrap_or_default());
+        if let Some(route) = &ordered_decode_route {
+            row_key.push(serde_json::to_string(route).expect("typed route serializes"));
+        }
 
         // Seed provenance: fake-fallback rows stay in the row set (their
         // coordinates, the grid, and the domain gate are untouched); only
         // their latency value is healed by the replacement pass below, after
         // the duplicate/collision checks.
         let kv_seed_regime = row.str_optional(kv_seed_col)?.unwrap_or("");
-        if (measurement_policy == MeasurementPolicy::NativeArCudaActualSample || !legacy_execution)
+        if (measurement_policy == MeasurementPolicy::NativeArCudaActualSample
+            || ordered_decode
+            || !legacy_execution)
             && (workload_kind == "decode" || total_kv_read_tokens > 0)
             && kv_seed_regime != FPM_KV_SEED_REAL_KV
         {
@@ -1248,6 +1372,7 @@ fn load_pair(
             batch_size,
             total_prefill_tokens,
             total_kv_read_tokens,
+            ordered_decode_route,
             latency_ms,
             power_w,
             fake_fallback,
@@ -1281,8 +1406,7 @@ fn load_pair(
     // collector's bug to prevent (aggregate_cell dedups; the formal writer
     // keeps per-cell identities disjoint) — but a hand-merged pair must fail
     // loudly here instead of silently last-winning.
-    let mut seen_coords: std::collections::BTreeSet<(Vec<String>, &str, u32, u32, u32)> =
-        std::collections::BTreeSet::new();
+    let mut seen_coords = BTreeSet::new();
     for (index, row) in rows.iter().enumerate() {
         if !seen_coords.insert((
             row.cell_key(),
@@ -1290,6 +1414,7 @@ fn load_pair(
             row.batch_size,
             row.total_prefill_tokens,
             row.total_kv_read_tokens,
+            row.ordered_decode_route.as_ref(),
         )) {
             return Err(structural(format!(
                 "FPM row {index} collides with an earlier row at the same cell coordinates \
@@ -1345,7 +1470,10 @@ fn load_pair(
         type Anchor = (u32, f64, Option<f64>);
         let mut anchors: BTreeMap<(Vec<String>, u32), Vec<Anchor>> = BTreeMap::new();
         for row in &rows {
-            if row.workload_kind == "decode" && row.real_kv_anchor {
+            if row.workload_kind == "decode"
+                && row.real_kv_anchor
+                && row.ordered_decode_route.is_none()
+            {
                 anchors
                     .entry((row.cell_key(), row.batch_size))
                     .or_default()
@@ -1420,6 +1548,7 @@ fn load_pair(
                 direct_prefill: BTreeMap::new(),
                 direct_prefill_by_tokens: OnceLock::new(),
                 direct_decode: BTreeMap::new(),
+                sglang_ordered_decode: BTreeMap::new(),
                 direct_decode_rungs: Vec::new(),
                 native_ar_only: measurement_policy == MeasurementPolicy::NativeArCudaActualSample,
                 has_power_column: power_col.is_some(),
@@ -1428,6 +1557,13 @@ fn load_pair(
         });
         if !building.cell.cell_ids.contains(&row.cell_id) {
             building.cell.cell_ids.push(row.cell_id.clone());
+        }
+        if let Some(route) = &row.ordered_decode_route {
+            building
+                .cell
+                .sglang_ordered_decode
+                .insert(route.clone(), row.latency_ms);
+            continue;
         }
         // v8 rows always carry power: NaN means "measured latency, unknown
         // power". Never `latency_only` there, whose 0.0 power would blend into
@@ -1830,6 +1966,126 @@ pub(crate) mod tests {
     /// Write the legacy-v6, execution-bound-v7 or powered-v8 parquet + sha256'd sidecar pair into `dir`.
     pub(crate) fn write_pair(dir: &Path, rows: &[RowSpec]) -> PathBuf {
         write_pair_with(dir, rows, |_| {})
+    }
+
+    pub(crate) fn write_sglang_ordered_decode_pair(
+        dir: &Path,
+        samples: &[(&str, u32, f64)],
+    ) -> PathBuf {
+        use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+        use arrow_schema::{DataType, Field, Schema};
+        use parquet::arrow::{ArrowWriter, arrow_reader::ParquetRecordBatchReaderBuilder};
+        use std::sync::Arc;
+
+        let rows: Vec<_> = samples
+            .iter()
+            .map(|&(_, _, latency_ms)| RowSpec {
+                system: "vr_nvl72",
+                backend: "sglang",
+                batch_size: 2,
+                total_kv_read_tokens: 128,
+                latency_ms,
+                partition_policy: SGLANG_ORDERED_DECODE_PARTITION,
+                dcp: Some(1),
+                cell_id: Some("test-cell"),
+                kv_seed_regime: Some(FPM_KV_SEED_REAL_KV),
+                execution: Some(LEGACY_EXECUTION_IDENTITY),
+                native_cuda: Some(NativeCudaSampleSpec {
+                    policy: SGLANG_DEVICE_TIMER_POLICY,
+                    scope: SGLANG_DEVICE_TIMER_SCOPE,
+                    reduction: "single_sample",
+                    source_sample_count: 1,
+                }),
+                ..RowSpec::default()
+            })
+            .collect();
+        let path = write_pair_with(dir, &rows, |sidecar| {
+            sidecar.insert("system".into(), "vr_nvl72".into());
+            sidecar.insert("backend".into(), "sglang".into());
+            sidecar.insert(
+                "coordinate_system".into(),
+                SGLANG_ORDERED_DECODE_COORDINATES.into(),
+            );
+            sidecar.insert("serving_role".into(), "decode".into());
+            sidecar.insert(
+                "configuration_selector".into(),
+                serde_json::json!({"dcp": 1}),
+            );
+            sidecar.insert("timing_scope".into(), SGLANG_DEVICE_TIMER_SCOPE.into());
+            sidecar.insert("timing_attention_tp_rank".into(), 0.into());
+            sidecar.insert("timing_attention_dp_rank".into(), 0.into());
+        });
+        let initial = ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(&path).unwrap())
+            .unwrap()
+            .build()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let extras: [(Field, ArrayRef); 4] = [
+            (
+                Field::new("observed_graph_mode", DataType::Utf8, false),
+                Arc::new(StringArray::from_iter_values(
+                    samples.iter().map(|_| "full_decode"),
+                )),
+            ),
+            (
+                Field::new("observed_padded_tokens", DataType::Int64, false),
+                Arc::new(Int64Array::from_iter_values(
+                    samples.iter().map(|row| i64::from(row.1)),
+                )),
+            ),
+            (
+                Field::new("native_total_kv_tokens", DataType::Int64, false),
+                Arc::new(Int64Array::from_iter_values(samples.iter().map(|_| 130))),
+            ),
+            (
+                Field::new(SGLANG_ORDERED_DECODE_COLUMN, DataType::Utf8, true),
+                Arc::new(StringArray::from_iter(
+                    samples.iter().map(|row| Some(row.0)),
+                )),
+            ),
+        ];
+        let mut fields = initial.schema().fields().to_vec();
+        let mut columns = initial.columns().to_vec();
+        for (field, column) in extras {
+            fields.push(Arc::new(field));
+            columns.push(column);
+        }
+        let records = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
+        let mut writer = ArrowWriter::try_new(
+            std::fs::File::create(&path).unwrap(),
+            records.schema(),
+            None,
+        )
+        .unwrap();
+        writer.write(&records).unwrap();
+        writer.close().unwrap();
+        let sidecar_path = path.with_extension("metadata.json");
+        let mut sidecar: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&sidecar_path).unwrap()).unwrap();
+        sidecar["parquet_sha256"] = sha256_file(&path).unwrap().into();
+        std::fs::write(sidecar_path, serde_json::to_vec(&sidecar).unwrap()).unwrap();
+        path
+    }
+
+    #[test]
+    fn sglang_ordered_decode_rejects_wrong_physical_padding_and_duplicate_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let route = r#"{"past_kv_tokens":[63,65],"padded_slots":4}"#;
+        for (samples, expected) in [
+            (vec![(route, 2, 1.0)], "disagrees with physical graph"),
+            (
+                vec![(route, 4, 1.0), (route, 4, 2.0)],
+                "duplicate physical row key",
+            ),
+        ] {
+            let path = write_sglang_ordered_decode_pair(dir.path(), &samples);
+            let error = load_pair(&path, "vr_nvl72", "sglang", "0.25.1", false)
+                .err()
+                .expect("invalid ordered Decode rows accepted");
+            assert!(error.to_string().contains(expected), "{error}");
+        }
     }
 
     /// Same, but lets a test corrupt the sidecar after the digest is computed.

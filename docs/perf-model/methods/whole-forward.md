@@ -14,6 +14,32 @@ Use [FPM self-service](../fpm-self-service/README.md) to prepare, review, collec
 or import a profile. The existing [implementation guide](../fpm-self-service/implementation.md)
 owns artifact validation, publication, checkpoints, and recovery.
 
+## Exact SGLang decode with ordered KV lengths
+
+For a measured SGLang full CUDA Graph decode step, the SDK can use a schema 7
+library with the `iteration_totals_sglang_ordered_decode_v1` coordinate system.
+Select the matching decode deployment and `method="direct"`. Pass the logical
+past KV lengths in the native scheduler's slot order and the full graph's
+padded slot count in `scheduled_requests.sglang_ordered_decode`.
+
+```python
+schedule = {
+    "num_decode_requests": 2,
+    "sum_decode_kv_tokens": 96,
+    "sglang_ordered_decode": {
+        "past_kv_tokens": [32, 64],
+        "padded_slots": 4,
+    },
+}
+detail = model.estimate_forward_pass_detailed(
+    [{"version": 1, "dp_rank": 0, "scheduled_requests": schedule}]
+)
+```
+
+The SDK uses exact matches on both slot order and graph padding. Missing or
+unmeasured routes return missing-data errors. The example supplies the route
+from the caller's schedule. Ordinary request replay does not construct it.
+
 ## KDA hybrid models
 
 Kimi-K3.1-Pro uses recurrent KDA layers alongside sparse attention. Its FPM

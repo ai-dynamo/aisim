@@ -132,6 +132,16 @@ impl PerfReader {
         self.metadata.parquet_schema().column(col).physical_type()
     }
 
+    pub(crate) fn is_nullable_utf8(&self, col: usize) -> bool {
+        matches!(
+            self.metadata.parquet_schema().root_schema().get_fields()[col].as_ref(),
+            Type::PrimitiveType { basic_info, physical_type: PhysicalType::BYTE_ARRAY, .. }
+                if basic_info.repetition() == parquet::basic::Repetition::OPTIONAL
+                    && (basic_info.converted_type() == ConvertedType::UTF8
+                        || matches!(basic_info.logical_type_ref(), Some(parquet::basic::LogicalType::String)))
+        )
+    }
+
     /// Rows that `rows` will decode: the sum of the row groups' counts in the
     /// footer, which is what the Arrow reader iterates (not the file-level
     /// count). Decodes no data. A negative count is a corrupt footer.

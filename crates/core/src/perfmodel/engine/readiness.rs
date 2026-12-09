@@ -55,11 +55,13 @@ pub(super) fn validate_fpm(db: &PerfDatabase, fpm: &FpmForwardOp) -> Result<(), 
     let cell = db
         .fpm_forward
         .select_cell(&fpm.match_identity, &fpm.model_path, fpm.dcp_size)?;
-    fpm.reject_speculative_on_ar_cell(cell)?;
+    fpm.validate_cell_execution(cell)?;
     if fpm.interpolation == FpmInterpolation::Direct
         && match fpm.phase {
             FpmPhase::Prefill => cell.direct_prefill.is_empty(),
-            FpmPhase::Decode => cell.direct_decode.is_empty(),
+            FpmPhase::Decode => {
+                cell.direct_decode.is_empty() && cell.sglang_ordered_decode.is_empty()
+            }
         }
     {
         let phase = fpm.phase.as_str();

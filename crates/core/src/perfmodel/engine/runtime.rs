@@ -4094,6 +4094,13 @@ impl Engine {
         }
         for metrics in metrics_by_rank {
             validate_forward_pass_metrics(metrics)?;
+            if metrics.scheduled_requests.sglang_ordered_decode.is_some()
+                && metrics_by_rank.len() != 1
+            {
+                return Err(AicError::InvalidForwardPassMetrics(
+                    "SGLang ordered Decode requires one attention-DP rank".into(),
+                ));
+            }
         }
         Ok(())
     }
@@ -4114,6 +4121,7 @@ impl Engine {
     ) -> Result<Arc<RankPricing>, AicError> {
         if coverage.is_some()
             || (detail == Some(RankDetail::Diagnostics) && self.fpm_split().is_some())
+            || metrics.scheduled_requests.sglang_ordered_decode.is_some()
         {
             return self.price_rank(metrics, detail, coverage).map(Arc::new);
         }
@@ -4258,6 +4266,31 @@ impl Engine {
         }
         if has_decode {
             self.check_profile_phase(false)?;
+        }
+
+        if let Some(input) = &sched.sglang_ordered_decode {
+            let Some((_, decode, [], [])) = self.fpm_split() else {
+                return Err(AicError::FpmQueryUnsupported(
+                    "SGLang ordered Decode requires direct whole-model FPM timing".into(),
+                ));
+            };
+            if self.nextn != 0 || self.fpm_execution_profile.is_some() {
+                return Err(AicError::FpmQueryUnsupported(
+                    "SGLang ordered Decode requires autoregressive execution".into(),
+                ));
+            }
+            let (latency, query) = decode.query_sglang_ordered_decode(
+                &self.db,
+                input,
+                [sched.num_decode_requests, sched.sum_decode_kv_tokens],
+                evidence.is_some(),
+                coverage,
+            )?;
+            if let Some(rank) = evidence {
+                rank.decode_ms = Some(latency);
+                rank.queries.extend(query);
+            }
+            return Ok(latency);
         }
 
         // The whole-forward rewrite retains the original stage graph in

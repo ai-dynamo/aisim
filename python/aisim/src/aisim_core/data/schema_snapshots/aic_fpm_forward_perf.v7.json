@@ -1,6 +1,127 @@
 {
   "$id": "aic_fpm_forward_perf/v7",
   "additionalProperties": true,
+  "allOf": [
+    {
+      "else": {
+        "properties": {
+          "sglang_ordered_decode_route": {
+            "type": "null"
+          }
+        }
+      },
+      "if": {
+        "properties": {
+          "partition_policy": {
+            "const": "sglang_ordered_decode_v1"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "backend": {
+            "const": "sglang"
+          },
+          "cp": {
+            "const": 1
+          },
+          "dcp": {
+            "const": 1
+          },
+          "dp": {
+            "const": 1
+          },
+          "engram_residency": {
+            "const": "none"
+          },
+          "execution_profile": {
+            "const": "full"
+          },
+          "input_modality": {
+            "const": "text"
+          },
+          "kv_seed_regime": {
+            "const": "real_kv"
+          },
+          "measurement_policy": {
+            "const": "sglang_native_direct_device_timer_v1"
+          },
+          "measurement_reduction": {
+            "enum": [
+              "single_sample",
+              "actual_upper_median"
+            ]
+          },
+          "model_config_sha256": {
+            "const": ""
+          },
+          "native_total_kv_tokens": {
+            "maximum": 4294967295,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "observed_graph_mode": {
+            "const": "full_decode"
+          },
+          "observed_padded_tokens": {
+            "maximum": 4294967295,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "partition_policy": {
+            "const": "sglang_ordered_decode_v1"
+          },
+          "pp": {
+            "const": 1
+          },
+          "sglang_ordered_decode_route": {
+            "type": "string"
+          },
+          "source_sample_count": {
+            "maximum": 4294967295,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "system": {
+            "const": "vr_nvl72"
+          },
+          "timing_scope": {
+            "const": "sglang_rank0_device_timer_cuda"
+          },
+          "total_prefill_tokens": {
+            "const": 0
+          },
+          "workload_kind": {
+            "const": "decode"
+          }
+        },
+        "required": [
+          "sglang_ordered_decode_route",
+          "system",
+          "backend",
+          "partition_policy",
+          "timing_scope",
+          "measurement_policy",
+          "workload_kind",
+          "total_prefill_tokens",
+          "kv_seed_regime",
+          "observed_graph_mode",
+          "model_config_sha256",
+          "execution_profile",
+          "engram_residency",
+          "input_modality",
+          "dcp",
+          "dp",
+          "pp",
+          "cp",
+          "observed_padded_tokens",
+          "native_total_kv_tokens",
+          "source_sample_count",
+          "measurement_reduction"
+        ]
+      }
+    }
+  ],
   "description": "Schema-7 columns consumed in addition to the schema-6 row identity.",
   "properties": {
     "attention_backend": {
@@ -128,6 +249,19 @@
     "pp": {
       "title": "Pp",
       "type": "integer"
+    },
+    "sglang_ordered_decode_route": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Ordered past-KV token lengths and padded CUDA graph slots for SGLang Decode, as JSON.",
+      "title": "Sglang Ordered Decode Route"
     },
     "system": {
       "title": "System",

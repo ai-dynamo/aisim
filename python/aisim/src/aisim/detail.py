@@ -134,11 +134,34 @@ def _validate_performance_diagnostics(record: dict[str, Any]) -> None:
         require(isinstance(value, list), path, "a list")
 
     def fpm_coordinates(value: Any, path: str) -> None:
-        fields(value, path, {"batch_size", "total_prefill_tokens", "total_kv_read_tokens"})
+        fields(value, path, {"batch_size", "total_prefill_tokens", "total_kv_read_tokens"}, {"sglang_ordered_decode"})
         number(value["batch_size"], f"{path}.batch_size")
         if value["total_prefill_tokens"] is not None:
             number(value["total_prefill_tokens"], f"{path}.total_prefill_tokens")
         number(value["total_kv_read_tokens"], f"{path}.total_kv_read_tokens")
+        if "sglang_ordered_decode" in value:
+            route_path = f"{path}.sglang_ordered_decode"
+            route = value["sglang_ordered_decode"]
+            fields(route, route_path, {"past_kv_tokens", "padded_slots"})
+            past, padded = route["past_kv_tokens"], route["padded_slots"]
+            array(past, f"{route_path}.past_kv_tokens")
+            require(
+                bool(past) and all(type(tokens) is int and 0 <= tokens <= 0xFFFFFFFF for tokens in past),
+                f"{route_path}.past_kv_tokens",
+                "a nonempty list of unsigned 32-bit integers",
+            )
+            require(
+                type(padded) is int and len(past) <= padded <= 0xFFFFFFFF,
+                f"{route_path}.padded_slots",
+                "an unsigned 32-bit integer at least the number of active slots",
+            )
+            require(
+                len(past) == value["batch_size"]
+                and sum(past) == value["total_kv_read_tokens"]
+                and value["total_prefill_tokens"] in (None, 0),
+                route_path,
+                "consistent with the decode iteration totals",
+            )
 
     def fpm_query(value: Any, path: str) -> None:
         fields(value, path, {"phase", "model_path", "decode_baseline", "query", "resolution", "latency_ms", "support"})

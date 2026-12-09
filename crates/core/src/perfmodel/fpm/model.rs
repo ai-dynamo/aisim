@@ -1108,6 +1108,7 @@ impl ForwardPassPerfModel {
         &self,
         metrics_by_rank: &[ForwardPassMetrics],
     ) -> Result<Option<f64>, AicError> {
+        self.check_ordered_decode_estimator(metrics_by_rank)?;
         if let Some(prediction) = self.mixed_expert_prediction(metrics_by_rank, false)? {
             return Ok(prediction.estimate.latency_ms);
         }
@@ -1187,6 +1188,7 @@ impl ForwardPassPerfModel {
         &self,
         metrics: &[ForwardPassMetrics],
     ) -> Result<serde_json::Value, AicError> {
+        self.check_ordered_decode_estimator(metrics)?;
         if let Some(prediction) = self.mixed_expert_prediction(metrics, false)? {
             let route = self.mixed_expert_route(metrics, &prediction)?;
             return Ok(
@@ -1210,6 +1212,22 @@ impl ForwardPassPerfModel {
             })
             .transpose()?;
         Ok(serde_json::json!({"latency_ms":latency,"temporary_mixed_composition":route}))
+    }
+
+    fn check_ordered_decode_estimator(
+        &self,
+        metrics: &[ForwardPassMetrics],
+    ) -> Result<(), AicError> {
+        if metrics
+            .iter()
+            .any(|rank| rank.scheduled_requests.sglang_ordered_decode.is_some())
+            && !matches!(&self.mode, ForwardPassPerfMode::Native { .. })
+        {
+            return Err(AicError::FpmQueryUnsupported(
+                "SGLang ordered Decode requires native direct FPM timing".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn estimate_ordinary_time_ms(
@@ -1285,6 +1303,7 @@ impl ForwardPassPerfModel {
         &self,
         metrics_by_rank: &[ForwardPassMetrics],
     ) -> Result<crate::ForwardPassEstimate, AicError> {
+        self.check_ordered_decode_estimator(metrics_by_rank)?;
         if let Some(prediction) = self.mixed_expert_prediction(metrics_by_rank, true)? {
             return Ok(prediction.estimate);
         }
@@ -1350,6 +1369,7 @@ impl ForwardPassPerfModel {
         metrics_by_rank: &[ForwardPassMetrics],
         detail: RankDetail,
     ) -> Result<Option<NativeIterationEstimate>, AicError> {
+        self.check_ordered_decode_estimator(metrics_by_rank)?;
         let ForwardPassPerfMode::Native {
             engine,
             corrections,
