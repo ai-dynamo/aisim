@@ -1126,9 +1126,11 @@ function bindCharts(container, topology) {
   container.querySelectorAll("[data-point]").forEach(marker => {
     const open = () => {
       const point = topology.points[Number(marker.dataset.point)], selected = selectedGpu();
+      const availability = (key, field) => key === "aic" && point.aic_status === "unsupported"
+        ? "Unsupported" : metricAvailability(point[key], field);
       document.getElementById("point-content").innerHTML = `<h2 id="point-title">Concurrency ${point.concurrency}</h2><p>${escapeHtml(topologyLabel(topology))}</p><p>${escapeHtml(modelLabel(selected.model))} · ${escapeHtml(selected.workload.identity)} · ${escapeHtml(selected.gpu.gpu)} · ${escapeHtml(point.status)}</p>
         <details open><summary>Recorded prediction configuration</summary><table><tbody>${Object.entries(point.configuration || {}).map(([key,value]) => `<tr><th>${escapeHtml(key)}</th><td>${escapeHtml(value ?? "Not recorded")}</td></tr>`).join("")}</tbody></table><p>This table contains a subset of prediction settings. Configuration evidence is labeled separately; recorded settings alone do not establish server-knob parity.</p></details>
-        <table><thead><tr><th>Series</th><th>TTFT ms</th><th>TPOT ms</th><th>E2E ms</th><th>Output tok/s/GPU</th><th>Total tok/s/GPU</th></tr></thead><tbody>${Object.entries(SERIES_NAMES).map(([key,name]) => `<tr><th>${name}</th>${["ttft_ms", "tpot_ms", "e2e_ms", "output_per_gpu", "total_per_gpu"].map(f => `<td>${escapeHtml(metricAvailability(point[key], f))}</td>`).join("")}</tr>`).join("")}</tbody></table><p>Missing values are labeled when the artifact records a reason. — means no value or reason was recorded.</p>`;
+        <table><thead><tr><th>Series</th><th>TTFT ms</th><th>TPOT ms</th><th>E2E ms</th><th>Output tok/s/GPU</th><th>Total tok/s/GPU</th></tr></thead><tbody>${Object.entries(SERIES_NAMES).map(([key,name]) => `<tr><th>${name}</th>${["ttft_ms", "tpot_ms", "e2e_ms", "output_per_gpu", "total_per_gpu"].map(f => `<td>${escapeHtml(availability(key, f))}</td>`).join("")}</tr>`).join("")}</tbody></table><p>Missing values are labeled when the artifact records a reason. — means no value or reason was recorded.</p>`;
       document.getElementById("point-dialog").showModal();
     };
     marker.addEventListener("click", open);

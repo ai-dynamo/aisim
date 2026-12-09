@@ -857,6 +857,34 @@ test("a snapshot from a wheel without the legacy CLI is accepted and labeled", a
   assert.match(mixed.element("provenance-content").innerHTML, /bundled aiconfigurator CLI/);
 });
 
+test("point dialogs distinguish unsupported AIC results from failed and successful predictions", () => {
+  for (const status of ["unsupported", "failed", "success", undefined]) {
+    const data = withoutLegacyCli();
+    const topology = data.models[0].workloads[0].gpus[0].topologies[0];
+    const point = topology.points[0];
+    point.aic_status = status;
+    if (status === "success" || status === undefined) {
+      Object.assign(point.aic, {ttft_ms: 1, tpot_ms: 2, e2e_ms: 3, output_per_gpu: 4, total_per_gpu: 5});
+    }
+    const app = harness();
+    app.set("fixture", data);
+    app.run("state.data = fixture; selectDefault()");
+    const marker = app.element("test-point");
+    marker.dataset.point = "0";
+    app.element("test-chart").querySelectorAll = (selector) => selector === "[data-point]" ? [marker] : [];
+    let opened = false;
+    app.element("point-dialog").showModal = () => { opened = true; };
+    app.run('bindCharts(document.getElementById("test-chart"), selectedGpu().gpu.topologies[0])');
+    marker.events.click();
+    assert.equal(opened, true);
+    const html = app.element("point-content").innerHTML;
+    const cells = html.match(/<tr><th>AIC \(legacy CLI\)<\/th>(.*?)<\/tr>/s)[1];
+    const expected = status === "unsupported" ? Array(5).fill("Unsupported") :
+      status === "failed" ? Array(5).fill("Prediction failed") : ["1.00", "2.00", "3.00", "4.00", "5.00"];
+    assert.equal(cells, expected.map(value => `<td>${value}</td>`).join(""));
+  }
+});
+
 test("the unsupported AIC provenance claim requires point evidence despite aggregate counts", async () => {
   for (const status of [undefined, "success", "failed"]) {
     const data = withoutLegacyCli();
