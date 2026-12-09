@@ -5,6 +5,7 @@
 Unit tests for CLI API functions.
 """
 
+import logging
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -21,6 +22,63 @@ pytestmark = pytest.mark.unit
 
 class TestCLIEstimateUnit:
     """Unit tests for cli_estimate API internals."""
+
+    def test_static_estimate_cli_warns_for_both_fallback_donors(self, cli_parser, monkeypatch, caplog):
+        import aisim.legacy_cli.api as api
+        from aisim.legacy_cli.main import _run_estimate_mode
+
+        result = api.EstimateResult(
+            ttft=1.0,
+            tpot=2.0,
+            power_w=None,
+            isl=1024,
+            osl=32,
+            batch_size=1,
+            ctx_tokens=1024,
+            tp_size=1,
+            pp_size=1,
+            model_path="deepseek-ai/DeepSeek-R1",
+            system_name="gb200",
+            backend_name="sglang",
+            backend_version="test",
+            raw={},
+            mode="static",
+            moe_comm_fallbacks=(
+                MoECommFallback("context", "deepep_ht", 32, 8, 8, 1),
+                MoECommFallback("generation", "deepep_ll", 32, 8, 4, 1),
+            ),
+        )
+        estimate = MagicMock(return_value=result)
+        monkeypatch.setattr(api, "cli_estimate", estimate)
+        args = cli_parser.parse_args(
+            [
+                "estimate",
+                "--model-path",
+                result.model_path,
+                "--system",
+                result.system_name,
+                "--backend",
+                result.backend_name,
+                "--estimate-mode",
+                "static",
+                "--nextn",
+                "0",
+            ]
+        )
+
+        with caplog.at_level(logging.WARNING, logger="aisim.legacy_cli.main"):
+            _run_estimate_mode(args)
+
+        estimate.assert_called_once()
+        assert estimate.call_args.kwargs["mode"] == "static"
+        assert (
+            "Estimated MoE communication latency used fallback silicon data: "
+            "context/deepep_ht: requested EP32/node8; using EP8/node1 silicon data." in caplog.messages
+        )
+        assert (
+            "Estimated MoE communication latency used fallback silicon data: "
+            "generation/deepep_ll: requested EP32/node8; using EP4/node1 silicon data." in caplog.messages
+        )
 
     @pytest.mark.parametrize("mode", ["agg", "disagg"])
     @pytest.mark.parametrize("power_fields", [{}, {"power_w": None}, {"power_w": 0.0}, {"power_w": 450.0}])

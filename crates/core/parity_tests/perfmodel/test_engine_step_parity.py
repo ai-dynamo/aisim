@@ -65,6 +65,8 @@ class EngineStepParityCase:
     cp_size: int = 1
     agg_batch_size: int = 2
     agg_ctx_tokens: int | None = None
+    # The disagg driver prices per-worker batches only. Worker counts are
+    # historical capture metadata; throughput scaling is not covered here.
     disagg_prefill_batch_size: int = 1
     disagg_prefill_num_workers: int = 1
     disagg_decode_batch_size: int = 4
@@ -569,8 +571,7 @@ SMOKE_CASES = [
     ),
     # The bf16 checkpoint needs two TP16 pipeline stages to satisfy the
     # weight-memory bound. This is the second measured vLLM MoE lane and uses
-    # the same all-TP MoE topology with non-trivial disaggregated worker
-    # and decode-batch settings.
+    # the same all-TP MoE topology with a larger disaggregated decode batch.
     pytest.param(
         EngineStepParityCase(
             model_path="Qwen/Qwen3.8-2.4T-A95B",
