@@ -533,6 +533,24 @@ aisim onboard init \
 
 Replace the model, runtime and hardware inputs with your deployment's values. Framework support currently selects vLLM. Optional tokenizer, chat-template, and AISim revisions are recorded only when supplied.
 
+For a GPU whose system YAML is kept outside the AISim package, add
+`--system-spec /path/to/system.yaml` to the init command. Set `--gpu` to the
+system identifier in the existing FPM data and use its backend version label.
+These options are available in guided and scripted initialization, including
+when using `--model-config`.
+
+| Field or option | Meaning |
+| --- | --- |
+| `system_spec` / `--system-spec PATH` | Local AISim hardware YAML. The request embeds a normalized copy and the plan installs it as `systems/<gpu>.yaml`. Its data directory is `data/<gpu>`. `gpu.sm_version` supplies the request SM, and an explicit `--sm` must agree. |
+| `identity.system_device_name` / `--system-device-name NAME` | Optional CUDA device name recorded with the supplied spec for provenance. Setup and planning do not query the GPU. |
+
+The generated prediction and recommendation configurations search the plan's
+`systems/` directory. Install matching measured timings under
+`systems/data/<gpu>/` and supply the corresponding FPM model/resource profile
+when needed. Collect new measurements with a launcher qualified for that
+hardware. The built-in `onboard collect-fpm --execute` requires packaged
+hardware support.
+
 The backend identity and collection provenance have separate roles:
 
 | Field or option | Meaning |
