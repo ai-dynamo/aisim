@@ -356,10 +356,10 @@ contract.
 
 ## Migrate from the AIConfigurator CLI
 
-Use `aisim predict` and `aisim recommend` in place of the legacy
-`aiconfigurator` command. The
-[AIC migration guide](docs/aic-backward-compatibility/migration.md) maps each
-AIC command and input to its AISim counterpart.
+For serving prediction and configuration search, use `aisim predict` and
+`aisim recommend` in place of the legacy `aiconfigurator` command. The
+[AIC migration guide](docs/aic-backward-compatibility/migration.md) maps supported
+workflows and inputs and identifies workflows without a unified replacement.
 
 These AIC workflows have no unified `aisim` command. They remain available
 through the legacy `aiconfigurator` command in the current AISim wheel:
