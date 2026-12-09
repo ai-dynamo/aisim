@@ -38,6 +38,12 @@ RETIRED_UPSTREAM_TESTS = (
     "tests/unit/sdk/sweep/test_rate_match_parity.py",
     "tests/unit/sdk/sweep/test_sweep.py",
     "tests/unit/sdk/sweep/test_v41_default_sweep.py",
+    "tests/unit/sdk/task_v2/test_blackwell_gptoss.py",
+    "tests/unit/sdk/task_v2/test_g4_auto_participation.py",
+    "tests/unit/sdk/task_v2/test_task_config.py",
+    "tests/unit/sdk/task_v2/test_v1_compat.py",
+    "tests/unit/sdk/task_v2/test_wideep_deprecation.py",
+    "tests/unit/sdk/test_core_namespace.py",
     "tests/unit/sdk/test_inference_session.py",
     "tests/unit/support_matrix/test_framework_incompatibility.py",
     "tests/unit/support_matrix/test_hardware_incompatibility.py",
@@ -239,7 +245,18 @@ def test_repository_ledger_maps_original_packages_without_restoring_old_names(tm
 
 @pytest.mark.parametrize("added", [False, True], ids=["retired-edits", "retired-additions"])
 @pytest.mark.parametrize("retired_tests", [False, True], ids=["implementation", "tests"])
-def test_mixed_sync_applies_only_maintained_changes(tmp_path: Path, added: bool, retired_tests: bool) -> None:
+@pytest.mark.parametrize(
+    "test_source",
+    [
+        "tests/unit/sdk/test_package_layering.py",
+        "tests/unit/sdk/task_v2/test_coverage_candidates.py",
+        "tests/unit/sdk/task_v2/test_epd_real_database.py",
+        "tests/unit/sdk/task_v2/test_g2_data_gated.py",
+    ],
+)
+def test_mixed_sync_applies_only_maintained_changes(
+    tmp_path: Path, added: bool, retired_tests: bool, test_source: str
+) -> None:
     """Retired edits must neither block maintained updates nor recreate paths."""
     _git(tmp_path, "init")
     _git(tmp_path, "config", "user.name", "AISim test")
@@ -254,7 +271,6 @@ def test_mixed_sync_applies_only_maintained_changes(tmp_path: Path, added: bool,
     core_source.parent.mkdir(parents=True, exist_ok=True)
     core_before = (ROOT / core_target).read_bytes()
     core_source.write_bytes(core_before)
-    test_source = "tests/unit/sdk/test_package_layering.py"
     test_target = f"python/aisim/{test_source}"
     test_before = (ROOT / test_target).read_bytes()
     (tmp_path / test_source).parent.mkdir(parents=True, exist_ok=True)
