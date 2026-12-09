@@ -345,7 +345,7 @@ def test_exact_resolver_accepts_sglang_node1_deepep_substitution(gpus_per_node, 
 @pytest.mark.usefixtures("raw_data_coordinates")
 def test_exact_resolver_uses_shipped_gb200_sglang_ep32_coverage():
     """Resolve the asymmetric HT/LL donors through the shipped database lookup."""
-    from aisim.sdk.perf_database import get_database
+    from aisim_core.sdk.perf_database import get_database
 
     database = get_database("gb200", "sglang", "0.5.16")
     model_config = ModelConfig(
