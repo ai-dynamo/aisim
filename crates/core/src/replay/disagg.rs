@@ -215,6 +215,10 @@ impl DisaggActionQueues {
     }
 
     fn remove(&mut self, uuid: Uuid) {
+        // A request usually retires with nothing queued; skip the scans then.
+        if !self.queued_by_uuid.contains_key(&uuid) {
+            return;
+        }
         self.pending.retain(|(action_uuid, _)| *action_uuid != uuid);
         self.waiting_prefill
             .retain(|(action_uuid, _)| *action_uuid != uuid);
