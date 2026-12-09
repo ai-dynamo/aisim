@@ -31,6 +31,7 @@ pub struct PoolReplayRequest {
     pub generation: u64,
     pub engine: PoolEngineConfig,
     pub spec: ReplaySpec,
+    pub factory: ReplayEngineFactory,
     pub capture_opts: ReplayCaptureOptions,
     pub telemetry_interval_ms: f64,
     pub telemetry_observer: Box<dyn ReplayTelemetryObserver>,
@@ -262,6 +263,7 @@ impl PoolReplay {
         pool_id: String,
         generation: u64,
         engine: &PoolEngineConfig,
+        factory: ReplayEngineFactory,
         capture: PoolCaptureConfig,
         pool_runner: Option<Arc<dyn FleetPoolRunner>>,
     ) -> Result<Self> {
@@ -284,6 +286,7 @@ impl PoolReplay {
                     generation,
                     engine_cfg,
                     spec,
+                    factory,
                     thread_scale,
                     observations,
                     command_rx,
@@ -388,6 +391,7 @@ fn run_replay(
     generation: u64,
     engine: PoolEngineConfig,
     spec: ReplaySpec,
+    factory: ReplayEngineFactory,
     scale: Arc<ScaleTarget>,
     observations: RequestObservations,
     commands: Receiver<Command>,
@@ -427,6 +431,7 @@ fn run_replay(
             generation,
             engine,
             spec,
+            factory,
             capture_opts,
             telemetry_interval_ms: capture.telemetry_interval_ms,
             telemetry_observer,
@@ -439,7 +444,7 @@ fn run_replay(
             scale,
             observations,
         };
-        Replayer::with_composition(spec, ReplayEngineFactory::default(), composition)?
+        Replayer::with_composition(spec, factory, composition)?
             .with_capture_options(capture_opts)
             .with_telemetry_observer(capture.telemetry_interval_ms, telemetry_observer)?
             .run_with_source(Box::new(source))?

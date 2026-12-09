@@ -104,10 +104,24 @@ pub struct PoolEngineConfig {
     pub kv_cache: KvCacheConfig,
     pub speedup_ratio: f64,
     pub timing_model: TimingModelConfig,
+    /// Optional AISim FPM database mode (`"hybrid"`, `"silicon"`, `"empirical"`,
+    /// `"sol"`, or `"polynomial"`). When set to a non-polynomial mode, AISim's
+    /// `ForwardPassPerfModel` and `estimate_kv_cache` price this pool directly
+    /// for its model & GPU SKU instead of `Polynomial` + `hardware_speedup`.
+    pub perf_model: Option<String>,
+    /// Optional weight/KV precision hint (e.g. `"fp8"`, `"bf16"`, `"nvfp4"`).
+    /// Auto-inferred from the model name when omitted.
+    pub precision: Option<String>,
+    /// GPU memory fraction passed to `estimate_kv_cache` (default `0.90`).
+    pub gpu_memory_utilization: Option<f64>,
     /// Applies to workers added by scaling; a pool generation joins the
     /// router this long after it starts.
     pub startup_delay_ms: f64,
     pub handoff_latency_ms: f64,
+    /// Internal: disabled when FPM prices the target GPU natively so
+    /// `hardware_speedup` is not double-counted and `decode_speedup_ratio == 1.0`.
+    #[serde(skip)]
+    pub(crate) use_hardware_speedup_scaling: bool,
 }
 
 impl Default for PoolEngineConfig {
@@ -126,8 +140,12 @@ impl Default for PoolEngineConfig {
             kv_cache: KvCacheConfig::default(),
             speedup_ratio: 1.0,
             timing_model: TimingModelConfig::Polynomial,
+            perf_model: None,
+            precision: None,
+            gpu_memory_utilization: None,
             startup_delay_ms: 0.0,
             handoff_latency_ms: 0.0,
+            use_hardware_speedup_scaling: true,
         }
     }
 }
@@ -228,9 +246,14 @@ impl PoolEngineConfig {
         cfg.max_model_len = self.context_length;
         cfg.enable_prefix_caching = self.kv_cache.prefix_caching;
         cfg.enable_chunked_prefill = true;
-        let (prefill, decode) = hardware_speedup(&self.hardware);
-        cfg.speedup_ratio = prefill * self.speedup_ratio.max(1e-3);
-        cfg.decode_speedup_ratio = decode / prefill;
+        if self.use_hardware_speedup_scaling {
+            let (prefill, decode) = hardware_speedup(&self.hardware);
+            cfg.speedup_ratio = prefill * self.speedup_ratio.max(1e-3);
+            cfg.decode_speedup_ratio = decode / prefill;
+        } else {
+            cfg.speedup_ratio = self.speedup_ratio.max(1e-3);
+            cfg.decode_speedup_ratio = 1.0;
+        }
         cfg.timing_model = self.timing_model.clone();
         cfg
     }

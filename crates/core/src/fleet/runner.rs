@@ -26,6 +26,7 @@ use crate::fleet::config::{
     TraceRequestConfig,
 };
 use crate::fleet::engine::PoolEngineConfig;
+use crate::fleet::fpm::FleetFpmCache;
 use crate::fleet::network::{GIB, Network, Rng};
 use crate::fleet::output::{
     EventExecutionRecord, FleetSimOutput, PoolGenerationRecord, RequestRecord,
@@ -424,6 +425,7 @@ pub struct FleetReplayer<R: FleetRouter, P: FleetRoutingPolicy> {
     completed_count: u64,
     progress_stderr: bool,
     pool_runner: Option<Arc<dyn FleetPoolRunner>>,
+    fpm_cache: FleetFpmCache,
 }
 
 impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
@@ -698,6 +700,7 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             completed_count: 0,
             progress_stderr,
             pool_runner,
+            fpm_cache: FleetFpmCache::default(),
         };
 
         for p in &pool_configs {
@@ -800,26 +803,28 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
 
         let generation = 1u64;
         let capture = self.pool_capture_config(cfg.relay_report_window_ms);
+        let resolved = self.fpm_cache.resolve_pool(&cfg.model, &cfg.engine)?;
         let replay = PoolReplay::spawn(
             cfg.id.clone(),
             generation,
-            &cfg.engine,
+            &resolved.engine,
+            resolved.factory,
             capture,
             self.pool_runner.clone(),
         )?;
         let startup = if apply_startup {
-            cfg.engine.startup_delay_ms.max(0.0)
+            resolved.engine.startup_delay_ms.max(0.0)
         } else {
             0.0
         };
         let ready_at = (startup > 0.0).then_some(now_ms + startup);
-        let kv_total_blocks = cfg.engine.total_kv_blocks();
+        let kv_total_blocks = resolved.engine.total_kv_blocks();
         let state = PoolState {
             id: cfg.id.clone(),
             virtual_pool_id: virtual_pool_id.clone(),
             region: cfg.region.clone(),
             model: cfg.model.clone(),
-            engine: cfg.engine.clone(),
+            engine: resolved.engine,
             max_concurrency_override: cfg.max_concurrency,
             relay_window_ms: cfg.relay_report_window_ms,
             status: PoolStatus::Healthy,
@@ -2805,17 +2810,20 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
         };
         let old_gen = p.generation;
         let new_gen = old_gen + 1;
+        let model = p.model.clone();
         let engine = p.engine.clone();
         let relay_window_ms = p.relay_window_ms;
         let region = p.region.clone();
         let virtual_pool_id = p.virtual_pool_id.clone();
         let old_meta = p.meta_snapshot();
-        let startup = engine.startup_delay_ms.max(0.0);
+        let resolved = self.fpm_cache.resolve_pool(&model, &engine)?;
+        let startup = resolved.engine.startup_delay_ms.max(0.0);
         let capture = self.pool_capture_config(relay_window_ms);
         let fresh = PoolReplay::spawn(
             pool_id.to_owned(),
             new_gen,
-            &engine,
+            &resolved.engine,
+            resolved.factory,
             capture,
             self.pool_runner.clone(),
         )?;
@@ -2828,7 +2836,8 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             p.in_flight = 0;
             p.generating = 0;
             p.kv_active_blocks = 0;
-            p.kv_total_blocks = engine.total_kv_blocks();
+            p.kv_total_blocks = resolved.engine.total_kv_blocks();
+            p.engine = resolved.engine;
             p.pending_arrivals.clear();
             p.has_arrivals = false;
             mem::replace(&mut p.replay, fresh)
