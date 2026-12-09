@@ -319,14 +319,15 @@ def test_golden_facts_status_flags_the_swallowed_resolution_failure(pd):
 
 
 @pytest.mark.parametrize("backend,version", [("vllm", "0.30.0"), ("sglang", "0.5.21")])
-@pytest.mark.parametrize("local_config", [False, True])
+@pytest.mark.parametrize("local_model_arg", [None, "--model-path", "--model"])
 def test_golden_render_is_the_generators_naive_render_of_the_run(
-    pd, monkeypatch, tmp_path, backend, version, local_config
+    pd, monkeypatch, tmp_path, backend, version, local_model_arg
 ):
     """render_golden runs naive_render.py with the interpreter of the generator's environment. What
     lands under golden/ is what the generator's naive path gives for the run's model, GPU count,
     system, release, deployment target and cli_extra_args: every artifact, and the generator
-    parameters the render started from. The fpm target refuses to render without the
+    parameters the render started from. Both legacy model flags must override the driver's repo
+    with the local config. The fpm target refuses to render without the
     --benchmark-mode override, so cli_extra_args that do not reach the generator fail here too."""
     import yaml
 
@@ -351,11 +352,11 @@ def test_golden_render_is_the_generators_naive_render_of_the_run(
         + [arg for s in sets for arg in ("--generator-set", s)],
     }
     model_path = run["repo"]
-    if local_config:
+    if local_model_arg:
         config = tmp_path / "local-model" / "config.json"
         config.parent.mkdir()
         config.write_bytes((_get_model_config_path() / "Qwen--Qwen3-32B_config.json").read_bytes())
-        run["cli_extra_args"] += ["--model-path", str(config)]
+        run["cli_extra_args"] += [local_model_arg, str(config)]
         model_path = str(config.parent)
     art = pd.render_golden(run, pd.campaign_dir("naive"))
     assert art is not None, run.get("golden_error")

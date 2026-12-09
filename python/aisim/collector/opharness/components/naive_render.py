@@ -48,7 +48,9 @@ def main(argv: list[str] | None = None) -> None:
     # The driver reads the generator's warnings from this output (probe_driver.golden_facts_status).
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(filename)s:%(lineno)d %(message)s")
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--model-path", type=model_path, required=True, help="Hub repo id or a local model directory")
+    ap.add_argument(
+        "--model-path", "--model", type=model_path, required=True, help="Hub repo id or a local model directory"
+    )
     ap.add_argument("--total-gpus", type=int, required=True)
     ap.add_argument("--system", required=True)
     ap.add_argument("--backend", required=True)
