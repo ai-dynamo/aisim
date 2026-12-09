@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
+use serde::Serialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -250,9 +251,90 @@ impl TraceArrivalSource {
     }
 }
 
+/// Public lifecycle status of a physical pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FleetPoolStatus {
+    Healthy,
+    Down,
+    Retired,
+}
+
+/// Causal point-in-time snapshot of one physical pool at `now_ms`.
+#[derive(Debug, Clone, Serialize)]
+pub struct FleetPoolSnapshot {
+    pub pool_id: String,
+    pub virtual_pool_id: String,
+    pub region: String,
+    pub model: String,
+    pub hardware: String,
+    pub mode: String,
+    pub status: FleetPoolStatus,
+    pub generation: u64,
+    pub replicas: usize,
+    pub prefill_replicas: usize,
+    pub decode_replicas: usize,
+    pub total_gpus: usize,
+    pub max_concurrency: u64,
+    pub in_flight: u64,
+    pub generating: u64,
+    pub kv_active_blocks: u64,
+    pub kv_total_blocks: u64,
+    pub ready_at_ms: Option<f64>,
+    pub routable: bool,
+}
+
+/// Summary returned by [`FleetReplayer::advance_to`] after advancing the virtual
+/// clock strictly up to a target timestamp.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct FleetStepOutcome {
+    /// Current virtual clock in milliseconds after the step.
+    pub now_ms: f64,
+    /// Cumulative number of requests dispatched across the run so far.
+    pub dispatched_total: u64,
+    /// Cumulative number of requests completed across the run so far.
+    pub completed_total: u64,
+    /// Number of requests currently in flight (active in pools or returning over network).
+    pub in_flight: usize,
+    /// Whether all trace arrivals up to the arrival horizon have been admitted.
+    pub arrivals_done: bool,
+    /// Whether the simulation has completed all arrivals and drained all in-flight work.
+    pub finished: bool,
+    /// Number of newly completed requests emitted during this step.
+    pub newly_completed: u64,
+    /// Number of newly captured telemetry samples emitted during this step.
+    pub newly_sampled: u64,
+    /// Number of scheduled or dynamic events executed during this step.
+    pub newly_executed_events: u64,
+}
+
+/// Bounded-memory cumulative causal counters updated as requests complete and
+/// telemetry samples are emitted. Available in both in-memory and Parquet
+/// streaming modes.
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct FleetCausalStats {
+    pub dispatched: u64,
+    pub completed: u64,
+    pub ok: u64,
+    pub failed: u64,
+    pub sla_evaluated: u64,
+    pub sla_met: u64,
+    pub total_input_tokens: u64,
+    pub total_output_tokens: u64,
+    pub total_reused_input_tokens: u64,
+    pub ttft_ms_sum: f64,
+    pub ttft_count: u64,
+    pub e2e_ms_sum: f64,
+    pub e2e_count: u64,
+    pub egress_bytes: u64,
+    pub egress_cost_usd: f64,
+    pub telemetry_samples: u64,
+}
+
 enum OutputSink {
     InMemory {
         records: Vec<RequestRecord>,
+        samples: Vec<CapturedPoolSample>,
         telemetry: Option<FleetTelemetryCapture>,
     },
     Parquet {
@@ -274,13 +356,6 @@ impl OutputSink {
             Self::Parquet { telemetry, .. } => telemetry.is_some(),
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PoolStatus {
-    Healthy,
-    Down,
-    Retired,
 }
 
 struct PoolMetaSnapshot {
@@ -309,7 +384,7 @@ struct PoolState {
     engine: PoolEngineConfig,
     max_concurrency_override: Option<u64>,
     relay_window_ms: u64,
-    status: PoolStatus,
+    status: FleetPoolStatus,
     ready_at_ms: Option<f64>,
     runtime_id: u64,
     generation: u64,
@@ -330,7 +405,7 @@ impl PoolState {
     }
 
     fn is_routable(&self) -> bool {
-        self.status == PoolStatus::Healthy && self.ready_at_ms.is_none()
+        self.status == FleetPoolStatus::Healthy && self.ready_at_ms.is_none()
     }
 
     fn meta_snapshot(&self) -> PoolMetaSnapshot {
@@ -341,6 +416,30 @@ impl PoolState {
             region: self.region.clone(),
             hardware: self.engine.hardware.clone(),
             mode: self.engine.mode_name().to_owned(),
+        }
+    }
+
+    fn snapshot(&self) -> FleetPoolSnapshot {
+        FleetPoolSnapshot {
+            pool_id: self.id.clone(),
+            virtual_pool_id: self.virtual_pool_id.clone(),
+            region: self.region.clone(),
+            model: self.model.clone(),
+            hardware: self.engine.hardware.clone(),
+            mode: self.engine.mode_name().to_owned(),
+            status: self.status,
+            generation: self.generation,
+            replicas: self.engine.decode_workers(),
+            prefill_replicas: self.engine.prefill_workers(),
+            decode_replicas: self.engine.decode_workers(),
+            total_gpus: self.engine.total_gpus(),
+            max_concurrency: self.max_concurrency(),
+            in_flight: self.in_flight,
+            generating: self.generating,
+            kv_active_blocks: self.kv_active_blocks,
+            kv_total_blocks: self.kv_total_blocks,
+            ready_at_ms: self.ready_at_ms,
+            routable: self.is_routable(),
         }
     }
 }
@@ -423,6 +522,13 @@ pub struct FleetReplayer<R: FleetRouter, P: FleetRoutingPolicy> {
     total_egress_cost: f64,
     dispatched_count: u64,
     completed_count: u64,
+    samples_emitted_count: u64,
+    causal_stats: FleetCausalStats,
+    latest_pool_samples: BTreeMap<String, CapturedPoolSample>,
+    initialized: bool,
+    finished: bool,
+    wall_start: Option<Instant>,
+    last_progress: Option<Instant>,
     progress_stderr: bool,
     pool_runner: Option<Arc<dyn FleetPoolRunner>>,
     fpm_cache: FleetFpmCache,
@@ -445,6 +551,7 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             .then(|| FleetTelemetryCapture::new(cfg.capture.sample_interval_ms));
         let sink = OutputSink::InMemory {
             records: Vec::new(),
+            samples: Vec::new(),
             telemetry,
         };
         Self::build(cfg, router, routing_policy, sink, false, pool_runner)
@@ -698,6 +805,13 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             total_egress_cost: 0.0,
             dispatched_count: 0,
             completed_count: 0,
+            samples_emitted_count: 0,
+            causal_stats: FleetCausalStats::default(),
+            latest_pool_samples: BTreeMap::new(),
+            initialized: false,
+            finished: false,
+            wall_start: None,
+            last_progress: None,
             progress_stderr,
             pool_runner,
             fpm_cache: FleetFpmCache::default(),
@@ -747,10 +861,48 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             );
         }
 
-        for idx in 0..sim.sessions.len() {
-            if !sim.sessions[idx].turns.is_empty() {
-                let at = sim.sessions[idx].start_ms;
-                sim.schedule(
+        Ok(sim)
+    }
+
+    /// Idempotently initialize runtime scheduling (initial pool relay/ready
+    /// ticks, closed-loop sessions, pre-configured scheduled events, and first
+    /// trace arrival readiness). Shared by `run()`, `run_to_parquet()`, and
+    /// `advance_to()`.
+    pub fn ensure_initialized(&mut self) -> Result<()> {
+        if self.initialized {
+            return Ok(());
+        }
+        self.initialized = true;
+        self.wall_start = Some(Instant::now());
+        self.last_progress = Some(Instant::now());
+
+        let initial_pool_events: Vec<(String, u64, Option<f64>)> = self
+            .cfg
+            .pools
+            .iter()
+            .filter_map(|cfg| {
+                self.pools
+                    .get(&cfg.id)
+                    .map(|p| (p.id.clone(), p.generation, p.ready_at_ms))
+            })
+            .collect();
+        for (pool_id, generation, ready_at) in initial_pool_events {
+            if let Some(at) = ready_at {
+                self.schedule(
+                    at,
+                    EventKind::PoolReady {
+                        pool_id: pool_id.clone(),
+                        generation,
+                    },
+                );
+            }
+            self.schedule(0.0, EventKind::RelayTick { pool_id });
+        }
+
+        for idx in 0..self.sessions.len() {
+            if !self.sessions[idx].turns.is_empty() {
+                let at = self.sessions[idx].start_ms;
+                self.schedule(
                     at,
                     EventKind::SessionTurn {
                         session_idx: idx,
@@ -759,12 +911,14 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
                 );
             }
         }
-        for idx in 0..sim.events.len() {
-            let at = sim.events[idx].at_ms;
-            sim.schedule(at, EventKind::Scheduled { idx });
+        for idx in 0..self.events.len() {
+            let at = self.events[idx].at_ms;
+            self.schedule(at, EventKind::Scheduled { idx });
         }
 
-        Ok(sim)
+        // Prime the trace source so any I/O error surfaces immediately.
+        let _ = self.trace_source.peek_arrival_ms()?;
+        Ok(())
     }
 
     fn pool_capture_config(&self, relay_window_ms: u64) -> PoolCaptureConfig {
@@ -790,6 +944,7 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
     }
 
     fn spawn_pool(&mut self, cfg: &PoolConfig, now_ms: f64, apply_startup: bool) -> Result<()> {
+        self.ensure_region_registered(&cfg.region);
         let runtime_id = self.next_runtime_id;
         self.next_runtime_id += 1;
         let virtual_pool_id = cfg.effective_virtual_pool_id().to_owned();
@@ -801,7 +956,14 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
         };
         self.router.register_pool(&desc)?;
 
-        let generation = 1u64;
+        let generation = self
+            .pool_records
+            .iter()
+            .filter(|r| r.pool_id == cfg.id)
+            .map(|r| r.generation)
+            .max()
+            .unwrap_or(0)
+            + 1;
         let capture = self.pool_capture_config(cfg.relay_report_window_ms);
         let resolved = self.fpm_cache.resolve_pool(&cfg.model, &cfg.engine)?;
         let replay = PoolReplay::spawn(
@@ -827,7 +989,7 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             engine: resolved.engine,
             max_concurrency_override: cfg.max_concurrency,
             relay_window_ms: cfg.relay_report_window_ms,
-            status: PoolStatus::Healthy,
+            status: FleetPoolStatus::Healthy,
             ready_at_ms: ready_at,
             runtime_id,
             generation,
@@ -855,22 +1017,24 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             retired_ms: None,
             requests: 0,
         });
-        if let Some(at) = ready_at {
+        self.pools.insert(cfg.id.clone(), state);
+        if self.initialized {
+            if let Some(at) = ready_at {
+                self.schedule(
+                    at,
+                    EventKind::PoolReady {
+                        pool_id: cfg.id.clone(),
+                        generation,
+                    },
+                );
+            }
             self.schedule(
-                at,
-                EventKind::PoolReady {
+                now_ms,
+                EventKind::RelayTick {
                     pool_id: cfg.id.clone(),
-                    generation,
                 },
             );
         }
-        self.pools.insert(cfg.id.clone(), state);
-        self.schedule(
-            now_ms,
-            EventKind::RelayTick {
-                pool_id: cfg.id.clone(),
-            },
-        );
         Ok(())
     }
 
@@ -894,6 +1058,31 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
 
     fn emit_record(&mut self, rec: RequestRecord) -> Result<()> {
         self.completed_count += 1;
+        self.causal_stats.completed += 1;
+        if rec.ok {
+            self.causal_stats.ok += 1;
+        } else {
+            self.causal_stats.failed += 1;
+        }
+        if let Some(met) = rec.meets_sla {
+            self.causal_stats.sla_evaluated += 1;
+            if met {
+                self.causal_stats.sla_met += 1;
+            }
+        }
+        self.causal_stats.total_input_tokens += rec.input_tokens as u64;
+        self.causal_stats.total_output_tokens += rec.output_tokens as u64;
+        if let Some(reused) = rec.reused_input_tokens {
+            self.causal_stats.total_reused_input_tokens += reused as u64;
+        }
+        if let Some(ttft) = rec.ttft_ms {
+            self.causal_stats.ttft_ms_sum += ttft;
+            self.causal_stats.ttft_count += 1;
+        }
+        if let Some(e2e) = rec.e2e_ms {
+            self.causal_stats.e2e_ms_sum += e2e;
+            self.causal_stats.e2e_count += 1;
+        }
         match &mut self.sink {
             OutputSink::InMemory { records, .. } => {
                 records.push(rec);
@@ -908,13 +1097,23 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
         meta: &PoolMetaSnapshot,
         samples: Vec<ReplayTelemetrySnapshot>,
     ) -> Result<()> {
-        if samples.is_empty() || !self.capture_cfg.include_aisim_pool_captures {
+        if samples.is_empty()
+            || !self.capture_cfg.include_aisim_pool_captures
+            || !self.sink.has_telemetry()
+        {
             return Ok(());
         }
         let interval_ms = self.capture_cfg.sample_interval_ms.max(10.0);
         let sim_now = self.now_ms;
+        let count = samples.len() as u64;
+        self.samples_emitted_count += count;
+        self.causal_stats.telemetry_samples += count;
         match &mut self.sink {
-            OutputSink::InMemory { telemetry, .. } => {
+            OutputSink::InMemory {
+                samples: sample_log,
+                telemetry,
+                ..
+            } => {
                 let Some(tel) = telemetry else {
                     return Ok(());
                 };
@@ -948,12 +1147,16 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
                     boundary.end_ms = boundary.end_ms.max(sim_now);
                 }
                 for sample in samples {
-                    entry.samples.push(CapturedPoolSample {
+                    let captured = CapturedPoolSample {
                         pool_id: meta.pool_id.clone(),
                         generation: meta.generation,
                         phase: "profile",
                         sample,
-                    });
+                    };
+                    self.latest_pool_samples
+                        .insert(meta.pool_id.clone(), captured.clone());
+                    sample_log.push(captured.clone());
+                    entry.samples.push(captured);
                 }
                 Ok(())
             }
@@ -979,6 +1182,8 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
                         sample,
                     };
                     writer.push_telemetry_sample(&meta.virtual_pool_id, &captured)?;
+                    self.latest_pool_samples
+                        .insert(meta.pool_id.clone(), captured);
                 }
                 Ok(())
             }
@@ -1086,89 +1291,418 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
         }
     }
 
-    fn execute_loop(&mut self) -> Result<f64> {
-        let wall_start = Instant::now();
-        let mut last_progress = Instant::now();
-        let quantum = self.cfg.sync_interval_ms.max(0.1);
-        let mut window_end = quantum;
+    /// Current virtual simulation clock in milliseconds.
+    pub fn now_ms(&self) -> f64 {
+        self.now_ms
+    }
 
-        loop {
-            loop {
-                let next_q = self.queue.peek().map(|ev| ev.at_ms);
-                let next_t = self
-                    .trace_source
-                    .peek_arrival_ms()?
-                    .filter(|&t| self.explicit_horizon_ms.is_none_or(|h| t <= h));
-                match (next_q, next_t) {
-                    (Some(qt), Some(tt)) if qt < window_end && qt <= tt => {
-                        let ev = self.queue.pop().unwrap();
-                        self.now_ms = ev.at_ms;
-                        self.handle(ev.kind)?;
-                    }
-                    (_, Some(tt)) if tt < window_end => {
-                        let req = self.trace_source.pop()?.unwrap();
-                        self.now_ms = req.arrival_ms;
-                        self.last_trace_arrival_ms = Some(req.arrival_ms);
-                        self.on_trace_request(req)?;
-                    }
-                    (Some(qt), _) if qt < window_end => {
-                        let ev = self.queue.pop().unwrap();
-                        self.now_ms = ev.at_ms;
-                        self.handle(ev.kind)?;
-                    }
-                    _ => break,
-                }
-            }
+    /// Configured or derived arrival horizon in milliseconds (`f64::INFINITY`
+    /// for unbounded streaming traces before EOF).
+    pub fn horizon_ms(&self) -> f64 {
+        self.horizon_ms
+    }
 
-            if !self.arrivals_done {
-                let more_trace = self
-                    .trace_source
-                    .peek_arrival_ms()?
-                    .is_some_and(|t| self.explicit_horizon_ms.is_none_or(|h| t <= h));
-                if !more_trace {
-                    self.arrivals_done = true;
-                    if !self.horizon_ms.is_finite() {
-                        self.horizon_ms = self
-                            .explicit_horizon_ms
-                            .unwrap_or_else(|| self.last_trace_arrival_ms.map_or(1.0, |t| t + 1.0));
-                    }
-                }
-            }
+    /// Whether all arrivals up to the horizon and all in-flight requests have
+    /// completed (or [`Self::finish`] / [`Self::finish_to_parquet`] has been called).
+    pub fn is_finished(&self) -> bool {
+        self.finished || self.is_naturally_finished()
+    }
 
-            self.advance_pools(window_end)?;
-            self.now_ms = window_end;
-
-            if self.progress_stderr && last_progress.elapsed().as_secs_f64() >= 10.0 {
-                let wall_s = wall_start.elapsed().as_secs_f64().max(1e-6);
-                let sim_s = self.now_ms / 1000.0;
-                let rt = sim_s / wall_s;
-                let h = (sim_s as u64) / 3600;
-                let m = ((sim_s as u64) % 3600) / 60;
-                let s = sim_s % 60.0;
-                eprintln!(
-                    "[fleet-sim] sim={h:02}:{m:02}:{s:04.1} | dispatched={} | completed={} | in_flight={} | wall={wall_s:.1}s ({rt:.1}x rt)",
-                    self.dispatched_count,
-                    self.completed_count,
-                    self.in_flight.len() + self.returning.len(),
-                );
-                last_progress = Instant::now();
-            }
-
-            let hard_stop = if self.horizon_ms.is_finite() {
-                self.horizon_ms + self.cfg.drain_limit_ms
-            } else {
-                f64::INFINITY
-            };
-            let draining = self.arrivals_done && self.now_ms >= self.horizon_ms;
-            if draining && self.in_flight.is_empty() && self.returning.is_empty() {
-                break;
-            }
-            if self.now_ms >= hard_stop {
-                break;
-            }
-
-            window_end = self.next_window_end(window_end, quantum, hard_stop)?;
+    fn hard_stop_ms(&self) -> f64 {
+        if self.horizon_ms.is_finite() {
+            self.horizon_ms + self.cfg.drain_limit_ms
+        } else {
+            f64::INFINITY
         }
+    }
+
+    fn has_pending_session_turns_within_horizon(&self) -> bool {
+        self.queue.iter().any(|ev| {
+            matches!(ev.kind, EventKind::SessionTurn { .. }) && ev.at_ms <= self.horizon_ms
+        })
+    }
+
+    fn is_naturally_finished(&self) -> bool {
+        if !self.initialized {
+            return false;
+        }
+        let hard_stop = self.hard_stop_ms();
+        if self.now_ms >= hard_stop {
+            return true;
+        }
+        self.arrivals_done
+            && self.now_ms >= self.horizon_ms
+            && self.in_flight.is_empty()
+            && self.returning.is_empty()
+            && !self.has_pending_session_turns_within_horizon()
+    }
+
+    /// Advance the virtual clock and lockstep pools strictly up to `until_ms`.
+    ///
+    /// Strict causality guarantee: no request arrival, completion, or telemetry
+    /// sample with timestamp `> until_ms` is admitted, executed, or emitted.
+    pub fn advance_to(&mut self, until_ms: f64) -> Result<FleetStepOutcome> {
+        if !until_ms.is_finite() {
+            bail!("until_ms must be finite, got {until_ms}");
+        }
+        if until_ms < self.now_ms {
+            bail!(
+                "cannot step backwards: until_ms ({until_ms}) < current now_ms ({})",
+                self.now_ms
+            );
+        }
+        self.ensure_initialized()?;
+
+        let completed_before = self.completed_count;
+        let samples_before = self.samples_emitted_count;
+        let events_before = self.events_executed.len() as u64;
+
+        if !self.is_finished() && until_ms > self.now_ms {
+            self.step_until(Some(until_ms))?;
+        }
+
+        Ok(FleetStepOutcome {
+            now_ms: self.now_ms,
+            dispatched_total: self.dispatched_count,
+            completed_total: self.completed_count,
+            in_flight: self.in_flight.len() + self.returning.len(),
+            arrivals_done: self.arrivals_done,
+            finished: self.is_finished(),
+            newly_completed: self.completed_count - completed_before,
+            newly_sampled: self.samples_emitted_count - samples_before,
+            newly_executed_events: (self.events_executed.len() as u64) - events_before,
+        })
+    }
+
+    /// Causal point-in-time snapshot of all active physical pools at `now_ms`.
+    pub fn pool_snapshots(&self) -> Vec<FleetPoolSnapshot> {
+        self.pools.values().map(PoolState::snapshot).collect()
+    }
+
+    /// Number of prior pool generations currently draining in-flight requests.
+    pub fn draining_pool_count(&self) -> usize {
+        self.draining.len()
+    }
+
+    /// Bounded-memory cumulative causal counters at `now_ms`. Works identically
+    /// in both in-memory and streaming Parquet modes.
+    pub fn causal_stats(&self) -> FleetCausalStats {
+        let mut stats = self.causal_stats.clone();
+        stats.dispatched = self.dispatched_count;
+        stats.egress_bytes = self.total_egress_bytes;
+        stats.egress_cost_usd = self.total_egress_cost;
+        stats
+    }
+
+    /// Total number of completed [`RequestRecord`]s emitted so far.
+    pub fn record_count(&self) -> usize {
+        match &self.sink {
+            OutputSink::InMemory { records, .. } => records.len(),
+            OutputSink::Parquet { .. } => self.completed_count as usize,
+        }
+    }
+
+    /// Borrow all completed [`RequestRecord`]s emitted so far (in-memory mode;
+    /// empty slice in Parquet streaming mode).
+    pub fn records(&self) -> &[RequestRecord] {
+        match &self.sink {
+            OutputSink::InMemory { records, .. } => records.as_slice(),
+            OutputSink::Parquet { .. } => &[],
+        }
+    }
+
+    /// Borrow newly completed [`RequestRecord`]s starting from `cursor` without
+    /// draining them, so [`Self::finish`] still returns the complete output.
+    /// Returns an empty slice in Parquet streaming mode.
+    pub fn records_since(&self, cursor: usize) -> &[RequestRecord] {
+        match &self.sink {
+            OutputSink::InMemory { records, .. } => &records[cursor.min(records.len())..],
+            OutputSink::Parquet { .. } => &[],
+        }
+    }
+
+    /// Total number of captured [`CapturedPoolSample`]s emitted so far across all pools.
+    pub fn sample_count(&self) -> usize {
+        match &self.sink {
+            OutputSink::InMemory { samples, .. } => samples.len(),
+            OutputSink::Parquet { .. } => self.samples_emitted_count as usize,
+        }
+    }
+
+    /// Borrow newly captured [`CapturedPoolSample`]s across all pools starting
+    /// from `cursor` (in-memory mode; empty slice in Parquet streaming mode).
+    pub fn samples_since(&self, cursor: usize) -> &[CapturedPoolSample] {
+        match &self.sink {
+            OutputSink::InMemory { samples, .. } => &samples[cursor.min(samples.len())..],
+            OutputSink::Parquet { .. } => &[],
+        }
+    }
+
+    /// Total number of captured [`CapturedPoolSample`]s emitted so far for `pool_id`
+    /// (in-memory mode).
+    pub fn pool_sample_count(&self, pool_id: &str) -> usize {
+        match &self.sink {
+            OutputSink::InMemory {
+                telemetry: Some(tel),
+                ..
+            } => tel
+                .pool_telemetry
+                .get(pool_id)
+                .map_or(0, |cap| cap.samples.len()),
+            _ => 0,
+        }
+    }
+
+    /// Borrow newly captured [`CapturedPoolSample`]s for `pool_id` starting from
+    /// `cursor` (in-memory mode).
+    pub fn pool_samples_since(&self, pool_id: &str, cursor: usize) -> &[CapturedPoolSample] {
+        match &self.sink {
+            OutputSink::InMemory {
+                telemetry: Some(tel),
+                ..
+            } => tel
+                .pool_telemetry
+                .get(pool_id)
+                .map_or(&[], |cap| &cap.samples[cursor.min(cap.samples.len())..]),
+            _ => &[],
+        }
+    }
+
+    /// Latest causal [`CapturedPoolSample`] observed for `pool_id` at or before
+    /// `now_ms`. Available in both in-memory and bounded-memory Parquet modes.
+    pub fn latest_pool_sample(&self, pool_id: &str) -> Option<&CapturedPoolSample> {
+        self.latest_pool_samples.get(pool_id)
+    }
+
+    /// Latest causal [`CapturedPoolSample`] per pool at or before `now_ms`.
+    /// Available in both in-memory and bounded-memory Parquet modes.
+    pub fn latest_pool_samples(&self) -> &BTreeMap<String, CapturedPoolSample> {
+        &self.latest_pool_samples
+    }
+
+    /// Executed event records observed up to `now_ms`.
+    pub fn executed_events(&self) -> &[EventExecutionRecord] {
+        &self.events_executed
+    }
+
+    /// Newly executed event records starting from `cursor`.
+    pub fn executed_events_since(&self, cursor: usize) -> &[EventExecutionRecord] {
+        &self.events_executed[cursor.min(self.events_executed.len())..]
+    }
+
+    /// Newly emitted fleet timeline events starting from `cursor`.
+    /// Available in both in-memory and Parquet modes when capture is enabled.
+    pub fn timeline_events_since(&self, cursor: usize) -> &[FleetTimelineEvent] {
+        match &self.sink {
+            OutputSink::InMemory {
+                telemetry: Some(tel),
+                ..
+            } => &tel.timeline_events[cursor.min(tel.timeline_events.len())..],
+            OutputSink::Parquet {
+                telemetry: Some(tel),
+                ..
+            } => &tel.timeline_events[cursor.min(tel.timeline_events.len())..],
+            _ => &[],
+        }
+    }
+
+    /// Pool generation lifecycle records observed up to `now_ms`.
+    pub fn pool_generations(&self) -> &[PoolGenerationRecord] {
+        &self.pool_records
+    }
+
+    /// Serialized snapshot of the currently active arrival-time routing policy.
+    pub fn active_routing_policy_json(&self) -> Option<Value> {
+        self.routing_policy.active_policy_json()
+    }
+
+    /// Flush buffered Parquet Arrow batches on a step boundary (no-op in
+    /// in-memory mode).
+    pub fn flush_sink(&mut self) -> Result<()> {
+        match &mut self.sink {
+            OutputSink::InMemory { .. } => Ok(()),
+            OutputSink::Parquet { writer, .. } => writer.flush(),
+        }
+    }
+
+    /// Current Parquet stream counts (`None` in in-memory mode).
+    pub fn parquet_counts(&self) -> Option<ParquetStreamCounts> {
+        match &self.sink {
+            OutputSink::InMemory { .. } => None,
+            OutputSink::Parquet { writer, .. } => Some(writer.counts()),
+        }
+    }
+
+    /// Schedule a dynamic event for future execution at `event.at_ms`.
+    ///
+    /// Returns an error if `event.at_ms` is non-finite, earlier than `now_ms`,
+    /// or if the simulation has already been finalized.
+    pub fn schedule_event(&mut self, event: ScheduledEvent) -> Result<()> {
+        if self.finished {
+            bail!("cannot schedule event after FleetReplayer has finished");
+        }
+        if !event.at_ms.is_finite() {
+            bail!("scheduled event at_ms must be finite, got {}", event.at_ms);
+        }
+        if event.at_ms < self.now_ms {
+            bail!(
+                "cannot schedule event in the past: at_ms ({}) < now_ms ({})",
+                event.at_ms,
+                self.now_ms
+            );
+        }
+        self.ensure_initialized()?;
+        let at_ms = event.at_ms;
+        let idx = self.events.len();
+        self.events.push(event);
+        self.schedule(at_ms, EventKind::Scheduled { idx });
+        Ok(())
+    }
+
+    /// Immediately execute a dynamic event (`plan_change`, `routing_update`,
+    /// `pool_scale`, `pool_add`, `pool_retire`, etc.) at `self.now_ms` and
+    /// record it in `events_executed` and the fleet timeline identically to a
+    /// pre-scheduled event.
+    pub fn apply_event_now(&mut self, mut event: ScheduledEvent) -> Result<EventExecutionRecord> {
+        if self.finished {
+            bail!("cannot apply event after FleetReplayer has finished");
+        }
+        self.ensure_initialized()?;
+        event.at_ms = self.now_ms;
+        let idx = self.events.len();
+        self.events.push(event);
+        let before_len = self.events_executed.len();
+        self.on_scheduled(idx)?;
+        if self.events_executed.len() > before_len {
+            Ok(self.events_executed.last().unwrap().clone())
+        } else {
+            let skipped = EventExecutionRecord {
+                at_ms: self.now_ms,
+                event_type: self.events[idx].event_type.clone(),
+                status: "skipped".into(),
+                reason: Some("event had no applicable target or payload".into()),
+            };
+            self.events_executed.push(skipped.clone());
+            Ok(skipped)
+        }
+    }
+
+    fn step_until(&mut self, until_ms: Option<f64>) -> Result<()> {
+        let quantum = self.cfg.sync_interval_ms.max(0.1);
+        loop {
+            if self.is_naturally_finished() {
+                break;
+            }
+            let hard_stop = self.hard_stop_ms();
+            let limit = until_ms.map_or(hard_stop, |u| u.min(hard_stop));
+            if self.now_ms >= limit {
+                break;
+            }
+            let step_cap = if self.horizon_ms.is_finite() && self.now_ms < self.horizon_ms {
+                limit.min(self.horizon_ms)
+            } else {
+                limit
+            };
+            let window_end = self.next_window_end(self.now_ms, quantum, step_cap)?;
+            self.step_window(window_end)?;
+            if self.is_naturally_finished() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn step_window(&mut self, window_end: f64) -> Result<()> {
+        loop {
+            let next_q = self.queue.peek().map(|ev| ev.at_ms);
+            let next_t = self
+                .trace_source
+                .peek_arrival_ms()?
+                .filter(|&t| self.explicit_horizon_ms.is_none_or(|h| t <= h));
+            match (next_q, next_t) {
+                (Some(qt), Some(tt)) if qt < window_end && qt <= tt => {
+                    let ev = self.queue.pop().unwrap();
+                    self.now_ms = ev.at_ms;
+                    self.handle(ev.kind)?;
+                }
+                (_, Some(tt)) if tt < window_end => {
+                    let req = self.trace_source.pop()?.unwrap();
+                    self.now_ms = req.arrival_ms;
+                    self.last_trace_arrival_ms = Some(req.arrival_ms);
+                    self.on_trace_request(req)?;
+                }
+                (Some(qt), _) if qt < window_end => {
+                    let ev = self.queue.pop().unwrap();
+                    self.now_ms = ev.at_ms;
+                    self.handle(ev.kind)?;
+                }
+                _ => break,
+            }
+        }
+
+        if !self.arrivals_done {
+            let more_trace = self
+                .trace_source
+                .peek_arrival_ms()?
+                .is_some_and(|t| self.explicit_horizon_ms.is_none_or(|h| t <= h));
+            if !more_trace {
+                self.arrivals_done = true;
+                if !self.horizon_ms.is_finite() {
+                    self.horizon_ms = self
+                        .explicit_horizon_ms
+                        .unwrap_or_else(|| self.last_trace_arrival_ms.map_or(1.0, |t| t + 1.0));
+                }
+            }
+        }
+
+        self.advance_pools(window_end)?;
+
+        // Drain causal responses and triggered session turns whose timestamps
+        // fall strictly before `window_end` so callers inspecting at `window_end`
+        // see all completions in `[0, window_end)` and the queue never retains
+        // events earlier than `now_ms`.
+        while let Some(ev) = self.queue.peek() {
+            if ev.at_ms < window_end {
+                let ev = self.queue.pop().unwrap();
+                self.now_ms = ev.at_ms;
+                self.handle(ev.kind)?;
+            } else {
+                break;
+            }
+        }
+
+        self.now_ms = window_end;
+
+        if self.progress_stderr
+            && self
+                .last_progress
+                .is_some_and(|lp| lp.elapsed().as_secs_f64() >= 10.0)
+        {
+            let wall_s = self
+                .wall_start
+                .map_or(1e-6, |ws| ws.elapsed().as_secs_f64().max(1e-6));
+            let sim_s = self.now_ms / 1000.0;
+            let rt = sim_s / wall_s;
+            let h = (sim_s as u64) / 3600;
+            let m = ((sim_s as u64) % 3600) / 60;
+            let s = sim_s % 60.0;
+            eprintln!(
+                "[fleet-sim] sim={h:02}:{m:02}:{s:04.1} | dispatched={} | completed={} | in_flight={} | wall={wall_s:.1}s ({rt:.1}x rt)",
+                self.dispatched_count,
+                self.completed_count,
+                self.in_flight.len() + self.returning.len(),
+            );
+            self.last_progress = Some(Instant::now());
+        }
+
+        Ok(())
+    }
+
+    fn finalize_pools(&mut self) -> Result<()> {
+        if self.finished {
+            return Ok(());
+        }
+        self.finished = true;
 
         // Snapshot peak concurrency for every pool before draining/finishing.
         for (id, pool) in &self.pools {
@@ -1193,19 +1727,42 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
         if self.trace_summary.is_none() {
             self.trace_summary = self.trace_source.summary();
         }
-
-        Ok(wall_start.elapsed().as_secs_f64() * 1000.0)
+        Ok(())
     }
 
-    pub fn run(mut self) -> Result<FleetSimOutput> {
-        if self.sink.is_parquet() {
-            bail!("use run_to_parquet() when constructed with a Parquet sink");
+    fn run_to_completion(&mut self) -> Result<f64> {
+        self.ensure_initialized()?;
+        if self.horizon_ms.is_finite() && self.now_ms < self.horizon_ms {
+            let target = self.horizon_ms;
+            self.advance_to(target)?;
         }
-        let simulated_wall_ms = self.execute_loop()?;
+        self.step_until(None)?;
+        self.finalize_pools()?;
+        Ok(self
+            .wall_start
+            .map_or(0.0, |ws| ws.elapsed().as_secs_f64() * 1000.0))
+    }
+
+    /// Run the full simulation to completion and return in-memory output.
+    pub fn run(self) -> Result<FleetSimOutput> {
+        self.finish()
+    }
+
+    /// Drain any remaining arrivals and in-flight requests, finalize all pool
+    /// replays, and return the complete [`FleetSimOutput`].
+    pub fn finish(mut self) -> Result<FleetSimOutput> {
+        if self.sink.is_parquet() {
+            bail!(
+                "use finish_to_parquet() / run_to_parquet() when constructed with a Parquet sink"
+            );
+        }
+        let simulated_wall_ms = self.run_to_completion()?;
         let router_stats_by_region = self.router.stats_by_region();
 
         let (mut records, telemetry) = match self.sink {
-            OutputSink::InMemory { records, telemetry } => (records, telemetry),
+            OutputSink::InMemory {
+                records, telemetry, ..
+            } => (records, telemetry),
             OutputSink::Parquet { .. } => unreachable!(),
         };
 
@@ -1230,11 +1787,18 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
         })
     }
 
-    pub fn run_to_parquet(mut self) -> Result<FleetParquetSummary> {
+    /// Run the full simulation to completion and finalize the streaming Parquet output.
+    pub fn run_to_parquet(self) -> Result<FleetParquetSummary> {
+        self.finish_to_parquet()
+    }
+
+    /// Drain any remaining arrivals and in-flight requests, finalize all pool
+    /// replays, and close the streaming Parquet writers + `summary.json`.
+    pub fn finish_to_parquet(mut self) -> Result<FleetParquetSummary> {
         if !self.sink.is_parquet() {
-            bail!("use run() when constructed with an in-memory sink");
+            bail!("use finish() / run() when constructed with an in-memory sink");
         }
-        let simulated_wall_ms = self.execute_loop()?;
+        let simulated_wall_ms = self.run_to_completion()?;
         let router_stats_by_region = self.router.stats_by_region();
 
         let (output_dir, files, writer, telemetry) = match self.sink {
@@ -1270,7 +1834,9 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
         let sim_end_ms = self.now_ms;
 
         match &mut self.sink {
-            OutputSink::InMemory { records, telemetry } => {
+            OutputSink::InMemory {
+                records, telemetry, ..
+            } => {
                 let mut per_req_lookup: HashMap<String, (usize, Option<usize>)> = HashMap::new();
                 for (_, artifacts) in &harvested {
                     for pr in &artifacts.per_request {
@@ -1430,11 +1996,21 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
         }
     }
 
-    fn next_window_end(&mut self, now_ms: f64, quantum: f64, hard_stop: f64) -> Result<f64> {
+    fn next_grid_boundary(at_ms: f64, quantum: f64) -> f64 {
+        let mut next = ((at_ms / quantum).floor() + 1.0) * quantum;
+        if next <= at_ms {
+            next += quantum;
+        }
+        next
+    }
+
+    fn next_window_end(&mut self, now_ms: f64, quantum: f64, limit: f64) -> Result<f64> {
         let any_active = self.pools.values().any(|p| p.in_flight > 0)
-            || self.draining.iter().any(|d| d.in_flight > 0);
+            || self.draining.iter().any(|d| d.in_flight > 0)
+            || !self.returning.is_empty();
+        let next_step = Self::next_grid_boundary(now_ms, quantum);
         if any_active {
-            return Ok((now_ms + quantum).min(hard_stop));
+            return Ok(next_step.min(limit));
         }
         let next_q = self.queue.peek().map(|ev| ev.at_ms);
         let next_t = self
@@ -1448,8 +2024,16 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             (None, None) => None,
         };
         Ok(match earliest {
-            Some(at_ms) if at_ms > now_ms + quantum => (at_ms + quantum).min(hard_stop),
-            _ => (now_ms + quantum).min(hard_stop),
+            Some(at_ms) if at_ms >= limit => limit,
+            Some(at_ms) if at_ms > next_step => Self::next_grid_boundary(at_ms, quantum).min(limit),
+            Some(_) => next_step.min(limit),
+            None => {
+                if self.horizon_ms.is_finite() && now_ms < self.horizon_ms {
+                    self.horizon_ms.min(limit)
+                } else {
+                    next_step.min(limit)
+                }
+            }
         })
     }
 
@@ -1458,7 +2042,7 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
         for (id, pool) in &mut self.pools {
             // A down pool's replay has been told to finish; it is collected on
             // restore or at the end of the run and must not be advanced.
-            if pool.status == PoolStatus::Down {
+            if pool.status == FleetPoolStatus::Down {
                 continue;
             }
             let arrivals = mem::take(&mut pool.pending_arrivals);
@@ -1682,7 +2266,7 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             } => {
                 if let Some(pool) = self.pools.get_mut(&pool_id)
                     && pool.generation == generation
-                    && pool.status == PoolStatus::Healthy
+                    && pool.status == FleetPoolStatus::Healthy
                 {
                     pool.ready_at_ms = None;
                     self.push_timeline_event(
@@ -2311,7 +2895,7 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
                 if let Some(id) = ev.pool_id.as_deref() {
                     let old_gen = self.pools.get(id).map(|p| p.generation);
                     if let Some(p) = self.pools.get_mut(id) {
-                        p.status = PoolStatus::Down;
+                        p.status = FleetPoolStatus::Down;
                         p.replay.retire();
                     }
                     self.router.on_pool_retired(id);
@@ -2556,7 +3140,7 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
         let before_pools: Vec<Value> = self
             .pools
             .values()
-            .filter(|p| p.status == PoolStatus::Healthy)
+            .filter(|p| p.status == FleetPoolStatus::Healthy)
             .map(|p| {
                 json!({
                     "id": p.id,
@@ -2597,7 +3181,7 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             sorted_targets.sort_by(|a, b| a.id.cmp(&b.id));
             for target in sorted_targets {
                 if let Some(existing) = self.pools.get(&target.id) {
-                    let same_topology = existing.status == PoolStatus::Healthy
+                    let same_topology = existing.status == FleetPoolStatus::Healthy
                         && existing.region == target.region
                         && existing.model == target.model
                         && existing.virtual_pool_id == target.effective_virtual_pool_id()
@@ -2640,7 +3224,7 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
         let after_pools: Vec<Value> = self
             .pools
             .values()
-            .filter(|p| p.status == PoolStatus::Healthy)
+            .filter(|p| p.status == FleetPoolStatus::Healthy)
             .map(|p| {
                 json!({
                     "id": p.id,
@@ -2705,7 +3289,7 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
         };
         let entry = self.pool_peaks.entry(pool_id.to_owned()).or_insert(0);
         *entry = (*entry).max(pool.peak_in_flight);
-        pool.status = PoolStatus::Retired;
+        pool.status = FleetPoolStatus::Retired;
         self.router.on_pool_retired(pool_id);
 
         if graceful {
@@ -2830,7 +3414,7 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
 
         let old_replay = {
             let p = self.pools.get_mut(pool_id).unwrap();
-            p.status = PoolStatus::Healthy;
+            p.status = FleetPoolStatus::Healthy;
             p.ready_at_ms = (startup > 0.0).then_some(self.now_ms + startup);
             p.generation = new_gen;
             p.in_flight = 0;

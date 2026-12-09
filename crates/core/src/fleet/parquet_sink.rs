@@ -819,6 +819,34 @@ impl FleetParquetWriter {
         self.records.total_written + self.records.buffered as u64
     }
 
+    /// Flush all buffered Arrow record batches to their underlying Parquet
+    /// writers so stepped runs can checkpoint progress to disk.
+    pub fn flush(&mut self) -> Result<()> {
+        self.records.flush()?;
+        if let Some(buf) = &mut self.telemetry_samples {
+            buf.flush()?;
+        }
+        if let Some(buf) = &mut self.lifecycle {
+            buf.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Cumulative row counts written or buffered across all active Parquet streams.
+    pub fn counts(&self) -> ParquetStreamCounts {
+        ParquetStreamCounts {
+            records: self.records.total_written + self.records.buffered as u64,
+            telemetry_samples: self
+                .telemetry_samples
+                .as_ref()
+                .map_or(0, |b| b.total_written + b.buffered as u64),
+            lifecycle_events: self
+                .lifecycle
+                .as_ref()
+                .map_or(0, |b| b.total_written + b.buffered as u64),
+        }
+    }
+
     pub fn finish(self, mut summary: FleetParquetSummary) -> Result<FleetParquetSummary> {
         let records_count = self.records.close()?;
         let samples_count = match self.telemetry_samples {

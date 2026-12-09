@@ -44,8 +44,9 @@ pub use router::{
     FleetRoutingRequest, NoOpRoutingPolicy,
 };
 pub use runner::{
-    FleetReplayer, collect_regions, run_simulation, run_simulation_to_parquet_dir,
-    run_simulation_with_adapters, run_simulation_with_adapters_to_parquet_dir,
+    FleetCausalStats, FleetPoolSnapshot, FleetPoolStatus, FleetReplayer, FleetStepOutcome,
+    collect_regions, run_simulation, run_simulation_to_parquet_dir, run_simulation_with_adapters,
+    run_simulation_with_adapters_to_parquet_dir,
 };
 pub use telemetry::{
     AisimPoolTelemetryCapture, CapturedPoolRequest, CapturedPoolSample,

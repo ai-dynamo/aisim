@@ -428,7 +428,7 @@ impl Default for EventCaptureConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct ScheduledEvent {
     pub at_ms: f64,
     #[serde(default)]
