@@ -159,16 +159,13 @@ Use `aisim` and `aisim_core` for new Python imports; `aisimulate` and `aisimulat
 
 ### With Dynamo
 
-Use the AISim 0.14 RC4 and matching Dynamo 1.7 RC wheels on Linux with Python
-3.12 in a fresh environment. Place the three wheels in `./wheels/`, or set
-`AISIM_RC_WHEELHOUSE` to their directory:
+In a fresh Linux environment with Python 3.12, install the published AISim
+and Dynamo wheels together so pip can select compatible releases.
 
 <!-- readme-check: dynamo-install -->
 ```bash
-python3 -m pip install \
-  "${AISIM_RC_WHEELHOUSE:-./wheels}"/aisim-*.whl \
-  "${AISIM_RC_WHEELHOUSE:-./wheels}"/ai_dynamo-*.whl \
-  "${AISIM_RC_WHEELHOUSE:-./wheels}"/ai_dynamo_runtime-*.whl
+python3 -m pip install --extra-index-url https://pypi.nvidia.com \
+  --only-binary=aisim,ai-dynamo,ai-dynamo-runtime aisim ai-dynamo
 python3 -m pip check
 aisim predict --help
 ```

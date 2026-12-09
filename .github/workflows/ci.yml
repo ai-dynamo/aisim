@@ -1165,11 +1165,6 @@ jobs:
     uses: ./.github/workflows/readme-checks.yml
     permissions:
       contents: read
-      actions: read
-    secrets:
-      ARTIFACTORY_TOKEN: ${{ secrets.ARTIFACTORY_TOKEN }}
-    with:
-      pr_number: ${{ needs.select-full-ci.outputs.pr-number }}
 
   readiness:
     name: Full CI Success
