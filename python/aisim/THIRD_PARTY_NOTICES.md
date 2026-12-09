@@ -2292,6 +2292,25 @@ Copyright 2018- The Hugging Face team. All rights reserved.
    limitations under the License.
 ```
 
+## DeepSeek-V4.1-Flash forward latency measurements
+
+Repository-root `benchmarks/evidence/autosim-forward-latency/results.json`
+and `independent-results.json` in the same directory are derived from
+NVIDIA's measured SGLang forward latencies. The first file selects B300
+calibration rows. The second reports medians of ten qualified held-out
+attempts per geometry on GB200, H200 and B200. Both add new predictions and
+error statistics. The adjacent README summarizes those derived results.
+
+- Source: [ai-dynamo/aisim-data at revision d52be03b2c3b986921674122d5402eed6a2b8af2](https://huggingface.co/datasets/ai-dynamo/aisim-data/tree/d52be03b2c3b986921674122d5402eed6a2b8af2/data/fpm/deepseek-ai--DeepSeek-V4.1-Flash).
+- Original paths under the linked directory: the two B300 SGLang full-profile
+  `fpm/fpm_forward_perf.full.parquet` files, the GB200 TP4
+  `fpm/provenance/gb200-tp4-full-raw.tar.gz`, the H200 TP4
+  `fpm/provenance/original/formal/raw-evidence.tar.gz`, and the B200 TP4
+  `fpm/provenance/original/raw-evidence.tar.gz`. The profile manifests in
+  `src/aisim_core/systems/profiles/dsv41_fpm/` identify the configuration paths.
+- Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+  Apache-2.0. The repository LICENSE includes the license terms.
+
 ## Published FPM dataset pin manifests
 
 The `hf_dataset.json` manifests and adjacent attribution README files under
