@@ -1298,6 +1298,53 @@ def test_worker_killed_by_a_signal_without_a_stop_request_still_fails(tmp_path):
     assert result["exit_code"] == -signal.SIGTERM
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+@pytest.mark.parametrize("worker_signal", ["SIGSEGV", "SIGKILL"])
+def test_worker_killed_by_a_different_signal_during_a_stop_request_still_fails(tmp_path, monkeypatch, worker_signal):
+    import signal
+
+    # The supervisor records SIGTERM as the worker exit is observed, but the worker died from
+    # another signal; that is a crash or a kill, not the stop request.
+    sent = _sigterm_when_the_worker_exit_is_observed(monkeypatch)
+    previous = signal.getsignal(signal.SIGTERM)
+    result = _run_script(tmp_path, f"import os, signal\nos.kill(os.getpid(), signal.{worker_signal})\n")
+    assert sent
+    assert result["status"] == "failed"
+    assert result["exit_code"] == -getattr(signal, worker_signal)
+    assert signal.getsignal(signal.SIGTERM) is previous
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+def test_a_handler_installed_outside_python_is_left_in_place(tmp_path, monkeypatch):
+    import signal
+
+    # signal.getsignal reports a handler installed outside Python (an embedding host) as None,
+    # and signal.signal returns None for it and cannot restore it. Simulate that for SIGTERM.
+    real_getsignal, real_signal = signal.getsignal, signal.signal
+    installed = []
+
+    def getsignal(signum):
+        return None if signum == signal.SIGTERM else real_getsignal(signum)
+
+    def install(signum, handler):
+        installed.append(signum)
+        previous = real_signal(signum, handler)
+        return None if signum == signal.SIGTERM else previous
+
+    previous = real_getsignal(signal.SIGTERM)
+    monkeypatch.setattr(signal, "getsignal", getsignal)
+    monkeypatch.setattr(signal, "signal", install)
+    try:
+        result = _run_script(tmp_path, "pass\n")
+    finally:
+        monkeypatch.undo()
+        current = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, previous)
+    assert result["status"] == "completed"
+    assert signal.SIGTERM not in installed
+    assert current is previous
+
+
 @pytest.mark.parametrize(
     "stop_request",
     [False, pytest.param(True, marks=pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals"))],

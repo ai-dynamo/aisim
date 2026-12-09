@@ -187,13 +187,16 @@ class _TerminationSignal:
     Slurm, ``timeout`` and a plain ``kill`` send SIGTERM; closing the SSH session
     or terminal that runs the supervisor in the foreground sends SIGHUP, which
     the worker in its own session never receives. A signal the supervisor
-    inherited as ignored (SIGHUP under ``nohup``) stays ignored.
+    inherited as ignored (SIGHUP under ``nohup``) stays ignored, and so does a
+    handler installed outside Python, which ``signal.getsignal`` reports as
+    ``None`` and ``signal.signal`` could not put back.
     """
 
     SIGNALS = tuple(getattr(signal, name) for name in ("SIGTERM", "SIGHUP") if hasattr(signal, name))
 
     def __init__(self) -> None:
         self.received = False
+        self.signals: set[int] = set()
         self._previous: dict[int, Any] = {}
 
     def __enter__(self) -> _TerminationSignal:
@@ -201,7 +204,10 @@ class _TerminationSignal:
         if threading.current_thread() is threading.main_thread():
             for signum in self.SIGNALS:
                 # Keep an inherited SIG_IGN: a run started under nohup must survive the hangup.
-                if signal.getsignal(signum) is signal.SIG_IGN:
+                # Keep a handler installed outside Python (getsignal returns None) as well:
+                # signal.signal cannot restore None, so replacing it would leave ours behind.
+                current = signal.getsignal(signum)
+                if current is signal.SIG_IGN or current is None:
                     continue
                 self._previous[signum] = signal.signal(signum, self._handle)
         return self
@@ -214,6 +220,7 @@ class _TerminationSignal:
     def _handle(self, signum: int, frame: Any) -> None:
         # The polling loop acts on the flag; raising here could interrupt OwnedTree.close().
         self.received = True
+        self.signals.add(signum)
 
 
 class OwnedTree:
@@ -302,19 +309,20 @@ def run_process(
     # here, once the previous handler is back and nothing else can record one; a signal from this
     # point on takes the previous handler's action, after the owned tree is closed. The worker exit
     # was already classified, so a timeout, resource refusal or ordinary failure is kept.
-    if termination.received and _stopped_by_the_same_request(report):
+    if termination.received and _stopped_by_the_same_request(report, termination.signals):
         report["status"], report["reason"] = "cancelled", "execution cancelled"
     return report
 
 
-def _stopped_by_the_same_request(report: dict[str, Any]) -> bool:
+def _stopped_by_the_same_request(report: dict[str, Any], signals: set[int]) -> bool:
     if report["status"] == "completed":
         return True
-    # systemd and Slurm signal the whole unit, in no fixed order. A worker that died from a
-    # signal was stopped by the same request even when the supervisor's copy arrived only after
-    # the poll loop saw the exit, so the run was stopped, not failed.
+    # systemd and Slurm signal the whole unit, in no fixed order. A worker that died from the
+    # signal the supervisor received was stopped by the same request even when the supervisor's
+    # copy arrived only after the poll loop saw the exit, so the run was stopped, not failed. A
+    # worker killed by another signal (a SIGSEGV crash, an OOM SIGKILL) keeps its failure.
     code = report.get("exit_code")
-    return report["status"] == "failed" and code is not None and code < 0
+    return report["status"] == "failed" and code is not None and code < 0 and -code in signals
 
 
 def _run_process(
