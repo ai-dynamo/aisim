@@ -2364,15 +2364,23 @@ struct Watched<P> {
     placed: usize,
     held: Option<Uuid>,
     routed: Rc<RefCell<Vec<Uuid>>>,
+    /// The instants at which the runtime advanced this router's clock.
+    advanced: Rc<RefCell<Vec<f64>>>,
 }
 
 impl<P> Watched<P> {
-    fn new(inner: P, holds: bool, routed: Rc<RefCell<Vec<Uuid>>>) -> Self {
+    fn new(
+        inner: P,
+        holds: bool,
+        routed: Rc<RefCell<Vec<Uuid>>>,
+        advanced: Rc<RefCell<Vec<f64>>>,
+    ) -> Self {
         Self {
             inner,
             placed: usize::from(!holds),
             held: None,
             routed,
+            advanced,
         }
     }
 
@@ -2446,6 +2454,11 @@ where
         usize::from(self.held.is_some())
     }
 
+    fn advance_clock(&mut self, now_ms: f64) -> anyhow::Result<Vec<Placement>> {
+        self.advanced.borrow_mut().push(now_ms);
+        self.inner.advance_clock(now_ms)
+    }
+
     fn worker_ready(
         &mut self,
         worker: WorkerTopology,
@@ -2481,6 +2494,7 @@ where
 struct WatchedComposition {
     holds: bool,
     routed: Rc<RefCell<Vec<Uuid>>>,
+    advanced: Rc<RefCell<Vec<f64>>>,
 }
 
 impl ReplayComposition for WatchedComposition {
@@ -2498,6 +2512,7 @@ impl ReplayComposition for WatchedComposition {
             AggregatedRoundRobinPlacement::new(dp_size, topology),
             self.holds,
             self.routed.clone(),
+            self.advanced.clone(),
         ))
     }
 
@@ -2513,11 +2528,13 @@ impl ReplayComposition for WatchedComposition {
                 PoolRoundRobinPlacement::new(prefill_topology),
                 self.holds,
                 Rc::default(),
+                Rc::default(),
             ),
             Watched::new(
                 PoolRoundRobinPlacement::new(decode_topology),
                 false,
                 self.routed.clone(),
+                self.advanced.clone(),
             ),
         ))
     }
@@ -2755,6 +2772,48 @@ fn cancelling_a_finished_request_leaves_engine_timing_unchanged() {
             "{label}"
         );
         assert_eq!(log.borrow().terminals.len(), 2, "{label}");
+    }
+}
+
+/// A wakeup that only cancels a finished request is an empty step, like one
+/// that does nothing: at an instant with no engine event it does not reach
+/// the router. Request 1 has ended by 10, so the wakeups at 20, 30 and 40
+/// find nothing in flight, and the router's clock is advanced at the same
+/// instants whether or not they cancel it.
+#[test]
+fn cancelling_a_finished_request_at_an_idle_instant_does_not_reach_the_router() {
+    for (backend, disaggregated) in topologies() {
+        let label = format!("{backend:?} disaggregated={disaggregated}");
+        let advanced_with = |cancelled: &[u128]| {
+            let composition = WatchedComposition::default();
+            let advanced = composition.advanced.clone();
+            let source = [20.0, 30.0, 40.0].into_iter().fold(
+                Canceller::default().submit(0.0, direct_request(1, 1, None)),
+                |source, at_ms| source.cancel(at_ms, cancelled.iter().copied()),
+            );
+            let log = source.log();
+            Replayer::with_composition(
+                spec(backend, disaggregated),
+                ReplayEngineFactory::new(),
+                composition,
+            )
+            .unwrap()
+            .run_with_source(Box::new(source))
+            .unwrap_or_else(|error| panic!("{label}: {error}"));
+            let steps: Vec<f64> = log.borrow().steps.iter().map(|(at_ms, _)| *at_ms).collect();
+            assert!(
+                [20.0, 30.0, 40.0].iter().all(|at_ms| steps.contains(at_ms)),
+                "{label}: {steps:?}"
+            );
+            assert_eq!(log.borrow().terminals.len(), 1, "{label}");
+            advanced.take()
+        };
+        let idle = advanced_with(&[]);
+        assert!(
+            !idle.is_empty() && idle.iter().all(|at_ms| *at_ms < 20.0),
+            "{label}: {idle:?}"
+        );
+        assert_eq!(advanced_with(&[1]), idle, "{label}");
     }
 }
 

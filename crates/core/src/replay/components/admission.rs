@@ -164,8 +164,12 @@ struct ExternalSource {
     /// Submitted requests whose client-visible terminal has not been reported.
     open: FxHashSet<Uuid>,
     /// Cancellations from the source's steps, held until the runtime applies
-    /// them after releasing those steps' arrivals.
+    /// them after releasing those steps' arrivals. One of a request already
+    /// at its terminal is dropped, unless `cancellations_refused`.
     cancellations: Vec<Uuid>,
+    /// The runtime fails the run at any cancellation, so it must see each
+    /// one, also of a request already at its terminal.
+    cancellations_refused: bool,
 }
 
 impl ExternalSource {
@@ -189,6 +193,7 @@ impl ExternalSource {
             reaction_admitted: false,
             open: FxHashSet::default(),
             cancellations: Vec::new(),
+            cancellations_refused: false,
         }
     }
 
@@ -206,7 +211,7 @@ impl ExternalSource {
     }
 
     /// Holds submissions until native arrivals are released. Returns whether
-    /// a step ran and neither submitted nor cancelled anything.
+    /// a step ran and neither submitted a request nor kept a cancellation.
     fn wakeup_step(&mut self, now_ms: f64, cluster_in_flight: usize) -> Result<bool> {
         self.observe(now_ms);
         if !self.started {
@@ -300,7 +305,11 @@ impl ExternalSource {
                     "cancelled request {uuid}, which it never submitted"
                 )));
             }
-            self.cancellations.push(uuid);
+            // A request at its terminal has nothing to cancel, so a step
+            // that cancels only such requests is empty.
+            if self.cancellations_refused || self.open.contains(&uuid) {
+                self.cancellations.push(uuid);
+            }
         }
         self.wakeup_ms = self.source.next_wakeup_ms();
         if let Some(wakeup) = self.wakeup_ms
@@ -468,9 +477,18 @@ impl<Metadata: ReplayAdmissionMetadata> AdmissionQueue<Metadata> {
         }
     }
 
+    /// The runtime cannot honour a cancellation: keep every one an external
+    /// source asks for, also of a request already at its terminal, so that
+    /// the runtime fails the run at it.
+    pub(crate) fn refuse_source_cancellations(&mut self) {
+        if let AdmissionSource::External(external) = &mut self.source {
+            external.cancellations_refused = true;
+        }
+    }
+
     /// The cancellations an external source asked for in its steps so far, in
     /// order. Call after releasing arrivals, so that every cancelled request
-    /// has been admitted; one no longer live reached its terminal first.
+    /// has been admitted; one no longer live reached its terminal since its step.
     pub(crate) fn take_source_cancellations(&mut self) -> Vec<Uuid> {
         match &mut self.source {
             AdmissionSource::External(external) => std::mem::take(&mut external.cancellations),

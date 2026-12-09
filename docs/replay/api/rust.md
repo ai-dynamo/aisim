@@ -268,7 +268,8 @@ request's arrival as that instant. Each instant `t` runs four phases:
 
 An instant whose only activity is an empty wakeup step leaves engine state
 untouched, so idle wakeups never change engine timing. A step that cancels a
-request is not empty. Worker removal,
+request is not empty, unless every request it cancels is already at its
+terminal. Worker removal,
 telemetry and scaling never run at an instant while delivered feedback still
 awaits a step. Feedback that only emerges in a later drain pass at that instant
 (a prefill rejection, say) can still bring a reaction after a telemetry or

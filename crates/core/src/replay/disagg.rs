@@ -1342,6 +1342,8 @@ where
             self.collector
                 .set_encoder_gpus(spec.instances * spec.gpus_per_instance);
             self.encoder = Some(EncoderPool::new(spec, timing));
+            // The pool cannot release a request it is encoding.
+            self.admission.refuse_source_cancellations();
         }
         self
     }
