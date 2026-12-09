@@ -146,10 +146,10 @@ real benchmarks.
 ## Legacy CLI compatibility
 
 The current AISim wheel provides the legacy `aiconfigurator` command.
-Removal is planned after the workflows retained in AISim have
-verified replacements in the unified `aisim` CLI or generator API. Unsupported
-workflows will be removed without replacements. Use `aisim` for new prediction
-and recommendation workflows. The
+It will be removed in a later AISim release, after the workflows retained in AISim
+have verified replacements in the unified `aisim` CLI or generator API. Unsupported
+workflows will be removed without replacements. The migration guide names that
+release before it ships. Use `aisim` for new prediction and recommendation workflows. The
 [migration guide](https://github.com/ai-dynamo/aisim/blob/main/docs/aic-backward-compatibility/migration.md)
 explains replacements and remaining differences; the
 [legacy CLI guide](https://github.com/ai-dynamo/aisim/blob/main/docs/aic-backward-compatibility/cli.md)

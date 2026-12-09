@@ -388,11 +388,12 @@ development, releases, issues, and pull requests; open all new issues and pull
 requests in this repository.
 
 The `aiconfigurator` compatibility command remains available from the
-current `aisim` wheel. Removal is planned after the workflows retained in AISim
-have verified replacements in the unified `aisim` CLI or generator API.
-Unsupported workflows will be removed without replacements. Until then, the
-compatibility command remains available for the
-workflows identified in the migration guide.
+current `aisim` wheel. It will be removed in a later AISim release, after the
+workflows retained in AISim have verified replacements in the unified `aisim`
+CLI or generator API. Unsupported workflows will be removed without replacements.
+The [migration guide](docs/aic-backward-compatibility/migration.md#command-mapping)
+names that release before it ships. Until then, the compatibility command remains
+available for the workflows identified in the migration guide.
 
 ## Experimental status and validation boundary
 

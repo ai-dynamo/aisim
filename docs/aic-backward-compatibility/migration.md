@@ -60,6 +60,12 @@ All six `aiconfigurator cli` commands remain in the AISim wheel. Keep their
 original arguments when using compatibility workflows. There is no automatic
 converter for AIC experiment files or a flag-compatible CLI rename.
 
+The `aiconfigurator` command will be removed in a later AISim release, after
+the workflows retained in AISim have verified replacements in the unified
+`aisim` CLI or generator API. Unsupported workflows will be removed without
+replacements. No release is named yet. This section will name it before that
+release ships, and the command's own warning will repeat it.
+
 | AIC command | Implemented destination | Difference / boundary |
 | --- | --- | --- |
 | `generate` | `aisim.generator.api.generate_naive_config` | Same starting aggregated deployment, without a recommendation sweep; pass `model_path`, `system`, `total_gpus`, and `output_dir` (plus `backend` when needed). No `aisim generate` command. See the example below. |

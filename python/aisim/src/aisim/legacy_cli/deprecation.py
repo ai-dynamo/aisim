@@ -30,6 +30,8 @@ def warn_legacy_cli(mode: str | None) -> None:
     _warned_entry_points.add(key)
     message = (
         f"`{command}` is a deprecated compatibility command shipped by AISim. "
+        "It will be removed in a later AISim release. The migration guide names "
+        "that release before it ships. "
         "Before command removal, workflows retained in AISim must have verified "
         "replacements in the unified `aisim` CLI or generator API. "
         "Unsupported workflows will be removed without replacements. "
