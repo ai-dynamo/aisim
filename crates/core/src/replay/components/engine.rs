@@ -1468,6 +1468,18 @@ where
             .collect()
     }
 
+    /// Drop every held completion at the end of a run and return the prefill
+    /// tokens their passes computed.
+    pub(crate) fn take_held_prefill_tokens(&mut self) -> Result<u64> {
+        let mut tokens = 0;
+        for worker_id in std::mem::take(&mut self.holding_workers) {
+            for payload in self.release_held_completions(worker_id)? {
+                tokens += payload.fpm.map_or(0, |fpm| fpm.sum_prefill_tokens);
+            }
+        }
+        Ok(tokens)
+    }
+
     /// Release `worker_id`'s held outputs as a drive's effects.
     fn released_effects(&mut self, worker_id: usize) -> Result<EngineEffects<Observation::Batch>> {
         let mut effects = EngineEffects {

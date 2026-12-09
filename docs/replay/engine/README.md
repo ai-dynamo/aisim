@@ -379,7 +379,9 @@ workload it replays.
 
 - A pass with connector work takes its real loads, then its modeled forward,
   then its real saves. Other passes keep their modeled time.
-- Workers and attention-DP ranks load and save at the same time.
+- Workers and attention-DP ranks load and save at the same time. Lookups
+  run one worker after another, so a slow lookup delays the other workers'
+  passes that start at that moment.
 - vLLM runs the connector inside the engine process on a worker with one GPU
   and async scheduling. It then issues the next pass before it processes a
   pass's outputs, so those outputs wait for the next pass's loads, forward and

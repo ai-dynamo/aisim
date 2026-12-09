@@ -1943,13 +1943,29 @@ where
             let (next_timestamp_ms, canonical_timestamp_ms) = self.next_timestamps();
             // Connector loads and saves end at a time only the wall clock
             // tells, so wait for them alongside the next scheduled event.
-            if self.engine.connector_io_in_flight()
-                && let Some(scheduled) = self
-                    .engine
-                    .finish_connector_io(self.now_ms, next_timestamp_ms)?
-            {
-                push_worker_completions(&mut self.events, &mut self.next_event_seq, scheduled);
-                continue;
+            if self.engine.connector_io_in_flight() {
+                // The run's time limit ends the wait as a scheduled event does.
+                let cap_ms = self
+                    .max_sim_time_ms
+                    .filter(|_| !self.admission.is_agentic_preparing());
+                let until_ms = match (next_timestamp_ms, cap_ms) {
+                    (Some(next_ms), Some(cap_ms)) => Some(next_ms.min(cap_ms)),
+                    (next_ms, cap_ms) => next_ms.or(cap_ms),
+                };
+                if let Some(scheduled) = self.engine.finish_connector_io(self.now_ms, until_ms)? {
+                    push_worker_completions(&mut self.events, &mut self.next_event_seq, scheduled);
+                    continue;
+                }
+                if let Some(cap_ms) = cap_ms
+                    && canonical_timestamp_ms.is_none_or(|at_ms| at_ms > cap_ms)
+                {
+                    if let Some(capture) = &self.telemetry_capture {
+                        capture.mark_time_limited();
+                    }
+                    return Ok(ReplayStepOutcome::TimeLimitReached {
+                        now_ms: self.now_ms,
+                    });
+                }
             }
             let Some(canonical_timestamp_ms) = canonical_timestamp_ms else {
                 // Aggregated workers have no external handoff dependency. If
@@ -2037,6 +2053,12 @@ where
             Ok(()) => {}
         }
         ran?;
+        // A run can end while a worker holds a completed pass's outputs. The
+        // pass has run, so its prefill work counts although its outputs
+        // never leave.
+        let held_prefill_tokens = self.engine.take_held_prefill_tokens()?;
+        self.collector
+            .on_completed_prefill_work(held_prefill_tokens);
         if let Some(clock) = &self.wall_clock {
             warn_of_wall_clock_lag(clock);
         }

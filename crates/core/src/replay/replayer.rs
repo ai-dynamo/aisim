@@ -2005,6 +2005,33 @@ mod wall_clock_tests {
         }
     }
 
+    #[rstest::rstest]
+    // The limit falls in the first pass's load, and in the second pass's step
+    // while the worker holds the first pass's outputs.
+    #[case::during_the_first_pass(&[0.0], 10.0, false)]
+    #[case::while_outputs_are_held(&[0.0, 10.0], 250.0, true)]
+    fn a_time_limit_ends_a_run_during_a_connector_step_and_counts_completed_passes(
+        #[case] arrivals_ms: &[f64],
+        #[case] max_sim_time_ms: f64,
+        #[case] first_pass_completes: bool,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("kv.sock");
+        let worker = connector_worker(&socket, None);
+        let mut engine = engine(Some(&socket));
+        engine.rank.async_scheduling = Some(true);
+        let mut spec = spec(engine, ReplayTopology::aggregated(1), arrivals(arrivals_ms));
+        spec.max_sim_time_ms = Some(max_sim_time_ms);
+
+        let report = run(spec, true).unwrap();
+        let returned = Instant::now();
+
+        assert_eq!(report.committed_prefill_tokens > 0, first_pass_completes);
+        let (_, first_load_end) = worker.join().unwrap().first_load.unwrap();
+        // The run does not wait for a load that outlasts its limit.
+        assert_eq!(returned < first_load_end, !first_pass_completes);
+    }
+
     #[test]
     fn a_failed_connector_step_fails_the_run_and_every_session_with_the_workers_error() {
         let directory = tempfile::tempdir().unwrap();
