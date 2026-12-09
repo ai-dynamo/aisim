@@ -21,6 +21,8 @@ RETIRED_UPSTREAM_TESTS = (
     "tests/integration/test_picking.py",
     "tests/unit/cli/test_estimate_speculative.py",
     "tests/unit/cli/test_nextn_artifacts.py",
+    "tests/unit/cli/test_plain_output.py",
+    "tests/unit/generator/test_engine_limit_preservation.py",
     "tests/unit/generator/test_module_bridge_attention_backend.py",
     "tests/unit/generator/test_module_bridge_image_workload.py",
     "tests/unit/generator/test_module_bridge_llmd_config.py",
