@@ -3,6 +3,7 @@
 
 """The git transport against a local repository served over ``file://``: no network, real git and git-lfs."""
 
+import base64
 import gc
 import hashlib
 import json
@@ -328,6 +329,54 @@ def test_the_token_reaches_git_through_the_environment_only(hub, commands, monke
     arguments = [argument for command in commands for argument in command]
     assert not any("hf_secret" in argument or "Authorization" in argument for argument in arguments)
     assert "GIT_CONFIG_KEY_1" not in GitTransport(token=False, endpoint=hub.endpoint)._environment()
+
+
+@pytest.mark.parametrize("disabled", [None, "0", "1", "ON", "yes", "TrUe"])
+@pytest.mark.parametrize("token", [None, False, "hf_explicit", True])
+@pytest.mark.parametrize("token_source", ["environment", "saved-login"])
+def test_git_auth_honors_the_implicit_token_opt_out(hub, monkeypatch, mocker, disabled, token, token_source):
+    import huggingface_hub
+    from huggingface_hub import constants
+
+    sha = hub.commit({"catalog/dataset.json": FILES["catalog/dataset.json"]})
+    monkeypatch.setenv("AISIM_DATA_TRANSPORT", "auto")
+    monkeypatch.delenv("HF_HUB_DISABLE_IMPLICIT_TOKEN", raising=False)
+    if disabled is not None:
+        monkeypatch.setenv("HF_HUB_DISABLE_IMPLICIT_TOKEN", disabled)
+    if token_source == "environment":
+        monkeypatch.setenv("HF_TOKEN", "hf_implicit")
+    else:
+        monkeypatch.delenv("HF_TOKEN", raising=False)
+        monkeypatch.delenv("HUGGING_FACE_HUB_TOKEN", raising=False)
+        token_file = hub.work.parent / "token"
+        token_file.write_text("hf_implicit")
+        monkeypatch.setattr(constants, "HF_TOKEN_PATH", str(token_file))
+    monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
+    lookup = mocker.spy(huggingface_hub, "get_token")
+    run = mocker.spy(git_transport, "_run")
+    monkeypatch.setenv("HF_ENDPOINT", hub.endpoint)
+
+    transport = default_transport(token=token)
+    assert isinstance(transport, GitTransport)
+    assert transport.resolve_revision(REPO, "main") == sha
+
+    implicit_disabled = disabled not in (None, "0")
+    if isinstance(token, str):
+        expected = token
+    elif token is True or (token is None and not implicit_disabled):
+        expected = "hf_implicit"
+    else:
+        expected = None
+    assert lookup.call_count == int(expected == "hf_implicit")
+    command, env = run.call_args.args
+    assert not any("hf_" in argument or "Authorization" in argument for argument in command)
+    if expected is None:
+        assert "GIT_CONFIG_COUNT" not in env
+    else:
+        credential = base64.b64encode(f"aisim:{expected}".encode()).decode()
+        assert env["GIT_CONFIG_COUNT"] == "1"
+        assert env["GIT_CONFIG_KEY_0"] == f"http.{hub.endpoint}/.extraheader"
+        assert env["GIT_CONFIG_VALUE_0"] == f"Authorization: Basic {credential}"
 
 
 def test_git_variables_of_an_enclosing_repository_are_not_passed_on(hub, monkeypatch):

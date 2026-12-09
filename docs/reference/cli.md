@@ -64,6 +64,11 @@ file is checked against the dataset's recorded size and SHA-256 with either one,
 git download runs, the temporary directory (`TMPDIR`) holds a second copy of the files; it is removed when the
 download ends.
 
+Both transports use `HF_TOKEN` or the login saved by `hf auth login`. A read-only token raises the Hub's request
+limits; set it in the environment for authenticated downloads. Git also reduces the request count for users
+without a token. `HF_HUB_DISABLE_IMPLICIT_TOKEN=1` keeps both transports anonymous even when an environment token
+or saved login exists. Python callers can still opt into authentication with an explicit `token` argument.
+
 | Flag | Meaning |
 |---|---|
 | `--category` | `op-latency` (default), `fpm`, `e2e`, `eval` or `model-config` (Hugging Face model configs, see [Hugging Face model configs](#model-configs)). |

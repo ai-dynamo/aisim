@@ -304,8 +304,10 @@ def _run(command: Sequence[str], env: Mapping[str, str]) -> bytes:
 class GitTransport:
     """Hugging Face dataset transport over ``git`` and ``git-lfs``; see the module docstring.
 
-    ``token=None`` uses the token ``huggingface_hub`` would send (``HF_TOKEN`` or a saved login); ``token=False``
-    sends no credential. ``endpoint`` defaults to ``HF_ENDPOINT``, then ``https://huggingface.co``.
+    ``token=None`` uses the token ``huggingface_hub`` would send (``HF_TOKEN`` or a saved login), unless
+    ``HF_HUB_DISABLE_IMPLICIT_TOKEN`` is enabled; ``token=False`` sends no credential. An explicit token string or
+    ``token=True`` still opts into authentication. ``endpoint`` defaults to ``HF_ENDPOINT``, then
+    ``https://huggingface.co``.
     """
 
     label = "git"
@@ -465,6 +467,13 @@ class GitTransport:
             return None
         if isinstance(self._token, str):
             return self._token
+        if self._token is None and os.environ.get("HF_HUB_DISABLE_IMPLICIT_TOKEN", "").upper() in (
+            "1",
+            "ON",
+            "YES",
+            "TRUE",
+        ):
+            return None
         try:
             from huggingface_hub import get_token
         except ImportError:
