@@ -517,6 +517,8 @@ where
     /// keep the run alive — otherwise a recurring tick would never let `run()` exit.
     fn is_done(&self) -> bool {
         if self.admission.agentic_profile_client_complete(self.now_ms) {
+            // Profiles stop at the client boundary. `run` explicitly fails
+            // connector sessions if cancellation leaves server work unfinished.
             return true;
         }
         self.only_idle_events_remain()
@@ -2020,6 +2022,15 @@ where
         // its connections, which the workers report.
         match &ran {
             Err(failure) => self.engine.fail_kv_connectors(failure),
+            Ok(()) if self.profile_canceled_requests > 0 && !self.engine.is_drained() => {
+                // Cancellation can retire every request while a committed
+                // connector pass still has its forward or saves unfinished.
+                // Preserve the client cutoff and cancellation report, and tell
+                // the workers why their sessions cannot close successfully.
+                self.engine.fail_kv_connectors(&anyhow::anyhow!(
+                    "agentic profile ended with unfinished server work after client cancellation"
+                ));
+            }
             Ok(()) if self.cluster_in_flight() == 0 && !self.engine.connector_io_in_flight() => {
                 self.engine.close_kv_connectors()?;
             }
@@ -2378,6 +2389,142 @@ mod agentic_warmup_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn profile_cancel_during_connector_forward_preserves_report_and_fails_session() {
+        use crate::engine::KvConnectorConfig;
+        use crate::engine::kv_connector_tests::{ok, serve};
+        use std::os::unix::net::UnixListener;
+
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("kv.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let worker = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            serve(stream, |message| {
+                Some(if message["op"] == "lookup" {
+                    serde_json::json!({"external": 0})
+                } else {
+                    ok()
+                })
+            })
+        });
+        let graph = ValidatedAgenticGraph::from_agentic_mooncake_rows(
+            AgenticMooncakeHeader {
+                schema: AGENTIC_MOONCAKE_SCHEMA.into(),
+                version: AGENTIC_MOONCAKE_VERSION,
+                block_size: 64,
+                hash_id_scope: AgenticHashIdScope::Local,
+                source: AgenticSourceProvenance {
+                    format: "self-authored".into(),
+                    digest: "connector-profile-cancellation".into(),
+                },
+            },
+            vec![AgenticMooncakeRow {
+                request_id: "request".into(),
+                play_id: "play".into(),
+                session_id: "session".into(),
+                model: "model".into(),
+                input_length: Some(128),
+                output_length: Some(1),
+                hash_ids: Some(vec![10, 20]),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        let prepared = graph
+            .prepare_snapshots(1, AgenticSnapshotOptions::seeded(42))
+            .unwrap();
+        let play = prepared.context().prepare_play_from_start(0, 0).unwrap();
+        let driver = WorkloadDriver::new_agentic_snapshots(
+            PreparedAgenticSnapshots::from_plays(vec![play]).unwrap(),
+            64,
+            true,
+            1.0,
+        )
+        .unwrap();
+        let config = ReplayEngineConfig {
+            rank: EngineConfig {
+                block_size: 64,
+                num_gpu_blocks: 64,
+                enable_prefix_caching: true,
+                kv_connector: Some(KvConnectorConfig {
+                    endpoint: socket.to_str().unwrap().into(),
+                    timeout_ms: 30_000,
+                }),
+                timing_model: TimingModelConfig::Fixed {
+                    prefill_ms: 100.0,
+                    decode_ms: 0.0,
+                },
+                ..EngineConfig::for_backend(Backend::Vllm)
+            },
+            ..Default::default()
+        };
+        let mut factory = ReplayEngineFactory::new();
+        factory.set_wall_clock();
+        let factory = factory
+            .role_factory(&config, WorkerStage::Aggregated, false)
+            .unwrap();
+        let mut replay = Runtime::new_composed(
+            factory,
+            AdmissionQueue::new_workload(driver, ReplayMode::Trace),
+            1,
+            None,
+            |dp, topology| Ok(AggregatedRoundRobinPlacement::new(dp, topology)),
+        )
+        .unwrap()
+        .with_wall_clock(true)
+        .with_per_request_records(true);
+        replay
+            .admission
+            .enable_agentic_profile(crate::replay::loadgen::AgenticProfileOptions {
+                duration_seconds: 0.01,
+                response_grace_seconds: 0.0,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Settle the real load explicitly so the cutoff lands in the modeled
+        // forward, independently of how the OS schedules the I/O thread.
+        replay.ensure_drive_started().unwrap();
+        assert!(replay.engine.connector_io_in_flight());
+        let scheduled = replay
+            .engine
+            .finish_connector_io(0.0, None)
+            .unwrap()
+            .unwrap();
+        assert!(scheduled.at_ms > 10.0);
+        push_worker_completions(&mut replay.events, &mut replay.next_event_seq, scheduled);
+        assert!(!replay.engine.connector_io_in_flight());
+        assert_eq!(replay.cluster_in_flight(), 1);
+        assert!(!replay.engine.is_drained());
+
+        let result = replay.run();
+        let messages = worker.join().unwrap();
+        let report = result.unwrap().0.finish();
+        let profile = report.agentic_profile.as_ref().unwrap();
+        assert_eq!(profile.finished_at_ms, Some(10.0));
+        assert_eq!(profile.canceled_requests, 1);
+        assert_eq!(profile.client_in_flight_requests, 0);
+        assert_eq!(profile.unsettled_server_requests, 1);
+        assert_eq!(report.per_request.len(), 1);
+        assert_eq!(
+            report.per_request[0].terminal_status,
+            ReplayTerminalStatus::Canceled
+        );
+        assert_eq!(report.per_request[0].terminal_time_ms, 10.0);
+        assert!(
+            !messages
+                .iter()
+                .any(|message| message["op"] == "wait_for_save")
+        );
+        let close = messages.last().unwrap();
+        assert_eq!(close["op"], "close");
+        assert_eq!(
+            close["error"],
+            "agentic profile ended with unfinished server work after client cancellation"
+        );
     }
 
     #[rstest::rstest]
