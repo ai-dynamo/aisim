@@ -375,8 +375,10 @@ through the legacy `aiconfigurator` command in the current AISim wheel:
 Static estimates, the fixed cached-token assumption, and support queries get
 no unified CLI replacement. These CLI workflows go away with the
 `aiconfigurator` command. The Python SDK still exposes fixed-batch prefill and
-decode diagnostics with an explicit cached-prefix length through the
+decode diagnostics through the
 [static phase diagnostics API](docs/perf-model/api/python.md#static-phase-diagnostics).
+Only prefill diagnostics accept a nonzero cached-prefix length; decode
+diagnostics require `prefix=0`.
 
 ## AIConfigurator repository transition
 
