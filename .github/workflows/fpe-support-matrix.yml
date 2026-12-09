@@ -156,7 +156,9 @@ jobs:
           retention-days: 7
 
   discover-shards:
-    environment: ${{ inputs.pr_number == '' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) && 'automated-release' || 'pr-wheel-staging' }}
+    environment:
+      name: ${{ inputs.pr_number == '' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) && 'automated-release' || 'pr-wheel-staging' }}
+      deployment: ${{ inputs.pr_number == '' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) }}
     name: Discover matrix shards
     needs: prepare-wheel
     # Wheel payloads require NVIDIA-internal Artifactory DNS/network access.
@@ -207,7 +209,9 @@ jobs:
         run: python scripts/fpe/run_release_fpe.py discover --wheel-dir fpe-wheel
 
   generate:
-    environment: ${{ inputs.pr_number == '' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) && 'automated-release' || 'pr-wheel-staging' }}
+    environment:
+      name: ${{ inputs.pr_number == '' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) && 'automated-release' || 'pr-wheel-staging' }}
+      deployment: ${{ inputs.pr_number == '' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) }}
     name: FPE matrix (${{ matrix.shard.system }}, ${{ matrix.shard.backend }})
     needs: [discover-shards, prepare-wheel]
     runs-on: prod-aisim-default-amd64-v1
@@ -285,7 +289,9 @@ jobs:
           retention-days: 7
 
   build-web-matrix:
-    environment: ${{ inputs.pr_number == '' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) && 'automated-release' || 'pr-wheel-staging' }}
+    environment:
+      name: ${{ inputs.pr_number == '' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) && 'automated-release' || 'pr-wheel-staging' }}
+      deployment: ${{ inputs.pr_number == '' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) }}
     name: Qualify and build FPE support matrix
     needs: [generate, discover-shards, prepare-wheel]
     runs-on: prod-aisim-default-amd64-v1

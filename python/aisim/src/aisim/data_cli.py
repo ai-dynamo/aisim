@@ -31,6 +31,7 @@ from aisim_core.data.config import (
     save_config,
     shipped_pin,
 )
+from aisim_core.data.default_systems import clear_default_systems_cache
 from aisim_core.data.fetch import (
     Cache,
     DataFetchError,
@@ -484,13 +485,15 @@ def run_clear(args: argparse.Namespace) -> int:
     path = config_path(cache_dir=args.cache_dir)
     targets = [p for _, _, p in _sha_dirs(cache)]
     model_cache = _model_config_cache(args).root
-    extras = [p for p in (cache.root / "materialized", model_cache) if p.exists()]
+    # ``systems`` holds the default op tables composed from a revision; left behind, it keeps serving predictions.
+    extras = [p for p in (cache.root / "materialized", cache.root / "systems", model_cache) if p.exists()]
     sizes = sum(_dir_size(p) for p in (*targets, *extras))
     if not args.yes:
         if not sys.stdin.isatty():
             raise UsageError("clear asks for confirmation; pass --yes to remove without a terminal")
         sys.stderr.write(
-            f"Remove {len(targets)} cached revision(s) ({_mib(sizes)}) under {cache.root}"
+            f"Remove {len(targets)} cached revision(s) and the tables built from them ({_mib(sizes)})"
+            f" under {cache.root}"
             + (
                 f", the Hugging Face model-config cache {model_cache} (offline runs of non-bundled models need it)"
                 if model_cache in extras
@@ -514,6 +517,7 @@ def run_clear(args: argparse.Namespace) -> int:
         if target in targets:
             removed += 1
         freed += size
+    clear_default_systems_cache()  # a root this process already composed may be gone now
     for repo_dir in sorted(p for p in cache.root.glob("*__*") if p.is_dir()) if cache.root.is_dir() else []:
         try:
             repo_dir.rmdir()  # only when empty

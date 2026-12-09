@@ -127,21 +127,24 @@ def test_dsa_fp8_rows_bucket_by_executed_kernel_name(tmp_path):
 
 
 @pytest.mark.parametrize("phase", ["context", "generation"])
-def test_k31_dense_kernel_rows_keep_the_observed_cache_layout(tmp_path, phase):
+def test_k31_rows_keep_only_the_serving_mode_and_cache_layout(tmp_path, phase):
     architecture = "KimiK31ForConditionalGeneration"
     rows = []
-    for layout, latency in (("flashmla_packed", 7.0), ("raw_fp8", 3.0)):
-        row = _dsa_bucket_row(f"sglang_dsa_dense_mha_trtllm_ragged_kv_{layout}_eager", "fp8", 1024)
-        row.update(architecture=architecture, latency=latency)
-        rows.append(row)
+    for layout, graph_ms, eager_ms in (("flashmla_packed", 2.0, 7.0), ("raw_fp8", 1.5, 3.0)):
+        for mode, latency in (("cuda_graph", graph_ms), ("eager", eager_ms)):
+            row = _dsa_bucket_row(f"sglang_dsa_dense_mha_trtllm_ragged_kv_{layout}_{mode}", "fp8", 1024)
+            row.update(architecture=architecture, latency=latency)
+            rows.append(row)
     view = _dsa_bucket_view(tmp_path, rows, phase)
     if phase == "context":
         view = view[common.FMHAQuantMode.bfloat16]
     table = view[common.KVCacheQuantMode.fp8][common.GEMMQuantMode.bfloat16][architecture]
-    for backend, expected in (("flashmla_kv", 7.0), ("trtllm", 3.0)):
+    for backend, graph_ms, eager_ms in (("flashmla_kv", 2.0, 7.0), ("trtllm", 1.5, 3.0)):
         leaf = table[backend][32]
-        leaf = leaf[0][1024][1] if phase == "context" else leaf[1][1024]
-        assert leaf["latency"] == expected
+        if phase == "context":
+            assert leaf[0][1024][1]["latency"] == eager_ms
+        else:
+            assert leaf[1][1024]["latency"] == graph_ms
 
 
 def test_k31_hopper_fa3_prefill_keeps_flashmla_packed_cache_bucket(tmp_path):

@@ -238,7 +238,9 @@ jobs:
           retention-days: 7
 
   shards:
-    environment: ${{ inputs.preview && 'pr-wheel-staging' || 'automated-release' }}
+    environment:
+      name: ${{ inputs.preview && 'pr-wheel-staging' || 'automated-release' }}
+      deployment: ${{ !inputs.preview }}
     name: Evaluate E2E shard ${{ matrix.shard }} (${{ inputs.artifact_key }})
     needs: [wheel, measurements]
     strategy:
@@ -495,7 +497,9 @@ jobs:
           retention-days: 90
 
   agentx:
-    environment: ${{ inputs.preview && 'pr-wheel-staging' || 'automated-release' }}
+    environment:
+      name: ${{ inputs.preview && 'pr-wheel-staging' || 'automated-release' }}
+      deployment: ${{ !inputs.preview }}
     name: Evaluate AgentX shard ${{ matrix.shard }} (${{ inputs.artifact_key }})
     needs: wheel
     strategy:

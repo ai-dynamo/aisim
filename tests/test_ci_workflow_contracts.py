@@ -1934,9 +1934,7 @@ def test_migrated_workflows_keep_reviewed_safety_fixes() -> None:
     assert "cancel-in-progress" not in collector["concurrency"]
 
     collect_commands = _run_commands(prediction["jobs"]["collect"])
-    report_commands = _run_commands(prediction["jobs"]["report"])
     assert "NO_HARNESS" in collect_commands
-    assert "pyyaml==6.0.3" in report_commands
     for workflow in (prediction, platform_wheels):
         concurrency_group = workflow["concurrency"]["group"]
         assert "github.event_name == 'push'" in concurrency_group
@@ -2124,14 +2122,64 @@ def test_manylinux_build_propagates_repair_failure(tmp_path, monkeypatch):
     assert not any(command[:2] == ("auditwheel", "show") for command, _ in calls)
 
 
-def test_prediction_gate_owns_report_dependencies_and_pre_harness_fallback() -> None:
+def test_prediction_gate_collects_static_grid_only_and_keeps_pre_harness_fallback() -> None:
     jobs = _workflow("prediction-regression-gate.yml")["jobs"]
     report_commands = _run_commands(jobs["report"])
     collect_commands = _run_commands(jobs["collect"])
 
-    assert "python -m pip install pyyaml==6.0.3" in report_commands
+    # The scheduling and silicon collectors are retired, so each side runs the static grid alone.
+    gate_tools = "python tools/prediction_regression_gate"
+    assert re.findall(r"python tools/\S+", collect_commands) == [f"{gate_tools}/collect_static.py"]
+    # The report reads the snapshots with the standard library only.
+    assert re.findall(r"python tools/\S+", report_commands) == [f"{gate_tools}/report.py"]
+    assert "pip install" not in report_commands
     assert "NO_HARNESS.txt" in collect_commands
     assert "predates the prediction-regression harness" in collect_commands
+
+
+@pytest.mark.parametrize(
+    ("new_status", "exit_code", "summary"),
+    [
+        ("OK", 0, "**No differences.**"),
+        ("DATA_MISS", 1, "| REGRESSION | 1 | **blocking** |"),
+    ],
+)
+def test_prediction_gate_report_runs_without_site_packages(tmp_path: Path, new_status, exit_code, summary) -> None:
+    for side, status in (("old", "OK"), ("new", new_status)):
+        combo = tmp_path / side / "h200_sxm/trtllm/1.3.0rc10.csv"
+        combo.parent.mkdir(parents=True)
+        value = "10.0" if status == "OK" else ""
+        combo.write_text(
+            "model,tp,pp,adp,moe_tp,moe_ep,quant,phase,bs,isl,status,value_ms,err\n"
+            f"org/model,1,1,1,,,default,ctx,1,128,{status},{value},\n"
+        )
+    # A snapshot from before retirement can still contain these files.
+    for filename in ("tier2.csv", "silicon_accuracy.csv"):
+        (tmp_path / "old" / filename).write_text("retired input must be ignored\n")
+    report_dir = tmp_path / "report"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-S",
+            str(REPOSITORY_ROOT / "python/aisim/tools/prediction_regression_gate/report.py"),
+            "--old",
+            str(tmp_path / "old"),
+            "--new",
+            str(tmp_path / "new"),
+            "--report-dir",
+            str(report_dir),
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == exit_code, result.stderr
+    assert "Compared 1 rows across 1 combos." in result.stdout
+    assert summary in result.stdout
+    assert (report_dir / "summary.md").read_text() == result.stdout
+    assert (report_dir / "drift_report.csv").is_file()
 
 
 def test_prediction_gate_resolves_base_for_push_and_manual_callers(tmp_path: Path) -> None:
@@ -4169,6 +4217,25 @@ def test_release_qualification_pins_source_and_tooling_across_all_jobs():
     assert "if" not in upload  # Never publish a partially failed qualification.
 
 
+def test_release_probes_restore_the_prepared_wheels_dataset_offline():
+    jobs = _workflow("fpe-release-qualify.yml")["jobs"]
+    prepare = jobs["prepare"]
+    discover = next(s for s in prepare["steps"] if s.get("id") == "discover")
+    upload = next(s for s in prepare["steps"] if s.get("id") == "upload-data")
+    assert discover["run"].index("run_release_fpe.py discover") < discover["run"].index("pack --no-download")
+    assert upload["if"] == "steps.discover.outputs.has_dataset == 'true'"
+    assert prepare["outputs"]["op-latency-artifact"] == "${{ steps.upload-data.outputs.artifact-id }}"
+
+    steps = jobs["generate"]["steps"]
+    restore = next(s for s in steps if "artifact-ids" in s.get("with", {}))
+    probe = next(s for s in steps if "run_release_fpe.py probe" in s.get("run", ""))
+    assert restore["with"]["artifact-ids"] == "${{ needs.prepare.outputs.op-latency-artifact }}"
+    assert steps.index(restore) < steps.index(probe)
+    assert probe["run"].index("op_latency_handoff.py unpack") < probe["run"].index("run_release_fpe.py probe")
+    assert probe["env"]["AISIM_DATA_CACHE"] == discover["env"]["AISIM_DATA_CACHE"]
+    assert probe["env"]["AISIM_DATA_OFFLINE"] == "1"
+
+
 def test_release_artifact_handoffs_cannot_mix_versions():
     import fnmatch
 
@@ -5670,9 +5737,9 @@ def test_simulation_performance_rollout_and_revision_contract():
     comparison = workflow["jobs"]["compare"]
     assert comparison["if"] == "needs.select.outputs.run_comparison == 'true'"
     commands = _run_commands(selector)
-    assert comparison["needs"] == ["select", "build"]
+    assert comparison["needs"] == ["select", "build", "op-latency-data"]
     build = workflow["jobs"]["build"]
-    assert build["needs"] == "select"
+    assert build["needs"] == ["select", "op-latency-data"]
     assert build["if"] == comparison["if"]
     assert build["strategy"]["fail-fast"] == "false"
     assert build["strategy"]["matrix"]["include"] == [
@@ -6220,7 +6287,7 @@ def test_release_output_checks_embedded_identity_and_scripts(tmp_path, monkeypat
 
 
 def test_performance_jobs_fetch_each_revisions_pinned_data_before_benchmarking():
-    """The gates run offline or under a worker timeout, so every installed revision fetches its own pin first."""
+    """Each revision composes its own systems root before timed code runs."""
     prefetch = '/bin/python" scripts/performance/prefetch_op_latency.py'
     simulation = _workflow("simulation-performance.yml")["jobs"]
     for job, consumers, count in (
@@ -6231,6 +6298,60 @@ def test_performance_jobs_fetch_each_revisions_pinned_data_before_benchmarking()
         commands = _run_commands(job)
         assert commands.count(prefetch) == count
         assert commands.rindex(prefetch) < commands.index(consumers)
+
+
+@pytest.mark.parametrize("scenario", ["packaged", "mixed", "same_pin", "different_pins", "missing", "foreign_repo"])
+def test_simulation_perf_prefetch_selects_unique_trusted_pins(tmp_path, scenario):
+    if shutil.which("jq") is None:
+        pytest.skip("simulation pin selection requires jq")
+    job = _workflow("simulation-performance.yml")["jobs"]["op-latency-data"]
+    checkout = next(step for step in job["steps"] if step.get("with", {}).get("path") == "trusted")
+    assert checkout["with"]["ref"] == "main"
+    fetch = next(step for step in job["steps"] if step.get("env", {}).get("HF_TOKEN"))
+    assert fetch["working-directory"] == "trusted"
+    selection = next(step["run"] for step in job["steps"] if step.get("id") == "pins")
+    repo = tmp_path / "evaluated"
+    repo.mkdir()
+    _git(repo, "init", "--quiet")
+    base = _commit_file(repo, "README.md", "packaged\n")
+    data = "python/aisim/src/aisim_core/data"
+    expected = []
+    head = base
+    if scenario != "packaged":
+        (repo / data).mkdir(parents=True)
+        head = _commit_file(repo, f"{data}/default_systems.py", "# downloads a dataset\n")
+        if scenario != "missing":
+            repo_id = "foreign/data" if scenario == "foreign_repo" else "ai-dynamo/aisim-data"
+            first = "a" * 40
+            pin = f"{data}/op_latency_pin.json"
+            head = _commit_file(repo, pin, json.dumps({"repo_id": repo_id, "revision": first}))
+            expected.append(first)
+        if scenario in {"same_pin", "different_pins"}:
+            base = head
+        if scenario == "different_pins":
+            second = "b" * 40
+            head = _commit_file(repo, pin, json.dumps({"repo_id": repo_id, "revision": second}))
+            expected.append(second)
+    output = tmp_path / "output"
+    result = subprocess.run(
+        ["bash", "-euc", selection],
+        cwd=tmp_path,
+        capture_output=True,
+        env={
+            **os.environ,
+            "BASE_SHA": base,
+            "HEAD_SHA": head,
+            "RUNNER_TEMP": str(tmp_path),
+            "GITHUB_OUTPUT": str(output),
+        },
+    )
+    if scenario in {"missing", "foreign_repo"}:
+        assert result.returncode != 0
+        assert not output.exists()
+    else:
+        assert result.returncode == 0, result.stderr
+        assert (tmp_path / "simulation-op-latency-pins").read_text().splitlines() == expected
+        assert output.read_text() == f"has-data={str(bool(expected)).lower()}\n"
 
 
 def test_standalone_composition_steps_install_the_download_transport():

@@ -167,10 +167,6 @@ def test_canonical_mtp_host_config_roundtrips_and_preserves_cost_identity(
     "change,error",
     [
         ({"scheduler": {"async_scheduling": True}}, "async_scheduling=false"),
-        (
-            {"kv_cache": {"g3_offload": {"scope": "worker_local", "num_g3_blocks": 16}}},
-            "no g3_offload",
-        ),
         ({"kv_cache": {"prefix_caching": False}}, "prefix_caching=true"),
         ({"kv_cache": {"capacity": {"type": "default"}}}, "fixed KV capacity"),
         (

@@ -37,8 +37,6 @@ from scripts.e2e_accuracy.agentx_metrics import (
     REQUEST_METRICS,
     request_metrics,
     scored_pairs,
-    warmup_metrics,
-    warmup_requests,
 )
 from scripts.e2e_accuracy.agentx_predict import probe_path
 
@@ -854,19 +852,6 @@ def run_point(
         "acceptance": point["workload"].get("acceptance"),
         **scores,
         "request_metrics": request_metrics(scores["pairs"]) if outcome["outcome"] == "completed" else None,
-        # Rule W1 beside the official metrics, which never apply it; None when the silicon rows cannot support it.
-        "warmup_metrics": (
-            warmup_metrics(
-                scores["pairs"],
-                warmup_requests(
-                    [row for row in observations if row["phase"] == "profile"],
-                    scores["pairs"],
-                    point["workload"]["point"]["conc"],
-                ),
-            )
-            if outcome["outcome"] == "completed"
-            else None
-        ),
         "per_request_errors": per_request_errors(scores["pairs"]) if outcome["outcome"] == "completed" else None,
     }
     (directory / "result.json").write_bytes(canonical(result))

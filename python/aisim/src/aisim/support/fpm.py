@@ -13,7 +13,7 @@ from pathlib import Path
 
 from aisim.fpm_advisory import prefill_graph_advisory
 
-from .schema import FPMDeployment, SupportRequest
+from .schema import EXTERNAL_SYSTEM_COLLECTION, FPMDeployment, SupportRequest
 
 
 def fpm_cli_args(
@@ -256,6 +256,8 @@ def run_fpm(
 
     from .plan import check_plan, plan_lock
 
+    if execute and request.system_spec is not None:
+        raise ValueError(EXTERNAL_SYSTEM_COLLECTION)
     if check_readiness and (execute or smoke or limit is not None or resume):
         raise ValueError("--check-readiness is read-only and cannot use --execute, --smoke, --limit or --resume")
     root = Path(output_dir).expanduser().resolve()
@@ -319,11 +321,14 @@ def run_fpm(
     if advisory:
         print(advisory, file=sys.stderr)
     if not execute:
+        if request.system_spec is not None:
+            print(EXTERNAL_SYSTEM_COLLECTION, file=sys.stderr)
         if resume or (root.exists() and any(root.iterdir())):
             check_plan(request, root)
-        if request.fpm_profile is not None:
+        if request.fpm_profile is not None and request.system_spec is None:
             # A prediction profile can be valid for historical timings while
             # its precision is incompatible with a new native campaign.
+            # External systems require their own launcher, not packaged collector admission.
             _report_dropped_points(_resolve_execution(command)[1][0])
         preview = list(command)
         for index, argument in enumerate(preview):

@@ -268,7 +268,7 @@ The adjacent `materialize_sglang_patch.py` and tests are original orchestration.
 The helper generates a modified full SGLang source file, preserves the upstream
 license and explicit modification marker, and copies the patch and provenance
 beside it. The expected generated SHA256 is
-`80ca324b60beb470b4ea6057fde7ee9553dd32e851e9741831459614e40bee63`.
+`f1d164ebc657edece79640c86ba72b51f58c0949798aea0ad768e2c98d176318`.
 `provenance.json` identifies the original, patch, fixture and license hashes.
 These notices also apply to generated source copies; materialization alone does
 not qualify a runtime or captured labels.
@@ -302,6 +302,32 @@ batch sizes, turn prefix reuse on, set serial scheduling and per-iteration
 statistics, and leave out the fixture's MoE, sparse-attention and KV dtype
 settings. The two evidence files are kept byte for byte as the workers loaded
 them, so their source is recorded here and in the adjacent `README.md`.
+
+## TensorRT-LLM PyExecutor overlap scheduling, MTP draft budget and attention-DP routing
+
+The paths in this entry are relative to the repository root. The TensorRT-LLM
+overlap-scheduler batch depth in `crates/core/src/engine/config.rs`, the
+one-model MTP first-token, draft-budget and whole-round rules in
+`crates/core/src/engine/scheduler/vllm/{policy.rs,core.rs}` and their tests in
+`crates/core/src/engine/scheduler/vllm/tests.rs`, the `trtllm_adp` placement in
+`crates/core/src/replay/core/round_robin.rs` and
+`crates/core/src/replay/replayer.rs`, and the descriptions in
+`docs/replay/engine/{workers.md,speculation.md}` and
+`docs/adapters/native-composition.md` are modified behavioral adaptations of
+NVIDIA TensorRT-LLM at commit `7a44720abe0f72f78f45a9db4cf95d1d443aec77`
+(`v1.4.0rc5-148-g7a44720abe`):
+https://github.com/NVIDIA/TensorRT-LLM/tree/7a44720abe0f72f78f45a9db4cf95d1d443aec77
+
+Original paths: `tensorrt_llm/_torch/pyexecutor/py_executor.py`
+(`_executor_loop_overlap`, `_prepare_and_schedule_batch`),
+`tensorrt_llm/_torch/pyexecutor/scheduler/{scheduler_v2.py,adp_router.py}`,
+`tensorrt_llm/_torch/pyexecutor/_util.py` (`should_enable_overlap_headroom`)
+and `tensorrt_llm/_torch/speculative/{mtp.py,interface.py}`.
+Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+Licensed under Apache-2.0; the full license is reproduced in `LICENSE`.
+Upstream license: https://github.com/NVIDIA/TensorRT-LLM/blob/7a44720abe0f72f78f45a9db4cf95d1d443aec77/LICENSE
+Modified for the shared replay scheduler core and per-arrival placement in
+virtual time. No TensorRT-LLM code is vendored.
 
 ## AIPerf AgentX snapshot oracle
 
@@ -718,6 +744,23 @@ Speculative scratch states and internal prefill checkpoints follow the later
 revisions named in the sections below.
 The identified upstream revision has no root NOTICE file. The repository's
 Apache-2.0 LICENSE supplies the license text; no upstream source file is vendored.
+
+The repository-root file `crates/core/src/engine/scheduler/vllm/core.rs` adapts
+the scheduler's use of a synchronous KV connector (when the connector is asked
+for external tokens, how they are allocated, budgeted and cached, and the
+attention-DP prefill cadence check after them) from vLLM v0.31.0, immutable
+commit `db9527a46873454610df6dbedf79a36d6bf1a7f6`:
+
+- https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/core/sched/scheduler.py
+- https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/core/kv_cache_manager.py
+
+Copyright contributors to the vLLM project. Licensed under Apache-2.0:
+https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/LICENSE
+
+This is a modified Rust simulation adaptation; the connector itself runs
+outside AISim. The identified upstream revision has no root NOTICE file. The
+repository's Apache-2.0 LICENSE supplies the license text; no upstream source
+file is vendored.
 
 The repository-root files
 `crates/core/src/engine/kv_manager/{state_cache_manager,vllm_backend}.rs`,

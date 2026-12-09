@@ -581,7 +581,6 @@ def test_prediction_accepts_neutral_backend_scheduler_defaults(backend: str) -> 
         ("sglang", "prefill_schedule_interval", 2, "vllm"),
         ("trtllm", "prefill_schedule_interval", 2, "vllm"),
         ("sglang", "async_scheduling", True, "vllm"),
-        ("trtllm", "async_scheduling", False, "vllm"),
         (
             "sglang",
             "launch",
@@ -641,13 +640,58 @@ def test_prediction_rejects_launch_outside_a_one_gpu_async_aggregated_worker(rol
         CorePredictionConfig.model_validate({"engine": engine})
 
 
+@pytest.mark.parametrize("backend", ["vllm", "trtllm"])
 @pytest.mark.parametrize("value", [1, 0, "true", "false"])
-def test_prediction_rejects_non_boolean_async_scheduling(value) -> None:
+def test_prediction_rejects_non_boolean_async_scheduling(backend, value) -> None:
     engine = _engine()
-    engine["backend"] = "vllm"
+    engine["backend"] = backend
     engine["workers"]["aggregated"] = {"scheduler": {"async_scheduling": value}}
 
     with pytest.raises(ValidationError, match="async_scheduling"):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+
+@pytest.mark.parametrize("value", [None, False, True])
+def test_trtllm_async_scheduling_compiles_to_the_shared_rank_field(value) -> None:
+    from aisim.compiler import _worker_engine_args
+
+    engine = _engine()
+    engine["backend"] = "trtllm"
+    scheduler = {} if value is None else {"async_scheduling": value}
+    engine["workers"]["aggregated"] = {"scheduler": scheduler}
+    config = CorePredictionConfig.model_validate({"engine": engine})
+    config = CorePredictionConfig.model_validate(config.model_dump(mode="json"))
+
+    worker = config.engine.workers.aggregated
+    assert worker.scheduler.async_scheduling is value
+    payload = _worker_engine_args(config.engine, worker, "aggregated", transfer_bytes_per_token=None)
+    if value is None:
+        assert "async_scheduling" not in payload
+    else:
+        assert payload["async_scheduling"] is value
+
+
+def test_trtllm_adp_placement_is_aggregated_trtllm_only() -> None:
+    engine = _engine()
+    engine["backend"] = "trtllm"
+    engine["workers"]["aggregated"] = {
+        "parallelism": {"attention_data": 2},
+        "scheduler": {"load_balance_method": "trtllm_adp"},
+    }
+    config = CorePredictionConfig.model_validate({"engine": engine})
+    assert config.engine.workers.aggregated.scheduler.load_balance_method == "trtllm_adp"
+
+    engine["backend"] = "vllm"
+    with pytest.raises(
+        ValidationError, match="trtllm_adp is supported only for aggregated workers with backend=trtllm"
+    ):
+        CorePredictionConfig.model_validate({"engine": engine})
+
+    engine = _engine()
+    engine["backend"] = "trtllm"
+    engine["mode"] = "disaggregated"
+    engine["workers"] = {"prefill": {}, "decode": {"scheduler": {"load_balance_method": "trtllm_adp"}}}
+    with pytest.raises(ValidationError, match="trtllm_adp is supported only for aggregated workers"):
         CorePredictionConfig.model_validate({"engine": engine})
 
 
@@ -2457,7 +2501,9 @@ def test_imported_agentic_snapshot_requires_one_selection_per_lane(selection_cou
 
 
 @pytest.mark.parametrize("warmup", [False, True])
-@pytest.mark.parametrize("profile", [{}, {"duration_seconds": 2.0, "response_grace_seconds": 0.0}])
+@pytest.mark.parametrize(
+    "profile", [{}, {"duration_seconds": 2.0, "response_grace_seconds": 0.0, "burst_phase_starts": True}]
+)
 def test_agentic_profile_roundtrip_and_compiler_preserve_controls(warmup: bool, profile: dict) -> None:
     from aisim.compiler import prediction_to_replay_spec
     from aisim.config import AgenticProfileOptions, TrafficPredictionConfig, TrafficRecommendationConfig

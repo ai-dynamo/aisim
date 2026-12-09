@@ -32,7 +32,7 @@ engine:
         capacity: {type: default, memory_fraction: 0.9}
         host_offload:            # optional G2
           num_host_blocks: 4096
-        g3_offload:              # optional G3: aggregated only, requires host_offload
+        g3_offload:              # optional G3: not on decode, requires host_offload
           scope: cluster_shared
           num_g3_blocks: 16384
         # kvcr: {}               # optional KVCR peer fetch: not on decode, requires private host_offload, not with g3_offload
@@ -225,7 +225,7 @@ in `requests.jsonl`:
 | `reused_input_tokens` | Largest reuse across the request's prefill admissions, or across all admissions without a prefill stage. |
 | `decode_reused_input_tokens` | Largest reuse across decode admissions. A grouped vLLM handoff counts the prefix already on the decode worker when its reservation succeeds. A partial match counts whole scheduler blocks, and a complete match includes its sub-block tail. Tokens fetched from the prefill worker contribute zero. |
 | `first_admission_g1_reused_input_tokens` | Prompt tokens served from G1 when the request was first admitted. |
-| `first_admission_host_reused_input_tokens` | Prompt tokens restored from G2, including G3 restores and KVCR pulls. |
+| `first_admission_host_reused_input_tokens` | Prompt tokens restored from G2, including G3 restores and KVCR pulls, or loaded through `engine.kv_connector`. |
 | `admission_history` | Every admission of the request, including after preemption, with the pool it reused from. |
 
 The Dynamo KV Router's overlap score is a routing estimate; these fields record
@@ -541,7 +541,7 @@ and a [grouped FPM cache](#other-cache-modes).
 
 Canonical `engine.speculation.kind: mtp` can combine with G2 on aggregated and
 disaggregated vLLM workers, with any `attention_data`, either
-[scope](#g2-scope), prefix caching and no G3. Use explicit fixed KV capacity
+[scope](#g2-scope), prefix caching and optional [G3](#g3-offload). Use explicit fixed KV capacity
 and default timing.
 Scheduling is synchronous. Separate draft models and grouped caches are
 unsupported. See
@@ -626,6 +626,11 @@ These defaults are modeling assumptions, not measured values.
   including blocks written by a worker that has since been removed. With
   `worker_local`, workers cannot read each other's blocks.
 - G3 evicts least recently used blocks that are not being transferred.
+- The `attention_data` ranks of one worker are one G3 client: they read each
+  other's blocks under either scope and divide the worker's read and write
+  bandwidth, so the per-worker limit also bounds a multi-GPU worker.
+- In P/D, G3 belongs to the prefill workers. A decode worker starts from the
+  transferred prefix and rejects `g3_offload`.
 - With `worker_local`, total bandwidth grows with the worker count (16 workers
   at 10 GB/s reach 160 GB/s). `cluster_shared` caps it at the shared limits and
   divides them max-min fairly, as in a [shared G2 pool](#g2-scope).
@@ -638,9 +643,13 @@ The prediction summary includes a `g3_offload` section with lookup hits,
 read/write jobs and bytes, evictions, resident blocks and
 `cross_worker_read_blocks` (blocks read by a worker other than the writer).
 
-Supported: aggregated vLLM with `attention_data: 1`, prefix caching, and either
-G2 scope; fixed or Planner-scaled workers. Rejected: `recommend`, P/D,
-native MTP, and a `host_offload.connector` other than `offloading_v0_24`.
+Supported: vLLM aggregated or prefill workers with any `attention_data`, prefix
+caching and either G2 scope; fixed workers or Planner-scaled aggregated
+workers; canonical MTP
+[as G2 supports it](#supported); [agentic traffic](#agentic-g2) on fixed
+workers. Rejected: `recommend`, decode workers, other speculation, a
+[state cache](#hybrid-g2), `kvcr`, and a `host_offload.connector` other than
+`offloading_v0_24`.
 
 When a request's prefix is larger than G2 can hold, restores can keep evicting
 each other. If the rank makes no progress for 1,024 consecutive restore rounds,
@@ -693,7 +702,7 @@ over RDMA between B200 nodes; set the rate of your transport.
   order, and pulls each missing block the source holds. It stops at the first
   block the source lacks.
 - A pull starts when the source finishes its current forward pass, including
-  a pass that starts at the same instant the pull is requested, waits
+  a pass started in the same worker drive scan as the pull, waits
   `latency_to_first_byte_ms`, then moves bytes. Each pulled block carries the
   KV of every GPU of the source rank: G2 block bytes times the role's
   `parallelism.tensor` (native `tensor_parallel_size`). The ranks of one worker run
@@ -712,6 +721,10 @@ The model simplifies KVCR:
   pulled blocks become usable in the rank's G2 at the same point. A pull joined
   with a local promotion can still be waiting for the local copy after this
   source protection ends.
+  Releasing the last source G2 pin makes those blocks most recently used in
+  hash-key order. A peer read therefore refreshes source recency, without
+  preserving vLLM's reverse prompt touch order; under G2 pressure, this can
+  evict blocks from the middle of a prefix.
 - The rank reserves G2 slots only for the blocks the source holds, all in one
   reservation per pull. A pull never evicts from the rank's G2 a block of the
   hinted prompt that the rank's G1 does not hold; it stops at the first block
@@ -719,6 +732,14 @@ The model simplifies KVCR:
   evictable, since the request does not load them.
 - While its pull is in flight a request is not looked up again, as vLLM skips
   a request that waits for remote KV.
+- Bandwidth contention is per source rank only. Target ingress is unbounded,
+  and peer transfers do not share the target's H2D or D2H bandwidth. The
+  target's subsequent G2-to-G1 load still uses its normal H2D lane.
+- Parked pulls start at the end of a worker drive scan, independent of worker
+  order within that scan. Replay can drive workers again at the same logical
+  timestamp; a source pass started in a later scan does not delay a pull
+  that already started. Starting pulls only after the timestamp settles is
+  deferred work.
 - Pulls do not fail or time out, and the first pull between two ranks has no
   connection setup cost.
 - A pull moves one block share per tensor-parallel GPU. KV that each GPU
@@ -730,10 +751,15 @@ each other. If the rank makes no progress for 1,024 consecutive pull rounds,
 the request recomputes the missing part instead. Each time this happens
 `kvcr.bypassed` increments. vLLM has no such rule.
 
-The prediction summary includes a `kvcr` section: `pulls` by result (`success`,
-or `partial` when the source held only part of the missing blocks or the rank
-had no free G2 slot for the rest, including a block the same request already
-pulled at that instant), pulled `blocks` and `bytes` (summed over
+The prediction summary includes a `kvcr` section. A landed pull counts as
+`success` when staging reaches the end of the missing prompt blocks, or
+`partial` when it stops at a block absent from the source, a block the target
+cannot reserve room for, or a block the same request already pulled at that
+instant. An ordinary multi-turn follow-up that extends the source's cached
+prefix therefore counts as partial; this is not a separate measure of target
+capacity pressure or a guarantee of native KVCR counter parity.
+
+The section also reports pulled `blocks` and `bytes` (summed over
 the GPUs of each source rank),
 `remote_deliver_ms` (total time from submit to landing in G2), `source_wait_ms`
 (total time spent waiting for the source's pass to end) and `loaded_blocks`
@@ -859,8 +885,10 @@ runner declares support.
 
 KVCR supports vLLM aggregated workers with any `attention_data`, and pulls
 between the prefill ranks of P/D. Workers may be fixed or Planner-scaled; a
-draining worker is removed only after every pull from or into it has landed and
-been taken by its target. Rejected: missing or `cluster_shared` `host_offload`,
+draining worker cannot source newly staged pulls, including from requests
+queued before draining or looked up again after preemption. Pulls already
+staged from or into it finish normally, and removal waits until they have
+landed and been taken by their targets. Rejected: missing or `cluster_shared` `host_offload`,
 a `host_offload.connector` other than `offloading_v0_24`, `g3_offload` together with `kvcr`, `kvcr.g3` without `kvcr.local_g2`, `kvcr` on the decode role, MTP on a prefill role with `kvcr`, `parallelism.pipeline` above 1,
 `parallelism.prefill_context` above 1 (native `prefill_context_parallel_size`), and `recommend`.
 Everything G2 rejects is rejected too, including SGLang and TensorRT-LLM.
@@ -2000,7 +2028,9 @@ AgentX snapshot, warmup and continuous-profile traffic supports G2 on vLLM with
 static aggregated or prefill/decode workers of any count and `attention_data`,
 with either G2 scope. A role may omit G2. Each role uses canonical MTP, within
 the [combined scope](#supported) above, MTP on a [hybrid G2](#hybrid-g2), or no
-speculation. G3 is not supported.
+speculation. [G3](#g3-offload) is supported below G2 within its own scope.
+Primer and warmup writes finish before the profile starts and stay in G3; the
+`g3_offload` counters cover the profile only.
 An aggregated SGLang worker supports [HiCache](#sglang-hicache) under that
 option's own limits.
 When the replay composition captures engine

@@ -81,6 +81,26 @@ keeps its multi-token prediction (MTP) layer in BF16. With `nextn` above zero,
 AISim scales the decode graph by `(nextn + L) / L` for `L` decoder
 layers, so it prices that layer with the decoder-layer lanes.
 
+## NVIDIA Vera Rubin NVL72
+
+Use `vr_nvl72` as the system identifier for NVIDIA Vera Rubin NVL72. The
+packaged hardware description uses NVIDIA's published GPU specifications and
+models four GPUs per compute tray and 72 GPUs in the rack's NVLink fabric.
+[NVIDIA product specifications](https://www.nvidia.com/en-us/data-center/vera-rubin-nvl72/)
+· [NVIDIA reference architecture](https://docs.nvidia.com/reference-architectures/vera-rubin-nvl72-ai-factory/system-hardware)
+
+For `op_level` with `SILICON`, select a data revision that contains `vr_nvl72`
+operator tables for the model's SGLang or vLLM build. Use the dataset's `current`
+slot or the exact build listed in that revision. Coverage depends on the
+operators, shapes, and topology the dataset measured. Set a fixed KV-cache
+capacity for each worker because the public specification does not include
+measured runtime memory reservations. The FPM coverage index shows
+`missing` until the dataset contains evidence for a configuration.
+FPM timing profiles and end-to-end accuracy results require separate data.
+[KV-cache capacity configuration](../replay/engine/kv-cache.md)
+·
+[Operation data selection](../reference/cli.md#default-operation-data)
+
 ## Modeled power
 
 Power support is a separate result from latency support. A path can return

@@ -10,8 +10,10 @@ for a bounded search. Start with the [quickstart](../getting-started/quickstart.
 for a complete input, or consult [configuration](configuration.md) for the YAML
 shape. `aisim onboard` has its own [FPM self-service guide](../perf-model/fpm-self-service/implementation.md).
 `aisim perf-model` checks and converts perf-model inputs; see [perf-model tools](#perf-model).
-The separate [AIC compatibility CLI](../aic-backward-compatibility/cli.md) retains
-its six established workflows.
+The legacy `aiconfigurator` command is going away. The
+[AIC migration guide](../aic-backward-compatibility/migration.md#command-mapping)
+maps its commands to `predict` and `recommend` and lists the workflows that have
+no unified replacement.
 
 <a id="commands"></a>
 
@@ -110,7 +112,8 @@ terminal `init` only prints the notice, so scripts set `HF_TOKEN`. `--offline` s
 revision its size and how many files of the whole op-latency database are cached or missing (computed offline).
 `model_configs` reports the Hugging Face model-config cache: its path, the number of models and its size.
 
-`aisim data clear` removes every cached revision, the cached model configs and the init config after asking for confirmation. Pass
+`aisim data clear` removes every cached revision, the op tables built from them, the cached model configs and the
+init config after asking for confirmation. The next prediction downloads the data again, or fails when offline. Pass
 `--yes` to skip the question; without a terminal it exits `2` unless `--yes` is given.
 
 <a id="model-configs"></a>
@@ -476,7 +479,8 @@ depends on operation-energy coverage. Supported schema-8 FPM runs report numeric
 at or above 90% coverage. Below the gate, `power_w` is null and coverage stays
 numeric. The SDK and legacy `aiconfigurator cli estimate` (`cli_estimate()`)
 apply the same coverage gate to supported static, aggregate, and disaggregated
-schema-8 FPM results. Static SDK callers can inspect operation energy through
+schema-8 FPM results. That command is going away, and `aisim predict` does not
+support static estimates. Static SDK callers can inspect operation energy through
 `get_context_energy_wms_dict()` and `get_generation_energy_wms_dict()`.
 
 Aggregate mixed steps retain prefill energy and the positive decode marginal

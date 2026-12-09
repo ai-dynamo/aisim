@@ -533,6 +533,24 @@ aisim onboard init \
 
 Replace the model, runtime and hardware inputs with your deployment's values. Framework support currently selects vLLM. Optional tokenizer, chat-template, and AISim revisions are recorded only when supplied.
 
+For a GPU whose system YAML is kept outside the AISim package, add
+`--system-spec /path/to/system.yaml` to the init command. Set `--gpu` to the
+system identifier in the existing FPM data and use its backend version label.
+These options are available in guided and scripted initialization, including
+when using `--model-config`.
+
+| Field or option | Meaning |
+| --- | --- |
+| `system_spec` / `--system-spec PATH` | Local AISim hardware YAML. The request embeds a normalized copy and the plan installs it as `systems/<gpu>.yaml`. Its data directory is `data/<gpu>`. `gpu.sm_version` supplies the request SM, and an explicit `--sm` must agree. |
+| `identity.system_device_name` / `--system-device-name NAME` | Optional CUDA device name recorded with the supplied spec for provenance. Setup and planning do not query the GPU. |
+
+The generated prediction and recommendation configurations search the plan's
+`systems/` directory. Install matching measured timings under
+`systems/data/<gpu>/` and supply the corresponding FPM model/resource profile
+when needed. Collect new measurements with a launcher qualified for that
+hardware. The built-in `onboard collect-fpm --execute` requires packaged
+hardware support.
+
 The backend identity and collection provenance have separate roles:
 
 | Field or option | Meaning |
@@ -1320,6 +1338,10 @@ Set deployment options directly on `onboard collect-fpm`:
 | `--transport nvlink\|ib\|efa` | GPU networking transport. | GPU networking transport; it does not select the executor. |
 
 Prefer an immutable image digest or a pinned image file. With `--execute`, `onboard probe-runtime` detects the vLLM version in a container of the image for each configuration whose checkpoint holds no `runtime_framework_version`. Each phase that the probe starts then compares the vLLM version that its own container reports with the `runtime.version` of the instrumentation bundle. When they differ, the launch command of the phase stops with `FPM observed runtime changed: actual='<installed version>', expected='<bundle version>'. Resolve the collection runtime again in a new output directory.`, and the phase fails. So an image reference that gives another vLLM build at the launch than at the detection, for example a tag that moved, fails the probe after the detection passed. Give the probe an image reference with a digest, or an image file that does not change. Supply the same options when previewing, executing and resuming; deployment settings are part of the collector's frozen-plan identity, so changed settings require a new output directory. [Save these options in the session checkpoint](#preserve-collection-deployment-options). Arbitrary collector arguments and engine overrides are not accepted by this command.
+
+On Kubernetes, the runtime-version probe is a short CPU-only Pod (`ais-fpm-version-*`) that runs the image and reads its package metadata. It uses architecture and tolerations from the generator hardware facts, with a product node selector only when the facts identify that exact GPU product: a GB200 target selects `kubernetes.io/arch=arm64` and `nvidia.com/gpu.product=NVIDIA-GB200` and tolerates the GPU and arm64 taints. On a mixed-architecture cluster, an arm64-only image or a multi-arch index therefore runs on a node that can execute it, not on an amd64 CPU node. For an exact product match, the probe also pre-pulls the image on the worker nodes. Family aliases such as B300, GB300 and H100 PCIe retain the known CPU architecture and profile tolerations without selecting a sibling GPU product; the image can run on any node of that architecture. Every constrained probe also tolerates `nvidia.com/gpu:NoSchedule`, since it requests no GPU and cannot rely on GPU admission to add that toleration. A target without hardware facts keeps an unconstrained probe Pod. The probe waits 900 seconds by default, which covers a cold pull of a multi-GB vLLM runtime image; set `AISIM_RUNTIME_PROBE_TIMEOUT_SECONDS` to change it. When the wait ends, the error names the state that stopped the Pod: an image pull failure (`ErrImagePull`/`ImagePullBackOff`), an unschedulable Pod (no node matches the selector, tolerations and image architecture), or an image that was still pulling or starting.
+
+Hardware facts also set the worker's NCCL environment. Multi-node NVLink (`NCCL_MNNVL_ENABLE=1` on GB200) needs the IMEX channel of a ComputeDomain, which only a multi-node worker claims. A single-node worker therefore renders `NCCL_MNNVL_ENABLE=0` and uses NVLink P2P within the node; forcing MNNVL there fails NCCL initialization with `MNNVL ... is available but not working`. A literal generator `K8sConfig.extra_env` entry with the same name as a hardware-fact variable replaces it in the rendered deployment. `collect-fpm --extra-env` archives every value other than the recognized collection controls by digest and delivers it to the worker process environment before `run.sh` runs. If `run.sh` also sets that name, rendering fails with `extra_env cannot override <NAME>` instead of letting `run.sh` silently overwrite the value.
 
 For Slurm, run within an existing allocation obtained through your cluster's ordinary `salloc` or `sbatch` process. The collector uses `srun` with Pyxis/Enroot to launch its benchmark workers; it does not submit an allocation or choose job dependencies. The allocated node count must match the generated collector plan, with enough GPUs per node for the selected worker. Follow [campaign orchestration](#orchestrate-independent-collection-campaigns) when several configurations share capacity. These are collection-time requirements, not questions about the user's total GPU pool during model intake. Support for the executor does not qualify every model/runtime/topology combination.
 

@@ -2334,8 +2334,9 @@ def test_huggingface_config_is_used_when_model_is_not_in_aic_cache(monkeypatch):
 def test_huggingface_config_and_quant_metadata_come_from_one_commit(monkeypatch, tmp_path):
     """A refresh that moves the cached pin between the two reads must not pair one commit's geometry with
     another commit's quantization metadata."""
-    from aisim.sdk import hf_model_files
     from collector.fpm_forward import model_capability
+
+    from aisim.sdk import hf_model_files
 
     repo, sha_a, sha_b = "new-org/New-MoE-Model", "a" * 40, "b" * 40
     files = {
