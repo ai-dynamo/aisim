@@ -42,7 +42,7 @@ pub struct FleetSimConfig {
     /// Inline open-loop trace requests scheduled at their arrival timestamps.
     #[serde(default)]
     pub requests: Vec<TraceRequestConfig>,
-    /// Optional external real trace file (JSONL/Mooncake) loaded as
+    /// Optional external real trace file (Parquet or JSONL/Mooncake) loaded as
     /// open-loop trace requests.
     #[serde(default)]
     pub trace: Option<TraceSourceConfig>,
@@ -284,6 +284,7 @@ pub enum TraceFormat {
     #[default]
     Auto,
     Jsonl,
+    Parquet,
 }
 
 /// External trace file loaded for open-loop real trace playback.
@@ -321,6 +322,10 @@ pub struct TraceSourceConfig {
     /// Optional block size override when expanding `prefix_hashes`.
     #[serde(default)]
     pub prefix_block_tokens: Option<usize>,
+    /// Stream Parquet batches on demand instead of loading the full trace into
+    /// memory. Requires rows to be ordered by non-decreasing timestamp.
+    #[serde(default)]
+    pub presorted: bool,
 }
 
 fn default_time_scale() -> f64 {

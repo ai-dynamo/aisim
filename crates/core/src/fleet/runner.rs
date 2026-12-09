@@ -13,6 +13,7 @@ use std::any::Any;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
 use std::mem;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -29,6 +30,10 @@ use crate::fleet::network::{GIB, Network, Rng};
 use crate::fleet::output::{
     EventExecutionRecord, FleetSimOutput, PoolGenerationRecord, RequestRecord,
 };
+use crate::fleet::parquet_sink::{
+    FLEET_PARQUET_SCHEMA_VERSION, FleetParquetSummary, FleetParquetTelemetrySummary,
+    FleetParquetWriter, ParquetOutputFiles, ParquetStreamCounts, PoolTelemetryMetadata,
+};
 use crate::fleet::pool::{
     Arrival, FleetPoolRunner, PoolCaptureConfig, PoolEventKind, PoolReplay, PoolReplayArtifacts,
     Progress,
@@ -43,7 +48,9 @@ use crate::fleet::telemetry::{
     PoolWorkerLifecycleRecord, REPLAY_TELEMETRY_CLOCK, REPLAY_TELEMETRY_SCHEMA_VERSION,
     TelemetryPhaseBoundary, TelemetryUnits,
 };
-use crate::fleet::trace::{TracePlaybackSummary, load_trace_requests};
+use crate::fleet::trace::{
+    ParquetTraceStream, TracePlaybackSummary, is_parquet_source, load_trace_requests,
+};
 use crate::replay::{
     DirectRequest, ReplayRequestContext, ReplayTelemetrySnapshot, ReplayTerminalStatus,
 };
@@ -75,6 +82,37 @@ where
     P: FleetRoutingPolicy,
 {
     FleetReplayer::new(cfg, router, policy)?.run()
+}
+
+/// Run a fleet simulation using built-in adapters, streaming ZSTD Parquet files
+/// (`records.parquet`, `telemetry_samples.parquet`, optional `lifecycle.parquet`)
+/// and `summary.json` into `output_dir` with bounded memory.
+pub fn run_simulation_to_parquet_dir(
+    cfg: FleetSimConfig,
+    output_dir: impl AsRef<Path>,
+    progress_stderr: bool,
+) -> Result<FleetParquetSummary> {
+    let regions = collect_regions(&cfg);
+    let router = BuiltinFleetRouter::new(cfg.routing.policy.clone(), &regions);
+    let policy = NoOpRoutingPolicy;
+    run_simulation_with_adapters_to_parquet_dir(cfg, router, policy, output_dir, progress_stderr)
+}
+
+/// Run a fleet simulation with custom adapters, streaming ZSTD Parquet files
+/// and `summary.json` into `output_dir` with bounded memory.
+pub fn run_simulation_with_adapters_to_parquet_dir<R, P>(
+    cfg: FleetSimConfig,
+    router: R,
+    policy: P,
+    output_dir: impl AsRef<Path>,
+    progress_stderr: bool,
+) -> Result<FleetParquetSummary>
+where
+    R: FleetRouter,
+    P: FleetRoutingPolicy,
+{
+    FleetReplayer::new_with_parquet_sink(cfg, router, policy, output_dir, progress_stderr)?
+        .run_to_parquet()
 }
 
 /// Collect all distinct regions referenced by `cfg`.
@@ -181,6 +219,60 @@ enum EventKind {
     ScheduledEnd {
         idx: usize,
     },
+}
+
+enum TraceArrivalSource {
+    InMemory(VecDeque<TraceRequestConfig>),
+    Parquet(Box<ParquetTraceStream>),
+}
+
+impl TraceArrivalSource {
+    fn peek_arrival_ms(&mut self) -> Result<Option<f64>> {
+        match self {
+            Self::InMemory(q) => Ok(q.front().map(|r| r.arrival_ms)),
+            Self::Parquet(stream) => Ok(stream.peek()?.map(|r| r.arrival_ms)),
+        }
+    }
+
+    fn pop(&mut self) -> Result<Option<TraceRequestConfig>> {
+        match self {
+            Self::InMemory(q) => Ok(q.pop_front()),
+            Self::Parquet(stream) => stream.pop(),
+        }
+    }
+
+    fn summary(&self) -> Option<TracePlaybackSummary> {
+        match self {
+            Self::InMemory(_) => None,
+            Self::Parquet(stream) => Some(stream.summary().clone()),
+        }
+    }
+}
+
+enum OutputSink {
+    InMemory {
+        records: Vec<RequestRecord>,
+        telemetry: Option<FleetTelemetryCapture>,
+    },
+    Parquet {
+        output_dir: String,
+        files: ParquetOutputFiles,
+        writer: Box<FleetParquetWriter>,
+        telemetry: Option<FleetParquetTelemetrySummary>,
+    },
+}
+
+impl OutputSink {
+    fn is_parquet(&self) -> bool {
+        matches!(self, Self::Parquet { .. })
+    }
+
+    fn has_telemetry(&self) -> bool {
+        match self {
+            Self::InMemory { telemetry, .. } => telemetry.is_some(),
+            Self::Parquet { telemetry, .. } => telemetry.is_some(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -305,7 +397,7 @@ pub struct FleetReplayer<R: FleetRouter, P: FleetRoutingPolicy> {
     draining: Vec<DrainingGeneration>,
     pool_records: Vec<PoolGenerationRecord>,
     sessions: Vec<SessionConfig>,
-    trace_requests: VecDeque<TraceRequestConfig>,
+    trace_source: TraceArrivalSource,
     trace_summary: Option<TracePlaybackSummary>,
     sla_by_tier: HashMap<String, SlaTierConfig>,
     events: Vec<ScheduledEvent>,
@@ -321,8 +413,7 @@ pub struct FleetReplayer<R: FleetRouter, P: FleetRoutingPolicy> {
     last_trace_arrival_ms: Option<f64>,
     in_flight: HashMap<Uuid, ActiveRequest>,
     returning: HashMap<u64, ActiveRequest>,
-    records: Vec<RequestRecord>,
-    telemetry: Option<FleetTelemetryCapture>,
+    sink: OutputSink,
     events_executed: Vec<EventExecutionRecord>,
     lifecycle_seq: u64,
     timeline_seq: u64,
@@ -331,6 +422,7 @@ pub struct FleetReplayer<R: FleetRouter, P: FleetRoutingPolicy> {
     total_egress_cost: f64,
     dispatched_count: u64,
     completed_count: u64,
+    progress_stderr: bool,
     pool_runner: Option<Arc<dyn FleetPoolRunner>>,
 }
 
@@ -340,9 +432,82 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
     }
 
     pub fn new_with_pool_runner(
+        cfg: FleetSimConfig,
+        router: R,
+        routing_policy: P,
+        pool_runner: Option<Arc<dyn FleetPoolRunner>>,
+    ) -> Result<Self> {
+        let telemetry = cfg
+            .capture
+            .enabled
+            .then(|| FleetTelemetryCapture::new(cfg.capture.sample_interval_ms));
+        let sink = OutputSink::InMemory {
+            records: Vec::new(),
+            telemetry,
+        };
+        Self::build(cfg, router, routing_policy, sink, false, pool_runner)
+    }
+
+    pub fn new_with_parquet_sink(
+        cfg: FleetSimConfig,
+        router: R,
+        routing_policy: P,
+        output_dir: impl AsRef<Path>,
+        progress_stderr: bool,
+    ) -> Result<Self> {
+        Self::new_with_parquet_sink_and_pool_runner(
+            cfg,
+            router,
+            routing_policy,
+            output_dir,
+            progress_stderr,
+            None,
+        )
+    }
+
+    pub fn new_with_parquet_sink_and_pool_runner(
+        cfg: FleetSimConfig,
+        router: R,
+        routing_policy: P,
+        output_dir: impl AsRef<Path>,
+        progress_stderr: bool,
+        pool_runner: Option<Arc<dyn FleetPoolRunner>>,
+    ) -> Result<Self> {
+        let write_samples = cfg.capture.enabled && cfg.capture.include_aisim_pool_captures;
+        let write_lifecycle = cfg.capture.enabled && cfg.capture.include_request_lifecycle;
+        let dir_str = output_dir.as_ref().to_string_lossy().into_owned();
+        let writer = FleetParquetWriter::create(output_dir, write_samples, write_lifecycle)?;
+        let files = ParquetOutputFiles {
+            records: "records.parquet".into(),
+            telemetry_samples: write_samples.then(|| "telemetry_samples.parquet".into()),
+            lifecycle: write_lifecycle.then(|| "lifecycle.parquet".into()),
+        };
+        let telemetry = cfg
+            .capture
+            .enabled
+            .then(|| FleetParquetTelemetrySummary::new(cfg.capture.sample_interval_ms));
+        let sink = OutputSink::Parquet {
+            output_dir: dir_str,
+            files,
+            writer: Box::new(writer),
+            telemetry,
+        };
+        Self::build(
+            cfg,
+            router,
+            routing_policy,
+            sink,
+            progress_stderr,
+            pool_runner,
+        )
+    }
+
+    fn build(
         mut cfg: FleetSimConfig,
         mut router: R,
         mut routing_policy: P,
+        sink: OutputSink,
+        progress_stderr: bool,
         pool_runner: Option<Arc<dyn FleetPoolRunner>>,
     ) -> Result<Self> {
         if !(cfg.sync_interval_ms.is_finite() && cfg.sync_interval_ms > 0.0) {
@@ -371,60 +536,81 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             .map(|p| p.model.clone())
             .unwrap_or_else(|| "default".to_owned());
 
-        let mut trace_requests = Vec::new();
-        let mut trace_summary = None;
-        if let Some(trace_cfg) = &cfg.trace {
-            let (loaded, summary) = load_trace_requests(
+        let use_streaming_parquet = cfg
+            .trace
+            .as_ref()
+            .is_some_and(|t| t.presorted && is_parquet_source(t))
+            && cfg.requests.is_empty();
+
+        let (trace_source, trace_summary, derived_horizon) = if use_streaming_parquet {
+            let trace_cfg = cfg.trace.as_ref().unwrap();
+            let stream = ParquetTraceStream::open(
                 trace_cfg,
                 &fallback_region,
                 &fallback_model,
                 cfg.prefix_block_tokens,
             )?;
-            for req in &loaded {
+            (TraceArrivalSource::Parquet(Box::new(stream)), None, None)
+        } else {
+            let mut trace_requests = Vec::new();
+            let mut trace_summary = None;
+            if let Some(trace_cfg) = &cfg.trace {
+                let (loaded, summary) = load_trace_requests(
+                    trace_cfg,
+                    &fallback_region,
+                    &fallback_model,
+                    cfg.prefix_block_tokens,
+                )?;
+                for req in &loaded {
+                    if !regions.contains(&req.client_region) {
+                        regions.push(req.client_region.clone());
+                    }
+                }
+                trace_requests.extend(loaded);
+                trace_summary = Some(summary);
+            }
+            for (i, mut req) in mem::take(&mut cfg.requests).into_iter().enumerate() {
+                if req.request_id.is_empty() {
+                    req.request_id = format!("inline-req-{}", i + 1);
+                }
+                if req.client_region.is_empty() {
+                    req.client_region = fallback_region.clone();
+                }
                 if !regions.contains(&req.client_region) {
                     regions.push(req.client_region.clone());
                 }
+                trace_requests.push(req);
             }
-            trace_requests.extend(loaded);
-            trace_summary = Some(summary);
-        }
-        for (i, mut req) in mem::take(&mut cfg.requests).into_iter().enumerate() {
-            if req.request_id.is_empty() {
-                req.request_id = format!("inline-req-{}", i + 1);
-            }
-            if req.client_region.is_empty() {
-                req.client_region = fallback_region.clone();
-            }
-            if !regions.contains(&req.client_region) {
-                regions.push(req.client_region.clone());
-            }
-            trace_requests.push(req);
-        }
-        trace_requests.sort_by(|a, b| {
-            a.arrival_ms
-                .total_cmp(&b.arrival_ms)
-                .then_with(|| a.request_id.cmp(&b.request_id))
-        });
+            trace_requests.sort_by(|a, b| {
+                a.arrival_ms
+                    .total_cmp(&b.arrival_ms)
+                    .then_with(|| a.request_id.cmp(&b.request_id))
+            });
 
-        if trace_summary.is_none() && !trace_requests.is_empty() {
-            let mut summary = TracePlaybackSummary {
-                loaded_requests: trace_requests.len(),
-                effective_start_ms: trace_requests.first().map(|r| r.arrival_ms),
-                effective_end_ms: trace_requests.last().map(|r| r.arrival_ms),
-                time_scale: 1.0,
-                ..TracePlaybackSummary::default()
-            };
-            for r in &trace_requests {
-                *summary.models.entry(r.model.clone()).or_insert(0) += 1;
-                *summary.regions.entry(r.client_region.clone()).or_insert(0) += 1;
-                if let Some(tier) = &r.sla_tier {
-                    *summary.sla_tiers.entry(tier.clone()).or_insert(0) += 1;
+            if trace_summary.is_none() && !trace_requests.is_empty() {
+                let mut summary = TracePlaybackSummary {
+                    loaded_requests: trace_requests.len(),
+                    effective_start_ms: trace_requests.first().map(|r| r.arrival_ms),
+                    effective_end_ms: trace_requests.last().map(|r| r.arrival_ms),
+                    time_scale: 1.0,
+                    ..TracePlaybackSummary::default()
+                };
+                for r in &trace_requests {
+                    *summary.models.entry(r.model.clone()).or_insert(0) += 1;
+                    *summary.regions.entry(r.client_region.clone()).or_insert(0) += 1;
+                    if let Some(tier) = &r.sla_tier {
+                        *summary.sla_tiers.entry(tier.clone()).or_insert(0) += 1;
+                    }
                 }
+                trace_summary = Some(summary);
             }
-            trace_summary = Some(summary);
-        }
-        let derived_horizon = trace_requests.last().map(|r| r.arrival_ms + 1.0);
-        let trace_requests = VecDeque::from(trace_requests);
+            let derived = trace_requests.last().map(|r| r.arrival_ms + 1.0);
+            (
+                TraceArrivalSource::InMemory(VecDeque::from(trace_requests)),
+                trace_summary,
+                derived,
+            )
+        };
 
         if let Some(policy_val) = &cfg.routing_policy {
             routing_policy
@@ -459,11 +645,15 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             .collect();
 
         let capture_cfg = cfg.capture.clone();
-        let telemetry = capture_cfg
-            .enabled
-            .then(|| FleetTelemetryCapture::new(capture_cfg.sample_interval_ms));
         let explicit_horizon_ms = (cfg.duration_ms > 0.0).then_some(cfg.duration_ms);
-        let horizon_ms = explicit_horizon_ms.or(derived_horizon).unwrap_or(1.0);
+        let horizon_ms =
+            explicit_horizon_ms
+                .or(derived_horizon)
+                .unwrap_or(if use_streaming_parquet {
+                    f64::INFINITY
+                } else {
+                    1.0
+                });
 
         let pool_configs = cfg.pools.clone();
         let sessions = cfg.sessions.clone();
@@ -481,7 +671,7 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             draining: Vec::new(),
             pool_records: Vec::new(),
             sessions,
-            trace_requests,
+            trace_source,
             trace_summary,
             sla_by_tier,
             events,
@@ -497,8 +687,7 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             last_trace_arrival_ms: None,
             in_flight: HashMap::new(),
             returning: HashMap::new(),
-            records: Vec::new(),
-            telemetry,
+            sink,
             events_executed: Vec::new(),
             lifecycle_seq: 0,
             timeline_seq: 0,
@@ -507,6 +696,7 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             total_egress_cost: 0.0,
             dispatched_count: 0,
             completed_count: 0,
+            progress_stderr,
             pool_runner,
         };
 
@@ -514,7 +704,7 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             sim.spawn_pool(p, 0.0, true)?;
         }
 
-        if sim.telemetry.is_some() {
+        if sim.sink.has_telemetry() {
             let mut details = BTreeMap::new();
             details.insert(
                 "pools".into(),
@@ -579,7 +769,11 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             PoolCaptureConfig {
                 telemetry_interval_ms: self.capture_cfg.sample_interval_ms.max(10.0),
                 capture_samples: self.capture_cfg.include_aisim_pool_captures,
-                capture_per_request: self.capture_cfg.include_per_request_details,
+                // In streaming Parquet mode, real-time KV reuse & worker ID are
+                // captured directly via ObservingPlacement, so AISim's Replayer
+                // stays bounded-memory instead of retaining every PerRequestRecord.
+                capture_per_request: !self.sink.is_parquet()
+                    && self.capture_cfg.include_per_request_details,
                 capture_lifecycle_evidence: true,
             }
         } else {
@@ -695,8 +889,13 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
 
     fn emit_record(&mut self, rec: RequestRecord) -> Result<()> {
         self.completed_count += 1;
-        self.records.push(rec);
-        Ok(())
+        match &mut self.sink {
+            OutputSink::InMemory { records, .. } => {
+                records.push(rec);
+                Ok(())
+            }
+            OutputSink::Parquet { writer, .. } => writer.push_record(&rec),
+        }
     }
 
     fn emit_samples(
@@ -709,47 +908,76 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
         }
         let interval_ms = self.capture_cfg.sample_interval_ms.max(10.0);
         let sim_now = self.now_ms;
-        let Some(tel) = &mut self.telemetry else {
-            return Ok(());
-        };
-        let entry = tel
-            .pool_telemetry
-            .entry(meta.pool_id.clone())
-            .or_insert_with(|| AisimPoolTelemetryCapture {
-                schema: REPLAY_TELEMETRY_SCHEMA_VERSION,
-                clock: REPLAY_TELEMETRY_CLOCK,
-                clock_origin_ms: 0.0,
-                units: TelemetryUnits::default(),
-                completion_status: "completed",
-                phase_boundaries: vec![TelemetryPhaseBoundary {
-                    phase: "profile",
-                    start_ms: 0.0,
-                    end_ms: sim_now,
-                    completion_status: "completed",
-                }],
-                sample_interval_ms: interval_ms,
-                profile_start_ms: Some(0.0),
-                pool_id: meta.pool_id.clone(),
-                virtual_pool_id: meta.virtual_pool_id.clone(),
-                region: meta.region.clone(),
-                hardware: meta.hardware.clone(),
-                mode: meta.mode.clone(),
-                requests: Vec::new(),
-                samples: Vec::new(),
-                lifecycle: Vec::new(),
-            });
-        if let Some(boundary) = entry.phase_boundaries.first_mut() {
-            boundary.end_ms = boundary.end_ms.max(sim_now);
+        match &mut self.sink {
+            OutputSink::InMemory { telemetry, .. } => {
+                let Some(tel) = telemetry else {
+                    return Ok(());
+                };
+                let entry = tel
+                    .pool_telemetry
+                    .entry(meta.pool_id.clone())
+                    .or_insert_with(|| AisimPoolTelemetryCapture {
+                        schema: REPLAY_TELEMETRY_SCHEMA_VERSION,
+                        clock: REPLAY_TELEMETRY_CLOCK,
+                        clock_origin_ms: 0.0,
+                        units: TelemetryUnits::default(),
+                        completion_status: "completed",
+                        phase_boundaries: vec![TelemetryPhaseBoundary {
+                            phase: "profile",
+                            start_ms: 0.0,
+                            end_ms: sim_now,
+                            completion_status: "completed",
+                        }],
+                        sample_interval_ms: interval_ms,
+                        profile_start_ms: Some(0.0),
+                        pool_id: meta.pool_id.clone(),
+                        virtual_pool_id: meta.virtual_pool_id.clone(),
+                        region: meta.region.clone(),
+                        hardware: meta.hardware.clone(),
+                        mode: meta.mode.clone(),
+                        requests: Vec::new(),
+                        samples: Vec::new(),
+                        lifecycle: Vec::new(),
+                    });
+                if let Some(boundary) = entry.phase_boundaries.first_mut() {
+                    boundary.end_ms = boundary.end_ms.max(sim_now);
+                }
+                for sample in samples {
+                    entry.samples.push(CapturedPoolSample {
+                        pool_id: meta.pool_id.clone(),
+                        generation: meta.generation,
+                        phase: "profile",
+                        sample,
+                    });
+                }
+                Ok(())
+            }
+            OutputSink::Parquet {
+                writer, telemetry, ..
+            } => {
+                if let Some(tel) = telemetry {
+                    tel.pool_metadata
+                        .entry(meta.pool_id.clone())
+                        .or_insert_with(|| PoolTelemetryMetadata {
+                            pool_id: meta.pool_id.clone(),
+                            virtual_pool_id: meta.virtual_pool_id.clone(),
+                            region: meta.region.clone(),
+                            hardware: meta.hardware.clone(),
+                            mode: meta.mode.clone(),
+                        });
+                }
+                for sample in samples {
+                    let captured = CapturedPoolSample {
+                        pool_id: meta.pool_id.clone(),
+                        generation: meta.generation,
+                        phase: "profile",
+                        sample,
+                    };
+                    writer.push_telemetry_sample(&meta.virtual_pool_id, &captured)?;
+                }
+                Ok(())
+            }
         }
-        for sample in samples {
-            entry.samples.push(CapturedPoolSample {
-                pool_id: meta.pool_id.clone(),
-                generation: meta.generation,
-                phase: "profile",
-                sample,
-            });
-        }
-        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -765,14 +993,11 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
         generation: Option<u64>,
         status: Option<ReplayTerminalStatus>,
     ) -> Result<()> {
-        if !self.capture_cfg.include_request_lifecycle {
+        if !self.capture_cfg.include_request_lifecycle || !self.sink.has_telemetry() {
             return Ok(());
         }
-        let Some(tel) = &mut self.telemetry else {
-            return Ok(());
-        };
         self.lifecycle_seq += 1;
-        tel.lifecycle.push(FleetLifecycleEvent {
+        let ev = FleetLifecycleEvent {
             schema: LIFECYCLE_EVENT_SCHEMA_VERSION,
             ordinal: self.lifecycle_seq,
             phase: "profile",
@@ -785,8 +1010,16 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             virtual_pool_id,
             generation,
             status,
-        });
-        Ok(())
+        };
+        match &mut self.sink {
+            OutputSink::InMemory { telemetry, .. } => {
+                if let Some(tel) = telemetry {
+                    tel.lifecycle.push(ev);
+                }
+                Ok(())
+            }
+            OutputSink::Parquet { writer, .. } => writer.push_lifecycle(&ev),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -803,7 +1036,7 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
         reasoning: Option<String>,
         details: BTreeMap<String, Value>,
     ) {
-        if self.telemetry.is_none() {
+        if !self.sink.has_telemetry() {
             return;
         }
         self.timeline_seq += 1;
@@ -835,13 +1068,22 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             reasoning,
             details: details_val,
         };
-        if let Some(tel) = &mut self.telemetry {
-            tel.timeline_events.push(ev);
+        match &mut self.sink {
+            OutputSink::InMemory {
+                telemetry: Some(tel),
+                ..
+            } => tel.timeline_events.push(ev),
+            OutputSink::Parquet {
+                telemetry: Some(tel),
+                ..
+            } => tel.timeline_events.push(ev),
+            _ => {}
         }
     }
 
     fn execute_loop(&mut self) -> Result<f64> {
         let wall_start = Instant::now();
+        let mut last_progress = Instant::now();
         let quantum = self.cfg.sync_interval_ms.max(0.1);
         let mut window_end = quantum;
 
@@ -849,9 +1091,8 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             loop {
                 let next_q = self.queue.peek().map(|ev| ev.at_ms);
                 let next_t = self
-                    .trace_requests
-                    .front()
-                    .map(|r| r.arrival_ms)
+                    .trace_source
+                    .peek_arrival_ms()?
                     .filter(|&t| self.explicit_horizon_ms.is_none_or(|h| t <= h));
                 match (next_q, next_t) {
                     (Some(qt), Some(tt)) if qt < window_end && qt <= tt => {
@@ -860,7 +1101,7 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
                         self.handle(ev.kind)?;
                     }
                     (_, Some(tt)) if tt < window_end => {
-                        let req = self.trace_requests.pop_front().unwrap();
+                        let req = self.trace_source.pop()?.unwrap();
                         self.now_ms = req.arrival_ms;
                         self.last_trace_arrival_ms = Some(req.arrival_ms);
                         self.on_trace_request(req)?;
@@ -876,9 +1117,8 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
 
             if !self.arrivals_done {
                 let more_trace = self
-                    .trace_requests
-                    .front()
-                    .map(|r| r.arrival_ms)
+                    .trace_source
+                    .peek_arrival_ms()?
                     .is_some_and(|t| self.explicit_horizon_ms.is_none_or(|h| t <= h));
                 if !more_trace {
                     self.arrivals_done = true;
@@ -892,6 +1132,22 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
 
             self.advance_pools(window_end)?;
             self.now_ms = window_end;
+
+            if self.progress_stderr && last_progress.elapsed().as_secs_f64() >= 10.0 {
+                let wall_s = wall_start.elapsed().as_secs_f64().max(1e-6);
+                let sim_s = self.now_ms / 1000.0;
+                let rt = sim_s / wall_s;
+                let h = (sim_s as u64) / 3600;
+                let m = ((sim_s as u64) % 3600) / 60;
+                let s = sim_s % 60.0;
+                eprintln!(
+                    "[fleet-sim] sim={h:02}:{m:02}:{s:04.1} | dispatched={} | completed={} | in_flight={} | wall={wall_s:.1}s ({rt:.1}x rt)",
+                    self.dispatched_count,
+                    self.completed_count,
+                    self.in_flight.len() + self.returning.len(),
+                );
+                last_progress = Instant::now();
+            }
 
             let hard_stop = if self.horizon_ms.is_finite() {
                 self.horizon_ms + self.cfg.drain_limit_ms
@@ -929,15 +1185,24 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
         }
         self.merge_pool_artifacts(harvested);
 
+        if self.trace_summary.is_none() {
+            self.trace_summary = self.trace_source.summary();
+        }
+
         Ok(wall_start.elapsed().as_secs_f64() * 1000.0)
     }
 
     pub fn run(mut self) -> Result<FleetSimOutput> {
+        if self.sink.is_parquet() {
+            bail!("use run_to_parquet() when constructed with a Parquet sink");
+        }
         let simulated_wall_ms = self.execute_loop()?;
         let router_stats_by_region = self.router.stats_by_region();
 
-        let mut records = self.records;
-        let telemetry = self.telemetry;
+        let (mut records, telemetry) = match self.sink {
+            OutputSink::InMemory { records, telemetry } => (records, telemetry),
+            OutputSink::Parquet { .. } => unreachable!(),
+        };
 
         records.sort_by(|a, b| {
             a.sent_at_ms
@@ -960,118 +1225,204 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
         })
     }
 
+    pub fn run_to_parquet(mut self) -> Result<FleetParquetSummary> {
+        if !self.sink.is_parquet() {
+            bail!("use run() when constructed with an in-memory sink");
+        }
+        let simulated_wall_ms = self.execute_loop()?;
+        let router_stats_by_region = self.router.stats_by_region();
+
+        let (output_dir, files, writer, telemetry) = match self.sink {
+            OutputSink::Parquet {
+                output_dir,
+                files,
+                writer,
+                telemetry,
+            } => (output_dir, files, writer, telemetry),
+            OutputSink::InMemory { .. } => unreachable!(),
+        };
+
+        let summary = FleetParquetSummary {
+            schema: FLEET_PARQUET_SCHEMA_VERSION,
+            output_dir,
+            files,
+            counts: ParquetStreamCounts::default(),
+            router_stats_by_region,
+            events: self.events_executed,
+            pool_peaks: self.pool_peaks,
+            pool_generations: self.pool_records,
+            total_egress_gb: self.total_egress_bytes as f64 / GIB,
+            estimated_egress_cost_usd: self.total_egress_cost,
+            simulated_wall_ms,
+            trace_summary: self.trace_summary,
+            telemetry,
+        };
+        writer.finish(summary)
+    }
+
     fn merge_pool_artifacts(&mut self, harvested: Vec<(PoolMetaSnapshot, PoolReplayArtifacts)>) {
         let interval_ms = self.capture_cfg.sample_interval_ms.max(10.0);
         let sim_end_ms = self.now_ms;
 
-        let mut per_req_lookup: HashMap<String, (usize, Option<usize>)> = HashMap::new();
-        for (_, artifacts) in &harvested {
-            for pr in &artifacts.per_request {
-                if let Some(req_id) = &pr.request_id {
-                    let worker = pr.decode_worker_idx.or(pr.prefill_worker_idx);
-                    per_req_lookup.insert(req_id.clone(), (pr.reused_input_tokens, worker));
-                }
-            }
-        }
-        if !per_req_lookup.is_empty() {
-            for rec in self.records.iter_mut() {
-                if let Some(req_id) = &rec.request_id
-                    && let Some(&(reused, worker_id)) = per_req_lookup.get(req_id)
-                {
-                    rec.reused_input_tokens = Some(reused);
-                    rec.worker_id = worker_id;
-                }
-            }
-        }
-
-        let Some(tel) = &mut self.telemetry else {
-            return;
-        };
-        for (meta, artifacts) in harvested {
-            for op in artifacts.runtime_evidence.lifecycle_operations {
-                tel.worker_transitions.push(PoolWorkerLifecycleRecord {
-                    pool_id: meta.pool_id.clone(),
-                    generation: meta.generation,
-                    operation: op,
-                });
-            }
-            if let Some(pressure) = artifacts.runtime_evidence.pressure {
-                for rec in pressure.records {
-                    tel.pressure_events.push(PoolPressureRecord {
-                        pool_id: meta.pool_id.clone(),
-                        generation: meta.generation,
-                        record: rec,
-                    });
-                }
-            }
-            if self.capture_cfg.include_aisim_pool_captures {
-                let entry = tel
-                    .pool_telemetry
-                    .entry(meta.pool_id.clone())
-                    .or_insert_with(|| AisimPoolTelemetryCapture {
-                        schema: REPLAY_TELEMETRY_SCHEMA_VERSION,
-                        clock: REPLAY_TELEMETRY_CLOCK,
-                        clock_origin_ms: 0.0,
-                        units: TelemetryUnits::default(),
-                        completion_status: "completed",
-                        phase_boundaries: vec![TelemetryPhaseBoundary {
-                            phase: "profile",
-                            start_ms: 0.0,
-                            end_ms: sim_end_ms,
-                            completion_status: "completed",
-                        }],
-                        sample_interval_ms: interval_ms,
-                        profile_start_ms: Some(0.0),
-                        pool_id: meta.pool_id.clone(),
-                        virtual_pool_id: meta.virtual_pool_id.clone(),
-                        region: meta.region.clone(),
-                        hardware: meta.hardware.clone(),
-                        mode: meta.mode.clone(),
-                        requests: Vec::new(),
-                        samples: Vec::new(),
-                        lifecycle: Vec::new(),
-                    });
-                if let Some(boundary) = entry.phase_boundaries.first_mut() {
-                    boundary.end_ms = boundary.end_ms.max(sim_end_ms);
-                }
-                if self.capture_cfg.include_per_request_details {
-                    for request in artifacts.per_request {
-                        entry.requests.push(CapturedPoolRequest {
-                            phase: "profile",
-                            pool_id: meta.pool_id.clone(),
-                            generation: meta.generation,
-                            request,
-                        });
+        match &mut self.sink {
+            OutputSink::InMemory { records, telemetry } => {
+                let mut per_req_lookup: HashMap<String, (usize, Option<usize>)> = HashMap::new();
+                for (_, artifacts) in &harvested {
+                    for pr in &artifacts.per_request {
+                        if let Some(req_id) = &pr.request_id {
+                            let worker = pr.decode_worker_idx.or(pr.prefill_worker_idx);
+                            per_req_lookup.insert(req_id.clone(), (pr.reused_input_tokens, worker));
+                        }
                     }
                 }
+                if !per_req_lookup.is_empty() {
+                    for rec in records.iter_mut() {
+                        if let Some(req_id) = &rec.request_id
+                            && let Some(&(reused, worker_id)) = per_req_lookup.get(req_id)
+                        {
+                            rec.reused_input_tokens = Some(reused);
+                            rec.worker_id = worker_id;
+                        }
+                    }
+                }
+
+                let Some(tel) = telemetry else {
+                    return;
+                };
+                for (meta, artifacts) in harvested {
+                    for op in artifacts.runtime_evidence.lifecycle_operations {
+                        tel.worker_transitions.push(PoolWorkerLifecycleRecord {
+                            pool_id: meta.pool_id.clone(),
+                            generation: meta.generation,
+                            operation: op,
+                        });
+                    }
+                    if let Some(pressure) = artifacts.runtime_evidence.pressure {
+                        for rec in pressure.records {
+                            tel.pressure_events.push(PoolPressureRecord {
+                                pool_id: meta.pool_id.clone(),
+                                generation: meta.generation,
+                                record: rec,
+                            });
+                        }
+                    }
+                    if self.capture_cfg.include_aisim_pool_captures {
+                        let entry = tel
+                            .pool_telemetry
+                            .entry(meta.pool_id.clone())
+                            .or_insert_with(|| AisimPoolTelemetryCapture {
+                                schema: REPLAY_TELEMETRY_SCHEMA_VERSION,
+                                clock: REPLAY_TELEMETRY_CLOCK,
+                                clock_origin_ms: 0.0,
+                                units: TelemetryUnits::default(),
+                                completion_status: "completed",
+                                phase_boundaries: vec![TelemetryPhaseBoundary {
+                                    phase: "profile",
+                                    start_ms: 0.0,
+                                    end_ms: sim_end_ms,
+                                    completion_status: "completed",
+                                }],
+                                sample_interval_ms: interval_ms,
+                                profile_start_ms: Some(0.0),
+                                pool_id: meta.pool_id.clone(),
+                                virtual_pool_id: meta.virtual_pool_id.clone(),
+                                region: meta.region.clone(),
+                                hardware: meta.hardware.clone(),
+                                mode: meta.mode.clone(),
+                                requests: Vec::new(),
+                                samples: Vec::new(),
+                                lifecycle: Vec::new(),
+                            });
+                        if let Some(boundary) = entry.phase_boundaries.first_mut() {
+                            boundary.end_ms = boundary.end_ms.max(sim_end_ms);
+                        }
+                        if self.capture_cfg.include_per_request_details {
+                            for request in artifacts.per_request {
+                                entry.requests.push(CapturedPoolRequest {
+                                    phase: "profile",
+                                    pool_id: meta.pool_id.clone(),
+                                    generation: meta.generation,
+                                    request,
+                                });
+                            }
+                        }
+                    }
+                }
+                tel.phase_boundaries = vec![TelemetryPhaseBoundary {
+                    phase: "profile",
+                    start_ms: 0.0,
+                    end_ms: sim_end_ms,
+                    completion_status: "completed",
+                }];
+                for capture in tel.pool_telemetry.values_mut() {
+                    capture
+                        .samples
+                        .sort_by(|a, b| a.sample.sampled_at_ms.total_cmp(&b.sample.sampled_at_ms));
+                    capture.requests.sort_by(|a, b| {
+                        a.request
+                            .dispatched_at_ms
+                            .unwrap_or(0.0)
+                            .total_cmp(&b.request.dispatched_at_ms.unwrap_or(0.0))
+                    });
+                }
+                tel.timeline_events.sort_by(|a, b| {
+                    a.at_ms
+                        .total_cmp(&b.at_ms)
+                        .then_with(|| a.ordinal.cmp(&b.ordinal))
+                });
+                tel.worker_transitions
+                    .sort_by(|a, b| a.operation.at_ms.total_cmp(&b.operation.at_ms));
+                tel.pressure_events
+                    .sort_by(|a, b| a.record.at_ms.total_cmp(&b.record.at_ms));
+            }
+            OutputSink::Parquet { telemetry, .. } => {
+                let Some(tel) = telemetry else {
+                    return;
+                };
+                for (meta, artifacts) in harvested {
+                    tel.pool_metadata
+                        .entry(meta.pool_id.clone())
+                        .or_insert_with(|| PoolTelemetryMetadata {
+                            pool_id: meta.pool_id.clone(),
+                            virtual_pool_id: meta.virtual_pool_id.clone(),
+                            region: meta.region.clone(),
+                            hardware: meta.hardware.clone(),
+                            mode: meta.mode.clone(),
+                        });
+                    for op in artifacts.runtime_evidence.lifecycle_operations {
+                        tel.worker_transitions.push(PoolWorkerLifecycleRecord {
+                            pool_id: meta.pool_id.clone(),
+                            generation: meta.generation,
+                            operation: op,
+                        });
+                    }
+                    if let Some(pressure) = artifacts.runtime_evidence.pressure {
+                        for rec in pressure.records {
+                            tel.pressure_events.push(PoolPressureRecord {
+                                pool_id: meta.pool_id.clone(),
+                                generation: meta.generation,
+                                record: rec,
+                            });
+                        }
+                    }
+                }
+                tel.phase_boundaries = vec![TelemetryPhaseBoundary {
+                    phase: "profile",
+                    start_ms: 0.0,
+                    end_ms: sim_end_ms,
+                    completion_status: "completed",
+                }];
+                tel.timeline_events.sort_by(|a, b| {
+                    a.at_ms
+                        .total_cmp(&b.at_ms)
+                        .then_with(|| a.ordinal.cmp(&b.ordinal))
+                });
+                tel.worker_transitions
+                    .sort_by(|a, b| a.operation.at_ms.total_cmp(&b.operation.at_ms));
+                tel.pressure_events
+                    .sort_by(|a, b| a.record.at_ms.total_cmp(&b.record.at_ms));
             }
         }
-        tel.phase_boundaries = vec![TelemetryPhaseBoundary {
-            phase: "profile",
-            start_ms: 0.0,
-            end_ms: sim_end_ms,
-            completion_status: "completed",
-        }];
-        for capture in tel.pool_telemetry.values_mut() {
-            capture
-                .samples
-                .sort_by(|a, b| a.sample.sampled_at_ms.total_cmp(&b.sample.sampled_at_ms));
-            capture.requests.sort_by(|a, b| {
-                a.request
-                    .dispatched_at_ms
-                    .unwrap_or(0.0)
-                    .total_cmp(&b.request.dispatched_at_ms.unwrap_or(0.0))
-            });
-        }
-        tel.timeline_events.sort_by(|a, b| {
-            a.at_ms
-                .total_cmp(&b.at_ms)
-                .then_with(|| a.ordinal.cmp(&b.ordinal))
-        });
-        tel.worker_transitions
-            .sort_by(|a, b| a.operation.at_ms.total_cmp(&b.operation.at_ms));
-        tel.pressure_events
-            .sort_by(|a, b| a.record.at_ms.total_cmp(&b.record.at_ms));
     }
 
     fn next_window_end(&mut self, now_ms: f64, quantum: f64, hard_stop: f64) -> Result<f64> {
@@ -1082,9 +1433,8 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
         }
         let next_q = self.queue.peek().map(|ev| ev.at_ms);
         let next_t = self
-            .trace_requests
-            .front()
-            .map(|r| r.arrival_ms)
+            .trace_source
+            .peek_arrival_ms()?
             .filter(|&t| self.explicit_horizon_ms.is_none_or(|h| t <= h));
         let earliest = match (next_q, next_t) {
             (Some(a), Some(b)) => Some(a.min(b)),
