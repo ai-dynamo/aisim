@@ -674,6 +674,11 @@ To generate the bundle for a selected recommendation instead, pass
 `deployment_target="slurm"` and the `SlurmConfig` section in
 `generator_overrides` to `from_sweeper_candidate`, as in
 [step 3](#3-render-the-selected-candidate).
+For step 3's Qwen3-32B-FP8 checkpoint, replace the Qwen3-8B entry in
+`SlurmConfig.container_mounts` with
+`/shared/models/Qwen3-32B-FP8:/workspace/models/Qwen3-32B-FP8:ro`, adjusting the
+host source path to your cluster. The container destination must match
+`ServiceConfig.model_path`.
 
 Set `rule: benchmark` in the generator input to preserve
 the benchmark batch-size rules. Executable lookup and child processes both use
