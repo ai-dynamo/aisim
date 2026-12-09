@@ -20,6 +20,7 @@ from __future__ import annotations
 import errno
 import importlib.util
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -400,6 +401,59 @@ def test_cli_smoke_uses_chart_tables_despite_another_data_source(
     _cmd, ok, out, err = create_charts_module.run_cli_smoke_test("h200_sxm", "sglang", "0.5.14")
     assert ok, err
     assert out == "chart rows\n"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="replays the report's shell environment instructions")
+def test_failed_chart_smoke_report_replays_data_environment(create_charts_module, monkeypatch, tmp_path):
+    """Restoring the diagnostics must use the chart's tables despite ambient dataset pins."""
+    charts = create_charts_module
+    chart_root = tmp_path / "chart's systems"
+    chart_root.mkdir()
+    (chart_root / "rows.txt").write_text("chart rows")
+    monkeypatch.setattr(charts, "_systems_data_root", lambda: str(chart_root / "data"))
+    monkeypatch.setenv("AISIM_DATA_LOCAL", str(tmp_path / "empty-dataset"))
+    monkeypatch.setenv("AISIM_DATASET", "other/data@" + "a" * 40)
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path / "other systems"))
+    monkeypatch.setattr(charts, "get_database", lambda **kwargs: object())
+    monkeypatch.setattr(charts, "should_run_cli_smoke_test", lambda *args, **kwargs: (True, ""))
+    monkeypatch.setattr(
+        charts.validate_database, "__getattr__", lambda name: lambda *args, **kwargs: None, raising=False
+    )
+    # A lightweight child checks the real smoke environment and produces a
+    # failing verdict so create_charts includes its replay diagnostics.
+    probe = (
+        "import os; from pathlib import Path; "
+        "assert 'AISIM_DATA_LOCAL' not in os.environ; "
+        "assert 'AISIM_DATASET' not in os.environ; "
+        "print((Path(os.environ['AICONFIGURATOR_SYSTEMS_PATH']) / 'rows.txt').read_text()); "
+        "raise SystemExit(1)"
+    )
+    real_popen = subprocess.Popen
+    smoke_commands = []
+
+    def popen(cmd, **kwargs):
+        smoke_commands.append(cmd)
+        return real_popen([sys.executable, "-c", probe], **kwargs)
+
+    report = tmp_path / "report.md"
+    with monkeypatch.context() as patch:
+        patch.setattr(charts.subprocess, "Popen", popen)
+        charts.create_charts("sglang", "0.5.14", "h200_sxm", [], str(tmp_path), str(report))
+
+    text = report.read_text()
+    assert "CLI smoke test ❌" in text
+    assert "stdout:\nchart rows\n" in text
+    command = text.split("command:\n", 1)[1].split("\n\n", 1)[0]
+    assert shlex.split(command) == smoke_commands[0]
+    environment = text.split("environment:\n", 1)[1].split("\n\n", 1)[0]
+    replay = subprocess.run(
+        ["sh", "-c", environment + "\n" + shlex.join([sys.executable, "-c", probe])],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert replay.returncode == 1, replay.stderr
+    assert replay.stdout == "chart rows\n", replay.stderr
 
 
 @pytest.mark.parametrize("symlink_data", [False, True])

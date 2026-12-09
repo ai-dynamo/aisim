@@ -13,6 +13,7 @@ import json
 import logging
 import math
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -763,12 +764,17 @@ def create_charts(
                 if len(smoke_stderr) > _max_output_len
                 else smoke_stderr
             )
-            cmd_str = " ".join(smoke_cmd)
-            f.write("\n\n<details><summary>command / config / stdout / stderr</summary>\n\n")
+            cmd_str = shlex.join(smoke_cmd)
+            f.write("\n\n<details><summary>command / environment / config / stdout / stderr</summary>\n\n")
             f.write("```text\n")
             f.write("command:\n" + cmd_str + "\n\n")
             # the command names a temporary file: print what it held
             smoke_config = cli_smoke_config(system, backend, backend_version, systems_root=systems_root)
+            # Replaying the YAML must use the same data source as the smoke
+            # process, even in a shell with another dataset selected.
+            smoke_systems_root = smoke_config["engine"]["ais_perf_model"]["systems_paths"][0]
+            f.write("environment:\nunset AISIM_DATA_LOCAL AISIM_DATASET\n")
+            f.write(f"export AICONFIGURATOR_SYSTEMS_PATH={shlex.quote(smoke_systems_root)}\n\n")
             f.write("config:\n" + yaml.safe_dump(smoke_config, sort_keys=False) + "\n")
             if out_trunc:
                 f.write("stdout:\n" + out_trunc + "\n")
