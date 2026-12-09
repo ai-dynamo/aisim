@@ -158,8 +158,8 @@ def test_chart_smoke_rejects_missing_operations_even_with_fpm_data(charts, smoke
 
     original_config = charts.cli_smoke_config
 
-    def auto_config(*args):
-        config = original_config(*args)
+    def auto_config(*args, **kwargs):
+        config = original_config(*args, **kwargs)
         config["engine"]["ais_perf_model"]["estimation_mode"] = "auto"
         return config
 

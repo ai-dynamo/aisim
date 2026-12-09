@@ -15,6 +15,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Iterable, Sequence
 from contextlib import ExitStack
@@ -301,14 +302,36 @@ def _run_process(
         env[OUTPUT_LOCK_FD_ENVIRONMENT] = str(output_lock)
         pass_fds = (output_lock,)
     started = time.monotonic()
-    process = subprocess.Popen(list(command), env=env, start_new_session=os.name == "posix", pass_fds=pass_fds)
-    tree = OwnedTree(process)
+    process = tree = None
     peak = 0
     reason = ""
     status = "completed"
     shutdown_started: float | None = None
     init_started = started
+    launch_cancelled = False
+    previous_sigint = None
+
+    def cancel_launch(_signum, _frame):
+        nonlocal launch_cancelled
+        launch_cancelled = True
+
     try:
+        try:
+            # SIGINT must not unwind Popen before it returns the worker's PID,
+            # or OwnedTree before the cleanup below owns that detached worker.
+            # Preserve ignored/custom handlers and calls from non-main threads.
+            if (
+                threading.current_thread() is threading.main_thread()
+                and signal.getsignal(signal.SIGINT) == signal.default_int_handler
+            ):
+                previous_sigint = signal.signal(signal.SIGINT, cancel_launch)
+            process = subprocess.Popen(list(command), env=env, start_new_session=os.name == "posix", pass_fds=pass_fds)
+            tree = OwnedTree(process)
+        finally:
+            if previous_sigint is not None:
+                signal.signal(signal.SIGINT, previous_sigint)
+        if launch_cancelled:
+            raise KeyboardInterrupt
         while True:
             current = discover_host()
             rss = current.process_memory_bytes + tree.sample()
@@ -339,11 +362,16 @@ def _run_process(
                 break
             time.sleep(_POLL_SECONDS)
     except KeyboardInterrupt:
+        if tree is None:
+            raise
         reason, status = "execution cancelled", "cancelled"
     except (psutil.Error, OSError, ResourceLimitError) as exc:
+        if tree is None:
+            raise
         reason, status = f"cannot monitor execution resources: {exc}", "resource_limited"
     finally:
-        tree.close()
+        if tree is not None:
+            tree.close()
     events_truncated = False
     if events_output is not None and events_path.exists():
         # Copy only complete records after workers have stopped. A final partial

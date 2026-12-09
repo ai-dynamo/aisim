@@ -289,7 +289,7 @@ class SkippedSiliconPoints:
         return wrapped
 
 
-def cli_smoke_config(system: str, backend: str, backend_version: str) -> dict:
+def cli_smoke_config(system: str, backend: str, backend_version: str, *, systems_root: str | None = None) -> dict:
     """The smoke search: aggregated deployments of the default model within 16 GPUs, priced
     from this system/backend/version. Eight seeded trials; it passes when one is selected."""
     return {
@@ -306,7 +306,9 @@ def cli_smoke_config(system: str, backend: str, backend_version: str) -> dict:
             "backend_version": backend_version,
             # data may be a symlink to tables on another mount; the specs stay beside the link.
             "ais_perf_model": {
-                "systems_paths": [str(Path(_systems_data_root()).parent.resolve())],
+                "systems_paths": [
+                    systems_root if systems_root is not None else str(Path(_systems_data_root()).parent.resolve())
+                ],
                 # This validates operation tables; whole-model timing must not
                 # turn missing operation coverage into a successful smoke test.
                 "estimation_mode": "op_level",
@@ -318,10 +320,12 @@ def cli_smoke_config(system: str, backend: str, backend_version: str) -> dict:
     }
 
 
-def run_cli_smoke_test(system: str, backend: str, backend_version: str) -> tuple[list[str], bool, str, str]:
+def run_cli_smoke_test(
+    system: str, backend: str, backend_version: str, *, systems_root: str | None = None
+) -> tuple[list[str], bool, str, str]:
     """Run aisim recommend for the given system/backend/version. Returns (cmd, success, stdout, stderr)."""
     with tempfile.TemporaryDirectory() as workdir:
-        config = cli_smoke_config(system, backend, backend_version)
+        config = cli_smoke_config(system, backend, backend_version, systems_root=systems_root)
         # An explicit dataset pin overrides even configured systems_paths. This
         # search must price the chart's tables, irrespective of ambient pins.
         env = dict(os.environ)
@@ -409,9 +413,12 @@ def run_cli_smoke_test(system: str, backend: str, backend_version: str) -> tuple
                 raise SystemExit(128 + signal.SIGTERM)
 
 
-def should_run_cli_smoke_test(system: str, backend: str, backend_version: str) -> tuple[bool, str]:
+def should_run_cli_smoke_test(
+    system: str, backend: str, backend_version: str, *, systems_root: str | None = None
+) -> tuple[bool, str]:
     """Return whether the default Qwen CLI smoke test has enough data to be meaningful."""
-    perf_file_paths = _perf_file_paths(_systems_data_root(), system, backend, backend_version)
+    data_root = os.path.join(systems_root, "data") if systems_root is not None else _systems_data_root()
+    perf_file_paths = _perf_file_paths(data_root, system, backend, backend_version)
     missing_files = [perf_file for perf_file in CLI_SMOKE_REQUIRED_PERF_FILES if perf_file not in perf_file_paths]
     if missing_files:
         return (
@@ -490,7 +497,10 @@ def create_charts(
     output_md_file: str,
 ):
     new_nccl_perf_collected = False  # FIXME
-    all_perf_files = set(_perf_file_paths(_systems_data_root(), system, backend, backend_version))
+    # Keep plots, file admission, the smoke search and its diagnostics on one
+    # snapshot of the configured root. Resolve the parent before any data symlink.
+    systems_root = str(Path(_systems_data_root()).parent.resolve())
+    all_perf_files = set(_perf_file_paths(os.path.join(systems_root, "data"), system, backend, backend_version))
 
     # TODO: for simplicity & maintainability, maybe better to ignore perf_files and
     # just call all chart functions in validate_database?
@@ -544,6 +554,7 @@ def create_charts(
         system=system,
         backend=backend,
         version=backend_version,
+        systems_paths=[systems_root],
         # Charts are a RAW data-plane consumer (parity.md: enumeration, charts,
         # support matrix read collected data directly) — they inspect data
         # coordinates, not the user-facing queryable-version surface.
@@ -617,14 +628,16 @@ def create_charts(
                     f.write(f"- `{chart_op_name}` ✅\n")
 
     _max_output_len = 4000
-    run_smoke, skip_reason = should_run_cli_smoke_test(system, backend, backend_version)
+    run_smoke, skip_reason = should_run_cli_smoke_test(system, backend, backend_version, systems_root=systems_root)
     with open(output_md_file, "a") as f:
         if not run_smoke:
             f.write(f"- CLI smoke test Skipped ⚠️: {skip_reason}\n")
             return
 
     # Smoke test: a small aisim recommend search on this system/backend/version
-    smoke_cmd, smoke_ok, smoke_stdout, smoke_stderr = run_cli_smoke_test(system, backend, backend_version)
+    smoke_cmd, smoke_ok, smoke_stdout, smoke_stderr = run_cli_smoke_test(
+        system, backend, backend_version, systems_root=systems_root
+    )
     with open(output_md_file, "a") as f:
         if smoke_ok:
             f.write("- CLI smoke test ✅\n")
@@ -645,7 +658,7 @@ def create_charts(
             f.write("```text\n")
             f.write("command:\n" + cmd_str + "\n\n")
             # the command names a temporary file: print what it held
-            smoke_config = cli_smoke_config(system, backend, backend_version)
+            smoke_config = cli_smoke_config(system, backend, backend_version, systems_root=systems_root)
             f.write("config:\n" + yaml.safe_dump(smoke_config, sort_keys=False) + "\n")
             if out_trunc:
                 f.write("stdout:\n" + out_trunc + "\n")

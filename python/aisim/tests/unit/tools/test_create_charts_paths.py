@@ -211,6 +211,93 @@ def test_cli_smoke_uses_chart_tables_despite_another_data_source(
     assert out == "chart rows\n"
 
 
+@pytest.mark.parametrize("symlink_data", [False, True])
+def test_chart_report_uses_one_root_for_plots_and_smoke(create_charts_module, monkeypatch, tmp_path, symlink_data):
+    """Different synthetic rows at the same coordinate expose mixed-root reports."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from aisim_core.sdk import perf_database
+    from aisim_core.sdk.common import GEMMQuantMode
+
+    charts = create_charts_module
+    staged, default = tmp_path / "staged", tmp_path / "default"
+    relative = "data/h200_sxm/sglang/0.5.14/gemm_perf.parquet"
+    staged.mkdir()
+    if symlink_data:
+        mounted = tmp_path / "mounted-tables"
+        mounted.mkdir()
+        (staged / "data").symlink_to(mounted, target_is_directory=True)
+    for root, latency in [(staged, 1.25), (default, 9.0)]:
+        _touch(root, relative)
+        gemm = {"gemm_dtype": "bfloat16", "m": 128, "n": 128, "k": 128, "latency": latency}
+        pq.write_table(pa.Table.from_pylist([gemm]), root / relative)
+        (root / "h200_sxm.yaml").write_bytes((PACKAGED_SYSTEMS_DIR / "h200_sxm.yaml").read_bytes())
+        attention = {
+            "batch_size": 1,
+            "isl": 128,
+            "num_heads": 64,
+            "num_key_value_heads": 8,
+            "head_dim": 128,
+            "attn_dtype": "bfloat16",
+            "kv_cache_dtype": "bfloat16",
+            "step": 1,
+            "latency": latency,
+        }
+        for name in charts.CLI_SMOKE_REQUIRED_PERF_FILES[1:]:
+            pq.write_table(pa.Table.from_pylist([attention]), root / "data/h200_sxm/sglang/0.5.14" / name)
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(staged))
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(default)])
+    default_database = charts.get_database("h200_sxm", "sglang", "0.5.14", allow_unlisted_version=True)
+    charts._load_chart_op_data(default_database, "gemm")
+    assert default_database._gemm_data[GEMMQuantMode.bfloat16][128][128][128]["latency"] == 9.0
+    root_reads = []
+
+    def data_root():
+        root_reads.append(True)
+        return str(staged / "data")
+
+    monkeypatch.setattr(charts, "_systems_data_root", data_root)
+    plotted = []
+
+    def visualize_gemm(database, reference):
+        # The native raw-table view must retain the fixture's collected value;
+        # interpolation and numerical plotting are outside this routing test.
+        rows = [database._gemm_data[GEMMQuantMode.bfloat16][128][128][128]["latency"]]
+        plotted.extend(rows)
+        charts.plt.plot(rows)
+
+    monkeypatch.setattr(
+        charts.validate_database, "__getattr__", lambda name: lambda *args, **kwargs: None, raising=False
+    )
+    monkeypatch.setattr(charts.validate_database, "visualize_gemm", visualize_gemm)
+    real_popen = subprocess.Popen
+
+    def popen(cmd, **kwargs):
+        script = (
+            "import sys, yaml; from pathlib import Path; "
+            "from aisim.config.cli import CoreRecommendationConfig; "
+            "from aisim.sweeper.forward_pass_estimator import resolve_systems_paths; "
+            "from aisim_core.sdk.perf_database import get_database; "
+            "from aisim_core.sdk.operations import GEMM; from aisim_core.sdk.common import GEMMQuantMode; "
+            "config = CoreRecommendationConfig.model_validate(yaml.safe_load(Path(sys.argv[1]).read_text())); "
+            "roots = resolve_systems_paths(config.engine.systems_paths); "
+            "db = get_database('h200_sxm', 'sglang', '0.5.14', systems_paths=roots, allow_unlisted_version=True); "
+            "GEMM.load_data(db); assert db._gemm_data[GEMMQuantMode.bfloat16][128][128][128]['latency'] == 1.25"
+        )
+        return real_popen([sys.executable, "-c", script, cmd[cmd.index("--config") + 1]], **kwargs)
+
+    monkeypatch.setattr(charts.subprocess, "Popen", popen)
+    report = tmp_path / "report.md"
+    charts.create_charts("sglang", "0.5.14", "h200_sxm", ["gemm_perf.parquet"], str(tmp_path), str(report))
+
+    assert plotted == [1.25]
+    assert root_reads == [True], "resolve once so a later lookup cannot change the report's source"
+    assert "CLI smoke test ✅" in report.read_text()
+    assert (tmp_path / "gemm_h200_sxm_sglang_0.5.14.png").is_file()
+
+
 @pytest.mark.skipif(os.name != "posix", reason="separate POSIX sessions reproduce the recommendation worker tree")
 @pytest.mark.parametrize("ignore_cancel", [False, True])
 def test_cli_smoke_timeout_waits_for_the_supervised_tree(create_charts_module, monkeypatch, tmp_path, ignore_cancel):
@@ -281,8 +368,10 @@ def test_cli_smoke_timeout_waits_for_the_supervised_tree(create_charts_module, m
 
 
 @pytest.mark.skipif(os.name != "posix", reason="cancellation targets the chart's POSIX process group")
-@pytest.mark.parametrize("cancel_during_launch", [False, True])
-def test_cli_smoke_sigterm_stops_detached_workers(tmp_path, cancel_during_launch):
+@pytest.mark.parametrize(
+    ("cancel_during_launch", "interrupt_launch"), [(False, None), (True, None), (True, "popen"), (True, "tree")]
+)
+def test_cli_smoke_sigterm_stops_detached_workers(tmp_path, cancel_during_launch, interrupt_launch):
     """SIGTERM to the chart must clean both the supervisor and its detached descendants."""
     import psutil
 
@@ -291,6 +380,7 @@ def test_cli_smoke_sigterm_stops_detached_workers(tmp_path, cancel_during_launch
     ready = tmp_path / "worker-pids"
     sampled = tmp_path / "sampled"
     supervisor_ready = tmp_path / "supervisor-ready"
+    launch_ready = tmp_path / "launch-ready"
     launch = tmp_path / "launch"
     worker = (
         "import os, subprocess, sys, time; from pathlib import Path; "
@@ -300,9 +390,47 @@ def test_cli_smoke_sigterm_stops_detached_workers(tmp_path, cancel_during_launch
         f"pending.replace({str(ready)!r}); time.sleep(120)"
     )
     supervisor = (
-        "import sys; from aisim.supervision import run_process; "
+        "import signal, sys; import aisim.supervision as supervision; from aisim.supervision import run_process; "
         "from aisim.config.common import ResourceConfig; import time; from pathlib import Path\n"
     )
+    if interrupt_launch:
+        # Interrupt after the detached worker exists, before Popen returns or
+        # OwnedTree is assigned. The chart's last sample precedes this launch.
+        supervisor += f"""
+def interrupt():
+    received = False
+    previous = signal.getsignal(signal.SIGINT)
+    def observed(signum, frame):
+        nonlocal received
+        received = True
+        previous(signum, frame)
+    signal.signal(signal.SIGINT, observed)
+    try:
+        Path({str(launch_ready)!r}).touch()
+        deadline = time.monotonic() + 15
+        while not received and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert received, 'chart did not forward cancellation'
+    finally:
+        signal.signal(signal.SIGINT, previous)
+"""
+        if interrupt_launch == "popen":
+            supervisor += """
+real_popen = supervision.subprocess.Popen
+def popen(*args, **kwargs):
+    process = real_popen(*args, **kwargs)
+    interrupt()
+    return process
+supervision.subprocess.Popen = popen
+"""
+        else:
+            supervisor += """
+class InterruptedTree(supervision.OwnedTree):
+    def __init__(self, process):
+        interrupt()
+        super().__init__(process)
+supervision.OwnedTree = InterruptedTree
+"""
     if cancel_during_launch:
         supervisor += (
             f"Path({str(supervisor_ready)!r}).touch()\nwhile not Path({str(launch)!r}).exists(): time.sleep(0.01)\n"
@@ -346,6 +474,10 @@ class ObservedTree(module.OwnedTree):
             while not Path({str(ready)!r}).exists() and time.monotonic() < deadline:
                 time.sleep(0.01)
             assert Path({str(ready)!r}).exists(), 'worker did not start'
+            if {bool(interrupt_launch)!r}:
+                while not Path({str(launch_ready)!r}).exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                assert Path({str(launch_ready)!r}).exists(), 'supervisor did not reach the launch barrier'
             Path({str(sampled)!r}).touch()
         if len(self.known) >= 3 and Path({str(ready)!r}).exists():
             Path({str(sampled)!r}).touch()
@@ -389,6 +521,14 @@ module.run_cli_smoke_test('h200_sxm', 'sglang', '0.5.21')
                 except psutil.NoSuchProcess:
                     pass
         finally:
+            # Retain cleanup ownership even if a regression orphans the workers
+            # before the chart discovers them or a test assertion runs.
+            if ready.exists():
+                for pid in ready.read_text().split(","):
+                    try:
+                        processes.append(psutil.Process(int(pid)))
+                    except psutil.NoSuchProcess:
+                        pass
             terminate_processes(processes)
 
 
