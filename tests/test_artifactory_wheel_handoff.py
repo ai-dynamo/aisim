@@ -490,13 +490,27 @@ def test_rerun_producer_keeps_old_objects_and_publishes_a_new_attempt(handoff):
     assert (handoff.output / name).read_bytes() == b"first build"
 
 
-def selected_environment(job, *, ref="refs/heads/main", preview=False, pr_number=""):
-    expression = job.get("environment", "")
-    if not expression.startswith("${{"):
+def assert_wheel_environment(job, expected_name, *, reported=False, **context):
+    assert selected_environment(job, **context) == expected_name, job["name"]
+    uploads_wheel = any(
+        step.get("uses", "").endswith("/wheel-storage") and step["with"]["mode"] == "upload" for step in job["steps"]
+    )
+    expect_deployment = expected_name == "automated-release" or (uploads_wheel and not reported)
+    assert selected_environment(job, key="deployment", **context) is expect_deployment, job["name"]
+
+
+def selected_environment(job, *, key="name", ref="refs/heads/main", event="push", preview=False, pr_number=""):
+    environment = job.get("environment", "")
+    if isinstance(environment, str):
+        environment = {"name": environment}
+    expression = environment.get(key, True) if key == "deployment" else environment[key]
+    if not isinstance(expression, str) or not expression.startswith("${{"):
         return expression
     expression = expression[3:-2].strip()
     expression = expression.replace("github.ref", repr(ref)).replace("inputs.preview", repr(preview))
+    expression = expression.replace("github.event_name", repr(event))
     expression = expression.replace("inputs.pr_number", repr(pr_number))
+    expression = re.sub(r"!(?!=)", " not ", expression).strip()
     expression = expression.replace("&&", " and ").replace("||", " or ")
     return eval(expression, {"__builtins__": {}, "startsWith": str.startswith})
 
@@ -566,9 +580,14 @@ def test_ci_and_fpe_handoffs_select_storage_by_workflow_ref(workflow, ref, expec
     jobs = yaml.safe_load((ROOT / ".github/workflows" / workflow).read_text())["jobs"]
     for name, job in jobs.items():
         transfers = [s for s in job.get("steps", []) if s.get("uses", "").endswith("/wheel-storage")]
-        if not transfers or name == "stage-application-wheel":
+        if not transfers:
             continue
-        assert selected_environment(job, ref=ref) == expected
+        assert_wheel_environment(
+            job,
+            "automated-release" if name == "stage-application-wheel" else expected,
+            reported=workflow == "ci.yml" and ref.startswith("refs/heads/pull-request/"),
+            ref=ref,
+        )
         assert all(s["with"]["repo"] == "${{ vars.WHEEL_STORAGE_REPO }}" for s in transfers)
 
 
@@ -586,7 +605,16 @@ def test_official_campaigns_and_pr_simulations_keep_their_storage_scope(workflow
     for job in jobs.values():
         if any(s.get("uses", "").endswith("/wheel-storage") for s in job.get("steps", [])):
             # Simulation can be manually launched from main, but still evaluates a PR.
-            assert selected_environment(job) == expected
+            assert_wheel_environment(job, expected)
+
+
+@pytest.mark.parametrize("event,reported", [("push", True), ("workflow_dispatch", False)])
+def test_copied_pr_wheel_producers_use_the_pr_report(event, reported):
+    for workflow, producer in [("ci.yml", "application-test-wheel"), ("simulation-performance.yml", "build")]:
+        job = yaml.safe_load((ROOT / ".github/workflows" / workflow).read_text())["jobs"][producer]
+        assert_wheel_environment(
+            job, "pr-wheel-staging", reported=reported, ref="refs/heads/pull-request/199", event=event
+        )
 
 
 @pytest.mark.parametrize("preview,expected", [(False, "automated-release"), (True, "pr-wheel-staging")])
@@ -594,7 +622,7 @@ def test_accuracy_previews_are_separate_from_official_nightly_reuse(preview, exp
     jobs = yaml.safe_load((ROOT / ".github/workflows/e2e-accuracy-branch.yml").read_text())["jobs"]
     for job in jobs.values():
         if any(s.get("uses", "").endswith("/wheel-storage") for s in job.get("steps", [])):
-            assert selected_environment(job, preview=preview) == expected
+            assert_wheel_environment(job, expected, preview=preview)
 
 
 @pytest.mark.parametrize("repo", ["sw-dynamo-aisimulate-pr-pypi-local", "sw-dynamo-aisimulate-pypi-local"])
@@ -654,11 +682,12 @@ def test_non_pr_categories_cannot_carry_a_pr_identity(handoff, scope):
     assert handoff.requests == []
 
 
-def test_explicit_pr_number_selects_pr_environment_for_manual_fpe_from_main():
+@pytest.mark.parametrize("ref", ["refs/heads/main", "refs/heads/release/0.13.0", "refs/heads/pull-request/199"])
+def test_explicit_pr_number_selects_pr_environment_for_manual_fpe(ref):
     jobs = yaml.safe_load((ROOT / ".github/workflows/fpe-support-matrix.yml").read_text())["jobs"]
     for job in jobs.values():
         if any(step.get("uses", "").endswith("/wheel-storage") for step in job.get("steps", [])):
-            assert selected_environment(job, pr_number="199") == "pr-wheel-staging"
+            assert_wheel_environment(job, "pr-wheel-staging", ref=ref, pr_number="199")
 
 
 def test_pr_identity_is_propagated_from_verified_ci_and_preview_selectors():
