@@ -192,6 +192,9 @@ impl Connection {
     }
 
     fn call(&mut self, message: &Message) -> Result<Reply> {
+        if self.replies.is_none() {
+            return Err(self.fail("a load or save is waiting for its reply"));
+        }
         self.send(message)?;
         self.read().map_err(|error| self.fail(error))
     }
@@ -380,7 +383,20 @@ impl KvConnector {
     /// worker is still sent `close`, with the failure, and the failure is
     /// returned.
     pub fn close(&self) -> Result<()> {
+        self.close_with(None)
+    }
+
+    /// End the session of a run that failed with `error`, which the worker
+    /// is told unless this session failed itself.
+    pub fn close_failed(&self, error: &str) -> Result<()> {
+        self.close_with(Some(error))
+    }
+
+    fn close_with(&self, run_error: Option<&str>) -> Result<()> {
         let mut connection = self.connection();
+        if let Some(error) = run_error {
+            connection.fail(error);
+        }
         if connection.error.is_none() && !matches!(connection.phase, Phase::Idle) {
             connection.fail("close with an unconsumed step");
         }
@@ -390,9 +406,13 @@ impl KvConnector {
             finished: &finished,
             error: error.as_deref(),
         };
-        let told = connection.write(&message).and_then(|()| connection.read());
+        let told = connection.write(&message).and_then(|()| match run_error {
+            // The run has failed: do not wait on a worker that may be why.
+            Some(_) => Ok(()),
+            None => connection.read().map(drop),
+        });
         connection.check()?;
-        told.map(drop).map_err(|error| connection.fail(error))
+        told.map_err(|error| connection.fail(error))
     }
 
     /// Give the worker a request's prompt before its first lookup.

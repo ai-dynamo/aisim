@@ -2018,10 +2018,12 @@ where
         // A complete run and a failed one end the connector sessions. A run
         // cut short by its time limit leaves a step unfinished and only drops
         // its connections, which the workers report.
-        if ran.is_err() {
-            let _ = self.engine.close_kv_connectors();
-        } else if self.cluster_in_flight() == 0 && !self.engine.connector_io_in_flight() {
-            self.engine.close_kv_connectors()?;
+        match &ran {
+            Err(failure) => drop(self.engine.close_kv_connectors(Some(failure))),
+            Ok(()) if self.cluster_in_flight() == 0 && !self.engine.connector_io_in_flight() => {
+                self.engine.close_kv_connectors(None)?;
+            }
+            Ok(()) => {}
         }
         ran?;
         if let Some(clock) = &self.wall_clock {

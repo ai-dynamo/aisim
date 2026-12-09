@@ -415,7 +415,7 @@ and [recommendation](../replay/dynamo.md#dynamo-scalar-recommendation-example) e
 `predict --online` requests wall-clock-paced execution from a stack that supports it.
 The built-in `engine` stack runs the same replay online as offline and reports the same times
 unless the configuration does real work, as an [external KV manager](../replay/engine/README.md#kv-connector)
-does. Features documented as offline only still reject `--online`. `recommend` is always offline.
+does. A feature that requires offline execution still rejects `--online`. `recommend` is always offline.
 Online execution paces the simulation and does not launch a real serving endpoint.
 
 If Dynamo is unavailable, the error includes the installed stack names. For example, when only
@@ -1016,7 +1016,7 @@ Check KV capacity against request lengths, context limits, and traffic stop limi
 | `host cost table ... does not exist yet` (or a missing-row message) | A native SGLang VL prediction reads the frontend stage from a host cost table row measured on the serving host; the message prints the `collect` command that adds the row. | Run the printed `python -m aisim.vl.collect ...` with `--sglang-python` pointing at the serving venv, then rerun `predict`; see [SGLang VL host loop](../replay/engine/sglang-vl-host-loop.md). |
 | `HTTP error 429` while loading a model config or dataset | Hugging Face is rate limiting anonymous requests. AISim already retried with backoff. | Create a token, then export `HF_TOKEN` or run `aisim init` or `hf auth login`. |
 | `missing-data` error naming `aisim data fetch --category model-config` | `AISIM_DATA_OFFLINE=1` and the model's config is not cached. | While online, run the printed command, then copy the cache directory to the offline host. |
-| `--online` is rejected | The selected stack must advertise online support, or the configuration uses a feature documented as offline only. | Use `--stack engine`, an integration that supports online execution, or offline execution. |
+| `--online` is rejected | The selected stack must advertise online support, or the configuration uses a feature that requires offline execution. | Use `--stack engine`, an integration that supports online execution, or offline execution. |
 
 For automation, check the exit code as well as standard output. `--format json` changes successful
 summary output; validation and execution errors are reported on standard error. A completed recommendation

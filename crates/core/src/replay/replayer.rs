@@ -1791,11 +1791,12 @@ mod wall_clock_tests {
             .collect()
     }
 
-    /// What a connector worker served: its operations, and when its first
-    /// load started and ended.
+    /// What a connector worker served: its operations, when its first load
+    /// started and ended, and the failure its `close` carried.
     struct Served {
         ops: Vec<String>,
         first_load: Option<(Instant, Instant)>,
+        close_error: Option<String>,
     }
 
     /// A connector worker that loads nothing and takes `LOAD_MS` and
@@ -1830,6 +1831,9 @@ mod wall_clock_tests {
                     .map(|message| message["op"].as_str().unwrap().to_string())
                     .collect(),
                 first_load,
+                close_error: messages
+                    .last()
+                    .and_then(|message| message["error"].as_str().map(str::to_string)),
             }
         })
     }
@@ -2002,15 +2006,20 @@ mod wall_clock_tests {
     }
 
     #[test]
-    fn a_failed_connector_step_fails_the_run_with_the_workers_error() {
+    fn a_failed_connector_step_fails_the_run_and_every_session_with_the_workers_error() {
         let directory = tempfile::tempdir().unwrap();
-        let socket = directory.path().join("kv.sock");
-        let worker = connector_worker(&socket, Some("disk full"));
+        let [failing, idle] = [(0, Some("disk full")), (1, None)].map(|(worker, load_error)| {
+            connector_worker(
+                &directory.path().join(format!("kv-{worker}.sock")),
+                load_error,
+            )
+        });
 
+        // The one request goes to the first worker, whose load fails.
         let error = run(
             spec(
-                engine(Some(&socket)),
-                ReplayTopology::aggregated(1),
+                engine(Some(&directory.path().join("kv-{worker}.sock"))),
+                ReplayTopology::aggregated(2),
                 arrivals(&[0.0]),
             ),
             true,
@@ -2020,6 +2029,8 @@ mod wall_clock_tests {
 
         assert!(error.contains("kv_connector step of worker 0"), "{error}");
         assert!(error.contains("disk full"), "{error}");
-        worker.join().unwrap();
+        failing.join().unwrap();
+        let told = idle.join().unwrap().close_error.unwrap();
+        assert!(told.contains("disk full"), "{told}");
     }
 }

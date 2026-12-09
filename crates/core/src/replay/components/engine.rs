@@ -1402,16 +1402,20 @@ where
     }
 
     /// End every worker's connector session: a complete run reports the
-    /// last finished requests, a failed one its failure. Returns the first
+    /// last finished requests, a failed one its `failure`. Returns the first
     /// session that did not end cleanly.
-    pub(crate) fn close_kv_connectors(&mut self) -> Result<()> {
+    pub(crate) fn close_kv_connectors(&mut self, failure: Option<&anyhow::Error>) -> Result<()> {
         if self.connector_io.is_none() {
             return Ok(());
         }
+        let failure = failure.map(|error| format!("{error:#}"));
         let mut closed = Ok(());
         for worker in self.workers.iter().filter_map(Option::as_ref) {
             for connector in worker.engine.kv_connectors() {
-                let result = connector.close();
+                let result = match &failure {
+                    Some(failure) => connector.close_failed(failure),
+                    None => connector.close(),
+                };
                 if closed.is_ok() {
                     closed = result;
                 }
