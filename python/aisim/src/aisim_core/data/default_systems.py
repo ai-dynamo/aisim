@@ -52,6 +52,7 @@ from aisim_core.data.fetch import (
     fetch,
     load_category_index,
     plan,
+    prefetch,
     resolve_revision,
 )
 from aisim_core.data.op_schema import DATA_PREFIX, QUERY_VERSIONS_NAME, REUSE_MANIFEST_NAME
@@ -190,10 +191,15 @@ def _ensure_tree(
                 f"data. Unset AISIM_DATA_OFFLINE once to download it, or set {LOCAL_ENV}."
             ) from exc
     if transport is None:
-        from aisim_core.data.fetch import HfTransport
+        from aisim_core.data.fetch import default_transport
 
-        transport = HfTransport()
-    print(f"aisim: fetching op-latency data {where} into {cache.root}; a first use can take minutes", file=sys.stderr)
+        transport = default_transport()
+    via = getattr(transport, "label", None)
+    print(
+        f"aisim: fetching op-latency data {where} into {cache.root}{f' with {via}' if via else ''}; "
+        "a first use can take minutes",
+        file=sys.stderr,
+    )
     try:
         with _download_marker():
             return _fetch_all(repo, revision, cache, offline=False, max_bytes=max_bytes, transport=transport)
@@ -244,6 +250,9 @@ def _fetch_all(
             todo = {f.path: f for p in plans for f in p.uncached}
             if sum(f.bytes or 0 for f in todo.values()) > max_bytes:
                 raise BudgetExceededError(plans[0], max_bytes)
+            # A bulk transport (git) brings every file below in a few requests instead of one or more per file.
+            lookups = [path for path in _LOOKUP_FILES if not cache.valid(repo, sha, path, None)]
+            prefetch(transport, repo, sha, [*todo, *lookups])
             list(pool.map(lambda f: _download(transport, cache, repo, sha, f), todo.values()))
     for selection in selections:  # verifies every cached file again; offline, so no transfer can happen here
         fetch(selection, repo=repo, revision=sha, transport=None, cache=cache, offline=True)

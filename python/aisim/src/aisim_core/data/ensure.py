@@ -319,9 +319,9 @@ def ensure_data(
     if pin is None:
         return out
     if transport is None and pin.local_root is None and not pin.offline:
-        from aisim_core.data.fetch import HfTransport
+        from aisim_core.data.fetch import default_transport
 
-        transport = HfTransport()
+        transport = default_transport()
     if pin.local_root is None:
         repo, revision, transport = _resolve_source(pin.repo, pin.revision, transport)
         pin = replace(pin, repo=repo, revision=revision)

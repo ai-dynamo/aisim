@@ -66,6 +66,17 @@ def _no_vllm_batch_invariant(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _hub_data_transport(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the default dataset transport off git.
+
+    A test that replaces ``HfTransport`` with a fake expects every download to reach the fake. Left on ``auto``, a
+    machine with git installed would run git against the real Hub instead. The git transport's own tests choose it
+    explicitly and point it at a local repository.
+    """
+    monkeypatch.setenv("AISIM_DATA_TRANSPORT", "hub")
+
+
+@pytest.fixture(autouse=True)
 def _isolate_hf_model_cache(request, monkeypatch):
     """Keep unit tests off the user's Hugging Face model-metadata cache.
 

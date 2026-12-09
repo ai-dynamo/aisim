@@ -45,7 +45,28 @@ HF dataset ──fetch──▶ local cache ──loader──▶ predictor inpu
 | Validate a PR candidate (CI only) | `python -m aisim_core.data.validate --help` |
 | Pin a predictor to a dataset | `AISIM_DATASET=<repo>@<full SHA>`, or `AISIM_DATA_LOCAL=<dir>`; `AISIM_DATA_CATEGORIES` (default `fpm`) |
 
-Other environment variables: `AISIM_DATA_CONFIGURATION`, `AISIM_DATA_MAX_BYTES`, `AISIM_DATA_OFFLINE`, `AISIM_DATA_CACHE`.
+Other environment variables: `AISIM_DATA_CONFIGURATION`, `AISIM_DATA_MAX_BYTES`, `AISIM_DATA_OFFLINE`, `AISIM_DATA_CACHE`,
+`AISIM_DATA_TRANSPORT`.
+
+## Download transport
+
+`default_transport()` returns what downloads the files. `GitTransport` (`git_transport.py`) fetches the pinned commit
+once and the LFS files in bulk, so the number of rate-limited Hub requests does not grow with the number of files.
+`HfTransport` sends requests for every file. `AISIM_DATA_TRANSPORT` chooses:
+
+| Value | Behavior |
+|---|---|
+| `auto` (default) | git when the `git` and `git-lfs` commands are on `PATH`. If git fails, one notice on stderr and the Hub client for the rest of the run. |
+| `git` | git only. A failure is a `TransferError`; there is no fallback. |
+| `hub` | The Hugging Face Hub client only. |
+
+A caller names the files it is about to read with `prefetch(transport, repo, sha, paths)`; that is the bulk step, and
+a transport without one ignores it. The cache checks size and SHA-256 the same way for either transport. The CI
+dataset validator (`python -m aisim_core.data.validate`) stays on the Hub client.
+
+Git checks nothing out. It fetches into a scratch repository under the temporary directory (`TMPDIR`), which holds a
+second copy of the downloaded files until the download ends and is then removed. A scratch repository left by a
+killed process is removed by the next git download.
 
 ## Integrity and observation versions
 

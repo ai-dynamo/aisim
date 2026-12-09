@@ -53,6 +53,17 @@ nothing waits for an answer. `AISIM_DATA_MAX_BYTES` stays an opt-in limit that `
 set it, and `--no-limit` ignores it for one command. The limit covers the catalog and manifest files that
 planning downloads as well as the artifacts.
 
+<a id="download-transport"></a>
+
+Dataset files are downloaded with `git` and `git-lfs` when both commands are installed. One fetch brings every small
+file of the pinned commit and the Parquet files come in bulk, one rate-limited request per 100 files, so a first
+download of the whole op-latency database stays far below the anonymous Hugging Face rate limit. Without the two
+commands, or when git fails, AISim says so on stderr and uses the Hugging Face Hub client, which sends requests for
+every file. `AISIM_DATA_TRANSPORT` chooses: `auto` (default), `git` (fail instead of falling back) or `hub`. Every
+file is checked against the dataset's recorded size and SHA-256 with either one, and the cache is the same. While a
+git download runs, the temporary directory (`TMPDIR`) holds a second copy of the files; it is removed when the
+download ends.
+
 | Flag | Meaning |
 |---|---|
 | `--category` | `op-latency` (default), `fpm`, `e2e`, `eval` or `model-config` (Hugging Face model configs, see [Hugging Face model configs](#model-configs)). |
@@ -98,7 +109,8 @@ overrides an environment variable.
 
 Before any download, `init` checks for a Hugging Face token (`HF_TOKEN`, or a login saved by `hf auth login`).
 Anonymous downloads are rate limited (HTTP 429), and the op-latency database is thousands of files, so a first
-download without a token can stall for minutes. AISim retries a rate limit with backoff, but a token avoids it. When no token is found, `init` says so on stderr and, in a
+download without a token can stall for minutes when the Hub client downloads it (no `git` or `git-lfs`, see
+[download transport](#download-transport)). AISim retries a rate limit with backoff, but a token avoids it. When no token is found, `init` says so on stderr and, in a
 terminal, offers a hidden prompt: paste a free read-only token from <https://huggingface.co/settings/tokens>, or
 press Enter to continue anonymously. A pasted token is validated and saved by Hugging Face's own login, so every
 Hugging Face tool and later AISim downloads use it, including the `config.json` AISim fetches for a model it does not
@@ -304,6 +316,7 @@ network request. Missing, corrupt or offline-uncached data raises `missing-data`
 | `AISIM_OP_LATENCY_DATASET=<owner>/<name>@<full SHA>` | Read another revision instead of the pin. |
 | `AISIM_OP_LATENCY_LOCAL=<dir>` | Compose the root from a local dataset-layout directory (no network). |
 | `AISIM_DATA_OFFLINE=1`, `AISIM_DATA_CACHE`, `AISIM_DATA_MAX_BYTES` | Forbid downloads, move the cache, change the auto-download threshold (default 256 MiB). |
+| `AISIM_DATA_TRANSPORT=auto\|git\|hub` | Choose the [download transport](#download-transport). The default uses `git` and `git-lfs` when installed. |
 
 Prefetch or air-gap by running any prediction once while connected, then copy the cache directory and set
 `AISIM_DATA_OFFLINE=1 AISIM_DATA_CACHE=<copy>`.
@@ -1015,7 +1028,7 @@ Check KV capacity against request lengths, context limits, and traffic stop limi
 | Resource refusal, exit `3` | Inspect resource diagnostics and any completed recommendation ledger. | Check the [local resource budget](local-resources.md); preserve completed results before choosing a smaller workload or another host. |
 | A candidate fails to resolve performance data | Check the model, hardware, backend version, and timing mode. FPM needs a matching collected cell. | Use a covered combination from the [support reference](../../README.md#support-and-accuracy) or the [FPM workflow](../perf-model/methods/whole-forward.md). |
 | `host cost table ... does not exist yet` (or a missing-row message) | A native SGLang VL prediction reads the frontend stage from a host cost table row measured on the serving host; the message prints the `collect` command that adds the row. | Run the printed `python -m aisim.vl.collect ...` with `--sglang-python` pointing at the serving venv, then rerun `predict`; see [SGLang VL host loop](../replay/engine/sglang-vl-host-loop.md). |
-| `HTTP error 429` while loading a model config or dataset | Hugging Face is rate limiting anonymous requests. AISim already retried with backoff. | Create a token, then export `HF_TOKEN` or run `aisim init` or `hf auth login`. |
+| `HTTP error 429` while loading a model config or dataset | Hugging Face is rate limiting anonymous requests. AISim already retried with backoff. | For a dataset, install `git` and `git-lfs` so the [download](#download-transport) needs few requests. Otherwise create a token, then export `HF_TOKEN` or run `aisim init` or `hf auth login`. |
 | `missing-data` error naming `aisim data fetch --category model-config` | `AISIM_DATA_OFFLINE=1` and the model's config is not cached. | While online, run the printed command, then copy the cache directory to the offline host. |
 | `--online` is rejected | The selected stack must advertise online support. | Use offline execution with `--stack engine`, or an integration that supports online execution. |
 
