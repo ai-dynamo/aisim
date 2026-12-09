@@ -657,12 +657,13 @@ bash submit.sh benchmark
 
 `render-artifacts` uses the supplied worker topology and applies backend rules
 to the engine settings. It does not size the deployment or search for an SLA.
-In particular, the vLLM `benchmark` rule sets decode `max_num_tokens` to
-`max_batch_size`. Inspect `deployment.json` and any generated engine YAML for
-the resolved worker settings before submission. Check that the selected container
-can load the actual checkpoint and complete inference and benchmarking with those
-settings; artifact generation alone does not validate capacity or backend runtime
-compatibility.
+For the aggregated worker in this example, the vLLM `benchmark` rule overrides
+`max_seq_len: 4096` with `isl + osl + 1500 = 2140`, producing
+`--max-model-len 2140` in `deployment.json`. Inspect `deployment.json` and any
+generated engine YAML for the resolved worker settings before submission.
+Check that the selected container can load the actual checkpoint and complete
+inference and benchmarking with those settings; artifact generation alone does
+not validate capacity or backend runtime compatibility.
 
 `SlurmConfig` values can also be set with dotted `--set SlurmConfig.*` overrides
 or through typed requests. Existing
