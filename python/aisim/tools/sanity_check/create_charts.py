@@ -361,6 +361,17 @@ def _close_smoke_process(
                 pass
     finally:
         try:
+            # The supervisor may have died after a tracked resource worker
+            # started its pool. Discover those late children through the retained
+            # worker identities before any signals can orphan them too.
+            children = set()
+            for parent in descendants:
+                try:
+                    children.update(parent.children(recursive=True))
+                except psutil.NoSuchProcess:
+                    pass
+                except (psutil.Error, OSError) as exc:
+                    logger.warning("Could not inspect smoke worker children during cleanup: %s", exc)
             if os.name == "posix":
                 try:
                     os.killpg(process.pid, signal.SIGTERM)
@@ -369,7 +380,12 @@ def _close_smoke_process(
                 except PermissionError:
                     if process.poll() is None:
                         raise
-            terminate_processes(descendants)
+            try:
+                # Give pool coordinators a chance to finish their own shutdown
+                # before terminating them.
+                terminate_processes(list(children))
+            finally:
+                terminate_processes(descendants)
         finally:
             try:
                 if os.name == "posix":

@@ -1395,6 +1395,108 @@ def test_cli_smoke_output_does_not_wait_for_an_orphaned_worker(
         terminate_processes(processes)
 
 
+@pytest.mark.skipif(os.name != "posix", reason="supervisor death reparents detached POSIX workers")
+def test_cli_smoke_supervisor_exit_stops_late_pool_children(create_charts_module, monkeypatch, tmp_path):
+    """Discover late pool children through a tracked worker after its supervisor dies."""
+    import psutil
+
+    from aisim.supervision import terminate_processes
+
+    ready = tmp_path / "resource-worker-pid"
+    launch = tmp_path / "launch-pool"
+    pool_ready = tmp_path / "pool-worker-pid"
+    worker_script = tmp_path / "resource_worker.py"
+    worker_script.write_text(
+        f"""
+import multiprocessing
+import os
+import time
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+
+def record_pid(path):
+    pending = path.with_suffix('.tmp')
+    pending.write_text(str(os.getpid()))
+    pending.replace(path)
+
+def replay():
+    record_pid(Path({str(pool_ready)!r}))
+    time.sleep(120)
+
+if __name__ == '__main__':
+    record_pid(Path({str(ready)!r}))
+    while not Path({str(launch)!r}).exists():
+        time.sleep(0.01)
+    with ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context('spawn')) as pool:
+        pool.submit(replay).result()
+"""
+    )
+    supervisor = (
+        "import sys; from aisim.supervision import run_process; "
+        "from aisim.config.common import ResourceConfig; "
+        f"run_process([sys.executable, {str(worker_script)!r}], policy=ResourceConfig())"
+    )
+    processes = []
+    trees = []
+    killed = []
+
+    class ObservedTree(create_charts_module.OwnedTree):
+        def __init__(self, process):
+            super().__init__(process)
+            trees.append(self)
+
+    class SmokeProcess(subprocess.Popen):
+        def wait(self, timeout=None):
+            if timeout is not None and timeout <= 0.1 and not killed:
+                deadline = time.monotonic() + 15
+                while not ready.exists() and self.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                assert ready.exists(), "resource worker did not start"
+                resource_worker = psutil.Process(int(ready.read_text()))
+                if resource_worker.pid in {pid for pid, _ in trees[0].known}:
+                    assert not resource_worker.children(), "pool must start after the last chart sample"
+                    assert os.getpgid(resource_worker.pid) != self.pid
+                    processes.append(resource_worker)
+                    launch.touch()
+                    while not pool_ready.exists() and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    assert pool_ready.exists(), "pool worker did not start"
+                    children = resource_worker.children(recursive=True)
+                    processes.extend(children)
+                    assert int(pool_ready.read_text()) in {p.pid for p in children}
+                    assert any("multiprocessing.resource_tracker" in " ".join(p.cmdline()) for p in children)
+                    assert not {p.pid for p in children}.intersection(pid for pid, _ in trees[0].known)
+                    self.kill()  # Prevent the real supervisor from closing its worker tree.
+                    super().wait(timeout=5)
+                    assert resource_worker.ppid() != self.pid
+                    killed.append(True)
+            return super().wait(timeout=timeout)
+
+    def popen(cmd, **kwargs):
+        process = SmokeProcess([sys.executable, "-c", supervisor], **kwargs)
+        processes.append(psutil.Process(process.pid))
+        return process
+
+    monkeypatch.setattr(create_charts_module.subprocess, "Popen", popen)
+    monkeypatch.setattr(create_charts_module, "OwnedTree", ObservedTree)
+    try:
+        _, ok, _, _ = create_charts_module.run_cli_smoke_test("h200_sxm", "sglang", "0.5.23")
+        assert killed and not ok
+        for process in processes:
+            try:
+                assert process.status() in {psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD}, process.cmdline()
+            except psutil.NoSuchProcess:
+                pass
+    finally:
+        # Retain ownership of every late child even when the regression fails.
+        for process in list(processes):
+            try:
+                processes.extend(process.children(recursive=True))
+            except psutil.NoSuchProcess:
+                pass
+        terminate_processes(processes)
+
+
 # --- main()'s changed-file parser: family-first (6-part) paths --------------
 #
 # main() groups PR-changed files by (system, backend, version) before calling
