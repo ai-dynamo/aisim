@@ -1120,6 +1120,39 @@ def test_generated_topology_summary_satisfies_publication_contract() -> None:
         PAGES._accuracy_summary(json.dumps(summary))
 
 
+def test_generated_summary_without_legacy_cli_satisfies_publication_contract() -> None:
+    from copy import deepcopy
+
+    spec = importlib.util.spec_from_file_location("accuracy_tests", ROOT / "tests/test_e2e_accuracy_overview.py")
+    accuracy_tests = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(accuracy_tests)
+    # The overview builder's output for a wheel that has no legacy CLI: an evaluated
+    # revision, an AIC source without an entry point, and every AIC point unsupported.
+    summary = accuracy_tests._summary_without_baseline()
+    assert "evaluated_revision" in summary["snapshot"]
+    assert "cli_entry_point" not in summary["snapshot"]["aic_source"]
+    assert summary["totals"]["aic"]["points"] == 0
+    assert PAGES._accuracy_summary(json.dumps(summary)) == summary
+
+    # The existing rejections still apply to such a snapshot.
+    def rejected(change, message):
+        invalid = deepcopy(summary)
+        change(invalid)
+        with unittest.TestCase().assertRaisesRegex(PAGES.PagesBuildError, message):
+            PAGES._accuracy_summary(json.dumps(invalid))
+
+    for entry in (None, "foreign.main:main", 42):
+        rejected(lambda data, entry=entry: data["snapshot"]["aic_source"].update(cli_entry_point=entry), "legacy AIC")
+    rejected(lambda data: data["snapshot"].pop("aic_source"), "legacy AIC CLI source")
+    rejected(lambda data: data["snapshot"]["aic_source"].update(commit_sha="e" * 40), "legacy AIC CLI source")
+
+    def point(data):
+        return data["models"][0]["workloads"][0]["gpus"][0]["topologies"][0]["points"][0]
+
+    rejected(lambda data: point(data)["aic"].update(ttft_relative=1.1), "point metric")
+    rejected(lambda data: point(data).update(aic_status="success"), "point metric")
+
+
 @pytest.mark.parametrize(
     "repository", ["https://github.com/ai-dynamo/aisim", "https://github.com/ai-dynamo/aisimulate"]
 )
