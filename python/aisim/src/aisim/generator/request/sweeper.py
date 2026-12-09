@@ -16,6 +16,8 @@ from collections.abc import Mapping
 from dataclasses import asdict, is_dataclass, replace
 from typing import Any
 
+from packaging.version import Version
+
 from ..context_parallel import ContextParallelUnsupportedError, context_parallel_params
 from ..utils import vllm_dsa_kv_cache_dtype
 from .schema import (
@@ -111,6 +113,33 @@ def _flatten_overrides(overrides: Mapping[str, Any] | None) -> dict[str, Any]:
         else:
             raw[key] = copy.deepcopy(value)
     return raw
+
+
+def _role_model_config(config: Mapping[str, Any], role: str) -> dict[str, Any]:
+    """Prefer the evaluated role's identity to the unresolved search inputs."""
+    estimators = _as_mapping(config.get("forward_pass_estimators"), label="candidate.config.forward_pass_estimators")
+    if role not in estimators:
+        return dict(config)
+    path = f"candidate.config.forward_pass_estimators.{role}"
+    estimator = _as_mapping(estimators.get(role), label=path)
+    resolved = _as_mapping(estimator.get("config"), label=f"{path}.config")
+    if not resolved:
+        raise SweeperCandidateError(f"{path}.config is required")
+    return resolved
+
+
+def _runtime_kv_cache_dtype(dtype: str | None, *, backend: str, backend_version: str, role: str) -> str | None:
+    if backend == "vllm" and dtype == "int8":
+        raise SweeperCandidateError(f"{role}: vLLM {backend_version} does not support KV-cache dtype 'int8'")
+    if backend == "sglang" and dtype == "bfloat16":
+        # SGLang's explicit alias bypasses the legacy bfloat16 -> auto mapping.
+        # Auto may select FP8 for DSA on Blackwell, changing evaluated capacity.
+        # server_args.py at v0.5.4.post3 is the first generator-supported
+        # SGLang release with bf16/bfloat16 CLI choices (v0.5.3.post2 has neither).
+        if Version(backend_version) < Version("0.5.4.post3"):
+            raise SweeperCandidateError(f"{role}: explicit BF16 KV-cache deployment requires SGLang >= 0.5.4.post3")
+        return "bf16"
+    return dtype
 
 
 def _role_sizing(
@@ -384,21 +413,25 @@ def from_sweeper_candidate(
     # depends on the model architecture.
     resolved_model_facts = model_facts or _resolve_model_facts(model_path, config)
 
-    # Preserve the selected cache precision on every worker. NVFP4 DSA
-    # checkpoints need vLLM's explicit fp8 spelling (the former Task bridge
-    # applied the same prescription); auto can resolve to rejected fp8_e4m3.
-    kv_cache_dtype = vllm_dsa_kv_cache_dtype(
-        backend,
-        model_path,
-        config.get("gemm_quant_mode"),
-        model_config={"architecture": resolved_model_facts.architecture} if resolved_model_facts.architecture else None,
-    ) or config.get("kvcache_quant_mode")
-
     active_roles = ("agg",) if mode == "agg" else ("prefill", "decode")
     roles: dict[str, RoleSizing] = {}
     workers: dict[str, int] = {}
     expected_gpus = 0
     for role in active_roles:
+        model_config = _role_model_config(config, role)
+        # NVFP4 DSA checkpoints need vLLM's explicit fp8 spelling (as in the
+        # former Task bridge); auto can resolve to rejected fp8_e4m3.
+        kv_cache_dtype = vllm_dsa_kv_cache_dtype(
+            backend,
+            model_path,
+            model_config.get("gemm_quant_mode"),
+            model_config={"architecture": resolved_model_facts.architecture}
+            if resolved_model_facts.architecture
+            else None,
+        ) or model_config.get("kvcache_quant_mode")
+        kv_cache_dtype = _runtime_kv_cache_dtype(
+            kv_cache_dtype, backend=backend, backend_version=backend_version, role=role
+        )
         sizing, count = _role_sizing(
             config,
             role,
@@ -408,6 +441,11 @@ def from_sweeper_candidate(
         )
         if kv_cache_dtype is not None:
             sizing.extra["kv_cache_dtype"] = kv_cache_dtype
+        attention_backend = model_config.get("attention_backend")
+        if backend == "sglang" and attention_backend == "fla":
+            raise SweeperCandidateError(f"{role}: SGLang {backend_version} does not support attention_backend='fla'")
+        if backend == "sglang" and attention_backend not in {None, "auto", "default"}:
+            sizing.extra["attention_backend"] = attention_backend
         roles[role] = sizing
         workers[role] = count
         expected_gpus += count * int(sizing.extra["gpus_per_worker"])

@@ -9,9 +9,80 @@ import shlex
 
 import pytest
 
-from aisim.generator.api import generate_backend_artifacts
+from aisim.generator.api import generate_backend_artifacts, generate_from_request
+from aisim.generator.request import ModelFacts, SweeperCandidateError, from_sweeper_candidate
+
+from .test_sweeper_request import _agg_candidate, _disagg_candidate
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+@pytest.mark.parametrize(
+    ("model", "architecture", "version", "selector"),
+    [
+        ("Qwen/Qwen3-32B-FP8", "Qwen3ForCausalLM", "0.5.14", "fa3"),
+        ("moonshotai/Kimi-K3.1", "KimiK31ForConditionalGeneration", "0.5.21", "trtllm_mla"),
+    ],
+)
+@pytest.mark.parametrize("resolved", [False, True])
+def test_sweeper_attention_backend_reaches_every_worker(
+    mode, model, architecture, version, selector, resolved, tmp_path
+):
+    candidate = (_agg_candidate if mode == "agg" else _disagg_candidate)(
+        model_name=model, backend="sglang", backend_version=version, adapters={}
+    )
+    if architecture == "KimiK31ForConditionalGeneration":
+        candidate["config"]["hardware_sku"] = "gb300"
+        if mode == "agg":
+            candidate["config"]["moe_tp"] = candidate["config"]["tp"]
+    roles = ("agg",) if mode == "agg" else ("prefill", "decode")
+    if resolved:
+        candidate["config"]["forward_pass_estimators"] = {
+            role: {"config": {"attention_backend": selector}} for role in roles
+        }
+    else:
+        candidate["config"]["attention_backend"] = selector
+    request = from_sweeper_candidate(
+        candidate,
+        workload={"isl": 1024, "osl": 128},
+        model_facts=ModelFacts(is_moe=architecture == "KimiK31ForConditionalGeneration", architecture=architecture),
+        output_dir=str(tmp_path),
+    )
+
+    artifacts = generate_from_request(request)
+
+    for role in roles:
+        assert _flag_value(artifacts[f"cli_args_{role}"], "--attention-backend") == selector
+    script = tmp_path / "run_0.sh"
+    assert script.read_text() == artifacts["run_0.sh"]
+    tokens = shlex.split(script.read_text())
+    assert tokens.count("--attention-backend") == len(roles)
+    assert [tokens[i + 1] for i, token in enumerate(tokens) if token == "--attention-backend"] == [selector] * len(
+        roles
+    )
+
+
+@pytest.mark.parametrize("selector", [None, "auto", "default"])
+def test_sweeper_automatic_sglang_attention_backend_is_omitted(selector):
+    request = from_sweeper_candidate(
+        _agg_candidate(backend="sglang", backend_version="0.5.14", attention_backend=selector),
+        workload={"isl": 1024, "osl": 128},
+        model_facts=ModelFacts(is_moe=False),
+    )
+
+    artifacts = generate_from_request(request)
+
+    assert "--attention-backend" not in shlex.split(artifacts["cli_args_agg"])
+
+
+def test_sweeper_rejects_sglang_fla_attention_selector():
+    with pytest.raises(SweeperCandidateError, match="SGLang 0.5.14 does not support attention_backend='fla'"):
+        from_sweeper_candidate(
+            _agg_candidate(backend="sglang", backend_version="0.5.14", attention_backend="fla"),
+            workload={"isl": 1024, "osl": 128},
+            model_facts=ModelFacts(is_moe=False),
+        )
 
 
 def _worker(attention_backend: str | None, *, max_batch_size: int = 64) -> dict:

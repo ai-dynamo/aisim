@@ -129,8 +129,12 @@ print("Generated:", sorted(artifacts))
 ```
 
 The bridge preserves evaluated parallelism, worker counts, token limits, and
-supported cache settings, including `kvcache_quant_mode` as each worker's KV
-cache dtype. For NVFP4 DSA checkpoints on vLLM, it applies the existing explicit
+supported cache settings. Each worker uses its resolved estimator's KV precision
+and explicit SGLang attention backend; candidates without a saved estimator use
+the top-level selections. SGLang BF16 KV uses the explicit `bf16` spelling
+(requires SGLang 0.5.4.post3 or newer), because `auto` can choose FP8 for DSA on
+Blackwell. vLLM candidates with INT8 KV are rejected before artifacts are written.
+For NVFP4 DSA checkpoints on vLLM, it applies the existing explicit
 `fp8` dtype rule to avoid the sparse MLA backend's rejection of the checkpoint's
 automatic `fp8_e4m3` spelling.
 Environment overrides must not silently replace

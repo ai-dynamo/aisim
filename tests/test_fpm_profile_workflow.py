@@ -9,6 +9,7 @@ import hashlib
 import json
 import socket
 from copy import deepcopy
+from dataclasses import asdict
 from pathlib import Path
 
 import psutil
@@ -210,6 +211,77 @@ def test_prediction_materializes_rank_local_capacity_without_a_model(profile, ti
     reserved_args["timing_model"]["config"]["cuda_graph_reserved_bytes"] = 1024**3
     reserved = materialize_aic_num_gpu_blocks(reserved_args)
     assert reserved["num_gpu_blocks"] < lowered["num_gpu_blocks"]
+
+
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+def test_sweeper_generator_uses_profile_kv_precision_without_top_level_override(
+    profile, timing_systems, mode, tmp_path
+):
+    import shlex
+
+    from aisim.generator.api import generate_from_request
+    from aisim.generator.request import ModelFacts, from_sweeper_candidate
+
+    space = SearchSpace(
+        model_name=profile["model"],
+        fpm_profile=profile,
+        hardware_sku="h200_sxm",
+        backend_version="0.25.1",
+        systems_paths=[timing_systems],
+        estimation_mode="fpm_interpolation",
+        estimator_config={"fpm_interpolation": {"method": "direct"}},
+    )
+    roles = ("agg",) if mode == "agg" else ("prefill", "decode")
+    sample = {
+        "deployment_mode": mode,
+        "model_name": profile["model"],
+        "backend": "vllm",
+        "backend_version": "0.25.1",
+        "hardware_sku": "h200_sxm",
+        "context_length": 4096,
+    }
+    for role in roles:
+        prefix = "" if role == "agg" else f"{role}_"
+        sample.update(
+            {
+                f"{prefix}tp": 2,
+                f"{prefix}pp": 1,
+                f"{prefix}attention_dp": 1,
+                f"{prefix}moe_tp": 2,
+                f"{prefix}moe_ep": 1,
+                f"{prefix}replicas": 1,
+                f"{role}_block_size": 64,
+                f"{role}_max_num_batched_tokens": 1024,
+                f"{role}_max_num_seqs": 4,
+                f"{role}_enable_prefix_caching": False,
+            }
+        )
+    assert space.kvcache_quant_mode is None
+    estimators = ForwardPassEstimatorResolver(space).resolve_candidate(sample)
+    assert set(estimators) == set(roles)
+    assert all(estimator.config["kvcache_quant_mode"] == "fp8" for estimator in estimators.values())
+    sample["forward_pass_estimators"] = {role: asdict(estimator) for role, estimator in estimators.items()}
+    # Cross the same JSON serialization boundary as a durable Sweeper candidate.
+    candidate = json.loads(json.dumps({"config": sample}))
+    assert "kvcache_quant_mode" not in candidate["config"]
+    request = from_sweeper_candidate(
+        candidate,
+        workload={"isl": 1024, "osl": 128},
+        model_facts=ModelFacts(is_moe=True, architecture=profile["architecture"]),
+        output_dir=str(tmp_path / "generated"),
+    )
+
+    artifacts = generate_from_request(request)
+
+    for role in roles:
+        tokens = shlex.split(artifacts[f"cli_args_{role}"])
+        assert tokens.count("--kv-cache-dtype") == 1
+        assert tokens[tokens.index("--kv-cache-dtype") + 1] == "fp8"
+    script = tmp_path / "generated/run_0.sh"
+    assert script.read_text() == artifacts["run_0.sh"]
+    tokens = shlex.split(script.read_text())
+    assert tokens.count("--kv-cache-dtype") == len(roles)
+    assert [tokens[i + 1] for i, arg in enumerate(tokens) if arg == "--kv-cache-dtype"] == ["fp8"] * len(roles)
 
 
 @pytest.mark.parametrize(
