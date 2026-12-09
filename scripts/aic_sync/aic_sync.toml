@@ -56,6 +56,11 @@ target = "python/aisim/collector"
 [[mirror]]
 source = "tools"
 target = "python/aisim/tools"
+exclude = ["support_matrix/support_matrix.py"]
+
+[[manual]]
+source = "tools/support_matrix/support_matrix.py"
+reason = "AISim retired the legacy Task-based support-matrix runner. Adapt relevant inventory and MatrixTask changes to the surviving FPE support matrix without restoring the retired runner."
 
 [[manual]]
 source = "docs"

@@ -244,7 +244,7 @@ def test_repository_ledger_maps_original_packages_without_restoring_old_names(tm
 
 
 @pytest.mark.parametrize("added", [False, True], ids=["retired-edits", "retired-additions"])
-@pytest.mark.parametrize("retired_tests", [False, True], ids=["implementation", "tests"])
+@pytest.mark.parametrize("retired_kind", ["implementation", "tests", "tools"])
 @pytest.mark.parametrize(
     "test_source",
     [
@@ -255,7 +255,7 @@ def test_repository_ledger_maps_original_packages_without_restoring_old_names(tm
     ],
 )
 def test_mixed_sync_applies_only_maintained_changes(
-    tmp_path: Path, added: bool, retired_tests: bool, test_source: str
+    tmp_path: Path, added: bool, retired_kind: str, test_source: str
 ) -> None:
     """Retired edits must neither block maintained updates nor recreate paths."""
     _git(tmp_path, "init")
@@ -275,7 +275,9 @@ def test_mixed_sync_applies_only_maintained_changes(
     test_before = (ROOT / test_target).read_bytes()
     (tmp_path / test_source).parent.mkdir(parents=True, exist_ok=True)
     (tmp_path / test_source).write_bytes(test_before)
-    if retired_tests:
+    tool_source = "tools/support_matrix/support_matrix.py"
+    tool_target = f"python/aisim/{tool_source}"
+    if retired_kind == "tests":
         retired = RETIRED_UPSTREAM_TESTS
         if added:
             retired += (
@@ -285,6 +287,8 @@ def test_mixed_sync_applies_only_maintained_changes(
                 "tests/unit/sdk/predictor/new/test_new.py",
                 "tests/unit/sdk/sweep/new/test_new.py",
             )
+    elif retired_kind == "tools":
+        retired = (tool_source,)
     else:
         retired = (
             "src/aiconfigurator/sdk/config_adapter/new.py" if added else "src/aiconfigurator/sdk/task_v2.py",
@@ -294,7 +298,11 @@ def test_mixed_sync_applies_only_maintained_changes(
         for name in retired:
             path = tmp_path / name
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text("before\n")
+            path.write_text(
+                "class SupportMatrix:\n    def run_single_test(self):\n        return 'before'\n"
+                if name == tool_source
+                else "before\n"
+            )
     _git(tmp_path, "add", ".")
     _git(tmp_path, "-c", "commit.gpgsign=false", "commit", "-m", "base")
     base = _git(tmp_path, "rev-parse", "HEAD")
@@ -305,12 +313,17 @@ def test_mixed_sync_applies_only_maintained_changes(
     for name in retired:
         path = tmp_path / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("after\n")
+        path.write_text(
+            "class SupportMatrix:\n    def run_single_test(self):\n        return 'after'\n"
+            if name == tool_source
+            else "after\n"
+        )
     _git(tmp_path, "add", ".")
     _git(tmp_path, "-c", "commit.gpgsign=false", "commit", "-m", "mixed upstream update")
     head = _git(tmp_path, "rev-parse", "HEAD")
 
-    with pytest.raises(SYNC.ManualChangesRequired, match="tests/" if retired_tests else "src/aiconfigurator"):
+    manual_source = {"implementation": "src/aiconfigurator", "tests": "tests/", "tools": tool_source}[retired_kind]
+    with pytest.raises(SYNC.ManualChangesRequired, match=manual_source):
         SYNC.render(tmp_path, base, head)
     report = tmp_path / "manual.md"
     patch = SYNC.render(tmp_path, base, head, manual_report=report)
@@ -319,11 +332,12 @@ def test_mixed_sync_applies_only_maintained_changes(
     assert f"+++ b/{test_target}".encode() in patch
     assert b"python/aisim/src/aisim/sdk/" not in patch
     assert b"module_bridge.py" not in patch
+    assert tool_target.encode() not in patch
     for name in retired:
         status = "A" if added else "M"
         assert f"`{status}\t{name}`" in report.read_text()
 
-    # Model the post-retirement checkout: only maintained files exist.
+    # The support-matrix inventory survives, but its legacy runner is gone.
     destination = tmp_path / "destination"
     destination.mkdir()
     _git(destination, "init")
@@ -333,7 +347,14 @@ def test_mixed_sync_applies_only_maintained_changes(
     test_file = destination / test_target
     test_file.parent.mkdir(parents=True)
     test_file.write_bytes(test_before)
+    tool_file = destination / tool_target
+    tool_file.parent.mkdir(parents=True)
+    tool_before = (ROOT / tool_target).read_bytes()
+    tool_file.write_bytes(tool_before)
     _git(destination, "add", ".")
+    _git(destination, "config", "user.name", "AISim test")
+    _git(destination, "config", "user.email", "aisim-test@nvidia.com")
+    _git(destination, "-c", "commit.gpgsign=false", "commit", "-m", "destination base")
     patch_path = tmp_path / "mixed.patch"
     patch_path.write_bytes(patch)
     _git(destination, "apply", "--cached", "--check", str(patch_path))
@@ -341,3 +362,4 @@ def test_mixed_sync_applies_only_maintained_changes(
     assert _git(destination, "diff", "--cached", "--name-only").splitlines() == sorted((core_target, test_target))
     assert subprocess.check_output(("git", "-C", str(destination), "show", f":{core_target}")) == core_after
     assert subprocess.check_output(("git", "-C", str(destination), "show", f":{test_target}")) == test_after
+    assert subprocess.check_output(("git", "-C", str(destination), "show", f":{tool_target}")) == tool_before

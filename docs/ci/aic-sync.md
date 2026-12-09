@@ -16,7 +16,8 @@ two canonical Python packages:
 | `src/aiconfigurator/generator/module_bridge.py` | manual review only; the Task bridge is retired |
 | `aic-core/src/aiconfigurator_core/` | `python/aisim/src/aisim_core/` |
 | `tests/` (except retired tests listed in the ledger) | `python/aisim/tests/` |
-| `collector/`, `tools/` | matching folders under `python/aisim/` |
+| `collector/`, `tools/` (except `tools/support_matrix/support_matrix.py`) | matching folders under `python/aisim/` |
+| `tools/support_matrix/support_matrix.py` | manual adaptation to the retained inventory and FPE task factory; the legacy runner is retired |
 | `docs/` | manually adapted into the component documentation under `docs/` |
 | `aic-core/rust/aiconfigurator-core/src/` | `crates/core/src/perfmodel/` |
 | `aic-core/rust/aiconfigurator-core/tests/` | `crates/core/tests/perfmodel/` |
@@ -43,6 +44,10 @@ their edits and additions go to the manual report so they cannot block a
 maintained core or test update or recreate tests of removed APIs. Adapt useful
 coverage to the surviving tests named in that report, including the
 released-adapter fixture and the FPE support matrix.
+
+The partially retired `tools/support_matrix/support_matrix.py` also goes only to
+the manual report. Adapt upstream inventory and `MatrixTask` changes to the
+retained FPE support matrix without restoring the Task-based runner.
 
 ## Source provenance
 
