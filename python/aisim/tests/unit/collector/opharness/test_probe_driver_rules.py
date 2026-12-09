@@ -363,7 +363,8 @@ def test_golden_render_is_the_generators_naive_render_of_the_run(
     assert art is not None, run.get("golden_error")
     assert run["golden_facts"] == {"applied": True}
     command = shlex.split((art.parent / "command.txt").read_text().splitlines()[0])
-    assert command[:2] == [sys.executable, str(COMPONENTS / "naive_render.py")]  # not the legacy executable
+    assert command[:3] == ["env", f"AIS_GENERATOR_SRC={pd.AIS_SRC}", f"PYTHONPATH={pd.AIS_SRC}"]
+    assert command[3:5] == [sys.executable, str(COMPONENTS / "naive_render.py")]  # not the legacy executable
     assert command[command.index("--save-dir") + 1] == str(art.parent)
     replay = pd.subprocess.run(command, capture_output=True, text=True, cwd=str(pd.ROOT), timeout=30)
     assert replay.returncode == 0, replay.stderr
@@ -501,6 +502,17 @@ def set_systems_paths(value):
     }
     art = pd.render_golden(run, pd.campaign_dir(f"pin-{package}"))
     assert art is not None, run.get("golden_error")
+    assert (art / "run_0.sh").read_text() == f"{package}.generator.api:pinned/model"
+    assert (tmp_path / "sdk-pin.txt").read_text() == f"{package}_core.sdk.perf_database"
+    # Replay the saved command without inherited pins, from another directory.
+    # Only command.txt can select these synthetic generator and SDK modules.
+    command = shlex.split((art.parent / "command.txt").read_text().splitlines()[0])
+    (art / "run_0.sh").unlink()
+    art.rmdir()
+    (tmp_path / "sdk-pin.txt").unlink()
+    replay_env = {k: v for k, v in pd.os.environ.items() if k not in {"AIS_GENERATOR_SRC", "PYTHONPATH"}}
+    replay = pd.subprocess.run(command, capture_output=True, text=True, cwd=tmp_path, env=replay_env, timeout=30)
+    assert replay.returncode == 0, replay.stderr
     assert (art / "run_0.sh").read_text() == f"{package}.generator.api:pinned/model"
     assert (tmp_path / "sdk-pin.txt").read_text() == f"{package}_core.sdk.perf_database"
 

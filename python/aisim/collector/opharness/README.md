@@ -74,7 +74,11 @@ pipeline (the `aisim-onboard-op-data-collect` skill). Nothing generated is commi
   (`aisim.generator.api.generate_naive_config`), not a command: `probe_driver.py` runs
   `components/naive_render.py` with the interpreter `AIS_GENERATOR_PYTHON` names (default
   `<workspace>/venv_ais/bin/python`, an environment built with `uv sync`) on the generator
-  source `AIS_GENERATOR_SRC` names (default this checkout's `src`). Pre-rename pins use
+  source `AIS_GENERATOR_SRC` names (default this checkout's `src`). Relative source and
+  interpreter paths are anchored to the invoking directory before entering the workspace;
+  interpreter symlinks retain their virtualenv. Each golden render's `command.txt` records
+  `AIS_GENERATOR_SRC` and `PYTHONPATH` with the command so it can replay the same source pin.
+  Pre-rename pins use
   their `aisimulate.generator` and `aisimulate_core.sdk` namespaces together. The legacy
   `--top-n`, `--engine-step-backend` and `--forward-model` overlay flags remain accepted
   as no-ops for naive renders. `AIS_GENERATOR_CLI`,

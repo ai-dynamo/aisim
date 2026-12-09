@@ -44,7 +44,7 @@ from dummies import dummy_leaf  # the one name of a dummy directory, shared with
 # The workspace holds everything generated: configs/, dummy_models/, campaigns/, results/.
 ROOT = Path(os.environ.get("AIS_PROBE_WORKSPACE") or HARNESS / "workspace")
 # generator source: this repo by default; override to pin a specific checkout
-AIS_SRC = os.environ.get("AIS_GENERATOR_SRC") or str(HARNESS.parents[1] / "src")
+AIS_SRC = os.path.abspath(os.environ.get("AIS_GENERATOR_SRC") or HARNESS.parents[1] / "src")
 SYSTEMS = HARNESS.parents[1] / "src" / "aisim_core" / "systems"
 # A probe's argv names its inputs under BUNDLE (the unpacked bundle in the job) and its raw
 # under OUT (the shard directory); collector/probes/serving.py substitutes both.
@@ -55,7 +55,10 @@ GOLDEN_TARGET = {"sglang": "dynamo-python", "vllm": "fpm", "trtllm": "dynamo-pyt
 # The golden renderer uses the AIS_SRC checkout: naive_render.py calls its API, run by the
 # interpreter of an environment that has that checkout's native runtime built (uv sync).
 # AIS_GENERATOR_PYTHON overrides that interpreter.
-GEN_PYTHON = Path(os.environ.get("AIS_GENERATOR_PYTHON") or ROOT / "venv_ais" / "bin" / "python")
+GEN_PYTHON = os.environ.get("AIS_GENERATOR_PYTHON") or str(ROOT / "venv_ais" / "bin" / "python")
+# Anchor explicit paths before render_golden changes cwd. Keep bare executable
+# names on PATH, and do not resolve symlinks: that can escape a virtualenv.
+GEN_PYTHON = Path(os.path.abspath(GEN_PYTHON) if os.path.dirname(GEN_PYTHON) else GEN_PYTHON)
 
 
 def campaign_dir(name: str) -> Path:
@@ -129,12 +132,14 @@ def render_golden(run: dict, cdir: Path) -> Path | None:
         shutil.rmtree(gdir, ignore_errors=True)
         gdir.mkdir(parents=True)
         cmd += ["--save-dir", str(gdir)]
-        env = {**os.environ, "PYTHONPATH": AIS_SRC, "AIS_GENERATOR_SRC": AIS_SRC}
+        render_env = {"AIS_GENERATOR_SRC": AIS_SRC, "PYTHONPATH": AIS_SRC}
+        env = {**os.environ, **render_env}
         # cwd = the WORKSPACE: aic-core's safe_mkdir accepts paths under cwd / $HOME / tmp only, so a
         # save dir on another mount rendered every run as a silent 'generator rejects' (2026-09-20).
         r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=900, cwd=str(ROOT))
         output = (r.stdout or "") + (r.stderr or "")
-        (gdir / "command.txt").write_text(shlex.join(cmd) + f"\n# exit={r.returncode}\n")
+        replay_cmd = ["env", *(f"{k}={v}" for k, v in render_env.items()), *cmd]
+        (gdir / "command.txt").write_text(shlex.join(replay_cmd) + f"\n# exit={r.returncode}\n")
         (gdir / "render.log").write_text(output[-16000:])
         art = next((d for d in gdir.iterdir() if d.is_dir()), None) if r.returncode == 0 else None
         error = None if art else ((output.strip().splitlines() or ["no output"])[-1][:200])

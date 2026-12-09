@@ -8,6 +8,7 @@ import importlib.util
 import io
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tarfile
@@ -85,6 +86,60 @@ def test_emit_writes_a_spec_per_run_with_bundle_and_out_paths(pd, backend, tp, s
     assert all(not a.startswith("/") for a in names)
     plan = json.loads((cdir / "plan.json").read_text())
     assert plan[0]["exec_fingerprint"] == spec["fingerprint"]
+
+
+@pytest.mark.parametrize("relative_source,relative_python", [(True, False), (False, True), (True, True)])
+def test_emit_anchors_generator_pins_before_entering_the_workspace(
+    tmp_path, monkeypatch, relative_source, relative_python
+):
+    """Render and bundle a real SGLang probe from a different invoking directory.
+
+    The interpreter symlink must retain its virtualenv so the child can import
+    the generator's dependencies and native runtime. No weights or GPU are used.
+    """
+    import aisim
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+
+    invoking = tmp_path / "invoking dir"
+    invoking.mkdir()
+    (invoking / "src").symlink_to(Path(aisim.__file__).resolve().parents[1], target_is_directory=True)
+    (invoking / ".venv").symlink_to(sys.prefix, target_is_directory=True)
+    interpreter = invoking / ".venv" / "bin" / "python"
+    assert (invoking / ".venv").is_symlink()
+    workspace = tmp_path / "separate workspace"
+    monkeypatch.chdir(invoking)
+    monkeypatch.setenv("AIS_PROBE_WORKSPACE", str(workspace))
+    monkeypatch.setenv("AIS_GENERATOR_SRC", "src" if relative_source else str(invoking / "src"))
+    monkeypatch.setenv("AIS_GENERATOR_PYTHON", ".venv/bin/python" if relative_python else str(interpreter))
+    spec = importlib.util.spec_from_file_location("probe_driver_relative", COMPONENTS / "probe_driver.py")
+    mod = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, mod)
+    spec.loader.exec_module(mod)
+    dummy = workspace / "dummy_models" / "m__rep"
+    dummy.mkdir(parents=True)
+    (dummy / "config.json").write_text("{}")
+    run = dict(
+        _run(mod, "sglang", tp=2, system="l40s"),
+        repo="Qwen/Qwen3-32B",
+        version="0.5.21",
+        cli_extra_args=["--systems-paths", str(PACKAGED_SYSTEMS_DIR)],
+    )
+    cdir = mod.campaign_dir("relative-pins")
+    mod.emit_shards([run], cdir, "https://example.invalid/probes", upload=False)
+    (planned,) = json.loads((cdir / "plan.json").read_text())
+    assert "skip" not in planned, planned.get("skip")
+    assert planned["golden_facts"] == {"applied": True}
+    golden = Path(planned["golden_dir"])
+    assert (golden / "run_0.sh").is_file()
+    command = shlex.split((golden.parent / "command.txt").read_text().splitlines()[0])
+    assert command[3] == str(interpreter)  # retain the virtualenv symlink in the replay too
+    (shard,) = yaml.safe_load((cdir / "shards" / "tp2" / "sglang-0.5.21.yaml").read_text())["shards"]
+    assert shard["op"] == "probe.serving"
+    bundle_spec = json.loads((cdir / "bundles" / f"{run['id']}.json").read_text())
+    assert "--tensor-parallel-size 2" in bundle_spec["args"][bundle_spec["args"].index("--engine-cli") + 1]
+    assert bundle_spec["fingerprint"] == planned["exec_fingerprint"]
+    with tarfile.open(cdir / "bundles" / f"{run['id']}.tgz") as bundle:
+        assert "dummy_models/m__rep/config.json" in bundle.getnames()
 
 
 def _job_shard(job: Path, rid: str, fingerprint: str, raw: dict | None, tail: str = "") -> None:
