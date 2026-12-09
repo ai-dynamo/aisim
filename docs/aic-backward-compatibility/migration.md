@@ -556,9 +556,9 @@ See [AFD topology and limits](../sweeper/afd-topology.md).
 
 ## Compatibility-only workflows
 
-These AIC workflows have no `aisim predict` or `aisim recommend` equivalent.
-Static estimates, the fixed cached-token assumption, and support queries remain
-available through the legacy command until its removal, without a unified CLI replacement.
+Static estimates, the fixed cached-token assumption, and support queries have no
+`aisim predict` or `aisim recommend` equivalent. They remain available through
+the legacy command until its removal.
 
 | Workflow | Current boundary |
 | --- | --- |
@@ -572,7 +572,7 @@ available through the legacy command until its removal, without a unified CLI re
 | Exact legacy search domains | AIC `*_num_gpu_candidates` describes worker GPU counts. Unified default presets use 1/2/4/8/16 per worker; `max_candidate_gpus` limits the whole deployment. |
 | Context/request-length sweeps | Unified context length, synthetic input length, and output length stay fixed within a search. Use a separate config for each length. |
 | Exhaustive capacity sweeps and legacy ranking | Bayesian/random optimizers sample within `max_trials`; a larger budget does not guarantee exhaustive coverage or AIC ranking semantics. |
-| Other speculative schemes | EAGLE-3, DFlash, DSpark, and standalone draft models use compatibility/SDK interfaces subject to scheme-specific limits. Unified MTP requires explicit `nextn` and `nextn_accepted`; neither MTP nor ngram predicts acceptance. |
+| Other speculative schemes | Use `aisim predict --stack engine` with `engine.speculation` for [registered schemes](../replay/engine/speculation.md#registered-schemes), including linear EAGLE3, within the documented model/backend and replay limits. Registered-scheme blocks are prediction-only; `recommend` retains fixed legacy MTP and ngram inputs. Acceptance remains a user-supplied workload assumption. |
 
 See the [generator API](../sweeper/deployment-generation.md),
 [legacy tuning reference](cli.md#advanced-tuning), and
