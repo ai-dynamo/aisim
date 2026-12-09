@@ -24,7 +24,10 @@ from pathlib import Path
 # Select both namespaces from the source pin, before considering installed
 # packages. A newer installed aisim must not shadow a pre-rename checkout.
 _source = Path(os.environ.get("AIS_GENERATOR_SRC") or Path(__file__).resolve().parents[3] / "src")
-_package = next((name for name in ("aisim", "aisimulate") if (_source / name / "generator/api.py").is_file()), None)
+_package = next(
+    (name for name in ("aisim", "aisimulate", "aiconfigurator") if (_source / name / "generator/api.py").is_file()),
+    None,
+)
 if _package is None:
     raise ModuleNotFoundError(f"No generator API found in AIS_GENERATOR_SRC={_source}")
 _api = importlib.import_module(f"{_package}.generator.api")

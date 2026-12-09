@@ -281,7 +281,8 @@ def test_cli_smoke_timeout_waits_for_the_supervised_tree(create_charts_module, m
 
 
 @pytest.mark.skipif(os.name != "posix", reason="cancellation targets the chart's POSIX process group")
-def test_cli_smoke_sigterm_stops_detached_workers(tmp_path):
+@pytest.mark.parametrize("cancel_during_launch", [False, True])
+def test_cli_smoke_sigterm_stops_detached_workers(tmp_path, cancel_during_launch):
     """SIGTERM to the chart must clean both the supervisor and its detached descendants."""
     import psutil
 
@@ -289,6 +290,8 @@ def test_cli_smoke_sigterm_stops_detached_workers(tmp_path):
 
     ready = tmp_path / "worker-pids"
     sampled = tmp_path / "sampled"
+    supervisor_ready = tmp_path / "supervisor-ready"
+    launch = tmp_path / "launch"
     worker = (
         "import os, subprocess, sys, time; from pathlib import Path; "
         "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'], start_new_session=True); "
@@ -298,13 +301,20 @@ def test_cli_smoke_sigterm_stops_detached_workers(tmp_path):
     )
     supervisor = (
         "import sys; from aisim.supervision import run_process; "
-        "from aisim.config.common import ResourceConfig; "
-        f"run_process([sys.executable, '-c', {worker!r}], policy=ResourceConfig())"
+        "from aisim.config.common import ResourceConfig; import time; from pathlib import Path\n"
     )
+    if cancel_during_launch:
+        supervisor += (
+            f"Path({str(supervisor_ready)!r}).touch()\nwhile not Path({str(launch)!r}).exists(): time.sleep(0.01)\n"
+        )
+    supervisor += f"run_process([sys.executable, '-c', {worker!r}], policy=ResourceConfig())"
     chart = f"""
 import importlib.util
+import os
+import signal
 import subprocess
 import sys
+import time
 import types
 from pathlib import Path
 sys.modules['import_ipynb'] = types.ModuleType('import_ipynb')
@@ -316,8 +326,27 @@ module._systems_data_root = lambda: {str(tmp_path / "data")!r}
 real_popen = subprocess.Popen
 module.subprocess.Popen = lambda cmd, **kwargs: real_popen([sys.executable, '-c', {supervisor!r}], **kwargs)
 class ObservedTree(module.OwnedTree):
+    def __init__(self, process):
+        super().__init__(process)
+        if {cancel_during_launch!r}:
+            deadline = time.monotonic() + 15
+            while not Path({str(supervisor_ready)!r}).exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert Path({str(supervisor_ready)!r}).exists(), 'supervisor did not start'
+            os.killpg(os.getpgrp(), signal.SIGTERM)
+
     def sample(self):
         rss = super().sample()
+        if {cancel_during_launch!r} and not Path({str(launch)!r}).exists():
+            # Start the detached workers AFTER the cancellation sample. The
+            # chart cannot discover them from this snapshot: their supervisor
+            # must get an opportunity to close its own worker tree.
+            Path({str(launch)!r}).touch()
+            deadline = time.monotonic() + 15
+            while not Path({str(ready)!r}).exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert Path({str(ready)!r}).exists(), 'worker did not start'
+            Path({str(sampled)!r}).touch()
         if len(self.known) >= 3 and Path({str(ready)!r}).exists():
             Path({str(sampled)!r}).touch()
         return rss
@@ -337,12 +366,22 @@ module.run_cli_smoke_test('h200_sxm', 'sglang', '0.5.21')
             deadline = time.monotonic() + 15
             while not sampled.exists() and process.poll() is None and time.monotonic() < deadline:
                 time.sleep(0.01)
-            processes.extend(root.children(recursive=True))
+            try:
+                processes.extend(root.children(recursive=True))
+            except psutil.NoSuchProcess:
+                pass
             diagnostics.seek(0)
             assert sampled.exists(), diagnostics.read()
             worker_pids = [int(pid) for pid in ready.read_text().split(",")]
-            assert set(worker_pids).issubset({p.pid for p in processes})
-            os.killpg(process.pid, signal.SIGTERM)
+            if cancel_during_launch:
+                for pid in worker_pids:
+                    try:
+                        processes.append(psutil.Process(pid))
+                    except psutil.NoSuchProcess:
+                        pass
+            else:
+                assert set(worker_pids).issubset({p.pid for p in processes})
+                os.killpg(process.pid, signal.SIGTERM)
             assert process.wait(timeout=15) == 128 + signal.SIGTERM
             for owned in processes:
                 try:

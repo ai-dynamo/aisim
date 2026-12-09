@@ -451,9 +451,9 @@ def test_golden_render_accepts_legacy_overlay_flags(pd, monkeypatch, flags):
         assert "\x1b[" not in (art.parent / "render.log").read_text()
 
 
-@pytest.mark.parametrize("package", ["aisim", "aisimulate"])
+@pytest.mark.parametrize("package", ["aisim", "aisimulate", "aiconfigurator"])
 def test_golden_render_uses_both_namespaces_from_the_source_pin(pd, monkeypatch, tmp_path, package):
-    """Synthetic APIs expose the import contract on both sides of the package rename.
+    """Synthetic APIs expose the import contract across all released package names.
 
     The real subprocess must use the pinned generator AND SDK, even with a newer
     aisim installed in its interpreter. No installed default recognizes this model.

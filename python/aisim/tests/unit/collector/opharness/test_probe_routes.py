@@ -101,9 +101,38 @@ def test_emit_anchors_generator_pins_before_entering_the_workspace(
     import aisim
     from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
 
+    # Give the pinned packages their own Git identity, even when pytest runs
+    # against an installed wheel. Reuse its native runtime and dependencies.
+    source = tmp_path / "generator checkout" / "src"
+    source.mkdir(parents=True)
+    packages = Path(aisim.__file__).resolve().parents[1]
+    for package in ("aisim", "aisim_core"):
+        (source / package).symlink_to(packages / package, target_is_directory=True)
     invoking = tmp_path / "invoking dir"
     invoking.mkdir()
-    (invoking / "src").symlink_to(Path(aisim.__file__).resolve().parents[1], target_is_directory=True)
+    repositories = [source.parent]
+    if relative_source and not relative_python:
+        # A source symlink can live inside an unrelated repository too. Its
+        # HEAD must never become the rendered campaign's generator commit.
+        repositories.append(invoking)
+    for repository in repositories:
+        subprocess.run(["git", "init", str(repository)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repository), "add", "."], check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-C", str(repository), "commit", "--allow-empty", "-m", "test fixture", "--no-gpg-sign"],
+            check=True,
+            capture_output=True,
+            env={
+                **os.environ,
+                "GIT_AUTHOR_NAME": "Test Fixture",
+                "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
+                "GIT_COMMITTER_NAME": "Test Fixture",
+                "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
+            },
+        )
+    if not relative_source:
+        (source / "uncommitted.py").touch()
+    (invoking / "src").symlink_to(source, target_is_directory=True)
     (invoking / ".venv").symlink_to(sys.prefix, target_is_directory=True)
     interpreter = invoking / ".venv" / "bin" / "python"
     assert (invoking / ".venv").is_symlink()
@@ -133,6 +162,20 @@ def test_emit_anchors_generator_pins_before_entering_the_workspace(
     (planned,) = json.loads((cdir / "plan.json").read_text())
     assert "skip" not in planned, planned.get("skip")
     assert planned["golden_facts"] == {"applied": True}
+    expected_commit = subprocess.run(
+        ["git", "-C", str(source), "rev-parse", "--short", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    dirty = subprocess.run(
+        ["git", "-C", str(source), "status", "--porcelain", "--", "."],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert planned["generator_commit"] == expected_commit + ("+dirty" if dirty else "")
+    assert planned["generator_src"] == str(source.parent)
     golden = Path(planned["golden_dir"])
     assert (golden / "run_0.sh").is_file()
     command = (golden.parent / "command.txt").read_text().splitlines()[0]

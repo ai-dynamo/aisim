@@ -376,16 +376,19 @@ def run_cli_smoke_test(system: str, backend: str, backend_version: str) -> tuple
                             process.wait(timeout=min(0.1, remaining))
                         except subprocess.TimeoutExpired:
                             pass
-                except subprocess.TimeoutExpired:
+                except (subprocess.TimeoutExpired, KeyboardInterrupt, SystemExit) as exc:
                     # The supervisor's SIGINT handler closes its separately
-                    # sessioned workers. Killing it first would orphan them.
-                    timed_out = True
+                    # sessioned workers, including ones launched after our
+                    # last sample. Killing it first would orphan them.
+                    timed_out = isinstance(exc, subprocess.TimeoutExpired)
                     tree.sample()
                     process.send_signal(signal.SIGINT)
                     try:
                         process.wait(timeout=15)
                     except subprocess.TimeoutExpired:
                         pass
+                    if not timed_out:
+                        raise
                 finally:
                     # Close tracked survivors on early supervisor exit too;
                     # they may have detached into their own process sessions.

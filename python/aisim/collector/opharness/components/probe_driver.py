@@ -523,13 +523,17 @@ def gate_runs(
 
 def _generator_src_commit() -> dict:
     """Record WHICH generator code rendered the engine args."""
-    repo = str(Path(AIS_SRC).parent)
+    source = Path(AIS_SRC).resolve()
+    repo = str(source.parent)
     try:
         rev = subprocess.run(
             ["git", "-C", repo, "rev-parse", "--short", "HEAD"], capture_output=True, text=True, timeout=10
         ).stdout.strip()
         dirty = subprocess.run(
-            ["git", "-C", repo, "status", "--porcelain", "--", AIS_SRC], capture_output=True, text=True, timeout=10
+            ["git", "-C", repo, "status", "--porcelain", "--", str(source)],
+            capture_output=True,
+            text=True,
+            timeout=10,
         ).stdout.strip()
     except Exception:
         rev, dirty = "unknown", ""
