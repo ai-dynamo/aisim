@@ -58,7 +58,7 @@ when a test or script reads it; otherwise cite the run at the code.
 ## Running
 
 Everything runs from one control machine; GPU work goes through the collection
-pipeline (the `aic-auto-collect` skill). Nothing generated is committed.
+pipeline (the `aisim-onboard-op-data-collect` skill). Nothing generated is committed.
 
 - **What needs a GPU.** The source check, `gates.py paths` and both `run_diff.py`
   views need none: they read two framework releases, the op plans, and tables or

@@ -20,7 +20,7 @@ from aisim_core.data.catalog import (
     known_system_specs,
     shard_path,
 )
-from aisim_core.data.eval import EvalRecord, PredictionIdentity, write_record
+from aisim_core.data.eval import DIAGNOSTIC_ASSUMPTION, EvalRecord, PredictionIdentity, write_record
 from aisim_core.data.parquet import read_parquet_schema_id
 from aisim_core.data.systems import spec_sha256
 from tests.unit.data.test_fetch import _repin
@@ -163,7 +163,7 @@ def _write_category(root, category, purpose, idents, gaps=0):
     return rel
 
 
-def _record(ident, layer, mape, spec, created, gpu_seconds=None):
+def _record(ident, layer, mape, spec, created, gpu_seconds=None, assumptions=()):
     pred = PredictionIdentity.build("fpm_interpolation", {"p": "b" * 64}, spec)
     gpu = {"authority": "unknown"}
     if gpu_seconds is not None:
@@ -189,7 +189,7 @@ def _record(ident, layer, mape, spec, created, gpu_seconds=None):
                 "exclusions": [],
                 "collection_quality": {"gaps": 1},
             },
-            "assumptions": [],
+            "assumptions": list(assumptions),
             "gpu_time": gpu,
             "simulation_cost": {},
             "producer": {"kind": "ci", "name": "t", "evaluator_revision": "r"},
@@ -471,6 +471,39 @@ def test_the_latest_accuracy_is_chosen_by_time_not_by_string(dataset):
     assert "2026-11-01T00:00:00Z" > "2026-11-01T00:00:00.1Z"  # as strings the older one sorts last
     for order in ([older, newer], [newer, older]):
         assert catalog_module._latest_accuracy(order).results.mape_pct == 2.0
+
+
+def _diagnostic(value=True):
+    return {"name": DIAGNOSTIC_ASSUMPTION, "value": value, "status": "verified", "kind": "truth"}
+
+
+def test_a_newer_diagnostic_record_does_not_replace_the_held_out_accuracy(dataset):
+    root, systems = dataset
+    held_out = _record(_ident(QWEN), "fpm", 9.0, NEW, "2026-11-02T00:00:00Z", gpu_seconds=1600.0)
+    diagnostic = _record(_ident(QWEN), "fpm", 1.0, NEW, "2026-11-03T00:00:00Z", assumptions=[_diagnostic()])
+    write_record(root, diagnostic)
+    for order in ([held_out, diagnostic], [diagnostic, held_out]):
+        assert catalog_module._latest_accuracy(order).record_id == held_out.record_id
+    qwen = _cell(build_catalog(root, systems_dir=systems), "fpm", QWEN, "b200_sxm")
+    assert (qwen.acc_record_id, qwen.acc_mape_pct) == (held_out.record_id, 9.0)  # not the newest record
+    assert qwen.n_eval_records == 3  # the diagnostic is still a current record of the cell
+
+
+def test_a_cell_with_only_a_diagnostic_record_has_no_accuracy(dataset):
+    root, systems = dataset
+    write_record(
+        root, _record(_ident(DSV4, "h200_sxm"), "fpm", 4.0, NEW, "2026-11-03T00:00:00Z", assumptions=[_diagnostic()])
+    )
+    row = _cell(build_catalog(root, systems_dir=systems), "fpm", DSV4, "h200_sxm")
+    assert (row.status, row.n_eval_records) == ("have", 1)
+    assert (row.acc_record_id, row.acc_mape_pct, row.acc_tier, row.collection_quality_json) == (None, None, None, None)
+
+
+@pytest.mark.parametrize("value", [False, "true", 1, None])
+def test_only_a_true_diagnostic_assumption_marks_a_record(value):
+    marked = _record(_ident(QWEN), "fpm", 1.0, NEW, "2026-11-03T00:00:00Z", assumptions=[_diagnostic(value)])
+    older = _record(_ident(QWEN), "fpm", 9.0, NEW, "2026-11-02T00:00:00Z")
+    assert catalog_module._latest_accuracy([older, marked]).record_id == marked.record_id
 
 
 def test_a_manifest_beside_eval_records_is_not_loaded_as_a_record(dataset):

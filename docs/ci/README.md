@@ -231,6 +231,12 @@ all three substantive jobs plus its aggregate. The Fast checks are not rerun
 inside Full CI. A direct PR event and a trusted-copy push can each produce a
 separate Fast run; this preserves validation in both admission contexts.
 
+GitHub can report a completed Fast CI run before its final job's completion
+metadata is visible. Full CI waits for that metadata within the existing
+prerequisite timeout, checking the latest run and attempt again on each poll.
+It still requires every job to succeed on the exact commit; failed jobs,
+wrong-commit evidence, and incomplete evidence at the deadline block admission.
+
 
 ## Full CI
 
@@ -433,11 +439,11 @@ explicit exception and its workflow contract test.
 | Rust feature modes | Supported feature builds/tests, including embedded Python and replay benchmarks |
 | Cargo Deny | Workspace dependency license and banned-package policy on both architectures |
 | Application wheels and tests | One prebuilt test wheel per architecture (its own `application_test_wheel` component), installed into the application shards below; wheel verification and release-artifact contracts reuse it |
-| Python compatibility | Cross-package contracts and dependency checks on Python 3.11 and 3.13; application shards use Python 3.12 |
+| Python compatibility | Cross-package contracts, dependency checks, and Vizier sampler tests on Python 3.11, 3.12, 3.13, and 3.14; application shards use Python 3.12 |
 | Engine Golden Regression | Engine-step and compiled-engine parity suites, plus frozen native numerical checks |
 | Platform Wheels | Build, repair, install, and exercise Linux x86-64/ARM64 and macOS ARM64 wheels |
 | Collector Data | Data-tree invariants (`check_collector_data.py` R1-R7) and the backend-facts registry; the cross-backend sanity scan is informational |
-| Prediction Regression | Collect old/new static, scheduling, and silicon-reference snapshots; fail when a previously working case stops working |
+| Prediction Regression | Collect old/new snapshots of a fixed prefill and decode latency grid; fail when a previously working case stops working |
 | Release Artifact Contract | Reuse the same-architecture application test wheel with `--prebuilt-wheel` and build the crate; verify package contents, installed versions, allowed distributions, compatibility imports, dependencies, and CLI entry points on both architectures |
 
 ### Numerical and installed-package evidence

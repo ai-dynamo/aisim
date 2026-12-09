@@ -116,7 +116,7 @@ Use the [Collector README](../../python/aisim/collector/README.md) and the colle
 required by `AGENTS.md`. Cases live under `python/aisim/collector/cases/`;
 model-specific cases belong under `models/`, and reusable operation shapes
 under `base_ops/`. For a new collector operation, follow the
-[collector operation runbook](../../python/aisim/.claude/skills/aic-collector-op-development/SKILL.md).
+[collector operation runbook](../../.agents/skills/aisim-onboard-op-collector-code/SKILL.md).
 
 Run the intended backend/runtime on the intended hardware, retain the effective
 model and runtime identity, and finalize accepted staging output as Parquet

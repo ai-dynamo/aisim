@@ -175,6 +175,8 @@ pub(crate) fn wrap_op(py: Python<'_>, op: Op) -> PyResult<Py<PyAny>> {
         | Op::Glm53Router(_)
         | Op::Glm53Ffn(_)
         | Op::Glm53Primitive(_)
+        | Op::KimiK31FusedAllReduce(_)
+        | Op::KimiK31FusedMoe(_)
         | Op::MeasuredComposite(_)
         | Op::Dsv41Linear(_)
         | Op::TokenScale(_) => Ok(Py::new(py, PyOperation { inner: op })?.into_any()),
@@ -3062,7 +3064,7 @@ impl PyKDAKernel {
     const _ENGINE_QUERY_SHAPE: &'static str = "module";
 
     #[new]
-    #[pyo3(signature = (name, scale_factor, kernel_source, phase, d_model, num_k_heads, head_k_dim, num_v_heads, head_v_dim, d_conv, seq_split=1, draft_tokens=0))]
+    #[pyo3(signature = (name, scale_factor, kernel_source, phase, d_model, num_k_heads, head_k_dim, num_v_heads, head_v_dim, d_conv, seq_split=1, draft_tokens=0, recurrent_state_dtype=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         name: String,
@@ -3077,6 +3079,7 @@ impl PyKDAKernel {
         d_conv: u32,
         seq_split: u32,
         draft_tokens: i64,
+        recurrent_state_dtype: Option<String>,
     ) -> PyResult<PyClassInitializer<Self>> {
         cp_audit_gate("KDAKernel", false, seq_split)?;
         let inner = Op::Kda(crate::operators::KdaOp {
@@ -3091,6 +3094,7 @@ impl PyKDAKernel {
             num_v_heads,
             head_v_dim,
             draft_tokens,
+            recurrent_state_dtype,
         });
         Ok(PyClassInitializer::from(PyOperation { inner }).add_subclass(PyKDAKernel))
     }
@@ -3115,6 +3119,7 @@ impl PyKDAKernel {
             .into_pyobject(py)?;
         let kwargs = PyDict::new(py);
         kwargs.set_item("draft_tokens", o.draft_tokens)?;
+        kwargs.set_item("recurrent_state_dtype", o.recurrent_state_dtype.clone())?;
         Ok((args, kwargs))
     }
 
@@ -3137,6 +3142,11 @@ impl PyKDAKernel {
     #[getter(_d_model)]
     fn d_model(slf: PyRef<'_, Self>) -> PyResult<u32> {
         Ok(slf.as_super().kda()?.d_model)
+    }
+
+    #[getter(_recurrent_state_dtype)]
+    fn recurrent_state_dtype(slf: PyRef<'_, Self>) -> PyResult<Option<String>> {
+        Ok(slf.as_super().kda()?.recurrent_state_dtype.clone())
     }
 
     #[getter(_draft_tokens)]
@@ -3714,7 +3724,7 @@ impl PyContextDSAModule {
     const _ENGINE_QUERY_SHAPE: &'static str = "context";
 
     #[new]
-    #[pyo3(signature = (name, scale_factor, num_heads, kvcache_quant_mode, fmha_quant_mode, gemm_quant_mode, architecture="DeepseekV32ForCausalLM", cp_size=1, index_topk_freq=1, dsa_full_layer_fraction=None, attn_projection_quant_modes=None, dcp_size=1))]
+    #[pyo3(signature = (name, scale_factor, num_heads, kvcache_quant_mode, fmha_quant_mode, gemm_quant_mode, architecture="DeepseekV32ForCausalLM", cp_size=1, index_topk_freq=1, dsa_full_layer_fraction=None, attn_projection_quant_modes=None, dcp_size=1, attention_backend=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         name: String,
@@ -3729,6 +3739,7 @@ impl PyContextDSAModule {
         dsa_full_layer_fraction: Option<f64>,
         attn_projection_quant_modes: Option<&Bound<'_, PyDict>>,
         dcp_size: u32,
+        attention_backend: Option<String>,
     ) -> PyResult<PyClassInitializer<Self>> {
         if dcp_size == 0 {
             return Err(PyValueError::new_err(
@@ -3753,6 +3764,7 @@ impl PyContextDSAModule {
                 gemm,
             )?),
             dcp_size,
+            attention_backend,
         });
         Ok(PyClassInitializer::from(PyOperation { inner }).add_subclass(PyContextDSAModule))
     }
@@ -3793,6 +3805,7 @@ impl PyContextDSAModule {
             .into_pyobject(py)?;
         let kwargs = PyDict::new(py);
         kwargs.set_item("dsa_full_layer_fraction", o.full_frac)?;
+        kwargs.set_item("attention_backend", &o.attention_backend)?;
         if let Some(quants) = &o.attn_projection_quant_modes {
             kwargs.set_item(
                 "attn_projection_quant_modes",
@@ -3887,7 +3900,7 @@ impl PyGenerationDSAModule {
     const _ENGINE_QUERY_SHAPE: &'static str = "generation";
 
     #[new]
-    #[pyo3(signature = (name, scale_factor, num_heads, kv_cache_dtype, gemm_quant_mode, architecture="DeepseekV32ForCausalLM", index_topk_freq=1, dsa_full_layer_fraction=None, attn_projection_quant_modes=None, dcp_size=1))]
+    #[pyo3(signature = (name, scale_factor, num_heads, kv_cache_dtype, gemm_quant_mode, architecture="DeepseekV32ForCausalLM", index_topk_freq=1, dsa_full_layer_fraction=None, attn_projection_quant_modes=None, dcp_size=1, attention_backend=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         name: String,
@@ -3900,6 +3913,7 @@ impl PyGenerationDSAModule {
         dsa_full_layer_fraction: Option<f64>,
         attn_projection_quant_modes: Option<&Bound<'_, PyDict>>,
         dcp_size: u32,
+        attention_backend: Option<String>,
     ) -> PyResult<PyClassInitializer<Self>> {
         if dcp_size == 0 {
             return Err(PyValueError::new_err(
@@ -3924,6 +3938,7 @@ impl PyGenerationDSAModule {
                 gemm,
             )?),
             dcp_size,
+            attention_backend,
         });
         Ok(PyClassInitializer::from(PyOperation { inner }).add_subclass(PyGenerationDSAModule))
     }
@@ -3944,6 +3959,7 @@ impl PyGenerationDSAModule {
             .into_pyobject(py)?;
         let kwargs = PyDict::new(py);
         kwargs.set_item("dsa_full_layer_fraction", o.full_frac)?;
+        kwargs.set_item("attention_backend", &o.attention_backend)?;
         if let Some(quants) = &o.attn_projection_quant_modes {
             kwargs.set_item(
                 "attn_projection_quant_modes",

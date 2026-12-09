@@ -280,8 +280,9 @@ def cli_default(
         generator_config: Path to a unified generator YAML config file.
         generator_dynamo_version: Override Dynamo version used by the generator.
         attention_backend: Attention kernel-lane override ('fa3', 'fa4', 'triton',
-            'trtllm_mha', 'flashinfer', 'fla', or 'default'). None uses the
-            framework default for the target system/backend version.
+            'trtllm_mha', 'flashinfer', 'fla', 'flashmla', 'trtllm_mla', or 'default'). None uses the
+            framework default for the target system/backend version. The flashmla and
+            trtllm_mla selectors require supported Kimi K3.1 model/backend combinations.
         engine_step_backend: Engine-step backend; "rust" (the compiled engine,
             default and only executor) is the only accepted value.
         forward_model: Forward-pass modeling mode ("op_level" or "fpm"). None keeps the default.
@@ -531,7 +532,7 @@ def cli_recommend(
         enable_wideep: Enable Wide Expert Parallelism for MoE models.
         moe_backend: Explicit SGLang MoE backend override.
         attention_backend: Attention kernel-lane override ('fa3', 'fa4', 'triton',
-            'trtllm_mha', 'flashinfer', 'fla', or 'default'). Supported values
+            'trtllm_mha', 'flashinfer', 'fla', 'flashmla', 'trtllm_mla', or 'default'). Supported values
             depend on the backend's collected tables (e.g. vllm supports
             'triton', 'flashinfer', and 'default'); an unsupported
             (backend, value) pair raises. None (default) uses the framework
@@ -720,7 +721,7 @@ def cli_exp(
         config: Dict containing experiment definitions (alternative to yaml_path).
             Keys are experiment names, values are experiment configs.
         attention_backend: Optional global attention kernel-lane override
-            ('fa3', 'fa4', 'triton', 'trtllm_mha', 'flashinfer', 'fla', or 'default'),
+            ('fa3', 'fa4', 'triton', 'trtllm_mha', 'flashinfer', 'fla', 'flashmla', 'trtllm_mla', or 'default'),
             applied to every experiment. Per-experiment ``attention_backend``
             entries in the YAML/config take precedence.
         top_n: Number of top configurations to return for each experiment. Default is 5.
@@ -1202,11 +1203,12 @@ def cli_estimate(
         engine_step_backend: Engine-step backend; "rust" (the compiled engine,
             default and only executor) is the only accepted value.
         attention_backend: Attention kernel-lane override ('fa3', 'fa4', 'triton',
-            'trtllm_mha', 'flashinfer', 'fla', or 'default'). Supported values
+            'trtllm_mha', 'flashinfer', 'fla', 'flashmla', 'trtllm_mla', or 'default'). Supported values
             depend on the backend's collected tables (e.g. vllm supports
             'triton', 'flashinfer', and 'default'); an unsupported
             (backend_name, value) pair raises. None (default) uses the
-            framework default for the target system/backend version. Applied
+            framework default for the target system/backend version. The flashmla and
+            trtllm_mla selectors require supported Kimi K3.1 model/backend combinations. Applied
             to agg, disagg, and all static modes.
         prefix: (common) Prefix cache length (subset of ``isl`` already cached).
             Applied to agg, disagg, and all static modes. Default 0.

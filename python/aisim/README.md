@@ -8,8 +8,7 @@ SPDX-License-Identifier: Apache-2.0
 AISim predicts LLM serving behavior and searches for deployment
 configurations offline, without bringing up a GPU serving cluster. The Python
 package includes the simulation engine, performance estimator and profiles,
-Replay, Sweeper, and deployment generation through the compatibility CLI and
-generator SDK.
+Replay, Sweeper, and deployment generation through the generator API.
 
 [Website](https://ai-dynamo.org/aisim/) ·
 [Repository](https://github.com/ai-dynamo/aisim) ·
@@ -117,8 +116,7 @@ Inspect `recommendation/recommendation.json` for search results and
 `recommendation/recommendations/` for concrete prediction YAML files to replay.
 The [CLI guide](https://github.com/ai-dynamo/aisim/blob/main/docs/reference/cli.md)
 covers workload inputs, latency constraints, and detailed output. To create
-deployment manifests and launch scripts, use the bundled compatibility CLI or
-generator SDK; see the
+deployment manifests and launch scripts, use the generator API; see the
 [deployment generation guide](https://github.com/ai-dynamo/aisim/blob/main/docs/sweeper/deployment-generation.md).
 
 ## Documentation and coverage
@@ -147,11 +145,11 @@ real benchmarks.
 
 ## Legacy CLI compatibility
 
-The wheel provides the legacy `aiconfigurator` command. It will be removed in
-a later AISim release, after every remaining workflow has a verified
-replacement in the unified CLI, and the migration guide names that release
-before it ships. Use `aisim` for new prediction and recommendation workflows.
-The
+The current AISim wheel provides the legacy `aiconfigurator` command.
+It will be removed in a later AISim release, after the workflows retained in AISim
+have verified replacements in the unified `aisim` CLI or generator API. Unsupported
+workflows will be removed without replacements. The migration guide names that
+release before it ships. Use `aisim` for new prediction and recommendation workflows. The
 [migration guide](https://github.com/ai-dynamo/aisim/blob/main/docs/aic-backward-compatibility/migration.md)
 explains replacements and remaining differences; the
 [legacy CLI guide](https://github.com/ai-dynamo/aisim/blob/main/docs/aic-backward-compatibility/cli.md)

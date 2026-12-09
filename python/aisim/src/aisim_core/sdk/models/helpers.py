@@ -21,9 +21,10 @@ from typing import TYPE_CHECKING, Optional
 from aisim_core.sdk import common, config
 from aisim_core.sdk.utils import (
     _get_language_quantization_config,
+    _get_model_config_from_resolved_path,
     _load_model_config_from_model_path,
     _normalize_quant_algo,
-    get_model_config_from_model_path,
+    _resolve_model_checkpoint,
     parse_compressed_tensors_quant,
     validate_fp8_moe_shard,
 )
@@ -421,6 +422,7 @@ def attention_op_keys(
     is_large_ep: bool = False,
     *,
     enable_wideep: bool | None = None,
+    architecture: str | None = None,
 ) -> tuple[str, str]:
     """(context_op, generation_op) support-matrix keys for a model family /
     backend / large-EP combination.
@@ -440,7 +442,7 @@ def attention_op_keys(
 
     if model_family == "DEEPSEEKV4":
         return "deepseek_v4_context_module", "deepseek_v4_generation_module"
-    if model_family == "DEEPSEEKV32":
+    if model_family == "DEEPSEEKV32" or architecture == "KimiK31ForConditionalGeneration":
         return "dsa_context_module", "dsa_generation_module"
     if model_family == "KIMIK3" and backend_name != "vllm":
         # Kimi-K3 full-attention layers are DeepSeek-geometry MLA (NoPE + output
@@ -635,8 +637,13 @@ def validate_trtllm_large_ep(
         )
 
 
+def _get_model_info(model_path: str, *, model_revision: str | None = None) -> dict:
+    model_path, model_revision = _resolve_model_checkpoint(model_path, model_revision)
+    return _get_resolved_model_info(model_path, model_revision=model_revision)
+
+
 @cache
-def _get_model_info(model_path: str) -> dict:
+def _get_resolved_model_info(model_path: str, *, model_revision: str | None = None) -> dict:
     """
     Get model configuration info from model path.
 
@@ -648,12 +655,14 @@ def _get_model_info(model_path: str) -> dict:
         plus the derived MoE fields "num_shared_experts" and "num_moe_layers"
         (both 0 for dense models).
     """
-    # Shallow-copy: get_model_config_from_model_path is @cache'd, so mutating
-    # its return value would poison every other caller's dict.
-    info = dict(get_model_config_from_model_path(model_path))
+    # Derived fields belong to this cache, not to the shared parsed config.
+    info = dict(_get_model_config_from_resolved_path(model_path, model_revision=model_revision))
     info["num_shared_experts"] = _derive_num_shared_experts(info)
     info["num_moe_layers"] = _derive_num_moe_layers(info)
     return info
+
+
+_get_model_info.cache_clear = _get_resolved_model_info.cache_clear
 
 
 def _moe_source_config(info: dict) -> dict:
@@ -1008,8 +1017,14 @@ def _infer_quant_modes_from_raw_config(raw_config: dict, architecture: str | Non
         overrides["fmha_quant_mode"] = common.FMHAQuantMode.bfloat16
     elif quant_algo is not None and (quant_algo in ("fp8", "fp8_block", "nvfp4") or kv_cache_algo in ("fp8",)):
         overrides["fmha_quant_mode"] = common.FMHAQuantMode.fp8
-        if kv_cache_algo not in ("fp8", "nvfp4"):
+        if kv_cache_algo is None:
             overrides["kvcache_quant_mode"] = common.KVCacheQuantMode.fp8
+
+    # The released K3.1 runtime uses FP8 even without checkpoint KV metadata.
+    # An explicit caller mode still wins over these inferred defaults; BF16
+    # remains available for analytic modeling. FP8 needs a layout selector.
+    if architecture == "KimiK31ForConditionalGeneration":
+        overrides.setdefault("kvcache_quant_mode", common.KVCacheQuantMode.fp8)
 
     return overrides
 
@@ -1206,7 +1221,11 @@ def resolve_kimi_k3_moe_arch_mode(
     """
     if backend_name != "sglang":
         return None
-    if model_path != "moonshotai/Kimi-K3":
+    info = _get_model_info(model_path)
+    if info["architecture"] not in {"KimiK3ForConditionalGeneration", "KimiK31ForConditionalGeneration"}:
+        return None
+    inferred = _infer_quant_modes_from_raw_config(info.get("raw_config", {}), info["architecture"])
+    if inferred.get("moe_quant_mode") != common.MoEQuantMode.w4a16_mxfp4:
         return None
     from aisim_core.sdk.perf_database import is_blackwell_system
 
@@ -1451,12 +1470,26 @@ def resolve_context_fmha_by_data(
 
     info = _get_model_info(model_path)
     family = _architecture_to_model_family(info["architecture"])
+    if (
+        info["architecture"] == "KimiK31ForConditionalGeneration"
+        and getattr(database, "_default_database_mode", common.DatabaseMode.SILICON) == common.DatabaseMode.SOL
+    ):
+        return  # Analytic DSA does not depend on measured FMHA slices.
     inferred = _infer_quant_modes_from_raw_config(info.get("raw_config", {}), info.get("architecture"))
     # Joint (fmha, kv) capability: use the kv mode this estimate will actually
     # run with (explicit wins, else the checkpoint inference).
     kv_mode = model_config.kvcache_quant_mode or inferred.get("kvcache_quant_mode")
-    ctx_op, _ = attention_op_keys(family, backend_name)
-    supported = context_fmha_supported_modes(database, ctx_op, kv_mode)
+    ctx_op, _ = attention_op_keys(family, backend_name, architecture=info.get("architecture"))
+    supported = context_fmha_supported_modes(
+        database,
+        ctx_op,
+        kv_mode,
+        architecture=info["architecture"],
+        attention_backend=model_config.attention_backend,
+        gemm_quant_mode=model_config.gemm_quant_mode
+        or inferred.get("gemm_quant_mode")
+        or common.GEMMQuantMode.bfloat16,
+    )
     if not supported or common.FMHAQuantMode.fp8.name in supported:
         return
 

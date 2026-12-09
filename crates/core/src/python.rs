@@ -20,7 +20,7 @@ use crate::memo::{Memo, OnThread};
 use crate::perfmodel::afd::model::{AfdForwardPassPerfModel, AfdTimingConfig};
 use crate::perfmodel::engine::runtime::{
     FpmRankTerms, IterationDispatch, MixedPass, PerOpSlotValue, RANK_MEMO_CAPACITY, RankDetail,
-    RankPricing,
+    RankDiagnostics, RankOperation, RankPricing,
 };
 use crate::perfmodel::engine::{Engine as PerfEngine, RuntimeConfig};
 use crate::replay::{
@@ -35,7 +35,9 @@ use crate::{
     ForwardPassPerfModel, ForwardPassPerfModelConfig, ForwardPassWorkerType, UNKNOWN_SIZE,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use pyo3::exceptions::{PyMemoryError, PyNotImplementedError, PyRuntimeError};
+use pyo3::exceptions::{
+    PyMemoryError, PyModuleNotFoundError, PyNotImplementedError, PyRuntimeError,
+};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyModule};
 use serde::Deserialize;
@@ -273,17 +275,14 @@ fn validate_public_agentic_engine(
     };
     for (_, role) in &roles {
         ensure!(
-            role.rank.g3_offload.is_none(),
-            "agentic replay does not support G3 offload"
-        );
-        ensure!(
             matches!(role.rank.backend, Backend::Vllm | Backend::Sglang),
             "agentic replay supports only vLLM and SGLang backends"
         );
     }
     // Once any role enables G2 these checks apply to every role, also one
     // without G2. The preparation barrier, deadlines and telemetry cover every
-    // worker, rank and pool client, so any static fleet qualifies.
+    // worker, rank and pool client, so any static fleet qualifies. G3 needs
+    // G2, so it takes these checks and the engine's own G3 scope.
     if roles
         .iter()
         .any(|(_, role)| role.rank.native_host_offload.is_some())
@@ -386,6 +385,8 @@ struct AicTimingConfig {
     forward_model: Option<String>,
     #[serde(default)]
     fpm_profile: Option<serde_json::Map<String, serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fpm_checkpoint_source: Option<String>,
     #[serde(default, skip_serializing)]
     fpm_interpolation: Option<crate::FpmInterpolationMethod>,
     #[serde(default)]
@@ -509,6 +510,7 @@ impl AicTimingConfig {
             fallback_policy: self.fallback_policy,
             estimator_config,
             fpm_profile: self.fpm_profile.clone(),
+            fpm_checkpoint_source: self.fpm_checkpoint_source.clone(),
             database_mode: self.database_mode,
             transfer_policy: self.transfer_policy.clone(),
             systems_paths: roots,
@@ -675,6 +677,19 @@ struct IterationPricing {
 /// whether it is prefill: one part for a pure rank, up to two for a mixed one.
 /// A memo entry keeps it ([`AicTimingModel::native_rank_evidence`]).
 type RankEvidence = Vec<(Arc<ValidatedTimingPhase>, bool)>;
+
+/// A detailed estimate's operation, as rank evidence reads a rank's.
+fn rank_operation(
+    operation: &crate::perfmodel::engine::diagnostics::StaticOperationDiagnostics,
+) -> RankOperation<'_> {
+    (
+        &operation.name,
+        operation.latency_ms,
+        operation.energy_wms,
+        &operation.source,
+        &operation.details,
+    )
+}
 
 /// The prefill and decode parts of a mixed operation-graph rank with the
 /// operation names `names` (see [`AicTimingModel::rank_operation_evidence`]),
@@ -915,6 +930,7 @@ impl AicTimingModel {
         config.estimator_config =
             serde_json::from_value(serde_json::to_value(&provenance.config.estimator_config)?)?;
         config.fpm_profile = provenance.config.fpm_profile.clone();
+        config.fpm_checkpoint_source = provenance.config.fpm_checkpoint_source.clone();
         config.fpm_interpolation = None;
         config.gemm_dtype = provenance.config.gemm_quant_mode.clone();
         config.moe_dtype = provenance.config.moe_quant_mode.clone();
@@ -1644,17 +1660,18 @@ impl AicTimingModel {
                 !rank.operations.is_empty(),
                 "canonical model reported no operations for rank {index}'s work"
             );
+            let operations = rank.operations.iter().map(rank_operation);
             let prefill_fractions = Self::prefill_fractions(
                 kind,
                 query,
-                &rank.operations,
+                operations.clone(),
                 pricing.mix_step_passes.as_ref(),
             );
             for prefill in [true, false] {
                 let fractions = prefill_fractions
                     .iter()
                     .map(|&fraction| if prefill { fraction } else { 1.0 - fraction });
-                if let Some(phase) = self.operation_part_evidence(&rank.operations, fractions)? {
+                if let Some(phase) = self.operation_part_evidence(operations.clone(), fractions)? {
                     evidence.push((Self::corrected_phase(Arc::new(phase), correction)?, prefill));
                 }
             }
@@ -1715,19 +1732,22 @@ impl AicTimingModel {
         query: &RankQuery,
         rank: &RankPricing,
     ) -> Result<Vec<(Arc<ValidatedTimingPhase>, bool)>> {
-        let operations = rank.diagnostics.as_deref().unwrap_or_default();
-        ensure!(
-            !operations.is_empty(),
-            "canonical model reported no operations for rank {index}'s work"
+        let operations = rank.diagnostics.as_ref().map(RankDiagnostics::iter);
+        let Some(operations) = operations.filter(|operations| operations.len() > 0) else {
+            bail!("canonical model reported no operations for rank {index}'s work");
+        };
+        let prefill_fractions = Self::prefill_fractions(
+            kind,
+            query,
+            operations.clone(),
+            pricing.mix_step_passes.as_ref(),
         );
-        let prefill_fractions =
-            Self::prefill_fractions(kind, query, operations, pricing.mix_step_passes.as_ref());
         let mut parts = Vec::with_capacity(2);
         for prefill in [true, false] {
             let fractions = prefill_fractions
                 .iter()
                 .map(|&fraction| if prefill { fraction } else { 1.0 - fraction });
-            if let Some(phase) = self.operation_part_evidence(operations, fractions)? {
+            if let Some(phase) = self.operation_part_evidence(operations.clone(), fractions)? {
                 parts.push((Arc::new(phase), prefill));
             }
         }
@@ -1823,10 +1843,10 @@ impl AicTimingModel {
 
     /// The prefill fraction of each of a working rank's `operations`; see
     /// [`Self::rank_operation_evidence`].
-    fn prefill_fractions(
+    fn prefill_fractions<'a>(
         kind: IterationKind,
         query: &RankQuery,
-        operations: &[crate::perfmodel::engine::diagnostics::StaticOperationDiagnostics],
+        operations: impl ExactSizeIterator<Item = RankOperation<'a>>,
         passes: Option<&std::collections::HashMap<String, MixedPass>>,
     ) -> Vec<f64> {
         let token_share = match kind {
@@ -1839,14 +1859,14 @@ impl AicTimingModel {
                 ctx_tokens / (ctx_tokens + f64::from(query[3]))
             }
         };
+        let count = operations.len();
         let by_pass = (kind == IterationKind::Mixed)
             .then_some(passes)
             .flatten()
             .and_then(|passes| {
                 operations
-                    .iter()
-                    .map(|operation| {
-                        passes.get(&operation.name).map(|pass| match pass {
+                    .map(|(name, ..)| {
+                        passes.get(name).map(|pass| match pass {
                             MixedPass::ContextAttention => 1.0,
                             MixedPass::DecodeAttention => 0.0,
                             MixedPass::SharedNonAttention => token_share,
@@ -1854,33 +1874,32 @@ impl AicTimingModel {
                     })
                     .collect::<Option<Vec<_>>>()
             });
-        by_pass.unwrap_or_else(|| vec![token_share; operations.len()])
+        by_pass.unwrap_or_else(|| vec![token_share; count])
     }
 
     /// Phase evidence of a part of name-folded `operations`: each operation's
     /// latency, energy and SOL times its fraction, and an operation with none
     /// left out. `None` when no operation has a part. Details are kept only
     /// while diagnostics are captured, as for phase evidence.
-    fn operation_part_evidence(
+    fn operation_part_evidence<'a>(
         &self,
-        operations: &[crate::perfmodel::engine::diagnostics::StaticOperationDiagnostics],
+        operations: impl Iterator<Item = RankOperation<'a>> + Clone,
         fractions: impl Iterator<Item = f64> + Clone,
     ) -> Result<Option<ValidatedTimingPhase>> {
         let entries = operations
-            .iter()
             .zip(fractions)
             .filter(|(_, fraction)| *fraction > 0.0);
         // A memo entry keeps this list: size it once, to what it holds.
         let mut operations = Vec::with_capacity(entries.clone().count());
-        for (entry, fraction) in entries {
+        for ((name, latency_ms, energy_wms, source, details), fraction) in entries {
             let mut operation = TimingOperationEvidence::new(
-                entry.name.clone(),
-                entry.latency_ms * fraction,
-                Some(entry.energy_wms * fraction),
-                TimingEvidenceSource::from_native(&entry.source),
+                name.to_owned(),
+                latency_ms * fraction,
+                Some(energy_wms * fraction),
+                TimingEvidenceSource::from_native(source),
             )?;
             if self.diagnostic_model.is_some() {
-                let mut details = entry.details.clone();
+                let mut details = details.clone();
                 if let Some(sol) = &mut details.sol {
                     sol.latency_ms *= fraction;
                     sol.math_ms *= fraction;
@@ -2135,6 +2154,15 @@ fn phase_evidence_from_entries(
 }
 
 impl TimingModel for AicTimingModel {
+    fn validate_decode_prefill_timing(&self) -> Result<()> {
+        match &self.phase_provider {
+            AicPhaseProvider::Native(engine) => Ok(engine.validate_decode_prefill_timing()?),
+            AicPhaseProvider::Fitted(fitted) => fitted.validate_decode_prefill_timing(),
+            #[cfg(test)]
+            AicPhaseProvider::Python | AicPhaseProvider::NativeEntries(_) => Ok(()),
+        }
+    }
+
     /// Price an attention-DP group pass with one canonical
     /// `ForwardPassMetrics` query, one entry per rank. `None` where the query
     /// cannot represent the pass: a measured SD-round profile with more than
@@ -2807,9 +2835,27 @@ fn materialize_aic_capacity(
         role.rank.validate()?;
         return Ok(());
     }
-    if resources.as_ref().is_some_and(|resources| {
+    if let Some(grouped) = resources.as_ref().filter(|resources| {
         resources.cache_layout == crate::perfmodel::fpm::FpmCacheLayout::Grouped
     }) {
+        if matches!(
+            config.worker_type,
+            Some(ForwardPassWorkerType::Prefill | ForwardPassWorkerType::Decode)
+        ) && let Some(observed) = grouped
+            .runtime_memory
+            .as_ref()
+            .and_then(|memory| memory.runtime_framework_version.as_deref())
+            && let Some(version) = &config.backend_version
+        {
+            ensure!(
+                crate::perfmodel::fpm::FpmRuntimeMemoryConfig::matches_grouped_version(
+                    observed,
+                    version,
+                    role.rank.enable_prefix_caching
+                ),
+                "grouped FPM cache P/D requires runtime_memory.runtime_framework_version ({observed}) to equal the deployment's backend_version ({version})"
+            );
+        }
         ensure!(
             !capacity_is_explicit,
             "grouped FPM cache cannot use fixed num_gpu_blocks; use the profile byte budget"
@@ -3174,6 +3220,176 @@ fn afd_prefill_memory_tokens(
     u32::try_from(bound).context("AFD prefill memory bound exceeds u32 range")
 }
 
+fn architecture_requires_state_cache(architecture: &str) -> bool {
+    matches!(
+        architecture,
+        "KimiK31ForConditionalGeneration"
+            | "KimiK3ForConditionalGeneration"
+            | "KimiLinearForCausalLM"
+    )
+}
+
+/// Fitted timing does not describe persistent memory. Unknown decoders and
+/// registered recurrent families require explicit request-state geometry.
+fn fitted_architecture_requires_state_cache(architecture: &str) -> Result<bool> {
+    Python::attach(|py| -> PyResult<bool> {
+        let families = py
+            .import("aisim_core.sdk.common")?
+            .getattr("ARCHITECTURE_TO_MODEL_FAMILY")?;
+        let family: Option<String> = families
+            .cast::<PyDict>()?
+            .get_item(architecture)?
+            .map(|value| value.extract())
+            .transpose()?;
+        Ok(
+            family.is_none()
+                || matches!(family.as_deref(), Some("NEMOTRONH" | "QWEN35" | "KIMIK3")),
+        )
+    })
+    .context("cannot resolve the checkpoint architecture in the SDK model registry")
+}
+
+/// Fitted estimators have no op graph. Reuse the SDK's cached checkpoint
+/// loader and shared decoder selection to resolve memory capability only;
+/// trainer metadata and the model's spelling are not architecture evidence.
+fn checkpoint_requires_state_cache(model_path: &str, fitted: bool) -> Result<bool> {
+    let (architectures, unidentified_or_declared_state) = Python::attach(|py| -> PyResult<_> {
+        let document = py
+            .import("aisim_core.sdk.utils")?
+            .call_method1("_load_model_config_from_model_path", (model_path,))?
+            .cast_into::<PyDict>()?;
+        let architecture = |config: &Bound<'_, PyDict>| -> PyResult<Option<String>> {
+            let Some(value) = config
+                .get_item("architectures")?
+                .filter(|value| !value.is_none())
+            else {
+                return Ok(None);
+            };
+            let values: Vec<String> = value.extract()?;
+            values
+                .into_iter()
+                .next()
+                .filter(|value| !value.trim().is_empty())
+                .map(Some)
+                .ok_or_else(|| {
+                    pyo3::exceptions::PyValueError::new_err(
+                        "checkpoint architectures must contain a nonempty architecture",
+                    )
+                })
+        };
+        let mut selected = document.clone();
+        let mut selected_architecture = architecture(&selected)?;
+        let mut architectures: Vec<_> = selected_architecture.iter().cloned().collect();
+        let decoder_contract = py.import("aisim_core.decoder_config")?;
+        let wrapper_problem: Option<String> = decoder_contract
+            .call_method1("wrapper_key_problem", (&document,))?
+            .extract()?;
+        if let Some(message) = wrapper_problem {
+            return Err(pyo3::exceptions::PyValueError::new_err(message));
+        }
+        let decoder_key: Option<String> = decoder_contract
+            .call_method1("decoder_config_key", (&document,))?
+            .extract()?;
+        if let Some(key) = decoder_key {
+            let decoder = document
+                .get_item(&key)?
+                .ok_or_else(|| {
+                    pyo3::exceptions::PyValueError::new_err(format!(
+                        "selected decoder config {key:?} is missing from the checkpoint"
+                    ))
+                })?
+                .cast_into::<PyDict>()?;
+            let problem: Option<String> = decoder_contract
+                .call_method1("decoder_config_problem", (&key, &decoder))?
+                .extract()?;
+            if let Some(message) = problem {
+                return Err(pyo3::exceptions::PyValueError::new_err(message));
+            }
+            selected_architecture = architecture(&decoder)?;
+            if let Some(value) = &selected_architecture {
+                architectures.push(value.clone());
+            }
+            selected = decoder;
+        }
+        let markers: Vec<String> = decoder_contract
+            .call_method1(
+                "cache_layout_markers",
+                (&selected, selected_architecture.as_deref()),
+            )?
+            .extract()?;
+        Ok((
+            architectures,
+            selected_architecture.is_none() || !markers.is_empty(),
+        ))
+    })
+    .with_context(|| {
+        format!(
+            "cannot verify replay cache architecture for {model_path:?}; \
+        provide readable checkpoint metadata or explicit state_cache geometry"
+        )
+    })?;
+    ensure!(
+        !architectures.is_empty(),
+        "cannot verify replay cache architecture for {model_path:?}: checkpoint declares no architectures"
+    );
+    if architectures
+        .iter()
+        .any(|name| architecture_requires_state_cache(name))
+    {
+        return Ok(true);
+    }
+    if fitted {
+        // A nested decoder owns the text cache. A token-only wrapper cannot
+        // identify an unnamed child or override its cache-layout declaration.
+        return Ok(unidentified_or_declared_state
+            || fitted_architecture_requires_state_cache(&architectures[architectures.len() - 1])?);
+    }
+    Ok(false)
+}
+
+/// Native replay is also callable without the Python runner. Enforce model
+/// memory requirements here after canonical construction, before either fixed
+/// capacity or automatic sizing can admit a token-only cache. Generic external
+/// timing providers have no checkpoint identity and remain user-defined models.
+fn validate_aic_state_cache(
+    requires_state_cache: bool,
+    role: &ReplayRoleConfig,
+    resources: Option<&crate::perfmodel::fpm::FpmResourceConfig>,
+) -> Result<()> {
+    if !requires_state_cache {
+        return Ok(());
+    }
+    if role.rank.state_cache.is_some() || role.rank.sglang.mamba_cache.is_some() {
+        // Explicit geometry is the user's declaration, subject to the native
+        // vLLM state-cache or SGLang Mamba-pool constraints. Factory validation
+        // also retains SGLang's DP/CP/PP restrictions.
+        return role.rank.validate();
+    }
+    if let Some(resources) = resources {
+        resources.validate()?;
+        resources.require_memory()?;
+        if resources.cache_layout == crate::perfmodel::fpm::FpmCacheLayout::MambaAlign
+            || (resources.cache_layout == crate::perfmodel::fpm::FpmCacheLayout::Grouped
+                && resources
+                    .cache_groups
+                    .iter()
+                    .any(|group| group.kind == crate::perfmodel::fpm::FpmCacheKind::State))
+        {
+            // Canonical profile validation and materialize_aic_capacity retain
+            // their deployment-identity, envelope, and allocation checks.
+            // MambaAlign materialization derives the request-state geometry
+            // from the validated shared pool before replay starts.
+            return Ok(());
+        }
+    }
+    bail!(
+        "Replay of a recurrent or unregistered fitted decoder requires explicit state_cache geometry (vLLM G1 only) \
+         or sglang.mamba_cache.max_states under its native constraints, \
+         or a qualified grouped or mamba_align FPM memory profile containing per-request state; \
+         num_gpu_blocks and token-only KV capacity do not account for per-request state"
+    )
+}
+
 fn resolve_role_timing(
     role: &mut ReplayRoleConfig,
     capacity_is_explicit: bool,
@@ -3294,19 +3510,33 @@ fn resolve_role_timing(
             launch.max_cudagraph_capture_size
         );
     }
-    let resources = if config.backend == "vllm" && config.pp == 1 {
-        config.estimator_request(worker_type)?.fpm_resources()?
-    } else {
-        None
+    let memory_resources = |config: &AicTimingConfig| -> Result<_> {
+        if config.fpm_profile.is_none() {
+            return Ok(None);
+        }
+        ensure!(
+            config.backend != "sglang",
+            "SGLang FPM profiles support standalone forward-pass timing only"
+        );
+        if config.backend != "vllm" || config.pp != 1 {
+            return Ok(None);
+        }
+        let resources = config.estimator_request(worker_type)?.fpm_resources()?;
+        if let Some(resources) = &resources {
+            resources.require_memory()?;
+        }
+        Ok(resources)
     };
-    if let Some(resources) = &resources {
-        resources.require_memory()?;
-    }
+    // An explicitly supplied pending profile fails before timing data is loaded.
+    let declared_resources = memory_resources(&config)?;
     let mut timing = AicTimingModel::build(&mut config, worker_type, role.rank.vision)?;
-    if let Some(fitted) = timing.fitted() {
-        // The identity may not record attention DP; the engine's width decides.
-        fitted.require_replay_role(role.dp_size, role.rank.decode_speedup_ratio)?;
-    }
+    // An omitted profile can come from the fitted snapshot's pinned identity.
+    let resources = match declared_resources {
+        Some(resources) => Some(resources),
+        None => memory_resources(&config)?,
+    };
+    // Manual state validation reads scheduler depth (acceptance rates and
+    // scratch states), so resolve canonical speculation before validating it.
     if let Some(speculation) = &config.speculation {
         crate::engine::speculation::resolve_speculative_role(
             &mut role.rank,
@@ -3315,6 +3545,41 @@ fn resolve_role_timing(
             config.speculative_depth()?,
             capacity_is_explicit,
         )?;
+    }
+    // Direct FPM graphs are empty. Canonical construction has already checked
+    // this profile architecture against checkpoint metadata, including the
+    // KimiLinear decoder nested in the K3.1 multimodal checkpoint.
+    let profile_architecture = config
+        .fpm_profile
+        .as_ref()
+        .and_then(|profile| profile.get("architecture"))
+        .and_then(serde_json::Value::as_str);
+    let native = timing
+        .diagnostic_model
+        .as_ref()
+        .and_then(|model| model.native_engine());
+    let requires_state_cache = if let Some(architecture) = profile_architecture {
+        architecture_requires_state_cache(architecture)
+            || (timing.is_fitted() && fitted_architecture_requires_state_cache(architecture)?)
+            || native
+                .as_ref()
+                .is_some_and(|engine| engine.requires_explicit_state_cache())
+    } else if native.is_some_and(|engine| engine.requires_explicit_state_cache()) {
+        true
+    } else if role.rank.state_cache.is_some() {
+        // An explicit manual allocation already covers request state; keep
+        // its existing vLLM/G1 validation without another metadata requirement.
+        role.rank.validate()?;
+        false
+    } else {
+        // A native graph can omit recurrent-state ops (notably K3's KDA
+        // layers). A negative leaf predicate is not checkpoint evidence.
+        checkpoint_requires_state_cache(&config.model, timing.is_fitted())?
+    };
+    validate_aic_state_cache(requires_state_cache, role, resources.as_ref())?;
+    if let Some(fitted) = timing.fitted() {
+        // The identity may not record attention DP; the engine's width decides.
+        fitted.require_replay_role(role.dp_size, role.rank.decode_speedup_ratio)?;
     }
     if let Some(model) = &timing.fpm_model
         && model.fpm_query_coverage()?.is_some()
@@ -3388,7 +3653,23 @@ fn check_afd_memory_fit_and_kv_budget_py(
         ForwardPassWorkerType::Aggregated => "both",
     };
     Python::attach(|py| {
-        let module = py.import("aisim.sdk.afd_memory")?;
+        let module = match py.import("aisim.afd_memory") {
+            // Standalone crate consumers can still have a wheel from before
+            // the relocation. Do not mask a missing dependency inside the
+            // canonical module (or any other import-time failure).
+            Err(error)
+                if error.is_instance_of::<PyModuleNotFoundError>(py)
+                    && error
+                        .value(py)
+                        .getattr("name")?
+                        .extract::<Option<String>>()?
+                        .as_deref()
+                        == Some("aisim.afd_memory") =>
+            {
+                py.import("aisim.sdk.afd_memory")?
+            }
+            result => result?,
+        };
         let common = PyDict::new(py);
         common.set_item("model_path", &config.model)?;
         common.set_item("backend_name", config.backend.as_str())?;
@@ -4799,6 +5080,245 @@ fn run_replay_with_artifacts_json(py: Python<'_>, payload: &str) -> PyResult<Str
         .map_err(replay_python_error)
 }
 
+/// Check the cache group's rules before planning a prefix-cached pilot.
+#[pyfunction]
+fn validate_grouped_prefix_geometry(
+    groups_json: &str,
+    hash_block: usize,
+    version: &str,
+) -> PyResult<()> {
+    let validate = || -> anyhow::Result<()> {
+        let groups: Vec<crate::perfmodel::FpmCacheGroup> = serde_json::from_str(groups_json)?;
+        for group in &groups {
+            group.validate()?;
+        }
+        let version = crate::engine::VllmRuleVersion::parse(version)
+            .ok_or_else(|| anyhow!("unsupported grouped prefix caching version {version}"))?;
+        crate::engine::GroupedPrefixRules::new(&groups, hash_block, version)?;
+        Ok(())
+    };
+    validate().map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))
+}
+
+/// Model dtype recorded by an initialized worker, if this profile has that evidence.
+#[pyfunction]
+#[pyo3(signature = (provenance, model_dtype=None, resources=None))]
+fn observed_model_dtype(
+    provenance: &str,
+    model_dtype: Option<&str>,
+    resources: Option<&str>,
+) -> PyResult<Option<String>> {
+    let invalid = |error: crate::perfmodel::AicError| {
+        pyo3::exceptions::PyValueError::new_err(error.to_string())
+    };
+    let mut identity =
+        crate::perfmodel::fpm::NixlIdentity::observed(model_dtype, provenance, None, None, None)
+            .map_err(invalid)?;
+    if let Some(resources) = resources {
+        let selected: serde_json::Value = crate::perfmodel::fpm::parse_observation_json(resources)
+            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
+        identity
+            .selected_memory(
+                &selected["runtime_memory"],
+                Some((
+                    selected["max_num_tokens"].as_u64(),
+                    selected["max_batch_size"].as_u64(),
+                )),
+            )
+            .map_err(invalid)?;
+        identity
+            .selected_groups(&selected["cache_groups"])
+            .map_err(invalid)?;
+    }
+    Ok(identity.model_dtype)
+}
+
+/// Compact initialized worker fields for a hash-bound onboarding observation.
+#[pyfunction]
+#[pyo3(signature = (records, architecture=None, kv_cache_bytes=None, cache_groups=None, *, previous_layouts=false))]
+fn nixl_worker_observations(
+    records: &str,
+    architecture: Option<&str>,
+    kv_cache_bytes: Option<u64>,
+    cache_groups: Option<&str>,
+    previous_layouts: bool,
+) -> PyResult<String> {
+    let parse = |s: &str| {
+        crate::perfmodel::fpm::parse_observation_json(s)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+    };
+    Ok(crate::perfmodel::fpm::NixlIdentity::compact_observation(
+        &parse(records)?,
+        architecture,
+        kv_cache_bytes,
+        cache_groups.map(parse).transpose()?.as_ref(),
+        previous_layouts,
+    )
+    .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?
+    .to_string())
+}
+
+#[pyfunction]
+#[pyo3(signature=(entry, source_sha256, inventory, draft, cell=None))]
+fn nixl_observation_digest(
+    entry: &str,
+    source_sha256: &str,
+    inventory: &str,
+    draft: bool,
+    cell: Option<&str>,
+) -> PyResult<String> {
+    let parse = |value: &str| {
+        crate::perfmodel::fpm::parse_observation_json(value).map_err(|e| {
+            pyo3::exceptions::PyValueError::new_err(format!("invalid worker observation: {e}"))
+        })
+    };
+    crate::perfmodel::fpm::NixlIdentity::observation_digest(
+        &parse(entry)?,
+        source_sha256,
+        &parse(inventory)?,
+        draft,
+        cell.map(parse).transpose()?.as_ref(),
+    )
+    .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+fn nixl_bound_cell_digests(digests: Vec<String>) -> PyResult<Vec<String>> {
+    crate::perfmodel::fpm::NixlIdentity::bound_cell_digests(digests)
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+}
+
+type ObservationRow<'a> = (&'a str, Option<&'a str>, Option<&'a str>, u64);
+
+/// A selected role's measured NIXL identity. Sweeps compare multiple peers without
+/// decoding the same worker archive again.
+#[pyclass(frozen)]
+struct GroupedPdObservation {
+    identity: crate::perfmodel::fpm::NixlIdentity,
+    recorded_version: Option<String>,
+}
+
+#[pymethods]
+impl GroupedPdObservation {
+    #[new]
+    #[pyo3(signature=(role, evidence, row=None, tp_size=None, groups=None, architecture=None, memory=None, scheduler_limits=None, model=None))]
+    fn new(
+        role: &str,
+        evidence: (&str, Option<&str>, &str),
+        row: Option<ObservationRow<'_>>,
+        tp_size: Option<u64>,
+        groups: Option<&str>,
+        architecture: Option<&str>,
+        memory: Option<&str>,
+        scheduler_limits: Option<(u64, u64)>,
+        model: Option<&str>,
+    ) -> PyResult<Self> {
+        let (provenance, dtype, backend) = evidence;
+        let select = || {
+            let mut identity = crate::perfmodel::fpm::NixlIdentity::observed_for_phase(
+                dtype,
+                provenance,
+                row.map(|r| r.3),
+                tp_size,
+                architecture,
+                Some(role),
+            )?;
+            identity.check_declared_model(model)?;
+            if let Some(memory) = memory {
+                identity.selected_memory(
+                    &crate::perfmodel::fpm::parse_observation_json(memory)
+                        .map_err(|error| crate::AicError::InvalidEngineConfig(error.to_string()))?,
+                    scheduler_limits.map(|(tokens, batch)| (Some(tokens), Some(batch))),
+                )?;
+            }
+            if let Some(groups) = groups {
+                identity.selected_groups(
+                    &crate::perfmodel::fpm::parse_observation_json(groups)
+                        .map_err(|error| crate::AicError::InvalidEngineConfig(error.to_string()))?,
+                )?;
+            }
+            identity.select(
+                role,
+                Some(backend),
+                row.map(|r| r.0),
+                row.and_then(|r| r.1),
+                row.and_then(|r| r.2),
+                false,
+            )?;
+            Ok::<_, crate::AicError>(Self {
+                identity,
+                recorded_version: row.and_then(|r| r.2).map(str::to_owned),
+            })
+        };
+        select().map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+    }
+
+    fn requirement(&self, decode: &Self) -> Option<String> {
+        if matches!((&self.identity.physical_kv_dtype, &decode.identity.physical_kv_dtype), (Some(a), Some(b)) if a != b)
+        {
+            return Some("matching kv_cache_dtype".to_owned());
+        }
+        if matches!((&self.identity.attention_backend, &decode.identity.attention_backend), (Some(a), Some(b)) if a != b)
+        {
+            return Some("matching attention_backend when both backends are known".to_owned());
+        }
+        self.identity
+            .mismatch(&decode.identity)
+            .map(|(field, _, _)| format!("matching {field} when both runtimes recorded it"))
+    }
+
+    fn require_warm_version(&self) -> PyResult<()> {
+        self.identity
+            .check_version(self.recorded_version.as_deref(), true)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+    }
+}
+
+/// Compare runtime evidence for two selected rows without retaining their identities.
+#[pyfunction]
+#[pyo3(signature = (prefill, decode, prefill_row=None, decode_row=None, tp_size=None, prefix_caching=(false,false), architecture=None))]
+fn grouped_observation_requirement(
+    prefill: (&str, Option<&str>, &str),
+    decode: (&str, Option<&str>, &str),
+    prefill_row: Option<ObservationRow<'_>>,
+    decode_row: Option<ObservationRow<'_>>,
+    tp_size: Option<u64>,
+    prefix_caching: (bool, bool),
+    architecture: Option<&str>,
+) -> PyResult<Option<String>> {
+    let prefill = GroupedPdObservation::new(
+        "prefill",
+        prefill,
+        prefill_row,
+        tp_size,
+        None,
+        architecture,
+        None,
+        None,
+        None,
+    )?;
+    let decode = GroupedPdObservation::new(
+        "decode",
+        decode,
+        decode_row,
+        tp_size,
+        None,
+        architecture,
+        None,
+        None,
+        None,
+    )?;
+    if let Some(reason) = prefill.requirement(&decode) {
+        return Ok(Some(reason));
+    }
+    for (rank, warm) in [(&prefill, prefix_caching.0), (&decode, prefix_caching.1)] {
+        if warm {
+            rank.require_warm_version()?;
+        }
+    }
+    Ok(None)
+}
+
 #[pyfunction]
 fn canonical_timing_config_json(payload: &str, worker_type: &str) -> PyResult<String> {
     let convert = || -> anyhow::Result<String> {
@@ -4902,6 +5422,13 @@ fn _runtime(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module
     )?)?;
     module.add_function(wrap_pyfunction!(canonical_timing_config_json, module)?)?;
+    module.add_function(wrap_pyfunction!(validate_grouped_prefix_geometry, module)?)?;
+    module.add_function(wrap_pyfunction!(observed_model_dtype, module)?)?;
+    module.add_class::<GroupedPdObservation>()?;
+    module.add_function(wrap_pyfunction!(grouped_observation_requirement, module)?)?;
+    module.add_function(wrap_pyfunction!(nixl_bound_cell_digests, module)?)?;
+    module.add_function(wrap_pyfunction!(nixl_worker_observations, module)?)?;
+    module.add_function(wrap_pyfunction!(nixl_observation_digest, module)?)?;
     module.add_function(wrap_pyfunction!(run_replay_json, module)?)?;
     module.add_function(wrap_pyfunction!(run_replay_with_artifacts_json, module)?)?;
     module.add_function(wrap_pyfunction!(scan_weka_requests, module)?)?;
@@ -5466,7 +5993,7 @@ mod tests {
                     (
                         "/spec/engine/decode/rank/g3_offload",
                         serde_json::json!({"scope": "worker_local", "num_g3_blocks": 8}),
-                        "G3",
+                        "g3_offload",
                     ),
                 ] {
                     let mut invalid = pd.clone();
@@ -6890,7 +7417,7 @@ mod tests {
             ForwardPassWorkerType::Aggregated,
             "local",
         );
-        timing.unwrap();
+        timing.unwrap().validate_decode_prefill_timing().unwrap();
         require_iteration_stores(&model, ForwardPassWorkerType::Aggregated, 1).unwrap();
         let error = require_iteration_stores(&model, ForwardPassWorkerType::Aggregated, 2)
             .unwrap_err()
@@ -6903,7 +7430,15 @@ mod tests {
             ForwardPassWorkerType::Decode,
             "decode",
         );
-        decode.unwrap();
+        let error = decode
+            .unwrap()
+            .validate_decode_prefill_timing()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("fitted decode-role estimators accept only decode work"),
+            "{error}"
+        );
         // A restored regression keeps the nextn it was fitted at, and still
         // rejects speculation schemes and vision.
         let mut model = ForwardPassPerfModel::best_available(unknown_regression_identity(
@@ -7732,6 +8267,39 @@ mod tests {
     }
 
     #[test]
+    fn native_replay_rejects_sglang_standalone_fpm_profile() {
+        let mut role = ReplayRoleConfig::default();
+        role.rank.backend = Backend::Sglang;
+        role.rank.timing_model = TimingModelConfig::External {
+            provider: "aic".into(),
+            config: serde_json::json!({
+                "model": "test-model",
+                "backend": "sglang",
+                "system": "test-system",
+                "tp": 1,
+                "fpm_profile": {}
+            }),
+        };
+        let Err(error) = resolve_role_timing(
+            &mut role,
+            true,
+            ForwardPassWorkerType::Decode,
+            None,
+            false,
+            &mut Vec::new(),
+            &mut serde_json::Map::new(),
+        ) else {
+            panic!("native replay cannot consume an SGLang timing-only profile");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("SGLang FPM profiles support standalone forward-pass timing only"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
     fn launch_and_fit_must_agree_on_the_cuda_graph_capture_size() {
         for launch_size in [4096, 512] {
             let mut role = ReplayRoleConfig::default();
@@ -7814,6 +8382,7 @@ mod tests {
             systems_path: None,
             forward_model: None,
             fpm_profile: None,
+            fpm_checkpoint_source: None,
             fpm_interpolation: None,
             fpm_parquet_path: None,
             decoder_replay: false,
@@ -8222,6 +8791,404 @@ mod tests {
         cap_role_capacity_to_fpm_decode_domain(&mut role, Some(64), false).unwrap();
         assert_eq!(role.rank.num_gpu_blocks, 8);
         assert_eq!(role.rank.block_size, 64);
+    }
+
+    #[test]
+    fn k31_replay_requires_state_even_with_fixed_blocks_or_attention_only_profile() {
+        let mut role = aggregated_role(&ReplayEngineConfig::default());
+        for blocks in [1, 2000] {
+            role.rank.num_gpu_blocks = blocks;
+            let error = validate_aic_state_cache(true, &role, None).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("do not account for per-request state")
+            );
+            validate_aic_state_cache(false, &role, None).unwrap();
+        }
+        let mut resources: crate::perfmodel::fpm::FpmResourceConfig =
+            serde_json::from_value(serde_json::json!({
+                "weights_bytes": 0, "activations_bytes": 0,
+                "runtime_overhead_bytes": 0, "comm_overhead_bytes": 0,
+                "cache_layout": "linear", "kv_bytes_per_token": 16,
+                "max_num_tokens": 8192, "max_batch_size": 8,
+                "provenance": "synthetic admission fixture"
+            }))
+            .unwrap();
+        assert!(validate_aic_state_cache(true, &role, Some(&resources)).is_err());
+        resources.cache_layout = crate::perfmodel::fpm::FpmCacheLayout::Grouped;
+        resources.kv_bytes_per_token = None;
+        resources.cache_groups = serde_json::from_value(serde_json::json!([{
+            "name": "attention", "kind": "attention", "num_layers": 24,
+            "block_size_tokens": 64, "page_size_bytes": 1024
+        }]))
+        .unwrap();
+        assert!(validate_aic_state_cache(true, &role, Some(&resources)).is_err());
+        resources.cache_groups.push(
+            serde_json::from_value(serde_json::json!({
+                "name": "kda", "kind": "state", "num_layers": 69,
+                "block_size_tokens": 64, "page_size_bytes": 1024,
+                "blocks_per_request": 1
+            }))
+            .unwrap(),
+        );
+        for architecture in [
+            "KimiK31ForConditionalGeneration",
+            "KimiK3ForConditionalGeneration",
+            "KimiLinearForCausalLM",
+        ] {
+            let requires_state = architecture_requires_state_cache(architecture);
+            assert!(requires_state);
+            validate_aic_state_cache(requires_state, &role, Some(&resources)).unwrap();
+            let mut attention_only = resources.clone();
+            attention_only.cache_groups.pop();
+            assert!(
+                validate_aic_state_cache(requires_state, &role, Some(&attention_only)).is_err()
+            );
+        }
+        resources
+            .cache_groups
+            .last_mut()
+            .unwrap()
+            .blocks_per_request = Some(0);
+        assert!(validate_aic_state_cache(true, &role, Some(&resources)).is_err());
+        resources
+            .cache_groups
+            .last_mut()
+            .unwrap()
+            .blocks_per_request = Some(1);
+        resources.weights_bytes = None;
+        assert!(validate_aic_state_cache(true, &role, Some(&resources)).is_err());
+    }
+
+    #[test]
+    fn k31_manual_state_preserves_vllm_g1_validation() {
+        let mut role = aggregated_role(&ReplayEngineConfig::default());
+        role.rank = serde_json::from_value(serde_json::json!({
+            "num_gpu_blocks":8, "block_size":64, "kv_cache_bytes_per_token":16,
+            "state_cache": {"bytes_per_request":1500}
+        }))
+        .unwrap();
+        validate_aic_state_cache(true, &role, None).unwrap();
+        role.rank.backend = Backend::Sglang;
+        assert!(
+            validate_aic_state_cache(true, &role, None)
+                .unwrap_err()
+                .to_string()
+                .contains("only for backend=vllm")
+        );
+        role.rank.backend = Backend::Vllm;
+        role.rank.num_gpu_blocks = 1;
+        assert!(
+            validate_aic_state_cache(true, &role, None)
+                .unwrap_err()
+                .to_string()
+                .contains("capacity must fit")
+        );
+    }
+
+    #[test]
+    fn fitted_snapshot_restores_grouped_state_for_replay() {
+        pyo3::Python::initialize();
+        let dir = tempfile::tempdir().unwrap();
+        let model_path = dir.path().to_str().unwrap();
+        let architecture = "KimiK3ForConditionalGeneration";
+        std::fs::write(
+            dir.path().join("config.json"),
+            serde_json::json!({"architectures": [architecture]}).to_string(),
+        )
+        .unwrap();
+        let worker = ForwardPassWorkerType::Decode;
+        let mut identity = ForwardPassPerfModelConfig::new(
+            model_path,
+            "b300_sxm",
+            crate::BackendKind::Vllm,
+            worker,
+        );
+        identity.estimation_mode = EstimationMode::FpmRegression;
+        identity.backend_version = Some("0.25.1".into());
+        identity.moe_tp_size = Some(1);
+        identity.moe_ep_size = Some(1);
+        identity.fpm_profile = Some(serde_json::from_value(serde_json::json!({
+            "schema_version":1, "model":model_path, "model_revision":"local-test",
+            "architecture":architecture, "context_length":4096, "num_experts":1,
+            "provenance":"Synthetic state-cache test fixture.",
+            "deployments":[{
+                "system":"b300_sxm", "backend":"vllm", "backend_version":"0.25.1",
+                "tp":1,"dp":1,"moe_tp":1,"moe_ep":1,"gemm_quant_mode":"nvfp4",
+                "moe_quant_mode":"nvfp4","fmha_quant_mode":"fp8","comm_quant_mode":"half",
+                "kv_cache_dtype":"fp8",
+                "resources":{"weights_bytes":100,"activations_bytes":20,"runtime_overhead_bytes":30,
+                    "comm_overhead_bytes":50,"max_num_tokens":8192,"max_batch_size":1024,
+                    "provenance":"Synthetic allocation.", "cache_layout":"grouped","cache_groups":[
+                    {"name":"kv","kind":"attention","num_layers":1,"block_size_tokens":16,"page_size_bytes":64},
+                    {"name":"state","kind":"state","num_layers":1,"block_size_tokens":16,"page_size_bytes":64,"blocks_per_request":1}
+                ]}
+            }]
+        })).unwrap());
+        let mut model = ForwardPassPerfModel::best_available(identity).unwrap();
+        model
+            .tune_with_fpms(&fitted_training_iterations(&[IterationKind::Decode], false))
+            .unwrap();
+        let saved = model
+            .save_state_snapshot(
+                &dir.path().join("snapshot"),
+                &crate::StateSnapshotOptions::default(),
+            )
+            .unwrap();
+        let mut config = serde_json::to_value(saved).unwrap();
+        config.as_object_mut().unwrap().remove("fpm_profile");
+        let mut role = ReplayRoleConfig::default();
+        role.rank.enable_prefix_caching = false;
+        role.rank.block_size = 16;
+
+        role.rank.timing_model = TimingModelConfig::External {
+            provider: "aic".into(),
+            config,
+        };
+        resolve_role_timing(
+            &mut role,
+            false,
+            worker,
+            None,
+            false,
+            &mut Vec::new(),
+            &mut serde_json::Map::new(),
+        )
+        .unwrap();
+        assert_eq!(role.rank.kv_cache_groups.len(), 2);
+        assert!(role.rank.kv_cache_capacity_bytes.unwrap() > 0);
+    }
+
+    #[test]
+    fn k31_fitted_replay_checks_local_checkpoint_after_snapshot_restore() {
+        pyo3::Python::initialize();
+        for architecture in [
+            "KimiK31ForConditionalGeneration",
+            "KimiK3ForConditionalGeneration",
+            "KimiLinearForCausalLM",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let checkpoint = dir.path().join("renamed-checkpoint");
+            std::fs::create_dir(&checkpoint).unwrap();
+            std::fs::write(
+                checkpoint.join("config.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "architectures": [architecture],
+                    "text_config": if architecture == "KimiK3ForConditionalGeneration" {
+                        // A valid decoder without its own architecture still
+                        // inherits the wrapper's recurrent-state requirement.
+                        serde_json::json!({"model_type": "kimi_linear"})
+                    } else {
+                        serde_json::json!({"architectures": ["KimiLinearForCausalLM"]})
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let mut identity = unknown_regression_identity(ForwardPassWorkerType::Decode);
+            identity.model = checkpoint.to_string_lossy().into_owned();
+            let mut model = ForwardPassPerfModel::best_available(identity).unwrap();
+            model
+                .tune_with_fpms(&fitted_training_iterations(&[IterationKind::Decode], false))
+                .unwrap();
+            let saved = model
+                .save_state_snapshot(
+                    &dir.path().join("snapshot"),
+                    &crate::StateSnapshotOptions::default(),
+                )
+                .unwrap();
+            let mut role = ReplayRoleConfig::default();
+            role.rank.block_size = 16;
+            role.rank.num_gpu_blocks = 16;
+            role.rank.timing_model = TimingModelConfig::External {
+                provider: "aic".into(),
+                config: serde_json::to_value(saved).unwrap(),
+            };
+            // Explicit blocks and a restored fitted predictor cannot hide the
+            // checkpoint's recurrent state, even when its path is renamed.
+            let error = resolve_role_timing(
+                &mut role,
+                true,
+                ForwardPassWorkerType::Decode,
+                None,
+                false,
+                &mut Vec::new(),
+                &mut serde_json::Map::new(),
+            )
+            .err()
+            .expect("state must be declared");
+            assert!(
+                error
+                    .to_string()
+                    .contains("do not account for per-request state"),
+                "{error:#}"
+            );
+            role.rank.kv_cache_bytes_per_token = Some(16);
+            role.rank.state_cache = Some(
+                serde_json::from_value(serde_json::json!({
+                    "bytes_per_request": 128
+                }))
+                .unwrap(),
+            );
+            resolve_role_timing(
+                &mut role,
+                true,
+                ForwardPassWorkerType::Decode,
+                None,
+                false,
+                &mut Vec::new(),
+                &mut serde_json::Map::new(),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn fitted_replay_metadata_rejects_unverifiable_architecture_without_guessing_model_name() {
+        pyo3::Python::initialize();
+        let dir = tempfile::tempdir().unwrap();
+        for (name, config, expected) in [
+            (
+                "Kimi-K3.1-Pro",
+                serde_json::json!({"architectures": ["Qwen3ForCausalLM"]}),
+                Some(false),
+            ),
+            (
+                "renamed",
+                serde_json::json!({"architectures": ["UnknownWrapper"],
+                "text_config": {"architectures": ["KimiLinearForCausalLM"]}}),
+                Some(true),
+            ),
+            (
+                "ambiguous-nested",
+                serde_json::json!({"architectures": ["Qwen3ForCausalLM"],
+                    "text_config": {"text_config": {"architectures": ["KimiLinearForCausalLM"]}}}),
+                None,
+            ),
+            (
+                "empty-k3-decoder",
+                serde_json::json!({"architectures": ["KimiK3ForConditionalGeneration"],
+                    "text_config": {}}),
+                None,
+            ),
+            (
+                "custom-decoder",
+                serde_json::json!({"architectures": ["CustomDecoderForCausalLM"]}),
+                Some(true),
+            ),
+            (
+                "registered-mamba",
+                serde_json::json!({"architectures": ["NemotronHForCausalLM"]}),
+                Some(true),
+            ),
+            (
+                "registered-recurrent-wrapper",
+                serde_json::json!({"architectures": ["NemotronH_Omni_Reasoning_V3"]}),
+                Some(true),
+            ),
+            (
+                "registered-delta-state",
+                serde_json::json!({"architectures": ["Qwen3_5MoeForCausalLM"]}),
+                Some(true),
+            ),
+            (
+                "custom-wrapper",
+                serde_json::json!({"architectures": ["CustomWrapper"],
+                "text_config": {"architectures": ["Qwen3ForCausalLM"]}}),
+                Some(false),
+            ),
+            (
+                "unidentified-text-decoder",
+                serde_json::json!({"architectures": ["Qwen3VLForConditionalGeneration"],
+                "text_config": {"model_type": "kimi_k31", "linear_attn_config": {}}}),
+                Some(true),
+            ),
+            (
+                "unnamed-text-decoder",
+                serde_json::json!({"architectures": ["Qwen3ForCausalLM"],
+                "text_config": {"num_hidden_layers": 1}}),
+                Some(true),
+            ),
+            (
+                "conflicting-text-decoder",
+                serde_json::json!({"architectures": ["Qwen3VLForConditionalGeneration"],
+                "text_config": {"architectures": ["Qwen3ForCausalLM"], "linear_attn_config": {}}}),
+                Some(true),
+            ),
+            (
+                "known-kimi-unnamed-decoder",
+                serde_json::json!({"architectures": ["KimiK31ForConditionalGeneration"],
+                "text_config": {"model_type": "kimi_k31"}}),
+                Some(true),
+            ),
+            ("missing-architecture", serde_json::json!({}), None),
+        ] {
+            let checkpoint = dir.path().join(name);
+            std::fs::create_dir(&checkpoint).unwrap();
+            std::fs::write(
+                checkpoint.join("config.json"),
+                serde_json::to_vec(&config).unwrap(),
+            )
+            .unwrap();
+            let actual = checkpoint_requires_state_cache(checkpoint.to_str().unwrap(), true);
+            if let Some(expected) = expected {
+                assert_eq!(actual.unwrap(), expected);
+            } else {
+                assert!(
+                    actual
+                        .unwrap_err()
+                        .to_string()
+                        .contains("cannot verify replay cache architecture")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fitted_replay_metadata_returns_error_when_selected_decoder_is_missing() {
+        pyo3::Python::initialize();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"architectures": ["Qwen3ForCausalLM"]}"#,
+        )
+        .unwrap();
+        // Inject a helper/document disagreement at the Python boundary. Normal
+        // decoder selection only returns keys present in the document.
+        let error = Python::attach(|py| {
+            let module = py.import("aisim_core.decoder_config").unwrap();
+            let original = module.getattr("decoder_config_key").unwrap();
+            let namespace = PyDict::new(py);
+            let document = py
+                .import("aisim_core.sdk.utils")
+                .unwrap()
+                .call_method1(
+                    "_load_model_config_from_model_path",
+                    (dir.path().to_str().unwrap(),),
+                )
+                .unwrap();
+            namespace.set_item("target", document).unwrap();
+            namespace.set_item("original", &original).unwrap();
+            // Other embedded tests may run concurrently. Preserve their normal
+            // selection while injecting a failure only for this cached document.
+            let inconsistent = py
+                .eval(
+                    pyo3::ffi::c_str!(
+                        "lambda document: 'missing_decoder' if document is target else original(document)"
+                    ),
+                    Some(&namespace),
+                    None,
+                )
+                .unwrap();
+            module.setattr("decoder_config_key", inconsistent).unwrap();
+            let result = checkpoint_requires_state_cache(dir.path().to_str().unwrap(), true);
+            module.setattr("decoder_config_key", original).unwrap();
+            result.unwrap_err()
+        });
+        let message = format!("{error:#}");
+        assert!(message.contains("cannot verify replay cache architecture"));
+        assert!(message.contains("selected decoder config \"missing_decoder\" is missing"));
     }
 
     #[test]
@@ -10309,7 +11276,8 @@ mod tests {
             ),
         ]);
         let fractions = |kind, passes: Option<&_>| {
-            AicTimingModel::prefill_fractions(kind, &query, &operations, passes)
+            let operations = operations.iter().map(rank_operation);
+            AicTimingModel::prefill_fractions(kind, &query, operations, passes)
         };
         assert_eq!(
             fractions(IterationKind::Mixed, Some(&passes)),
