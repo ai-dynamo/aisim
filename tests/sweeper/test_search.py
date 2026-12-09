@@ -590,7 +590,8 @@ def test_resource_aware_candidates_are_checkpointed_then_reported_in_suggestion_
 def test_checkpoints_omit_runner_metadata_that_grows_with_the_trace(monkeypatch, tmp_path):
     branch = _branch(_pc())
     _stub(monkeypatch, branch)
-    snapshots = ["x" * 2**21]  # agentic snapshots outgrow the 1 MiB event cap on long traces
+    # Checkpoints omit runner metadata regardless of its size.
+    snapshots = ["x" * 2**21]
 
     class AgenticRunner(_FakeRunner):
         def run(self, spec):
@@ -806,7 +807,10 @@ def test_direct_sweeper_bounds_shutdown_and_preserves_completed_results(monkeypa
     from aisim import supervision
 
     _stub(monkeypatch, _branch(_pc()))
-    monkeypatch.setattr(supervision, "_GRACE_SECONDS", 0.5)
+    # Only the hung finalizer needs a short grace, to keep the test fast. A healthy shutdown returns as soon as
+    # the workers exit, and a spawned worker that is still starting when the sweep ends needs longer than 0.5 s
+    # on a loaded host: when the grace expires first, the worker is terminated before its finalizer runs.
+    monkeypatch.setattr(supervision, "_GRACE_SECONDS", 0.5 if mode == "hung_finalizer" else 30.0)
     pools, workers = [], []
     real_wait = search_mod.wait
 

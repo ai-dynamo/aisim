@@ -70,7 +70,7 @@ jobs:
           --output "readme-results/$PROFILE"
       - name: Preserve command evidence even after failure
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: readme-${{ matrix.profile }}
           path: readme-results/
@@ -166,7 +166,7 @@ jobs:
           echo "RC_JOB_IMAGE=${RC_JOB_IMAGE}" >> "${GITHUB_ENV}"
           python scripts/ci/readme_rc_wheels.py prepare --directory "$wheelhouse" --evidence "$evidence"
       - name: Preserve RC build-input and runner evidence
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: readme-rc-build-inputs
           path: |
@@ -224,7 +224,7 @@ jobs:
           token: ${{ secrets.ARTIFACTORY_TOKEN }}
       - name: Preserve command evidence even after failure
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: readme-dynamo
           path: readme-results/

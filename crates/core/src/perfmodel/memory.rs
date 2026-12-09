@@ -16,7 +16,7 @@
 //! ALL of the work -- fraction + tolerance validation, HF-config parsing, the
 //! AIC backend memory model, the OfFree/OfTotal budget math, the naive heuristic
 //! fallback, AND the tolerance margin -- lives in
-//! `aisim.sdk.memory.estimate_kv_cache`. The Rust side:
+//! `aisim_core.sdk.memory.estimate_kv_cache`. The Rust side:
 //!
 //! 1. crosses into Python once (`attach → import → call estimate_kv_cache →
 //!    extract dict`), forwarding `tolerance_fraction` through;
@@ -25,7 +25,7 @@
 //!
 //! The two budget formulas (TRT-LLM free-fraction vs vLLM/SGLang total-fraction),
 //! the naive fallback, and the tolerance margin all live on the Python side; see
-//! the docstring of `aisim.sdk.memory.estimate_kv_cache`. The
+//! the docstring of `aisim_core.sdk.memory.estimate_kv_cache`. The
 //! [`KvCacheMemoryFraction`] enum still encodes the backend↔fraction XOR so the
 //! request shape is unambiguous; the variant is validated against
 //! `engine.backend` in Python.
@@ -223,7 +223,7 @@ impl std::error::Error for KvCacheEstimateError {}
 /// Estimate KV-cache memory (raw estimate + optional tolerance margin).
 ///
 /// Pure forwarder: crosses into Python once to compute the COMPLETE estimate. The
-/// Python `aisim.sdk.memory.estimate_kv_cache` does the backend↔fraction
+/// Python `aisim_core.sdk.memory.estimate_kv_cache` does the backend↔fraction
 /// and tolerance validation, the native AIC memory breakdown + budget math, the
 /// naive heuristic fallback, AND the tolerance margin (`tolerance_adjusted`); the
 /// Rust side rebuilds a [`KvCacheEstimate`] from the returned dict with no math
@@ -244,7 +244,7 @@ pub fn estimate_kv_cache(
 /// Cross into Python once to compute the complete estimate.
 ///
 /// Mirrors the `AicEngineBuilder` → `compile_engine` crossing: `attach →
-/// import aisim.sdk.memory → call estimate_kv_cache(...) → extract
+/// import aisim_core.sdk.memory → call estimate_kv_cache(...) → extract
 /// the returned dict`. `tolerance_fraction` is forwarded; the Python fn applies
 /// the tolerance and returns `tolerance_adjusted` in the dict.
 #[cfg(feature = "python")]
@@ -257,7 +257,7 @@ fn fetch_python_estimate(
     let engine = &req.engine;
 
     Python::attach(|py| -> PyResult<KvCacheEstimate> {
-        let engine_mod = py.import("aisim.sdk.memory")?;
+        let engine_mod = py.import("aisim_core.sdk.memory")?;
         let kwargs = estimate_kwargs(py, req)?;
         if engine.extra.contains_key("fpm_profile") {
             for (name, mode) in crate::py::fpm_profile_quantization(py, engine)? {
@@ -334,6 +334,32 @@ fn estimate_kwargs<'py>(
     if let Some(block_size) = engine.kv_block_size {
         kwargs.set_item("scheduler_block_size", block_size)?;
     }
+    kwargs.set_item("moe_kernel_source", engine.moe_kernel_source.as_deref())?;
+    // EngineConfig's extensible identity carries backend choices that are not
+    // typed fields on the legacy Mocker request. Preserve explicit choices:
+    // attention backend, in particular, determines the physical MLA KV layout.
+    for name in ["attention_backend", "moe_backend", "comm_quant_mode"] {
+        if name == "moe_backend" && engine.extra.contains_key("fpm_profile") {
+            continue;
+        }
+        if let Some(value) = engine.extra.get(name) {
+            kwargs.set_item(name, value)?;
+        }
+    }
+    if let Some(value) = engine.extra.get("enable_eplb") {
+        let value = value.parse::<bool>().map_err(|_| {
+            pyo3::exceptions::PyValueError::new_err(
+                "engine.extra.enable_eplb must be true or false",
+            )
+        })?;
+        kwargs.set_item("enable_eplb", value)?;
+    }
+    if let Some(value) = engine.extra.get("wideep_num_slots") {
+        let value = value.parse::<u32>().map_err(|_| {
+            pyo3::exceptions::PyValueError::new_err("engine.extra.wideep_num_slots must be a u32")
+        })?;
+        kwargs.set_item("wideep_num_slots", value)?;
+    }
     kwargs.set_item(
         "fpm_profile",
         engine.extra.get("fpm_profile").map(String::as_str),
@@ -351,9 +377,8 @@ fn estimate_kwargs<'py>(
         "fmha_quant_mode",
         quant.activation_dtype.as_ref().map(dtype_str),
     )?;
-    // `comm_quant_mode` is intentionally NOT forwarded: the comm/NCCL
-    // overhead comes from `system_spec` (`nccl_mem` / `other_mem`), not the
-    // comm quant mode, so it does not affect the non-KV breakdown.
+    // No communication mode is synthesized: system_spec owns the NCCL
+    // overhead, but an explicitly recorded mode above still binds FPM identity.
     kwargs.set_item("nextn", nextn)?;
     kwargs.set_item(
         "systems_path",
@@ -479,7 +504,7 @@ mod tests {
     use super::*;
 
     // Tolerance validation + application and the native/naive budget math now
-    // live entirely in Python (`aisim.sdk.memory.estimate_kv_cache`),
+    // live entirely in Python (`aisim_core.sdk.memory.estimate_kv_cache`),
     // exercised by `tests/unit/sdk/test_memory_estimation.py` and the integration
     // parity test. The Rust side is a pure forwarder; the only pure-Rust unit
     // left here is the memory-fraction wire mapping. The dict round-trip
@@ -626,11 +651,51 @@ mod tests {
                     }
                 }]
             }).to_string());
-            let estimate =
-                estimate_kv_cache(req.clone()).expect("profile precision must survive the wire");
-            assert_eq!(estimate.source, EstimateSource::Profile);
-            assert_eq!(estimate.total_kv_size_bytes, 600);
-            assert_eq!(estimate.total_kv_size_tokens, 60);
+            for backend in ["auto", "future_pinned_moe"] {
+                let mut profile: serde_json::Value =
+                    serde_json::from_str(&req.engine.extra["fpm_profile"]).unwrap();
+                profile["deployments"][0]["moe_backend"] = backend.into();
+                req.engine
+                    .extra
+                    .insert("fpm_profile".into(), profile.to_string());
+                req.engine
+                    .extra
+                    .insert("moe_backend".into(), backend.into());
+                req.engine
+                    .extra
+                    .insert("comm_quant_mode".into(), "half".into());
+                let estimate =
+                    estimate_kv_cache(req.clone()).expect("profile identity must survive the wire");
+                assert_eq!(estimate.source, EstimateSource::Profile);
+                assert_eq!(estimate.total_kv_size_bytes, 600);
+                assert_eq!(estimate.total_kv_size_tokens, 60);
+                req.engine
+                    .extra
+                    .insert("moe_backend".into(), "megamoe".into());
+                let error = estimate_kv_cache(req.clone())
+                    .expect_err("conflicting profile MoE backend must fail");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("FPM profile identity conflict: moe_backend"),
+                    "{error}"
+                );
+                req.engine
+                    .extra
+                    .insert("moe_backend".into(), backend.into());
+            }
+            req.engine
+                .extra
+                .insert("comm_quant_mode".into(), "fp8".into());
+            let error =
+                estimate_kv_cache(req.clone()).expect_err("conflicting comm mode must fail");
+            assert!(
+                error.to_string().contains("FPM profile identity conflict"),
+                "{error}"
+            );
+            req.engine
+                .extra
+                .insert("comm_quant_mode".into(), "half".into());
 
             req.engine.quantization.weight_dtype = Some(DataType::Bfloat16);
             let error = estimate_kv_cache(req).expect_err("a different wire dtype must fail");
@@ -664,14 +729,72 @@ mod tests {
 
         pyo3::Python::initialize();
         let mut req = python_forwarding_request();
-        req.engine.extra.insert(
-            "fpm_profile".into(),
-            serde_json::json!({"model": "test-model"}).to_string(),
-        );
         Python::attach(|py| -> PyResult<()> {
             let kwargs = estimate_kwargs(py, &req)?;
             assert!(!kwargs.contains("dcp_size")?);
             assert!(!kwargs.contains("scheduler_block_size")?);
+            Ok(())
+        })
+        .expect("absent scalar cache options must stay absent");
+        req.engine.parallel.dcp_size = Some(4);
+        req.engine.moe_kernel_source = Some("cutlass".into());
+        for (name, value) in [
+            ("attention_backend", "flashmla"),
+            ("moe_backend", "deepep_moe"),
+            ("comm_quant_mode", "half"),
+            ("enable_eplb", "true"),
+            ("wideep_num_slots", "128"),
+        ] {
+            req.engine.extra.insert(name.into(), value.into());
+        }
+        Python::attach(|py| -> PyResult<()> {
+            let kwargs = estimate_kwargs(py, &req)?;
+            assert_eq!(kwargs.get_item("dcp_size")?.unwrap().extract::<u32>()?, 4);
+            assert_eq!(
+                kwargs
+                    .get_item("attention_backend")?
+                    .unwrap()
+                    .extract::<String>()?,
+                "flashmla"
+            );
+            assert_eq!(
+                kwargs
+                    .get_item("moe_backend")?
+                    .unwrap()
+                    .extract::<String>()?,
+                "deepep_moe"
+            );
+            req.engine.extra.insert(
+                "fpm_profile".into(),
+                serde_json::json!({"model": "test-model"}).to_string(),
+            );
+            let kwargs = estimate_kwargs(py, &req)?;
+            assert!(
+                kwargs.get_item("moe_backend")?.is_none(),
+                "profile backend identity must not become a user override"
+            );
+            assert_eq!(
+                kwargs
+                    .get_item("moe_kernel_source")?
+                    .unwrap()
+                    .extract::<String>()?,
+                "cutlass"
+            );
+            assert_eq!(
+                kwargs
+                    .get_item("comm_quant_mode")?
+                    .unwrap()
+                    .extract::<String>()?,
+                "half"
+            );
+            assert!(kwargs.get_item("enable_eplb")?.unwrap().extract::<bool>()?);
+            assert_eq!(
+                kwargs
+                    .get_item("wideep_num_slots")?
+                    .unwrap()
+                    .extract::<u32>()?,
+                128
+            );
             assert_eq!(
                 kwargs
                     .get_item("fpm_profile")?
@@ -731,5 +854,44 @@ mod tests {
             Ok(())
         })
         .expect("deterministic PyDict round-trip must succeed");
+    }
+
+    #[cfg(feature = "embed-python")]
+    #[test]
+    fn compiled_memory_identity_survives_spec_serialization_and_kwargs() {
+        use crate::perfmodel::engine::spec::EngineSpec;
+        use pyo3::prelude::*;
+        use pyo3::types::PyDictMethods;
+
+        pyo3::Python::initialize();
+        Python::attach(|py| -> PyResult<()> {
+            // Exercise the real Python spec producer without perf data or a
+            // remote model: the resolved config and empty op graph are enough
+            // to test identity transport through the serialized Rust spec.
+            let fixture = pyo3::types::PyModule::from_code(
+                py,
+                c"from types import SimpleNamespace\nfrom aisim_core.sdk.config import ModelConfig\nfrom aisim_core.sdk.engine import build_engine_spec_json\nconfig = ModelConfig(tp_size=8, dcp_size=4, attention_backend='flashmla', moe_backend='deepep_moe', moe_kernel_source='cutlass', enable_eplb=True, wideep_num_slots=128)\nmodel = SimpleNamespace(config=config, context_ops=[], generation_ops=[])\nspec = build_engine_spec_json(model, model_path='/local/renamed-checkpoint', system='test-system', backend='vllm', backend_version='test-version', kv_block_size=64, systems_path=None, nextn=0, database=SimpleNamespace(version='test-version'))\n",
+                c"memory_identity_fixture.py", c"memory_identity_fixture",
+            )?;
+            let json: String = fixture.getattr("spec")?.extract()?;
+            let spec: EngineSpec = serde_json::from_str(&json).unwrap();
+            let spec = EngineSpec::from_bincode(&spec.to_bincode().unwrap()).unwrap();
+            let mut req = python_forwarding_request();
+            req.engine = spec.engine;
+            let kwargs = estimate_kwargs(py, &req)?;
+            assert_eq!(kwargs.get_item("attention_backend")?.unwrap().extract::<String>()?, "flashmla");
+            assert_eq!(kwargs.get_item("dcp_size")?.unwrap().extract::<u32>()?, 4);
+            assert_eq!(kwargs.get_item("moe_kernel_source")?.unwrap().extract::<String>()?, "cutlass");
+            assert_eq!(kwargs.get_item("moe_backend")?.unwrap().extract::<String>()?, "deepep_moe");
+            assert!(kwargs.get_item("enable_eplb")?.unwrap().extract::<bool>()?);
+            assert_eq!(kwargs.get_item("wideep_num_slots")?.unwrap().extract::<u32>()?, 128);
+            // Missing backend geometry remains missing; the SDK must reject
+            // unsupported K31 FP8 layouts rather than inventing one here.
+            req.engine.extra.remove("attention_backend");
+            assert!(!estimate_kwargs(py, &req)?.contains("attention_backend")?);
+            req.engine.extra.insert("enable_eplb".into(), "invalid".into());
+            assert!(estimate_kwargs(py, &req).is_err());
+            Ok(())
+        }).expect("compiled memory identity must survive the public wire format");
     }
 }

@@ -16,10 +16,27 @@ from .schema import SupportRequest
 REPORT_FILENAME = "fpm-readiness.json"
 
 
+def _missing_cpu_records_are_optional(plan) -> bool:
+    """Allow missing rank records only for unaudited vLLM without instrumentation."""
+    from collector.fpm_forward.runtime.fpm_memory_observer import (
+        EXECUTION_SUPPORTED_VERSIONS,
+        MEMORY_SUPPORTED_VERSIONS,
+        audited_release,
+    )
+
+    return (
+        plan.backend == "vllm"
+        and plan.runtime_instrumentation is None
+        and plan.runtime_backend_version is not None
+        and audited_release(plan.runtime_backend_version, (*MEMORY_SUPPORTED_VERSIONS, *EXECUTION_SUPPORTED_VERSIONS))
+        is None
+    )
+
+
 def _cell_report(plan, cell, campaign: Path, entry: Any) -> dict[str, Any]:
     from collector.fpm_forward.database import aggregate_cell
     from collector.fpm_forward.execution_evidence import _effective_launch, file_evidence, inspect_execution_evidence
-    from collector.fpm_forward.native_artifact import _rank_artifacts, validate_native_collection
+    from collector.fpm_forward.native_artifact import _rank_artifacts, plan_is_moe, validate_native_collection
 
     directory = campaign / "cells" / cell.cell_id
     raw = directory / "raw"
@@ -79,7 +96,12 @@ def _cell_report(plan, cell, campaign: Path, entry: Any) -> dict[str, Any]:
         if not isinstance(attempt, str) or not attempt:
             raise ValueError("checkpoint has no current attempt identity; inspect existing artifacts before retrying")
         collection = validate_native_collection(
-            cell, raw, expected_plan_sha256=plan.sha256, expected_attempt_id=attempt
+            cell,
+            raw,
+            expected_plan_sha256=plan.sha256,
+            expected_attempt_id=attempt,
+            expected_backend=plan.backend,
+            expected_moe=plan_is_moe(plan),
         )
         result.update(
             native_regime_counts=dict(Counter(item.kv_seed_regime or "unreported" for item in collection.points)),
@@ -156,7 +178,17 @@ def _cell_report(plan, cell, campaign: Path, entry: Any) -> dict[str, Any]:
             result["blockers"].extend(result["execution"]["failures"])
         cpu = result["execution"]["cpu_affinity"]
         if cpu["policy_required"]:
-            result["blockers"].extend(f"CPU affinity: {message}" for message in cpu["missing_evidence"])
+            # Unaudited vLLM without instrumentation cannot emit rank CPU records. Keep other plans strict even
+            # when their cell-specific observer predicates are false. Launcher evidence is always required;
+            # unknown missing-evidence categories fail closed. Contradictions still block above.
+            optional_rank_records = _missing_cpu_records_are_optional(plan)
+            for message in cpu["missing_evidence"]:
+                if optional_rank_records and message.startswith(
+                    ("worker CPU observations missing for ranks ", "scheduler CPU observations missing for DP ranks ")
+                ):
+                    result.setdefault("warnings", []).append(f"CPU affinity: {message}")
+                else:
+                    result["blockers"].append(f"CPU affinity: {message}")
         if entry.get("cleanup_error"):
             result["blockers"].append(
                 "current attempt has unresolved resource cleanup; retain its cleanup error and inspect"

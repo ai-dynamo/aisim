@@ -394,20 +394,15 @@ def test_direct_run_mixed_estimates_the_scheduled_step_as_given(monkeypatch) -> 
 
 def test_prefill_heavy_boundary_prices_decode_steps() -> None:
     # ceil(isl*b/ctx) >= osl: base prices no decode-only steps (0 ms); the XPU blend must still price them.
-    from aisim.legacy_cli.api import cli_estimate
+    from aisim_core.sdk.config import RuntimeConfig
 
-    r = cli_estimate(
-        model_path="Qwen/Qwen3-0.6B",
-        system_name="b60",
-        backend_name="vllm",
-        backend_version="0.28.0",
-        batch_size=2,
-        isl=1024,
-        osl=2,
-        ctx_tokens=512,
-    )
-    assert r.tpot > 0
-    assert r.request_latency > r.ttft  # decode time included
+    from ..estimate_support import core_worker
+
+    model, database, backend = core_worker("Qwen/Qwen3-0.6B", "b60", "vllm", "0.28.0")
+    assert isinstance(backend, VLLMXPUBackend)  # chosen from the b60 system spec
+    r = backend.run_agg(model, database, RuntimeConfig(batch_size=2, isl=1024, osl=2), ctx_tokens=512).get_result_dict()
+    assert r["tpot"] > 0
+    assert r["request_latency"] > r["ttft"]  # decode time included
 
 
 @pytest.mark.parametrize("raises", [False, True])

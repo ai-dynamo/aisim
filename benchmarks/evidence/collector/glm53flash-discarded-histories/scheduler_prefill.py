@@ -13,12 +13,13 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 VLLM_COMMIT = "4ba787ec9959e566d3b587a796dff07673324da5"
-SCHEDULER_CACHE_SOURCES_SHA256 = "1193d987f2da51a13f74792c29831c2500c6c78572e5e2a5ad94a3c8affb4544"
+SCHEDULER_CACHE_SOURCES_SHA256 = "21aeea473d0c8e282ff90d4a0009743f734040b318e5a5df16d76f15ebc17bf9"
 
 
 def snapshot_scheduler_sources(checkout, snapshot):
     v1 = checkout / "vllm/v1"
     sources = [
+        *(checkout / "vllm/config").rglob("*.py"),
         *(v1 / "core").rglob("*.py"),
         *(v1 / name for name in ("kv_cache_interface.py", "outputs.py", "request.py")),
     ]
@@ -34,7 +35,7 @@ def snapshot_scheduler_sources(checkout, snapshot):
         target.write_bytes(content)
         pinned[name] = target
     if digest.hexdigest() != SCHEDULER_CACHE_SOURCES_SHA256:
-        raise ValueError(f"expected the vLLM scheduler and cache sources at {VLLM_COMMIT}")
+        raise ValueError(f"expected the vLLM config, scheduler and cache sources at {VLLM_COMMIT}")
     return pinned
 
 
@@ -48,11 +49,13 @@ def generate(checkout):
         if loaded := pinned.keys() & sys.modules.keys():
             raise ValueError(f"{min(loaded)} was imported from outside the verified vLLM snapshot")
         # The regular package supplies its other modules and compiled extensions from the checkout.
+        vllm.__path__.insert(0, str(snapshot / "vllm"))
         vllm.v1.__path__.insert(0, str(snapshot / "vllm/v1"))
         try:
             return run_scheduler(pinned)
         finally:
             vllm.v1.__path__.pop(0)
+            vllm.__path__.pop(0)
 
 
 def run_scheduler(pinned):
@@ -180,7 +183,7 @@ def run_scheduler(pinned):
         "scheduler_sha256": hashlib.sha256(Path(upstream.__file__).read_bytes()).hexdigest(),
         "scheduler_cache_sources_sha256": SCHEDULER_CACHE_SOURCES_SHA256,
         "block_size": block,
-        "token_budget": budget,
+        "token_budget": scheduler.max_num_scheduled_tokens,
         "prefix_cache_reset_after_seed": True,
         "scene": {"prompts": prompts, "seeds": seeds, "dispatch_chunks": chunks},
         "seed_chunks": seed_chunks,

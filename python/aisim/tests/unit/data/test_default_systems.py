@@ -83,6 +83,28 @@ def test_composes_root_from_the_pinned_revision_and_reuses_it(published, monkeyp
     assert ds.default_systems_path() == str(first)
 
 
+def test_data_clear_removes_the_composed_root(published, monkeypatch, capsys):
+    """After ``aisim data clear`` nothing in the cache can serve a prediction, offline or in this process."""
+    import json
+
+    from aisim.main import main
+
+    first = Path(ds.default_systems_path(transport=DirTransport(published)))
+    capsys.readouterr()
+
+    assert main(["data", "clear", "--yes"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["removed_revisions"] == 1 and not first.exists() and not first.parent.exists()
+
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    with pytest.raises(MissingDataError, match="not fully cached"):
+        ds.default_systems_path()  # no ``clear_default_systems_cache()``: the command forgot the root itself
+
+    monkeypatch.delenv("AISIM_DATA_OFFLINE")
+    again = DirTransport(published)
+    assert Path(ds.default_systems_path(transport=again)) == first and again.opened  # downloaded and built again
+
+
 def test_a_branch_revision_is_resolved_through_the_dataset(published, monkeypatch):
     monkeypatch.setenv(ds.DATASET_ENV, "o/n@main")
     root = Path(ds.default_systems_path(transport=DirTransport(published)))

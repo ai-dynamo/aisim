@@ -86,6 +86,23 @@ def recommendation(mode="disaggregated", afd_roles=("prefill", "decode")):
     return raw
 
 
+@pytest.mark.parametrize(
+    ("make_config", "config_type"),
+    [(prediction, CorePredictionConfig), (recommendation, CoreRecommendationConfig)],
+)
+def test_afd_requires_chunk_size_under_afd(make_config, config_type):
+    raw = make_config("aggregated", ("aggregated",))
+    worker = raw["engine"]["workers"]["aggregated"]
+    worker["scheduler"] = {"chunked_prefill_size": 128}
+    with pytest.raises(ValidationError, match=r"scheduler\.chunked_prefill_size.*use afd\.chunked_prefill_size"):
+        config_type.model_validate(raw)
+
+    del worker["scheduler"]
+    worker["afd"]["chunked_prefill_size"] = 128
+    parsed = config_type.model_validate(raw)
+    assert parsed.engine.workers.aggregated.afd.chunked_prefill_size == 128
+
+
 @pytest.mark.parametrize(("mode", "afd_roles"), COMBINATIONS)
 def test_saved_afd_search_does_not_invent_ordinary_estimator_overrides(mode, afd_roles):
     smart = recommendation_to_sweeper(CoreRecommendationConfig.model_validate(recommendation(mode, afd_roles)))
@@ -1203,9 +1220,9 @@ def test_raw_afd_block_units_reject_before_any_memory_query(monkeypatch, blocks,
     rank["block_size"] = size
     if blocks is not None:
         rank["num_gpu_blocks"] = blocks
-    monkeypatch.setattr("aisim.sdk.afd_memory.check_afd_memory_fit", lambda **kwargs: pytest.fail("memory queried"))
+    monkeypatch.setattr("aisim.afd_memory.check_afd_memory_fit", lambda **kwargs: pytest.fail("memory queried"))
     monkeypatch.setattr(
-        "aisim.sdk.afd_memory.estimate_afd_kv_budget_bytes", lambda **kwargs: pytest.fail("capacity queried")
+        "aisim.afd_memory.estimate_afd_kv_budget_bytes", lambda **kwargs: pytest.fail("capacity queried")
     )
     with pytest.raises(RuntimeError, match="AFD requires block_size=1"):
         _runtime.run_replay_json(json.dumps(execution))
@@ -1221,6 +1238,77 @@ def test_available_memory_diagnostics_preserve_native_fit_status(mode, roles):
     for role in roles:
         assert native["afd_memory"][role]["status"] == "fits"
         assert native["memory_diagnostics"][role]["status"] == "available"
+
+
+@pytest.mark.usefixtures("raw_data_coordinates")
+def test_native_memory_gate_does_not_import_the_legacy_sdk_path(monkeypatch):
+    import sys
+
+    # A None entry makes any import of the legacy alias fail.
+    monkeypatch.setitem(sys.modules, "aisim.sdk.afd_memory", None)
+    raw = prediction("aggregated", ("aggregated",))
+    raw["traffic"]["stop"]["requests"] = 1
+    spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(raw))
+    requirements = ReplayOutputRequirements(include_raw_report=True)
+    report = EngineReplayRunnerFactory().create(0).run(spec, output_requirements=requirements)
+    assert report.metadata["native_report"]["afd_memory"]["aggregated"]["status"] == "fits"
+
+
+def _memory_import_replay_spec():
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+
+    raw = prediction("aggregated", ("aggregated",))
+    # Import compatibility needs no collected latency data or network access.
+    raw["engine"].update(database_mode="SOL", systems_paths=[str(PACKAGED_SYSTEMS_DIR)])
+    raw["traffic"]["stop"]["requests"] = 1
+    return prediction_to_replay_spec(CorePredictionConfig.model_validate(raw))
+
+
+@pytest.mark.usefixtures("raw_data_coordinates")
+@pytest.mark.parametrize("legacy_only", [False, True], ids=["canonical", "legacy-only"])
+def test_native_memory_gate_accepts_both_wheel_layouts(monkeypatch, legacy_only):
+    import importlib
+    import sys
+
+    # Keep the pre-relocation API available, as it is in an older wheel,
+    # or block it to prove a current wheel uses the canonical module.
+    importlib.import_module("aisim.sdk.afd_memory")
+    missing = "aisim.afd_memory" if legacy_only else "aisim.sdk.afd_memory"
+    monkeypatch.setitem(sys.modules, missing, None)
+    report = (
+        EngineReplayRunnerFactory()
+        .create(0)
+        .run(_memory_import_replay_spec(), output_requirements=ReplayOutputRequirements(include_raw_report=True))
+    )
+    assert report.metrics["completed_requests"] == 1
+    assert report.metadata["native_report"]["afd_memory"]["aggregated"]["status"] == "fits"
+
+
+@pytest.mark.usefixtures("raw_data_coordinates")
+@pytest.mark.parametrize(
+    "error",
+    [
+        ModuleNotFoundError("missing AFD dependency", name="afd_dependency"),
+        ImportError("broken AFD module", name="aisim.afd_memory"),
+    ],
+    ids=["missing-dependency", "broken-module"],
+)
+def test_native_memory_gate_preserves_canonical_import_errors(monkeypatch, error):
+    import importlib
+    import sys
+
+    legacy = importlib.import_module("aisim.sdk.afd_memory")
+    monkeypatch.setattr(legacy, "check_afd_memory_fit", lambda **kwargs: pytest.fail("legacy fallback used"))
+    monkeypatch.delitem(sys.modules, "aisim.afd_memory", raising=False)
+
+    class BrokenMemoryModule:
+        def find_spec(self, fullname, path, target=None):
+            if fullname == "aisim.afd_memory":
+                raise error
+
+    monkeypatch.setattr(sys, "meta_path", [BrokenMemoryModule(), *sys.meta_path])
+    with pytest.raises(RuntimeError, match=str(error)):
+        EngineReplayRunnerFactory().create(0).run(_memory_import_replay_spec())
 
 
 @pytest.mark.usefixtures("raw_data_coordinates")
@@ -1243,8 +1331,7 @@ def test_prefill_pool_budget_accepts_the_reported_two_a_four_f_geometry():
 def test_long_prefill_memory_uses_sglang_limits_for_fit_and_kv_budget(monkeypatch, batched_tokens, chunk_size):
     import json
 
-    from aisim import _runtime
-    from aisim.sdk import afd_memory
+    from aisim import _runtime, afd_memory
 
     raw = prediction("aggregated", ("aggregated",))
     raw["engine"]["context_length"] = 20000
@@ -1298,7 +1385,7 @@ def test_unit_block_auto_capacity_preserves_controlled_64_token_admission(monkey
     rank = execution["spec"]["engine"]["rank"]
     rank["enable_prefix_caching"] = False
     rank["sglang"].update(schedule_conservativeness=0.0, chunked_prefill_size=128, max_prefill_tokens=128)
-    monkeypatch.setattr("aisim.sdk.afd_memory.estimate_afd_kv_budget_bytes", lambda **kwargs: (64 * 32768.0, 32768.0))
+    monkeypatch.setattr("aisim.afd_memory.estimate_afd_kv_budget_bytes", lambda **kwargs: (64 * 32768.0, 32768.0))
     result = json.loads(_runtime.run_replay_json(json.dumps(execution)))
     assert result["completed_requests"] == 2
     assert result["total_input_tokens"] == 64 and result["total_output_tokens"] == 32

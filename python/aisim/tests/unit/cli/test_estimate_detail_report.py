@@ -164,6 +164,14 @@ def test_source_detail_renders_executed_moe_comm_fallback_topology() -> None:
                 measurement_ep_size=8,
                 measurement_node_num=1,
             ),
+            MoECommFallback(
+                inference_phase="generation",
+                comm_backend="deepep_ll",
+                requested_ep_size=32,
+                requested_node_num=8,
+                measurement_ep_size=4,
+                measurement_node_num=1,
+            ),
         ),
     )
 
@@ -172,6 +180,7 @@ def test_source_detail_renders_executed_moe_comm_fallback_topology() -> None:
     assert "context_moe_dispatch" in report
     assert "MoE communication fallback provenance (executed)" in report
     assert "context/deepep_ht: requested EP32/node8; using EP8/node1 silicon data" in report
+    assert "generation/deepep_ll: requested EP32/node8; using EP4/node1 silicon data" in report
 
 
 @pytest.mark.parametrize("covered,power_text", [(9.0, "100.0 W"), (8.9, "unavailable"), (0.0, "unavailable")])

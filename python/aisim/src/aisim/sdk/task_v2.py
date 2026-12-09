@@ -30,7 +30,6 @@ See ``src/aisim/legacy_cli/example.yaml`` for the canonical YAML format.
 
 from __future__ import annotations
 
-import copy
 import dataclasses
 import logging
 import math
@@ -74,6 +73,12 @@ from aisim.sdk.speculative import (
 from aisim.sdk.utils import (
     enumerate_parallel_config,
     get_model_config_from_model_path,
+)
+
+# Defined in aisim_core.sdk.parallel_lists; imported here so the old import path keeps working.
+from aisim_core.sdk.parallel_lists import (
+    _sglang_megamoe_parallel_lists,
+    build_disagg_parallel_lists,
 )
 
 logger = logging.getLogger(__name__)
@@ -247,174 +252,6 @@ _DEEPSEEK_V4_MEGAMOE_SUPPORTED_MODELS = {
     "deepseek-ai/DeepSeek-V4-Pro",
     "sgl-project/DeepSeek-V4-Pro-FP8",
 }
-
-
-def _sglang_megamoe_parallel_lists(system_name: str, should_enable_pp: bool = False) -> dict[str, list[int]]:
-    """SGLang MegaMoE parallel search lists; rack-NVL aware. Mirrors v1 (initial support)."""
-    spec = load_system_spec(system_name)
-    has_rack_nvl = int(spec.get("node", {}).get("num_gpus_per_rack", 0) or 0) >= 32
-    ep_list = [4, 8, 16, 32] if has_rack_nvl else [8]
-    return {
-        "num_gpu_per_worker": ep_list,
-        "tp_list": [1, 2, 4, 8],
-        "pp_list": ep_list if should_enable_pp else [1],
-        "dp_list": [1, 2, 4, 8, 16, 32] if has_rack_nvl else [1, 2, 4, 8],
-        "moe_tp_list": [1],
-        "moe_ep_list": ep_list,
-    }
-
-
-# ---------------------------------------------------------------------------
-# Default disagg search space (mirror of legacy build_disagg_parallel_lists)
-# ---------------------------------------------------------------------------
-
-
-def build_disagg_parallel_lists(
-    *,
-    backend_name: str,
-    is_moe: bool,
-    prefill_system: str,
-    decode_system: str,
-    prefill_enable_wideep: bool,
-    decode_enable_wideep: bool,
-    moe_backend: str | None,
-    should_enable_pp: bool = False,
-) -> tuple[dict[str, list[int]], dict[str, list[int]]]:
-    """Inlined version of legacy sdk.task.build_disagg_parallel_lists.
-
-    Kept here so the new sdk.task_v2 module does not depend on V1 (sdk.task).
-    Algorithm identical; locked by integration parity test.
-    """
-    base = [1, 2, 4, 8, 16] if is_moe else [1, 2, 4, 8]
-    prefill_cfg: dict[str, list[int]] = {
-        "num_gpu_per_worker": base,
-        "tp_list": base,
-        "pp_list": [1, 2, 4, 8] if should_enable_pp else [1],
-        "dp_list": [1],
-        "moe_tp_list": [1],
-        "moe_ep_list": base if is_moe else [1],
-    }
-    decode_cfg: dict[str, list[int]] = {
-        "num_gpu_per_worker": base,
-        "tp_list": base,
-        "pp_list": [1, 2, 4, 8] if should_enable_pp else [1],
-        "dp_list": base if is_moe else [1],
-        "moe_tp_list": [1],
-        "moe_ep_list": base if is_moe else [1],
-    }
-    if not is_moe:
-        if prefill_system in ("gb200", "gb300"):
-            prefill_cfg["num_gpu_per_worker"] = [1, 2, 4, 8, 16]
-            prefill_cfg["tp_list"] = [1, 2, 4, 8, 16]
-            prefill_cfg["pp_list"] = [1]
-        if decode_system in ("gb200", "gb300"):
-            decode_cfg["num_gpu_per_worker"] = [1, 2, 4, 8, 16]
-            decode_cfg["tp_list"] = [1, 2, 4, 8, 16]
-            decode_cfg["pp_list"] = [1]
-        return prefill_cfg, decode_cfg
-
-    if backend_name == "trtllm":
-        if prefill_enable_wideep:
-            prefill_cfg = {
-                "num_gpu_per_worker": [4, 8, 16, 32],
-                "tp_list": [1, 2, 4, 8],
-                "pp_list": [1, 2, 4, 8, 16, 32] if should_enable_pp else [1],
-                "dp_list": [4, 8, 16, 32],
-                "moe_tp_list": [1],
-                "moe_ep_list": [4, 8, 16, 32],
-            }
-        else:
-            x = [1, 2, 4, 8, 16]
-            prefill_cfg = {
-                "num_gpu_per_worker": x,
-                "tp_list": x,
-                "pp_list": x if should_enable_pp else [1],
-                "dp_list": x,
-                "moe_tp_list": x,
-                "moe_ep_list": x,
-            }
-        if decode_enable_wideep:
-            decode_cfg = {
-                "num_gpu_per_worker": [4, 8, 16, 32, 64],
-                "tp_list": [1, 2, 4, 8],
-                "pp_list": [1, 2, 4, 8, 16, 32, 64] if should_enable_pp else [1],
-                "dp_list": [4, 8, 16, 32, 64],
-                "moe_tp_list": [1],
-                "moe_ep_list": [4, 8, 16, 32, 64],
-            }
-        else:
-            x = [1, 2, 4, 8, 16]
-            decode_cfg = {
-                "num_gpu_per_worker": x,
-                "tp_list": x,
-                "pp_list": x if should_enable_pp else [1],
-                "dp_list": x,
-                "moe_tp_list": x,
-                "moe_ep_list": x,
-            }
-    elif backend_name == "sglang":
-        if prefill_enable_wideep or decode_enable_wideep:
-            prefill_cfg = {
-                "num_gpu_per_worker": [8, 16, 32],
-                "tp_list": [1, 2, 4, 8],
-                "pp_list": [1, 2, 4, 8, 16, 32] if should_enable_pp else [1],
-                "dp_list": [1, 2, 4, 8, 16, 32],
-                "moe_tp_list": [1],
-                "moe_ep_list": [8, 16, 32],
-            }
-            decode_cfg = {
-                "num_gpu_per_worker": [8, 16, 32, 64],
-                "tp_list": [1, 2, 4, 8],
-                "pp_list": [1, 2, 4, 8, 16, 32, 64] if should_enable_pp else [1],
-                "dp_list": [1, 2, 4, 8, 16, 32, 64],
-                "moe_tp_list": [1],
-                "moe_ep_list": [8, 16, 32, 64],
-            }
-        elif moe_backend == "megamoe":
-            prefill_cfg = _sglang_megamoe_parallel_lists(prefill_system, should_enable_pp)
-            decode_cfg = _sglang_megamoe_parallel_lists(decode_system, should_enable_pp)
-        elif moe_backend == "deepep_moe":
-            x = [1, 2, 4, 8, 16]
-            for cfg in (prefill_cfg, decode_cfg):
-                cfg["num_gpu_per_worker"] = x
-                cfg["tp_list"] = x
-                cfg["pp_list"] = x if should_enable_pp else [1]
-                cfg["dp_list"] = x
-                cfg["moe_tp_list"] = [1]
-                cfg["moe_ep_list"] = [1, 2, 4, 8, 16]
-        else:
-            x = [1, 2, 4, 8, 16]
-            prefill_cfg = {
-                "num_gpu_per_worker": x,
-                "tp_list": x,
-                "pp_list": x if should_enable_pp else [1],
-                "dp_list": x,
-                "moe_tp_list": x,
-                "moe_ep_list": [1, 2, 4, 8, 16],
-            }
-            decode_cfg = {
-                "num_gpu_per_worker": x,
-                "tp_list": x,
-                "pp_list": x if should_enable_pp else [1],
-                "dp_list": x,
-                "moe_tp_list": x,
-                "moe_ep_list": [1, 2, 4, 8, 16],
-            }
-    elif backend_name == "vllm":
-        x = [1, 2, 4, 8, 16]
-        prefill_cfg = {
-            "num_gpu_per_worker": x,
-            "tp_list": x,
-            "pp_list": x if should_enable_pp else [1],
-            "dp_list": x,
-            "moe_tp_list": x,
-            "moe_ep_list": x,
-        }
-        decode_cfg = copy.deepcopy(prefill_cfg)
-    else:
-        raise ValueError(f"Invalid backend: {backend_name}")
-
-    return prefill_cfg, decode_cfg
 
 
 # ---------------------------------------------------------------------------
@@ -1106,9 +943,11 @@ class Task:
         # means the FP8 it runs. A whole-model FPM identity is caller-owned, as in
         # the resolvers (helpers.resolve_trtllm_mla_compute): its fmha_quant_mode
         # names the collected cell, not the kernel precision.
+        if self.forward_model == "fpm" and self._architecture == "KimiK31ForConditionalGeneration":
+            return
         for role in roles:
             if self.forward_model == "fpm":
-                break
+                continue  # Keep whole-model cell identity out of TRT-LLM kernel promotion.
             if role == "decode" or self._role_attr(role, "fmha_quant_mode") != common.FMHAQuantMode.bfloat16:
                 continue
             sm_version = load_system_spec(self._role_attr(role, "system_name")).get("gpu", {}).get("sm_version")
@@ -1155,6 +994,13 @@ class Task:
                 continue
             if self._role_attr(role, "fmha_quant_mode") != common.FMHAQuantMode.fp8:
                 continue
+            if self._architecture == "KimiK31ForConditionalGeneration":
+                database = self._try_load_role_database(role)
+                resolved_mode = getattr(
+                    database, "_default_database_mode", common.DatabaseMode[(self.database_mode or "SILICON").upper()]
+                )
+                if resolved_mode == common.DatabaseMode.SOL:
+                    continue
             ctx_ops = [ctx for ctx, _gen in self._reachable_attention_op_keys(role)]
             supported = {op: self._context_fmha_supported_modes(role, op) for op in ctx_ops}
             informative = [modes for modes in supported.values() if modes]
@@ -1197,7 +1043,10 @@ class Task:
             if len(regimes) == 2:
                 break
         backend_name = self._role_attr(role, "backend_name")
-        return [attention_op_keys(self._model_family, backend_name, large) for large in sorted(regimes or {False})]
+        return [
+            attention_op_keys(self._model_family, backend_name, large, architecture=self._architecture)
+            for large in sorted(regimes or {False})
+        ]
 
     def _attention_op_keys(self, role: str) -> tuple[str, str]:
         """The role's primary (context_op, generation_op) keys: the large-EP
@@ -1524,6 +1373,9 @@ class Task:
             database,
             ctx_op,
             self._role_attr(role, "kvcache_quant_mode"),
+            architecture=self._architecture,
+            attention_backend=self.attention_backend,
+            gemm_quant_mode=self._role_attr(role, "gemm_quant_mode"),
         )
 
     def _attention_quant_identity_mixed(self, role: str) -> bool:
@@ -2220,6 +2072,11 @@ class Task:
                 )
             return
 
+        resolved_mode = (
+            database.get_default_database_mode()
+            if hasattr(database, "get_default_database_mode")
+            else common.DatabaseMode[(self.database_mode or "SILICON").upper()]
+        )
         supported: dict = getattr(database, "supported_quant_mode", {}) or {}
         is_moe = self._is_moe
 
@@ -2289,7 +2146,9 @@ class Task:
             qp = _mode_profile(mode)
             return any(p != qp for p in _supported_profiles(mode, supported_names))
 
-        def _check(op: str, mode: Any, *, profile_transfer: bool = False) -> None:
+        def _check(
+            op: str, mode: Any, *, profile_transfer: bool = False, supported_modes: list[str] | None = None
+        ) -> None:
             if mode is None:
                 return
             # Strict per-dtype FLOPS resolution happens at every query entry
@@ -2305,8 +2164,8 @@ class Task:
             _spec = getattr(database, "system_spec", None)
             if _spec is not None and getattr(getattr(mode, "value", None), "compute_dtype", None) is not None:
                 common.get_quant_tc_flops(_spec, mode)
-            modes = supported.get(op, []) or []
-            if not modes:
+            modes = (supported.get(op, []) or []) if supported_modes is None else supported_modes
+            if not modes and supported_modes is None:
                 return  # DB doesn't record support for this op; skip
             name = mode.name if hasattr(mode, "name") else str(mode)
             if name in modes:
@@ -2363,14 +2222,66 @@ class Task:
               losing them is not silent.
             - No informative op at all -> abstain (legacy behavior for ops the
               DB records nothing about)."""
+            # SOL computes K3.1 KV layouts analytically. FP8 still requires
+            # an explicit physical backend, independently of measured coverage.
+            if (
+                self._architecture == "KimiK31ForConditionalGeneration"
+                and mode == common.KVCacheQuantMode.fp8
+                and self.attention_backend not in ("flashmla", "trtllm_mla")
+            ):
+                raise ValueError("Kimi K3.1 FP8 KV requires attention_backend=flashmla or trtllm_mla")
+            if (
+                self._architecture == "KimiK31ForConditionalGeneration"
+                and resolved_mode == common.DatabaseMode.SOL
+                and (
+                    mode
+                    in (
+                        common.KVCacheQuantMode.bfloat16,
+                        common.FMHAQuantMode.bfloat16,
+                        common.FMHAQuantMode.fp8,
+                    )
+                    or (mode == common.KVCacheQuantMode.fp8 and self.attention_backend in ("flashmla", "trtllm_mla"))
+                )
+            ):
+                # Analytic FMHA still needs hardware compute support even when
+                # it has no measured table to validate against.
+                if isinstance(mode, common.FMHAQuantMode) and getattr(database, "system_spec", None) is not None:
+                    common.get_quant_tc_flops(database.system_spec, mode)
+                ops = [op for op in ops if op not in ("dsa_context_module", "dsa_generation_module")]
+            if self.forward_model == "fpm" and self._architecture == "KimiK31ForConditionalGeneration":
+                # The whole-forward profile supplies the timing cell. Keep the
+                # physical KV backend check above, independent of timing coverage.
+                ops = [op for op in ops if op != "dsa_generation_module"]
             informative = [op for op in ops if supported.get(op)]
             if not informative:
                 return
-            _check(informative[0], mode)
+
+            def _attention_modes(op):
+                if (
+                    self._architecture != "KimiK31ForConditionalGeneration"
+                    or resolved_mode != common.DatabaseMode.SILICON
+                ):
+                    return None
+                from aisim.sdk.perf_database import context_fmha_supported_modes, dsa_generation_supported_modes
+
+                identity = dict(
+                    architecture=self._architecture,
+                    attention_backend=self.attention_backend,
+                    gemm_quant_mode=self._role_attr(role, "gemm_quant_mode"),
+                )
+                if op == "dsa_context_module":
+                    return context_fmha_supported_modes(
+                        database, op, self._role_attr(role, "kvcache_quant_mode"), **identity
+                    )
+                if op == "dsa_generation_module":
+                    return dsa_generation_supported_modes(database, **identity)
+                return None
+
+            _check(informative[0], mode, supported_modes=_attention_modes(informative[0]))
             unusable = []
             for op in informative[1:]:
                 try:
-                    _check(op, mode)
+                    _check(op, mode, supported_modes=_attention_modes(op))
                 except (ValueError, UnsupportedWideepConfigError):
                     unusable.append(op)
             if unusable:
@@ -2400,7 +2311,7 @@ class Task:
             _check("moe", self._role_attr(role, "moe_quant_mode"), profile_transfer=True)
 
         # FMHA: only meaningful for context-using workers (agg, prefill).
-        if validate_context:
+        if validate_context and self.forward_model != "fpm":
             _check_attention([ctx for ctx, _gen in attention_op_pairs], self._role_attr(role, "fmha_quant_mode"))
 
         # KV cache: only meaningful for generation-using workers (agg, decode).

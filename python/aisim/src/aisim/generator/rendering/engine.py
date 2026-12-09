@@ -25,11 +25,12 @@ from aisim.generator.dynamo_features import (
     kvbm_shell_exports_from_dyn_config,
     vllm_worker_role_args,
 )
+from aisim.generator.jinja_env import text_environment
 from aisim.generator.utils import has_fixed_request_lengths
 
 from .rule_engine import _align_token_budgets, apply_rule_plugins
 
-_JINJA_ENV = Environment(trim_blocks=True, lstrip_blocks=True)
+_JINJA_ENV = text_environment(trim_blocks=True, lstrip_blocks=True)
 _JINJA_ENV.filters.setdefault("multiply", lambda value, factor: value * factor)
 _TEMPLATE_ENV_CACHE: dict[str, Environment] = {}
 logger = logging.getLogger(__name__)
@@ -382,7 +383,7 @@ def render_backend_templates(
             search_paths.append(benchmark_dir)
         if os.path.isdir(sflow_dir):
             search_paths.append(sflow_dir)
-        env = Environment(loader=FileSystemLoader(search_paths), trim_blocks=True, lstrip_blocks=True)
+        env = text_environment(loader=FileSystemLoader(search_paths), trim_blocks=True, lstrip_blocks=True)
         _TEMPLATE_ENV_CACHE[templates_dir] = env
 
     # Capture the raw request params BEFORE rule plugins run so facts can be
@@ -1357,6 +1358,16 @@ def prepare_template_context(param_values: dict[str, Any], backend: str) -> dict
             # Always expose param_key variables
             context[param_key] = value
             context[f"{worker_type}_{param_key}"] = value
+            if backend == "sglang" and param_key == "chunked_prefill_size" and value is None:
+                # An unset explicit chunk must not overwrite the legacy mapping.
+                continue
+            if (
+                backend == "sglang"
+                and param_key == "enable_chunked_prefill"
+                and worker_config.get("chunked_prefill_size") is not None
+            ):
+                # Both knobs map to the same flag. The explicit budget wins in either order.
+                continue
             if param_key in param_to_backend:
                 backend_mapping = param_to_backend[param_key]
 

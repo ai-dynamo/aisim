@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import socket
 from copy import deepcopy
 from pathlib import Path
 
+import psutil
 import pytest
 from pydantic import ValidationError
 
@@ -31,7 +33,7 @@ from aisim.sweeper.model_hw import parallel_configs_for
 from aisim.sweeper.replay import ReplaySpec
 from aisim.sweeper.sample import unroll_sample
 from aisim_core.ais_perf_model import AisPerfModelDeprecationWarning
-from aisim_core.data.default_systems import default_systems_path
+from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
 
 pytestmark = pytest.mark.unit
 
@@ -117,7 +119,7 @@ def timing_systems(profile, tmp_path, monkeypatch):
 
     root = tmp_path / "systems"
     root.mkdir()
-    packaged = Path(default_systems_path())
+    packaged = PACKAGED_SYSTEMS_DIR
     (root / "h200_sxm.yaml").write_bytes((packaged / "h200_sxm.yaml").read_bytes())
     rows = []
     for index, deployment in enumerate(load_fpm_profile(profile).deployments):
@@ -208,6 +210,82 @@ def test_prediction_materializes_rank_local_capacity_without_a_model(profile, ti
     reserved_args["timing_model"]["config"]["cuda_graph_reserved_bytes"] = 1024**3
     reserved = materialize_aic_num_gpu_blocks(reserved_args)
     assert reserved["num_gpu_blocks"] < lowered["num_gpu_blocks"]
+
+
+@pytest.mark.parametrize(
+    ("profile_dtype", "override", "expected"),
+    [("fp8", None, "uint8"), ("bfloat16", None, "bfloat16"), ("fp8", "bfloat16", "bfloat16")],
+)
+def test_kv_connector_launch_uses_selected_profile_precision(profile, tmp_path, profile_dtype, override, expected):
+    from aisim.kv_connector.launch import Workers
+    from aisim_core.sdk.fpm_profile import _quantization_from_engine_config
+
+    # A BF16 checkpoint must not override the selected deployment's FP8 KV identity.
+    checkpoint = Path(profile["model"]) / "config.json"
+    checkpoint.write_text(json.dumps({"architectures": [profile["architecture"]], "torch_dtype": "bfloat16"}))
+    profile["deployments"][0]["kv_cache_dtype"] = "bfloat16"  # another topology, not the selected deployment
+    profile["deployments"][1]["kv_cache_dtype"] = profile_dtype
+    engine = _engine(profile)
+    engine["workers"]["aggregated"] = _worker(dep=True)
+    engine["kv_connector"] = {
+        "launch": {
+            "out_dir": str(tmp_path / "workers"),
+            "engine": "fake",
+            "args": ["--kv-dtype", override] if override else [],
+        }
+    }
+    config = CorePredictionConfig.model_validate({"engine": engine})
+    # The native timing/memory bridge resolves exactly this role, hardware and topology.
+    modes = _quantization_from_engine_config(
+        json.dumps(
+            {
+                "model_name": profile["model"],
+                "system_name": "h200_sxm",
+                "backend": "vllm",
+                "backend_version": "0.25.1",
+                "tp_size": 1,
+                "pp_size": 1,
+                "attention_dp_size": 2,
+                "moe_tp_size": 1,
+                "moe_ep_size": 2,
+                "extra": {"fpm_profile": profile, "worker_type": "aggregated"},
+            }
+        )
+    )
+    assert modes["kvcache_quant_mode"] == profile_dtype
+    workers = Workers(config)
+    try:
+        workers.start()
+        for rank in range(2):
+            command = psutil.Process(workers._processes[rank].pid).cmdline()
+            # argparse uses the last occurrence, preserving explicit launch.args overrides.
+            dtypes = [command[i + 1] for i, arg in enumerate(command) if arg == "--kv-dtype"]
+            assert dtypes[-1] == expected
+            assert dtypes[0] == ("uint8" if profile_dtype == "fp8" else "bfloat16")
+            endpoint = workers.config.engine.kv_connector.endpoint.format(worker=0, dp_rank=rank)
+            with socket.socket(socket.AF_UNIX) as client:
+                client.settimeout(10)
+                client.connect(endpoint)
+                with client.makefile("rwb") as stream:
+                    for request in (
+                        {
+                            "op": "hello",
+                            "v": 1,
+                            "dp_rank": rank,
+                            "block_size": int(command[command.index("--block-size") + 1]),
+                        },
+                        {"op": "close", "finished": []},
+                    ):
+                        stream.write(json.dumps(request).encode() + b"\n")
+                        stream.flush()
+                        assert json.loads(stream.readline())["ok"]
+        workers.finished = True
+    finally:
+        workers.stop()
+    assert all(process.returncode == 0 for process in workers._processes)
+    for rank in range(2):
+        stats = json.loads((tmp_path / "workers" / f"0-{rank}" / "stats.json").read_text())
+        assert "error" not in stats
 
 
 @pytest.mark.parametrize(
@@ -1706,9 +1784,19 @@ def test_recommendation_names_profile_context_budget(profile, timing_systems, mo
     assert "model maximum" not in caplog.text
 
 
-def test_observed_mamba_pool_reaches_native_replay(profile, timing_systems):
+@pytest.mark.parametrize("architecture", ["UnregisteredMoeForCausalLM", "NemotronHForCausalLM"])
+def test_observed_mamba_pool_reaches_native_replay(profile, timing_systems, architecture, tmp_path, request):
     from aisim.runner import EngineReplayRunnerFactory
+    from aisim_core.sdk import perf_database
 
+    # Restored fits have no op database; their memory materializer still needs
+    # the test's system spec through the SDK's supported process-level roots.
+    previous = perf_database.explicit_systems_paths()
+    request.addfinalizer(lambda: perf_database.restore_systems_paths(previous))
+    perf_database.set_systems_paths([timing_systems])
+
+    profile["architecture"] = architecture
+    (Path(profile["model"]) / "config.json").write_text(json.dumps({"architectures": [architecture]}))
     profile["deployments"] = profile["deployments"][:1]
     profile["deployments"][0]["resources"] = {
         "cache_layout": "mamba_align",
@@ -1747,6 +1835,66 @@ def test_observed_mamba_pool_reaches_native_replay(profile, timing_systems):
         }
     )
     spec = prediction_to_replay_spec(config)
+    from aisim import _runtime
+    from aisim.runner import _materialize_engine_execution_spec
+
+    execution = _materialize_engine_execution_spec(spec, trace_block_size=8, record_per_request=False)
+    rank = execution["spec"]["engine"]["rank"]
+    # Exercise native materialization as a direct wire caller would: Python
+    # has already derived this field, but Rust must also admit the profile
+    # and install state geometry when the caller has not supplied it.
+    assert rank.pop("state_cache") == {"bytes_per_request": 320}
+    assert rank.pop("prefix_match_unit") == 2
+    from aisim_core.sdk import RustForwardPassPerfModel
+
+    # Use a restored whole-iteration fit, whose recurrent-family check is
+    # independent of the direct interpolation path used to prepare the wire.
+    for layout in ("mamba_align", "linear"):
+        fitted_wire = deepcopy(execution)
+        timing = fitted_wire["spec"]["engine"]["rank"]["timing_model"]["config"]
+        resources = timing["fpm_profile"]["deployments"][0]["resources"]
+        if layout == "linear":
+            resources.pop("mamba_cache")
+            resources.update(cache_layout="linear", kv_bytes_per_token=8)
+        timing.update(
+            estimation_mode="fpm_regression",
+            estimator_config={"fpm_regression": {"fit": {"kind": "spline"}}},
+        )
+        capacity_fields = {
+            "cuda_graph_reserved_bytes",
+            "gpu_memory_utilization",
+            "mem_fraction_static",
+            "free_gpu_memory_fraction",
+            "systems_path",
+        }
+        identity = {key: value for key, value in timing.items() if key not in capacity_fields}
+        model = RustForwardPassPerfModel.best_available(identity)
+        model.tune_with_fpms(
+            [
+                [
+                    {
+                        "version": 1,
+                        "wall_time": 0.01 + index * 0.000001,
+                        "scheduled_requests": {
+                            "num_prefill_requests": int(index % 3 != 0),
+                            "sum_prefill_tokens": 32 * (index + 1) if index % 3 != 0 else 0,
+                            "num_decode_requests": 1 + index % 8 if index % 3 != 1 else 0,
+                            "sum_decode_kv_tokens": 64 * (index + 1) if index % 3 != 1 else 0,
+                        },
+                    }
+                ]
+                for index in range(240)
+            ]
+        )
+        saved = model.save_state_snapshot(tmp_path / f"fit-{layout}")
+        timing.clear()
+        timing.update(saved)
+        if layout == "linear":
+            with pytest.raises(RuntimeError, match="requires explicit state_cache geometry"):
+                _runtime.run_replay_json(json.dumps(fitted_wire))
+        else:
+            native = json.loads(_runtime.run_replay_json(json.dumps(fitted_wire)))
+            assert native["completed_requests"] == 1
     lowered = materialize_aic_num_gpu_blocks(spec.backend_deployment.agg_engine_args)
     assert lowered["num_gpu_blocks"] == 99
     assert lowered["state_cache"] == {"bytes_per_request": 320}
