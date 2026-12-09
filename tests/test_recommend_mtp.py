@@ -9,6 +9,7 @@ from pydantic import ValidationError
 from aisim import EngineReplayRunnerFactory
 from aisim.config import CorePredictionConfig, CoreRecommendationConfig
 from aisim.config.engine import MtpDepthSearch, SchemeSpeculationConfig
+from aisim.generator.request import SweeperCandidateError, from_sweeper_candidate
 from aisim.predict import run_prediction
 from aisim.recommend import _state_capacity_resolver, recommendation_to_sweeper, run_recommendation
 from aisim.sweeper.model_hw import NoViableParallelConfig
@@ -60,11 +61,12 @@ def _kimi_recommendation(*, mode="aggregated", blocks=64, context=8192):
     )
 
 
-def test_inferred_state_pages_survive_recommendation_pruning_and_replay():
+def test_inferred_state_pages_survive_recommendation_pruning_and_replay(monkeypatch, supervised_child_budget):
     # Requested geometry holds only 4096 tokens. Prediction resolves TP4/TP8
     # pages to 1472/768 tokens, with three state pages reserved on each rank.
     config = CoreRecommendationConfig.model_validate_json(_kimi_recommendation().model_dump_json())
     factory = EngineReplayRunnerFactory(determinism="canonical_v1")
+    monkeypatch.setenv("_AISIM_SUPERVISED_BUDGET", supervised_child_budget)
     result = run_recommendation(config, stack="engine", runner_factory=factory, show_progress=False)
     pairs = set()
     for candidate in result.candidates:
@@ -78,6 +80,8 @@ def test_inferred_state_pages_survive_recommendation_pruning_and_replay():
             assert "Explicit MTP modeling is unsupported for KimiK3" in candidate.reason
             continue
         assert candidate.status == CandidateStatus.FEASIBLE, candidate.reason
+        with pytest.raises(SweeperCandidateError, match="deployment generation is unsupported.*saved prediction YAML"):
+            from_sweeper_candidate(candidate)
         saved = CorePredictionConfig.model_validate(candidate.prediction_config)
         assert saved.engine.workers.aggregated.parallelism.tensor == tp
         direct = run_prediction(saved, stack="engine", runner_factory=factory)

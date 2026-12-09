@@ -350,7 +350,8 @@ def from_sweeper_candidate(
         raise SweeperCandidateError("ngram deployment generation is unsupported; use the saved prediction YAML")
 
     if not config.get("afd_roles") and (
-        config.get("encoder") is not None or config.get("deployment_artifact_generation_supported") is False
+        config.get("encoder") is not None
+        or ("encoder_candidate" in config and config.get("deployment_artifact_generation_supported") is False)
     ):
         raise SweeperCandidateError("EPD deployment generation is unsupported; cannot drop the encoder pool")
     mode = _required_text(config, "deployment_mode")
@@ -360,6 +361,8 @@ def from_sweeper_candidate(
             "pass the concrete recommendation to 'aisim predict' to produce "
             "afd-replay-spec.json and afd-qualification.json"
         )
+    if config.get("deployment_artifact_generation_supported") is False:
+        raise SweeperCandidateError("deployment generation is unsupported. Use the saved prediction YAML")
     if mode not in {"agg", "disagg"}:
         raise SweeperCandidateError(f"candidate.config.deployment_mode must be 'agg' or 'disagg', got {mode!r}")
     workload_payload = _as_mapping(workload, label="workload")

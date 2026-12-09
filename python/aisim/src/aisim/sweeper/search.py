@@ -795,6 +795,7 @@ def _materialize_one(
                     )
             replay_spec = replace(replay_spec, backend_deployment=compiled.backend_deployment)
             runner_factory.capabilities().require_compatible(replay_spec)
+            sample["deployment_artifact_generation_supported"] = False
         if encoder is not None and prediction_config_factory is not None:
             from ..config.epd import validate_epd_prediction_mapping
 
