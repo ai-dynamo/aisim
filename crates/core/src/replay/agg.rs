@@ -2014,6 +2014,15 @@ where
     fn run_to_completion(&mut self) -> anyhow::Result<()> {
         while let ReplayStepOutcome::Settled { .. } = self.step()? {}
         if !self.drive_finalized {
+            // A run can end while a worker holds a completed pass's outputs.
+            // The pass has run, so its prefill work counts although its
+            // outputs never leave.
+            let held_prefill_tokens = self.engine.take_held_prefill_tokens()?;
+            self.collector
+                .on_completed_prefill_work(held_prefill_tokens);
+            if let Some(telemetry) = &mut self.telemetry {
+                telemetry.on_prefill_work(held_prefill_tokens);
+            }
             self.publish_final_telemetry_sample()?;
             self.drive_finalized = true;
         }
@@ -2051,15 +2060,6 @@ where
             Ok(()) => {}
         }
         ran?;
-        // A run can end while a worker holds a completed pass's outputs. The
-        // pass has run, so its prefill work counts although its outputs
-        // never leave.
-        let held_prefill_tokens = self.engine.take_held_prefill_tokens()?;
-        self.collector
-            .on_completed_prefill_work(held_prefill_tokens);
-        if let Some(telemetry) = &mut self.telemetry {
-            telemetry.on_prefill_work(held_prefill_tokens);
-        }
         if let Some(clock) = &self.wall_clock {
             warn_of_wall_clock_lag(clock);
         }
