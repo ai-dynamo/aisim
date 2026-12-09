@@ -2019,9 +2019,9 @@ where
         // cut short by its time limit leaves a step unfinished and only drops
         // its connections, which the workers report.
         match &ran {
-            Err(failure) => drop(self.engine.close_kv_connectors(Some(failure))),
+            Err(failure) => self.engine.fail_kv_connectors(failure),
             Ok(()) if self.cluster_in_flight() == 0 && !self.engine.connector_io_in_flight() => {
-                self.engine.close_kv_connectors(None)?;
+                self.engine.close_kv_connectors()?;
             }
             Ok(()) => {}
         }

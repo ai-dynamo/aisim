@@ -388,8 +388,9 @@ impl KvConnector {
 
     /// End the session of a run that failed with `error`, which the worker
     /// is told unless this session failed itself.
-    pub fn close_failed(&self, error: &str) -> Result<()> {
-        self.close_with(Some(error))
+    pub fn close_failed(&self, error: &str) {
+        // The session now reports `error` or its own, which the caller has.
+        let _ = self.close_with(Some(error));
     }
 
     fn close_with(&self, run_error: Option<&str>) -> Result<()> {

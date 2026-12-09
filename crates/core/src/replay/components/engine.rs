@@ -1401,27 +1401,38 @@ where
         Ok(true)
     }
 
-    /// End every worker's connector session: a complete run reports the
-    /// last finished requests, a failed one its `failure`. Returns the first
-    /// session that did not end cleanly.
-    pub(crate) fn close_kv_connectors(&mut self, failure: Option<&anyhow::Error>) -> Result<()> {
-        if self.connector_io.is_none() {
-            return Ok(());
-        }
-        let failure = failure.map(|error| format!("{error:#}"));
+    /// End every worker's connector session after a complete run, which
+    /// reports the last finished requests. Returns the first session that
+    /// did not end cleanly.
+    pub(crate) fn close_kv_connectors(&mut self) -> Result<()> {
         let mut closed = Ok(());
-        for worker in self.workers.iter().filter_map(Option::as_ref) {
-            for connector in worker.engine.kv_connectors() {
-                let result = match &failure {
-                    Some(failure) => connector.close_failed(failure),
-                    None => connector.close(),
-                };
-                if closed.is_ok() {
-                    closed = result;
-                }
+        for connector in self.kv_connectors() {
+            let result = connector.close();
+            if closed.is_ok() {
+                closed = result;
             }
         }
         closed
+    }
+
+    /// End every worker's connector session with the run's `failure`.
+    pub(crate) fn fail_kv_connectors(&mut self, failure: &anyhow::Error) {
+        let failure = format!("{failure:#}");
+        for connector in self.kv_connectors() {
+            connector.close_failed(&failure);
+        }
+    }
+
+    /// Every worker's connectors; none outside a wall-clock run.
+    fn kv_connectors(&self) -> Vec<Arc<KvConnector>> {
+        if self.connector_io.is_none() {
+            return Vec::new();
+        }
+        self.workers
+            .iter()
+            .filter_map(Option::as_ref)
+            .flat_map(|worker| worker.engine.kv_connectors())
+            .collect()
     }
 
     /// The outputs `worker_id` held, as the completions they belong to.
