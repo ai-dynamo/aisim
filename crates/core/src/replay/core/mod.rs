@@ -148,7 +148,9 @@ pub trait ReplayWorkloadSource {
     /// `on_causal_terminal(.., ReplayTerminalStatus::Canceled)` and reports no
     /// further `on_output_token`, including the output of a pass that had
     /// committed it; `on_quiescent` follows at once, or at that pass's
-    /// completion boundary.
+    /// completion boundary. Under SGLang's `host_loop` it can come later
+    /// still: at the completion boundary of the pass that observes the last
+    /// forward which ran the request.
     ///
     /// Like the step's requests, its cancellations take effect after the
     /// engine events due at this instant, so an output or a terminal the
