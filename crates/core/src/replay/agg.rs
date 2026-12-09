@@ -23,7 +23,7 @@ use super::scaling::{LatestFpmBuffer, ReplayScalingPolicy, ReplayScalingSnapshot
 use super::telemetry::{
     ReplaySchedulerIntervalMetrics, ReplayTelemetryCaptureSink, ReplayTelemetryHostCache,
     ReplayTelemetryObserver, ReplayTelemetryRuntime, ReplayTelemetrySampleKind,
-    ReplayTelemetrySnapshot, ReplayTrafficMetricsSnapshot,
+    ReplayTelemetrySnapshot, ReplayTrafficMetricsSnapshot, RunningSessions,
 };
 use super::{
     components::{
@@ -1335,7 +1335,14 @@ where
                 metrics,
             })
             .collect();
+        let running_sessions = self.telemetry_capture.as_ref().map(|_| {
+            let mut counts = RunningSessions::default();
+            self.engine
+                .collect_running_sessions("agg", &self.collector, &mut counts);
+            counts.finish()
+        });
         let snapshot = ReplayTelemetrySnapshot {
+            running_sessions,
             // A baseline is gauge-only: pending latency pairs wait for the next sample.
             completion_feedback: self
                 .collector
@@ -2882,6 +2889,16 @@ mod agentic_warmup_tests {
                     report.per_request[0].first_token_ms.map(|t| t + origin)
                 );
                 assert!(capture.samples.iter().any(|s| s.phase == "preparation"));
+                if interval == 7.0 {
+                    assert!(capture.samples.iter().any(|row| {
+                        row.phase == "profile"
+                            && row
+                                .sample
+                                .running_sessions
+                                .as_ref()
+                                .is_some_and(|counts| counts.fleet_running_sessions == Some(1))
+                    }));
+                }
                 assert!(
                     capture
                         .samples

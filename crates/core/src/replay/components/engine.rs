@@ -29,6 +29,7 @@ use crate::replay::engine::ReplayRoleFactory;
 use crate::replay::protocol::{DirectRequest, ForwardPassSnapshot, OutputSignal};
 use crate::replay::telemetry::{
     ReplayRankSchedulerInterval, ReplaySchedulerIntervalMetrics, ReplaySchedulerMetricsSnapshot,
+    RunningSessions,
 };
 
 // SGLang admission may require hundreds of effect-free passes while its
@@ -767,6 +768,47 @@ where
             .get_mut(owner.dp_rank as usize)
             .context("offline replay scheduler telemetry referenced an out-of-range DP rank")?
             .update(metrics, accumulate_cache)
+    }
+
+    pub(crate) fn collect_running_sessions<'a>(
+        &self,
+        role: &'static str,
+        collector: &'a TraceCollector,
+        counts: &mut RunningSessions<'a>,
+    ) {
+        for (worker_id, worker) in self.workers.iter().enumerate() {
+            let Some(worker) = worker else {
+                continue;
+            };
+            let sessions = worker.engine.ranks().try_fold(
+                rustc_hash::FxHashSet::default(),
+                |mut sessions, rank| {
+                    rank.try_for_each_running_request(|uuid| {
+                        sessions.insert(collector.running_session_key(uuid)?);
+                        Some(())
+                    })?;
+                    Some(sessions)
+                },
+            );
+            // The eager scheduler can finish a request internally before the
+            // shared pass boundary. Include committed IDs while Replay still
+            // owns them so such requests remain visible during the pass.
+            let sessions = sessions.and_then(|mut sessions| {
+                if let Some(pass) = &worker.pending_pass {
+                    for uuid in &pass.committed_requests {
+                        if worker
+                            .in_flight_by_rank
+                            .iter()
+                            .any(|ids| ids.contains(uuid))
+                        {
+                            sessions.insert(collector.running_session_key(uuid)?);
+                        }
+                    }
+                }
+                Some(sessions)
+            });
+            counts.record_worker(role, worker_id, sessions);
+        }
     }
 
     /// Return point-in-time gauge rows for every live worker/rank without

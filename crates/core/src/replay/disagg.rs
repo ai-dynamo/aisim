@@ -53,7 +53,7 @@ use super::state::{DisaggPhase, DisaggRequestState};
 use super::telemetry::{
     ReplaySchedulerIntervalMetrics, ReplayTelemetryCaptureSink, ReplayTelemetryHostCache,
     ReplayTelemetryObserver, ReplayTelemetryRuntime, ReplayTelemetrySampleKind,
-    ReplayTelemetrySnapshot, ReplayTrafficMetricsSnapshot,
+    ReplayTelemetrySnapshot, ReplayTrafficMetricsSnapshot, RunningSessions,
 };
 use crate::replay::handoff::{
     HandoffAction, HandoffActionOutcome, HandoffCompletion, HandoffFact, HandoffId, HandoffOrder,
@@ -3419,7 +3419,16 @@ where
                     metrics,
                 }),
         );
+        let running_sessions = self.telemetry_capture.as_ref().map(|_| {
+            let mut counts = RunningSessions::default();
+            self.prefill_engine
+                .collect_running_sessions("prefill", &self.collector, &mut counts);
+            self.decode_engine
+                .collect_running_sessions("decode", &self.collector, &mut counts);
+            counts.finish()
+        });
         let snapshot = ReplayTelemetrySnapshot {
+            running_sessions,
             // A baseline is gauge-only: pending latency pairs wait for the next sample.
             completion_feedback: self
                 .collector

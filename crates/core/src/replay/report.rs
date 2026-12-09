@@ -1424,6 +1424,25 @@ impl TraceCollector {
         );
     }
 
+    pub(crate) fn running_session_key(
+        &self,
+        uuid: &Uuid,
+    ) -> Option<super::telemetry::RunningSessionKey<'_>> {
+        let request = self.requests.get(uuid)?;
+        if let Some(id) = &request.agentic {
+            return Some((
+                id.lane_id.as_deref(),
+                Some(&id.play_id),
+                &id.conversation_id,
+            ));
+        }
+        Some((
+            None,
+            request.play_id.as_deref(),
+            request.session_id.as_deref()?,
+        ))
+    }
+
     /// Attach session/turn metadata to a request. Called by the disagg/agg
     /// runtimes when the workload driver provides it (multi-turn traces).
     /// Idempotent — set-once semantics, so calling on the same uuid more than

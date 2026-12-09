@@ -1109,6 +1109,10 @@ fn grouped_capacity_remedy(tokens: usize, chunked_prefill: bool) -> &'static str
 }
 
 impl VllmCore {
+    pub(crate) fn running_request_ids(&self) -> &FxHashSet<Uuid> {
+        &self.state.running_members
+    }
+
     pub(crate) fn per_rank_host_cache_metrics(&self) -> Option<crate::engine::HostCacheMetrics> {
         let mut metrics = self
             .native_host_offload
