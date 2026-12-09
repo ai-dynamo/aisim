@@ -249,8 +249,14 @@ checkpoint, so an `mtp` deployment records the profile `model` and
 enforce this, but selectors compare these fields exactly. A table recorded with
 other draft values fails with `No FPM cell matches`.
 
-The initial identity contract permits vLLM pure TP with DP1/PP1/CP1 and 1–5
-draft tokens. Acceptance length belongs to replay progress, not this timing
+The identity contract permits 1–5 draft tokens with PP1/CP1 on two backends:
+
+| Backend | Topologies | Row policy |
+|---|---|---|
+| `vllm` | Pure TP with DP1 (`moe_tp` 1 or `tp`, `moe_ep` 1) | `vllm_native_fpm_model_step_cuda_v1` |
+| `trtllm` | Any layout with `tp * dp == moe_tp * moe_ep`, including attention DP | `trtllm_iter_device_step_v1` |
+
+Acceptance length belongs to replay progress, not this timing
 selector. Omitting `execution_profile` preserves existing AR profile JSON and
 cell keys. Consumption requires explicit `estimation_mode: fpm_interpolation`,
 `method: direct`, `database_mode: SILICON`, `fallback_policy: deny`, and `nextn`
@@ -269,7 +275,7 @@ are invalid data, not a fallback opportunity.
 
 ### Native-CUDA measured rows
 
-Speculative-round rows require schema 7, backend `vllm`, sidecar
+vLLM speculative-round rows require schema 7, backend `vllm`, sidecar
 `measurement_policy: vllm_native_fpm_model_step_cuda_v1`, and sidecar
 `timing_scope: model_step_cuda`. Every row carries that same measurement policy
 and scope, plus:
@@ -297,6 +303,17 @@ listed above. Decode and cached-prefill rows must carry
 `kv_seed_regime: real_kv`. This policy records the complete model step,
 including sampling. It cannot supply speculative-round timing. Keep these
 observations separate from Dynamo scheduler wall-time measurements.
+
+TensorRT-LLM rows use schema 7, backend `trtllm` and the
+`trtllm_iter_device_step_v1` policy with sidecar
+`timing_scope: model_step_cuda` and the same per-row sample fields. A row holds
+one rank's device step time from the executor's iteration log
+(`prev_device_step_time`, paired with the iteration it timed). Rows are either
+full text AR or a measured speculative round under the identity above; one
+table may hold both. Decode and cached-prefill rows need `real_kv`, and an AR
+cell under this policy cannot price a verify-width decode. Decode-only passes
+of a runtime that replays captured CUDA graphs can be looked up at the captured
+batch with the [FPM iteration controls](../configuration.md#fpm-iteration-controls).
 
 ### Consuming a measured round
 
@@ -348,7 +365,7 @@ Replay resources require observed `runtime_memory` with a linear or supported
 Mamba align cache. The recorded usable KV pool already reflects draft and graph
 allocations. Capacity sizing does not subtract them again. Pending or analytically declared memory alone is
 insufficient. Grouped caches, generic `speculation` configurations, recorded
-DCP and non-pure-TP topologies remain unsupported on this route. Use `nextn`
+DCP and, for vLLM, non-pure-TP topologies remain unsupported on this route. Use `nextn`
 with the exact recorded `execution_profile`; generic speculation cost graphs
 must not be composed with measurements that already include the draft work.
 
@@ -365,7 +382,9 @@ prefill cell **plus a full decode round** at its exact totals, and the detailed
 rank reports `prefill_ms` and `decode_ms` without a decode baseline. This is the
 same total as ordinary replay's separate P/D phase composition for a measured
 round. It is an approximation for mixed iterations, not a measured mixed-round
-model. The profile's DP1 identity still requires exactly one rank. A fully
+model. A vLLM profile's DP1 identity still requires exactly one rank. A
+TensorRT-LLM profile prices every attention-DP rank this way and the pass takes
+the slowest. A fully
 prefix-cached prefill with no fresh token is decode-only. Static multi-round
 generation, per-operation and ad-hoc operation queries fail explicitly.
 Partial-width decode rounds still use the configured depth's timing. Enable
@@ -395,6 +414,21 @@ decode rows, and aggregated needs both. A ready table still can lack an individu
 query's measured domain. Missing timing and pending [resource memory](../memory.md)
 are independent: planning can validate a pending profile, but cache sizing and
 Replay need finalized resource evidence.
+
+### Decode holds
+
+Direct decode lookups have two holds, labelled in query evidence.
+Per-request context is capped, so a smaller measured batch cannot reach the
+total past KV of a nearly full larger batch; an unpadded decode batch (an eager
+attention-DP pass) can then have no two-sided bracket. When the query's total
+KV lies beyond the end of every smaller in-regime batch's curve, it takes the
+nearest larger covered batch (`upper_batch_hold`). That is an upper bound, the
+time it would cost padded to that batch. A query whose total KV lies below the
+start of its own batch's curve, as a padded graph batch's can, takes that
+curve's first point (`kv_floor_hold`), also an upper bound. So does the larger
+row of a bracket whose smaller row covers the query but whose larger row's
+curve starts just above it. Any other missing bracket stays unsupported, and
+coverage counts holds apart from interpolations.
 
 ### External whole-forward FPM data
 
@@ -450,7 +484,9 @@ and `FpmQueryPurpose`.
 
 A snapshot has cumulative `queries`, `prefill`, `decode` and
 `mixed_decode_baseline` counts, each with `measured`, `interpolated` and
-`unsupported`. Classification comes from the native lookup that supplied or
+`unsupported`, plus `measured_ms` and `interpolated_ms`, the summed latency of
+those lookups. Each count block also has `held` and `held_ms` for
+[decode holds](#decode-holds). Classification comes from the native lookup that supplied or
 rejected the timing, including mixed-pass decode-floor lookups. Counts describe
 `native_lookup_resolutions`; they are not request or replay-iteration counts,
 and an external timing-cache hit adds no lookup. The snapshot retains up to 128

@@ -746,13 +746,13 @@ impl ForwardPassPerfModelConfig {
             return Err(invalid("FPM profile model identity mismatch"));
         }
         let execution = self.validate_fpm_execution()?;
-        if self.backend != BackendKind::Vllm
+        if !matches!(self.backend, BackendKind::Vllm | BackendKind::Trtllm)
             || self.pp != 1
             || (self.nextn != 0 && execution.is_none())
             || self.speculation.is_some()
         {
             return Err(invalid(
-                "FPM resources require vLLM PP1 plain autoregressive execution",
+                "FPM resources require vLLM or TensorRT-LLM PP1 execution, autoregressive or a measured round",
             ));
         }
         let deployment = self
@@ -770,6 +770,11 @@ impl ForwardPassPerfModelConfig {
         )
         .map_err(|error| invalid(format!("FPM resource profile: {error}")))?;
         resources.validate()?;
+        if self.backend == BackendKind::Trtllm && resources.cache_layout != FpmCacheLayout::Linear {
+            return Err(invalid(
+                "TensorRT-LLM FPM resources support a linear cache only",
+            ));
+        }
         if execution.is_some()
             && (resources.cache_layout == FpmCacheLayout::Grouped
                 || resources.runtime_memory.is_none())
@@ -922,9 +927,11 @@ impl FpmResourceConfig {
         if self.cache_layout == FpmCacheLayout::Unmodeled {
             self.require_memory()?;
         }
-        if request.memory_fraction_kind != "of_total" {
+        // A recorded runtime pool is the allocation itself, whatever fraction
+        // kind the runtime applied (TensorRT-LLM sizes from free memory).
+        if request.memory_fraction_kind != "of_total" && self.runtime_memory.is_none() {
             return Err(invalid(
-                "vLLM FPM resources require memory_fraction_kind='of_total'",
+                "FPM resources without recorded runtime_memory require memory_fraction_kind='of_total'",
             ));
         }
         let fraction = request.memory_fraction_value;

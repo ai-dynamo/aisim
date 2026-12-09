@@ -580,6 +580,10 @@ pub struct FpmInterpolationConfig {
     /// Match null profile identities only for these unspecified quant modes.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unrecorded_quant_modes: Vec<UnrecordedFpmQuantMode>,
+    /// Captured decode graphs: decode-only passes are looked up at the
+    /// captured batch the runtime replays. Requires explicit direct interpolation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cuda_graph: Option<super::iteration::FpmCudaGraph>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -594,6 +598,18 @@ pub enum UnrecordedFpmQuantMode {
 }
 
 impl FpmInterpolationConfig {
+    /// Validate the iteration controls' own shape.
+    pub(crate) fn validate_iteration_controls(&self) -> Result<(), AicError> {
+        if let Some(graph) = &self.cuda_graph {
+            graph.validate()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn has_iteration_controls(&self) -> bool {
+        self.cuda_graph.is_some()
+    }
+
     pub(crate) fn validate_profile_options(&self) -> Result<(), AicError> {
         // A multimodal checkpoint may have an explicit text-only timing
         // profile. This changes timing scope, not its recorded precision;
@@ -1404,6 +1420,7 @@ impl EstimatorConfig {
             }
         }
         self.selector.validate()?;
+        self.fpm_interpolation.validate_iteration_controls()?;
         if let Some(snapshot) = &self.state_snapshot {
             snapshot.validate()?;
         }

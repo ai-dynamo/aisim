@@ -940,6 +940,18 @@ impl ForwardPassPerfModelConfig {
                 "collect_coverage requires estimation_mode='fpm_interpolation', method='direct', and fallback_policy='deny'",
             ));
         }
+        if self
+            .estimator_config
+            .fpm_interpolation
+            .has_iteration_controls()
+            && (self.estimation_mode != EstimationMode::FpmInterpolation
+                || self.estimator_config.fpm_interpolation.method
+                    != super::FpmInterpolationMethod::Direct)
+        {
+            return Err(invalid_config(
+                "fpm_interpolation.cuda_graph requires estimation_mode='fpm_interpolation' and method='direct'",
+            ));
+        }
         let unknown = self.unknown_identity_facts();
         if !unknown.is_empty() {
             // Native estimators compile and look up performance data by
@@ -1158,16 +1170,26 @@ impl ForwardPassPerfModelConfig {
                 "speculative-round FPM nextn must match num_draft_tokens and cannot use generic speculation",
             ));
         }
-        if self.backend != BackendKind::Vllm
-            || self.pp != 1
-            || self.attention_dp != 1
-            || self.cp_size.is_some_and(|cp| cp != 1)
-            || self.dcp.is_some()
-            || self.moe_ep_size.is_some_and(|ep| ep != 1)
-            || self.moe_tp_size.is_some_and(|tp| tp != 1 && tp != self.tp)
-        {
+        // An unset MoE TP fills the remaining ranks of the attention group.
+        let moe_ep = self.moe_ep_size.unwrap_or(1).max(1);
+        let moe_tp = self
+            .moe_tp_size
+            .unwrap_or_else(|| (self.tp.saturating_mul(self.attention_dp) / moe_ep).max(1));
+        if !super::execution::sd_round_topology_supported(
+            self.backend.as_str(),
+            [
+                self.tp,
+                self.pp,
+                self.attention_dp,
+                moe_tp,
+                moe_ep,
+                self.cp_size.unwrap_or(1),
+            ],
+            self.dcp.is_some(),
+        ) {
             return Err(invalid_config(
-                "speculative-round FPM supports vLLM pure TP with PP1/DP1/CP1 and no recorded DCP",
+                "speculative-round FPM supports vLLM pure TP, or TensorRT-LLM TP/TEP/DEP with tp*dp == moe_tp*moe_ep, \
+                 with PP1/CP1 and no recorded DCP",
             ));
         }
         Ok(Some(binding))

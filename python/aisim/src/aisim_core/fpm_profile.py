@@ -490,7 +490,7 @@ class _FpmTimingDeploymentProfile(_ProfileModel):
     """One hardware, runtime, topology, precision and optional serving-role identity."""
 
     system: _Nonempty
-    backend: Literal["vllm", "sglang"]
+    backend: Literal["vllm", "sglang", "trtllm"]
     # Registration may precede target-container version detection. Such a
     # profile is a draft; simulation still requires a literal selected version.
     backend_version: _Nonempty | None = None
@@ -568,10 +568,18 @@ class _FpmTimingDeploymentProfile(_ProfileModel):
     def _deployment_identity(self) -> _FpmTimingDeploymentProfile:
         if self.backend == "sglang" and (self.resources is not None or self.execution_profile is not None):
             raise ValueError("SGLang FPM profiles support standalone forward-pass timing only")
-        if self.execution_profile is not None and not (
-            self.dp == 1 and self.pp == 1 and self.cp == 1 and self.moe_ep == 1 and self.moe_tp in (1, self.tp)
+        if (
+            self.execution_profile is not None
+            and self.backend == "vllm"
+            and not (self.dp == 1 and self.moe_ep == 1 and self.moe_tp in (1, self.tp))
         ):
             raise ValueError("speculative-round FPM identity currently requires vLLM pure TP with DP1/PP1/CP1")
+        if (
+            self.execution_profile is not None
+            and self.backend == "trtllm"
+            and self.tp * self.dp != self.moe_tp * self.moe_ep
+        ):
+            raise ValueError("TensorRT-LLM speculative-round FPM identity requires tp*dp == moe_tp*moe_ep")
         modes = {
             "gemm_quant_mode": quantization.GEMMQuantMode,
             "moe_quant_mode": quantization.MoEQuantMode,
@@ -640,7 +648,7 @@ class _FpmTimingDeploymentProfile(_ProfileModel):
 class FpmDeploymentProfile(_FpmTimingDeploymentProfile):
     """A complete deployment for resource-dependent configuration consumers."""
 
-    backend: Literal["vllm"]
+    backend: Literal["vllm", "trtllm"]
     resources: FpmResourceProfile
 
 

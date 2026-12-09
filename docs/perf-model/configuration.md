@@ -391,6 +391,9 @@ fields report their nested paths. The supported namespaces are:
   evidence from actual direct-FPM lookups, as described below. It requires
   explicit `estimation_mode: fpm_interpolation`, resolved `method: direct`, and
   `fallback_policy: deny`. It is omitted from normalized serialization when false.
+- `fpm_interpolation.cuda_graph`: absent by default. CUDA-graph padding of
+  decode-only passes for a whole-forward profile. See
+  [FPM iteration controls](#fpm-iteration-controls).
 - `temporary_mixed_composition`: absent by default. An explicit learned-model
   policy for original self-benchmark A/A+C workloads. It pins missing mixed
   classes to the configured FPM interpolation method and optionally independent hybrid correction;
@@ -666,6 +669,29 @@ computation are owned by Rust.
 
 For fit configuration see [Online regression](methods/online-regression.md).
 For direct measurement coverage see [Whole-forward FPM](methods/whole-forward.md).
+
+#### FPM iteration controls
+
+A whole-forward step table records each pass at its own scheduled shape. A
+runtime that replays captured CUDA graphs instead runs a decode-only pass at a
+captured batch size. The `cuda_graph` iteration control under
+`estimator_config.fpm_interpolation` looks such passes up at the size the
+runtime replays. It requires explicit `estimation_mode: fpm_interpolation`,
+resolved `method: direct`, and a whole-model FPM engine without
+operation-level draft tails. It is omitted from normalized serialization when
+absent.
+
+| Field | Default | Behavior |
+| --- | --- | --- |
+| `fpm_interpolation.cuda_graph.batch_sizes` | Required in `cuda_graph` | Captured decode batch sizes per rank, in requests. Strictly increasing, positive. |
+| `fpm_interpolation.cuda_graph.enable_padding` | `false` | Look a decode-only pass up at the next captured size not below its batch. Without padding every pass is looked up at its own batch: only an exactly captured batch replays a graph. |
+
+**Padding.** A pass in which no rank has prefill work is a CUDA-graph decode
+pass. With `enable_padding`, every busy rank is looked up at the captured size
+for the largest rank's decode batch; KV totals stay the real ones. A batch
+above the largest captured size runs eagerly at its own shape. A pass with any
+prefill row runs eagerly on every rank at its own shape. An idle attention-DP
+rank stays idle. The detailed estimate's rank queries report the padded batch.
 
 ### State snapshots
 

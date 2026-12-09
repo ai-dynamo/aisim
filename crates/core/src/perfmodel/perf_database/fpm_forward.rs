@@ -67,6 +67,11 @@ pub const FPM_FORWARD_PARTITION_POLICY: &str = "balanced_v1";
 pub const FPM_FORWARD_MEASUREMENT_POLICY: &str = "dynamo_native_single_sample_v1";
 pub const FPM_NATIVE_CUDA_MEASUREMENT_POLICY: &str = "vllm_native_fpm_model_step_cuda_v1";
 pub const FPM_NATIVE_AR_CUDA_MEASUREMENT_POLICY: &str = "vllm_native_ar_model_step_cuda_v1";
+/// TensorRT-LLM per-iteration device step time (`prev_device_step_time` of the
+/// executor's iteration log) of one rank, with the same model-step CUDA row
+/// contract as the native vLLM policies. Rows are full text autoregressive or
+/// carry a measured speculative-round identity.
+pub const FPM_TRTLLM_ITER_DEVICE_STEP_POLICY: &str = "trtllm_iter_device_step_v1";
 /// Single-sample latency plus a separate >= 2 s power window (schema 8, vLLM).
 pub const FPM_FORWARD_POWER_MEASUREMENT_POLICY: &str =
     "dynamo_native_single_sample_power_window_v1";
@@ -90,6 +95,9 @@ enum MeasurementPolicy {
     /// Full text autoregressive execution: the complete native vLLM model
     /// step CUDA time, including sampling, with the same sample selection.
     NativeArCudaActualSample,
+    /// TensorRT-LLM iteration-log device step time of one rank, with the
+    /// native CUDA row contract; AR or speculative-round execution.
+    TrtllmIterDeviceStep,
     /// Schema 8: single-sample latency with a per-row `power_w` column.
     SingleSamplePowerWindow,
 }
@@ -104,6 +112,7 @@ impl MeasurementPolicy {
             Self::SglangNativeFpmMedian => "sglang_native_fpm_radix_seed_median_v1",
             Self::NativeCudaActualSample => FPM_NATIVE_CUDA_MEASUREMENT_POLICY,
             Self::NativeArCudaActualSample => FPM_NATIVE_AR_CUDA_MEASUREMENT_POLICY,
+            Self::TrtllmIterDeviceStep => FPM_TRTLLM_ITER_DEVICE_STEP_POLICY,
             Self::SingleSamplePowerWindow => FPM_FORWARD_POWER_MEASUREMENT_POLICY,
         }
     }
@@ -117,6 +126,7 @@ impl MeasurementPolicy {
             | Self::SglangNativeFpmMedian
             | Self::NativeCudaActualSample
             | Self::NativeArCudaActualSample
+            | Self::TrtllmIterDeviceStep
             | Self::SingleSamplePowerWindow => None,
         }
     }
@@ -128,6 +138,7 @@ impl MeasurementPolicy {
             | Self::PerRowFullGrid
             | Self::NativeCudaActualSample
             | Self::NativeArCudaActualSample
+            | Self::TrtllmIterDeviceStep
             | Self::SingleSamplePowerWindow => None,
             Self::VllmNativeFpmMedian => Some("glm53flash_prefix_cache_real_seed_v1"),
             Self::SglangNativeFpmMedian => Some("glm53flash_sglang_radix_real_seed_v1"),
@@ -141,6 +152,7 @@ impl MeasurementPolicy {
             | Self::PerRowFullGrid
             | Self::NativeCudaActualSample
             | Self::NativeArCudaActualSample
+            | Self::TrtllmIterDeviceStep
             | Self::SingleSamplePowerWindow => None,
             Self::VllmNativeFpmMedian => Some("dynamo_vllm_instrumented_scheduler_fpm_wall_time"),
             Self::SglangNativeFpmMedian => Some("sglang_native_fpm_rank0_device_timer_wall_time"),
@@ -667,6 +679,15 @@ fn validate_sidecar(
                 MeasurementPolicy::NativeCudaActualSample
             }
         }
+        (Some(FPM_TRTLLM_ITER_DEVICE_STEP_POLICY), Some(7), "trtllm") => {
+            if metadata.get("timing_scope").and_then(|v| v.as_str()) != Some("model_step_cuda") {
+                return Err(structural(
+                    "TensorRT-LLM device-step FPM sidecar requires timing_scope=model_step_cuda"
+                        .into(),
+                ));
+            }
+            MeasurementPolicy::TrtllmIterDeviceStep
+        }
         _ => {
             return Err(structural(format!(
                 "unsupported FPM measurement_policy={:?} for schema {schema_version:?} backend {backend:?}: {}",
@@ -890,7 +911,9 @@ fn load_pair(
     };
     let native_cuda_columns = if matches!(
         measurement_policy,
-        MeasurementPolicy::NativeCudaActualSample | MeasurementPolicy::NativeArCudaActualSample
+        MeasurementPolicy::NativeCudaActualSample
+            | MeasurementPolicy::NativeArCudaActualSample
+            | MeasurementPolicy::TrtllmIterDeviceStep
     ) {
         Some([
             reader.col("timing_scope")?,
@@ -1123,7 +1146,13 @@ fn load_pair(
                 "FPM row {index}: AR native CUDA policy requires full text autoregressive execution"
             )));
         }
-        if speculative.is_some()
+        if measurement_policy == MeasurementPolicy::TrtllmIterDeviceStep {
+            if !legacy_execution && speculative.is_none() {
+                return Err(structural(format!(
+                    "FPM row {index}: TensorRT-LLM device-step rows must be autoregressive or a measured speculative round"
+                )));
+            }
+        } else if speculative.is_some()
             != (measurement_policy == MeasurementPolicy::NativeCudaActualSample)
         {
             return Err(structural(format!(
@@ -1131,20 +1160,25 @@ fn load_pair(
             )));
         }
         if speculative.is_some()
-            && (backend != "vllm"
-                || get_int("tp")? == 0
-                || get_int("pp")? != 1
-                || get_int("dp")? != 1
-                || get_int("cp")? != 1
-                || get_int("moe_ep")? != 1
-                || (get_int("moe_tp")? != 1 && get_int("moe_tp")? != get_int("tp")?)
-                || match_identity[13] != "False"
+            && (!crate::perfmodel::fpm::execution::sd_round_topology_supported(
+                backend,
+                [
+                    get_int("tp")?,
+                    get_int("pp")?,
+                    get_int("dp")?,
+                    get_int("moe_tp")?,
+                    get_int("moe_ep")?,
+                    get_int("cp")?,
+                ],
+                false,
+            ) || match_identity[13] != "False"
                 || match_identity[14] != "False"
                 || match_identity[17] != "none"
                 || match_identity[18] != "text")
         {
             return Err(structural(format!(
-                "FPM row {index}: speculative-round data requires vLLM pure TP, DP1/PP1/CP1 and text execution"
+                "FPM row {index}: speculative-round data requires a supported {backend} topology \
+                 (vLLM pure TP DP1; TensorRT-LLM tp*dp == moe_tp*moe_ep), PP1/CP1 and text execution"
             )));
         }
         let dcp = dcp_col.map(|col| row.u32(col)).transpose()?;
@@ -1228,7 +1262,10 @@ fn load_pair(
         // their latency value is healed by the replacement pass below, after
         // the duplicate/collision checks.
         let kv_seed_regime = row.str_optional(kv_seed_col)?.unwrap_or("");
-        if (measurement_policy == MeasurementPolicy::NativeArCudaActualSample || !legacy_execution)
+        if (matches!(
+            measurement_policy,
+            MeasurementPolicy::NativeArCudaActualSample | MeasurementPolicy::TrtllmIterDeviceStep
+        ) || !legacy_execution)
             && (workload_kind == "decode" || total_kv_read_tokens > 0)
             && kv_seed_regime != FPM_KV_SEED_REAL_KV
         {
@@ -1421,7 +1458,12 @@ fn load_pair(
                 direct_prefill_by_tokens: OnceLock::new(),
                 direct_decode: BTreeMap::new(),
                 direct_decode_rungs: Vec::new(),
-                native_ar_only: measurement_policy == MeasurementPolicy::NativeArCudaActualSample,
+                native_ar_only: measurement_policy == MeasurementPolicy::NativeArCudaActualSample
+                    || (measurement_policy == MeasurementPolicy::TrtllmIterDeviceStep
+                        && row.match_identity[15..FPM_CELL_MATCH_COLUMNS.len()]
+                            .iter()
+                            .map(String::as_str)
+                            .eq(LEGACY_EXECUTION_IDENTITY)),
                 has_power_column: power_col.is_some(),
                 warned_fmha_model_modes: Mutex::new(BTreeSet::new()),
             },
@@ -1710,6 +1752,9 @@ pub(crate) mod tests {
         pub partition_policy: &'static str,
         pub tp: u32,
         pub moe_tp: Option<u32>,
+        /// Attention-DP and MoE-EP sizes; 1 when unset.
+        pub dp: Option<u32>,
+        pub moe_ep: Option<u32>,
         /// Overrides the coordinate-derived cell_id (collision tests).
         pub cell_id: Option<&'static str>,
         pub system: &'static str,
@@ -1773,6 +1818,8 @@ pub(crate) mod tests {
                 partition_policy: FPM_FORWARD_PARTITION_POLICY,
                 tp: 4,
                 moe_tp: None,
+                dp: None,
+                moe_ep: None,
                 cell_id: None,
                 system: "b200_sxm",
                 backend: "vllm",
@@ -1956,6 +2003,12 @@ pub(crate) mod tests {
             let mut values = default_identity(r.tp);
             if let Some(moe_tp) = r.moe_tp {
                 values[8] = moe_tp.to_string();
+            }
+            if let Some(dp) = r.dp {
+                values[7] = dp.to_string();
+            }
+            if let Some(moe_ep) = r.moe_ep {
+                values[9] = moe_ep.to_string();
             }
             values
         };
@@ -2365,6 +2418,60 @@ pub(crate) mod tests {
                     .unwrap();
                 // The fixture records 7 ms at B8/KV4096, including for an actual median sample.
                 assert_eq!(cell.direct_decode[&8][&4096], 7.0);
+            } else {
+                assert!(table.cells().is_err(), "accepted {mutation}");
+            }
+        }
+    }
+
+    #[test]
+    fn trtllm_device_step_policy_admits_ar_and_measured_rounds_only() {
+        for mutation in [
+            "speculative",
+            "autoregressive",
+            "vllm_policy",
+            "fake_kv",
+            "phase",
+            "sidecar_clock",
+            "moe_tp_one",
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut rows = speculative_rows();
+            for row in &mut rows {
+                row.backend = "trtllm";
+                let sample = row.native_cuda.as_mut().unwrap();
+                sample.policy = FPM_TRTLLM_ITER_DEVICE_STEP_POLICY;
+                match mutation {
+                    "autoregressive" => row.execution = Some(LEGACY_EXECUTION_IDENTITY),
+                    "vllm_policy" => sample.policy = FPM_NATIVE_CUDA_MEASUREMENT_POLICY,
+                    "fake_kv" => row.kv_seed_regime = Some("fake_fallback"),
+                    "phase" => row.execution = Some(["", "decoder_bounded", "none", "text"]),
+                    // TensorRT-LLM rounds need tp * dp == moe_tp * moe_ep.
+                    "moe_tp_one" => row.moe_tp = Some(1),
+                    _ => {}
+                }
+            }
+            write_pair_with(tmp.path(), &rows, |metadata| {
+                metadata.insert("backend".into(), "trtllm".into());
+                if mutation == "sidecar_clock" {
+                    metadata.insert("timing_scope".into(), "scheduler_wall_time".into());
+                }
+            });
+            let table = FpmForwardTable::new_with_replacement(
+                tmp.path().to_path_buf(),
+                "b200_sxm",
+                "trtllm",
+                "0.25.1",
+                true,
+            );
+            if matches!(mutation, "speculative" | "autoregressive") {
+                let mut identity = default_identity(4);
+                if mutation == "speculative" {
+                    identity[16] = rows[0].execution.unwrap()[1].to_owned();
+                }
+                let cell = table.select_cell(&identity, "org/model-a", None).unwrap();
+                assert_eq!(cell.direct_decode[&8][&4096], 7.0);
+                assert_eq!(cell.native_ar_only, mutation == "autoregressive");
             } else {
                 assert!(table.cells().is_err(), "accepted {mutation}");
             }

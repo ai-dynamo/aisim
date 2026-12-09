@@ -242,8 +242,10 @@ def _check_execution_rows(parquet: Path, columns: set[str], policy: str) -> tupl
     # Match the native schema-7 reader. A legacy full-text row can predate KV seed provenance.
     required = [*EXECUTION_COLUMNS, "workload_kind", "total_kv_read_tokens"]
     speculative_policy = policy == "vllm_native_fpm_model_step_cuda_v1"
+    # TensorRT-LLM device-step rows are autoregressive or a measured speculative round.
+    either_policy = policy == "trtllm_iter_device_step_v1"
     topology = ["tp", "pp", "dp", "cp", "moe_ep", "moe_tp"]
-    if speculative_policy:
+    if speculative_policy or either_policy:
         if "dcp" in columns:
             topology.append("dcp")
         required.extend([*topology, "enable_wideep", "enable_eplb"])
@@ -281,7 +283,7 @@ def _check_execution_rows(parquet: Path, columns: set[str], policy: str) -> tupl
             }
         except ValueError as exc:
             return "library-execution-identity", str(exc)
-        if speculative_policy and any(batch.column(name).type != pa.int64() for name in topology):
+        if (speculative_policy or either_policy) and any(batch.column(name).type != pa.int64() for name in topology):
             return "library-execution-identity", "speculative-round topology requires native INT64 columns"
         for row in batch.to_pylist():
             if any(type(row[name]) is not type(value) or row[name] != value for name, value in evidence.items()):
@@ -289,22 +291,29 @@ def _check_execution_rows(parquet: Path, columns: set[str], policy: str) -> tupl
             execution = tuple(row[name] for name in EXECUTION_COLUMNS)
             config_bound = execution != LEGACY_EXECUTION_IDENTITY
             speculative = row["execution_profile"] in speculative_profiles
-            if speculative != speculative_policy:
+            if either_policy:
+                if config_bound and not speculative:
+                    return (
+                        "library-measurement-policy",
+                        "TensorRT-LLM device-step rows must be autoregressive or a measured speculative round",
+                    )
+            elif speculative != speculative_policy:
                 return (
                     "library-measurement-policy",
                     "speculative-round execution requires the native CUDA measurement policy and vice versa",
                 )
             if speculative and (
-                row["tp"] is None
-                or not 1 <= row["tp"] <= MAX_WORKLOAD_COORDINATE
-                or row["moe_tp"] not in (1, row["tp"])
-                or any(row.get(name, 1) != 1 for name in ("pp", "dp", "cp", "moe_ep", "dcp"))
+                not _speculative_topology_supported(row, either_policy)
                 or row["enable_wideep"] is not False
                 or row["enable_eplb"] is not False
                 or row["engram_residency"] != "none"
                 or row["input_modality"] != "text"
             ):
-                return "library-execution-identity", "speculative-round data requires vLLM pure TP and text execution"
+                return (
+                    "library-execution-identity",
+                    "speculative-round data requires a supported topology (vLLM pure TP DP1; TensorRT-LLM "
+                    "tp*dp == moe_tp*moe_ep), PP1/CP1/DCP1 and text execution",
+                )
             if policy == "vllm_native_ar_model_step_cuda_v1" and config_bound:
                 return (
                     "library-measurement-policy",
@@ -321,12 +330,25 @@ def _check_execution_rows(parquet: Path, columns: set[str], policy: str) -> tupl
             if median and seed == "fake_fallback":
                 return "library-measurement-policy", "native median measurements cannot use fake_fallback KV state"
             if (
-                (config_bound or policy == "vllm_native_ar_model_step_cuda_v1")
+                (config_bound or policy in ("vllm_native_ar_model_step_cuda_v1", "trtllm_iter_device_step_v1"))
                 and (row["workload_kind"] == "decode" or row["total_kv_read_tokens"] > 0)
                 and seed != "real_kv"
             ):
                 return "library-kv-seed", "config-bound cached prefill/decode requires real_kv provenance"
     return None
+
+
+def _speculative_topology_supported(row: dict, trtllm: bool) -> bool:
+    """Mirror ``sd_round_topology_supported`` in ``crates/core/src/perfmodel/fpm/execution.rs``."""
+    sizes = [row.get(name) for name in ("tp", "dp", "moe_tp", "moe_ep")]
+    if any(type(size) is not int or not 1 <= size <= MAX_WORKLOAD_COORDINATE for size in sizes):
+        return False
+    if any(row.get(name, 1) != 1 for name in ("pp", "cp", "dcp")):
+        return False
+    tp, dp, moe_tp, moe_ep = sizes
+    if trtllm:
+        return tp * dp == moe_tp * moe_ep
+    return dp == 1 and moe_ep == 1 and moe_tp in (1, tp)
 
 
 _MEDIAN_ROW_POLICY = {

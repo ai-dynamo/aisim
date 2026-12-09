@@ -31,6 +31,11 @@ timing_systems = workflow.timing_systems
 forbid_registered_model = workflow.forbid_registered_model
 
 
+def _lookup_counts(counts):
+    """The lookup counts of a coverage block, without its latency sums and holds."""
+    return {key: counts[key] for key in ("measured", "interpolated", "unsupported")}
+
+
 @pytest.fixture
 def evidence_systems(timing_systems):
     path = Path(timing_systems) / "data/h200_sxm/vllm/0.25.1/fpm_forward_perf.parquet"
@@ -195,7 +200,7 @@ def test_canonical_detailed_query_support(
     assert json.loads(json.dumps(detailed)) == detailed
     coverage = model.fpm_query_coverage()
     if collect_coverage:
-        assert coverage["queries"] == {
+        assert _lookup_counts(coverage["queries"]) == {
             "measured": 2 if resolution == "exact_lookup" else 0,
             "interpolated": 0 if resolution == "exact_lookup" else 2,
             "unsupported": 0,
@@ -215,13 +220,13 @@ def test_detailed_coverage_retains_mixed_baseline_and_unsupported_queries(profil
     assert detailed["latency_ms"] == 18.0
     assert len(detailed["ranks"][0]["queries"]) == 3
     coverage = model.fpm_query_coverage()
-    assert coverage["queries"] == {"measured": 1, "interpolated": 2, "unsupported": 0}
-    assert coverage["mixed_decode_baseline"] == {"measured": 0, "interpolated": 1, "unsupported": 0}
+    assert _lookup_counts(coverage["queries"]) == {"measured": 1, "interpolated": 2, "unsupported": 0}
+    assert _lookup_counts(coverage["mixed_decode_baseline"]) == {"measured": 0, "interpolated": 1, "unsupported": 0}
     with pytest.raises(Exception, match="unsupported|outside"):
         model.estimate_forward_pass_detailed(prefill(20))
     assert model.estimate_forward_pass_detailed({})["latency_ms"] == 0.0
     coverage = model.fpm_query_coverage()
-    assert coverage["queries"] == {"measured": 1, "interpolated": 2, "unsupported": 1}
+    assert _lookup_counts(coverage["queries"]) == {"measured": 1, "interpolated": 2, "unsupported": 1}
     assert coverage["gaps"][0]["coordinates"] == {
         "batch_size": 1.0,
         "total_prefill_tokens": 20.0,
@@ -354,7 +359,11 @@ def test_kv_first_marker_survives_saved_config_and_chunked_replay(profile, kv_fi
     fallback = next(query for query in queries if query["resolution"] == "kv_first_interpolation")
     assert [point["weight"] for point in fallback["support"]] == [0.125, 0.125, 0.5625, 0.1875]
     native = reports[0].metadata["native_report"]
-    assert native["fpm_query_coverage"]["queries"] == {"measured": 0, "interpolated": 2, "unsupported": 0}
+    assert _lookup_counts(native["fpm_query_coverage"]["queries"]) == {
+        "measured": 0,
+        "interpolated": 2,
+        "unsupported": 0,
+    }
     details = build_prediction_details(native, ("source", "time"))
     schema = json.loads(
         (Path(__file__).resolve().parents[1] / "docs/reference/schemas/prediction-details.schema.json").read_text()
@@ -396,7 +405,11 @@ def test_native_prediction_replay_and_source_detail_roundtrip(profile, evidence_
             assert native["fpm_query_coverage"]["status"] == "covered"
             # Each request has one measured prefill, one measured decode and one
             # interpolated decode; its first output token is produced by prefill.
-            assert native["fpm_query_coverage"]["queries"] == {"measured": 6, "interpolated": 3, "unsupported": 0}
+            assert _lookup_counts(native["fpm_query_coverage"]["queries"]) == {
+                "measured": 6,
+                "interpolated": 3,
+                "unsupported": 0,
+            }
         else:
             assert "fpm_query_coverage" not in native
     wall_clock_metrics = {"wall_time_ms", "processed_tokens_per_s", "processed_output_tokens_per_s"}

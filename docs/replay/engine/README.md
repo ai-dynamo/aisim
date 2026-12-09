@@ -539,7 +539,10 @@ See [the support-matrix version boundary](../../perf-model/support-matrix.md#ver
 
 With `engine.fpm_profile`, set `engine.backend_version` to the literal version
 recorded by the selected deployment, such as `0.33.0`. This also applies when
-a catalog alias resolves to that version.
+a catalog alias resolves to that version. A profile serves `backend: vllm`
+(aggregated or disaggregated) or `backend: trtllm` (aggregated, linear cache
+with recorded `runtime_memory`). A literal version outside the system's
+queryable slots also needs `AIC_ALLOW_UNLISTED_VERSIONS=1`.
 
 <a id="worker-roles"></a>
 

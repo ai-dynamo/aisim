@@ -3853,6 +3853,54 @@ def test_effective_sidecar_must_match_native_admission(mutation, message):
         check_effective_measurement_policy(metadata, system="s", backend="vllm", backend_version="1")
 
 
+@pytest.mark.parametrize(
+    "policy, backend, accepted",
+    [
+        ("trtllm_iter_device_step_v1", "trtllm", True),
+        ("trtllm_iter_device_step_v1", "vllm", False),
+        ("vllm_native_ar_model_step_cuda_v1", "trtllm", False),
+    ],
+)
+def test_native_cuda_policies_bind_their_own_backend(policy, backend, accepted):
+    metadata = {
+        "measurement_policy": policy,
+        "coordinate_system": "iteration_totals_balanced_v1",
+        "system": "s",
+        "backend": backend,
+        "backend_version": "1",
+        "timing_scope": "model_step_cuda",
+    }
+    if accepted:
+        check_effective_measurement_policy(metadata)
+    else:
+        with pytest.raises(FpmContractError, match="requires backend"):
+            check_effective_measurement_policy(metadata)
+    if accepted:
+        with pytest.raises(FpmContractError, match="timing_scope=model_step_cuda"):
+            check_effective_measurement_policy({**metadata, "timing_scope": "scheduler_wall_time"})
+
+
+@pytest.mark.parametrize(
+    "sizes, trtllm, supported",
+    [
+        # tp, dp, moe_tp, moe_ep
+        ((2, 1, 2, 1), False, True),
+        ((2, 1, 1, 2), False, False),
+        ((1, 2, 1, 2), False, False),
+        ((2, 1, 2, 1), True, True),
+        ((4, 1, 1, 4), True, True),
+        ((1, 4, 1, 4), True, True),
+        ((1, 4, 1, 2), True, False),
+    ],
+)
+def test_speculative_topology_mirrors_the_native_reader(sizes, trtllm, supported):
+    from aisim_core.data.fpm_checks import _speculative_topology_supported
+
+    row = dict(zip(("tp", "dp", "moe_tp", "moe_ep"), sizes, strict=True), pp=1, cp=1)
+    assert _speculative_topology_supported(row, trtllm) is supported
+    assert _speculative_topology_supported({**row, "pp": 2}, trtllm) is False
+
+
 @pytest.mark.parametrize("named", [False, True])
 @pytest.mark.parametrize("with_inventory", [False, True])
 def test_shared_library_resources_need_a_selector_naming_the_model(root, profile, tmp_path, named, with_inventory):

@@ -121,6 +121,33 @@ impl FpmExecutionBinding {
     }
 }
 
+/// Topologies whose measured complete rounds a profile can record.
+///
+/// vLLM rounds are measured on pure TP only. TensorRT-LLM rounds may also be
+/// measured per rank of an expert-parallel (TEP) or attention-DP (DEP) layout,
+/// whose cross-rank collectives a declared collective tail prices; every
+/// layout keeps `tp * dp == moe_tp * moe_ep`. Both require PP1, CP1 and no DCP.
+pub(crate) fn sd_round_topology_supported(
+    backend: &str,
+    [tp, pp, dp, moe_tp, moe_ep, cp]: [u32; 6],
+    dcp: bool,
+) -> bool {
+    if tp == 0 || dp == 0 || moe_tp == 0 || moe_ep == 0 || pp != 1 || cp != 1 || dcp {
+        return false;
+    }
+    match backend {
+        "vllm" => dp == 1 && moe_ep == 1 && (moe_tp == 1 || moe_tp == tp),
+        "trtllm" => u64::from(tp) * u64::from(dp) == u64::from(moe_tp) * u64::from(moe_ep),
+        _ => false,
+    }
+}
+
+/// Whether a measured round of `backend` may be priced across attention-DP
+/// ranks in one iteration query.
+pub(crate) fn sd_round_allows_attention_dp(backend: &str) -> bool {
+    backend == "trtllm"
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,6 +198,34 @@ mod tests {
                 Some(changed)
             );
         }
+    }
+
+    #[test]
+    fn sd_round_topologies_are_backend_specific() {
+        // tp, pp, dp, moe_tp, moe_ep, cp
+        for (backend, shape, ok) in [
+            ("vllm", [2, 1, 1, 2, 1, 1], true),
+            ("vllm", [2, 1, 1, 1, 2, 1], false),
+            ("vllm", [1, 1, 2, 1, 2, 1], false),
+            ("trtllm", [2, 1, 1, 2, 1, 1], true),
+            ("trtllm", [4, 1, 1, 1, 4, 1], true),
+            ("trtllm", [1, 1, 4, 1, 4, 1], true),
+            ("trtllm", [1, 1, 4, 1, 2, 1], false),
+            ("trtllm", [2, 2, 1, 2, 1, 1], false),
+            ("sglang", [1, 1, 1, 1, 1, 1], false),
+        ] {
+            assert_eq!(
+                sd_round_topology_supported(backend, shape, false),
+                ok,
+                "{backend} {shape:?}"
+            );
+        }
+        assert!(!sd_round_topology_supported(
+            "trtllm",
+            [2, 1, 1, 2, 1, 1],
+            true
+        ));
+        assert!(sd_round_allows_attention_dp("trtllm") && !sd_round_allows_attention_dp("vllm"));
     }
 
     #[test]

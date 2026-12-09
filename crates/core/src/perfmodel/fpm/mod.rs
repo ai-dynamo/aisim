@@ -30,7 +30,8 @@ pub(crate) mod coverage;
 mod dynamic_correction;
 mod estimator;
 mod evidence;
-mod execution;
+pub(crate) mod execution;
+pub(crate) mod iteration;
 mod learned;
 mod learned_online;
 mod metrics;
@@ -62,6 +63,7 @@ pub use execution::{
     FPM_SPECULATIVE_ROUND_PREFIX, FpmExecutionBinding, FpmExecutionKind, FpmExecutionProfile,
     FpmSpeculativeMethod, FpmTimingScope,
 };
+pub use iteration::FpmCudaGraph;
 pub use learned::LEARNED_SCHEMA_VERSION;
 #[cfg(feature = "python")]
 pub(crate) use learned_online::canonical_learned_identity;

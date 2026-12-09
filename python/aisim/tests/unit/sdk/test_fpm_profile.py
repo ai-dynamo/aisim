@@ -23,6 +23,11 @@ pytestmark = pytest.mark.unit
 PROFILE_REVISION = "a" * 40
 
 
+def _lookup_counts(counts):
+    """The lookup counts of a coverage block, without its latency sums and holds."""
+    return {key: counts[key] for key in ("measured", "interpolated", "unsupported")}
+
+
 @pytest.fixture
 def checkpoint_configs(monkeypatch):
     from aisim_core.sdk.models.helpers import _get_model_info
@@ -1257,6 +1262,29 @@ def speculative_profile(runtime_profile, monkeypatch):
     return runtime_profile
 
 
+@pytest.mark.parametrize(
+    "backend, topology, accepted",
+    [
+        # tp, pp, dp, moe_tp, moe_ep, cp
+        ("vllm", (2, 1, 1, 2, 1, 1), True),
+        ("vllm", (1, 1, 2, 1, 2, 1), False),
+        ("trtllm", (2, 1, 1, 2, 1, 1), True),
+        ("trtllm", (4, 1, 1, 1, 4, 1), True),
+        ("trtllm", (1, 1, 4, 1, 4, 1), True),
+        ("trtllm", (1, 1, 4, 1, 2, 1), False),
+    ],
+)
+def test_speculative_round_identity_admits_trtllm_tep_and_dep_layouts(speculative_profile, backend, topology, accepted):
+    deployment = speculative_profile["deployments"][0]
+    deployment["backend"] = backend
+    deployment.update(zip(("tp", "pp", "dp", "moe_tp", "moe_ep", "cp"), topology, strict=True))
+    if accepted:
+        assert load_fpm_profile(speculative_profile).deployments[0].backend == backend
+    else:
+        with pytest.raises(ValueError, match="speculative-round FPM identity"):
+            load_fpm_profile(speculative_profile)
+
+
 def test_speculative_round_direct_spec_preserves_identity_and_raw_batch_width(speculative_profile, direct_compile):
     spec = direct_compile(speculative_profile, fpm_interpolation="direct", nextn=3)
     profile = load_fpm_profile(speculative_profile)
@@ -2223,7 +2251,11 @@ def test_full_grid_medians_query_and_reload_without_campaign_files(full_grid_med
     try:
         for query, expected in queries:
             assert model.estimate_forward_pass_time_ms(query) == expected
-        assert model.fpm_query_coverage()["queries"] == {"measured": 2, "interpolated": 0, "unsupported": 0}
+        assert _lookup_counts(model.fpm_query_coverage()["queries"]) == {
+            "measured": 2,
+            "interpolated": 0,
+            "unsupported": 0,
+        }
         saved_path = tmp_path / "saved-config.json"
         saved_path.write_text(json.dumps(model.diagnostics()["provenance"]["config"]))
     finally:
@@ -2323,7 +2355,11 @@ def test_direct_prefill_kv_first_preserves_public_evidence_and_saved_config(prof
         assert all(0.0 <= weight <= 1.0 for weight in weights)
         assert sum(weights) == pytest.approx(1.0)
         assert sum(point["latency_ms"] * point["weight"] for point in query["support"]) == pytest.approx(28.5)
-        assert model.fpm_query_coverage()["queries"] == {"measured": 0, "interpolated": 1, "unsupported": 0}
+        assert _lookup_counts(model.fpm_query_coverage()["queries"]) == {
+            "measured": 0,
+            "interpolated": 1,
+            "unsupported": 0,
+        }
         saved = json.loads(json.dumps(model.diagnostics()["provenance"]["config"]))
         assert saved["estimator_config"]["fpm_interpolation"]["method"] == "direct"
     finally:
@@ -2829,7 +2865,7 @@ def test_direct_coverage_is_native_persists_errors_and_round_trips(profile_dict,
             model.predict_decode_latency_total(1, 64)
     report = model.fpm_query_coverage()
     assert report["counting_unit"] == "native_lookup_resolutions"
-    assert report["queries"] == {"measured": 2, "interpolated": 0, "unsupported": 2}
+    assert _lookup_counts(report["queries"]) == {"measured": 2, "interpolated": 0, "unsupported": 2}
     assert len(report["gaps"]) == 1
     gap = report["gaps"][0]
     assert gap["occurrences"] == 2
@@ -2839,7 +2875,11 @@ def test_direct_coverage_is_native_persists_errors_and_round_trips(profile_dict,
     saved = json.loads(json.dumps(model.diagnostics()["provenance"]["config"]))
     assert saved["estimator_config"]["fpm_interpolation"]["collect_coverage"] is True
     reloaded = RustForwardPassPerfModel.best_available(saved)
-    assert reloaded.fpm_query_coverage()["queries"] == {"measured": 0, "interpolated": 0, "unsupported": 0}
+    assert _lookup_counts(reloaded.fpm_query_coverage()["queries"]) == {
+        "measured": 0,
+        "interpolated": 0,
+        "unsupported": 0,
+    }
     assert reloaded.predict_decode_latency_total(1, 1) == 3.0
     assert model.fpm_query_coverage() == report
 
@@ -2921,7 +2961,7 @@ def test_coverage_wrappers_preserve_existing_engine_queries_on_external_cells(
     assert covered.predict_decode_latency_total(0, 0) == original.predict_decode_latency_total(0, 0) == 0.0
     assert covered.fpm_decode_kv_ceiling() == original.fpm_decode_kv_ceiling()
     report = covered.fpm_query_coverage()
-    assert report["queries"] == {"measured": 7, "interpolated": 0, "unsupported": 0}
+    assert _lookup_counts(report["queries"]) == {"measured": 7, "interpolated": 0, "unsupported": 0}
 
 
 @pytest.mark.parametrize("fallback", ["deny", "allow"])

@@ -18,12 +18,24 @@ use crate::perf_database::fpm_forward::{
 const GAP_LIMIT: usize = 128;
 
 /// Counts of native table lookup resolutions, not requests or iterations.
-/// Reusing a cached timing does not perform another native lookup.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Reusing a cached timing does not perform another native lookup. The `_ms`
+/// sums are the latencies those lookups returned.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct FpmQueryCoverageCounts {
     pub measured: u64,
     pub interpolated: u64,
     pub unsupported: u64,
+    #[serde(default)]
+    pub measured_ms: f64,
+    #[serde(default)]
+    pub interpolated_ms: f64,
+    /// Decode lookups priced by a hold
+    /// ([`crate::FpmQueryResolution::UpperBatchHold`] or
+    /// [`crate::FpmQueryResolution::KvFloorHold`]).
+    #[serde(default)]
+    pub held: u64,
+    #[serde(default)]
+    pub held_ms: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,13 +95,24 @@ impl Default for FpmQueryCoverage {
 pub(crate) enum DirectFpmResolution {
     Measured,
     Interpolated,
+    Held,
 }
 
 impl FpmQueryCoverageCounts {
-    fn record(&mut self, result: Result<DirectFpmResolution, &AicError>) {
+    fn record(&mut self, result: Result<(DirectFpmResolution, f64), &AicError>) {
         match result {
-            Ok(DirectFpmResolution::Measured) => self.measured += 1,
-            Ok(DirectFpmResolution::Interpolated) => self.interpolated += 1,
+            Ok((DirectFpmResolution::Measured, ms)) => {
+                self.measured += 1;
+                self.measured_ms += ms;
+            }
+            Ok((DirectFpmResolution::Interpolated, ms)) => {
+                self.interpolated += 1;
+                self.interpolated_ms += ms;
+            }
+            Ok((DirectFpmResolution::Held, ms)) => {
+                self.held += 1;
+                self.held_ms += ms;
+            }
             Err(_) => self.unsupported += 1,
         }
     }
@@ -102,7 +125,7 @@ impl FpmQueryCoverage {
         cell_ids: &[String],
         coords: &[f64],
         purpose: FpmQueryPurpose,
-        result: Result<DirectFpmResolution, &AicError>,
+        result: Result<(DirectFpmResolution, f64), &AicError>,
     ) {
         self.queries.record(result);
         match purpose {
