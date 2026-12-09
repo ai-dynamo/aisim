@@ -759,6 +759,10 @@ def _estimate_model(case: EngineStepParityCase, role: str):
     (the static surface), ``agg``, or the disagg ``prefill`` / ``decode``
     worker. The `ModelConfig` is resolved in the order the frozen records
     were captured with, before `get_model` builds the ops.
+
+    Static, agg, and disagg retain the captured ``nextn=0`` setting even
+    when ``case.nextn`` is nonzero. The Kimi-K3 ``nextn7`` case exercises
+    speculative decoding only on the mixed surface.
     """
     model_config = build_model_config(
         tp_size=case.tp_size,
