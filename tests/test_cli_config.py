@@ -1370,6 +1370,31 @@ def test_candidate_traffic_carries_the_sampled_lane_count() -> None:
         _candidate_traffic(raw, {})
 
 
+@pytest.mark.parametrize(
+    "lanes",
+    [
+        {"range": {"min": 4, "max": 4, "step": 1}},
+        {"range": {"min": 4, "max": 4, "scale": "log"}},
+    ],
+    ids=["linear-range", "log-range"],
+)
+def test_candidate_traffic_materializes_singleton_lane_ranges(lanes: dict) -> None:
+    from aisim.config import TrafficPredictionConfig
+    from aisim.recommend import _candidate_traffic
+
+    config = CoreRecommendationConfig.model_validate(_lanes_recommendation({"agentic_lanes": lanes}))
+    workload = recommendation_to_sweeper(config).workload
+    assert workload.agentic_lanes == 4
+    assert workload.load_search_field is None
+    raw = config.traffic.model_dump(mode="python", exclude_none=True)
+
+    traffic = _candidate_traffic(raw, {})
+
+    assert traffic["load"]["agentic_lanes"] == 4
+    assert isinstance(raw["load"]["agentic_lanes"], dict)
+    assert TrafficPredictionConfig.model_validate(traffic).load.agentic_lanes == 4
+
+
 def test_trace_block_default_and_finite_rate_contract() -> None:
     config = CorePredictionConfig.model_validate(
         {
