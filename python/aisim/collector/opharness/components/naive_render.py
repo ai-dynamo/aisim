@@ -15,19 +15,28 @@ the release's templates for one deployment target, into a new directory under
 from __future__ import annotations
 
 import argparse
+import importlib
 import logging
 import os
 import sys
+from pathlib import Path
 
-from aisim.generator.api import (
-    add_generator_override_arguments,
-    generate_naive_config,
-    generator_cli_helper,
-    load_generator_overrides_from_args,
-)
-from aisim_core.sdk import perf_database
-from aisim_core.sdk.common import DefaultHFModels
-from aisim_core.sdk.utils import get_model_config_from_model_path
+# Select both namespaces from the source pin, before considering installed
+# packages. A newer installed aisim must not shadow a pre-rename checkout.
+_source = Path(os.environ.get("AIS_GENERATOR_SRC") or Path(__file__).resolve().parents[3] / "src")
+_package = next((name for name in ("aisim", "aisimulate") if (_source / name / "generator/api.py").is_file()), None)
+if _package is None:
+    raise ModuleNotFoundError(f"No generator API found in AIS_GENERATOR_SRC={_source}")
+_api = importlib.import_module(f"{_package}.generator.api")
+add_generator_override_arguments = _api.add_generator_override_arguments
+generate_naive_config = _api.generate_naive_config
+generator_cli_helper = _api.generator_cli_helper
+load_generator_overrides_from_args = _api.load_generator_overrides_from_args
+perf_database = importlib.import_module(f"{_package}_core.sdk.perf_database")
+DefaultHFModels = importlib.import_module(f"{_package}_core.sdk.common").DefaultHFModels
+get_model_config_from_model_path = importlib.import_module(
+    f"{_package}_core.sdk.utils"
+).get_model_config_from_model_path
 
 
 def model_path(value: str) -> str:
@@ -66,6 +75,13 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--log-level", type=str.upper, choices=["CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG"])
     ap.add_argument("--debug", action="store_true", help="Deprecated alias for --log-level DEBUG")
     ap.add_argument("--no-color", action="store_true", help="Compatibility flag; this helper emits plain output")
+    # Accepted by legacy cli generate through its shared experiment parser;
+    # none of these controls affects a naive render.
+    ap.add_argument("--top-n", type=int, default=5, help="Compatibility flag; unused for naive rendering")
+    ap.add_argument("--engine-step-backend", choices=["rust"], help="Compatibility flag; unused for naive rendering")
+    ap.add_argument(
+        "--forward-model", choices=["op_level", "fpm"], help="Compatibility flag; unused for naive rendering"
+    )
     ap.add_argument("--save-dir", required=True, help="the artifacts land in a new directory under this one")
     ap.add_argument("--systems-paths", help="comma-separated systems roots, as in the legacy generate command")
     add_generator_override_arguments(ap)

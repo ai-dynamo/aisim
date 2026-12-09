@@ -305,7 +305,12 @@ def cli_smoke_config(system: str, backend: str, backend_version: str) -> dict:
             "backend": backend,
             "backend_version": backend_version,
             # data may be a symlink to tables on another mount; the specs stay beside the link.
-            "ais_perf_model": {"systems_paths": [str(Path(_systems_data_root()).parent.resolve())]},
+            "ais_perf_model": {
+                "systems_paths": [str(Path(_systems_data_root()).parent.resolve())],
+                # This validates operation tables; whole-model timing must not
+                # turn missing operation coverage into a successful smoke test.
+                "estimation_mode": "op_level",
+            },
             "workers": {"aggregated": {"parallelism": {"preset": "default"}}},
         },
         "optimization": {"target": "throughput_per_gpu", "constraints": {"max_candidate_gpus": 16}},

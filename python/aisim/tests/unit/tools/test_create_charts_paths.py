@@ -151,6 +151,8 @@ def test_cli_smoke_test_is_an_aisim_recommend_search_on_the_data_version(create_
     )
     assert config.optimization.constraints.max_candidate_gpus == 16
     assert engine.systems_paths == [str(Path(create_charts_module._systems_data_root()).parent)]
+    assert engine.estimation_mode == "op_level"
+    assert engine.fallback_policy == "deny"
     assert runs[0][1] == create_charts_module.cli_smoke_config("h200_sxm", "sglang", "0.5.14")
     # no configuration selected: recommend exits non-zero and the smoke test fails
     assert create_charts_module.run_cli_smoke_test("h200_sxm", "sglang", "0.5.14")[1] is False

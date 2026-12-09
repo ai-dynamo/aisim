@@ -74,7 +74,10 @@ pipeline (the `aisim-onboard-op-data-collect` skill). Nothing generated is commi
   (`aisim.generator.api.generate_naive_config`), not a command: `probe_driver.py` runs
   `components/naive_render.py` with the interpreter `AIS_GENERATOR_PYTHON` names (default
   `<workspace>/venv_ais/bin/python`, an environment built with `uv sync`) on the generator
-  source `AIS_GENERATOR_SRC` names (default this checkout's `src`). `AIS_GENERATOR_CLI`,
+  source `AIS_GENERATOR_SRC` names (default this checkout's `src`). Pre-rename pins use
+  their `aisimulate.generator` and `aisimulate_core.sdk` namespaces together. The legacy
+  `--top-n`, `--engine-step-backend` and `--forward-model` overlay flags remain accepted
+  as no-ops for naive renders. `AIS_GENERATOR_CLI`,
   which named the `aiconfigurator` console script, is no longer read: `--emit-shards`
   stops when it is set.
 - **Releases.** A gate runs at the release its op is collected with

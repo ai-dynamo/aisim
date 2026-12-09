@@ -414,9 +414,19 @@ def test_golden_render_refuses_a_cold_offline_cache(pd, monkeypatch, tmp_path):
     assert not list((cdir / "golden").rglob("run_0.sh"))
 
 
-@pytest.mark.parametrize("flag", ["--debug", "--no-color"])
-def test_golden_render_accepts_legacy_logging_flags(pd, monkeypatch, flag):
-    """Custom overlays with the legacy logging flags must still prepare a serving probe."""
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--debug"],
+        ["--no-color"],
+        ["--top-n", "1"],
+        ["--engine-step-backend", "rust"],
+        ["--forward-model", "op_level"],
+        ["--forward-model", "fpm"],
+    ],
+)
+def test_golden_render_accepts_legacy_overlay_flags(pd, monkeypatch, flags):
+    """Custom overlays with legacy no-op flags must still prepare a serving probe."""
     import aisim
     from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
 
@@ -428,13 +438,71 @@ def test_golden_render_accepts_legacy_logging_flags(pd, monkeypatch, flag):
         "system": "l40s",
         "backend": "sglang",
         "version": "0.5.21",
-        "cli_extra_args": ["--systems-paths", str(PACKAGED_SYSTEMS_DIR), flag],
+        "cli_extra_args": ["--systems-paths", str(PACKAGED_SYSTEMS_DIR), *flags],
     }
     art = pd.render_golden(run, pd.campaign_dir("logging-flags"))
     assert art is not None, run.get("golden_error")
     assert (art / "run_0.sh").is_file()
-    if flag == "--no-color":
+    if flags == ["--no-color"]:
         assert "\x1b[" not in (art.parent / "render.log").read_text()
+
+
+@pytest.mark.parametrize("package", ["aisim", "aisimulate"])
+def test_golden_render_uses_both_namespaces_from_the_source_pin(pd, monkeypatch, tmp_path, package):
+    """Synthetic APIs expose the import contract on both sides of the package rename.
+
+    The real subprocess must use the pinned generator AND SDK, even with a newer
+    aisim installed in its interpreter. No installed default recognizes this model.
+    """
+    source = tmp_path / "pinned-src"
+    modules = {
+        f"{package}/__init__.py": "",
+        f"{package}/generator/__init__.py": "",
+        f"{package}/generator/api.py": """
+from pathlib import Path
+def generator_cli_helper(argv):
+    return False
+def add_generator_override_arguments(parser):
+    parser.add_argument('--config-template-version', dest='generated_config_version')
+    parser.add_argument('--generator-dynamo-version')
+def load_generator_overrides_from_args(args):
+    return {}
+def generate_naive_config(**kwargs):
+    output = Path(kwargs['output_dir']) / 'rendered'
+    output.mkdir()
+    (output / 'run_0.sh').write_text(__name__ + ':' + kwargs['model_path'])
+    return {'output_dir': str(output)}
+""",
+        f"{package}_core/__init__.py": "",
+        f"{package}_core/sdk/__init__.py": "",
+        f"{package}_core/sdk/common.py": "DefaultHFModels = {'pinned/model'}\n",
+        f"{package}_core/sdk/utils.py": "def get_model_config_from_model_path(value):\n    raise ValueError(value)\n",
+        f"{package}_core/sdk/perf_database.py": """
+from pathlib import Path
+def set_systems_paths(value):
+    Path(value, 'sdk-pin.txt').write_text(__name__)
+""",
+    }
+    for relative, content in modules.items():
+        path = source / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+    monkeypatch.setattr(pd, "GEN_PYTHON", Path(sys.executable))
+    monkeypatch.setattr(pd, "AIS_SRC", str(source))
+    # An inherited setting must not override the source actually used by the driver.
+    monkeypatch.setenv("AIS_GENERATOR_SRC", str(tmp_path / "unrelated-source"))
+    run = {
+        "repo": "pinned/model",
+        "tp": 2,
+        "system": "h200_sxm",
+        "backend": "sglang",
+        "version": "0.5.20",
+        "cli_extra_args": ["--systems-paths", str(tmp_path)],
+    }
+    art = pd.render_golden(run, pd.campaign_dir(f"pin-{package}"))
+    assert art is not None, run.get("golden_error")
+    assert (art / "run_0.sh").read_text() == f"{package}.generator.api:pinned/model"
+    assert (tmp_path / "sdk-pin.txt").read_text() == f"{package}_core.sdk.perf_database"
 
 
 @pytest.fixture()
@@ -552,8 +620,17 @@ def test_naive_render_refuses_the_repos_the_legacy_command_refused(naive_render,
     assert fetched == []
 
 
-def test_golden_render_rejects_an_unknown_deployment_target(pd, monkeypatch):
-    """A typo in a custom overlay must not prepare a probe from a Dynamo fallback."""
+@pytest.mark.parametrize(
+    "flags,error",
+    [
+        (["--deployment-target", "fmp"], "invalid choice: 'fmp'"),
+        (["--engine-step-backend", "python"], "invalid choice: 'python'"),
+        (["--forward-model", "unknown"], "invalid choice: 'unknown'"),
+        (["--top-n", "one"], "invalid int value: 'one'"),
+    ],
+)
+def test_golden_render_rejects_invalid_overlay_values(pd, monkeypatch, flags, error):
+    """Retain legacy validation even for flags that have no effect on a naive render."""
     import aisim
 
     monkeypatch.setattr(pd, "GEN_PYTHON", Path(sys.executable))
@@ -564,11 +641,11 @@ def test_golden_render_rejects_an_unknown_deployment_target(pd, monkeypatch):
         "system": "l40s",
         "backend": "vllm",
         "version": "0.30.0",
-        "cli_extra_args": ["--deployment-target", "fmp"],
+        "cli_extra_args": flags,
     }
     cdir = pd.campaign_dir("invalid-target")
     assert pd.render_golden(run, cdir) is None
-    assert "invalid choice: 'fmp'" in run["golden_error"]
+    assert error in run["golden_error"]
     assert not list((cdir / "golden").rglob("run_0.sh"))
 
 

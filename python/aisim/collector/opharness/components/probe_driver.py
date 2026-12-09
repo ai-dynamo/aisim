@@ -52,8 +52,8 @@ WORK = "{BUNDLE}"
 OUT = "{OUT}"
 
 GOLDEN_TARGET = {"sglang": "dynamo-python", "vllm": "fpm", "trtllm": "dynamo-python"}
-# The golden renderer is THIS repository's generator: naive_render.py calls its API, run by the
-# interpreter of an environment that has the native runtime built (uv sync).
+# The golden renderer uses the AIS_SRC checkout: naive_render.py calls its API, run by the
+# interpreter of an environment that has that checkout's native runtime built (uv sync).
 # AIS_GENERATOR_PYTHON overrides that interpreter.
 GEN_PYTHON = Path(os.environ.get("AIS_GENERATOR_PYTHON") or ROOT / "venv_ais" / "bin" / "python")
 
@@ -129,7 +129,7 @@ def render_golden(run: dict, cdir: Path) -> Path | None:
         shutil.rmtree(gdir, ignore_errors=True)
         gdir.mkdir(parents=True)
         cmd += ["--save-dir", str(gdir)]
-        env = {**os.environ, "PYTHONPATH": AIS_SRC}
+        env = {**os.environ, "PYTHONPATH": AIS_SRC, "AIS_GENERATOR_SRC": AIS_SRC}
         # cwd = the WORKSPACE: aic-core's safe_mkdir accepts paths under cwd / $HOME / tmp only, so a
         # save dir on another mount rendered every run as a silent 'generator rejects' (2026-09-20).
         r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=900, cwd=str(ROOT))
