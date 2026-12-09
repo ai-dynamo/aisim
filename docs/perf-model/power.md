@@ -298,9 +298,8 @@ A static or disaggregated FPM run over a schema-6 or 7 table now reports
 ### Try the published H200 profile
 
 One schema-8 table with measured power is published: Qwen/Qwen3-32B-FP8 on
-H200 SXM, TP2, vLLM 0.34.0. It is development data. Its watts have not been
-compared with measured GPU power end to end, so `fetch` needs
-`--allow-unqualified`. To collect such a table yourself, follow
+H200 SXM, TP2, vLLM 0.34.0. The pin is marked as development, so
+`fetch` requires `--allow-unqualified`. To collect a measured-power profile, follow
 [Example F](fpm-self-service/examples.md#example-f-collect-a-qwen3-32b-fp8-tp2-profile-with-measured-power).
 
 Fetch the profile. The command prints the local folder and the
@@ -330,6 +329,59 @@ The example file names the table's exact identity under
 `default`. With another value the run stops with `No FPM cell matches`. See
 [`perf-model fetch`](../reference/cli.md#perf-model-fetch) for the cache and
 offline options.
+
+### Compare against captured H200 arrivals
+
+The measurement used a shared H200 SXM GPU pair with Qwen/Qwen3-32B-FP8
+(checkpoint `aa55da1ecc13d006e8b8e4f54579b1ea8c3db2df`), TP2/PP1/DP1, and
+vLLM 0.34.0 from Dynamo `c2dba18c6db916153db553925e1da51ccda0ef99`.
+The vLLM runtime OCI digest was
+`sha256:62d85e8a01c7739bc271bdb59f14b44b43ce2b581799ac51bd1083caf53f9653`.
+
+The comparison used the staged Linux x86-64 AISim 0.15.0 review wheel,
+`aisim-0.15.0-cp311-abi3-manylinux_2_34_x86_64.whl`. To reproduce it, set
+`wheel` to the local review wheel and run these commands from the repository
+root with `uv` installed.
+
+```bash
+wheel=/absolute/path/to/aisim-0.15.0-cp311-abi3-manylinux_2_34_x86_64.whl
+printf '%s  %s\n' e8ef1dc2d1da17fb2a9cc25ecd9b843ae6523c60da407f6b6597fb8d773477c5 "$wheel" | sha256sum -c
+uv venv --python 3.12 .venv-h200-power
+uv pip install --python .venv-h200-power/bin/python "$wheel"
+.venv-h200-power/bin/python examples/cli/fpm-power-prepare-h200.py ./fpm-h200
+for concurrency in 1 4 8; do
+  AIC_ALLOW_UNLISTED_VERSIONS=1 .venv-h200-power/bin/aisim predict \
+    --stack engine -c "fpm-h200/h200-c${concurrency}.yaml" \
+    --detail energy --capture-per-request \
+    --output-dir "fpm-h200/h200-c${concurrency}"
+done
+```
+
+The preparation script checks the Parquet and metadata hashes against the
+[dataset revision](https://huggingface.co/datasets/ai-dynamo/aisim-data/tree/d52be03b2c3b986921674122d5402eed6a2b8af2).
+It turns the captured submit offsets into three timestamped Mooncake traces.
+Each trace has 64 requests with 2,048 input and 256 output tokens and no
+shared prefixes. Replay uses the same offered arrivals and request lengths.
+In-flight concurrency can differ when Replay completion times differ.
+
+Measured watts are the two GPUs' NVML energy over scheduler busy intervals,
+normalized per GPU. Replay reports its modeled active-forward `power_w`.
+Latency uses submit, first visible token, and last visible token timestamps
+on both sides. Paired values are measured / Replay.
+
+| Captured concurrency | Active-forward W/GPU | Power error | `power_coverage` | Mean TTFT (ms) | Mean TPOT (ms) | Mean request latency (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 461.58 / 463.33 | +0.38% | 100% | 89.18 / 98.60 | 7.70 / 8.08 | 2052.77 / 2158.61 |
+| 4 | 510.79 / 509.16 | −0.32% | 100% | 231.71 / 240.05 | 8.16 / 9.50 | 2312.80 / 2663.53 |
+| 8 | 553.57 / 550.95 | −0.47% | 100% | 437.26 / 447.01 | 8.89 / 9.24 | 2703.02 / 2802.67 |
+
+All three cases passed the 90% coverage and 10% aggregate active-forward
+power error criteria across the NVML energy-attribution bounds. At
+captured concurrency 4, Replay reached eight in-flight requests and mean
+request latency was 15.2% high. The aggregate results include 32 mixed
+prefill/decode steps at concurrency 4 and 16 at concurrency 8. NVML sampling
+could not isolate their energy tightly enough to evaluate the separate
+10% mixed-step power criterion.
 
 ### Withheld or unsupported
 
