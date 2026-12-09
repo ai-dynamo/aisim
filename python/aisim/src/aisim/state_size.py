@@ -60,9 +60,11 @@ def resolve_state_size(engine: EnginePredictionConfig, worker: WorkerPredictionC
         raise ValueError("prefix_match_unit must be a positive divisor of resolved block_size")
     if sizing.prefill_checkpoint and cache.prefix_match_unit != block_size:
         raise ValueError("state_cache.prefill_checkpoint requires prefix_match_unit equal to block_size")
+    # The state's family is known here, also for an inferred geometry.
+    window = "sliding_window_lookahead_tokens" in result
+    if cache.g3_offload is not None and window:
+        raise ValueError("a sliding-window state_cache does not support g3_offload")
     if cache.host_offload is not None:
-        # The state's family is known here, also for an inferred geometry.
-        window = "sliding_window_lookahead_tokens" in result
         _validate_hybrid_host_offload(
             cache.host_offload.connector,
             cache.prefix_match_unit,

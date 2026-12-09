@@ -495,8 +495,9 @@ class KvCachePredictionConfig(StrictModel):
             return self
         if self.host_offload is None:
             raise ValueError("g3_offload requires host_offload")
-        if self.host_offload.connector != "offloading_v0_24":
-            raise ValueError("g3_offload requires host_offload.connector=offloading_v0_24")
+        # vLLM's tiering spec runs behind the OffloadingConnector; SimpleCPU has no secondary tiers.
+        if self.host_offload.connector == "simple_cpu_v0_32":
+            raise ValueError("g3_offload requires host_offload.connector=offloading_v0_24 or offloading_v0_32")
         return self
 
     @model_validator(mode="after")
@@ -546,8 +547,11 @@ class KvCachePredictionConfig(StrictModel):
                         window=window,
                         kvcr=self.kvcr is not None,
                     )
-            if self.g3_offload is not None:
-                raise ValueError("state_cache does not support g3_offload")
+            # A recurrent state goes to G3 one block per slot; a sliding-window
+            # checkpoint occupies several G2 blocks, which a G3 promotion
+            # cannot reserve. An inferred family is checked after sizing.
+            if self.g3_offload is not None and self.state_cache.sliding_window_lookahead_tokens is not None:
+                raise ValueError("a sliding-window state_cache does not support g3_offload")
         if infer_state:
             # Capacity and prefix alignment use the backend's resolved block size.
             return self

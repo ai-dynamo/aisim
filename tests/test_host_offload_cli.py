@@ -1013,10 +1013,10 @@ def test_kvcr_requires_per_rank_host_offload_and_no_g3(cache, message) -> None:
         ),
         (
             {
-                "host_offload": {"num_host_blocks": 8, "connector": "offloading_v0_32"},
+                "host_offload": {"num_host_blocks": 8, "connector": "simple_cpu_v0_32"},
                 "g3_offload": {"scope": "worker_local", "num_g3_blocks": 8},
             },
-            "g3_offload requires host_offload.connector=offloading_v0_24",
+            "g3_offload requires host_offload.connector=offloading_v0_24 or offloading_v0_32",
         ),
         (
             {
@@ -1027,9 +1027,19 @@ def test_kvcr_requires_per_rank_host_offload_and_no_g3(cache, message) -> None:
         ),
     ],
 )
-def test_host_offload_connector_needs_a_private_pool_without_g3_or_kvcr(cache, message) -> None:
+def test_host_offload_connector_limits_scope_g3_and_kvcr(cache, message) -> None:
     with pytest.raises(ValueError, match=message):
         KvCachePredictionConfig.model_validate(cache)
+
+
+def test_g3_offload_takes_the_v0_32_offloading_connector() -> None:
+    # vLLM's tiering spec runs behind the OffloadingConnector of either version.
+    KvCachePredictionConfig.model_validate(
+        {
+            "host_offload": {"num_host_blocks": 8, "connector": "offloading_v0_32"},
+            "g3_offload": {"scope": "worker_local", "num_g3_blocks": 8},
+        }
+    )
 
 
 def test_host_offload_connector_reaches_the_native_rank() -> None:

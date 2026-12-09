@@ -763,6 +763,161 @@ fn g3_restores_what_g2_evicted_under_mtp_and_on_prefill_workers() {
 }
 
 #[test]
+fn g3_restores_a_recurrent_state_and_its_prefix_that_g2_evicted() {
+    // `evict` pushes `a`'s blocks and states out of eight-block G1 and G2;
+    // `c` repeats `a`. A hybrid hit needs the state at its boundary, so G3
+    // must bring back the state with the blocks for `c` to reuse anything.
+    let requests = trace(&[
+        ("a", 0.0, 1, 12, 1),
+        ("evict", 100.0, 101, 24, 1),
+        ("c", 200.0, 1, 13, 1),
+    ]);
+    let reuse = |host_blocks: usize, g3: bool| {
+        let mut rank = small_rank(
+            8,
+            1,
+            64,
+            json!({
+                "native_host_offload": {"connector": "offloading_v0_32", "num_host_blocks": host_blocks},
+                "state_cache": {"bytes_per_request": 1_000_000},
+                "prefix_match_unit": 4,
+            }),
+        );
+        if g3 {
+            rank["g3_offload"] = json!({"scope": "worker_local", "num_g3_blocks": 64});
+        }
+        let report = run(aggregated(1), json!({"rank": rank}), requests.clone()).unwrap();
+        assert_eq!(report.request_counts.completed_requests, 3);
+        let g3 = report.g3_offload.as_ref();
+        let reads = g3.map(|stats| (stats.read.completed_jobs, stats.read.completed_bytes));
+        (host_reuse(&report)[1].unwrap(), reads)
+    };
+    // `c` sorts second: a, c, evict.
+    let kept = reuse(64, false).0;
+    assert!(kept > 0);
+    assert_eq!(reuse(8, false), (0, None));
+    // G3 reads the prefix's blocks, and the state's one slot when G2 no
+    // longer holds it. As in vLLM, whose CPU tier protects only the keys of
+    // a write, the blocks' promotion may evict the state that G2 still held,
+    // which a second read then brings back.
+    let block_bytes = 4 * 250_000;
+    let blocks = (kept / 4) as u64;
+    let (restored, reads) = reuse(8, true);
+    assert_eq!(restored, kept);
+    let (jobs, bytes) = reads.unwrap();
+    assert!((1..=2).contains(&jobs), "{jobs} reads");
+    assert_eq!(bytes, (blocks + 1) * block_bytes);
+}
+
+#[test]
+fn a_hybrid_g3_restore_stops_where_the_hit_must_leave_a_token_to_compute() {
+    // `a` leaves a state at 20 in G3. `c` is `a`'s first 20 tokens, block
+    // aligned: its hit must leave its last token to compute, so it cannot end
+    // at 20, and it has no state at any lower boundary. G3 therefore reads
+    // nothing for it, rather than blocks and a state no hit can use.
+    let requests = trace(&[
+        ("a", 0.0, 1, 21, 1),
+        ("evict", 100.0, 101, 24, 1),
+        ("c", 200.0, 1, 20, 1),
+    ]);
+    let rank = small_rank(
+        8,
+        1,
+        64,
+        json!({
+            "native_host_offload": {"connector": "offloading_v0_32", "num_host_blocks": 8},
+            "state_cache": {"bytes_per_request": 1_000_000},
+            "prefix_match_unit": 4,
+            "g3_offload": {"scope": "worker_local", "num_g3_blocks": 64},
+        }),
+    );
+    let report = run(aggregated(1), json!({"rank": rank}), requests).unwrap();
+    assert_eq!(report.request_counts.completed_requests, 3);
+    assert_eq!(host_reuse(&report)[1], Some(0));
+    let g3 = report.g3_offload.unwrap();
+    assert!(g3.write.completed_bytes > 0);
+    assert_eq!(g3.read.submitted_jobs, 0);
+}
+
+#[test]
+fn g3_restores_into_a_full_v0_32_pool_with_transfers_in_flight() {
+    // A ranked (vLLM 0.32) G2 orders pending stores and pinned loads with its
+    // resident blocks. Overlapping requests keep a four-block pool full of
+    // them while G3 restores evicted prefixes; every restore must pass over
+    // the busy blocks rather than evict them.
+    let mut rows = Vec::new();
+    for round in 0..4u32 {
+        for (index, first) in [1u32, 101, 201, 301].into_iter().enumerate() {
+            rows.push((
+                format!("r{round}_{index}"),
+                10.0 * round as f64 + 0.5 * index as f64,
+                first,
+                16,
+                2,
+            ));
+        }
+    }
+    let requests = trace(
+        &rows
+            .iter()
+            .map(|(id, at, first, tokens, out)| (id.as_str(), *at, *first, *tokens, *out))
+            .collect::<Vec<_>>(),
+    );
+    for state in [Value::Null, json!({"bytes_per_request": 1_000_000})] {
+        let mut extra = json!({
+            "native_host_offload": {
+                "connector": "offloading_v0_32", "num_host_blocks": 4,
+                "d2h_bandwidth_gbps": 0.5, "h2d_bandwidth_gbps": 0.5,
+            },
+            "g3_offload": {"scope": "worker_local", "num_g3_blocks": 64, "read_bandwidth_gbps": 0.5},
+        });
+        if !state.is_null() {
+            extra["state_cache"] = state.clone();
+            extra["prefix_match_unit"] = json!(4);
+        }
+        let rank = small_rank(8, 4, 64, extra);
+        let report = run(aggregated(1), json!({"rank": rank}), requests.clone()).unwrap();
+        assert_eq!(
+            report.request_counts.completed_requests, 16,
+            "state={state}"
+        );
+        assert!(
+            report.g3_offload.unwrap().read.completed_jobs > 0,
+            "state={state}"
+        );
+    }
+}
+
+#[test]
+fn g3_rejects_sliding_window_checkpoints_and_the_simple_cpu_connector() {
+    let g3 = json!({"scope": "worker_local", "num_g3_blocks": 64});
+    for (connector, state, expected) in [
+        (
+            "offloading_v0_32",
+            json!({"bytes_per_request": 1_000_000, "sliding_window": {"lookahead_tokens": 0}}),
+            "a sliding-window state_cache does not support g3_offload",
+        ),
+        (
+            "simple_cpu_v0_32",
+            Value::Null,
+            "g3_offload requires host_offload.connector=offloading_v0_24 or offloading_v0_32",
+        ),
+    ] {
+        let mut rank = rank(json!({"connector": connector, "num_host_blocks": 64}));
+        rank["state_cache"] = state;
+        rank["g3_offload"] = g3.clone();
+        let error = run(
+            aggregated(1),
+            json!({"rank": rank}),
+            trace(&[("a", 0.0, 1, 8, 1)]),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
+#[test]
 fn incompatible_shared_roles_and_unsupported_g3_topologies_fail_explicitly() {
     let g3 = json!({"scope": "worker_local", "num_g3_blocks": 8});
     let with_g3 = |mut rank: Value| {
