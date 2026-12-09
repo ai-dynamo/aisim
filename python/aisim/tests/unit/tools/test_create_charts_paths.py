@@ -633,9 +633,14 @@ def test_cli_smoke_timeout_waits_for_the_supervised_tree(
         "print('worker started', flush=True); print('worker diagnostic', file=sys.stderr, flush=True); time.sleep(120)"
     )
     supervisor = (
-        "import signal, sys; from aisim.supervision import run_process; "
+        "import os, signal, sys; from aisim.supervision import CANCELLATION_FILE_ENVIRONMENT, run_process; "
         "from aisim.config.common import ResourceConfig; "
-        + ("signal.signal(signal.SIGINT, signal.SIG_IGN); " if ignore_cancel else "")
+        # Refuse both cooperative channels to keep exercising forced cleanup.
+        + (
+            "signal.signal(signal.SIGINT, signal.SIG_IGN); os.environ.pop(CANCELLATION_FILE_ENVIRONMENT, None); "
+            if ignore_cancel
+            else ""
+        )
         + f"run_process([sys.executable, '-c', {worker!r}], policy=ResourceConfig())"
     )
     processes = []
@@ -875,8 +880,10 @@ def test_cli_smoke_descriptor_exhaustion_stops_tracked_worker(tmp_path, supervis
         f"pending.replace({str(ready)!r}); time.sleep(120)"
     )
     supervisor = (
-        "import signal, sys; from aisim.supervision import run_process; "
+        "import os, signal, sys; from aisim.supervision import CANCELLATION_FILE_ENVIRONMENT, run_process; "
         "from aisim.config.common import ResourceConfig; "
+        # Preserve the forced-cleanup case when cooperative cancellation works.
+        "os.environ.pop(CANCELLATION_FILE_ENVIRONMENT, None); "
         "signal.signal(signal.SIGINT, signal.SIG_IGN); "
         f"run_process([sys.executable, '-c', {worker!r}], policy=ResourceConfig())"
     )
@@ -964,9 +971,10 @@ except psutil.NoSuchProcess:
 
 @pytest.mark.skipif(os.name != "posix", reason="cancellation targets the chart's POSIX process group")
 @pytest.mark.parametrize(
-    ("cancel_during_launch", "interrupt_launch"), [(False, None), (True, None), (True, "popen"), (True, "tree")]
+    ("cancel_during_launch", "interrupt_launch", "ignore_sigint"),
+    [(False, None, False), (True, None, False), (True, "popen", False), (True, "tree", False), (True, None, True)],
 )
-def test_cli_smoke_sigterm_stops_detached_workers(tmp_path, cancel_during_launch, interrupt_launch):
+def test_cli_smoke_sigterm_stops_detached_workers(tmp_path, cancel_during_launch, interrupt_launch, ignore_sigint):
     """SIGTERM to the chart must clean both the supervisor and its detached descendants."""
     import psutil
 
@@ -978,16 +986,21 @@ def test_cli_smoke_sigterm_stops_detached_workers(tmp_path, cancel_during_launch
     launch_ready = tmp_path / "launch-ready"
     launch = tmp_path / "launch"
     worker = (
-        "import os, subprocess, sys, time; from pathlib import Path; "
+        "import os, signal, subprocess, sys, time; from pathlib import Path; "
         "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'], start_new_session=True); "
         f"pending = Path({str(ready.with_suffix('.tmp'))!r}); "
         "pending.write_text(str(os.getpid()) + ',' + str(child.pid)); "
-        f"pending.replace({str(ready)!r}); time.sleep(120)"
+        f"pending.replace({str(ready)!r}); "
+        # Model a stalled replay worker, which needs forced termination.
+        + ("os.kill(os.getpid(), signal.SIGSTOP); " if ignore_sigint else "")
+        + "time.sleep(120)"
     )
     supervisor = (
         "import signal, sys; import aisim.supervision as supervision; from aisim.supervision import run_process; "
         "from aisim.config.common import ResourceConfig; import time; from pathlib import Path\n"
     )
+    if ignore_sigint:
+        supervisor += "assert signal.getsignal(signal.SIGINT) == signal.SIG_IGN\n"
     if interrupt_launch:
         # Interrupt after the detached worker exists, before Popen returns or
         # OwnedTree is assigned. The chart's last sample precedes this launch.
@@ -1046,6 +1059,9 @@ spec = importlib.util.spec_from_file_location('create_charts', {str(CREATE_CHART
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 module._systems_data_root = lambda: {str(tmp_path / "data")!r}
+# Background shell jobs can pass this disposition through exec to the supervisor.
+if {ignore_sigint!r}:
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
 real_popen = subprocess.Popen
 module.subprocess.Popen = lambda cmd, **kwargs: real_popen([sys.executable, '-c', {supervisor!r}], **kwargs)
 class ObservedTree(module.OwnedTree):
@@ -1069,6 +1085,8 @@ class ObservedTree(module.OwnedTree):
             while not Path({str(ready)!r}).exists() and time.monotonic() < deadline:
                 time.sleep(0.01)
             assert Path({str(ready)!r}).exists(), 'worker did not start'
+            worker_pids = set(map(int, Path({str(ready)!r}).read_text().split(',')))
+            assert not worker_pids.intersection(pid for pid, _ in self.known), 'chart already tracked the late worker'
             if {bool(interrupt_launch)!r}:
                 while not Path({str(launch_ready)!r}).exists() and time.monotonic() < deadline:
                     time.sleep(0.01)

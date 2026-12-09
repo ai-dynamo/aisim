@@ -27,7 +27,7 @@ import psutil
 import yaml
 
 from aisim.sdk.perf_database import PerfDataNotAvailableError, get_database
-from aisim.supervision import PARENT_PROCESS_ENVIRONMENT, OwnedTree, terminate_processes
+from aisim.supervision import CANCELLATION_FILE_ENVIRONMENT, PARENT_PROCESS_ENVIRONMENT, OwnedTree, terminate_processes
 
 # Disable interactive backend
 os.environ["MPLBACKEND"] = "agg"
@@ -326,7 +326,9 @@ def cli_smoke_config(system: str, backend: str, backend_version: str, *, systems
     }
 
 
-def _close_smoke_process(process: subprocess.Popen, tree: OwnedTree | None = None) -> None:
+def _close_smoke_process(
+    process: subprocess.Popen, tree: OwnedTree | None = None, *, cancellation_path: Path | None = None
+) -> None:
     """Bound shutdown and reaping even when final process discovery fails."""
     descendants = []
     try:
@@ -344,6 +346,13 @@ def _close_smoke_process(process: subprocess.Popen, tree: OwnedTree | None = Non
                 descendants = [p for p in tree.known.values() if p.pid != process.pid]
         # Let the supervisor close workers that detached or start during shutdown.
         if process.poll() is None:
+            if cancellation_path is not None:
+                try:
+                    # Background jobs may inherit ignored SIGINT. The supervisor
+                    # also polls this marker after owning any newly launched worker.
+                    cancellation_path.touch()
+                except OSError as exc:
+                    logger.warning("Could not request smoke cancellation: %s", exc)
             process.send_signal(signal.SIGINT)
             try:
                 process.wait(timeout=15)
@@ -407,6 +416,8 @@ def run_cli_smoke_test(
         # Bind the detached supervisor to this process as a fallback if a
         # threaded caller exits without setting cancel_event, even before startup.
         env[PARENT_PROCESS_ENVIRONMENT] = json.dumps((os.getpid(), psutil.Process().create_time()))
+        cancellation_path = Path(workdir) / "cancel"
+        env[CANCELLATION_FILE_ENVIRONMENT] = str(cancellation_path)
         config_path = os.path.join(workdir, "smoke.yaml")
         with open(config_path, "w", encoding="utf-8") as f:
             yaml.safe_dump(config, f, sort_keys=False)
@@ -457,7 +468,7 @@ def run_cli_smoke_test(
                     # Custom signal handlers can raise before tree assignment.
                     # Reap before Popen.__exit__ can enter its unbounded wait.
                     cleanup_reserve.close()
-                    _close_smoke_process(process)
+                    _close_smoke_process(process, cancellation_path=cancellation_path)
                     raise
                 timed_out = False
                 try:
@@ -480,7 +491,7 @@ def run_cli_smoke_test(
                         except subprocess.TimeoutExpired:
                             pass
                 except (subprocess.TimeoutExpired, KeyboardInterrupt, SystemExit) as exc:
-                    # The supervisor's SIGINT handler closes its separately
+                    # The supervisor's cancellation paths close its separately
                     # sessioned workers, including ones launched after our
                     # last sample. Killing it first would orphan them.
                     timed_out = isinstance(exc, subprocess.TimeoutExpired)
@@ -490,7 +501,7 @@ def run_cli_smoke_test(
                     # Close tracked survivors on early supervisor exit too;
                     # they may have detached into their own process sessions.
                     cleanup_reserve.close()
-                    _close_smoke_process(process, tree)
+                    _close_smoke_process(process, tree, cancellation_path=cancellation_path)
                 stdout.seek(0)
                 stderr.seek(0)
                 # Snapshot the sizes so a surviving writer cannot extend the read.

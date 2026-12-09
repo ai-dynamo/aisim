@@ -39,6 +39,9 @@ from .resources import ResourceLimitError, descendants_of, discover_host, resolv
 _CONTEXT = "_AISIM_SUPERVISED_BUDGET"
 # An opt-in lifetime binding for callers that detach the CLI supervisor.
 PARENT_PROCESS_ENVIRONMENT = "_AISIM_PARENT_PROCESS"
+# An opt-in cancellation marker for detached callers, independent of inherited
+# signal dispositions. Consume it here rather than forwarding it to workers.
+CANCELLATION_FILE_ENVIRONMENT = "_AISIM_CANCELLATION_FILE"
 # Mirrors aisim_core.data.default_systems.DOWNLOAD_MARKER_ENV without importing the data layer here.
 _DOWNLOAD_MARKER = "_AISIM_DOWNLOAD_MARKER"
 _THREAD_VARIABLES = (
@@ -288,6 +291,8 @@ def _run_process(
     # Consume the binding here: workers and nested supervisors must not inherit
     # it. Creation time also binds a delayed launch after the parent's PID reuse.
     parent_identity = env.pop(PARENT_PROCESS_ENVIRONMENT, None)
+    cancellation_file = env.pop(CANCELLATION_FILE_ENVIRONMENT, None)
+    cancellation_path = Path(cancellation_file) if cancellation_file is not None else None
     parent = None
     if parent_identity is not None:
         parent_pid, parent_created = json.loads(parent_identity)
@@ -347,6 +352,11 @@ def _run_process(
         if launch_cancelled:
             raise KeyboardInterrupt
         while True:
+            # Check after launch ownership is established too: a cancellation
+            # during Popen must close the new worker rather than orphan it.
+            if cancellation_path is not None and cancellation_path.exists():
+                reason, status = "execution cancelled", "cancelled"
+                break
             if parent_identity is not None and (parent is None or not _live(parent)):
                 reason, status = "execution parent exited", "cancelled"
                 break

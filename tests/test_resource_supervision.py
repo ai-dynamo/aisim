@@ -401,6 +401,25 @@ def test_parent_lifetime_binding_checks_identity_and_is_not_inherited(tmp_path, 
         assert result["reason"] == "execution parent exited"
 
 
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_cancellation_marker_checks_startup_and_is_not_inherited(tmp_path, monkeypatch, cancelled):
+    from aisim.supervision import CANCELLATION_FILE_ENVIRONMENT
+
+    marker = tmp_path / "cancel"
+    if cancelled:
+        marker.touch()
+    monkeypatch.setenv(CANCELLATION_FILE_ENVIRONMENT, str(marker))
+    result = _run_script(
+        tmp_path,
+        f"import os, time; assert {CANCELLATION_FILE_ENVIRONMENT!r} not in os.environ; "
+        f"time.sleep({30 if cancelled else 0})",
+    )
+    assert result["status"] == ("cancelled" if cancelled else "completed")
+    assert result["termination_complete"] is True
+    if cancelled:
+        assert result["reason"] == "execution cancelled"
+
+
 @pytest.mark.parametrize("failure", ["missing", "malformed", "override", "resources"])
 @pytest.mark.parametrize("stack", ["engine", "missing-stack"])
 @pytest.mark.parametrize("suffix", [".yaml", ".json"])
