@@ -623,6 +623,7 @@ SlaConfig:
   osl: 128
 BenchConfig:
   tokenizer: Qwen/Qwen3-8B
+rule: benchmark
 SlurmConfig:
   account: YOUR_ACCOUNT
   partition: batch
@@ -653,8 +654,15 @@ bash submit.sh benchmark
 # Alternative for a persistent service: bash submit.sh serve
 ```
 
-`render-artifacts` renders the worker topology and engine settings given in the
-generator input. It does not size the deployment or search for an SLA.
+`render-artifacts` uses the supplied worker topology and applies backend rules
+to the engine settings. It does not size the deployment or search for an SLA.
+In particular, the vLLM `benchmark` rule sets decode `max_num_tokens` to
+`max_batch_size`. Inspect `deployment.json` and any generated engine YAML for
+the resolved worker settings before submission. Check that the selected container
+can load the actual checkpoint and complete inference and benchmarking with those
+settings; artifact generation alone does not validate capacity or backend runtime
+compatibility.
+
 `SlurmConfig` values can also be set with dotted `--set SlurmConfig.*` overrides
 or through typed requests. Existing
 Dynamo Kubernetes, llm-d, FPM and sflow outputs are unaffected by choosing those
@@ -681,13 +689,6 @@ Set the Dynamo version to match the image as well. Dynamo 1.3 rejects the old
 `nvext.ignore_eos` request field. For Dynamo 1.3 and newer, both benchmark templates
 emit only the supported root-level `ignore_eos` field; older versions retain the
 legacy request form.
-
-Backend sizing rules still apply. In particular, the vLLM `benchmark` rule sets
-decode `max_num_tokens` to `max_batch_size`. Inspect `deployment.json` and any
-generated engine YAML for the resolved worker settings before submission. Check
-that the selected container can load the actual checkpoint and complete inference
-and benchmarking with those settings; artifact generation alone does not validate
-capacity or backend runtime compatibility.
 
 Logs, smoke responses, actual package versions and AIPerf reports are retained
 under `results/<job-id>/`. `result.json` records failure causes and cleanup.

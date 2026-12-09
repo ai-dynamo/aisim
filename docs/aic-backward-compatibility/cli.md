@@ -15,7 +15,9 @@ with AISim. For the unified `aisim` CLI, see the
 [AIC migration guide](migration.md).
 
 ## Basic Command
-As mentioned in root Readme, CLI supports six modes: `default`, `recommend`, `exp`, `generate`, `estimate`, and `support`. We'll go through these modes one by one.
+The legacy CLI supports six modes: `default`, `recommend`, `exp`, `generate`,
+`estimate`, and `support`. See the migration guide's [command mapping](migration.md#command-mapping)
+for their current AISim destinations and limitations. This reference describes each legacy mode.
 
 Quantization defaults are inferred from the Hugging Face model config (`config.json` plus optional `hf_quant_config.json`).
 For low-precision models, use a quantized HF ID (for example, `Qwen/Qwen3-32B-FP8`) or a local model directory containing those files.

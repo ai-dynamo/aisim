@@ -183,6 +183,7 @@ def _is_prediction_path(path: str) -> bool:
             "crates/core/src/engine/",
             "crates/core/src/perfmodel/",
             "crates/core/tests/perfmodel/",
+            "python/aisim/src/aisim/afd_memory.py",
             "python/aisim/src/aisim/sdk/",
             "python/aisim/src/aisim/generator/",
             "python/aisim/src/aisim/legacy_cli/",
@@ -190,8 +191,6 @@ def _is_prediction_path(path: str) -> bool:
             "python/aisim/src/aisim/logging_utils.py",
             "python/aisim/src/aisim_core/",
             "python/aisim/src/aisim/capacity.py",
-            "python/aisim/tools/accuracy_regression_testing/",
-            "python/aisim/tools/accuracy_tracking/",
             "python/aisim/tools/prediction_regression_gate/",
             "tests/test_aic.py",
         )

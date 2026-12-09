@@ -1193,8 +1193,6 @@ def test_step_requires_a_real_perf_database(
 def test_run_agg_retains_schedule_weighted_energy_for_publication(
     backend, model, database, monkeypatch, encoder_energy, expected_coverage, published
 ):
-    from aisim.legacy_cli.api import _apply_power_coverage_gate
-
     monkeypatch.setattr(backend, "_mix_step_efficiency", lambda *_: 0.5)
     monkeypatch.setattr(
         backend,
@@ -1232,19 +1230,14 @@ def test_run_agg_retains_schedule_weighted_energy_for_publication(
     assert summary.get_power_data_coverage() == pytest.approx(expected_coverage)
     raw = summary.get_result_dict()
     assert raw["power_w"] == pytest.approx((63000.0 + encoder_energy) / 80.0)
-    gated = _apply_power_coverage_gate(summary, raw)
-    assert (gated["power_w"] is not None) is published
-    assert {k: v for k, v in gated.items() if not k.startswith("power_")} == {
-        k: v for k, v in raw.items() if not k.startswith("power_")
-    }
+    # The summary keeps the raw watts; its coverage decides whether a caller may publish them.
+    assert bool(summary.has_sufficient_power_data()) is published
 
 
 @pytest.mark.parametrize("covered,expected,published", [(9.0, 0.9, True), (8.9, 0.89, False), (0.0, 0.0, False)])
 def test_run_agg_zero_decode_steps_do_not_change_energy_coverage(
     backend, model, database, monkeypatch, covered, expected, published
 ):
-    from aisim.legacy_cli.api import _apply_power_coverage_gate
-
     mixed = StepEstimate(latency_ms=10.0, energy_wms=1000.0 if covered else 0.0, covered_latency_ms=covered)
     unused_decode = StepEstimate(latency_ms=1000.0, energy_wms=1000000.0, covered_latency_ms=1000.0)
     monkeypatch.setattr(backend, "run_mixed", lambda *_: mixed)
@@ -1257,4 +1250,5 @@ def test_run_agg_zero_decode_steps_do_not_change_energy_coverage(
     )
     assert summary.get_aggregate_energy_breakdown()["genonly_step"].latency_ms == 0
     assert summary.get_power_data_coverage() == pytest.approx(expected)
-    assert (_apply_power_coverage_gate(summary, summary.get_result_dict())["power_w"] is not None) is published
+    watts = summary.get_result_dict()["power_w"]
+    assert (watts is not None and bool(summary.has_sufficient_power_data())) is published

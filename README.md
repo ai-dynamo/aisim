@@ -33,8 +33,7 @@ configurations offline, without bringing up a GPU serving cluster.
 [FPM Accuracy Overview](https://ai-dynamo.org/aisim/fpm-accuracy/) ·
 [AISim Data (FPM)](https://huggingface.co/datasets/ai-dynamo/aisim-data) ·
 [FPE Support Matrix](https://ai-dynamo.org/aisim/fpe-support-matrix/) ·
-[Feature Support Matrix](https://ai-dynamo.org/aisim/feature-support-matrix/) ·
-[Legacy AIC Support Matrix](https://ai-dynamo.org/aisim/support-matrix/)
+[Feature Support Matrix](https://ai-dynamo.org/aisim/feature-support-matrix/)
 
 AISim is the successor to the
 [AIConfigurator (AIC)](https://github.com/ai-dynamo/aiconfigurator)
@@ -468,27 +467,6 @@ CI refreshes the complete matrix from the staged nightly wheel at its source
 SHA. Qualification gates the later GitLab security handoff, not initial
 Artifactory staging.
 
-### AIC CLI support matrix
-
-The compatibility support matrix covers AIC command-based aggregated and
-disaggregated workflows by model, system, backend, and backend version:
-
-- [Interactive legacy AIC support matrix](https://ai-dynamo.org/aisim/support-matrix/)
-- [AIC support-matrix data](python/aisim/src/aisim_core/systems/support_matrix/)
-- [Curated model roster](docs/aic-backward-compatibility/support-matrix.md)
-
-Check one exact cell from the installed package with (this cell currently reports
-`NO`; exit status zero means the support query completed, not that it is supported):
-
-<!-- readme-check: support-negative -->
-```bash
-aiconfigurator cli support \
-  --model-path Qwen/Qwen3-32B-FP8 \
-  --system h200_sxm \
-  --backend vllm \
-  --backend-version 0.14.0
-```
-
 ### E2E accuracy overview
 
 The published [E2E Accuracy Overview](https://ai-dynamo.org/aisim/e2e-accuracy/)
@@ -497,8 +475,7 @@ matched measured-silicon operating points. It is evidence for the measured
 configurations, not a universal support contract.
 
 Forward-pass accuracy is tracked separately; see the
-[prediction regression and accuracy design](docs/ci/accuracy.md#prediction-regression-gate)
-and the current [silicon anchor set](python/aisim/tools/accuracy_tracking/silicon_refs.csv).
+[FPM accuracy tracking](docs/ci/accuracy.md#fpm-accuracy).
 
 ## Release artifacts and compatibility
 

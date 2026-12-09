@@ -59,6 +59,22 @@ cases:
       - engine_golden_regression
       - release_artifact_contract
 
+  # Native AFD preflight uses this module for fit checks and KV capacity;
+  # Engine Golden Regression runs test_afd_execution_plan_parity.py.
+  - id: afd-memory-preflight
+    paths: [python/aisim/src/aisim/afd_memory.py]
+    run_all: false
+    selected:
+      - readme_commands
+      - platform_wheels
+      - prediction_regression
+      - application_test_wheel
+      - application_wheel
+      - application_tests
+      - python_compatibility
+      - engine_golden_regression
+      - release_artifact_contract
+
   - id: collector-data
     paths: [python/aisim/src/aisim_core/systems/data/b200/op.parquet]
     run_all: false

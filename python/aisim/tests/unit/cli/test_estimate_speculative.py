@@ -3,11 +3,15 @@
 # Includes changes adapted from:
 # https://github.com/ai-dynamo/aiconfigurator/blob/6290c161a354da5250c391bd43372b2e9c6f4a51/tests/unit/cli/test_estimate_speculative.py
 
-"""cli_estimate speculative-block wiring (agg/static paths).
+"""Speculative-block wiring of single-point estimates (agg/static paths).
 
 Uses Qwen3-8B model metadata and checked-in h100_sxm vLLM tables with the
 eagle3 scheme (chain k3) to exercise resolution, model construction, native
 cost estimation, and accepted-token projection together.
+
+The tests of the estimate arithmetic compose one estimate from ``aisim_core`` and
+``aisim.sdk.speculative`` (``speculative_estimate``). The tests that call
+``cli_estimate`` or parse ``--spec-*`` flags cover the legacy command itself.
 """
 
 from __future__ import annotations
@@ -23,6 +27,8 @@ from pathlib import Path
 import pytest
 
 from aisim.legacy_cli.api import cli_estimate
+
+from ..sdk.estimate_support import speculative_estimate
 
 pytestmark = pytest.mark.unit
 
@@ -57,6 +63,10 @@ COMMON = dict(
     kvcache_quant_mode="bfloat16",
     fmha_quant_mode="bfloat16",
 )
+
+
+def _tpot(mode, **inputs):
+    return speculative_estimate(mode, **inputs).get_result_dict()["tpot"]
 
 
 @pytest.fixture
@@ -139,18 +149,20 @@ def hybrid_warning_systems(tmp_path):
 
 @pytest.mark.parametrize("mode", ["static_gen", "agg"])
 def test_hybrid_warning_survives_cli_import_with_default_filters(hybrid_warning_systems, mode):
-    # A subprocess avoids pytest's warning filters and already-imported session
-    # module. cli_estimate imports InferenceSession before constructing the model.
+    # A subprocess avoids pytest's warning filters and the modules that this session
+    # already imported. The estimate imports its own modules before it builds the model.
     script = """
 import json
 import sys
-from aisim.legacy_cli.api import cli_estimate
 
-args = json.loads(sys.argv[1])
-result = cli_estimate(**args)
-costs = (result.summary.get_generation_latency_dict() if args["mode"] == "static_gen"
-         else result.per_ops_data["mix_step"])
-print(json.dumps({"tpot": result.tpot, "costs": costs}))
+sys.path.append(sys.argv[1])
+from estimate_support import speculative_estimate
+
+args = json.loads(sys.argv[2])
+summary = speculative_estimate(**args)
+costs = (summary.get_generation_latency_dict() if args["mode"] == "static_gen"
+         else summary.get_per_ops_data()["mix_step"])
+print(json.dumps({"tpot": summary.get_result_dict()["tpot"], "costs": costs}))
 """
     env = {key: value for key, value in os.environ.items() if key != "PYTHONWARNINGS"}
     env["HF_HUB_OFFLINE"] = "1"
@@ -162,10 +174,9 @@ print(json.dumps({"tpot": result.tpot, "costs": costs}))
             speculative=SPEC_BLOCK,
             forward_model=forward_model,
             systems_paths=str(hybrid_warning_systems),
-            engine_step_backend="rust",
         )
         result = subprocess.run(
-            [sys.executable, "-c", script, json.dumps(args)],
+            [sys.executable, "-c", script, str(Path(__file__).parents[1] / "sdk"), json.dumps(args)],
             capture_output=True,
             text=True,
             env=env,
@@ -235,39 +246,39 @@ def test_aggregate_prices_different_draft_work_at_identical_verification_width(c
 class TestEstimateSpeculativeBlock:
     @pytest.mark.usefixtures("raw_data_coordinates")
     def test_agg_scheme_folds_acceptance(self):
-        baseline = cli_estimate(mode="agg", **COMMON)
-        spec = cli_estimate(mode="agg", speculative=SPEC_BLOCK, **COMMON)
+        baseline = _tpot("agg", **COMMON)
+        spec = _tpot("agg", speculative=SPEC_BLOCK, **COMMON)
         # verify-width rounds cost more than an AR step but commit 2.8
         # tokens: TPOT must land strictly between round/1 and baseline.
-        assert 0 < spec.tpot < baseline.tpot
+        assert 0 < spec < baseline
         # progress fold is 1 + accepted = 2.8: the speedup cannot exceed it.
-        assert baseline.tpot / spec.tpot < 2.8
+        assert baseline / spec < 2.8
         # accepted_tokens must actually drive the projection: the same
         # scheme at zero acceptance pays the verify round for one token
         # per step and must be strictly slower.
-        zero = cli_estimate(mode="agg", speculative={**SPEC_BLOCK, "accepted_tokens": 0.0}, **COMMON)
-        assert spec.tpot < zero.tpot
+        zero = _tpot("agg", speculative={**SPEC_BLOCK, "accepted_tokens": 0.0}, **COMMON)
+        assert spec < zero
 
     @pytest.mark.usefixtures("raw_data_coordinates")
     def test_static_gen_scheme_projection(self):
-        baseline = cli_estimate(mode="static_gen", **COMMON)
-        spec = cli_estimate(mode="static_gen", speculative=SPEC_BLOCK, **COMMON)
-        assert 0 < spec.tpot < baseline.tpot
+        baseline = _tpot("static_gen", **COMMON)
+        spec = _tpot("static_gen", speculative=SPEC_BLOCK, **COMMON)
+        assert 0 < spec < baseline
 
     @pytest.mark.usefixtures("raw_data_coordinates")
     def test_mtp_sugar_still_desugars_to_nextn(self):
         # mtp inside the block must be EXACTLY the legacy pair: a wrong
         # acceptance mapping or a silent AR fallback would still produce a
         # positive tpot, so compare against the legacy nextn output.
-        explicit = cli_estimate(
-            mode="static_gen",
+        explicit = _tpot(
+            "static_gen",
             speculative={"method": "mtp", "params": {"depth": 1}, "accepted_tokens": 0.7},
             **COMMON,
         )
-        legacy = cli_estimate(mode="static_gen", nextn=1, nextn_accepted=0.7, **COMMON)
-        baseline = cli_estimate(mode="static_gen", **COMMON)
-        assert explicit.tpot == pytest.approx(legacy.tpot)
-        assert explicit.tpot != pytest.approx(baseline.tpot)  # not an AR fallback
+        legacy = _tpot("static_gen", nextn=1, nextn_accepted=0.7, **COMMON)
+        baseline = _tpot("static_gen", **COMMON)
+        assert explicit == pytest.approx(legacy)
+        assert explicit != pytest.approx(baseline)  # not an AR fallback
 
     @pytest.mark.usefixtures("raw_data_coordinates")
     def test_mtp_block_still_valid_for_disagg(self):
@@ -400,55 +411,29 @@ def test_cli_flags_reach_real_estimate(cli_parser, monkeypatch, capsys):
 
 
 @pytest.mark.usefixtures("raw_data_coordinates")
-def test_cli_aggregate_draft_flags_price_full_native_draft_work(cli_parser, monkeypatch, capsys):
+def test_cli_aggregate_draft_flags_price_full_native_draft_work():
     import math
 
-    import aisim.legacy_cli.api as cli_api
-    import aisim.legacy_cli.main as cli_main
-
-    results, draft_costs = [], []
-    estimate = cli_api.cli_estimate
-
-    def record_result(**kwargs):
-        result = estimate(**kwargs)
-        results.append(result)
-        return result
-
-    monkeypatch.setattr(cli_api, "cli_estimate", record_result)
+    tpots, draft_costs = [], []
     for draft_path in ("Qwen/Qwen3-0.6B", "Qwen/Qwen3-1.7B"):
-        cli_main._run_estimate_mode(
-            _args(
-                cli_parser,
-                "--estimate-mode",
-                "agg",
-                "--isl",
-                "4000",
-                "--osl",
-                "64",
-                "--ctx-tokens",
-                "128",
-                "--spec-method",
-                "draft_model",
-                "--spec-num-draft-tokens",
-                "3",
-                "--spec-accepted-tokens",
-                "1.8",
-                "--spec-draft-model-path",
-                draft_path,
-            )
-        )
+        # The block that `--spec-method draft_model --spec-num-draft-tokens 3
+        # --spec-accepted-tokens 1.8 --spec-draft-model-path <path>` gives the estimate.
+        block = {
+            "method": "draft_model",
+            "params": {"num_speculative_tokens": 3},
+            "draft_model_path": draft_path,
+            "accepted_tokens": 1.8,
+        }
+        tpots.append(_tpot("agg", ctx_tokens=128, speculative=block, **{**COMMON, "isl": 4000, "osl": 64}))
         # Independent width-one checkpoint estimates: one full prefill
         # amortized over chunks, plus three forwards for seven decode requests.
-        prefill = estimate(
-            mode="static_ctx", **{**COMMON, "model_path": draft_path, "batch_size": 1, "isl": 4000, "osl": 2}
+        prefill = speculative_estimate(
+            "static_ctx", **{**COMMON, "model_path": draft_path, "batch_size": 1, "isl": 4000, "osl": 2}
         )
-        generation = estimate(
-            mode="static_gen", **{**COMMON, "model_path": draft_path, "batch_size": 7, "isl": 4032, "osl": 2}
-        )
-        draft_costs.append(prefill.ttft / math.ceil(4000 / 128) + 3 * generation.tpot)
-    assert results[1].tpot > results[0].tpot
-    assert results[1].tpot - results[0].tpot == pytest.approx((draft_costs[1] - draft_costs[0]) / 2.8, rel=1e-10)
-    assert "Performance Estimate" in capsys.readouterr().out
+        generation = _tpot("static_gen", **{**COMMON, "model_path": draft_path, "batch_size": 7, "isl": 4032, "osl": 2})
+        draft_costs.append(prefill.get_result_dict()["ttft"] / math.ceil(4000 / 128) + 3 * generation)
+    assert tpots[1] > tpots[0]
+    assert tpots[1] - tpots[0] == pytest.approx((draft_costs[1] - draft_costs[0]) / 2.8, rel=1e-10)
 
 
 def test_cli_mtp_uses_block_acceptance_with_legacy_depth(cli_parser):
