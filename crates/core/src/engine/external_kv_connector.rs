@@ -141,6 +141,10 @@ struct Connection {
     replies: Option<Replies>,
     writer: UnixStream,
     buffer: Vec<u8>,
+    /// Requests registered during a load or save. The worker reads nothing
+    /// until it has replied, so they are written when the reply arrives
+    /// instead of blocking on a full socket.
+    deferred: Vec<u8>,
     phase: Phase,
     finished: Vec<Uuid>,
     /// Unfinished requests the worker has seen in a step. Admitting one of
@@ -297,6 +301,7 @@ impl KvConnector {
                 buffer: Vec::new(),
             }),
             buffer: Vec::new(),
+            deferred: Vec::new(),
             phase: Phase::Idle,
             finished: Vec::new(),
             told: FxHashSet::default(),
@@ -335,7 +340,12 @@ impl KvConnector {
         let reply = replies.read();
         let mut connection = self.connection();
         connection.replies = Some(replies);
-        reply.map(drop).map_err(|error| connection.fail(error))
+        reply.map_err(|error| connection.fail(error))?;
+        let deferred = std::mem::take(&mut connection.deferred);
+        connection
+            .writer
+            .write_all(&deferred)
+            .map_err(|error| connection.fail(format!("send failed: {error}")))
     }
 
     /// Whether the pass left a step. Reads no socket, so a driver can skip
@@ -433,8 +443,15 @@ impl KvConnector {
                 && !release_pending,
             "request {id} is already active in the KV connector"
         );
+        let message = Message::Request { id, tokens };
+        if connection.replies.is_none() {
+            serde_json::to_writer(&mut connection.deferred, &message)
+                .expect("protocol messages serialize");
+            connection.deferred.push(b'\n');
+            return Ok(());
+        }
         // A failure stays in the connection and fails the next lookup.
-        let _ = connection.send(&Message::Request { id, tokens });
+        let _ = connection.send(&message);
         Ok(())
     }
 
@@ -796,6 +813,47 @@ pub(crate) mod tests {
             external,
             scheduled,
         }]
+    }
+
+    #[test]
+    fn a_request_registered_during_a_load_does_not_wait_for_the_worker_to_read_it() {
+        // The worker reads its next message once it has replied to the load.
+        let replied = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (connector, peer) = scripted(30_000, {
+            let replied = Arc::clone(&replied);
+            move |message| {
+                if message["op"] == "start_load" {
+                    std::thread::sleep(Duration::from_millis(300));
+                    replied.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                Some(ok())
+            }
+        });
+        let connector = connector.unwrap();
+        connector.set_step(admitted(), Vec::new()).unwrap();
+        let load = {
+            let connector = Arc::clone(&connector);
+            std::thread::spawn(move || connector.start_load())
+        };
+        while connector.connection().replies.is_some() {
+            std::thread::yield_now();
+        }
+
+        // Most of a megabyte of prompt: more than the socket holds unread.
+        let prompt = vec![1_000_000; 100_000];
+        connector.register(Uuid::from_u128(2), &prompt).unwrap();
+        assert!(!replied.load(std::sync::atomic::Ordering::SeqCst));
+
+        assert!(load.join().unwrap().unwrap());
+        connector.wait_for_save().unwrap();
+        connector.close().unwrap();
+        drop(connector);
+        let ops = peer.join().unwrap();
+        let ops = ops.iter().map(|message| message["op"].as_str().unwrap());
+        assert_eq!(
+            ops.collect::<Vec<_>>(),
+            ["hello", "start_load", "request", "wait_for_save", "close"]
+        );
     }
 
     #[test]
