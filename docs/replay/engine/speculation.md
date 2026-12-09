@@ -298,7 +298,9 @@ TensorRT-LLM (`backend: trtllm`) follows its PyExecutor with one-model MTP:
   `1 + floor(f)` tokens, plus one more with probability `frac(f)`: the same
   distribution with `nextn_accepted: f`; only the random stream differs.
 - A request on a disaggregated decode worker keeps the earlier approximation:
-  its first round charges no drafts and may emit `nextn + 1` tokens.
+  its first round charges no drafts and may emit `nextn + 1` tokens. An
+  activated handoff still waits if an earlier round stopped generation in
+  that pass.
 
 These rules adapt `PyExecutor._prepare_and_schedule_batch`,
 `KVCacheV2Scheduler._try_schedule_generation` and `MTPWorker` in

@@ -2473,6 +2473,38 @@ mod destination_lifecycle {
             .unwrap();
     }
 
+    #[test]
+    fn trtllm_generation_stop_defers_an_activated_decode_handoff() {
+        let mut args = destination_args(EngineType::Trtllm, 64);
+        args.max_num_batched_tokens = Some(4);
+        args.max_num_seqs = Some(3);
+        args.aic_nextn = Some(2);
+        args.aic_nextn_accept_rates = Some("1,1".into());
+        let mut core = VllmCore::new(args);
+        let first = reserve(&mut core, 1, 4, 6);
+        let second = reserve(&mut core, 2, 4, 6);
+        activate(&mut core, first);
+        activate(&mut core, second);
+        let initial = execute(&mut core, 0.0);
+        assert_eq!(initial.admissions.len(), 2);
+
+        let third = reserve(&mut core, 3, 4, 12);
+        activate(&mut core, third);
+        let pass = execute(&mut core, initial.end_ms);
+        assert_eq!(pass.fpm.unwrap().num_decode_requests, 1);
+        assert_eq!(pass.output_signals.len(), 3);
+        assert!(
+            pass.output_signals
+                .iter()
+                .all(|signal| signal.uuid == Uuid::from_u128(1))
+        );
+        assert!(pass.admissions.is_empty());
+
+        let retry = execute(&mut core, pass.end_ms);
+        assert_eq!(retry.admissions.len(), 1);
+        assert_eq!(retry.admissions[0].uuid, Uuid::from_u128(3));
+    }
+
     /// vLLM schedules `skipped_waiting`, the requests that received remote
     /// KV, before `waiting`, where a preempted request waits. It resumes a
     /// request only with room for its next token, which speculative emission

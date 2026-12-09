@@ -3546,6 +3546,7 @@ impl VllmCore {
         let mut batch_total_prefix = 0usize;
         let mut admissions = Vec::with_capacity(waiting_capacity_hint);
         let mut preempted_any = false;
+        let mut generation_stopped = false;
         let mut rejected_uuids: Vec<Uuid> = Vec::new();
 
         let mut req_index = 0usize;
@@ -3582,6 +3583,7 @@ impl VllmCore {
                 None,
                 0,
                 &mut token_budget,
+                &mut generation_stopped,
                 &mut scheduled,
                 &mut batch_count,
                 &mut batch_total_isl,
@@ -4223,6 +4225,7 @@ impl VllmCore {
                 Some(&prefill_cost),
                 external_tokens,
                 &mut token_budget,
+                &mut generation_stopped,
                 &mut scheduled,
                 &mut batch_count,
                 &mut batch_total_isl,
@@ -4926,6 +4929,7 @@ impl VllmCore {
         // they take fresh blocks like computed tokens, but no compute.
         external_tokens: usize,
         token_budget: &mut usize,
+        generation_stopped: &mut bool,
         scheduled: &mut FxHashMap<Uuid, ScheduledWork>,
         batch_count: &mut usize,
         batch_total_isl: &mut usize,
@@ -4941,6 +4945,9 @@ impl VllmCore {
             .get_mut(&uuid)
             .unwrap_or_else(|| panic!("schedule_request: {uuid} missing from state.requests"));
         request.debug_assert_invariants(uuid);
+        if *generation_stopped && request.prompt_is_prebuilt() {
+            return Ok(ScheduleOutcome::SkippedForAlignment);
+        }
         let cached_prefix_tokens = if request.num_computed_tokens == 0 {
             match prefill_cost {
                 Some(cost) => cost.cached_tokens,
@@ -5058,13 +5065,13 @@ impl VllmCore {
         );
         // TensorRT-LLM stops its generation phase at a round that does not
         // fit whole and still schedules context chunks FCFS with the budget
-        // left. Every later generation round costs the same 1 + nextn tokens,
-        // so skipping this one skips the rest of the phase.
+        // left. This also defers decode handoffs that have no drafts yet.
         if mtp.is_none()
             && draft_tokens > 0
             && policy::verification_round_is_whole(self.args.scheduling_policy())
             && desired_tokens.saturating_add(draft_tokens) > *token_budget
         {
+            *generation_stopped = true;
             return Ok(ScheduleOutcome::SkippedForAlignment);
         }
         // Speculative positions consume scheduler budget but are not committed
@@ -7325,6 +7332,7 @@ mod state_cache_tests {
             None,
             0,
             &mut budget,
+            &mut false,
             &mut scheduled,
             &mut count,
             &mut isl,
