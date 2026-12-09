@@ -1964,6 +1964,16 @@ where
                     push_worker_completions(&mut self.events, &mut self.next_event_seq, scheduled);
                     continue;
                 }
+                // A telemetry tick can end this wait while I/O still owns
+                // the next semantic wakeup. Sample without retrying workers,
+                // then keep waiting; only reaching the cap ends the run.
+                if let Some(next_ms) = next_timestamp_ms
+                    && canonical_timestamp_ms.is_none_or(|at_ms| next_ms < at_ms)
+                    && cap_ms.is_none_or(|cap_ms| next_ms <= cap_ms)
+                {
+                    self.sample_telemetry_only_timestamp(next_ms)?;
+                    continue;
+                }
                 if let Some(cap_ms) = cap_ms
                     && canonical_timestamp_ms.is_none_or(|at_ms| at_ms > cap_ms)
                 {

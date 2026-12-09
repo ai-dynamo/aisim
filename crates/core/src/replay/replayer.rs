@@ -1689,6 +1689,7 @@ mod wall_clock_tests {
     use crate::replay::{ReplayRequest, ReplayRoleConfig, ReplayTopology, WorkerPoolSpec};
     use std::os::unix::net::UnixListener;
     use std::path::Path;
+    use std::sync::{Arc, Mutex};
     use std::thread::JoinHandle;
     use std::time::Duration;
 
@@ -1919,6 +1920,115 @@ mod wall_clock_tests {
         assert!(first_token_ms >= STEP_PASS_MS, "{first_token_ms}");
     }
 
+    struct TelemetrySamples(Arc<Mutex<Vec<ReplayTelemetrySnapshot>>>);
+
+    impl ReplayTelemetryObserver for TelemetrySamples {
+        fn on_sample(&mut self, sample: ReplayTelemetrySnapshot) -> anyhow::Result<()> {
+            self.0.lock().unwrap().push(sample);
+            Ok(())
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::capture(true)]
+    #[case::observer(false)]
+    fn telemetry_ticks_preserve_pending_connector_io(#[case] capture: bool) {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("kv.sock");
+        let worker = connector_worker(&socket, None);
+        let samples = Arc::new(Mutex::new(Vec::new()));
+        let replayer = Replayer::new(
+            spec(
+                engine(Some(&socket)),
+                ReplayTopology::aggregated(1),
+                arrivals(&[0.0]),
+            ),
+            ReplayEngineFactory::new(),
+        )
+        .unwrap()
+        .with_wall_clock();
+        let report = if capture {
+            replayer.with_telemetry_capture(10.0).unwrap().run()
+        } else {
+            replayer
+                .with_telemetry_observer(10.0, Box::new(TelemetrySamples(samples.clone())))
+                .unwrap()
+                .run()
+        }
+        .unwrap();
+        assert_eq!(worker.join().unwrap().ops.last().unwrap(), "close");
+        assert_eq!(report.request_counts.completed_requests, 1);
+        assert_eq!(report.committed_prefill_tokens, 8);
+        assert_eq!(report.request_counts.total_output_tokens, 3);
+        assert!(first_tokens_ms(&report)[0] >= STEP_PASS_MS);
+        let observed = if capture {
+            report
+                .telemetry
+                .unwrap()
+                .samples
+                .into_iter()
+                .map(|row| row.sample)
+                .collect()
+        } else {
+            std::mem::take(&mut *samples.lock().unwrap())
+        };
+        // Several observational ticks occur while the only future semantic
+        // wakeup is the connector load; none may retire or retry that pass.
+        for at_ms in [10.0, 20.0, 30.0] {
+            let sample = observed
+                .iter()
+                .find(|row| row.sampled_at_ms == at_ms)
+                .unwrap();
+            assert_eq!(sample.traffic.committed_prefill_tokens, 0);
+            assert_eq!(sample.traffic.completed_requests, 0);
+        }
+        assert_eq!(
+            observed
+                .iter()
+                .map(|row| row.traffic.committed_prefill_tokens)
+                .sum::<u64>(),
+            8
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::no_canonical_event(&[0.0])]
+    #[case::later_arrival(&[0.0, 500.0])]
+    fn telemetry_ticks_during_connector_io_respect_the_time_limit(#[case] arrivals_ms: &[f64]) {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("kv.sock");
+        let worker = connector_worker_with_loads(&socket, None, |_| 600);
+        let mut spec = spec(
+            engine(Some(&socket)),
+            ReplayTopology::aggregated(1),
+            arrivals(arrivals_ms),
+        );
+        spec.max_sim_time_ms = Some(30.0);
+        let report = Replayer::new(spec, ReplayEngineFactory::new())
+            .unwrap()
+            .with_wall_clock()
+            .with_telemetry_capture(10.0)
+            .unwrap()
+            .run()
+            .unwrap();
+        let returned = Instant::now();
+        assert!(returned < worker.join().unwrap().first_load.unwrap().1);
+        assert_eq!(report.committed_prefill_tokens, 0);
+        assert_eq!(report.request_counts.completed_requests, 0);
+        let capture = report.telemetry.unwrap();
+        assert_eq!(capture.completion_status, "time_limited");
+        let times: Vec<_> = capture
+            .samples
+            .iter()
+            .map(|row| row.sample.sampled_at_ms)
+            .collect();
+        assert!(
+            times.contains(&10.0) && times.contains(&20.0) && times.contains(&30.0),
+            "{times:?}"
+        );
+        assert!(times.iter().all(|&at_ms| at_ms <= 30.0), "{times:?}");
+    }
+
     #[rstest::rstest]
     #[case::workers(2, 1)]
     #[case::attention_dp_ranks(1, 2)]
@@ -1997,6 +2107,9 @@ mod wall_clock_tests {
         .unwrap();
         worker.join().unwrap();
 
+        // Releasing a held completion must count each pass's prefill once.
+        assert_eq!(report.committed_prefill_tokens, 16);
+
         // The first request's first token leaves the first pass and the
         // second's the second pass. vLLM processes the first pass's outputs
         // after the second pass's step when it runs that step itself, which
@@ -2039,7 +2152,10 @@ mod wall_clock_tests {
         let report = run(spec, true).unwrap();
         let returned = Instant::now();
 
-        assert_eq!(report.committed_prefill_tokens > 0, first_pass_completes);
+        assert_eq!(
+            report.committed_prefill_tokens,
+            if first_pass_completes { 8 } else { 0 }
+        );
         let (_, first_load_end) = worker.join().unwrap().first_load.unwrap();
         // The run does not wait for a load that outlasts its limit.
         assert_eq!(returned < first_load_end, !first_pass_completes);
