@@ -656,26 +656,6 @@ cache identity. Core code does not import application orchestration.
 metadata types; application exports refer to those same types. Importing
 metadata does not load the native extension.
 
-### Flat Task YAML
-
-The retained `aisim.sdk.task_v2.Task` accepts flat YAML whose keys match its
-dataclass fields. For example:
-
-```yaml
-serving_mode: agg
-model_path: Qwen/Qwen3-32B
-system_name: h200_sxm
-backend_name: trtllm
-total_gpus: 8
-isl: 4000
-osl: 1000
-```
-
-Load the mapping with `Task.from_yaml(yaml.safe_load(text))`. Legacy nested V1
-YAML is converted with a deprecation warning; save `task.to_yaml()` to migrate
-it to this flat format. Task YAML is an SDK input, separate from the unified
-`aisim predict` and `aisim recommend` configuration.
-
 ### SDK entry points
 
 | Previous interface | Current interface | Required caller change |
