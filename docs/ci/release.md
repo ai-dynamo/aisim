@@ -399,20 +399,6 @@ Set repository variable `WHEEL_STORAGE_URL` to `https://artifactory.nvidia.com/a
 
 Full CI selects the environment from the workflow ref: `main` and `release/*` use `automated-release`, while PR/source refs use `pr-wheel-staging`. Standalone FPE uses the same rule unless an explicit `pr_number` selects PR storage, including a manual dispatch from main. E2E accuracy previews use PR storage; published accuracy campaigns and their cross-run nightly downloads use official storage. The manifest records the producer's storage repository, and downloads reject a repository mismatch before making an authenticated request. The release-artifact contract now binds this ref-selected environment explicitly to download the application-test wheel.
 
-The separate Dynamo README job always binds `pr-wheel-staging`, including main
-and release refs, because the pinned RC bundle is a test dependency. Main seeds
-preview scope and verified PR heads use PR scope. Source, development, release,
-and macOS README jobs have no environment binding or storage secret references.
-The reusable README workflow declares and receives only the named
-`ARTIFACTORY_TOKEN`; its Dynamo job uses the selected environment's value and
-checks it before native compilation. These are job-binding changes; environment
-protection settings and credential grants are unchanged.
-
-Its reuse key binds the storage repository as well as build inputs. PR
-consumers can reuse trusted main RC builds with their existing test-storage
-credential; they never read the official release repository. Product/release
-artifacts retain the environment selection described above.
-
 Before enabling transfer jobs:
 
 - Use the existing `ARTIFACTORY_TOKEN` from each job's selected GitHub environment. PR jobs receive the `pr-wheel-staging` token and repository; post-merge/release jobs receive the separate `automated-release` token and repository. The selected token must support read plus deploy/write for uploads (including read-back) and read for downloads under that repository's applicable `pr/**`, `preview/**`, or official `ci-wheels/1330347449/**` namespace. No new secret names or delete/admin permission are required. Existing final-publication configuration remains unchanged.
@@ -446,7 +432,7 @@ keeps its source, locked dependencies, wheel, and inventory unchanged.
 | `performance.yml` | Builds base/head wheels into separate temporary dist directories, installs and compares in the same job | Disposable local dist/venv paths; only the separate benchmark results directory is uploaded |
 | `prediction-regression-gate.yml` | Source install can build a local wheel before producing snapshots | Disposable install wheel; Actions gate snapshots and comparison reports only |
 | `collector-check.yml` | Source install can build a local wheel | Disposable install wheel; cross-backend `.md`/`.json` reports only |
-| `readme-checks.yml` | Source/development/release/macOS profiles keep isolated workspaces without a storage environment; the separate Dynamo job builds or reuses a verified matching pinned RC wheel set in `pr-wheel-staging` | Artifactory `readme-rc-wheels-<build-input-hash>` for the three RC wheels and build-input record; Actions retains only its completion manifest and command/provenance reports; every README command runs afresh |
+| `readme-checks.yml` | The Dynamo profile installs published wheels from the public package indexes in its own virtual environment | Actions artifacts record installed versions, command logs and results for each profile |
 | `accuracy-digest.yml` | No product wheel generation; consumes qualified accuracy data | Actions preview, report, and delivery-state data only |
 | `fast-ci.yml` | No product wheel producer; dependency installs and policy/ownership tests may create temporary fixture wheels | Actions source provenance only; fixtures are disposable |
 | `pages.yml` | No product wheel producer; dependencies/tests and allowlisted site packaging | Pages/site and validation data only |
