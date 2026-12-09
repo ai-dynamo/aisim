@@ -2012,7 +2012,10 @@ mod wall_clock_tests {
             .run()
             .unwrap();
         let returned = Instant::now();
-        assert!(returned < worker.join().unwrap().first_load.unwrap().1);
+        // The run does not wait for the load, which a busy host may not even
+        // have started by the limit.
+        let first_load = worker.join().unwrap().first_load;
+        assert!(first_load.is_none_or(|(_, ended)| returned < ended));
         assert_eq!(report.committed_prefill_tokens, 0);
         assert_eq!(report.request_counts.completed_requests, 0);
         let capture = report.telemetry.unwrap();
