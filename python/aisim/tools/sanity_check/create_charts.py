@@ -13,6 +13,7 @@ import json
 import logging
 import math
 import os
+import select
 import shlex
 import signal
 import subprocess
@@ -21,6 +22,7 @@ import tempfile
 import textwrap
 import threading
 from collections import defaultdict
+from contextlib import contextmanager
 from pathlib import Path
 from time import monotonic
 
@@ -28,7 +30,13 @@ import psutil
 import yaml
 
 from aisim.sdk.perf_database import PerfDataNotAvailableError, get_database
-from aisim.supervision import CANCELLATION_FILE_ENVIRONMENT, PARENT_PROCESS_ENVIRONMENT, OwnedTree, terminate_processes
+from aisim.supervision import (
+    CANCELLATION_FILE_ENVIRONMENT,
+    PARENT_PROCESS_ENVIRONMENT,
+    WORKER_REGISTRATION_FD_ENVIRONMENT,
+    OwnedTree,
+    terminate_processes,
+)
 
 # Disable interactive backend
 os.environ["MPLBACKEND"] = "agg"
@@ -327,8 +335,53 @@ def cli_smoke_config(system: str, backend: str, backend_version: str, *, systems
     }
 
 
+@contextmanager
+def _smoke_worker_registration(env):
+    env.pop(WORKER_REGISTRATION_FD_ENVIRONMENT, None)
+    if os.name != "posix":
+        yield None, None
+        return
+    reader, writer = os.pipe()
+    with os.fdopen(reader, "rb", buffering=0) as source, os.fdopen(writer, "wb", buffering=0) as target:
+        env[WORKER_REGISTRATION_FD_ENVIRONMENT] = str(writer)
+        yield source, target
+
+
+def _collect_smoke_workers(registration, descendants, process_groups):
+    # The chart and supervisor have closed their writers. Any remaining writer
+    # belongs to a launching worker, which must register before running work.
+    records = b""
+    poller = select.poll()
+    poller.register(registration, select.POLLIN | select.POLLHUP)
+    while True:
+        if not poller.poll(4000):
+            raise RuntimeError("smoke worker launch registration did not finish")
+        chunk = os.read(registration.fileno(), 4096)
+        if not chunk:
+            break
+        records += chunk
+        if len(records) > 4096:
+            raise RuntimeError("smoke worker launch registration exceeded its bound")
+    for record in records.splitlines():
+        pid, created = json.loads(record)
+        try:
+            worker = psutil.Process(pid)
+            if worker.create_time() != created:
+                continue
+            descendants.append(worker)
+        except psutil.NoSuchProcess:
+            worker = None
+        # Registration also retains a group whose leader exited before the
+        # first sample, leaving only its pool workers behind.
+        process_groups[pid] = worker
+
+
 def _close_smoke_process(
-    process: subprocess.Popen, tree: OwnedTree | None = None, *, cancellation_path: Path | None = None
+    process: subprocess.Popen,
+    tree: OwnedTree | None = None,
+    *,
+    cancellation_path: Path | None = None,
+    worker_registration=None,
 ) -> None:
     """Bound shutdown and reaping even when final process discovery fails."""
     descendants = []
@@ -377,56 +430,69 @@ def _close_smoke_process(
                 pass
     finally:
         try:
-            # The supervisor may have died after a tracked resource worker
-            # started its pool. Retain detached workers' own groups too: another
-            # wave can start a pool even after the final child discovery.
-            children = set()
-            for parent in descendants:
-                if os.name == "posix":
-                    try:
-                        # Only a verified owned group leader is safe to signal;
-                        # an ordinary descendant may share the chart's group.
-                        if os.getpgid(parent.pid) == parent.pid and parent.is_running():
-                            process_groups[parent.pid] = parent
-                    except (psutil.NoSuchProcess, ProcessLookupError):
-                        pass
-                    except (psutil.Error, OSError) as exc:
-                        logger.warning("Could not inspect smoke worker process group during cleanup: %s", exc)
-                try:
-                    children.update(parent.children(recursive=True))
-                except psutil.NoSuchProcess:
-                    pass
-                except (psutil.Error, OSError) as exc:
-                    logger.warning("Could not inspect smoke worker children during cleanup: %s", exc)
-            signal_groups(signal.SIGTERM)
-            try:
-                # Give pool coordinators a chance to finish their own shutdown
-                # before terminating them.
-                terminate_processes(list(children))
-            finally:
-                terminate_processes(descendants)
-        finally:
-            try:
-                signal_groups(signal.SIGKILL)
-            finally:
+            if worker_registration is not None:
+                # Quiesce launches before draining the registry. A worker may
+                # still be registering after its supervisor's abrupt death.
                 if process.poll() is None:
                     process.kill()
                 process.wait(timeout=4)
-                if os.name == "posix" and len(process_groups) > 1:
-                    # Group signals also reach children absent from every tree
-                    # snapshot. Wait for those identities as well: SIGKILL may
-                    # still be pending when the already-dead supervisor is reaped.
-                    survivors = []
-                    for member in psutil.process_iter():
-                        try:
-                            if os.getpgid(member.pid) in process_groups and member.status() not in {
-                                psutil.STATUS_ZOMBIE,
-                                psutil.STATUS_DEAD,
-                            }:
-                                survivors.append(member)
-                        except (psutil.NoSuchProcess, ProcessLookupError):
-                            pass
-                    terminate_processes(survivors)
+                _collect_smoke_workers(worker_registration, descendants, process_groups)
+        finally:
+            _terminate_smoke_workers(process, descendants, process_groups, signal_groups)
+
+
+def _terminate_smoke_workers(process, descendants, process_groups, signal_groups):
+    try:
+        # The supervisor may have died after a tracked resource worker
+        # started its pool. Retain detached workers' own groups too: another
+        # wave can start a pool even after the final child discovery.
+        children = set()
+        for parent in descendants:
+            if os.name == "posix":
+                try:
+                    # Only a verified owned group leader is safe to signal;
+                    # an ordinary descendant may share the chart's group.
+                    if os.getpgid(parent.pid) == parent.pid and parent.is_running():
+                        process_groups[parent.pid] = parent
+                except (psutil.NoSuchProcess, ProcessLookupError):
+                    pass
+                except (psutil.Error, OSError) as exc:
+                    logger.warning("Could not inspect smoke worker process group during cleanup: %s", exc)
+            try:
+                children.update(parent.children(recursive=True))
+            except psutil.NoSuchProcess:
+                pass
+            except (psutil.Error, OSError) as exc:
+                logger.warning("Could not inspect smoke worker children during cleanup: %s", exc)
+        signal_groups(signal.SIGTERM)
+        try:
+            # Give pool coordinators a chance to finish their own shutdown
+            # before terminating them.
+            terminate_processes(list(children))
+        finally:
+            terminate_processes(descendants)
+    finally:
+        try:
+            signal_groups(signal.SIGKILL)
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=4)
+            if os.name == "posix" and len(process_groups) > 1:
+                # Group signals also reach children absent from every tree
+                # snapshot. Wait for those identities as well: SIGKILL may
+                # still be pending when the already-dead supervisor is reaped.
+                survivors = []
+                for member in psutil.process_iter():
+                    try:
+                        if os.getpgid(member.pid) in process_groups and member.status() not in {
+                            psutil.STATUS_ZOMBIE,
+                            psutil.STATUS_DEAD,
+                        }:
+                            survivors.append(member)
+                    except (psutil.NoSuchProcess, ProcessLookupError):
+                        pass
+                terminate_processes(survivors)
 
 
 def run_cli_smoke_test(
@@ -492,6 +558,7 @@ def run_cli_smoke_test(
             # handles. Files let us read the diagnostics without waiting for EOF
             # on inherited pipes after cancellation or an early supervisor exit.
             with (
+                _smoke_worker_registration(env) as (worker_registration, registration_writer),
                 tempfile.TemporaryFile(mode="w+t") as stdout,
                 tempfile.TemporaryFile(mode="w+t") as stderr,
                 # psutil opens /proc files to verify identities before signalling.
@@ -504,15 +571,20 @@ def run_cli_smoke_test(
                     text=True,
                     env=env,
                     start_new_session=os.name == "posix",
+                    pass_fds=(registration_writer.fileno(),) if registration_writer is not None else (),
                 ) as process,
             ):
+                if registration_writer is not None:
+                    registration_writer.close()
                 try:
                     tree = OwnedTree(process)
                 except BaseException:
                     # Custom signal handlers can raise before tree assignment.
                     # Reap before Popen.__exit__ can enter its unbounded wait.
                     cleanup_reserve.close()
-                    _close_smoke_process(process, cancellation_path=cancellation_path)
+                    _close_smoke_process(
+                        process, cancellation_path=cancellation_path, worker_registration=worker_registration
+                    )
                     raise
                 timed_out = False
                 try:
@@ -545,7 +617,9 @@ def run_cli_smoke_test(
                     # Close tracked survivors on early supervisor exit too;
                     # they may have detached into their own process sessions.
                     cleanup_reserve.close()
-                    _close_smoke_process(process, tree, cancellation_path=cancellation_path)
+                    _close_smoke_process(
+                        process, tree, cancellation_path=cancellation_path, worker_registration=worker_registration
+                    )
                 stdout.seek(0)
                 stderr.seek(0)
                 # Snapshot the sizes so a surviving writer cannot extend the read.

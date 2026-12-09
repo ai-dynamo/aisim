@@ -42,6 +42,22 @@ PARENT_PROCESS_ENVIRONMENT = "_AISIM_PARENT_PROCESS"
 # An opt-in cancellation marker for detached callers, independent of inherited
 # signal dispositions. Consume it here rather than forwarding it to workers.
 CANCELLATION_FILE_ENVIRONMENT = "_AISIM_CANCELLATION_FILE"
+# Detached callers can retain worker ownership even if this supervisor dies
+# during launch. The worker registers itself before executing the workload.
+WORKER_REGISTRATION_FD_ENVIRONMENT = "_AISIM_WORKER_REGISTRATION_FD"
+_REGISTER_WORKER = """
+import json
+import os
+import sys
+import psutil
+
+fd = int(sys.argv[1])
+process = psutil.Process()
+record = json.dumps((process.pid, process.create_time())) + '\\n'
+os.write(fd, record.encode())
+os.close(fd)
+os.execvp(sys.argv[2], sys.argv[2:])
+"""
 # Mirrors aisim_core.data.default_systems.DOWNLOAD_MARKER_ENV without importing the data layer here.
 _DOWNLOAD_MARKER = "_AISIM_DOWNLOAD_MARKER"
 _THREAD_VARIABLES = (
@@ -292,6 +308,7 @@ def _run_process(
     # it. Creation time also binds a delayed launch after the parent's PID reuse.
     parent_identity = env.pop(PARENT_PROCESS_ENVIRONMENT, None)
     cancellation_file = env.pop(CANCELLATION_FILE_ENVIRONMENT, None)
+    registration_fd = env.pop(WORKER_REGISTRATION_FD_ENVIRONMENT, None)
     cancellation_path = Path(cancellation_file) if cancellation_file is not None else None
     parent = None
     if parent_identity is not None:
@@ -320,6 +337,11 @@ def _run_process(
         # directory stays locked through its writes even if this process exits.
         env[OUTPUT_LOCK_FD_ENVIRONMENT] = str(output_lock)
         pass_fds = (output_lock,)
+    worker_command = list(command)
+    if registration_fd is not None:
+        registration_fd = int(registration_fd)
+        pass_fds += (registration_fd,)
+        worker_command = [sys.executable, "-c", _REGISTER_WORKER, str(registration_fd), *worker_command]
     started = time.monotonic()
     process = tree = None
     peak = 0
@@ -344,7 +366,15 @@ def _run_process(
                 and signal.getsignal(signal.SIGINT) == signal.default_int_handler
             ):
                 previous_sigint = signal.signal(signal.SIGINT, cancel_launch)
-            process = subprocess.Popen(list(command), env=env, start_new_session=os.name == "posix", pass_fds=pass_fds)
+            try:
+                process = subprocess.Popen(
+                    worker_command, env=env, start_new_session=os.name == "posix", pass_fds=pass_fds
+                )
+            finally:
+                if registration_fd is not None:
+                    # Only the new worker keeps the writer. EOF tells the caller
+                    # every launch has registered or exited, even if we die here.
+                    os.close(registration_fd)
             tree = OwnedTree(process)
         finally:
             if previous_sigint is not None:

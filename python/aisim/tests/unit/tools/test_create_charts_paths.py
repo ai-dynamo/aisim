@@ -1319,12 +1319,13 @@ with ThreadPoolExecutor(max_workers=1) as executor:
 def test_cli_smoke_output_does_not_wait_for_an_orphaned_worker(
     create_charts_module, monkeypatch, tmp_path, exit_during_timeout, sample_worker
 ):
-    """Clean tracked workers; keep output reads bounded even for a worker lost between samples."""
+    """Wait for registered workers even when their supervisor dies before the first sample."""
     import psutil
 
     from aisim.supervision import terminate_processes
 
     ready = tmp_path / "worker-pid"
+    launch = tmp_path / "launch-worker"
     worker = (
         "import os, sys, time; from pathlib import Path; "
         "print('worker started', flush=True); print('worker diagnostic', file=sys.stderr, flush=True); "
@@ -1333,13 +1334,25 @@ def test_cli_smoke_output_does_not_wait_for_an_orphaned_worker(
         f"pending.replace({str(ready)!r}); time.sleep(120)"
     )
     supervisor = (
-        "import sys; from aisim.supervision import run_process; "
-        "from aisim.config.common import ResourceConfig; "
+        "import sys, time; from pathlib import Path; from aisim.supervision import run_process; "
+        "from aisim.config.common import ResourceConfig\n"
+        f"while not Path({str(launch)!r}).exists(): time.sleep(0.01)\n"
         f"run_process([sys.executable, '-c', {worker!r}], policy=ResourceConfig())"
     )
     processes = []
+    trees = []
     drain_started = []
     real_monotonic = time.monotonic
+
+    class ObservedTree(create_charts_module.OwnedTree):
+        def __init__(self, process):
+            super().__init__(process)
+            trees.append(self)
+
+        def sample(self):
+            rss = super().sample()
+            launch.touch()
+            return rss
 
     class SmokeProcess(subprocess.Popen):
         def wait(self, timeout=None):
@@ -1363,6 +1376,7 @@ def test_cli_smoke_output_does_not_wait_for_an_orphaned_worker(
                 self.kill()  # bypass the real supervisor's cleanup
                 super().wait(timeout=5)
                 assert processes[-1].ppid() != self.pid
+                assert (processes[-1].pid in {pid for pid, _ in trees[0].known}) == sample_worker
                 drain_started.append(time.monotonic())
                 if expired is not None:
                     raise expired
@@ -1374,31 +1388,119 @@ def test_cli_smoke_output_does_not_wait_for_an_orphaned_worker(
         return process
 
     monkeypatch.setattr(create_charts_module.subprocess, "Popen", popen)
+    monkeypatch.setattr(create_charts_module, "OwnedTree", ObservedTree)
     try:
         cmd, ok, out, err = create_charts_module.run_cli_smoke_test("h200_sxm", "sglang", "0.5.21")
         assert not ok
         assert "worker started" in out and "worker diagnostic" in err
         assert ("timed out after 240s" in err) == exit_during_timeout
         assert time.monotonic() - drain_started[0] < 3
-        if sample_worker:
-            for process in processes:
-                try:
-                    assert process.status() in {psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD}
-                except psutil.NoSuchProcess:
-                    pass
-        else:
-            # An unobserved, detached orphan still holds the output handles:
-            # returning cannot depend on EOF, even when cleanup cannot find it.
-            assert processes[-1].is_running() and processes[-1].status() != psutil.STATUS_ZOMBIE
+        for process in processes:
+            try:
+                assert process.status() in {psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD}
+            except psutil.NoSuchProcess:
+                pass
         assert not Path(cmd[cmd.index("--config") + 1]).parent.exists()
     finally:
         terminate_processes(processes)
 
 
+@pytest.mark.skipif(os.name != "posix", reason="launch registration uses inherited POSIX file descriptors")
+def test_cli_smoke_waits_for_registration_after_supervisor_dies_inside_launch(
+    create_charts_module, monkeypatch, tmp_path
+):
+    """A worker can publish ownership after Popen's caller has already died."""
+    import psutil
+
+    from aisim.supervision import _REGISTER_WORKER, terminate_processes
+
+    ready = tmp_path / "registering-worker"
+    launch = tmp_path / "launch"
+    release = tmp_path / "register"
+    running = tmp_path / "running"
+    bootstrap = (
+        "import os, time; from pathlib import Path\n"
+        f"Path({str(ready)!r}).write_text(str(os.getpid()))\n"
+        f"while not Path({str(release)!r}).exists(): time.sleep(0.01)\n" + _REGISTER_WORKER
+    )
+    workload = f"import time; from pathlib import Path; Path({str(running)!r}).touch(); time.sleep(120)"
+    supervisor = f"""
+import os
+import sys
+import time
+from pathlib import Path
+import aisim.supervision as supervision
+from aisim.config.common import ResourceConfig
+supervision._REGISTER_WORKER = {bootstrap!r}
+real_popen = supervision.subprocess.Popen
+def abandon(*args, **kwargs):
+    real_popen(*args, **kwargs)
+    os._exit(7)
+supervision.subprocess.Popen = abandon
+while not Path({str(launch)!r}).exists():
+    time.sleep(0.01)
+supervision.run_process([sys.executable, '-c', {workload!r}], policy=ResourceConfig())
+"""
+    processes = []
+    real_popen = subprocess.Popen
+    collect = create_charts_module._collect_smoke_workers
+
+    class SmokeProcess(real_popen):
+        def wait(self, timeout=None):
+            if timeout is not None and timeout <= 0.1:
+                launch.touch()
+                # The chart's next sample runs after the supervisor exits.
+                return super().wait(timeout=15)
+            return super().wait(timeout=timeout)
+
+    def popen(cmd, **kwargs):
+        process = SmokeProcess([sys.executable, "-c", supervisor], **kwargs)
+        processes.append(psutil.Process(process.pid))
+        return process
+
+    def collect_after_exit(registration, descendants, process_groups):
+        deadline = time.monotonic() + 15
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert ready.exists(), "worker did not reach its registration barrier"
+        worker = psutil.Process(int(ready.read_text()))
+        processes.append(worker)
+        assert worker.ppid() != processes[0].pid
+        assert worker.pid not in {p.pid for p in descendants}
+        assert not running.exists()
+        release.touch()
+        collect(registration, descendants, process_groups)
+        assert worker.pid in process_groups
+        while not running.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert running.exists(), "registered workload did not start"
+
+    monkeypatch.setattr(create_charts_module.subprocess, "Popen", popen)
+    monkeypatch.setattr(create_charts_module, "_collect_smoke_workers", collect_after_exit)
+    try:
+        cmd, ok, _, _ = create_charts_module.run_cli_smoke_test("h200_sxm", "sglang", "0.5.23")
+        assert not ok and running.exists()
+        for process in processes:
+            try:
+                assert process.status() in {psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD}
+            except psutil.NoSuchProcess:
+                pass
+        assert not Path(cmd[cmd.index("--config") + 1]).parent.exists()
+    finally:
+        release.touch()
+        if ready.exists():
+            try:
+                processes.append(psutil.Process(int(ready.read_text())))
+            except psutil.NoSuchProcess:
+                pass
+        terminate_processes(processes)
+
+
 @pytest.mark.skipif(os.name != "posix", reason="supervisor death reparents detached POSIX workers")
 @pytest.mark.parametrize("launch_after_discovery", [False, True])
+@pytest.mark.parametrize("sample_worker", [False, True])
 def test_cli_smoke_supervisor_exit_stops_late_pool_children(
-    create_charts_module, monkeypatch, tmp_path, launch_after_discovery
+    create_charts_module, monkeypatch, tmp_path, launch_after_discovery, sample_worker
 ):
     """Stop pool children launched after either the last sample or final discovery."""
     import psutil
@@ -1406,6 +1508,7 @@ def test_cli_smoke_supervisor_exit_stops_late_pool_children(
     from aisim.supervision import terminate_processes
 
     ready = tmp_path / "resource-worker-pid"
+    worker_launch = tmp_path / "launch-resource-worker"
     launch = tmp_path / "launch-pool"
     pool_ready = tmp_path / "pool-worker-pid"
     worker_script = tmp_path / "resource_worker.py"
@@ -1435,8 +1538,9 @@ if __name__ == '__main__':
 """
     )
     supervisor = (
-        "import sys; from aisim.supervision import run_process; "
-        "from aisim.config.common import ResourceConfig; "
+        "import sys, time; from pathlib import Path; from aisim.supervision import run_process; "
+        "from aisim.config.common import ResourceConfig\n"
+        f"while not Path({str(worker_launch)!r}).exists(): time.sleep(0.01)\n"
         f"run_process([sys.executable, {str(worker_script)!r}], policy=ResourceConfig())"
     )
     processes = []
@@ -1470,6 +1574,11 @@ if __name__ == '__main__':
             super().__init__(process)
             trees.append(self)
 
+        def sample(self):
+            rss = super().sample()
+            worker_launch.touch()
+            return rss
+
     class SmokeProcess(subprocess.Popen):
         def wait(self, timeout=None):
             if timeout is not None and timeout <= 0.1 and not killed:
@@ -1478,7 +1587,9 @@ if __name__ == '__main__':
                     time.sleep(0.01)
                 assert ready.exists(), "resource worker did not start"
                 resource_worker = psutil.Process(int(ready.read_text()))
-                if resource_worker.pid in {pid for pid, _ in trees[0].known}:
+                sampled = resource_worker.pid in {pid for pid, _ in trees[0].known}
+                if sampled or not sample_worker:
+                    assert sampled == sample_worker
                     assert not resource_worker.children(), "pool must start after the last chart sample"
                     assert os.getpgid(resource_worker.pid) != self.pid
                     processes.append(resource_worker)
