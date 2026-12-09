@@ -47,6 +47,7 @@
 /crates/core/perfmodel/                                @ai-dynamo/aisim-forward-pass-engine-codeowners
 /crates/tests/public-api/                              @ai-dynamo/aisim-forward-pass-engine-codeowners
 /crates/core/src/perfmodel/                            @ai-dynamo/aisim-forward-pass-engine-codeowners
+/crates/core/src/colocation/                           @ai-dynamo/aisim-forward-pass-engine-codeowners
 /crates/core/tests/perfmodel/                          @ai-dynamo/aisim-forward-pass-engine-codeowners
 /tests/test_fpm_query_evidence.py                      @ai-dynamo/aisim-forward-pass-engine-codeowners
 /python/aisim/src/aisim_core/data/                     @ai-dynamo/aisim-forward-pass-engine-codeowners
@@ -230,6 +231,7 @@
 /python/aisim/.dockerignore                            @ai-dynamo/aisim-infra-codeowners @ai-dynamo/access-aisim-maintain
 /python/aisim/src/aisim/vl/                            @ai-dynamo/aisim-replay-codeowners @ai-dynamo/aisim-sweeper-codeowners @ai-dynamo/aisim-forward-pass-engine-codeowners @ai-dynamo/access-aisim-maintain
 /tests/e2e_accuracy_source/                            @ai-dynamo/aisim-forward-pass-engine-codeowners @ai-dynamo/aisim-replay-codeowners @ai-dynamo/aisim-infra-codeowners @ai-dynamo/access-aisim-maintain
+/crates/core/src/colocation/                           @ai-dynamo/aisim-forward-pass-engine-codeowners @ai-dynamo/access-aisim-maintain
 /python/aisim/.gitattributes                           @ai-dynamo/aisim-infra-codeowners @ai-dynamo/access-aisim-maintain
 /python/aisim/pyproject.toml                           @ai-dynamo/aisim-forward-pass-engine-codeowners @ai-dynamo/aisim-sweeper-codeowners @ai-dynamo/aisim-replay-codeowners @ai-dynamo/aisim-mocker-codeowners @ai-dynamo/aisim-infra-codeowners @ai-dynamo/access-aisim-maintain
 /tests/test_agentx_curves.py                           @ai-dynamo/aisim-forward-pass-engine-codeowners @ai-dynamo/aisim-replay-codeowners @ai-dynamo/aisim-infra-codeowners @ai-dynamo/access-aisim-maintain
