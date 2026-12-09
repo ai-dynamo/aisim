@@ -37,6 +37,8 @@ from .package_identity import PROGRAM_ENVIRONMENT, program_name
 from .resources import ResourceLimitError, descendants_of, discover_host, resolve_budget
 
 _CONTEXT = "_AISIM_SUPERVISED_BUDGET"
+# An opt-in lifetime binding for callers that detach the CLI supervisor.
+PARENT_PROCESS_ENVIRONMENT = "_AISIM_PARENT_PROCESS"
 # Mirrors aisim_core.data.default_systems.DOWNLOAD_MARKER_ENV without importing the data layer here.
 _DOWNLOAD_MARKER = "_AISIM_DOWNLOAD_MARKER"
 _THREAD_VARIABLES = (
@@ -283,6 +285,18 @@ def _run_process(
         exc.plan = {"host": asdict(host) if host is not None else None, "budget": budget, **exc.plan}
         raise
     env = dict(os.environ)
+    # Consume the binding here: workers and nested supervisors must not inherit
+    # it. Creation time also binds a delayed launch after the parent's PID reuse.
+    parent_identity = env.pop(PARENT_PROCESS_ENVIRONMENT, None)
+    parent = None
+    if parent_identity is not None:
+        parent_pid, parent_created = json.loads(parent_identity)
+        try:
+            candidate = psutil.Process(parent_pid)
+            if candidate.create_time() == parent_created:
+                parent = candidate
+        except psutil.NoSuchProcess:
+            pass
     env.update(dict.fromkeys(_THREAD_VARIABLES, "1"))
     env["TOKENIZERS_PARALLELISM"] = "false"
     # Preserve the invoked CLI in parser errors from the supervised worker.
@@ -333,6 +347,9 @@ def _run_process(
         if launch_cancelled:
             raise KeyboardInterrupt
         while True:
+            if parent_identity is not None and (parent is None or not _live(parent)):
+                reason, status = "execution parent exited", "cancelled"
+                break
             current = discover_host()
             rss = current.process_memory_bytes + tree.sample()
             peak = max(peak, rss)

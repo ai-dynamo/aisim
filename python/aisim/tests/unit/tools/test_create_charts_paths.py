@@ -666,6 +666,120 @@ module.run_cli_smoke_test('h200_sxm', 'sglang', '0.5.21')
             terminate_processes(processes)
 
 
+@pytest.mark.skipif(os.name != "posix", reason="cancellation targets the chart's POSIX process group")
+@pytest.mark.parametrize("cancel_before_supervision", [False, True])
+def test_threaded_cli_smoke_parent_exit_stops_detached_workers(tmp_path, cancel_before_supervision):
+    """A detached supervisor must clean up even when the chart cannot forward SIGTERM."""
+    import json
+
+    import psutil
+
+    from aisim.supervision import terminate_processes
+
+    ready = tmp_path / "worker-pids"
+    supervisor_ready = tmp_path / "supervisor-ready"
+    supervisor_pid = tmp_path / "supervisor-pid"
+    launch = tmp_path / "launch"
+    report_path = tmp_path / "report.json"
+    worker = (
+        "import os, signal, subprocess, sys, time; from pathlib import Path; "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "child = subprocess.Popen([sys.executable, '-c', "
+        "'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(120)'], "
+        "start_new_session=True); "
+        f"pending = Path({str(ready.with_suffix('.tmp'))!r}); "
+        "pending.write_text(str(os.getpid()) + ',' + str(child.pid)); "
+        f"pending.replace({str(ready)!r}); time.sleep(120)"
+    )
+    supervisor = f"""
+import json, sys, time
+from pathlib import Path
+from aisim.supervision import run_process
+from aisim.config.common import ResourceConfig
+Path({str(supervisor_ready)!r}).touch()
+while not Path({str(launch)!r}).exists():
+    time.sleep(0.01)
+report = run_process([sys.executable, '-c', {worker!r}], policy=ResourceConfig())
+Path({str(report_path)!r}).write_text(json.dumps(report))
+"""
+    chart = f"""
+import importlib.util, subprocess, sys, types
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+sys.modules['import_ipynb'] = types.ModuleType('import_ipynb')
+sys.modules['validate_database'] = types.ModuleType('validate_database')
+spec = importlib.util.spec_from_file_location('create_charts', {str(CREATE_CHARTS_PATH)!r})
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+module._systems_data_root = lambda: {str(tmp_path / "data")!r}
+real_popen = subprocess.Popen
+def popen(cmd, **kwargs):
+    process = real_popen([sys.executable, '-c', {supervisor!r}], **kwargs)
+    Path({str(supervisor_pid)!r}).write_text(str(process.pid))
+    return process
+module.subprocess.Popen = popen
+with ThreadPoolExecutor(max_workers=1) as executor:
+    executor.submit(module.run_cli_smoke_test, 'h200_sxm', 'sglang', '0.5.21').result()
+"""
+    if not cancel_before_supervision:
+        launch.touch()
+    processes = []
+    with (
+        (tmp_path / "chart.log").open("w+") as diagnostics,
+        subprocess.Popen(
+            [sys.executable, "-c", chart], stdout=diagnostics, stderr=diagnostics, start_new_session=True
+        ) as process,
+    ):
+        try:
+            root = psutil.Process(process.pid)
+            processes.append(root)
+            barrier = supervisor_ready if cancel_before_supervision else ready
+            deadline = time.monotonic() + 15
+            while not barrier.exists() and process.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            diagnostics.seek(0)
+            assert barrier.exists() and supervisor_pid.exists(), diagnostics.read()
+            supervisor_process = psutil.Process(int(supervisor_pid.read_text()))
+            processes.extend([supervisor_process, *supervisor_process.children(recursive=True)])
+            os.killpg(process.pid, signal.SIGTERM)
+            assert process.wait(timeout=15) == -signal.SIGTERM
+            # Exercise startup after the parent has already disappeared as well
+            # as cancellation with live, separately sessioned descendants.
+            launch.touch()
+            deadline = time.monotonic() + 15
+            while not report_path.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert report_path.exists(), "supervisor outlived the chart without cleaning up"
+            while supervisor_process.is_running() and time.monotonic() < deadline:
+                try:
+                    if supervisor_process.status() in {psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD}:
+                        break
+                except psutil.NoSuchProcess:
+                    break
+                time.sleep(0.01)
+            report = json.loads(report_path.read_text())
+            assert report["status"] == "cancelled"
+            assert report["termination_complete"] is True
+            for owned in processes:
+                try:
+                    assert owned.status() in {psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD}
+                except psutil.NoSuchProcess:
+                    pass
+        finally:
+            for owned in list(processes):
+                try:
+                    processes.extend(owned.children(recursive=True))
+                except psutil.NoSuchProcess:
+                    pass
+            if ready.exists():
+                for pid in ready.read_text().split(","):
+                    try:
+                        processes.append(psutil.Process(int(pid)))
+                    except psutil.NoSuchProcess:
+                        pass
+            terminate_processes(processes)
+
+
 @pytest.mark.skipif(os.name != "posix", reason="separate POSIX sessions reproduce the recommendation worker tree")
 @pytest.mark.parametrize("exit_during_timeout", [False, True])
 @pytest.mark.parametrize("sample_worker", [False, True])

@@ -9,6 +9,7 @@ This script is designed to run in GitHub Actions to visualize new performance da
 
 import argparse
 import functools
+import json
 import logging
 import math
 import os
@@ -22,10 +23,11 @@ from collections import defaultdict
 from pathlib import Path
 from time import monotonic
 
+import psutil
 import yaml
 
 from aisim.sdk.perf_database import PerfDataNotAvailableError, get_database
-from aisim.supervision import OwnedTree
+from aisim.supervision import PARENT_PROCESS_ENVIRONMENT, OwnedTree
 
 # Disable interactive backend
 os.environ["MPLBACKEND"] = "agg"
@@ -333,6 +335,9 @@ def run_cli_smoke_test(
         env.pop("AISIM_DATASET", None)
         env.pop("AISIM_DATA_LOCAL", None)
         env["AICONFIGURATOR_SYSTEMS_PATH"] = config["engine"]["ais_perf_model"]["systems_paths"][0]
+        # A threaded caller cannot forward process-group signals. Bind the
+        # detached supervisor to this process even if we exit before it starts.
+        env[PARENT_PROCESS_ENVIRONMENT] = json.dumps((os.getpid(), psutil.Process().create_time()))
         config_path = os.path.join(workdir, "smoke.yaml")
         with open(config_path, "w", encoding="utf-8") as f:
             yaml.safe_dump(config, f, sort_keys=False)

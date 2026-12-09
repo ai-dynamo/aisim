@@ -387,6 +387,20 @@ def test_child_exit_code_is_preserved(tmp_path):
     assert result["exit_code"] == 3
 
 
+@pytest.mark.parametrize("same_identity", [False, True])
+def test_parent_lifetime_binding_checks_identity_and_is_not_inherited(tmp_path, monkeypatch, same_identity):
+    from aisim.supervision import PARENT_PROCESS_ENVIRONMENT
+
+    parent = psutil.Process()
+    created = parent.create_time() if same_identity else parent.create_time() - 1
+    monkeypatch.setenv(PARENT_PROCESS_ENVIRONMENT, json.dumps((parent.pid, created)))
+    result = _run_script(tmp_path, f"import os; assert {PARENT_PROCESS_ENVIRONMENT!r} not in os.environ")
+    assert result["status"] == ("completed" if same_identity else "cancelled")
+    assert result["termination_complete"] is True
+    if not same_identity:
+        assert result["reason"] == "execution parent exited"
+
+
 @pytest.mark.parametrize("failure", ["missing", "malformed", "override", "resources"])
 @pytest.mark.parametrize("stack", ["engine", "missing-stack"])
 @pytest.mark.parametrize("suffix", [".yaml", ".json"])
