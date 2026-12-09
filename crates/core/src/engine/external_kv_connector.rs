@@ -577,6 +577,21 @@ pub(crate) mod tests {
         received
     }
 
+    /// A worker listening on `socket` whose manager holds nothing: every
+    /// lookup misses and every other message is accepted.
+    pub(crate) fn empty_worker(socket: &std::path::Path) -> JoinHandle<Vec<Value>> {
+        let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+        std::thread::spawn(move || {
+            serve(listener.accept().unwrap().0, |message| {
+                Some(if message["op"] == "lookup" {
+                    json!({"external": 0})
+                } else {
+                    ok()
+                })
+            })
+        })
+    }
+
     /// A connector whose peer is [`serve`] with `reply`.
     pub(crate) fn scripted(
         timeout_ms: u64,

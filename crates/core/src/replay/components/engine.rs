@@ -1473,8 +1473,9 @@ where
     pub(crate) fn take_held_prefill_tokens(&mut self) -> Result<u64> {
         let mut tokens = 0;
         for worker_id in std::mem::take(&mut self.holding_workers) {
-            for payload in self.release_held_completions(worker_id)? {
-                tokens += payload.fpm.map_or(0, |fpm| fpm.sum_prefill_tokens);
+            let held = std::mem::take(&mut self.required_worker_mut(worker_id)?.held_completions);
+            for completion in held {
+                tokens += completion.effects.forward_pass_metrics.sum_prefill_tokens;
             }
         }
         Ok(tokens)
@@ -1986,19 +1987,9 @@ mod tests {
     #[case::delivered(false)]
     #[case::cancelled(true)]
     fn a_cancellation_drops_the_outputs_an_in_process_connector_worker_holds(#[case] cancel: bool) {
-        use crate::engine::kv_connector_tests::{ok, serve};
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("kv.sock");
-        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-        let worker = std::thread::spawn(move || {
-            serve(listener.accept().unwrap().0, |message| {
-                Some(if message["op"] == "lookup" {
-                    serde_json::json!({"external": 0})
-                } else {
-                    ok()
-                })
-            })
-        });
+        let worker = crate::engine::kv_connector_tests::empty_worker(&socket);
         let mut rank = EngineConfig::for_backend(Backend::Vllm);
         rank.enable_prefix_caching = true;
         rank.async_scheduling = Some(true);

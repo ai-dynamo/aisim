@@ -1695,8 +1695,8 @@ mod wall_clock_tests {
     const FORWARD_MS: f64 = 5.0;
     const LOAD_MS: u64 = 100;
     const SAVE_MS: u64 = 50;
-    /// A pass with a connector step: its loads, forward and saves. The tests
-    /// assert no upper bound on a time, which a busy host does not keep.
+    /// A pass with a connector step: its loads, forward and saves. No test
+    /// asserts a tight upper bound on a time, which a busy host does not keep.
     const STEP_PASS_MS: f64 = LOAD_MS as f64 + FORWARD_MS + SAVE_MS as f64;
 
     fn engine(connector: Option<&Path>) -> ReplayEngineConfig {
@@ -1802,16 +1802,27 @@ mod wall_clock_tests {
     /// A connector worker that loads nothing and takes `LOAD_MS` and
     /// `SAVE_MS` for a step, or fails its loads with `load_error`.
     fn connector_worker(socket: &Path, load_error: Option<&'static str>) -> JoinHandle<Served> {
+        connector_worker_with_loads(socket, load_error, |_| LOAD_MS)
+    }
+
+    /// As [`connector_worker`], with its `index`th load taking `load_ms(index)`.
+    fn connector_worker_with_loads(
+        socket: &Path,
+        load_error: Option<&'static str>,
+        load_ms: fn(usize) -> u64,
+    ) -> JoinHandle<Served> {
         let listener = UnixListener::bind(socket).unwrap();
         std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             let mut first_load = None;
+            let mut loads = 0;
             let messages = serve(stream, |message| {
                 Some(match message["op"].as_str().unwrap() {
                     "lookup" => serde_json::json!({"external": 0}),
                     "start_load" => {
                         let started = Instant::now();
-                        std::thread::sleep(Duration::from_millis(LOAD_MS));
+                        std::thread::sleep(Duration::from_millis(load_ms(loads)));
+                        loads += 1;
                         first_load.get_or_insert((started, Instant::now()));
                         match load_error {
                             Some(error) => serde_json::json!({"error": error}),
@@ -2006,18 +2017,20 @@ mod wall_clock_tests {
     }
 
     #[rstest::rstest]
-    // The limit falls in the first pass's load, and in the second pass's step
-    // while the worker holds the first pass's outputs.
-    #[case::during_the_first_pass(&[0.0], 10.0, false)]
-    #[case::while_outputs_are_held(&[0.0, 10.0], 250.0, true)]
+    // The limit falls in the first pass's load, and in the second pass's load
+    // while the worker holds the first pass's outputs. Each load that the
+    // limit cuts is long, so that a busy host does not move the limit past it.
+    #[case::during_the_first_pass(&[0.0], |_| 600, 10.0, false)]
+    #[case::while_outputs_are_held(&[0.0, 10.0], |index| [LOAD_MS, 1_200][index], 600.0, true)]
     fn a_time_limit_ends_a_run_during_a_connector_step_and_counts_completed_passes(
         #[case] arrivals_ms: &[f64],
+        #[case] load_ms: fn(usize) -> u64,
         #[case] max_sim_time_ms: f64,
         #[case] first_pass_completes: bool,
     ) {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("kv.sock");
-        let worker = connector_worker(&socket, None);
+        let worker = connector_worker_with_loads(&socket, None, load_ms);
         let mut engine = engine(Some(&socket));
         engine.rank.async_scheduling = Some(true);
         let mut spec = spec(engine, ReplayTopology::aggregated(1), arrivals(arrivals_ms));

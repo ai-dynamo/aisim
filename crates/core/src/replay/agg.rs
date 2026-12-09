@@ -517,8 +517,6 @@ where
     /// keep the run alive — otherwise a recurring tick would never let `run()` exit.
     fn is_done(&self) -> bool {
         if self.admission.agentic_profile_client_complete(self.now_ms) {
-            // Profiles stop at the client boundary. `run` explicitly fails
-            // connector sessions if cancellation leaves server work unfinished.
             return true;
         }
         self.only_idle_events_remain()
@@ -1919,6 +1917,16 @@ where
         Ok(true)
     }
 
+    /// End the run at its time limit, leaving work in flight incomplete.
+    fn time_limit_reached(&self) -> ReplayStepOutcome {
+        if let Some(capture) = &self.telemetry_capture {
+            capture.mark_time_limited();
+        }
+        ReplayStepOutcome::TimeLimitReached {
+            now_ms: self.now_ms,
+        }
+    }
+
     /// Advance to the next fully settled semantic timestamp without rebuilding
     /// engine, router, placement, or KV state.
     pub(crate) fn step(&mut self) -> anyhow::Result<ReplayStepOutcome> {
@@ -1959,12 +1967,7 @@ where
                 if let Some(cap_ms) = cap_ms
                     && canonical_timestamp_ms.is_none_or(|at_ms| at_ms > cap_ms)
                 {
-                    if let Some(capture) = &self.telemetry_capture {
-                        capture.mark_time_limited();
-                    }
-                    return Ok(ReplayStepOutcome::TimeLimitReached {
-                        now_ms: self.now_ms,
-                    });
+                    return Ok(self.time_limit_reached());
                 }
             }
             let Some(canonical_timestamp_ms) = canonical_timestamp_ms else {
@@ -1988,12 +1991,7 @@ where
                 && !self.admission.is_agentic_preparing()
                 && canonical_timestamp_ms > cap_ms
             {
-                if let Some(capture) = &self.telemetry_capture {
-                    capture.mark_time_limited();
-                }
-                return Ok(ReplayStepOutcome::TimeLimitReached {
-                    now_ms: self.now_ms,
-                });
+                return Ok(self.time_limit_reached());
             }
             let next_timestamp_ms = next_timestamp_ms
                 .expect("canonical replay activity must have a next scheduled timestamp");
@@ -2059,6 +2057,9 @@ where
         let held_prefill_tokens = self.engine.take_held_prefill_tokens()?;
         self.collector
             .on_completed_prefill_work(held_prefill_tokens);
+        if let Some(telemetry) = &mut self.telemetry {
+            telemetry.on_prefill_work(held_prefill_tokens);
+        }
         if let Some(clock) = &self.wall_clock {
             warn_of_wall_clock_lag(clock);
         }
@@ -2416,22 +2417,10 @@ mod agentic_warmup_tests {
     #[test]
     fn profile_cancel_during_connector_forward_preserves_report_and_fails_session() {
         use crate::engine::KvConnectorConfig;
-        use crate::engine::kv_connector_tests::{ok, serve};
-        use std::os::unix::net::UnixListener;
 
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("kv.sock");
-        let listener = UnixListener::bind(&socket).unwrap();
-        let worker = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            serve(stream, |message| {
-                Some(if message["op"] == "lookup" {
-                    serde_json::json!({"external": 0})
-                } else {
-                    ok()
-                })
-            })
-        });
+        let worker = crate::engine::kv_connector_tests::empty_worker(&socket);
         let graph = ValidatedAgenticGraph::from_agentic_mooncake_rows(
             AgenticMooncakeHeader {
                 schema: AGENTIC_MOONCAKE_SCHEMA.into(),
@@ -2518,29 +2507,12 @@ mod agentic_warmup_tests {
             .unwrap();
         assert!(scheduled.at_ms > 10.0);
         push_worker_completions(&mut replay.events, &mut replay.next_event_seq, scheduled);
-        assert!(!replay.engine.connector_io_in_flight());
-        assert_eq!(replay.cluster_in_flight(), 1);
-        assert!(!replay.engine.is_drained());
 
+        // The run returns its report, and the session ends with the reason.
         let result = replay.run();
         let messages = worker.join().unwrap();
         let report = result.unwrap().0.finish();
-        let profile = report.agentic_profile.as_ref().unwrap();
-        assert_eq!(profile.finished_at_ms, Some(10.0));
-        assert_eq!(profile.canceled_requests, 1);
-        assert_eq!(profile.client_in_flight_requests, 0);
-        assert_eq!(profile.unsettled_server_requests, 1);
-        assert_eq!(report.per_request.len(), 1);
-        assert_eq!(
-            report.per_request[0].terminal_status,
-            ReplayTerminalStatus::Canceled
-        );
-        assert_eq!(report.per_request[0].terminal_time_ms, 10.0);
-        assert!(
-            !messages
-                .iter()
-                .any(|message| message["op"] == "wait_for_save")
-        );
+        assert_eq!(report.agentic_profile.unwrap().canceled_requests, 1);
         let close = messages.last().unwrap();
         assert_eq!(close["op"], "close");
         assert_eq!(

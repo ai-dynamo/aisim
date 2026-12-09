@@ -29,7 +29,7 @@ replay sleeps, and it changes no virtual time.
 Real I/O is the one source of times the loop does not know in advance. A pass
 with a KV connector step has no scheduled completion while its loads or saves
 run on their threads. Its wakeup is the I/O's end: `step` waits for it
-alongside the next scheduled event, and `finish_connector_io` then schedules
+alongside the next scheduled event and the run's time limit, and `finish_connector_io` then schedules
 the completion. Keep that pairing: a pass in flight must have a scheduled
 completion or connector I/O in flight.
 
