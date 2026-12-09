@@ -122,7 +122,10 @@ has no baseline, and the campaign still evaluates it:
 - Pages preparation, the site builder and the dashboard accept that summary
   without a change to their rules: an entry point, when present, must still be
   one of the known legacy entry points, and `null` is still rejected. The
-  dashboard's provenance panel states that the wheel has no legacy CLI.
+  dashboard's provenance panel reports "No CLI entry point recorded. All published
+  AIC points are unsupported." when the unfiltered point statuses support that
+  claim. Historical summaries can omit the entry point even when the wheel
+  shipped the CLI.
 - Only the source-resolved selection policies support such a wheel. The
   pre-resolved policy (`latest-complete-config-run-v1`) builds its replay request
   with the legacy adapter and stops before selecting points.

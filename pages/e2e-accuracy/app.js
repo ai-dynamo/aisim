@@ -155,9 +155,13 @@ function renderSnapshot() {
   }
   scopeClaim.textContent = scope.claim;
   // Both no-CLI wheels and historical metadata can omit the public entry point.
-  const published = state.rawData?.totals ?? totals;
+  // Check unfiltered point evidence instead of trusting optional aggregate counts.
+  const published = state.rawData ?? state.data;
+  const publishedPoints = published.models.flatMap((model) => model.workloads.flatMap((workload) =>
+    workload.gpus.flatMap((gpu) => (gpu.topologies || []).flatMap((topology) => topology.points))));
   const unsupportedWithoutEntryPoint = snapshot.aic_source && snapshot.aic_source.cli_entry_point === undefined &&
-    published.aic.status_counts?.unsupported === published.rows;
+    publishedPoints.length > 0 && publishedPoints.length === published.totals.rows &&
+    publishedPoints.every((point) => point.aic_status === "unsupported");
   provenanceContent.innerHTML = `
     <p>
       Measurements: <a href="${escapeHtml(snapshot.measurement_source_url)}">${escapeHtml(

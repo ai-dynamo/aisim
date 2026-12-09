@@ -857,6 +857,56 @@ test("a snapshot from a wheel without the legacy CLI is accepted and labeled", a
   assert.match(mixed.element("provenance-content").innerHTML, /bundled aiconfigurator CLI/);
 });
 
+test("the unsupported AIC provenance claim requires point evidence despite aggregate counts", async () => {
+  for (const status of [undefined, "success", "failed"]) {
+    const data = withoutLegacyCli();
+    const model = data.models[0], workload = model.workloads[0], gpu = workload.gpus[0], topology = gpu.topologies[0];
+    const point = topology.points[0];
+    point.aic_status = status;
+    if (status !== "failed") {
+      point.aic = { ttft_relative: 1.2, tpot_relative: 1.1, ttft_error_pct: 20, tpot_error_pct: 10 };
+      for (const item of [data.totals, model, workload, gpu, topology]) item.aic.points = 1;
+    }
+    // Leave the aggregate claiming all rows are unsupported, as in the reported snapshot.
+    const app = harness(async (path) => path === "./branches.json" ? response({}, 404) : response(data));
+    await app.run("initialize()");
+    assert.equal(app.element("error-banner").hidden, true);
+    assert.doesNotMatch(app.element("provenance-content").innerHTML, /All published AIC points are unsupported/);
+  }
+});
+
+test("historical AIC aggregates without points cannot establish the unsupported provenance claim", async () => {
+  const data = withoutLegacyCli();
+  delete data.models[0].workloads[0].gpus[0].topologies;
+  const app = harness(async (path) => path === "./branches.json" ? response({}, 404) : response(data));
+  await app.run("initialize()");
+  assert.equal(app.element("error-banner").hidden, true);
+  assert.doesNotMatch(app.element("provenance-content").innerHTML, /All published AIC points are unsupported/);
+});
+
+test("AIC provenance uses all published points when the view hides a successful baseline", async () => {
+  const data = withoutLegacyCli();
+  const model = data.models[0], workload = model.workloads[0], gpu = workload.gpus[0];
+  const successful = withTopology().models[0].workloads[0].gpus[0].topologies[0];
+  successful.id = "fedcba9876543210";
+  successful.spec_method = "mtp";
+  gpu.topologies.push(successful);
+  for (const item of [data.totals, model, workload, gpu]) {
+    item.rows = 6;
+    item.aic.points = 3;
+    item.aic.status_counts.success = 3;
+    item.aisim.points = 4;
+    item.aisim.status_counts = { success: 4, unsupported: 0, failed: 2, unknown: 0 };
+  }
+  const app = harness(async (path) => path === "./branches.json" ? response({}, 404) : response(data),
+    "https://example.com/aisim/e2e-accuracy/?spec=none");
+  await app.run("initialize()");
+  assert.equal(app.element("error-banner").hidden, true);
+  assert.equal(app.run("state.data.totals.rows"), 3);
+  assert.equal(app.run("state.data.totals.aic.status_counts.unsupported"), 3);
+  assert.doesNotMatch(app.element("provenance-content").innerHTML, /All published AIC points are unsupported/);
+});
+
 test("a snapshot from a wheel without the legacy CLI keeps the existing rejections", () => {
   const app = setup();
   const rejected = (change, message) => {
