@@ -679,6 +679,12 @@ For step 3's Qwen3-32B-FP8 checkpoint, replace the Qwen3-8B entry in
 `/shared/models/Qwen3-32B-FP8:/workspace/models/Qwen3-32B-FP8:ro`, adjusting the
 host source path to your cluster. The container destination must match
 `ServiceConfig.model_path`.
+Also set `BenchConfig.tokenizer` to `Qwen/Qwen3-32B-FP8` in
+`generator_overrides` and pre-populate the mounted Hub cache with the tokenizer
+from the same revision as the serving checkpoint, following
+[Offline benchmark tokenizers](#offline-benchmark-tokenizers). Keep the cache
+mount, `HF_HUB_CACHE` and `HF_HUB_OFFLINE` settings above; the checkpoint mount
+alone does not provide the Hub cache layout needed by AIPerf 0.13.0.
 To compare this bundle with the prediction in step 5, also set
 `SlurmConfig.benchmark_concurrency` to `[4]` and `SlurmConfig.benchmark_rounds`
 to `10` in `generator_overrides`. This matches the example's 40 measured
