@@ -5,7 +5,7 @@
 //! No global namespace, wall clock, payload allocation, or hardware connection.
 
 use crate::engine::config::{G3OffloadConfig, G3Scope};
-use crate::engine::host_offload::HostBlockKey;
+use crate::engine::host_offload::{self, HostBlockKey};
 use crate::engine::offload_lru::Lru;
 pub(crate) use crate::engine::offload_transfer::Direction;
 use crate::engine::offload_transfer::{self, FairTransfers, Link};
@@ -14,7 +14,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
 pub struct G3IoStats {
@@ -98,7 +98,7 @@ struct Worker {
     uncollected: usize,
 }
 
-pub(crate) type SharedG3Tier = Arc<Mutex<G3Tier>>;
+pub(crate) type SharedG3Tier = Arc<host_offload::Pool<G3Tier>>;
 
 pub(crate) struct G3Tier {
     config: G3OffloadConfig,
@@ -162,7 +162,7 @@ impl G3Tier {
         for worker in 0..workers {
             tier.register_worker(worker)?;
         }
-        Ok(Arc::new(Mutex::new(tier)))
+        Ok(host_offload::Pool::new(tier))
     }
 
     pub(crate) fn current_time_ms(&self) -> f64 {
