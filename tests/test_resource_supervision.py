@@ -1328,7 +1328,10 @@ def test_a_stop_request_after_the_worker_died_keeps_the_exit_classification(
 
     # The worker dies while the supervisor sleeps between polls, and SIGTERM reaches the
     # supervisor before the next loop-top check, so that check sees the stop request first.
+    # The worker waits for the sleep callback to release it, so it cannot exit before the
+    # supervisor has polled it once and gone to sleep.
     dying = tmp_path / "dying"
+    release = tmp_path / "release"
     sleep = time.sleep
     sent = []
 
@@ -1337,6 +1340,7 @@ def test_a_stop_request_after_the_worker_died_keeps_the_exit_classification(
         if sent or not dying.exists():
             return
         worker = psutil.Process(int(dying.read_text()))
+        release.touch()
         deadline = time.monotonic() + 5
         while worker.status() != psutil.STATUS_ZOMBIE and time.monotonic() < deadline:
             sleep(0.01)
@@ -1347,8 +1351,10 @@ def test_a_stop_request_after_the_worker_died_keeps_the_exit_classification(
     previous = signal.getsignal(signal.SIGTERM)
     result = _run_script(
         tmp_path,
-        "import os, signal\nfrom pathlib import Path\n"
+        "import os, signal, time\nfrom pathlib import Path\n"
         f"Path({str(dying)!r}).write_text(str(os.getpid()))\n"
+        f"while not Path({str(release)!r}).exists():\n"
+        "    time.sleep(0.01)\n"
         f"os.kill(os.getpid(), signal.{worker_signal})\n",
     )
     assert sent
