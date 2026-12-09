@@ -138,6 +138,9 @@ class CoreRecommendationConfig(StrictModel):
                 value = load.concurrency
             elif load.type == "trace_timestamps":
                 value = 1.0 if load.speedup is None else load.speedup
+                if type(value) in (int, float) and load.agentic_lanes is not None:
+                    # Lanes are the closed-loop load of an agentic replay.
+                    value = load.agentic_lanes
             else:
                 value = load.requests_per_second if isinstance(source, SyntheticSource) else load.sessions_per_second
             if type(value) not in (int, float):

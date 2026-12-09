@@ -731,6 +731,68 @@ def test_agentic_snapshot_prediction_and_recommendation_keep_identical_evidence(
     assert recommended["traffic"]["load"].get("agentic_warmup", False) is warmup
 
 
+def test_agentic_lanes_domain_recommendation_replays_each_lane_count(tmp_path: Path) -> None:
+    config = yaml.safe_load(
+        (_REPO_ROOT / _CONFIG_ROOT / "predict/engine/12-trace-weka-jsonl-agentic-lane.yaml").read_text()
+    )
+    worker = config["engine"]["workers"]["aggregated"]
+    worker["kv_cache"]["block_size"] = 2
+    worker["kv_cache"]["capacity"]["blocks"] = 2048
+    worker["parallelism"]["preset"] = False
+    config["traffic"]["load"].update(agentic_lanes={"choices": [1, 2]}, agentic_snapshot={"seed": 42})
+    config["optimization"] = {"target": "throughput", "constraints": {"max_candidate_gpus": 1}}
+    config["optimizer"] = {"algorithm": "random", "max_trials": 2, "parallelism": 1, "seed": 11}
+    recommendation_config = tmp_path / "recommend.yaml"
+    recommendation_config.write_text(yaml.safe_dump(config))
+    output = tmp_path / "recommendation"
+
+    _run_cli(
+        "recommend",
+        "--stack",
+        "engine",
+        "--config",
+        str(recommendation_config),
+        "--output-dir",
+        str(output),
+        "--format",
+        "json",
+    )
+
+    result = json.loads((output / "recommendation.json").read_text())
+    completed_by_lanes = {}
+    for candidate in result["candidates"]:
+        assert candidate["status"] == "feasible", candidate.get("reason")
+        lanes = candidate["prediction_config"]["traffic"]["load"]["agentic_lanes"]
+        assert type(lanes) is int
+        assert candidate["config"]["agentic_lanes"] == lanes
+        assert candidate["provenance"]["workload"]["agentic_lanes"] == lanes
+        # One snapshot per lane shows the replay ran this candidate's lane count.
+        assert len(candidate["provenance"]["runner_metadata"]["agentic_snapshots"]) == lanes
+        completed_by_lanes[lanes] = candidate["metrics"]["completed_requests"]
+    assert sorted(completed_by_lanes) == [1, 2]
+
+    recommended_paths = sorted((output / "recommendations").glob("*.yaml"))
+    assert recommended_paths
+    for index, recommended_path in enumerate(recommended_paths):
+        lanes = yaml.safe_load(recommended_path.read_text())["traffic"]["load"]["agentic_lanes"]
+        assert type(lanes) is int
+        prediction_output = tmp_path / f"prediction-{index}"
+        _run_cli(
+            "predict",
+            "--stack",
+            "engine",
+            "--config",
+            str(recommended_path),
+            "--output-dir",
+            str(prediction_output),
+            "--format",
+            "json",
+        )
+        prediction = json.loads((prediction_output / "prediction.json").read_text())
+        assert len(prediction["agentic_snapshots"]) == lanes
+        assert prediction["completed_requests"] == completed_by_lanes[lanes]
+
+
 @pytest.mark.parametrize("target", ["throughput", "ttft", "e2e_latency", "pareto"])
 @pytest.mark.parametrize("output_format", ["json", "table"])
 def test_agentic_warmup_rejection_exports_evidence_without_ranking(

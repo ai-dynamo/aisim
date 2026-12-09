@@ -315,6 +315,7 @@ _SESSIONS = {
     "stop": {"sessions": 50},
 }
 _TRACE = {"source": {"type": "trace", "paths": ["trace.jsonl"]}}
+_AGENTIC_TRACE = {"type": "trace", "paths": ["plays.jsonl"], "format": "agentic_mooncake"}
 
 
 @pytest.mark.parametrize(
@@ -347,6 +348,11 @@ _TRACE = {"source": {"type": "trace", "paths": ["trace.jsonl"]}}
         (
             {**_TRACE, "load": {"type": "trace_timestamps", "speedup": {"choices": [1.0, 2.0]}}},
             1,
+            "fixed absolute traffic load",
+        ),
+        (
+            {"source": _AGENTIC_TRACE, "load": {"type": "trace_timestamps", "agentic_lanes": {"choices": [1, 4]}}},
+            None,
             "fixed absolute traffic load",
         ),
     ],
@@ -1264,6 +1270,104 @@ def test_kv_relative_load_choices_lower_as_generic_search_dimension() -> None:
     lowered = recommendation_to_sweeper(config)
     assert lowered.workload.load_search_field == "kv_load_ratio"
     assert lowered.workload.load_choices == [0.5, 1.5]
+
+
+def _lanes_recommendation(load: dict) -> dict:
+    return {
+        "traffic": {"source": _AGENTIC_TRACE, "load": {"type": "trace_timestamps", **load}},
+        "engine": {**_engine(), "mode": "aggregated", "context_length": 4096},
+        "optimization": {"target": "pareto"},
+    }
+
+
+@pytest.mark.parametrize(
+    ("lanes", "expected"),
+    [
+        ({"choices": [1, 4, 8]}, {"agentic_lanes": 1, "load_choices": [1, 4, 8], "load_range": None}),
+        (
+            {"range": {"min": 2, "max": 6, "step": 2}},
+            {"agentic_lanes": 2, "load_choices": [2, 4, 6], "load_range": None},
+        ),
+        (
+            {"range": {"min": 1, "max": 64, "scale": "log"}},
+            {"agentic_lanes": 1, "load_choices": None, "load_range": [1, 64], "load_log_scale": True},
+        ),
+    ],
+    ids=["choices", "linear-range", "log-range"],
+)
+def test_agentic_lanes_domain_lowers_as_generic_search_dimension(lanes: dict, expected: dict) -> None:
+    config = CoreRecommendationConfig.model_validate(_lanes_recommendation({"agentic_lanes": lanes}))
+
+    workload = recommendation_to_sweeper(config).workload.model_dump()
+
+    assert workload["load_search_field"] == "agentic_lanes"
+    assert workload["load_integer"] is True
+    assert {name: workload[name] for name in expected} == expected
+
+
+def test_fixed_agentic_lanes_is_not_a_search_dimension() -> None:
+    config = CoreRecommendationConfig.model_validate(_lanes_recommendation({"agentic_lanes": 4}))
+
+    workload = recommendation_to_sweeper(config).workload
+
+    assert workload.agentic_lanes == 4
+    assert workload.load_search_field is None
+    assert workload.load_choices is None
+
+
+@pytest.mark.parametrize(
+    ("load", "error"),
+    [
+        ({"agentic_lanes": {"choices": [0, 4]}}, "greater than 0"),
+        ({"agentic_lanes": {"choices": []}}, "nonempty"),
+        ({"agentic_lanes": {"range": {"min": 0, "max": 4, "step": 1}}}, "range requires min > 0"),
+        (
+            {"agentic_lanes": {"choices": [1, 4]}, "speedup": {"choices": [1.0, 2.0]}},
+            "one search domain: speedup or agentic_lanes",
+        ),
+        (
+            {
+                "agentic_lanes": {"choices": [1, 2]},
+                "agentic_snapshot": {
+                    "seed": 42,
+                    "initial_selections": [{"source_play_id": "play", "t_star_ms": 0.0}],
+                    "corpus_cursor": 1,
+                },
+            },
+            "initial_selections requires one fixed agentic_lanes value",
+        ),
+    ],
+    ids=["zero-choice", "empty-choices", "zero-range", "two-domains", "initial-selections"],
+)
+def test_agentic_lanes_domain_rejects_unsupported_forms(load: dict, error: str) -> None:
+    with pytest.raises(ValidationError, match=error):
+        CoreRecommendationConfig.model_validate(_lanes_recommendation(load))
+
+
+def test_prediction_rejects_an_agentic_lanes_domain() -> None:
+    raw = _lanes_recommendation({"agentic_lanes": {"choices": [1, 4]}})
+    del raw["optimization"]
+
+    with pytest.raises(ValidationError, match="agentic_lanes"):
+        CorePredictionConfig.model_validate(raw)
+
+
+def test_candidate_traffic_carries_the_sampled_lane_count() -> None:
+    from aisim.config import TrafficPredictionConfig
+    from aisim.recommend import _candidate_traffic
+
+    raw = {
+        "source": _AGENTIC_TRACE,
+        "load": {"type": "trace_timestamps", "agentic_lanes": {"choices": [1, 4]}, "agentic_snapshot": {"seed": 42}},
+    }
+
+    traffic = _candidate_traffic(raw, {"agentic_lanes": 4})
+
+    assert traffic["load"] == {"type": "trace_timestamps", "agentic_lanes": 4, "agentic_snapshot": {"seed": 42}}
+    assert raw["load"]["agentic_lanes"] == {"choices": [1, 4]}
+    assert TrafficPredictionConfig.model_validate(traffic).load.agentic_lanes == 4
+    with pytest.raises(ValueError, match="did not materialize traffic.load.agentic_lanes"):
+        _candidate_traffic(raw, {})
 
 
 def test_trace_block_default_and_finite_rate_contract() -> None:
