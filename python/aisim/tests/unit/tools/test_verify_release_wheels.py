@@ -195,7 +195,7 @@ def test_release_verifier_accepts_a_wheel_with_the_pin_and_no_operation_data(ver
     wheel = _release_wheel(
         tmp_path,
         verifier,
-        extra=["aisim/sdk/engine.py", "aisim/config_adapter/__init__.py", "aisim/config_adapter/schema.py"],
+        extra=["aisim/config_adapter/__init__.py", "aisim/config_adapter/schema.py"],
     )
     monkeypatch.setattr(verifier, "PACKAGE_ROOT", tmp_path)
     assert "aisim_core/data/op_latency_pin.json" in verifier._verify_wheel(wheel, set())
