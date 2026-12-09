@@ -647,6 +647,7 @@ SlurmConfig:
 ```bash
 python -m aisim.generator.main render-artifacts \
   --backend vllm --version 0.20.1 --deployment-target slurm \
+  --set generator_dynamo_version=1.2.0 \
   --config slurm.yaml --output ./slurm-bundle
 # Copy the bundle to a fresh directory on the cluster, then run there:
 bash submit.sh benchmark --test-only
@@ -685,10 +686,13 @@ endpoint type and other workload controls come from the existing `BenchConfig`
 and `SlaConfig`. Backend template versions must match the container's backend;
 they are independent of the Slurm scheduler configuration.
 
-Set the Dynamo version to match the image as well. Dynamo 1.3 rejects the old
-`nvext.ignore_eos` request field. For Dynamo 1.3 and newer, both benchmark templates
-emit only the supported root-level `ignore_eos` field; older versions retain the
-legacy request form.
+`--version` selects backend templates, while
+`--set generator_dynamo_version=1.2.0` pins the Dynamo release. Match both to the
+container image. For a Dynamo 1.3 image, use
+`--set generator_dynamo_version=1.3.0` and update `--version` to its backend
+version. Dynamo 1.3 rejects the old `nvext.ignore_eos` request field. For Dynamo
+1.3 and newer, both benchmark templates emit only the supported root-level
+`ignore_eos` field; older versions retain the legacy request form.
 
 Logs, smoke responses, actual package versions and AIPerf reports are retained
 under `results/<job-id>/`. `result.json` records failure causes and cleanup.
