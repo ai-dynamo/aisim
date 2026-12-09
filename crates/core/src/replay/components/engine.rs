@@ -44,7 +44,7 @@ struct PendingPass {
     committed_request_index: OnceLock<BTreeSet<Uuid>>,
     pass_id: PassId,
     started_at_ms: f64,
-    /// Connectors with a step in this pass; empty once its saves are done.
+    /// Connectors with a step in this pass; empty once its saves have started.
     stepping: Vec<Arc<KvConnector>>,
     /// Whether the step's loads have ended, which starts the modeled forward.
     loaded: bool,
@@ -1154,13 +1154,10 @@ where
             } else {
                 self.release_held_completions(worker_id)?
             };
-            if loading {
-                self.connector_io
-                    .as_mut()
-                    .context("kv_connector requires a wall-clock run")?
-                    .start(worker_id, stepping.clone(), |connector| {
-                        connector.start_load().map(drop)
-                    });
+            if let Some(io) = self.connector_io.as_mut().filter(|_| loading) {
+                io.start(worker_id, stepping.clone(), |connector| {
+                    connector.start_load().map(drop)
+                });
             }
             let end_ms = started.end_ms;
 
@@ -1219,7 +1216,6 @@ where
             }
             self.required_worker_mut(worker_id)?.pending_pass = Some(pending);
 
-            effects.immediate_completions = released;
             if loading {
                 // `finish_connector_io` schedules the completion.
             } else if end_ms > now_ms {
@@ -1239,11 +1235,15 @@ where
                     EnginePassCompletion::new(self.stage, worker_id, started.pass_id),
                     now_ms,
                 )?;
-                let completions = completions
+                effects.immediate_completions = completions
                     .into_iter()
                     .filter(|payload| effects.should_retain_immediate_completion(payload.progress))
-                    .collect::<Vec<_>>();
-                effects.immediate_completions.extend(completions);
+                    .collect();
+            }
+            if !released.is_empty() {
+                // Held outputs leave before the outputs of the pass after them.
+                let completed = std::mem::replace(&mut effects.immediate_completions, released);
+                effects.immediate_completions.extend(completed);
             }
             effects.progress.made_progress = !effects.admissions.is_empty()
                 || !effects.pressure_events.is_empty()
@@ -1358,15 +1358,16 @@ where
         let Some(done) = self.connector_io.as_mut().and_then(|io| io.wait(until_ms)) else {
             return Ok(None);
         };
-        done.result?;
+        done.result
+            .with_context(|| format!("kv_connector step of worker {}", done.worker_id))?;
         let stage = self.stage;
         let pending = self
             .required_worker_mut(done.worker_id)?
             .pending_pass
             .as_mut()
             .context("a connector step finished on a worker with no pass in flight")?;
+        // The loads end first and start the forward; the saves end the pass.
         let forward_ms = if pending.loaded {
-            pending.stepping.clear();
             0.0
         } else {
             pending.loaded = true;
@@ -1384,31 +1385,39 @@ where
         if self.connector_io.is_none() {
             return Ok(false);
         }
-        let stepping = self
-            .required_worker(worker_id)?
+        let pending = self
+            .required_worker_mut(worker_id)?
             .pending_pass
-            .as_ref()
-            .context("offline replay completed a worker with no pass in flight")?
-            .stepping
-            .clone();
+            .as_mut()
+            .context("a pass completed on a worker with no pass in flight")?;
+        // Empty without a step, and once the step's saves have started.
+        let stepping = std::mem::take(&mut pending.stepping);
         if stepping.is_empty() {
             return Ok(false);
         }
-        self.connector_io
-            .as_mut()
-            .context("kv_connector requires a wall-clock run")?
-            .start(worker_id, stepping, KvConnector::wait_for_save);
+        if let Some(io) = &mut self.connector_io {
+            io.start(worker_id, stepping, KvConnector::wait_for_save);
+        }
         Ok(true)
     }
 
-    /// End every worker's connector session at the end of a complete run.
+    /// End every worker's connector session: a complete run reports the
+    /// last finished requests, a failed one its failure. Returns the first
+    /// session that did not end cleanly.
     pub(crate) fn close_kv_connectors(&mut self) -> Result<()> {
+        if self.connector_io.is_none() {
+            return Ok(());
+        }
+        let mut closed = Ok(());
         for worker in self.workers.iter().filter_map(Option::as_ref) {
             for connector in worker.engine.kv_connectors() {
-                connector.close()?;
+                let result = connector.close();
+                if closed.is_ok() {
+                    closed = result;
+                }
             }
         }
-        Ok(())
+        closed
     }
 
     /// The outputs `worker_id` held, as the completions they belong to.
@@ -1944,6 +1953,91 @@ mod tests {
             startup_time_ms,
         )
         .unwrap()
+    }
+
+    #[rstest::rstest]
+    #[case::delivered(false)]
+    #[case::cancelled(true)]
+    fn a_cancellation_drops_the_outputs_an_in_process_connector_worker_holds(#[case] cancel: bool) {
+        use crate::engine::kv_connector_tests::{ok, serve};
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("kv.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let worker = std::thread::spawn(move || {
+            serve(listener.accept().unwrap().0, |message| {
+                Some(if message["op"] == "lookup" {
+                    serde_json::json!({"external": 0})
+                } else {
+                    ok()
+                })
+            })
+        });
+        let mut rank = EngineConfig::for_backend(Backend::Vllm);
+        rank.enable_prefix_caching = true;
+        rank.async_scheduling = Some(true);
+        rank.kv_connector = Some(crate::engine::KvConnectorConfig {
+            endpoint: socket.to_str().unwrap().into(),
+            timeout_ms: 30_000,
+        });
+        let mut factory = ReplayEngineFactory::new();
+        factory.set_wall_clock();
+        let config = ReplayEngineConfig {
+            rank,
+            ..Default::default()
+        };
+        let mut component: EngineComponent = EngineComponent::new_with_factory(
+            SimulationWorkerStage::Aggregated,
+            EnginePassMode::Visible,
+            factory
+                .role_factory(&config, WorkerStage::Aggregated, false)
+                .unwrap(),
+            1,
+            None,
+        )
+        .unwrap();
+        component.start_wall_clock(Instant::now());
+        let id = Uuid::from_u128(1);
+        let request = DirectRequest {
+            tokens: vec![1, 2, 3, 4],
+            max_output_tokens: 3,
+            uuid: Some(id),
+            ..Default::default()
+        };
+        component.dispatch(0, request, None, 0.0).unwrap();
+
+        // The first pass loads, runs and saves; the worker then holds its outputs.
+        component.drive_ready(0.0, None).unwrap();
+        let loaded = component.finish_connector_io(0.0, None).unwrap().unwrap();
+        assert!(component.start_connector_saves(0).unwrap());
+        let saved = component
+            .finish_connector_io(loaded.at_ms, None)
+            .unwrap()
+            .unwrap();
+        assert!(
+            component
+                .on_scheduled_completion(saved.completion, saved.at_ms)
+                .unwrap()
+                .is_empty()
+        );
+        if cancel {
+            let command = Command::CancelRequest {
+                request_id: id,
+                discard_pending_output: true,
+            };
+            component.apply_command(0, command, saved.at_ms).unwrap();
+        }
+
+        let released = component
+            .drive_ready(saved.at_ms, None)
+            .unwrap()
+            .immediate_completions;
+        let outputs = released
+            .iter()
+            .map(|payload| payload.output_signals.len())
+            .sum::<usize>();
+        assert_eq!(outputs, usize::from(!cancel));
+        drop(component);
+        worker.join().unwrap();
     }
 
     #[rstest::rstest]

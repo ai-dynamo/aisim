@@ -1192,8 +1192,7 @@ def test_prediction_compiler_carries_weka_agentic_lanes() -> None:
 
 
 @pytest.mark.parametrize("backend", ["vllm", "sglang"])
-def test_capabilities_without_online_reject_it_before_runtime(backend: str) -> None:
-    runtime = RecordingRuntime()
+def test_engine_capability_accepts_online_disaggregated_weka(backend: str) -> None:
     spec = ReplaySpec(
         backend_deployment=BackendDeploymentSpec(
             deployment_mode="disagg",
@@ -1207,11 +1206,12 @@ def test_capabilities_without_online_reject_it_before_runtime(backend: str) -> N
         goal={},
     )
 
-    runner = EngineReplayRunnerFactory(runtime=runtime).create(0)
-    runner = replace(runner, capabilities=replace(runner.capabilities, supported_execution_modes=("offline",)))
+    capabilities = EngineReplayRunnerFactory(runtime=RecordingRuntime()).capabilities()
+    # An online run is the offline replay paced by the wall clock, so the
+    # engine stack takes what it takes offline.
+    capabilities.require_compatible(spec)
     with pytest.raises(ValueError, match="does not support execution mode 'online'"):
-        runner.run(spec)
-    assert runtime.execution_spec is None
+        replace(capabilities, supported_execution_modes=("offline",)).require_compatible(spec)
 
 
 @pytest.mark.parametrize("trace_format", ["weka", "agentic_mooncake", "dynamo"])

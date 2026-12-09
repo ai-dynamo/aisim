@@ -93,9 +93,7 @@ where
     /// gracefully once the next scheduled timestamp exceeds this cap, leaving
     /// any in-flight requests as incomplete in the report.
     max_sim_time_ms: Option<f64>,
-    /// Whether the wall clock paces the run.
-    paced: bool,
-    /// The clock of a paced run, started with it.
+    /// Paces the run when set; unset in virtual time.
     wall_clock: Option<WallClock>,
     /// Optional scaling component. When set, `run()` seeds recurring `ScalingTick` events.
     scaling_policy: Option<Box<dyn ReplayScalingPolicy>>,
@@ -167,7 +165,6 @@ where
             fpm_buffer: LatestFpmBuffer::default(),
             traffic: TrafficAccumulators::new(),
             max_sim_time_ms: None,
-            paced: false,
             wall_clock: None,
             scaling_policy: None,
             telemetry: None,
@@ -243,7 +240,7 @@ where
 
     /// Pace the run by the wall clock.
     pub(crate) fn with_wall_clock(mut self, paced: bool) -> Self {
-        self.paced = paced;
+        self.wall_clock = paced.then(WallClock::default);
         self
     }
 
@@ -1877,10 +1874,8 @@ where
         if self.drive_started {
             return Ok(false);
         }
-        if self.paced {
-            // The clock starts with the run, not with building its engines.
-            let origin = std::time::Instant::now();
-            self.wall_clock = Some(WallClock::new(origin));
+        if let Some(clock) = &mut self.wall_clock {
+            let origin = clock.start();
             self.engine.start_wall_clock(origin);
         }
         if self.max_sim_time_ms.is_some() && self.admission.agentic_profile_report().is_some() {
@@ -2019,12 +2014,16 @@ where
         } else {
             self.collector.begin_batch_reporting();
         }
-        self.run_to_completion()?;
-        // A run cut short leaves a connector step unfinished and only drops
+        let ran = self.run_to_completion();
+        // A complete run and a failed one end the connector sessions. A run
+        // cut short by its time limit leaves a step unfinished and only drops
         // its connections, which the workers report.
-        if self.cluster_in_flight() == 0 && !self.engine.connector_io_in_flight() {
+        if ran.is_err() {
+            let _ = self.engine.close_kv_connectors();
+        } else if self.cluster_in_flight() == 0 && !self.engine.connector_io_in_flight() {
             self.engine.close_kv_connectors()?;
         }
+        ran?;
         if let Some(clock) = &self.wall_clock {
             warn_of_wall_clock_lag(clock);
         }

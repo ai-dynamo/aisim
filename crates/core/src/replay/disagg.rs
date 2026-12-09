@@ -1125,9 +1125,7 @@ where
     /// gracefully once the next scheduled timestamp exceeds this cap, leaving
     /// any in-flight requests as incomplete in the report.
     max_sim_time_ms: Option<f64>,
-    /// Whether the wall clock paces the run.
-    paced: bool,
-    /// The clock of a paced run, started with it.
+    /// Paces the run when set; unset in virtual time.
     wall_clock: Option<WallClock>,
     /// Optional per-worker tokenization between prefill placement and the prefill engine.
     tokenization: Option<TokenizationStage<TokenizingPrefill>>,
@@ -1290,7 +1288,6 @@ where
             decode_fpm_buffer: LatestFpmBuffer::default(),
             traffic: TrafficAccumulators::new(),
             max_sim_time_ms: None,
-            paced: false,
             wall_clock: None,
             tokenization: None,
             detokenization: None,
@@ -1360,7 +1357,7 @@ where
 
     /// Pace the run by the wall clock.
     pub(crate) fn with_wall_clock(mut self, paced: bool) -> Self {
-        self.paced = paced;
+        self.wall_clock = paced.then(WallClock::default);
         self
     }
 
@@ -4164,10 +4161,8 @@ where
         if self.drive_started {
             return Ok(false);
         }
-        if self.paced {
-            // The clock starts with the run, not with building its engines.
-            let origin = std::time::Instant::now();
-            self.wall_clock = Some(WallClock::new(origin));
+        if let Some(clock) = &mut self.wall_clock {
+            clock.start();
         }
         if self.max_sim_time_ms.is_some() && self.admission.agentic_profile_report().is_some() {
             bail!("agentic_profile cannot be combined with max_sim_time_ms");

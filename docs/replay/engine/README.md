@@ -384,8 +384,9 @@ workload it replays.
   and async scheduling. It then issues the next pass before it processes a
   pass's outputs, so those outputs wait for the next pass's loads, forward and
   saves when that pass has connector work.
-- If the host cannot keep up with the wall clock, reported times include the
-  delay and AISim logs a warning with the largest delay.
+- If the host cannot keep up with the wall clock, connector work starts late
+  and the times after it include the delay. AISim then logs a warning with
+  the largest delay.
 
 Every attention-DP rank of every replica has its own connector worker. With
 `launch`, `predict` starts them before the run and stops them after it:

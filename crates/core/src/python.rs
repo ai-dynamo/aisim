@@ -241,13 +241,14 @@ struct DetokenizationPayload {
     per_output_ms: f64,
 }
 
-/// The request and response path around the engine: tokenization before it
-/// and detokenization after it, in virtual time or by the wall clock.
+/// How a run surrounds the engine: tokenization before it, detokenization
+/// after it, and the clock that paces it.
 #[derive(Debug, Clone, Copy, Default)]
 struct ServingPath {
     tokenization: Option<TokenizationPayload>,
     extra_cpu_overhead: Option<ExtraCpuOverheadPayload>,
     detokenization: Option<DetokenizationPayload>,
+    /// Pace the run by the wall clock instead of virtual time.
     wall_clock: bool,
 }
 

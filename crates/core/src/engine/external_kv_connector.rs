@@ -128,9 +128,18 @@ struct Reply {
     v: Option<u32>,
 }
 
-struct Connection {
+/// The reading half of a connection.
+struct Replies {
     stream: BufReader<UnixStream>,
     reply_timeout: Duration,
+    buffer: Vec<u8>,
+}
+
+struct Connection {
+    /// Lent to a `start_load` or `wait_for_save` while it waits for its
+    /// reply, so that the scheduler can register arrivals meanwhile.
+    replies: Option<Replies>,
+    writer: UnixStream,
     buffer: Vec<u8>,
     phase: Phase,
     finished: Vec<Uuid>,
@@ -164,7 +173,7 @@ impl Connection {
         self.buffer.clear();
         serde_json::to_writer(&mut self.buffer, message).expect("protocol messages serialize");
         self.buffer.push(b'\n');
-        let Err(error) = self.stream.get_mut().write_all(&self.buffer) else {
+        let Err(error) = self.writer.write_all(&self.buffer) else {
             return Ok(());
         };
         // A worker that fails on a message without a reply writes its reason
@@ -175,6 +184,20 @@ impl Connection {
         })
     }
 
+    fn read(&mut self) -> Result<Reply, String> {
+        match &mut self.replies {
+            Some(replies) => replies.read(),
+            None => Err("a load or save is waiting for its reply".to_string()),
+        }
+    }
+
+    fn call(&mut self, message: &Message) -> Result<Reply> {
+        self.send(message)?;
+        self.read().map_err(|error| self.fail(error))
+    }
+}
+
+impl Replies {
     fn read(&mut self) -> Result<Reply, String> {
         self.buffer.clear();
         let started = Instant::now();
@@ -227,11 +250,6 @@ impl Connection {
             Err(error) => Err(format!("malformed reply: {error}")),
         }
     }
-
-    fn call(&mut self, message: &Message) -> Result<Reply> {
-        self.send(message)?;
-        self.read().map_err(|error| self.fail(error))
-    }
 }
 
 /// One rank's connection to the connector worker.
@@ -269,8 +287,12 @@ impl KvConnector {
         stream.set_read_timeout(timeout)?;
         stream.set_write_timeout(timeout)?;
         let mut connection = Connection {
-            stream: BufReader::new(stream),
-            reply_timeout: Duration::from_millis(timeout_ms),
+            writer: stream.try_clone()?,
+            replies: Some(Replies {
+                stream: BufReader::new(stream),
+                reply_timeout: Duration::from_millis(timeout_ms),
+                buffer: Vec::new(),
+            }),
             buffer: Vec::new(),
             phase: Phase::Idle,
             finished: Vec::new(),
@@ -294,6 +316,25 @@ impl KvConnector {
         self.0.lock().unwrap()
     }
 
+    /// Send `message` and wait for its reply without holding the connection:
+    /// a load or save takes real time, and the scheduler registers requests
+    /// that arrive meanwhile.
+    fn call_unlocked(
+        &self,
+        mut connection: MutexGuard<'_, Connection>,
+        message: &Message,
+    ) -> Result<()> {
+        connection.send(message)?;
+        let Some(mut replies) = connection.replies.take() else {
+            return Err(connection.fail("a load or save is waiting for its reply"));
+        };
+        drop(connection);
+        let reply = replies.read();
+        let mut connection = self.connection();
+        connection.replies = Some(replies);
+        reply.map(drop).map_err(|error| connection.fail(error))
+    }
+
     /// Whether the pass left a step. Reads no socket, so a driver can skip
     /// its blocking calls on a pass without one; fails after any failure.
     pub fn has_step(&self) -> Result<bool> {
@@ -314,7 +355,7 @@ impl KvConnector {
                 Ok(false)
             }
             Phase::StepPending(step) => {
-                connection.call(&Message::StartLoad { step: &step })?;
+                self.call_unlocked(connection, &Message::StartLoad { step: &step })?;
                 Ok(true)
             }
             Phase::Loaded => Err(connection.fail("start_load twice for one step")),
@@ -329,8 +370,8 @@ impl KvConnector {
         if !matches!(connection.phase, Phase::Loaded) {
             return Err(connection.fail("wait_for_save without a load"));
         }
-        connection.call(&Message::WaitForSave)?;
-        connection.phase = Phase::Idle;
+        self.call_unlocked(connection, &Message::WaitForSave)?;
+        self.connection().phase = Phase::Idle;
         Ok(())
     }
 
@@ -448,14 +489,19 @@ pub(crate) mod tests {
 
     use super::*;
 
-    /// A connector whose peer answers each message that expects a reply with
-    /// `reply(message)`, and returns every message it received at EOF. Like
-    /// the worker, it reports an error for any message and then leaves.
-    pub(crate) fn scripted(
-        timeout_ms: u64,
-        mut reply: impl FnMut(&Value) -> Option<Value> + Send + 'static,
-    ) -> (Result<Arc<KvConnector>>, JoinHandle<Vec<Value>>) {
-        scripted_raw(timeout_ms, move |message, writer| {
+    /// The reply that accepts a message.
+    pub(crate) fn ok() -> Value {
+        json!({"ok": true, "v": PROTOCOL_VERSION})
+    }
+
+    /// Serve one worker session on `server`: answer each message that expects
+    /// a reply with `reply(message)` and return every message received at
+    /// EOF. Like the worker, report an error for any message and then leave.
+    pub(crate) fn serve(
+        server: UnixStream,
+        mut reply: impl FnMut(&Value) -> Option<Value>,
+    ) -> Vec<Value> {
+        serve_raw(server, move |message, writer| {
             let answer = reply(message);
             let failed = answer
                 .as_ref()
@@ -472,25 +518,40 @@ pub(crate) mod tests {
         })
     }
 
-    fn scripted_raw(
+    fn serve_raw(
+        server: UnixStream,
+        mut reply: impl FnMut(&Value, &mut UnixStream) -> bool,
+    ) -> Vec<Value> {
+        let mut writer = server.try_clone().unwrap();
+        let mut received = Vec::new();
+        for line in BufReader::new(server).lines() {
+            let Ok(line) = line else { break };
+            let message: Value = serde_json::from_str(&line).unwrap();
+            let keep_reading = reply(&message, &mut writer);
+            received.push(message);
+            if !keep_reading {
+                break;
+            }
+        }
+        received
+    }
+
+    /// A connector whose peer is [`serve`] with `reply`.
+    pub(crate) fn scripted(
         timeout_ms: u64,
-        mut reply: impl FnMut(&Value, &mut UnixStream) -> bool + Send + 'static,
+        reply: impl FnMut(&Value) -> Option<Value> + Send + 'static,
     ) -> (Result<Arc<KvConnector>>, JoinHandle<Vec<Value>>) {
         let (client, server) = UnixStream::pair().unwrap();
-        let worker = std::thread::spawn(move || {
-            let mut writer = server.try_clone().unwrap();
-            let mut received = Vec::new();
-            for line in BufReader::new(server).lines() {
-                let Ok(line) = line else { break };
-                let message: Value = serde_json::from_str(&line).unwrap();
-                let keep_reading = reply(&message, &mut writer);
-                received.push(message);
-                if !keep_reading {
-                    break;
-                }
-            }
-            received
-        });
+        let worker = std::thread::spawn(move || serve(server, reply));
+        (KvConnector::open(client, timeout_ms, 1, 4), worker)
+    }
+
+    fn scripted_raw(
+        timeout_ms: u64,
+        reply: impl FnMut(&Value, &mut UnixStream) -> bool + Send + 'static,
+    ) -> (Result<Arc<KvConnector>>, JoinHandle<Vec<Value>>) {
+        let (client, server) = UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || serve_raw(server, reply));
         (KvConnector::open(client, timeout_ms, 1, 4), worker)
     }
 
@@ -502,7 +563,7 @@ pub(crate) mod tests {
             Some(if message["op"] == "lookup" {
                 json!({"external": external(message)})
             } else {
-                json!({"ok": true, "v": PROTOCOL_VERSION})
+                ok()
             })
         });
         (connector.unwrap(), worker)
@@ -556,7 +617,16 @@ pub(crate) mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(error.contains("reply exceeds"), "{error}");
-            assert!(connector.connection().buffer.len() <= 64 * 1024);
+            assert!(
+                connector
+                    .connection()
+                    .replies
+                    .as_ref()
+                    .unwrap()
+                    .buffer
+                    .len()
+                    <= 64 * 1024
+            );
             assert_failure_retained(&connector, &error);
             drop(connector);
             let received = peer.join().unwrap();

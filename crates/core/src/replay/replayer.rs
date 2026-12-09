@@ -1684,22 +1684,22 @@ mod generated_replay_tests {
 #[cfg(test)]
 mod wall_clock_tests {
     use super::*;
+    use crate::engine::kv_connector_tests::{ok, serve};
     use crate::engine::{Backend, EngineConfig, KvConnectorConfig, TimingModelConfig};
     use crate::replay::{ReplayRequest, ReplayRoleConfig, ReplayTopology, WorkerPoolSpec};
-    use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
     use std::path::Path;
     use std::thread::JoinHandle;
     use std::time::Duration;
 
     const FORWARD_MS: f64 = 5.0;
-    const LOAD_MS: u64 = 40;
-    const SAVE_MS: u64 = 30;
+    const LOAD_MS: u64 = 100;
+    const SAVE_MS: u64 = 50;
     /// A pass with a connector step: its loads, forward and saves. The tests
     /// assert no upper bound on a time, which a busy host does not keep.
     const STEP_PASS_MS: f64 = LOAD_MS as f64 + FORWARD_MS + SAVE_MS as f64;
 
-    fn rank(connector: Option<&Path>) -> EngineConfig {
+    fn engine(connector: Option<&Path>) -> ReplayEngineConfig {
         let mut rank = EngineConfig::for_backend(Backend::Vllm);
         rank.block_size = 4;
         rank.num_gpu_blocks = 128;
@@ -1714,21 +1714,43 @@ mod wall_clock_tests {
             endpoint: endpoint.to_str().unwrap().into(),
             timeout_ms: 30_000,
         });
-        rank
+        ReplayEngineConfig {
+            rank,
+            ..Default::default()
+        }
     }
 
-    fn spec(rank: EngineConfig, topology: ReplayTopology, arrivals_ms: &[f64]) -> ReplaySpec {
-        let disaggregated = matches!(topology, ReplayTopology::Disaggregated { .. });
-        let role = ReplayRoleConfig {
-            rank: rank.clone(),
-            ..Default::default()
-        };
-        let engine = ReplayEngineConfig {
-            rank,
-            prefill: disaggregated.then(|| role.clone()),
-            decode: disaggregated.then_some(role),
-            ..Default::default()
-        };
+    fn request(index: usize, arrival_time_ms: f64) -> ReplayRequest {
+        ReplayRequest {
+            cache_salt: None,
+            id: format!("r{index}"),
+            arrival_time_ms,
+            input_tokens: 8,
+            input_token_ids: Some((0..8).map(|token| (index * 100 + token) as u32).collect()),
+            output_tokens: 3,
+            output_token_ids: None,
+            dp_rank: None,
+            prefill_dp_rank: None,
+            kv_hints: None,
+            session_id: None,
+            turn_index: None,
+            metadata: serde_json::Value::Null,
+        }
+    }
+
+    fn spec(
+        mut engine: ReplayEngineConfig,
+        topology: ReplayTopology,
+        requests: Vec<ReplayRequest>,
+    ) -> ReplaySpec {
+        if matches!(topology, ReplayTopology::Disaggregated { .. }) {
+            let role = ReplayRoleConfig {
+                rank: engine.rank.clone(),
+                ..Default::default()
+            };
+            engine.prefill = Some(role.clone());
+            engine.decode = Some(role);
+        }
         ReplaySpec {
             version: 1,
             encoder: None,
@@ -1739,28 +1761,16 @@ mod wall_clock_tests {
             max_in_flight: None,
             record_per_request: true,
             sla: Default::default(),
-            requests: arrivals_ms
-                .iter()
-                .enumerate()
-                .map(|(index, &arrival_time_ms)| ReplayRequest {
-                    cache_salt: None,
-                    id: format!("r{index}"),
-                    arrival_time_ms,
-                    input_tokens: 8,
-                    input_token_ids: Some(
-                        (0..8).map(|token| (index * 100 + token) as u32).collect(),
-                    ),
-                    output_tokens: 3,
-                    output_token_ids: None,
-                    dp_rank: None,
-                    prefill_dp_rank: None,
-                    kv_hints: None,
-                    session_id: None,
-                    turn_index: None,
-                    metadata: serde_json::Value::Null,
-                })
-                .collect(),
+            requests,
         }
+    }
+
+    fn arrivals(arrivals_ms: &[f64]) -> Vec<ReplayRequest> {
+        arrivals_ms
+            .iter()
+            .enumerate()
+            .map(|(index, &arrival_time_ms)| request(index, arrival_time_ms))
+            .collect()
     }
 
     fn run(spec: ReplaySpec, wall_clock: bool) -> ReplayResult<ReplayReport> {
@@ -1781,46 +1791,46 @@ mod wall_clock_tests {
             .collect()
     }
 
-    /// When a worker's first load started and ended; `None` without a load.
-    type FirstLoad = Option<(Instant, Instant)>;
+    /// What a connector worker served: its operations, and when its first
+    /// load started and ended.
+    struct Served {
+        ops: Vec<String>,
+        first_load: Option<(Instant, Instant)>,
+    }
 
     /// A connector worker that loads nothing and takes `LOAD_MS` and
-    /// `SAVE_MS` for a step. Returns the operations it served and when its
-    /// first load started and ended.
-    fn connector_worker(socket: &Path) -> JoinHandle<(Vec<String>, FirstLoad)> {
+    /// `SAVE_MS` for a step, or fails its loads with `load_error`.
+    fn connector_worker(socket: &Path, load_error: Option<&'static str>) -> JoinHandle<Served> {
         let listener = UnixListener::bind(socket).unwrap();
         std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
-            let mut writer = stream.try_clone().unwrap();
-            let mut ops = Vec::new();
             let mut first_load = None;
-            for line in BufReader::new(stream).lines() {
-                let Ok(line) = line else { break };
-                let message: serde_json::Value = serde_json::from_str(&line).unwrap();
-                let op = message["op"].as_str().unwrap().to_string();
-                let reply = match op.as_str() {
-                    "request" => None,
-                    "lookup" => Some(serde_json::json!({"external": 0})),
+            let messages = serve(stream, |message| {
+                Some(match message["op"].as_str().unwrap() {
+                    "lookup" => serde_json::json!({"external": 0}),
                     "start_load" => {
                         let started = Instant::now();
                         std::thread::sleep(Duration::from_millis(LOAD_MS));
                         first_load.get_or_insert((started, Instant::now()));
-                        Some(serde_json::json!({"ok": true}))
+                        match load_error {
+                            Some(error) => serde_json::json!({"error": error}),
+                            None => ok(),
+                        }
                     }
                     "wait_for_save" => {
                         std::thread::sleep(Duration::from_millis(SAVE_MS));
-                        Some(serde_json::json!({"ok": true}))
+                        ok()
                     }
-                    _ => Some(serde_json::json!({"ok": true, "v": 1})),
-                };
-                ops.push(op);
-                if let Some(reply) = reply
-                    && writeln!(writer, "{reply}").is_err()
-                {
-                    break;
-                }
+                    _ => ok(),
+                })
+            });
+            Served {
+                ops: messages
+                    .iter()
+                    .map(|message| message["op"].as_str().unwrap().to_string())
+                    .collect(),
+                first_load,
             }
-            (ops, first_load)
         })
     }
 
@@ -1834,10 +1844,14 @@ mod wall_clock_tests {
     fn a_wall_clock_run_reports_the_virtual_times_and_takes_as_long(
         #[case] topology: ReplayTopology,
     ) {
-        let arrivals_ms = [0.0, 3.0, 120.0];
-        let offline = run(spec(rank(None), topology.clone(), &arrivals_ms), false).unwrap();
+        let requests = arrivals(&[0.0, 3.0, 120.0]);
+        let offline = run(
+            spec(engine(None), topology.clone(), requests.clone()),
+            false,
+        )
+        .unwrap();
         let started = Instant::now();
-        let online = run(spec(rank(None), topology, &arrivals_ms), true).unwrap();
+        let online = run(spec(engine(None), topology, requests), true).unwrap();
         let wall_ms = started.elapsed().as_secs_f64() * 1_000.0;
 
         // Without real I/O the clock only paces the run.
@@ -1862,17 +1876,21 @@ mod wall_clock_tests {
     fn a_connector_step_adds_its_loads_and_saves_to_the_pass() {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("kv.sock");
-        let worker = connector_worker(&socket);
+        let worker = connector_worker(&socket, None);
 
         let report = run(
-            spec(rank(Some(&socket)), ReplayTopology::aggregated(1), &[0.0]),
+            spec(
+                engine(Some(&socket)),
+                ReplayTopology::aggregated(1),
+                arrivals(&[0.0]),
+            ),
             true,
         )
         .unwrap();
 
         // Only the prefill pass admits a request, so only it has a step.
         assert_eq!(
-            worker.join().unwrap().0,
+            worker.join().unwrap().ops,
             [
                 "hello",
                 "request",
@@ -1886,26 +1904,57 @@ mod wall_clock_tests {
         assert!(first_token_ms >= STEP_PASS_MS, "{first_token_ms}");
     }
 
-    #[test]
-    fn workers_run_their_connector_steps_at_the_same_time() {
+    #[rstest::rstest]
+    #[case::workers(2, 1)]
+    #[case::attention_dp_ranks(1, 2)]
+    fn connector_steps_run_at_the_same_time(#[case] workers: usize, #[case] dp_size: u32) {
         let directory = tempfile::tempdir().unwrap();
-        let workers = [0, 1]
-            .map(|worker| connector_worker(&directory.path().join(format!("kv-{worker}.sock"))));
+        let socket = |worker: usize, dp_rank: u32| {
+            directory.path().join(format!("kv-{worker}-{dp_rank}.sock"))
+        };
+        let served = [(0, 0), (workers - 1, dp_size - 1)]
+            .map(|(worker, dp_rank)| connector_worker(&socket(worker, dp_rank), None));
+        let mut engine = engine(Some(&directory.path().join("kv-{worker}-{dp_rank}.sock")));
+        engine.dp_size = dp_size;
+        let mut requests = arrivals(&[0.0, 0.0]);
+        requests[1].dp_rank = Some(dp_size - 1);
 
         run(
-            spec(
-                rank(Some(&directory.path().join("kv-{worker}.sock"))),
-                ReplayTopology::aggregated(2),
-                &[0.0, 0.0],
-            ),
+            spec(engine, ReplayTopology::aggregated(workers), requests),
             true,
         )
         .unwrap();
 
         let [(first_start, first_end), (second_start, second_end)] =
-            workers.map(|worker| worker.join().unwrap().1.unwrap());
+            served.map(|worker| worker.join().unwrap().first_load.unwrap());
         // One after the other, a load would start when the other has ended.
         assert!(first_start < second_end && second_start < first_end);
+    }
+
+    #[test]
+    fn an_arrival_during_a_connector_step_does_not_wait_for_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let served = [0, 1].map(|worker| {
+            connector_worker(&directory.path().join(format!("kv-{worker}.sock")), None)
+        });
+        let mut spec = spec(
+            engine(Some(&directory.path().join("kv-{worker}.sock"))),
+            ReplayTopology::aggregated(2),
+            arrivals(&[0.0, 10.0, 20.0]),
+        );
+        // The second request joins the first on its worker, during that
+        // worker's load; the third is the other worker's first.
+        spec.adapters.placement.config = serde_json::json!({"session_affinity": true});
+        for (index, session) in ["a", "a", "b"].into_iter().enumerate() {
+            spec.requests[index].session_id = Some(session.into());
+            spec.requests[index].turn_index = Some(index % 2);
+        }
+
+        run(spec, true).unwrap();
+
+        let [(_, first_end), (second_start, _)] =
+            served.map(|worker| worker.join().unwrap().first_load.unwrap());
+        assert!(second_start < first_end);
     }
 
     #[rstest::rstest]
@@ -1916,14 +1965,18 @@ mod wall_clock_tests {
     ) {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("kv.sock");
-        let worker = connector_worker(&socket);
-        let mut rank = rank(Some(&socket));
-        rank.async_scheduling = Some(async_scheduling);
+        let worker = connector_worker(&socket, None);
+        let mut engine = engine(Some(&socket));
+        engine.rank.async_scheduling = Some(async_scheduling);
 
         // The second request arrives during the first pass, so the second
         // pass admits it and has a step.
         let report = run(
-            spec(rank, ReplayTopology::aggregated(1), &[0.0, 10.0]),
+            spec(
+                engine,
+                ReplayTopology::aggregated(1),
+                arrivals(&[0.0, 10.0]),
+            ),
             true,
         )
         .unwrap();
@@ -1946,5 +1999,27 @@ mod wall_clock_tests {
                 "{first_tokens_ms:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_failed_connector_step_fails_the_run_with_the_workers_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("kv.sock");
+        let worker = connector_worker(&socket, Some("disk full"));
+
+        let error = run(
+            spec(
+                engine(Some(&socket)),
+                ReplayTopology::aggregated(1),
+                arrivals(&[0.0]),
+            ),
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(error.contains("kv_connector step of worker 0"), "{error}");
+        assert!(error.contains("disk full"), "{error}");
+        worker.join().unwrap();
     }
 }

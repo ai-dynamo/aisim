@@ -87,7 +87,7 @@ def build_parser() -> argparse.ArgumentParser:
         "other G2 speculation is unsupported. "
         "HBM-only AgentX supports speculative decoding with explicit acceptance assumptions. "
         "agentic_snapshot selects seeded starts; agentic_warmup primes saved prefixes; "
-        "agentic_profile enables duration controls on the offline engine stack; "
+        "agentic_profile enables duration controls on the engine stack; "
         "legacy --stack dynamo does not support profiles. Results are functional_only; "
         "hardware accuracy and complete AgentX recipe parity are not qualified."
     )

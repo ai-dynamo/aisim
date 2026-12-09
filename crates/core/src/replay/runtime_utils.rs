@@ -33,22 +33,25 @@ pub(super) fn dispatch_failure(error: anyhow::Error, abort: anyhow::Result<()>) 
 
 /// Paces a replay by the wall clock: the run reaches virtual time `t` no
 /// earlier than `t` after it started.
+#[derive(Default)]
 pub(crate) struct WallClock {
-    origin: std::time::Instant,
+    /// Unset until the run starts.
+    origin: Option<std::time::Instant>,
     max_lag_ms: f64,
 }
 
 impl WallClock {
-    pub(crate) fn new(origin: std::time::Instant) -> Self {
-        Self {
-            origin,
-            max_lag_ms: 0.0,
-        }
+    /// Start the clock with the run, not with building its engines.
+    pub(crate) fn start(&mut self) -> std::time::Instant {
+        *self.origin.insert(std::time::Instant::now())
     }
 
     /// Sleep until the wall clock reaches virtual time `at_ms`.
     pub(crate) fn wait_until(&mut self, at_ms: f64) {
-        let elapsed_ms = self.origin.elapsed().as_secs_f64() * 1_000.0;
+        let Some(origin) = self.origin else {
+            return;
+        };
+        let elapsed_ms = origin.elapsed().as_secs_f64() * 1_000.0;
         if at_ms > elapsed_ms {
             std::thread::sleep(std::time::Duration::from_secs_f64(
                 (at_ms - elapsed_ms) / 1_000.0,
@@ -67,14 +70,15 @@ impl WallClock {
 /// Lag at or below this is timer and scheduling noise.
 const WALL_CLOCK_LAG_WARNING_MS: f64 = 5.0;
 
-/// Say when a wall-clock run could not keep up: its reported times then
-/// include host time the modeled deployment would not spend.
+/// Say when a wall-clock run could not keep up. Events keep their virtual
+/// times, but real I/O that a late event starts ends that much later, which
+/// its pass and every pass after it report.
 pub(super) fn warn_of_wall_clock_lag(clock: &WallClock) {
     let max_lag_ms = clock.max_lag_ms();
     if max_lag_ms > WALL_CLOCK_LAG_WARNING_MS {
         tracing::warn!(
             max_lag_ms,
-            "wall-clock replay fell behind the wall clock; reported times include the delay"
+            "wall-clock replay fell behind the wall clock; times after real I/O include the delay"
         );
     }
 }
