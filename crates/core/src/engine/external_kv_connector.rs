@@ -341,6 +341,8 @@ impl KvConnector {
         let mut connection = self.connection();
         connection.replies = Some(replies);
         reply.map_err(|error| connection.fail(error))?;
+        // A run that failed meanwhile has closed the session.
+        connection.check()?;
         let deferred = std::mem::take(&mut connection.deferred);
         connection
             .writer
@@ -450,7 +452,8 @@ impl KvConnector {
             connection.deferred.push(b'\n');
             return Ok(());
         }
-        // A failure stays in the connection and fails the next lookup.
+        // A failure stays in the connection and fails the next call, as a
+        // failed write of a deferred request fails its load or save.
         let _ = connection.send(&message);
         Ok(())
     }
