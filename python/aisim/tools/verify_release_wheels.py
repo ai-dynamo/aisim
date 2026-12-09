@@ -33,6 +33,19 @@ LEGAL_FILES = ("LICENSE", "THIRD_PARTY_NOTICES.md")
 OP_LATENCY_PIN = "aisim_core/data/op_latency_pin.json"
 OP_DATA_PREFIX = "aisim_core/systems/data/"
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
+RETIRED_AIC_FILES = {
+    "aisim/generator/module_bridge.py",
+    "aisim/sdk/inference_session.py",
+    "aisim/sdk/moe_comm_resolver.py",
+    "aisim/sdk/pareto_analysis.py",
+    "aisim/sdk/picking.py",
+    "aisim/sdk/predict.py",
+    "aisim/sdk/predictor.py",
+    "aisim/sdk/speculative.py",
+    "aisim/sdk/sweep.py",
+    "aisim/sdk/task_v1_compat.py",
+    "aisim/sdk/task_v2.py",
+}
 
 
 def _wheel_files(wheel: Path) -> tuple[set[str], Message]:
@@ -186,6 +199,11 @@ def _verify_wheel(wheel: Path, expected_payload: set[str]) -> set[str]:
     legacy = sorted(name for name in names if name.startswith(("aiconfigurator/", "aiconfigurator_core/")))
     if legacy:
         raise RuntimeError(f"{wheel.name}: removed legacy import packages are still present: {legacy}")
+    retired = sorted(
+        name for name in names if name in RETIRED_AIC_FILES or name.startswith("aisim/sdk/config_adapter/")
+    )
+    if retired:
+        raise RuntimeError(f"{wheel.name}: retired AIC payload is still present: {retired}")
     removed = _spica_entries(names)
     if removed:
         raise RuntimeError(f"{wheel.name}: removed Spica payload is still present: {removed}")

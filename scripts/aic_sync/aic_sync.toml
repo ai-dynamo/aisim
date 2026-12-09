@@ -19,6 +19,29 @@ target = "python/aisim/src/aisim_core"
 [[mirror]]
 source = "tests"
 target = "python/aisim/tests"
+exclude = [
+    "integration/test_picking.py",
+    "unit/cli/test_estimate_speculative.py",
+    "unit/cli/test_nextn_artifacts.py",
+    "unit/generator/test_module_bridge_attention_backend.py",
+    "unit/generator/test_module_bridge_image_workload.py",
+    "unit/generator/test_module_bridge_llmd_config.py",
+    "unit/generator/test_module_bridge_recommend_gpus.py",
+    "unit/generator/test_module_bridge_system_name.py",
+    "unit/sdk/config_adapter",
+    "unit/sdk/picking",
+    "unit/sdk/predict",
+    "unit/sdk/predictor",
+    "unit/sdk/sweep",
+    "unit/sdk/test_inference_session.py",
+    "unit/support_matrix/test_framework_incompatibility.py",
+    "unit/support_matrix/test_hardware_incompatibility.py",
+    "unit/support_matrix/test_hybrid_rescue.py",
+    "unit/support_matrix/test_large_worker_retry.py",
+    "unit/support_matrix/test_multimodal_encoder_coverage.py",
+    "unit/support_matrix/test_support_matrix_order.py",
+    "unit/test_aisim_deprecation.py",
+]
 
 [[mirror]]
 source = "collector"
@@ -53,6 +76,90 @@ reason = "AISim retired the AIC SDK, including config_adapter; do not recreate i
 [[manual]]
 source = "src/aiconfigurator/generator/module_bridge.py"
 reason = "The Task bridge was retired with the AIC SDK. Review relevant changes against generator/request/sweeper.py and generator/api.py instead."
+
+[[manual]]
+source = "tests/integration/test_picking.py"
+reason = "The AIC Task picker and Task bridge were retired; adapt relevant coverage to surviving AISim APIs."
+
+[[manual]]
+source = "tests/unit/cli/test_estimate_speculative.py"
+reason = "Speculative estimate coverage moved to tests/unit/sdk/test_speculative_estimate.py; adapt it there."
+
+[[manual]]
+source = "tests/unit/cli/test_nextn_artifacts.py"
+reason = "Task serialization and its nextn handling were retired; review against surviving generator request coverage."
+
+[[manual]]
+source = "tests/unit/generator/test_module_bridge_attention_backend.py"
+reason = "The Task bridge was retired; adapt relevant coverage to tests/unit/generator/test_attention_backend_artifacts.py."
+
+[[manual]]
+source = "tests/unit/generator/test_module_bridge_image_workload.py"
+reason = "The Task bridge was retired; adapt relevant image workload coverage to surviving generator request tests."
+
+[[manual]]
+source = "tests/unit/generator/test_module_bridge_llmd_config.py"
+reason = "The Task bridge was retired; adapt relevant deployment coverage to surviving generator request tests."
+
+[[manual]]
+source = "tests/unit/generator/test_module_bridge_recommend_gpus.py"
+reason = "The Task bridge was retired; adapt relevant GPU recommendation coverage to surviving AISim APIs."
+
+[[manual]]
+source = "tests/unit/generator/test_module_bridge_system_name.py"
+reason = "The Task bridge was retired; adapt relevant system selection coverage to surviving generator request tests."
+
+[[manual]]
+source = "tests/unit/sdk/config_adapter"
+reason = "The shipped AIC adapter was retired; adapt relevant coverage to the released-adapter fixture or current AISim adapter tests."
+
+[[manual]]
+source = "tests/unit/sdk/picking"
+reason = "The AIC pickers were retired; adapt relevant coverage to surviving AISim search APIs."
+
+[[manual]]
+source = "tests/unit/sdk/predict"
+reason = "The AIC predict wrapper was retired; adapt relevant coverage to surviving AISim prediction APIs."
+
+[[manual]]
+source = "tests/unit/sdk/predictor"
+reason = "The AIC Predictor protocol was retired; adapt relevant coverage to surviving AISim prediction APIs."
+
+[[manual]]
+source = "tests/unit/sdk/sweep"
+reason = "The AIC sweeps were retired; adapt relevant coverage to the AISim Sweeper and constrained aggregate search tests."
+
+[[manual]]
+source = "tests/unit/sdk/test_inference_session.py"
+reason = "The AIC sessions were retired; adapt relevant coverage to surviving core estimate and power tests."
+
+[[manual]]
+source = "tests/unit/support_matrix/test_framework_incompatibility.py"
+reason = "The legacy Task-based matrix runner was retired; adapt relevant coverage to FPE support-matrix tests."
+
+[[manual]]
+source = "tests/unit/support_matrix/test_hardware_incompatibility.py"
+reason = "The legacy Task-based matrix runner was retired; adapt relevant coverage to FPE support-matrix tests."
+
+[[manual]]
+source = "tests/unit/support_matrix/test_hybrid_rescue.py"
+reason = "The legacy Task-based matrix runner was retired; adapt relevant coverage to FPE support-matrix tests."
+
+[[manual]]
+source = "tests/unit/support_matrix/test_large_worker_retry.py"
+reason = "The legacy Task-based matrix runner was retired; adapt relevant coverage to FPE support-matrix tests."
+
+[[manual]]
+source = "tests/unit/support_matrix/test_multimodal_encoder_coverage.py"
+reason = "The legacy Task-based matrix runner was retired; adapt relevant coverage to the AISim Sweeper encoder tests."
+
+[[manual]]
+source = "tests/unit/support_matrix/test_support_matrix_order.py"
+reason = "The legacy Task-based matrix runner was retired; adapt relevant coverage to FPE support-matrix tests."
+
+[[manual]]
+source = "tests/unit/test_aisim_deprecation.py"
+reason = "The deprecated AIC sweeps were removed; do not restore their deprecation tests."
 
 [[manual]]
 source = "pyproject.toml"
