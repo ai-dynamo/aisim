@@ -46,7 +46,11 @@ def model_path(value: str) -> str:
     same runs: a Hub repo without a bundled config renders only when the performance model's
     parser reads its config. The naive path alone would also size an architecture that parser
     rejects, from the raw config (naive._estimate_model_weight_bytes)."""
-    if os.path.isdir(value) or value in DefaultHFModels:
+    if os.path.isdir(value):
+        if os.path.isfile(os.path.join(value, "config.json")):
+            return value
+        raise argparse.ArgumentTypeError(f"Directory '{value}' does not contain a config.json file.")
+    if value in DefaultHFModels:
         return value
     if os.path.isfile(value) and os.path.basename(value) == "config.json":
         return os.path.dirname(value) or "."

@@ -634,13 +634,41 @@ def test_naive_render_refuses_the_repos_the_legacy_command_refused(naive_render,
     # a bundled config and a local directory are the generator's to read: no lookup here
     fetched.clear()
     assert naive_render.model_path("Qwen/Qwen3-32B") == "Qwen/Qwen3-32B"
-    assert naive_render.model_path(str(tmp_path)) == str(tmp_path)
+    with pytest.raises(argparse.ArgumentTypeError, match="does not contain a config.json file"):
+        naive_render.model_path(str(tmp_path))
     config = tmp_path / "config.json"
     config.write_text("{}")
+    assert naive_render.model_path(str(tmp_path)) == str(tmp_path)
     assert naive_render.model_path(str(config)) == str(tmp_path)
     monkeypatch.chdir(tmp_path)
     assert naive_render.model_path("config.json") == "."
     assert fetched == []
+
+
+@pytest.mark.parametrize("config_is_directory", [False, True])
+def test_naive_render_rejects_empty_model_directory_before_an_overlay(
+    naive_render, monkeypatch, tmp_path, capsys, config_is_directory
+):
+    """An overlay must not mask an invalid earlier --model-path argument."""
+    empty_model = tmp_path / "model"
+    empty_model.mkdir()
+    # A directory named config.json is not a configuration file either.
+    if config_is_directory:
+        (empty_model / "config.json").mkdir()
+    output = tmp_path / "rendered"
+    monkeypatch.setattr(
+        naive_render, "generate_naive_config", lambda **_kwargs: pytest.fail("invalid model reached rendering")
+    )
+    monkeypatch.setattr(
+        naive_render.perf_database, "set_systems_paths", lambda *_args: pytest.fail("invalid model reached lookup")
+    )
+    argv = ["--model-path", str(empty_model), "--model", "Qwen/Qwen3-32B", "--total-gpus", "2"]
+    argv += ["--system", "l40s", "--backend", "sglang", "--deployment-target", "dynamo-python"]
+    with pytest.raises(SystemExit) as caught:
+        naive_render.main([*argv, "--save-dir", str(output)])
+    assert caught.value.code == 2
+    assert "does not contain a config.json file" in capsys.readouterr().err
+    assert not output.exists()
 
 
 @pytest.mark.parametrize(

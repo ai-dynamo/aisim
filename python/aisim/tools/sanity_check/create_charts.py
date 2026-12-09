@@ -333,6 +333,16 @@ def run_cli_smoke_test(system: str, backend: str, backend_version: str) -> tuple
             yaml.safe_dump(config, f, sort_keys=False)
         cmd = [sys.executable, "-m", "aisim", "recommend", "--stack", "engine", "--config", config_path]
         cmd += ["--output-dir", os.path.join(workdir, "out")]
+        cancelled = False
+
+        def cancel_smoke(_signum, _frame):
+            # Record repeated signals without interrupting launch or cleanup.
+            nonlocal cancelled
+            cancelled = True
+
+        # The supervisor and workers have their own sessions. Catch the chart's
+        # process-group SIGTERM before launch and exit after owned-tree cleanup.
+        previous_sigterm = signal.signal(signal.SIGTERM, cancel_smoke)
         try:
             # Detached workers can outlive the supervisor and retain its output
             # handles. Files let us read the diagnostics without waiting for EOF
@@ -354,6 +364,8 @@ def run_cli_smoke_test(system: str, backend: str, backend_version: str) -> tuple
                 try:
                     deadline = monotonic() + 240
                     while True:
+                        if cancelled:
+                            raise SystemExit(128 + signal.SIGTERM)
                         tree.sample()
                         remaining = deadline - monotonic()
                         if remaining <= 0:
@@ -388,6 +400,10 @@ def run_cli_smoke_test(system: str, backend: str, backend_version: str) -> tuple
                 return (cmd, process.returncode == 0, out, err)
         except Exception as e:
             return (cmd, False, "", str(e))
+        finally:
+            signal.signal(signal.SIGTERM, previous_sigterm)
+            if cancelled:
+                raise SystemExit(128 + signal.SIGTERM)
 
 
 def should_run_cli_smoke_test(system: str, backend: str, backend_version: str) -> tuple[bool, str]:

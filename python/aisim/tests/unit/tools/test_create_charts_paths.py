@@ -138,6 +138,7 @@ def test_cli_smoke_test_is_an_aisim_recommend_search_on_the_data_version(create_
         return real_popen([sys.executable, "-c", f"print('ranked'); raise SystemExit({len(runs) - 1})"], **kwargs)
 
     monkeypatch.setattr(create_charts_module.subprocess, "Popen", fake_popen)
+    previous_sigterm = signal.getsignal(signal.SIGTERM)
     cmd, ok, stdout, _stderr = create_charts_module.run_cli_smoke_test("h200_sxm", "sglang", "0.5.14")
     assert ok and stdout == "ranked\n"
     assert cmd[:4] == [sys.executable, "-m", "aisim", "recommend"]
@@ -156,6 +157,7 @@ def test_cli_smoke_test_is_an_aisim_recommend_search_on_the_data_version(create_
     assert runs[0][1] == create_charts_module.cli_smoke_config("h200_sxm", "sglang", "0.5.14")
     # no configuration selected: recommend exits non-zero and the smoke test fails
     assert create_charts_module.run_cli_smoke_test("h200_sxm", "sglang", "0.5.14")[1] is False
+    assert signal.getsignal(signal.SIGTERM) == previous_sigterm
 
 
 @pytest.mark.parametrize("pin_variable", ["AISIM_DATA_LOCAL", "AISIM_DATASET"])
@@ -260,11 +262,13 @@ def test_cli_smoke_timeout_waits_for_the_supervised_tree(create_charts_module, m
         return process
 
     monkeypatch.setattr(create_charts_module.subprocess, "Popen", popen)
+    previous_sigterm = signal.getsignal(signal.SIGTERM)
     try:
         cmd, ok, out, err = create_charts_module.run_cli_smoke_test("h200_sxm", "sglang", "0.5.21")
         assert not ok and "timed out after 240s" in err
         assert "worker started" in out and "worker diagnostic" in err
         assert signal.SIGINT in signals
+        assert signal.getsignal(signal.SIGTERM) == previous_sigterm
         assert len(processes) == 3
         for process in processes:
             try:
@@ -274,6 +278,79 @@ def test_cli_smoke_timeout_waits_for_the_supervised_tree(create_charts_module, m
         assert not Path(cmd[cmd.index("--config") + 1]).parent.exists()
     finally:
         terminate_processes(processes)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="cancellation targets the chart's POSIX process group")
+def test_cli_smoke_sigterm_stops_detached_workers(tmp_path):
+    """SIGTERM to the chart must clean both the supervisor and its detached descendants."""
+    import psutil
+
+    from aisim.supervision import terminate_processes
+
+    ready = tmp_path / "worker-pids"
+    sampled = tmp_path / "sampled"
+    worker = (
+        "import os, subprocess, sys, time; from pathlib import Path; "
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'], start_new_session=True); "
+        f"pending = Path({str(ready.with_suffix('.tmp'))!r}); "
+        "pending.write_text(str(os.getpid()) + ',' + str(child.pid)); "
+        f"pending.replace({str(ready)!r}); time.sleep(120)"
+    )
+    supervisor = (
+        "import sys; from aisim.supervision import run_process; "
+        "from aisim.config.common import ResourceConfig; "
+        f"run_process([sys.executable, '-c', {worker!r}], policy=ResourceConfig())"
+    )
+    chart = f"""
+import importlib.util
+import subprocess
+import sys
+import types
+from pathlib import Path
+sys.modules['import_ipynb'] = types.ModuleType('import_ipynb')
+sys.modules['validate_database'] = types.ModuleType('validate_database')
+spec = importlib.util.spec_from_file_location('create_charts', {str(CREATE_CHARTS_PATH)!r})
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+module._systems_data_root = lambda: {str(tmp_path / "data")!r}
+real_popen = subprocess.Popen
+module.subprocess.Popen = lambda cmd, **kwargs: real_popen([sys.executable, '-c', {supervisor!r}], **kwargs)
+class ObservedTree(module.OwnedTree):
+    def sample(self):
+        rss = super().sample()
+        if len(self.known) >= 3 and Path({str(ready)!r}).exists():
+            Path({str(sampled)!r}).touch()
+        return rss
+module.OwnedTree = ObservedTree
+module.run_cli_smoke_test('h200_sxm', 'sglang', '0.5.21')
+"""
+    processes = []
+    with (
+        (tmp_path / "chart.log").open("w+") as diagnostics,
+        subprocess.Popen(
+            [sys.executable, "-c", chart], stdout=diagnostics, stderr=diagnostics, start_new_session=True
+        ) as process,
+    ):
+        try:
+            root = psutil.Process(process.pid)
+            processes.append(root)
+            deadline = time.monotonic() + 15
+            while not sampled.exists() and process.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            processes.extend(root.children(recursive=True))
+            diagnostics.seek(0)
+            assert sampled.exists(), diagnostics.read()
+            worker_pids = [int(pid) for pid in ready.read_text().split(",")]
+            assert set(worker_pids).issubset({p.pid for p in processes})
+            os.killpg(process.pid, signal.SIGTERM)
+            assert process.wait(timeout=15) == 128 + signal.SIGTERM
+            for owned in processes:
+                try:
+                    assert owned.status() in {psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD}
+                except psutil.NoSuchProcess:
+                    pass
+        finally:
+            terminate_processes(processes)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="separate POSIX sessions reproduce the recommendation worker tree")
