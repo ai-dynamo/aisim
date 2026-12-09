@@ -439,6 +439,9 @@ def run_cli_smoke_test(
             with (
                 tempfile.TemporaryFile(mode="w+t") as stdout,
                 tempfile.TemporaryFile(mode="w+t") as stderr,
+                # psutil opens /proc files to verify identities before signalling.
+                # Reserve capacity before launch so EMFILE cannot strand workers.
+                open(os.devnull, "rb") as cleanup_reserve,
                 subprocess.Popen(
                     cmd,
                     stdout=stdout,
@@ -453,6 +456,7 @@ def run_cli_smoke_test(
                 except BaseException:
                     # Custom signal handlers can raise before tree assignment.
                     # Reap before Popen.__exit__ can enter its unbounded wait.
+                    cleanup_reserve.close()
                     _close_smoke_process(process)
                     raise
                 timed_out = False
@@ -485,6 +489,7 @@ def run_cli_smoke_test(
                 finally:
                     # Close tracked survivors on early supervisor exit too;
                     # they may have detached into their own process sessions.
+                    cleanup_reserve.close()
                     _close_smoke_process(process, tree)
                 stdout.seek(0)
                 stderr.seek(0)

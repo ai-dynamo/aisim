@@ -859,6 +859,109 @@ def test_cli_smoke_failed_tree_construction_and_discovery_still_reap_supervisor(
             process.wait(timeout=4)
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="exhaust Linux /proc inspection descriptors in an isolated process")
+@pytest.mark.parametrize("supervisor_exited", [False, True])
+def test_cli_smoke_descriptor_exhaustion_stops_tracked_worker(tmp_path, supervisor_exited):
+    """Real EMFILE must not prevent identity-checked termination of a detached worker."""
+    import psutil
+
+    from aisim.supervision import terminate_processes
+
+    ready = tmp_path / "worker-pid"
+    supervisor_pid = tmp_path / "supervisor-pid"
+    worker = (
+        "import os, time; from pathlib import Path; "
+        f"pending = Path({str(ready.with_suffix('.tmp'))!r}); pending.write_text(str(os.getpid())); "
+        f"pending.replace({str(ready)!r}); time.sleep(120)"
+    )
+    supervisor = (
+        "import signal, sys; from aisim.supervision import run_process; "
+        "from aisim.config.common import ResourceConfig; "
+        "signal.signal(signal.SIGINT, signal.SIG_IGN); "
+        f"run_process([sys.executable, '-c', {worker!r}], policy=ResourceConfig())"
+    )
+    chart = f"""
+import errno, importlib.util, os, resource, signal, subprocess, sys, types
+from pathlib import Path
+import psutil
+sys.modules['import_ipynb'] = types.ModuleType('import_ipynb')
+sys.modules['validate_database'] = types.ModuleType('validate_database')
+spec = importlib.util.spec_from_file_location('create_charts', {str(CREATE_CHARTS_PATH)!r})
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+real_popen = subprocess.Popen
+processes = []
+descriptors = []
+exhausted = False
+class SmokeProcess(real_popen):
+    def wait(self, timeout=None):
+        # Keep the ignored-SIGINT escalation without its production grace period.
+        return super().wait(timeout=0.1 if timeout == 15 else timeout)
+def popen(cmd, **kwargs):
+    process = SmokeProcess([sys.executable, '-c', {supervisor!r}], **kwargs)
+    processes.append(process)
+    Path({str(supervisor_pid)!r}).write_text(str(process.pid))
+    return process
+class ExhaustedTree(module.OwnedTree):
+    def sample(self):
+        global exhausted
+        rss = super().sample()
+        if not exhausted and Path({str(ready)!r}).exists():
+            worker_pid = int(Path({str(ready)!r}).read_text())
+            assert worker_pid in {{pid for pid, _ in self.known}}, 'worker must be tracked before exhaustion'
+            assert os.getpgid(worker_pid) != self.process.pid, 'worker must escape the supervisor group'
+            if {supervisor_exited!r}:
+                self.process.terminate()
+                self.process.wait(timeout=4)
+            _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+            resource.setrlimit(resource.RLIMIT_NOFILE, (32, hard))
+            while True:
+                try:
+                    descriptors.append(os.open(os.devnull, os.O_RDONLY))
+                except OSError as exc:
+                    assert exc.errno == errno.EMFILE
+                    break
+            exhausted = True
+            # Use real /proc inspection, rather than injecting EMFILE into sample.
+            try:
+                super().sample()
+            except OSError as exc:
+                assert exc.errno == errno.EMFILE
+                raise
+            raise AssertionError('process inspection did not exhaust descriptors')
+        return rss
+module.subprocess.Popen = popen
+module.OwnedTree = ExhaustedTree
+try:
+    _, ok, _, err = module.run_cli_smoke_test('h200_sxm', 'sglang', '0.5.21', systems_root={str(tmp_path)!r})
+finally:
+    # Restore capacity only after the chart's cleanup has returned.
+    for fd in descriptors:
+        os.close(fd)
+assert exhausted, 'the descriptor table must actually fill'
+assert not ok and 'Too many open files' in err, err
+assert processes[0].returncode in {{-signal.SIGTERM, -signal.SIGKILL}}
+try:
+    worker = psutil.Process(int(Path({str(ready)!r}).read_text()))
+    assert worker.status() in {{psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD}}, 'tracked worker survived cleanup'
+except psutil.NoSuchProcess:
+    pass
+"""
+    try:
+        result = subprocess.run([sys.executable, "-c", chart], capture_output=True, text=True, timeout=30)
+        assert result.returncode == 0, result.stdout + result.stderr
+    finally:
+        # A failed cleanup must not leave the regression's real processes behind.
+        processes = []
+        for path in (supervisor_pid, ready):
+            if path.exists():
+                try:
+                    processes.append(psutil.Process(int(path.read_text())))
+                except psutil.NoSuchProcess:
+                    pass
+        terminate_processes(processes)
+
+
 @pytest.mark.skipif(os.name != "posix", reason="cancellation targets the chart's POSIX process group")
 @pytest.mark.parametrize(
     ("cancel_during_launch", "interrupt_launch"), [(False, None), (True, None), (True, "popen"), (True, "tree")]
