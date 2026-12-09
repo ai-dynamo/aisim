@@ -343,6 +343,7 @@ def test_exact_resolver_accepts_sglang_node1_deepep_substitution(gpus_per_node, 
     )
 
     assert resolved == {"context": "deepep_ht", "generation": "deepep_ll"}
+    assert model_config.num_gpus_per_node == gpus_per_node
 
 
 @pytest.mark.parametrize(
