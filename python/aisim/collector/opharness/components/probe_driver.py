@@ -139,7 +139,8 @@ def render_golden(run: dict, cdir: Path) -> Path | None:
         r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=900, cwd=str(ROOT))
         output = (r.stdout or "") + (r.stderr or "")
         replay_cmd = ["env", *(f"{k}={v}" for k, v in render_env.items()), *cmd]
-        (gdir / "command.txt").write_text(shlex.join(replay_cmd) + f"\n# exit={r.returncode}\n")
+        replay = f"cd {shlex.quote(os.path.abspath(ROOT))} && {shlex.join(replay_cmd)}"
+        (gdir / "command.txt").write_text(replay + f"\n# exit={r.returncode}\n")
         (gdir / "render.log").write_text(output[-16000:])
         art = next((d for d in gdir.iterdir() if d.is_dir()), None) if r.returncode == 0 else None
         error = None if art else ((output.strip().splitlines() or ["no output"])[-1][:200])

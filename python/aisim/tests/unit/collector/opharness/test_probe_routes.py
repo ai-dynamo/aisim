@@ -9,6 +9,7 @@ import io
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -92,7 +93,7 @@ def test_emit_writes_a_spec_per_run_with_bundle_and_out_paths(pd, backend, tp, s
 def test_emit_anchors_generator_pins_before_entering_the_workspace(
     tmp_path, monkeypatch, relative_source, relative_python
 ):
-    """Render and bundle a real SGLang probe from a different invoking directory.
+    """Render, bundle and replay a real SGLang probe with a workspace-relative overlay.
 
     The interpreter symlink must retain its virtualenv so the child can import
     the generator's dependencies and native runtime. No weights or GPU are used.
@@ -106,7 +107,7 @@ def test_emit_anchors_generator_pins_before_entering_the_workspace(
     (invoking / ".venv").symlink_to(sys.prefix, target_is_directory=True)
     interpreter = invoking / ".venv" / "bin" / "python"
     assert (invoking / ".venv").is_symlink()
-    workspace = tmp_path / "separate workspace"
+    workspace = tmp_path / "separate workspace's inputs"
     monkeypatch.chdir(invoking)
     monkeypatch.setenv("AIS_PROBE_WORKSPACE", str(workspace))
     monkeypatch.setenv("AIS_GENERATOR_SRC", "src" if relative_source else str(invoking / "src"))
@@ -118,11 +119,14 @@ def test_emit_anchors_generator_pins_before_entering_the_workspace(
     dummy = workspace / "dummy_models" / "m__rep"
     dummy.mkdir(parents=True)
     (dummy / "config.json").write_text("{}")
+    overlay = Path("configs") / "probe's config.yaml"
+    (workspace / overlay).parent.mkdir()
+    (workspace / overlay).write_text("params: {agg: {trust_remote_code: true}}\n")
     run = dict(
         _run(mod, "sglang", tp=2, system="l40s"),
         repo="Qwen/Qwen3-32B",
         version="0.5.21",
-        cli_extra_args=["--systems-paths", str(PACKAGED_SYSTEMS_DIR)],
+        cli_extra_args=["--systems-paths", str(PACKAGED_SYSTEMS_DIR), "--generator-config", str(overlay)],
     )
     cdir = mod.campaign_dir("relative-pins")
     mod.emit_shards([run], cdir, "https://example.invalid/probes", upload=False)
@@ -131,8 +135,8 @@ def test_emit_anchors_generator_pins_before_entering_the_workspace(
     assert planned["golden_facts"] == {"applied": True}
     golden = Path(planned["golden_dir"])
     assert (golden / "run_0.sh").is_file()
-    command = shlex.split((golden.parent / "command.txt").read_text().splitlines()[0])
-    assert command[3] == str(interpreter)  # retain the virtualenv symlink in the replay too
+    command = (golden.parent / "command.txt").read_text().splitlines()[0]
+    tokens = shlex.split(command)
     (shard,) = yaml.safe_load((cdir / "shards" / "tp2" / "sglang-0.5.21.yaml").read_text())["shards"]
     assert shard["op"] == "probe.serving"
     bundle_spec = json.loads((cdir / "bundles" / f"{run['id']}.json").read_text())
@@ -140,6 +144,17 @@ def test_emit_anchors_generator_pins_before_entering_the_workspace(
     assert bundle_spec["fingerprint"] == planned["exec_fingerprint"]
     with tarfile.open(cdir / "bundles" / f"{run['id']}.tgz") as bundle:
         assert "dummy_models/m__rep/config.json" in bundle.getnames()
+    expected = {p.relative_to(golden): p.read_bytes() for p in golden.rglob("*") if p.is_file()}
+    shutil.rmtree(golden)
+    replay_env = {k: v for k, v in os.environ.items() if k not in {"AIS_GENERATOR_SRC", "PYTHONPATH"}}
+    replay = subprocess.run(
+        command, shell=True, capture_output=True, text=True, cwd=invoking, env=replay_env, timeout=30
+    )
+    assert replay.returncode == 0, replay.stderr
+    assert tokens[:3] == ["cd", str(workspace), "&&"]
+    assert tokens[6] == str(interpreter)  # retain the virtualenv symlink in the replay too
+    (rendered,) = [p for p in golden.parent.iterdir() if p.is_dir()]
+    assert {p.relative_to(rendered): p.read_bytes() for p in rendered.rglob("*") if p.is_file()} == expected
 
 
 def _job_shard(job: Path, rid: str, fingerprint: str, raw: dict | None, tail: str = "") -> None:

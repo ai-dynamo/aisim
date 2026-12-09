@@ -362,11 +362,14 @@ def test_golden_render_is_the_generators_naive_render_of_the_run(
     art = pd.render_golden(run, pd.campaign_dir("naive"))
     assert art is not None, run.get("golden_error")
     assert run["golden_facts"] == {"applied": True}
-    command = shlex.split((art.parent / "command.txt").read_text().splitlines()[0])
+    replay_command = (art.parent / "command.txt").read_text().splitlines()[0]
+    command = shlex.split(replay_command)
+    assert command[:3] == ["cd", str(pd.ROOT.absolute()), "&&"]
+    command = command[3:]
     assert command[:3] == ["env", f"AIS_GENERATOR_SRC={pd.AIS_SRC}", f"PYTHONPATH={pd.AIS_SRC}"]
     assert command[3:5] == [sys.executable, str(COMPONENTS / "naive_render.py")]  # not the legacy executable
     assert command[command.index("--save-dir") + 1] == str(art.parent)
-    replay = pd.subprocess.run(command, capture_output=True, text=True, cwd=str(pd.ROOT), timeout=30)
+    replay = pd.subprocess.run(replay_command, shell=True, capture_output=True, text=True, cwd=tmp_path, timeout=30)
     assert replay.returncode == 0, replay.stderr
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(PACKAGED_SYSTEMS_DIR)])
     want = generate_naive_config(
@@ -471,12 +474,18 @@ def load_generator_overrides_from_args(args):
 def generate_naive_config(**kwargs):
     output = Path(kwargs['output_dir']) / 'rendered'
     output.mkdir()
-    (output / 'run_0.sh').write_text(__name__ + ':' + kwargs['model_path'])
+    (output / 'run_0.sh').write_text(__name__ + ':' + kwargs['model_path'] + ':' + kwargs['backend'])
     return {'output_dir': str(output)}
 """,
         f"{package}_core/__init__.py": "",
         f"{package}_core/sdk/__init__.py": "",
-        f"{package}_core/sdk/common.py": "DefaultHFModels = {'pinned/model'}\n",
+        f"{package}_core/sdk/common.py": """
+from enum import Enum
+class BackendName(Enum):
+    sglang = 'sglang'
+    pinned = 'pinned-backend'
+DefaultHFModels = {'pinned/model'}
+""",
         f"{package}_core/sdk/utils.py": "def get_model_config_from_model_path(value):\n    raise ValueError(value)\n",
         f"{package}_core/sdk/perf_database.py": """
 from pathlib import Path
@@ -498,22 +507,24 @@ def set_systems_paths(value):
         "system": "h200_sxm",
         "backend": "sglang",
         "version": "0.5.20",
-        "cli_extra_args": ["--systems-paths", str(tmp_path)],
+        "cli_extra_args": ["--systems-paths", str(tmp_path), "--backend", "pinned-backend"],
     }
     art = pd.render_golden(run, pd.campaign_dir(f"pin-{package}"))
     assert art is not None, run.get("golden_error")
-    assert (art / "run_0.sh").read_text() == f"{package}.generator.api:pinned/model"
+    assert (art / "run_0.sh").read_text() == f"{package}.generator.api:pinned/model:pinned-backend"
     assert (tmp_path / "sdk-pin.txt").read_text() == f"{package}_core.sdk.perf_database"
     # Replay the saved command without inherited pins, from another directory.
     # Only command.txt can select these synthetic generator and SDK modules.
-    command = shlex.split((art.parent / "command.txt").read_text().splitlines()[0])
+    command = (art.parent / "command.txt").read_text().splitlines()[0]
     (art / "run_0.sh").unlink()
     art.rmdir()
     (tmp_path / "sdk-pin.txt").unlink()
     replay_env = {k: v for k, v in pd.os.environ.items() if k not in {"AIS_GENERATOR_SRC", "PYTHONPATH"}}
-    replay = pd.subprocess.run(command, capture_output=True, text=True, cwd=tmp_path, env=replay_env, timeout=30)
+    replay = pd.subprocess.run(
+        command, shell=True, capture_output=True, text=True, cwd=tmp_path, env=replay_env, timeout=30
+    )
     assert replay.returncode == 0, replay.stderr
-    assert (art / "run_0.sh").read_text() == f"{package}.generator.api:pinned/model"
+    assert (art / "run_0.sh").read_text() == f"{package}.generator.api:pinned/model:pinned-backend"
     assert (tmp_path / "sdk-pin.txt").read_text() == f"{package}_core.sdk.perf_database"
 
 
@@ -635,6 +646,7 @@ def test_naive_render_refuses_the_repos_the_legacy_command_refused(naive_render,
 @pytest.mark.parametrize(
     "flags,error",
     [
+        (["--backend", "benchmark"], "invalid choice: 'benchmark'"),
         (["--deployment-target", "fmp"], "invalid choice: 'fmp'"),
         (["--engine-step-backend", "python"], "invalid choice: 'python'"),
         (["--forward-model", "unknown"], "invalid choice: 'unknown'"),
@@ -644,21 +656,27 @@ def test_naive_render_refuses_the_repos_the_legacy_command_refused(naive_render,
 def test_golden_render_rejects_invalid_overlay_values(pd, monkeypatch, flags, error):
     """Retain legacy validation even for flags that have no effect on a naive render."""
     import aisim
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
 
     monkeypatch.setattr(pd, "GEN_PYTHON", Path(sys.executable))
     monkeypatch.setattr(pd, "AIS_SRC", str(Path(aisim.__file__).resolve().parents[1]))
     run = {
+        "id": "invalid-overlay",
         "repo": "Qwen/Qwen3-32B",
         "tp": 2,
         "system": "l40s",
-        "backend": "vllm",
-        "version": "0.30.0",
-        "cli_extra_args": flags,
+        "backend": "sglang",
+        "version": "0.5.21",
+        "cli_extra_args": ["--systems-paths", str(PACKAGED_SYSTEMS_DIR), *flags],
     }
     cdir = pd.campaign_dir("invalid-target")
-    assert pd.render_golden(run, cdir) is None
+    pd.emit_shards([run], cdir, "https://example.invalid/probes", upload=False)
+    (planned,) = json.loads((cdir / "plan.json").read_text())
+    assert planned["skip"].startswith("golden render failed:")
+    assert error in planned["golden_error"]
     assert error in run["golden_error"]
     assert not list((cdir / "golden").rglob("run_0.sh"))
+    assert not list((cdir / "bundles").iterdir())
 
 
 def test_emit_refuses_the_generator_cli_knob_it_no_longer_reads(pd, monkeypatch, tmp_path, capsys):

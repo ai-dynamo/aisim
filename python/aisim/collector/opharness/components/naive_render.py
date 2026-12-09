@@ -33,7 +33,9 @@ generate_naive_config = _api.generate_naive_config
 generator_cli_helper = _api.generator_cli_helper
 load_generator_overrides_from_args = _api.load_generator_overrides_from_args
 perf_database = importlib.import_module(f"{_package}_core.sdk.perf_database")
-DefaultHFModels = importlib.import_module(f"{_package}_core.sdk.common").DefaultHFModels
+_common = importlib.import_module(f"{_package}_core.sdk.common")
+BackendName = _common.BackendName
+DefaultHFModels = _common.DefaultHFModels
 get_model_config_from_model_path = importlib.import_module(
     f"{_package}_core.sdk.utils"
 ).get_model_config_from_model_path
@@ -66,7 +68,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     ap.add_argument("--total-gpus", type=int, required=True)
     ap.add_argument("--system", required=True)
-    ap.add_argument("--backend", required=True)
+    ap.add_argument("--backend", required=True, choices=[backend.value for backend in BackendName])
     ap.add_argument(
         "--deployment-target",
         required=True,
