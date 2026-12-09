@@ -24,6 +24,7 @@ import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -779,9 +780,11 @@ def _estimate_model(case: EngineStepParityCase, role: str):
     if is_moe and role != "agg" and model_config.moe_ep_size > 1:
         gpus_per_node = int(database.system_spec["node"]["num_gpus_per_node"])
         if model_config.moe_ep_size > gpus_per_node:
-            raise NotImplementedError(
+            # A harness limitation must not become a pinnable engine error.
+            pytest.fail(
                 f"moe_ep_size={model_config.moe_ep_size} spans nodes ({gpus_per_node} GPUs per node): cross-node "
-                "EP needs a large-EP graph (`moe_comm_backend`), which the estimate drivers do not resolve"
+                "EP needs a large-EP graph (`moe_comm_backend`), which the estimate drivers do not resolve",
+                pytrace=False,
             )
         model_config.num_gpus_per_node = gpus_per_node
     # Context-attention roles resolve FMHA against the perf data; the
@@ -2006,6 +2009,30 @@ class TestGoldenComparisonGuards:
     tolerance and watching the comparison fail proves drift is detectable.
     The fixture on disk is never touched.
     """
+
+    @pytest.mark.parametrize("surface", ["static", "disagg"])
+    def test_cross_node_estimate_fails_instead_of_recording_error(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        surface: str,
+    ) -> None:
+        case = EngineStepParityCase(
+            model_path="deepseek-ai/DeepSeek-R1",
+            system_name="gb200",
+            backend_name="sglang",
+            tp_size=1,
+            attention_dp_size=32,
+            moe_ep_size=32,
+        )
+        # No timing rows are needed: reject this topology before building or
+        # pricing ops. GB200 has four GPUs per physical node.
+        database = SimpleNamespace(system_spec={"node": {"num_gpus_per_node": 4}})
+        monkeypatch.setattr(sys.modules[__name__], "_estimate_database", lambda _: database)
+
+        # The pin script uses this same entry point. An unsupported harness
+        # topology must escape its error sentinels, never become a golden.
+        with pytest.raises(pytest.fail.Exception, match="cross-node EP"):
+            _surface_metrics(case, surface)
 
     def test_golden_comparison_detects_drift(
         self,
