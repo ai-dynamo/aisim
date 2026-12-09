@@ -315,15 +315,24 @@ def test_deepep_node1_fallback_is_shared_by_serving_frameworks(framework, comm_b
     )
 
 
-def test_exact_resolver_accepts_sglang_node1_deepep_substitution():
+@pytest.mark.parametrize(
+    ("gpus_per_node", "moe_ep_size", "generation_donor_ep"),
+    [
+        pytest.param(8, 128, 8, id="eight-gpu-node"),
+        pytest.param(4, 32, 4, id="gb200-ep32-asymmetric-donors"),
+    ],
+)
+def test_exact_resolver_accepts_sglang_node1_deepep_substitution(gpus_per_node, moe_ep_size, generation_donor_ep):
     database = SimpleNamespace(
         system="synthetic",
         version="1.0",
-        system_spec={"node": {"num_gpus_per_node": 8}, "gpu": {"sm_version": 100}},
-        moe_a2a_coverage=lambda *_args: {"deepep_ht": {(8, 1)}, "deepep_ll": {(8, 1)}},
-        moe_expert_compute_coverage=lambda *_args: {128},
+        system_spec={"node": {"num_gpus_per_node": gpus_per_node}, "gpu": {"sm_version": 100}},
+        # SGLang HT retains its legacy EP8 coordinate even on four-GPU nodes;
+        # LL uses the physical node width, matching the GB200 generation donor.
+        moe_a2a_coverage=lambda *_args: {"deepep_ht": {(8, 1)}, "deepep_ll": {(generation_donor_ep, 1)}},
+        moe_expert_compute_coverage=lambda *_args: {moe_ep_size},
     )
-    model_config = ModelConfig(attention_dp_size=128, moe_tp_size=1, moe_ep_size=128)
+    model_config = ModelConfig(attention_dp_size=moe_ep_size, moe_tp_size=1, moe_ep_size=moe_ep_size)
 
     resolved = resolve_model_config_moe_comm(
         model_config,
