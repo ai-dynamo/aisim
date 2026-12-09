@@ -3914,7 +3914,8 @@ def estimate_kv_cache(
             cache peak, also checked against runtime memory's ``max_model_len``.
             Defaults to the profile context and does not change its byte budget.
         request_occupancy_tokens: optional logical request length for a separate
-            native one-token decode occupancy estimate. Requires an FPM profile;
+            native occupancy estimate using the prefill chunk budget on a prefill rank
+            and one decode token on a decode or aggregated rank. Requires an FPM profile;
             context and scheduler admission still use their original settings.
         colocated_encoder, encoder_parallel, reserved_bytes: the resident vision
             tower, its layout over the tensor-parallel group, and a fixed rank-local

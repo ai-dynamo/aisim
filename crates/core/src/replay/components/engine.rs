@@ -104,6 +104,7 @@ impl RankMetricsState {
         self.interval
             .checked_add_assign(ReplaySchedulerIntervalMetrics {
                 preemptions,
+                g1_prefix_cache_lookup: metrics.g1_destination_lookup,
                 ..ReplaySchedulerIntervalMetrics::default()
             })?;
         if accumulate_cache {
@@ -542,6 +543,9 @@ where
 
     pub(crate) fn mark_for_removal(&mut self, worker_id: usize) {
         self.pending_removal.insert(worker_id);
+        if let Some(registry) = &self.factory.kvcr {
+            registry.lock().unwrap().mark_draining(worker_id as u64);
+        }
     }
 
     pub(crate) fn try_remove_drained(&mut self) -> Result<Vec<usize>> {
@@ -1149,13 +1153,14 @@ where
         Ok(EngineEffects::default())
     }
 
-    /// Start the KVCR pulls staged at `now_ms` once the scan has run every
-    /// pass starting then, so a pull waits for a source pass at the same
-    /// instant whatever the worker order. No worker needs a refresh: the
+    /// Start KVCR pulls after this drive scan has noted its source passes,
+    /// independent of worker order within the scan. No worker needs a refresh: the
     /// ready set does not depend on when a pull starts (a staged pull already
     /// counts as registry work), and `next_internal_deadline_ms` reads each
     /// target's deadline from the registry when the driver asks.
     fn start_parked_kvcr_pulls(&self) {
+        // TODO: Start once the instant is quiescent; later same-time scans can start a source pass
+        // after a pull has already started, without delaying that pull.
         if let Some(registry) = &self.factory.kvcr {
             registry.lock().unwrap().start_parked();
         }
@@ -1196,12 +1201,22 @@ where
             .map_err(crate::replay::error::engine_boundary)?;
         let mut payloads = Vec::with_capacity(completed.effects.by_rank.len());
         for rank in completed.effects.into_by_rank() {
-            let scheduler_id = self
-                .required_worker(completion.worker_id)?
+            let worker = self.required_worker(completion.worker_id)?;
+            let scheduler_id = worker
                 .scheduler_ids
                 .get(rank.dp_rank as usize)
                 .copied()
                 .context("native completion returned an out-of-range DP rank")?;
+            let sampled_prompt_tokens = if self.stage == SimulationWorkerStage::Decode {
+                worker
+                    .engine
+                    .ranks()
+                    .nth(rank.dp_rank as usize)
+                    .context("native completion returned an out-of-range DP rank")?
+                    .sampled_prompt_tokens()
+            } else {
+                0
+            };
             let completed_request_ids = rank
                 .effects
                 .outputs
@@ -1217,7 +1232,7 @@ where
                 &completed_request_ids,
             )?;
             self.update_scheduler_metrics(scheduler_id, &rank.effects.metrics, true)?;
-            payloads.push(lower_completion::<Observation>(
+            let mut payload = lower_completion::<Observation>(
                 self.stage,
                 completion.worker_id,
                 scheduler_id,
@@ -1225,7 +1240,9 @@ where
                 pending.started_at_ms,
                 self.capture_artifact_kv_events,
                 rank.effects,
-            ));
+            );
+            payload.sampled_prompt_tokens = sampled_prompt_tokens;
+            payloads.push(payload);
         }
         self.refresh_worker(completion.worker_id);
         Ok(payloads)
@@ -1514,6 +1531,7 @@ fn lower_completion<Observation: ReplayEngineObservation>(
             had_raw_observations,
         },
         fpm: Some(native_fpm(dp_rank, effects.forward_pass_metrics)),
+        sampled_prompt_tokens: 0,
         accept_length_output_tokens,
         accept_length_decode_forwards,
     }
