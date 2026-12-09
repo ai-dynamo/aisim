@@ -27,7 +27,7 @@ import psutil
 import yaml
 
 from aisim.sdk.perf_database import PerfDataNotAvailableError, get_database
-from aisim.supervision import PARENT_PROCESS_ENVIRONMENT, OwnedTree
+from aisim.supervision import PARENT_PROCESS_ENVIRONMENT, OwnedTree, terminate_processes
 
 # Disable interactive backend
 os.environ["MPLBACKEND"] = "agg"
@@ -325,6 +325,37 @@ def cli_smoke_config(system: str, backend: str, backend_version: str, *, systems
     }
 
 
+def _close_untracked_smoke_process(process: subprocess.Popen) -> None:
+    """Bound cleanup when cancellation interrupts process-tree construction."""
+    try:
+        descendants = psutil.Process(process.pid).children(recursive=True)
+    except psutil.Error:
+        # A monitoring failure must still stop and reap the known child.
+        descendants = []
+    try:
+        # Let the supervisor close workers that detached or start during shutdown.
+        process.send_signal(signal.SIGINT)
+        try:
+            process.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            pass
+    finally:
+        try:
+            terminate_processes(descendants)
+        finally:
+            if os.name == "posix":
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except PermissionError:
+                    if process.poll() is None:
+                        raise
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=4)
+
+
 def run_cli_smoke_test(
     system: str,
     backend: str,
@@ -397,7 +428,13 @@ def run_cli_smoke_test(
                     start_new_session=os.name == "posix",
                 ) as process,
             ):
-                tree = OwnedTree(process)
+                try:
+                    tree = OwnedTree(process)
+                except BaseException:
+                    # Custom signal handlers can raise before tree assignment.
+                    # Reap before Popen.__exit__ can enter its unbounded wait.
+                    _close_untracked_smoke_process(process)
+                    raise
                 timed_out = False
                 try:
                     deadline = monotonic() + 240

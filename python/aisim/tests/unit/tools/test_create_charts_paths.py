@@ -504,9 +504,12 @@ def test_chart_report_uses_one_root_for_plots_and_smoke(
 
 
 @pytest.mark.skipif(os.name != "posix", reason="cancellation targets the chart's POSIX process group")
-@pytest.mark.parametrize("interrupt_launch", ["popen", "tree"])
-def test_cli_smoke_sigint_during_outer_launch_stops_detached_workers(tmp_path, interrupt_launch):
-    """Ctrl-C cannot unwind the chart before it owns the real supervisor and worker."""
+@pytest.mark.parametrize(
+    ("interrupt_launch", "cancellation"),
+    [("popen", "sigint"), ("tree", "sigint"), ("tree", "sigterm"), ("tree_after_init", "sigterm"), ("tree", "error")],
+)
+def test_cli_smoke_cancellation_during_outer_launch_stops_detached_workers(tmp_path, interrupt_launch, cancellation):
+    """Launch failures must stop and reap the real supervisor and detached worker."""
     import psutil
 
     from aisim.supervision import terminate_processes
@@ -532,15 +535,23 @@ spec = importlib.util.spec_from_file_location('create_charts', {str(CREATE_CHART
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 module._systems_data_root = lambda: {str(tmp_path / "data")!r}
+def caller_sigterm(signum, frame):
+    raise SystemExit(143)
+if {cancellation == "sigterm"!r}:
+    signal.signal(signal.SIGTERM, caller_sigterm)
 def interrupt():
     deadline = time.monotonic() + 15
     while not Path({str(ready)!r}).exists() and time.monotonic() < deadline:
         time.sleep(0.01)
     assert Path({str(ready)!r}).exists(), 'worker did not start'
-    os.killpg(os.getpgrp(), signal.SIGINT)
+    if {cancellation == "error"!r}:
+        raise RuntimeError('cannot construct process tree')
+    os.killpg(os.getpgrp(), {signal.SIGTERM if cancellation == "sigterm" else signal.SIGINT})
 real_popen = subprocess.Popen
+launched = []
 def popen(cmd, **kwargs):
     process = real_popen([sys.executable, '-c', {supervisor!r}], **kwargs)
+    launched.append(process)
     Path({str(supervisor_pid)!r}).write_text(str(process.pid))
     if {interrupt_launch == "popen"!r}:
         interrupt()
@@ -548,15 +559,25 @@ def popen(cmd, **kwargs):
 module.subprocess.Popen = popen
 class InterruptedTree(module.OwnedTree):
     def __init__(self, process):
+        if {interrupt_launch == "tree_after_init"!r}:
+            super().__init__(process)
         interrupt()
         super().__init__(process)
-if {interrupt_launch == "tree"!r}:
+if {interrupt_launch.startswith("tree")!r}:
     module.OwnedTree = InterruptedTree
 try:
-    module.run_cli_smoke_test('h200_sxm', 'sglang', '0.5.21')
+    result = module.run_cli_smoke_test('h200_sxm', 'sglang', '0.5.21')
 except KeyboardInterrupt:
+    assert {cancellation == "sigint"!r}
     raise SystemExit(130)
-raise AssertionError('SIGINT did not cancel the chart')
+except SystemExit as exc:
+    assert {cancellation == "sigterm"!r} and exc.code == 143
+    assert signal.getsignal(signal.SIGTERM) is caller_sigterm
+    assert launched[0].returncode is not None, 'supervisor was not reaped'
+    raise
+assert {cancellation == "error"!r}, 'signal did not cancel the chart'
+assert not result[1] and 'cannot construct process tree' in result[3], result
+assert launched[0].returncode is not None, 'supervisor was not reaped'
 """
     processes = []
     with (
@@ -569,7 +590,8 @@ raise AssertionError('SIGINT did not cancel the chart')
             processes.append(psutil.Process(process.pid))
             result = process.wait(timeout=30)
             diagnostics.seek(0)
-            assert result == 130, diagnostics.read()
+            expected_exit = {"sigint": 130, "sigterm": 143, "error": 0}[cancellation]
+            assert result == expected_exit, diagnostics.read()
             assert ready.exists() and supervisor_pid.exists()
             for path in (supervisor_pid, ready):
                 try:

@@ -15,6 +15,7 @@ the release's templates for one deployment target, into a new directory under
 from __future__ import annotations
 
 import argparse
+import ast
 import importlib
 import logging
 import os
@@ -42,6 +43,29 @@ DefaultHFModels = _common.DefaultHFModels
 get_model_config_from_model_path = importlib.import_module(
     f"{_package}_core.sdk.utils"
 ).get_model_config_from_model_path
+
+
+def deployment_targets() -> list[str]:
+    """Read the source pin's choices without importing or running its legacy CLI.
+
+    Released generators have no capability API and may silently render Dynamo
+    artifacts for an unknown target. Their own artifact parser is authoritative.
+    Fail closed if a future pin no longer declares literal choices there.
+    """
+    path = _source / _package / "generator/main.py"
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), filename=str(path))):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "add_argument"
+            and any(isinstance(arg, ast.Constant) and arg.value == "--deployment-target" for arg in node.args)
+        ):
+            for keyword in node.keywords:
+                if keyword.arg == "choices":
+                    choices = ast.literal_eval(keyword.value)
+                    if isinstance(choices, (list, tuple)) and choices and all(isinstance(c, str) for c in choices):
+                        return list(choices)
+    raise ValueError(f"Cannot determine supported deployment targets from {path}")
 
 
 def model_path(value: str) -> str:
@@ -79,7 +103,7 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument(
         "--deployment-target",
         required=True,
-        choices=["dynamo-j2", "dynamo-python", "llm-d-helm", "llm-d-kustomize", "fpm", "slurm"],
+        choices=deployment_targets(),
     )
     ap.add_argument("--log-level", type=str.upper, choices=["CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG"])
     ap.add_argument("--debug", action="store_true", help="Deprecated alias for --log-level DEBUG")

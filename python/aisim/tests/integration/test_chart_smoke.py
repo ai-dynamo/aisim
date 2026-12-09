@@ -64,9 +64,13 @@ def smoke_artifacts(charts, monkeypatch):
 
 
 def test_chart_smoke_search_selects_and_writes_a_recommendation(charts, smoke_artifacts):
-    run_smoke, reason = charts.should_run_cli_smoke_test("h200_sxm", "sglang", "0.5.21")
+    from aisim_core.sdk.perf_database import resolve_query_version
+
+    systems_root = str(Path(charts._systems_data_root()).parent)
+    version = resolve_query_version("h200_sxm", "sglang", "current", systems_paths=[systems_root])
+    run_smoke, reason = charts.should_run_cli_smoke_test("h200_sxm", "sglang", version)
     assert run_smoke, reason
-    cmd, success, stdout, stderr = charts.run_cli_smoke_test("h200_sxm", "sglang", "0.5.21")
+    cmd, success, stdout, stderr = charts.run_cli_smoke_test("h200_sxm", "sglang", version, systems_root=systems_root)
 
     assert success, f"{cmd}\nstdout:\n{stdout}\nstderr:\n{stderr}"
     result = SweepResult.from_json(smoke_artifacts["ledger"])
@@ -81,7 +85,7 @@ def test_chart_smoke_search_selects_and_writes_a_recommendation(charts, smoke_ar
             "Qwen/Qwen3-32B",
             "h200_sxm",
             "sglang",
-            "0.5.21",
+            version,
         )
 
 

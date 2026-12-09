@@ -452,16 +452,28 @@ def test_golden_render_accepts_legacy_overlay_flags(pd, monkeypatch, flags):
 
 
 @pytest.mark.parametrize("package", ["aisim", "aisimulate", "aiconfigurator"])
-def test_golden_render_uses_both_namespaces_from_the_source_pin(pd, monkeypatch, tmp_path, package):
+@pytest.mark.parametrize("slurm_capable", [False, True])
+@pytest.mark.parametrize("target", ["dynamo-python", "slurm"])
+def test_golden_render_uses_both_namespaces_from_the_source_pin(
+    pd, monkeypatch, tmp_path, package, slurm_capable, target
+):
     """Synthetic APIs expose the import contract across all released package names.
 
     The real subprocess must use the pinned generator AND SDK, even with a newer
     aisim installed in its interpreter. No installed default recognizes this model.
     """
     source = tmp_path / "pinned-src"
+    targets = ["dynamo-python", "slurm"] if slurm_capable else ["dynamo-python"]
     modules = {
         f"{package}/__init__.py": "",
         f"{package}/generator/__init__.py": "",
+        # Synthetic pins exercise the parser contract both before and after
+        # Slurm support, without importing the pinned command or its dependencies.
+        f"{package}/generator/main.py": (
+            "import argparse\np = argparse.ArgumentParser()\n"
+            f"p.add_argument('--deployment-target', choices={targets!r})\n"
+            "raise AssertionError('the pinned parser must not be imported')\n"
+        ),
         f"{package}/generator/api.py": """
 from pathlib import Path
 def generator_cli_helper(argv):
@@ -474,7 +486,8 @@ def load_generator_overrides_from_args(args):
 def generate_naive_config(**kwargs):
     output = Path(kwargs['output_dir']) / 'rendered'
     output.mkdir()
-    (output / 'run_0.sh').write_text(__name__ + ':' + kwargs['model_path'] + ':' + kwargs['backend'])
+    (output / 'run_0.sh').write_text(':'.join([
+        __name__, kwargs['model_path'], kwargs['backend'], kwargs['deployment_target']]))
     return {'output_dir': str(output)}
 """,
         f"{package}_core/__init__.py": "",
@@ -507,11 +520,23 @@ def set_systems_paths(value):
         "system": "h200_sxm",
         "backend": "sglang",
         "version": "0.5.20",
-        "cli_extra_args": ["--systems-paths", str(tmp_path), "--backend", "pinned-backend"],
+        "cli_extra_args": [
+            "--systems-paths",
+            str(tmp_path),
+            "--backend",
+            "pinned-backend",
+            "--deployment-target",
+            target,
+        ],
     }
     art = pd.render_golden(run, pd.campaign_dir(f"pin-{package}"))
+    if target == "slurm" and not slurm_capable:
+        assert art is None
+        assert "invalid choice: 'slurm'" in run["golden_error"]
+        assert not (tmp_path / "sdk-pin.txt").exists(), "invalid targets must fail before SDK lookup or rendering"
+        return
     assert art is not None, run.get("golden_error")
-    assert (art / "run_0.sh").read_text() == f"{package}.generator.api:pinned/model:pinned-backend"
+    assert (art / "run_0.sh").read_text() == f"{package}.generator.api:pinned/model:pinned-backend:{target}"
     assert (tmp_path / "sdk-pin.txt").read_text() == f"{package}_core.sdk.perf_database"
     # Replay the saved command without inherited pins, from another directory.
     # Only command.txt can select these synthetic generator and SDK modules.
@@ -524,7 +549,7 @@ def set_systems_paths(value):
         command, shell=True, capture_output=True, text=True, cwd=tmp_path, env=replay_env, timeout=30
     )
     assert replay.returncode == 0, replay.stderr
-    assert (art / "run_0.sh").read_text() == f"{package}.generator.api:pinned/model:pinned-backend"
+    assert (art / "run_0.sh").read_text() == f"{package}.generator.api:pinned/model:pinned-backend:{target}"
     assert (tmp_path / "sdk-pin.txt").read_text() == f"{package}_core.sdk.perf_database"
 
 
@@ -537,6 +562,43 @@ def naive_render(monkeypatch):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+def test_naive_render_slurm_capable_pin_emits_slurm_artifacts(naive_render, tmp_path):
+    """An accepted target must reach the current renderer without becoming Kubernetes."""
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+
+    naive_render.main(
+        [
+            "--model-path",
+            "Qwen/Qwen3-32B",
+            "--total-gpus",
+            "2",
+            "--system",
+            "l40s",
+            "--backend",
+            "sglang",
+            "--deployment-target",
+            "slurm",
+            "--config-template-version",
+            "0.5.23",
+            "--systems-paths",
+            str(PACKAGED_SYSTEMS_DIR),
+            "--save-dir",
+            str(tmp_path),
+            "--generator-set",
+            "SlurmConfig.account=test",
+            "--generator-set",
+            "SlurmConfig.partition=batch",
+            "--generator-set",
+            "SlurmConfig.container_image=/images/sglang.sqsh",
+        ]
+    )
+    (deployment,) = tmp_path.rglob("deployment.json")
+    spec = json.loads(deployment.read_text())
+    assert spec["backend"] == "sglang" and spec["mode"] == "agg"
+    assert (deployment.parent / "deploy.sbatch").is_file()
+    assert not (deployment.parent / "k8s_deploy.yaml").exists()
 
 
 @pytest.mark.parametrize(
