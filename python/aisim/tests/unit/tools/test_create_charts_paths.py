@@ -163,6 +163,37 @@ def test_cli_smoke_test_is_an_aisim_recommend_search_on_the_data_version(create_
     assert signal.getsignal(signal.SIGINT) == previous_sigint
 
 
+@pytest.mark.skipif(os.name != "posix", reason="the child sends SIGTERM to its parent")
+@pytest.mark.parametrize("disposition", ["custom", "ignored"])
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_cli_smoke_preserves_caller_sigterm_disposition(create_charts_module, monkeypatch, disposition, exit_code):
+    """An imported helper must leave the caller in control of SIGTERM during the search."""
+    received = []
+
+    def handler(signum, _frame):
+        received.append(signum)
+
+    caller_handler = handler if disposition == "custom" else signal.SIG_IGN
+    real_popen = subprocess.Popen
+
+    def popen(cmd, **kwargs):
+        script = (
+            f"import os, signal; os.kill({os.getpid()}, signal.SIGTERM); print('ranked'); raise SystemExit({exit_code})"
+        )
+        return real_popen([sys.executable, "-c", script], **kwargs)
+
+    monkeypatch.setattr(create_charts_module.subprocess, "Popen", popen)
+    previous_sigterm = signal.signal(signal.SIGTERM, caller_handler)
+    try:
+        _cmd, ok, out, err = create_charts_module.run_cli_smoke_test("h200_sxm", "sglang", "0.5.21")
+        assert ok == (exit_code == 0), err
+        assert out == "ranked\n"
+        assert received == ([signal.SIGTERM] if disposition == "custom" else [])
+        assert signal.getsignal(signal.SIGTERM) == caller_handler
+    finally:
+        signal.signal(signal.SIGTERM, previous_sigterm)
+
+
 @pytest.mark.parametrize("exit_code", [0, 1])
 def test_cli_smoke_can_run_in_a_worker_thread(create_charts_module, monkeypatch, exit_code):
     """Threaded callers receive the subprocess result without changing the main thread's handlers."""

@@ -350,13 +350,15 @@ def run_cli_smoke_test(
             nonlocal cancelled
             cancelled = cancelled or signum
 
-        # The supervisor and workers have their own sessions. Catch the chart's
-        # process-group signals before launch and exit after owned-tree cleanup.
-        # Python only allows the main thread to change signal handlers.
+        # The supervisor and workers have their own sessions. Defer default
+        # process-group cancellation until after owned-tree cleanup, preserving
+        # callers' ignored/custom handlers. Only the main thread can set handlers.
         main_thread = threading.current_thread() is threading.main_thread()
-        previous_sigterm = signal.signal(signal.SIGTERM, cancel_smoke) if main_thread else None
+        previous_sigterm = None
         previous_sigint = None
         try:
+            if main_thread and signal.getsignal(signal.SIGTERM) == signal.SIG_DFL:
+                previous_sigterm = signal.signal(signal.SIGTERM, cancel_smoke)
             # Defer default Ctrl-C through Popen and OwnedTree construction too:
             # neither may unwind before cleanup owns the detached supervisor.
             # Preserve callers' ignored/custom SIGINT handlers.
@@ -424,7 +426,7 @@ def run_cli_smoke_test(
         except Exception as e:
             return (cmd, False, "", str(e))
         finally:
-            if main_thread:
+            if previous_sigterm is not None:
                 signal.signal(signal.SIGTERM, previous_sigterm)
             if previous_sigint is not None:
                 signal.signal(signal.SIGINT, previous_sigint)
