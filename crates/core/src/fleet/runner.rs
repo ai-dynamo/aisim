@@ -30,7 +30,7 @@ use crate::fleet::engine::PoolEngineConfig;
 use crate::fleet::fpm::FleetFpmCache;
 use crate::fleet::network::{GIB, Network, Rng};
 use crate::fleet::output::{
-    EventExecutionRecord, FleetSimOutput, PoolGenerationRecord, RequestRecord,
+    EventExecutionRecord, FleetSimOutput, PoolGenerationRecord, RegionStats, RequestRecord,
 };
 use crate::fleet::parquet_sink::{
     FLEET_PARQUET_SCHEMA_VERSION, FleetParquetSummary, FleetParquetTelemetrySummary,
@@ -532,6 +532,7 @@ pub struct FleetReplayer<R: FleetRouter, P: FleetRoutingPolicy> {
     progress_stderr: bool,
     pool_runner: Option<Arc<dyn FleetPoolRunner>>,
     fpm_cache: FleetFpmCache,
+    record_observer: Option<Box<dyn FnMut(&RequestRecord) + Send>>,
 }
 
 impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
@@ -815,6 +816,7 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             progress_stderr,
             pool_runner,
             fpm_cache: FleetFpmCache::default(),
+            record_observer: None,
         };
 
         for p in &pool_configs {
@@ -1082,6 +1084,9 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
         if let Some(e2e) = rec.e2e_ms {
             self.causal_stats.e2e_ms_sum += e2e;
             self.causal_stats.e2e_count += 1;
+        }
+        if let Some(observer) = self.record_observer.as_mut() {
+            observer(&rec);
         }
         match &mut self.sink {
             OutputSink::InMemory { records, .. } => {
@@ -1514,6 +1519,19 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
     /// Serialized snapshot of the currently active arrival-time routing policy.
     pub fn active_routing_policy_json(&self) -> Option<Value> {
         self.routing_policy.active_policy_json()
+    }
+
+    /// Snapshot of router statistics by region (affinity hits/misses, per-replica
+    /// request counts) observed up to `now_ms`.
+    pub fn router_stats_by_region(&self) -> BTreeMap<String, RegionStats> {
+        self.router.stats_by_region()
+    }
+
+    /// Install or clear a causal streaming observer invoked once for every
+    /// completed [`RequestRecord`] as it is emitted (in both in-memory and
+    /// bounded-memory Parquet modes).
+    pub fn set_record_observer(&mut self, observer: Option<Box<dyn FnMut(&RequestRecord) + Send>>) {
+        self.record_observer = observer;
     }
 
     /// Flush buffered Parquet Arrow batches on a step boundary (no-op in
