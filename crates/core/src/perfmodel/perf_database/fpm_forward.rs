@@ -67,6 +67,8 @@ pub const FPM_FORWARD_PARTITION_POLICY: &str = "balanced_v1";
 pub const FPM_FORWARD_MEASUREMENT_POLICY: &str = "dynamo_native_single_sample_v1";
 pub const FPM_NATIVE_CUDA_MEASUREMENT_POLICY: &str = "vllm_native_fpm_model_step_cuda_v1";
 pub const FPM_NATIVE_AR_CUDA_MEASUREMENT_POLICY: &str = "vllm_native_ar_model_step_cuda_v1";
+const FPM_SGLANG_DEVICE_TIMER_MEASUREMENT_POLICY: &str = "sglang_native_direct_device_timer_v1";
+const FPM_SGLANG_DEVICE_TIMER_SCOPE: &str = "sglang_rank0_device_timer_cuda";
 /// Single-sample latency plus a separate >= 2 s power window (schema 8, vLLM).
 pub const FPM_FORWARD_POWER_MEASUREMENT_POLICY: &str =
     "dynamo_native_single_sample_power_window_v1";
@@ -90,6 +92,8 @@ enum MeasurementPolicy {
     /// Full text autoregressive execution: the complete native vLLM model
     /// step CUDA time, including sampling, with the same sample selection.
     NativeArCudaActualSample,
+    /// Stock SGLang attention TP0/DP0 CUDA DeviceTimer observation of an AR step.
+    SglangDeviceTimerActualSample,
     /// Schema 8: single-sample latency with a per-row `power_w` column.
     SingleSamplePowerWindow,
 }
@@ -104,6 +108,7 @@ impl MeasurementPolicy {
             Self::SglangNativeFpmMedian => "sglang_native_fpm_radix_seed_median_v1",
             Self::NativeCudaActualSample => FPM_NATIVE_CUDA_MEASUREMENT_POLICY,
             Self::NativeArCudaActualSample => FPM_NATIVE_AR_CUDA_MEASUREMENT_POLICY,
+            Self::SglangDeviceTimerActualSample => FPM_SGLANG_DEVICE_TIMER_MEASUREMENT_POLICY,
             Self::SingleSamplePowerWindow => FPM_FORWARD_POWER_MEASUREMENT_POLICY,
         }
     }
@@ -117,6 +122,7 @@ impl MeasurementPolicy {
             | Self::SglangNativeFpmMedian
             | Self::NativeCudaActualSample
             | Self::NativeArCudaActualSample
+            | Self::SglangDeviceTimerActualSample
             | Self::SingleSamplePowerWindow => None,
         }
     }
@@ -128,6 +134,7 @@ impl MeasurementPolicy {
             | Self::PerRowFullGrid
             | Self::NativeCudaActualSample
             | Self::NativeArCudaActualSample
+            | Self::SglangDeviceTimerActualSample
             | Self::SingleSamplePowerWindow => None,
             Self::VllmNativeFpmMedian => Some("glm53flash_prefix_cache_real_seed_v1"),
             Self::SglangNativeFpmMedian => Some("glm53flash_sglang_radix_real_seed_v1"),
@@ -141,10 +148,28 @@ impl MeasurementPolicy {
             | Self::PerRowFullGrid
             | Self::NativeCudaActualSample
             | Self::NativeArCudaActualSample
+            | Self::SglangDeviceTimerActualSample
             | Self::SingleSamplePowerWindow => None,
             Self::VllmNativeFpmMedian => Some("dynamo_vllm_instrumented_scheduler_fpm_wall_time"),
             Self::SglangNativeFpmMedian => Some("sglang_native_fpm_rank0_device_timer_wall_time"),
         }
+    }
+
+    fn native_sample_scope(self) -> Option<&'static str> {
+        match self {
+            Self::NativeCudaActualSample | Self::NativeArCudaActualSample => {
+                Some("model_step_cuda")
+            }
+            Self::SglangDeviceTimerActualSample => Some(FPM_SGLANG_DEVICE_TIMER_SCOPE),
+            _ => None,
+        }
+    }
+
+    fn plain_ar_only(self) -> bool {
+        matches!(
+            self,
+            Self::NativeArCudaActualSample | Self::SglangDeviceTimerActualSample
+        )
     }
 }
 /// `kv_seed_regime` marker for rows whose KV state the collector could not
@@ -648,6 +673,23 @@ fn validate_sidecar(
         (Some("sglang_native_fpm_radix_seed_median_v1"), Some(7), "sglang") => {
             MeasurementPolicy::SglangNativeFpmMedian
         }
+        (Some(FPM_SGLANG_DEVICE_TIMER_MEASUREMENT_POLICY), Some(7), "sglang") => {
+            if metadata.get("timing_scope").and_then(|v| v.as_str())
+                != Some(FPM_SGLANG_DEVICE_TIMER_SCOPE)
+                || ["timing_attention_tp_rank", "timing_attention_dp_rank"]
+                    .into_iter()
+                    .any(|key| metadata.get(key).and_then(|v| v.as_u64()) != Some(0))
+                || metadata
+                    .get("observed_dcp_size")
+                    .is_some_and(|v| v.as_u64() != Some(1))
+            {
+                return Err(structural(
+                    "SGLang DeviceTimer sidecar requires the native CUDA scope at attention TP0/DP0 and DCP1 when recorded"
+                        .into(),
+                ));
+            }
+            MeasurementPolicy::SglangDeviceTimerActualSample
+        }
         (
             Some(
                 policy @ (FPM_NATIVE_CUDA_MEASUREMENT_POLICY
@@ -888,18 +930,27 @@ fn load_pair(
     } else {
         None
     };
-    let native_cuda_columns = if matches!(
-        measurement_policy,
-        MeasurementPolicy::NativeCudaActualSample | MeasurementPolicy::NativeArCudaActualSample
-    ) {
-        Some([
+    let native_cuda_columns = if let Some(scope) = measurement_policy.native_sample_scope() {
+        Some((
+            scope,
             reader.col("timing_scope")?,
             reader.col("measurement_reduction")?,
             reader.col("source_sample_count")?,
-        ])
+        ))
     } else {
         None
     };
+    let sglang_device_timer_columns =
+        if measurement_policy == MeasurementPolicy::SglangDeviceTimerActualSample {
+            Some((
+                reader.col("observed_graph_mode")?,
+                reader.col("observed_padded_tokens")?,
+                reader.col("native_total_kv_tokens")?,
+                reader.col_optional("observed_dcp_size"),
+            ))
+        } else {
+            None
+        };
 
     // Python checks the sidecar row_count against the FULL row list before any
     // per-row validation (`load_fpm_forward_data`: read_table -> row_count ->
@@ -935,10 +986,10 @@ fn load_pair(
                 measurement_policy.name()
             )));
         }
-        if let Some([scope, reduction, count]) = native_cuda_columns {
+        if let Some((expected_scope, scope, reduction, count)) = native_cuda_columns {
             let count = row.u32(count)?;
             let reduction = row.str(reduction)?;
-            if row.str(scope)? != "model_step_cuda"
+            if row.str(scope)? != expected_scope
                 || !matches!(
                     (reduction, count),
                     ("single_sample", 1) | ("actual_upper_median", 2..)
@@ -1118,7 +1169,7 @@ fn load_pair(
             .iter()
             .map(String::as_str)
             .eq(LEGACY_EXECUTION_IDENTITY);
-        if measurement_policy == MeasurementPolicy::NativeArCudaActualSample && !legacy_execution {
+        if measurement_policy.plain_ar_only() && !legacy_execution {
             return Err(structural(format!(
                 "FPM row {index}: AR native CUDA policy requires full text autoregressive execution"
             )));
@@ -1161,6 +1212,40 @@ fn load_pair(
                 )));
             }
             match_identity.push(dcp.to_string());
+        }
+        if let Some((graph, padded, native_kv, observed_dcp)) = sglang_device_timer_columns {
+            let graph = row.str(graph)?;
+            let padded = row.u32(padded)?;
+            let observed_dcp = observed_dcp.map(|col| row.u32(col)).transpose()?;
+            let (tokens, expected_native_kv, valid_graph) = if workload_kind == "prefill" {
+                (
+                    total_prefill_tokens,
+                    Some(total_kv_read_tokens),
+                    matches!(graph, "eager" | "breakable_prefill" | "full_prefill"),
+                )
+            } else {
+                // SGLang publishes active sequence lengths, including one new
+                // AR token per request. The table addresses past KV lengths.
+                (
+                    batch_size,
+                    total_kv_read_tokens.checked_add(batch_size),
+                    matches!(graph, "eager" | "full_decode"),
+                )
+            };
+            if get_int("dp")? != 1
+                || get_int("pp")? != 1
+                || get_int("cp")? != 1
+                || dcp.is_some_and(|value| value != 1)
+                || observed_dcp.is_some_and(|value| value != 1)
+                || !valid_graph
+                || padded < tokens
+                || (graph == "eager" && padded != tokens)
+                || Some(row.u32(native_kv)?) != expected_native_kv
+            {
+                return Err(structural(format!(
+                    "FPM row {index}: SGLang DeviceTimer topology, observed graph/padding or native KV coordinate mismatch"
+                )));
+            }
         }
         if sidecar.selector_dcp.is_some_and(|declared| declared != dcp) {
             return Err(structural(format!(
@@ -1228,12 +1313,21 @@ fn load_pair(
         // their latency value is healed by the replacement pass below, after
         // the duplicate/collision checks.
         let kv_seed_regime = row.str_optional(kv_seed_col)?.unwrap_or("");
-        if (measurement_policy == MeasurementPolicy::NativeArCudaActualSample || !legacy_execution)
+        if (measurement_policy.plain_ar_only() || !legacy_execution)
             && (workload_kind == "decode" || total_kv_read_tokens > 0)
             && kv_seed_regime != FPM_KV_SEED_REAL_KV
         {
             return Err(structural(format!(
                 "FPM row {index}: config-bound cached prefill/decode requires real_kv provenance"
+            )));
+        }
+        if sglang_device_timer_columns.is_some()
+            && workload_kind == "prefill"
+            && total_kv_read_tokens == 0
+            && kv_seed_regime != "n/a"
+        {
+            return Err(structural(format!(
+                "FPM row {index}: cold SGLang DeviceTimer prefill requires n/a KV provenance"
             )));
         }
         let fake_fallback = kv_seed_regime == FPM_KV_SEED_FAKE_FALLBACK;
@@ -1421,7 +1515,7 @@ fn load_pair(
                 direct_prefill_by_tokens: OnceLock::new(),
                 direct_decode: BTreeMap::new(),
                 direct_decode_rungs: Vec::new(),
-                native_ar_only: measurement_policy == MeasurementPolicy::NativeArCudaActualSample,
+                native_ar_only: measurement_policy.plain_ar_only(),
                 has_power_column: power_col.is_some(),
                 warned_fmha_model_modes: Mutex::new(BTreeSet::new()),
             },
@@ -1838,6 +1932,22 @@ pub(crate) mod tests {
         rows: &[RowSpec],
         mutate_sidecar: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
     ) -> PathBuf {
+        write_pair_with_device_timer(dir, rows, None, mutate_sidecar)
+    }
+
+    struct SglangObservationSpec {
+        graph: &'static str,
+        padded_tokens: u32,
+        native_kv_tokens: u32,
+        observed_dcp_size: u32,
+    }
+
+    fn write_pair_with_device_timer(
+        dir: &Path,
+        rows: &[RowSpec],
+        sglang_observations: Option<&[SglangObservationSpec]>,
+        mutate_sidecar: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
+    ) -> PathBuf {
         use parquet::data_type::{BoolType, ByteArray, ByteArrayType, DoubleType, Int64Type};
         use parquet::file::properties::WriterProperties;
         use parquet::file::writer::SerializedFileWriter;
@@ -1930,6 +2040,17 @@ pub(crate) mod tests {
         };
         let schema = if has_native_cuda {
             schema.replace('}', "REQUIRED BINARY measurement_policy (UTF8);\nREQUIRED BINARY timing_scope (UTF8);\nREQUIRED BINARY measurement_reduction (UTF8);\nREQUIRED INT64 source_sample_count;\n}")
+        } else {
+            schema
+        };
+        let schema = if sglang_observations.is_some() {
+            schema.replace(
+                '}',
+                "REQUIRED BINARY observed_graph_mode (UTF8);
+                 REQUIRED INT64 observed_padded_tokens;
+                 REQUIRED INT64 native_total_kv_tokens;
+                 REQUIRED INT64 observed_dcp_size; }",
+            )
         } else {
             schema
         };
@@ -2185,6 +2306,37 @@ pub(crate) mod tests {
                 .unwrap();
             col.close().unwrap();
         }
+        if let Some(observations) = sglang_observations {
+            assert_eq!(observations.len(), rows.len());
+            let values: Vec<_> = observations
+                .iter()
+                .map(|observation| ByteArray::from(observation.graph))
+                .collect();
+            let mut col = rg.next_column().unwrap().unwrap();
+            col.typed::<ByteArrayType>()
+                .write_batch(&values, None, None)
+                .unwrap();
+            col.close().unwrap();
+            for field in 0..3 {
+                let values: Vec<_> = observations
+                    .iter()
+                    .map(|observation| {
+                        i64::from(
+                            [
+                                observation.padded_tokens,
+                                observation.native_kv_tokens,
+                                observation.observed_dcp_size,
+                            ][field],
+                        )
+                    })
+                    .collect();
+                let mut col = rg.next_column().unwrap().unwrap();
+                col.typed::<Int64Type>()
+                    .write_batch(&values, None, None)
+                    .unwrap();
+                col.close().unwrap();
+            }
+        }
         if let Some(kind) = power_kind {
             // OPTIONAL column: a row whose cell maps to `None` is a null.
             fn write_power<T: parquet::data_type::DataType>(
@@ -2365,6 +2517,107 @@ pub(crate) mod tests {
                     .unwrap();
                 // The fixture records 7 ms at B8/KV4096, including for an actual median sample.
                 assert_eq!(cell.direct_decode[&8][&4096], 7.0);
+            } else {
+                assert!(table.cells().is_err(), "accepted {mutation}");
+            }
+        }
+    }
+
+    #[test]
+    fn balanced_sglang_device_timer_requires_rank_scope_and_observed_ar_geometry() {
+        for mutation in [
+            "none",
+            "rank",
+            "clock",
+            "padding",
+            "graph",
+            "native_kv",
+            "dcp",
+            "fake_kv",
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut rows = [
+                RowSpec {
+                    workload_kind: "prefill",
+                    batch_size: 1,
+                    total_prefill_tokens: 256,
+                    total_kv_read_tokens: 0,
+                    latency_ms: 17.0,
+                    kv_seed_regime: Some("n/a"),
+                    ..RowSpec::default()
+                },
+                RowSpec {
+                    batch_size: 2,
+                    total_kv_read_tokens: 512,
+                    latency_ms: 3.5,
+                    kv_seed_regime: Some("real_kv"),
+                    ..RowSpec::default()
+                },
+            ];
+            for row in &mut rows {
+                row.tp = 8;
+                row.system = "vr_nvl72";
+                row.backend = "sglang";
+                row.backend_version = "0.5.20";
+                row.execution = Some(LEGACY_EXECUTION_IDENTITY);
+                row.native_cuda = Some(NativeCudaSampleSpec {
+                    policy: FPM_SGLANG_DEVICE_TIMER_MEASUREMENT_POLICY,
+                    scope: FPM_SGLANG_DEVICE_TIMER_SCOPE,
+                    reduction: "actual_upper_median",
+                    source_sample_count: 3,
+                });
+            }
+            let mut observations = [
+                SglangObservationSpec {
+                    graph: "breakable_prefill",
+                    padded_tokens: 256,
+                    native_kv_tokens: 0,
+                    observed_dcp_size: 1,
+                },
+                SglangObservationSpec {
+                    graph: "full_decode",
+                    padded_tokens: 4,
+                    native_kv_tokens: 514,
+                    observed_dcp_size: 1,
+                },
+            ];
+            match mutation {
+                "padding" => observations[0].padded_tokens = 255,
+                "graph" => observations[1].graph = "full_prefill",
+                "native_kv" => observations[1].native_kv_tokens = 512,
+                "dcp" => observations[1].observed_dcp_size = 2,
+                "fake_kv" => rows[1].kv_seed_regime = Some(FPM_KV_SEED_FAKE_FALLBACK),
+                _ => {}
+            }
+            let path =
+                write_pair_with_device_timer(tmp.path(), &rows, Some(&observations), |meta| {
+                    meta.insert("system".into(), "vr_nvl72".into());
+                    meta.insert("backend".into(), "sglang".into());
+                    meta.insert("backend_version".into(), "0.5.20".into());
+                    let scope = if mutation == "clock" {
+                        "model_step_cuda"
+                    } else {
+                        FPM_SGLANG_DEVICE_TIMER_SCOPE
+                    };
+                    meta.insert("timing_scope".into(), scope.into());
+                    meta.insert("timing_attention_tp_rank".into(), 0.into());
+                    meta.insert(
+                        "timing_attention_dp_rank".into(),
+                        u32::from(mutation == "rank").into(),
+                    );
+                    meta.insert("observed_dcp_size".into(), 1.into());
+                });
+            let table =
+                FpmForwardTable::from_parquet_path(path, "vr_nvl72", "sglang", "0.5.20").unwrap();
+            if mutation == "none" {
+                let cell = table
+                    .select_cell(&default_identity(8), "org/model-a", None)
+                    .unwrap();
+                // The median selects the recorded sample. Its value and the
+                // past-KV coordinate are preserved without scaling or rebucketing.
+                assert_eq!(cell.direct_prefill[&(1, 0)][&256], 17.0);
+                assert_eq!(cell.direct_decode[&2][&512], 3.5);
+                assert!(cell.native_ar_only);
             } else {
                 assert!(table.cells().is_err(), "accepted {mutation}");
             }

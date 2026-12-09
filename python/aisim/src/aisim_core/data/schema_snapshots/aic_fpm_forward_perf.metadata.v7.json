@@ -756,6 +756,43 @@
           "timing_scope"
         ]
       }
+    },
+    {
+      "if": {
+        "properties": {
+          "measurement_policy": {
+            "const": "sglang_native_direct_device_timer_v1"
+          }
+        },
+        "required": [
+          "measurement_policy"
+        ]
+      },
+      "then": {
+        "properties": {
+          "backend": {
+            "const": "sglang"
+          },
+          "observed_dcp_size": {
+            "const": 1
+          },
+          "timing_attention_dp_rank": {
+            "const": 0
+          },
+          "timing_attention_tp_rank": {
+            "const": 0
+          },
+          "timing_scope": {
+            "const": "sglang_rank0_device_timer_cuda"
+          }
+        },
+        "required": [
+          "backend",
+          "timing_scope",
+          "timing_attention_tp_rank",
+          "timing_attention_dp_rank"
+        ]
+      }
     }
   ],
   "description": "Schema 7 keeps the explicit execution identity read by the native loader.",
@@ -816,7 +853,8 @@
         "vllm_native_fpm_prefix_seed_median_v1",
         "sglang_native_fpm_radix_seed_median_v1",
         "vllm_native_fpm_model_step_cuda_v1",
-        "vllm_native_ar_model_step_cuda_v1"
+        "vllm_native_ar_model_step_cuda_v1",
+        "sglang_native_direct_device_timer_v1"
       ],
       "title": "Measurement Policy",
       "type": "string"

@@ -37,6 +37,8 @@ from aisim_core.data.fpm_library import (
     NATIVE_REQUIRED_COLUMNS_V7,
     ROLE_LIBRARY,
     ROLE_METADATA,
+    SGLANG_DEVICE_TIMER_POLICY,
+    SGLANG_DEVICE_TIMER_SCOPE,
     FpmContractError,
     FpmMeasurementManifest,
     check_effective_measurement_policy,
@@ -242,6 +244,9 @@ def _check_execution_rows(parquet: Path, columns: set[str], policy: str) -> tupl
     # Match the native schema-7 reader. A legacy full-text row can predate KV seed provenance.
     required = [*EXECUTION_COLUMNS, "workload_kind", "total_kv_read_tokens"]
     speculative_policy = policy == "vllm_native_fpm_model_step_cuda_v1"
+    device_timer = policy == SGLANG_DEVICE_TIMER_POLICY
+    native_ar = device_timer or policy == "vllm_native_ar_model_step_cuda_v1"
+    native_sample = device_timer or policy in NATIVE_CUDA_POLICIES
     topology = ["tp", "pp", "dp", "cp", "moe_ep", "moe_tp"]
     if speculative_policy:
         if "dcp" in columns:
@@ -259,9 +264,26 @@ def _check_execution_rows(parquet: Path, columns: set[str], policy: str) -> tupl
             state_protocol=protocol,
             timing_boundary=boundary,
         )
-    elif policy in NATIVE_CUDA_POLICIES:
-        evidence = dict(measurement_policy=policy, timing_scope="model_step_cuda")
+    elif native_sample:
+        evidence = dict(
+            measurement_policy=policy,
+            timing_scope=SGLANG_DEVICE_TIMER_SCOPE if device_timer else "model_step_cuda",
+        )
         required.extend(("measurement_reduction", "source_sample_count"))
+    if device_timer:
+        required.extend(
+            (
+                "pp",
+                "dp",
+                "cp",
+                "batch_size",
+                "total_prefill_tokens",
+                "observed_graph_mode",
+                "observed_padded_tokens",
+                "native_total_kv_tokens",
+            )
+        )
+        required.extend(name for name in ("dcp", "observed_dcp_size") if name in columns)
     required.extend(evidence)
     if missing := set(required) - columns:
         return "library-measurement-policy", f"schema-7 {policy!r} is missing row evidence: {sorted(missing)}"
@@ -305,12 +327,12 @@ def _check_execution_rows(parquet: Path, columns: set[str], policy: str) -> tupl
                 or row["input_modality"] != "text"
             ):
                 return "library-execution-identity", "speculative-round data requires vLLM pure TP and text execution"
-            if policy == "vllm_native_ar_model_step_cuda_v1" and config_bound:
+            if native_ar and config_bound:
                 return (
                     "library-measurement-policy",
                     "the autoregressive native CUDA policy requires full text execution",
                 )
-            if policy in NATIVE_CUDA_POLICIES:
+            if native_sample:
                 count, reduction = row["source_sample_count"], row["measurement_reduction"]
                 if type(count) is not int or not (
                     (reduction == "single_sample" and count == 1)
@@ -321,11 +343,41 @@ def _check_execution_rows(parquet: Path, columns: set[str], policy: str) -> tupl
             if median and seed == "fake_fallback":
                 return "library-measurement-policy", "native median measurements cannot use fake_fallback KV state"
             if (
-                (config_bound or policy == "vllm_native_ar_model_step_cuda_v1")
+                (config_bound or native_ar)
                 and (row["workload_kind"] == "decode" or row["total_kv_read_tokens"] > 0)
                 and seed != "real_kv"
             ):
                 return "library-kv-seed", "config-bound cached prefill/decode requires real_kv provenance"
+            if device_timer and (problem := _check_device_timer_row(row)):
+                return "library-measurement-policy", problem
+    return None
+
+
+def _check_device_timer_row(row: dict) -> str | None:
+    if any(
+        type(row.get(name, 1)) is not int or row.get(name, 1) != 1
+        for name in ("pp", "dp", "cp", "dcp", "observed_dcp_size")
+    ):
+        return "SGLang DeviceTimer requires DP1, PP1, CP1 and DCP1 when recorded"
+    prefill = row["workload_kind"] == "prefill"
+    graph = row["observed_graph_mode"]
+    modes = {"eager", "breakable_prefill", "full_prefill"} if prefill else {"eager", "full_decode"}
+    if type(graph) is not str or graph not in modes:
+        return "SGLang DeviceTimer observed_graph_mode does not match workload_kind"
+    tokens = row["total_prefill_tokens"] if prefill else row["batch_size"]
+    padded = row["observed_padded_tokens"]
+    if (
+        type(padded) is not int
+        or not tokens <= padded <= MAX_WORKLOAD_COORDINATE
+        or (graph == "eager" and padded != tokens)
+    ):
+        return "SGLang DeviceTimer observed_padded_tokens does not match graph mode and workload"
+    native_kv = row["native_total_kv_tokens"]
+    expected_kv = row["total_kv_read_tokens"] + (0 if prefill else row["batch_size"])
+    if type(native_kv) is not int or not 0 <= native_kv <= MAX_WORKLOAD_COORDINATE or native_kv != expected_kv:
+        return "SGLang DeviceTimer native_total_kv_tokens does not match the past-KV coordinate"
+    if prefill and expected_kv == 0 and row.get("kv_seed_regime") != "n/a":
+        return "cold SGLang DeviceTimer prefill requires n/a KV provenance"
     return None
 
 
