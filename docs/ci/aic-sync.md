@@ -15,7 +15,7 @@ two canonical Python packages:
 | `src/aiconfigurator/generator/` (except `module_bridge.py`) | `python/aisim/src/aisim/generator/` |
 | `src/aiconfigurator/generator/module_bridge.py` | manual review only; the Task bridge is retired |
 | `aic-core/src/aiconfigurator_core/` | `python/aisim/src/aisim_core/` |
-| `tests/` | `python/aisim/tests/` |
+| `tests/` (except retired tests listed in the ledger) | `python/aisim/tests/` |
 | `collector/`, `tools/` | matching folders under `python/aisim/` |
 | `docs/` | manually adapted into the component documentation under `docs/` |
 | `aic-core/rust/aiconfigurator-core/src/` | `crates/core/src/perfmodel/` |
@@ -36,6 +36,13 @@ resource aliases must not be restored. Update imported code to use
 `aisim` and `aisim_core` while preserving immutable upstream citations.
 Rust composition, Replay, and PyO3 integration remain outside the estimator
 source mirror.
+
+Tests deleted or moved with the AIC SDK are also excluded from the test mirror.
+The ledger lists retired test directories and individual files explicitly;
+their edits and additions go to the manual report so they cannot block a
+maintained core or test update or recreate tests of removed APIs. Adapt useful
+coverage to the surviving tests named in that report, including the
+released-adapter fixture and the FPE support matrix.
 
 ## Source provenance
 

@@ -193,9 +193,40 @@ def _release_wheel(tmp_path, verifier, *, pin=PIN, extra=()):
 
 
 def test_release_verifier_accepts_a_wheel_with_the_pin_and_no_operation_data(verifier, monkeypatch, tmp_path):
-    wheel = _release_wheel(tmp_path, verifier)
+    wheel = _release_wheel(
+        tmp_path,
+        verifier,
+        extra=["aisim/sdk/engine.py", "aisim/config_adapter/__init__.py", "aisim/config_adapter/schema.py"],
+    )
     monkeypatch.setattr(verifier, "PACKAGE_ROOT", tmp_path)
     assert "aisim_core/data/op_latency_pin.json" in verifier._verify_wheel(wheel, set())
+
+
+@pytest.mark.parametrize(
+    "retired",
+    [
+        "aisim/sdk/config_adapter/",
+        "aisim/sdk/config_adapter/schemas/estimate-request-v1.schema.json",
+        "aisim/sdk/config_adapter/native.so",
+        "aisim/sdk/inference_session.py",
+        "aisim/sdk/moe_comm_resolver.py",
+        "aisim/sdk/pareto_analysis.py",
+        "aisim/sdk/picking.py",
+        "aisim/sdk/predict.py",
+        "aisim/sdk/predictor.py",
+        "aisim/sdk/speculative.py",
+        "aisim/sdk/sweep.py",
+        "aisim/sdk/task_v1_compat.py",
+        "aisim/sdk/task_v2.py",
+        "aisim/generator/module_bridge.py",
+    ],
+)
+def test_release_verifier_rejects_retired_aic_archive_members(verifier, monkeypatch, tmp_path, retired):
+    wheel = _release_wheel(tmp_path, verifier, extra=[retired])
+    monkeypatch.setattr(verifier, "PACKAGE_ROOT", tmp_path)
+    with pytest.raises(RuntimeError, match="retired AIC payload") as exc:
+        verifier._verify_wheel(wheel, set())
+    assert retired in str(exc.value)
 
 
 def test_release_verifier_rejects_packaged_operation_data(verifier, monkeypatch, tmp_path):
