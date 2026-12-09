@@ -1690,8 +1690,9 @@ def test_warmup_support_probe_exits_130_and_keeps_outputs_when_the_supervisor_ge
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
 @pytest.mark.parametrize("signal_name", ["SIGTERM", "SIGHUP"])
+@pytest.mark.parametrize("partial_error_json", [False, True], ids=["no-error-json", "partial-error-json"])
 def test_sdk_recommendation_raises_keyboard_interrupt_when_the_supervisor_gets_sigterm(
-    tmp_path, monkeypatch, signal_name
+    tmp_path, monkeypatch, signal_name, partial_error_json
 ):
     import signal
 
@@ -1710,6 +1711,9 @@ def test_sdk_recommendation_raises_keyboard_interrupt_when_the_supervisor_gets_s
 
     def run_stub_worker(command, **kwargs):
         commands.append(command)
+        if partial_error_json:
+            # A worker stopped mid-write leaves truncated diagnostics; cancellation must win over parsing them.
+            (Path(command[-1]) / "error.json").write_text('{"message": "interrupted while wri')
         return run_process([sys.executable, str(script)], **kwargs)
 
     monkeypatch.setattr(supervision, "run_process", run_stub_worker)
