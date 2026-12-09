@@ -1356,14 +1356,25 @@ where
     /// Wait for a connector step's loads or saves, until wall-clock
     /// `until_ms` at most. Returns the completion of the pass they belong
     /// to: after its modeled forward when loads ended, at once when saves did.
+    /// A step that fails after the run's time limit `cap_ms` stays unfinished.
     pub(crate) fn finish_connector_io(
         &mut self,
         now_ms: f64,
         until_ms: Option<f64>,
+        cap_ms: Option<f64>,
     ) -> Result<Option<ScheduledEngineCompletion<Observation::Batch>>> {
-        let Some(done) = self.connector_io.as_mut().and_then(|io| io.wait(until_ms)) else {
+        let Some(io) = self.connector_io.as_mut() else {
             return Ok(None);
         };
+        let Some(done) = io.wait(until_ms) else {
+            return Ok(None);
+        };
+        if done.result.is_err() && cap_ms.is_some_and(|cap_ms| done.at_ms > cap_ms) {
+            // The run ended before this failure, as it ends before a step
+            // that succeeds after the limit.
+            io.in_flight += 1;
+            return Ok(None);
+        }
         done.result
             .with_context(|| format!("kv_connector step of worker {}", done.worker_id))?;
         let stage = self.stage;
@@ -2035,10 +2046,13 @@ mod tests {
 
         // The first pass loads, runs and saves; the worker then holds its outputs.
         component.drive_ready(0.0, None).unwrap();
-        let loaded = component.finish_connector_io(0.0, None).unwrap().unwrap();
+        let loaded = component
+            .finish_connector_io(0.0, None, None)
+            .unwrap()
+            .unwrap();
         assert!(component.start_connector_saves(0).unwrap());
         let saved = component
-            .finish_connector_io(loaded.at_ms, None)
+            .finish_connector_io(loaded.at_ms, None, None)
             .unwrap()
             .unwrap();
         assert!(

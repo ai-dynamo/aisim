@@ -1960,7 +1960,10 @@ where
                     (Some(next_ms), Some(cap_ms)) => Some(next_ms.min(cap_ms)),
                     (next_ms, cap_ms) => next_ms.or(cap_ms),
                 };
-                if let Some(scheduled) = self.engine.finish_connector_io(self.now_ms, until_ms)? {
+                if let Some(scheduled) =
+                    self.engine
+                        .finish_connector_io(self.now_ms, until_ms, cap_ms)?
+                {
                     push_worker_completions(&mut self.events, &mut self.next_event_seq, scheduled);
                     continue;
                 }
@@ -2050,9 +2053,10 @@ where
             self.collector.begin_batch_reporting();
         }
         let ran = self.run_to_completion();
-        // A complete run and a failed one end the connector sessions. A run
-        // cut short by its time limit leaves a step unfinished and only drops
-        // its connections, which the workers report.
+        // Every run that ends with a connector step unfinished ends the
+        // sessions with the reason, so that no request registered during the
+        // step is written once its reply arrives. A run cut short between
+        // steps only drops its connections, which the workers report.
         match &ran {
             Err(failure) => self.engine.fail_kv_connectors(failure),
             Ok(()) if self.profile_canceled_requests > 0 && !self.engine.is_drained() => {
@@ -2066,6 +2070,11 @@ where
             }
             Ok(()) if self.cluster_in_flight() == 0 && !self.engine.connector_io_in_flight() => {
                 self.engine.close_kv_connectors()?;
+            }
+            Ok(()) if self.engine.connector_io_in_flight() => {
+                self.engine.fail_kv_connectors(&anyhow::anyhow!(
+                    "the run reached its time limit during a connector step"
+                ));
             }
             Ok(()) => {}
         }
@@ -2512,7 +2521,7 @@ mod agentic_warmup_tests {
         assert!(replay.engine.connector_io_in_flight());
         let scheduled = replay
             .engine
-            .finish_connector_io(0.0, None)
+            .finish_connector_io(0.0, None, None)
             .unwrap()
             .unwrap();
         assert!(scheduled.at_ms > 10.0);

@@ -2133,13 +2133,17 @@ mod wall_clock_tests {
     // The limit falls in the first pass's load, and in the second pass's load
     // while the worker holds the first pass's outputs. Each load that the
     // limit cuts is long, so that a busy host does not move the limit past it.
-    #[case::during_the_first_pass(&[0.0], |_| 600, 10.0, false)]
-    #[case::while_outputs_are_held(&[0.0, 10.0], |index| [LOAD_MS, 1_200][index], 600.0, true)]
+    // A request that arrives during the cut load is never written to the
+    // worker; one that arrives during a load that completes is. It arrives
+    // well after the load has started, so that it is not written before it.
+    #[case::during_the_first_pass(&[0.0, 100.0], |_| 800, 200.0, false, 1)]
+    #[case::while_outputs_are_held(&[0.0, 10.0], |index| [LOAD_MS, 1_200][index], 600.0, true, 2)]
     fn a_time_limit_ends_a_run_during_a_connector_step_and_counts_completed_passes(
         #[case] arrivals_ms: &[f64],
         #[case] load_ms: fn(usize) -> u64,
         #[case] max_sim_time_ms: f64,
         #[case] first_pass_completes: bool,
+        #[case] requests_written: usize,
     ) {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("kv.sock");
@@ -2156,9 +2160,50 @@ mod wall_clock_tests {
             report.committed_prefill_tokens,
             if first_pass_completes { 8 } else { 0 }
         );
-        let (_, first_load_end) = worker.join().unwrap().first_load.unwrap();
+        let served = worker.join().unwrap();
         // The run does not wait for a load that outlasts its limit.
-        assert_eq!(returned < first_load_end, !first_pass_completes);
+        assert_eq!(
+            returned < served.first_load.unwrap().1,
+            !first_pass_completes
+        );
+        let requests = served.ops.iter().filter(|op| *op == "request").count();
+        assert_eq!(requests, requests_written, "{:?}", served.ops);
+        let told = served.close_error.unwrap();
+        assert!(told.contains("time limit"), "{told}");
+    }
+
+    struct SlowObserver;
+
+    impl ReplayTelemetryObserver for SlowObserver {
+        fn on_sample(&mut self, _: ReplayTelemetrySnapshot) -> anyhow::Result<()> {
+            std::thread::sleep(Duration::from_millis(3 * LOAD_MS));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_connector_step_that_fails_after_the_time_limit_does_not_fail_the_run() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("kv.sock");
+        let worker = connector_worker(&socket, Some("disk full"));
+        let mut spec = spec(
+            engine(Some(&socket)),
+            ReplayTopology::aggregated(1),
+            arrivals(&[0.0]),
+        );
+        spec.max_sim_time_ms = Some(20.0);
+
+        // The observer keeps the replay away until the load has failed.
+        let report = Replayer::new(spec, ReplayEngineFactory::new())
+            .unwrap()
+            .with_wall_clock()
+            .with_telemetry_observer(10.0, Box::new(SlowObserver))
+            .unwrap()
+            .run()
+            .unwrap();
+
+        assert_eq!(report.request_counts.completed_requests, 0);
+        worker.join().unwrap();
     }
 
     #[test]
