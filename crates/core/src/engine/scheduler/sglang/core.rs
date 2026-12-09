@@ -1706,6 +1706,19 @@ impl SglangCore {
                 }
             }
         }
+        // Under the host loop a finished request is still a row of the decode
+        // batch until its result is observed. It emits nothing, so it is not a
+        // committed request, but the forward runs it.
+        let ghost_rows: Vec<Uuid> = if self.host.is_some() && !prefill_pass && !skip_decode {
+            self.running
+                .iter()
+                .filter(|request| request.pending_terminal)
+                .map(|request| request.uuid)
+                .filter(|uuid| !committed_requests.contains(uuid))
+                .collect()
+        } else {
+            Vec::new()
+        };
         if let Some(host) = &mut self.host {
             // `retract_decode` marks a request before the previous forward's result is
             // processed, and `process_batch_result` then skips it (`is_retracted`): the
@@ -1766,8 +1779,13 @@ impl SglangCore {
                         chunk_commits
                     },
                     // The requests with model work in this pass, which excludes
-                    // cache-only completions and rejections.
-                    launched_requests: committed_requests.clone(),
+                    // cache-only completions and rejections, and the finished
+                    // rows the batch still carries.
+                    launched_requests: committed_requests
+                        .iter()
+                        .copied()
+                        .chain(ghost_rows)
+                        .collect(),
                     ..Default::default()
                 });
                 let (end_ms, observed) = host.observe(selected_ms);

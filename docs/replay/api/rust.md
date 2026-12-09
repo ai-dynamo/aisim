@@ -314,8 +314,10 @@ running on a worker, or between a prefill and a decode worker.
   the forward still keeps the request's KV (a decode or a final prefill
   chunk) or not (an intermediate prefill chunk, whose KV SGLang frees at
   once), and also when the cancellation arrives during that observing pass.
-  A request that ran no forward, such as one rejected for its length, is
-  quiescent at its cancellation.
+  With speculative decoding, the forward after a request's last one still
+  carries it as a finished row, and counts as well. A request that ran no
+  forward, such as one rejected for its length, is quiescent at its
+  cancellation.
 - The cancellation is feedback, so the source is stepped again at that
   instant. `cluster_in_flight` stops counting the request no later than its
   quiescence.

@@ -3246,6 +3246,42 @@ fn a_host_loop_cancellation_waits_for_a_forward_that_keeps_its_kv() {
     assert_eq!(settled, [60.0]);
 }
 
+/// With speculative decoding under `host_loop`, a request that finishes in
+/// one forward is still a row of the next. Request 1 has one output: its
+/// 20 ms prefill forward ends at 20, and the 10 ms decode forward that still
+/// carries it runs from 20 to 30. Cancelled at 10, it is quiescent at 30, when
+/// the pass that observes that forward completes. Without speculative
+/// decoding SGLang drops the finished row, and it is quiescent at 20. Request
+/// 2, submitted at 21, shows when the engine is free: its 20 ms prefill gives
+/// its only token at 50 and at 41.
+#[test]
+fn a_host_loop_cancellation_waits_for_a_forward_that_still_carries_a_finished_row() {
+    for (nextn, quiescent_ms, next_token_ms) in [(Some(1), 30.0, 50.0), (None, 20.0, 41.0)] {
+        let spec = spec_with(Backend::Sglang, false, 1, 20.0, |rank| {
+            rank.timing_model = TimingModelConfig::Fixed {
+                prefill_ms: 20.0,
+                decode_ms: 10.0,
+            };
+            rank.sglang.host_loop = true;
+            rank.aic_nextn = nextn;
+        });
+        let source = Canceller::default()
+            .submit(0.0, direct_request(1, 1, None))
+            .submit(21.0, direct_request(2, 1, None))
+            .cancel(10.0, [1]);
+        let log = source.log();
+        run_external(spec, source).unwrap();
+        let log = log.borrow();
+        assert_eq!(
+            log.terminals[0],
+            (1, 10.0, ReplayTerminalStatus::Canceled),
+            "{nextn:?}"
+        );
+        assert_eq!(log.quiescent[0], (1, quiescent_ms), "{nextn:?}");
+        assert_eq!(log.tokens, [(2, next_token_ms)], "{nextn:?}");
+    }
+}
+
 /// A pass that completes at once schedules no completion. With a 0 ms decode
 /// under SGLang's `host_loop`, the first decode forward is launched by the
 /// pass that ends at 20 ms and takes no time, so the pass that observes it
