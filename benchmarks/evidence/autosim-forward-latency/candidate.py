@@ -27,22 +27,26 @@ def basis(scalars):
     return np.array(features)
 
 
+def fit_coefficients(design, latency):
+    # A relative-error Huber fit reduces the leverage of slow, noisy calibration calls.
+    relative = design / latency[:, None]
+    weights = np.ones(len(latency))
+    for _ in range(12):
+        weighted = relative.T * weights
+        penalty = np.eye(design.shape[1]) * 0.0000001
+        coef = np.linalg.solve(
+            weighted @ relative + penalty, weighted @ np.ones(len(latency))
+        )
+        weights = 1 / np.maximum(1, np.abs(relative @ coef - 1) / 0.015)
+    return coef
+
+
 def fit(train):
     for prefill in (False, True):
         subset = [s for s in train if (s["scalars"][1] > 0) == prefill]
         design = np.stack([basis(s["scalars"]) for s in subset])
         latency = np.array([float(s["data_out"][0, 0]) for s in subset])
-        # A relative-error Huber fit reduces the leverage of slow, noisy calibration calls.
-        relative = design / latency[:, None]
-        weights = np.ones(len(subset))
-        for _ in range(12):
-            weighted = relative.T * weights
-            penalty = np.eye(design.shape[1]) * 0.0000001
-            coef = np.linalg.solve(
-                weighted @ relative + penalty, weighted @ np.ones(len(subset))
-            )
-            weights = 1 / np.maximum(1, np.abs(relative @ coef - 1) / 0.015)
-        COEFFICIENTS[prefill] = coef
+        COEFFICIENTS[prefill] = fit_coefficients(design, latency)
     return "Fitted separate prefill and decode latency coefficients."
 
 

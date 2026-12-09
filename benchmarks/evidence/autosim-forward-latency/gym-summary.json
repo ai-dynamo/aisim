@@ -1,0 +1,716 @@
+{
+  "dataset_revision": "f3a67509673fafa379ccbda4192fc6085ea51d15",
+  "wheel_version": "0.15.0.dev202612010000000115",
+  "scenario_protocol": "fpm-scenarios-v14",
+  "inventory": {
+    "outside_gym_manifest_schema": 31,
+    "no_measurements": 46,
+    "ready": 16
+  },
+  "eligible_observations": 2787144,
+  "observations_by_ordering": {
+    "chronological": 1007605,
+    "file_order_fallback": 1779539
+  },
+  "coverage": {
+    "regression": 2786844,
+    "warmup": 1144895,
+    "nowarmup": 749547,
+    "learned": 1393550,
+    "online": 2763236,
+    "offline": 1381775
+  },
+  "paired": {
+    "all": {
+      "regression": {
+        "all": {
+          "paired_observations": 2763236,
+          "candidate_mape_pct": 5.280965457984194,
+          "gym_mape_pct": 20.212798858170416,
+          "configurations_compared": 16,
+          "configurations_won_by_candidate": 6
+        },
+        "prefill": {
+          "paired_observations": 64868,
+          "candidate_mape_pct": 9.215006043263003,
+          "gym_mape_pct": 67.28791706766042,
+          "configurations_compared": 15,
+          "configurations_won_by_candidate": 13
+        },
+        "decode": {
+          "paired_observations": 2698368,
+          "candidate_mape_pct": 5.186392240140718,
+          "gym_mape_pct": 19.08112639243809,
+          "configurations_compared": 16,
+          "configurations_won_by_candidate": 5
+        },
+        "mixed": {
+          "paired_observations": 0,
+          "candidate_mape_pct": null,
+          "gym_mape_pct": null,
+          "configurations_compared": 0,
+          "configurations_won_by_candidate": 0
+        }
+      },
+      "warmup": {
+        "all": {
+          "paired_observations": 1135064,
+          "candidate_mape_pct": 1.7214828489494542,
+          "gym_mape_pct": 2.807647296740305,
+          "configurations_compared": 10,
+          "configurations_won_by_candidate": 4
+        },
+        "prefill": {
+          "paired_observations": 10405,
+          "candidate_mape_pct": 32.58649867133357,
+          "gym_mape_pct": 3.9132622569019193,
+          "configurations_compared": 10,
+          "configurations_won_by_candidate": 1
+        },
+        "decode": {
+          "paired_observations": 1124659,
+          "candidate_mape_pct": 1.4359291925683586,
+          "gym_mape_pct": 2.7974184863537954,
+          "configurations_compared": 10,
+          "configurations_won_by_candidate": 4
+        },
+        "mixed": {
+          "paired_observations": 0,
+          "candidate_mape_pct": null,
+          "gym_mape_pct": null,
+          "configurations_compared": 0,
+          "configurations_won_by_candidate": 0
+        }
+      },
+      "nowarmup": {
+        "all": {
+          "paired_observations": 748358,
+          "candidate_mape_pct": 1.5346482880848213,
+          "gym_mape_pct": 10.498112037191047,
+          "configurations_compared": 8,
+          "configurations_won_by_candidate": 4
+        },
+        "prefill": {
+          "paired_observations": 5947,
+          "candidate_mape_pct": 46.70711862199596,
+          "gym_mape_pct": 5.173943554841997,
+          "configurations_compared": 8,
+          "configurations_won_by_candidate": 0
+        },
+        "decode": {
+          "paired_observations": 742411,
+          "candidate_mape_pct": 1.1727992838597094,
+          "gym_mape_pct": 10.540760691325389,
+          "configurations_compared": 8,
+          "configurations_won_by_candidate": 4
+        },
+        "mixed": {
+          "paired_observations": 0,
+          "candidate_mape_pct": null,
+          "gym_mape_pct": null,
+          "configurations_compared": 0,
+          "configurations_won_by_candidate": 0
+        }
+      },
+      "learned": {
+        "all": {
+          "paired_observations": 1381759,
+          "candidate_mape_pct": 3.151200788629248,
+          "gym_mape_pct": 1.7121557306329733,
+          "configurations_compared": 16,
+          "configurations_won_by_candidate": 1
+        },
+        "prefill": {
+          "paired_observations": 32475,
+          "candidate_mape_pct": 3.47732220843764,
+          "gym_mape_pct": 4.836223614799908,
+          "configurations_compared": 14,
+          "configurations_won_by_candidate": 6
+        },
+        "decode": {
+          "paired_observations": 1349284,
+          "candidate_mape_pct": 3.143351593716778,
+          "gym_mape_pct": 1.6369646629716645,
+          "configurations_compared": 16,
+          "configurations_won_by_candidate": 1
+        },
+        "mixed": {
+          "paired_observations": 0,
+          "candidate_mape_pct": null,
+          "gym_mape_pct": null,
+          "configurations_compared": 0,
+          "configurations_won_by_candidate": 0
+        }
+      }
+    },
+    "chronological": {
+      "regression": {
+        "all": {
+          "paired_observations": 1000474,
+          "candidate_mape_pct": 9.045638760001092,
+          "gym_mape_pct": 5.817338407980474,
+          "configurations_compared": 3,
+          "configurations_won_by_candidate": 0
+        },
+        "prefill": {
+          "paired_observations": 33815,
+          "candidate_mape_pct": 3.781861172096474,
+          "gym_mape_pct": 89.39426844326408,
+          "configurations_compared": 3,
+          "configurations_won_by_candidate": 2
+        },
+        "decode": {
+          "paired_observations": 966659,
+          "candidate_mape_pct": 9.229772605685033,
+          "gym_mape_pct": 2.893707749037542,
+          "configurations_compared": 3,
+          "configurations_won_by_candidate": 0
+        },
+        "mixed": {
+          "paired_observations": 0,
+          "candidate_mape_pct": null,
+          "gym_mape_pct": null,
+          "configurations_compared": 0,
+          "configurations_won_by_candidate": 0
+        }
+      },
+      "warmup": {
+        "all": {
+          "paired_observations": 86405,
+          "candidate_mape_pct": 4.264720676059592,
+          "gym_mape_pct": 2.681625720245422,
+          "configurations_compared": 1,
+          "configurations_won_by_candidate": 0
+        },
+        "prefill": {
+          "paired_observations": 162,
+          "candidate_mape_pct": 6.795635762658133,
+          "gym_mape_pct": 17.181741490889678,
+          "configurations_compared": 1,
+          "configurations_won_by_candidate": 1
+        },
+        "decode": {
+          "paired_observations": 86243,
+          "candidate_mape_pct": 4.259966571447867,
+          "gym_mape_pct": 2.6543885096330317,
+          "configurations_compared": 1,
+          "configurations_won_by_candidate": 0
+        },
+        "mixed": {
+          "paired_observations": 0,
+          "candidate_mape_pct": null,
+          "gym_mape_pct": null,
+          "configurations_compared": 0,
+          "configurations_won_by_candidate": 0
+        }
+      },
+      "nowarmup": {
+        "all": {
+          "paired_observations": 0,
+          "candidate_mape_pct": null,
+          "gym_mape_pct": null,
+          "configurations_compared": 0,
+          "configurations_won_by_candidate": 0
+        },
+        "prefill": {
+          "paired_observations": 0,
+          "candidate_mape_pct": null,
+          "gym_mape_pct": null,
+          "configurations_compared": 0,
+          "configurations_won_by_candidate": 0
+        },
+        "decode": {
+          "paired_observations": 0,
+          "candidate_mape_pct": null,
+          "gym_mape_pct": null,
+          "configurations_compared": 0,
+          "configurations_won_by_candidate": 0
+        },
+        "mixed": {
+          "paired_observations": 0,
+          "candidate_mape_pct": null,
+          "gym_mape_pct": null,
+          "configurations_compared": 0,
+          "configurations_won_by_candidate": 0
+        }
+      },
+      "learned": {
+        "all": {
+          "paired_observations": 500261,
+          "candidate_mape_pct": 3.948245461544193,
+          "gym_mape_pct": 2.3881972346862708,
+          "configurations_compared": 3,
+          "configurations_won_by_candidate": 0
+        },
+        "prefill": {
+          "paired_observations": 16916,
+          "candidate_mape_pct": 3.350549379077135,
+          "gym_mape_pct": 3.2740966162791483,
+          "configurations_compared": 3,
+          "configurations_won_by_candidate": 1
+        },
+        "decode": {
+          "paired_observations": 483345,
+          "candidate_mape_pct": 3.9691634951040986,
+          "gym_mape_pct": 2.3571927266453785,
+          "configurations_compared": 3,
+          "configurations_won_by_candidate": 0
+        },
+        "mixed": {
+          "paired_observations": 0,
+          "candidate_mape_pct": null,
+          "gym_mape_pct": null,
+          "configurations_compared": 0,
+          "configurations_won_by_candidate": 0
+        }
+      }
+    }
+  },
+  "operator": {
+    "matched": {
+      "all": {
+        "paired_observations": 0,
+        "candidate_mape_pct": null,
+        "gym_mape_pct": null,
+        "configurations_compared": 0,
+        "configurations_won_by_candidate": 0
+      },
+      "prefill": {
+        "paired_observations": 0,
+        "candidate_mape_pct": null,
+        "gym_mape_pct": null,
+        "configurations_compared": 0,
+        "configurations_won_by_candidate": 0
+      },
+      "decode": {
+        "paired_observations": 0,
+        "candidate_mape_pct": null,
+        "gym_mape_pct": null,
+        "configurations_compared": 0,
+        "configurations_won_by_candidate": 0
+      },
+      "mixed": {
+        "paired_observations": 0,
+        "candidate_mape_pct": null,
+        "gym_mape_pct": null,
+        "configurations_compared": 0,
+        "configurations_won_by_candidate": 0
+      }
+    },
+    "ready_case_statuses": {
+      "predictor_error": 16
+    },
+    "predicted_count": 0
+  },
+  "scenario_default_split": {
+    "a": {
+      "warmup": {
+        "statuses": {
+          "no_fpm_input": 5,
+          "evaluated": 11
+        },
+        "measured_count": 2787144,
+        "predicted_count": 1174981,
+        "mape_pct": 3.0591917937232522
+      },
+      "nowarmup": {
+        "statuses": {
+          "no_fpm_input": 7,
+          "evaluated": 9
+        },
+        "measured_count": 2787144,
+        "predicted_count": 906448,
+        "mape_pct": 9.144938461829152
+      },
+      "linear": {
+        "statuses": {
+          "no_fpm_input": 5,
+          "evaluated": 11
+        },
+        "measured_count": 2787144,
+        "predicted_count": 1434870,
+        "mape_pct": 31.95799399242453
+      },
+      "spline": {
+        "statuses": {
+          "no_fpm_input": 5,
+          "evaluated": 11
+        },
+        "measured_count": 2787144,
+        "predicted_count": 1434870,
+        "mape_pct": 12.190141837908197
+      },
+      "gbdt": {
+        "statuses": {
+          "no_fpm_input": 5,
+          "evaluated": 11
+        },
+        "measured_count": 2787144,
+        "predicted_count": 1444509,
+        "mape_pct": 4.68146224134458
+      }
+    },
+    "b": {
+      "linear": {
+        "statuses": {
+          "evaluated": 16
+        },
+        "measured_count": 1393566,
+        "predicted_count": 1393561,
+        "mape_pct": 12.698287689319242
+      },
+      "spline": {
+        "statuses": {
+          "evaluated": 16
+        },
+        "measured_count": 1393566,
+        "predicted_count": 1327595,
+        "mape_pct": 17.16553898839697
+      },
+      "gbdt": {
+        "statuses": {
+          "evaluated": 16
+        },
+        "measured_count": 1393566,
+        "predicted_count": 1393531,
+        "mape_pct": 1.9727510492617748
+      }
+    },
+    "c": {
+      "linear": {
+        "statuses": {
+          "chronology_unavailable": 13,
+          "evaluated": 3
+        },
+        "measured_count": 2787144,
+        "predicted_count": 1001286,
+        "mape_pct": 11.406673050341325
+      },
+      "spline": {
+        "statuses": {
+          "chronology_unavailable": 13,
+          "evaluated": 3
+        },
+        "measured_count": 2787144,
+        "predicted_count": 777630,
+        "mape_pct": 6.210353434685391
+      },
+      "gbdt": {
+        "statuses": {
+          "chronology_unavailable": 13,
+          "evaluated": 3
+        },
+        "measured_count": 2787144,
+        "predicted_count": 979459,
+        "mape_pct": 4.946354971883667
+      },
+      "hybrid": {
+        "statuses": {
+          "chronology_unavailable": 13,
+          "evaluated": 3
+        },
+        "measured_count": 2787144,
+        "predicted_count": 979459,
+        "mape_pct": 8.19545013527043
+      },
+      "selector": {
+        "statuses": {
+          "chronology_unavailable": 13,
+          "evaluated": 3
+        },
+        "measured_count": 2787144,
+        "predicted_count": 979459,
+        "mape_pct": 5.866081548760481
+      }
+    },
+    "ac": {
+      "linear": {
+        "statuses": {
+          "chronology_unavailable": 13,
+          "evaluated": 2,
+          "no_fpm_input": 1
+        },
+        "measured_count": 2787144,
+        "predicted_count": 374203,
+        "mape_pct": 5.813334269662503
+      },
+      "spline": {
+        "statuses": {
+          "chronology_unavailable": 13,
+          "evaluated": 2,
+          "no_fpm_input": 1
+        },
+        "measured_count": 2787144,
+        "predicted_count": 371926,
+        "mape_pct": 11.340691197254934
+      },
+      "gbdt": {
+        "statuses": {
+          "chronology_unavailable": 13,
+          "evaluated": 2,
+          "no_fpm_input": 1
+        },
+        "measured_count": 2787144,
+        "predicted_count": 373534,
+        "mape_pct": 2.18101641575015
+      },
+      "hybrid": {
+        "statuses": {
+          "chronology_unavailable": 13,
+          "evaluated": 2,
+          "no_fpm_input": 1
+        },
+        "measured_count": 2787144,
+        "predicted_count": 373508,
+        "mape_pct": 3.0114176054687665
+      },
+      "selector": {
+        "statuses": {
+          "chronology_unavailable": 13,
+          "evaluated": 2,
+          "no_fpm_input": 1
+        },
+        "measured_count": 2787144,
+        "predicted_count": 373534,
+        "mape_pct": 2.209886852111399
+      }
+    },
+    "bc": {
+      "linear": {
+        "statuses": {
+          "chronology_unavailable": 13,
+          "evaluated": 3
+        },
+        "measured_count": 1393575,
+        "predicted_count": 503803,
+        "mape_pct": 6.570131336015418
+      },
+      "spline": {
+        "statuses": {
+          "chronology_unavailable": 13,
+          "evaluated": 3
+        },
+        "measured_count": 1393575,
+        "predicted_count": 490109,
+        "mape_pct": 3.4381852678774156
+      },
+      "gbdt": {
+        "statuses": {
+          "chronology_unavailable": 13,
+          "evaluated": 3
+        },
+        "measured_count": 1393575,
+        "predicted_count": 503803,
+        "mape_pct": 3.4821802150755423
+      },
+      "hybrid": {
+        "statuses": {
+          "chronology_unavailable": 13,
+          "evaluated": 3
+        },
+        "measured_count": 1393575,
+        "predicted_count": 503803,
+        "mape_pct": 2.6450681468215995
+      },
+      "selector": {
+        "statuses": {
+          "chronology_unavailable": 13,
+          "evaluated": 3
+        },
+        "measured_count": 1393575,
+        "predicted_count": 503803,
+        "mape_pct": 2.5982157927148064
+      }
+    }
+  },
+  "strict_c_hybrid": {
+    "eligible_observations": 1007605,
+    "native_predictions": 979459,
+    "candidate_predictions": 994459,
+    "matched": {
+      "all": {
+        "paired_observations": 976569,
+        "candidate_mape_pct": 4.2596135785342,
+        "gym_mape_pct": 8.178111485749998,
+        "configurations_compared": 3,
+        "configurations_won_by_candidate": 1
+      },
+      "prefill": {
+        "paired_observations": 30055,
+        "candidate_mape_pct": 8.802995927071647,
+        "gym_mape_pct": 15.134544284949024,
+        "configurations_compared": 3,
+        "configurations_won_by_candidate": 2
+      },
+      "decode": {
+        "paired_observations": 946514,
+        "candidate_mape_pct": 4.115345922181212,
+        "gym_mape_pct": 7.957221369196069,
+        "configurations_compared": 3,
+        "configurations_won_by_candidate": 1
+      },
+      "mixed": {
+        "paired_observations": 0,
+        "candidate_mape_pct": null,
+        "gym_mape_pct": null,
+        "configurations_compared": 0,
+        "configurations_won_by_candidate": 0
+      }
+    },
+    "cases": [
+      {
+        "catalog_id": "cfg-5b90dc449e3cdff219c117d6033d2a3fdc303a17a3eacf47b307e3a671a7aa2b",
+        "config": "data/moonshotai--Kimi-K3/gb300/vllm/0.1.dev19262/tep8",
+        "membership_sha256": "06a5728e7aa16f50fd8ed3814a2ac39f28ee886b12502b57416251af7f454555",
+        "n": 284398,
+        "admission_ticks": 1217,
+        "native_metrics": {
+          "measured_count": 284398,
+          "predicted_count": 272338,
+          "unavailable_count": 12060,
+          "error_count": 0,
+          "tuning_error_count": 0,
+          "mape_pct": 3.908259654916859,
+          "coverage_pct": 95.75946384995675
+        },
+        "native_status": "evaluated",
+        "challenger": {
+          "strict_c": {
+            "n": 279791,
+            "ape_sum": 1213524.915417249,
+            "paired": {
+              "hybrid": {
+                "decode": {
+                  "n": 262143,
+                  "challenger_ape_sum": 1034903.7948992982,
+                  "baseline_ape_sum": 984013.2959497047,
+                  "challenger_wins": 144329
+                },
+                "prefill": {
+                  "n": 10195,
+                  "challenger_ape_sum": 36090.61955428189,
+                  "baseline_ape_sum": 80354.32195103676,
+                  "challenger_wins": 9152
+                },
+                "mixed": {
+                  "n": 0,
+                  "challenger_ape_sum": 0.0,
+                  "baseline_ape_sum": 0.0,
+                  "challenger_wins": 0
+                },
+                "all": {
+                  "n": 272338,
+                  "challenger_ape_sum": 1070994.41445358,
+                  "baseline_ape_sum": 1064367.6179007413,
+                  "challenger_wins": 153481
+                }
+              }
+            }
+          }
+        }
+      },
+      {
+        "catalog_id": "cfg-5ef28afe23085ce1ff2776a89b5b329a92158ccd9ecd1ed218946d4f626d12a6",
+        "config": "data/nvidia--GLM-5.2-NVFP4/gb200/vllm/0.28.0/dep16",
+        "membership_sha256": "933e35e4bec9b08f82164509da45456dad119179e756adee267d068e57c858d9",
+        "n": 91330,
+        "admission_ticks": 536,
+        "native_metrics": {
+          "measured_count": 91330,
+          "predicted_count": 87423,
+          "unavailable_count": 3907,
+          "error_count": 0,
+          "tuning_error_count": 0,
+          "mape_pct": 4.768766085293762,
+          "coverage_pct": 95.72210664622797
+        },
+        "native_status": "evaluated",
+        "challenger": {
+          "strict_c": {
+            "n": 85009,
+            "ape_sum": 506026.13412202586,
+            "paired": {
+              "hybrid": {
+                "decode": {
+                  "n": 84474,
+                  "challenger_ape_sum": 504048.52808182524,
+                  "baseline_ape_sum": 375985.64534866414,
+                  "challenger_wins": 33467
+                },
+                "prefill": {
+                  "n": 59,
+                  "challenger_ape_sum": 477.4706840816324,
+                  "baseline_ape_sum": 296.95361147059043,
+                  "challenger_wins": 16
+                },
+                "mixed": {
+                  "n": 0,
+                  "challenger_ape_sum": 0.0,
+                  "baseline_ape_sum": 0.0,
+                  "challenger_wins": 0
+                },
+                "all": {
+                  "n": 84533,
+                  "challenger_ape_sum": 504525.99876590684,
+                  "baseline_ape_sum": 376282.5989601348,
+                  "challenger_wins": 33483
+                }
+              }
+            }
+          }
+        }
+      },
+      {
+        "catalog_id": "cfg-d8d1fb16143b43205f95c52aea33848e151ea29c1aa2db18f4f75f8185868616",
+        "config": "data/deepseek-ai--DeepSeek-V4.1-Flash/b200-sxm/sglang/git-e087e662ba1a-fpm-a8d7a3de2ce6/tep4",
+        "membership_sha256": "1260fe32184ba1bf299c39ab4548bd62d6455cd3fa39288dee7ab319cdd1e091",
+        "n": 631877,
+        "admission_ticks": 1484,
+        "native_metrics": {
+          "measured_count": 631877,
+          "predicted_count": 619698,
+          "unavailable_count": 12179,
+          "error_count": 0,
+          "tuning_error_count": 0,
+          "mape_pct": 10.56295153230518,
+          "coverage_pct": 98.07256792065544
+        },
+        "native_status": "evaluated",
+        "challenger": {
+          "strict_c": {
+            "n": 629659,
+            "ape_sum": 3278423.152450026,
+            "paired": {
+              "hybrid": {
+                "decode": {
+                  "n": 599897,
+                  "challenger_ape_sum": 2356280.207206304,
+                  "baseline_ape_sum": 6171622.485744879,
+                  "challenger_wins": 430263
+                },
+                "prefill": {
+                  "n": 19801,
+                  "challenger_ape_sum": 228005.95234977483,
+                  "baseline_ape_sum": 374217.4529216356,
+                  "challenger_wins": 13419
+                },
+                "mixed": {
+                  "n": 0,
+                  "challenger_ape_sum": 0.0,
+                  "baseline_ape_sum": 0.0,
+                  "challenger_wins": 0
+                },
+                "all": {
+                  "n": 619698,
+                  "challenger_ape_sum": 2584286.1595560787,
+                  "baseline_ape_sum": 6545839.938666513,
+                  "challenger_wins": 443682
+                }
+              }
+            }
+          }
+        }
+      }
+    ]
+  }
+}
