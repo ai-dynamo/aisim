@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 from collections import defaultdict
 from pathlib import Path
 from time import monotonic
@@ -346,13 +347,15 @@ def run_cli_smoke_test(
 
         # The supervisor and workers have their own sessions. Catch the chart's
         # process-group signals before launch and exit after owned-tree cleanup.
-        previous_sigterm = signal.signal(signal.SIGTERM, cancel_smoke)
+        # Python only allows the main thread to change signal handlers.
+        main_thread = threading.current_thread() is threading.main_thread()
+        previous_sigterm = signal.signal(signal.SIGTERM, cancel_smoke) if main_thread else None
         previous_sigint = None
         try:
             # Defer default Ctrl-C through Popen and OwnedTree construction too:
             # neither may unwind before cleanup owns the detached supervisor.
             # Preserve callers' ignored/custom SIGINT handlers.
-            if signal.getsignal(signal.SIGINT) == signal.default_int_handler:
+            if main_thread and signal.getsignal(signal.SIGINT) == signal.default_int_handler:
                 previous_sigint = signal.signal(signal.SIGINT, cancel_smoke)
             # Detached workers can outlive the supervisor and retain its output
             # handles. Files let us read the diagnostics without waiting for EOF
@@ -416,7 +419,8 @@ def run_cli_smoke_test(
         except Exception as e:
             return (cmd, False, "", str(e))
         finally:
-            signal.signal(signal.SIGTERM, previous_sigterm)
+            if main_thread:
+                signal.signal(signal.SIGTERM, previous_sigterm)
             if previous_sigint is not None:
                 signal.signal(signal.SIGINT, previous_sigint)
             if cancelled:

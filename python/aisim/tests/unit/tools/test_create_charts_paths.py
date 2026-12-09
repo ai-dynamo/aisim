@@ -24,6 +24,7 @@ import subprocess
 import sys
 import time
 import types
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -158,6 +159,27 @@ def test_cli_smoke_test_is_an_aisim_recommend_search_on_the_data_version(create_
     assert runs[0][1] == create_charts_module.cli_smoke_config("h200_sxm", "sglang", "0.5.14")
     # no configuration selected: recommend exits non-zero and the smoke test fails
     assert create_charts_module.run_cli_smoke_test("h200_sxm", "sglang", "0.5.14")[1] is False
+    assert signal.getsignal(signal.SIGTERM) == previous_sigterm
+    assert signal.getsignal(signal.SIGINT) == previous_sigint
+
+
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_cli_smoke_can_run_in_a_worker_thread(create_charts_module, monkeypatch, exit_code):
+    """Threaded callers receive the subprocess result without changing the main thread's handlers."""
+    real_popen = subprocess.Popen
+
+    def popen(cmd, **kwargs):
+        return real_popen([sys.executable, "-c", f"print('ranked'); raise SystemExit({exit_code})"], **kwargs)
+
+    monkeypatch.setattr(create_charts_module.subprocess, "Popen", popen)
+    previous_sigterm = signal.getsignal(signal.SIGTERM)
+    previous_sigint = signal.getsignal(signal.SIGINT)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        _cmd, ok, out, err = executor.submit(
+            create_charts_module.run_cli_smoke_test, "h200_sxm", "sglang", "0.5.21"
+        ).result(timeout=10)
+    assert ok == (exit_code == 0), err
+    assert out == "ranked\n"
     assert signal.getsignal(signal.SIGTERM) == previous_sigterm
     assert signal.getsignal(signal.SIGINT) == previous_sigint
 
@@ -403,7 +425,10 @@ raise AssertionError('SIGINT did not cancel the chart')
 
 @pytest.mark.skipif(os.name != "posix", reason="separate POSIX sessions reproduce the recommendation worker tree")
 @pytest.mark.parametrize("ignore_cancel", [False, True])
-def test_cli_smoke_timeout_waits_for_the_supervised_tree(create_charts_module, monkeypatch, tmp_path, ignore_cancel):
+@pytest.mark.parametrize("worker_thread", [False, True])
+def test_cli_smoke_timeout_waits_for_the_supervised_tree(
+    create_charts_module, monkeypatch, tmp_path, ignore_cancel, worker_thread
+):
     """Exercise real supervision and detached descendants, including forced cleanup."""
     import psutil
 
@@ -454,7 +479,13 @@ def test_cli_smoke_timeout_waits_for_the_supervised_tree(create_charts_module, m
     monkeypatch.setattr(create_charts_module.subprocess, "Popen", popen)
     previous_sigterm = signal.getsignal(signal.SIGTERM)
     try:
-        cmd, ok, out, err = create_charts_module.run_cli_smoke_test("h200_sxm", "sglang", "0.5.21")
+        if worker_thread:
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                cmd, ok, out, err = executor.submit(
+                    create_charts_module.run_cli_smoke_test, "h200_sxm", "sglang", "0.5.21"
+                ).result(timeout=30)
+        else:
+            cmd, ok, out, err = create_charts_module.run_cli_smoke_test("h200_sxm", "sglang", "0.5.21")
         assert not ok and "timed out after 240s" in err
         assert "worker started" in out and "worker diagnostic" in err
         assert signal.SIGINT in signals
