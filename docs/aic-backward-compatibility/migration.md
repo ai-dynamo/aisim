@@ -272,8 +272,9 @@ For example, if `prefill_cp_candidates: [1, 2]` and
 run predictions with `(prefill_context, tensor)` set to `(1, 1)`, `(1, 2)`,
 `(2, 1)`, and `(2, 2)` under `engine.workers.prefill.parallelism`. Pinning tensor
 parallelism to one would omit two candidates. One named experiment can require
-several prediction commands. Keep the sweep on the legacy `aiconfigurator cli exp`
-command if you do not enumerate all applicable combinations.
+several prediction commands. A sweep whose applicable combinations you do not
+enumerate has no equivalent: AISim 0.15.0 is the last release that runs
+`aiconfigurator cli exp`.
 
 | AIC input | Prediction input | Meaning |
 | --- | --- | --- |
