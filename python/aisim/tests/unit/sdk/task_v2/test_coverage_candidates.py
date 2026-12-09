@@ -9,7 +9,7 @@ covered (with ``moe_tp == 1``) participate, resolving the per-phase comm
 backend for it. These tests drive that resolution against a SYNTHETIC systems
 root (parquets written here, parsed by the real PR 1 loaders) so the covered /
 uncovered split is controlled rather than inherited from shipped data, plus
-two shipped-data checks (trtllm nvlink, and the no-coverage control).
+shipped-data checks for SGLang DeepEP, trtllm nvlink, and the no-coverage control.
 """
 
 from __future__ import annotations
@@ -315,15 +315,25 @@ def test_deepep_node1_fallback_is_shared_by_serving_frameworks(framework, comm_b
     )
 
 
-def test_exact_resolver_accepts_sglang_node1_deepep_substitution():
+@pytest.mark.parametrize(
+    ("gpus_per_node", "moe_ep_size", "generation_donor_ep"),
+    [
+        pytest.param(8, 128, 8, id="eight-gpu-node"),
+        pytest.param(4, 32, 4, id="gb200-ep32-asymmetric-donors"),
+    ],
+)
+def test_exact_resolver_accepts_sglang_node1_deepep_substitution(gpus_per_node, moe_ep_size, generation_donor_ep):
     database = SimpleNamespace(
         system="synthetic",
         version="1.0",
-        system_spec={"node": {"num_gpus_per_node": 8}, "gpu": {"sm_version": 100}},
-        moe_a2a_coverage=lambda *_args: {"deepep_ht": {(8, 1)}, "deepep_ll": {(8, 1)}},
-        moe_expert_compute_coverage=lambda *_args: {128},
+        system_spec={"node": {"num_gpus_per_node": gpus_per_node}, "gpu": {"sm_version": 100}},
+        # SGLang HT retains its legacy EP8 coordinate even on four-GPU nodes;
+        # LL prefers the physical node width (EP4 for this GB200 fixture),
+        # trying other compatible node-1 curves if that donor is missing or unusable.
+        moe_a2a_coverage=lambda *_args: {"deepep_ht": {(8, 1)}, "deepep_ll": {(generation_donor_ep, 1)}},
+        moe_expert_compute_coverage=lambda *_args: {moe_ep_size},
     )
-    model_config = ModelConfig(attention_dp_size=128, moe_tp_size=1, moe_ep_size=128)
+    model_config = ModelConfig(attention_dp_size=moe_ep_size, moe_tp_size=1, moe_ep_size=moe_ep_size)
 
     resolved = resolve_model_config_moe_comm(
         model_config,
@@ -334,6 +344,35 @@ def test_exact_resolver_accepts_sglang_node1_deepep_substitution():
     )
 
     assert resolved == {"context": "deepep_ht", "generation": "deepep_ll"}
+    assert model_config.num_gpus_per_node == gpus_per_node
+
+
+@pytest.mark.usefixtures("raw_data_coordinates")
+def test_exact_resolver_uses_shipped_gb200_sglang_ep32_coverage():
+    """Resolve the asymmetric HT/LL donors through the shipped database lookup."""
+    from aisim.sdk.perf_database import get_database
+
+    database = get_database("gb200", "sglang", "0.5.16")
+    model_config = ModelConfig(
+        attention_dp_size=32,
+        moe_tp_size=1,
+        moe_ep_size=32,
+        gemm_quant_mode=common.GEMMQuantMode.fp8_block,
+        moe_quant_mode=common.MoEQuantMode.fp8_block,
+    )
+
+    resolved = resolve_model_config_moe_comm(
+        model_config,
+        model_path="deepseek-ai/DeepSeek-R1",
+        backend_name="sglang",
+        database=database,
+        required_phases=("context", "generation"),
+    )
+
+    both = {"context": "deepep_ht", "generation": "deepep_ll"}
+    assert resolved == both
+    assert model_config.moe_comm_backend == both
+    assert model_config.num_gpus_per_node == 4
 
 
 @pytest.mark.parametrize(
