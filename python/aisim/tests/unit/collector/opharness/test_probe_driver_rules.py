@@ -319,7 +319,10 @@ def test_golden_facts_status_flags_the_swallowed_resolution_failure(pd):
 
 
 @pytest.mark.parametrize("backend,version", [("vllm", "0.30.0"), ("sglang", "0.5.21")])
-def test_golden_render_is_the_generators_naive_render_of_the_run(pd, monkeypatch, tmp_path, backend, version):
+@pytest.mark.parametrize("local_config", [False, True])
+def test_golden_render_is_the_generators_naive_render_of_the_run(
+    pd, monkeypatch, tmp_path, backend, version, local_config
+):
     """render_golden runs naive_render.py with the interpreter of the generator's environment. What
     lands under golden/ is what the generator's naive path gives for the run's model, GPU count,
     system, release, deployment target and cli_extra_args: every artifact, and the generator
@@ -331,6 +334,7 @@ def test_golden_render_is_the_generators_naive_render_of_the_run(pd, monkeypatch
     from aisim.generator.api import generate_naive_config, load_generator_overrides
     from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
     from aisim_core.sdk import perf_database
+    from aisim_core.sdk.utils import _get_model_config_path
 
     monkeypatch.setattr(pd, "GEN_PYTHON", Path(sys.executable))
     monkeypatch.setattr(pd, "AIS_SRC", str(Path(aisim.__file__).resolve().parents[1]))
@@ -346,6 +350,13 @@ def test_golden_render_is_the_generators_naive_render_of_the_run(pd, monkeypatch
         "cli_extra_args": ["--systems-paths", str(PACKAGED_SYSTEMS_DIR)]
         + [arg for s in sets for arg in ("--generator-set", s)],
     }
+    model_path = run["repo"]
+    if local_config:
+        config = tmp_path / "local-model" / "config.json"
+        config.parent.mkdir()
+        config.write_bytes((_get_model_config_path() / "Qwen--Qwen3-32B_config.json").read_bytes())
+        run["cli_extra_args"] += ["--model-path", str(config)]
+        model_path = str(config.parent)
     art = pd.render_golden(run, pd.campaign_dir("naive"))
     assert art is not None, run.get("golden_error")
     assert run["golden_facts"] == {"applied": True}
@@ -356,7 +367,7 @@ def test_golden_render_is_the_generators_naive_render_of_the_run(pd, monkeypatch
     assert replay.returncode == 0, replay.stderr
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(PACKAGED_SYSTEMS_DIR)])
     want = generate_naive_config(
-        run["repo"],
+        model_path,
         run["tp"],
         run["system"],
         run["backend"],
@@ -465,6 +476,11 @@ def test_naive_render_refuses_the_repos_the_legacy_command_refused(naive_render,
     fetched.clear()
     assert naive_render.model_path("Qwen/Qwen3-32B") == "Qwen/Qwen3-32B"
     assert naive_render.model_path(str(tmp_path)) == str(tmp_path)
+    config = tmp_path / "config.json"
+    config.write_text("{}")
+    assert naive_render.model_path(str(config)) == str(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    assert naive_render.model_path("config.json") == "."
     assert fetched == []
 
 

@@ -181,7 +181,7 @@ def test_cli_smoke_timeout_waits_for_the_supervised_tree(create_charts_module, m
     signals = []
 
     class SmokeProcess(subprocess.Popen):
-        def communicate(self, input=None, timeout=None):  # noqa: A002 - Popen signature
+        def wait(self, timeout=None):
             if timeout == 240:
                 deadline = time.monotonic() + 15
                 while not ready.exists() and self.poll() is None and time.monotonic() < deadline:
@@ -191,7 +191,7 @@ def test_cli_smoke_timeout_waits_for_the_supervised_tree(create_charts_module, m
                 timeout = 0.05
             elif timeout == 15:
                 timeout = 0.1 if ignore_cancel else timeout
-            return super().communicate(input=input, timeout=timeout)
+            return super().wait(timeout=timeout)
 
         def send_signal(self, sig):
             signals.append(sig)
@@ -214,6 +214,72 @@ def test_cli_smoke_timeout_waits_for_the_supervised_tree(create_charts_module, m
                 assert process.status() in {psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD}
             except psutil.NoSuchProcess:
                 pass
+        assert not Path(cmd[cmd.index("--config") + 1]).parent.exists()
+    finally:
+        terminate_processes(processes)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="separate POSIX sessions reproduce the recommendation worker tree")
+@pytest.mark.parametrize("exit_during_timeout", [False, True])
+def test_cli_smoke_output_does_not_wait_for_an_orphaned_worker(
+    create_charts_module, monkeypatch, tmp_path, exit_during_timeout
+):
+    """A supervisor lost before tree sampling must not leave us waiting for its worker's output handles."""
+    import psutil
+
+    from aisim.supervision import terminate_processes
+
+    ready = tmp_path / "worker-pid"
+    worker = (
+        "import os, sys, time; from pathlib import Path; "
+        "print('worker started', flush=True); print('worker diagnostic', file=sys.stderr, flush=True); "
+        f"pending = Path({str(ready.with_suffix('.tmp'))!r}); "
+        "pending.write_text(str(os.getpid())); "
+        f"pending.replace({str(ready)!r}); time.sleep(120)"
+    )
+    supervisor = (
+        "import sys; from aisim.supervision import run_process; "
+        "from aisim.config.common import ResourceConfig; "
+        f"run_process([sys.executable, '-c', {worker!r}], policy=ResourceConfig())"
+    )
+    processes = []
+    drain_started = []
+
+    class SmokeProcess(subprocess.Popen):
+        def wait(self, timeout=None):
+            if timeout == 240:
+                deadline = time.monotonic() + 15
+                while not ready.exists() and self.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                assert ready.exists(), "supervised worker did not start"
+                processes.append(psutil.Process(int(ready.read_text())))
+                expired = None
+                if exit_during_timeout:
+                    with pytest.raises(subprocess.TimeoutExpired) as caught:
+                        super().wait(timeout=0.05)
+                    expired = caught.value
+                self.kill()  # bypass the real supervisor's cleanup before the chart samples descendants
+                super().wait(timeout=5)
+                assert processes[-1].ppid() != self.pid
+                drain_started.append(time.monotonic())
+                if expired is not None:
+                    raise expired
+            return super().wait(timeout=timeout)
+
+    def popen(cmd, **kwargs):
+        process = SmokeProcess([sys.executable, "-c", supervisor], **kwargs)
+        processes.append(psutil.Process(process.pid))
+        return process
+
+    monkeypatch.setattr(create_charts_module.subprocess, "Popen", popen)
+    try:
+        cmd, ok, out, err = create_charts_module.run_cli_smoke_test("h200_sxm", "sglang", "0.5.21")
+        assert not ok
+        assert "worker started" in out and "worker diagnostic" in err
+        assert ("timed out after 240s" in err) == exit_during_timeout
+        assert time.monotonic() - drain_started[0] < 3
+        # The worker still owns its output handles: returning did not depend on EOF.
+        assert processes[-1].is_running() and processes[-1].status() != psutil.STATUS_ZOMBIE
         assert not Path(cmd[cmd.index("--config") + 1]).parent.exists()
     finally:
         terminate_processes(processes)

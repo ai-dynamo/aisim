@@ -35,6 +35,8 @@ def model_path(value: str) -> str:
     rejects, from the raw config (naive._estimate_model_weight_bytes)."""
     if os.path.isdir(value) or value in DefaultHFModels:
         return value
+    if os.path.isfile(value) and os.path.basename(value) == "config.json":
+        return os.path.dirname(value) or "."
     try:
         get_model_config_from_model_path(value)
     except Exception as exc:

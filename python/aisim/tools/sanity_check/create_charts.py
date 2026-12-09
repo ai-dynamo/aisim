@@ -319,34 +319,48 @@ def run_cli_smoke_test(system: str, backend: str, backend_version: str) -> tuple
         cmd = [sys.executable, "-m", "aisim", "recommend", "--stack", "engine", "--config", config_path]
         cmd += ["--output-dir", os.path.join(workdir, "out")]
         try:
-            with subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                start_new_session=os.name == "posix",
-            ) as process:
+            # Detached workers can outlive the supervisor and retain its output
+            # handles. Files let us read the diagnostics without waiting for EOF
+            # on inherited pipes after cancellation or an early supervisor exit.
+            with (
+                tempfile.TemporaryFile(mode="w+t") as stdout,
+                tempfile.TemporaryFile(mode="w+t") as stderr,
+                subprocess.Popen(
+                    cmd,
+                    stdout=stdout,
+                    stderr=stderr,
+                    text=True,
+                    start_new_session=os.name == "posix",
+                ) as process,
+            ):
                 tree = OwnedTree(process)
+                timed_out = False
                 try:
-                    out, err = process.communicate(timeout=240)
+                    process.wait(timeout=240)
                 except subprocess.TimeoutExpired:
                     # The supervisor's SIGINT handler closes its separately
                     # sessioned workers. Killing it first would orphan them.
+                    timed_out = True
                     tree.sample()
                     try:
                         process.send_signal(signal.SIGINT)
                         try:
-                            process.communicate(timeout=15)
+                            process.wait(timeout=15)
                         except subprocess.TimeoutExpired:
                             pass
                     finally:
                         tree.close()
-                    out, err = process.communicate()
-                    return (cmd, False, out or "", (err or "") + "\n(Command timed out after 240s)")
                 except BaseException:
                     tree.close()
                     raise
-                return (cmd, process.returncode == 0, out or "", err or "")
+                stdout.seek(0)
+                stderr.seek(0)
+                # Snapshot the sizes so a surviving writer cannot extend the read.
+                out = stdout.read(os.fstat(stdout.fileno()).st_size)
+                err = stderr.read(os.fstat(stderr.fileno()).st_size)
+                if timed_out:
+                    return (cmd, False, out, err + "\n(Command timed out after 240s)")
+                return (cmd, process.returncode == 0, out, err)
         except Exception as e:
             return (cmd, False, "", str(e))
 
