@@ -23,8 +23,8 @@ conclusion here is about steady-state single-stream latency at one shape.
 
 | item | value |
 | --- | --- |
-| node | `psap-de-h200-cluster-6mgmp-gpu-h200-7zgjh`, 8 × H200 (sm90), 250 G root with 116 G free at start |
-| namespace | `aisimulate-qwen38`, PVC `qwen38-model-cache` (1 Ti RWX NFS, `pvc-84822c11-…`) |
+| hardware | one node, 8 × H200 (sm90), 250 G root with 116 G free at start |
+| model cache | 1 Ti RWX NFS volume |
 | vLLM | `v0.31.0`, `sha256:c1c9f6fd…67c3` |
 | SGLang | `v0.5.21`, `sha256:b1259f3e…f469` |
 | BF16 checkpoint | `Qwen/Qwen3.8-Flash-Next` @ `de4b8e4d43b917e7706784d8bb445c9af86a3540`, 360,023,351,514 B |
@@ -68,12 +68,14 @@ GiB/rank (FP8) in vLLM.
 Predicted values are `aisimulate predict --stack engine` on the identical
 traffic (`max_batched_tokens 8192`, `max_sequences 8`, concurrency 1).
 
-The committed `predictions/*.json` were rendered before the QSA fused halves
-moved inside the MSA module op, so their per-op lists still name
-`context_qsa_output_gate_gemm` / `context_qsa_indexer_k_gemm` (and the
-generation pair). Those widths are now `output_gate_dim` / `indexer_k_dim` on
-the module and are charged inside it. The move is FLOPS-exact, so the totals
-below are unchanged; only the op attribution differs.
+The prediction outputs are not committed: they are regenerable from the
+`predict-*.yaml` configs (see [Reproduce](#reproduce)). The values below were
+rendered before the QSA fused halves moved inside the MSA module op, when the
+per-op lists still named `context_qsa_output_gate_gemm` /
+`context_qsa_indexer_k_gemm` (and the generation pair). Those widths are now
+`output_gate_dim` / `indexer_k_dim` on the module and are charged inside it.
+The move is FLOPS-exact, so the totals below are unchanged; only the op
+attribution of a fresh render differs.
 
 | backend | precision | TTFT meas (ms) | TTFT pred | Δ | TPOT meas | TPOT pred | Δ | out tok/s meas | pred | Δ |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |

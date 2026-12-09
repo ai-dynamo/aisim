@@ -338,8 +338,10 @@ serving topology). Both complete with `source=aic` and the pinned data version.
 | output throughput (tok/s) | 946.1 | 935.4 |
 | request throughput (req/s) | 7.39 | 7.31 |
 
-Artifacts are under `predict-vllm/` and `predict-sglang/`. Power detail is
-unavailable (insufficient energy coverage); this bundle makes no power claim.
+The run outputs (`prediction.json`, `resource-runtime.json`,
+`execution-events.jsonl`) are not committed; they come from the command below,
+under the conditions the next paragraph gives. Power detail is unavailable
+(insufficient energy coverage); this bundle makes no power claim.
 These numbers are a plumbing smoke, not an accuracy result.
 
 Both runs read the merged tables from the repository tree as it stood before
@@ -356,8 +358,7 @@ Reproduce from the repository root:
 ```bash
 python/aisimulate/.venv/bin/aisimulate predict \
   --config benchmarks/evidence/collector/qwen38-c3.5/configs/predict-vllm.yaml \
-  --output-dir benchmarks/evidence/collector/qwen38-c3.5/predict-vllm \
-  --overwrite
+  --output-dir ./out/qwen38-c3.5-predict-vllm
 ```
 
 Use `predict-sglang.yaml` for the SGLang run.
