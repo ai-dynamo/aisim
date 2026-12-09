@@ -1307,17 +1307,25 @@ where
         };
         let sample_ordinal = telemetry.next_sample_ordinal();
         let interval_start_ms = telemetry.interval_start_ms();
-        let (decode_scheduler_metrics, decode_interval_metrics, traffic) = match kind {
-            ReplayTelemetrySampleKind::Baseline => (
-                self.engine.telemetry_gauges_snapshot(),
-                ReplaySchedulerIntervalMetrics::default(),
-                ReplayTrafficMetricsSnapshot::default(),
-            ),
-            ReplayTelemetrySampleKind::Periodic | ReplayTelemetrySampleKind::Final => {
-                let (gauges, interval) = self.engine.take_telemetry_snapshot()?;
-                (gauges, interval, self.traffic.drain_telemetry(self.now_ms))
-            }
-        };
+        let (decode_scheduler_metrics, decode_interval_metrics, decode_rank_intervals, traffic) =
+            match kind {
+                ReplayTelemetrySampleKind::Baseline => (
+                    self.engine.telemetry_gauges_snapshot(),
+                    ReplaySchedulerIntervalMetrics::default(),
+                    Vec::new(),
+                    ReplayTrafficMetricsSnapshot::default(),
+                ),
+                ReplayTelemetrySampleKind::Periodic | ReplayTelemetrySampleKind::Final => {
+                    let (gauges, interval, rank_intervals) =
+                        self.engine.take_telemetry_snapshot()?;
+                    (
+                        gauges,
+                        interval,
+                        rank_intervals,
+                        self.traffic.drain_telemetry(self.now_ms),
+                    )
+                }
+            };
         let host_caches = self
             .engine
             .host_cache_snapshots(true)
@@ -1342,6 +1350,8 @@ where
             decode_scheduler_metrics,
             prefill_interval_metrics: ReplaySchedulerIntervalMetrics::default(),
             decode_interval_metrics,
+            prefill_rank_intervals: Vec::new(),
+            decode_rank_intervals,
             router_pending_prefill_requests: 0,
             router_pending_decode_requests: self.placement.pending_count(),
             active_prefill_ids: Vec::new(),

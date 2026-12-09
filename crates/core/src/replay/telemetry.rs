@@ -124,6 +124,15 @@ pub struct ReplayRankOutputTokens {
     pub delivered_output_tokens: u64,
 }
 
+/// Scheduler counters for a rank that made observations in this interval.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+pub struct ReplayRankSchedulerInterval {
+    pub worker_id: usize,
+    pub dp_rank: u32,
+    pub preemptions: u64,
+    pub g1_prefix_cache_lookup: Option<crate::engine::PrefixCacheLookupCounts>,
+}
+
 /// Traffic observations over one telemetry interval.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct ReplayTrafficMetricsSnapshot {
@@ -195,6 +204,11 @@ pub struct ReplayTelemetrySnapshot {
     pub decode_scheduler_metrics: Vec<ReplaySchedulerMetricsSnapshot>,
     pub prefill_interval_metrics: ReplaySchedulerIntervalMetrics,
     pub decode_interval_metrics: ReplaySchedulerIntervalMetrics,
+    /// Sparse interval rows, including observations from ranks that retired.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub prefill_rank_intervals: Vec<ReplayRankSchedulerInterval>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub decode_rank_intervals: Vec<ReplayRankSchedulerInterval>,
     /// Requests admitted by Replay but still awaiting worker placement.
     pub router_pending_prefill_requests: usize,
     pub router_pending_decode_requests: usize,
@@ -846,6 +860,8 @@ mod tests {
             traffic: ReplayTrafficMetricsSnapshot::default(),
             prefill_scheduler_metrics: Vec::new(),
             decode_scheduler_metrics: Vec::new(),
+            prefill_rank_intervals: Vec::new(),
+            decode_rank_intervals: Vec::new(),
             prefill_interval_metrics: ReplaySchedulerIntervalMetrics::default(),
             decode_interval_metrics: ReplaySchedulerIntervalMetrics::default(),
             router_pending_prefill_requests: 0,
