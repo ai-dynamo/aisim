@@ -17,6 +17,7 @@ family dir of the same (backend, version).
 
 from __future__ import annotations
 
+import errno
 import importlib.util
 import os
 import signal
@@ -687,6 +688,175 @@ def test_cli_smoke_timeout_waits_for_the_supervised_tree(
         assert not Path(cmd[cmd.index("--config") + 1]).parent.exists()
     finally:
         terminate_processes(processes)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="exercise detached POSIX processes and signal escalation")
+@pytest.mark.parametrize("inspection_error", ["emfile", "access_denied"])
+@pytest.mark.parametrize("shutdown", ["timeout", "cancellation", "polling", "supervisor_exit"])
+def test_cli_smoke_inspection_failure_cannot_prevent_cleanup(
+    create_charts_module, monkeypatch, tmp_path, inspection_error, shutdown
+):
+    """A failed final sample must retain detached workers and still reap the supervisor."""
+    import threading
+
+    import psutil
+
+    from aisim.supervision import OwnedTree, terminate_processes
+
+    ready = tmp_path / "worker-pid"
+    worker = (
+        "import os, signal, time; from pathlib import Path; "
+        "signal.signal(signal.SIGINT, signal.SIG_IGN); signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        f"pending = Path({str(ready.with_suffix('.tmp'))!r}); pending.write_text(str(os.getpid())); "
+        f"pending.replace({str(ready)!r}); time.sleep(120)"
+    )
+    supervisor = (
+        "import signal, subprocess, sys, time; "
+        "signal.signal(signal.SIGINT, signal.SIG_IGN); signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        f"subprocess.Popen([sys.executable, '-c', {worker!r}], start_new_session=True); "
+        # A broken Popen.__exit__ returns after five seconds instead of hanging
+        # the test indefinitely. Correct cleanup must kill and reap it first.
+        "print('supervisor started', flush=True); time.sleep(5)"
+    )
+    processes = []
+    trees = []
+    samples_failed = []
+    final_poll_sampled = []
+    signals = []
+    cleanup_started = []
+    cancel = threading.Event()
+    real_monotonic = time.monotonic
+
+    class FailingTree(OwnedTree):
+        def __init__(self, process):
+            super().__init__(process)
+            trees.append(self)
+
+        def sample(self):
+            if cleanup_started:
+                if shutdown in {"timeout", "supervisor_exit"} and not final_poll_sampled:
+                    # Let the loop observe its deadline/exit first; only the
+                    # final cleanup inspection fails in these two cases.
+                    final_poll_sampled.append(True)
+                    return super().sample()
+                samples_failed.append(True)
+                if inspection_error == "emfile":
+                    raise OSError(errno.EMFILE, "Too many open files")
+                raise psutil.AccessDenied(self.process.pid)
+            return super().sample()
+
+    class SmokeProcess(subprocess.Popen):
+        def wait(self, timeout=None):
+            if timeout is not None and timeout <= 0.1 and not cleanup_started:
+                deadline = real_monotonic() + 10
+                while not ready.exists() and self.poll() is None and real_monotonic() < deadline:
+                    time.sleep(0.01)
+                assert ready.exists(), "detached worker did not start"
+                processes.append(psutil.Process(int(ready.read_text())))
+                trees[0].sample()
+                assert processes[-1].pid in {pid for pid, _ in trees[0].known}
+                if shutdown == "supervisor_exit":
+                    self.kill()
+                    super().wait(timeout=3)
+                cleanup_started.append(real_monotonic())
+                if shutdown == "timeout":
+                    monkeypatch.setattr(create_charts_module, "monotonic", lambda: real_monotonic() + 240)
+                elif shutdown == "cancellation":
+                    cancel.set()
+            elif timeout == 15:
+                # Exercise escalation without spending the production grace
+                # period on each deliberately uncooperative supervisor.
+                timeout = 0.1
+            return super().wait(timeout=timeout)
+
+        def send_signal(self, sig):
+            signals.append(sig)
+            return super().send_signal(sig)
+
+    real_processes = []
+
+    def popen(cmd, **kwargs):
+        process = SmokeProcess([sys.executable, "-c", supervisor], **kwargs)
+        real_processes.append(process)
+        processes.append(psutil.Process(process.pid))
+        return process
+
+    monkeypatch.setattr(create_charts_module.subprocess, "Popen", popen)
+    monkeypatch.setattr(create_charts_module, "OwnedTree", FailingTree)
+    monkeypatch.setattr(
+        create_charts_module, "terminate_processes", lambda processes: terminate_processes(processes, grace=0.1)
+    )
+    try:
+        if shutdown == "cancellation":
+            with pytest.raises(KeyboardInterrupt):
+                create_charts_module.run_cli_smoke_test("h200_sxm", "sglang", "0.5.21", cancel_event=cancel)
+        else:
+            _cmd, ok, out, err = create_charts_module.run_cli_smoke_test("h200_sxm", "sglang", "0.5.21")
+            assert not ok
+            if shutdown == "timeout":
+                assert "timed out after 240s" in err
+                assert "supervisor started" in out
+            elif shutdown == "polling":
+                expected = "Too many open files" if inspection_error == "emfile" else "pid="
+                assert expected in err
+        assert samples_failed, "the final process inspection must actually fail"
+        assert real_monotonic() - cleanup_started[0] < 4
+        assert real_processes[0].returncode == -signal.SIGKILL
+        if shutdown != "supervisor_exit":
+            assert signal.SIGINT in signals
+        for process in processes:
+            try:
+                assert process.status() in {psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD}
+            except psutil.NoSuchProcess:
+                pass
+    finally:
+        terminate_processes(processes)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="exercise POSIX signal escalation")
+def test_cli_smoke_failed_tree_construction_and_discovery_still_reap_supervisor(
+    create_charts_module, monkeypatch, tmp_path
+):
+    """Resource exhaustion may prevent both ownership setup and fallback discovery."""
+    import psutil
+
+    ready = tmp_path / "supervisor-ready"
+    supervisor = (
+        "import signal, time; from pathlib import Path; "
+        "signal.signal(signal.SIGINT, signal.SIG_IGN); signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        f"Path({str(ready)!r}).touch(); time.sleep(5)"
+    )
+    processes = []
+
+    class SmokeProcess(subprocess.Popen):
+        def wait(self, timeout=None):
+            return super().wait(timeout=0.1 if timeout == 15 else timeout)
+
+    def popen(cmd, **kwargs):
+        process = SmokeProcess([sys.executable, "-c", supervisor], **kwargs)
+        processes.append(process)
+        deadline = time.monotonic() + 10
+        while not ready.exists() and process.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert ready.exists(), "supervisor did not start"
+        return process
+
+    def fail_inspection(*args, **kwargs):
+        raise OSError(errno.EMFILE, "Too many open files")
+
+    monkeypatch.setattr(create_charts_module.subprocess, "Popen", popen)
+    monkeypatch.setattr(create_charts_module, "OwnedTree", fail_inspection)
+    monkeypatch.setattr(psutil.Process, "children", fail_inspection)
+    started = time.monotonic()
+    try:
+        _cmd, ok, _out, err = create_charts_module.run_cli_smoke_test("h200_sxm", "sglang", "0.5.21")
+        assert not ok and "Too many open files" in err
+        assert processes[0].returncode == -signal.SIGKILL
+        assert time.monotonic() - started < 4
+    finally:
+        for process in processes:
+            process.kill()
+            process.wait(timeout=4)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="cancellation targets the chart's POSIX process group")

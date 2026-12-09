@@ -294,7 +294,8 @@ class SkippedSiliconPoints:
 
 def cli_smoke_config(system: str, backend: str, backend_version: str, *, systems_root: str | None = None) -> dict:
     """The smoke search: aggregated deployments of the default model within 16 GPUs, priced
-    from this system/backend/version. Eight seeded trials; it passes when one is selected."""
+    from this system/backend/version. Eight seeded trials; success requires recommend to exit zero.
+    A selected configuration alone is insufficient: another candidate can hit a resource limit."""
     return {
         "traffic": {
             "source": {"type": "synthetic", "input_tokens": 1024, "output_tokens": 128},
@@ -325,35 +326,54 @@ def cli_smoke_config(system: str, backend: str, backend_version: str, *, systems
     }
 
 
-def _close_untracked_smoke_process(process: subprocess.Popen) -> None:
-    """Bound cleanup when cancellation interrupts process-tree construction."""
+def _close_smoke_process(process: subprocess.Popen, tree: OwnedTree | None = None) -> None:
+    """Bound shutdown and reaping even when final process discovery fails."""
+    descendants = []
     try:
-        descendants = psutil.Process(process.pid).children(recursive=True)
-    except psutil.Error:
-        # A monitoring failure must still stop and reap the known child.
-        descendants = []
-    try:
-        # Let the supervisor close workers that detached or start during shutdown.
-        process.send_signal(signal.SIGINT)
         try:
-            process.wait(timeout=15)
-        except subprocess.TimeoutExpired:
-            pass
+            if tree is None:
+                descendants = psutil.Process(process.pid).children(recursive=True)
+            else:
+                tree.sample()
+        except (psutil.Error, OSError) as exc:
+            logger.warning("Could not inspect smoke processes during cleanup: %s", exc)
+        finally:
+            if tree is not None:
+                # Sampling can fail partway through. Retain every identity already
+                # observed, including detached descendants whose parent has exited.
+                descendants = [p for p in tree.known.values() if p.pid != process.pid]
+        # Let the supervisor close workers that detached or start during shutdown.
+        if process.poll() is None:
+            process.send_signal(signal.SIGINT)
+            try:
+                process.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                pass
     finally:
         try:
-            terminate_processes(descendants)
-        finally:
             if os.name == "posix":
                 try:
-                    os.killpg(process.pid, signal.SIGKILL)
+                    os.killpg(process.pid, signal.SIGTERM)
                 except ProcessLookupError:
                     pass
                 except PermissionError:
                     if process.poll() is None:
                         raise
-            if process.poll() is None:
-                process.kill()
-            process.wait(timeout=4)
+            terminate_processes(descendants)
+        finally:
+            try:
+                if os.name == "posix":
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    except PermissionError:
+                        if process.poll() is None:
+                            raise
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                process.wait(timeout=4)
 
 
 def run_cli_smoke_test(
@@ -433,7 +453,7 @@ def run_cli_smoke_test(
                 except BaseException:
                     # Custom signal handlers can raise before tree assignment.
                     # Reap before Popen.__exit__ can enter its unbounded wait.
-                    _close_untracked_smoke_process(process)
+                    _close_smoke_process(process)
                     raise
                 timed_out = False
                 try:
@@ -460,18 +480,12 @@ def run_cli_smoke_test(
                     # sessioned workers, including ones launched after our
                     # last sample. Killing it first would orphan them.
                     timed_out = isinstance(exc, subprocess.TimeoutExpired)
-                    tree.sample()
-                    process.send_signal(signal.SIGINT)
-                    try:
-                        process.wait(timeout=15)
-                    except subprocess.TimeoutExpired:
-                        pass
                     if not timed_out:
                         raise
                 finally:
                     # Close tracked survivors on early supervisor exit too;
                     # they may have detached into their own process sessions.
-                    tree.close()
+                    _close_smoke_process(process, tree)
                 stdout.seek(0)
                 stderr.seek(0)
                 # Snapshot the sizes so a surviving writer cannot extend the read.
