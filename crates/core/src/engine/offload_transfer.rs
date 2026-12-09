@@ -128,7 +128,8 @@ struct RateScratch {
     rate_groups: FxHashMap<u64, usize>,
     /// The jobs of `FairTransfers` by rate, kept with its `rates`; a step that
     /// completes nothing reads its next event here instead of pricing every
-    /// job. Here so an idle tier stays small.
+    /// job. State, not a buffer: it is in this box so that `FairTransfers`
+    /// itself does not grow.
     groups: Vec<RateGroup>,
 }
 
@@ -634,9 +635,16 @@ impl FairTransfers {
                 events.extend(self.event_times(&self.rates.borrow()));
             }
             let rates = self.rates.get_mut();
+            let mut finished = !quiet;
             if quiet {
                 for (job, &rate) in self.jobs.iter_mut().zip(rates.iter()) {
                     job.bytes = (job.bytes - elapsed * rate).max(0.0);
+                }
+                // Each group's fewest bytes take the same step, so they show
+                // whether the step drained a job that was not due.
+                for group in &mut self.scratch.get_mut().groups {
+                    group.least = (group.least - elapsed * group.rate).max(0.0);
+                    finished |= group.least == 0.0;
                 }
             } else {
                 for ((job, &rate), &event) in self.jobs.iter_mut().zip(rates.iter()).zip(&events) {
@@ -650,13 +658,6 @@ impl FairTransfers {
                         (job.bytes - elapsed * rate).max(0.0)
                     };
                 }
-            }
-            // Each group's fewest bytes take the same step, so they show
-            // whether the step drained a job that was not due.
-            let mut finished = !quiet;
-            for group in &mut self.scratch.get_mut().groups {
-                group.least = (group.least - elapsed * group.rate).max(0.0);
-                finished |= group.least == 0.0;
             }
             self.now = next;
             // A waiter starts after the step that reaches its first byte, so
@@ -675,6 +676,9 @@ impl FairTransfers {
                     }
                     !done(job)
                 });
+                // A step with a due job completes it, so the groups that step
+                // left alone are rebuilt before they are read.
+                debug_assert!(quiet || completed.len() != before);
                 if completed.len() != before {
                     self.invalidate();
                 }
@@ -1055,6 +1059,19 @@ mod tests {
             run(vec![job(0, 0, Direction::Write, 1.0, (0.0, 0.0)), empty]),
             [(1, 1.0), (0, 1.0)]
         );
+    }
+
+    #[test]
+    fn a_step_short_of_a_completion_can_drain_the_job() {
+        // 35 kB at 1 GB/s end at 0.035 ms. One ULP earlier the job is not
+        // due, but the bytes the step moves round to all of them.
+        let mut short = job(0, 0, Direction::Write, 0.0, (1.0, 0.0));
+        short.bytes = 35_000.0;
+        let mut transfers = FairTransfers::default();
+        transfers.submit(short);
+        let target = 0.035_f64.next_down();
+        assert!(transfers.next_event().is_some_and(|event| event > target));
+        assert_eq!(transfers.advance(target), [(0, target)]);
     }
 
     #[test]
