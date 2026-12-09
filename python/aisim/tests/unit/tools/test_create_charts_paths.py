@@ -163,6 +163,45 @@ def test_cli_smoke_test_is_an_aisim_recommend_search_on_the_data_version(create_
     assert signal.getsignal(signal.SIGINT) == previous_sigint
 
 
+@pytest.mark.parametrize("relative_root", [False, True])
+def test_cli_smoke_preserves_explicit_systems_root_in_temporary_yaml(
+    create_charts_module, monkeypatch, tmp_path, relative_root
+):
+    """The YAML loader and child environment must use the root checked by preflight."""
+    root = tmp_path / "staged-systems"
+    for name in create_charts_module.CLI_SMOKE_REQUIRED_PERF_FILES:
+        _touch(root, f"data/h200_sxm/sglang/0.5.21/{name}")
+    monkeypatch.chdir(tmp_path)
+    systems_root = root.name if relative_root else str(root)
+    run_smoke, reason = create_charts_module.should_run_cli_smoke_test(
+        "h200_sxm", "sglang", "0.5.21", systems_root=systems_root
+    )
+    assert run_smoke, reason
+
+    real_popen = subprocess.Popen
+
+    def popen(cmd, **kwargs):
+        # Exercise recommend's actual file loader from the temporary YAML,
+        # without running a search against the preflight's placeholder tables.
+        script = (
+            "import os, sys; from pathlib import Path; "
+            "from aisim.config.cli import CoreRecommendationConfig; "
+            "config = CoreRecommendationConfig.from_yaml(sys.argv[1]); "
+            "root = config.engine.systems_paths[0]; "
+            "assert root == os.environ['AICONFIGURATOR_SYSTEMS_PATH']; "
+            "assert (Path(root) / 'data/h200_sxm/sglang/0.5.21/gemm_perf.parquet').is_file(); "
+            "print(root)"
+        )
+        return real_popen([sys.executable, "-c", script, cmd[cmd.index("--config") + 1]], **kwargs)
+
+    monkeypatch.setattr(create_charts_module.subprocess, "Popen", popen)
+    _cmd, ok, stdout, stderr = create_charts_module.run_cli_smoke_test(
+        "h200_sxm", "sglang", "0.5.21", systems_root=systems_root
+    )
+    assert ok, stderr
+    assert stdout.strip() == str(root)
+
+
 @pytest.mark.skipif(os.name != "posix", reason="the child sends SIGTERM to its parent")
 @pytest.mark.parametrize("disposition", ["custom", "ignored"])
 @pytest.mark.parametrize("exit_code", [0, 1])

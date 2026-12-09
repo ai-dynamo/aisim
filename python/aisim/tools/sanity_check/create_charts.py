@@ -310,7 +310,9 @@ def cli_smoke_config(system: str, backend: str, backend_version: str, *, systems
             # data may be a symlink to tables on another mount; the specs stay beside the link.
             "ais_perf_model": {
                 "systems_paths": [
-                    systems_root if systems_root is not None else str(Path(_systems_data_root()).parent.resolve())
+                    str(Path(systems_root).resolve())
+                    if systems_root is not None
+                    else str(Path(_systems_data_root()).parent.resolve())
                 ],
                 # This validates operation tables; whole-model timing must not
                 # turn missing operation coverage into a successful smoke test.
