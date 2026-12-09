@@ -380,7 +380,11 @@ def _run_process(
     try:
         while True:
             if termination.received:
-                reason, status = "execution cancelled", "cancelled"
+                # A worker that already exited keeps its own exit classification, so a crash or
+                # an OOM kill that happened before the stop request is not reported as cancelled.
+                # run_process reclassifies the exit only when the received signal killed it.
+                if process.poll() is None:
+                    reason, status = "execution cancelled", "cancelled"
                 break
             current = discover_host()
             rss = current.process_memory_bytes + tree.sample()

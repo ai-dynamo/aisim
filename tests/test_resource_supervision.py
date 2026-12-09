@@ -1315,6 +1315,49 @@ def test_worker_killed_by_a_different_signal_during_a_stop_request_still_fails(t
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+@pytest.mark.parametrize(("worker_signal", "status"), [("SIGKILL", "failed"), ("SIGTERM", "cancelled")])
+def test_a_stop_request_after_the_worker_died_keeps_the_exit_classification(
+    tmp_path, monkeypatch, worker_signal, status
+):
+    import signal
+    import time
+
+    import psutil
+
+    import aisim.supervision as supervision
+
+    # The worker dies while the supervisor sleeps between polls, and SIGTERM reaches the
+    # supervisor before the next loop-top check, so that check sees the stop request first.
+    dying = tmp_path / "dying"
+    sleep = time.sleep
+    sent = []
+
+    def sleep_then_sigterm(seconds):
+        sleep(seconds)
+        if sent or not dying.exists():
+            return
+        worker = psutil.Process(int(dying.read_text()))
+        deadline = time.monotonic() + 5
+        while worker.status() != psutil.STATUS_ZOMBIE and time.monotonic() < deadline:
+            sleep(0.01)
+        sent.append(True)
+        signal.raise_signal(signal.SIGTERM)
+
+    monkeypatch.setattr(supervision.time, "sleep", sleep_then_sigterm)
+    previous = signal.getsignal(signal.SIGTERM)
+    result = _run_script(
+        tmp_path,
+        "import os, signal\nfrom pathlib import Path\n"
+        f"Path({str(dying)!r}).write_text(str(os.getpid()))\n"
+        f"os.kill(os.getpid(), signal.{worker_signal})\n",
+    )
+    assert sent
+    assert result["status"] == status
+    assert result["exit_code"] == -getattr(signal, worker_signal)
+    assert signal.getsignal(signal.SIGTERM) is previous
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
 def test_a_handler_installed_outside_python_is_left_in_place(tmp_path, monkeypatch):
     import signal
 
