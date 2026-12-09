@@ -561,7 +561,15 @@ def test_chart_report_uses_one_root_for_plots_and_smoke(
 @pytest.mark.skipif(os.name != "posix", reason="cancellation targets the chart's POSIX process group")
 @pytest.mark.parametrize(
     ("interrupt_launch", "cancellation"),
-    [("popen", "sigint"), ("tree", "sigint"), ("tree", "sigterm"), ("tree_after_init", "sigterm"), ("tree", "error")],
+    [
+        ("popen", "sigint"),
+        ("popen", "sigterm"),
+        ("popen", "sigterm_error"),
+        ("tree", "sigint"),
+        ("tree", "sigterm"),
+        ("tree_after_init", "sigterm"),
+        ("tree", "error"),
+    ],
 )
 def test_cli_smoke_cancellation_during_outer_launch_stops_detached_workers(tmp_path, interrupt_launch, cancellation):
     """Launch failures must stop and reap the real supervisor and detached worker."""
@@ -582,7 +590,7 @@ def test_cli_smoke_cancellation_during_outer_launch_stops_detached_workers(tmp_p
         f"run_process([sys.executable, '-c', {worker!r}], policy=ResourceConfig())"
     )
     chart = f"""
-import importlib.util, os, signal, subprocess, sys, time, types
+import importlib.util, os, psutil, signal, subprocess, sys, time, types
 from pathlib import Path
 sys.modules['import_ipynb'] = types.ModuleType('import_ipynb')
 sys.modules['validate_database'] = types.ModuleType('validate_database')
@@ -591,8 +599,10 @@ module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 module._systems_data_root = lambda: {str(tmp_path / "data")!r}
 def caller_sigterm(signum, frame):
+    if {cancellation == "sigterm_error"!r}:
+        raise RuntimeError('caller cancelled recommendation')
     raise SystemExit(143)
-if {cancellation == "sigterm"!r}:
+if {cancellation.startswith("sigterm")!r}:
     signal.signal(signal.SIGTERM, caller_sigterm)
 def interrupt():
     deadline = time.monotonic() + 15
@@ -601,7 +611,7 @@ def interrupt():
     assert Path({str(ready)!r}).exists(), 'worker did not start'
     if {cancellation == "error"!r}:
         raise RuntimeError('cannot construct process tree')
-    os.killpg(os.getpgrp(), {signal.SIGTERM if cancellation == "sigterm" else signal.SIGINT})
+    os.killpg(os.getpgrp(), {signal.SIGTERM if cancellation.startswith("sigterm") else signal.SIGINT})
 real_popen = subprocess.Popen
 launched = []
 def popen(cmd, **kwargs):
@@ -629,10 +639,24 @@ except SystemExit as exc:
     assert {cancellation == "sigterm"!r} and exc.code == 143
     assert signal.getsignal(signal.SIGTERM) is caller_sigterm
     assert launched[0].returncode is not None, 'supervisor was not reaped'
-    raise
-assert {cancellation == "error"!r}, 'signal did not cancel the chart'
-assert not result[1] and 'cannot construct process tree' in result[3], result
+    # The caller catches cancellation and continues. Parent-death cleanup must
+    # not be what eventually stops the recommendation.
+else:
+    assert {cancellation in {"error", "sigterm_error"}!r}, 'signal did not cancel the chart'
+    expected_error = (
+        'caller cancelled recommendation' if {cancellation == "sigterm_error"!r} else 'cannot construct process tree'
+    )
+    assert not result[1] and expected_error in result[3], result
+if {cancellation.startswith("sigterm")!r}:
+    assert signal.getsignal(signal.SIGTERM) is caller_sigterm
 assert launched[0].returncode is not None, 'supervisor was not reaped'
+for path in ({str(supervisor_pid)!r}, {str(ready)!r}):
+    try:
+        owned = psutil.Process(int(Path(path).read_text()))
+        assert owned.status() in {{psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD}}, 'recommendation outlived cancellation'
+    except psutil.NoSuchProcess:
+        pass
+Path({str(tmp_path / "caller-continued")!r}).touch()
 """
     processes = []
     with (
@@ -645,8 +669,10 @@ assert launched[0].returncode is not None, 'supervisor was not reaped'
             processes.append(psutil.Process(process.pid))
             result = process.wait(timeout=30)
             diagnostics.seek(0)
-            expected_exit = {"sigint": 130, "sigterm": 143, "error": 0}[cancellation]
+            expected_exit = 130 if cancellation == "sigint" else 0
             assert result == expected_exit, diagnostics.read()
+            if cancellation != "sigint":
+                assert (tmp_path / "caller-continued").exists()
             assert ready.exists() and supervisor_pid.exists()
             for path in (supervisor_pid, ready):
                 try:
@@ -1562,9 +1588,10 @@ if __name__ == '__main__':
         assert not {p.pid for p in children}.intersection(pid for pid, _ in trees[0].known)
 
     def killpg(pgid, sig):
-        if launch_after_discovery and pgid == processes[0].pid and sig == signal.SIGTERM:
+        if launch_after_discovery and pgid == processes[1].pid and sig == signal.SIGSTOP and not launch.exists():
             # This is after cleanup's children.update(...) loop, with the
-            # supervisor already dead and the worker's own session still live.
+            # supervisor's group retired and the worker's own session still live.
+            # The freeze must capture the pool before terminating its owner.
             assert killed and not launch.exists()
             launch_pool()
         return real_killpg(pgid, sig)
@@ -1625,6 +1652,76 @@ if __name__ == '__main__':
             except psutil.NoSuchProcess:
                 pass
         terminate_processes(processes)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="process-group ownership is a POSIX contract")
+@pytest.mark.parametrize("reuse_at", ["escalation", "scan"])
+def test_cli_smoke_cleanup_retires_recycled_process_groups(create_charts_module, monkeypatch, reuse_at):
+    """A replacement job must receive neither group signals nor per-PID cleanup."""
+    charts = create_charts_module
+
+    class Identity:
+        def __init__(self, pid):
+            self.pid = pid
+            self.running = True
+            self.stopped = False
+
+        def is_running(self):
+            return self.running
+
+        def children(self, recursive=False):
+            return []
+
+        def kill(self):
+            pass
+
+        def status(self):
+            return charts.psutil.STATUS_STOPPED if self.stopped else charts.psutil.STATUS_SLEEPING
+
+    root, worker, other_worker = [Identity(pid) for pid in (100001, 100002, 100003)]
+    replacement = Identity(worker.pid)
+    root.running = False  # The supervisor has already exited and been reaped.
+    process = types.SimpleNamespace(pid=root.pid, poll=lambda: 7, wait=lambda timeout: 7)
+    tree = types.SimpleNamespace(
+        root=root, known={(p.pid, 1.0): p for p in (root, worker, other_worker)}, sample=lambda: None
+    )
+    replacement_signals = []
+    terminated = []
+    scanned = []
+    final_scan = []
+
+    def killpg(pgid, sig):
+        if pgid == worker.pid and not worker.running:
+            replacement_signals.append(sig)
+        if sig == signal.SIGSTOP:
+            for owner in (worker, other_worker):
+                if owner.pid == pgid:
+                    owner.stopped = True
+        if pgid == other_worker.pid and sig == signal.SIGKILL:
+            final_scan.append(True)
+
+    def terminate(processes):
+        terminated.extend(processes)
+        if reuse_at == "escalation":
+            # Model reaping the old group after TERM, during the grace waits.
+            worker.running = False
+
+    def process_iter():
+        if final_scan:
+            scanned.append(True)
+            worker.running = False
+            return iter([replacement])
+        return iter([worker, other_worker])
+
+    monkeypatch.setattr(charts.os, "getpgid", lambda pid: pid)
+    monkeypatch.setattr(charts.os, "killpg", killpg)
+    monkeypatch.setattr(charts, "terminate_processes", terminate)
+    monkeypatch.setattr(charts.psutil, "process_iter", process_iter)
+    charts._close_smoke_process(process, tree)
+
+    assert not replacement_signals, "escalation signalled a recycled group ID"
+    assert scanned, "the final scan must still handle the other owned group"
+    assert replacement not in terminated, "group-ID reuse is not process ownership"
 
 
 # --- main()'s changed-file parser: family-first (6-part) paths --------------

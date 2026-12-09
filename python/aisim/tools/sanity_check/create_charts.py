@@ -24,7 +24,7 @@ import threading
 from collections import defaultdict
 from contextlib import contextmanager
 from pathlib import Path
-from time import monotonic
+from time import monotonic, sleep
 
 import psutil
 import yaml
@@ -370,10 +370,59 @@ def _collect_smoke_workers(registration, descendants, process_groups):
                 continue
             descendants.append(worker)
         except psutil.NoSuchProcess:
-            worker = None
-        # Registration also retains a group whose leader exited before the
-        # first sample, leaving only its pool workers behind.
-        process_groups[pid] = worker
+            continue
+        process_groups[pid] = {worker}
+
+
+def _smoke_group_is_owned(pgid, process_groups):
+    """Retire numeric group IDs once no retained process identity proves ownership."""
+    owners = process_groups.get(pgid, set())
+    for owner in list(owners):
+        try:
+            if owner.is_running() and os.getpgid(owner.pid) == pgid and owner.is_running():
+                return True
+        except (psutil.NoSuchProcess, ProcessLookupError):
+            pass
+        except (psutil.Error, OSError) as exc:
+            logger.warning("Could not verify smoke process group ownership during cleanup: %s", exc)
+        owners.discard(owner)
+    process_groups.pop(pgid, None)
+    return False
+
+
+def _freeze_smoke_groups(process_groups, signal_groups):
+    """Freeze fallback cleanup's membership before any ownership anchor can exit."""
+    deadline = monotonic() + 4
+    previous_members = None
+    while True:
+        signal_groups(signal.SIGSTOP)
+        if not process_groups:
+            return set()
+        members = set()
+        stopped = True
+        for member in psutil.process_iter():
+            try:
+                pgid = os.getpgid(member.pid)
+                if not _smoke_group_is_owned(pgid, process_groups) or not member.is_running():
+                    continue
+                process_groups[pgid].add(member)
+                members.add(member)
+                stopped &= member.status() in {
+                    psutil.STATUS_STOPPED,
+                    psutil.STATUS_TRACING_STOP,
+                    psutil.STATUS_ZOMBIE,
+                    psutil.STATUS_DEAD,
+                }
+            except (psutil.NoSuchProcess, ProcessLookupError):
+                pass
+        # A fork can race the first process_iter snapshot before its parent
+        # stops. A second stable, fully stopped snapshot closes that window.
+        if stopped and members == previous_members:
+            return members
+        if monotonic() >= deadline:
+            raise RuntimeError("smoke process groups did not stop before cleanup")
+        previous_members = members
+        sleep(0.01)
 
 
 def _close_smoke_process(
@@ -385,26 +434,32 @@ def _close_smoke_process(
 ) -> None:
     """Bound shutdown and reaping even when final process discovery fails."""
     descendants = []
-    process_groups = {process.pid: None}
+    process_groups = {process.pid: {tree.root}} if tree is not None else {}
 
     def signal_groups(sig):
         if os.name != "posix":
             return
-        for pgid, owner in process_groups.items():
+        for pgid in list(process_groups):
+            if not _smoke_group_is_owned(pgid, process_groups):
+                continue
             try:
                 os.killpg(pgid, sig)
             except ProcessLookupError:
-                pass
+                process_groups.pop(pgid, None)
             except PermissionError:
                 # macOS can report EPERM for a group whose owner has exited.
-                owner_running = process.poll() is None if owner is None else owner.is_running()
-                if owner_running:
+                if _smoke_group_is_owned(pgid, process_groups):
                     raise
 
     try:
         try:
             if tree is None:
-                descendants = psutil.Process(process.pid).children(recursive=True)
+                # Before the first wait/poll, the unreaped child still pins its
+                # PID. Do not acquire a new identity from an already reaped PID.
+                if process.returncode is None:
+                    root = psutil.Process(process.pid)
+                    process_groups[root.pid] = {root}
+                    descendants = root.children(recursive=True)
             else:
                 tree.sample()
         except (psutil.Error, OSError) as exc:
@@ -442,6 +497,19 @@ def _close_smoke_process(
 
 
 def _terminate_smoke_workers(process, descendants, process_groups, signal_groups):
+    frozen = set()
+
+    def terminate_owned(members):
+        for member in members:
+            if member in frozen:
+                try:
+                    # Frozen fallback survivors cannot handle TERM. Do not
+                    # spend another grace period waiting for stopped processes.
+                    member.kill()
+                except psutil.NoSuchProcess:
+                    pass
+        terminate_processes(members)
+
     try:
         # The supervisor may have died after a tracked resource worker
         # started its pool. Retain detached workers' own groups too: another
@@ -453,7 +521,7 @@ def _terminate_smoke_workers(process, descendants, process_groups, signal_groups
                     # Only a verified owned group leader is safe to signal;
                     # an ordinary descendant may share the chart's group.
                     if os.getpgid(parent.pid) == parent.pid and parent.is_running():
-                        process_groups[parent.pid] = parent
+                        process_groups.setdefault(parent.pid, set()).add(parent)
                 except (psutil.NoSuchProcess, ProcessLookupError):
                     pass
                 except (psutil.Error, OSError) as exc:
@@ -464,13 +532,30 @@ def _terminate_smoke_workers(process, descendants, process_groups, signal_groups
                 pass
             except (psutil.Error, OSError) as exc:
                 logger.warning("Could not inspect smoke worker children during cleanup: %s", exc)
+        if os.name == "posix":
+            # A known member can keep proving ownership after its group leader
+            # is reaped. Never acquire members from an unverified numeric group.
+            for member in [*descendants, *children]:
+                try:
+                    pgid = os.getpgid(member.pid)
+                    if _smoke_group_is_owned(pgid, process_groups) and member.is_running():
+                        process_groups[pgid].add(member)
+                except (psutil.NoSuchProcess, ProcessLookupError):
+                    pass
+                except (psutil.Error, OSError) as exc:
+                    logger.warning("Could not inspect smoke worker group membership during cleanup: %s", exc)
+            # Cooperative supervisor cancellation has already had its grace
+            # period. Freeze survivors so a late pool cannot lose its owner
+            # between discovery and termination (resource trackers ignore TERM).
+            frozen = _freeze_smoke_groups(process_groups, signal_groups)
+            children.update(member for member in frozen if member.pid != process.pid and member not in descendants)
         signal_groups(signal.SIGTERM)
         try:
-            # Give pool coordinators a chance to finish their own shutdown
-            # before terminating them.
-            terminate_processes(list(children))
+            # Frozen groups cannot launch replacements while these retained
+            # identities are terminated and waited for.
+            terminate_owned(list(children))
         finally:
-            terminate_processes(descendants)
+            terminate_owned(descendants)
     finally:
         try:
             signal_groups(signal.SIGKILL)
@@ -478,21 +563,54 @@ def _terminate_smoke_workers(process, descendants, process_groups, signal_groups
             if process.poll() is None:
                 process.kill()
             process.wait(timeout=4)
-            if os.name == "posix" and len(process_groups) > 1:
+            if os.name == "posix" and process_groups:
                 # Group signals also reach children absent from every tree
                 # snapshot. Wait for those identities as well: SIGKILL may
                 # still be pending when the already-dead supervisor is reaped.
                 survivors = []
                 for member in psutil.process_iter():
                     try:
-                        if os.getpgid(member.pid) in process_groups and member.status() not in {
-                            psutil.STATUS_ZOMBIE,
-                            psutil.STATUS_DEAD,
-                        }:
+                        pgid = os.getpgid(member.pid)
+                        if (
+                            _smoke_group_is_owned(pgid, process_groups)
+                            and member.is_running()
+                            and member.status() not in {psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD}
+                        ):
                             survivors.append(member)
                     except (psutil.NoSuchProcess, ProcessLookupError):
                         pass
                 terminate_processes(survivors)
+
+
+@contextmanager
+def _defer_smoke_launch_signals():
+    """Let launch hand over its process handle before a caller's handler can raise."""
+    previous = {}
+    installed = set()
+    pending = []
+
+    def defer(signum, frame):
+        pending.append((signum, frame))
+
+    def deliver():
+        for signum in list(installed):
+            signal.signal(signum, previous[signum])
+            installed.remove(signum)
+        signals = list(pending)
+        pending.clear()
+        for signum, frame in signals:
+            previous[signum](signum, frame)
+
+    try:
+        if threading.current_thread() is threading.main_thread():
+            for signum in (signal.SIGINT, signal.SIGTERM):
+                handler = signal.getsignal(signum)
+                if callable(handler):
+                    previous[signum] = signal.signal(signum, defer)
+                    installed.add(signum)
+        yield deliver
+    finally:
+        deliver()
 
 
 def run_cli_smoke_test(
@@ -558,6 +676,7 @@ def run_cli_smoke_test(
             # handles. Files let us read the diagnostics without waiting for EOF
             # on inherited pipes after cancellation or an early supervisor exit.
             with (
+                _defer_smoke_launch_signals() as deliver_launch_signals,
                 _smoke_worker_registration(env) as (worker_registration, registration_writer),
                 tempfile.TemporaryFile(mode="w+t") as stdout,
                 tempfile.TemporaryFile(mode="w+t") as stderr,
@@ -588,6 +707,8 @@ def run_cli_smoke_test(
                     raise
                 timed_out = False
                 try:
+                    # Custom handlers may unwind only inside the cleanup guard.
+                    deliver_launch_signals()
                     deadline = monotonic() + 240
                     while True:
                         if cancel_event is not None and cancel_event.is_set():
