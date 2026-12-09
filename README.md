@@ -373,7 +373,10 @@ through the legacy `aiconfigurator` command in the current AISim wheel:
 | Named experiment files (`exp`) | No orchestration equivalent. Serving workflows may need several `aisim predict` or `aisim recommend` commands per experiment; expand context-parallel candidates into [pinned predictions](docs/aic-backward-compatibility/migration.md#context-parallelism). The compatibility-only assumptions listed above have no unified equivalent. |
 
 Static estimates, the fixed cached-token assumption, and support queries get
-no unified replacement. They go away with the `aiconfigurator` command.
+no unified CLI replacement. These CLI workflows go away with the
+`aiconfigurator` command. The Python SDK still exposes fixed-batch prefill and
+decode diagnostics with an explicit cached-prefix length through the
+[static phase diagnostics API](docs/perf-model/api/python.md#static-phase-diagnostics).
 
 ## AIConfigurator repository transition
 
