@@ -54,11 +54,18 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--total-gpus", type=int, required=True)
     ap.add_argument("--system", required=True)
     ap.add_argument("--backend", required=True)
-    ap.add_argument("--deployment-target", required=True)
+    ap.add_argument(
+        "--deployment-target",
+        required=True,
+        choices=["dynamo-j2", "dynamo-python", "llm-d-helm", "llm-d-kustomize", "fpm", "slurm"],
+    )
+    ap.add_argument("--log-level", type=str.upper, choices=["CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG"])
     ap.add_argument("--save-dir", required=True, help="the artifacts land in a new directory under this one")
     ap.add_argument("--systems-paths", help="comma-separated systems roots, as in the legacy generate command")
     add_generator_override_arguments(ap)
     args = ap.parse_args(argv)
+    if args.log_level:
+        logging.getLogger().setLevel(args.log_level)
     # Resolve before the naive generator can swallow a lookup failure and size
     # against its default GPU capacity instead of the requested system's spec.
     perf_database.set_systems_paths(args.systems_paths)

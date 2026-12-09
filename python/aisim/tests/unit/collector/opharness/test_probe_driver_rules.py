@@ -349,7 +349,8 @@ def test_golden_render_is_the_generators_naive_render_of_the_run(
         "backend": backend,
         "version": version,
         "cli_extra_args": ["--systems-paths", str(PACKAGED_SYSTEMS_DIR)]
-        + [arg for s in sets for arg in ("--generator-set", s)],
+        + [arg for s in sets for arg in ("--generator-set", s)]
+        + ["--log-level", "DEBUG"],
     }
     model_path = run["repo"]
     if local_model_arg:
@@ -437,7 +438,9 @@ def test_naive_render_makes_the_call_cli_generate_made(naive_render, monkeypatch
     argv = ["--model-path", "Qwen/Qwen3-32B", "--total-gpus", "2", "--system", "b200_sxm", "--backend", "trtllm"]
     argv += ["--deployment-target", "dynamo-python", "--config-template-version", "1.3.0rc29"]
     argv += ["--generator-set", "params.agg.tokens_per_block=128", "--generator-set", "params.agg.kv_cache_dtype=fp8"]
+    argv += ["--log-level", "debug"]
     naive_render.main([*argv, "--save-dir", str(tmp_path), "--systems-paths", str(tmp_path)])
+    assert naive_render.logging.getLogger().level == naive_render.logging.DEBUG
     assert seen == {
         "model_path": "Qwen/Qwen3-32B",
         "total_gpus": 2,
@@ -483,6 +486,26 @@ def test_naive_render_refuses_the_repos_the_legacy_command_refused(naive_render,
     monkeypatch.chdir(tmp_path)
     assert naive_render.model_path("config.json") == "."
     assert fetched == []
+
+
+def test_golden_render_rejects_an_unknown_deployment_target(pd, monkeypatch):
+    """A typo in a custom overlay must not prepare a probe from a Dynamo fallback."""
+    import aisim
+
+    monkeypatch.setattr(pd, "GEN_PYTHON", Path(sys.executable))
+    monkeypatch.setattr(pd, "AIS_SRC", str(Path(aisim.__file__).resolve().parents[1]))
+    run = {
+        "repo": "Qwen/Qwen3-32B",
+        "tp": 2,
+        "system": "l40s",
+        "backend": "vllm",
+        "version": "0.30.0",
+        "cli_extra_args": ["--deployment-target", "fmp"],
+    }
+    cdir = pd.campaign_dir("invalid-target")
+    assert pd.render_golden(run, cdir) is None
+    assert "invalid choice: 'fmp'" in run["golden_error"]
+    assert not list((cdir / "golden").rglob("run_0.sh"))
 
 
 def test_emit_refuses_the_generator_cli_knob_it_no_longer_reads(pd, monkeypatch, tmp_path, capsys):

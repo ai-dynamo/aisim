@@ -34,7 +34,7 @@ CREATE_CHARTS_PATH = Path(__file__).resolve().parents[3] / "tools" / "sanity_che
 
 
 @pytest.fixture
-def create_charts_module(monkeypatch):
+def create_charts_module(monkeypatch, tmp_path):
     """Import create_charts.py without pulling in its real validate_database.ipynb
     dependency, which unconditionally loads a live perf database at import time
     (see tests/e2e/tools/test_sanity_check.py, which runs that import in a
@@ -49,6 +49,7 @@ def create_charts_module(monkeypatch):
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
+    monkeypatch.setattr(module, "_systems_data_root", lambda: str(tmp_path / "data"))
     return module
 
 
@@ -149,9 +150,50 @@ def test_cli_smoke_test_is_an_aisim_recommend_search_on_the_data_version(create_
         "0.5.14",
     )
     assert config.optimization.constraints.max_candidate_gpus == 16
+    assert engine.systems_paths == [str(Path(create_charts_module._systems_data_root()).parent)]
     assert runs[0][1] == create_charts_module.cli_smoke_config("h200_sxm", "sglang", "0.5.14")
     # no configuration selected: recommend exits non-zero and the smoke test fails
     assert create_charts_module.run_cli_smoke_test("h200_sxm", "sglang", "0.5.14")[1] is False
+
+
+@pytest.mark.parametrize("pin_variable", ["AISIM_DATA_LOCAL", "AISIM_DATASET"])
+def test_cli_smoke_uses_chart_tables_despite_another_data_source(
+    create_charts_module, monkeypatch, tmp_path, pin_variable
+):
+    """Exercise config lowering and the search's real root resolver in the child environment."""
+    chart_root = tmp_path / "chart-systems"
+    other_root = tmp_path / "other-systems"
+    relative = "data/h200_sxm/gemm/sglang/0.5.14/gemm_perf.parquet"
+    for root, rows in [(chart_root, "chart rows"), (other_root, "other rows")]:
+        _touch(root, relative)
+        (root / relative).write_text(rows)
+    monkeypatch.setattr(create_charts_module, "_systems_data_root", lambda: str(chart_root / "data"))
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(other_root))
+    monkeypatch.delenv("AISIM_DATA_LOCAL", raising=False)
+    monkeypatch.delenv("AISIM_DATASET", raising=False)
+    monkeypatch.setenv(
+        pin_variable, str(other_root) if pin_variable == "AISIM_DATA_LOCAL" else "other/data@" + "a" * 40
+    )
+    real_popen = subprocess.Popen
+
+    def popen(cmd, **kwargs):
+        script = (
+            "import sys, yaml; from pathlib import Path; "
+            "from aisim.config.cli import CoreRecommendationConfig; "
+            "from aisim.recommend import recommendation_to_sweeper; "
+            "from aisim.sweeper.forward_pass_estimator import resolve_systems_paths; "
+            "config = CoreRecommendationConfig.model_validate(yaml.safe_load(Path(sys.argv[1]).read_text())); "
+            "space = recommendation_to_sweeper(config).search_space; "
+            "roots = resolve_systems_paths(space.systems_paths_for('agg'), "
+            "dataset_config={'system': 'h200_sxm', 'backend': 'sglang', 'backend_version': '0.5.14'}); "
+            f"print((Path(roots[0]) / {relative!r}).read_text())"
+        )
+        return real_popen([sys.executable, "-c", script, cmd[cmd.index("--config") + 1]], **kwargs)
+
+    monkeypatch.setattr(create_charts_module.subprocess, "Popen", popen)
+    _cmd, ok, out, err = create_charts_module.run_cli_smoke_test("h200_sxm", "sglang", "0.5.14")
+    assert ok, err
+    assert out == "chart rows\n"
 
 
 @pytest.mark.skipif(os.name != "posix", reason="separate POSIX sessions reproduce the recommendation worker tree")
@@ -179,15 +221,17 @@ def test_cli_smoke_timeout_waits_for_the_supervised_tree(create_charts_module, m
     )
     processes = []
     signals = []
+    real_monotonic = time.monotonic
 
     class SmokeProcess(subprocess.Popen):
         def wait(self, timeout=None):
-            if timeout == 240:
+            if timeout is not None and timeout <= 0.1 and len(processes) == 1:
                 deadline = time.monotonic() + 15
                 while not ready.exists() and self.poll() is None and time.monotonic() < deadline:
                     time.sleep(0.01)
                 assert ready.exists(), "supervised worker did not start"
                 processes.extend(psutil.Process(int(pid)) for pid in ready.read_text().split(","))
+                monkeypatch.setattr(create_charts_module, "monotonic", lambda: real_monotonic() + 240)
                 timeout = 0.05
             elif timeout == 15:
                 timeout = 0.1 if ignore_cancel else timeout
@@ -221,10 +265,11 @@ def test_cli_smoke_timeout_waits_for_the_supervised_tree(create_charts_module, m
 
 @pytest.mark.skipif(os.name != "posix", reason="separate POSIX sessions reproduce the recommendation worker tree")
 @pytest.mark.parametrize("exit_during_timeout", [False, True])
+@pytest.mark.parametrize("sample_worker", [False, True])
 def test_cli_smoke_output_does_not_wait_for_an_orphaned_worker(
-    create_charts_module, monkeypatch, tmp_path, exit_during_timeout
+    create_charts_module, monkeypatch, tmp_path, exit_during_timeout, sample_worker
 ):
-    """A supervisor lost before tree sampling must not leave us waiting for its worker's output handles."""
+    """Clean tracked workers; keep output reads bounded even for a worker lost between samples."""
     import psutil
 
     from aisim.supervision import terminate_processes
@@ -244,21 +289,28 @@ def test_cli_smoke_output_does_not_wait_for_an_orphaned_worker(
     )
     processes = []
     drain_started = []
+    real_monotonic = time.monotonic
 
     class SmokeProcess(subprocess.Popen):
         def wait(self, timeout=None):
-            if timeout == 240:
+            if timeout is not None and timeout <= 0.1 and not drain_started:
                 deadline = time.monotonic() + 15
                 while not ready.exists() and self.poll() is None and time.monotonic() < deadline:
                     time.sleep(0.01)
                 assert ready.exists(), "supervised worker did not start"
-                processes.append(psutil.Process(int(ready.read_text())))
+                if len(processes) == 1:
+                    processes.append(psutil.Process(int(ready.read_text())))
+                    # Allow the chart's next poll to observe the worker while
+                    # it is still a descendant, before killing its supervisor.
+                    if sample_worker:
+                        return super().wait(timeout=0.05)
                 expired = None
                 if exit_during_timeout:
                     with pytest.raises(subprocess.TimeoutExpired) as caught:
                         super().wait(timeout=0.05)
                     expired = caught.value
-                self.kill()  # bypass the real supervisor's cleanup before the chart samples descendants
+                    monkeypatch.setattr(create_charts_module, "monotonic", lambda: real_monotonic() + 240)
+                self.kill()  # bypass the real supervisor's cleanup
                 super().wait(timeout=5)
                 assert processes[-1].ppid() != self.pid
                 drain_started.append(time.monotonic())
@@ -278,8 +330,16 @@ def test_cli_smoke_output_does_not_wait_for_an_orphaned_worker(
         assert "worker started" in out and "worker diagnostic" in err
         assert ("timed out after 240s" in err) == exit_during_timeout
         assert time.monotonic() - drain_started[0] < 3
-        # The worker still owns its output handles: returning did not depend on EOF.
-        assert processes[-1].is_running() and processes[-1].status() != psutil.STATUS_ZOMBIE
+        if sample_worker:
+            for process in processes:
+                try:
+                    assert process.status() in {psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD}
+                except psutil.NoSuchProcess:
+                    pass
+        else:
+            # An unobserved, detached orphan still holds the output handles:
+            # returning cannot depend on EOF, even when cleanup cannot find it.
+            assert processes[-1].is_running() and processes[-1].status() != psutil.STATUS_ZOMBIE
         assert not Path(cmd[cmd.index("--config") + 1]).parent.exists()
     finally:
         terminate_processes(processes)

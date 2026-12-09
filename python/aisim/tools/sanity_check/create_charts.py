@@ -19,6 +19,7 @@ import tempfile
 import textwrap
 from collections import defaultdict
 from pathlib import Path
+from time import monotonic
 
 import yaml
 
@@ -303,6 +304,7 @@ def cli_smoke_config(system: str, backend: str, backend_version: str) -> dict:
             "hardware": system,
             "backend": backend,
             "backend_version": backend_version,
+            "ais_perf_model": {"systems_paths": [str(Path(_systems_data_root()).resolve().parent)]},
             "workers": {"aggregated": {"parallelism": {"preset": "default"}}},
         },
         "optimization": {"target": "throughput_per_gpu", "constraints": {"max_candidate_gpus": 16}},
@@ -313,9 +315,16 @@ def cli_smoke_config(system: str, backend: str, backend_version: str) -> dict:
 def run_cli_smoke_test(system: str, backend: str, backend_version: str) -> tuple[list[str], bool, str, str]:
     """Run aisim recommend for the given system/backend/version. Returns (cmd, success, stdout, stderr)."""
     with tempfile.TemporaryDirectory() as workdir:
+        config = cli_smoke_config(system, backend, backend_version)
+        # An explicit dataset pin overrides even configured systems_paths. This
+        # search must price the chart's tables, irrespective of ambient pins.
+        env = dict(os.environ)
+        env.pop("AISIM_DATASET", None)
+        env.pop("AISIM_DATA_LOCAL", None)
+        env["AICONFIGURATOR_SYSTEMS_PATH"] = config["engine"]["ais_perf_model"]["systems_paths"][0]
         config_path = os.path.join(workdir, "smoke.yaml")
         with open(config_path, "w", encoding="utf-8") as f:
-            yaml.safe_dump(cli_smoke_config(system, backend, backend_version), f, sort_keys=False)
+            yaml.safe_dump(config, f, sort_keys=False)
         cmd = [sys.executable, "-m", "aisim", "recommend", "--stack", "engine", "--config", config_path]
         cmd += ["--output-dir", os.path.join(workdir, "out")]
         try:
@@ -330,29 +339,39 @@ def run_cli_smoke_test(system: str, backend: str, backend_version: str) -> tuple
                     stdout=stdout,
                     stderr=stderr,
                     text=True,
+                    env=env,
                     start_new_session=os.name == "posix",
                 ) as process,
             ):
                 tree = OwnedTree(process)
                 timed_out = False
                 try:
-                    process.wait(timeout=240)
+                    deadline = monotonic() + 240
+                    while True:
+                        tree.sample()
+                        remaining = deadline - monotonic()
+                        if remaining <= 0:
+                            raise subprocess.TimeoutExpired(cmd, 240)
+                        if process.poll() is not None:
+                            break
+                        try:
+                            process.wait(timeout=min(0.1, remaining))
+                        except subprocess.TimeoutExpired:
+                            pass
                 except subprocess.TimeoutExpired:
                     # The supervisor's SIGINT handler closes its separately
                     # sessioned workers. Killing it first would orphan them.
                     timed_out = True
                     tree.sample()
+                    process.send_signal(signal.SIGINT)
                     try:
-                        process.send_signal(signal.SIGINT)
-                        try:
-                            process.wait(timeout=15)
-                        except subprocess.TimeoutExpired:
-                            pass
-                    finally:
-                        tree.close()
-                except BaseException:
+                        process.wait(timeout=15)
+                    except subprocess.TimeoutExpired:
+                        pass
+                finally:
+                    # Close tracked survivors on early supervisor exit too;
+                    # they may have detached into their own process sessions.
                     tree.close()
-                    raise
                 stdout.seek(0)
                 stderr.seek(0)
                 # Snapshot the sizes so a surviving writer cannot extend the read.
