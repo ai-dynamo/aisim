@@ -332,6 +332,22 @@ def _close_smoke_process(
 ) -> None:
     """Bound shutdown and reaping even when final process discovery fails."""
     descendants = []
+    process_groups = {process.pid: None}
+
+    def signal_groups(sig):
+        if os.name != "posix":
+            return
+        for pgid, owner in process_groups.items():
+            try:
+                os.killpg(pgid, sig)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                # macOS can report EPERM for a group whose owner has exited.
+                owner_running = process.poll() is None if owner is None else owner.is_running()
+                if owner_running:
+                    raise
+
     try:
         try:
             if tree is None:
@@ -362,24 +378,27 @@ def _close_smoke_process(
     finally:
         try:
             # The supervisor may have died after a tracked resource worker
-            # started its pool. Discover those late children through the retained
-            # worker identities before any signals can orphan them too.
+            # started its pool. Retain detached workers' own groups too: another
+            # wave can start a pool even after the final child discovery.
             children = set()
             for parent in descendants:
+                if os.name == "posix":
+                    try:
+                        # Only a verified owned group leader is safe to signal;
+                        # an ordinary descendant may share the chart's group.
+                        if os.getpgid(parent.pid) == parent.pid and parent.is_running():
+                            process_groups[parent.pid] = parent
+                    except (psutil.NoSuchProcess, ProcessLookupError):
+                        pass
+                    except (psutil.Error, OSError) as exc:
+                        logger.warning("Could not inspect smoke worker process group during cleanup: %s", exc)
                 try:
                     children.update(parent.children(recursive=True))
                 except psutil.NoSuchProcess:
                     pass
                 except (psutil.Error, OSError) as exc:
                     logger.warning("Could not inspect smoke worker children during cleanup: %s", exc)
-            if os.name == "posix":
-                try:
-                    os.killpg(process.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-                except PermissionError:
-                    if process.poll() is None:
-                        raise
+            signal_groups(signal.SIGTERM)
             try:
                 # Give pool coordinators a chance to finish their own shutdown
                 # before terminating them.
@@ -388,18 +407,26 @@ def _close_smoke_process(
                 terminate_processes(descendants)
         finally:
             try:
-                if os.name == "posix":
-                    try:
-                        os.killpg(process.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    except PermissionError:
-                        if process.poll() is None:
-                            raise
+                signal_groups(signal.SIGKILL)
             finally:
                 if process.poll() is None:
                     process.kill()
                 process.wait(timeout=4)
+                if os.name == "posix" and len(process_groups) > 1:
+                    # Group signals also reach children absent from every tree
+                    # snapshot. Wait for those identities as well: SIGKILL may
+                    # still be pending when the already-dead supervisor is reaped.
+                    survivors = []
+                    for member in psutil.process_iter():
+                        try:
+                            if os.getpgid(member.pid) in process_groups and member.status() not in {
+                                psutil.STATUS_ZOMBIE,
+                                psutil.STATUS_DEAD,
+                            }:
+                                survivors.append(member)
+                        except (psutil.NoSuchProcess, ProcessLookupError):
+                            pass
+                    terminate_processes(survivors)
 
 
 def run_cli_smoke_test(

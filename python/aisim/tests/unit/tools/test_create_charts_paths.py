@@ -1396,8 +1396,11 @@ def test_cli_smoke_output_does_not_wait_for_an_orphaned_worker(
 
 
 @pytest.mark.skipif(os.name != "posix", reason="supervisor death reparents detached POSIX workers")
-def test_cli_smoke_supervisor_exit_stops_late_pool_children(create_charts_module, monkeypatch, tmp_path):
-    """Discover late pool children through a tracked worker after its supervisor dies."""
+@pytest.mark.parametrize("launch_after_discovery", [False, True])
+def test_cli_smoke_supervisor_exit_stops_late_pool_children(
+    create_charts_module, monkeypatch, tmp_path, launch_after_discovery
+):
+    """Stop pool children launched after either the last sample or final discovery."""
     import psutil
 
     from aisim.supervision import terminate_processes
@@ -1439,6 +1442,28 @@ if __name__ == '__main__':
     processes = []
     trees = []
     killed = []
+    real_killpg = os.killpg
+
+    def launch_pool():
+        resource_worker = processes[1]
+        launch.touch()
+        deadline = time.monotonic() + 15
+        while not pool_ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert pool_ready.exists(), "pool worker did not start"
+        children = resource_worker.children(recursive=True)
+        processes.extend(children)
+        assert int(pool_ready.read_text()) in {p.pid for p in children}
+        assert any("multiprocessing.resource_tracker" in " ".join(p.cmdline()) for p in children)
+        assert not {p.pid for p in children}.intersection(pid for pid, _ in trees[0].known)
+
+    def killpg(pgid, sig):
+        if launch_after_discovery and pgid == processes[0].pid and sig == signal.SIGTERM:
+            # This is after cleanup's children.update(...) loop, with the
+            # supervisor already dead and the worker's own session still live.
+            assert killed and not launch.exists()
+            launch_pool()
+        return real_killpg(pgid, sig)
 
     class ObservedTree(create_charts_module.OwnedTree):
         def __init__(self, process):
@@ -1457,15 +1482,8 @@ if __name__ == '__main__':
                     assert not resource_worker.children(), "pool must start after the last chart sample"
                     assert os.getpgid(resource_worker.pid) != self.pid
                     processes.append(resource_worker)
-                    launch.touch()
-                    while not pool_ready.exists() and time.monotonic() < deadline:
-                        time.sleep(0.01)
-                    assert pool_ready.exists(), "pool worker did not start"
-                    children = resource_worker.children(recursive=True)
-                    processes.extend(children)
-                    assert int(pool_ready.read_text()) in {p.pid for p in children}
-                    assert any("multiprocessing.resource_tracker" in " ".join(p.cmdline()) for p in children)
-                    assert not {p.pid for p in children}.intersection(pid for pid, _ in trees[0].known)
+                    if not launch_after_discovery:
+                        launch_pool()
                     self.kill()  # Prevent the real supervisor from closing its worker tree.
                     super().wait(timeout=5)
                     assert resource_worker.ppid() != self.pid
@@ -1479,9 +1497,10 @@ if __name__ == '__main__':
 
     monkeypatch.setattr(create_charts_module.subprocess, "Popen", popen)
     monkeypatch.setattr(create_charts_module, "OwnedTree", ObservedTree)
+    monkeypatch.setattr(create_charts_module.os, "killpg", killpg)
     try:
         _, ok, _, _ = create_charts_module.run_cli_smoke_test("h200_sxm", "sglang", "0.5.23")
-        assert killed and not ok
+        assert killed and launch.exists() and not ok
         for process in processes:
             try:
                 assert process.status() in {psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD}, process.cmdline()
