@@ -4342,6 +4342,63 @@ def test_release_smoke_checks_manifest_version(tmp_path, monkeypatch, manifest_v
             exec(command[2], {})
 
 
+@pytest.mark.parametrize("package", ["aisim", "aisimulate"])
+@pytest.mark.parametrize("declares_legacy", [False, True], ids=["current", "historical"])
+@pytest.mark.parametrize("wrapper", ["missing", "working", "failing"])
+def test_nightly_smoke_requires_declared_legacy_console_script(tmp_path, package, declares_legacy, wrapper):
+    step = next(
+        step
+        for step in _workflow("nightly-ci.yml")["jobs"]["build-artifacts"]["steps"]
+        if step.get("name") == "Smoke-test the staged wheel on every supported Python"
+    )
+    smoke = step["run"].split("cat > \"${TOOLS_DIR}/smoke_asserts.py\" <<'EOF'\n", 1)[1].split("\nEOF\n", 1)[0]
+    script = tmp_path / "smoke_asserts.py"
+    script.write_text(smoke)
+    # Real distribution metadata and an isolated interpreter path let the
+    # checked-in smoke script launch (or fail to find) an actual wrapper.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    python = bin_dir / "python"
+    python.symlink_to(sys.executable)
+    for module in ("aisim", "aisim_core"):
+        (tmp_path / f"{module}.py").write_text('__version__ = "0.15.0"\n')
+    dist_info = tmp_path / f"{package}-0.15.0.dist-info"
+    dist_info.mkdir()
+    (dist_info / "METADATA").write_text(f"Metadata-Version: 2.4\nName: {package}\nVersion: 0.15.0\n")
+    entry_points = "[console_scripts]\naisim = unused:main\n"
+    if declares_legacy:
+        entry_points += "aiconfigurator = unused:main\n"
+    (dist_info / "entry_points.txt").write_text(entry_points)
+    log = tmp_path / "legacy-command.log"
+    if wrapper != "missing":
+        command = bin_dir / "aiconfigurator"
+        command.write_text(
+            '#!/bin/sh\nprintf "%s\\n" "$*" > "$SMOKE_LOG"\n' + f"exit {23 if wrapper == 'failing' else 0}\n"
+        )
+        command.chmod(0o755)
+    result = subprocess.run(
+        [str(python), str(script)],
+        env={
+            **os.environ,
+            "PYTHONPATH": str(tmp_path),
+            "WHEEL_PACKAGE": package,
+            "EXPECTED_VERSION": "0.15.0",
+            "SMOKE_LOG": str(log),
+        },
+        capture_output=True,
+        text=True,
+    )
+    if declares_legacy and wrapper != "working":
+        assert result.returncode != 0
+        assert ("FileNotFoundError" if wrapper == "missing" else "CalledProcessError") in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+    if declares_legacy and wrapper != "missing":
+        assert log.read_text().strip() == "version"
+    else:
+        assert not log.exists()
+
+
 def _nightly_condition(job: str, *, cancelled: bool = False, **overrides) -> bool:
     """Evaluate the checked-in predicate with explicit Actions context values."""
     values = {

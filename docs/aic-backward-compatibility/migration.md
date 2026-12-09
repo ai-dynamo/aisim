@@ -65,7 +65,7 @@ flag-compatible CLI rename.
 | AIC command | Implemented destination | Difference / boundary |
 | --- | --- | --- |
 | `generate` | `aisim.generator.api.generate_naive_config` | Same starting aggregated deployment, without a recommendation sweep; pass `model_path`, `system`, `total_gpus`, and `output_dir` (plus `backend` when needed). No `aisim generate` command. See the example below and [deployment files](#deployment-files). |
-| `estimate` | `aisim predict` | Serving simulation uses arrivals and scheduler-formed batches. Static estimates (fixed batch, prefill-only, decode-only) and the fixed cached-token assumption (`--prefix`) have no CLI replacement; see [Workflows without a replacement](#workflows-without-a-replacement). |
+| `estimate` | `aisim predict` | Serving simulation uses arrivals and scheduler-formed batches. The unified CLI has no static estimates (fixed batch, prefill-only, decode-only) or fixed cached-token assumption (`--prefix`). The SDK retains [static phase diagnostics](../perf-model/api/python.md#static-phase-diagnostics), including `prefix`. |
 | `support` | None | Support queries have no replacement. |
 | `recommend` | `aisim recommend` with `optimization.target: min_gpus` | Smallest qualifying candidate evaluated; not AIC's analytical replica sizing or proof of a global minimum. |
 | `default` | `aisim recommend` | Choose workload, GPU ceiling, objective, and search budget explicitly. |
@@ -219,9 +219,18 @@ the [deployment-generation recipe](../sweeper/deployment-generation.md) instead.
 | `--generated-config-version`, `--generator-dynamo-version` | `generated_config_version`, `generator_dynamo_version` |
 | `--generator-config FILE`, `--generator-set KEY=VALUE` | `generator_overrides`; `load_generator_overrides(FILE, ["KEY=VALUE"])` builds the mapping |
 | `--generator-help`, `--generator-help-backend` | `print_generator_help(section, backend)` |
+| `--namespace` | `generator_overrides["K8sConfig"]["k8s_namespace"]` |
+| `--transport` | `generator_overrides["K8sConfig"]["transport"]` |
+| `--image-pull-secret` | `generator_overrides["K8sConfig"]["k8s_image_pull_secret"]` |
+| `--model-cache NAME[:MOUNT[:SUBPATH]]` | `generator_overrides["K8sConfig"]`: `k8s_pvc_name` = `NAME`, `k8s_pvc_mount_path` = `MOUNT`, `k8s_model_path_in_pvc` = `SUBPATH`; omitted components keep their configured values or defaults |
 
 Set `output_dir` to write deployment files, as the old command did by default.
 Omitting it returns the generated artifacts in memory only.
+
+For example, `--model-cache models:/workspace/models:checkpoints/model` becomes
+`{"K8sConfig": {"k8s_pvc_name": "models", "k8s_pvc_mount_path": "/workspace/models", "k8s_model_path_in_pvc": "checkpoints/model"}}`
+in `generator_overrides`. Merge these values after file/inline overrides to
+preserve the old deployment flags' precedence.
 
 ### Traffic, parallelism, and minimum GPUs
 
@@ -576,8 +585,8 @@ See [AFD topology and limits](../sweeper/afd-topology.md).
 ## Workflows without a replacement
 
 Static estimates, the fixed cached-token assumption, and support queries have no
-`aisim predict` or `aisim recommend` equivalent. Deployment artifacts move to the
-generator API. Each row states what AISim offers instead, if anything.
+`aisim predict` or `aisim recommend` equivalent. Retained SDK diagnostics and the
+generator API cover parts of these workflows as noted below.
 
 | Workflow | Current boundary |
 | --- | --- |
