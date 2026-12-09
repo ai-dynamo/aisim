@@ -685,7 +685,9 @@ jobs:
           } >> "${GITHUB_STEP_SUMMARY}"
 
   application-test-wheel:
-    environment: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) && 'automated-release' || 'pr-wheel-staging' }}
+    environment:
+      name: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) && 'automated-release' || 'pr-wheel-staging' }}
+      deployment: ${{ github.event_name != 'push' || !startsWith(github.ref, 'refs/heads/pull-request/') }}
     name: Application Test Wheel (${{ matrix.arch }})
     needs: [fast-ci, select-full-ci]
     if: ${{ needs.select-full-ci.outputs.application_test_wheel == 'true' }}
@@ -733,7 +735,8 @@ jobs:
           # Reports are root files; extracted payloads live in files/.
           path: ${{ runner.temp }}/bundled-configs-application/*.*
           if-no-files-found: error
-      - uses: ./.github/actions/wheel-storage
+      - name: Stage AISim test wheel
+        uses: ./.github/actions/wheel-storage
         with:
           scope: ${{ needs.select-full-ci.outputs.pr-number != '' && 'pr' || ((github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) && 'official' || 'preview') }}
           pr-number: ${{ needs.select-full-ci.outputs.pr-number }}

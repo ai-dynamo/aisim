@@ -241,7 +241,9 @@ jobs:
           overwrite: true
 
   build:
-    environment: pr-wheel-staging
+    environment:
+      name: pr-wheel-staging
+      deployment: ${{ github.event_name != 'push' || !startsWith(github.ref, 'refs/heads/pull-request/') }}
     needs: [select, op-latency-data]
     if: needs.select.outputs.run_comparison == 'true'
     name: Build simulation wheel (${{ matrix.side }})
