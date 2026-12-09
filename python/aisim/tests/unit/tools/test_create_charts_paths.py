@@ -215,6 +215,102 @@ def test_cli_smoke_can_run_in_a_worker_thread(create_charts_module, monkeypatch,
     assert signal.getsignal(signal.SIGINT) == previous_sigint
 
 
+@pytest.mark.skipif(os.name != "posix", reason="cancellation targets the chart's POSIX process group")
+@pytest.mark.parametrize("cancel_during_launch", [False, True])
+def test_threaded_cli_smoke_sigint_stops_detached_workers(tmp_path, cancel_during_launch):
+    """A caller can cancel before executor shutdown waits for its smoke search."""
+    import psutil
+
+    from aisim.supervision import terminate_processes
+
+    ready = tmp_path / "worker-pids"
+    supervisor_pid = tmp_path / "supervisor-pid"
+    worker = (
+        "import os, subprocess, sys, time; from pathlib import Path; "
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'], start_new_session=True); "
+        f"pending = Path({str(ready.with_suffix('.tmp'))!r}); "
+        "pending.write_text(str(os.getpid()) + ',' + str(child.pid)); "
+        f"pending.replace({str(ready)!r}); time.sleep(120)"
+    )
+    supervisor = (
+        "import sys; from aisim.supervision import run_process; "
+        "from aisim.config.common import ResourceConfig; "
+        f"run_process([sys.executable, '-c', {worker!r}], policy=ResourceConfig())"
+    )
+    chart = f"""
+import importlib.util, signal, subprocess, sys, threading, time, types
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+sys.modules['import_ipynb'] = types.ModuleType('import_ipynb')
+sys.modules['validate_database'] = types.ModuleType('validate_database')
+spec = importlib.util.spec_from_file_location('create_charts', {str(CREATE_CHARTS_PATH)!r})
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+module._systems_data_root = lambda: {str(tmp_path / "data")!r}
+cancel = threading.Event()
+real_popen = subprocess.Popen
+def popen(cmd, **kwargs):
+    process = real_popen([sys.executable, '-c', {supervisor!r}], **kwargs)
+    Path({str(supervisor_pid)!r}).write_text(str(process.pid))
+    if {cancel_during_launch!r}:
+        deadline = time.monotonic() + 15
+        while not cancel.is_set() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert cancel.is_set(), 'caller did not cancel during launch'
+    return process
+module.subprocess.Popen = popen
+previous_sigint = signal.getsignal(signal.SIGINT)
+previous_sigterm = signal.getsignal(signal.SIGTERM)
+try:
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        try:
+            executor.submit(
+                module.run_cli_smoke_test, 'h200_sxm', 'sglang', '0.5.21', cancel_event=cancel
+            ).result()
+        finally:
+            cancel.set()
+except KeyboardInterrupt:
+    assert signal.getsignal(signal.SIGINT) == previous_sigint
+    assert signal.getsignal(signal.SIGTERM) == previous_sigterm
+    raise SystemExit(130)
+raise AssertionError('SIGINT did not cancel the caller')
+"""
+    processes = []
+    with (
+        (tmp_path / "chart.log").open("w+") as diagnostics,
+        subprocess.Popen(
+            [sys.executable, "-c", chart], stdout=diagnostics, stderr=diagnostics, start_new_session=True
+        ) as process,
+    ):
+        try:
+            processes.append(psutil.Process(process.pid))
+            deadline = time.monotonic() + 15
+            while not ready.exists() and process.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            diagnostics.seek(0)
+            assert ready.exists() and supervisor_pid.exists(), diagnostics.read()
+            processes.extend(psutil.Process(int(pid)) for pid in ready.read_text().split(","))
+            processes.append(psutil.Process(int(supervisor_pid.read_text())))
+            os.killpg(process.pid, signal.SIGINT)
+            result = process.wait(timeout=15)
+            diagnostics.seek(0)
+            assert result == 130, diagnostics.read()
+            for owned in processes:
+                try:
+                    assert owned.status() in {psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD}
+                except psutil.NoSuchProcess:
+                    pass
+        finally:
+            for path in (supervisor_pid, ready):
+                if path.exists():
+                    for pid in path.read_text().split(","):
+                        try:
+                            processes.append(psutil.Process(int(pid)))
+                        except psutil.NoSuchProcess:
+                            pass
+            terminate_processes(processes)
+
+
 @pytest.mark.parametrize("pin_variable", ["AISIM_DATA_LOCAL", "AISIM_DATASET"])
 @pytest.mark.parametrize("symlink_data", [False, True])
 def test_cli_smoke_uses_chart_tables_despite_another_data_source(

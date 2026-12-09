@@ -324,9 +324,25 @@ def cli_smoke_config(system: str, backend: str, backend_version: str, *, systems
 
 
 def run_cli_smoke_test(
-    system: str, backend: str, backend_version: str, *, systems_root: str | None = None
+    system: str,
+    backend: str,
+    backend_version: str,
+    *,
+    systems_root: str | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[list[str], bool, str, str]:
-    """Run aisim recommend for the given system/backend/version. Returns (cmd, success, stdout, stderr)."""
+    """Run aisim recommend, returning (cmd, success, stdout, stderr).
+
+    Setting cancel_event raises KeyboardInterrupt after cleaning up the search.
+    Threaded callers must set it before waiting for executor shutdown, for example::
+
+        cancel = threading.Event()
+        with ThreadPoolExecutor() as executor:
+            try:
+                executor.submit(run_cli_smoke_test, system, backend, version, cancel_event=cancel).result()
+            finally:
+                cancel.set()
+    """
     with tempfile.TemporaryDirectory() as workdir:
         config = cli_smoke_config(system, backend, backend_version, systems_root=systems_root)
         # An explicit dataset pin overrides even configured systems_paths. This
@@ -335,8 +351,8 @@ def run_cli_smoke_test(
         env.pop("AISIM_DATASET", None)
         env.pop("AISIM_DATA_LOCAL", None)
         env["AICONFIGURATOR_SYSTEMS_PATH"] = config["engine"]["ais_perf_model"]["systems_paths"][0]
-        # A threaded caller cannot forward process-group signals. Bind the
-        # detached supervisor to this process even if we exit before it starts.
+        # Bind the detached supervisor to this process as a fallback if a
+        # threaded caller exits without setting cancel_event, even before startup.
         env[PARENT_PROCESS_ENVIRONMENT] = json.dumps((os.getpid(), psutil.Process().create_time()))
         config_path = os.path.join(workdir, "smoke.yaml")
         with open(config_path, "w", encoding="utf-8") as f:
@@ -384,6 +400,8 @@ def run_cli_smoke_test(
                 try:
                     deadline = monotonic() + 240
                     while True:
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise KeyboardInterrupt
                         if cancelled:
                             if cancelled == signal.SIGINT:
                                 raise KeyboardInterrupt
