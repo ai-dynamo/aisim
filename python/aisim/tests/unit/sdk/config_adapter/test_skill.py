@@ -13,7 +13,13 @@ import pytest
 pytestmark = pytest.mark.unit
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
-HELPER = REPO_ROOT / ".agents" / "skills" / "adapt-server-config" / "scripts" / "adapt_config.py"
+# The skill lives in the repository's .agents/skills; the Docker test stage copies it under the package root.
+SKILL = Path(".agents", "skills", "aisim-dev-adapt-server-config")
+SKILL_ROOT = next(
+    (root / SKILL for root in Path(__file__).resolve().parents if (root / SKILL).is_dir()),
+    REPO_ROOT / SKILL,
+)
+HELPER = SKILL_ROOT / "scripts" / "adapt_config.py"
 
 
 def test_known_format_helper_is_deterministic_and_validates_schema(tmp_path):

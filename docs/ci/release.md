@@ -5,7 +5,7 @@ SPDX-License-Identifier: Apache-2.0
 
 # Release artifacts and qualification
 
-AISim 0.15.0 has one product version and exactly two release artifacts:
+AISim 0.16.0 has one product version and exactly two release artifacts:
 
 | Artifact | Build manifest | Public purpose |
 | --- | --- | --- |
@@ -22,7 +22,7 @@ Python import namespaces are removed. See the [migration guide](../aic-backward-
 builds and validates the output directory afterward. A release build fails if
 an additional wheel, source distribution, or crate appears.
 
-Both artifacts use version `0.15.0`. The wheel builds its native extension from
+Both artifacts use version `0.16.0`. The wheel builds its native extension from
 the same Rust source as the published crate; it does not install a second core
 distribution.
 
@@ -144,8 +144,8 @@ with different or unrecorded bytes fails; backport its provenance rather than
 silently skipping the check.
 
 Nightly builds stamp a dev suffix with `scripts/release/apply_dev_version.py` before
-building: the wheel becomes `0.15.0.devYYYYMMDD` (PEP 440) and the crate
-`0.15.0-dev.YYYYMMDD` (SemVer — cargo rejects the PEP 440 spelling, and the
+building: the wheel becomes `0.16.0.devYYYYMMDD` (PEP 440) and the crate
+`0.16.0-dev.YYYYMMDD` (SemVer — cargo rejects the PEP 440 spelling, and the
 dotted date is a numeric identifier so pre-release versions order
 numerically). The wheel form follows the ai-dynamo/dynamo nightly
 convention. The release script accepts only this suffix pair and still
@@ -201,7 +201,7 @@ Main branch nightly CI builds the approved release surface: one `aisim` wheel pe
 architecture and one `aisim-core` Rust source crate. A changes guard compares
 `main` with the last successful scheduled nightly. The build stamps a dev version using the original UTC run-creation date followed
 by its zero-padded ten-digit workflow run number, for example
-`0.15.0.dev202609170000001234`. Scheduled and manual runs have distinct versions;
+`0.16.0.dev202609170000001234`. Scheduled and manual runs have distinct versions;
 retries retain the same version, and later dates sort after earlier dates. Builds
 use pinned tooling and record checksums and provenance.
 
@@ -417,6 +417,8 @@ Before enabling transfer jobs:
 
 - Use the existing `ARTIFACTORY_TOKEN` from each job's selected GitHub environment. PR jobs receive the `pr-wheel-staging` token and repository; post-merge/release jobs receive the separate `automated-release` token and repository. The selected token must support read plus deploy/write for uploads (including read-back) and read for downloads under that repository's applicable `pr/**`, `preview/**`, or official `ci-wheels/1330347449/**` namespace. No new secret names or delete/admin permission are required. Existing final-publication configuration remains unchanged.
 - Preserve branch admission: `automated-release` admits `main` and `release/*`; `pr-wheel-staging` admits trusted `pull-request/*` refs and the main/release refs used to launch manual PR comparisons. A manual PR comparison remains in PR storage even when its workflow is dispatched from main.
+- For pushes to `pull-request/<number>`, a workflow on the default branch updates one PR comment when Full CI or Simulation Performance starts or finishes. The comment identifies application test wheels by architecture and simulation bundles by base or head. It lists exact wheel filenames from available staging manifests and links the supporting jobs. For older workflows it also reports when the Dynamo README restores a cached RC bundle. The build jobs use their existing environment-scoped credentials and branch restrictions.
+- Download-only jobs that use `pr-wheel-staging` suppress per-shard deployment entries. Official release staging retains its GitHub deployment history.
 - Retain objects in **both** repositories for at least as long as their Actions manifests (30 days by default; FPE/accuracy handoffs use seven days). Expired objects require a producer rebuild, not a fallback to a different wheel.
 
 The action never forwards credentials to redirects. The existing environment-scoped credential is referenced only by transfer steps and the Dynamo job's nonempty-credential preflight, and the manifest pins the producer's storage repository before any download. These job bindings do not change credential grants or environment protection settings. Rollout should exercise one copied-PR build, a consumer-only rerun, and a main-branch nightly/accuracy reuse before closing infrastructure validation.

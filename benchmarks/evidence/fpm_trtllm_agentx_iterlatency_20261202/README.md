@@ -12,35 +12,38 @@ one capture per role of the
 the forward-only GPU time through an unpublished Dynamo change. The label is
 the one intended change: the image, engine files, worker arguments, workload,
 client, client seed and scoring are the same. The jobs ran on other nodes of
-the same cluster. Every pass is kept; nothing is filtered. The score is the
-time of one pass, not TTFT, TPOT or Replay. What the timer measures, and the
+the same cluster. The passes of the AgentX client's own warmup are left out
+of the scores, as the repository's
+[benchmark guidelines](../../../docs/perf-model/collector/README.md#benchmark-guidelines)
+ask; nothing else is filtered. The score is the time of one pass, not TTFT,
+TPOT or Replay. What the timer measures, and the
 passes behind the figures on the wait below, are in the
 [timer report](iteration-timer.md).
 
 - **B only.** The frozen model predicts the held-out half of a capture with a
-  mean error of 6.0% (aggregated), 6.3% (P/D prefill) and 6.2% (P/D decode).
-  The medians are 4.3%, 1.9% and 4.9%. With the forward-only label the means
-  were 5.2%, 2.1% and 4.8%.
+  mean error of 5.9% (aggregated), 4.8% (P/D prefill) and 6.2% (P/D decode).
+  The medians are 4.3%, 1.8% and 4.9%. With the forward-only label the means
+  were 5.2%, 2.0% and 4.7%.
 - **The label holds the wait for a request.** On an aggregated or prefill
   worker the first pass after an idle period carries the wait in its label.
-  That is 50 of 251,982 aggregated passes and 193 of 52,867 prefill passes.
-  They hold 11.9% and 30.9% of all label time. On the aggregated worker one
-  pass, the first after the smoke requests, holds 7.5 of the 11.9 points;
-  while the client sends, the share is 4.9%. At the lowest P/D load, 16 lanes,
-  such passes hold 87% of the prefill worker's label time.
-- **What that does to the model.** The model cannot predict those passes (64%
-  and 70% mean error on them). It also learns the wait and predicts far too
+  That is 49 of 251,758 aggregated passes and 189 of 45,918 prefill passes.
+  They hold 4.8% and 27.1% of all label time. At the lowest P/D load, 16
+  lanes, such passes hold 87% of the prefill worker's label time.
+- **What that does to the model.** The model cannot predict those passes (60%
+  and 78% mean error on them). It also learns the wait and predicts far too
   long for some ordinary passes. Prefill-only passes on the aggregated worker
-  score 105% mean error with a 0.9% median.
+  score 100% mean error with a 2.5% median.
 - **Every label is longer, and decode error rises too.** Every label is now
   longer than the forward by host time. The decode worker's labels hold no
   wait, yet its median label is 9% longer than on 25 November and its mean
-  error goes from 4.8% to 6.2%. On the aggregated worker most of the rise is
+  error goes from 4.7% to 6.2%. On the aggregated worker most of the rise is
   on decode-only passes (5.2% to 5.8%).
 - **B+C.** With the planner's rule the online model is less accurate than the
-  frozen seed on the aggregated worker (7.7% against 6.4%) and on P/D decode
-  (7.5% against 6.2%). On P/D prefill its mean is 0.2 points lower (3.6%
-  against 3.8%) and its median and 95th percentile are higher.
+  frozen seed on all three roles: 7.2% against 6.3% (aggregated), 3.9%
+  against 3.8% (P/D prefill) and 7.7% against 6.2% (P/D decode).
+- **Client warmup.** An earlier version of this folder kept the warmup
+  passes. [Leaving out the client's warmup](#leaving-out-the-clients-warmup)
+  shows both sets of scores.
 - **Not repeated here.** The captures with client seeds 7 and 11, the
   tick-phase replays, the control with the FPM Gym's rule and guide step 5 on a
   later job. They remain in the 25 November folder, for the forward-only label.
@@ -95,49 +98,79 @@ and has no receipt here.
 
 The procedure is the one of the
 [25 November folder](../fpm_trtllm_agentx_bc_20261126/README.md#how-it-was-scored),
-with the same tools and flags:
+with one change: the selection leaves out the client's warmup.
 
 | Result | What is done |
 | --- | --- |
-| B only | Guide steps 2 and 3. The passes of each work kind alternate into a training and a test half. The model trains on one half and is scored, frozen, on the other. |
-| B+C | The first half of the passes, in the order the worker produced them, trains the seed. The rest are replayed: each pass is predicted by the frozen seed and by the online model, then the online model is given the worker's latest published pass at each 5 s tick, and nothing when that record is 1 s old or more. |
+| Selection | Every busy pass after the smoke requests, without the passes published during a client warmup. A warmup runs from the client's "warmup started" log line to its first measured request, once before each load tier. |
+| B only | Guide steps 2 and 3. The selected passes of each work kind alternate into a training and a test half. The model trains on one half and is scored, frozen, on the other. |
+| B+C | The first half of the selected passes, in the order the worker produced them, trains the seed. The rest are replayed: each pass is predicted by the frozen seed and by the online model, then the online model is given the worker's latest published pass at each 5 s tick, and nothing when that record is 1 s old or more. |
 
-Each score receipt records the label and the hashes of three scripts and of
-the compiled model runtime (`receipts/JOB/ROLE.selfservice.json`).
-`receipts/scoring-tools.json` has the hashes of the trainer and of the other
-scripts.
+A P/D capture holds four tiers, so its selection has several line ranges per
+trace file. `prepare_native_training.py` accepts them
+([guide step 2](../../../docs/perf-model/fpm-self-service/e2e-gbdt.md#2-check-and-prepare-the-data)).
 
-The trainer and the runtime that scored are those of main commit
-`5e05bba23e2edb25a50e9a08652a2f40618d1a0e`, which this branch was based on.
-Main changed both before the branch merged it, so the trainer now in the
-repository (`python/aisim/src/aisim_core/sdk/fpm_learned.py`) has another
-hash. The three captures were therefore scored again on 3 December 2026
-(UTC), with the tools as committed and a runtime built from the branch's Rust
-sources. Every field of the three score receipts except `tools_sha256`, the
-hashes of the tools, came out the same, and so did every selected half and
-every per-pass prediction, byte for byte. The trained models differ in one
-metadata field that the newer trainer adds. The second scoring's receipts
-also carry one field that `adapt_gbdt.py` has gained since, `heartbeat_replay`
-(`receipts/rescore.json`).
+The captures were scored on 3 December 2026 (UTC) with this repository's
+tools as they are at this change, and a model runtime built from the
+repository's Rust sources. Each score receipt
+(`receipts/JOB/ROLE.selfservice.json`) records the label, the warmup periods
+left out with their pass counts, and the hashes of the validator,
+`prepare_native_training.py`, `adapt_gbdt.py`, the trainer and the compiled
+runtime.
+
+**The 25 November columns.** For the comparison, the three 25 November
+captures with client seed 42 were scored again the same way, without their
+client warmup (`receipts/gpu-label-control/`). Their figures on these pages
+therefore differ a little from that folder's own tables, which keep the
+warmup.
+
+### Leaving out the client's warmup
+
+The first version of this folder kept the warmup passes, as the 25 November
+folder does. Scored both ways with the same tools, mean / median error:
+
+| Role | Warmup passes | B only, kept | B only, left out | B+C frozen / online, kept | B+C frozen / online, left out |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Aggregated | 224 of 251,982 | 6.01% / 4.29% | 5.91% / 4.29% | 6.42% / 7.74% | 6.26% / 7.17% |
+| P/D prefill | 6,949 of 52,867 | 6.27% / 1.88% | 4.78% / 1.82% | 3.78% / 3.57% | 3.79% / 3.90% |
+| P/D decode | 235 of 390,362 | 6.19% / 4.87% | 6.16% / 4.91% | 6.22% / 7.49% | 6.20% / 7.67% |
+
+The B+C columns give mean error only. The "kept" figures are those of the
+first version of this folder, whose receipts are in the repository's history;
+a control run reproduced them exactly before the warmup passes were dropped.
+
+- **Aggregated and decode.** Under 0.1% of the passes are warmup, and the
+  B-only scores move by 0.1 points or less: the aggregated mean drops by 0.1
+  points, and the aggregated median and both decode figures move by under
+  0.05 points.
+- **P/D prefill.** 13% of the passes are warmup. The mean drops by 1.5 points
+  and the median hardly moves: the warmup held the first pass after each
+  pause between tiers, whose labels carry waits of 63 to 286 s, and such
+  passes weigh on a mean.
+- **B+C on P/D prefill.** With the warmup kept, the online model's mean was
+  0.2 points lower than the frozen seed's. Without it the online model is
+  0.1 points higher, as on the other two roles.
 
 ## Captures
 
 | Role | Client seed | Job | Selected passes | B only: train / test | B+C: seed / replay |
 | --- | ---: | --- | ---: | ---: | ---: |
-| Aggregated | 42 | 6762899 | 251,982 | 125,992 / 125,990 | 125,991 / 125,991 |
-| P/D prefill | 42 | 6762900 | 52,867 | 26,434 / 26,433 | 26,433 / 26,434 |
-| P/D decode | 42 | 6762900 | 390,362 | 195,181 / 195,181 | 195,181 / 195,181 |
+| Aggregated | 42 | 6762899 | 251,758 | 125,880 / 125,878 | 125,879 / 125,879 |
+| P/D prefill | 42 | 6762900 | 45,918 | 22,959 / 22,959 | 22,959 / 22,959 |
+| P/D decode | 42 | 6762900 | 390,127 | 195,064 / 195,063 | 195,063 / 195,064 |
 
-These are the busy passes after the four smoke requests. The smoke passes are
-dropped: 66 (aggregated), 6 (P/D prefill) and 60 (P/D decode). The passes of
-the AgentX client's own warmup before each tier and of the drain after it are
-kept, as on 25 November; that folder's
-[run record](../fpm_trtllm_agentx_bc_20261126/provenance.md#workload-and-provenance)
-says why (rows "Client warmup" and "Drain"). Of the selected passes, the
-client's warmup accounts for 224 (0.09%) on the aggregated worker, 6,949
-(13.14%) on P/D prefill and 235 (0.06%) on P/D decode. The drain accounts for
-8,246 (3.3%), 2,235 (4.2%) and 32,505 (8.3%). They are counted as in that run
-record, each pass by its publication time.
+These are the busy passes after the four smoke requests, without the client's
+warmup.
+
+- **Smoke passes, dropped:** 66 (aggregated), 6 (P/D prefill) and 60 (P/D
+  decode).
+- **Client warmup passes, dropped:** 224 (aggregated), 6,949 (P/D prefill)
+  and 235 (P/D decode). Each score receipt lists them per tier under
+  `client_warmups_excluded`. A pass is placed by its publication time.
+- **Drain passes, kept:** 8,246 (3.3% of the selected passes), 2,235 (4.9%)
+  and 32,505 (8.3%). The worker serves them like any other pass. They are
+  counted as in the 25 November
+  [run record](../fpm_trtllm_agentx_bc_20261126/provenance.md#workload-and-provenance).
 
 | Job | Deployment | Lanes | Sending | Warmup | Completed | Errors | Prompt tokens | Output tokens | In flight |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -170,16 +203,16 @@ counter has no gap, the client recorded no error and the worker exited 0. The
 ## B only
 
 Mean / median / 95th-percentile error on the test half, beside the 25 November
-capture with the same client seed.
+capture with the same client seed, scored the same way.
 
 | Role | Pass type | Forward-only GPU label (25 November) | Iteration timer (2 December) | Test passes |
 | --- | --- | ---: | ---: | ---: |
-| Aggregated | All | 5.17% / 3.47% / 16.37% | 6.01% / 4.29% / 16.64% | 125,990 |
+| Aggregated | All | 5.17% / 3.47% / 16.37% | 5.91% / 4.29% / 16.63% | 125,878 |
 | Aggregated | Decode-only | 5.24% / 3.50% / 16.46% | 5.84% / 4.32% / 16.66% | 123,267 |
 | Aggregated | Mixed | 2.27% / 1.01% / 6.65% | 2.68% / 1.10% / 7.76% | 2,431 |
-| Aggregated | Prefill-only | 3.49% / 0.67% / 14.84% | 105.28% / 0.94% / 659.33% | 292 |
-| P/D prefill | All | 2.06% / 1.51% / 4.72% | 6.27% / 1.88% / 6.97% | 26,433 |
-| P/D decode | All | 4.76% / 3.64% / 16.01% | 6.19% / 4.87% / 17.16% | 195,181 |
+| Aggregated | Prefill-only | 3.21% / 0.56% / 9.91% | 99.84% / 2.51% / 447.32% | 180 |
+| P/D prefill | All | 2.05% / 1.53% / 4.74% | 4.78% / 1.82% / 6.65% | 22,959 |
+| P/D decode | All | 4.74% / 3.64% / 15.97% | 6.16% / 4.91% / 17.12% | 195,063 |
 
 The test-pass counts are those of 2 December; the 25 November counts are in
 [label-comparison.md](label-comparison.md). Two things move the numbers: the
@@ -202,92 +235,93 @@ Mean / median / 95th-percentile error on the replayed half.
 
 | Role | Model | Forward-only GPU label (25 November) | Iteration timer (2 December) |
 | --- | --- | ---: | ---: |
-| Aggregated | Frozen seed | 5.17% / 3.34% / 17.61% | 6.42% / 5.05% / 16.75% |
-| Aggregated | Online, planner rule | 6.03% / 3.01% / 20.50% | 7.74% / 4.93% / 23.10% |
-| Aggregated | Labels admitted / idle ticks | 406 / 10 | 391 / 12 |
-| P/D prefill | Frozen seed | 2.13% / 1.49% / 4.80% | 3.78% / 1.74% / 7.30% |
-| P/D prefill | Online, planner rule | 2.22% / 1.52% / 5.18% | 3.57% / 1.82% / 7.44% |
-| P/D prefill | Labels admitted / idle ticks | 419 / 12 | 418 / 12 |
-| P/D decode | Frozen seed | 4.76% / 3.45% / 15.58% | 6.22% / 4.84% / 16.61% |
-| P/D decode | Online, planner rule | 6.61% / 4.15% / 21.94% | 7.49% / 5.19% / 22.67% |
-| P/D decode | Labels admitted / idle ticks | 584 / 61 | 578 / 41 |
+| Aggregated | Frozen seed | 5.32% / 3.50% / 17.43% | 6.26% / 4.95% / 16.87% |
+| Aggregated | Online, planner rule | 6.67% / 4.05% / 20.93% | 7.17% / 4.69% / 21.27% |
+| Aggregated | Labels admitted / idle ticks | 406 / 10 | 388 / 14 |
+| P/D prefill | Frozen seed | 2.07% / 1.50% / 4.73% | 3.79% / 1.73% / 7.88% |
+| P/D prefill | Online, planner rule | 2.14% / 1.54% / 5.12% | 3.90% / 1.79% / 7.67% |
+| P/D prefill | Labels admitted / idle ticks | 365 / 68 | 364 / 69 |
+| P/D decode | Frozen seed | 4.67% / 3.43% / 15.16% | 6.20% / 4.88% / 16.55% |
+| P/D decode | Online, planner rule | 6.60% / 4.05% / 22.27% | 7.67% / 5.20% / 22.67% |
+| P/D decode | Labels admitted / idle ticks | 558 / 104 | 552 / 67 |
 
 - **Aggregated and P/D decode.** The online model is less accurate than the
-  frozen seed, by 1.3 points of mean error each. On 25 November it was less
-  accurate too, by 0.9 and 1.9 points.
-- **P/D prefill.** The online model's mean is 0.2 points lower than the frozen
-  seed's, and its median and 95th percentile are higher. The frozen seed
-  starts from a worse place here. Its training half is the low-load part of
-  the capture and holds 192
+  frozen seed, by 0.9 and 1.5 points of mean error. On 25 November it was
+  less accurate too, by 1.3 and 1.9 points.
+- **P/D prefill.** The online model's mean is 0.1 points higher than the
+  frozen seed's and its median is higher too; its 95th percentile is lower.
+  The seed's training half is the low-load part of the capture. It holds all
+  189
   [passes after an idle period](iteration-timer.md#passes-that-follow-an-idle-period),
-  which carry 46% of its label time. The replayed half holds one. The frozen seed predicts 35 of
-  the replayed passes at more than twice their label; the online model 29.
-- **No wait was admitted as a label on the aggregated and prefill workers.**
-  The planner's rule takes the worker's latest published pass at a tick and
-  nothing when that record is a second old. None of the 391 and 418 admitted
-  labels follows an idle period, and none is a second long. That is chance,
-  not a property of the rule: a tick admits the pass after an idle period
-  whenever it falls between that pass and the next record. The replayed
-  halves hold only 12 and 1 such passes, so this replay does not show what an
-  online model does when it reads a wait. On the decode worker 24 of 578
-  admitted labels follow an idle period, all under a second.
-- **Decode labels are still read unevenly.** 282 of the 578 admitted decode
+  which carry 43% of its label time; the replayed half holds none. The frozen
+  seed and the online model each predict 31 of the replayed passes at more
+  than twice their label.
+- **No wait was admitted as a label.** The planner's rule takes the worker's
+  latest published pass at a tick and nothing when that record is a second
+  old. None of the 388, 364 and 552 admitted labels follows an idle period,
+  and none is a second long. That is chance, not a property of the rule: a
+  tick admits the pass after an idle period whenever it falls between that
+  pass and the next record. The replayed halves hold only 12, 0 and 1 such
+  passes, so this replay does not show what an online model does when it
+  reads a wait.
+- **Decode labels are still read unevenly.** 235 of the 552 admitted decode
   labels are the last record before a gap in publication, and the admitted
-  labels are 4.1% slower than a fair sample. These figures come from the
-  replay's label report, which is not published here. The 25 November folder
+  labels are 2.4% slower than a fair sample ([tables.md](tables.md), "The
+  labels the planner rule admitted"). The 25 November folder
   [explains this](../fpm_trtllm_agentx_bc_20261126/README.md#why-the-online-model-is-worse-here).
 
 [tables.md](tables.md) has every table of this scoring, including B+C by pass
 type on the aggregated worker and the passes after an idle period in each
-replay. One figure there needs care: the label bias of the P/D prefill worker
-(-5.4%) is set by two admitted labels of about 75 ms that the frozen seed
-predicts at 831 ms. Without them it is -0.6%.
+replay.
 
 ## What this means
 
 - **The procedure works with the released label.** Capture, validation,
   training, frozen evaluation and the online replay ran unchanged on all three
   roles, and the capture checks passed.
-- **Read the median beside the mean.** On the prefill worker about 200 of the
-  26,433 test passes carry 58% of the summed error: the 92 that follow an idle
-  period and 114 others predicted at more than twice their label. Without
+- **Read the median beside the mean.** On the prefill worker 171 of the
+  22,959 test passes carry 47% of the summed error: the 97 that follow an
+  idle period and 74 others predicted at more than twice their label. Without
   them the mean is 2.6%. On the aggregated worker the effect is almost all in
-  prefill-only passes and adds about 0.2 points to the mean over all passes.
+  prefill-only passes and adds about 0.1 points to the mean over all passes.
   The typical pass is predicted somewhat worse than with the forward-only
-  label: medians of 4.3% against 3.5% (aggregated), 1.9% against 1.5%
+  label: medians of 4.3% against 3.5% (aggregated), 1.8% against 1.5%
   (prefill) and 4.9% against 3.6% (decode).
 - **Low load is where the label is furthest from the work.** At 16 lanes most
   of the prefill worker's label time is waiting
   ([where the waits are](iteration-timer.md#where-the-waits-are)). A capture
   taken at high load holds little of it.
 - **Do not quote a mean for prefill-only passes on an aggregated worker.** It
-  is 105% with a 0.9% median. They are 585 of the 251,982 selected passes.
-- **B only remains the result to quote.** Updating online did not help on the
-  aggregated and decode workers, and helped the mean by 0.2 points on the
-  prefill worker.
+  is 100% with a 2.5% median. They are 361 of the 251,758 selected passes.
+- **B only remains the result to quote.** Updating online did not help on any
+  of the three roles.
 
 ## Limits
 
-- **One capture per role.** The 25 November runs had three per role. Their
-  B-only means agreed within 0.3 points. Their B+C means did not: on the
-  aggregated worker the frozen seed ranged from 4.9% to 6.2% and the online
-  model from 6.0% to 7.4%. The aggregated B+C figures here (6.4% and 7.7%)
-  are close to that range, so one capture does not show how much of their
-  change is the label. Neither spread was measured for this label.
+- **One capture per role.** The 25 November runs had three per role. With
+  the warmup kept, their B-only means agreed within 0.3 points. Their B+C
+  means did not: on the aggregated worker the frozen seed ranged from 4.9% to
+  6.2% and the online model from 6.0% to 7.4%. The aggregated B+C figures
+  here (6.3% and 7.2%) are close to that range, so one capture does not show
+  how much of their change is the label. Neither spread was measured for this
+  label.
 - **One deployment and one workload.** The same as on 25 November: one model,
   one set of limits, AgentX only.
 - **The node differs** from the 25 November captures, and its effect is not
   separated from the label's.
-- **No filter was tried on these captures.** The scores say what a model gets
-  from the labels as published. How much an idle filter would recover was not
-  measured on them.
+- **No idle filter was tried on these captures.** Apart from the client's
+  warmup, the scores say what a model gets from the labels as published. How
+  much an idle filter would recover was not measured on them.
+- **Only the warmup is left out.** The drain passes and the first pass after
+  an idle period while the client sends are kept.
 - **Waits under a second are not counted.** The count of
   [passes after an idle period](iteration-timer.md#passes-that-follow-an-idle-period)
   uses the worker's idle record, which it publishes only after a second
   without a pass.
 - **The SGLang comparison is not on the same footing.** SGLang's label is its
-  forward time and holds no wait. [tables.md](tables.md) repeats the SGLang
-  rows of the 25 November folder with that caveat.
+  forward time and holds no wait, and the SGLang rows keep the client's
+  warmup. [tables.md](tables.md) repeats the SGLang rows of the 25 November
+  folder with the first caveat.
 - **Not rerun:** the tick-phase replays, the control with the FPM Gym's rule
   and guide step 5 on a later job.
 - **Replay** with a TRT-LLM model has not been run.
@@ -309,7 +343,8 @@ predicts at 831 ms. Without them it is -0.6%.
   client seed 42, written by `compare_labels.py` from the receipts of both
   scoring runs.
 - `receipts/6762899/` (aggregated) and `receipts/6762900/` (P/D):
-  - `ROLE.selfservice.json`: label, tool hashes, splits and every score.
+  - `ROLE.selfservice.json`: label, the warmup periods left out, tool hashes,
+    splits and every score.
   - `ROLE.after-idle.json`: the passes after an idle period, their label time
     and the error on them. `ROLE.after-idle-by-tier.json` (aggregated and
     prefill) counts them per part of the capture.
@@ -317,67 +352,33 @@ predicts at 831 ms. Without them it is -0.6%.
     timer report, for both labels.
   - `dynamo-release.json`: the hashes of the four `dynamo.trtllm` files the
     job served with, beside the release's.
+- `receipts/gpu-label-control/6418388/` and `6418391/`: the score receipts of
+  the 25 November seed-42 captures, scored without their client warmup. They
+  are the forward-only columns of these pages.
 - `receipts/6751332/` and `receipts/6751333/`: the pilot's timing and reuse
   reports and its `dynamo-release.json`. [capture-checks.md](capture-checks.md)
   describes them.
 - `receipts/MANIFEST.json`: each receipt above, `tables.md` and
   `label-comparison.md`, with its source in the private working copy and its
-  hash. In the six files it marks as edited, the local path prefix was
-  removed.
-- `receipts/scoring-tools.json`: hashes of the trainer and of the rerun
-  package's scoring scripts, taken when the receipts were copied.
-- [receipts/trainer-source.json](receipts/trainer-source.json): the published
-  trainer source matching that recorded hash, bound to each iteration-timer
-  score receipt's B-only and B+C sections by SHA-256.
-- [receipts/rescore.json](receipts/rescore.json): the second scoring, with
-  the tools as committed. It has the hashes of those tools and, for each
-  score receipt, how many fields and written files were compared and what
-  differs.
+  hash. In the files it marks as edited, the local path prefix was removed.
+- `receipts/scoring-tools.json`: hashes of the rerun package's report
+  scripts, taken when the receipts were copied.
 
-Only these receipts, the trainer source binding and the record of the second
-scoring are kept in the repository. The runs wrote more: the validator's
-reports, the selections, the replay and label reports, the window
+Only these receipts are kept in the repository. The runs wrote more: the
+validator's reports, the selections, the replay and label reports, the window
 and exit records, the worker logs, the pilot's raw records and the after-idle
-report on the 25 November captures. They are in the private working copy, with
-the captures and the per-pass prediction files. A figure on these pages that
-comes from one of them has no receipt here.
+reports on the 25 November captures. They are in the private working copy,
+with the captures and the per-pass prediction files. A figure on these pages
+that comes from one of them has no receipt here.
 Paths that begin `evidence/` in the receipts (the `capture` fields) are
 folders of the private working copy.
 
 The scoring used this repository's `validate_native_capture.py`,
-`prepare_native_training.py`, trainer and `adapt_gbdt.py`. Each
-`ROLE.selfservice.json` holds the hashes of the three scripts and of the
-compiled model runtime; the trainer's hash is in
-`receipts/scoring-tools.json`. The scripts that ran them in order and wrote
-the other reports (`score_selfservice.py`, `after_idle.py`,
-`after_idle_by_tier.py`, `first_chunk_example.py`, `label_bias.py`,
-`results_tables.py`, `compare_labels.py`) belong to the rerun package and are
-not in this repository.
-
-The trainer hash recorded in `scoring-tools.json` is
-`653ea3b2f07385b0d576c75d53cf84787d75f6b209d54e9dd109ca4026b79e52`;
-the committed trainer at `f4cd5d9cd374bc3dfcc3be0ab57f3b5a6be9ef66` hashes to
-`db2038c96ae8e089376b13965f9d066007301a580e17fabbd80d85866fc52a84`.
-The recorded trainer bytes match the published
-[source snapshot at `f85518b36f5488a4c8f6c9553a85d523f173bbb6`](https://github.com/ai-dynamo/aisim/blob/f85518b36f5488a4c8f6c9553a85d523f173bbb6/python/aisim/src/aisim_core/sdk/fpm_learned.py).
-That commit is an ancestor of the reviewed head. This identifies the trainer
-snapshot by content, not the scoring working tree's revision. The hashes
-recorded for the three scripts and for the trainer equal this branch's files
-at commit `008e124668cc6b1147350c462030ee309758884b`, its last commit before
-it merged main. The trainer and two of the scripts are also main's at
-`5e05bba23e2edb25a50e9a08652a2f40618d1a0e`; `adapt_gbdt.py` was this
-branch's.
-
-The receipts describe that older trainer snapshot. The tool hashes alone
-cannot establish equivalent training or predictions with the current trainer,
-so the second scoring ran it: the committed tools, on the same captures, gave
-the same scores and the same per-pass predictions
-([receipts/rescore.json](receipts/rescore.json)). Scoring again still needs
-the rerun package's scripts and the captures, which are not published
-([Limits](#limits)).
-
-Verify the trainer snapshot independently from the repository root:
-
-```bash
-git show f85518b36f5488a4c8f6c9553a85d523f173bbb6:python/aisim/src/aisim_core/sdk/fpm_learned.py | sha256sum
-```
+`prepare_native_training.py`, trainer and `adapt_gbdt.py`; each
+`ROLE.selfservice.json` holds their hashes and the compiled runtime's. The
+scripts that ran them in order and wrote the other reports
+(`score_selfservice.py`, `stage_windows.py`, `select_after_smoke.py`,
+`after_idle.py`, `after_idle_by_tier.py`, `first_chunk_example.py`,
+`label_bias.py`, `results_tables.py`, `compare_labels.py`) belong to the rerun
+package and are not in this repository. Scoring again needs them and the
+captures, which are not published ([Limits](#limits)).

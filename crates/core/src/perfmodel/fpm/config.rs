@@ -675,7 +675,12 @@ impl ForwardPassPerfModelConfig {
             self.estimator_config
                 .fpm_interpolation
                 .validate_profile_options()?;
-            if self.dcp.is_some() {
+            let direct_sglang_dcp1 = self.backend == BackendKind::Sglang
+                && self.dcp == Some(1)
+                && self.estimation_mode == EstimationMode::FpmInterpolation
+                && self.estimator_config.fpm_interpolation.method
+                    == super::FpmInterpolationMethod::Direct;
+            if self.dcp.is_some() && !direct_sglang_dcp1 {
                 return Err(invalid_config(
                     "fpm_profile does not describe recorded DCP identity",
                 ));

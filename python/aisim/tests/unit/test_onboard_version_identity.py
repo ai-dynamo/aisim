@@ -243,6 +243,7 @@ def test_runtime_binding_preserves_source_resolves_identity_and_reuses_verified_
         config = yaml.safe_load((child / relative).read_text())
         assert config["engine"]["backend_version"] == (label or "0.28.0")
     assert len(probes) == 1
+    assert probes[0][1] == {"gpu": request.identity.gpu}
 
     reused, reused_root = versioning.resolve_runtime_request(request, deployment, root)
     assert request_id(reused) == request_id(resolved)
@@ -279,7 +280,7 @@ def test_historical_environment_identity_reuses_binding_without_changing_deliver
         else [{"name": name, "value_from_env": name, "value_sha256": hashlib.sha256(b"sharegpt").hexdigest()}]
     )
     deployment = FPMDeployment(image="fixture:image", extra_env=recorded)
-    monkeypatch.setattr(versioning, "detect_runtime_versions", lambda _: {"backend_version": "0.28.0"})
+    monkeypatch.setattr(versioning, "detect_runtime_versions", lambda _, **__: {"backend_version": "0.28.0"})
     resolved, child = versioning.resolve_runtime_request(request, deployment, root)
     binding = root / versioning._BINDING
     original = binding.read_bytes()
@@ -534,7 +535,7 @@ def test_public_collect_smoke_readiness_and_resume_route_to_same_resolved_campai
     image = "registry.example.invalid/benchmark:fixture"
     probes, launches, inspections = [], [], []
 
-    def detect(deployment):
+    def detect(deployment, **_):
         probes.append(deployment)
         return {"backend_version": "0.28.0", "dynamo_version": "1.5.0+fixture"}
 
@@ -673,7 +674,7 @@ def test_runtime_probe_does_not_launch_a_configuration_whose_metadata_probe_fail
 
     checkpoint, index, _ = _campaign(tmp_path)
 
-    def missing_package(_deployment):
+    def missing_package(_deployment, **_):
         raise ValueError("target image has no vllm package metadata")
 
     monkeypatch.setattr(versioning, "detect_runtime_versions", missing_package)
@@ -817,7 +818,7 @@ def test_runtime_probe_resolves_omitted_backend_label_before_launch_validation(t
     )
     detections = []
 
-    def detect(deployment):
+    def detect(deployment, **_):
         detections.append(deployment)
         return {"backend_version": "0.28.0"}
 
@@ -910,7 +911,7 @@ def test_detected_version_reopens_checkpoint_with_a_version_pending_profile(tmp_
         expected_revision=None,
         accept=[],
     )
-    monkeypatch.setattr(versioning, "detect_runtime_versions", lambda *_: {"backend_version": "0.28.0"})
+    monkeypatch.setattr(versioning, "detect_runtime_versions", lambda *_, **__: {"backend_version": "0.28.0"})
     monkeypatch.setattr(
         runtime_probe,
         "probe_runtime",
@@ -956,7 +957,9 @@ def test_unresolved_version_execute_does_not_report_success(tmp_path, monkeypatc
         checkpoint.parent.mkdir()
         checkpoint.write_text("{}")
     monkeypatch.setattr(
-        versioning, "detect_runtime_versions", lambda *_: pytest.fail("an existing runtime binding skips detection")
+        versioning,
+        "detect_runtime_versions",
+        lambda *_, **__: pytest.fail("an existing runtime binding skips detection"),
     )
     capsys.readouterr()
     command = ["onboard", "collect-fpm", "-c", str(root / "request.yaml"), "--output-dir", str(root)]
@@ -1155,3 +1158,166 @@ def test_version_probe_honors_model_cache_access_mode(monkeypatch, modes, consum
             assert spec["tolerations"] == [{"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"}]
         else:
             assert "tolerations" not in spec
+
+
+def _probe_manifest_run(manifests, *, wait_error=None, status=None):
+    def run(command, *, payload=None, sensitive_values=(), sensitive_names=()):
+        if "create" in command:
+            manifests.append(json.loads(payload))
+        if "wait" in command:
+            manifests.append({"wait": command})
+            if wait_error is not None:
+                raise ValueError(wait_error)
+        if "logs" in command:
+            return 'AISIM_RUNTIME_VERSION={"backend_version": "0.34.0"}\n'
+        if "get" in command:
+            return json.dumps({"status": status or {"containerStatuses": [{"state": {"terminated": {"exitCode": 0}}}]}})
+        return ""
+
+    return run
+
+
+def test_runtime_version_probe_targets_gb200_arm64_nodes(monkeypatch):
+    from aisim.support import versioning
+
+    manifests = []
+    monkeypatch.delenv(versioning.PROBE_TIMEOUT_ENV, raising=False)
+    monkeypatch.setattr(versioning, "_run", _probe_manifest_run(manifests))
+    result = versioning.detect_runtime_versions(FPMDeployment(image="synthetic:image"), gpu="gb200")
+    assert result["backend_version"] == "0.34.0"
+    spec = manifests[0]["spec"]
+    # An arm64-only image digest must not land on an amd64 CPU node of a mixed-arch cluster.
+    assert spec["nodeSelector"] == {"kubernetes.io/arch": "arm64", "nvidia.com/gpu.product": "NVIDIA-GB200"}
+    assert {"key": "kubernetes.io/arch", "operator": "Equal", "value": "arm64", "effect": "NoSchedule"} in spec[
+        "tolerations"
+    ]
+    assert {"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"} in spec["tolerations"]
+    # A cold multi-GB image pull outlasts the old 240 s deadline.
+    assert "--timeout=900s" in manifests[1]["wait"]
+    assert spec["activeDeadlineSeconds"] > 900
+
+
+def test_runtime_version_probe_maps_x86_hardware_arch(monkeypatch):
+    from aisim.support import versioning
+
+    manifests = []
+    monkeypatch.setattr(versioning, "_run", _probe_manifest_run(manifests))
+    versioning.detect_runtime_versions(FPMDeployment(image="synthetic:image"), gpu="h200_sxm")
+    assert manifests[0]["spec"]["nodeSelector"]["kubernetes.io/arch"] == "amd64"
+
+
+@pytest.mark.parametrize(
+    "gpu,arch",
+    [("b300", "amd64"), ("b300_sxm", "amd64"), ("gb300", "arm64"), ("h100_pcie", "amd64")],
+)
+def test_runtime_version_probe_family_alias_does_not_select_another_gpu_product(monkeypatch, gpu, arch):
+    from aisim.support import versioning
+
+    manifests = []
+    monkeypatch.setattr(versioning, "_run", _probe_manifest_run(manifests))
+    versioning.detect_runtime_versions(FPMDeployment(image="synthetic:image"), gpu=gpu)
+    spec = manifests[0]["spec"]
+    # Family facts establish CPU architecture, not a sibling GPU's product label.
+    assert spec["nodeSelector"] == {"kubernetes.io/arch": arch}
+    if arch == "arm64":
+        assert {"key": "kubernetes.io/arch", "operator": "Equal", "value": "arm64", "effect": "NoSchedule"} in spec[
+            "tolerations"
+        ]
+
+
+@pytest.mark.parametrize(
+    "gpu,product",
+    [
+        ("h100_sxm", "NVIDIA-H100-SXM5-80GB"),
+        ("h200_sxm", "NVIDIA-H200"),
+        ("b200_sxm", "NVIDIA-B200"),
+        ("gb200_sxm", "NVIDIA-GB200"),
+        ("h20_3e", "NVIDIA-H20-3e"),
+        ("rtx_pro_6000_server", "NVIDIA-RTX-PRO-6000-Blackwell-Server-Edition"),
+    ],
+)
+def test_runtime_version_probe_retains_exact_product_aliases(monkeypatch, gpu, product):
+    from aisim.support import versioning
+
+    manifests = []
+    monkeypatch.setattr(versioning, "_run", _probe_manifest_run(manifests))
+    versioning.detect_runtime_versions(FPMDeployment(image="synthetic:image"), gpu=gpu)
+    assert manifests[0]["spec"]["nodeSelector"]["nvidia.com/gpu.product"] == product
+
+
+@pytest.mark.parametrize("gpu", ["h100_sxm", "h200_sxm", "gb200"])
+def test_runtime_version_probe_without_pvc_tolerates_gpu_taint(monkeypatch, gpu):
+    from aisim.support import versioning
+
+    manifests = []
+    monkeypatch.setattr(versioning, "_run", _probe_manifest_run(manifests))
+    versioning.detect_runtime_versions(FPMDeployment(image="synthetic:image"), gpu=gpu)
+    spec = manifests[0]["spec"]
+    assert "volumes" not in spec
+    assert "nvidia.com/gpu" not in spec["containers"][0]["resources"]["requests"]
+    assert "nvidia.com/gpu.product" in spec["nodeSelector"]
+    assert spec["tolerations"].count({"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"}) == 1
+    if gpu == "h200_sxm":
+        assert {"key": "nvidia.com/gpu", "operator": "Equal", "value": "true", "effect": "NoSchedule"} in spec[
+            "tolerations"
+        ]
+    if gpu == "gb200":
+        assert {"key": "kubernetes.io/arch", "operator": "Equal", "value": "arm64", "effect": "NoSchedule"} in spec[
+            "tolerations"
+        ]
+
+
+@pytest.mark.parametrize("gpu", [None, "unknown_system"])
+def test_runtime_version_probe_without_hardware_facts_is_unconstrained(monkeypatch, gpu):
+    from aisim.support import versioning
+
+    manifests = []
+    monkeypatch.setattr(versioning, "_run", _probe_manifest_run(manifests))
+    versioning.detect_runtime_versions(FPMDeployment(image="synthetic:image"), gpu=gpu)
+    assert "nodeSelector" not in manifests[0]["spec"]
+    assert "tolerations" not in manifests[0]["spec"]
+
+
+def test_runtime_version_probe_timeout_is_configurable(monkeypatch):
+    from aisim.support import versioning
+
+    manifests = []
+    monkeypatch.setenv(versioning.PROBE_TIMEOUT_ENV, "1800")
+    monkeypatch.setattr(versioning, "_run", _probe_manifest_run(manifests))
+    versioning.detect_runtime_versions(FPMDeployment(image="synthetic:image"))
+    assert "--timeout=1800s" in manifests[1]["wait"]
+    assert manifests[0]["spec"]["activeDeadlineSeconds"] > 1800
+    monkeypatch.setenv(versioning.PROBE_TIMEOUT_ENV, "soon")
+    with pytest.raises(ValueError, match=versioning.PROBE_TIMEOUT_ENV):
+        versioning.detect_runtime_versions(FPMDeployment(image="synthetic:image"))
+
+
+@pytest.mark.parametrize(
+    "status,headline",
+    [
+        (
+            {"containerStatuses": [{"state": {"waiting": {"reason": "ImagePullBackOff", "message": "no match"}}}]},
+            "could not pull image registry.example.invalid/image:fixture",
+        ),
+        (
+            {"phase": "Pending", "containerStatuses": [{"state": {"waiting": {"reason": "ContainerCreating"}}}]},
+            "was still pulling or starting after 900s",
+        ),
+        (
+            {
+                "phase": "Pending",
+                "conditions": [{"type": "PodScheduled", "status": "False", "reason": "Unschedulable"}],
+            },
+            "could not be scheduled",
+        ),
+    ],
+)
+def test_runtime_version_probe_names_the_startup_state(monkeypatch, status, headline):
+    from aisim.support import versioning
+
+    monkeypatch.delenv(versioning.PROBE_TIMEOUT_ENV, raising=False)
+    monkeypatch.setattr(versioning, "_run", _probe_manifest_run([], wait_error="synthetic wait timeout", status=status))
+    with pytest.raises(ValueError) as failure:
+        versioning.detect_runtime_versions(FPMDeployment(image="registry.example.invalid/image:fixture"))
+    assert headline in str(failure.value)
+    assert "synthetic wait timeout" in str(failure.value)

@@ -12,9 +12,10 @@ steps from an AISim source checkout using the
 The GPU deployment steps run on a separate serving host.
 
 The unified `recommend` command writes concrete **prediction configurations**.
-Its numbered YAML files are not Kubernetes manifests. The current generator API is `aisim.generator`; the same wheel also
-provides the `aiconfigurator` compatibility command. No separate standalone
-AIConfigurator installation is required.
+Its numbered YAML files are not Kubernetes manifests. Deployment files come from
+the generator API, `aisim.generator`, in the same wheel. No separate standalone
+AIConfigurator installation is required. The legacy `aiconfigurator cli generate`
+command is going away and is not part of this workflow.
 
 ## 1. Pin the example
 
@@ -162,10 +163,6 @@ artifacts and verify the emitted flags against the runtime in the serving image.
 Inspect the returned filenames and generated scripts. For this vLLM example,
 `run_0.sh` launches the frontend and worker processes; `bench_run.sh` runs an
 AIPerf sweep. Run `bash -n` on both before copying them to the serving host.
-If you deliberately use the compatibility CLI's `generate` command instead,
-it creates a starting configuration without replay/SLA optimization; it does
-not recreate the selected recommendation. See the
-[legacy CLI guide](../aic-backward-compatibility/cli.md).
 
 ### TRT-LLM prefill/decode KV transfer
 
@@ -340,8 +337,7 @@ image settings belong to generator overrides.
 The candidate bridge preserves evaluated worker counts, GPU use, backend/data
 identity, scheduler limits and supported adapter state. It rejects unknown
 adapter mappings and GPU-count mismatches. Canonical result views remain
-unchanged by artifact rendering. Compatibility CLI generation flags are in
-[the AIC CLI reference](../aic-backward-compatibility/cli.md#deployment-target-selection).
+unchanged by artifact rendering.
 
 ## llm-d kustomize layouts
 
@@ -627,6 +623,7 @@ SlaConfig:
   osl: 128
 BenchConfig:
   tokenizer: Qwen/Qwen3-8B
+rule: benchmark
 SlurmConfig:
   account: YOUR_ACCOUNT
   partition: batch
@@ -650,6 +647,7 @@ SlurmConfig:
 ```bash
 python -m aisim.generator.main render-artifacts \
   --backend vllm --version 0.20.1 --deployment-target slurm \
+  --set generator_dynamo_version=1.2.0 \
   --config slurm.yaml --output ./slurm-bundle
 # Copy the bundle to a fresh directory on the cluster, then run there:
 bash submit.sh benchmark --test-only
@@ -657,23 +655,42 @@ bash submit.sh benchmark
 # Alternative for a persistent service: bash submit.sh serve
 ```
 
-The same `SlurmConfig` section is accepted through `--generator-config`, dotted
-`--generator-set SlurmConfig.*` overrides, SDK bridges and typed requests. Existing
+`render-artifacts` uses the supplied worker topology and applies backend rules
+to the engine settings. It does not size the deployment or search for an SLA.
+For the aggregated worker in this example, the vLLM `benchmark` rule overrides
+`max_seq_len: 4096` with `isl + osl + 1500 = 2140`, producing
+`--max-model-len 2140` in `deployment.json`. Inspect `deployment.json` and any
+generated engine YAML for the resolved worker settings before submission.
+Check that the selected container can load the actual checkpoint and complete
+inference and benchmarking with those settings; artifact generation alone does
+not validate capacity or backend runtime compatibility.
+
+`SlurmConfig` values can also be set with dotted `--set SlurmConfig.*` overrides
+or through typed requests. Existing
 Dynamo Kubernetes, llm-d, FPM and sflow outputs are unaffected by choosing those
 targets. Slurm does not emit Kubernetes resources or require nv-sflow.
 
-The AISim package also exposes generation through its compatibility CLI:
+To generate the bundle for a selected recommendation instead, pass
+`deployment_target="slurm"` and the `SlurmConfig` section in
+`generator_overrides` to `from_sweeper_candidate`, as in
+[step 3](#3-render-the-selected-candidate).
+For step 3's Qwen3-32B-FP8 checkpoint, replace the Qwen3-8B entry in
+`SlurmConfig.container_mounts` with
+`/shared/models/Qwen3-32B-FP8:/workspace/models/Qwen3-32B-FP8:ro`, adjusting the
+host source path to your cluster. The container destination must match
+`ServiceConfig.model_path`.
+Also set `BenchConfig.tokenizer` to `Qwen/Qwen3-32B-FP8` in
+`generator_overrides` and pre-populate the mounted Hub cache with the tokenizer
+from the same revision as the serving checkpoint, following
+[Offline benchmark tokenizers](#offline-benchmark-tokenizers). Keep the cache
+mount, `HF_HUB_CACHE` and `HF_HUB_OFFLINE` settings above; the checkpoint mount
+alone does not provide the Hub cache layout needed by AIPerf 0.13.0.
+To compare this bundle with the prediction in step 5, also set
+`SlurmConfig.benchmark_concurrency` to `[4]` and `SlurmConfig.benchmark_rounds`
+to `10` in `generator_overrides`. This matches the example's 40 measured
+requests (`4 × 10`); warmup requests are additional.
 
-```bash
-aiconfigurator cli generate \
-  --model-path Qwen/Qwen3-8B --system b200_sxm --backend vllm --total-gpus 2 \
-  --dynamo-version 1.2.0 --config-template-version 0.20.1 \
-  --deployment-target slurm --generator-config slurm.yaml --save-dir ./results
-```
-
-Copy the generated model directory containing `submit.sh` to the cluster.
-This command uses naive sizing plus explicit overrides; it does not perform an
-SLA optimization search. Set `rule: benchmark` in the generator input to preserve
+Set `rule: benchmark` in the generator input to preserve
 the benchmark batch-size rules. Executable lookup and child processes both use
 `SlurmConfig.env.PATH`, so an independently installed AIPerf client can be mounted
 read-only and added to that path without changing the backend Python environment.
@@ -685,17 +702,13 @@ endpoint type and other workload controls come from the existing `BenchConfig`
 and `SlaConfig`. Backend template versions must match the container's backend;
 they are independent of the Slurm scheduler configuration.
 
-Set the Dynamo version to match the image as well. Dynamo 1.3 rejects the old
-`nvext.ignore_eos` request field. For Dynamo 1.3 and newer, both benchmark templates
-emit only the supported root-level `ignore_eos` field; older versions retain the
-legacy request form.
-
-Backend sizing rules still apply. In particular, the vLLM `benchmark` rule sets
-decode `max_num_tokens` to `max_batch_size`. Inspect `deployment.json` and any
-generated engine YAML for the resolved worker settings before submission. Check
-that the selected container can load the actual checkpoint and complete inference
-and benchmarking with those settings; artifact generation alone does not validate
-capacity or backend runtime compatibility.
+`--version` selects backend templates, while
+`--set generator_dynamo_version=1.2.0` pins the Dynamo release. Match both to the
+container image. For a Dynamo 1.3 image, use
+`--set generator_dynamo_version=1.3.0` and update `--version` to its backend
+version. Dynamo 1.3 rejects the old `nvext.ignore_eos` request field. For Dynamo
+1.3 and newer, both benchmark templates emit only the supported root-level
+`ignore_eos` field; older versions retain the legacy request form.
 
 Logs, smoke responses, actual package versions and AIPerf reports are retained
 under `results/<job-id>/`. `result.json` records failure causes and cleanup.

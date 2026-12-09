@@ -35,7 +35,9 @@ use crate::{
     ForwardPassPerfModel, ForwardPassPerfModelConfig, ForwardPassWorkerType, UNKNOWN_SIZE,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use pyo3::exceptions::{PyMemoryError, PyNotImplementedError, PyRuntimeError};
+use pyo3::exceptions::{
+    PyMemoryError, PyModuleNotFoundError, PyNotImplementedError, PyRuntimeError,
+};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyModule};
 use serde::Deserialize;
@@ -273,17 +275,14 @@ fn validate_public_agentic_engine(
     };
     for (_, role) in &roles {
         ensure!(
-            role.rank.g3_offload.is_none(),
-            "agentic replay does not support G3 offload"
-        );
-        ensure!(
             matches!(role.rank.backend, Backend::Vllm | Backend::Sglang),
             "agentic replay supports only vLLM and SGLang backends"
         );
     }
     // Once any role enables G2 these checks apply to every role, also one
     // without G2. The preparation barrier, deadlines and telemetry cover every
-    // worker, rank and pool client, so any static fleet qualifies.
+    // worker, rank and pool client, so any static fleet qualifies. G3 needs
+    // G2, so it takes these checks and the engine's own G3 scope.
     if roles
         .iter()
         .any(|(_, role)| role.rank.native_host_offload.is_some())
@@ -3512,7 +3511,14 @@ fn resolve_role_timing(
         );
     }
     let memory_resources = |config: &AicTimingConfig| -> Result<_> {
-        if config.backend != "vllm" || config.pp != 1 || config.fpm_profile.is_none() {
+        if config.fpm_profile.is_none() {
+            return Ok(None);
+        }
+        ensure!(
+            config.backend != "sglang",
+            "SGLang FPM profiles support standalone forward-pass timing only"
+        );
+        if config.backend != "vllm" || config.pp != 1 {
             return Ok(None);
         }
         let resources = config.estimator_request(worker_type)?.fpm_resources()?;
@@ -3647,7 +3653,23 @@ fn check_afd_memory_fit_and_kv_budget_py(
         ForwardPassWorkerType::Aggregated => "both",
     };
     Python::attach(|py| {
-        let module = py.import("aisim.sdk.afd_memory")?;
+        let module = match py.import("aisim.afd_memory") {
+            // Standalone crate consumers can still have a wheel from before
+            // the relocation. Do not mask a missing dependency inside the
+            // canonical module (or any other import-time failure).
+            Err(error)
+                if error.is_instance_of::<PyModuleNotFoundError>(py)
+                    && error
+                        .value(py)
+                        .getattr("name")?
+                        .extract::<Option<String>>()?
+                        .as_deref()
+                        == Some("aisim.afd_memory") =>
+            {
+                py.import("aisim.sdk.afd_memory")?
+            }
+            result => result?,
+        };
         let common = PyDict::new(py);
         common.set_item("model_path", &config.model)?;
         common.set_item("backend_name", config.backend.as_str())?;
@@ -5971,7 +5993,7 @@ mod tests {
                     (
                         "/spec/engine/decode/rank/g3_offload",
                         serde_json::json!({"scope": "worker_local", "num_g3_blocks": 8}),
-                        "G3",
+                        "g3_offload",
                     ),
                 ] {
                     let mut invalid = pd.clone();
@@ -5990,8 +6012,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn public_live_agentic_warmup_keeps_only_formal_requests_in_the_report() {
+    #[rstest::rstest]
+    #[case::spread(None)]
+    #[case::burst(Some(true))]
+    fn public_live_agentic_warmup_keeps_only_formal_requests_in_the_report(
+        #[case] burst: Option<bool>,
+    ) {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("live-weka.jsonl");
         let rows = (0..3)
@@ -6012,7 +6038,7 @@ mod tests {
         )
         .unwrap();
         for backend in ["vllm", "sglang"] {
-            let payload = serde_json::json!({
+            let mut payload = serde_json::json!({
                 "spec": {
                     "version": 1, "topology": {"kind": "aggregated", "workers": {"initial_workers": 1}},
                     "engine": {"rank": {"backend": backend, "block_size": 4, "num_gpu_blocks": 64,
@@ -6024,8 +6050,15 @@ mod tests {
                     "agentic_lanes": 1, "agentic_snapshot": {"seed": 42}, "agentic_warmup": true,
                     "agentic_warmup_policy": "live_trajectory_v1", "agentic_profile": {"duration_seconds": 0.01}}
             });
+            if let Some(burst) = burst {
+                payload["traffic"]["agentic_profile"]["burst_phase_starts"] = burst.into();
+            }
             let report: serde_json::Value =
                 serde_json::from_str(&execute_json(&payload.to_string(), false).unwrap()).unwrap();
+            assert_eq!(
+                report["agentic_profile"]["options"].get("burst_phase_starts"),
+                burst.map(serde_json::Value::Bool).as_ref()
+            );
             let phases = &report["agentic_phases"];
             assert_eq!(phases["phase"], "profile", "{backend}: {report}");
             assert_eq!(phases["warmup_policy"], "live_trajectory_v1");
@@ -8242,6 +8275,39 @@ mod tests {
                 "{backend:?} never cut a prompt beside another prefill"
             );
         }
+    }
+
+    #[test]
+    fn native_replay_rejects_sglang_standalone_fpm_profile() {
+        let mut role = ReplayRoleConfig::default();
+        role.rank.backend = Backend::Sglang;
+        role.rank.timing_model = TimingModelConfig::External {
+            provider: "aic".into(),
+            config: serde_json::json!({
+                "model": "test-model",
+                "backend": "sglang",
+                "system": "test-system",
+                "tp": 1,
+                "fpm_profile": {}
+            }),
+        };
+        let Err(error) = resolve_role_timing(
+            &mut role,
+            true,
+            ForwardPassWorkerType::Decode,
+            None,
+            false,
+            &mut Vec::new(),
+            &mut serde_json::Map::new(),
+        ) else {
+            panic!("native replay cannot consume an SGLang timing-only profile");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("SGLang FPM profiles support standalone forward-pass timing only"),
+            "{error:#}"
+        );
     }
 
     #[test]

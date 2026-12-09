@@ -168,6 +168,8 @@ from aisim_core.sdk.rust_engine_step import (
 # - 31 (Kimi K3.1 DSA): DsaModuleOp records the sparse attention backend and
 #   cache layout. Legacy JSON defaults apply; v30 binary specs require recompilation.
 # - 32 (KDA FPM state precision): observed recurrent dtype appended to KdaOp.
+#   Kimi fused all-reduce appends tag 51. Earlier v32 readers reject this tag on decode.
+#   Fused MoE appends tag 52 with the same compatibility rule.
 # Single owner: the Rust crate constant. Python re-exports it for
 # diagnostics/tests instead of declaring a twin to keep in sync.
 # Schema 30 adds P2P fabric selectors and independent AFD F-node width.
@@ -635,7 +637,14 @@ def compile_engine(
     if profile is not None:
         if moe_kernel_source is not None:
             raise InvalidEngineConfigurationError("FPM profiles do not support moe_kernel_source")
-        if dcp_size is not None:
+        direct_sglang_dcp1 = (
+            backend == "sglang"
+            and type(dcp_size) is int
+            and dcp_size == 1
+            and forward_model == "fpm"
+            and interpolation == "direct"
+        )
+        if dcp_size is not None and not direct_sglang_dcp1:
             raise InvalidEngineConfigurationError("fpm_profile does not describe recorded DCP identity")
         if speculation is not None:
             raise InvalidEngineConfigurationError("FPM profiles support plain autoregressive decoder-only execution")
@@ -698,6 +707,7 @@ def compile_engine(
                 worker_type=worker_type,
                 fpm_options=fpm_config.options,
                 nextn=nextn,
+                dcp_size=dcp_size,
             )
             return bytes(aisim_core.engine_spec_bincode_from_json(spec_json))
         gemm_quant_mode = deployment.gemm_quant_mode
@@ -873,6 +883,7 @@ def _direct_fpm_spec_json(
     worker_type: str = "aggregated",
     fpm_options: dict | None = None,
     nextn: int = 0,
+    dcp_size: int | None = None,
 ) -> str:
     """Build whole-forward timing operations from metadata, without a graph."""
     if _database_mode_name(None, database_mode) != "SILICON":
@@ -881,7 +892,7 @@ def _direct_fpm_spec_json(
         )
     identity = deployment.match_identity()
     execution = deployment.execution_profile
-    if execution is not None:
+    if execution is not None or dcp_size is not None:
         identity += list(deployment.execution_identity(profile.model_revision))
     if fpm_fmha_quant_mode is not None:
         if fpm_fmha_quant_mode not in {"bfloat16", "fp8", "fp8_block"}:
@@ -907,6 +918,7 @@ def _direct_fpm_spec_json(
         "moe_tp_size": deployment.moe_tp,
         "moe_ep_size": deployment.moe_ep,
         "cp_size": deployment.cp,
+        **({"dcp_size": dcp_size} if dcp_size is not None else {}),
         "weight_dtype": _rust_quant_to_dtype(deployment.gemm_quant_mode),
         "moe_dtype": _rust_moe_quant_to_dtype(deployment.moe_quant_mode),
         "activation_dtype": _rust_quant_to_dtype(deployment.fmha_quant_mode),
@@ -936,6 +948,7 @@ def _direct_fpm_spec_json(
                 "phase": phase,
                 "model_path": profile.model,
                 "match_identity": identity,
+                **({"dcp_size": dcp_size} if dcp_size is not None else {}),
                 "original_fmha_quant_mode": deployment.fmha_quant_mode if fpm_fmha_quant_mode is not None else None,
                 # Direct interpolation ignores this legacy operation field.
                 # Zero here is not an inferred resource or memory bound.
@@ -1074,6 +1087,12 @@ def build_engine_spec_json(
     # image configuration is compiled in.
     context_ops = json.loads(_ops_json(model.context_ops))
     generation_ops = json.loads(_ops_json(model.generation_ops))
+    if architecture == "KimiK31ForConditionalGeneration" and getattr(model, "afd_plan", None) is None:
+        from aisim_core.sdk.models.kimi_k31_allreduce import apply_kimi_fused_allreduce
+
+        generation_ops = apply_kimi_fused_allreduce(
+            generation_ops, identity, getattr(database, "systems_root", None) or systems_path
+        )
     vision = None
     if encoder_parallel is not None:
         from aisim_core.sdk.models.blocks.vit import encoder_shape_class

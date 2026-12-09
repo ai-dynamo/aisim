@@ -68,7 +68,7 @@ def test_release_verifier_rejects_stale_spica_archive_member(verifier, monkeypat
 
 def test_infra_scan_rejects_gap_skill_tool_dataset_report_and_web_payloads(verifier):
     names = {
-        ".agents/skills/adapt-server-config/SKILL.md",
+        ".agents/skills/aisim-dev-adapt-server-config/SKILL.md",
         "aiconfigurator/datasets/private.json",
         "aiconfigurator/gap_analysis/pipeline.py",
         "aiconfigurator/reports/gap.html",

@@ -981,6 +981,42 @@ pub(crate) mod tests {
                 f_moe_ep_size: 4,
                 comm_quant_mode: CommQuantMode::Half,
             }),
+            OpSpec::KimiK31FusedAllReduce(
+                crate::operators::kimi_fused_allreduce::KimiK31FusedAllReduceOp {
+                    name: "generation_kimi_fused_allreduce".into(),
+                    scale_factor: 1.0,
+                    cells: vec![crate::operators::kimi_fused_allreduce::ExposedCell {
+                        batch: 1,
+                        past: 512,
+                        exposed_ms: 0.25,
+                    }],
+                },
+            ),
+            OpSpec::KimiK31FusedMoe(crate::operators::kimi_fused_moe::KimiK31FusedMoeOp {
+                name: "generation_kimi_fused_moe".into(),
+                scale_factor: 1.0,
+                expert: crate::operators::moe::MoeOp::new(
+                    "expert",
+                    3584,
+                    3072,
+                    16,
+                    896,
+                    8,
+                    1,
+                    crate::common::enums::MoeQuantMode::W4a8Mxfp4Mxfp8Trtllm,
+                    "power_law_1.01",
+                ),
+                cells: vec![crate::operators::kimi_fused_moe::MoeCell {
+                    reference: crate::operators::kimi_fused_moe::MoeReference::StandaloneLaneMs(
+                        92.0,
+                    ),
+                    batch: 1,
+                    past: 512,
+                    exposed_front_ms: 1.0,
+                    routed_scale: 0.9,
+                    shared_exposed_ms: 0.0,
+                }],
+            }),
         ];
 
         // Exhaustiveness guard: if a variant is added to `Op`, this match
@@ -1031,6 +1067,8 @@ pub(crate) mod tests {
                 | OpSpec::Glm53Router(_)
                 | OpSpec::Glm53Ffn(_)
                 | OpSpec::Glm53Primitive(_)
+                | OpSpec::KimiK31FusedMoe(_)
+                | OpSpec::KimiK31FusedAllReduce(_)
                 | OpSpec::MeasuredComposite(_)
                 | OpSpec::Dsv41Linear(_)
                 | OpSpec::AfdTransfer(_)
@@ -1166,16 +1204,50 @@ pub(crate) mod tests {
             all_op_variants()
                 .iter()
                 .skip(47)
+                .take(4)
                 .map(index_of)
                 .collect::<Vec<_>>(),
             vec![47, 48, 49, 50],
             "AFD appended indices moved"
         );
         assert_eq!(
+            index_of(&all_op_variants()[51]),
             51,
+            "Kimi fused all-reduce index moved"
+        );
+        assert_eq!(
+            index_of(&all_op_variants()[52]),
+            52,
+            "Kimi fused MoE index moved"
+        );
+        assert_eq!(
+            53,
             all_op_variants().len(),
             "all_op_variants() must cover exactly the pinned variant count"
         );
+    }
+
+    #[test]
+    fn legacy_v32_engine_spec_matches_frozen_bytes() {
+        use sha2::{Digest, Sha256};
+
+        let spec: EngineSpec = serde_json::from_value(serde_json::json!({
+            "schema_version": 32,
+            "engine": {
+                "schema_version": 1, "model_name": "moonshotai/Kimi-K3.1-Pro",
+                "system_name": "gb300", "backend": "sglang", "tp_size": 8, "pp_size": 1
+            },
+            "context_ops": [],
+            "generation_ops": [{"Elementwise": {"name": "norm", "scale_factor": 1, "bytes_per_token": 8192}}]
+        }))
+        .unwrap();
+        // SHA-256 of this complete EngineSpec written by the v32 reader/writer at 9d743d1af.
+        let bytes = spec.to_bincode().unwrap();
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&bytes)),
+            "045cb4007cdcd10dd26bdea4e4d006b21671c878ddf937a690d16d72ac5f0b75"
+        );
+        assert_eq!(EngineSpec::from_bincode(&bytes).unwrap(), spec);
     }
 
     #[test]

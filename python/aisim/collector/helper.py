@@ -3374,6 +3374,18 @@ def cleanup_unjournaled_perf_preparations(
     return True
 
 
+def _add_missing_moe_eligibility(table, *, pa):
+    native_situ_sources = (
+        "sglang_mxfp4_flashinfer_trtllm_moe_kimi_k31_situ_cuda_graph",
+        "sglang_fused_moe_triton_kimi_k31_situ_cuda_graph",
+    )
+    if "kernel_source" in table.column_names:
+        flags = [source not in native_situ_sources for source in table.column("kernel_source").to_pylist()]
+    else:
+        flags = [True] * table.num_rows
+    return table.append_column("default_eligible", pa.array(flags, type=pa.bool_()))
+
+
 def _validate_moe_default_eligibility(table, parquet_path: Path, *, pa):
     if parquet_path.name != "moe_perf.parquet" or "default_eligible" not in table.column_names:
         return
@@ -3460,8 +3472,7 @@ def _merge_perf_rows(new_table, old_table, parquet_path: Path, *, pa, pc):
     _validate_moe_default_eligibility(old_table, parquet_path, pa=pa)
 
     # Eligibility annotates a measurement; it does not create a new identity.
-    # Legacy rows are eligible, but a legacy recollection must not erase an
-    # existing annotation on the same physical key.
+    # Recollection without flags preserves existing annotations on the same physical key.
     metadata_columns = {"default_eligible"} if parquet_path.name == "moe_perf.parquet" else set()
     inherit_eligibility = False
     if metadata_columns:
@@ -3469,13 +3480,9 @@ def _merge_perf_rows(new_table, old_table, parquet_path: Path, *, pa, pc):
         new_has_flag = "default_eligible" in new_table.column_names
         inherit_eligibility = old_has_flag and not new_has_flag
         if old_has_flag and not new_has_flag:
-            new_table = new_table.append_column(
-                "default_eligible", pa.array([True] * new_table.num_rows, type=pa.bool_())
-            )
+            new_table = _add_missing_moe_eligibility(new_table, pa=pa)
         elif new_has_flag and not old_has_flag:
-            old_table = old_table.append_column(
-                "default_eligible", pa.array([True] * old_table.num_rows, type=pa.bool_())
-            )
+            old_table = _add_missing_moe_eligibility(old_table, pa=pa)
 
     # Compare (name, type) pairs for IDENTITY columns only: matching names
     # with drifted types would otherwise be concatenated and silently rewrite
@@ -3552,13 +3559,13 @@ def _merge_perf_rows(new_table, old_table, parquet_path: Path, *, pa, pc):
     new_table = new_table.select(old_table.column_names)  # align column order
     identity = [c for c in old_table.column_names if c not in PERF_METRIC_COLUMNS and c not in metadata_columns]
     if inherit_eligibility:
-        # newest existing annotation per identity key; keys the existing table
-        # never annotated (or annotated null) stay eligible
-        annotations: dict[tuple, bool] = {}
         existing_flags = old_table.column("default_eligible").to_pylist()
-        for key, flag in zip(_identity_keys(old_table, identity), existing_flags, strict=True):
-            annotations[key] = True if flag is None else bool(flag)
-        flags = [annotations.get(key, True) for key in _identity_keys(new_table, identity)]
+        annotations = dict(zip(_identity_keys(old_table, identity), existing_flags, strict=True))
+        defaults = new_table.column("default_eligible").to_pylist()
+        flags = [
+            annotations.get(key, default)
+            for key, default in zip(_identity_keys(new_table, identity), defaults, strict=True)
+        ]
         new_table = new_table.set_column(
             new_table.schema.get_field_index("default_eligible"),
             "default_eligible",

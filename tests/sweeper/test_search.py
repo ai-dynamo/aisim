@@ -710,10 +710,11 @@ def test_broken_worker_pool_is_friendly_and_always_cleaned_up(monkeypatch):
 class _CleanupProbeRunner(_FakeRunner):
     """Exercise real worker lifecycles without allocating a simulation workload."""
 
-    def __init__(self, directory, mode):
+    def __init__(self, directory, mode, start_barrier=None):
         super().__init__()
         self.directory = directory
         self.mode = mode
+        self.start_barrier = start_barrier
 
     def _mark(self, event):
         import os
@@ -721,6 +722,8 @@ class _CleanupProbeRunner(_FakeRunner):
         Path(self.directory, f"{os.getpid()}.{event}").touch()
 
     def run(self, spec):
+        if self.start_barrier is not None:
+            self.start_barrier.wait()
         if self.mode == "timeout":
             import signal
             import time
@@ -801,15 +804,22 @@ def test_direct_sweeper_reaps_term_resistant_workers_before_replacement(monkeypa
 @pytest.mark.parametrize("mode", ["normal", "hung_finalizer"])
 def test_direct_sweeper_bounds_shutdown_and_preserves_completed_results(monkeypatch, tmp_path, mode):
     from concurrent.futures import ProcessPoolExecutor
+    from multiprocessing import get_context
 
     import psutil
 
     from aisim import supervision
 
     _stub(monkeypatch, _branch(_pc()))
-    monkeypatch.setattr(supervision, "_GRACE_SECONDS", 0.5)
+    # Only the hung finalizer needs a short grace, to keep the test fast. A healthy shutdown returns as soon as
+    # the workers exit, and a spawned worker that is still starting when the sweep ends needs longer than 0.5 s
+    # on a loaded host: when the grace expires first, the worker is terminated before its finalizer runs.
+    monkeypatch.setattr(supervision, "_GRACE_SECONDS", 0.5 if mode == "hung_finalizer" else 30.0)
     pools, workers = [], []
     real_wait = search_mod.wait
+    # Both runners must exist before these instant tasks can trigger shutdown;
+    # otherwise the grace period can expire while the second worker is importing.
+    start_barrier = get_context("spawn").Barrier(2, timeout=15)
 
     def make_pool(**kwargs):
         pool = ProcessPoolExecutor(**kwargs)
@@ -825,7 +835,7 @@ def test_direct_sweeper_bounds_shutdown_and_preserves_completed_results(monkeypa
     try:
         candidates = _run_sweep(
             _config(parallel_evals=2, candidates_per_round=2),
-            runner_factory=_FakeRunnerFactory(_CleanupProbeRunner(str(tmp_path), mode)),
+            runner_factory=_FakeRunnerFactory(_CleanupProbeRunner(str(tmp_path), mode, start_barrier)),
             sampler_factory=_FakeSampler,
             show_progress=False,
         )

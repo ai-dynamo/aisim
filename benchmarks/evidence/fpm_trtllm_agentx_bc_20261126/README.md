@@ -464,7 +464,10 @@ labels is a pass before a publication gap.
   repository; the [run record](provenance.md#tools-and-receipts) lists which
   tool wrote which receipt.
 - The scored passes include the client's warmup and drain passes, as counted
-  under Captures.
+  under Captures. The
+  [released-label folder](../fpm_trtllm_agentx_iterlatency_20261202/README.md#how-it-was-scored)
+  leaves the warmup out and holds the three seed-42 captures of this folder
+  scored the same way; their B-only means change by 0.02 points or less.
 - Replay was not run with these models, and no TTFT or TPOT is scored. The
   client's own latency figures are in the run record for context only.
 - The SGLang numbers come from one P/D capture.

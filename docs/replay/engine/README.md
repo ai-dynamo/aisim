@@ -68,7 +68,7 @@ domains instead of the single values above; see
 
 | Block | Page |
 | --- | --- |
-| `engine.mode`, `model`, `hardware`, `backend`, `backend_version`, `context_length`, `workers` roles, `tokenization`, `extra_cpu_overhead`, `detokenization` | [This page](#deployment-fields) |
+| `engine.mode`, `model`, `hardware`, `backend`, `backend_version`, `context_length`, `workers` roles, `tokenization`, `extra_cpu_overhead`, `detokenization`, `kv_connector` | [This page](#deployment-fields) |
 | `engine.workers.<role>.{hardware, startup_seconds, parallelism, scheduler}`, `engine.enable_chunked_prefill` | [Workers](workers.md) |
 | `engine.workers.<role>.kv_cache` | [KV cache](kv-cache.md) |
 | `engine.kv_transfer` | [P/D KV transfer](kv-transfer.md) |
@@ -113,6 +113,7 @@ Field tables on these pages use the following columns:
 | `engine.tokenization` | Unset (off) | predict only | Optional `workers` (positive integer, default `1`), `base_ms` and `per_input_token_us` (finite and non-negative, default `0`). Tokenizes each request on its worker before the engine; see [Request tokenization](#tokenization). A caller that opts in to [measured CPU overhead](#measured-cpu-overhead) fills it when unset. Aggregated and disaggregated token replay on `--stack engine` only; online replay, worker scaling, AFD, encoder pools and SGLang frontend stages (which already price the tokenizer) are rejected. |
 | `engine.extra_cpu_overhead` | Unset (off) | predict only | Optional `base_ms` and `per_input_token_us` (finite and non-negative, default `0`). Delays every request before the engine by `base_ms + per_input_token_us × input tokens` without queueing; see [Extra CPU overhead](#extra-cpu-overhead). Filled like `engine.tokenization` by [measured CPU overhead](#measured-cpu-overhead). Same replay support and rejections as `engine.tokenization`. |
 | `engine.detokenization` | Unset (off) | predict only | Optional `workers` (positive integer, default `1`), `base_ms` and `per_output_us` (finite and non-negative, default `0`). Detokenizes each pass's outputs on the worker that emits tokens before the client receives them; see [Response detokenization](#detokenization). Aggregated and disaggregated token replay on `--stack engine` only; online replay, worker scaling, AFD, encoder pools and `traffic.load.agentic_profile` are rejected. |
+| `engine.kv_connector` | Unset (off) | predict only | Exactly one of `launch` (AISim starts the connector workers; `out_dir` required) and `endpoint` (Unix socket path of workers you start; may contain `{worker}` and `{dp_rank}`; expanded paths must be unique), and `timeout_ms` (positive integer, default `30000`, for each complete reply). Replies are limited to 64 KiB, including the newline. Lets an external KV cache manager supply prompt tokens to the simulated engine; see [External KV manager](#kv-connector). One aggregated vLLM worker role with prefix caching, in online execution on a runner that declares the capability; `--stack engine`, `host_offload`, `g3_offload`, `kvcr`, `state_cache`, `scheduler.launch`, pipeline or context parallelism and speculative decoding are rejected. |
 
 <a id="tokenization"></a>
 
@@ -229,8 +230,12 @@ version, endpoint, host CPU and tokenizer:
   terms are the measured totals less the tokenizer's, so the two stages
   reproduce the measured total. A measured total smaller than its paired
   tokenizer stage cannot be split this way and is refused with an error.
-- A field the config sets, including an explicit zero, always wins; only unset
-  fields are filled.
+- A stage the config sets always wins as a whole; only a stage the config
+  leaves out is filled. A coefficient omitted inside a stage you set keeps its
+  default of `0` and is not taken from the measurement, so
+  `extra_cpu_overhead: {base_ms: 0}` turns the unqueued stage off and
+  `extra_cpu_overhead: {base_ms: 1}` has no per-token cost. To change one
+  coefficient and keep the other as measured, set both.
 - An uncollected backend version reuses the closest collected one (at or
   below it, else the nearest above). An omitted `engine.backend_version` is
   the `current` default and resolves the way replay resolves it for the
@@ -332,6 +337,186 @@ frontend and the host CPU. The values above are only an illustration.
 - Replay telemetry samples count a completion when the engine finishes the
   request, before the client receives it.
 - Setting both costs to `0` is the same as omitting the block.
+
+<a id="kv-connector"></a>
+
+## External KV manager
+
+A vLLM deployment can keep KV cache outside the GPU in an external manager such
+as LMCache, which vLLM reaches through its KV connector. `engine.kv_connector`
+puts a real manager behind the simulated engine: AISim simulates the scheduler,
+the GPU KV cache and the forward time, and a connector worker process hosts the
+manager and performs its real lookups, loads and saves.
+
+```yaml
+engine:
+  kv_connector:
+    launch:
+      out_dir: kv-workers
+      lmcache_config: lmcache.yaml
+      hash_seed: 0
+    timeout_ms: 30000
+```
+
+- When a waiting request comes up for admission, the engine first takes its
+  prefix hit in the GPU KV cache and then asks the worker how many of the
+  following tokens the manager can load. Like vLLM, it leaves at least the
+  last token to compute.
+- Loaded tokens take GPU KV blocks but no compute and none of the pass's token
+  budget. They count as cached tokens of the request, reported under the host
+  tier, and later requests can reuse their blocks from the GPU KV cache.
+- A request that does not fit yet holds nothing and is looked up again on the
+  next pass. So is a preempted request when it resumes.
+- For each pass that admits a request or continues a prefill, the worker
+  loads before the forward and saves after it. Passes that only decode do no
+  connector work: saves of generated tokens (LMCache `save_decode_cache`) are
+  not modeled.
+
+Because loads and saves take real time, the block requires online execution
+on a runner that declares support for it; `--stack engine` and offline
+execution reject it.
+
+Every attention-DP rank of every replica has its own connector worker. With
+`launch`, `predict` starts them before the run and stops them after it:
+
+| `launch` field | Default | Meaning |
+| --- | --- | --- |
+| `out_dir` | Required | Directory for the workers' output; worker `{worker}-{dp_rank}` writes its files and `worker.log` under `<out_dir>/{worker}-{dp_rank}`. |
+| `engine` | `lmcache` | `lmcache` runs vLLM's LMCache connector and LMCache, which must be installed; `fake` is an in-memory stand-in. |
+| `lmcache_config` | Required with `lmcache` | The deployment's LMCache configuration file. |
+| `args` | `[]` | Further [worker options](#kv-connector-worker), such as `--real-pool`. AISim passes `--socket`, `--out-dir`, `--block-size`, `--tp` (`parallelism.tensor`), `--engine`, `--lmcache-config`, `--model` (`engine.model`) and, when `kvcache_quant_mode` is set or an FPM profile supplies KV precision, `--kv-dtype` (`bfloat16`, `uint8` for `fp8`, `int8`; other modes are rejected). Of these, only `--model` and `--kv-dtype` may be given here, where they replace AISim's value; the others are rejected, so change the engine or `launch` configuration instead. When the model's `config.json` is not in the local cache, give `--model ""` with `--model-name`, `--num-layers`, `--num-kv-heads`, `--head-dim` and `--kv-dtype`; this takes the model as not MLA. Worker options require their full names; abbreviations are not accepted. |
+| `hash_seed` | Unset | `PYTHONHASHSEED` of every worker; the `lmcache` engine needs the deployment's value here or in the environment. |
+| `python` | The interpreter running AISim | Interpreter of an environment that has vLLM, LMCache and AISim installed. |
+| `startup_timeout_s` | `300` | Seconds until every worker must accept connections; importing vLLM and LMCache can take a minute. |
+
+A worker that does not start, or does not start in time, fails the prediction
+with the end of its `worker.log`.
+
+With `endpoint`, you start the workers, and one must be listening on each
+socket before the run starts. `{worker}` is replaced with the replica's worker
+ID and `{dp_rank}` with the rank; the endpoint needs `{worker}` with more than
+one replica and `{dp_rank}` with `attention_data` above 1. The expanded paths
+must be distinct: concatenating `{worker}{dp_rank}` can map different ranks to
+the same socket, so use a separator such as `{worker}-{dp_rank}`.
+
+<a id="kv-connector-worker"></a>
+
+The worker is a separate program that speaks the engine's connector protocol.
+The first command runs vLLM's LMCache connector and LMCache, which must be
+installed; the second is an in-memory stand-in:
+
+```bash
+PYTHONHASHSEED=0 python -m aisim.kv_connector --socket /run/aisim/kv-0-0.sock \
+  --out-dir kv-0-0 --block-size 16 --lmcache-config lmcache.yaml \
+  --model Qwen/Qwen3-8B --tp 1
+python -m aisim.kv_connector --engine fake --socket /run/aisim/kv-0-0.sock \
+  --out-dir kv-0-0 --block-size 16
+```
+
+- The second command keeps prompt prefixes in chunks of `--chunk-size` tokens
+  (default `256`).
+- The first command runs on LMCache 0.5.6 and vLLM 0.31.x and stops on other
+  versions unless `--any-version` is given.
+- LMCache names stored objects with Python's hash: the first command needs
+  `PYTHONHASHSEED` set to the deployment's value, the same for every worker.
+- `lmcache.yaml` is the deployment's LMCache configuration. `save_decode_cache`,
+  `use_layerwise`, `enable_blending`, `enable_async_loading`, `enable_p2p`,
+  `enable_pd`, `nixl_async_put`, a NIXL pool (`nixl_pool_size` above 0) and
+  storage other than the CPU pool and NIXL (`local_disk`, `remote_url`,
+  storage plugins) are rejected. The `lmcache` engine runs on Linux.
+- With `endpoint`: the socket file appears when the worker accepts
+  connections; wait for it before starting the run. Delete a socket file that
+  an interrupted worker left before starting the next one, so that the wait
+  cannot see the old file. Do not test readiness by connecting: the worker
+  serves the one client that connects.
+- Give each worker its own `--out-dir`; a worker clears the files of an
+  earlier run before starting its engine. Launched workers also clear them before
+  spawning, so an argument error cannot leave successful results from a previous
+  attempt. Reports have owner-only permissions. It receives `stats.json`
+  (versions, pool layout, totals, memory, the error if any), `requests.jsonl`
+  (hit, loaded and saved tokens per request),
+  `steps.jsonl` (load and save time per pass) and, from the first command,
+  `ops.jsonl` (lookups and storage reads and writes). The worker exits with
+  status 0 only after a run that the engine closed without a failure.
+  Memory totals omit processes that have exited. `memory.unreadable_pids`
+  lists processes whose memory could not be read or parsed in any sample
+  (`self` means the worker); a nonempty list means the totals and peaks may
+  be incomplete. Memory reporting is `null` on systems without Linux PSS.
+
+Options of the `lmcache` engine:
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--model` | None | Model directory, or a Hugging Face ID whose `config.json` is already in the local cache; nothing is downloaded. Supplies the model name and the KV geometry as vLLM derives them. |
+| `--model-name`, `--num-layers`, `--num-kv-heads`, `--head-dim`, `--kv-dtype` | From `--model` | Override single values; all five are required without `--model`. |
+| `--tp` | `1` | Tensor-parallel size; the worker runs one LMCache engine per TP rank. |
+| `--d2h-gbps`, `--h2d-gbps` | `37.4`, `77.3` | Bandwidth of the GPU-to-host copy of a save and the host-to-GPU copy of a load, in GB/s; `0` removes the wait. The defaults come from one measured deployment (Qwen3-8B at TP 1 on B200); set them for another model, TP size or GPU. |
+| `--real-pool` | Off | Back the whole LMCache CPU pool with memory instead of the virtual pool. |
+| `--numa-node` | `auto` | `auto`, `off` or a NUMA node number: the node that the worker's CPUs and memory are bound to. `auto` binds nothing when a `--real-pool` pool does not fit the node's free memory. |
+| `--no-verify` | Off | Skip the header check of loaded objects. |
+| `--existing-store` | Off | Save into a NIXL store that holds objects no connector worker wrote, or that has no directory to inspect. |
+| `--rank-timeout` | `300` | Seconds the worker waits for one TP rank's reply before it stops with an error. |
+| `--any-version` | Off | Run on other LMCache and vLLM versions. |
+
+The worker has no GPU and moves no KV data: a GPU copy is a wait of bytes
+divided by bandwidth, and stored objects carry synthetic content with the real
+names and sizes. Each object starts with a header that identifies it, and a
+load fails the run when the header does not match; a store that a real
+deployment filled has no headers and needs `--no-verify`.
+
+Saves write these synthetic objects into the NIXL store that the LMCache
+configuration names, under the real names, where a serving deployment would
+load them as KV data. The worker therefore starts without further options
+only on a `nixl_path` directory that was empty when a connector worker first
+used it; it records that in a file named `.aisim-kv-connector` in the
+directory, so later runs and other workers share the store, and a directory
+that replaces it is checked again. A directory that already holds other
+objects, and a NIXL store without a directory, need `--existing-store`. The
+option only states that no serving deployment reads the store; the worker
+cannot check that. To compare against
+a reference run, start from an empty store directory, as the reference did.
+
+By default the CPU pool is virtual: it has LMCache's configured size, but all
+objects share one object-sized body of memory, so the worker holds about one
+object per TP rank instead of the whole pool. This needs LMCache's fixed-size
+pool (NIXL storage with `nixl_buffer_device: cpu`); other configurations need
+`--real-pool`. Storage reads and writes are
+faster on the virtual pool than on real memory; use `--real-pool` when their
+timing matters. LMCache's `local_cpu_use_hugepages` is honored.
+Without hugepages, the virtual pool requires 4 KiB host pages. On hosts with
+larger base pages, startup fails with the detected page size and asks for
+`--real-pool`; the hugepage virtual pool does not have this restriction.
+For a NUMA-bound worker, hugepage admission checks the bound node as well as the
+host. Linux exposes hugepage reservations only globally, so the check conservatively
+subtracts all host reservations from that node's free pages. Reserve enough pages
+on the selected node before startup; free pages on other nodes cannot back its pool.
+
+On a host with more than one NUMA node the worker binds its CPUs and memory to
+one node at start-up, because a pool on another node than the worker's CPUs
+makes loads and saves slower and less repeatable. `--numa-node auto` takes the
+allowed node with the most free memory; `off` leaves placement to the
+launcher. `auto` leaves the worker unbound when the system refuses the
+binding or a `--real-pool` pool does not fit the node;
+`stats.json` records the node or the reason.
+If CPU binding fails after memory binding, the worker restores its previous
+memory policy; failure to restore it stops the worker.
+
+Two parts of vLLM's behavior are approximated. A resumed request is reported
+to the manager as vLLM's V2 model runner reports it, like a new request.
+Generated tokens are placeholders, since AISim produces no token IDs: reuse
+of generated tokens' KV by a later turn (LMCache `save_decode_cache`) and a
+resumed request's loads past the chunk boundary that follows its prompt are
+not modeled.
+The fake engine keys only known prompt tokens, so placeholder output tokens
+cannot create cache hits on resume.
+
+`timeout_ms` bounds the time to receive each complete reply, including all loads
+or all saves of one pass. Receiving part of a reply does not restart the deadline.
+Each reply is limited to 64 KiB (65,536 bytes), including its terminating newline;
+an oversized reply is rejected even if it has no newline. Replies contain control
+metadata, not KV tensors. A timeout, an oversized or malformed reply, a lost
+connection or an error from the worker fails the run: the engine retains the
+first failure for later calls and never treats a failure as a cache miss.
 
 ## Backend versions
 
@@ -513,7 +698,7 @@ aisim predict --stack engine --config prediction.yaml --output-dir ./pd-predicti
 ## Where engine options are validated
 
 Replay validates the `engine` block before running. Unsupported combinations,
-such as a backend-specific field on another backend or G3 offload in P/D,
+such as a backend-specific field on another backend or G3 offload on a decode worker,
 fail with an error naming the field. They are never silently ignored. For which
 features combine with which backends and topologies, see
 [feature support](../features.md).

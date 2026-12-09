@@ -1697,7 +1697,9 @@ def run_runtime_command(args: argparse.Namespace) -> int:
         deployment["extra_env"] = resolve_archived_generator_overrides(
             {"K8sConfig": {"extra_env": private_environment[name] or []}}
         )["K8sConfig"]["extra_env"]
-        return detect_runtime_versions(FPMDeployment.model_validate(deployment))["backend_version"]
+        return detect_runtime_versions(FPMDeployment.model_validate(deployment), gpu=launch["identity"].get("gpu"))[
+            "backend_version"
+        ]
 
     def before_worker_launch(name, launch):
         if name in deferred_detection:
