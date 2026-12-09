@@ -157,16 +157,25 @@ def test_cli_smoke_test_is_an_aisim_recommend_search_on_the_data_version(create_
 
 
 @pytest.mark.parametrize("pin_variable", ["AISIM_DATA_LOCAL", "AISIM_DATASET"])
+@pytest.mark.parametrize("symlink_data", [False, True])
 def test_cli_smoke_uses_chart_tables_despite_another_data_source(
-    create_charts_module, monkeypatch, tmp_path, pin_variable
+    create_charts_module, monkeypatch, tmp_path, pin_variable, symlink_data
 ):
-    """Exercise config lowering and the search's real root resolver in the child environment."""
+    """The child must see both the chart's specs and tables, even with data on another mount."""
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+
     chart_root = tmp_path / "chart-systems"
     other_root = tmp_path / "other-systems"
     relative = "data/h200_sxm/gemm/sglang/0.5.14/gemm_perf.parquet"
+    if symlink_data:
+        mounted = tmp_path / "mounted" / "tables"
+        mounted.mkdir(parents=True)
+        chart_root.mkdir()
+        (chart_root / "data").symlink_to(mounted, target_is_directory=True)
     for root, rows in [(chart_root, "chart rows"), (other_root, "other rows")]:
         _touch(root, relative)
         (root / relative).write_text(rows)
+    (chart_root / "h200_sxm.yaml").write_bytes((PACKAGED_SYSTEMS_DIR / "h200_sxm.yaml").read_bytes())
     monkeypatch.setattr(create_charts_module, "_systems_data_root", lambda: str(chart_root / "data"))
     monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(other_root))
     monkeypatch.delenv("AISIM_DATA_LOCAL", raising=False)
@@ -182,10 +191,12 @@ def test_cli_smoke_uses_chart_tables_despite_another_data_source(
             "from aisim.config.cli import CoreRecommendationConfig; "
             "from aisim.recommend import recommendation_to_sweeper; "
             "from aisim.sweeper.forward_pass_estimator import resolve_systems_paths; "
+            "from aisim_core.sdk.perf_database import load_system_spec; "
             "config = CoreRecommendationConfig.model_validate(yaml.safe_load(Path(sys.argv[1]).read_text())); "
             "space = recommendation_to_sweeper(config).search_space; "
             "roots = resolve_systems_paths(space.systems_paths_for('agg'), "
             "dataset_config={'system': 'h200_sxm', 'backend': 'sglang', 'backend_version': '0.5.14'}); "
+            "assert load_system_spec('h200_sxm', systems_paths=roots)['gpu']['mem_capacity'] > 0; "
             f"print((Path(roots[0]) / {relative!r}).read_text())"
         )
         return real_popen([sys.executable, "-c", script, cmd[cmd.index("--config") + 1]], **kwargs)

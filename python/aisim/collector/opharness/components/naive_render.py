@@ -17,10 +17,12 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import sys
 
 from aisim.generator.api import (
     add_generator_override_arguments,
     generate_naive_config,
+    generator_cli_helper,
     load_generator_overrides_from_args,
 )
 from aisim_core.sdk import perf_database
@@ -45,6 +47,8 @@ def model_path(value: str) -> str:
 
 
 def main(argv: list[str] | None = None) -> None:
+    if generator_cli_helper(sys.argv[1:] if argv is None else argv):
+        return
     # The driver reads the generator's warnings from this output (probe_driver.golden_facts_status).
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(filename)s:%(lineno)d %(message)s")
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -60,12 +64,17 @@ def main(argv: list[str] | None = None) -> None:
         choices=["dynamo-j2", "dynamo-python", "llm-d-helm", "llm-d-kustomize", "fpm", "slurm"],
     )
     ap.add_argument("--log-level", type=str.upper, choices=["CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG"])
+    ap.add_argument("--debug", action="store_true", help="Deprecated alias for --log-level DEBUG")
+    ap.add_argument("--no-color", action="store_true", help="Compatibility flag; this helper emits plain output")
     ap.add_argument("--save-dir", required=True, help="the artifacts land in a new directory under this one")
     ap.add_argument("--systems-paths", help="comma-separated systems roots, as in the legacy generate command")
     add_generator_override_arguments(ap)
     args = ap.parse_args(argv)
-    if args.log_level:
-        logging.getLogger().setLevel(args.log_level)
+    # Keep the legacy command's logging priority for custom overlays.
+    level = args.log_level or os.environ.get("AICONFIGURATOR_LOG_LEVEL", "").strip().upper()
+    if level not in {"CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG"}:
+        level = "DEBUG" if args.debug else "INFO"
+    logging.getLogger().setLevel(level)
     # Resolve before the naive generator can swallow a lookup failure and size
     # against its default GPU capacity instead of the requested system's spec.
     perf_database.set_systems_paths(args.systems_paths)

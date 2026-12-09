@@ -414,6 +414,29 @@ def test_golden_render_refuses_a_cold_offline_cache(pd, monkeypatch, tmp_path):
     assert not list((cdir / "golden").rglob("run_0.sh"))
 
 
+@pytest.mark.parametrize("flag", ["--debug", "--no-color"])
+def test_golden_render_accepts_legacy_logging_flags(pd, monkeypatch, flag):
+    """Custom overlays with the legacy logging flags must still prepare a serving probe."""
+    import aisim
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+
+    monkeypatch.setattr(pd, "GEN_PYTHON", Path(sys.executable))
+    monkeypatch.setattr(pd, "AIS_SRC", str(Path(aisim.__file__).resolve().parents[1]))
+    run = {
+        "repo": "Qwen/Qwen3-32B",
+        "tp": 2,
+        "system": "l40s",
+        "backend": "sglang",
+        "version": "0.5.21",
+        "cli_extra_args": ["--systems-paths", str(PACKAGED_SYSTEMS_DIR), flag],
+    }
+    art = pd.render_golden(run, pd.campaign_dir("logging-flags"))
+    assert art is not None, run.get("golden_error")
+    assert (art / "run_0.sh").is_file()
+    if flag == "--no-color":
+        assert "\x1b[" not in (art.parent / "render.log").read_text()
+
+
 @pytest.fixture()
 def naive_render(monkeypatch):
     from aisim_core.sdk import perf_database
@@ -425,7 +448,20 @@ def naive_render(monkeypatch):
     return mod
 
 
-def test_naive_render_makes_the_call_cli_generate_made(naive_render, monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    "flags,env_level,expected_level",
+    [
+        (["--log-level", "debug"], "ERROR", "DEBUG"),
+        (["--debug"], None, "DEBUG"),
+        (["--debug", "--log-level", "error"], None, "ERROR"),
+        (["--debug"], "WARNING", "WARNING"),
+        (["--debug"], "invalid", "DEBUG"),
+        (["--no-color"], None, "INFO"),
+    ],
+)
+def test_naive_render_makes_the_call_cli_generate_made(
+    naive_render, monkeypatch, tmp_path, flags, env_level, expected_level
+):
     """The run's inputs reach the generator's naive path as the legacy command passed them: the
     release as the template version, each --generator-set as a nested override."""
     seen = {}
@@ -435,12 +471,15 @@ def test_naive_render_makes_the_call_cli_generate_made(naive_render, monkeypatch
         return {"output_dir": str(tmp_path / "rendered")}
 
     monkeypatch.setattr(naive_render, "generate_naive_config", naive_config)
+    monkeypatch.delenv("AICONFIGURATOR_LOG_LEVEL", raising=False)
+    if env_level is not None:
+        monkeypatch.setenv("AICONFIGURATOR_LOG_LEVEL", env_level)
     argv = ["--model-path", "Qwen/Qwen3-32B", "--total-gpus", "2", "--system", "b200_sxm", "--backend", "trtllm"]
     argv += ["--deployment-target", "dynamo-python", "--config-template-version", "1.3.0rc29"]
     argv += ["--generator-set", "params.agg.tokens_per_block=128", "--generator-set", "params.agg.kv_cache_dtype=fp8"]
-    argv += ["--log-level", "debug"]
+    argv += flags
     naive_render.main([*argv, "--save-dir", str(tmp_path), "--systems-paths", str(tmp_path)])
-    assert naive_render.logging.getLogger().level == naive_render.logging.DEBUG
+    assert naive_render.logging.getLogger().level == getattr(naive_render.logging, expected_level)
     assert seen == {
         "model_path": "Qwen/Qwen3-32B",
         "total_gpus": 2,
@@ -452,6 +491,31 @@ def test_naive_render_makes_the_call_cli_generate_made(naive_render, monkeypatch
         "generator_overrides": {"params": {"agg": {"tokens_per_block": 128, "kv_cache_dtype": "fp8"}}},
         "deployment_target": "dynamo-python",
     }
+
+
+@pytest.mark.parametrize(
+    "help_args,heading",
+    [
+        (["--generator-help", "deploy"], "Deployment schema"),
+        (["--generator-help", "backend", "--generator-help-backend", "sglang"], "Backend parameter mappings"),
+    ],
+)
+def test_naive_render_generator_help_exits_before_rendering(
+    naive_render, monkeypatch, tmp_path, capsys, help_args, heading
+):
+    def unexpected(*args, **kwargs):
+        pytest.fail("help must exit before resolving systems or rendering artifacts")
+
+    monkeypatch.setattr(naive_render, "generate_naive_config", unexpected)
+    monkeypatch.setattr(naive_render.perf_database, "set_systems_paths", unexpected)
+    argv = ["--model-path", "Qwen/Qwen3-32B", "--total-gpus", "2", "--system", "l40s", "--backend", "sglang"]
+    argv += ["--deployment-target", "dynamo-python", "--save-dir", str(tmp_path / "rendered")]
+    naive_render.main([*argv, *help_args])
+    assert heading in capsys.readouterr().out
+    assert not (tmp_path / "rendered").exists()
+    # Help also works without required render arguments, as in the legacy CLI.
+    naive_render.main(help_args)
+    assert heading in capsys.readouterr().out
 
 
 def test_naive_render_refuses_the_repos_the_legacy_command_refused(naive_render, monkeypatch, tmp_path):
