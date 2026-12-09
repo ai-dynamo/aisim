@@ -6,7 +6,7 @@
 
 use std::fmt;
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use super::error::{ColocationError, ColocationResult};
 
@@ -151,18 +151,23 @@ pub enum ReliabilityTarget {
 }
 
 impl ReliabilityTarget {
-    /// Require `p_tol` in `[0, 1]` and a positive, finite window or `τ_min`.
+    /// Require `p_tol` in `[0, 1)` and a positive, finite window or `τ_min`.
+    ///
+    /// `p_tol = 1` is refused because no Poisson load meets it: at any
+    /// positive utilization, with a finite queue ceiling and a window of at
+    /// least one tick, more than `l_max + 1` arrivals in the first tick has
+    /// positive probability, so a violation always does.
     pub fn validate(&self) -> ColocationResult<()> {
         match *self {
             Self::WindowSeconds { p_tol, window_s } => {
-                require_probability("reliability", "p_tol", p_tol)?;
+                require_p_tol(p_tol)?;
                 require_positive("reliability", "window_s", window_s)
             }
             Self::WindowTicks {
                 p_tol,
                 window_ticks,
             } => {
-                require_probability("reliability", "p_tol", p_tol)?;
+                require_p_tol(p_tol)?;
                 if window_ticks == 0 {
                     return Err(ColocationError::InvalidInput(
                         "reliability.window_ticks must be at least 1".to_owned(),
@@ -177,18 +182,57 @@ impl ReliabilityTarget {
     }
 }
 
-/// The flat serialized form of [`ReliabilityTarget`].
+/// `reliability.p_tol` in `[0, 1)`; see [`ReliabilityTarget::validate`].
+fn require_p_tol(p_tol: f64) -> ColocationResult<()> {
+    require_probability("reliability", "p_tol", p_tol)?;
+    if p_tol < 1.0 {
+        return Ok(());
+    }
+    Err(ColocationError::InvalidInput(
+        "reliability.p_tol must be below 1: no Poisson load meets a target of 1, because \
+         every window of at least one tick has a positive probability of violation"
+            .to_owned(),
+    ))
+}
+
+/// The flat serialized form of [`ReliabilityTarget`]. A field is either
+/// left out or given a value; an explicit `null` is refused, so it cannot
+/// select a different field set.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReliabilityTargetFields {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "not_null",
+        skip_serializing_if = "Option::is_none"
+    )]
     p_tol: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "not_null",
+        skip_serializing_if = "Option::is_none"
+    )]
     window_s: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "not_null",
+        skip_serializing_if = "Option::is_none"
+    )]
     window_ticks: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "not_null",
+        skip_serializing_if = "Option::is_none"
+    )]
     tau_min_s: Option<f64>,
+}
+
+/// Read a field that is present as a value, never as `null`. Combined with
+/// `#[serde(default)]`, a field left out is still `None`.
+fn not_null<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 impl TryFrom<ReliabilityTargetFields> for ReliabilityTarget {
@@ -329,7 +373,7 @@ impl fmt::Display for Comparison {
 ///
 /// Deserializing refuses a `passed` flag that contradicts the inequality.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(remote = "Self")]
+#[serde(try_from = "CheckFields")]
 pub struct Check {
     /// Stable snake_case identifier, such as `ttft_ceiling`.
     pub name: String,
@@ -375,15 +419,31 @@ impl Check {
     }
 }
 
-impl Serialize for Check {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        Self::serialize(self, serializer)
-    }
+/// The serialized fields of a [`Check`], read before the check is
+/// accepted.
+#[derive(Deserialize)]
+struct CheckFields {
+    name: String,
+    equation: String,
+    #[serde(with = "unbounded_f64")]
+    value: f64,
+    comparison: Comparison,
+    limit: f64,
+    passed: bool,
 }
 
-impl<'de> Deserialize<'de> for Check {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let check = Self::deserialize(deserializer)?;
+impl TryFrom<CheckFields> for Check {
+    type Error = ColocationError;
+
+    fn try_from(fields: CheckFields) -> ColocationResult<Self> {
+        let check = Self {
+            name: fields.name,
+            equation: fields.equation,
+            value: fields.value,
+            comparison: fields.comparison,
+            limit: fields.limit,
+            passed: fields.passed,
+        };
         require_consistent(check.passed, &check)?;
         Ok(check)
     }
@@ -392,15 +452,12 @@ impl<'de> Deserialize<'de> for Check {
 /// Refuse a stored `passed` flag that disagrees with `check`'s inequality.
 /// Read back from a document, a flag that contradicts its own operands is
 /// corrupt, and trusting either side would hide that.
-pub(super) fn require_consistent<E: serde::de::Error>(
-    passed: bool,
-    check: &Check,
-) -> Result<(), E> {
+pub(super) fn require_consistent(passed: bool, check: &Check) -> ColocationResult<()> {
     let holds = check.comparison.holds(check.value, check.limit);
     if passed == holds {
         return Ok(());
     }
-    Err(E::custom(format!(
+    Err(ColocationError::InvalidInput(format!(
         "{}: passed is {passed}, but {} {} {} {}",
         check.name,
         check.value,
@@ -416,7 +473,13 @@ pub(super) fn require_consistent<E: serde::de::Error>(
 /// Evaluators embed this next to their computed quantities. They evaluate
 /// every measured share, so a caller sees the whole curve; "the chosen share"
 /// is the smallest admissible one.
+///
+/// Deserializing refuses a verdict whose `admissible` flag contradicts its
+/// contents: a verdict is admissible exactly when it names no block, and a
+/// failed check always blocks. A block with no failed check, such as a
+/// missing measurement, is valid.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "VerdictFields")]
 pub struct Verdict {
     /// Every inequality evaluated, in procedure order.
     pub checks: Vec<Check>,
@@ -432,6 +495,52 @@ pub struct Verdict {
     /// sentence that goes with `blocking_check`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocking_reason: Option<String>,
+}
+
+/// The serialized fields of a [`Verdict`], read before the verdict is
+/// accepted.
+#[derive(Deserialize)]
+struct VerdictFields {
+    checks: Vec<Check>,
+    admissible: bool,
+    #[serde(default)]
+    blocking_check: Option<String>,
+    #[serde(default)]
+    blocking_reason: Option<String>,
+}
+
+impl TryFrom<VerdictFields> for Verdict {
+    type Error = ColocationError;
+
+    fn try_from(fields: VerdictFields) -> ColocationResult<Self> {
+        let blocked = fields.blocking_check.is_some();
+        if fields.blocking_reason.is_some() != blocked {
+            return Err(ColocationError::InvalidInput(
+                "verdict: blocking_check and blocking_reason must be given together".to_owned(),
+            ));
+        }
+        if fields.admissible == blocked {
+            return Err(ColocationError::InvalidInput(format!(
+                "verdict: admissible is {}, but blocking_check is {}",
+                fields.admissible,
+                if blocked { "given" } else { "absent" }
+            )));
+        }
+        if let Some(failed) = fields.checks.iter().find(|check| !check.passed)
+            && fields.admissible
+        {
+            return Err(ColocationError::InvalidInput(format!(
+                "verdict: admissible is true, but check {} failed",
+                failed.name
+            )));
+        }
+        Ok(Self {
+            checks: fields.checks,
+            admissible: fields.admissible,
+            blocking_check: fields.blocking_check,
+            blocking_reason: fields.blocking_reason,
+        })
+    }
 }
 
 impl Default for Verdict {
@@ -513,7 +622,7 @@ fn require_positive(scope: &str, field: &str, value: f64) -> ColocationResult<()
     }
 }
 
-fn require_probability(scope: &str, field: &str, value: f64) -> ColocationResult<()> {
+pub(super) fn require_probability(scope: &str, field: &str, value: f64) -> ColocationResult<()> {
     if (0.0..=1.0).contains(&value) {
         Ok(())
     } else {
@@ -676,6 +785,14 @@ mod tests {
                 "reliability.p_tol must be in [0, 1]",
             ),
             (
+                r#"{"p_tol": 1, "window_s": 60}"#,
+                "reliability.p_tol must be below 1: no Poisson load meets a target of 1",
+            ),
+            (
+                r#"{"p_tol": 1.0, "window_ticks": 1}"#,
+                "reliability.p_tol must be below 1",
+            ),
+            (
                 r#"{"p_tol": 0.9, "window_s": 0}"#,
                 "reliability.window_s must be finite and greater than 0",
             ),
@@ -701,6 +818,30 @@ mod tests {
             window_ticks: 10,
         };
         assert!(nan.validate().is_err());
+    }
+
+    /// A field is either left out or given a value. An explicit `null`
+    /// would otherwise read as a left-out field and select another field
+    /// set: `{tau_min_s, window_ticks: null}` would be a horizon-free
+    /// target.
+    #[test]
+    fn reliability_target_refuses_an_explicit_null_field() {
+        for json in [
+            r#"{"tau_min_s": 60, "window_ticks": null}"#,
+            r#"{"tau_min_s": 60, "p_tol": null, "window_s": null}"#,
+            r#"{"p_tol": 0.9, "window_s": 60, "window_ticks": null}"#,
+            r#"{"p_tol": 0.9, "window_ticks": 5, "tau_min_s": null}"#,
+        ] {
+            let error = serde_json::from_str::<ReliabilityTarget>(json)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("invalid type: null"), "{json}: {error}");
+        }
+        assert!(serde_yaml::from_str::<ReliabilityTarget>("{tau_min_s: 60, window_s: ~}").is_err());
+        assert_eq!(
+            serde_json::from_str::<ReliabilityTarget>(r#"{"tau_min_s": 60}"#).unwrap(),
+            ReliabilityTarget::MeanTimeToViolation { tau_min_s: 60.0 }
+        );
     }
 
     #[test]
@@ -813,6 +954,74 @@ mod tests {
         );
         let verdict = format!(r#"{{"checks": [{forged}], "admissible": true}}"#);
         assert!(serde_json::from_str::<Verdict>(&verdict).is_err());
+
+        // The trait is the only decoder: `Check::deserialize` checks too.
+        let mut deserializer = serde_json::Deserializer::from_str(&forged);
+        assert!(Check::deserialize(&mut deserializer).is_err());
+    }
+
+    /// A verdict is admissible exactly when it names no block, and a failed
+    /// check always blocks. A failed check that agrees with its own
+    /// inequality still cannot sit in an admissible verdict.
+    #[test]
+    fn a_stored_admissible_flag_that_contradicts_the_verdict_is_refused() {
+        let failed = Check::new("itl_ceiling", "Eq. 3", 2.0, Comparison::AtMost, 1.0);
+        let mut blocked = Verdict::new();
+        blocked.record(failed.clone());
+        let json = serde_json::to_string(&blocked).unwrap();
+        assert_eq!(serde_json::from_str::<Verdict>(&json).unwrap(), blocked);
+
+        let failed = serde_json::to_string(&failed).unwrap();
+        let passed = serde_json::to_string(&Check::new(
+            "ttft_ceiling",
+            "Eq. 2",
+            0.5,
+            Comparison::AtMost,
+            1.0,
+        ))
+        .unwrap();
+        for (verdict, expected) in [
+            (
+                format!(r#"{{"checks": [{passed}, {failed}], "admissible": true}}"#),
+                "admissible is true, but check itl_ceiling failed",
+            ),
+            (
+                format!(r#"{{"checks": [{passed}], "admissible": false}}"#),
+                "admissible is false, but blocking_check is absent",
+            ),
+            (
+                format!(
+                    r#"{{"checks": [{passed}], "admissible": true,
+                        "blocking_check": "x", "blocking_reason": "y"}}"#
+                ),
+                "admissible is true, but blocking_check is given",
+            ),
+            (
+                format!(
+                    r#"{{"checks": [{failed}], "admissible": false,
+                        "blocking_check": "itl_ceiling"}}"#
+                ),
+                "blocking_check and blocking_reason must be given together",
+            ),
+        ] {
+            let error = serde_json::from_str::<Verdict>(&verdict)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(expected), "{verdict}: {error}");
+        }
+
+        // An explicit block with no failed inequality stays valid.
+        let mut missing = Verdict::new();
+        missing.record(Check::new(
+            "ttft_ceiling",
+            "Eq. 2",
+            0.5,
+            Comparison::AtMost,
+            1.0,
+        ));
+        missing.block("missing_measurement", "missing mixed_s");
+        let json = serde_json::to_string(&missing).unwrap();
+        assert_eq!(serde_json::from_str::<Verdict>(&json).unwrap(), missing);
     }
 
     #[test]

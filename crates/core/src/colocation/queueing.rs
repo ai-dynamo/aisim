@@ -45,10 +45,12 @@
 //!   `θ_1` is within 1e-16 of one, which is the regime of a well-provisioned
 //!   worker.
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 
 use super::error::{ColocationError, ColocationResult};
-use super::types::{Check, Comparison, ReliabilityTarget, require_consistent, unbounded_f64};
+use super::types::{
+    Check, Comparison, ReliabilityTarget, require_consistent, require_probability, unbounded_f64,
+};
 
 /// The largest supported queue ceiling `l_max`.
 ///
@@ -79,6 +81,12 @@ const PERRON_NEGLIGIBLE: f64 = 1e-280;
 /// product round to multiples of `2^-1074`, each off by at most half of one,
 /// so a contribution computed as zero is below a few of those units.
 const ESCAPE_UNDERFLOW_PER_STATE: f64 = f64::from_bits(4);
+
+/// The first tick count at which a window in seconds is refused, `2^53`.
+/// Below it every whole number is a double, so the count that covers a
+/// window can be found exactly; from it on, neighboring doubles are more
+/// than one tick apart.
+const MAX_WINDOW_TICKS_FROM_SECONDS: f64 = 9_007_199_254_740_992.0;
 
 /// A Poisson tail is summed until the next term is below this fraction of
 /// the sum, once the terms are shrinking at least geometrically.
@@ -332,7 +340,8 @@ impl SurvivalChain {
 
     /// The mean time to the first SLA violation, `τ̄ = Δt / (1 − θ_1)`
     /// (Eq. 29 and Eq. 51), for a tick `Δt` of `tick_s` seconds: in seconds,
-    /// or in ticks for `tick_s = 1`. `tick_s` must be finite and positive.
+    /// or in ticks for `tick_s = 1`. `tick_s` must be finite and positive;
+    /// otherwise this is a [`ColocationError::InvalidQueue`].
     ///
     /// The tick is divided by [`Self::escape_rate`] directly, so the mean in
     /// seconds is finite whenever it is representable, even where the mean
@@ -347,6 +356,7 @@ impl SurvivalChain {
     /// (l_max + 1)` seconds. For a shorter tick the mean is finite but
     /// unknown, and this is a [`ColocationError::Numerical`].
     pub fn mean_time_to_violation_s(&self, tick_s: f64) -> ColocationResult<f64> {
+        require_tick(tick_s)?;
         let escape_rate = self.escape_rate()?;
         if escape_rate > 0.0 {
             return Ok(tick_s / escape_rate);
@@ -416,6 +426,17 @@ impl SurvivalChain {
             self,
             "the Perron vector did not converge within 2^64 steps",
         ))
+    }
+}
+
+/// Require the tick `Δt`, in seconds, to be finite and positive.
+fn require_tick(tick_s: f64) -> ColocationResult<()> {
+    if tick_s.is_finite() && tick_s > 0.0 {
+        Ok(())
+    } else {
+        Err(ColocationError::InvalidQueue(format!(
+            "tick_s must be finite and greater than 0, found {tick_s}"
+        )))
     }
 }
 
@@ -552,11 +573,39 @@ impl ReliabilityMeasure {
     }
 }
 
+impl ReliabilityMeasure {
+    /// Require the probabilities in `[0, 1]` and the target the measure
+    /// was evaluated against to pass [`ReliabilityTarget::validate`].
+    fn validate(&self) -> ColocationResult<()> {
+        let target = match *self {
+            Self::Window {
+                p_sla,
+                p_violation,
+                p_tol,
+                window_ticks,
+            } => {
+                require_probability("reliability", "p_sla", p_sla)?;
+                require_probability("reliability", "p_violation", p_violation)?;
+                ReliabilityTarget::WindowTicks {
+                    p_tol,
+                    window_ticks,
+                }
+            }
+            Self::MeanTimeToViolation { tau_min_s, .. } => {
+                ReliabilityTarget::MeanTimeToViolation { tau_min_s }
+            }
+        };
+        target.validate()
+    }
+}
+
 /// A [`ReliabilityTarget`] evaluated for one queueing worker.
 ///
-/// Deserializing refuses a `passed` flag that contradicts `measure`.
+/// Deserializing refuses a measure outside its domain (see
+/// [`ReliabilityMeasure`]'s probabilities and [`ReliabilityTarget::validate`])
+/// and a `passed` flag that contradicts the measure.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(remote = "Self")]
+#[serde(try_from = "ReliabilityEvaluationFields")]
 pub struct ReliabilityEvaluation {
     /// The utilization `λ = ρ` the chain was built for.
     pub utilization: f64,
@@ -578,10 +627,22 @@ impl ReliabilityEvaluation {
     /// A windowed target with `P_tol ≥ 1/2` compares the violation
     /// probability with the failure budget, `1 − P_SLA(N) ≤ 1 − P_tol`
     /// (`sla_violation_probability`). Neither side loses a small value to
-    /// rounding: `1 − P_tol` is exact in floats for `P_tol` in `[1/2, 1]` (Sterbenz),
-    /// and the violation probability keeps its relative accuracy however
-    /// small it is, whereas `P_SLA(N)` rounds to one once a violation is
-    /// less likely than 1e-16. For `P_tol < 1/2` the target is compared as
+    /// rounding: `1 − P_tol` is exact in floats for `P_tol` in `[1/2, 1)`
+    /// (Sterbenz), and the violation probability keeps its relative accuracy
+    /// however small it is, whereas `P_SLA(N)` rounds to one once a
+    /// violation is less likely than 1e-16.
+    ///
+    /// The violation probability can underflow to zero, but that cannot
+    /// change the verdict. Every term of it is a sum of products of
+    /// non-negative numbers, and rounding into or below the subnormal range
+    /// costs each one at most a few units of `2^-1074`; summed over at most
+    /// 64 squarings of matrices with at most 1025 states, the absolute error
+    /// stays below `2^-1000`. Since [`ReliabilityTarget::validate`] requires
+    /// `P_tol < 1`, the budget `1 − P_tol` is at least `2^-53 ≈ 1.1e-16`, so
+    /// the comparison could only flip where the violation probability equals
+    /// the budget to within `2^-1000`, far inside its relative accuracy.
+    ///
+    /// For `P_tol < 1/2` the target is compared as
     /// written, `P_SLA(N) ≥ P_tol` (`sla_survival_probability`), where
     /// `P_tol` is exact and the survival probability is the side that keeps
     /// its accuracy when it is small.
@@ -592,17 +653,30 @@ impl ReliabilityEvaluation {
     }
 }
 
-impl Serialize for ReliabilityEvaluation {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        Self::serialize(self, serializer)
-    }
+/// The serialized fields of a [`ReliabilityEvaluation`], read before the
+/// evaluation is accepted.
+#[derive(Deserialize)]
+struct ReliabilityEvaluationFields {
+    utilization: f64,
+    l_max: u32,
+    tick_s: f64,
+    measure: ReliabilityMeasure,
+    passed: bool,
 }
 
-impl<'de> Deserialize<'de> for ReliabilityEvaluation {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let evaluation = Self::deserialize(deserializer)?;
-        require_consistent(evaluation.passed, &evaluation.check())?;
-        Ok(evaluation)
+impl TryFrom<ReliabilityEvaluationFields> for ReliabilityEvaluation {
+    type Error = ColocationError;
+
+    fn try_from(fields: ReliabilityEvaluationFields) -> ColocationResult<Self> {
+        fields.measure.validate()?;
+        require_consistent(fields.passed, &fields.measure.check())?;
+        Ok(Self {
+            utilization: fields.utilization,
+            l_max: fields.l_max,
+            tick_s: fields.tick_s,
+            measure: fields.measure,
+            passed: fields.passed,
+        })
     }
 }
 
@@ -628,11 +702,7 @@ pub fn evaluate_reliability(
     target: &ReliabilityTarget,
 ) -> ColocationResult<ReliabilityEvaluation> {
     target.validate()?;
-    if !(tick_s.is_finite() && tick_s > 0.0) {
-        return Err(ColocationError::InvalidQueue(format!(
-            "tick_s must be finite and greater than 0, found {tick_s}"
-        )));
-    }
+    require_tick(tick_s)?;
     let chain = SurvivalChain::new(utilization, l_max)?;
 
     let windowed = |p_tol: f64, window_ticks: u64| {
@@ -677,22 +747,21 @@ pub fn evaluate_reliability(
 /// only an estimate, corrected by one tick if needed. While `N < 2^53`,
 /// `N` and `N − 1` are exact doubles and `mul_add` rounds `N · Δt − window_s`
 /// once, which keeps its sign. The quotient is within one tick of the
-/// answer there, so one correction suffices. From `2^53` ticks on, the count
-/// is the rounded quotient, within `2^-52` of the window relatively.
+/// answer there, so one correction suffices. A window of `2^53` ticks or
+/// more is refused, because there the correction cannot be represented and
+/// the count might not cover the window; a tick window given directly as
+/// [`ReliabilityTarget::WindowTicks`] has no such limit.
 fn window_ticks(window_s: f64, tick_s: f64) -> ColocationResult<u64> {
     let mut ticks = (window_s / tick_s).ceil();
-    if ticks < 9_007_199_254_740_992.0 {
-        if ticks.mul_add(tick_s, -window_s) < 0.0 {
-            ticks += 1.0;
-        } else if ticks > 1.0 && (ticks - 1.0).mul_add(tick_s, -window_s) >= 0.0 {
-            ticks -= 1.0;
-        }
+    if ticks.mul_add(tick_s, -window_s) < 0.0 {
+        ticks += 1.0;
+    } else if ticks > 1.0 && (ticks - 1.0).mul_add(tick_s, -window_s) >= 0.0 {
+        ticks -= 1.0;
     }
-    // 2^63 is exactly representable; anything at or above it is not a
-    // meaningful tick count and would not convert losslessly.
-    if ticks >= 9_223_372_036_854_775_808.0 {
+    if ticks >= MAX_WINDOW_TICKS_FROM_SECONDS {
         return Err(ColocationError::InvalidQueue(format!(
-            "a window of {window_s} s is {ticks} ticks of {tick_s} s, outside the supported range"
+            "a window of {window_s} s is about {ticks} ticks of {tick_s} s, outside the \
+             supported range of fewer than 2^53 ticks"
         )));
     }
     Ok(ticks as u64)
@@ -1337,10 +1406,15 @@ mod tests {
     /// - λ = 0.04, l_max = 6: `d_0 = 1.568 633e-16`, above the budget
     ///   `1 − 0.9999999999999999 = 2^-53 = 1.110 223e-16`, so that target
     ///   fails, although `1 − d_0` rounds to `0.9999999999999999` itself.
-    /// - λ = 0.01, l_max = 8: `d_0 = 2.730 794e-27`, so a target of exactly
-    ///   one fails, although `1 − d_0` rounds to one.
-    /// - λ = 1e-9, l_max = 0: `d_0 ≈ λ²/2 = 5e-19`, so a target of one fails
-    ///   and a target of 0.99 passes.
+    /// - λ = 0.01, l_max = 8: `d_0 = 2.730 794e-27`, below the same budget,
+    ///   so that target passes.
+    /// - λ = 1e-9, l_max = 0: `d_0 ≈ λ²/2 = 5e-19`, so a target of 0.99
+    ///   passes.
+    ///
+    /// A target of exactly one is refused before any chain is built: every
+    /// positive load violates with positive probability, so it can never be
+    /// met. At λ = 1e-162, l_max = 0, `d_0 ≈ λ²/2` underflows to zero, and a
+    /// target of one would otherwise pass.
     ///
     /// Below `P_tol = 1/2` the budget `1 − P_tol` would round, so the
     /// survival probability is compared with `P_tol` instead. Over `2^62`
@@ -1353,8 +1427,7 @@ mod tests {
     fn near_certain_targets_compare_the_violation_probability_with_the_budget() {
         for (lambda, l_max, p_tol, violation, passes) in [
             (0.04, 6, 0.999_999_999_999_999_9, 1.568_633e-16, false),
-            (0.01, 8, 1.0, 2.730_794e-27, false),
-            (1e-9, 0, 1.0, 5.0e-19, false),
+            (0.01, 8, 0.999_999_999_999_999_9, 2.730_794e-27, true),
             (1e-9, 0, 0.99, 5.0e-19, true),
         ] {
             let target = ReliabilityTarget::WindowTicks {
@@ -1373,6 +1446,19 @@ mod tests {
                 (evaluation.passed, check.passed),
                 (passes, passes),
                 "λ={lambda} l_max={l_max} P_tol={p_tol}"
+            );
+        }
+
+        for (lambda, l_max) in [(0.01, 8), (1e-9, 0), (1e-162, 0)] {
+            let certain = ReliabilityTarget::WindowTicks {
+                p_tol: 1.0,
+                window_ticks: 1,
+            };
+            let error = evaluate_reliability(lambda, l_max, 1.0, &certain).unwrap_err();
+            assert!(
+                matches!(&error, ColocationError::InvalidInput(message)
+                    if message.contains("no Poisson load meets a target of 1")),
+                "λ={lambda}: {error}"
             );
         }
 
@@ -1423,6 +1509,8 @@ mod tests {
         assert!(!evaluation.passed && !evaluation.check().passed);
 
         assert_eq!(window_ticks(1e-200, 1e200).unwrap(), 1);
+        let largest = 9_007_199_254_740_991.0;
+        assert_eq!(window_ticks(largest, 1.0).unwrap(), 9_007_199_254_740_991);
         for (window_s, tick_s, ticks) in
             [(20.0, 0.5, 40), (1.0, 0.2, 5), (0.3, 0.1, 3), (3.0, 3.0, 1)]
         {
@@ -1432,6 +1520,31 @@ mod tests {
                 "{window_s} / {tick_s}"
             );
         }
+    }
+
+    /// From `2^53` ticks on, neighboring doubles are more than one tick
+    /// apart, so a count that covers the window cannot be guaranteed and
+    /// the window is refused. 27021597764222984 s / 3 s is
+    /// 9007199254740994.67 by hand, so 9007199254740995 ticks are needed,
+    /// but the quotient rounds to 9007199254740994 and three times that is
+    /// 2 s short. A tick window given directly is not limited.
+    #[test]
+    fn a_window_in_seconds_of_2_pow_53_ticks_or_more_is_refused() {
+        let window_s = 27_021_597_764_222_984.0;
+        assert_eq!(window_s / 3.0, 9_007_199_254_740_994.0);
+        for (window_s, tick_s) in [(window_s, 3.0), (9_007_199_254_740_992.0, 1.0)] {
+            let error = window_ticks(window_s, tick_s).unwrap_err();
+            assert!(
+                matches!(&error, ColocationError::InvalidQueue(message)
+                    if message.contains("outside the supported range of fewer than 2^53 ticks")),
+                "{window_s} / {tick_s}: {error}"
+            );
+        }
+        let ticks = ReliabilityTarget::WindowTicks {
+            p_tol: 0.5,
+            window_ticks: 1 << 60,
+        };
+        assert!(evaluate_reliability(0.5, 0, 1.0, &ticks).is_ok());
     }
 
     /// Closed form at λ = 1e-155, l_max = 0: the escape rate is
@@ -1490,6 +1603,59 @@ mod tests {
         );
     }
 
+    /// A stored measure outside its domain is refused when read, before
+    /// its `passed` flag is compared: a negative violation probability
+    /// would otherwise pass any budget.
+    #[test]
+    fn a_stored_measure_outside_its_domain_is_refused() {
+        let target = ReliabilityTarget::WindowTicks {
+            p_tol: 0.95,
+            window_ticks: 40,
+        };
+        let evaluation = evaluate_reliability(0.7, 6, 1.0, &target).unwrap();
+        let json = serde_json::to_value(evaluation).unwrap();
+        for (field, value, expected) in [
+            (
+                "p_violation",
+                -0.1,
+                "reliability.p_violation must be in [0, 1]",
+            ),
+            ("p_sla", 1.5, "reliability.p_sla must be in [0, 1]"),
+            ("p_tol", 1.0, "reliability.p_tol must be below 1"),
+            ("p_tol", -0.5, "reliability.p_tol must be in [0, 1]"),
+        ] {
+            let mut forged = json.clone();
+            forged["measure"][field] = value.into();
+            forged["passed"] = true.into();
+            let error = serde_json::from_value::<ReliabilityEvaluation>(forged)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(expected), "{field} = {value}: {error}");
+        }
+
+        let mut forged = json.clone();
+        forged["measure"]["window_ticks"] = 0.into();
+        assert!(serde_json::from_value::<ReliabilityEvaluation>(forged).is_err());
+
+        let horizon_free = ReliabilityTarget::MeanTimeToViolation { tau_min_s: 60.0 };
+        let mut forged =
+            serde_json::to_value(evaluate_reliability(0.7, 6, 1.0, &horizon_free).unwrap())
+                .unwrap();
+        forged["measure"]["tau_min_s"] = (-1.0).into();
+        let error = serde_json::from_value::<ReliabilityEvaluation>(forged)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("reliability.tau_min_s"), "{error}");
+
+        // The trait is the only decoder: `ReliabilityEvaluation::deserialize`
+        // checks too.
+        let forged = serde_json::to_string(&evaluation)
+            .unwrap()
+            .replace(r#""passed":true"#, r#""passed":false"#);
+        let mut deserializer = serde_json::Deserializer::from_str(&forged);
+        assert!(ReliabilityEvaluation::deserialize(&mut deserializer).is_err());
+    }
+
     #[test]
     fn serialized_window_evaluation_round_trips() {
         let target = ReliabilityTarget::WindowTicks {
@@ -1529,13 +1695,23 @@ mod tests {
         );
 
         let target = ReliabilityTarget::MeanTimeToViolation { tau_min_s: 60.0 };
+        let window = ReliabilityTarget::WindowTicks {
+            p_tol: 0.9,
+            window_ticks: 4,
+        };
+        let single_state = chain(0.5, 0);
         for tick_s in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-            let error = evaluate_reliability(0.5, 6, tick_s, &target).unwrap_err();
-            assert!(
-                matches!(&error, ColocationError::InvalidQueue(message)
-                    if message.contains("tick_s must be finite and greater than 0")),
-                "{tick_s}: {error}"
-            );
+            for error in [
+                evaluate_reliability(0.5, 6, tick_s, &target).unwrap_err(),
+                evaluate_reliability(0.5, 6, tick_s, &window).unwrap_err(),
+                single_state.mean_time_to_violation_s(tick_s).unwrap_err(),
+            ] {
+                assert!(
+                    matches!(&error, ColocationError::InvalidQueue(message)
+                        if message.contains("tick_s must be finite and greater than 0")),
+                    "{tick_s}: {error}"
+                );
+            }
         }
         let invalid_target = ReliabilityTarget::WindowSeconds {
             p_tol: 1.2,
