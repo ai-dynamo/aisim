@@ -679,6 +679,10 @@ For step 3's Qwen3-32B-FP8 checkpoint, replace the Qwen3-8B entry in
 `/shared/models/Qwen3-32B-FP8:/workspace/models/Qwen3-32B-FP8:ro`, adjusting the
 host source path to your cluster. The container destination must match
 `ServiceConfig.model_path`.
+To compare this bundle with the prediction in step 5, also set
+`SlurmConfig.benchmark_concurrency` to `[4]` and `SlurmConfig.benchmark_rounds`
+to `10` in `generator_overrides`. This matches the example's 40 measured
+requests (`4 × 10`); warmup requests are additional.
 
 Set `rule: benchmark` in the generator input to preserve
 the benchmark batch-size rules. Executable lookup and child processes both use
