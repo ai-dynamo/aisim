@@ -525,6 +525,10 @@ class Gemma4MixModel(BaseModel):
         for i, lt in enumerate(cfg.layer_types):
             if lt not in ("sliding_attention", "full_attention"):
                 raise ValueError(f"Gemma4MixConfig layer {i} has invalid type {lt!r}")
+        shared = cfg.num_kv_shared_layers
+        # bool is an int subclass; reject it and any non-int before bounds checks.
+        if type(shared) is not int or shared < 0 or shared > len(cfg.layer_types):
+            raise ValueError(f"num_kv_shared_layers must be an integer in [0, {len(cfg.layer_types)}], got {shared!r}")
         self._gemma4_config = cfg
         self._build_context_ops()
         self._build_generation_ops()
@@ -584,6 +588,12 @@ class Gemma4MixModel(BaseModel):
             "swa": cfg.layer_types.count("sliding_attention"),
             "global": cfg.layer_types.count("full_attention"),
         }
+
+    def _kv_owner_layer_types(self) -> tuple[str, ...]:
+        """Layer types that own a KV cache (exclude trailing shared-KV layers)."""
+        cfg = self._gemma4_config
+        # Bounds were enforced in ``set_gemma4_config``.
+        return cfg.layer_types[: len(cfg.layer_types) - cfg.num_kv_shared_layers]
 
     def _resolve_dims(self, tp_size: int) -> dict:
         """Resolve per-layer-type attention dims and dense-MLP intermediate per TP shard."""
@@ -924,8 +934,9 @@ class Gemma4MixModel(BaseModel):
         tp = self.config.tp_size
         swa_kv_per_gpu = (cfg.swa_num_kv_heads + tp - 1) // tp
         global_kv_per_gpu = (cfg.global_num_kv_heads + tp - 1) // tp
-        num_swa = cfg.layer_types.count("sliding_attention")
-        num_global = cfg.layer_types.count("full_attention")
+        owners = self._kv_owner_layer_types()
+        num_swa = owners.count("sliding_attention")
+        num_global = owners.count("full_attention")
         return 2 * (num_swa * swa_kv_per_gpu * cfg.swa_head_dim + num_global * global_kv_per_gpu * cfg.global_head_dim)
 
     def get_kvcache_bytes_per_sequence(self, seq_len: int) -> float:
@@ -943,15 +954,51 @@ class Gemma4MixModel(BaseModel):
         tp = self.config.tp_size
         swa_kv_per_gpu = (cfg.swa_num_kv_heads + tp - 1) // tp
         global_kv_per_gpu = (cfg.global_num_kv_heads + tp - 1) // tp
-        num_swa = cfg.layer_types.count("sliding_attention")
-        num_global = cfg.layer_types.count("full_attention")
+        owners = self._kv_owner_layer_types()
+        num_swa = owners.count("sliding_attention")
+        num_global = owners.count("full_attention")
         swa_seq = min(seq_len, cfg.sliding_window_size) if cfg.sliding_window_size > 0 else seq_len
         swa_bytes = num_swa * swa_kv_per_gpu * cfg.swa_head_dim * 2 * bytes_per_elem * swa_seq
         global_bytes = num_global * global_kv_per_gpu * cfg.global_head_dim * 2 * bytes_per_elem * seq_len
         return float(swa_bytes + global_bytes)
 
     def get_kvcache_max_tokens(self, kv_budget_bytes: float) -> int:
-        """Capacity inverse over the window-capped KV curve (non-linear past the window)."""
+        """Monotonic-search inverse of :meth:`get_kvcache_bytes_per_sequence`.
+        Find the longest sequence that fits in the given budget."""
         if not self._gemma4_config:
             return super().get_kvcache_max_tokens(kv_budget_bytes)
         return self._binary_search_kvcache_max_tokens(kv_budget_bytes)
+
+    def get_kvcache_batch_capacity(self, kv_budget_bytes: float, max_batch_size: int) -> int:
+        """Token capacity with vLLM block-aligned SWA reservation (vLLM only).
+
+        Find the token capacity using vLLM's per-request SWA block reservation
+        based on the max_model_len. If max_model_len is not set, fall back to
+        the default KV Cache token calculation.
+        """
+        # Non-vLLM backends keep the idealized window-capped inverse; the
+        # block-aligned reservation below matches vLLM only.
+        if getattr(self, "_backend_name", None) != "vllm":
+            return self.get_kvcache_max_tokens(kv_budget_bytes)
+        if not self._gemma4_config:
+            return super().get_kvcache_batch_capacity(kv_budget_bytes, max_batch_size)
+
+        cfg = self._gemma4_config
+        bytes_per_elem = self.config.kvcache_quant_mode.value.memory
+        tp = self.config.tp_size
+
+        swa_kv_per_gpu = (cfg.swa_num_kv_heads + tp - 1) // tp
+        global_kv_per_gpu = (cfg.global_num_kv_heads + tp - 1) // tp
+        owners = self._kv_owner_layer_types()
+        num_swa = owners.count("sliding_attention")
+        num_global = owners.count("full_attention")
+
+        result = self._vllm_swa_batch_capacity(
+            kv_budget_bytes,
+            window_size=cfg.sliding_window_size,
+            swa_per_token=num_swa * swa_kv_per_gpu * cfg.swa_head_dim * 2 * bytes_per_elem,
+            global_per_token=num_global * global_kv_per_gpu * cfg.global_head_dim * 2 * bytes_per_elem,
+        )
+        if result is not None:
+            return result
+        return self.get_kvcache_max_tokens(kv_budget_bytes)

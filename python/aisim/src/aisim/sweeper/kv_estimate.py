@@ -193,9 +193,14 @@ def estimate_kv_tokens(
     worker_type: str = "aggregated",
     model_controls: dict[str, str | int | bool] | None = None,
     context_length: int | None = None,
+    kv_block_size: int | None = None,
 ) -> int | None:
     """Per-rank KV-cache capacity (in tokens) for ``shape``, or ``None`` when the
     shape leaves no KV budget (weights + activations already fill VRAM -> OOM).
+
+    ``kv_block_size`` is the engine's resolved tokens-per-block. Load resolution
+    and rematerialization must share it so vLLM SlidingWindowSpec reservation
+    matches replay; omitting it leaves native SWA on the model-path default.
 
     Raises :class:`IllegalParallelShape` when the model cannot be split into
     ``shape``. Genuine estimation errors (bad inputs, unsupported model) propagate.
@@ -221,6 +226,7 @@ def estimate_kv_tokens(
             allow_naive_fallback=False,
             **({"fpm_profile": fpm_profile, "worker_type": worker_type} if fpm_profile is not None else {}),
             **({"context_length": context_length} if context_length is not None else {}),
+            **({"kv_block_size": kv_block_size} if kv_block_size is not None else {}),
         )
     except ValueError as exc:
         msg = str(exc)
@@ -254,6 +260,7 @@ def feasible_shape_tokens(
     worker_type: str = "aggregated",
     model_controls: dict[str, str | int | bool] | None = None,
     nextn: int = 0,
+    kv_block_size: int | None = None,
 ) -> dict[ParallelShape, int]:
     """Map each *feasible* shape to its KV-cache token capacity.
 
@@ -261,6 +268,9 @@ def feasible_shape_tokens(
     that OOM (no KV budget), fall short, or that the model cannot be split into
     are omitted; the last two are logged with the reason. Estimates are computed
     once per distinct shape, so repeated shapes across replica counts are free.
+
+    Always forwards ``context_length=max_seq_len`` (and optional ``kv_block_size``)
+    so no-profile vLLM SWA sizing matches load resolution / rematerialization.
     """
     if backend_version is None:
         backend_version = resolve_backend_version(hardware_sku, backend, systems_paths=systems_paths)
@@ -279,8 +289,9 @@ def feasible_shape_tokens(
                 max_num_tokens=max_num_tokens,
                 max_batch_size=max_batch_size,
                 memory_fraction=memory_fraction,
+                context_length=max_seq_len,
+                **({"kv_block_size": kv_block_size} if kv_block_size is not None else {}),
                 **({"fpm_profile": fpm_profile, "worker_type": worker_type} if fpm_profile is not None else {}),
-                **({"context_length": max_seq_len} if fpm_profile is not None else {}),
                 **({"model_controls": model_controls} if model_controls else {}),
                 **({"nextn": nextn} if nextn else {}),
             )

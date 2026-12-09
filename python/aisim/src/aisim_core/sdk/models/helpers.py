@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import math
 import re
 import warnings
 from fnmatch import fnmatchcase
@@ -1080,6 +1081,10 @@ def _apply_model_quant_defaults(
     moe_was_unset = model_config.moe_quant_mode is None
 
     inferred = _infer_quant_modes_from_raw_config(raw_config, architecture)
+
+    # Auto path: keep checkpoint-inferred modes (including FP8 KV) when the
+    # caller left them unset. Explicit cache-dtype selections win below because
+    # setattr only fills None fields.
     applied: list[str] = []
     for key, value in inferred.items():
         if getattr(model_config, key, None) is None:
@@ -1561,3 +1566,49 @@ def mtp_scale_factor(nextn: int, num_layers: int) -> float:
     if nextn <= 0:
         return 1.0
     return (nextn + num_layers) / num_layers
+
+
+def calc_vllm_swa_batch_cap(
+    window_size: int,
+    max_batched: int,
+    max_model_len: int,
+    global_per_token: float,
+    swa_per_token: float,
+    block_size: int,
+    kv_budget_bytes: float,
+) -> int:
+    """
+    Calculate the max number of tokens in the KV Cache for a  model using SWA
+    assuming that vLLM is being used as the backend.
+
+    The SWA block reservation
+    ``(ceil(min(window - 1 + max_batched, max_model_len) / block_size) + 1) *
+    block_size`` is a modified adaptation of vLLM v0.14.0
+    ``SlidingWindowSpec.max_memory_usage_bytes``:
+
+    https://github.com/vllm-project/vllm/blob/b17039bccc17b94a2ea107272ad7bc93508708df/vllm/v1/kv_cache_interface.py
+
+    Copyright contributors to the vLLM project. Licensed under Apache-2.0.
+    See ``THIRD_PARTY_NOTICES.md``.
+    """
+    budget = float(kv_budget_bytes)
+    if budget <= 0.0:
+        return 0
+    if max_model_len <= 0 or block_size <= 0:
+        raise ValueError("max_model_len and block_size must be positive")
+
+    # Adapted from vLLM SlidingWindowSpec.max_memory_usage_bytes at
+    # b17039bccc17b94a2ea107272ad7bc93508708df (v0.14.0).
+    swa_seq_tokens = min(window_size - 1 + max_batched, max_model_len)
+    swa_reservation = (math.ceil(swa_seq_tokens / block_size) + 1) * block_size
+
+    # Amortize the SWA block reservation over deployment length. Do not round
+    # ``max_model_len`` up to a whole-block span here: this helper estimates
+    # hybrid pool token capacity from SlidingWindowSpec's SWA reservation, not
+    # FullAttentionSpec's ``cdiv(max_model_len, block_size)`` page count. Block-
+    # aligning the denominator is a separate fidelity change and is a no-op for
+    # the pinned Gemma evidence (max_model_len=262144, block_size=16).
+    effective_per_token = global_per_token + swa_per_token * swa_reservation / max_model_len
+    if effective_per_token <= 0.0:
+        return 0
+    return int(budget / effective_per_token)

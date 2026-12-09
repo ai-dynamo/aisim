@@ -700,9 +700,16 @@ explains the retained workload routing and feature mathematics.
 ### Rust resource and memory literals
 
 - `KvCacheEstimateRequest` struct literals must supply
-  `cuda_graph_reserved_bytes: 0` when no additional reservation is needed.
-  Exhaustive `MemoryBreakdown` literals/patterns must include the same field.
-  Missing serialized values default to zero.
+  `cuda_graph_reserved_bytes: 0` when no additional reservation is needed, and
+  `context_length: None` when no prompt-plus-output bound is set. Unset
+  `context_length` keeps the idealized hybrid-SWA token inverse on vLLM;
+  a positive value enables SlidingWindowSpec block-aligned capacity. Exhaustive
+  `MemoryBreakdown` literals/patterns must include `cuda_graph_reserved_bytes`.
+  Missing serialized values for both fields default (`0` / `None`). Match the
+  struct field list in `crates/core/src/perfmodel/memory.rs`
+  (`engine`, `max_num_tokens`, `max_batch_size`, `kv_cache_memory_fraction`,
+  `gpu_memory_capacity_bytes_override`, `cuda_graph_reserved_bytes`,
+  `context_length`, `tolerance_fraction`, `options`).
 - `FpmResourceConfig` literals must wrap legacy byte values in `Some(...)` and
   supply `runtime_memory: None` when using declared memory. Runtime memory and
   the four legacy non-KV fields cannot coexist. See the

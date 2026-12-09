@@ -204,6 +204,45 @@ def test_kv_cache_caps_only_sliding_window_layers():
     assert model.get_kvcache_max_tokens(float(expected)) == 8192
 
 
+def test_vllm_swa_batch_capacity_and_fallbacks():
+    """vLLM SlidingWindowSpec capacity for Muse Glimmer; falls back off-vLLM / without max_model_len."""
+    from aisim_core.sdk.models.helpers import calc_vllm_swa_batch_cap
+
+    budget = 1e12
+    max_batch = 256
+    model = _build()
+    model._backend_name = "vllm"
+    model.config.max_model_len = 4096
+    model.config.max_num_batched_tokens = 8192
+    model.config.kv_block_size = 16
+
+    cfg = model._muse_glimmer_config
+    bytes_per_elem = model.config.kvcache_quant_mode.value.memory
+    tp = model.config.tp_size
+    n_kv_per_gpu = (model._num_kv_heads + tp - 1) // tp
+    per_layer = n_kv_per_gpu * model._head_size * 2 * bytes_per_elem
+    counts = model._count_layer_types()
+    expected = calc_vllm_swa_batch_cap(
+        cfg.sliding_window_size,
+        model.config.max_num_batched_tokens,
+        model.config.max_model_len,
+        counts["global"] * per_layer,
+        counts["swa"] * per_layer,
+        model.config.kv_block_size,
+        budget,
+    )
+    assert model.get_kvcache_batch_capacity(budget, max_batch) == expected
+    assert expected != model.get_kvcache_max_tokens(budget)
+
+    model.config.max_model_len = None
+    assert model.get_kvcache_batch_capacity(budget, max_batch) == model.get_kvcache_max_tokens(budget)
+
+    non_vllm = _build()
+    non_vllm.config.max_model_len = 4096
+    non_vllm.config.max_num_batched_tokens = 8192
+    assert non_vllm.get_kvcache_batch_capacity(budget, max_batch) == non_vllm.get_kvcache_max_tokens(budget)
+
+
 def test_context_parallelism_emits_one_uniform_gather_and_splits_allreduces():
     model = _build(cp_size=2)
     attention = [op for op in model.context_ops if isinstance(op, ops.ContextAttention)]

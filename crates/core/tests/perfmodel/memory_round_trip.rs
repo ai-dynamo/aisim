@@ -117,6 +117,7 @@ fn request(tolerance_fraction: Option<f64>) -> KvCacheEstimateRequest {
         max_batch_size: 256,
         kv_cache_memory_fraction: KvCacheMemoryFraction::OfFree(0.9),
         gpu_memory_capacity_bytes_override: None,
+        context_length: None,
         cuda_graph_reserved_bytes: 1 << 30,
         tolerance_fraction,
         options: KvCacheEstimateOptions {
