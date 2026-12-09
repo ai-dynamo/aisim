@@ -348,9 +348,21 @@ def _smoke_worker_registration(env):
 
 
 def _collect_smoke_workers(registration, descendants, process_groups):
+    def retain_worker(record):
+        pid, created = json.loads(record)
+        try:
+            worker = psutil.Process(pid)
+            if worker.create_time() != created:
+                return
+            descendants.append(worker)
+        except psutil.NoSuchProcess:
+            return
+        process_groups[pid] = {worker}
+
     # The chart and supervisor have closed their writers. Any remaining writer
     # belongs to a launching worker, which must register before running work.
     records = b""
+    received = 0
     poller = select.poll()
     poller.register(registration, select.POLLIN | select.POLLHUP)
     while True:
@@ -358,20 +370,18 @@ def _collect_smoke_workers(registration, descendants, process_groups):
             raise RuntimeError("smoke worker launch registration did not finish")
         chunk = os.read(registration.fileno(), 4096)
         if not chunk:
+            if records:
+                retain_worker(records)
             break
         records += chunk
-        if len(records) > 4096:
+        received += len(chunk)
+        if received > 4096:
             raise RuntimeError("smoke worker launch registration exceeded its bound")
-    for record in records.splitlines():
-        pid, created = json.loads(record)
-        try:
-            worker = psutil.Process(pid)
-            if worker.create_time() != created:
-                continue
-            descendants.append(worker)
-        except psutil.NoSuchProcess:
-            continue
-        process_groups[pid] = {worker}
+        # Retain each complete identity before polling again: a worker can
+        # pause after writing its record while still holding the pipe open.
+        while b"\n" in records:
+            record, records = records.split(b"\n", 1)
+            retain_worker(record)
 
 
 def _smoke_group_is_owned(pgid, process_groups):

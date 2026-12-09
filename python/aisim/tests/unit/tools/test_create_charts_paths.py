@@ -1432,10 +1432,11 @@ def test_cli_smoke_output_does_not_wait_for_an_orphaned_worker(
 
 
 @pytest.mark.skipif(os.name != "posix", reason="launch registration uses inherited POSIX file descriptors")
+@pytest.mark.parametrize("pause_after_record", [False, True])
 def test_cli_smoke_waits_for_registration_after_supervisor_dies_inside_launch(
-    create_charts_module, monkeypatch, tmp_path
+    create_charts_module, monkeypatch, tmp_path, pause_after_record
 ):
-    """A worker can publish ownership after Popen's caller has already died."""
+    """Retain orphan ownership even if the worker pauses before closing its writer."""
     import psutil
 
     from aisim.supervision import _REGISTER_WORKER, terminate_processes
@@ -1444,10 +1445,15 @@ def test_cli_smoke_waits_for_registration_after_supervisor_dies_inside_launch(
     launch = tmp_path / "launch"
     release = tmp_path / "register"
     running = tmp_path / "running"
-    bootstrap = (
+    barrier = (
         "import os, time; from pathlib import Path\n"
         f"Path({str(ready)!r}).write_text(str(os.getpid()))\n"
-        f"while not Path({str(release)!r}).exists(): time.sleep(0.01)\n" + _REGISTER_WORKER
+        f"while not Path({str(release)!r}).exists(): time.sleep(0.01)\n"
+    )
+    bootstrap = (
+        _REGISTER_WORKER.replace("os.close(fd)", barrier + "os.close(fd)")
+        if pause_after_record
+        else barrier + _REGISTER_WORKER
     )
     workload = f"import time; from pathlib import Path; Path({str(running)!r}).touch(); time.sleep(120)"
     supervisor = f"""
@@ -1494,7 +1500,8 @@ supervision.run_process([sys.executable, '-c', {workload!r}], policy=ResourceCon
         assert worker.ppid() != processes[0].pid
         assert worker.pid not in {p.pid for p in descendants}
         assert not running.exists()
-        release.touch()
+        if not pause_after_record:
+            release.touch()
         collect(registration, descendants, process_groups)
         assert worker.pid in process_groups
         while not running.exists() and time.monotonic() < deadline:
@@ -1504,8 +1511,13 @@ supervision.run_process([sys.executable, '-c', {workload!r}], policy=ResourceCon
     monkeypatch.setattr(create_charts_module.subprocess, "Popen", popen)
     monkeypatch.setattr(create_charts_module, "_collect_smoke_workers", collect_after_exit)
     try:
-        cmd, ok, _, _ = create_charts_module.run_cli_smoke_test("h200_sxm", "sglang", "0.5.23")
-        assert not ok and running.exists()
+        cmd, ok, _, err = create_charts_module.run_cli_smoke_test("h200_sxm", "sglang", "0.5.23")
+        assert not ok
+        if pause_after_record:
+            assert "smoke worker launch registration did not finish" in err
+            assert not running.exists()
+        else:
+            assert running.exists()
         for process in processes:
             try:
                 assert process.status() in {psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD}
