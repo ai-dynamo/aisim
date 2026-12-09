@@ -762,6 +762,9 @@ impl MixedSplit {
 }
 
 impl IterationPricing {
+    /// Workloads a multi-rank iteration memo keeps.
+    const MULTI_RANK_CAPACITY: usize = 256;
+
     /// Iteration pricing of a replay timing model over `native`, the engine
     /// of `model`, or `None` where replay keeps per-rank phase pricing: an
     /// engine without a common forward-pass query; bounded decoder replay,
@@ -784,12 +787,13 @@ impl IterationPricing {
         if !enabled {
             return Ok(None);
         }
-        // A single-rank operation graph (attention DP 1) is priced without the
+        // A single-rank iteration (attention DP 1) is priced without the
         // engine's rank memo, so this memo keeps as many workloads as that one.
         let (_, attention_dp, ..) = native.parallelism();
-        let capacity = match dispatch {
-            IterationDispatch::Operations { .. } if attention_dp == 1 => RANK_MEMO_CAPACITY,
-            _ => 256,
+        let capacity = if attention_dp == 1 {
+            RANK_MEMO_CAPACITY
+        } else {
+            Self::MULTI_RANK_CAPACITY
         };
         Ok(Some(Self {
             model: Arc::clone(model),
@@ -801,6 +805,15 @@ impl IterationPricing {
                 .then(|| Memo::clock(capacity)),
             mixed_splits: Mutex::default(),
         }))
+    }
+
+    /// Keeps a whole-model memo at a multi-rank one's capacity while
+    /// diagnostics are captured: each entry then holds a detailed estimate,
+    /// which was never priced through the engine's rank memo.
+    fn bound_detailed_estimates(&mut self) {
+        if matches!(self.dispatch, IterationDispatch::WholeModel { .. }) && self.memo.is_some() {
+            self.memo = Some(Memo::clock(Self::MULTI_RANK_CAPACITY));
+        }
     }
 
     /// The split of a mixed rank whose operations are named `names`.
@@ -1522,7 +1535,7 @@ impl AicTimingModel {
         Ok(Some(query))
     }
 
-    /// Price one iteration with the canonical model: the plain estimate of
+    /// Price one iteration with the canonical model: the latency of
     /// whole-model FPM, with each rank's phase terms when its table carries
     /// power, its detailed estimate while diagnostics are captured, and for
     /// operation graphs the estimate with each rank's operations, which are
@@ -1540,10 +1553,13 @@ impl AicTimingModel {
         let metrics: Vec<_> = queries.iter().map(rank_metrics).collect();
         let whole_model = matches!(dispatch, IterationDispatch::WholeModel { .. });
         if whole_model && !capture && !self.fpm_power {
+            // The native iteration prices a lone rank without the engine's
+            // rank memo, which the plain estimate keeps for its other callers.
             let total_ms = model
-                .estimate_forward_pass_time_ms(&metrics)
+                .estimate_native_iteration(&metrics, RankDetail::Values)
                 .context("AIC iteration prediction failed")?
-                .context("canonical model returned no iteration estimate")?;
+                .context("canonical model returned no iteration estimate")?
+                .latency_ms;
             return Ok(PricedIteration {
                 total_ms,
                 wait_ms: 0.0,
@@ -3588,6 +3604,8 @@ fn resolve_role_timing(
     }
     if !capture_performance_diagnostics {
         timing.diagnostic_model = None;
+    } else if let Some(pricing) = &mut timing.iteration {
+        pricing.bound_detailed_estimates();
     }
     materialize_aic_capacity(
         &config,
@@ -11746,6 +11764,66 @@ mod tests {
         }
         let memo = timing.iteration.as_ref().unwrap().memo.as_ref().unwrap();
         assert_eq!(memo.len(), 512);
+    }
+
+    #[test]
+    fn single_rank_whole_model_iteration_is_memoized_once() {
+        use crate::perf_database::fpm_forward::tests::RowSpec;
+        use crate::perfmodel::engine::runtime::tests::{build_fpm_engine_with_rows, rank_memo_len};
+
+        pyo3::Python::initialize();
+        let row = |workload_kind, total_prefill_tokens, total_kv_read_tokens, latency_ms| RowSpec {
+            workload_kind,
+            batch_size: 1,
+            total_prefill_tokens,
+            total_kv_read_tokens,
+            latency_ms,
+            ..RowSpec::default()
+        };
+        let rows = [
+            row("prefill", 8, 0, 10.0),
+            row("decode", 0, 4, 2.0),
+            row("decode", 0, 4096, 6.0),
+        ];
+        let tmp = tempfile::tempdir().unwrap();
+        let native = Arc::new(build_fpm_engine_with_rows(tmp.path(), &rows).unwrap());
+        let model = Arc::new(ForwardPassPerfModel::from_engine(
+            Arc::clone(&native),
+            Default::default(),
+        ));
+        let (_, mut timing) = fpm_timing_pair(&model);
+        // One request at 4..516 past KV tokens: more workloads than a
+        // multi-rank iteration memo keeps.
+        let works: Vec<_> = (0..512)
+            .map(|tokens| decode_work(0, 1, 5 + tokens, 1 << 20))
+            .collect();
+        let priced: Vec<_> = works
+            .iter()
+            .map(|work| iteration_ms(&timing, std::slice::from_ref(work)))
+            .collect();
+        // The first workload is the 2 ms decode row.
+        assert!(close(priced[0], 2.0), "{}", priced[0]);
+        let pricing = timing.iteration.as_ref().unwrap();
+        assert_eq!(pricing.memo.as_ref().unwrap().len(), 512);
+        assert_eq!(rank_memo_len(&native), 0);
+        // The plain estimate answers the same.
+        for (work, priced) in works.iter().zip(priced) {
+            let query = AicTimingModel::rank_query(pricing.dispatch, work)
+                .unwrap()
+                .unwrap();
+            assert_eq!(canonical_ms(&model, &[query]), priced);
+        }
+        // Captured diagnostics keep a detailed estimate per entry, priced
+        // without the rank memo, so that memo stays at the multi-rank bound.
+        timing.diagnostic_model = Some(Arc::clone(&model));
+        let pricing = timing.iteration.as_mut().unwrap();
+        pricing.bound_detailed_estimates();
+        for work in &works {
+            iteration_ms(&timing, std::slice::from_ref(work));
+        }
+        let memo = timing.iteration.as_ref().unwrap().memo.as_ref().unwrap();
+        let bound = 1..=IterationPricing::MULTI_RANK_CAPACITY;
+        assert!(bound.contains(&memo.len()), "{}", memo.len());
     }
 
     #[test]
