@@ -86,7 +86,7 @@ target = "crates/core/parity_tests/perfmodel"
 # deliberately instead of copied into a mirror.
 [[manual]]
 source = "src/aiconfigurator/sdk"
-reason = "AISim retired the AIC SDK, including config_adapter; do not recreate it in the wheel. Adapt relevant changes to surviving AISim APIs or the released-adapter test fixture."
+reason = "AISim retired the AIC SDK, including config_adapter; do not recreate it in the wheel. Adapt relevant changes to surviving AISim APIs. Keep the released-adapter test fixture frozen to the old wheel it represents; do not apply future upstream changes to it."
 
 [[manual]]
 source = "src/aiconfigurator/generator/module_bridge.py"

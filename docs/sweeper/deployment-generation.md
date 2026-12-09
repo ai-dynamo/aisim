@@ -129,7 +129,11 @@ print("Generated:", sorted(artifacts))
 ```
 
 The bridge preserves evaluated parallelism, worker counts, token limits, and
-supported cache settings. Environment overrides must not silently replace
+supported cache settings, including `kvcache_quant_mode` as each worker's KV
+cache dtype. For NVFP4 DSA checkpoints on vLLM, it applies the existing explicit
+`fp8` dtype rule to avoid the sparse MLA backend's rejection of the checkpoint's
+automatic `fp8_e4m3` spelling.
+Environment overrides must not silently replace
 those choices. It rejects combinations it cannot lower, including analytical
 AFD/EPD and heterogeneous P/D hardware. AFD predictions instead produce their
 own analytical artifacts; see [AFD topology](../replay/engine/analytical.md#afd).

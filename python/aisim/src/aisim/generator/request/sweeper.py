@@ -17,6 +17,7 @@ from dataclasses import asdict, is_dataclass, replace
 from typing import Any
 
 from ..context_parallel import ContextParallelUnsupportedError, context_parallel_params
+from ..utils import vllm_dsa_kv_cache_dtype
 from .schema import (
     BackendSpec,
     EmitTargets,
@@ -383,6 +384,16 @@ def from_sweeper_candidate(
     # depends on the model architecture.
     resolved_model_facts = model_facts or _resolve_model_facts(model_path, config)
 
+    # Preserve the selected cache precision on every worker. NVFP4 DSA
+    # checkpoints need vLLM's explicit fp8 spelling (the former Task bridge
+    # applied the same prescription); auto can resolve to rejected fp8_e4m3.
+    kv_cache_dtype = vllm_dsa_kv_cache_dtype(
+        backend,
+        model_path,
+        config.get("gemm_quant_mode"),
+        model_config={"architecture": resolved_model_facts.architecture} if resolved_model_facts.architecture else None,
+    ) or config.get("kvcache_quant_mode")
+
     active_roles = ("agg",) if mode == "agg" else ("prefill", "decode")
     roles: dict[str, RoleSizing] = {}
     workers: dict[str, int] = {}
@@ -395,6 +406,8 @@ def from_sweeper_candidate(
             backend_version=backend_version,
             architecture=resolved_model_facts.architecture,
         )
+        if kv_cache_dtype is not None:
+            sizing.extra["kv_cache_dtype"] = kv_cache_dtype
         roles[role] = sizing
         workers[role] = count
         expected_gpus += count * int(sizing.extra["gpus_per_worker"])
