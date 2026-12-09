@@ -516,8 +516,7 @@ matched measured-silicon operating points. It is evidence for the measured
 configurations, not a universal support contract.
 
 Forward-pass accuracy is tracked separately; see the
-[prediction regression and accuracy design](docs/ci/accuracy.md#prediction-regression-gate)
-and the current [silicon anchor set](python/aisim/tools/accuracy_tracking/silicon_refs.csv).
+[FPM accuracy tracking](docs/ci/accuracy.md#fpm-accuracy).
 
 ## Release artifacts and compatibility
 

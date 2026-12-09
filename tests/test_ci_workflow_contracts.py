@@ -1934,9 +1934,7 @@ def test_migrated_workflows_keep_reviewed_safety_fixes() -> None:
     assert "cancel-in-progress" not in collector["concurrency"]
 
     collect_commands = _run_commands(prediction["jobs"]["collect"])
-    report_commands = _run_commands(prediction["jobs"]["report"])
     assert "NO_HARNESS" in collect_commands
-    assert "pyyaml==6.0.3" in report_commands
     for workflow in (prediction, platform_wheels):
         concurrency_group = workflow["concurrency"]["group"]
         assert "github.event_name == 'push'" in concurrency_group
@@ -2124,14 +2122,64 @@ def test_manylinux_build_propagates_repair_failure(tmp_path, monkeypatch):
     assert not any(command[:2] == ("auditwheel", "show") for command, _ in calls)
 
 
-def test_prediction_gate_owns_report_dependencies_and_pre_harness_fallback() -> None:
+def test_prediction_gate_collects_static_grid_only_and_keeps_pre_harness_fallback() -> None:
     jobs = _workflow("prediction-regression-gate.yml")["jobs"]
     report_commands = _run_commands(jobs["report"])
     collect_commands = _run_commands(jobs["collect"])
 
-    assert "python -m pip install pyyaml==6.0.3" in report_commands
+    # The scheduling and silicon collectors are retired, so each side runs the static grid alone.
+    gate_tools = "python tools/prediction_regression_gate"
+    assert re.findall(r"python tools/\S+", collect_commands) == [f"{gate_tools}/collect_static.py"]
+    # The report reads the snapshots with the standard library only.
+    assert re.findall(r"python tools/\S+", report_commands) == [f"{gate_tools}/report.py"]
+    assert "pip install" not in report_commands
     assert "NO_HARNESS.txt" in collect_commands
     assert "predates the prediction-regression harness" in collect_commands
+
+
+@pytest.mark.parametrize(
+    ("new_status", "exit_code", "summary"),
+    [
+        ("OK", 0, "**No differences.**"),
+        ("DATA_MISS", 1, "| REGRESSION | 1 | **blocking** |"),
+    ],
+)
+def test_prediction_gate_report_runs_without_site_packages(tmp_path: Path, new_status, exit_code, summary) -> None:
+    for side, status in (("old", "OK"), ("new", new_status)):
+        combo = tmp_path / side / "h200_sxm/trtllm/1.3.0rc10.csv"
+        combo.parent.mkdir(parents=True)
+        value = "10.0" if status == "OK" else ""
+        combo.write_text(
+            "model,tp,pp,adp,moe_tp,moe_ep,quant,phase,bs,isl,status,value_ms,err\n"
+            f"org/model,1,1,1,,,default,ctx,1,128,{status},{value},\n"
+        )
+    # A snapshot from before retirement can still contain these files.
+    for filename in ("tier2.csv", "silicon_accuracy.csv"):
+        (tmp_path / "old" / filename).write_text("retired input must be ignored\n")
+    report_dir = tmp_path / "report"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-S",
+            str(REPOSITORY_ROOT / "python/aisim/tools/prediction_regression_gate/report.py"),
+            "--old",
+            str(tmp_path / "old"),
+            "--new",
+            str(tmp_path / "new"),
+            "--report-dir",
+            str(report_dir),
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == exit_code, result.stderr
+    assert "Compared 1 rows across 1 combos." in result.stdout
+    assert summary in result.stdout
+    assert (report_dir / "summary.md").read_text() == result.stdout
+    assert (report_dir / "drift_report.csv").is_file()
 
 
 def test_prediction_gate_resolves_base_for_push_and_manual_callers(tmp_path: Path) -> None:

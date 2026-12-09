@@ -85,13 +85,13 @@ def _row_key(row: dict) -> tuple:
 
 def collect_combo(combo: grid.Combo) -> tuple[grid.Combo, list[dict], float]:
     """Run the full grid for one combo. Runs inside a worker process."""
-    from aisim.legacy_cli.api import _build_model_config
     from aisim.sdk import config as sdk_config
     from aisim.sdk.backends.factory import get_backend
     from aisim.sdk.errors import PerfDataNotAvailableError
     from aisim.sdk.inference_session import InferenceSession
     from aisim.sdk.models import _get_model_info, get_model
     from aisim.sdk.perf_database import get_database_view
+    from aisim_core.sdk.config_builders import build_model_config
 
     t0 = time.perf_counter()
     database = get_database_view(
@@ -131,7 +131,7 @@ def collect_combo(combo: grid.Combo) -> tuple[grid.Combo, list[dict], float]:
                 session = None
                 build_err: Exception | None = None
                 try:
-                    model_config = _build_model_config(
+                    model_config = build_model_config(
                         tp, pp, adp, moe_tp, moe_ep, gemm_quant, None, None, moe_quant if is_moe else None, None
                     )
                     model = get_model(model_name, model_config, combo.backend, database.version)
