@@ -468,26 +468,38 @@ def _run_process(
             current = discover_host()
             rss = current.process_memory_bytes + tree.sample()
             peak = max(peak, rss)
+            # A stop request recorded during this poll wins over a limit or timeout selected
+            # after it: go back to the loop-top check, which classifies it.
             if rss > budget["memory_limit_bytes"]:
+                if termination.received:
+                    continue
                 reason, status = "owned process tree exceeded the memory budget", "resource_limited"
                 break
             if current.available_memory_bytes < budget["reserved_host_memory_bytes"]:
+                if termination.received:
+                    continue
                 reason, status = "available host memory fell below reserved headroom", "resource_limited"
                 break
             if download_path.exists():
                 # A first-use dataset download is a transfer, not a hung start: the deadline restarts when it ends.
                 init_started = time.monotonic()
             if not ready_path.exists() and time.monotonic() - init_started > policy.initialization_timeout_seconds:
+                if termination.received:
+                    continue
                 reason, status = "execution initialization timed out", "timed_out"
                 break
             if ready_path.exists() and ready_path.read_text() == "shutdown":
                 shutdown_started = shutdown_started or time.monotonic()
                 if time.monotonic() - shutdown_started > policy.shutdown_timeout_seconds:
+                    if termination.received:
+                        continue
                     reason, status = "execution shutdown timed out", "timed_out"
                     break
             else:
                 shutdown_started = None
             if timeout is not None and time.monotonic() - started > timeout:
+                if termination.received:
+                    continue
                 reason, status = "execution initialization or runtime timed out", "timed_out"
                 break
             if process.poll() is not None:
@@ -848,6 +860,9 @@ def supervised_recommendation(config, kwargs):
         result = root / "result.json"
         error_path = root / "error.json"
         if report["status"] != "completed":
+            # A stop request can leave a half-written error.json behind; cancellation needs no diagnostics.
+            if report["status"] == "cancelled":
+                raise KeyboardInterrupt
             message = report["reason"]
             if error_path.exists() and error_path.stat().st_size < 1024 * 1024:
                 error = json.loads(error_path.read_text())
@@ -878,8 +893,6 @@ def supervised_recommendation(config, kwargs):
                                 break
                             report["partial_events"].append(json.loads(line))
                 raise ResourceLimitError(message, plan=report)
-            if report["status"] == "cancelled":
-                raise KeyboardInterrupt
             raise RuntimeError(message)
         # Bound parent-side JSON expansion before loading any result bytes.
         if result.stat().st_size > _parent_transfer_budget(report["budget"]):

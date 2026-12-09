@@ -1089,6 +1089,7 @@ Path({str(report)!r}).write_text(json.dumps(result))
     package_root = str(Path(supervision.__file__).resolve().parent.parent)
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, [package_root, os.environ.get("PYTHONPATH")]))}
     process = subprocess.Popen([sys.executable, str(supervisor)], env=env)
+    worker = None
     try:
         deadline = time.monotonic() + 20
         while not owned.exists() or not owned.read_text():
@@ -1096,6 +1097,8 @@ Path({str(report)!r}).write_text(json.dumps(result))
             assert time.monotonic() < deadline, "worker did not start"
             time.sleep(0.05)
         worker_pid = int(owned.read_text())
+        # Keep the worker's identity (pid plus start time) so cleanup cannot hit a reused pid.
+        worker = psutil.Process(worker_pid)
         process.send_signal(getattr(signal, signal_name))
         assert process.wait(timeout=20) == 0
         result = json.loads(report.read_text())
@@ -1107,6 +1110,9 @@ Path({str(report)!r}).write_text(json.dumps(result))
         if process.poll() is None:
             process.kill()
             process.wait()
+        # The worker runs in its own session, so a supervisor that died from the signal leaves it behind.
+        if worker is not None and worker.is_running():
+            worker.kill()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
@@ -1258,6 +1264,35 @@ def test_sigterm_during_finalization_keeps_a_timeout_status(tmp_path, monkeypatc
     monkeypatch.setattr(supervision.OwnedTree, "close", close_then_sigterm)
     result = _run_script(tmp_path, "import time\ntime.sleep(30)\n", timeout=0.5)
     assert result["status"] == "timed_out"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+def test_sigterm_in_the_poll_where_initialization_times_out_reports_the_run_as_cancelled(tmp_path, monkeypatch):
+    import signal
+    import time
+
+    import aisim.supervision as supervision
+
+    discover_host = supervision.discover_host
+    calls = []
+
+    def discover_then_sigterm(*args, **kwargs):
+        host = discover_host(*args, **kwargs)
+        calls.append(True)
+        if len(calls) == 2:
+            # First in-loop sample: the loop-top check already ran. Let the initialization deadline
+            # pass and record the stop request before the timeout branch is reached.
+            time.sleep(0.3)
+            signal.raise_signal(signal.SIGTERM)
+        return host
+
+    monkeypatch.setattr(supervision, "discover_host", discover_then_sigterm)
+    result = _run_script(
+        tmp_path, "import time\ntime.sleep(30)\n", policy=_policy(initialization_timeout_seconds=0.1), timeout=10
+    )
+    assert len(calls) >= 2
+    assert result["status"] == "cancelled"
+    assert result["reason"] == "execution cancelled"
 
 
 def test_sigterm_during_finalization_keeps_a_worker_resource_refusal(tmp_path, monkeypatch):
@@ -1591,6 +1626,18 @@ def test_predict_cli_exits_130_and_records_cancellation_when_the_supervisor_gets
     assert "aisim: execution cancelled" in capsys.readouterr().err
     _assert_stopped(owned)
     assert signal.getsignal(getattr(signal, signal_name)) is previous
+    _assert_output_directory_unlocked(tmp_path / "output")
+
+
+def _assert_output_directory_unlocked(root):
+    """Take the output-directory lock from this process; a descriptor the supervisor leaked would block it."""
+    import fcntl
+
+    descriptor = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        os.close(descriptor)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
