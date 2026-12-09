@@ -1348,7 +1348,7 @@ def test_cli_smoke_output_does_not_wait_for_an_orphaned_worker(
     """Wait for registered workers even when their supervisor dies before the first sample."""
     import psutil
 
-    from aisim.supervision import terminate_processes
+    from aisim.supervision import _GRACE_SECONDS, terminate_processes
 
     ready = tmp_path / "worker-pid"
     launch = tmp_path / "launch-worker"
@@ -1420,7 +1420,10 @@ def test_cli_smoke_output_does_not_wait_for_an_orphaned_worker(
         assert not ok
         assert "worker started" in out and "worker diagnostic" in err
         assert ("timed out after 240s" in err) == exit_during_timeout
-        assert time.monotonic() - drain_started[0] < 3
+        # The killed supervisor's worker is reparented. Where its new parent
+        # never reaps it (a container whose PID 1 is not an init), it stays a
+        # zombie and cleanup spends both termination grace periods on it.
+        assert time.monotonic() - drain_started[0] < 3 + 2 * _GRACE_SECONDS
         for process in processes:
             try:
                 assert process.status() in {psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD}
