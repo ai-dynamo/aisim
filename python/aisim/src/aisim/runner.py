@@ -181,6 +181,9 @@ class EngineReplayRunnerFactory:
             supports_telemetry=True,
             supports_scheduler_launch=True,
             supports_sglang_host_loop=True,
+            # An online run is the same replay paced by the wall clock.
+            supported_execution_modes=("offline", "online"),
+            supports_kv_connector=True,
             supported_trace_formats=(
                 "mooncake",
                 "mooncake-delta",
@@ -372,6 +375,10 @@ class EngineReplayRunner:
             if "spec" not in execution_spec:
                 execution_spec = {"spec": execution_spec}
             execution_spec["spec"]["encoder"] = _native_encoder_spec(encoder, spec.backend_deployment)
+        if spec.execution_mode == "online":
+            if "spec" not in execution_spec:
+                execution_spec = {"spec": execution_spec}
+            execution_spec["wall_clock"] = True
         if output_requirements.capture_performance_diagnostics:
             if "spec" not in execution_spec:
                 execution_spec = {"spec": execution_spec}

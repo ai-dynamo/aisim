@@ -815,6 +815,8 @@ pub struct ReplayEngineFactory {
     decode_timing: Option<Arc<dyn TimingModel>>,
     /// Prices the encoder pool's forwards; resolved like a rank's model.
     encoder_timing: Option<Arc<dyn TimingModel>>,
+    /// Whether the run is paced by the wall clock, which a KV connector needs.
+    wall_clock: bool,
 }
 
 impl ReplayEngineFactory {
@@ -824,6 +826,7 @@ impl ReplayEngineFactory {
             prefill_timing: None,
             decode_timing: None,
             encoder_timing: None,
+            wall_clock: false,
         }
     }
 
@@ -833,6 +836,7 @@ impl ReplayEngineFactory {
             prefill_timing: None,
             decode_timing: None,
             encoder_timing: None,
+            wall_clock: false,
         }
     }
 
@@ -845,12 +849,17 @@ impl ReplayEngineFactory {
             prefill_timing: prefill,
             decode_timing: decode,
             encoder_timing: None,
+            wall_clock: false,
         }
     }
 
     pub fn with_encoder_timing(mut self, timing: Arc<dyn TimingModel>) -> Self {
         self.encoder_timing = Some(timing);
         self
+    }
+
+    pub(crate) fn set_wall_clock(&mut self) {
+        self.wall_clock = true;
     }
 
     /// The model pricing the encoder pool; it never falls back to a rank's.
@@ -926,8 +935,8 @@ impl ReplayEngineFactory {
         });
         let g3_config = role.rank.g3_offload.take();
         let kvcr_config = role.rank.kvcr.take();
-        if role.rank.kv_connector.is_some() {
-            // Loads and saves take real time, which only a wall-clock pass driver spends.
+        if role.rank.kv_connector.is_some() && !self.wall_clock {
+            // Loads and saves take real time, which only a wall-clock run spends.
             return Err(ReplayError::InvalidSpec(
                 "kv_connector requires online execution".into(),
             ));
@@ -981,7 +990,8 @@ impl ReplayEngineFactory {
             Some(timing) => EngineFactory::with_timing_model(role.rank, Arc::clone(timing)),
             None => EngineFactory::new(role.rank),
         }
-        .map_err(engine_error)?;
+        .map_err(engine_error)?
+        .with_tensor_parallel_size(role.tensor_parallel_size);
         Ok(ReplayRoleFactory {
             factory,
             needs_belady_oracle: config.kv_eviction_policy == KvEvictionPolicy::Belady,

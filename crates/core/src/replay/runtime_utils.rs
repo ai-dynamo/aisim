@@ -31,6 +31,54 @@ pub(super) fn dispatch_failure(error: anyhow::Error, abort: anyhow::Result<()>) 
     }
 }
 
+/// Paces a replay by the wall clock: the run reaches virtual time `t` no
+/// earlier than `t` after it started.
+pub(crate) struct WallClock {
+    origin: std::time::Instant,
+    max_lag_ms: f64,
+}
+
+impl WallClock {
+    pub(crate) fn new(origin: std::time::Instant) -> Self {
+        Self {
+            origin,
+            max_lag_ms: 0.0,
+        }
+    }
+
+    /// Sleep until the wall clock reaches virtual time `at_ms`.
+    pub(crate) fn wait_until(&mut self, at_ms: f64) {
+        let elapsed_ms = self.origin.elapsed().as_secs_f64() * 1_000.0;
+        if at_ms > elapsed_ms {
+            std::thread::sleep(std::time::Duration::from_secs_f64(
+                (at_ms - elapsed_ms) / 1_000.0,
+            ));
+        } else {
+            self.max_lag_ms = self.max_lag_ms.max(elapsed_ms - at_ms);
+        }
+    }
+
+    /// The longest the run reached a virtual time after the wall clock did.
+    pub(crate) fn max_lag_ms(&self) -> f64 {
+        self.max_lag_ms
+    }
+}
+
+/// Lag at or below this is timer and scheduling noise.
+const WALL_CLOCK_LAG_WARNING_MS: f64 = 5.0;
+
+/// Say when a wall-clock run could not keep up: its reported times then
+/// include host time the modeled deployment would not spend.
+pub(super) fn warn_of_wall_clock_lag(clock: &WallClock) {
+    let max_lag_ms = clock.max_lag_ms();
+    if max_lag_ms > WALL_CLOCK_LAG_WARNING_MS {
+        tracing::warn!(
+            max_lag_ms,
+            "wall-clock replay fell behind the wall clock; reported times include the delay"
+        );
+    }
+}
+
 /// Result of advancing a replay runtime to its next settled semantic boundary.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum ReplayStepOutcome {

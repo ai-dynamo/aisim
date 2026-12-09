@@ -14,10 +14,10 @@ use super::evidence::{
 };
 use super::progress::ReplayProgress;
 use super::runtime_utils::{
-    ReplayStepOutcome, dispatch_failure, next_non_telemetry_event_ms,
+    ReplayStepOutcome, WallClock, dispatch_failure, next_non_telemetry_event_ms,
     next_timestamp as choose_next_timestamp, pop_ready_scaling_tick, pop_ready_telemetry_tick,
     pop_ready_worker_completions, pop_ready_worker_ready, push_scaling_tick, push_telemetry_tick,
-    push_worker_completions, push_worker_ready, settle_internal_work,
+    push_worker_completions, push_worker_ready, settle_internal_work, warn_of_wall_clock_lag,
 };
 use super::scaling::{LatestFpmBuffer, ReplayScalingPolicy, ReplayScalingSnapshot};
 use super::telemetry::{
@@ -93,6 +93,10 @@ where
     /// gracefully once the next scheduled timestamp exceeds this cap, leaving
     /// any in-flight requests as incomplete in the report.
     max_sim_time_ms: Option<f64>,
+    /// Whether the wall clock paces the run.
+    paced: bool,
+    /// The clock of a paced run, started with it.
+    wall_clock: Option<WallClock>,
     /// Optional scaling component. When set, `run()` seeds recurring `ScalingTick` events.
     scaling_policy: Option<Box<dyn ReplayScalingPolicy>>,
     /// Optional policy-neutral virtual-time telemetry sampler.
@@ -163,6 +167,8 @@ where
             fpm_buffer: LatestFpmBuffer::default(),
             traffic: TrafficAccumulators::new(),
             max_sim_time_ms: None,
+            paced: false,
+            wall_clock: None,
             scaling_policy: None,
             telemetry: None,
             telemetry_capture: None,
@@ -232,6 +238,12 @@ where
     /// it for the calibration use case this exists to serve.
     pub(crate) fn with_max_sim_time_ms(mut self, ms: Option<f64>) -> Self {
         self.max_sim_time_ms = ms;
+        self
+    }
+
+    /// Pace the run by the wall clock.
+    pub(crate) fn with_wall_clock(mut self, paced: bool) -> Self {
+        self.paced = paced;
         self
     }
 
@@ -804,6 +816,11 @@ where
         // Preserve this lower-rank-first tie-break for now. Atomic settlement requires
         // splitting router state mutation from pending-admission draining.
         while let Some(completion) = pop_ready_worker_completions(&mut self.events, self.now_ms) {
+            // A pass with a connector step completes when its saves end.
+            if self.engine.start_connector_saves(completion.worker_id)? {
+                changed = true;
+                continue;
+            }
             for payload in self
                 .engine
                 .on_scheduled_completion(completion, self.now_ms)?
@@ -1654,6 +1671,9 @@ where
     /// tail. Aggregated replay has no separate prefill pool, so it reports
     /// through the decode role (prefill = 0).
     pub(crate) fn advance_now_ms(&mut self, new_now_ms: f64) {
+        if let Some(clock) = &mut self.wall_clock {
+            clock.wait_until(new_now_ms);
+        }
         let dt_ms = (new_now_ms - self.now_ms).max(0.0);
         if dt_ms > 0.0 {
             let decode_worker_seconds = self.engine.worker_count() as f64 * dt_ms / 1000.0;
@@ -1857,6 +1877,12 @@ where
         if self.drive_started {
             return Ok(false);
         }
+        if self.paced {
+            // The clock starts with the run, not with building its engines.
+            let origin = std::time::Instant::now();
+            self.wall_clock = Some(WallClock::new(origin));
+            self.engine.start_wall_clock(origin);
+        }
         if self.max_sim_time_ms.is_some() && self.admission.agentic_profile_report().is_some() {
             bail!("agentic_profile cannot be combined with max_sim_time_ms");
         }
@@ -1918,6 +1944,16 @@ where
 
         loop {
             let (next_timestamp_ms, canonical_timestamp_ms) = self.next_timestamps();
+            // Connector loads and saves end at a time only the wall clock
+            // tells, so wait for them alongside the next scheduled event.
+            if self.engine.connector_io_in_flight()
+                && let Some(scheduled) = self
+                    .engine
+                    .finish_connector_io(self.now_ms, next_timestamp_ms)?
+            {
+                push_worker_completions(&mut self.events, &mut self.next_event_seq, scheduled);
+                continue;
+            }
             let Some(canonical_timestamp_ms) = canonical_timestamp_ms else {
                 // Aggregated workers have no external handoff dependency. If
                 // the event queue is empty while an engine still owns a
@@ -1984,6 +2020,14 @@ where
             self.collector.begin_batch_reporting();
         }
         self.run_to_completion()?;
+        // A run cut short leaves a connector step unfinished and only drops
+        // its connections, which the workers report.
+        if self.cluster_in_flight() == 0 && !self.engine.connector_io_in_flight() {
+            self.engine.close_kv_connectors()?;
+        }
+        if let Some(clock) = &self.wall_clock {
+            warn_of_wall_clock_lag(clock);
+        }
 
         self.progress.finish();
         if let Some(snapshot) = self.admission.agentic_trajectory_snapshot() {

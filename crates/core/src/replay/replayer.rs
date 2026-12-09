@@ -363,6 +363,7 @@ pub struct Replayer<C = RoundRobinComposition> {
     extra_cpu_overhead: Option<ExtraCpuOverhead>,
     detokenization: Option<DetokenizationLatency>,
     max_source_steps_per_instant: NonZeroU32,
+    wall_clock: bool,
 }
 
 impl Replayer<RoundRobinComposition> {
@@ -416,7 +417,17 @@ impl<C: ReplayComposition> Replayer<C> {
             extra_cpu_overhead: None,
             detokenization: None,
             max_source_steps_per_instant: DEFAULT_MAX_SOURCE_STEPS_PER_INSTANT,
+            wall_clock: false,
         })
+    }
+
+    /// Pace the run by the wall clock: an event at virtual time `t` is
+    /// processed no earlier than `t` after the run starts. Required by a KV
+    /// connector, whose loads and saves take real time.
+    pub fn with_wall_clock(mut self) -> Self {
+        self.wall_clock = true;
+        self.factory.set_wall_clock();
+        self
     }
 
     /// Override the serializable request list with an already-lowered,
@@ -778,7 +789,8 @@ impl<C: ReplayComposition> Replayer<C> {
                 .with_max_sim_time_ms(self.spec.max_sim_time_ms)
                 .with_encoder(encoder.clone())
                 .with_tokenization(tokenization)
-                .with_detokenization(detokenization);
+                .with_detokenization(detokenization)
+                .with_wall_clock(self.wall_clock);
                 if let Some(sink) = artifact_sink {
                     runtime = runtime.with_artifact_sink(sink);
                 }
@@ -859,7 +871,8 @@ impl<C: ReplayComposition> Replayer<C> {
                 .with_max_sim_time_ms(self.spec.max_sim_time_ms)
                 .with_encoder(encoder.clone())
                 .with_tokenization(tokenization)
-                .with_detokenization(detokenization);
+                .with_detokenization(detokenization)
+                .with_wall_clock(self.wall_clock);
                 if let Some(policy) = scaling {
                     runtime = runtime.with_scaling_policy(Box::new(ScalingPolicyBoundary(policy)));
                 }
@@ -1665,5 +1678,273 @@ mod generated_replay_tests {
                 .to_string()
                 .contains("generated requests require max_in_flight")
         );
+    }
+}
+
+#[cfg(test)]
+mod wall_clock_tests {
+    use super::*;
+    use crate::engine::{Backend, EngineConfig, KvConnectorConfig, TimingModelConfig};
+    use crate::replay::{ReplayRequest, ReplayRoleConfig, ReplayTopology, WorkerPoolSpec};
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::path::Path;
+    use std::thread::JoinHandle;
+    use std::time::Duration;
+
+    const FORWARD_MS: f64 = 5.0;
+    const LOAD_MS: u64 = 40;
+    const SAVE_MS: u64 = 30;
+    /// A pass with a connector step: its loads, forward and saves. The tests
+    /// assert no upper bound on a time, which a busy host does not keep.
+    const STEP_PASS_MS: f64 = LOAD_MS as f64 + FORWARD_MS + SAVE_MS as f64;
+
+    fn rank(connector: Option<&Path>) -> EngineConfig {
+        let mut rank = EngineConfig::for_backend(Backend::Vllm);
+        rank.block_size = 4;
+        rank.num_gpu_blocks = 128;
+        rank.max_num_seqs = 4;
+        rank.max_num_batched_tokens = 64;
+        rank.enable_prefix_caching = true;
+        rank.timing_model = TimingModelConfig::Fixed {
+            prefill_ms: FORWARD_MS,
+            decode_ms: FORWARD_MS,
+        };
+        rank.kv_connector = connector.map(|endpoint| KvConnectorConfig {
+            endpoint: endpoint.to_str().unwrap().into(),
+            timeout_ms: 30_000,
+        });
+        rank
+    }
+
+    fn spec(rank: EngineConfig, topology: ReplayTopology, arrivals_ms: &[f64]) -> ReplaySpec {
+        let disaggregated = matches!(topology, ReplayTopology::Disaggregated { .. });
+        let role = ReplayRoleConfig {
+            rank: rank.clone(),
+            ..Default::default()
+        };
+        let engine = ReplayEngineConfig {
+            rank,
+            prefill: disaggregated.then(|| role.clone()),
+            decode: disaggregated.then_some(role),
+            ..Default::default()
+        };
+        ReplaySpec {
+            version: 1,
+            encoder: None,
+            topology,
+            engine: serde_json::to_value(engine).unwrap(),
+            adapters: Default::default(),
+            max_sim_time_ms: None,
+            max_in_flight: None,
+            record_per_request: true,
+            sla: Default::default(),
+            requests: arrivals_ms
+                .iter()
+                .enumerate()
+                .map(|(index, &arrival_time_ms)| ReplayRequest {
+                    cache_salt: None,
+                    id: format!("r{index}"),
+                    arrival_time_ms,
+                    input_tokens: 8,
+                    input_token_ids: Some(
+                        (0..8).map(|token| (index * 100 + token) as u32).collect(),
+                    ),
+                    output_tokens: 3,
+                    output_token_ids: None,
+                    dp_rank: None,
+                    prefill_dp_rank: None,
+                    kv_hints: None,
+                    session_id: None,
+                    turn_index: None,
+                    metadata: serde_json::Value::Null,
+                })
+                .collect(),
+        }
+    }
+
+    fn run(spec: ReplaySpec, wall_clock: bool) -> ReplayResult<ReplayReport> {
+        let replayer = Replayer::new(spec, ReplayEngineFactory::new())?;
+        if wall_clock {
+            replayer.with_wall_clock().run()
+        } else {
+            replayer.run()
+        }
+    }
+
+    fn first_tokens_ms(report: &ReplayReport) -> Vec<f64> {
+        let mut records = report.per_request.iter().collect::<Vec<_>>();
+        records.sort_by(|a, b| a.request_id.cmp(&b.request_id));
+        records
+            .iter()
+            .map(|record| record.first_token_ms.unwrap())
+            .collect()
+    }
+
+    /// When a worker's first load started and ended; `None` without a load.
+    type FirstLoad = Option<(Instant, Instant)>;
+
+    /// A connector worker that loads nothing and takes `LOAD_MS` and
+    /// `SAVE_MS` for a step. Returns the operations it served and when its
+    /// first load started and ended.
+    fn connector_worker(socket: &Path) -> JoinHandle<(Vec<String>, FirstLoad)> {
+        let listener = UnixListener::bind(socket).unwrap();
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let mut ops = Vec::new();
+            let mut first_load = None;
+            for line in BufReader::new(stream).lines() {
+                let Ok(line) = line else { break };
+                let message: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let op = message["op"].as_str().unwrap().to_string();
+                let reply = match op.as_str() {
+                    "request" => None,
+                    "lookup" => Some(serde_json::json!({"external": 0})),
+                    "start_load" => {
+                        let started = Instant::now();
+                        std::thread::sleep(Duration::from_millis(LOAD_MS));
+                        first_load.get_or_insert((started, Instant::now()));
+                        Some(serde_json::json!({"ok": true}))
+                    }
+                    "wait_for_save" => {
+                        std::thread::sleep(Duration::from_millis(SAVE_MS));
+                        Some(serde_json::json!({"ok": true}))
+                    }
+                    _ => Some(serde_json::json!({"ok": true, "v": 1})),
+                };
+                ops.push(op);
+                if let Some(reply) = reply
+                    && writeln!(writer, "{reply}").is_err()
+                {
+                    break;
+                }
+            }
+            (ops, first_load)
+        })
+    }
+
+    #[rstest::rstest]
+    #[case::aggregated(ReplayTopology::aggregated(2))]
+    #[case::disaggregated(ReplayTopology::Disaggregated {
+        prefill: WorkerPoolSpec { initial_workers: 1, startup_delay_ms: 0.0 },
+        decode: WorkerPoolSpec { initial_workers: 1, startup_delay_ms: 0.0 },
+        handoff_latency_ms: 1.0,
+    })]
+    fn a_wall_clock_run_reports_the_virtual_times_and_takes_as_long(
+        #[case] topology: ReplayTopology,
+    ) {
+        let arrivals_ms = [0.0, 3.0, 120.0];
+        let offline = run(spec(rank(None), topology.clone(), &arrivals_ms), false).unwrap();
+        let started = Instant::now();
+        let online = run(spec(rank(None), topology, &arrivals_ms), true).unwrap();
+        let wall_ms = started.elapsed().as_secs_f64() * 1_000.0;
+
+        // Without real I/O the clock only paces the run.
+        let times = |report: &ReplayReport| {
+            report
+                .per_request
+                .iter()
+                .map(|record| (record.first_token_ms, record.terminal_time_ms))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(times(&online), times(&offline));
+        let last_ms = online
+            .per_request
+            .iter()
+            .map(|record| record.terminal_time_ms)
+            .fold(0.0, f64::max);
+        assert!(last_ms > 120.0, "{last_ms}");
+        assert!(wall_ms >= last_ms, "{wall_ms} < {last_ms}");
+    }
+
+    #[test]
+    fn a_connector_step_adds_its_loads_and_saves_to_the_pass() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("kv.sock");
+        let worker = connector_worker(&socket);
+
+        let report = run(
+            spec(rank(Some(&socket)), ReplayTopology::aggregated(1), &[0.0]),
+            true,
+        )
+        .unwrap();
+
+        // Only the prefill pass admits a request, so only it has a step.
+        assert_eq!(
+            worker.join().unwrap().0,
+            [
+                "hello",
+                "request",
+                "lookup",
+                "start_load",
+                "wait_for_save",
+                "close"
+            ]
+        );
+        let first_token_ms = first_tokens_ms(&report)[0];
+        assert!(first_token_ms >= STEP_PASS_MS, "{first_token_ms}");
+    }
+
+    #[test]
+    fn workers_run_their_connector_steps_at_the_same_time() {
+        let directory = tempfile::tempdir().unwrap();
+        let workers = [0, 1]
+            .map(|worker| connector_worker(&directory.path().join(format!("kv-{worker}.sock"))));
+
+        run(
+            spec(
+                rank(Some(&directory.path().join("kv-{worker}.sock"))),
+                ReplayTopology::aggregated(2),
+                &[0.0, 0.0],
+            ),
+            true,
+        )
+        .unwrap();
+
+        let [(first_start, first_end), (second_start, second_end)] =
+            workers.map(|worker| worker.join().unwrap().1.unwrap());
+        // One after the other, a load would start when the other has ended.
+        assert!(first_start < second_end && second_start < first_end);
+    }
+
+    #[rstest::rstest]
+    #[case::in_the_engine_process(true)]
+    #[case::in_a_worker_process(false)]
+    fn an_in_process_connector_step_delays_the_outputs_of_the_pass_before_it(
+        #[case] async_scheduling: bool,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("kv.sock");
+        let worker = connector_worker(&socket);
+        let mut rank = rank(Some(&socket));
+        rank.async_scheduling = Some(async_scheduling);
+
+        // The second request arrives during the first pass, so the second
+        // pass admits it and has a step.
+        let report = run(
+            spec(rank, ReplayTopology::aggregated(1), &[0.0, 10.0]),
+            true,
+        )
+        .unwrap();
+        worker.join().unwrap();
+
+        // The first request's first token leaves the first pass and the
+        // second's the second pass. vLLM processes the first pass's outputs
+        // after the second pass's step when it runs that step itself, which
+        // is when it processes the second pass's, and before it otherwise.
+        let first_tokens_ms = first_tokens_ms(&report);
+        assert!(
+            first_tokens_ms[1] >= 2.0 * STEP_PASS_MS,
+            "{first_tokens_ms:?}"
+        );
+        if async_scheduling {
+            assert_eq!(first_tokens_ms[0], first_tokens_ms[1]);
+        } else {
+            assert!(
+                first_tokens_ms[0] < first_tokens_ms[1],
+                "{first_tokens_ms:?}"
+            );
+        }
     }
 }

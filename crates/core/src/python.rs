@@ -194,6 +194,9 @@ struct ConfiguredExecutionPayload {
     extra_cpu_overhead: Option<ExtraCpuOverheadPayload>,
     #[serde(default)]
     detokenization: Option<DetokenizationPayload>,
+    /// Pace the run by the wall clock (online execution).
+    #[serde(default)]
+    wall_clock: bool,
 }
 
 fn default_telemetry_sample_interval_ms() -> f64 {
@@ -239,12 +242,13 @@ struct DetokenizationPayload {
 }
 
 /// The request and response path around the engine: tokenization before it
-/// and detokenization after it.
+/// and detokenization after it, in virtual time or by the wall clock.
 #[derive(Debug, Clone, Copy, Default)]
 struct ServingPath {
     tokenization: Option<TokenizationPayload>,
     extra_cpu_overhead: Option<ExtraCpuOverheadPayload>,
     detokenization: Option<DetokenizationPayload>,
+    wall_clock: bool,
 }
 
 const AGENTIC_MODEL_PROJECTION_POLICY: &str = "project_to_configured_target";
@@ -3908,6 +3912,9 @@ fn run_with_input(
             detokenization.per_output_ms,
         )?;
     }
+    if serving_path.wall_clock {
+        replayer = replayer.with_wall_clock();
+    }
     if capture_artifacts {
         let (report, artifacts) =
             replayer.run_with_artifacts(ReplayArtifactKvEventVisibility::Native)?;
@@ -4506,6 +4513,7 @@ fn execute_json(payload: &str, capture_artifacts: bool) -> Result<String> {
                     tokenization,
                     extra_cpu_overhead,
                     detokenization,
+                    wall_clock,
                 }) => (
                     spec,
                     traffic.map(|t| *t),
@@ -4515,6 +4523,7 @@ fn execute_json(payload: &str, capture_artifacts: bool) -> Result<String> {
                         tokenization,
                         extra_cpu_overhead,
                         detokenization,
+                        wall_clock,
                     },
                     capture_telemetry.then_some(telemetry_sample_interval_ms),
                 ),
