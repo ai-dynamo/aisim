@@ -40,11 +40,13 @@ exclude = [
     "unit/sdk/task_v2/test_wideep_deprecation.py",
     "unit/sdk/test_core_namespace.py",
     "unit/sdk/test_inference_session.py",
+    "unit/sdk/test_speculative.py",
     "unit/support_matrix/test_framework_incompatibility.py",
     "unit/support_matrix/test_hardware_incompatibility.py",
     "unit/support_matrix/test_hybrid_rescue.py",
     "unit/support_matrix/test_large_worker_retry.py",
     "unit/support_matrix/test_multimodal_encoder_coverage.py",
+    "unit/support_matrix/test_multimodal_workload.py",
     "unit/support_matrix/test_support_matrix_order.py",
     "unit/test_aisim_deprecation.py",
 ]
@@ -169,6 +171,10 @@ source = "tests/unit/sdk/test_inference_session.py"
 reason = "The AIC sessions were retired; adapt relevant coverage to surviving core estimate and power tests."
 
 [[manual]]
+source = "tests/unit/sdk/test_speculative.py"
+reason = "Legacy speculative session and sweep cases were retired; adapt relevant coverage to the retained config-builder tests in this file and tests/unit/sdk/test_speculative_estimate.py."
+
+[[manual]]
 source = "tests/unit/support_matrix/test_framework_incompatibility.py"
 reason = "The legacy Task-based matrix runner was retired; adapt relevant coverage to FPE support-matrix tests."
 
@@ -187,6 +193,10 @@ reason = "The legacy Task-based matrix runner was retired; adapt relevant covera
 [[manual]]
 source = "tests/unit/support_matrix/test_multimodal_encoder_coverage.py"
 reason = "The legacy Task-based matrix runner was retired; adapt relevant coverage to the AISim Sweeper encoder tests."
+
+[[manual]]
+source = "tests/unit/support_matrix/test_multimodal_workload.py"
+reason = "Legacy Task-based multimodal workload cases were retired; adapt relevant coverage to the retained core encoder-workload tests in this file and FPE support-matrix tests."
 
 [[manual]]
 source = "tests/unit/support_matrix/test_support_matrix_order.py"

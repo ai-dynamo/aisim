@@ -45,11 +45,13 @@ RETIRED_UPSTREAM_TESTS = (
     "tests/unit/sdk/task_v2/test_wideep_deprecation.py",
     "tests/unit/sdk/test_core_namespace.py",
     "tests/unit/sdk/test_inference_session.py",
+    "tests/unit/sdk/test_speculative.py",
     "tests/unit/support_matrix/test_framework_incompatibility.py",
     "tests/unit/support_matrix/test_hardware_incompatibility.py",
     "tests/unit/support_matrix/test_hybrid_rescue.py",
     "tests/unit/support_matrix/test_large_worker_retry.py",
     "tests/unit/support_matrix/test_multimodal_encoder_coverage.py",
+    "tests/unit/support_matrix/test_multimodal_workload.py",
     "tests/unit/support_matrix/test_support_matrix_order.py",
     "tests/unit/test_aisim_deprecation.py",
 )
@@ -351,6 +353,15 @@ def test_mixed_sync_applies_only_maintained_changes(
     tool_file.parent.mkdir(parents=True)
     tool_before = (ROOT / tool_target).read_bytes()
     tool_file.write_bytes(tool_before)
+    # Some files retain core-only tests after their legacy SDK cases retire.
+    surviving_tests = {}
+    for name in retired:
+        target = f"python/aisim/{name}"
+        if name.startswith("tests/") and (ROOT / target).is_file():
+            surviving_tests[target] = (ROOT / target).read_bytes()
+            retained = destination / target
+            retained.parent.mkdir(parents=True, exist_ok=True)
+            retained.write_bytes(surviving_tests[target])
     _git(destination, "add", ".")
     _git(destination, "config", "user.name", "AISim test")
     _git(destination, "config", "user.email", "aisim-test@nvidia.com")
@@ -363,3 +374,5 @@ def test_mixed_sync_applies_only_maintained_changes(
     assert subprocess.check_output(("git", "-C", str(destination), "show", f":{core_target}")) == core_after
     assert subprocess.check_output(("git", "-C", str(destination), "show", f":{test_target}")) == test_after
     assert subprocess.check_output(("git", "-C", str(destination), "show", f":{tool_target}")) == tool_before
+    for target, contents in surviving_tests.items():
+        assert subprocess.check_output(("git", "-C", str(destination), "show", f":{target}")) == contents
