@@ -226,7 +226,7 @@ python -m aisim_core.sdk.fpm_learned train \
   which other chain-draft schemes such as EAGLE share, so they do not prove
   the steps ran MTP: train only on captures from an MTP deployment. For
   telemetry without these fields, declare the depth with `--nextn N`; the
-  default is 0 (no speculative decoding). The depth must be 0 to 5, the range
+  default is 0 (no speculative decoding). The depth must be 0 to 16, the range
   a configuration accepts. Train one artifact per depth. Per-request extend
   lengths must match the verify width replay queries at that depth (see the
   linked section).

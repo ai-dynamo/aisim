@@ -1270,6 +1270,8 @@ def enumerate_branches(
             else:
                 integer_ranges[name] = _union_scheduler_ranges(sampled) if sampled else (int(bounds[0]), int(bounds[1]))
                 log_integer_ranges.add(name)
+        if ss.aic_nextn_choices is not None:
+            knob_choices["aic_nextn"] = list(ss.aic_nextn_choices)
         if config.workload.load_choices is not None:
             knob_choices["traffic_load"] = list(config.workload.load_choices)
         elif config.workload.load_range is not None:

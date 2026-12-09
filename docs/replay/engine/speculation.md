@@ -26,20 +26,22 @@ verification round, including draft operations for schemes that model them.
 |---|---|---|---|
 | `engine.speculation` | Unset (off) | Ngram only, fixed | Ngram block or registered-scheme block below. Rejected together with `nextn` or `nextn_accepted`; omit it to disable speculation. |
 | `engine.speculation.kind` | Required | Ngram only, fixed | `ngram` for prompt lookup; registered schemes include `mtp`, `eagle3`, `dflash`, `dspark`, and `draft_model`, subject to model/backend and replay limits below. Only `mtp` supports the scoped G2 composition below. |
-| `engine.speculation.params` | `{}` | Rejected | Scheme-specific cost parameters. The scheme must resolve to 1–5 draft tokens; EAGLE requires a chain. |
+| `engine.speculation.params` | `{}` | Rejected | Scheme-specific cost parameters. The scheme must resolve to 1–16 draft tokens; EAGLE requires a chain. |
 | `engine.speculation.draft_model_path` | Unset | Rejected | Draft checkpoint path or model ID, when required by the scheme. |
 | `engine.speculation.draft_config` | Unset | Rejected | Resolved draft geometry retained with the cost identity. See the [cost configuration](../../perf-model/configuration.md#speculative-decoding-configuration) for checkpoint requirements. |
 | `engine.speculation.expected_accepted_tokens` | Required for registered-scheme input | Rejected | Expected accepted draft tokens per round, excluding the base token, in `[0, resolved draft depth]`. |
-| `engine.speculation.num_speculative_tokens` | Required for flat ngram input | fixed | Integer from 1 to 5. |
+| `engine.speculation.num_speculative_tokens` | Required for flat ngram input | fixed | Integer from 1 to 16. |
 | `engine.speculation.acceptance_rates` | Required for flat ngram input | fixed | Exactly one conditional acceptance probability per draft token, each in `[0, 1]`. |
 | `engine.speculation.seed` | `42` | fixed | Unsigned 64-bit sampling seed. |
 | `engine.speculation.disable_eagle_block_drop` | `false` | Rejected | Registered schemes only. Prefix-cache hits keep their last matched block; see [prefix caching](#prefix-caching). |
-| `engine.nextn` | `0` (off) | fixed | MTP/EAGLE draft tokens, 0 to 5. For a measured SD-round FPM profile, must equal its recorded draft depth. AFD decode communication also uses the model’s MTP work scale. |
-| `engine.nextn_accepted` | Unset | fixed | Required when `nextn > 0`. Expected accepted **draft** tokens per round, excluding the base token, in `[0, nextn]`. |
+| `engine.nextn` | `0` (off) | fixed or searched | MTP/EAGLE draft tokens, 0 to 16. `recommend` also takes `{choices: [...]}` or a linear `{range: {min, max, step}}` to [search the depth](#searching-the-draft-depth). For a measured SD-round FPM profile, must equal its recorded draft depth. AFD decode communication also uses the model’s MTP work scale. |
+| `engine.nextn_accepted` | Unset | fixed, or one value per searched depth | Required when `nextn > 0`. Expected accepted **draft** tokens per round, excluding the base token, in `[0, nextn]`. With a searched depth, a table from each positive depth to its value. |
 
-`recommend` retains the flat ngram and legacy `nextn` inputs, fixed for every
-candidate. Registered-scheme blocks are prediction-only. Recommendation does
-not search draft length or acceptance.
+`recommend` retains the flat ngram and legacy `nextn` inputs. The ngram block
+is fixed for every candidate. `nextn` is fixed or a
+[search domain](#searching-the-draft-depth) with one acceptance per depth.
+Registered-scheme blocks are prediction-only. Recommendation does not estimate
+acceptance.
 
 ## Registered schemes
 
@@ -104,9 +106,11 @@ compile that OP graph; it follows the fitted-snapshot requirements below.
 MiniMax EAGLE3 remains unsupported.
 Selecting a scheme does not override these model-family gates.
 
-Replay uses the existing NextN executor for a linear chain of 1–5 draft tokens.
-EAGLE trees, a verification budget inconsistent with the chain, and wider
-blocks are rejected even when the cost API can estimate them. A scheme name
+Replay uses the existing NextN executor for a linear chain of 1–16 draft tokens.
+A block drafter's block is taken as a chain of its draft count: a 16-token
+DFlash block is 15 drafts. EAGLE trees, a verification budget inconsistent with
+the chain, and wider blocks are rejected even when the cost API can estimate
+them. A scheme name
 does not enable a separate scheduler, tree traversal, dynamic verification
 width, or draft offload behavior. The first-token, partial-round and preemption
 semantics described under [MTP](#mtp) still apply.
@@ -332,6 +336,37 @@ above, or a [hybrid G2](kv-cache.md#hybrid-g2) with `engine.speculation.disable_
 `state_cache.num_speculative_states` is set. Full-block alignment is supported. Combinations accepted by the
 timing model are not necessarily supported by Replay; see
 [feature support](../features.md).
+
+### Searching the draft depth
+
+`recommend` can search the draft depth. Give `nextn` a domain and
+`nextn_accepted` one value per positive depth:
+
+```yaml
+engine:
+  nextn: {choices: [0, 3, 7]}
+  nextn_accepted: {3: 2.2, 7: 3.4}
+```
+
+Each candidate takes one depth from the domain and the accepted count listed
+for it. Depth `0` is a candidate without speculative decoding and needs no
+entry. `{range: {min: 1, max: 7, step: 2}}` searches 1, 3, 5 and 7; a range
+must be linear and lie within 0 to 16. The table must list every positive depth
+of the domain, each value within `[0, depth]`, and may list other depths too. A
+recommended configuration records its candidate's depth and accepted count as
+plain `nextn` and `nextn_accepted`, so `predict` reproduces the candidate.
+
+AISim does not estimate acceptance: a deeper draft earns only the accepted
+count you supply for it. Measure each depth's acceptance on the target
+workload, or bound it, before comparing depths.
+
+Parallel shapes are enumerated once for the whole search, at the deepest depth
+of the domain: a shape whose KV cache cannot hold one full-length sequence at
+that depth is left out for every depth. Each candidate's timing and KV capacity
+use its own depth. A depth domain is rejected together with
+`engine.fpm_profile`, AFD workers, a
+[calibrated snapshot](../../perf-model/configuration.md#recommending-with-a-calibrated-snapshot)
+and `engine.speculation`, each of which prices one depth.
 
 ### Measured SD-round FPM
 

@@ -9,7 +9,12 @@ from pydantic import ValidationError
 from aisim.compiler import prediction_to_replay_spec
 from aisim.config import CorePredictionConfig, CoreRecommendationConfig
 from aisim.config.common import ENGINE_MODEL_CONTROL_FIELDS
-from aisim.recommend import _candidate_prediction, recommendation_to_sweeper
+from aisim.recommend import (
+    _candidate_prediction,
+    recommendation_from_payload,
+    recommendation_payload,
+    recommendation_to_sweeper,
+)
 from aisim.runner import _accept_rates_for_expected
 from aisim.sweeper.config import Workload
 from aisim.sweeper.deploy import build_backend_deployment
@@ -17,6 +22,7 @@ from aisim.sweeper.forward_pass_estimator import ForwardPassEstimatorResolver
 from aisim.sweeper.parallel_enum import ParallelShape, ReplicaParallelConfig
 from aisim.sweeper.replay import ForwardPassEstimatorSpec, ReplaySpec
 from aisim.sweeper.sample import unroll_sample
+from aisim_core.fpm_profile import MAX_DRAFT_TOKENS
 
 CONTROLS = {
     "enable_eplb": True,
@@ -114,6 +120,135 @@ def test_recommendation_candidate_round_trip_keeps_request_and_identity():
     assert roundtrip.engine.nextn == 2
     assert roundtrip.engine.nextn_accepted == 1.25
     assert roundtrip.traffic.source.cached_prefix_tokens == 3
+
+
+def _depth_domain(nextn, nextn_accepted):
+    raw = {**_config(), "optimization": {}}
+    raw["engine"] = {**raw["engine"], "nextn": nextn, "nextn_accepted": nextn_accepted}
+    return raw
+
+
+@pytest.mark.parametrize(
+    "nextn,depths",
+    [
+        ({"choices": [0, 2, 7]}, [0, 2, 7]),
+        ({"range": {"min": 1, "max": 7, "step": 3}}, [1, 4, 7]),
+    ],
+    ids=["choices", "range"],
+)
+def test_recommendation_lowers_a_draft_depth_domain(nextn, depths):
+    accepted = {depth: 0.5 * depth for depth in depths if depth}
+    config = CoreRecommendationConfig.model_validate(_depth_domain(nextn, accepted))
+
+    space = recommendation_to_sweeper(config).search_space
+
+    assert space.aic_nextn_choices == depths
+    assert space.nextn_accepted_by_nextn == accepted
+    # The deepest depth stands in where memory is sized before a candidate is drawn.
+    assert (space.aic_nextn, space.nextn_accepted) == (7, 3.5)
+
+
+@pytest.mark.parametrize("nextn", [{"choices": [2]}, {"range": {"min": 2, "max": 2, "step": 1}}, 2])
+@pytest.mark.parametrize("accepted", [1.25, {2: 1.25}])
+def test_one_draft_depth_is_not_a_search_dimension(nextn, accepted):
+    config = CoreRecommendationConfig.model_validate(_depth_domain(nextn, accepted))
+
+    space = recommendation_to_sweeper(config).search_space
+
+    assert (space.aic_nextn, space.nextn_accepted) == (2, 1.25)
+    assert space.aic_nextn_choices is None
+    assert space.nextn_accepted_by_nextn is None
+
+
+@pytest.mark.parametrize("depth,accepted", [(0, None), (2, 1.25), (7, 3.0)])
+def test_recommendation_candidate_carries_its_sampled_draft_depth(depth, accepted):
+    source = CoreRecommendationConfig.model_validate(_depth_domain({"choices": [0, 2, 7]}, {2: 1.25, 7: 3.0}))
+    smart = recommendation_to_sweeper(source)
+    space = smart.search_space
+    sample = unroll_sample(
+        search_space=space,
+        selection={
+            "deployment_mode": "agg",
+            "backend": "sglang",
+            "agg_max_num_batched_tokens": 8192,
+            "agg_max_num_seqs": 256,
+            "aic_nextn": depth,
+        },
+        parallel_config=ReplicaParallelConfig(ParallelShape(tp=8, dp=1, moe_tp=1, moe_ep=8), replicas=1),
+    )
+    # Depth 0 is written as None, like every candidate without speculative decoding.
+    assert (sample["aic_nextn"], sample["nextn_accepted"]) == (depth or None, accepted)
+
+    identity = ForwardPassEstimatorResolver(space)._request(sample, "agg").to_dict()
+    assert identity["nextn"] == depth
+    deployment = build_backend_deployment(
+        sample, backend_version="0.5.14", forward_pass_estimators={"agg": ForwardPassEstimatorSpec(config=identity)}
+    )
+    rank = deployment.agg_engine_args
+    assert (rank.get("aic_nextn"), rank.get("aic_nextn_accepted")) == (depth or None, accepted)
+
+    spec = ReplaySpec(backend_deployment=deployment, workload=smart.workload.model_dump(mode="json"), goal={})
+    roundtrip = CorePredictionConfig.model_validate(_candidate_prediction(source, sample, spec, adapter_sections={}))
+    assert roundtrip.engine.nextn == depth
+    assert roundtrip.engine.nextn_accepted == accepted
+
+
+def test_draft_depth_table_survives_the_worker_payload():
+    source = CoreRecommendationConfig.model_validate(_depth_domain({"choices": [2, 7]}, {2: 1.25, 7: 3.0}))
+
+    # A supervised worker rebuilds the configuration from JSON, where the table's keys are strings.
+    rebuilt = recommendation_from_payload(*recommendation_payload(source))
+
+    assert rebuilt.engine.nextn_accepted == {2: 1.25, 7: 3.0}
+    space = recommendation_to_sweeper(source).search_space
+    assert recommendation_to_sweeper(rebuilt).search_space == space
+    # The saved search space is JSON too.
+    assert type(space).model_validate_json(space.model_dump_json()) == space
+
+
+@pytest.mark.parametrize(
+    "nextn,accepted,error",
+    [
+        ({"choices": [2, 7]}, 1.25, "requires nextn_accepted as a table"),
+        ({"choices": [2, 7]}, {2: 1.25}, r"no entry for nextn \[7\]"),
+        ({"choices": [2, 7]}, {2: 2.5, 7: 3.0}, r"within \[0, nextn\]"),
+        ({"choices": [2, 7]}, {"2": 1.0, 2: 1.0, 7: 3.0}, "repeats a draft depth"),
+        ({"choices": [0]}, {2: 1.0}, "requires nextn > 0"),
+        ({"choices": [2, MAX_DRAFT_TOKENS + 1]}, {2: 1.0, MAX_DRAFT_TOKENS + 1: 3.0}, "less than or equal to"),
+        ({"range": {"min": 1, "max": 8, "scale": "log"}}, {1: 1.0}, "must be linear"),
+        ({"range": {"min": 2, "max": MAX_DRAFT_TOKENS + 2, "step": 2}}, {2: 1.0}, "must be within"),
+    ],
+)
+def test_recommendation_rejects_an_invalid_draft_depth_domain(nextn, accepted, error):
+    with pytest.raises(ValidationError, match=error):
+        CoreRecommendationConfig.model_validate(_depth_domain(nextn, accepted))
+
+
+def test_prediction_rejects_a_draft_depth_domain():
+    raw = _config()
+    raw["engine"]["nextn"] = {"choices": [1, 2]}
+    raw["engine"]["nextn_accepted"] = {1: 0.5, 2: 1.25}
+    with pytest.raises(ValidationError):
+        CorePredictionConfig.model_validate(raw)
+
+
+@pytest.mark.parametrize(
+    "changes,error",
+    [
+        ({"nextn_accepted_by_nextn": None}, "must be set together"),
+        ({"aic_nextn_choices": [7]}, "at least two distinct depths"),
+        ({"aic_nextn_choices": [2, 2, 7]}, "at least two distinct depths"),
+        ({"aic_nextn": 2, "nextn_accepted": 1.25}, "must be the deepest"),
+        ({"nextn_accepted_by_nextn": {7: 3.0}}, "one entry for each positive depth"),
+        ({"nextn_accepted_by_nextn": {2: 2.5, 7: 3.0}}, r"within \[0, depth\]"),
+        ({"nextn_accepted": 2.0}, "acceptance of the deepest"),
+    ],
+)
+def test_search_space_rejects_an_inconsistent_draft_depth_domain(changes, error):
+    source = CoreRecommendationConfig.model_validate(_depth_domain({"choices": [2, 7]}, {2: 1.25, 7: 3.0}))
+    space = recommendation_to_sweeper(source).search_space
+    with pytest.raises(ValidationError, match=error):
+        type(space).model_validate({**space.model_dump(mode="python"), **changes})
 
 
 @pytest.mark.parametrize(

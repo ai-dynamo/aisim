@@ -140,6 +140,12 @@ def unroll_sample(
 
     for key in _DEPLOYMENT_PINNED:
         sample[key] = getattr(search_space, key)
+    if "aic_nextn" in selection:
+        # A searched draft depth replaces the pinned deepest one. Depth 0 is a candidate without speculative
+        # decoding, written as None like every candidate that has none.
+        depth = int(selection["aic_nextn"]) or None
+        sample["aic_nextn"] = depth
+        sample["nextn_accepted"] = search_space.nextn_accepted_by_nextn[depth] if depth else None
     if search_space.systems_paths is not None:
         sample["systems_paths"] = search_space.systems_paths
     for role in ("agg",) if mode == "agg" else ("prefill", "decode"):

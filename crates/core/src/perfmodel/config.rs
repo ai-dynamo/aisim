@@ -311,6 +311,13 @@ pub struct QuantizationConfig {
     pub kv_cache_dtype: Option<DataType>,
 }
 
+/// Largest speculative draft depth a configuration accepts (`nextn`, a
+/// scheme's replay depth, a recorded FPM round). Nothing in the cost model or
+/// the replay sampler depends on the value: it only keeps a mistyped depth from
+/// sizing per-round work. Python's `aisim_core.fpm_profile.MAX_DRAFT_TOKENS` must
+/// equal it.
+pub(crate) const MAX_DRAFT_TOKENS: u32 = 16;
+
 /// Multi-Token Prediction speculative-decoding parameters. Wrapped in
 /// `Option<>` on [`EngineConfig`] so models without MTP don't carry the
 /// noise, and `#[serde(flatten)]`-ed so the flat wire key (`nextn`) parses

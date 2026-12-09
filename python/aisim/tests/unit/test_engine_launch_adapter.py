@@ -8,6 +8,7 @@ import pytest
 
 from aisim import _runtime
 from aisim.runner import canonical_performance_config, materialize_engine_launch_config
+from aisim_core.fpm_profile import MAX_DRAFT_TOKENS
 from aisim_core.sdk import RustForwardPassPerfModel
 
 pytestmark = pytest.mark.unit
@@ -207,7 +208,7 @@ def test_speculative_launch_and_mismatch_query_enforce_same_controls(local_targe
 @pytest.mark.parametrize(
     "kind,params",
     [
-        ("mtp", {"depth": 6}),
+        ("mtp", {"depth": MAX_DRAFT_TOKENS + 1}),
         ("eagle3", {"tree_shape": [1, 2], "verify_token_budget": 4}),
         ("eagle3", {"tree_shape": [1, 1], "verify_token_budget": 4}),
     ],
