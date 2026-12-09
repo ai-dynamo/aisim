@@ -33,6 +33,12 @@ exclude = [
     "unit/sdk/predict",
     "unit/sdk/predictor",
     "unit/sdk/sweep",
+    "unit/sdk/task_v2/test_blackwell_gptoss.py",
+    "unit/sdk/task_v2/test_g4_auto_participation.py",
+    "unit/sdk/task_v2/test_task_config.py",
+    "unit/sdk/task_v2/test_v1_compat.py",
+    "unit/sdk/task_v2/test_wideep_deprecation.py",
+    "unit/sdk/test_core_namespace.py",
     "unit/sdk/test_inference_session.py",
     "unit/support_matrix/test_framework_incompatibility.py",
     "unit/support_matrix/test_hardware_incompatibility.py",
@@ -128,6 +134,30 @@ reason = "The AIC Predictor protocol was retired; adapt relevant coverage to sur
 [[manual]]
 source = "tests/unit/sdk/sweep"
 reason = "The AIC sweeps were retired; adapt relevant coverage to the AISim Sweeper and constrained aggregate search tests."
+
+[[manual]]
+source = "tests/unit/sdk/task_v2/test_blackwell_gptoss.py"
+reason = "The AIC Task was retired; adapt relevant Blackwell GPT-OSS coverage to surviving core model and configuration tests."
+
+[[manual]]
+source = "tests/unit/sdk/task_v2/test_g4_auto_participation.py"
+reason = "The AIC Task was retired; adapt relevant automatic participation coverage to surviving AISim search tests."
+
+[[manual]]
+source = "tests/unit/sdk/task_v2/test_task_config.py"
+reason = "The AIC Task configuration wrapper was retired; adapt relevant coverage to surviving core configuration and generator request tests."
+
+[[manual]]
+source = "tests/unit/sdk/task_v2/test_v1_compat.py"
+reason = "The AIC Task v1 compatibility layer was retired; do not restore its compatibility tests."
+
+[[manual]]
+source = "tests/unit/sdk/task_v2/test_wideep_deprecation.py"
+reason = "The AIC Task wideep deprecation path was retired; review relevant coverage against current expert-parallel configuration tests."
+
+[[manual]]
+source = "tests/unit/sdk/test_core_namespace.py"
+reason = "The upper-owned AIC Task was retired; adapt relevant coverage to surviving core import-contract tests."
 
 [[manual]]
 source = "tests/unit/sdk/test_inference_session.py"
