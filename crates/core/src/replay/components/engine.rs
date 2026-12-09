@@ -1100,7 +1100,10 @@ where
                     .is_ok_and(|worker| worker.pending_pass.is_none())
         });
         if let Some(worker_id) = idle {
-            return self.released_effects(worker_id);
+            let effects = self.released_effects(worker_id)?;
+            if !effects.is_empty() {
+                return Ok(effects);
+            }
         }
         while let Some(worker_id) = self.ready_workers.pop_first() {
             let started = {
@@ -1119,7 +1122,10 @@ where
             let Some(started) = started else {
                 self.refresh_worker(worker_id);
                 if self.holding_workers.contains(&worker_id) {
-                    return self.released_effects(worker_id);
+                    let effects = self.released_effects(worker_id)?;
+                    if !effects.is_empty() {
+                        return Ok(effects);
+                    }
                 }
                 continue;
             };
@@ -1442,7 +1448,11 @@ where
     ) -> Result<Vec<WorkerCompletionPayload<Observation::Batch>>> {
         self.holding_workers.remove(&worker_id);
         let held = std::mem::take(&mut self.required_worker_mut(worker_id)?.held_completions);
-        Ok(self.lower_completions(worker_id, held))
+        let mut released = self.lower_completions(worker_id, held);
+        // An effect-free completion is not progress, held or not: reporting
+        // one would retry a blocked worker at the same timestamp for ever.
+        released.retain(|payload| payload.progress.made_progress);
+        Ok(released)
     }
 
     fn lower_completions(
@@ -1487,7 +1497,7 @@ where
             immediate_completions: self.release_held_completions(worker_id)?,
             ..Default::default()
         };
-        effects.progress.made_progress = true;
+        effects.progress.made_progress = !effects.immediate_completions.is_empty();
         Ok(effects)
     }
 

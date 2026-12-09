@@ -2162,6 +2162,29 @@ mod wall_clock_tests {
     }
 
     #[test]
+    fn a_blocked_prompt_fails_an_in_process_connector_run_as_it_fails_offline() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("kv.sock");
+        let worker = connector_worker(&socket, None);
+        let mut engine = engine(Some(&socket));
+        engine.rank.async_scheduling = Some(true);
+        // The eight-token prompt never fits: every pass is empty, and the
+        // worker holds each empty completion.
+        engine.rank.max_num_batched_tokens = 4;
+        engine.rank.enable_chunked_prefill = false;
+
+        let error = run(
+            spec(engine, ReplayTopology::aggregated(1), arrivals(&[0.0])),
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(error.contains("effect-free zero-duration pass"), "{error}");
+        worker.join().unwrap();
+    }
+
+    #[test]
     fn a_failed_connector_step_fails_the_run_and_every_session_with_the_workers_error() {
         let directory = tempfile::tempdir().unwrap();
         let [failing, idle] = [(0, Some("disk full")), (1, None)].map(|(worker, load_error)| {
