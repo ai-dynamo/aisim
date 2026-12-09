@@ -299,7 +299,8 @@ def run_process(
         )
     # The handler stays installed until the context exits, so a SIGTERM that lands after the
     # poll loop (tree.close(), the event copy, building the report) is only recorded. Act on it
-    # here, once the previous handler is back and nothing else can record one. The worker exit
+    # here, once the previous handler is back and nothing else can record one; a signal from this
+    # point on takes the previous handler's action, after the owned tree is closed. The worker exit
     # was already classified, so a timeout, resource refusal or ordinary failure is kept.
     if termination.received and _stopped_by_the_same_request(report):
         report["status"], report["reason"] = "cancelled", "execution cancelled"
