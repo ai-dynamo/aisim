@@ -1870,6 +1870,15 @@ def test_fpm_schema_snapshots_are_registered_and_current():
     [
         ("vllm_native_ar_model_step_cuda_v1", "vllm", {"timing_scope": "model_step_cuda"}),
         ("vllm_native_fpm_model_step_cuda_v1", "vllm", {"timing_scope": "model_step_cuda"}),
+        (
+            "sglang_native_direct_device_timer_v1",
+            "sglang",
+            {
+                "timing_scope": "sglang_rank0_device_timer_cuda",
+                "timing_attention_tp_rank": 0,
+                "timing_attention_dp_rank": 0,
+            },
+        ),
         ("vllm_native_fpm_prefix_seed_median_v1", "vllm", {"warmup_repeats": 5, "measurement_repeats": 10}),
         ("sglang_native_fpm_radix_seed_median_v1", "sglang", {"warmup_repeats": 5, "measurement_repeats": 10}),
         ("dynamo_native_single_sample_v1", "vllm", {}),
@@ -1893,6 +1902,76 @@ def test_v7_sidecar_schema_requires_policy_evidence(root, profile, policy, backe
                 FpmLibraryMetadataV7.model_validate(invalid)
     if evidence:
         assert not schema.is_valid({**sidecar, "backend": "other"})
+
+
+@pytest.mark.parametrize(
+    "change, error",
+    [
+        ({}, None),
+        ({"observed_dcp_size": 2}, "requires DP1"),
+        ({"dp": 2}, "requires DP1"),
+        ({"dcp": 2}, "requires DP1"),
+        ({"native_total_kv_tokens": 2}, "past-KV coordinate"),
+        ({"observed_graph_mode": "breakable_prefill"}, "observed_graph_mode"),
+        ({"observed_padded_tokens": 1}, "observed_padded_tokens"),
+        ({"observed_graph_mode": "eager"}, "observed_padded_tokens"),
+        ({"kv_seed_regime": "fake_fallback"}, "real_kv provenance"),
+        ({"source_sample_count": 2}, "sample count disagree"),
+        ({"timing_scope": "model_step_cuda"}, "measurement evidence differs"),
+        (
+            {
+                "workload_kind": "prefill",
+                "total_prefill_tokens": 4,
+                "total_kv_read_tokens": 0,
+                "native_total_kv_tokens": 0,
+                "observed_graph_mode": "breakable_prefill",
+                "kv_seed_regime": "n/a",
+            },
+            None,
+        ),
+        (
+            {
+                "workload_kind": "prefill",
+                "total_prefill_tokens": 4,
+                "total_kv_read_tokens": 0,
+                "native_total_kv_tokens": 0,
+                "observed_graph_mode": "breakable_prefill",
+            },
+            "requires n/a KV provenance",
+        ),
+    ],
+)
+def test_sglang_device_timer_publication_rows(tmp_path, change, error):
+    from aisim_core.data.fpm_checks import _check_execution_rows
+    from aisim_core.sdk.fpm_identity import EXECUTION_COLUMNS, LEGACY_EXECUTION_IDENTITY
+
+    row = {
+        **dict(zip(EXECUTION_COLUMNS, LEGACY_EXECUTION_IDENTITY, strict=True)),
+        "measurement_policy": "sglang_native_direct_device_timer_v1",
+        "timing_scope": "sglang_rank0_device_timer_cuda",
+        "source_sample_count": 1,
+        "measurement_reduction": "single_sample",
+        "workload_kind": "decode",
+        "batch_size": 2,
+        "total_prefill_tokens": 0,
+        "total_kv_read_tokens": 2,
+        "kv_seed_regime": "real_kv",
+        "native_total_kv_tokens": 4,
+        "observed_graph_mode": "full_decode",
+        "observed_padded_tokens": 4,
+        "observed_dcp_size": 1,
+        "pp": 1,
+        "dp": 1,
+        "cp": 1,
+        **change,
+    }
+    parquet = tmp_path / "device_timer.parquet"
+    pq.write_table(pa.Table.from_pylist([row]), parquet)
+    finding = _check_execution_rows(parquet, set(row), row["measurement_policy"])
+    if error is None:
+        assert finding is None
+    else:
+        assert error in finding[1]
 
 
 @pytest.mark.parametrize("version", [6, 7])

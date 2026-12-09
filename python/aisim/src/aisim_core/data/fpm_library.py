@@ -58,6 +58,14 @@ NATIVE_MEDIAN_POLICIES = {
     ),
 }
 NATIVE_CUDA_POLICIES = {"vllm_native_fpm_model_step_cuda_v1", "vllm_native_ar_model_step_cuda_v1"}
+SGLANG_DEVICE_TIMER_POLICY = "sglang_native_direct_device_timer_v1"
+SGLANG_DEVICE_TIMER_SCOPE = "sglang_rank0_device_timer_cuda"
+_SGLANG_DEVICE_TIMER_METADATA = {
+    "backend": "sglang",
+    "timing_scope": SGLANG_DEVICE_TIMER_SCOPE,
+    "timing_attention_tp_rank": 0,
+    "timing_attention_dp_rank": 0,
+}
 ROLE_LEGACY_MANIFEST = "legacy-configuration-manifest"
 PREDICTION_ROLES = (ROLE_LIBRARY, ROLE_METADATA)
 EVALUATION_ROLES = ("measurement-data", "measurement-manifest", "measurement-provenance")
@@ -120,6 +128,21 @@ def _v7_metadata_schema(schema: dict[str, Any]) -> None:
         }
         for policies, expected in rules
     ]
+    schema["allOf"].append(
+        {
+            "if": {
+                "required": ["measurement_policy"],
+                "properties": {"measurement_policy": {"const": SGLANG_DEVICE_TIMER_POLICY}},
+            },
+            "then": {
+                "required": list(_SGLANG_DEVICE_TIMER_METADATA),
+                "properties": {
+                    **{name: {"const": value} for name, value in _SGLANG_DEVICE_TIMER_METADATA.items()},
+                    "observed_dcp_size": {"const": 1},
+                },
+            },
+        }
+    )
 
 
 class FpmLibraryMetadata(BaseModel):
@@ -202,6 +225,7 @@ class FpmLibraryMetadataV7(FpmLibraryMetadata):
         "sglang_native_fpm_radix_seed_median_v1",
         "vllm_native_fpm_model_step_cuda_v1",
         "vllm_native_ar_model_step_cuda_v1",
+        "sglang_native_direct_device_timer_v1",
     ]
     system: str
     backend: str
@@ -209,7 +233,11 @@ class FpmLibraryMetadataV7(FpmLibraryMetadata):
 
     @model_validator(mode="after")
     def _native_policy(self):
-        if self.measurement_policy in NATIVE_CUDA_POLICIES or self.measurement_policy in NATIVE_MEDIAN_POLICIES:
+        if (
+            self.measurement_policy in NATIVE_CUDA_POLICIES
+            or self.measurement_policy in NATIVE_MEDIAN_POLICIES
+            or self.measurement_policy == SGLANG_DEVICE_TIMER_POLICY
+        ):
             check_effective_measurement_policy(self.model_dump())
         return self
 
@@ -261,8 +289,42 @@ NATIVE_REQUIRED_COLUMNS: tuple[str, ...] = tuple(
 )
 
 
+def _v7_row_schema(schema: dict[str, Any]) -> None:
+    evidence = {
+        "timing_scope": {"const": SGLANG_DEVICE_TIMER_SCOPE},
+        "measurement_reduction": {"enum": ["single_sample", "actual_upper_median"]},
+        "source_sample_count": {"type": "integer", "minimum": 1, "maximum": MAX_WORKLOAD_COORDINATE},
+        "observed_graph_mode": {"enum": ["eager", "breakable_prefill", "full_prefill", "full_decode"]},
+        "observed_padded_tokens": {"type": "integer", "minimum": 1, "maximum": MAX_WORKLOAD_COORDINATE},
+        "native_total_kv_tokens": {"type": "integer", "minimum": 0, "maximum": MAX_WORKLOAD_COORDINATE},
+        "kv_seed_regime": {"enum": ["real_kv", "n/a"]},
+    }
+    schema["allOf"] = [
+        {
+            "if": {
+                "required": ["measurement_policy"],
+                "properties": {"measurement_policy": {"const": SGLANG_DEVICE_TIMER_POLICY}},
+            },
+            "then": {
+                "required": list(evidence),
+                "properties": {
+                    **evidence,
+                    "backend": {"const": "sglang"},
+                    "pp": {"const": 1},
+                    "dp": {"const": 1},
+                    "cp": {"const": 1},
+                    "dcp": {"const": 1},
+                    "observed_dcp_size": {"const": 1},
+                },
+            },
+        }
+    ]
+
+
 class FpmLibraryRowV7(FpmLibraryRow):
     """Schema-7 columns consumed in addition to the schema-6 row identity."""
+
+    model_config = ConfigDict(json_schema_extra=_v7_row_schema)
 
     model_config_sha256: str
     execution_profile: str
@@ -405,6 +467,17 @@ def check_effective_measurement_policy(
         metadata["backend"] != "vllm" or metadata.get("timing_scope") != "model_step_cuda"
     ):
         raise FpmContractError("native CUDA FPM sidecar requires vllm and timing_scope=model_step_cuda")
+    elif policy == SGLANG_DEVICE_TIMER_POLICY:
+        if metadata.get("schema_version") != 7:
+            raise FpmContractError("SGLang DeviceTimer requires FPM schema 7")
+        for name, expected in _SGLANG_DEVICE_TIMER_METADATA.items():
+            observed = metadata.get(name)
+            if type(observed) is not type(expected) or observed != expected:
+                raise FpmContractError(f"SGLang DeviceTimer sidecar requires {name}={expected!r}")
+        if "observed_dcp_size" in metadata and (
+            type(metadata["observed_dcp_size"]) is not int or metadata["observed_dcp_size"] != 1
+        ):
+            raise FpmContractError("SGLang DeviceTimer sidecar requires observed_dcp_size=1 when recorded")
 
 
 # --------------------------------------------------------------------------- schema-6 recovery

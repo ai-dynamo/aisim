@@ -1,6 +1,89 @@
 {
   "$id": "aic_fpm_forward_perf/v7",
   "additionalProperties": true,
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "measurement_policy": {
+            "const": "sglang_native_direct_device_timer_v1"
+          }
+        },
+        "required": [
+          "measurement_policy"
+        ]
+      },
+      "then": {
+        "properties": {
+          "backend": {
+            "const": "sglang"
+          },
+          "cp": {
+            "const": 1
+          },
+          "dcp": {
+            "const": 1
+          },
+          "dp": {
+            "const": 1
+          },
+          "kv_seed_regime": {
+            "enum": [
+              "real_kv",
+              "n/a"
+            ]
+          },
+          "measurement_reduction": {
+            "enum": [
+              "single_sample",
+              "actual_upper_median"
+            ]
+          },
+          "native_total_kv_tokens": {
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "observed_dcp_size": {
+            "const": 1
+          },
+          "observed_graph_mode": {
+            "enum": [
+              "eager",
+              "breakable_prefill",
+              "full_prefill",
+              "full_decode"
+            ]
+          },
+          "observed_padded_tokens": {
+            "maximum": 4294967295,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "pp": {
+            "const": 1
+          },
+          "source_sample_count": {
+            "maximum": 4294967295,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "timing_scope": {
+            "const": "sglang_rank0_device_timer_cuda"
+          }
+        },
+        "required": [
+          "timing_scope",
+          "measurement_reduction",
+          "source_sample_count",
+          "observed_graph_mode",
+          "observed_padded_tokens",
+          "native_total_kv_tokens",
+          "kv_seed_regime"
+        ]
+      }
+    }
+  ],
   "description": "Schema-7 columns consumed in addition to the schema-6 row identity.",
   "properties": {
     "attention_backend": {
