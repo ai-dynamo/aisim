@@ -16,7 +16,9 @@
 //!   the smallest measured batch at or above it, on the running maximum of
 //!   the measured values, and refuses a batch beyond the measured range.
 
-use serde::{Deserialize, Serialize};
+use std::num::NonZeroU32;
+
+use serde::{Deserialize, Deserializer, Serialize};
 
 use super::error::{ColocationError, ColocationResult, CurveLookupError};
 use super::share::Share;
@@ -57,15 +59,25 @@ pub struct Workload {
     /// Output sequence length `OSL`, in tokens.
     pub osl: u32,
     /// Prefill chunk size `c_p`, in tokens.
-    pub chunk_tokens: u32,
+    #[serde(deserialize_with = "nonzero_chunk_tokens")]
+    pub chunk_tokens: NonZeroU32,
 }
 
 impl Workload {
     /// Forward passes needed to prefill one prompt, `n_F = ⌈ISL / c_p⌉`
     /// (paper Table 4). The last chunk may be partial; it still costs a pass.
     pub fn prefill_passes(&self) -> u32 {
-        self.isl.div_ceil(self.chunk_tokens)
+        self.isl.div_ceil(self.chunk_tokens.get())
     }
+}
+
+/// Read `chunk_tokens`, refusing 0 with a message that names the field: a
+/// JSON error carries no path of its own.
+fn nonzero_chunk_tokens<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<NonZeroU32, D::Error> {
+    NonZeroU32::new(u32::deserialize(deserializer)?)
+        .ok_or_else(|| serde::de::Error::custom("workload.chunk_tokens must be at least 1"))
 }
 
 /// A share-curve file as written (`schema: aisim-share-curves/v1`).
@@ -345,11 +357,7 @@ impl TryFrom<ShareCurvesFile> for ShareCurves {
         if let Some(power_cap_w) = file.identity.power_cap_w {
             require_positive("identity.power_cap_w", power_cap_w)?;
         }
-        for (field, value) in [
-            ("isl", file.workload.isl),
-            ("osl", file.workload.osl),
-            ("chunk_tokens", file.workload.chunk_tokens),
-        ] {
+        for (field, value) in [("isl", file.workload.isl), ("osl", file.workload.osl)] {
             if value == 0 {
                 return Err(invalid(format!("workload.{field} must be at least 1")));
             }
@@ -547,6 +555,38 @@ shares:
         assert_eq!(passes(2049, 2048), 2);
         assert_eq!(passes(16384, 2048), 8);
         assert_eq!(passes(1, 2048), 1);
+    }
+
+    /// A chunk size of 0 is refused when a workload is read, on its own or
+    /// inside a curve file, from YAML or JSON, so `prefill_passes` never
+    /// divides by zero. The message names the field.
+    #[test]
+    fn a_zero_chunk_size_is_refused_when_read() {
+        let workload = r#"{"isl": 64, "osl": 1, "chunk_tokens": 0}"#;
+        let mut errors = vec![
+            serde_json::from_str::<Workload>(workload)
+                .unwrap_err()
+                .to_string(),
+        ];
+        let zero = EXAMPLE_YAML.replace("chunk_tokens: 2048", "chunk_tokens: 0");
+        errors.push(
+            serde_yaml::from_str::<ShareCurves>(&zero)
+                .unwrap_err()
+                .to_string(),
+        );
+        let mut file = serde_json::to_value(example_file()).unwrap();
+        file["workload"]["chunk_tokens"] = 0.into();
+        errors.push(
+            serde_json::from_value::<ShareCurves>(file)
+                .unwrap_err()
+                .to_string(),
+        );
+        for error in errors {
+            assert!(
+                error.contains("workload.chunk_tokens must be at least 1"),
+                "{error}"
+            );
+        }
     }
 
     /// Paper Table 8 (Qwen3-8B prefill, iso-power): the measured shares are
@@ -748,10 +788,6 @@ shares:
             (
                 Box::new(|file| file.workload.osl = 0),
                 "workload.osl must be at least 1",
-            ),
-            (
-                Box::new(|file| file.workload.chunk_tokens = 0),
-                "workload.chunk_tokens must be at least 1",
             ),
             (
                 Box::new(|file| file.kv_bytes_per_token = 0.0),

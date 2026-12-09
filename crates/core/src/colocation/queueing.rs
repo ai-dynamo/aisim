@@ -17,8 +17,8 @@
 //! and Eq. 48):
 //!
 //! - [`SurvivalChain::p_sla`] is `P_SLA(N) = Σ_l (π_0 Q^N)(l)` (Eq. 27/49).
-//! - [`SurvivalChain::mean_ticks_to_violation`] is the horizon-free
-//!   `1 / (1 − θ_1)` with `θ_1` the Perron root of `Q` (Eq. 29/51).
+//! - [`SurvivalChain::mean_time_to_violation_s`] is the horizon-free
+//!   `Δt / (1 − θ_1)` with `θ_1` the Perron root of `Q` (Eq. 29/51).
 //! - [`evaluate_reliability`] tests a [`ReliabilityTarget`] against either.
 //!
 //! Differences from the paper's reference implementation (Appendix C,
@@ -31,7 +31,12 @@
 //!   millions of ticks.
 //! - The mass dropped above the ceiling is kept in an absorbing "violated"
 //!   state instead of being discarded, so `1 − P_SLA(N)` is a sum of
-//!   non-negative terms rather than a difference from one.
+//!   non-negative terms rather than a difference from one. After every
+//!   product, each row's surviving and violated mass are made to sum to
+//!   exactly one, deriving the larger side from the smaller; without this, a
+//!   survival probability that rounds to one beside an accurately stored
+//!   escape probability lets the violated mass grow linearly in `N` instead
+//!   of as `1 − (1 − d)^N`.
 //! - `1 − θ_1` is computed as the escape rate `Σ_j v_j d_j`, where `v` is the
 //!   left Perron vector normalized to sum to one and `d_j` is the probability
 //!   of leaving `[0, l_max]` from state `j`. Summing `v Q = θ_1 v` over all
@@ -40,10 +45,10 @@
 //!   `θ_1` is within 1e-16 of one, which is the regime of a well-provisioned
 //!   worker.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::error::{ColocationError, ColocationResult};
-use super::types::{Check, Comparison, ReliabilityTarget, unbounded_f64};
+use super::types::{Check, Comparison, ReliabilityTarget, require_consistent, unbounded_f64};
 
 /// The largest supported queue ceiling `l_max`.
 ///
@@ -67,6 +72,13 @@ const PERRON_TOLERANCE: f64 = 1e-12;
 /// out of the convergence test. Their contribution to the escape rate is
 /// below 1e-280 per tick.
 const PERRON_NEGLIGIBLE: f64 = 1e-280;
+
+/// A bound on one state's contribution `v_j d_j` to the escape rate when
+/// that contribution rounds to zero: `2^-1072`, four times the smallest
+/// subnormal `2^-1074`. In the subnormal range the Poisson terms and the
+/// product round to multiples of `2^-1074`, each off by at most half of one,
+/// so a contribution computed as zero is below a few of those units.
+const ESCAPE_UNDERFLOW_PER_STATE: f64 = f64::from_bits(4);
 
 /// A Poisson tail is summed until the next term is below this fraction of
 /// the sum, once the terms are shrinking at least geometrically.
@@ -209,18 +221,29 @@ impl SurvivalChain {
     /// `P_SLA(N)`: the probability that a queue that starts empty never
     /// exceeds `l_max` through `ticks` ticks (Eq. 27 and Eq. 49). Always in
     /// `[0, 1]`.
-    ///
-    /// This is one minus the violated mass while a violation is the less
-    /// likely outcome, and the surviving mass `Σ_l π_N(l)` itself otherwise,
-    /// so whichever of the two is small keeps its relative accuracy.
     pub fn p_sla(&self, ticks: u64) -> f64 {
+        self.survival_and_violation(ticks).0
+    }
+
+    /// `(P_SLA(N), 1 − P_SLA(N))`: the probabilities of surviving `ticks`
+    /// ticks and of violating the SLA within them.
+    ///
+    /// The violation probability is the violated mass of
+    /// [`Self::distribution_after`]. The survival probability is one minus
+    /// it while a violation is the less likely outcome, and the surviving
+    /// mass `Σ_l π_N(l)` itself otherwise. Whichever of the two is small is
+    /// therefore stored directly and keeps its relative accuracy; the other
+    /// is within rounding of one minus it. The two sides sum to one (see
+    /// [`conserve_mass`]), so both branches describe the same distribution.
+    fn survival_and_violation(&self, ticks: u64) -> (f64, f64) {
         let distribution = self.distribution_after(ticks);
         let violated = distribution[self.size];
-        if violated <= 0.5 {
+        let survived = if violated <= 0.5 {
             1.0 - violated
         } else {
             distribution[..self.size].iter().sum::<f64>().min(1.0)
-        }
+        };
+        (survived, violated)
     }
 
     /// The defective distribution `π_N = π_0 Q^N` with `π_0 = e_0` (Eq. 25
@@ -234,7 +257,14 @@ impl SurvivalChain {
     /// receives the escape probabilities `d_j`, and the extended matrix is
     /// applied by binary exponentiation: `⌊log2 N⌋` matrix squarings and at
     /// most as many vector products, instead of `N` vector products. Every
-    /// term is non-negative, so nothing cancels.
+    /// term is non-negative, so no product cancels.
+    ///
+    /// Each squared matrix row and each new distribution is passed through
+    /// [`conserve_mass`], so its surviving and violated mass sum to exactly
+    /// one. Rounding alone does not keep that: where the survival probability
+    /// of a row rounds to one but its escape probability is stored
+    /// accurately, the row sums to more than one, and every squaring would
+    /// double the violated mass while the survivor stayed at one.
     fn distribution_after(&self, ticks: u64) -> Vec<f64> {
         let size = self.size + 1;
         let mut distribution = vec![0.0; size];
@@ -244,10 +274,16 @@ impl SurvivalChain {
         while remaining > 0 {
             if remaining & 1 == 1 {
                 distribution = row_times_matrix(&distribution, &power, size);
+                conserve_mass(&mut distribution);
             }
             remaining >>= 1;
             if remaining > 0 {
                 power = matrix_product(&power, &power, size);
+                // The last row is the absorbing state, `[0, …, 0, 1]` exactly.
+                power
+                    .chunks_exact_mut(size)
+                    .take(self.size)
+                    .for_each(conserve_mass);
             }
         }
         distribution
@@ -255,13 +291,16 @@ impl SurvivalChain {
 
     /// `Q` extended to a stochastic matrix on `l_max + 2` states: each row
     /// gains its escape probability `d_j` as a transition to a final
-    /// "violated" state, which is absorbing.
+    /// "violated" state, which is absorbing. Each row is passed through
+    /// [`conserve_mass`].
     fn transition_with_violated_state(&self) -> Vec<f64> {
         let size = self.size + 1;
         let mut transition = Vec::with_capacity(size * size);
         for (row, &escape) in self.kernel.chunks_exact(self.size).zip(&self.escape) {
+            let start = transition.len();
             transition.extend_from_slice(row);
             transition.push(escape);
+            conserve_mass(&mut transition[start..]);
         }
         transition.resize(size * size - 1, 0.0);
         transition.push(1.0);
@@ -272,8 +311,16 @@ impl SurvivalChain {
     /// that a long-surviving queue violates the SLA in the next tick.
     ///
     /// `v` is the left Perron vector of `Q` normalized to sum to one, the
-    /// quasi-stationary distribution of the queue. The value can underflow to
-    /// zero for a very lightly loaded worker; it is never negative or NaN.
+    /// quasi-stationary distribution of the queue. It is never negative or
+    /// NaN.
+    ///
+    /// The rate is accurate to about 1e-12 relatively down to about 1e-280,
+    /// and in order of magnitude only below that, where the Perron
+    /// iteration no longer tests the components that contribute it.
+    /// A subnormal rate, below 2.2e-308, is a multiple of `2^-1074 ≈ 4.9e-324`
+    /// and off by a few of those units, so its relative error grows to about
+    /// `1e-323 / rate`: 1e-13 at 1e-310, 1e-3 at 1e-320. For a very lightly
+    /// loaded worker it underflows to zero.
     pub fn escape_rate(&self) -> ColocationResult<f64> {
         let quasi_stationary = self.quasi_stationary()?;
         Ok(quasi_stationary
@@ -283,21 +330,36 @@ impl SurvivalChain {
             .sum())
     }
 
-    /// The mean number of ticks to the first SLA violation, `1 / (1 − θ_1)`
-    /// (Eq. 29 and Eq. 51), computed as the reciprocal of
-    /// [`Self::escape_rate`]. Multiply by the tick `Δt` for wall-clock time.
+    /// The mean time to the first SLA violation, `τ̄ = Δt / (1 − θ_1)`
+    /// (Eq. 29 and Eq. 51), for a tick `Δt` of `tick_s` seconds: in seconds,
+    /// or in ticks for `tick_s = 1`. `tick_s` must be finite and positive.
     ///
-    /// Returns `+∞` when the escape rate is too small to represent, which
-    /// means a violation is effectively never expected (more than about
-    /// 1e308 ticks). Values above about 1e280 ticks are accurate in order of
-    /// magnitude only.
-    pub fn mean_ticks_to_violation(&self) -> ColocationResult<f64> {
+    /// The tick is divided by [`Self::escape_rate`] directly, so the mean in
+    /// seconds is finite whenever it is representable, even where the mean
+    /// in ticks is not. It carries the precision of the escape rate. A mean
+    /// past the float range is `+∞`: a violation is effectively never
+    /// expected.
+    ///
+    /// When the escape rate underflows to zero, each of the `l_max + 1`
+    /// terms was below about `2^-1072`, so the mean is above
+    /// `Δt / ((l_max + 1) · 2^-1072)`. That is `+∞` when the bound itself is
+    /// past the float range, which is every tick above about `3.6e-15 ·
+    /// (l_max + 1)` seconds. For a shorter tick the mean is finite but
+    /// unknown, and this is a [`ColocationError::Numerical`].
+    pub fn mean_time_to_violation_s(&self, tick_s: f64) -> ColocationResult<f64> {
         let escape_rate = self.escape_rate()?;
         if escape_rate > 0.0 {
-            // A subnormal rate overflows the reciprocal to +∞, as intended.
-            Ok(1.0 / escape_rate)
-        } else {
+            return Ok(tick_s / escape_rate);
+        }
+        let lower_bound = tick_s / (self.size as f64 * ESCAPE_UNDERFLOW_PER_STATE);
+        if lower_bound == f64::INFINITY {
             Ok(f64::INFINITY)
+        } else {
+            Err(ColocationError::Numerical(format!(
+                "the escape rate underflows to 0, so the mean time to violation is above \
+                 {lower_bound} s but cannot be computed (utilization {}, l_max {}, tick_s {tick_s})",
+                self.utilization, self.l_max
+            )))
         }
     }
 
@@ -364,6 +426,30 @@ fn perron_failure(chain: &SurvivalChain, what: &str) -> ColocationError {
     ))
 }
 
+/// Make a row of the extended chain sum to exactly one: its surviving
+/// entries, followed by its violated entry.
+///
+/// The smaller side is trusted and the larger one derived from it. While the
+/// violated mass is at most one half, the surviving entries are rescaled by
+/// a common factor to sum to one minus it (a row with no surviving mass is
+/// left as it is); otherwise the violated mass is set to one minus the
+/// surviving sum. The trusted side is never formed as a difference from one,
+/// so a small probability on either side keeps its relative accuracy.
+fn conserve_mass(row: &mut [f64]) {
+    let Some((violated, surviving)) = row.split_last_mut() else {
+        return;
+    };
+    let surviving_mass: f64 = surviving.iter().sum();
+    if *violated <= 0.5 {
+        if surviving_mass > 0.0 {
+            let scale = (1.0 - *violated) / surviving_mass;
+            surviving.iter_mut().for_each(|entry| *entry *= scale);
+        }
+    } else {
+        *violated = 1.0 - surviving_mass;
+    }
+}
+
 /// `row · matrix` for a row vector and a row-major square matrix.
 fn row_times_matrix(row: &[f64], matrix: &[f64], size: usize) -> Vec<f64> {
     let mut product = vec![0.0; size];
@@ -398,10 +484,15 @@ fn matrix_product(left: &[f64], right: &[f64], size: usize) -> Vec<f64> {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "criterion", rename_all = "snake_case")]
 pub enum ReliabilityMeasure {
-    /// A windowed target: `P_SLA(N) ≥ P_tol`.
+    /// A windowed target: `P_SLA(N) ≥ P_tol`, decided as
+    /// `1 − P_SLA(N) ≤ 1 − P_tol` when `P_tol ≥ 1/2`.
     Window {
         /// `P_SLA(N)`, the probability of meeting the SLA through the window.
         p_sla: f64,
+        /// `1 − P_SLA(N)`, the probability of violating the SLA within the
+        /// window. Stored on its own rather than derived from `p_sla`, so a
+        /// violation probability far below 1e-16 is not rounded away.
+        p_violation: f64,
         /// The required probability `P_tol`.
         p_tol: f64,
         /// The window `N` in ticks: as given, or `⌈window_s / Δt⌉`.
@@ -418,33 +509,36 @@ pub enum ReliabilityMeasure {
     },
 }
 
-/// A [`ReliabilityTarget`] evaluated for one queueing worker.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ReliabilityEvaluation {
-    /// The utilization `λ = ρ` the chain was built for.
-    pub utilization: f64,
-    /// The queue ceiling `l_max` the chain was built for.
-    pub l_max: u32,
-    /// The tick `Δt`, in seconds: the worker's service time.
-    pub tick_s: f64,
-    /// The measure that matches the target, and its value.
-    pub measure: ReliabilityMeasure,
-    /// Whether the target is met.
-    pub passed: bool,
-}
-
-impl ReliabilityEvaluation {
-    /// This evaluation as a row of an admission [`Check`] list.
-    pub fn check(&self) -> Check {
-        match self.measure {
-            ReliabilityMeasure::Window { p_sla, p_tol, .. } => Check::new(
-                "sla_survival_probability",
-                "Eq. 27/49",
+impl ReliabilityMeasure {
+    /// The inequality this measure is tested by; see
+    /// [`ReliabilityEvaluation::check`].
+    fn check(&self) -> Check {
+        match *self {
+            Self::Window {
                 p_sla,
-                Comparison::AtLeast,
+                p_violation,
                 p_tol,
-            ),
-            ReliabilityMeasure::MeanTimeToViolation {
+                ..
+            } => {
+                if p_tol >= 0.5 {
+                    Check::new(
+                        "sla_violation_probability",
+                        "Eq. 27/49",
+                        p_violation,
+                        Comparison::AtMost,
+                        1.0 - p_tol,
+                    )
+                } else {
+                    Check::new(
+                        "sla_survival_probability",
+                        "Eq. 27/49",
+                        p_sla,
+                        Comparison::AtLeast,
+                        p_tol,
+                    )
+                }
+            }
+            Self::MeanTimeToViolation {
                 mean_time_to_violation_s,
                 tau_min_s,
             } => Check::new(
@@ -458,6 +552,60 @@ impl ReliabilityEvaluation {
     }
 }
 
+/// A [`ReliabilityTarget`] evaluated for one queueing worker.
+///
+/// Deserializing refuses a `passed` flag that contradicts `measure`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
+pub struct ReliabilityEvaluation {
+    /// The utilization `λ = ρ` the chain was built for.
+    pub utilization: f64,
+    /// The queue ceiling `l_max` the chain was built for.
+    pub l_max: u32,
+    /// The tick `Δt`, in seconds: the worker's service time.
+    pub tick_s: f64,
+    /// The measure that matches the target, and its value.
+    pub measure: ReliabilityMeasure,
+    /// Whether the target is met: whether the inequality of
+    /// [`Self::check`] holds.
+    pub passed: bool,
+}
+
+impl ReliabilityEvaluation {
+    /// This evaluation as a row of an admission [`Check`] list. Its
+    /// `passed` is the evaluation's.
+    ///
+    /// A windowed target with `P_tol ≥ 1/2` compares the violation
+    /// probability with the failure budget, `1 − P_SLA(N) ≤ 1 − P_tol`
+    /// (`sla_violation_probability`). Neither side loses a small value to
+    /// rounding: `1 − P_tol` is exact in floats for `P_tol` in `[1/2, 1]` (Sterbenz),
+    /// and the violation probability keeps its relative accuracy however
+    /// small it is, whereas `P_SLA(N)` rounds to one once a violation is
+    /// less likely than 1e-16. For `P_tol < 1/2` the target is compared as
+    /// written, `P_SLA(N) ≥ P_tol` (`sla_survival_probability`), where
+    /// `P_tol` is exact and the survival probability is the side that keeps
+    /// its accuracy when it is small.
+    ///
+    /// A horizon-free target is `τ̄ ≥ τ_min` (`mean_time_to_violation_s`).
+    pub fn check(&self) -> Check {
+        self.measure.check()
+    }
+}
+
+impl Serialize for ReliabilityEvaluation {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ReliabilityEvaluation {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let evaluation = Self::deserialize(deserializer)?;
+        require_consistent(evaluation.passed, &evaluation.check())?;
+        Ok(evaluation)
+    }
+}
+
 /// Test a reliability target for one queueing worker (Procedure 2 Step 7 and
 /// Procedure 5 Steps 4–5).
 ///
@@ -465,8 +613,10 @@ impl ReliabilityEvaluation {
 /// prefill worker), `l_max` the queue ceiling from the TTFT ceiling (Eq. 23
 /// or Eq. 44), and `tick_s` the tick `Δt` (`T_eff` or `T_p`).
 ///
-/// - A wall-clock window is converted to `N = ⌈window_s / Δt⌉` ticks, and a
-///   tick window is used as given; the target is met when `P_SLA(N) ≥ P_tol`.
+/// - A wall-clock window is converted to the fewest ticks that cover it,
+///   `N = ⌈window_s / Δt⌉`, and a tick window is used as given; the target is
+///   met when `P_SLA(N) ≥ P_tol`, compared as described at
+///   [`ReliabilityEvaluation::check`].
 /// - A horizon-free target is met when `τ̄ = Δt / (1 − θ_1) ≥ τ_min`.
 ///
 /// The caller must have established stability (`utilization < 1`) and a
@@ -486,17 +636,15 @@ pub fn evaluate_reliability(
     let chain = SurvivalChain::new(utilization, l_max)?;
 
     let windowed = |p_tol: f64, window_ticks: u64| {
-        let p_sla = chain.p_sla(window_ticks);
-        (
-            ReliabilityMeasure::Window {
-                p_sla,
-                p_tol,
-                window_ticks,
-            },
-            p_sla >= p_tol,
-        )
+        let (p_sla, p_violation) = chain.survival_and_violation(window_ticks);
+        ReliabilityMeasure::Window {
+            p_sla,
+            p_violation,
+            p_tol,
+            window_ticks,
+        }
     };
-    let (measure, passed) = match *target {
+    let measure = match *target {
         ReliabilityTarget::WindowSeconds { p_tol, window_s } => {
             windowed(p_tol, window_ticks(window_s, tick_s)?)
         }
@@ -505,14 +653,10 @@ pub fn evaluate_reliability(
             window_ticks,
         } => windowed(p_tol, window_ticks),
         ReliabilityTarget::MeanTimeToViolation { tau_min_s } => {
-            let mean_time_to_violation_s = chain.mean_ticks_to_violation()? * tick_s;
-            (
-                ReliabilityMeasure::MeanTimeToViolation {
-                    mean_time_to_violation_s,
-                    tau_min_s,
-                },
-                mean_time_to_violation_s >= tau_min_s,
-            )
+            ReliabilityMeasure::MeanTimeToViolation {
+                mean_time_to_violation_s: chain.mean_time_to_violation_s(tick_s)?,
+                tau_min_s,
+            }
         }
     };
 
@@ -521,17 +665,32 @@ pub fn evaluate_reliability(
         l_max,
         tick_s,
         measure,
-        passed,
+        passed: measure.check().passed,
     })
 }
 
-/// `N = ⌈window_s / Δt⌉`: the number of whole ticks that covers the window.
-/// Rounding up tests at least the requested window, never less.
+/// `N = ⌈window_s / Δt⌉`: the fewest whole ticks that cover the window,
+/// `N · Δt ≥ window_s` for the represented values, and at least one: a
+/// quotient that underflows to zero is corrected to one tick.
+///
+/// The rounded quotient can land on either side of the true one, so it is
+/// only an estimate, corrected by one tick if needed. While `N < 2^53`,
+/// `N` and `N − 1` are exact doubles and `mul_add` rounds `N · Δt − window_s`
+/// once, which keeps its sign. The quotient is within one tick of the
+/// answer there, so one correction suffices. From `2^53` ticks on, the count
+/// is the rounded quotient, within `2^-52` of the window relatively.
 fn window_ticks(window_s: f64, tick_s: f64) -> ColocationResult<u64> {
-    let ticks = (window_s / tick_s).ceil();
+    let mut ticks = (window_s / tick_s).ceil();
+    if ticks < 9_007_199_254_740_992.0 {
+        if ticks.mul_add(tick_s, -window_s) < 0.0 {
+            ticks += 1.0;
+        } else if ticks > 1.0 && (ticks - 1.0).mul_add(tick_s, -window_s) >= 0.0 {
+            ticks -= 1.0;
+        }
+    }
     // 2^63 is exactly representable; anything at or above it is not a
     // meaningful tick count and would not convert losslessly.
-    if !(1.0..9_223_372_036_854_775_808.0).contains(&ticks) {
+    if ticks >= 9_223_372_036_854_775_808.0 {
         return Err(ColocationError::InvalidQueue(format!(
             "a window of {window_s} s is {ticks} ticks of {tick_s} s, outside the supported range"
         )));
@@ -681,7 +840,7 @@ mod tests {
     #[test]
     fn perron_root_reproduces_paper_section_7_6() {
         let chain = chain(0.7, 6);
-        let mean_ticks = chain.mean_ticks_to_violation().unwrap();
+        let mean_ticks = chain.mean_time_to_violation_s(1.0).unwrap();
         assert!((mean_ticks - 921.4).abs() < 0.05, "{mean_ticks}");
 
         let theta_1 = 1.0 - chain.escape_rate().unwrap();
@@ -749,6 +908,7 @@ mod tests {
             let evaluation = evaluate_reliability(0.7, 6, 0.5, &target).unwrap();
             let ReliabilityMeasure::Window {
                 p_sla,
+                p_violation,
                 p_tol,
                 window_ticks,
             } = evaluation.measure
@@ -757,10 +917,13 @@ mod tests {
             };
             assert_eq!(window_ticks, 40, "window {window_s} s");
             assert!((p_sla - 0.96652).abs() < 5.0e-6);
+            assert!((p_violation - 0.03348).abs() < 5.0e-6);
             assert_eq!(p_tol, 0.96);
             assert!(evaluation.passed);
             let check = evaluation.check();
-            assert_eq!(check.name, "sla_survival_probability");
+            assert_eq!(check.name, "sla_violation_probability");
+            assert_eq!(check.comparison, Comparison::AtMost);
+            assert_eq!((check.value, check.limit), (p_violation, 1.0 - 0.96));
             assert!(check.passed);
         }
 
@@ -978,7 +1141,7 @@ mod tests {
             let chain = chain(lambda, 0);
             assert_close(chain.escape_rate().unwrap(), series, 1e-12);
             assert_close(
-                chain.mean_ticks_to_violation().unwrap(),
+                chain.mean_time_to_violation_s(1.0).unwrap(),
                 1.0 / series,
                 1e-12,
             );
@@ -987,8 +1150,84 @@ mod tests {
         let lambda = 1e-9_f64;
         let theta_1 = (-lambda).exp() * (1.0 + lambda);
         assert_cancelled(1.0 - theta_1, 5.0e-19);
-        let mean_ticks = chain(lambda, 0).mean_ticks_to_violation().unwrap();
+        let mean_ticks = chain(lambda, 0).mean_time_to_violation_s(1.0).unwrap();
         assert_close(mean_ticks, 2.0e18, 1e-8);
+    }
+
+    /// A single-state chain over windows long enough for a violation to be
+    /// likely. With `l_max = 0` the kernel is the scalar
+    /// `Q(0 → 0) = p(0) + p(1) = 1 − d`, where `d = Pr(a > 1)` is the escape
+    /// probability, so `P_SLA(N) = (1 − d)^N = exp(N · ln_1p(−d))` exactly.
+    /// At λ = 2^-30, `d ≈ λ²/2 = 2^-61` (4.34e-19), so `N = 2^60` and
+    /// `N = 2^61` give about `e^-0.5` and `e^-1`. In doubles `1 − d` rounds to
+    /// one beside the accurately stored `d`; the extended rows must still
+    /// sum to one or the violated mass grows as `N d` instead.
+    ///
+    /// The tolerance 1e-12 covers about 60 squarings with a few roundings
+    /// each (about 1e-14) and the closed form's own rounding, and is nine
+    /// orders of magnitude below the 0.1 and 0.6 a row sum above one costs.
+    #[test]
+    fn p_sla_matches_the_single_state_closed_form_over_long_windows() {
+        let lambda = 2.0_f64.powi(-30);
+        let chain = chain(lambda, 0);
+        let escape = poisson_upper_tail(1, lambda);
+        for (ticks, about) in [(1u64 << 60, (-0.5_f64).exp()), (1 << 61, (-1.0_f64).exp())] {
+            let closed_form = (ticks as f64 * (-escape).ln_1p()).exp();
+            assert_close(closed_form, about, 1e-9);
+            assert_close(chain.p_sla(ticks), closed_form, 1e-12);
+        }
+
+        // A window in which a violation is more likely than not fails a 0.9
+        // survival requirement.
+        let target = ReliabilityTarget::WindowTicks {
+            p_tol: 0.9,
+            window_ticks: 1 << 61,
+        };
+        let evaluation = evaluate_reliability(lambda, 0, 1.0, &target).unwrap();
+        assert!(!evaluation.passed);
+        let check = evaluation.check();
+        assert!(!check.passed);
+        assert_close(check.value, 1.0 - (-1.0_f64).exp(), 1e-9);
+    }
+
+    /// Surviving a longer window is never more likely than surviving a
+    /// shorter one, so `P_SLA` cannot rise as the window doubles, from one
+    /// tick to `2^63`, and it stays within `[0, 1]`.
+    #[test]
+    fn p_sla_never_rises_as_the_window_doubles() {
+        for (lambda, l_max) in [(2.0_f64.powi(-30), 0), (1e-4, 2), (0.02, 6), (0.7, 6)] {
+            let chain = chain(lambda, l_max);
+            let mut previous = 1.0;
+            for doublings in 0..=63 {
+                let ticks = 1u64 << doublings;
+                let p_sla = chain.p_sla(ticks);
+                assert!(
+                    (0.0..=previous).contains(&p_sla),
+                    "λ={lambda} l_max={l_max} N=2^{doublings}: {p_sla} after {previous}"
+                );
+                previous = p_sla;
+            }
+        }
+    }
+
+    /// Multi-state chains over windows of order `1 / (1 − θ_1)`, where the
+    /// surviving mass of a row rounds near one while its escape probability
+    /// is tiny. The expected values are `Σ_l (e_0 Q^N)(l)` for the paper's
+    /// Listing 1 kernel at the same double-precision utilization, evaluated
+    /// in 80-digit arithmetic (mpmath). Without the per-row mass balance the
+    /// same doubles give 0.96801, 0.93912 and 0.99257: off by 2e-3 to 6e-2.
+    ///
+    /// The tolerance 1e-12 bounds about 55 squarings of `(l_max + 2)`-term
+    /// sums, each rounding at 1e-16, with a factor of ten to spare.
+    #[test]
+    fn p_sla_matches_high_precision_reference_over_long_windows() {
+        for (lambda, l_max, ticks, expected) in [
+            (1e-4, 2, 10_000_000_000_000_000u64, 0.959_176_667_735_336_7),
+            (1e-4, 2, 30_000_000_000_000_000, 0.882_461_602_679_473_7),
+            (0.02, 6, 7_000_000_000_000_000, 0.990_032_359_008_728_1),
+        ] {
+            assert_close(chain(lambda, l_max).p_sla(ticks), expected, 1e-12);
+        }
     }
 
     /// Lightly loaded workers with a long queue allowance, where `θ_1` is
@@ -1000,7 +1239,7 @@ mod tests {
     /// points are progressively better conditioned and tie the same oracle
     /// to the plain regime; the last is the paper's 921.4 ticks.
     #[test]
-    fn mean_ticks_to_violation_matches_high_precision_reference() {
+    fn mean_time_to_violation_matches_high_precision_reference() {
         for (lambda, l_max, mean_ticks) in [
             (0.05, 30, 2.358_579_864_216e61),
             (0.2, 40, 7.347_977_855_733e47),
@@ -1011,7 +1250,7 @@ mod tests {
             (0.7, 6, 921.368_378_711_2),
         ] {
             let chain = chain(lambda, l_max);
-            let computed = chain.mean_ticks_to_violation().unwrap();
+            let computed = chain.mean_time_to_violation_s(1.0).unwrap();
             assert_close(computed, mean_ticks, 1e-10);
 
             // Where the root is this close to one, the eigenvalue itself
@@ -1034,7 +1273,7 @@ mod tests {
     fn underflowing_escape_rate_reports_infinity_not_nan() {
         let chain = chain(0.01, 120);
         assert_eq!(chain.escape_rate().unwrap(), 0.0);
-        assert_eq!(chain.mean_ticks_to_violation().unwrap(), f64::INFINITY);
+        assert_eq!(chain.mean_time_to_violation_s(1.0).unwrap(), f64::INFINITY);
         assert_eq!(chain.distribution_after(1_000_000_000)[chain.size], 0.0);
         assert_eq!(chain.p_sla(1_000_000_000), 1.0);
 
@@ -1065,7 +1304,7 @@ mod tests {
     fn perron_iteration_converges_near_saturation() {
         let mut previous = 0.0;
         for l_max in [0, 1, 5, 20, 60] {
-            let mean_ticks = chain(0.99, l_max).mean_ticks_to_violation().unwrap();
+            let mean_ticks = chain(0.99, l_max).mean_time_to_violation_s(1.0).unwrap();
             assert!(
                 mean_ticks.is_finite() && mean_ticks > previous,
                 "l_max={l_max}"
@@ -1074,7 +1313,7 @@ mod tests {
         }
         let mut previous = f64::INFINITY;
         for lambda in [0.5, 0.7, 0.9, 0.99, 0.999] {
-            let mean_ticks = chain(lambda, 10).mean_ticks_to_violation().unwrap();
+            let mean_ticks = chain(lambda, 10).mean_time_to_violation_s(1.0).unwrap();
             assert!(mean_ticks < previous, "λ={lambda}");
             previous = mean_ticks;
         }
@@ -1090,6 +1329,167 @@ mod tests {
         }
     }
 
+    /// Targets at the edge of certainty, over one tick from an empty queue,
+    /// where the violation probability is the escape probability
+    /// `d_0 = Pr(a > l_max + 1)`. Each tail is summed by hand from the pmf
+    /// definition:
+    ///
+    /// - λ = 0.04, l_max = 6: `d_0 = 1.568 633e-16`, above the budget
+    ///   `1 − 0.9999999999999999 = 2^-53 = 1.110 223e-16`, so that target
+    ///   fails, although `1 − d_0` rounds to `0.9999999999999999` itself.
+    /// - λ = 0.01, l_max = 8: `d_0 = 2.730 794e-27`, so a target of exactly
+    ///   one fails, although `1 − d_0` rounds to one.
+    /// - λ = 1e-9, l_max = 0: `d_0 ≈ λ²/2 = 5e-19`, so a target of one fails
+    ///   and a target of 0.99 passes.
+    ///
+    /// Below `P_tol = 1/2` the budget `1 − P_tol` would round, so the
+    /// survival probability is compared with `P_tol` instead. Over `2^62`
+    /// ticks at λ = 2^-30, l_max = 0, the closed form of the single-state
+    /// chain gives `P_SLA = (1 − d)^N ≈ e^-2 = 0.135`: it meets 0.1 and
+    /// misses 0.2.
+    ///
+    /// The evaluation and its check row give the same verdict.
+    #[test]
+    fn near_certain_targets_compare_the_violation_probability_with_the_budget() {
+        for (lambda, l_max, p_tol, violation, passes) in [
+            (0.04, 6, 0.999_999_999_999_999_9, 1.568_633e-16, false),
+            (0.01, 8, 1.0, 2.730_794e-27, false),
+            (1e-9, 0, 1.0, 5.0e-19, false),
+            (1e-9, 0, 0.99, 5.0e-19, true),
+        ] {
+            let target = ReliabilityTarget::WindowTicks {
+                p_tol,
+                window_ticks: 1,
+            };
+            let evaluation = evaluate_reliability(lambda, l_max, 1.0, &target).unwrap();
+            let ReliabilityMeasure::Window { p_violation, .. } = evaluation.measure else {
+                panic!("a windowed target reports the violation probability");
+            };
+            assert_close(p_violation, violation, 1e-6);
+            let check = evaluation.check();
+            assert_eq!(check.name, "sla_violation_probability");
+            assert_eq!(check.limit, 1.0 - p_tol);
+            assert_eq!(
+                (evaluation.passed, check.passed),
+                (passes, passes),
+                "λ={lambda} l_max={l_max} P_tol={p_tol}"
+            );
+        }
+
+        let lambda = 2.0_f64.powi(-30);
+        for (p_tol, passes) in [(0.1, true), (0.2, false)] {
+            let target = ReliabilityTarget::WindowTicks {
+                p_tol,
+                window_ticks: 1 << 62,
+            };
+            let evaluation = evaluate_reliability(lambda, 0, 1.0, &target).unwrap();
+            let check = evaluation.check();
+            assert_eq!(check.name, "sla_survival_probability");
+            assert_eq!(check.comparison, Comparison::AtLeast);
+            let closed_form =
+                ((1u64 << 62) as f64 * (-poisson_upper_tail(1, lambda)).ln_1p()).exp();
+            assert_close(closed_form, (-2.0_f64).exp(), 1e-8);
+            assert_close(check.value, closed_form, 1e-12);
+            assert_eq!((evaluation.passed, check.passed), (passes, passes));
+        }
+    }
+
+    /// The tick count covers the window for the doubles given. 1.0 /
+    /// 0.19999999999999998 rounds to exactly 5, but five such ticks are
+    /// 0.99999999999999989 s, so six are needed. At λ = 0.5, l_max = 0,
+    /// `P_SLA(N) = (e^-0.5 · 1.5)^N`: 0.62333 at N = 5, 0.56711 at N = 6, so
+    /// `P_tol = 0.60` fails. 1e-200 / 1e200 underflows to zero; the window
+    /// still needs one tick. Exact multiples keep their count.
+    #[test]
+    fn a_window_in_seconds_is_covered_by_whole_ticks() {
+        let tick_s = 0.199_999_999_999_999_98;
+        assert_eq!(1.0 / tick_s, 5.0);
+        assert_eq!(window_ticks(1.0, tick_s).unwrap(), 6);
+        let target = ReliabilityTarget::WindowSeconds {
+            p_tol: 0.60,
+            window_s: 1.0,
+        };
+        let evaluation = evaluate_reliability(0.5, 0, tick_s, &target).unwrap();
+        let ReliabilityMeasure::Window {
+            p_sla,
+            window_ticks: ticks,
+            ..
+        } = evaluation.measure
+        else {
+            panic!("a windowed target reports the survival probability");
+        };
+        assert_eq!(ticks, 6);
+        assert_close(p_sla, 0.567_105_825_627_700_2, 1e-12);
+        assert!(!evaluation.passed && !evaluation.check().passed);
+
+        assert_eq!(window_ticks(1e-200, 1e200).unwrap(), 1);
+        for (window_s, tick_s, ticks) in
+            [(20.0, 0.5, 40), (1.0, 0.2, 5), (0.3, 0.1, 3), (3.0, 3.0, 1)]
+        {
+            assert_eq!(
+                window_ticks(window_s, tick_s).unwrap(),
+                ticks,
+                "{window_s} / {tick_s}"
+            );
+        }
+    }
+
+    /// Closed form at λ = 1e-155, l_max = 0: the escape rate is
+    /// `λ²/2 = 5e-311` (subnormal; the next Taylor term is λ³/3, smaller by
+    /// a factor 1e-155), so the mean in ticks, 2e310, is past the float
+    /// range, but the mean in seconds at Δt = 1 ms is `2e307`. It meets
+    /// `τ_min = 1e307` and misses 1e308. The tolerance 1e-10 covers the
+    /// subnormal rounding of `λ²`, about `2.5e-324 / 1e-310 = 2.5e-14`.
+    #[test]
+    fn mean_time_to_violation_is_finite_where_the_mean_in_ticks_is_not() {
+        let light = chain(1e-155, 0);
+        assert_eq!(light.mean_time_to_violation_s(1.0).unwrap(), f64::INFINITY);
+        assert_close(light.mean_time_to_violation_s(1e-3).unwrap(), 2e307, 1e-10);
+        for (tau_min_s, passes) in [(1e307, true), (1e308, false)] {
+            let target = ReliabilityTarget::MeanTimeToViolation { tau_min_s };
+            let evaluation = evaluate_reliability(1e-155, 0, 1e-3, &target).unwrap();
+            assert_eq!(
+                (evaluation.passed, evaluation.check().passed),
+                (passes, passes)
+            );
+        }
+
+        // At λ = 1e-170 the rate `λ²/2 = 5e-341` underflows to zero. With
+        // Δt = 1 ms the mean is above 1e-3 · 2^1072 ≈ 5e319: past the range.
+        // With Δt = 1e-20 s the bound is 5e302, below the range, and the
+        // mean itself is unknown.
+        let lighter = chain(1e-170, 0);
+        assert_eq!(lighter.escape_rate().unwrap(), 0.0);
+        assert_eq!(
+            lighter.mean_time_to_violation_s(1e-3).unwrap(),
+            f64::INFINITY
+        );
+        let error = lighter.mean_time_to_violation_s(1e-20).unwrap_err();
+        assert!(
+            matches!(&error, ColocationError::Numerical(message) if message.contains("underflows")),
+            "{error}"
+        );
+    }
+
+    /// A stored `passed` that contradicts the measure is refused when read.
+    #[test]
+    fn a_stored_verdict_that_contradicts_the_measure_is_refused() {
+        let target = ReliabilityTarget::MeanTimeToViolation { tau_min_s: 3600.0 };
+        let evaluation = evaluate_reliability(0.7, 6, 1.0, &target).unwrap();
+        assert!(!evaluation.passed);
+        let json = serde_json::to_string(&evaluation).unwrap();
+        let forged = json.replace(r#""passed":false"#, r#""passed":true"#);
+        assert_ne!(forged, json);
+        let error = serde_json::from_str::<ReliabilityEvaluation>(&forged)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("mean_time_to_violation_s: passed is true, but")
+                && error.contains(">= 3600 does not hold"),
+            "{error}"
+        );
+    }
+
     #[test]
     fn serialized_window_evaluation_round_trips() {
         let target = ReliabilityTarget::WindowTicks {
@@ -1099,7 +1499,9 @@ mod tests {
         let evaluation = evaluate_reliability(0.7, 6, 1.0, &target).unwrap();
         let json = serde_json::to_string(&evaluation).unwrap();
         assert!(
-            json.contains(r#""criterion":"window""#) && json.contains(r#""window_ticks":40"#),
+            json.contains(r#""criterion":"window""#)
+                && json.contains(r#""window_ticks":40"#)
+                && json.contains(r#""p_violation":"#),
             "{json}"
         );
         assert_eq!(

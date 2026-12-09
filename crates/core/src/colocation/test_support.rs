@@ -33,7 +33,7 @@ pub(super) fn workload(isl: u32, osl: u32, chunk_tokens: u32) -> Workload {
     Workload {
         isl,
         osl,
-        chunk_tokens,
+        chunk_tokens: chunk_tokens.try_into().expect("a positive chunk size"),
     }
 }
 

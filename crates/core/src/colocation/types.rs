@@ -6,7 +6,7 @@
 
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::error::{ColocationError, ColocationResult};
 
@@ -326,7 +326,10 @@ impl fmt::Display for Comparison {
 }
 
 /// One evaluated inequality of an admission procedure.
+///
+/// Deserializing refuses a `passed` flag that contradicts the inequality.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct Check {
     /// Stable snake_case identifier, such as `ttft_ceiling`.
     pub name: String,
@@ -370,6 +373,41 @@ impl Check {
             self.name, self.value, self.comparison, self.limit, self.equation
         )
     }
+}
+
+impl Serialize for Check {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Check {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let check = Self::deserialize(deserializer)?;
+        require_consistent(check.passed, &check)?;
+        Ok(check)
+    }
+}
+
+/// Refuse a stored `passed` flag that disagrees with `check`'s inequality.
+/// Read back from a document, a flag that contradicts its own operands is
+/// corrupt, and trusting either side would hide that.
+pub(super) fn require_consistent<E: serde::de::Error>(
+    passed: bool,
+    check: &Check,
+) -> Result<(), E> {
+    let holds = check.comparison.holds(check.value, check.limit);
+    if passed == holds {
+        return Ok(());
+    }
+    Err(E::custom(format!(
+        "{}: passed is {passed}, but {} {} {} {}",
+        check.name,
+        check.value,
+        check.comparison,
+        check.limit,
+        if holds { "holds" } else { "does not hold" }
+    )))
 }
 
 /// The admission outcome of one worker at one share: every check that was
@@ -752,6 +790,29 @@ mod tests {
 
         let nan = Check::new("broken", "none", f64::NAN, Comparison::AtMost, 1.0);
         assert!(serde_json::to_string(&nan).is_err());
+    }
+
+    /// A stored `passed` flag must agree with its own inequality. `2 <= 1`
+    /// does not hold, so a check that claims it passed is refused when read,
+    /// alone or inside a verdict, and cannot leave a verdict admissible.
+    #[test]
+    fn a_stored_passed_flag_that_contradicts_its_inequality_is_refused() {
+        let built = Check::new("itl_ceiling", "Eq. 3", 2.0, Comparison::AtMost, 1.0);
+        assert!(!built.passed);
+        let json = serde_json::to_string(&built).unwrap();
+        assert_eq!(serde_json::from_str::<Check>(&json).unwrap(), built);
+
+        let forged = json.replace(r#""passed":false"#, r#""passed":true"#);
+        assert_ne!(forged, json);
+        let error = serde_json::from_str::<Check>(&forged)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("itl_ceiling: passed is true, but 2 <= 1 does not hold"),
+            "{error}"
+        );
+        let verdict = format!(r#"{{"checks": [{forged}], "admissible": true}}"#);
+        assert!(serde_json::from_str::<Verdict>(&verdict).is_err());
     }
 
     #[test]
