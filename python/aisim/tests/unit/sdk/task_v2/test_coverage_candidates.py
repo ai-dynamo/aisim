@@ -328,7 +328,8 @@ def test_exact_resolver_accepts_sglang_node1_deepep_substitution(gpus_per_node, 
         version="1.0",
         system_spec={"node": {"num_gpus_per_node": gpus_per_node}, "gpu": {"sm_version": 100}},
         # SGLang HT retains its legacy EP8 coordinate even on four-GPU nodes;
-        # LL uses the physical node width, matching the GB200 generation donor.
+        # LL prefers the physical node width (EP4 for this GB200 fixture),
+        # trying other compatible node-1 curves if that donor is missing or unusable.
         moe_a2a_coverage=lambda *_args: {"deepep_ht": {(8, 1)}, "deepep_ll": {(generation_donor_ep, 1)}},
         moe_expert_compute_coverage=lambda *_args: {moe_ep_size},
     )
