@@ -558,12 +558,12 @@ See [AFD topology and limits](../sweeper/afd-topology.md).
 
 These AIC workflows have no `aisim predict` or `aisim recommend` equivalent.
 Static estimates, the fixed cached-token assumption, and support queries remain
-available through the legacy command until its removal, without a unified replacement.
+available through the legacy command until its removal, without a unified CLI replacement.
 
 | Workflow | Current boundary |
 | --- | --- |
-| Static `static`, `static_ctx`, `static_gen` estimates | Legacy-only until the `aiconfigurator` command is removed. Fixed-batch, prefill-only, and decode-only diagnostics get no unified replacement. `aisim predict` simulates serving traffic; its serving concurrency and scheduler admission limits do not fix every batch size. |
-| Fixed cached-token assumption | Legacy-only until AIC `--prefix` goes away with the `aiconfigurator` command. Shared input in Replay preserves cold-cache behavior. |
+| Static `static`, `static_ctx`, `static_gen` estimates | No unified CLI replacement; legacy static estimates remain available until the `aiconfigurator` command is removed. The Python SDK retains fixed-batch prefill and decode [static phase diagnostics](../perf-model/api/python.md#static-phase-diagnostics) through `RustForwardPassPerfModel.static_phase_diagnostics(batch_size=..., context_length=..., prefill=...)`. `aisim predict` simulates serving traffic; its serving concurrency and scheduler admission limits do not fix every batch size. |
+| Fixed cached-token assumption | No unified CLI replacement for AIC `--prefix`, which goes away with the `aiconfigurator` command. The Python [static phase diagnostics API](../perf-model/api/python.md#static-phase-diagnostics) accepts an explicit cached-prefix length via `prefix` for prefill; decode diagnostics require `prefix=0`. Shared input in Replay preserves cold-cache behavior. |
 | Deployment artifacts | Use `aisim.generator.api.generate_naive_config` for a starting aggregated deployment without a sweep, or the [deployment-generation recipe](../sweeper/deployment-generation.md) for a selected recommendation. `recommendations/*.yaml` are simulation inputs, not launch scripts or Kubernetes manifests. EPD/AFD and heterogeneous generation are unsupported. |
 | Support queries | Legacy-only until AIC `support` goes away with the `aiconfigurator` command. Estimator coverage alone does not establish end-to-end topology support. |
 | Named experiments | No orchestration equivalent for AIC `exp` files. Serving experiments may require multiple `aisim predict` or `aisim recommend` commands; expand unsupported search dimensions into pinned predictions as in [context parallelism](#context-parallelism). Compatibility-only assumptions above have no unified equivalent. |
