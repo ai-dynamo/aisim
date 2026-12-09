@@ -11,6 +11,7 @@
 
 pub mod config;
 pub mod engine;
+pub mod fpm;
 pub mod network;
 pub mod output;
 pub mod parquet_sink;
