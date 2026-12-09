@@ -139,6 +139,7 @@ def test_cli_smoke_test_is_an_aisim_recommend_search_on_the_data_version(create_
 
     monkeypatch.setattr(create_charts_module.subprocess, "Popen", fake_popen)
     previous_sigterm = signal.getsignal(signal.SIGTERM)
+    previous_sigint = signal.getsignal(signal.SIGINT)
     cmd, ok, stdout, _stderr = create_charts_module.run_cli_smoke_test("h200_sxm", "sglang", "0.5.14")
     assert ok and stdout == "ranked\n"
     assert cmd[:4] == [sys.executable, "-m", "aisim", "recommend"]
@@ -158,6 +159,7 @@ def test_cli_smoke_test_is_an_aisim_recommend_search_on_the_data_version(create_
     # no configuration selected: recommend exits non-zero and the smoke test fails
     assert create_charts_module.run_cli_smoke_test("h200_sxm", "sglang", "0.5.14")[1] is False
     assert signal.getsignal(signal.SIGTERM) == previous_sigterm
+    assert signal.getsignal(signal.SIGINT) == previous_sigint
 
 
 @pytest.mark.parametrize("pin_variable", ["AISIM_DATA_LOCAL", "AISIM_DATASET"])
@@ -212,14 +214,23 @@ def test_cli_smoke_uses_chart_tables_despite_another_data_source(
 
 
 @pytest.mark.parametrize("symlink_data", [False, True])
-def test_chart_report_uses_one_root_for_plots_and_smoke(create_charts_module, monkeypatch, tmp_path, symlink_data):
+@pytest.mark.parametrize("environment_root", [False, True])
+def test_chart_report_uses_one_root_for_plots_and_smoke(
+    create_charts_module, monkeypatch, tmp_path, symlink_data, environment_root
+):
     """Different synthetic rows at the same coordinate expose mixed-root reports."""
     import pyarrow as pa
     import pyarrow.parquet as pq
 
     from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
     from aisim_core.sdk import perf_database
-    from aisim_core.sdk.common import GEMMQuantMode
+    from aisim_core.sdk.common import DatabaseMode, GEMMQuantMode
+
+    spec = importlib.util.spec_from_file_location(
+        "chart_engine_reference", CREATE_CHARTS_PATH.with_name("engine_reference.py")
+    )
+    reference_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(reference_module)
 
     charts = create_charts_module
     staged, default = tmp_path / "staged", tmp_path / "default"
@@ -247,7 +258,10 @@ def test_chart_report_uses_one_root_for_plots_and_smoke(create_charts_module, mo
         }
         for name in charts.CLI_SMOKE_REQUIRED_PERF_FILES[1:]:
             pq.write_table(pa.Table.from_pylist([attention]), root / "data/h200_sxm/sglang/0.5.14" / name)
-    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(staged))
+    if environment_root:
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(staged))
+    else:
+        monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(default)])
     default_database = charts.get_database("h200_sxm", "sglang", "0.5.14", allow_unlisted_version=True)
     charts._load_chart_op_data(default_database, "gemm")
@@ -262,9 +276,11 @@ def test_chart_report_uses_one_root_for_plots_and_smoke(create_charts_module, mo
     plotted = []
 
     def visualize_gemm(database, reference):
-        # The native raw-table view must retain the fixture's collected value;
-        # interpolation and numerical plotting are outside this routing test.
-        rows = [database._gemm_data[GEMMQuantMode.bfloat16][128][128][128]["latency"]]
+        # At this exact coordinate the independent expected value is the
+        # synthetic row's 1.25 ms, not the other root's 9.0 ms. Exercise the
+        # compiled query the notebook plots as well as its raw enumeration.
+        assert database._gemm_data[GEMMQuantMode.bfloat16][128][128][128]["latency"] == 1.25
+        rows = [reference.query_gemm(128, 128, 128, GEMMQuantMode.bfloat16, database_mode=DatabaseMode.SILICON)]
         plotted.extend(rows)
         charts.plt.plot(rows)
 
@@ -272,6 +288,7 @@ def test_chart_report_uses_one_root_for_plots_and_smoke(create_charts_module, mo
         charts.validate_database, "__getattr__", lambda name: lambda *args, **kwargs: None, raising=False
     )
     monkeypatch.setattr(charts.validate_database, "visualize_gemm", visualize_gemm)
+    monkeypatch.setattr(charts.validate_database, "EngineReference", reference_module.EngineReference)
     real_popen = subprocess.Popen
 
     def popen(cmd, **kwargs):
@@ -296,6 +313,92 @@ def test_chart_report_uses_one_root_for_plots_and_smoke(create_charts_module, mo
     assert root_reads == [True], "resolve once so a later lookup cannot change the report's source"
     assert "CLI smoke test ✅" in report.read_text()
     assert (tmp_path / "gemm_h200_sxm_sglang_0.5.14.png").is_file()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="cancellation targets the chart's POSIX process group")
+@pytest.mark.parametrize("interrupt_launch", ["popen", "tree"])
+def test_cli_smoke_sigint_during_outer_launch_stops_detached_workers(tmp_path, interrupt_launch):
+    """Ctrl-C cannot unwind the chart before it owns the real supervisor and worker."""
+    import psutil
+
+    from aisim.supervision import terminate_processes
+
+    ready = tmp_path / "worker-pid"
+    supervisor_pid = tmp_path / "supervisor-pid"
+    worker = (
+        "import os, time; from pathlib import Path; "
+        f"pending = Path({str(ready.with_suffix('.tmp'))!r}); pending.write_text(str(os.getpid())); "
+        f"pending.replace({str(ready)!r}); time.sleep(120)"
+    )
+    supervisor = (
+        "import sys; from aisim.supervision import run_process; "
+        "from aisim.config.common import ResourceConfig; "
+        f"run_process([sys.executable, '-c', {worker!r}], policy=ResourceConfig())"
+    )
+    chart = f"""
+import importlib.util, os, signal, subprocess, sys, time, types
+from pathlib import Path
+sys.modules['import_ipynb'] = types.ModuleType('import_ipynb')
+sys.modules['validate_database'] = types.ModuleType('validate_database')
+spec = importlib.util.spec_from_file_location('create_charts', {str(CREATE_CHARTS_PATH)!r})
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+module._systems_data_root = lambda: {str(tmp_path / "data")!r}
+def interrupt():
+    deadline = time.monotonic() + 15
+    while not Path({str(ready)!r}).exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert Path({str(ready)!r}).exists(), 'worker did not start'
+    os.killpg(os.getpgrp(), signal.SIGINT)
+real_popen = subprocess.Popen
+def popen(cmd, **kwargs):
+    process = real_popen([sys.executable, '-c', {supervisor!r}], **kwargs)
+    Path({str(supervisor_pid)!r}).write_text(str(process.pid))
+    if {interrupt_launch == "popen"!r}:
+        interrupt()
+    return process
+module.subprocess.Popen = popen
+class InterruptedTree(module.OwnedTree):
+    def __init__(self, process):
+        interrupt()
+        super().__init__(process)
+if {interrupt_launch == "tree"!r}:
+    module.OwnedTree = InterruptedTree
+try:
+    module.run_cli_smoke_test('h200_sxm', 'sglang', '0.5.21')
+except KeyboardInterrupt:
+    raise SystemExit(130)
+raise AssertionError('SIGINT did not cancel the chart')
+"""
+    processes = []
+    with (
+        (tmp_path / "chart.log").open("w+") as diagnostics,
+        subprocess.Popen(
+            [sys.executable, "-c", chart], stdout=diagnostics, stderr=diagnostics, start_new_session=True
+        ) as process,
+    ):
+        try:
+            processes.append(psutil.Process(process.pid))
+            result = process.wait(timeout=30)
+            diagnostics.seek(0)
+            assert result == 130, diagnostics.read()
+            assert ready.exists() and supervisor_pid.exists()
+            for path in (supervisor_pid, ready):
+                try:
+                    owned = psutil.Process(int(path.read_text()))
+                except psutil.NoSuchProcess:
+                    continue
+                processes.append(owned)
+                assert owned.status() in {psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD}
+        finally:
+            # A regression may orphan either process before the chart owns it.
+            for path in (supervisor_pid, ready):
+                if path.exists():
+                    try:
+                        processes.append(psutil.Process(int(path.read_text())))
+                    except psutil.NoSuchProcess:
+                        pass
+            terminate_processes(processes)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="separate POSIX sessions reproduce the recommendation worker tree")

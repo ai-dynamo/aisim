@@ -89,10 +89,10 @@ def test_emit_writes_a_spec_per_run_with_bundle_and_out_paths(pd, backend, tp, s
     assert plan[0]["exec_fingerprint"] == spec["fingerprint"]
 
 
-@pytest.mark.parametrize("relative_source,relative_python", [(True, False), (False, True), (True, True)])
-def test_emit_anchors_generator_pins_before_entering_the_workspace(
-    tmp_path, monkeypatch, relative_source, relative_python
-):
+@pytest.mark.parametrize(
+    "relative_source,python_pin", [(True, "absolute"), (False, "relative"), (True, "relative"), (True, "PATH")]
+)
+def test_emit_anchors_generator_pins_before_entering_the_workspace(tmp_path, monkeypatch, relative_source, python_pin):
     """Render, bundle and replay a real SGLang probe with a workspace-relative overlay.
 
     The interpreter symlink must retain its virtualenv so the child can import
@@ -111,7 +111,7 @@ def test_emit_anchors_generator_pins_before_entering_the_workspace(
     invoking = tmp_path / "invoking dir"
     invoking.mkdir()
     repositories = [source.parent]
-    if relative_source and not relative_python:
+    if relative_source and python_pin == "absolute":
         # A source symlink can live inside an unrelated repository too. Its
         # HEAD must never become the rendered campaign's generator commit.
         repositories.append(invoking)
@@ -140,7 +140,12 @@ def test_emit_anchors_generator_pins_before_entering_the_workspace(
     monkeypatch.chdir(invoking)
     monkeypatch.setenv("AIS_PROBE_WORKSPACE", str(workspace))
     monkeypatch.setenv("AIS_GENERATOR_SRC", "src" if relative_source else str(invoking / "src"))
-    monkeypatch.setenv("AIS_GENERATOR_PYTHON", ".venv/bin/python" if relative_python else str(interpreter))
+    if python_pin == "PATH":
+        monkeypatch.setenv("PATH", str(interpreter.parent) + os.pathsep + os.environ["PATH"])
+        generator_python = "python3"
+    else:
+        generator_python = ".venv/bin/python" if python_pin == "relative" else str(interpreter)
+    monkeypatch.setenv("AIS_GENERATOR_PYTHON", generator_python)
     spec = importlib.util.spec_from_file_location("probe_driver_relative", COMPONENTS / "probe_driver.py")
     mod = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, mod)
@@ -190,12 +195,17 @@ def test_emit_anchors_generator_pins_before_entering_the_workspace(
     expected = {p.relative_to(golden): p.read_bytes() for p in golden.rglob("*") if p.is_file()}
     shutil.rmtree(golden)
     replay_env = {k: v for k, v in os.environ.items() if k not in {"AIS_GENERATOR_SRC", "PYTHONPATH"}}
+    if python_pin == "PATH":
+        # Deactivating the generator environment must not select the system
+        # interpreter when replaying the recorded command.
+        replay_env["PATH"] = os.defpath
     replay = subprocess.run(
         command, shell=True, capture_output=True, text=True, cwd=invoking, env=replay_env, timeout=30
     )
     assert replay.returncode == 0, replay.stderr
     assert tokens[:3] == ["cd", str(workspace), "&&"]
-    assert tokens[6] == str(interpreter)  # retain the virtualenv symlink in the replay too
+    expected_interpreter = interpreter.with_name("python3") if python_pin == "PATH" else interpreter
+    assert tokens[6] == str(expected_interpreter)  # retain the virtualenv symlink in the replay too
     (rendered,) = [p for p in golden.parent.iterdir() if p.is_dir()]
     assert {p.relative_to(rendered): p.read_bytes() for p in rendered.rglob("*") if p.is_file()} == expected
 

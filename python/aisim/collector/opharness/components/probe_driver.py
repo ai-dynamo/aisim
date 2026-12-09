@@ -56,8 +56,9 @@ GOLDEN_TARGET = {"sglang": "dynamo-python", "vllm": "fpm", "trtllm": "dynamo-pyt
 # interpreter of an environment that has that checkout's native runtime built (uv sync).
 # AIS_GENERATOR_PYTHON overrides that interpreter.
 GEN_PYTHON = os.environ.get("AIS_GENERATOR_PYTHON") or str(ROOT / "venv_ais" / "bin" / "python")
-# Anchor explicit paths before render_golden changes cwd. Keep bare executable
-# names on PATH, and do not resolve symlinks: that can escape a virtualenv.
+# Select PATH executables now so saved commands survive environment deactivation.
+# Anchor paths before render_golden changes cwd; retain virtualenv symlinks.
+GEN_PYTHON = shutil.which(GEN_PYTHON) or GEN_PYTHON
 GEN_PYTHON = Path(os.path.abspath(GEN_PYTHON) if os.path.dirname(GEN_PYTHON) else GEN_PYTHON)
 
 

@@ -337,17 +337,23 @@ def run_cli_smoke_test(
             yaml.safe_dump(config, f, sort_keys=False)
         cmd = [sys.executable, "-m", "aisim", "recommend", "--stack", "engine", "--config", config_path]
         cmd += ["--output-dir", os.path.join(workdir, "out")]
-        cancelled = False
+        cancelled = None
 
-        def cancel_smoke(_signum, _frame):
+        def cancel_smoke(signum, _frame):
             # Record repeated signals without interrupting launch or cleanup.
             nonlocal cancelled
-            cancelled = True
+            cancelled = cancelled or signum
 
         # The supervisor and workers have their own sessions. Catch the chart's
-        # process-group SIGTERM before launch and exit after owned-tree cleanup.
+        # process-group signals before launch and exit after owned-tree cleanup.
         previous_sigterm = signal.signal(signal.SIGTERM, cancel_smoke)
+        previous_sigint = None
         try:
+            # Defer default Ctrl-C through Popen and OwnedTree construction too:
+            # neither may unwind before cleanup owns the detached supervisor.
+            # Preserve callers' ignored/custom SIGINT handlers.
+            if signal.getsignal(signal.SIGINT) == signal.default_int_handler:
+                previous_sigint = signal.signal(signal.SIGINT, cancel_smoke)
             # Detached workers can outlive the supervisor and retain its output
             # handles. Files let us read the diagnostics without waiting for EOF
             # on inherited pipes after cancellation or an early supervisor exit.
@@ -369,6 +375,8 @@ def run_cli_smoke_test(
                     deadline = monotonic() + 240
                     while True:
                         if cancelled:
+                            if cancelled == signal.SIGINT:
+                                raise KeyboardInterrupt
                             raise SystemExit(128 + signal.SIGTERM)
                         tree.sample()
                         remaining = deadline - monotonic()
@@ -409,7 +417,11 @@ def run_cli_smoke_test(
             return (cmd, False, "", str(e))
         finally:
             signal.signal(signal.SIGTERM, previous_sigterm)
+            if previous_sigint is not None:
+                signal.signal(signal.SIGINT, previous_sigint)
             if cancelled:
+                if cancelled == signal.SIGINT:
+                    raise KeyboardInterrupt
                 raise SystemExit(128 + signal.SIGTERM)
 
 
