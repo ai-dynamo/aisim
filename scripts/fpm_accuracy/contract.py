@@ -12,10 +12,15 @@ from datetime import datetime
 from pathlib import PurePosixPath
 
 REPO = "ai-dynamo/aisim"
-HF_REPO = "nvidia/aisimulate-fpm-dataset"
+# The unified public dataset (FPM files under data/fpm/). Summaries of earlier campaigns name the retired repository.
+HF_REPO = "ai-dynamo/aisim-data"
+LEGACY_HF_REPO = "nvidia/aisimulate-fpm-dataset"
+HF_REPOS = (HF_REPO, LEGACY_HF_REPO)
 # Evaluations before the learned method publish LEGACY_METHODS; both remain valid.
 LEGACY_METHODS = ("warmup", "nowarmup", "regression")
 METHODS = (*LEGACY_METHODS, "learned")
+# Local evaluations may add the op-level baseline (run_fpm_accuracy.py --op-level-config).
+OP_LEVEL_METHODS = (*METHODS, "op_level")
 WORKLOADS = ("all", "prefill", "decode", "mixed")
 COUNTS = ("measured_count", "predicted_count", "unavailable_count", "error_count", "tuning_error_count")
 
@@ -77,7 +82,9 @@ def strict_json(data):
 def validate_summary(summary):
     keys(summary, ("schema_version", "snapshot", "methods", "rows"))
     require(type(summary["schema_version"]) is int and summary["schema_version"] in (1, 2), "unsupported schema")
-    require(summary["methods"] in (list(LEGACY_METHODS), list(METHODS)), "unexpected predictors")
+    require(
+        summary["methods"] in (list(LEGACY_METHODS), list(METHODS), list(OP_LEVEL_METHODS)), "unexpected predictors"
+    )
     snapshot = summary["snapshot"]
     keys(
         snapshot,
@@ -99,7 +106,7 @@ def validate_summary(summary):
     for name in ("commit_sha", "hf_revision", "evaluator_sha"):
         sha(snapshot[name])
     sha(snapshot["wheel_sha256"], 64)
-    require(snapshot["hf_repo"] == HF_REPO and snapshot["complete"] is True, "incomplete campaign")
+    require(snapshot["hf_repo"] in HF_REPOS and snapshot["complete"] is True, "incomplete campaign")
     for name in ("run_id", "run_attempt"):
         require(
             isinstance(snapshot[name], str) and re.fullmatch(r"[1-9][0-9]*", snapshot[name]), "invalid run identity"

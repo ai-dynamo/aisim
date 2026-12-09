@@ -148,10 +148,23 @@ def build_collections(
     Returns:
         List of collection dicts ready for collect_ops().
     """
+    if backend_name == "sglang" and ops:
+        from collector.sglang.registry import require_kimi_k31_runtime
+
+        require_kimi_k31_runtime(runtime_version, set(ops))
     collections = []
     for entry in registry:
         if ops and entry.op not in ops:
             continue
+        if backend_name == "sglang" and not ops and entry.op.startswith("kimi_k31_dsa_"):
+            from collector.sglang.registry import require_kimi_k31_runtime
+
+            try:
+                require_kimi_k31_runtime(runtime_version, {entry.op})
+            except RuntimeError as exc:
+                if logger:
+                    logger.warning(f"Skipping {backend_name}.{entry.op} — {exc}")
+                continue  # An implicit run must not admit a different native source build.
 
         module = resolve_module(entry, runtime_version)
         if module is None:

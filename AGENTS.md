@@ -133,10 +133,19 @@ Before making any change under `python/aisim/collector/**` MUST read:
   `python/aisim/.claude/rules/collector/case_authoring.md`
 
 For adding a new Collector operation, additionally follow
-`python/aisim/.claude/skills/aic-collector-op-development/SKILL.md`
+`.agents/skills/aisim-onboard-op-collector-code/SKILL.md`
 (consumer-contract, case-identity, deduplication, and validation gates). Skills are procedural
 runbooks; if a skill and a `python/aisim/.claude/rules/` file ever
 disagree, the rule file wins.
+
+## Benchmark guidelines
+
+Before collecting, importing, or reporting any operation, FPM, end-to-end, or
+evaluation measurement, MUST follow the
+[benchmark guidelines](docs/perf-model/collector/README.md#benchmark-guidelines):
+effective settings, workload, warmup and cache policy, measurement boundaries,
+rank handling, GPU-time capture, and provenance. Keep run logs and results out
+of `docs/`.
 
 ## Required Third-Party Attribution
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import shlex
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 
 from aisim.fpm_advisory import prefill_graph_advisory
@@ -137,6 +138,9 @@ def fpm_cli_args(
                     command.extend(("--fpm-slurm-container-image", value))
                 else:
                     command.extend(("--generator-set", f"K8sConfig.k8s_image={json.dumps(value)}"))
+            elif name == "extra_env":
+                encoded = json.dumps(value)
+                command.extend(("--generator-set", f"K8sConfig.extra_env={encoded}"))
             else:
                 prefix = "--fpm-slurm-" if name in {"cpus_per_task", "cpu_bind"} else "--"
                 command.extend((prefix + name.replace("_", "-"), str(value)))
@@ -213,10 +217,20 @@ def _resolve_execution(command: list[str]):
     except _INPUT_ERRORS as error:
         parser.error(str(error))
     if args.smoke and args.limit is None:
-        # Native smoke defaults to one cell. Onboarding must exercise decode
-        # and every selected backend/precision cell, regardless of ordering.
+        # A direct smoke runs one cell of each collected phase. Onboarding must
+        # exercise every selected backend/precision cell too, regardless of ordering.
         args.limit = len(resolved[0].cells)
     return args, resolved
+
+
+def _report_dropped_points(plan) -> None:
+    """Show how many candidates a generated list had and how many points each rule dropped.
+
+    Onboarding sets no log handler.
+    """
+    dropped = plan.options.benchmark_points_dropped_json
+    if dropped is not None:
+        print(f"Point list: candidates and dropped points by phase and rule: {dropped}", file=sys.stderr)
 
 
 def _checkpoint_root(root: Path, checkpoint_dir: str | Path | None) -> Path:
@@ -310,8 +324,16 @@ def run_fpm(
         if request.fpm_profile is not None:
             # A prediction profile can be valid for historical timings while
             # its precision is incompatible with a new native campaign.
-            _resolve_execution(command)
-        print(shlex.join(command))
+            _report_dropped_points(_resolve_execution(command)[1][0])
+        preview = list(command)
+        for index, argument in enumerate(preview):
+            if argument.startswith("K8sConfig.extra_env="):
+                environment = json.loads(argument.split("=", 1)[1])
+                # Redact every user value: arbitrary environment names can carry credentials.
+                preview[index] = "K8sConfig.extra_env=" + json.dumps(
+                    [{**entry, "value": "<redacted>"} for entry in environment]
+                )
+        print(shlex.join(preview))
         return 0
     check_plan(request, root)
     from .runtime import runtime_probe_manifest, verify_collection_runtime, verify_runtime_acceptance
@@ -334,6 +356,7 @@ def run_fpm(
             collector_available = True
             args, resolved = _resolve_execution(command)
             frozen = resolved[0]
+            _report_dropped_points(frozen)
             if not smoke:
                 before = assess_readiness(request, root, selected_checkpoint, expected_plan=frozen)
                 recovery_only = resume and resume_without_workers(frozen, selected_checkpoint / "fpm_forward.json")
@@ -342,7 +365,18 @@ def run_fpm(
                         "full collection requires usable prefill and decode readiness for this exact runtime/launch; "
                         "inspect --check-readiness and run --smoke --execute first"
                     )
-            errors = run_resolved(args, resolved)
+            delivery = nullcontext()
+            if not recovery_only and resolved[1].get("K8sConfig", {}).get("extra_env"):
+                from collector.fpm_forward.config import bind_generator_environment
+
+                environment = {
+                    item["name"]: item["value"]
+                    for item in (deployment.extra_env if deployment else []) or []
+                    if "value" in item
+                }
+                delivery = bind_generator_environment(resolved[1], environment)
+            with delivery:
+                errors = run_resolved(args, resolved)
             status = collector_status = 1 if errors else 0
             if errors:
                 print(json.dumps(errors, indent=2, sort_keys=True), file=sys.stderr)

@@ -4,6 +4,9 @@
 
 """Run both bundled predictors over a fixed public measurement cohort.
 
+A wheel without the legacy CLI has no baseline predictor: it is evaluated by
+replay only and every AIC result is recorded as unsupported.
+
 Per-point checkpoints and shard results are internal workflow artifacts. Only a
 complete, validated summary and qualification record are eligible for Pages.
 """
@@ -39,6 +42,7 @@ from scripts.e2e_accuracy.build_e2e_accuracy_overview import (
 from scripts.e2e_accuracy.fetch_accuracy_measurements import MTP_POLICY, RESOLVED_POLICY, digest, validate_manifest
 from scripts.e2e_accuracy.hf_measurements import MTP_POLICY as HF_MTP_POLICY
 from scripts.e2e_accuracy.hf_measurements import POLICY as HF_POLICY
+from scripts.e2e_accuracy.hf_measurements import check_pinned_dataset, read_dataset
 from scripts.e2e_accuracy.source.cohort import select_points as select_resolved_points
 from scripts.e2e_accuracy.source.recipes.runtime_evidence import prepare_runtime_evidence
 from scripts.pages.build_pages_site import _accuracy_summary
@@ -195,8 +199,11 @@ def select_points(tables: dict, max_age_days: int, *, include_multinode: bool = 
     }
 
 
-def predictor_module_names(files) -> tuple[str, str]:
-    """Select the namespace shipped by the evaluated wheel, not the evaluator."""
+def predictor_module_names(files) -> tuple[str, str] | tuple[None, None]:
+    """Select the namespace shipped by the evaluated wheel, not the evaluator.
+
+    A wheel without a legacy CLI API has no baseline predictor: ``(None, None)``.
+    """
     members = {str(path) for path in files}
     layouts = [
         (api, adapter)
@@ -208,7 +215,7 @@ def predictor_module_names(files) -> tuple[str, str]:
         if api.replace(".", "/") + ".py" in members
     ]
     if not layouts:
-        raise ValueError("wheel has no supported baseline CLI layout")
+        return None, None
     if len(layouts) != 1:
         raise ValueError("wheel contains ambiguous baseline CLI layouts")
     api, adapter = layouts[0]
@@ -217,13 +224,27 @@ def predictor_module_names(files) -> tuple[str, str]:
     return api, adapter
 
 
+def installed_predictor_modules(dist=None) -> tuple[str, str] | tuple[None, None]:
+    """Read the baseline layout of the installed wheel from its file record."""
+    files = (dist if dist is not None else installed_distribution()).files
+    if files is None:
+        # Without a record, a missing baseline cannot be told from an unreadable installation.
+        raise ValueError("installed wheel does not record its files")
+    return predictor_module_names(files)
+
+
 def wheel_identity(wheel: Path) -> dict:
-    """Check installed runtime AND legacy CLI bytes against the single wheel."""
+    """Check the installed baseline layout and runtime bytes against the single wheel.
+
+    The baseline fields are ``None`` for a wheel without the legacy CLI.
+    """
     dist = installed_distribution()
     checked = 0
     with zipfile.ZipFile(wheel) as archive:
         members = archive.namelist()
         api, adapter = predictor_module_names(members)
+        if installed_predictor_modules(dist) != (api, adapter):
+            raise ValueError("installed baseline layout differs from qualified wheel")
         application = "aisim" if "aisim/runner.py" in members else "aisimulate"
         for member in archive.namelist():
             if member.endswith("/") or not member.startswith(
@@ -236,18 +257,23 @@ def wheel_identity(wheel: Path) -> dict:
             checked += 1
     if checked < 3:
         raise ValueError("wheel does not contain the unified package")
-    for name in (f"{application}._runtime", f"{application}.runner", api, adapter):
+    baseline = () if api is None else (api, adapter)
+    for name in (f"{application}._runtime", f"{application}.runner", *baseline):
         module = importlib.import_module(name)
         if not Path(module.__file__).resolve().is_relative_to(Path(dist.locate_file("")).resolve()):
             raise ValueError("import resolved outside installed wheel")
+    if api is None:
+        entry_point = None
+    elif api.startswith("aiconfigurator."):
+        entry_point = "aiconfigurator.main:main"
+    else:
+        entry_point = api.removesuffix("api") + "entrypoint:main"
     return {
         "wheel_sha256": digest(wheel),
         "packages": {dist.metadata["Name"]: dist.version},
         "baseline_api": api,
         "config_adapter": adapter,
-        "cli_entry_point": "aiconfigurator.main:main"
-        if api.startswith("aiconfigurator.")
-        else api.removesuffix("api") + "entrypoint:main",
+        "cli_entry_point": entry_point,
     }
 
 
@@ -338,7 +364,10 @@ def predict_point(point: dict) -> dict:
         return predict_resolved_point(point)
     runner_factory_type = runtime_module("aisim.runner").EngineReplayRunnerFactory
 
-    api_name, adapter_name = predictor_module_names(installed_distribution().files or ())
+    api_name, adapter_name = installed_predictor_modules()
+    if api_name is None:
+        # This policy builds the replay request from the legacy adapter and estimate.
+        raise ValueError("the pre-resolved selection policy requires a wheel with the legacy CLI")
     cli_estimate = importlib.import_module(api_name).cli_estimate
     adapter = importlib.import_module(adapter_name)
 
@@ -415,7 +444,7 @@ def predict_point(point: dict) -> dict:
             )
         },
     }
-    row.update(measurement_chart_metrics(bench["metrics"], total_gpus))
+    row.update(measurement_chart_metrics(bench["metrics"], total_gpus, decode_gpus=config.get("num_decode_gpu")))
     row.update(baseline_chart_metrics(baseline, total_gpus))
     row["configuration"] = {
         "backend_version": baseline.backend_version,
@@ -470,13 +499,19 @@ def optional_positive(value):
     return float(value) if positive(value) else None
 
 
-def measurement_chart_metrics(metrics, total_gpus):
+def measurement_chart_metrics(metrics, total_gpus, decode_gpus=None):
     e2e = optional_positive(metrics.get("mean_e2el"))
     total = metrics.get("tput_per_gpu")
     if not positive(total) and positive(metrics.get("total_token_throughput")):
         total = metrics["total_token_throughput"] / total_gpus
     output = metrics.get("output_tput_per_gpu")
-    if not positive(output) and positive(metrics.get("output_throughput")):
+    if positive(output) and decode_gpus and 0 < decode_gpus < total_gpus:
+        # perf-DB reports per-decode-GPU on disagg rows; re-express per total GPU
+        # so both sides of the accuracy chart share the same denominator. The
+        # fallback below already yields a per-total value, so it must not be
+        # rescaled.
+        output = output * decode_gpus / total_gpus
+    elif not positive(output) and positive(metrics.get("output_throughput")):
         output = metrics["output_throughput"] / total_gpus
     return {
         "silicon_e2e_ms": e2e * 1000 if e2e is not None else None,
@@ -526,12 +561,14 @@ def predict_resolved_point(point):
 
     deployment = point["deployment"]
     config, bench = point["config"], point["benchmark"]
-    api_name, adapter_name = predictor_module_names(installed_distribution().files or ())
-    namespace = "aiconfigurator" if api_name.startswith("aiconfigurator.") else api_name.split(".")[0]
+    api_name, adapter_name = installed_predictor_modules()
     try:
-        version = importlib.import_module(namespace + ".sdk.perf_database").get_latest_database_version(
-            system=deployment["system"], backend=deployment["backend"]
-        )
+        if api_name is None:
+            database = runtime_module("aisim_core.sdk.perf_database")
+        else:
+            namespace = "aiconfigurator" if api_name.startswith("aiconfigurator.") else api_name.split(".")[0]
+            database = importlib.import_module(namespace + ".sdk.perf_database")
+        version = database.get_latest_database_version(system=deployment["system"], backend=deployment["backend"])
         if not version:
             raise ValueError("no performance-data version")
     except Exception:
@@ -586,8 +623,11 @@ def predict_resolved_point(point):
             mtp_acceptance_source=mtp["kind"],
         )
     total_gpus = row["aisimulate_total_gpus"]
-    row.update(measurement_chart_metrics(bench["metrics"], total_gpus))
+    row.update(measurement_chart_metrics(bench["metrics"], total_gpus, decode_gpus=config.get("num_decode_gpu")))
     try:
+        if api_name is None:
+            row["aic_status"] = "unsupported"
+            raise ValueError("the evaluated wheel has no legacy estimate API")
         if config["spec_method"] == "mtp":
             row["aic_status"] = "unsupported"
             raise ValueError("MTP is not projected into the legacy estimate adapter")
@@ -751,6 +791,9 @@ def campaign(args) -> None:
     identity = wheel_identity(args.wheel)
     tables = json.loads(args.tables.read_text())
     resolved = manifest["selection_policy"] in {RESOLVED_POLICY, MTP_POLICY, HF_POLICY, HF_MTP_POLICY}
+    if not resolved and identity["baseline_api"] is None:
+        # Fail before selecting points: this policy cannot replay without the legacy adapter.
+        raise ValueError("the pre-resolved selection policy requires a wheel with the legacy CLI")
     if resolved:
         options = {"include_mtp": True} if manifest["selection_policy"] in {MTP_POLICY, HF_MTP_POLICY} else {}
         points, selection = select_resolved_points(tables, manifest["max_age_days"], **options)
@@ -769,6 +812,8 @@ def campaign(args) -> None:
         raise ValueError("invalid shard index/count")
     if shard_count > 1 and args.output.exists() and any(args.output.iterdir()):
         raise ValueError("shard output directory must be empty")
+    dataset = read_dataset(args.tables)
+    check_pinned_dataset(dataset, manifest)
     metadata = {
         "manifest": manifest,
         "identity": identity,
@@ -780,6 +825,7 @@ def campaign(args) -> None:
         "preview": preview,
         "configuration_mode": getattr(args, "configuration_mode", "verified"),
         "point_timeout": args.point_timeout,
+        "dataset": dataset,
         "dataset_sha256": digest(args.manifest),
         "measurement_sha256": digest(args.tables),
         "driver_sha256": driver_digest(),
@@ -989,6 +1035,9 @@ def publish_campaign(metadata, results, cohort_sha, started, output, run_attempt
         "status": "complete",
         "advisory": True,
     }
+    if metadata.get("dataset") is not None:
+        # Exact input identity: repository, commit and snapshot; reruns reuse these.
+        campaign_info["dataset"] = metadata["dataset"]
     if resolved:
         campaign_info["configuration"] = {
             "profile": "coverage-experiment/1" if metadata["configuration_mode"] == "estimated" else "verified",
@@ -1018,6 +1067,8 @@ def main():
             os.dup2(logs.fileno(), 1)
             os.dup2(logs.fileno(), 2)
             with redirect_stdout(logs), redirect_stderr(logs):
+                if systems_root := os.environ.get("AISIM_E2E_SYSTEMS_ROOT"):
+                    importlib.import_module("aisim_core.sdk.perf_database").set_systems_paths([systems_root])
                 result = predict_point(point)
             sys.stdout.flush()
             os.dup2(saved, 1)

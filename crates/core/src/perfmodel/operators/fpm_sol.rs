@@ -74,7 +74,7 @@ use crate::operators::{
 };
 use crate::perf_database::PerfDatabase;
 use crate::perf_database::dsa::{
-    dsa_context_sol_flops, dsa_context_sol_ms, dsa_dims, dsa_generation_sol_flops,
+    dsa_context_sol_flops, dsa_context_sol_ms, dsa_dims_for_backend, dsa_generation_sol_flops,
     dsa_generation_sol_ms,
 };
 
@@ -111,6 +111,10 @@ pub(crate) fn op_sol_latency_ms(
             let ratio = f64::from(o.numerator) / f64::from(o.denominator);
             op_sol_latency_ms(&o.op, db, x * ratio, batch * ratio, s, prefix)
         }
+        // The silicon-only primaries use the retained components for the FPM roofline.
+        Op::KimiK31FusedAllReduce(_) | Op::KimiK31FusedMoe(_) => Err(AicError::PerfDatabase(
+            "Kimi fused all-reduce and MoE calibrations use component SOL models".into(),
+        )),
         Op::MeasuredComposite(_) => Err(AicError::InvalidEngineConfig(
             "measured composite has no SOL model".into(),
         )),
@@ -119,6 +123,7 @@ pub(crate) fn op_sol_latency_ms(
         Op::Elementwise(o) => Ok(elementwise_sol(o, spec, x)),
         Op::ContextAttention(o) => Ok(context_attention_sol(o, spec, batch, s, prefix)),
         Op::GenerationAttention(o) => Ok(generation_attention_sol(o, spec, batch, s)),
+        Op::Kda(o) => o.fpm_sol_latency_ms(db, batch, s),
         Op::Dsv41Attention(o) => Ok(o.sol(spec, batch, s, prefix)?.latency_ms),
         Op::Glm53Primitive(o) => {
             o.validate()?;
@@ -394,6 +399,8 @@ fn dsa_context_module_sol(
     s: f64,
     p: f64,
 ) -> Result<f64, AicError> {
+    op.validate_kimi_geometry()?;
+    op.validate_kimi_backend()?;
     if op.cp_size > 1 {
         return Err(AicError::SolNotImplemented(format!(
             "forward_model='fpm' SOL roofline has no Rust implementation for DSA context \
@@ -402,7 +409,7 @@ fn dsa_context_module_sol(
         )));
     }
     let spec = &db.system_spec;
-    let dims = dsa_dims(&op.architecture);
+    let dims = dsa_dims_for_backend(&op.architecture, op.context_table_backend());
     let flops = dsa_context_sol_flops(spec, op.gemm_quant_mode, op.fmha_quant_mode)?;
     let (b, s, p) = (
         b.round().max(1.0) as i64,
@@ -476,8 +483,10 @@ fn dsa_generation_module_sol(
     b: f64,
     s: f64,
 ) -> Result<f64, AicError> {
+    op.validate_kimi_geometry()?;
+    op.validate_kimi_backend()?;
     let spec = &db.system_spec;
-    let dims = dsa_dims(&op.architecture);
+    let dims = dsa_dims_for_backend(&op.architecture, op.generation_table_backend());
     let flops = dsa_generation_sol_flops(spec, op.gemm_quant_mode)?;
     // Decode CP geometry mirrors `DsaModuleOp::query_generation`: gathered
     // heads over this rank's KV stripe, sparse attention over the rank's
@@ -744,7 +753,8 @@ fn moe_dispatch_sol(op: &MoEDispatchOp, spec: &SystemSpec, x: f64) -> Result<f64
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+
+    use crate::perf_database::dsa::dsa_dims;
 
     use crate::common::enums::{
         CommQuantMode, FmhaQuantMode, GemmQuantMode, KvCacheQuantMode, MoeQuantMode,
@@ -753,14 +763,12 @@ mod tests {
     /// The b200_sxm spec: mem_bw 7.7e12, bf16 2.25e15, fp8 4.5e15, fp4 9e15,
     /// intra_node_bw 8.1e11, inter_node_bw 4e10 (systems/b200_sxm.yaml).
     fn spec() -> SystemSpec {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../python/aisim/src/aisim_core/systems/b200_sxm.yaml");
+        let root = crate::test_systems::path("b200_sxm.yaml");
         SystemSpec::load(&root).expect("b200 spec")
     }
 
     fn db() -> PerfDatabase {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../python/aisim/src/aisim_core/systems");
+        let root = crate::test_systems::path("");
         PerfDatabase::load(&root, "b200_sxm", "vllm", "0.19.0").expect("db")
     }
 
@@ -772,11 +780,71 @@ mod tests {
     }
 
     #[test]
+    fn kda_fpm_sol_preserves_fractional_prefill_coordinates() {
+        let db = db();
+        let op = Op::Kda(crate::operators::KdaOp {
+            name: "context_kda".into(),
+            scale_factor: 69.0,
+            kernel_source: "flashkda_fwd".into(),
+            phase: "context".into(),
+            d_model: 7168,
+            d_conv: 4,
+            num_k_heads: 96,
+            head_k_dim: 128,
+            num_v_heads: 96,
+            head_v_dim: 128,
+            draft_tokens: 0,
+            recurrent_state_dtype: Some("float32".into()),
+        });
+        // 129 tokens over two requests => s=64.5, one 64-token state chunk.
+        // KDA's documented byte model reads/writes 15,851,520 token bytes,
+        // 25,165,824 recurrent-state bytes and 25,165,824 chunk-state bytes:
+        // 66,183,168 bytes / 7.7 TB/s, repeated over the 69 KDA layers.
+        approx(
+            op_sol_latency_ms(&op, &db, 129.0, 2.0, 64.5, 8192.0).unwrap(),
+            0.008_595_216_623_376_624 * 69.0,
+        );
+    }
+
+    #[test]
+    fn kda_fpm_sol_decode_ignores_kv_length_and_rejects_verify() {
+        let db = db();
+        let mut kda = crate::operators::KdaOp {
+            name: "generation_kda".into(),
+            scale_factor: 1.0,
+            kernel_source: "kda_fused_decode".into(),
+            phase: "generation".into(),
+            d_model: 7168,
+            d_conv: 4,
+            num_k_heads: 12,
+            head_k_dim: 128,
+            num_v_heads: 12,
+            head_v_dim: 128,
+            draft_tokens: 0,
+            recurrent_state_dtype: Some("float32".into()),
+        };
+        // TP8, batch=3: fused conv moves 165,888 bytes; recurrent tokens
+        // move 46,080 bytes and fp32 state moves 4,718,592 bytes.
+        // The total 4,930,560 bytes is independent of past KV length.
+        for kv in [128.0, 1_048_575.0] {
+            approx(
+                op_sol_latency_ms(&Op::Kda(kda.clone()), &db, 3.0, 3.0, kv, 0.0).unwrap(),
+                0.000_640_332_467_532_467_6,
+            );
+        }
+        kda.phase = "verify".into();
+        kda.draft_tokens = 4;
+        assert!(matches!(
+            op_sol_latency_ms(&Op::Kda(kda), &db, 12.0, 12.0, 1.0, 0.0),
+            Err(AicError::SolNotImplemented(_))
+        ));
+    }
+
+    #[test]
     fn v41_stage_roofline_retains_fractional_tokens_and_bounds_only_prefill() {
         use crate::operators::{Dsv41MhcOp, Dsv41StageOp};
 
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../python/aisim/src/aisim_core/systems");
+        let root = crate::test_systems::path("");
         let db = PerfDatabase::load(&root, "gb200", "vllm", "0.19.0").expect("GB200 db");
         let leaf = Dsv41MhcOp {
             name: "mhc".into(),
@@ -1279,6 +1347,168 @@ mod tests {
     }
 
     #[test]
+    fn kimi_fpm_sol_rejects_unsupported_geometry_and_ambiguous_backend() {
+        let d = db();
+        let mut valid = glm_dsa_op("attention");
+        valid.architecture = "KimiK31ForConditionalGeneration".into();
+        valid.attention_backend = Some("flashmla".into());
+        for generation in [false, true] {
+            let evaluate = |op: DsaModuleOp| {
+                let op = if generation {
+                    Op::DsaGeneration(op)
+                } else {
+                    Op::DsaContext(op)
+                };
+                op_sol_latency_ms(&op, &d, 1.0, 1.0, 4096.0, 0.0)
+            };
+            assert!(evaluate(valid.clone()).unwrap() > 0.0);
+            for (cp, dcp, frac) in [(2, 1, 1.0), (1, 2, 1.0), (1, 1, 0.5)] {
+                let mut invalid = valid.clone();
+                invalid.cp_size = cp;
+                invalid.dcp_size = dcp;
+                invalid.full_frac = frac;
+                assert!(matches!(
+                    evaluate(invalid),
+                    Err(AicError::InvalidEngineConfig(_))
+                ));
+            }
+            let mut ambiguous = valid.clone();
+            ambiguous.attention_backend = None;
+            assert!(matches!(
+                evaluate(ambiguous),
+                Err(AicError::InvalidEngineConfig(_))
+            ));
+        }
+    }
+
+    /// Hand ledger at TP8 (12 heads), BF16 weights, FP8 KV and one new token.
+    /// Both phases read 96,272,384 projection and 3,145,728 absorbed KV
+    /// weight bytes plus 9,216 gate IO bytes.
+    /// Decode reads 4096 * 132 index bytes and 2048 latent entries;
+    /// context at prefix=4095 reads the same index cache, 12 * 2048 latent
+    /// entries and 12 * 192 * 4 = 9,216 query IO bytes. Latent entries
+    /// occupy 656 bytes for FlashMLA, 576 for TRTLLM; BF16 uses 1152 for both.
+    #[test]
+    fn kimi_k31_fpm_sol_uses_backend_cache_layout_for_both_phases() {
+        let d = db();
+        for kv_quant in [KvCacheQuantMode::Fp8, KvCacheQuantMode::Bfloat16] {
+            for (backend, fp8_entry_bytes) in [("flashmla", 656.0), ("trtllm_mla", 576.0)] {
+                let mut op = DsaModuleOp::new(
+                    "attention",
+                    12,
+                    kv_quant,
+                    FmhaQuantMode::Bfloat16,
+                    GemmQuantMode::Bfloat16,
+                    "KimiK31ForConditionalGeneration",
+                    2048,
+                );
+                op.attention_backend = Some(backend.into());
+                let entry_bytes = if kv_quant == KvCacheQuantMode::Fp8 {
+                    fp8_entry_bytes
+                } else {
+                    1152.0
+                };
+                let common_bytes = 96_272_384.0 + 3_145_728.0 + 540_672.0 + 9_216.0;
+                approx(
+                    op_sol_latency_ms(&Op::DsaContext(op.clone()), &d, 1.0, 1.0, 1.0, 4095.0)
+                        .unwrap(),
+                    (common_bytes + 9_216.0 + 12.0 * 2048.0 * entry_bytes)
+                        / d.system_spec.gpu.mem_bw
+                        * 1000.0,
+                );
+                approx(
+                    op_sol_latency_ms(&Op::DsaGeneration(op), &d, 1.0, 1.0, 4096.0, 0.0).unwrap(),
+                    (common_bytes + 2048.0 * entry_bytes) / d.system_spec.gpu.mem_bw * 1000.0,
+                );
+            }
+        }
+    }
+
+    /// One full-indexer decode layer on B200: batch 1, KV 4096, BF16 weights,
+    /// FP8 KV. Each row reads 4096 * 132 index bytes and 2048 latent entries.
+    /// Weight elements are 49,709,056 (Kimi), 159,711,232 (GLM), and 48,496,640
+    /// (DeepSeek). Only Kimi adds 9,216 gate IO bytes. All rows are memory-bound.
+    #[test]
+    fn dsa_generation_sol_before_and_after_decode_backend_selection() {
+        let db = db();
+        let spec = &db.system_spec;
+        let flops = dsa_generation_sol_flops(spec, GemmQuantMode::Bfloat16).unwrap();
+        let kimi = "KimiK31ForConditionalGeneration";
+        // Kimi uses the explicit cache layout for both phases. Context CP on
+        // existing architectures selects a different table but shares dimensions.
+        for (arch, heads, cp, backend, context_key, decode_key, expected_bytes) in [
+            (
+                kimi,
+                12,
+                1,
+                Some("flashmla"),
+                "flashmla_kv",
+                "flashmla_kv",
+                101_311_488,
+            ),
+            (
+                kimi,
+                12,
+                1,
+                Some("trtllm_mla"),
+                "trtllm",
+                "trtllm",
+                101_147_648,
+            ),
+            (
+                "GlmMoeDsaForCausalLM",
+                64,
+                2,
+                None,
+                "flashmla_kv",
+                "trtllm",
+                321_142_784,
+            ),
+            (
+                "DeepseekV32ForCausalLM",
+                16,
+                2,
+                None,
+                "flashmla_kv",
+                "trtllm",
+                98_713_600,
+            ),
+        ] {
+            let mut op = DsaModuleOp::new(
+                "generation_attention",
+                heads,
+                KvCacheQuantMode::Fp8,
+                FmhaQuantMode::Bfloat16,
+                GemmQuantMode::Bfloat16,
+                arch,
+                2048,
+            );
+            op.cp_size = cp;
+            op.attention_backend = backend.map(String::from);
+            assert_eq!(op.context_table_backend(), context_key);
+            assert_eq!(op.generation_table_backend(), decode_key);
+            let before = dsa_generation_sol_ms(
+                spec,
+                dsa_dims_for_backend(arch, op.context_table_backend()),
+                op.kv_cache_dtype,
+                op.gemm_quant_mode,
+                1,
+                4096,
+                heads as i64,
+                1,
+                false,
+                db.dsa.reuse_sol_policy,
+                flops,
+            );
+            let after =
+                op_sol_latency_ms(&Op::DsaGeneration(op), &db, 1.0, 1.0, 4096.0, 0.0).unwrap();
+            let expected_ms = f64::from(expected_bytes) / 7.7e12 * 1000.0;
+            approx(before, expected_ms);
+            approx(after, expected_ms);
+        }
+    }
+
+    #[test]
     fn dsa_context_fpm_sol_reuses_the_dsa_roofline() {
         let d = db();
         let spec = &d.system_spec;
@@ -1443,8 +1673,7 @@ mod tests {
     /// The serving backend selects the policy even with an explicit reuse fraction.
     #[test]
     fn dsa_generation_fpm_sol_scopes_reuse_policy_by_backend() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../python/aisim/src/aisim_core/systems");
+        let root = crate::test_systems::path("");
         for (backend, version, expected) in [
             ("sglang", "0.5.14", 1.0842777257142857),
             ("trtllm", "1.3.0rc20", 78.0 * 0.019327371428571428),

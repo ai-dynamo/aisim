@@ -194,6 +194,11 @@ pub struct ReplayPowerDiagnostics {
     pub covered_latency_ms: Option<f64>,
     pub power_w: Option<f64>,
     pub power_coverage: Option<f64>,
+    /// Modeled in-pass wait summed over attention-DP ranks, in rank-ms.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attention_dp_wait_ms: Option<f64>,
+    /// Modeled watts per GPU including wait at the configured watts.
+    pub step_power_w: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unavailable_reason: Option<&'static str>,
     pub phases: Vec<ReplayPhasePowerDiagnostics>,
@@ -709,6 +714,7 @@ struct TraceRequestStats {
     requested_output_length: usize,
     reused_input_tokens: usize,
     first_admission_reused_input_tokens: usize,
+    first_admission_was_prefill: bool,
     /// Index of the prefill worker that handled this request, if any.
     /// `None` in two situations:
     ///   - Aggregated replay (no separate prefill pool) — meaningless field.
@@ -809,7 +815,6 @@ impl TokenTimeline {
 #[derive(Debug, Default)]
 struct PerRequestDetail {
     first_admission_cache_tier_attribution: Option<CacheTierAttribution>,
-    prefill_reused_input_tokens: Option<usize>,
     prefill_admit_ms: Option<f64>,
     source_held_ms: Option<f64>,
     destination_reserved_ms: Option<f64>,
@@ -1409,6 +1414,7 @@ impl TraceCollector {
                 metadata: Value::Null,
                 agentic: None,
                 first_admission_reused_input_tokens: 0,
+                first_admission_was_prefill: false,
                 ttft_milestones: TtftMilestoneTimes::default(),
                 encoder_ready_ms: None,
                 detail: self
@@ -1543,12 +1549,19 @@ impl TraceCollector {
     }
 
     pub fn on_admit(&mut self, uuid: Uuid, admit_time_ms: f64, reused_input_tokens: usize) {
-        self.on_admit_with_tier_attribution(uuid, admit_time_ms, reused_input_tokens, None);
+        self.record_admission(
+            uuid,
+            ReplayRequestPool::Agg,
+            admit_time_ms,
+            reused_input_tokens,
+            None,
+        );
     }
 
-    pub(crate) fn on_admit_with_tier_attribution(
+    fn record_admission(
         &mut self,
         uuid: Uuid,
+        pool: ReplayRequestPool,
         admit_time_ms: f64,
         reused_input_tokens: usize,
         attribution: Option<CacheTierAttribution>,
@@ -1565,12 +1578,17 @@ impl TraceCollector {
         if let Some(stats) = self.requests.get_mut(&uuid) {
             if stats.first_admit_ms.is_none() {
                 stats.first_admission_reused_input_tokens = reused_input_tokens;
+                stats.first_admission_was_prefill = pool == ReplayRequestPool::Prefill;
                 if let Some(detail) = stats.detail.as_deref_mut() {
                     detail.first_admission_cache_tier_attribution = attribution;
                 }
                 stats.first_admit_ms = Some(admit_time_ms);
             }
-            stats.reused_input_tokens = stats.reused_input_tokens.max(reused_input_tokens);
+            // The request-level metric follows prefill when the request ran there.
+            // A request routed directly to decode counts its decode readmissions.
+            if pool != ReplayRequestPool::Decode || !stats.first_admission_was_prefill {
+                stats.reused_input_tokens = stats.reused_input_tokens.max(reused_input_tokens);
+            }
         }
     }
 
@@ -1581,7 +1599,6 @@ impl TraceCollector {
         reused_input_tokens: usize,
         attribution: Option<CacheTierAttribution>,
     ) {
-        self.on_admit_with_tier_attribution(uuid, admit_time_ms, reused_input_tokens, attribution);
         self.on_pool_admission_with_tier_attribution(
             uuid,
             ReplayRequestPool::Prefill,
@@ -1591,12 +1608,6 @@ impl TraceCollector {
         );
         if let Some(detail) = self.detail_mut(uuid) {
             detail.prefill_admit_ms.get_or_insert(admit_time_ms);
-            detail.prefill_reused_input_tokens = Some(
-                detail
-                    .prefill_reused_input_tokens
-                    .unwrap_or_default()
-                    .max(reused_input_tokens),
-            );
         }
     }
 
@@ -1607,7 +1618,6 @@ impl TraceCollector {
         reused_input_tokens: usize,
         attribution: Option<CacheTierAttribution>,
     ) {
-        self.on_admit_with_tier_attribution(uuid, admit_time_ms, reused_input_tokens, attribution);
         self.on_pool_admission_with_tier_attribution(
             uuid,
             ReplayRequestPool::Decode,
@@ -1793,6 +1803,7 @@ impl TraceCollector {
         reused_input_tokens: usize,
         attribution: Option<CacheTierAttribution>,
     ) {
+        self.record_admission(uuid, pool, at_ms, reused_input_tokens, attribution);
         let Some(detail) = self.detail_mut(uuid) else {
             return;
         };
@@ -2279,9 +2290,7 @@ impl TraceCollector {
                 input_length: stats.input_length,
                 requested_output_length: stats.requested_output_length,
                 output_length: stats.actual_output_length(),
-                reused_input_tokens: detail
-                    .prefill_reused_input_tokens
-                    .unwrap_or(stats.reused_input_tokens),
+                reused_input_tokens: stats.reused_input_tokens,
                 first_admission_reused_input_tokens: stats.first_admission_reused_input_tokens,
                 first_admission_g1_reused_input_tokens: detail
                     .first_admission_cache_tier_attribution
@@ -2981,6 +2990,8 @@ mod tests {
             latency_unit: "ms",
             coverage_gate: POWER_DATA_COVERAGE_THRESHOLD,
             publication_status: "unsupported",
+            attention_dp_wait_ms: None,
+            step_power_w: None,
             energy_wms: None,
             latency_ms: None,
             covered_latency_ms: None,
@@ -3173,6 +3184,7 @@ mod tests {
         assert_eq!(rec.source_released_ms, Some(21.0));
         assert_eq!(rec.decode_admit_ms, Some(25.0));
         assert_eq!(rec.decode_reused_input_tokens, Some(40));
+        assert_eq!(report.prefix_cache_reused_ratio, 0.3);
         assert_eq!(rec.prefill_route_overlap_tokens, Some(64));
         assert_eq!(rec.decode_route_overlap_tokens, Some(32));
         assert_eq!(rec.terminal_status, ReplayTerminalStatus::Completed);
@@ -3217,9 +3229,10 @@ mod tests {
         collector.set_capture_per_request(true);
         let uuid = Uuid::from_u128(42);
         collector.on_arrival(uuid, 0.0, 100, 2);
-        collector.on_admit(uuid, 5.0, 0);
+        collector.on_decode_admit(uuid, 5.0, 16, None);
         // No on_prefill_assigned call — request bypassed remote prefill.
         collector.on_decode_assigned(uuid, 1);
+        collector.on_decode_admit(uuid, 20.0, 32, None);
         collector.on_token(uuid, 30.0);
         collector.on_token(uuid, 45.0);
         collector.on_terminal(uuid, 45.0, ReplayTerminalStatus::Completed);
@@ -3232,6 +3245,9 @@ mod tests {
             "bypassed request must have prefill_worker_idx = None"
         );
         assert_eq!(rec.decode_worker_idx, Some(1));
+        assert_eq!(rec.first_admission_reused_input_tokens, 16);
+        assert_eq!(rec.reused_input_tokens, 32);
+        assert_eq!(report.prefix_cache_reused_ratio, 0.32);
     }
 
     /// Default: capture is off, so `per_request` is empty and the ~100ms
@@ -3242,8 +3258,9 @@ mod tests {
         // Note: NOT calling set_capture_per_request — capture stays false.
         let uuid = Uuid::from_u128(1);
         collector.on_arrival(uuid, 0.0, 100, 2);
-        collector.on_admit_with_tier_attribution(
+        collector.on_pool_admission_with_tier_attribution(
             uuid,
+            ReplayRequestPool::Agg,
             5.0,
             20,
             Some(CacheTierAttribution {

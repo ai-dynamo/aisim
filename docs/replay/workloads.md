@@ -167,6 +167,25 @@ concurrency for `concurrency` and resolved `kv_capacity_fraction` traffic, reque
 For `synthetic-session`, a session with four turns contributes four requests but only one unit to the
 load and stopping condition.
 
+<a id="aiperf-warmup"></a>
+
+Synthetic traffic has no warmup field, and an AIPerf closed-loop run with
+`--warmup-request-count N` needs none. AIPerf runs its warmup requests as a
+separate phase and starts profiling only after every warmup request has
+returned (its warmup phase waits for in-flight requests without a time limit,
+and the profiling phase starts after it unless it is `seamless`). In this
+case, profiling starts with no running requests. Without a profiling
+concurrency ramp, AIPerf sends its first `concurrency` requests at once, as
+replay does at time zero. For `source.type: synthetic`, set
+`traffic.stop.requests` to AIPerf's profiled `--request-count` and leave the
+warmup out. Its only lasting effect is on a prefix cache that
+synthetic prompts could hit. Replay's throughput divides the profiled output
+tokens by the time from zero to the last response, which is AIPerf's
+profiling duration. A `seamless` profiling phase, which starts while warmup
+requests are still running, is not modeled. This follows
+[AIPerf 32a2493ff](https://github.com/ai-dynamo/aiperf/tree/32a2493ffb0e6a071c5eb5e95762113d81224723)
+`timing/phase_orchestrator.py`, `timing/config.py` and `metrics/types/benchmark_duration_metric.py`, and AIPerf 0.13.0.
+
 `sessions_per_second` controls the arrival rate of new sessions. For a multi-turn session, it schedules
 the first turn; later turns follow that session's completion and `inter_turn_delay_ms` rules and do not
 count as new load arrivals. `requests_per_second` schedules independent single requests.
@@ -415,11 +434,13 @@ workers and HBM-only KV cache, including
 [speculative decoding](engine/speculation.md) with explicit acceptance
 assumptions; ngram requires vLLM. vLLM additionally
 supports [G2 host offload](engine/kv-cache.md#agentic-g2) with static workers
-of any count and `attention_data`. Speculation with G2 is limited to canonical
+of any count and `attention_data`, and an aggregated SGLang worker supports
+[HiCache](engine/kv-cache.md#sglang-hicache). Speculation with G2 is limited to canonical
 MTP with prefix caching, and to MTP on a
 [hybrid G2](engine/kv-cache.md#hybrid-g2) with `engine.speculation.disable_eagle_block_drop`.
-TensorRT-LLM, G3 offload and online
-P/D are rejected. Results are qualified `functional_only`, not hardware
+[G3 offload](engine/kv-cache.md#g3-offload) is supported below G2 on
+aggregated and prefill workers. TensorRT-LLM
+and online P/D are rejected. Results are qualified `functional_only`, not hardware
 accuracy. [Start an AgentX simulation](agentic/quickstart.md) walks through a
 complete run.
 
@@ -427,7 +448,10 @@ These controls only shape the workload. Forward-pass timing comes from the
 worker's `timing` settings like any other workload; see
 [performance-model configuration](../perf-model/configuration.md). Replaying an
 AgentX trace also does not enable conversation affinity: on the `engine` stack,
-placement stays round-robin.
+placement stays round-robin unless the workers set
+[`scheduler.session_affinity`](engine/workers.md#session-affinity). With several
+workers or attention-DP ranks, round-robin placement sends the turns of one
+conversation to different prefix caches.
 
 <a id="agentic-lanes"></a>
 

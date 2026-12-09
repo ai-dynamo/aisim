@@ -91,7 +91,7 @@ requires `jsonschema`, which is not included in the base install.
 Run this command from the AISim repository root:
 
 ```bash
-uv run python python/aisim/.agents/skills/adapt-server-config/scripts/adapt_config.py \
+uv run python .agents/skills/aisim-dev-adapt-server-config/scripts/adapt_config.py \
   --format dynamo \
   --deploy /path/to/recipe/deploy.yaml \
   --perf /path/to/recipe/perf.yaml \
@@ -119,7 +119,7 @@ recipe owner or benchmark record, then pass only those confirmed values through
 `--overrides`. For example:
 
 ```bash
-uv run python python/aisim/.agents/skills/adapt-server-config/scripts/adapt_config.py \
+uv run python .agents/skills/aisim-dev-adapt-server-config/scripts/adapt_config.py \
   --format dynamo \
   --deploy /path/to/recipe/deploy.yaml \
   --perf /path/to/recipe/perf.yaml \
@@ -144,7 +144,7 @@ Once every intended point is adapted and its canonical request is correct, add
 `--run-estimate` to the same command:
 
 ```bash
-uv run python python/aisim/.agents/skills/adapt-server-config/scripts/adapt_config.py \
+uv run python .agents/skills/aisim-dev-adapt-server-config/scripts/adapt_config.py \
   --format dynamo \
   --deploy /path/to/recipe/deploy.yaml \
   --perf /path/to/recipe/perf.yaml \
@@ -314,7 +314,7 @@ programmatic adapter never evaluates template expressions or executes commands.
 
 ## Agent workflow
 
-The repo-local `python/aisim/.agents/skills/adapt-server-config` skill wraps the SDK
+The repo-local `.agents/skills/aisim-dev-adapt-server-config` skill wraps the SDK
 for known formats. For an unknown format it must show inferred fields and obtain user
 confirmation before constructing canonical JSON. The skill validates every
 request against the packaged schema and runs estimates only when explicitly

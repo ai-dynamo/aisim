@@ -702,7 +702,10 @@ fn native_config(root: &Path, mode: CorrectionMode) -> ForwardPassPerfModelConfi
 /// configured root; the fixture engine itself reads the packaged data.
 fn native_select(
     engine: Arc<Engine>,
-) -> impl Fn(ForwardPassPerfModelConfig, Option<bool>) -> Result<ForwardPassPerfModel, AicError> {
+) -> impl Fn(
+    ForwardPassPerfModelConfig,
+    Option<ProfileRegistration>,
+) -> Result<ForwardPassPerfModel, AicError> {
     move |config, _| {
         let mut model = ForwardPassPerfModel::from_engine(
             Arc::clone(&engine),
@@ -1101,7 +1104,7 @@ fn packed_snapshot_over_a_powered_fpm_pair_restores_energy() {
         Some(measured.join(FPM_FORWARD_BASENAME));
     // Native selection over the configured pair, so a restore reads the
     // pinned (packed) parquet rather than a shared engine.
-    let select = |config: ForwardPassPerfModelConfig, registered: Option<bool>| {
+    let select = |config: ForwardPassPerfModelConfig, registered: Option<ProfileRegistration>| {
         let parquet = config
             .estimator_config
             .fpm_interpolation
@@ -1563,6 +1566,55 @@ fn frozen_forest_fixed_corrections_round_trip() {
         &best,
         best(config).unwrap(),
     );
+}
+
+// Normalizing a speculation scheme runs the Python SDK's validator.
+#[cfg(feature = "embed-python")]
+#[test]
+fn learned_mtp_snapshot_restores_for_either_spelling_of_its_depth() {
+    let mtp = |depth: u32| {
+        Some(
+            serde_json::from_value(serde_json::json!({"kind": "mtp", "params": {"depth": depth}}))
+                .unwrap(),
+        )
+    };
+    // An identity-bound artifact, trained with either spelling, loads with both.
+    for (bound, trained_with) in [(None, None), (Some(3), None), (Some(0), mtp(3))] {
+        let dir = tempfile::tempdir().unwrap();
+        let artifact = dir.path().join("forest.json");
+        let mut forest: serde_json::Value =
+            serde_json::from_str(&forest_artifact(AGG, None, None)).unwrap();
+        forest["metadata"]["nextn"] = 3.into();
+        if let Some(nextn) = bound {
+            let mut trained = learned_frozen_config(AGG, &artifact, CorrectionMode::Fixed);
+            (trained.nextn, trained.speculation) = (nextn, trained_with.clone());
+            forest["metadata"]["identity"] = canonical_learned_identity(&trained).unwrap();
+        }
+        std::fs::write(&artifact, forest.to_string()).unwrap();
+        for (nextn, speculation) in [(3, None), (0, mtp(3))] {
+            let mut config = learned_frozen_config(AGG, &artifact, CorrectionMode::Fixed);
+            config.nextn = nextn;
+            config.speculation = speculation;
+            let saved = best(config)
+                .unwrap()
+                .save_state_snapshot(
+                    dir.path().join(format!("snap-{nextn}")),
+                    &StateSnapshotOptions::default(),
+                )
+                .unwrap();
+            // The other spelling of depth 3 restores; another depth does not.
+            let mut legacy = saved.clone();
+            (legacy.nextn, legacy.speculation) = (3, None);
+            let mut scheme = saved.clone();
+            (scheme.nextn, scheme.speculation) = (0, mtp(3));
+            best(legacy).unwrap();
+            best(scheme).unwrap();
+            let mut deeper = saved;
+            (deeper.nextn, deeper.speculation) = (0, mtp(2));
+            let error = best(deeper).err().unwrap().to_string();
+            assert!(error.contains("pinned identity at nextn"), "{error}");
+        }
+    }
 }
 
 /// A real one-feature training checkpoint (constant seed forest fitted to two

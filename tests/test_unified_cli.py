@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import csv
-import io
 import json
 import math
 import os
@@ -22,7 +21,6 @@ from aisim.output import (
     format_prediction_stdout,
     prepare_output_directory,
     write_prediction_report,
-    write_prediction_stdout,
     write_telemetry,
 )
 from aisim.output_adapter import OUTPUT_ADAPTER_API_VERSION, resolve_output_adapters
@@ -207,7 +205,9 @@ class _Factory:
         self.runner = runner
 
     def capabilities(self):
-        return RunnerCapabilities(supported_backend_topologies=(("vllm", "agg"), ("trtllm", "agg")))
+        return RunnerCapabilities(
+            supported_backend_topologies=(("vllm", "agg"), ("trtllm", "agg")), supports_telemetry=True
+        )
 
     def create(self, worker_id: int):
         del worker_id
@@ -549,23 +549,45 @@ def test_predict_telemetry_custom_interval_and_sdk_retention():
     assert result.native["telemetry"] == _telemetry_payload()
 
 
-def test_flat_native_telemetry_stays_out_of_summary_and_stdout():
+def test_flat_native_telemetry_and_rows_stay_out_of_summary_and_stdout():
     class FlatTelemetryRunner(_Runner):
         def run(self, *args, **kwargs):
             report = super().run(*args, **kwargs)
-            report.metadata["native_report"] = {**report.metrics, "telemetry": _telemetry_payload()}
+            native = {**report.metrics, "telemetry": _telemetry_payload(), "per_request": [{"request_id": "r0"}]}
+            report.metadata["native_report"] = native
             return report
 
     result = run_prediction(
         _prediction_config(),
         stack="engine",
         runner_factory=_Factory(FlatTelemetryRunner()),
-        output_requirements=ReplayOutputRequirements(capture_telemetry=True),
+        output_requirements=ReplayOutputRequirements(capture_telemetry=True, capture_per_request=True),
     )
     assert result.native["telemetry"] == _telemetry_payload()
+    assert result.native["per_request"] == [{"request_id": "r0"}]
     assert "telemetry" not in result.summary
+    assert "per_request" not in result.summary
     assert "summary" not in result.native  # Flat native reports remain flat.
     assert "telemetry" not in json.loads(format_prediction_stdout(result.summary, "json"))
+
+
+def test_run_prediction_refuses_telemetry_before_creating_a_runner_without_it():
+    class NoTelemetryFactory(_Factory):
+        def capabilities(self):
+            return RunnerCapabilities(supported_backend_topologies=(("vllm", "agg"), ("trtllm", "agg")))
+
+        def create(self, worker_id: int):
+            raise AssertionError("the runner must not be created")
+
+    factory = NoTelemetryFactory(_Runner())
+    with pytest.raises(ValueError, match="runner does not support replay telemetry"):
+        run_prediction(
+            _prediction_config(),
+            stack="engine",
+            runner_factory=factory,
+            output_requirements=ReplayOutputRequirements(capture_telemetry=True),
+        )
+    assert run_prediction(_prediction_config(), stack="engine", runner_factory=_Factory(_Runner())).summary
 
 
 @pytest.mark.parametrize("interval", ["0", "-1", "nan", "inf"])
@@ -2217,20 +2239,16 @@ def test_prediction_rollback_keeps_a_file_another_writer_put_in_place(tmp_path, 
 
     root = tmp_path / "out"
     root.mkdir()
-    real_dump = output_module.json.dump
 
-    def replace_then_fail(obj, fp, **kwargs):
+    def replace_then_fail(output, value, newline):
         # Another writer swaps in its own report while this call is serializing.
         (root / "prediction.json").unlink()
         (root / "prediction.json").write_text("replacement\n")
         raise RuntimeError("serialization failed")
 
-    monkeypatch.setattr(output_module.json, "dump", replace_then_fail)
-    try:
-        with pytest.raises(RuntimeError, match="serialization failed"):
-            output_module.write_prediction_report(root, {"a": 1}, exclusive=True)
-    finally:
-        monkeypatch.setattr(output_module.json, "dump", real_dump)
+    monkeypatch.setattr(output_module, "_write_with_compact_rows", replace_then_fail)
+    with pytest.raises(RuntimeError, match="serialization failed"):
+        output_module.write_prediction_report(root, {"a": 1}, exclusive=True)
     assert (root / "prediction.json").read_text() == "replacement\n"
 
 
@@ -2822,7 +2840,17 @@ def test_energy_detail_reports_missing_adapter_export(tmp_path, monkeypatch, cap
 def test_snapshot_seed_override_reaches_the_existing_predict_path(tmp_path, monkeypatch, capsys, profile) -> None:
     import os
 
+    import aisim.resources as resources
     from aisim.runner import EngineReplayRunnerFactory
+
+    # Model the child and supervisor memory as well as their budget. Reusing
+    # pytest's PID for both must not count prior tests' accumulated RSS twice.
+    monkeypatch.setattr(
+        resources,
+        "discover_host",
+        lambda: resources.HostResources(8 * resources.GB, 6 * resources.GB, 2, 64 * resources.MIB),
+    )
+    monkeypatch.setattr(resources.psutil.Process, "memory_info", lambda self: SimpleNamespace(rss=64 * resources.MIB))
 
     class SnapshotFactory(_Factory):
         def capabilities(self):
@@ -3147,6 +3175,7 @@ def test_invalid_analytical_epd_table_includes_banner():
     assert "AISim analytical EPD" in output
 
 
+@pytest.mark.usefixtures("raw_data_coordinates")
 def test_recommend_emits_explicit_hybrid_pin_with_native_capacity(tmp_path):
     shape = {"replicas": 1, "tensor": 2, "pipeline": 1, "attention_data": 4, "moe_tensor": 1, "moe_expert": 8}
     config = {
@@ -3301,16 +3330,49 @@ def test_streamed_prediction_outputs_match_one_shot_json(tmp_path, with_details)
     details = {"sections": {"summary": {"metrics": summary}}} if with_details else None
     power = {"energy_j": 3.5}
 
-    # stdout: old path was json.dumps of the payload, compact with sorted keys.
-    stdout = io.StringIO()
-    write_prediction_stdout(stdout, summary, "json", details=details, power_diagnostics=power)
-    payload = {"summary": summary, "power_diagnostics": power, **({"details": details} if details else {})}
-    assert stdout.getvalue() == json.dumps(payload, sort_keys=True, separators=(",", ":"))
-
-    # prediction.json: old path was json.dumps(indent=2, sort_keys=True) + "\n".
+    # prediction.json: the document json.dumps(indent=2, sort_keys=True) wrote; only a row's whitespace differs.
     native = {**summary, "power_diagnostics": power, **({"details": details} if details else {})}
     path = write_prediction_report(tmp_path, native)
-    assert path.read_bytes() == (json.dumps(native, indent=2, sort_keys=True) + "\n").encode()
+    one_shot = json.dumps(native, indent=2, sort_keys=True)
+    assert json.dumps(json.loads(path.read_text()), indent=2, sort_keys=True) == one_shot
+
+
+def test_prediction_report_writes_each_request_row_on_one_compact_line(tmp_path) -> None:
+    rows = [{"uuid": "a\nb", "routing_history": [{"pool": "agg", "queue_wait_ms": 0.0}]}, {"b": math.inf, "a": "é"}]
+    details = {"sections": {"summary": {"metrics": {"per_request": rows[:1]}}}, "empty": {}}
+    path = write_prediction_report(tmp_path, {"z": [{"y": "\n"}], "per_request": rows, "details": details})
+    assert path.read_text() == (
+        "{\n"
+        '  "details": {\n'
+        '    "empty": {},\n'
+        '    "sections": {\n'
+        '      "summary": {\n'
+        '        "metrics": {\n'
+        '          "per_request": [\n'
+        '            {"routing_history":[{"pool":"agg","queue_wait_ms":0.0}],"uuid":"a\\nb"}\n'
+        "          ]\n"
+        "        }\n"
+        "      }\n"
+        "    }\n"
+        "  },\n"
+        '  "per_request": [\n'
+        '    {"routing_history":[{"pool":"agg","queue_wait_ms":0.0}],"uuid":"a\\nb"},\n'
+        '    {"a":"\\u00e9","b":Infinity}\n'
+        "  ],\n"
+        '  "z": [\n'
+        "    {\n"
+        '      "y": "\\n"\n'
+        "    }\n"
+        "  ]\n"
+        "}\n"
+    )
+
+
+def test_prediction_report_without_request_rows_matches_one_shot_json(tmp_path) -> None:
+    nested = {"per_request": {"not": "rows"}, "y": [1, {"x": "\n"}], "empty": {}, "numbered": {2: "b", 1: "a"}}
+    report = {"completed_requests": 0, "per_request": [], "z": nested}
+    path = write_prediction_report(tmp_path, report)
+    assert path.read_bytes() == (json.dumps(report, indent=2, sort_keys=True) + "\n").encode()
 
 
 def test_failed_prediction_report_leaves_no_file(tmp_path):
@@ -3324,6 +3386,11 @@ def test_empty_telemetry_streams_are_written_with_zero_counts(tmp_path):
     manifest = write_telemetry(tmp_path, payload)
     assert manifest["record_counts"] == {"requests": 0, "samples": 0, "lifecycle": 0}
     assert all((tmp_path / name).read_text() == "" for name in manifest["artifacts"].values())
+
+
+def test_telemetry_rows_are_compact_json_lines_with_sorted_keys(tmp_path):
+    write_telemetry(tmp_path, {**_telemetry_payload(), "lifecycle": [{"b": 1.5, "a": "x"}, {"c": None}]})
+    assert (tmp_path / "telemetry-lifecycle.jsonl").read_bytes() == b'{"a":"x","b":1.5}\n{"c":null}\n'
 
 
 @pytest.mark.parametrize("invalid", [None, {}, [1], ["bad"]])
@@ -3341,6 +3408,7 @@ def test_failed_telemetry_serialization_removes_partial_artifacts(tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
+@pytest.mark.usefixtures("raw_data_coordinates")
 @pytest.mark.parametrize("detail", ["memory", "all"])
 @pytest.mark.parametrize("afd_roles", [("aggregated",), ("prefill",), ("decode",), ("prefill", "decode")])
 def test_native_afd_detail_reaches_final_cli_consumer(tmp_path, capsys, detail, afd_roles):

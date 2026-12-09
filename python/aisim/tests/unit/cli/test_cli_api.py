@@ -5,6 +5,8 @@
 Unit tests for CLI API functions.
 """
 
+import logging
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
@@ -13,12 +15,70 @@ import pytest
 from aisim.legacy_cli import CLIResult, cli_exp, cli_generate
 from aisim.sdk import common
 from aisim.sdk.errors import NoFeasibleConfigError
+from aisim.sdk.performance_result import MoECommFallback
 
 pytestmark = pytest.mark.unit
 
 
 class TestCLIEstimateUnit:
     """Unit tests for cli_estimate API internals."""
+
+    def test_static_estimate_cli_warns_for_both_fallback_donors(self, cli_parser, monkeypatch, caplog):
+        import aisim.legacy_cli.api as api
+        from aisim.legacy_cli.main import _run_estimate_mode
+
+        result = api.EstimateResult(
+            ttft=1.0,
+            tpot=2.0,
+            power_w=None,
+            isl=1024,
+            osl=32,
+            batch_size=1,
+            ctx_tokens=1024,
+            tp_size=1,
+            pp_size=1,
+            model_path="deepseek-ai/DeepSeek-R1",
+            system_name="gb200",
+            backend_name="sglang",
+            backend_version="test",
+            raw={},
+            mode="static",
+            moe_comm_fallbacks=(
+                MoECommFallback("context", "deepep_ht", 32, 8, 8, 1),
+                MoECommFallback("generation", "deepep_ll", 32, 8, 4, 1),
+            ),
+        )
+        estimate = MagicMock(return_value=result)
+        monkeypatch.setattr(api, "cli_estimate", estimate)
+        args = cli_parser.parse_args(
+            [
+                "estimate",
+                "--model-path",
+                result.model_path,
+                "--system",
+                result.system_name,
+                "--backend",
+                result.backend_name,
+                "--estimate-mode",
+                "static",
+                "--nextn",
+                "0",
+            ]
+        )
+
+        with caplog.at_level(logging.WARNING, logger="aisim.legacy_cli.main"):
+            _run_estimate_mode(args)
+
+        estimate.assert_called_once()
+        assert estimate.call_args.kwargs["mode"] == "static"
+        assert (
+            "Estimated MoE communication latency used fallback silicon data: "
+            "context/deepep_ht: requested EP32/node8; using EP8/node1 silicon data." in caplog.messages
+        )
+        assert (
+            "Estimated MoE communication latency used fallback silicon data: "
+            "generation/deepep_ll: requested EP32/node8; using EP4/node1 silicon data." in caplog.messages
+        )
 
     @pytest.mark.parametrize("mode", ["agg", "disagg"])
     @pytest.mark.parametrize("power_fields", [{}, {"power_w": None}, {"power_w": 0.0}, {"power_w": 450.0}])
@@ -40,7 +100,9 @@ class TestCLIEstimateUnit:
         session.run_disagg.return_value = summary
         monkeypatch.setattr(inference_session, "InferenceSession", lambda *args, **kwargs: session)
         monkeypatch.setattr(inference_session, "DisaggInferenceSession", lambda *args, **kwargs: session)
-        monkeypatch.setattr(perf_database, "get_database_view", lambda *args, **kwargs: object())
+        monkeypatch.setattr(
+            perf_database, "get_database_view", lambda *args, **kwargs: SimpleNamespace(version="1.3.0")
+        )
         monkeypatch.setattr(backend_factory, "get_backend", lambda *args, **kwargs: object())
         monkeypatch.setattr(models, "get_model", lambda *args, **kwargs: object())
         monkeypatch.setattr(api, "resolve_context_fmha_by_data", lambda *args, **kwargs: None)
@@ -74,7 +136,8 @@ class TestCLIEstimateUnit:
         import aisim.sdk.inference_session as inference_session
 
         captured = {}
-        database = object()
+        database = SimpleNamespace(version="1.3.0")
+        fallbacks = (MoECommFallback("generation", "nvlink_two_sided", 32, 8, 4, 1),)
 
         def fake_resolve(model_config, **kwargs):
             captured["resolver_config"] = model_config
@@ -85,7 +148,8 @@ class TestCLIEstimateUnit:
             }
             model_config.num_gpus_per_node = 4
 
-        def fake_get_model(_model_path, model_config, _backend_name):
+        def fake_get_model(_model_path, model_config, _backend_name, *, database):
+            assert database.version == "1.3.0"
             captured["built_config"] = model_config
             return object()
 
@@ -100,7 +164,7 @@ class TestCLIEstimateUnit:
                 return 1.0
 
             def get_moe_comm_fallbacks(self):
-                return ()
+                return fallbacks
 
         class FakeSession:
             def __init__(self, model, loaded_database, backend):
@@ -116,7 +180,7 @@ class TestCLIEstimateUnit:
         monkeypatch.setattr(api, "resolve_model_config_moe_comm", fake_resolve)
         monkeypatch.setattr(inference_session, "InferenceSession", FakeSession)
 
-        api._run_static_estimate(
+        result = api._run_static_estimate(
             static_mode="static_gen",
             model_path="deepseek-ai/DeepSeek-R1",
             system_name="gb200",
@@ -154,6 +218,7 @@ class TestCLIEstimateUnit:
             get_model=fake_get_model,
         )
 
+        assert result.moe_comm_fallbacks == fallbacks
         assert captured["built_config"] is captured["resolver_config"]
         assert captured["built_config"].moe_comm_backend["generation"] == "nvlink_two_sided"
         assert captured["resolver_kwargs"] == {

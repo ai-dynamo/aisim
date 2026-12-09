@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::common::error::AicError;
-use crate::memo::Memo;
+use crate::memo::{Memo, MemoSlot, OnThread};
 use crate::operators::base::PerformanceResult;
 use crate::operators::op::MemoField;
 use crate::operators::{Dsv41StageOp, Op, RuntimeContext};
@@ -35,12 +35,16 @@ pub(crate) enum OpList {
 pub(crate) struct OpMemo {
     /// Each op's field by list and index, computed once from the lists.
     fields: [Box<[Option<MemoField>]>; 2],
+    /// One row per (batch size, token count) shape, addressed by op index.
+    decode_rows: Memo<(u32, u32), DecodeRow>,
     /// Keyed by list, index and field value ([`Self::key`]).
     results: Memo<u64, PerformanceResult>,
     /// A generation stage's children that read only the token count, in
     /// child order with `None` for the others; keyed like `results`.
     stage_children: Memo<u64, Arc<[Option<PerformanceResult>]>>,
 }
+
+type DecodeRow = Arc<[Option<MemoSlot<PerformanceResult>>]>;
 
 impl OpMemo {
     /// A memo for walks of `context_ops` and `generation_ops`; it starts
@@ -50,9 +54,25 @@ impl OpMemo {
         Self {
             fields: [fields(context_ops), fields(generation_ops)],
             results: Memo::flat(capacity).verifying_hits(),
+            // One row per decode batch size up to the default `max_sequences`, about 136 B per op.
+            decode_rows: Memo::flat(256),
             // One entry per generation stage and token count, about 1.5 KB each.
             stage_children: Memo::flat(4096).verifying_hits(),
         }
+    }
+
+    fn decode_row(&self, ctx: &RuntimeContext) -> DecodeRow {
+        let fields = &self.fields[OpList::Generation as usize];
+        self.decode_rows
+            .get_or_price(&OnThread, (ctx.batch_size, ctx.num_tokens), || {
+                Ok::<_, std::convert::Infallible>(
+                    fields
+                        .iter()
+                        .map(|field| field.map(|_| MemoSlot::default()))
+                        .collect(),
+                )
+            })
+            .unwrap()
     }
 
     #[cfg(test)]
@@ -120,13 +140,16 @@ fn shared_query(
     index: usize,
     op: &Op,
     ctx: &RuntimeContext,
+    past: u32,
 ) -> Result<PerformanceResult, AicError> {
     match (op_memo, op) {
         (Some(op_memo), Op::Dsv41Stage(stage)) if !stage.is_context => {
             op_memo.query_stage(db, list, index, stage, ctx)
         }
-        (Some(op_memo), _) => op_memo.query(db, list, index, ctx, || op.query(db, ctx)),
-        (None, _) => op.query(db, ctx),
+        (Some(op_memo), _) => op_memo.query(db, list, index, ctx, || {
+            op.query_with_decode_history(db, ctx, past)
+        }),
+        (None, _) => op.query_with_decode_history(db, ctx, past),
     }
 }
 
@@ -394,7 +417,7 @@ pub(crate) fn run_context_ops_planned<'a>(
                 seq_imbalance_correction_scale,
                 None,
             );
-            shared_query(op_memo, db, OpList::Context, index, op, &ctx)
+            shared_query(op_memo, db, OpList::Context, index, op, &ctx, ctx.s)
         })?;
         total += result.latency_ms;
         on_op(index, op, result);
@@ -527,15 +550,21 @@ pub(crate) fn run_generation_ops_step_beamed_with<'a>(
     only_generation_attention: bool,
     mut on_op: impl FnMut(&'a Op, PerformanceResult),
 ) -> Result<f64, AicError> {
+    let ctx = generation_op_runtime(
+        batch_size,
+        beam_width,
+        kv_seq_tokens,
+        gen_seq_imbalance_correction_scale,
+        0,
+        None,
+    );
     run_generation_ops_step_planned(
         ops,
         None,
         None,
         db,
-        batch_size,
-        beam_width,
-        kv_seq_tokens,
-        gen_seq_imbalance_correction_scale,
+        &ctx,
+        kv_seq_tokens.saturating_sub(1),
         only_generation_attention,
         |_, op, result| on_op(op, result.into_owned()),
     )
@@ -550,30 +579,26 @@ pub(crate) fn run_generation_ops_step_planned<'a>(
     plan: Option<&OpListPlan>,
     op_memo: Option<&OpMemo>,
     db: &PerfDatabase,
-    batch_size: u32,
-    beam_width: u32,
-    kv_seq_tokens: u32,
-    gen_seq_imbalance_correction_scale: f64,
+    ctx: &RuntimeContext,
+    past: u32,
     only_generation_attention: bool,
     mut on_op: impl FnMut(usize, &'a Op, Cow<'_, PerformanceResult>),
 ) -> Result<f64, AicError> {
     let mut memo = QueryMemo::new(plan, ops);
-    let ctx = generation_op_runtime(
-        batch_size,
-        beam_width,
-        kv_seq_tokens,
-        gen_seq_imbalance_correction_scale,
-        0,
-        None,
-    );
+    // Keep attention-only walks and plans with within-step sharing on their existing path.
+    let row = op_memo
+        .filter(|_| !only_generation_attention && plan.is_some_and(|p| p.query_slots() == 0))
+        .map(|memo| memo.decode_row(ctx));
     let mut total = 0.0_f64;
     for (index, op) in ops.iter().enumerate() {
         if only_generation_attention && !op.is_generation_attention() {
             continue;
         }
-        let result = memo.query(index, || {
-            shared_query(op_memo, db, OpList::Generation, index, op, &ctx)
-        })?;
+        let price = || shared_query(op_memo, db, OpList::Generation, index, op, ctx, past);
+        let result = match row.as_ref().and_then(|row| row[index].as_ref()) {
+            Some(slot) => Cow::Borrowed(slot.get_or_price(db, price)?),
+            None => memo.query(index, price)?,
+        };
         total += result.latency_ms;
         on_op(index, op, result);
     }
@@ -598,7 +623,7 @@ pub(crate) fn query_generation_op(
     prefix: u32,
     x_override: Option<u32>,
 ) -> Result<PerformanceResult, AicError> {
-    op.query(
+    op.query_with_decode_history(
         db,
         &generation_op_runtime(
             batch_size,
@@ -608,6 +633,7 @@ pub(crate) fn query_generation_op(
             prefix,
             x_override,
         ),
+        kv_seq_tokens.saturating_sub(1),
     )
 }
 
@@ -713,7 +739,7 @@ pub(crate) fn get_mix_step_ops<'a>(
             num_image_tokens: 0,
         };
         let result = memo.query(index, || {
-            shared_query(op_memo, db, OpList::Context, index, op, &ctx)
+            shared_query(op_memo, db, OpList::Context, index, op, &ctx, ctx.s)
         })?;
         total += result.latency_ms;
         on_op(true, index, op, &ctx, result, 1.0);
@@ -752,7 +778,7 @@ pub(crate) fn get_mix_step_ops<'a>(
             num_image_tokens: 0,
         };
         let result = memo.query(index, || {
-            shared_query(op_memo, db, OpList::Context, index, op, &ctx)
+            shared_query(op_memo, db, OpList::Context, index, op, &ctx, ctx.s)
         })?;
         total += result.latency_ms / scale_factor;
         on_op(true, index, op, &ctx, result, scale_factor);
@@ -782,7 +808,15 @@ pub(crate) fn get_mix_step_ops<'a>(
                 num_image_tokens: 0,
             };
             let result = memo.query(index, || {
-                shared_query(op_memo, db, OpList::Generation, index, op, &ctx)
+                shared_query(
+                    op_memo,
+                    db,
+                    OpList::Generation,
+                    index,
+                    op,
+                    &ctx,
+                    kv_per_decode_req,
+                )
             })?;
             total += result.latency_ms;
             on_op(false, index, op, &ctx, result, 1.0);
@@ -800,6 +834,15 @@ mod tests {
     use crate::perf_database::energy_test_fixtures::{
         Col, write_energy_systems_root, write_parquet,
     };
+
+    #[test]
+    fn decode_rows_keep_256_batch_sizes() {
+        let op = Op::Gemm(GemmOp::new("gemm", 1024, 1024, GemmQuantMode::Bfloat16));
+        let memo = OpMemo::new(16, &[], std::slice::from_ref(&op));
+        let row = |batch| memo.decode_row(&generation_op_runtime(batch, 1, 512, 1.0, 0, None));
+        let rows: Vec<_> = (1..=256).map(row).collect();
+        assert!(Arc::ptr_eq(&rows[0], &row(1)));
+    }
 
     #[test]
     fn dsv41_stage_memo_preserves_first_child_error_and_omits_failed_children() {
@@ -877,8 +920,8 @@ mod tests {
                     format!("{:?}", stage.query(&db, &ctx).unwrap_err()),
                     expected
                 );
-                let error =
-                    shared_query(Some(&memo), &db, OpList::Generation, 0, &op, &ctx).unwrap_err();
+                let error = shared_query(Some(&memo), &db, OpList::Generation, 0, &op, &ctx, s)
+                    .unwrap_err();
                 assert_eq!(format!("{error:?}"), expected);
                 assert_eq!(memo.stage_children.len(), 1);
                 let key = OpMemo::key(OpList::Generation, 0, ctx.num_tokens);

@@ -92,6 +92,7 @@ def test_native_graph_boundary_precision_and_state(path, backend, tp):
     assert model.get_kvcache_bytes_per_sequence(0) == state + 11 * 2048
     assert model.get_kvcache_bytes_per_sequence(131072) == state + 11 * 71436288
     assert model.get_kvcache_bytes_per_sequence(4) - model.get_kvcache_bytes_per_sequence(3) == 11 * 644
+    assert model.get_kvcache_rank_bytes_per_token() == 5995.0
     fixed = model.get_kvcache_bytes_per_sequence(0)
     assert model.get_kvcache_batch_capacity(2 * fixed + 5995 * 8192, 2) == 8192
 
@@ -299,8 +300,9 @@ def test_sol_tp8_preserves_hopper_kv_identity_with_fixed_runtimes(backend, versi
     # inventory exceeds TP4 headroom on H100). SOL needs only the system spec.
     # Fixed runtime versions admit both KV identities without coercing FP8
     # to BF16; the selected identity must survive a saved-config round trip.
-    # These runtimes are not yet packaged query-version slots: use the public
-    # opt-in without claiming a maintained measured-data baseline.
+    # SGLang 0.5.22 has no packaged data and is not a query-version slot (vLLM
+    # 0.32.0 is the current slot): use the public opt-in without claiming a
+    # maintained measured-data baseline.
     monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "1")
     config = ForwardPassPerfModelConfig(
         model="zai-org/GLM-5.3-Flash",
@@ -362,10 +364,10 @@ def _hopper_sol(system, backend, tp, kv=None, backend_version=None):
 def test_fp8_sparse_kv_is_rejected_on_hopper_with_older_runtimes(system, tp, backend, version, monkeypatch):
     # The pinned older runtimes lack the Hopper FP8 KV fixes; selecting a
     # newer runtime must not silently change the behavior of these versions.
-    # These are raw data coordinates: sglang 0.5.20 sits between the
-    # previous (0.5.14) and current (0.5.21) slots since the 2026-10
-    # campaign, so the fixture escape is needed exactly as in the fixed-
-    # runtime test below.
+    # These are raw data coordinates: since the 2026-11 campaign vLLM 0.31.0
+    # sits between the previous (0.30.0) and current (0.32.0) slots and SGLang
+    # 0.5.20 is older than both of its slots, so the fixture escape is needed
+    # exactly as in the fixed-runtime test below.
     monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "1")
     for kv in ("fp8", None):
         with pytest.raises(Exception, match=r"SM90.*bfloat16"):
@@ -394,9 +396,8 @@ def test_hopper_kv_capability_is_versioned_in_compiled_engine_handles(backend, v
     # without forward-pass readiness; the runtime-version rule holds there too.
     from aisim_core.sdk.engine import EngineHandle
 
-    # Every version here is a raw data coordinate (the fixed runtimes, and
-    # sglang 0.5.20 which sits between the previous and current slots since
-    # the 2026-10 campaign); vllm 0.31.0 happens to be the derived `next`.
+    # vLLM 0.31.0, SGLang 0.5.20 and SGLang 0.5.22 are raw data coordinates
+    # outside the slots; vLLM 0.32.0 is the current slot.
     monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "1")
 
     def compile_handle(kv):
@@ -446,6 +447,8 @@ def test_sglang_bf16_kv_doubles_only_the_latent_cache():
     per_pool = {m: m.get_kvcache_bytes_per_sequence(4) - m.get_kvcache_bytes_per_sequence(0) for m in (fp8, bf16)}
     assert per_pool[fp8] == 11 * (4 * 512 + 132)
     assert per_pool[bf16] == 11 * (4 * 1024 + 132)
+    assert fp8.get_kvcache_rank_bytes_per_token() == 11 * (512 + 33)
+    assert bf16.get_kvcache_rank_bytes_per_token() == 11 * (1024 + 33)
     long = {m: m.get_kvcache_bytes_per_sequence(131072) - m.get_kvcache_bytes_per_sequence(0) for m in (fp8, bf16)}
     assert long[bf16] - long[fp8] == 11 * 131072 * 512
 
@@ -585,11 +588,20 @@ def test_silicon_requires_exact_runtime_glm_tables():
 
 @pytest.mark.parametrize(
     ("path", "system", "tp", "kv"),
-    [("nvidia/GLM-5.3-Flash-NVFP4", "gb300", 4, None), ("zai-org/GLM-5.3-Flash", "h200_sxm", 8, "bfloat16")],
+    [
+        ("nvidia/GLM-5.3-Flash-NVFP4", "b300_sxm", 4, None),
+        ("nvidia/GLM-5.3-Flash-NVFP4", "gb200", 4, None),
+        ("zai-org/GLM-5.3-Flash", "gb200", 4, None),
+        ("nvidia/GLM-5.3-Flash-NVFP4", "gb300", 4, None),
+        ("zai-org/GLM-5.3-Flash", "h100_sxm", 8, "bfloat16"),
+        ("zai-org/GLM-5.3-Flash", "h200_sxm", 4, "bfloat16"),
+    ],
 )
 def test_packaged_silicon_prices_each_sparse_attention_layer_from_its_table(path, system, tp, kv):
+    # The current vLLM slot: the GLM-5.3-Flash attention and all-reduce tables are
+    # packaged for it on these systems. The Hopper tables hold BF16-KV rows.
     config = replace(
-        _config("SILICON", backend_version="0.31.0", enable_shared_layer=False),
+        _config("SILICON", enable_shared_layer=False),
         model=path,
         system=system,
         tp=tp,
@@ -608,19 +620,27 @@ def test_packaged_silicon_prices_each_sparse_attention_layer_from_its_table(path
         model.close()
 
 
-@pytest.mark.parametrize(("backend", "version"), _HOPPER_FP8_RUNTIMES)
+@pytest.mark.parametrize(
+    ("backend", "version", "message"),
+    [("vllm", "0.32.0", "exact runtime"), ("sglang", "0.5.22", "perf data directory not found")],
+)
 @pytest.mark.parametrize("system", ["h100_sxm", "h200_sxm"])
-def test_fixed_hopper_fp8_runtimes_still_require_exact_silicon_tables(system, backend, version, monkeypatch):
+def test_fixed_hopper_fp8_runtimes_still_require_exact_silicon_tables(system, backend, version, message, monkeypatch):
     monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "1")
     config = _config("SILICON", backend, backend_version=version, kvcache_quant_mode="fp8").to_dict()
     config.update(system=system, tp=8, moe_tp_size=8)
     # Enabling the runtime's FP8 capability does not make analytical estimates
     # or rows from an older runtime eligible for strict measured prediction.
-    # No data directory is packaged for either new runtime, so loading fails
-    # before the per-table exact-runtime readiness check.
-    with pytest.raises(PerfDataNotAvailableError, match="perf data directory not found") as error:
+    # No data directory is packaged for SGLang 0.5.22, so loading fails before the
+    # per-table exact-runtime readiness check. At vLLM 0.32.0 the exact-runtime check
+    # refuses the configuration: the default shared layer also loads the 0.31.0
+    # all-reduce table (H100), or no GLM-5.3-Flash attention table is packaged (H200).
+    with pytest.raises(PerfDataNotAvailableError, match=message) as error:
         RustForwardPassPerfModel.best_available(ForwardPassPerfModelConfig(**config))
-    assert f"system={system}, backend={backend}, version={version}" in str(error.value)
+    if message == "perf data directory not found":
+        assert f"system={system}, backend={backend}, version={version}" in str(error.value)
+    else:
+        assert f"{backend}/{version}" in str(error.value)
 
 
 @pytest.mark.parametrize("backend", ["vllm", "sglang"])
@@ -629,8 +649,10 @@ def test_hybrid_is_constructible_and_labels_analytical_fallbacks(backend):
     try:
         ops = model.static_phase_diagnostics(batch_size=2, context_length=4096, prefix=0, prefill=True)
         sources = {op["name"]: op["source"] for op in ops}
-        # No GLM attention table ships yet: the sparse layers report SOL.
-        assert {sources[f"attention_{layer}"] for layer in range(3, 45, 4)} == {"sol"}
+        # The GB300 attention table ships for the current vLLM slot; none ships for
+        # the current SGLang slot, where the sparse layers report SOL.
+        expected = "silicon" if backend == "vllm" else "sol"
+        assert {sources[f"attention_{layer}"] for layer in range(3, 45, 4)} == {expected}
         assert all(op["latency_ms"] > 0 for op in ops if op["name"].startswith("attention_"))
     finally:
         model.close()
@@ -798,13 +820,16 @@ def test_tp1_fits_one_gb300_only_with_the_nvfp4_checkpoint(backend, version, tmp
             systems_path=str(root),
         )
 
-    assert estimate("nvidia/GLM-5.3-Flash-NVFP4", "nvfp4")["total_kv_size_bytes"] > 0
+    nvfp4_estimate = estimate("nvidia/GLM-5.3-Flash-NVFP4", "nvfp4")
+    assert nvfp4_estimate["total_kv_size_bytes"] > 0
+    assert nvfp4_estimate["kv_size_per_token_bytes"] == 5995.0
     with pytest.raises(ValueError, match="no KV budget"):
         estimate("zai-org/GLM-5.3-Flash", "fp8_block")
 
 
 @pytest.mark.parametrize("system", ["h100_sxm", "h200_sxm"])
-def test_vllm_bf16_kv_on_hopper_is_priced_like_sglang_bf16(system):
+def test_vllm_bf16_kv_on_hopper_is_priced_like_sglang_bf16(system, monkeypatch):
+    monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "1")
     # Stock vLLM 0.31.0 on SM90 serves BF16 KV only. Its cache payload equals
     # SGLang BF16 (512 x 2 B latent per token per sparse layer, index keys and
     # pool tails unchanged); FP8 keeps 512 B per token on capable runtimes.
@@ -988,3 +1013,30 @@ def test_public_session_never_answers_glm_from_a_borrowed_runtime(tmp_path, shar
         assert ("0.30.0" in str(error.value)) is shared_layer
     finally:
         _engine_handle_cache_clear()
+
+
+@pytest.mark.parametrize("path", MODEL_REVISIONS)
+@pytest.mark.parametrize("backend", ["vllm", "sglang"])
+def test_rtx_pro_6000_server_has_scalar_fp32_flops_for_glm53flash_sol(path, backend):
+    from aisim_core.sdk.perf_database import get_database_view
+
+    db = get_database_view("rtx_pro_6000_server", backend, "current", allow_missing_data=True, database_mode="SOL")
+    assert db.system_spec["gpu"]["fp32_flops"] == 116_951_040_000_000
+    config = ForwardPassPerfModelConfig(
+        model=path,
+        system="rtx_pro_6000_server",
+        backend=backend,
+        worker_type="aggregated",
+        tp=4,
+        moe_tp_size=4,
+        moe_ep_size=1,
+        database_mode="SOL",
+        estimation_mode="op_level",
+        fallback_policy="deny",
+    )
+    model = RustForwardPassPerfModel.best_available(config)
+    try:
+        assert model.static_phase_latency(batch_size=4, input_tokens=1024, output_tokens=2, prefill=True) > 0
+        assert model.static_phase_latency(batch_size=4, input_tokens=1024, output_tokens=2, prefill=False) > 0
+    finally:
+        model.close()

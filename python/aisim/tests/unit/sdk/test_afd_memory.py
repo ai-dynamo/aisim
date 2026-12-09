@@ -9,11 +9,13 @@ plan weights and per-rank buffer peaks are accounted for independently.
 
 from __future__ import annotations
 
+import importlib
+import sys
 from types import SimpleNamespace
 
 import pytest
 
-import aisim.sdk.afd_memory as afd_memory
+import aisim.afd_memory as afd_memory
 from aisim_core.sdk.config import ModelConfig
 from aisim_core.sdk.memory import kv_cache_budget_bytes
 
@@ -30,6 +32,14 @@ def _pure_model(monkeypatch):
 
 _CAPACITY_BYTES = 140 * (1 << 30)
 _CAPACITY_GB = _CAPACITY_BYTES / (1 << 30)
+
+
+def test_legacy_sdk_import_path_is_the_same_module():
+    """Old imports and patches must reach the module the Rust core calls."""
+    legacy = importlib.import_module("aisim.sdk.afd_memory")
+
+    assert legacy is afd_memory
+    assert sys.modules["aisim.sdk.afd_memory"] is sys.modules["aisim.afd_memory"]
 
 
 @pytest.mark.parametrize("tp,ep", [(1, 1)])
@@ -96,7 +106,9 @@ def _install(monkeypatch, **backend_kwargs) -> tuple[_FakeBackend, list[dict]]:
     monkeypatch.setattr(
         afd_memory,
         "get_database_view",
-        lambda *a, **k: SimpleNamespace(system_spec={"gpu": {"mem_capacity": _CAPACITY_BYTES}}),
+        lambda system, backend, version, **k: SimpleNamespace(
+            version=version, system_spec={"gpu": {"mem_capacity": _CAPACITY_BYTES}}
+        ),
     )
     monkeypatch.setattr(
         afd_memory,
@@ -108,7 +120,7 @@ def _install(monkeypatch, **backend_kwargs) -> tuple[_FakeBackend, list[dict]]:
     monkeypatch.setattr(afd_memory, "resolve_context_fmha_by_data", lambda *a, **k: None)
     monkeypatch.setattr(afd_memory, "resolve_dsv4_moe_arch", lambda *a, **k: None)
     monkeypatch.setattr(afd_memory, "_resolve_afd_execution_quantization", lambda *a, **k: None)
-    monkeypatch.setattr(afd_memory, "get_model", lambda path, config, backend: SimpleNamespace(config=config))
+    monkeypatch.setattr(afd_memory, "get_model", lambda path, config, backend, database: SimpleNamespace(config=config))
 
     # Spy on _pool_memory to see the phase/batch/weight selection of the
     # check loop (the real body still runs against the fake backend).
@@ -131,7 +143,7 @@ def test_custom_systems_roots_reach_fit_and_kv_budget(monkeypatch, tmp_path, sel
 
     def database(system, backend, version, **kwargs):
         database_roots.append((system, kwargs["systems_paths"]))
-        return SimpleNamespace(system_spec={"gpu": {"mem_capacity": _CAPACITY_BYTES}})
+        return SimpleNamespace(version=version, system_spec={"gpu": {"mem_capacity": _CAPACITY_BYTES}})
 
     def latest(system, backend, **kwargs):
         version_roots.append((system, kwargs["systems_paths"]))
@@ -333,7 +345,7 @@ def test_hetero_pools_resolve_their_own_latest_versions(monkeypatch):
 
     def record_view(system, backend_name, version, **kwargs):
         views.append((system, version))
-        return SimpleNamespace(system_spec={"gpu": {"mem_capacity": _CAPACITY_BYTES}})
+        return SimpleNamespace(version=version, system_spec={"gpu": {"mem_capacity": _CAPACITY_BYTES}})
 
     monkeypatch.setattr(afd_memory, "get_database_view", record_view)
     fraction_versions: list[str] = []
@@ -362,7 +374,7 @@ def test_explicit_backend_version_applies_to_both_pools(monkeypatch):
 
     def record_view(system, backend_name, version, **kwargs):
         views.append((system, version))
-        return SimpleNamespace(system_spec={"gpu": {"mem_capacity": _CAPACITY_BYTES}})
+        return SimpleNamespace(version=version, system_spec={"gpu": {"mem_capacity": _CAPACITY_BYTES}})
 
     monkeypatch.setattr(afd_memory, "get_database_view", record_view)
 
@@ -506,8 +518,9 @@ def test_kv_gate_agrees_with_the_shared_budget_formula(monkeypatch, of_free, res
         _check_a_pool(a_weight_gb=weights)
 
 
+@pytest.mark.usefixtures("raw_data_coordinates")
 def test_mtp_memory_scales_only_decode_and_reduces_kv_budget():
-    from aisim.sdk.backends.factory import get_backend
+    from aisim_core.sdk.backends.factory import get_backend
 
     backend = get_backend("sglang")
     common = dict(
@@ -566,9 +579,9 @@ def test_memory_keeps_explicit_source_policies(monkeypatch, database_mode):
     _install(monkeypatch, free_fraction=0.9)
     seen = []
 
-    def database(*args, **kwargs):
+    def database(system, backend, version, **kwargs):
         seen.append(kwargs)
-        return SimpleNamespace(system_spec={"gpu": {"mem_capacity": _CAPACITY_BYTES}})
+        return SimpleNamespace(version=version, system_spec={"gpu": {"mem_capacity": _CAPACITY_BYTES}})
 
     monkeypatch.setattr(afd_memory, "get_database_view", database)
     common = dict(

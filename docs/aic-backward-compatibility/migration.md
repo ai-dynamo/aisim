@@ -7,10 +7,13 @@ SPDX-License-Identifier: Apache-2.0
 
 This guide maps existing AIConfigurator commands and Python/Rust APIs to implemented
 AISim interfaces. A mapping does not imply identical estimation or search
-semantics. Workflows without a unified replacement use the bundled compatibility
-CLI or SDK.
+semantics. Workflows without a unified replacement are listed under
+[Compatibility-only workflows](#compatibility-only-workflows). They remain available
+through the legacy `aiconfigurator` command in the current AISim wheel; some go
+away without a unified replacement when that command is removed.
 
-The guide describes AISim 0.13.0. Published AIC and AISim 0.12.0 artifacts
+The package and import migration began in AISim 0.13.0; the command mappings
+below describe the current source. Published AIC and AISim 0.12.0 artifacts
 retain their original behavior. For upstream source provenance and synchronization, see
 [AIC synchronization](../ci/aic-sync.md).
 
@@ -34,10 +37,10 @@ before installing the `aisim` wheel. Both console commands, `aisim` and
 `aiconfigurator`, come from that wheel. There is no separate core wheel.
 See the [installation guide](../getting-started/installation.md).
 
-| AIConfigurator 0.12.0 surface | AISim 0.13.0 surface | Compatibility |
+| AIConfigurator 0.12.0 surface | Current AISim surface | Compatibility |
 | --- | --- | --- |
 | Python distribution `aiconfigurator` | `aisim` | The `aiconfigurator` command remains; the Python import namespace is removed in 0.13.0 |
-| CLI `aiconfigurator ...` | `aisim predict` / `aisim recommend` for new simulation workflows; `aiconfigurator ...` for compatibility-only workflows | See [command mapping](#command-mapping); this is not a flag-compatible rename |
+| CLI `aiconfigurator ...` | `aisim predict` / `aisim recommend`; the generator API for deployment files | See [command mapping](#command-mapping); this is not a flag-compatible rename, and some workflows have no unified replacement |
 | Python distribution `aiconfigurator-core` | included in `aisim` | No separate core distribution is installed |
 | `aiconfigurator_core` | `aisim_core` from the `aisim` wheel | Update Python imports for 0.13.0 |
 | `aiconfigurator_core.sdk` | `aisim_core.sdk` in the same wheel | The old import path is removed in 0.13.0 |
@@ -59,12 +62,32 @@ converter for AIC experiment files or a flag-compatible CLI rename.
 
 | AIC command | Implemented destination | Difference / boundary |
 | --- | --- | --- |
-| `generate` | Bundled `aiconfigurator cli generate` | No unified `generate` command. Deployment files remain a compatibility/generator SDK workflow. |
-| `estimate` | `aisim predict` | Serving simulation uses arrivals and scheduler-formed batches. Static fixed-batch diagnostics remain in AIC. |
-| `support` | Bundled `aiconfigurator cli support` | No unified support-query command. |
+| `generate` | `aisim.generator.api.generate_naive_config` | Same starting aggregated deployment, without a recommendation sweep; pass `model_path`, `system`, `total_gpus`, and `output_dir` (plus `backend` when needed). No `aisim generate` command. See the example below. |
+| `estimate` | `aisim predict` | Serving simulation uses arrivals and scheduler-formed batches. Static estimates (fixed batch, prefill-only, decode-only) and the fixed cached-token assumption (`--prefix`) remain available through the legacy command until its removal, without a unified replacement. |
+| `support` | No unified replacement | Support queries remain available through the legacy `aiconfigurator cli support` command until its removal. |
 | `recommend` | `aisim recommend` with `optimization.target: min_gpus` | Smallest qualifying candidate evaluated; not AIC's analytical replica sizing or proof of a global minimum. |
 | `default` | `aisim recommend` | Choose workload, GPU ceiling, objective, and search budget explicitly. |
-| `exp` | Bundled `aiconfigurator cli exp` | Translate individual experiments to `predict` or `recommend`; no equivalent named-file orchestration. |
+| `exp` | One or more `aisim predict` or `aisim recommend` commands per serving experiment | No equivalent named-file orchestration. Expand search dimensions unsupported by `recommend` into separate pinned predictions; see [context parallelism](#context-parallelism). Compatibility-only workflows below still have no unified equivalent. |
+
+For the same starting deployment that `aiconfigurator cli generate` creates,
+call its underlying function directly:
+
+```python
+from aisim.generator.api import generate_naive_config
+
+result = generate_naive_config(
+    model_path="Qwen/Qwen3-32B",
+    system="h200_sxm",
+    total_gpus=8,
+    backend="vllm",
+    output_dir="./deployment",
+)
+```
+
+This chooses a starting aggregated configuration and writes deployment artifacts
+without running a recommendation sweep or validating deployment memory. To
+generate artifacts from a selected recommendation instead, follow the
+[deployment-generation recipe](../sweeper/deployment-generation.md).
 
 See the [legacy command reference](cli.md) for compatibility
 arguments. `aisim onboard` is an additional FPM onboarding workflow, not an
@@ -73,10 +96,12 @@ AIC command replacement; see the [onboarding guide](../perf-model/fpm-self-servi
 ## Verified serving examples
 
 These examples use the offline `engine` stack, H200 op-level performance data,
-and vLLM 0.24.0. Run them in one working directory with fresh output directories.
+and the `current` vLLM data version. Run them in one working directory with
+fresh output directories.
 They describe simulated serving traffic, not fixed-batch AIC results.
 [Archived example checks](../../benchmarks/evidence/migration/examples.json) retain the exact source
-revision, environment and commands used at capture time. They are historical
+revision, environment and commands used at capture time, when the examples
+pinned vLLM 0.24.0. They are historical
 execution evidence, not current qualification or silicon-accuracy results.
 
 ### Predict one deployment
@@ -95,7 +120,7 @@ engine:
   model: meta-llama/Meta-Llama-3.1-8B
   hardware: h200_sxm
   backend: vllm
-  backend_version: "0.24.0"
+  backend_version: current
   workers:
     aggregated:
       parallelism: {tensor: 2, replicas: 1}
@@ -124,7 +149,7 @@ engine:
   model: meta-llama/Meta-Llama-3.1-8B
   hardware: h200_sxm
   backend: vllm
-  backend_version: "0.24.0"
+  backend_version: current
   workers:
     aggregated:
       parallelism: {preset: default}
@@ -205,7 +230,20 @@ aggregate latency only. See [optimization goals](../sweeper/optimization-goals.m
 ### Context parallelism
 
 Unified `predict` exposes two per-role controls under
-`engine.workers.<role>.parallelism`; `recommend` does not sweep them.
+`engine.workers.<role>.parallelism`; `recommend` does not sweep them and rejects
+`prefill_context` above one. An AIC experiment that sweeps
+`prefill_cp_candidates` therefore needs a separate `aisim predict` invocation
+for every valid combination of CP and all other applicable search dimensions,
+including tensor parallelism. Pin every searched setting to its value in that
+combination; keep only settings that were not searched fixed across runs.
+
+For example, if `prefill_cp_candidates: [1, 2]` and
+`prefill_tp_candidates: [1, 2]` are swept and all four combinations are valid,
+run predictions with `(prefill_context, tensor)` set to `(1, 1)`, `(1, 2)`,
+`(2, 1)`, and `(2, 2)` under `engine.workers.prefill.parallelism`. Pinning tensor
+parallelism to one would omit two candidates. One named experiment can require
+several prediction commands. Keep the sweep on the legacy `aiconfigurator cli exp`
+command if you do not enumerate all applicable combinations.
 
 | AIC input | Prediction input | Meaning |
 | --- | --- | --- |
@@ -518,20 +556,25 @@ See [AFD topology and limits](../sweeper/afd-topology.md).
 
 ## Compatibility-only workflows
 
+Static estimates, the fixed cached-token assumption, and support queries have no
+`aisim predict` or `aisim recommend` equivalent. They remain available through
+the legacy command until its removal.
+
 | Workflow | Current boundary |
 | --- | --- |
-| Static `static`, `static_ctx`, `static_gen` estimates | Keep AIC/SDK for fixed-batch, prefill-only, or decode-only diagnostics. Serving concurrency and scheduler admission limits do not fix every batch size. |
-| Fixed cached-token assumption | Keep AIC `--prefix` for controlled cached-prefix estimates. Shared input in Replay preserves cold-cache behavior. |
-| Deployment artifacts | Use bundled AIC or the generator SDK. `recommendations/*.yaml` are simulation inputs, not launch scripts or Kubernetes manifests. AIC `default`/`exp` can generate artifacts with `--save-dir`; EPD/AFD and heterogeneous generation are unsupported. |
-| Named experiments and support queries | Keep AIC `exp` and `support`. Migrate individual experiments separately. Estimator coverage alone does not establish end-to-end topology support. |
+| Static `static`, `static_ctx`, `static_gen` estimates | No unified CLI replacement; legacy static estimates remain available until the `aiconfigurator` command is removed. The Python SDK retains fixed-batch prefill and decode [static phase diagnostics](../perf-model/api/python.md#static-phase-diagnostics) through `RustForwardPassPerfModel.static_phase_diagnostics(batch_size=..., context_length=..., prefill=...)`. `aisim predict` simulates serving traffic; its serving concurrency and scheduler admission limits do not fix every batch size. |
+| Fixed cached-token assumption | No unified CLI replacement for AIC `--prefix`, which goes away with the `aiconfigurator` command. The Python [static phase diagnostics API](../perf-model/api/python.md#static-phase-diagnostics) accepts an explicit cached-prefix length via `prefix` for prefill; decode diagnostics require `prefix=0`. Shared input in Replay preserves cold-cache behavior. |
+| Deployment artifacts | Use `aisim.generator.api.generate_naive_config` for a starting aggregated deployment without a sweep, or the [deployment-generation recipe](../sweeper/deployment-generation.md) for a selected recommendation. `recommendations/*.yaml` are simulation inputs, not launch scripts or Kubernetes manifests. Generating artifacts from selected EPD/AFD or heterogeneous recommendations is unsupported. |
+| Support queries | Legacy-only until AIC `support` goes away with the `aiconfigurator` command. Estimator coverage alone does not establish end-to-end topology support. |
+| Named experiments | No orchestration equivalent for AIC `exp` files. Serving experiments may require multiple `aisim predict` or `aisim recommend` commands; expand unsupported search dimensions into pinned predictions as in [context parallelism](#context-parallelism). Compatibility-only assumptions above have no unified equivalent. |
 | Pipeline parallelism | Keep PP-dependent workflows on AIC. Unified defaults use PP=1; explicit PP can affect timing, capacity, and GPU accounting but does not establish pipeline scheduling, overlap, or bubble fidelity. |
-| Context-parallel candidate sweeps | Keep CP sweeps on AIC; unified `recommend` does not sweep context parallelism. Pinned `predict` supports the per-phase controls described above. |
+| Context-parallel candidate sweeps | Unified `recommend` does not sweep context parallelism. Keep automatic CP sweeps on AIC, or run a pinned `aisim predict` for every valid combination of CP and all other applicable search dimensions, including tensor parallelism, using the [per-phase controls](#context-parallelism). |
 | Exact legacy search domains | AIC `*_num_gpu_candidates` describes worker GPU counts. Unified default presets use 1/2/4/8/16 per worker; `max_candidate_gpus` limits the whole deployment. |
-| Context/request-length sweeps | Unified context length, synthetic input length, and output length stay fixed within a search. Use separate configs or AIC named experiments. |
+| Context/request-length sweeps | Unified context length, synthetic input length, and output length stay fixed within a search. Use a separate config for each length. |
 | Exhaustive capacity sweeps and legacy ranking | Bayesian/random optimizers sample within `max_trials`; a larger budget does not guarantee exhaustive coverage or AIC ranking semantics. |
-| Other speculative schemes | EAGLE-3, DFlash, DSpark, and standalone draft models use compatibility/SDK interfaces subject to scheme-specific limits. Unified MTP requires explicit `nextn` and `nextn_accepted`; neither MTP nor ngram predicts acceptance. |
+| Other speculative schemes | Use `aisim predict --stack engine` with `engine.speculation` for [registered schemes](../replay/engine/speculation.md#registered-schemes), including linear EAGLE3, within the documented model/backend and replay limits. Registered-scheme blocks are prediction-only; `recommend` retains fixed legacy MTP and ngram inputs. Acceptance remains a user-supplied workload assumption. |
 
-See the [generator SDK](../sweeper/deployment-generation.md),
+See the [generator API](../sweeper/deployment-generation.md),
 [legacy tuning reference](cli.md#advanced-tuning), and
 [speculation limits](../../python/aisim/src/aisim_core/sdk/speculation/README.md).
 
@@ -669,14 +712,14 @@ explains the retained workload routing and feature mathematics.
   `State`. Serialized groups that omit the field still deserialize, and `None`
   is not serialized. Literals must also supply `prefix_cacheable` and
   `transfer_bytes_per_block`. Use `None` for unknown values. A hand-made
-  `transfer_bytes_per_block` requires a measurement for that specific group;
+  `transfer_bytes_per_block` requires a measurement or other evidence that
+  identifies the bytes of that specific group;
   aggregate transfer sizes for multiple state groups cannot populate it. See
   the [transfer measurement limits](../perf-model/memory.md#fpm-profile-cache-groups-and-byte-budgets).
   Serialized groups that omit these fields still deserialize, and `None` is
   not serialized.
 - A vLLM 0.33.0 runtime probe import now writes `prefix_cacheable` for each
-  cache group, except a group that holds a `SlidingWindowMLASpec` layer. It
-  writes `transfer_bytes_per_block` for no group. An onboarding session whose
+  cache group, except a group that holds a `SlidingWindowMLASpec` layer. An onboarding session whose
   probe was imported before this change keeps working without the new field,
   also for a memory revision:
   - Before the formal collection, its accepted draft still verifies and stays
@@ -698,9 +741,13 @@ explains the retained workload routing and feature mathematics.
   review and accept the new draft. The new draft has a new request identity, so
   `aisim onboard finalize` refuses the existing collection directory. Plan and
   collect again into a new output directory. That costs a new formal
-  collection. Sizing and cold replay do not read the field, and grouped prefix
-  caching is not modeled for vLLM 0.33.0, so a session does not need this for
-  prediction or recommendation.
+  collection. Aggregated cold replay does not read the field. Grouped prefix caching
+  reads it, so such a session needs the new import to plan prefix caching on.
+  Without it the plan stays cold. The peak bound of the cache budget
+  (`request_peak_cache_bytes`) reads the field too. Without it each `state`
+  group counts `blocks_per_request` blocks in that bound. For a Mamba group
+  that is below vLLM's startup count in `align` mode, and with the field the
+  bound equals that count. See [memory accounting](../perf-model/memory.md#fpm-profile-cache-groups-and-byte-budgets).
 - A vLLM 0.33.0 runtime probe import now also writes
   `runtime_memory.runtime_framework_version`, the version of the runtime that
   observed the cache groups. A session whose probe was imported before this
@@ -711,24 +758,72 @@ explains the retained workload routing and feature mathematics.
   replay do not read the field, so such a session does not need it. A new
   import of the same observations, as for `prefix_cacheable` above, also
   writes it.
+- A vLLM 0.33.0 runtime probe import now also writes
+  `transfer_bytes_per_block` for each cache group, only from a probe phase
+  with prefix caching and only for the measured cache shape, which
+  [memory accounting](../perf-model/memory.md#fpm-profile-cache-groups-and-byte-budgets)
+  describes. For every other record it gives no value. A record without a
+  value never makes an import incomplete, and the result of a complete import
+  names the reason in `transfer_bytes_reason`. A session whose probe was imported
+  before this change keeps working without the field, in the same steps as for
+  `prefix_cacheable` above: its draft verifies, the existing collection
+  finalizes, and the finalized profile has no `transfer_bytes_per_block`. A
+  saved record that states the field must state the value of a fresh import.
+  The checks of the formal collection compare the field with the accepted
+  probe only when the saved probe resources hold it, so such a session is
+  checked without it, as before. Then the check over the whole role compares
+  it, and the check of one bound phase compares it unless that phase ran
+  without prefix caching.
+  Sizing and aggregated replay do not read the field. Reimport the same
+  observations to add the transfer evidence to a fresh draft.
+- Replay now holds grouped prefix-caching rules for vLLM 0.33.0. A new plan
+  of a profile from the runtime probe with the label `0.33.0` sets
+  `prefix_caching: true` when the profile meets the conditions of
+  [grouped caches](../replay/engine/kv-cache.md#other-cache-modes). A plan that was saved for such a profile before
+  holds `prefix_caching: false`. It still verifies, and `aisim onboard
+  collect-fpm`, `aisim onboard finalize` and `aisim onboard validate-fpm` of
+  that session work. `aisim onboard plan --overwrite` writes the new plan,
+  and `aisim onboard finalize` writes the plan of the resolved profile with
+  prefix caching on. A prediction with `prefix_caching: true`,
+  `backend_version` 0.33.0 and `prefill_schedule_interval` above 1 on a
+  grouped profile is refused.
 - A profile imported before these fields existed holds no `prefix_cacheable`
   marks either, so its plan is cold and a configuration with prefix caching is
-  refused. If you set the marks by hand, also set
-  `runtime_memory.runtime_framework_version` to the version that the probe ran
-  on. With the marks and without the version, a label of `0.31.0` or `0.32.0`
+  refused. `aisim onboard plan` and `aisim onboard finalize` record the reason
+  of a cold plan of a grouped profile in `fpm.prefix_caching_reason` of
+  `support-plan.json`, and they print it when the probe ran with prefix
+  caching. When the marks are what the profile lacks, the text names them and
+  says to import the runtime probe again. Follow the steps for
+  `prefix_cacheable` above. Do not set the marks of an imported profile by
+  hand: the onboarding commands refuse a draft from the runtime probe import
+  whose cache groups state a mark that its saved import record does not state.
+  Only a hand-made profile sets the marks itself. If its evidence comes from a
+  probe, it also sets `runtime_memory.runtime_framework_version` to the version
+  that the probe ran on. With the marks and without the version, a label of
+  `0.31.0` or `0.32.0`
   on vLLM 0.33.0 evidence can plan grouped prefix caching on, which is not
   modeled.
 - An onboarding plan that an earlier AISim saved for a grouped profile holds
   `prefix_caching: false`, because that AISim planned every grouped profile
-  cold. The commands that verify a saved plan still accept it, and it keeps
-  prefix caching off until `aisim onboard plan --overwrite` writes the plan
-  again. A profile of `backend_version` 0.31.0 or 0.32.0 with prefix-caching
+  cold or had no grouped rules for the vLLM version of the profile. The
+  commands that verify a saved plan still accept it, and it keeps prefix
+  caching off until `aisim onboard plan --overwrite` writes the plan again.
+  Such a plan holds no `fpm.prefix_caching_reason`. It verifies without the
+  key, and `aisim onboard plan --overwrite` adds the key when the plan stays
+  cold. A
+  profile of `backend_version` 0.31.0, 0.32.0 or 0.33.0 with prefix-caching
   evidence of that version then plans prefix caching on. `aisim onboard
   finalize` plans the resolved profile with the current rule.
 - `FpmRuntimeMemoryConfig` literals must supply `enable_prefix_caching`,
-  `mamba_cache_mode`, `hash_block_size_tokens` and `runtime_framework_version`
-  as `None`. Serialized records that omit these fields still deserialize, and
+  `mamba_cache_mode`, `hash_block_size_tokens`, `runtime_framework_version` and
+  `model_dtype` as `None`. Serialized records that omit these fields still deserialize, and
   `None` is not serialized.
+
+### Rust P/D reservation events
+
+Forward `transferable_prompt_tokens` unchanged from `LifecycleEvent::DestinationReserved` to `HandoffFact::DestinationReserved`. A linear cache reports prompt-token slots. A grouped cache reports the bytes it will read, including the required window and state blocks. A grouped destination that needs no remote read reports zero. The grouped source reports its total bytes with `kv_bytes_per_token: Some(1)` and `state_bytes: 0`. Both public variants retain the existing Rust fields and serialized reservation shape.
+
+`aisim_core::engine::Metrics` gained `g1_destination_lookup: Option<PrefixCacheLookupCounts>`. Rust struct literals can set it to `None` or use `..Default::default()`. A grouped destination prefix lookup sets it to `Some` with the query and match counts.
 
 ### Rust AgentX snapshot options
 

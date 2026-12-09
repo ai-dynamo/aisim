@@ -10,6 +10,12 @@
 // https://github.com/vllm-project/vllm/tree/5df63a7203cdb9328d824a27b682e77c7b9928be
 // Exact upstream source paths and Apache-2.0 attribution: THIRD_PARTY_NOTICES.md.
 
+// Modified grouped-block key semantics derived from vLLM v0.31.0, v0.32.0 and v0.33.0:
+// https://github.com/vllm-project/vllm/tree/db9527a46873454610df6dbedf79a36d6bf1a7f6
+// https://github.com/vllm-project/vllm/tree/5df63a7203cdb9328d824a27b682e77c7b9928be
+// https://github.com/vllm-project/vllm/tree/4ba787ec9959e566d3b587a796dff07673324da5
+// Exact upstream source paths and Apache-2.0 attribution: THIRD_PARTY_NOTICES.md.
+
 //! Physical-capacity model for vLLM's GPU block pool.
 //!
 //! A cached hash may have several physical copies. Copy identity is internal;
@@ -40,7 +46,7 @@ pub(crate) enum CacheKey {
 }
 
 impl CacheKey {
-    fn prefix_hash(self) -> SequenceHash {
+    pub(in crate::engine) fn prefix_hash(self) -> SequenceHash {
         match self {
             Self::Token(hash) | Self::State { prefix: hash, .. } | Self::Grouped { hash, .. } => {
                 hash
@@ -49,11 +55,18 @@ impl CacheKey {
     }
 }
 
-/// Opaque identity for a transfer that is still reading request-owned capacity.
-///
-/// The pool deliberately does not know transfer timing. It propagates this
-/// identity with the anonymous capacity backing the source until its caller
-/// reports that the transfer reached a terminal state.
+/// Where a grouped key lies inside a block of its group: the chained hash at
+/// the block's first hash position, which every key inside the block chains
+/// through, and the key's token offset from the block's start.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct KeyInBlock {
+    pub(crate) first: SequenceHash,
+    pub(crate) offset: u32,
+}
+
+/// Opaque identity of a transfer reading request-owned capacity. The pool
+/// tracks pending reads and can carry a completed read to the next reservation
+/// of its source. The caller owns transfer timing.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[repr(transparent)]
 pub(crate) struct SourceReuseDependency(u64);
@@ -216,11 +229,60 @@ impl StateIndex {
 }
 
 /// Grouped keys keep their own index, so equal hashes of two groups stay two
-/// keys. A copy's cached hash and its group give its key.
+/// keys. A copy's cached hash and its group give its first key, and `aliases`
+/// holds the keys that the cached copy got later.
 #[derive(Default)]
 struct GroupedIndex {
     by_key: FxHashMap<(u16, SequenceHash), HashCopies>,
-    by_copy: FxHashMap<BlockCopyId, u16>,
+    by_copy: FxHashMap<BlockCopyId, (u16, Option<KeyInBlock>)>,
+    /// The keys of a copy after its first key, each with its place when it
+    /// lies inside a block. They leave with the copy.
+    aliases: FxHashMap<BlockCopyId, Vec<(SequenceHash, Option<KeyInBlock>)>>,
+    /// Distinct offsets, ascending, with their cached-copy counts, by group
+    /// and the block's first hash. A hit search probes each position once,
+    /// even when different keys or multiple copies share that position.
+    in_block: FxHashMap<(u16, SequenceHash), Vec<(u32, usize)>>,
+    /// The XOR of `grouped_key_mix` over the keys of `by_key`.
+    fingerprint: u64,
+}
+
+impl GroupedIndex {
+    /// Count one more cached key of `group` at `at`.
+    fn list_in_block(&mut self, group: u16, at: KeyInBlock) {
+        let offsets = self.in_block.entry((group, at.first)).or_default();
+        match offsets.binary_search_by_key(&at.offset, |&(offset, _)| offset) {
+            Ok(i) => offsets[i].1 += 1,
+            Err(i) => offsets.insert(i, (at.offset, 1)),
+        }
+    }
+
+    /// Count one cached key of `group` at `at` less.
+    fn unlist_in_block(&mut self, group: u16, at: KeyInBlock) {
+        let Entry::Occupied(mut offsets) = self.in_block.entry((group, at.first)) else {
+            panic!("a copy inside a block is listed under its block")
+        };
+        let listed = offsets.get_mut();
+        let i = listed
+            .binary_search_by_key(&at.offset, |&(offset, _)| offset)
+            .expect("a copy inside a block is listed");
+        listed[i].1 -= 1;
+        if listed[i].1 == 0 {
+            listed.remove(i);
+        }
+        if listed.is_empty() {
+            offsets.remove();
+        }
+    }
+}
+
+/// Mixes a grouped key into 64 bits, so that the XOR over a set of keys does
+/// not depend on their order and almost never matches another set.
+fn grouped_key_mix(group: u16, hash: SequenceHash) -> u64 {
+    // The finalizer of splitmix64.
+    let mut z = hash.wrapping_add(u64::from(group).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
 }
 
 enum CopyRemoval {
@@ -270,6 +332,14 @@ impl HashCopies {
         CopyRemoval::Remaining
     }
 
+    /// Make `id`, one of several copies of the key, its last copy. The
+    /// other copies keep their order.
+    fn move_to_back(&mut self, id: BlockCopyId) {
+        if self.duplicates.is_some() && matches!(self.remove(id), CopyRemoval::Remaining) {
+            self.push(id);
+        }
+    }
+
     fn iter(&self) -> impl Iterator<Item = BlockCopyId> + '_ {
         std::iter::once(self.primary).chain(
             self.duplicates
@@ -303,71 +373,64 @@ pub(crate) struct PrefixHit {
     pub(crate) is_active: bool,
 }
 
-/// Scalar anonymous capacity upgrades to dependency tracking only when needed.
-enum FreshCapacity {
-    Untracked(usize),
-    Tracked(Vec<Option<SourceReuseDependency>>),
+/// Anonymous capacity in allocation order. Untagged slots need only a count.
+struct FreshCapacity {
+    count: usize,
+    /// Only slots carrying a prior source read, in ascending slot order.
+    reads: Vec<(usize, SourceReuseDependency)>,
 }
 
 impl FreshCapacity {
-    fn len(&self) -> usize {
-        match self {
-            Self::Untracked(count) => *count,
-            Self::Tracked(capacity) => capacity.len(),
+    fn new(count: usize) -> Self {
+        Self {
+            count,
+            reads: Vec::new(),
         }
+    }
+
+    fn len(&self) -> usize {
+        self.count
     }
 
     fn pop(&mut self) -> Option<Option<SourceReuseDependency>> {
-        match self {
-            Self::Untracked(count) => {
-                if *count == 0 {
-                    None
-                } else {
-                    *count -= 1;
-                    Some(None)
-                }
-            }
-            Self::Tracked(capacity) => capacity.pop(),
-        }
+        self.count = self.count.checked_sub(1)?;
+        let read = self.reads.pop_if(|(slot, _)| *slot == self.count);
+        Some(read.map(|(_, dependency)| dependency))
     }
 
     fn push(&mut self, dependency: Option<SourceReuseDependency>) {
-        match (self, dependency) {
-            (Self::Untracked(count), None) => *count += 1,
-            (Self::Untracked(_), Some(_)) => {
-                panic!("dependency-bearing capacity requires tracking")
-            }
-            (Self::Tracked(capacity), dependency) => capacity.push(dependency),
+        if let Some(read) = dependency {
+            self.reads.push((self.count, read));
         }
+        self.count += 1;
     }
 
     fn take_tail(&mut self, count: usize) -> Self {
-        assert!(count <= self.len(), "prechecked free capacity disappeared");
-        match self {
-            Self::Untracked(available) => {
-                *available -= count;
-                Self::Untracked(count)
-            }
-            Self::Tracked(available) => {
-                let split_at = available.len() - count;
-                Self::Tracked(available.split_off(split_at))
-            }
+        assert!(count <= self.count, "prechecked free capacity disappeared");
+        self.count -= count;
+        if self.reads.is_empty() {
+            return Self::new(count);
         }
+        let boundary = self.reads.partition_point(|(slot, _)| *slot < self.count);
+        let mut reads = if boundary == 0 {
+            std::mem::take(&mut self.reads)
+        } else {
+            self.reads.split_off(boundary)
+        };
+        for (slot, _) in &mut reads {
+            *slot -= self.count;
+        }
+        Self { count, reads }
     }
 
     fn extend(&mut self, returned: Self) {
-        match (self, returned) {
-            (Self::Untracked(current), Self::Untracked(returned)) => *current += returned,
-            (Self::Tracked(current), Self::Untracked(returned)) => {
-                current.resize(current.len() + returned, None);
-            }
-            (Self::Untracked(_), Self::Tracked(_)) => {
-                panic!("tracked reservation returned to an untracked pool")
-            }
-            (Self::Tracked(current), Self::Tracked(mut returned)) => {
-                current.append(&mut returned);
-            }
-        }
+        self.reads.extend(
+            returned
+                .reads
+                .into_iter()
+                .map(|(slot, read)| (self.count + slot, read)),
+        );
+        self.count += returned.count;
     }
 
     fn pending_dependencies(
@@ -376,31 +439,22 @@ impl FreshCapacity {
         pending: Option<&FxHashSet<SourceReuseDependency>>,
     ) -> Vec<SourceReuseDependency> {
         assert!(
-            fresh <= self.len(),
+            fresh <= self.count,
             "fresh dependency query exceeds reservation"
         );
-        match (self, pending) {
-            (Self::Untracked(_), _) => Vec::new(),
-            (Self::Tracked(capacity), Some(pending)) => unique_pending_dependencies(
-                capacity.iter().rev().take(fresh).copied().flatten(),
-                pending,
-            ),
-            (Self::Tracked(capacity), None) => {
-                assert!(
-                    capacity.iter().all(Option::is_none),
-                    "tracked capacity lost its source-reuse sidecar"
-                );
-                Vec::new()
-            }
+        if self.reads.is_empty() {
+            return Vec::new();
         }
-    }
-
-    fn enable_tracking(&mut self) {
-        let Self::Untracked(count) = self else {
-            return;
-        };
-        let count = *count;
-        *self = Self::Tracked(vec![None; count]);
+        let pending = pending.expect("tagged capacity lost its source-reuse sidecar");
+        let first = self.count - fresh;
+        unique_pending_dependencies(
+            self.reads
+                .iter()
+                .rev()
+                .take_while(|(slot, _)| *slot >= first)
+                .map(|(_, read)| *read),
+            pending,
+        )
     }
 }
 
@@ -424,6 +478,11 @@ impl BlockReservation {
 
     pub(crate) fn fresh_len(&self) -> usize {
         self.fresh.len()
+    }
+
+    /// Source reads of the physical capacity reserved for newly written blocks.
+    pub(crate) fn fresh_source_reads(&self) -> impl Iterator<Item = SourceReuseDependency> + '_ {
+        self.fresh.reads.iter().map(|(_, read)| *read)
     }
 
     pub(crate) fn pending_dependencies(
@@ -468,8 +527,7 @@ pub(crate) struct VllmBlockPool {
     /// and those blocks beyond one per copy.
     group_weights: SecondaryMap<BlockCopyId, usize>,
     group_extra_blocks: usize,
-    /// Anonymous currently unoccupied capacity. Only a pending source reader
-    /// follows a token through release, eviction, reservation, and reuse.
+    /// Unoccupied capacity and the source reads its next reservation inherits.
     free: FreshCapacity,
     source_reuse: Option<Box<SourceReuseTracker>>,
     /// See [`Self::hold_pending_sources`].
@@ -496,7 +554,7 @@ impl VllmBlockPool {
             reserved: 0,
             group_weights: SecondaryMap::new(),
             group_extra_blocks: 0,
-            free: FreshCapacity::Untracked(capacity),
+            free: FreshCapacity::new(capacity),
             source_reuse: None,
             hold_sources: false,
             source_release: SourceReleaseOrder::TailFirst,
@@ -828,7 +886,9 @@ impl VllmBlockPool {
         let id = self.copies.insert(BlockCopy {
             state: CopyState::Private,
         });
-        if let Some(dependency) = source_reuse {
+        // A holding pool only hands out a source after its read completes.
+        // A restore inspected that prior read before taking ownership.
+        if let Some(dependency) = source_reuse.filter(|_| !self.hold_sources) {
             let tracker = self
                 .source_reuse
                 .as_deref_mut()
@@ -903,6 +963,17 @@ impl VllmBlockPool {
 
     /// Publish a private copy under a token or state key.
     pub(crate) fn cache_private_key(&mut self, id: BlockCopyId, hash: CacheKey) -> bool {
+        self.cache_private_key_at(id, hash, None)
+    }
+
+    /// [`Self::cache_private_key`] for a grouped key, with its place when it
+    /// lies inside a block of its group.
+    pub(crate) fn cache_private_key_at(
+        &mut self,
+        id: BlockCopyId,
+        hash: CacheKey,
+        at: Option<KeyInBlock>,
+    ) -> bool {
         let Some(copy) = self.copies.get(id) else {
             panic!("attempted to cache an unknown block copy")
         };
@@ -956,12 +1027,18 @@ impl VllmBlockPool {
                 assert!(self.belady.is_none(), "grouped keys use LRU eviction");
                 let index = self.grouped_index.get_or_insert_with(Default::default);
                 assert!(
-                    index.by_copy.insert(id, group).is_none(),
+                    index.by_copy.insert(id, (group, at)).is_none(),
                     "private copy retains a grouped key"
                 );
+                if let Some(at) = at {
+                    index.list_in_block(group, at);
+                }
                 let (became_visible, became_redundant) =
                     Self::index_copy(&mut index.by_key, (group, hash), id);
                 self.grouped_key_generation += u64::from(became_visible);
+                if became_visible {
+                    index.fingerprint ^= grouped_key_mix(group, hash);
+                }
                 (became_visible, became_redundant)
             }
         };
@@ -969,6 +1046,93 @@ impl VllmBlockPool {
             self.refresh_belady_hash(hash.prefix_hash());
         }
         became_visible
+    }
+
+    /// Give a cached copy that holds a grouped key one more key of its group,
+    /// with its place when it lies inside a block of the group. Returns
+    /// whether `key` became visible. This function adds a key, and it
+    /// changes nothing when the copy holds `key`. That is the rule of vLLM's
+    /// `_insert_block_hash` for a block that has a hash (v0.31.0
+    /// `vllm/v1/core/block_pool.py:629-649`, v0.32.0 `:626-646`, v0.33.0
+    /// `:666-686`). Before that function runs, vLLM removes every key of the
+    /// block in these cases, so that the new key becomes the only key of the
+    /// block: when the new key is the block's full key (v0.31.0 and v0.32.0
+    /// `:286-299`, v0.33.0 `:290-303`), when it is a partial key that covers
+    /// more tokens than the block's partial primary key (v0.31.0 `:514-521`,
+    /// v0.32.0 `:511-518`, v0.33.0 `:548-555`), and when the caller says that
+    /// the contents of the block were replaced (`replace_existing_hashes`,
+    /// v0.31.0 `:510-513`, v0.32.0 `:507-510`, v0.33.0 `:544-547`), as the
+    /// Mamba manager does for its checkpoint block. This function removes no
+    /// key, so a caller uses it only where the block ends with the same keys as
+    /// in vLLM. When a copy whose first key lies inside its block gets its full
+    /// key, it becomes the last copy of its first key, as the block in vLLM
+    /// becomes the last block of that key (below).
+    pub(crate) fn cache_grouped_alias(
+        &mut self,
+        id: BlockCopyId,
+        key: CacheKey,
+        at: Option<KeyInBlock>,
+    ) -> bool {
+        let CacheKey::Grouped { group, hash } = key else {
+            panic!("a grouped copy takes grouped keys only")
+        };
+        let Some(CopyState::Cached { hash: first, .. }) =
+            self.copies.get(id).map(|copy| &copy.state)
+        else {
+            panic!("a grouped key is added to a cached copy")
+        };
+        let first = *first;
+        let index = self.grouped_index.as_mut().expect("cached grouped index");
+        assert_eq!(
+            index.by_copy.get(&id).map(|&(group, _)| group),
+            Some(group),
+            "a grouped key is added to a copy of its group"
+        );
+        if first == hash {
+            return false;
+        }
+        let aliases = index.aliases.entry(id).or_default();
+        if aliases.iter().any(|&(alias, _)| alias == hash) {
+            return false;
+        }
+        aliases.push((hash, at));
+        // A block whose first key lies inside it gets its full key. vLLM
+        // removes every key of the block, inserts the full key and registers
+        // the prompt's tail entry for the block again in the same cache step
+        // (v0.31.0 `vllm/v1/core/block_pool.py:286-299`, v0.32.0
+        // `:286-299`, v0.33.0 `:290-303`; v0.31.0
+        // `vllm/v1/core/single_type_kv_cache_manager.py:845-862`, v0.32.0
+        // `:830-847`, v0.33.0 `:840-857`). Its map of a key keeps the other
+        // blocks in their order and appends a block that it inserts (v0.31.0
+        // and v0.32.0 `block_pool.py:85-127`, v0.33.0 `:86-128`), so the
+        // block becomes the last block of its first key. A lookup takes the
+        // first block of a key (v0.31.0 and v0.32.0 `:62-72`, v0.33.0
+        // `:63-73`).
+        if at.is_none()
+            && let Some(&(_, Some(_))) = index.by_copy.get(&id)
+        {
+            index
+                .by_key
+                .get_mut(&(group, first))
+                .expect("a cached grouped copy is listed under its first key")
+                .move_to_back(id);
+        }
+        if let Some(at) = at {
+            index.list_in_block(group, at);
+        }
+        let (became_visible, _) = Self::index_copy(&mut index.by_key, (group, hash), id);
+        self.grouped_key_generation += u64::from(became_visible);
+        if became_visible {
+            index.fingerprint ^= grouped_key_mix(group, hash);
+        }
+        became_visible
+    }
+
+    fn is_grouped_alias(&self, id: BlockCopyId, hash: SequenceHash) -> bool {
+        self.grouped_index
+            .as_ref()
+            .and_then(|index| index.aliases.get(&id))
+            .is_some_and(|aliases| aliases.iter().any(|&(alias, _)| alias == hash))
     }
 
     fn index_copy<K: Eq + Hash>(
@@ -1016,7 +1180,8 @@ impl VllmBlockPool {
             _ => panic!("state writes require an exclusively owned, unpinned copy"),
         };
         assert!(
-            self.copy_source_reuse(id).is_none(),
+            self.copy_source_reuse(id)
+                .is_none_or(|read| !self.is_source_reuse_dependency_pending(read.dependency)),
             "state copy has a pending reader"
         );
         self.remove_indexed_copy(hash, id);
@@ -1113,6 +1278,14 @@ impl VllmBlockPool {
         self.copies.len() + self.group_extra_blocks - self.inactive_len + self.reserved
     }
 
+    /// The count of the visible grouped keys and their fingerprint, which does
+    /// not depend on the order in which keys became visible or left.
+    pub(crate) fn grouped_keys(&self) -> (usize, u64) {
+        self.grouped_index
+            .as_deref()
+            .map_or((0, 0), |index| (index.by_key.len(), index.fingerprint))
+    }
+
     pub(crate) fn num_inactive(&self) -> usize {
         self.inactive_len
     }
@@ -1181,10 +1354,6 @@ impl VllmBlockPool {
             self.can_attach_source_reuse_dependency(copies),
             "source copies changed after synchronous validation"
         );
-        // A holding pool never hands out capacity with a pending reader.
-        if !self.hold_sources {
-            self.free.enable_tracking();
-        }
         let tracker = self
             .source_reuse
             .get_or_insert_with(|| Box::new(SourceReuseTracker::default()));
@@ -1219,6 +1388,7 @@ impl VllmBlockPool {
     pub(crate) fn satisfy_source_reuse_dependency(
         &mut self,
         dependency: SourceReuseDependency,
+        retain_source_read: bool,
     ) -> bool {
         let Some(tracker) = self.source_reuse.as_deref_mut() else {
             return false;
@@ -1227,13 +1397,19 @@ impl VllmBlockPool {
             return false;
         }
         if let Some(sources) = tracker.held.remove(&dependency) {
-            self.release_held_sources(sources);
+            self.release_held_sources(sources, retain_source_read.then_some(dependency));
         }
         true
     }
 
     /// Return a satisfied transfer's held capacity in its release order.
-    fn release_held_sources(&mut self, mut sources: Vec<BlockCopyId>) {
+    fn release_held_sources(
+        &mut self,
+        mut sources: Vec<BlockCopyId>,
+        source_read: Option<SourceReuseDependency>,
+    ) {
+        // A backdated restore may need the completed read of its destination.
+        // The pool carries its ID; the connector owns the completion clock.
         if self.source_release == SourceReleaseOrder::TailFirst {
             sources.reverse();
         }
@@ -1242,12 +1418,15 @@ impl VllmBlockPool {
                 .source_reuse
                 .as_deref_mut()
                 .expect("held sources lost their source-reuse sidecar");
-            tracker.by_copy.remove(&id);
-            if tracker.released.remove(&id) {
+            let released = tracker.released.remove(&id);
+            if released || source_read.is_none() {
+                tracker.by_copy.remove(&id);
+            }
+            if released {
                 self.copies
                     .remove(id)
                     .expect("released private source disappeared");
-                self.free.push(None);
+                self.free.push(source_read);
             } else if self.is_inactive(id) {
                 self.insert_inactive(id);
             }
@@ -1369,7 +1548,7 @@ impl VllmBlockPool {
     }
 
     fn copy_key(&self, id: BlockCopyId, hash: SequenceHash) -> CacheKey {
-        if let Some(&group) = self
+        if let Some(&(group, _)) = self
             .grouped_index
             .as_ref()
             .and_then(|index| index.by_copy.get(&id))
@@ -1377,6 +1556,18 @@ impl VllmBlockPool {
             return CacheKey::Grouped { group, hash };
         }
         self.state_key(id).unwrap_or(CacheKey::Token(hash))
+    }
+
+    /// Distinct token offsets, ascending, of the cached keys of `group` inside
+    /// the block whose first hash position has the chained hash `first`.
+    pub(crate) fn grouped_keys_in_block(
+        &self,
+        group: u16,
+        first: SequenceHash,
+    ) -> impl DoubleEndedIterator<Item = u32> + '_ {
+        let index = self.grouped_index.as_ref();
+        let offsets = index.and_then(|index| index.in_block.get(&(group, first)));
+        offsets.into_iter().flatten().map(|&(offset, _)| offset)
     }
 
     fn first_copy(&self, hash: CacheKey) -> Option<BlockCopyId> {
@@ -1390,7 +1581,8 @@ impl VllmBlockPool {
         .map(|copies| copies.primary)
     }
 
-    /// Remove one indexed copy, returning whether its key lost all visibility.
+    /// Remove one indexed copy with every key that it holds, returning whether
+    /// its first key lost all visibility.
     fn remove_indexed_copy(&mut self, hash: CacheKey, id: BlockCopyId) -> bool {
         let removed = match hash {
             CacheKey::Token(hash) => {
@@ -1408,13 +1600,29 @@ impl VllmBlockPool {
                 .remove(prefix, slot, id),
             CacheKey::Grouped { group, hash } => {
                 let index = self.grouped_index.as_mut().expect("cached grouped index");
-                assert_eq!(
-                    index.by_copy.remove(&id),
-                    Some(group),
-                    "grouped identity changed"
-                );
+                let (copy_group, at) = index.by_copy.remove(&id).expect("grouped identity changed");
+                assert_eq!(copy_group, group, "grouped identity changed");
+                if let Some(at) = at {
+                    index.unlist_in_block(group, at);
+                }
+                // Every later key of the copy goes with it, as vLLM removes
+                // every hash of an evicted block (v0.31.0
+                // `vllm/v1/core/block_pool.py:593-612`, `:747`, v0.32.0
+                // `:590-609`, `:744`, v0.33.0 `:630-649`, `:784`).
+                for (alias, at) in index.aliases.remove(&id).unwrap_or_default() {
+                    if let Some(at) = at {
+                        index.unlist_in_block(group, at);
+                    }
+                    if Self::remove_from_index(&mut index.by_key, (group, alias), id) {
+                        self.grouped_key_generation += 1;
+                        index.fingerprint ^= grouped_key_mix(group, alias);
+                    }
+                }
                 let removed = Self::remove_from_index(&mut index.by_key, (group, hash), id);
                 self.grouped_key_generation += u64::from(removed);
+                if removed {
+                    index.fingerprint ^= grouped_key_mix(group, hash);
+                }
                 removed
             }
         };
@@ -1482,7 +1690,8 @@ impl VllmBlockPool {
     }
 
     fn activate_pin(&mut self, id: BlockCopyId, expected_hash: SequenceHash) {
-        let alias = self.is_token_alias(id, expected_hash);
+        let alias =
+            self.is_token_alias(id, expected_hash) || self.is_grouped_alias(id, expected_hash);
         let CopyState::Cached {
             hash, refs, pins, ..
         } = &mut self.copies[id].state
@@ -1501,7 +1710,8 @@ impl VllmBlockPool {
     }
 
     fn unpin(&mut self, id: BlockCopyId, expected_hash: SequenceHash) {
-        let alias = self.is_token_alias(id, expected_hash);
+        let alias =
+            self.is_token_alias(id, expected_hash) || self.is_grouped_alias(id, expected_hash);
         let should_deactivate = {
             let CopyState::Cached {
                 hash, refs, pins, ..
@@ -1823,7 +2033,8 @@ impl VllmBlockPool {
                 };
                 assert!(
                     self.copy_key(id, *hash) == expected_hash
-                        || matches!(expected_hash, CacheKey::Token(alias) if self.is_token_alias(id, alias)),
+                        || matches!(expected_hash, CacheKey::Token(alias) if self.is_token_alias(id, alias))
+                        || matches!(expected_hash, CacheKey::Grouped { hash: alias, .. } if self.is_grouped_alias(id, alias)),
                     "copy is indexed under the wrong hash"
                 );
             }
@@ -1849,6 +2060,46 @@ impl VllmBlockPool {
             for id in index.by_copy.keys() {
                 assert!(indexed.contains(id), "grouped identity is not indexed");
             }
+            for (id, aliases) in &index.aliases {
+                let (group, _) = index.by_copy[id];
+                for &(alias, _) in aliases {
+                    assert!(
+                        index.by_key[&(group, alias)].iter().any(|copy| copy == *id),
+                        "a later grouped key of a copy is not indexed"
+                    );
+                }
+            }
+            let mut offsets = FxHashMap::<_, usize>::default();
+            for (id, &(group, primary)) in &index.by_copy {
+                let aliases = index
+                    .aliases
+                    .get(id)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|(_, at)| *at);
+                for at in primary.into_iter().chain(aliases) {
+                    *offsets.entry((group, at.first, at.offset)).or_default() += 1;
+                }
+            }
+            for (&(group, first), positions) in &index.in_block {
+                for &(offset, count) in positions {
+                    assert_eq!(
+                        offsets.remove(&(group, first, offset)),
+                        Some(count),
+                        "stale grouped offset"
+                    );
+                }
+            }
+            assert!(offsets.is_empty(), "missing grouped offsets");
+            assert_eq!(
+                index.fingerprint,
+                index
+                    .by_key
+                    .keys()
+                    .fold(0, |fingerprint, &(group, hash)| fingerprint
+                        ^ grouped_key_mix(group, hash)),
+                "grouped key fingerprint is stale"
+            );
         }
 
         for (id, copy) in self.copies.iter() {
@@ -2338,6 +2589,37 @@ mod tests {
     }
 
     #[test]
+    fn sparse_source_reads_keep_their_slots_when_a_reservation_is_cancelled() {
+        let gap = usize::MAX / 8;
+        let [a, b, c] = [1, 2, 3].map(SourceReuseDependency::from_adapter_id);
+        let mut free = FreshCapacity::new(gap);
+        free.push(Some(a));
+        free.extend(FreshCapacity::new(gap));
+        free.push(Some(b));
+        free.push(None);
+        free.push(Some(c));
+        let mut pool = VllmBlockPool::new(free.len());
+        pool.free = free;
+
+        // Reserve across the large untagged middle, leaving a at its old slot.
+        let reserved = reserve(&mut pool, &[], gap + 3).reservation;
+        assert_eq!(pool.free.reads, [(gap, a)]);
+        assert_eq!(reserved.fresh.reads, [(gap, b), (gap + 2, c)]);
+        let pending = [a, b, c].into_iter().collect();
+        assert_eq!(reserved.pending_dependencies(2, Some(&pending)), [c]);
+        assert_eq!(reserved.pending_dependencies(3, Some(&pending)), [c, b]);
+        pool.cancel(reserved);
+        assert_eq!(
+            pool.free.reads,
+            [(gap, a), (2 * gap + 1, b), (2 * gap + 3, c)]
+        );
+        let mut reused = reserve(&mut pool, &[], 3).reservation;
+        assert_eq!(reused.fresh.pop(), Some(Some(c)));
+        assert_eq!(reused.fresh.pop(), Some(None));
+        assert_eq!(reused.fresh.pop(), Some(Some(b)));
+    }
+
+    #[test]
     fn ordinary_capacity_stays_scalar_until_a_source_dependency_exists() {
         assert_eq!(
             std::mem::size_of::<BlockCopy>(),
@@ -2347,7 +2629,7 @@ mod tests {
         let mut pool = VllmBlockPool::new(2);
         assert!(pool.source_reuse.is_none());
         let mut reservation = reserve(&mut pool, &[], 2).reservation;
-        assert!(matches!(&reservation.fresh, FreshCapacity::Untracked(2)));
+        assert_eq!(reservation.fresh.reads.capacity(), 0);
         let first = pool.allocate_private(&mut reservation);
         let second = pool.allocate_private(&mut reservation);
         assert!(pool.cache_private(first, 1));
@@ -2356,12 +2638,9 @@ mod tests {
         pool.release(second);
 
         let pressure = reserve(&mut pool, &[], 2);
-        assert!(matches!(
-            &pressure.reservation.fresh,
-            FreshCapacity::Untracked(2)
-        ));
+        assert_eq!(pressure.reservation.fresh.reads.capacity(), 0);
         pool.cancel(pressure.reservation);
-        assert!(matches!(&pool.free, FreshCapacity::Untracked(2)));
+        assert_eq!(pool.free.reads.capacity(), 0);
         assert!(
             pool.source_reuse.is_none(),
             "ordinary allocation must not create the host-only sidecar"
@@ -2596,7 +2875,7 @@ mod tests {
         let dependency = SourceReuseDependency::from_adapter_id(41);
         assert!(pool.can_attach_source_reuse_dependency(&[source_id]));
         pool.attach_source_reuse_dependency(&[source_id], dependency);
-        assert!(matches!(&pool.free, FreshCapacity::Tracked(_)));
+        assert!(pool.is_source_reuse_dependency_pending(dependency));
 
         // The source remains an ordinary eviction candidate: its dependency
         // follows the capacity instead of pinning the copy.
@@ -2615,7 +2894,7 @@ mod tests {
             pool.reservation_pending_dependencies(&second),
             vec![dependency]
         );
-        assert!(pool.satisfy_source_reuse_dependency(dependency));
+        assert!(pool.satisfy_source_reuse_dependency(dependency, false));
         assert!(pool.reservation_pending_dependencies(&second).is_empty());
         pool.cancel(second);
     }
@@ -2654,7 +2933,7 @@ mod tests {
         let private = pool.allocate_private(&mut source);
         let dependency = SourceReuseDependency::from_adapter_id(41);
         pool.attach_source_reuse_dependency(&[cached, private], dependency);
-        assert!(matches!(pool.free, FreshCapacity::Untracked(1)));
+        assert_eq!(pool.free.reads.capacity(), 0);
 
         pool.release(private);
         pool.release(cached);
@@ -2668,12 +2947,41 @@ mod tests {
         assert_eq!(pool.num_inactive(), 0);
         pool.assert_lru_consistent();
 
-        assert!(pool.satisfy_source_reuse_dependency(dependency));
+        assert!(pool.satisfy_source_reuse_dependency(dependency, false));
         assert_eq!((pool.num_active(), pool.num_inactive()), (0, 1));
         assert!(!pool.prefix_hit(7).unwrap().is_active);
         assert!(pool.source_reuse.as_deref().unwrap().by_copy.is_empty());
         pool.assert_lru_consistent();
         assert_eq!(reserve(&mut pool, &[], 3).removed, vec![7]);
+    }
+
+    #[test]
+    fn a_held_source_carries_its_completed_read_until_reallocated() {
+        for cached in [false, true] {
+            let mut pool = VllmBlockPool::new(1);
+            pool.hold_pending_sources(SourceReleaseOrder::HeadFirst);
+            let mut reservation = reserve(&mut pool, &[], 1).reservation;
+            let copy = pool.allocate_private(&mut reservation);
+            if cached {
+                pool.cache_private(copy, 7);
+            }
+            let read = SourceReuseDependency::from_adapter_id(13);
+            pool.attach_source_reuse_dependency(&[copy], read);
+            pool.release(copy);
+            assert!(pool.reserve(&[], 1).is_none());
+            assert!(pool.satisfy_source_reuse_dependency(read, true));
+            let available = reserve(&mut pool, &[], 1).reservation;
+            assert!(pool.reservation_pending_dependencies(&available).is_empty());
+            assert_eq!(available.fresh_source_reads().collect::<Vec<_>>(), [read]);
+            pool.cancel(available);
+            let mut available = reserve(&mut pool, &[], 1).reservation;
+            assert_eq!(available.fresh_source_reads().collect::<Vec<_>>(), [read]);
+            let replacement = pool.allocate_private(&mut available);
+            assert!(pool.copy_source_reuse(replacement).is_none());
+            pool.release(replacement);
+            let next = reserve(&mut pool, &[], 1).reservation;
+            assert_eq!(next.fresh_source_reads().next(), None);
+        }
     }
 
     #[test]
@@ -2695,10 +3003,41 @@ mod tests {
             pool.release(unrelated);
 
             // A copy still referenced at satisfaction later returns as usual.
-            assert!(pool.satisfy_source_reuse_dependency(dependency));
+            assert!(pool.satisfy_source_reuse_dependency(dependency, false));
             pool.release(owned);
             pool.assert_lru_consistent();
             assert_eq!(reserve(&mut pool, &[], 4).removed, removed, "{order:?}");
+        }
+    }
+
+    #[test]
+    fn state_privatization_waits_for_the_source_read_to_finish() {
+        for holds_sources in [true, false] {
+            let mut pool = VllmBlockPool::new(1);
+            if holds_sources {
+                pool.hold_pending_sources(SourceReleaseOrder::HeadFirst);
+            }
+            let mut blocks = reserve(&mut pool, &[], 1).reservation;
+            let id = pool.allocate_private(&mut blocks);
+            let key = CacheKey::State { prefix: 7, slot: 0 };
+            pool.cache_private_key(id, key);
+            let read = SourceReuseDependency::from_adapter_id(13);
+            pool.attach_source_reuse_dependency(&[id], read);
+            let premature = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                pool.make_state_private(id);
+            }));
+            assert!(premature.is_err());
+            assert!(pool.holds_state_key(id, key));
+            assert!(pool.satisfy_source_reuse_dependency(read, holds_sources));
+            pool.make_state_private(id);
+            assert!(pool.is_private(id));
+            assert!(pool.key_hit(key).is_none());
+            assert!(pool.cache_private_key(id, CacheKey::State { prefix: 8, slot: 0 }));
+            pool.release(id);
+            let next = reserve(&mut pool, &[], 1).reservation;
+            assert_eq!(next.fresh_source_reads().collect::<Vec<_>>(), [read]);
+            assert!(pool.reservation_pending_dependencies(&next).is_empty());
+            pool.cancel(next);
         }
     }
 
@@ -2862,7 +3201,7 @@ mod tests {
         pool.release(produced);
         let next = reserve(&mut pool, &[], 1).reservation;
         assert_eq!(pool.reservation_pending_dependencies(&next), vec![new_read]);
-        assert!(pool.satisfy_source_reuse_dependency(old_read));
+        assert!(pool.satisfy_source_reuse_dependency(old_read, false));
         assert_eq!(pool.reservation_pending_dependencies(&next), vec![new_read]);
         assert!(pool.is_source_reuse_dependency_pending(new_read));
         pool.cancel(next);
@@ -2871,7 +3210,7 @@ mod tests {
             pool.reservation_pending_dependencies(&reacquired),
             vec![new_read]
         );
-        assert!(pool.satisfy_source_reuse_dependency(new_read));
+        assert!(pool.satisfy_source_reuse_dependency(new_read, false));
         assert!(
             pool.reservation_pending_dependencies(&reacquired)
                 .is_empty()
@@ -2894,7 +3233,7 @@ mod tests {
         let mut reservation = reserve(&mut pool, &[], 1).reservation;
         let produced = pool.allocate_private(&mut reservation);
         pool.authorize_source_reuse_writes([produced], &[dependency]);
-        assert!(pool.satisfy_source_reuse_dependency(dependency));
+        assert!(pool.satisfy_source_reuse_dependency(dependency, false));
         assert!(pool.cache_private(produced, 8));
         assert!(
             !pool
@@ -2905,5 +3244,421 @@ mod tests {
         assert!(pool.can_attach_source_reuse_dependency(&[produced]));
         pool.release(produced);
         assert_eq!(pool.num_active(), 0);
+    }
+
+    #[test]
+    fn grouped_copy_inside_a_block_is_listed_until_it_is_evicted() {
+        let mut pool = VllmBlockPool::new(4);
+        let key = |hash| CacheKey::Grouped { group: 0, hash };
+        let inside = |offset| Some(KeyInBlock { first: 14, offset });
+        let mut reservation = reserve(&mut pool, &[], 4).reservation;
+        let ids: [BlockCopyId; 4] =
+            std::array::from_fn(|_| pool.allocate_private(&mut reservation));
+        pool.cancel(reservation);
+        // Two copies of one key and a different key at offset 8, then offset 4.
+        assert!(pool.cache_private_key_at(ids[0], key(18), inside(8)));
+        assert!(!pool.cache_private_key_at(ids[1], key(18), inside(8)));
+        assert!(pool.cache_private_key_at(ids[2], key(19), inside(8)));
+        assert!(pool.cache_private_key_at(ids[3], key(14), inside(4)));
+        assert_eq!(
+            pool.grouped_keys_in_block(0, 14).collect::<Vec<_>>(),
+            [4, 8]
+        );
+        // Another group and another block list nothing.
+        assert!(pool.grouped_keys_in_block(1, 14).next().is_none());
+        assert!(pool.grouped_keys_in_block(0, 18).next().is_none());
+
+        // Eviction follows release order; the last copy removes its offset.
+        for id in ids {
+            pool.release(id);
+        }
+        let mut pressure = Vec::new();
+        for remaining in [&[4, 8][..], &[4, 8], &[4], &[]] {
+            pressure.push(reserve(&mut pool, &[], 1).reservation);
+            assert_eq!(
+                pool.grouped_keys_in_block(0, 14).collect::<Vec<_>>(),
+                remaining
+            );
+        }
+        assert!(pool.grouped_index.as_ref().unwrap().in_block.is_empty());
+    }
+
+    /// One cached block of `group` that its request holds, keyed `hash`.
+    fn grouped_copy(pool: &mut VllmBlockPool, group: u16, hash: SequenceHash) -> BlockCopyId {
+        let mut reservation = reserve(pool, &[], 1).reservation;
+        let id = pool.allocate_private(&mut reservation);
+        pool.cancel(reservation);
+        pool.cache_private_key(id, CacheKey::Grouped { group, hash });
+        id
+    }
+
+    /// The copies that the grouped index lists under `key` of group 0.
+    fn grouped_key_copies(pool: &VllmBlockPool, hash: SequenceHash) -> Vec<BlockCopyId> {
+        let index = pool.grouped_index.as_ref().unwrap();
+        index
+            .by_key
+            .get(&(0, hash))
+            .map_or_else(Vec::new, |copies| copies.iter().collect())
+    }
+
+    #[test]
+    fn grouped_alias_is_one_more_key_of_a_cached_copy() {
+        // vLLM's `_insert_block_hash` keeps a new key of a block that has a
+        // primary hash as one more key of that block, and skips a key that the
+        // block holds (v0.31.0 block_pool.py:629-649, v0.32.0 :626-646,
+        // v0.33.0 :666-686). Its callers first remove every key of the block
+        // when the new key covers more tokens than the primary hash (v0.31.0
+        // :286-299, :514-521, v0.32.0 :286-299, :511-518, v0.33.0 :290-303,
+        // :548-555). The keys of this test are the case where both keys stay.
+        let mut pool = VllmBlockPool::new(2);
+        let key = |hash| CacheKey::Grouped { group: 0, hash };
+        let inside = Some(KeyInBlock {
+            first: 14,
+            offset: 12,
+        });
+        let id = grouped_copy(&mut pool, 0, 18);
+        let generation = pool.grouped_key_generation();
+        // The map gains the key (v0.31.0 :649, v0.32.0 :646, v0.33.0 :686),
+        // so it is visible, and one key gained its first copy.
+        assert!(pool.cache_grouped_alias(id, key(17), inside));
+        assert_eq!(pool.grouped_key_generation(), generation + 1);
+        // Two keys, and the one inside the block at its offset 12.
+        assert_eq!(pool.grouped_keys().0, 2);
+        assert_eq!(pool.grouped_keys_in_block(0, 14).collect::<Vec<_>>(), [12]);
+        // vLLM returns before it inserts when the block has the key as its
+        // primary hash (v0.31.0 :635-636, v0.32.0 :632-633, v0.33.0 :672-673)
+        // or as one more key (v0.31.0 :638-641, v0.32.0 :635-638, v0.33.0
+        // :675-678).
+        assert!(!pool.cache_grouped_alias(id, key(17), inside));
+        assert!(!pool.cache_grouped_alias(id, key(18), None));
+        assert_eq!(pool.grouped_key_generation(), generation + 1);
+        assert_eq!(grouped_key_copies(&pool, 17), [id]);
+        assert_eq!(grouped_key_copies(&pool, 18), [id]);
+        assert_eq!(pool.grouped_keys_in_block(0, 14).collect::<Vec<_>>(), [12]);
+        pool.assert_hash_index_consistent();
+
+        // Either key gives the block, which its request holds (v0.31.0
+        // block_pool.py:198-224, v0.32.0 :198-224, v0.33.0 :202-228).
+        for hash in [17, 18] {
+            assert!(pool.key_hit(key(hash)).is_some_and(|hit| hit.is_active));
+        }
+        pool.release(id);
+        for hash in [17, 18] {
+            assert!(pool.key_hit(key(hash)).is_some_and(|hit| !hit.is_active));
+        }
+        // A request takes the block through the added key and frees it.
+        let mut reservation = pool
+            .reserve_keys([key(17)].into_iter(), 1)
+            .unwrap()
+            .reservation;
+        assert_eq!((pool.num_active(), pool.num_inactive()), (1, 0));
+        assert_eq!(
+            pool.activate_keys(&mut reservation).collect::<Vec<_>>(),
+            [(key(17), id)]
+        );
+        pool.cancel(reservation);
+        pool.release(id);
+        // A reservation through the added key that is given back.
+        let reservation = pool
+            .reserve_keys([key(17)].into_iter(), 1)
+            .unwrap()
+            .reservation;
+        pool.cancel(reservation);
+        assert_eq!((pool.num_active(), pool.num_inactive()), (0, 1));
+        pool.assert_lru_consistent();
+    }
+
+    #[test]
+    fn grouped_block_that_gets_its_full_key_becomes_the_last_holder_of_its_other_key() {
+        // A block whose first key lies inside it gets its full key when the
+        // block becomes full. vLLM then removes every key of the block and
+        // inserts the full key (v0.31.0 and v0.32.0 block_pool.py:286-299,
+        // v0.33.0 :290-303), and the same cache step registers the prompt's
+        // tail entry for the block again (v0.31.0
+        // single_type_kv_cache_manager.py:845-862, v0.32.0 :830-847,
+        // v0.33.0 :840-857). Removing a block from a key keeps the other
+        // blocks of the key in their order, and inserting a block appends it
+        // (v0.31.0 and v0.32.0 block_pool.py:85-127, v0.33.0 :86-128). So the
+        // block becomes the last block of both keys, and a lookup, which
+        // takes the first block of a key (v0.31.0 and v0.32.0 :62-72, v0.33.0
+        // :63-73), takes the other block.
+        let key = |hash| CacheKey::Grouped { group: 0, hash };
+        let inside = Some(KeyInBlock {
+            first: 14,
+            offset: 12,
+        });
+        let mut pool = VllmBlockPool::new(3);
+        let mut reservation = reserve(&mut pool, &[], 1).reservation;
+        let filling = pool.allocate_private(&mut reservation);
+        pool.cancel(reservation);
+        assert!(pool.cache_private_key_at(filling, key(17), inside));
+        // Another block with the full key 18 and the key 17 inside it.
+        let other = grouped_copy(&mut pool, 0, 18);
+        assert!(!pool.cache_grouped_alias(other, key(17), inside));
+        assert_eq!(grouped_key_copies(&pool, 17), [filling, other]);
+        let (generation, keys) = (pool.grouped_key_generation(), pool.grouped_keys());
+        // The first block gets its full key. Both keys were visible, so the
+        // visible keys stay.
+        assert!(!pool.cache_grouped_alias(filling, key(18), None));
+        assert_eq!(grouped_key_copies(&pool, 17), [other, filling]);
+        assert_eq!(grouped_key_copies(&pool, 18), [other, filling]);
+        assert_eq!(
+            (pool.grouped_key_generation(), pool.grouped_keys()),
+            (generation, keys)
+        );
+        assert_eq!(pool.grouped_keys_in_block(0, 14).collect::<Vec<_>>(), [12]);
+        pool.assert_hash_index_consistent();
+        // The request of the first block holds it, and the other block is
+        // free: a lookup through either key finds the free block.
+        pool.release(other);
+        for hash in [17, 18] {
+            assert!(pool.key_hit(key(hash)).is_some_and(|hit| !hit.is_active));
+        }
+        // A key that one block holds stays where it is, and the full key
+        // becomes visible.
+        let mut reservation = reserve(&mut pool, &[], 1).reservation;
+        let alone = pool.allocate_private(&mut reservation);
+        pool.cancel(reservation);
+        let inside_alone = Some(KeyInBlock {
+            first: 24,
+            offset: 12,
+        });
+        assert!(pool.cache_private_key_at(alone, key(27), inside_alone));
+        let generation = pool.grouped_key_generation();
+        assert!(pool.cache_grouped_alias(alone, key(28), None));
+        assert_eq!(pool.grouped_key_generation(), generation + 1);
+        assert_eq!(grouped_key_copies(&pool, 27), [alone]);
+        assert_eq!(grouped_key_copies(&pool, 28), [alone]);
+        pool.assert_hash_index_consistent();
+        pool.release(filling);
+        pool.release(alone);
+        pool.assert_lru_consistent();
+    }
+
+    #[test]
+    fn grouped_block_that_has_its_full_key_keeps_its_place_when_it_gets_a_key_inside_it() {
+        // A block whose first key is its full key gets a key inside it. That
+        // key covers fewer tokens, so vLLM removes no key of the block and
+        // only adds the new one (v0.31.0 block_pool.py:505-526, v0.32.0
+        // :502-523, v0.33.0 :539-560), which appends the block to the blocks
+        // of the new key (v0.31.0 and v0.32.0 :85-99, v0.33.0 :86-100). The
+        // block keeps its place among the blocks of its full key.
+        let key = |hash| CacheKey::Grouped { group: 0, hash };
+        let inside = Some(KeyInBlock {
+            first: 14,
+            offset: 12,
+        });
+        let mut pool = VllmBlockPool::new(2);
+        let first = grouped_copy(&mut pool, 0, 18);
+        let second = grouped_copy(&mut pool, 0, 18);
+        assert_eq!(grouped_key_copies(&pool, 18), [first, second]);
+        assert!(pool.cache_grouped_alias(first, key(17), inside));
+        assert_eq!(grouped_key_copies(&pool, 18), [first, second]);
+        assert_eq!(grouped_key_copies(&pool, 17), [first]);
+        pool.assert_hash_index_consistent();
+        pool.release(first);
+        pool.release(second);
+        pool.assert_lru_consistent();
+    }
+
+    #[test]
+    fn grouped_block_moves_behind_its_first_key_only_when_a_block_end_key_follows_an_inside_key() {
+        // A block moves behind the other blocks of its first key only when
+        // its first key lies inside it and it gets a key at its end, as a
+        // block in vLLM does when it gets its full key
+        // (`grouped_block_that_gets_its_full_key_becomes_the_last_holder_of_its_other_key`).
+        // The pool keeps the order in the two other cases, which the cache step
+        // of a grouped prefix never makes: a second key inside a block whose
+        // first key lies inside it, and a second key at the end of a block
+        // whose first key is its full key.
+        let key = |hash| CacheKey::Grouped { group: 0, hash };
+        let inside = |offset| Some(KeyInBlock { first: 14, offset });
+        let mut pool = VllmBlockPool::new(3);
+        let mut reservation = reserve(&mut pool, &[], 1).reservation;
+        let partial = pool.allocate_private(&mut reservation);
+        pool.cancel(reservation);
+        assert!(pool.cache_private_key_at(partial, key(17), inside(12)));
+        let full = grouped_copy(&mut pool, 0, 18);
+        assert!(!pool.cache_grouped_alias(full, key(17), inside(12)));
+        let other = grouped_copy(&mut pool, 0, 18);
+        assert_eq!(grouped_key_copies(&pool, 17), [partial, full]);
+        assert_eq!(grouped_key_copies(&pool, 18), [full, other]);
+        // A second key inside the block whose first key lies inside it.
+        assert!(pool.cache_grouped_alias(partial, key(16), inside(8)));
+        assert_eq!(grouped_key_copies(&pool, 17), [partial, full]);
+        // A second key at the end of the block whose first key is its full
+        // key.
+        assert!(pool.cache_grouped_alias(full, key(20), None));
+        assert_eq!(grouped_key_copies(&pool, 18), [full, other]);
+        pool.assert_hash_index_consistent();
+    }
+
+    #[test]
+    fn evicting_a_grouped_copy_removes_every_key_of_the_copy() {
+        // vLLM evicts a block with every hash that it holds (v0.31.0
+        // block_pool.py:593-612, :747, v0.32.0 :590-609, :744, v0.33.0
+        // :630-649, :784).
+        let mut pool = VllmBlockPool::new(2);
+        let key = |hash| CacheKey::Grouped { group: 0, hash };
+        let inside = Some(KeyInBlock {
+            first: 14,
+            offset: 12,
+        });
+        let other = grouped_copy(&mut pool, 0, 30);
+        let (generation, keys) = (pool.grouped_key_generation(), pool.grouped_keys());
+        let id = grouped_copy(&mut pool, 0, 18);
+        assert!(pool.cache_grouped_alias(id, key(17), inside));
+        assert_ne!(pool.grouped_keys(), keys);
+        pool.release(id);
+
+        let pressure = reserve(&mut pool, &[], 1);
+        // Both keys left with the block.
+        for hash in [17, 18] {
+            assert!(pool.key_hit(key(hash)).is_none());
+        }
+        assert!(pool.grouped_keys_in_block(0, 14).next().is_none());
+        assert!(pool.grouped_index.as_ref().unwrap().aliases.is_empty());
+        // Each of the two keys became visible once and lost its last copy
+        // once, and the visible keys are those before.
+        assert_eq!(pool.grouped_key_generation(), generation + 4);
+        assert_eq!(pool.grouped_keys(), keys);
+        pool.cancel(pressure.reservation);
+        pool.release(other);
+        pool.assert_lru_consistent();
+    }
+
+    #[test]
+    fn grouped_key_of_two_copies_stays_visible_until_its_last_copy_goes() {
+        // Two blocks can hold one key, as the two blocks of two requests
+        // that computed the same tokens. vLLM drops the key from its map with
+        // the last of them: an eviction pops each hash of the block (v0.31.0
+        // block_pool.py:604-610, v0.32.0 :601-607, v0.33.0 :641-647), and the
+        // pop puts the other blocks of the key back (v0.31.0 and v0.32.0
+        // :101-127, v0.33.0 :102-128).
+        let key = |hash| CacheKey::Grouped { group: 0, hash };
+        let inside = Some(KeyInBlock {
+            first: 14,
+            offset: 12,
+        });
+        for alias_goes_first in [false, true] {
+            let mut pool = VllmBlockPool::new(2);
+            let mut reservation = reserve(&mut pool, &[], 1).reservation;
+            let first = pool.allocate_private(&mut reservation);
+            pool.cancel(reservation);
+            assert!(pool.cache_private_key_at(first, key(17), inside));
+            let second = grouped_copy(&mut pool, 0, 18);
+            let (generation, keys) = (pool.grouped_key_generation(), pool.grouped_keys());
+            // The key was visible before, so the set of visible keys stays.
+            assert!(!pool.cache_grouped_alias(second, key(17), inside));
+            assert_eq!(grouped_key_copies(&pool, 17), [first, second]);
+            assert_eq!(
+                (pool.grouped_key_generation(), pool.grouped_keys()),
+                (generation, keys)
+            );
+            let (early, late) = if alias_goes_first {
+                (second, first)
+            } else {
+                (first, second)
+            };
+            pool.release(early);
+            pool.release(late);
+
+            let pressure = reserve(&mut pool, &[], 1);
+            // The other block still holds key 17 at offset 12. Key 18 leaves
+            // with the block that holds it.
+            assert!(pool.key_hit(key(17)).is_some());
+            assert_eq!(grouped_key_copies(&pool, 17), [late]);
+            assert_eq!(pool.grouped_keys_in_block(0, 14).collect::<Vec<_>>(), [12]);
+            assert_eq!(
+                pool.grouped_key_generation(),
+                generation + u64::from(alias_goes_first)
+            );
+            pool.assert_hash_index_consistent();
+
+            let last = reserve(&mut pool, &[], 1);
+            assert!(pool.key_hit(key(17)).is_none());
+            assert!(pool.key_hit(key(18)).is_none());
+            assert!(pool.grouped_keys_in_block(0, 14).next().is_none());
+            // Keys 17 and 18 each lost their last copy once.
+            assert_eq!(pool.grouped_key_generation(), generation + 2);
+            assert_eq!(pool.grouped_keys(), (0, 0));
+            pool.cancel(pressure.reservation);
+            pool.cancel(last.reservation);
+            pool.assert_lru_consistent();
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "a grouped key is added to a cached copy")]
+    fn grouped_alias_refuses_a_private_copy() {
+        let mut pool = VllmBlockPool::new(2);
+        grouped_copy(&mut pool, 0, 18);
+        let mut reservation = reserve(&mut pool, &[], 1).reservation;
+        let private = pool.allocate_private(&mut reservation);
+        pool.cache_grouped_alias(private, CacheKey::Grouped { group: 0, hash: 17 }, None);
+    }
+
+    #[test]
+    #[should_panic(expected = "a grouped key is added to a copy of its group")]
+    fn grouped_alias_refuses_a_copy_of_another_group() {
+        let mut pool = VllmBlockPool::new(1);
+        let id = grouped_copy(&mut pool, 0, 18);
+        pool.cache_grouped_alias(id, CacheKey::Grouped { group: 1, hash: 17 }, None);
+    }
+
+    #[test]
+    #[should_panic(expected = "a grouped copy takes grouped keys only")]
+    fn grouped_alias_refuses_a_token_key() {
+        // Every key of a block of a grouped pool carries the group of the
+        // block, so a key without a group is a wrong call.
+        let mut pool = VllmBlockPool::new(1);
+        let id = grouped_copy(&mut pool, 0, 18);
+        pool.cache_grouped_alias(id, CacheKey::Token(17), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "a grouped key is added to a copy of its group")]
+    fn grouped_alias_refuses_the_first_hash_of_a_copy_in_another_group() {
+        // vLLM joins the group to the hash of a key (v0.31.0
+        // kv_cache_utils.py:74-83, v0.32.0 :74-83, v0.33.0 :60-69), so hash 18
+        // of group 1 is not the first key, hash 18 of group 0, of the copy. It
+        // is a key of another group, which is a wrong call.
+        let mut pool = VllmBlockPool::new(1);
+        let id = grouped_copy(&mut pool, 0, 18);
+        pool.cache_grouped_alias(id, CacheKey::Grouped { group: 1, hash: 18 }, None);
+    }
+
+    #[test]
+    #[should_panic(expected = "a grouped key is added to a copy of its group")]
+    fn grouped_alias_refuses_a_cached_copy_without_a_grouped_key() {
+        // A copy that holds a token key belongs to no group, so a grouped key
+        // for it is a wrong call, also in a pool that holds grouped keys.
+        let mut pool = VllmBlockPool::new(2);
+        grouped_copy(&mut pool, 0, 18);
+        let mut reservation = reserve(&mut pool, &[], 1).reservation;
+        let token = pool.allocate_private(&mut reservation);
+        pool.cancel(reservation);
+        pool.cache_private(token, 7);
+        pool.cache_grouped_alias(token, CacheKey::Grouped { group: 0, hash: 17 }, None);
+    }
+
+    #[test]
+    fn grouped_alias_held_with_another_place_is_skipped() {
+        // vLLM skips a key that the block holds, whatever the token count of
+        // the new entry (v0.31.0 block_pool.py:638-641, v0.32.0 :635-638,
+        // v0.33.0 :675-678). So the copy keeps the key once, at the place
+        // that it got first.
+        let mut pool = VllmBlockPool::new(1);
+        let key = |hash| CacheKey::Grouped { group: 0, hash };
+        let at = |offset| Some(KeyInBlock { first: 14, offset });
+        let id = grouped_copy(&mut pool, 0, 18);
+        assert!(pool.cache_grouped_alias(id, key(17), at(12)));
+        let generation = pool.grouped_key_generation();
+        assert!(!pool.cache_grouped_alias(id, key(17), at(8)));
+        assert!(!pool.cache_grouped_alias(id, key(17), None));
+        assert_eq!(pool.grouped_key_generation(), generation);
+        assert_eq!(grouped_key_copies(&pool, 17), [id]);
+        assert_eq!(pool.grouped_keys_in_block(0, 14).collect::<Vec<_>>(), [12]);
+        pool.assert_hash_index_consistent();
     }
 }

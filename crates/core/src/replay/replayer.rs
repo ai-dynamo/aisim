@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Cache-salt behavior adapted from SGLang v0.5.22; see THIRD_PARTY_NOTICES.md.
 // Source: https://github.com/sgl-project/sglang/tree/baa9befa381511cd4d56f83980951e5a45fffc6d
+// `trtllm_adp` adapts TensorRT-LLM 7a44720abe0f72f78f45a9db4cf95d1d443aec77
+// (Apache-2.0); see THIRD_PARTY_NOTICES.md.
 
 //! Public replay facade over the mechanically moved topology runtimes.
 
@@ -24,7 +26,7 @@ use crate::replay::artifact::{
 };
 use crate::replay::components::{
     AdmissionQueue, DEFAULT_MAX_SOURCE_STEPS_PER_INSTANT, DetokenizationLatency,
-    DetokenizationStage, DpRankLimits, NoReplayMetadata, ReplayAdmissionMetadata,
+    DetokenizationStage, DpRankLimits, ExtraCpuOverhead, NoReplayMetadata, ReplayAdmissionMetadata,
     ReplayEngineObservation, ReplayMode, TokenizationLatency,
 };
 use crate::replay::core::round_robin::{AggregatedRoundRobinPlacement, PoolRoundRobinPlacement};
@@ -284,7 +286,8 @@ pub enum ReplayRuntimeInput {
 #[serde(default, deny_unknown_fields)]
 pub struct RoundRobinComposition {
     pub session_affinity: bool,
-    /// How the disaggregated decode pool picks a request's attention-DP rank.
+    /// How the aggregated pool, or the disaggregated decode pool, picks a
+    /// request's attention-DP rank.
     pub load_balance_method: LoadBalanceMethod,
 }
 
@@ -297,6 +300,10 @@ pub enum LoadBalanceMethod {
     RoundRobin,
     /// The rank holding the fewest placed prompt tokens.
     TotalTokens,
+    /// TensorRT-LLM's `DefaultADPRouter` on an aggregated worker: workers in
+    /// turn, then, within the worker, the attention-DP rank with the fewest
+    /// active prompt tokens among the ranks below the expected request count.
+    TrtllmAdp,
 }
 
 impl ReplayComposition for RoundRobinComposition {
@@ -318,6 +325,20 @@ impl ReplayComposition for RoundRobinComposition {
                 spec.adapters.scaling.provider
             )));
         }
+        if self.load_balance_method == LoadBalanceMethod::TrtllmAdp {
+            let aggregated_trtllm = matches!(spec.topology, ReplayTopology::Aggregated { .. })
+                && ReplayEngineConfig::parse(&spec.engine)?
+                    .role(WorkerStage::Aggregated)
+                    .rank
+                    .backend
+                    == crate::engine::Backend::Trtllm;
+            if !aggregated_trtllm {
+                return Err(ReplayError::InvalidSpec(
+                    "load_balance_method trtllm_adp is supported only for aggregated workers with backend=trtllm"
+                        .into(),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -326,12 +347,10 @@ impl ReplayComposition for RoundRobinComposition {
         dp_size: u32,
         topology: Vec<WorkerTopology>,
     ) -> AnyResult<Self::AggregatedPlacement> {
-        anyhow::ensure!(
-            self.load_balance_method == LoadBalanceMethod::RoundRobin,
-            "load_balance_method applies only to a disaggregated decode pool"
-        );
         Ok(AggregatedRoundRobinPlacement::new(dp_size, topology)
-            .with_session_affinity(self.session_affinity))
+            .with_session_affinity(self.session_affinity)
+            .with_token_balance(self.load_balance_method == LoadBalanceMethod::TotalTokens)
+            .with_trtllm_adp_balance(self.load_balance_method == LoadBalanceMethod::TrtllmAdp))
     }
 
     fn create_disaggregated_placements(
@@ -361,7 +380,8 @@ pub struct Replayer<C = RoundRobinComposition> {
     capture: ReplayCaptureOptions,
     telemetry: Option<(f64, Box<dyn ReplayTelemetryObserver>)>,
     telemetry_capture_interval_ms: Option<f64>,
-    tokenization: Option<TokenizationLatency>,
+    tokenization: Option<(usize, f64, f64)>,
+    extra_cpu_overhead: Option<ExtraCpuOverhead>,
     detokenization: Option<DetokenizationLatency>,
     max_source_steps_per_instant: NonZeroU32,
 }
@@ -414,6 +434,7 @@ impl<C: ReplayComposition> Replayer<C> {
             telemetry: None,
             telemetry_capture_interval_ms: None,
             tokenization: None,
+            extra_cpu_overhead: None,
             detokenization: None,
             max_source_steps_per_instant: DEFAULT_MAX_SOURCE_STEPS_PER_INSTANT,
         })
@@ -488,7 +509,35 @@ impl<C: ReplayComposition> Replayer<C> {
                 )));
             }
         }
-        self.tokenization = TokenizationLatency::new(workers, base_ms, per_input_token_ms);
+        self.tokenization = Some((workers, base_ms, per_input_token_ms));
+        Ok(self)
+    }
+
+    /// Add an unqueued CPU overhead before the engine sees each request:
+    /// `base_ms + per_input_token_ms * input_tokens`. It models work that does
+    /// not contend with tokenization (HTTP receive, first-chunk processing), so
+    /// it delays every request by the same amount whatever the load. Latency
+    /// metrics still start at arrival. Both costs zero, the default, adds
+    /// nothing. It composes with [`Self::with_tokenization`].
+    pub fn with_extra_cpu_overhead(
+        mut self,
+        base_ms: f64,
+        per_input_token_ms: f64,
+    ) -> ReplayResult<Self> {
+        for (name, value) in [
+            ("extra_cpu_overhead base_ms", base_ms),
+            ("extra_cpu_overhead per_input_token_ms", per_input_token_ms),
+        ] {
+            if !value.is_finite() || value < 0.0 {
+                return Err(ReplayError::InvalidSpec(format!(
+                    "{name} must be finite and non-negative, got {value}"
+                )));
+            }
+        }
+        self.extra_cpu_overhead = Some(ExtraCpuOverhead {
+            base_ms,
+            per_input_token_ms,
+        });
         Ok(self)
     }
 
@@ -675,7 +724,7 @@ impl<C: ReplayComposition> Replayer<C> {
                 Some((encoder.clone(), timing.clone()))
             }
         };
-        let tokenization = self.tokenization;
+        let tokenization = TokenizationLatency::new(self.tokenization, self.extra_cpu_overhead);
         if tokenization.is_some()
             && (scaling.is_some() || self.spec.adapters.scaling.provider != "none")
         {

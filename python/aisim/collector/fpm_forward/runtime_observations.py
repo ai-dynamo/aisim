@@ -17,14 +17,22 @@ Zero stride retains the unpacked, zero-offset, single-allocation storage rules.
 vLLM 0.32 places a group's layers in one backing buffer at
 ``offset + layer * layer_stride + block * block_stride``; vLLM 0.33 uses its
 separate audited hybrid mapping.
+
+The transfer bytes of a cache group follow a modified port of the region rule of
+the vLLM v0.33.0 NIXL connector (4ba787ec9959e566d3b587a796dff07673324da5),
+Copyright contributors to the vLLM project, Apache-2.0. The comment above
+``_transfer_shape_refusal`` names the source files, and THIRD_PARTY_NOTICES.md
+holds the entry.
 """
 
 from __future__ import annotations
 
 import copy
 import itertools
+import json
 import math
 import re
+from collections import Counter, deque
 from importlib.resources import files
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -33,10 +41,10 @@ from aisim.sdk.utils import _attach_inferred_quant_fields
 from aisim_core.fpm_profile import FpmResourceProfile
 from aisim_core.sdk.perf_database import load_system_spec
 
-from . import runtime_memory
-from .capabilities import checkpoint_fmha_quant_mode, has_checkpoint_fmha
+from . import runtime_evidence, runtime_memory
+from .capabilities import bfloat16_kv_cache, checkpoint_fmha_quant_mode, has_checkpoint_fmha
 from .config import PrefillSamplingProfile, collection_phases
-from .model_capability import load_model_config
+from .model_capability import ResolvedModelConfig, _attach_modelopt_sidecar, kimi_k31_native_attention_backend
 from .planner import BackendPolicy, FPMCell
 from .runtime.fpm_memory_observer import (
     _LEGACY_SPECS,
@@ -45,6 +53,7 @@ from .runtime.fpm_memory_observer import (
     _WINDOW_SPECS,
     HYBRID_EVIDENCE_VERSION,
     MEMORY_SUPPORTED_VERSIONS,
+    NIXL_TRANSFER_SOURCE_HASHES,
     audited_release,
 )
 from .runtime_instrumentation import (
@@ -54,6 +63,7 @@ from .runtime_instrumentation import (
     contained_file,
     load_instrumentation,
     read_json,
+    read_json_snapshot,
     sha256_bytes,
     validate_sha256,
 )
@@ -76,7 +86,24 @@ _SEMANTICS = {
 # common KVCacheTensor.size, binding each layer the 4D [B, H, N, C] view from
 # v1/kv_cache_interface.py:create_kv_cache_views (L377-L441).
 _LAYER_STRIDED_VERSIONS = frozenset({"0.32.0"})
+# Both v0.32.0 GPU runners select kernel sizes in worker/utils.py and create views in kv_cache_interface.py.
+_V032_GPU_ALLOCATOR_SOURCES = {
+    "vllm/v1/worker/utils.py": "85b23497017e5db07ea8f3fa56807c44dd7dd269f1977031bd86acdadfb0b5ec",
+    "vllm/v1/kv_cache_interface.py": "39ea5be3054f97238f81ba070ea661f1b5975a6268ced5f413d4a057ea449d4a",
+}
 _VIEW_FIELDS = ("shape", "stride_bytes", "element_size_bytes", "block_axis", "kernel_block_size_tokens")
+# The released worker inherits its lifecycle hook, which calls the observer that records the raw KVCacheTensor plan.
+_HYBRID_RAW_WRITER_IMPORTS = {
+    "instrumentation.vllm_033": "059f68d424a47f87b22d91bfbbd7d20119acb49f5040d9ef047781a785074fc9",
+    "instrumentation.hooks": "2323ea740d3c3c214bef01d52ed63908d16230f7d6d0876c9d59944d0e9f5d27",
+}
+# These observer revisions write the complete v0.33 allocation plan. The K3.1 adapter
+# selects its own layout only on its pinned development version.
+_HYBRID_RAW_OBSERVERS = {
+    "8599bfd59f1b4fc93c98a354075b4fe7026c014003242fbe209c1d93c7225839",
+    "1f4528a39d1797a18d46da3cf1be655ce4a98a9fa0afd92a23a27f9a114db116",
+    "2c2c0605c441d5b8d0a44666aebc8ec00bd1063bf0e47c7e1dff58782c2e0a0f",
+}
 
 
 def _same(actual: Any, expected: Any, label: str) -> None:
@@ -114,6 +141,23 @@ def expected_ranks(topology: dict[str, int]) -> dict[str, list[dict[str, int]]]:
         ],
         "schedulers": [{"dp_rank": dp} for dp in range(topology["dp"])],
     }
+
+
+def observation_rank(record: dict[str, Any], topology: dict[str, int]) -> tuple[str, int, int | None, int | None]:
+    """Read the native rank identity shared by probe completion and import."""
+    kind = record.get("kind")
+    dp, tp, pp = (record.get(key) for key in ("dp_rank", "tp_rank", "pp_rank"))
+    if type(dp) is not int or not 0 <= dp < topology["dp"]:
+        raise ValueError("invalid observed DP rank")
+    if kind == "worker":
+        if type(tp) is not int or not 0 <= tp < topology["tp"] or type(pp) is not int or pp != 0:
+            raise ValueError("invalid observed TP/PP rank")
+    elif kind == "scheduler":
+        if tp is not None or pp is not None:
+            raise ValueError("duplicate or invalid observed scheduler rank")
+    else:
+        raise ValueError("runtime observation requires worker or scheduler role")
+    return kind, dp, tp, pp
 
 
 def _launch_cell(launch: dict[str, Any], phase: str) -> FPMCell:
@@ -180,20 +224,22 @@ def _source_files(launch: dict[str, Any]) -> dict[str, str]:
     return source_files
 
 
-def _staged_checkpoint_fmha(root: Path, references: list[Any], launch: dict[str, Any], kv_cache_dtype: str) -> str:
+def _staged_checkpoint(root: Path, references: list[Any], launch: dict[str, Any], kv_cache_dtype: str):
     """The checkpoint-native FMHA label of the model configuration that a phase staged.
 
     The finalization recheck and the collection verifier validate saved evidence when the launch path can be gone, so
     the configuration comes from hash-bound copies. runtime_probe.stage_runtime_instrumentation writes model-config.json
     and each declared sidecar into every probe and collection phase, and the phase lists them with their digests. The
     collector's loader reads the copy and merges the hf_quant_config.json beside it, so that sidecar must be declared.
+    A staged hf_quant_config.json that the launch does not declare is refused on purpose: the probe stages only declared
+    sidecars, so such a file does not belong to the launch.
     """
     sources = _source_files(launch)
     staged: dict[str, list[tuple[Path, str]]] = {"model-config.json": [], "hf_quant_config.json": []}
     for reference in references:
         name = PurePosixPath(reference["path"]).name
         if name in staged:
-            staged[name].append(_artifact(root, reference))
+            staged[name].append((contained_file(root, reference["path"]), validate_sha256(reference["sha256"], name)))
     if len(staged["model-config.json"]) != 1:
         raise ValueError(
             f"runtime phase must stage exactly one model-config.json, found {len(staged['model-config.json'])}"
@@ -209,10 +255,17 @@ def _staged_checkpoint_fmha(root: Path, references: list[Any], launch: dict[str,
         raise ValueError("declared hf_quant_config.json is not staged beside model-config.json")
     elif any(value != sources["hf_quant_config.json"] for _, value in staged["hf_quant_config.json"]):
         raise ValueError("staged hf_quant_config.json differs from its declared SHA-256")
-    config = load_model_config(launch["identity"]["model"], explicit_config_path=str(path)).effective_payload
+    raw = read_json(path, expected_sha256=digest)
+    payload = raw
+    if "hf_quant_config.json" in sources:
+        if len(staged["hf_quant_config.json"]) != 1:
+            raise ValueError("frozen phase has ambiguous model configuration sources: hf_quant_config.json")
+        quant = read_json(sidecar, expected_sha256=sources["hf_quant_config.json"])
+        payload = _attach_modelopt_sidecar(copy.deepcopy(raw), quant)
+    config = ResolvedModelConfig(payload, source_kind="explicit", source_reference=str(path)).effective_payload
     _attach_inferred_quant_fields(config)
     # The architecture as the runtime probe takes it.
-    return checkpoint_fmha_quant_mode(config, (config.get("architectures") or [None])[0], kv_cache_dtype)
+    return raw, checkpoint_fmha_quant_mode(config, (config.get("architectures") or [None])[0], kv_cache_dtype)
 
 
 def _validate_hardware(hardware: dict[str, Any], identity: dict[str, Any]) -> None:
@@ -285,6 +338,33 @@ def _matches_model_path(observed: Any, launch: dict[str, Any]) -> bool:
     )
 
 
+def _checkpoint_config(
+    launch: dict[str, Any], *, root=None, references=None, phase_dir=None, fallback_artifacts=None
+) -> dict[str, Any]:
+    if root is None:
+        from .runtime_probe import _model_config_bytes
+
+        return json.loads(_model_config_bytes(launch["model_config"])["model-config.json"])
+    config = launch["model_config"]
+    contents = {}
+    for name, expected in {"model-config.json": config["sha256"], **_source_files(launch)}.items():
+        matches = [ref for ref in references if PurePosixPath(ref["path"]).name == name]
+        if len(matches) > 1:
+            raise ValueError(f"frozen phase has ambiguous model configuration sources: {name}")
+        if matches:
+            path, digest = _artifact(root, matches[0])
+            _same(digest, expected, f"frozen model configuration source {name}")
+        else:
+            # Phase-local staged inputs are independently bound by the launch
+            # hash even when absent from the observation artifact index.
+            relative = str((phase_dir / name).relative_to(root))
+            path = contained_file(root, relative)
+            if fallback_artifacts is not None:
+                fallback_artifacts.append({"path": relative, "sha256": expected})
+        contents[name] = read_json(path, expected_sha256=expected)
+    return contents["model-config.json"]
+
+
 def _validate_record(
     record: dict[str, Any],
     *,
@@ -293,12 +373,14 @@ def _validate_record(
     binding: dict[str, str],
     cell: FPMCell,
     checkpoint_fmha: str | None,
+    checkpoint_config: dict[str, Any] | None = None,
+    formal_collection: bool = False,
 ) -> dict[str, Any]:
     """Validate one rank record of a phase.
 
     ``checkpoint_fmha`` is the checkpoint-native FMHA label of the phase's staged model configuration. It is None for
     a bfloat16 KV cache and for a KV-cache dtype without an AIC mode, whose FMHA precision is the observed compute
-    dtype.
+    dtype. A bfloat16 KV cache takes the label bfloat16.
     """
     if record.get("schema_version") != OBSERVATION_SCHEMA:
         raise ValueError("unsupported runtime observation schema")
@@ -328,7 +410,16 @@ def _validate_record(
     kind = record.get("kind")
     if kind not in {"worker", "scheduler"}:
         raise ValueError("runtime observation requires worker or scheduler role")
+    from .runtime_k31 import LAYOUT, is_audited_runtime
+
+    cache = record.get("cache")
+    if not isinstance(cache, dict):
+        raise ValueError("runtime observation cache must be an object")
+    if cache.get("allocation_layout") == LAYOUT and not is_audited_runtime(record.get("runtime")):
+        raise ValueError("K3.1 native cache mapping requires the exact audited runtime source map")
     lifecycle = record.get("lifecycle", {})
+    if not isinstance(lifecycle, dict):
+        raise ValueError("runtime observation lifecycle must be an object")
     if lifecycle.get("cache_initialized") is not True:
         raise ValueError("cache initialization lifecycle evidence is missing")
     if kind == "worker":
@@ -339,6 +430,8 @@ def _validate_record(
         ):
             raise ValueError("worker warmup and graph capture completion evidence is missing")
         hardware = record.get("hardware", {})
+        if not isinstance(hardware, dict):
+            raise ValueError("runtime observation hardware must be an object")
         _validate_hardware(hardware, launch["identity"])
         total = _positive(hardware.get("total_memory_bytes"), "hardware memory bytes")
         if _positive(record["cache"]["available_cache_bytes"], "profiled cache allowance") > total:
@@ -346,6 +439,14 @@ def _validate_record(
     elif lifecycle.get("measurement") != "scheduler_initialized":
         raise ValueError("scheduler initialization lifecycle evidence is missing")
     collection = launch["collection"]
+    native_layout = record["cache"].get("allocation_layout") == LAYOUT
+    observed_config = record.get("resolved_config", {})
+    observed_model = observed_config.get("model_config", {}) if isinstance(observed_config, dict) else {}
+    native_architecture = isinstance(observed_model, dict) and observed_model.get("architectures") == [
+        "KimiK31ForConditionalGeneration"
+    ]
+    if native_layout and not native_architecture:
+        raise ValueError("K3.1 native cache mapping requires the observed KimiK31ForConditionalGeneration architecture")
     config = runtime_memory._validate_config(
         record,
         cell,
@@ -354,6 +455,30 @@ def _validate_record(
         sequences=collection["max_num_seqs"],
         fraction=float(collection["gpu_memory_utilization"]),
     )
+    if native_architecture:
+        if not is_audited_runtime(record.get("runtime")) or record["cache"].get("allocation_layout") != LAYOUT:
+            raise ValueError("K3.1 initialization requires the exact audited runtime and native cache mapping")
+        if (
+            config["cache_config"].get("enable_prefix_caching") is not False
+            or config["cache_config"].get("mamba_cache_mode") != "none"
+        ):
+            raise ValueError("K3.1 initialization requires native mamba none and prefix caching disabled")
+        if (formal_collection or binding.get("collector_attempt_id") is not None) and config["cache_config"].get(
+            "mamba_ssm_cache_dtype"
+        ) not in {"auto", "float32"}:
+            # Formal collection renders --mamba-ssm-cache-dtype float32.
+            # Standalone observations may still describe verified BF16 state.
+            # The native tensor checks independently bind auto to effective FP32.
+            raise ValueError("K3.1 formal collection requires effective float32 recurrent state")
+        if kind == "worker":
+            from .runtime_k31 import moe_precision
+
+            # Use the hash-bound checkpoint config, independently of the
+            # worker's model-tree enumeration. All downstream consumers
+            # revalidate this record before admitting its precision evidence.
+            if checkpoint_config is None:
+                checkpoint_config = _checkpoint_config(launch)
+            moe_precision(record.get("initialized_moe"), model_config=checkpoint_config)
     if launch["identity"]["model_kind"] == "moe":
         parallel = config["parallel_config"]
         enabled = parallel["enable_expert_parallel"]
@@ -378,16 +503,24 @@ def _validate_record(
         and model.get("config_format", "auto") not in ("auto", "hf")
     ):
         raise ValueError(f"loaded config format requires another source mapping: {model['config_format']}")
+    if kind == "worker" and (native_architecture or runtime_memory._hybrid_evidence(record["cache"])):
+        runtime_evidence._check_hf_overrides(record)
     if not _matches_model_path(model.get("model"), launch):
         raise ValueError("observed model path differs from the selected deployment")
     revision = launch["identity"]["model_revision"]
     if revision not in (model.get("revision"), model.get("loaded_config_commit_hash")):
         raise ValueError("observed model revision differs from the selected model")
     runtime_memory._validate_revision(config, revision)
+    _validate_attention_backend(record, launch, config)
     observed = runtime_memory._dtype(model.get("dtype"))
     if checkpoint_fmha is None:
         if cell.fmha_quant_mode not in {"half", "bfloat16"} or observed != cell.fmha_quant_mode:
             raise ValueError("FMHA precision lacks a supported observed compute-dtype mapping")
+        if bfloat16_kv_cache(cell.kv_cache_dtype) and cell.fmha_quant_mode != "bfloat16":
+            raise ValueError(
+                f"FMHA precision {cell.fmha_quant_mode!r} differs from 'bfloat16', the collection label of KV-cache "
+                f"dtype {cell.kv_cache_dtype!r}"
+            )
     elif observed not in {"half", "bfloat16"}:
         raise ValueError("FMHA precision lacks a supported observed compute-dtype mapping")
     elif cell.fmha_quant_mode != checkpoint_fmha:
@@ -437,10 +570,65 @@ def _validate_record(
         if "cudagraph_capture_sizes" in graph_settings:
             graph_settings.setdefault("max_cudagraph_capture_size", max(graph_settings["cudagraph_capture_sizes"]))
         runtime_memory.validate_requested_graph(record, config, graph_settings)
-    requested_backend = launch["precision"].get("attention_backend", "auto")
-    if requested_backend not in (None, "auto") and record.get("attention_backend") != requested_backend:
-        raise ValueError("runtime observation lacks the selected attention backend evidence")
+    if native_layout and kind == "worker":
+        from .runtime_k31 import validate_attention_assignments
+
+        environment = {
+            item["name"]: item["value"]
+            for item in launch["deployment"].get("extra_env") or ()
+            if item["name"] == "VLLM_SSM_CONV_STATE_LAYOUT" and "value" in item
+        }
+        validate_attention_assignments(
+            record,
+            model_config=checkpoint_config,
+            conv_state_layout=environment.get("VLLM_SSM_CONV_STATE_LAYOUT", "SD"),
+        )
     return config
+
+
+def _validate_attention_backend(record: dict, launch: dict, config: dict) -> None:
+    """Bind public policy to observed native names without changing row identity."""
+    requested = launch["precision"].get("attention_backend", "auto")
+    if requested in (None, "auto"):
+        return
+    architectures = config.get("model_config", {}).get("architectures")
+    architecture = architectures[0] if isinstance(architectures, list) and len(architectures) == 1 else None
+    native = kimi_k31_native_attention_backend(architecture, requested)
+    if native is None:
+        if record.get("attention_backend") != requested:
+            raise ValueError("runtime observation lacks the selected attention backend evidence")
+        return
+    attention = config.get("attention_config", {})
+    if attention.get("backend") != native or attention.get("indexer_kv_dtype") != "fp8":
+        raise ValueError("runtime observation lacks the selected native K3.1 attention configuration")
+    # Pinned FlashMLASparseBackend.supported_dtypes contains only BF16.
+    if native == "FLASHMLA_SPARSE" and runtime_memory._dtype(config.get("model_config", {}).get("dtype")) != "bfloat16":
+        raise ValueError("native K3.1 FlashMLA requires BF16 compute")
+    # Schedulers record resolved configuration; only workers own initialized
+    # attention groups. Rank-complete worker evidence is required by the importer.
+    if record.get("kind") == "scheduler":
+        return
+    # Pinned sparse backend supports_compute_capability contracts: FlashInfer
+    # TRTLLM requires SM10x; FlashMLA supports SM9x and SM10x. Only workers
+    # own GPUs and emit hardware observations.
+    sm = record.get("hardware", {}).get("sm")
+    supported_majors = {10} if native == "FLASHINFER_MLA_SPARSE" else {9, 10}
+    if type(sm) is not int or sm // 10 not in supported_majors:
+        raise ValueError("selected native K3.1 attention backend does not support the observed GPU SM")
+    observed = record.get("attention_backend")
+    names = [observed] if isinstance(observed, str) else observed
+    # The pinned image's get_name() implementations report these auxiliary
+    # KDA/indexer groups alongside DSA; neither is an alternative DSA backend.
+    auxiliary = {"KIMI_K3_KDA", "DEEPSEEK_V32_INDEXER"}
+    if (
+        not isinstance(names, list)
+        or not names
+        or any(not isinstance(name, str) for name in names)
+        or len(names) != len(set(names))
+        or native not in names
+        or set(names) - {native} - auxiliary
+    ):
+        raise ValueError("runtime observation lacks the selected native K3.1 attention backend evidence")
 
 
 def _validate_import_binding(record: dict, expected: dict, bundle: InstrumentationBundle) -> None:
@@ -571,6 +759,13 @@ def _view_shape(view: dict[str, Any]) -> tuple[list[int], list[int], int]:
     return shape, strides, item_size
 
 
+def _view_offset(view: dict[str, Any]) -> int:
+    offset = _nonnegative(view.get("storage_offset_bytes"), "tensor storage byte offset")
+    if offset % _positive(view.get("element_size_bytes"), "tensor element bytes"):
+        raise ValueError("tensor storage byte offset must align to its element size")
+    return offset
+
+
 def _view_extent(shape: list[int], strides: list[int], item_size: int, start: int, size: int) -> int:
     """The byte span of a view that starts at byte ``start`` of a ``size``-byte backing storage.
 
@@ -597,6 +792,39 @@ def _check_element_size(item_size: int, precision: str) -> None:
 # The element bytes of the vLLM 0.33.0 Mamba state dtypes. MambaStateDtypeCalculator gives every state the model
 # dtype, a MambaDType choice (config/cache.py:175) or float32 (model_executor/layers/mamba/mamba_utils.py:53-150).
 _STATE_DTYPE_BYTES = {"torch.float32": 4, "torch.float16": 2, "torch.bfloat16": 2}
+# vLLM 0.33.0 views the indexer in its spec dtype (kv_cache_interface.py:467, :479-480) and pins torch 2.14.0
+# (requirements/cuda.txt). The offline importer checks the recorded element width using str(dtype) and dtype.itemsize
+# for that release's torch.dtype objects.
+_INDEXER_DTYPE_BYTES = {
+    **dict.fromkeys(
+        (
+            *(f"torch.int{bits}" for bits in range(1, 9)),
+            *(f"torch.uint{bits}" for bits in range(1, 9)),
+            "torch.bits1x8",
+            "torch.bits2x4",
+            "torch.bits4x2",
+            "torch.bits8",
+            "torch.bool",
+            "torch.float4_e2m1fn_x2",
+            "torch.float8_e4m3fn",
+            "torch.float8_e4m3fnuz",
+            "torch.float8_e5m2",
+            "torch.float8_e5m2fnuz",
+            "torch.float8_e8m0fnu",
+            "torch.qint8",
+            "torch.quint2x4",
+            "torch.quint4x2",
+            "torch.quint8",
+        ),
+        1,
+    ),
+    **dict.fromkeys(("torch.bfloat16", "torch.bits16", "torch.float16", "torch.int16", "torch.uint16"), 2),
+    **dict.fromkeys(
+        ("torch.bcomplex32", "torch.complex32", "torch.float32", "torch.int32", "torch.qint32", "torch.uint32"), 4
+    ),
+    **dict.fromkeys(("torch.complex64", "torch.float64", "torch.int64", "torch.uint64"), 8),
+    "torch.complex128": 16,
+}
 
 
 def _indexer(spec: dict[str, Any]) -> bool:
@@ -650,21 +878,46 @@ def _layer_views(
     tokens = spec.get("tokens_per_state")
     if spec.get("spec_type") == _MAMBA_SPEC:
         expected = (block, 0) if group_kernel == block else None
-    elif type(tokens) is not int or tokens <= 1:
-        expected = (group_kernel, 0)
-    else:
+    elif kernel == (group_kernel, 0) or (
+        runtime_memory._kernel_state_count(tokens, 1) == 0
+        and type(kernel[0]) is int
+        and kernel[0] > 0
+        and group_kernel % kernel[0] == 0
+    ):
         expected = kernel
+    else:
+        expected = (group_kernel, 0)
     if expected != kernel or any(
         (view.get("kernel_block_size_tokens"), view["kernel_block_stride"]) != kernel for view in entries
     ):
         raise ValueError(f"layer view kernel block contradicts its cache spec: {name}")
     views, intervals, dense = [], [], 0
     for view in entries:
-        start = _nonnegative(view.get("storage_offset_bytes"), "tensor storage byte offset") - region
+        start = _view_offset(view) - region
         shape, strides, item_size = _view_shape(view)
         kernel = _positive(view.get("kernel_block_size_tokens"), "kernel block tokens")
         stride = _nonnegative(view["kernel_block_stride"], "kernel block stride")
         ratio = block // kernel
+        layer = group.get("layer_classes", {}).get(name)
+        # Stock indexers squeeze the head axis in [B, H, N, C] only when H is one.
+        sparse_mla = (layer, spec.get("cache_role")) in {
+            ("vllm.model_executor.layers.attention.mla_attention.MLAAttention", "SPARSE"),
+            ("vllm.model_executor.models.deepseek_v2.DeepseekV32IndexerCache", "INDEXER"),
+            ("vllm.models.glm5next.common.attention.Glm5NextIndexerCache", "INDEXER"),
+        } and spec.get("spec_type") == _MLA_SPEC
+        if sparse_mla:
+            if len(entries) != 1 or len(shape) != 3 or shape[1] != runtime_memory._kernel_state_count(tokens, kernel):
+                raise ValueError(f"layer view shape contradicts its sparse MLA kernel states: {name}")
+        elif (
+            layer == "vllm.models.glm5next.common.attention.Glm5NextTailCache"
+            and spec.get("spec_type") == _RING_SPEC
+            and (
+                len(entries) != 1
+                or len(shape) != 4
+                or (shape[1], shape[2]) != (2, runtime_memory._kernel_state_count(tokens, kernel))
+            )
+        ):
+            raise ValueError(f"layer view shape contradicts its tail-cache kernel states: {name}")
         if view.get("block_axis") != 0 or block % kernel:
             raise ValueError("kernel tensor block coverage contradicts pool block geometry")
         if stride and stride < ratio:
@@ -673,6 +926,8 @@ def _layer_views(
         pages = stride or ratio
         if shape[0] != (count - 1) * pages + ratio or strides[0] * pages != block_stride:
             raise ValueError("kernel tensor block coverage contradicts pool block geometry")
+        if kernel != group_kernel and stride == 0:
+            raise ValueError(f"layer view kernel block contradicts its cache spec: {name}")
         _view_extent(shape, strides, item_size, region + start, size)
         within = item_size + (ratio - 1) * strides[0]
         within += sum((dimension - 1) * stride for dimension, stride in zip(shape[1:], strides[1:], strict=True))
@@ -680,6 +935,12 @@ def _layer_views(
             raise ValueError(f"layer view lies outside the page of its layer: {name}")
         if group["kind"] == "attention" and not _indexer(spec):
             _check_element_size(item_size, precision)
+        elif _indexer(spec) and (
+            not isinstance(spec.get("dtype"), str) or _INDEXER_DTYPE_BYTES.get(spec["dtype"]) != item_size
+        ):
+            raise ValueError("tensor element size contradicts cache dtype")
+        if sparse_mla and stride and strides[0] != shape[1] * strides[1]:
+            raise ValueError(f"layer view stride contradicts its sparse MLA kernel states: {name}")
         intervals.append((start, start + within))
         dense += ratio * math.prod(shape[1:]) * item_size
         views.append((view, ratio, pages))
@@ -807,9 +1068,21 @@ def _layer_strided_views(
 
 
 def _physical_views(
-    cache: dict[str, Any], scheduled: dict[str, Any], precision: str, runtime_version: str
+    cache: dict[str, Any],
+    scheduled: dict[str, Any],
+    precision: str,
+    runtime_version: str,
+    record: dict[str, Any] | None = None,
+    *,
+    context: int | None = None,
+    sequences: int | None = None,
+    metadata_builders: int = 1,
+    runtime_source_revision: str | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
-    _same(cache.get("semantics"), _SEMANTICS, "supported allocation semantics")
+    from .runtime_k31 import LAYOUT
+
+    semantics = {**_SEMANTICS, "retention": "full_or_state"} if cache.get("allocation_layout") == LAYOUT else _SEMANTICS
+    _same(cache.get("semantics"), semantics, "supported allocation semantics")
     accounting = runtime_memory.validate_shared_pool_accounting(cache, scheduled)
     count, page = accounting["num_blocks"], accounting["page_size_bytes"]
     pool = _text(cache.get("pool_id"), "pool identity")
@@ -828,7 +1101,43 @@ def _physical_views(
     # A vLLM 0.33.0 scheduler reserves only the null block (runtime/instrumentation/observer.py _reservations).
     if hybrid and reserved != [scheduled["null_block_id"]]:
         raise ValueError("additional initialized reservations lack an audited permanent-reservation mapping")
-    groups = runtime_memory._normalized_groups(cache, scheduled, page)
+    groups = runtime_memory._normalized_groups(cache, scheduled, page, context=context)
+    from .runtime_k31 import LAYOUT, LEGACY_SOURCE_REVISION, validate_views
+
+    if cache.get("allocation_layout") == LAYOUT:
+        if reserved != [scheduled["null_block_id"]]:
+            raise ValueError("K3.1 native scheduler permits only the singleton null-block reservation")
+        for group in cache["groups"]:
+            if (
+                group.get("pool_id") != pool
+                or group.get("extra_retained_tokens") != 0
+                or group.get("attention_chunk_size") is not None
+            ):
+                raise ValueError("K3.1 cache group pool or retention is unsupported")
+        validate_views(
+            cache,
+            precision,
+            count,
+            page,
+            context=context,
+            sequences=sequences,
+            metadata_builders=metadata_builders,
+            verify_planner_slot=runtime_source_revision is not None
+            and runtime_source_revision != LEGACY_SOURCE_REVISION,
+        )
+        # Pinned vLLM kv_cache_interface.py::max_memory_usage_bytes and
+        # kv_cache_utils.py::check_enough_kv_cache_memory_available sum demand
+        # once per shared-pool group. Uniform specs share a block table;
+        # non-speculative Mamba mode none retains one page per request.
+        demand = sum(
+            group["blocks_per_request"]
+            if group["kind"] == "state"
+            else (context + group["block_size_tokens"] - 1) // group["block_size_tokens"]
+            for group in groups
+        )
+        if accounting["initial_free_blocks"] < demand:
+            raise ValueError(f"K3.1 native pool cannot hold one request at the reviewed context: needs {demand} blocks")
+        return groups, accounting
     layer_groups = {}
     for group_id, group in enumerate(cache["groups"]):
         # _normalized_groups accepts every table class, but vLLM 0.27.0 and 0.28.0 records hold only the legacy ones.
@@ -908,7 +1217,13 @@ def _physical_views(
         return groups, accounting
     if runtime_version in _LAYER_STRIDED_VERSIONS:
         covered, used_storage = _layer_strided_allocations(
-            allocations, storages, tensors, layer_groups, count=count, precision=precision
+            allocations,
+            storages,
+            tensors,
+            layer_groups,
+            count=count,
+            precision=precision,
+            stock_record=record if _check_v032_gpu_allocator(record, cache.get("model_runner")) else None,
         )
     else:
         covered, used_storage = _shared_slot_allocations(
@@ -1039,7 +1354,7 @@ def _shared_slot_allocations(
         for name in names:
             view = tensors[name]
             group = layer_groups[name][1]
-            observed_offset = _nonnegative(view.get("storage_offset_bytes"), "tensor storage byte offset")
+            observed_offset = _view_offset(view)
             if view.get("storage_id") != storage_id or observed_offset != offset:
                 raise ValueError("layer tensor aliases or offsets contradict the allocation plan")
             shape, strides, item_size = _view_shape(view)
@@ -1072,6 +1387,152 @@ def _shared_slot_allocations(
     return covered, used_storage
 
 
+def _validate_raw_cache_groups(record: dict[str, Any]) -> None:
+    for group in record.get("raw_cache_config", {}).get("groups", []):
+        if (
+            group.get("host_resident", False) is not False
+            or group.get("enable_kv_transfer", True) is not True
+            or group.get("is_eagle_group", False) is not False
+            or group.get("role", "default") not in ("DEFAULT", "default")
+        ):
+            raise ValueError("raw cache group contradicts the transferable GPU cache groups")
+
+
+def _validate_raw_cache(worker: dict[str, Any]) -> None:
+    """Check retained placement and match raw allocations to the bound GPU views."""
+    binding = worker.get("instrumentation_binding", {})
+    imports = binding.get("imports", {})
+    complete_plan = (
+        worker["runtime"]["version"] == HYBRID_EVIDENCE_VERSION
+        and binding.get("status") == "verified"
+        and binding["classes"]["worker_class"] == "instrumentation.vllm_033.ObservedWorker"
+        and all(imports.get(module, {}).get("sha256") == sha for module, sha in _HYBRID_RAW_WRITER_IMPORTS.items())
+        and imports.get("instrumentation.observer", {}).get("sha256") in _HYBRID_RAW_OBSERVERS
+    )
+    raw_config = worker.get("raw_cache_config", {})
+    cache = worker["cache"]
+    if any(row.get("host_resident", False) is not False for row in cache["tensor_allocations"]):
+        raise ValueError("bound cache allocation contradicts GPU placement")
+    if "tensor_allocations" not in raw_config:
+        if complete_plan:
+            raise ValueError("raw cache allocation plan is missing")
+        return
+    rows = raw_config["tensor_allocations"]
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise ValueError("raw cache allocation plan must be a list of allocations")
+    if any(row.get("host_resident", False) is not False for row in rows):
+        raise ValueError("raw cache allocation contradicts GPU placement")
+    layered = (
+        complete_plan
+        or any("layer_specs" in group for group in cache["groups"])
+        or any("layers" in row for row in (*cache["tensor_allocations"], *rows))
+    )
+    # Original shared-slot observers could emit an empty raw plan when no allocations were captured.
+    if not layered and not rows:
+        return
+    owner, other = ("layers", "shared_by") if layered else ("shared_by", "layers")
+    # shared_by lists aliases of one allocation; only layers has a physical position for each name.
+    owner_key = tuple if layered else frozenset
+    unmatched = {owner_key(row[owner]): row for row in cache["tensor_allocations"] if owner in row}
+    fields = ("offset", "layer_stride", "block_stride", "size")
+    anonymous = []
+    for raw in rows:
+        if other in raw or any(type(raw[field]) is not int for field in fields if field in raw):
+            raise ValueError("raw cache allocation has invalid layer-strided geometry")
+        if owner not in raw and not complete_plan:
+            projection = {field: raw[field] for field in fields if field in raw}
+            if not projection:
+                raise ValueError("raw cache allocation lacks names or comparable geometry")
+            anonymous.append(projection)
+            continue
+        names = raw.get(owner)
+        if not isinstance(names, list) or not names or any(not isinstance(name, str) for name in names):
+            raise ValueError("raw cache allocation lacks a valid layer list")
+        if len(set(names)) != len(names):
+            raise ValueError("raw cache allocation repeats a layer name")
+        bound = unmatched.pop(owner_key(names), None)
+        if bound is None or any(
+            raw.get(field) != bound.get(field) for field in fields if complete_plan or field in raw
+        ):
+            raise ValueError("raw cache allocation contradicts the bound tensor allocation")
+    if not _anonymous_allocations_match(anonymous, list(unmatched.values())):
+        raise ValueError("raw cache allocation plan contradicts the bound tensor allocations")
+
+
+def _anonymous_allocations_match(raw: list[dict], bound: list[dict]) -> bool:
+    if len(raw) != len(bound):
+        return False
+    if not raw:
+        return True
+    fields = tuple(raw[0])
+    if all(row.keys() == raw[0].keys() for row in raw):
+        # The default _raw_cache(config) writer projects the same scalar fields from every row.
+        return Counter(tuple(row[key] for key in fields) for row in raw) == Counter(
+            tuple(row.get(key) for key in fields) for row in bound
+        )
+    # Different projections can overlap. Reassign earlier matches along an augmenting path
+    # so a raw row's position never decides whether the saved allocation is valid.
+    owners: dict[int, int] = {}
+    assignments: dict[int, int] = {}
+    for start in range(len(raw)):
+        queue = deque([start])
+        parent = {}
+        free = None
+        while queue and free is None:
+            left = queue.popleft()
+            for right, row in enumerate(bound):
+                if right in parent or any(row.get(key) != value for key, value in raw[left].items()):
+                    continue
+                parent[right] = left
+                if right not in owners:
+                    free = right
+                    break
+                queue.append(owners[right])
+        if free is None:
+            return False
+        while free is not None:
+            left = parent[free]
+            owners[free] = left
+            free, assignments[left] = assignments.get(left), free
+    return True
+
+
+def _check_v032_gpu_allocator(record: dict | None, runner: Any) -> bool:
+    if not record or not isinstance(runner, dict):
+        return False
+    sources = record["runtime"].get("source_files")
+    if not isinstance(sources, dict) or any(
+        sources.get(path) != digest for path, digest in _V032_GPU_ALLOCATOR_SOURCES.items()
+    ):
+        return False
+    if runner.get("class") == "vllm.v1.worker.gpu_model_runner.GPUModelRunner":
+        return (
+            sources.get("vllm/v1/worker/gpu_model_runner.py")
+            == "4cf95efe4ea8caa3110dcd231ff95ceb97e8136f5056e6bdd388300a484c4a81"
+        )
+    if (
+        record["runtime"].get("version") != "0.32.0"
+        or runner.get("class") != "vllm.v1.worker.gpu.model_runner.GPUModelRunner"
+        or sources.get("vllm/v1/worker/gpu/model_runner.py")
+        != "5240fe8d62d403e466a4aa07a28fb7af5c0f1e9b9c3bb08c4003185bde461f87"
+        or sources.get("vllm/v1/worker/gpu/attn_utils.py")
+        != "4ff080ab9c815037b53daceae4bd4654b5e9077b02e534bfb86b40f2a0edbe82"
+    ):
+        return False
+    # gpu/attn_utils.py:init_kv_cache selects HiSparse for any non-null config.
+    # Its stock binding uses the common GPU allocator and requires an additional host tensor.
+    stock_hisparse = (
+        sources.get("vllm/v1/hisparse/binding.py") == "56cbcbaa9e4b7c92b00efd93c8e828aaaf8b0ac2936fad52fa653c277507bada"
+    )
+    attention = record.get("resolved_config", {}).get("attention_config")
+    if isinstance(attention, dict) and "hisparse_config" in attention:
+        if attention["hisparse_config"] is None:
+            return True
+        if stock_hisparse:
+            raise ValueError("stock vLLM 0.32 HiSparse requires a host-resident cache allocation")
+    return stock_hisparse
+
+
 def _layer_strided_allocations(
     allocations: list[dict[str, Any]],
     storages: dict[str, dict[str, Any]],
@@ -1080,6 +1541,7 @@ def _layer_strided_allocations(
     *,
     count: int,
     precision: str,
+    stock_record: dict[str, Any] | None,
 ) -> tuple[set[str], set[str]]:
     """vLLM 0.32 plan: layer ``layers[l]``'s block ``b`` starts at ``offset + l*layer_stride + b*block_stride``.
 
@@ -1090,6 +1552,9 @@ def _layer_strided_allocations(
     byte. Tensors at different offsets must not overlap; vLLM interleaves them
     only for mixed-spec groups, which have no audited mapping here.
     """
+    if len(storages) != 1:
+        raise ValueError("vLLM 0.32 layer-strided allocations require one GPU backing storage")
+    group_kernels = {}
     covered: set[str] = set()
     used_storage: set[str] = set()
     alias_sets: dict[tuple[str, int], list[tuple[int, dict[str, Any], int, int]]] = {}
@@ -1108,9 +1573,39 @@ def _layer_strided_allocations(
         offset = _nonnegative(allocation.get("offset"), "allocation byte offset")
         first = tensors[names[0]]
         ratio, _span = _checked_view(first, group, count, precision)
+        if len(first["shape"]) != 4 or first["block_axis"] != 0:
+            raise ValueError("vLLM 0.32 layer-strided views require four dimensions with the block axis first")
+        if stock_record is not None:
+            kernels = stock_record["cache"]["model_runner"].get("kernel_block_sizes")
+            kernel = first["kernel_block_size_tokens"]
+            if group_kernels.setdefault(group_id, kernel) != kernel or (
+                kernels is not None
+                and (
+                    not isinstance(kernels, list)
+                    or len(kernels) != len(stock_record["cache"]["groups"])
+                    or type(kernels[group_id]) is not int
+                    or kernels[group_id] != kernel
+                )
+            ):
+                raise ValueError("initialized kernel block size contradicts the recorded vLLM GPU view")
+            if ratio > 1:
+                _, heads, kernel_states, content = first["shape"]
+                states, remainder = divmod(block_stride, heads * content * first["element_size_bytes"])
+                raw_groups = stock_record.get("raw_cache_config", {}).get("groups", [])
+                # A compressed spec stores floor(manager_states / ratio) states per kernel block.
+                # A fixed-state spec stores one state for both block sizes.
+                if (
+                    block_stride > layer_stride
+                    or block_stride != group["spec_page_size_bytes"]
+                    or remainder
+                    or (states // ratio != kernel_states and (states, kernel_states) != (1, 1))
+                    or group.get("page_size_padded") is not None
+                    or (group_id < len(raw_groups) and raw_groups[group_id].get("page_size_padded") is not None)
+                ):
+                    raise ValueError("kernel block splitting requires dense unpadded pages in the vLLM GPU allocation")
         for index, name in enumerate(names):
             view = tensors[name]
-            observed_offset = _nonnegative(view.get("storage_offset_bytes"), "tensor storage byte offset")
+            observed_offset = _view_offset(view)
             if view.get("storage_id") != storage_id or observed_offset != offset + index * layer_stride:
                 raise ValueError("layer tensor aliases or offsets contradict the allocation plan")
             if any(view.get(field) != first.get(field) for field in _VIEW_FIELDS):
@@ -1190,7 +1685,10 @@ def _scheduler_hash_block_sizes(record: dict[str, Any]) -> list[Any]:
     kv_transfer_config. Otherwise several groups hash in prefix_match_unit tokens, or in the GCD of the block sizes of
     the groups that take part in prefix caching, or of every group when none does. Each of these cases gives one size.
     Each SlidingWindowMLASpec group takes part unless its spec replays a bounded window (kv_cache_interface.py:1015,
-    :1027-1029), which no record holds. With such groups, each choice of the groups that take part gives one size.
+    :1027-1029). The record does not hold which groups replay. The groups that replay share one window, their
+    sliding_window (core/sched/scheduler.py:302-313, kv_cache_interface.py:1031-1033), so the SlidingWindowMLASpec
+    groups that stay out have one sliding_window, and each such choice gives one size. A group whose record holds no
+    positive integer window may stay out with any window.
     """
     groups, settings = record["cache"]["groups"], record["resolved_config"]["cache_config"]
     blocks = [_positive(group["block_size_tokens"], "cache block size") for group in groups]
@@ -1210,13 +1708,24 @@ def _scheduler_hash_block_sizes(record: dict[str, Any]) -> list[Any]:
         for block, group in zip(blocks, groups, strict=True)
         if group["spec_type"] not in {*runtime_memory._NO_PREFIX_CACHING_SPECS, unknown}
     ]
-    # Start from the GCD of the blocks of the groups that surely take part, which is 0 without such a group. Each
-    # SlidingWindowMLASpec group may add its block to every GCD so far, so the set holds the GCD of every choice of
-    # those groups, and it never holds more values than there are distinct GCDs.
-    hashes = {math.gcd(*caching)}
-    for block, group in zip(blocks, groups, strict=True):
-        if group["spec_type"] == unknown:
-            hashes |= {math.gcd(value, block) for value in hashes}
+    # Each SlidingWindowMLASpec block with its window, None when the record holds no positive integer window.
+    sliding = [
+        (block, group.get("sliding_window"))
+        for block, group in zip(blocks, groups, strict=True)
+        if group["spec_type"] == unknown
+    ]
+    sliding = [(block, window if type(window) is int and window > 0 else None) for block, window in sliding]
+    hashes = set()
+    for out in {window for _, window in sliding if window is not None} or {None}:
+        # Start from the GCD of the blocks of the groups that surely take part, with the groups of another window,
+        # which is 0 without such a group. Each group that may stay out with window `out` may add its block to every
+        # GCD so far, so the set holds the GCD of every choice of those groups, and it never holds more values than
+        # there are distinct GCDs.
+        choices = {math.gcd(*caching, *(block for block, window in sliding if window not in (None, out)))}
+        for block, window in sliding:
+            if window in (None, out):
+                choices |= {math.gcd(value, block) for value in choices}
+        hashes |= choices
     # Without a group in prefix caching, vLLM hashes in the GCD of every block.
     return sorted({math.gcd(*blocks) if value == 0 else value for value in hashes})
 
@@ -1233,12 +1742,15 @@ def _scheduler_hash_block_size_fits(record: dict[str, Any]) -> bool:
     block size when a Mamba group has a larger block, else the scheduler block size. The scheduler record holds the
     groups that vLLM reads, in which a uniform group keeps only its first inner spec (:1110-1116).
 
-    A SlidingWindowMLASpec group may or may not take part, so one choice of the groups that take part must give the
-    recorded hash block size and meet both rules. With that hash block size, the alignment no longer depends on the
-    choice. So every group that takes part must pass the same test: the hash block size divides its block, and the
-    alignment is a multiple of its tokens per state. A SlidingWindowMLASpec group that passes it may take part whatever
-    the other groups do. Every such group keeps the GCD a multiple of the hash block size, so the choice with all of
-    them gives the smallest GCD.
+    A SlidingWindowMLASpec group takes part unless it replays a bounded window, which the record does not hold. The
+    groups that replay share one window, their sliding_window (core/sched/scheduler.py:302-313,
+    kv_cache_interface.py:1031-1033). So for one sliding_window, every such group with another window takes part, and
+    one choice of the groups with that window must give the recorded hash block size and meet both rules. A group
+    whose record holds no positive integer window may stay out with any window. With that hash block size, the
+    alignment no longer depends on the choice. So every group that takes part must pass the same test: the hash block
+    size divides its block, and the alignment is a multiple of its tokens per state. A group of that window that passes
+    it may take part whatever the other groups do. Every such group keeps the GCD a multiple of the hash block size, so
+    the choice with all of them gives the smallest GCD.
 
     With one group, vLLM raises when prefix_match_unit is neither None nor the block size times the decode context
     parallel size, a factor of 1 unless the spec is dcp_sharded (v1/core/kv_cache_utils.py:841-842), and prefix
@@ -1269,22 +1781,31 @@ def _scheduler_hash_block_size_fits(record: dict[str, Any]) -> bool:
         )
 
     unknown = _SPEC_MODULE + "SlidingWindowMLASpec"
-    caching = [
-        group for group in groups if group["spec_type"] not in {*runtime_memory._NO_PREFIX_CACHING_SPECS, unknown}
-    ]
-    sliding = [group["block_size_tokens"] for group in groups if group["spec_type"] == unknown and can_take_part(group)]
+    # Each SlidingWindowMLASpec group with its window, None when the record holds no positive integer window.
+    windows = [(group, group.get("sliding_window")) for group in groups if group["spec_type"] == unknown]
+    windows = [(group, window if type(window) is int and window > 0 else None) for group, window in windows]
     unit = settings.get("prefix_match_unit") is not None
-    if caching:
-        # The groups that surely take part meet both rules under every choice or under none. A unit is the hash block
-        # size of every choice. Without one, the smallest GCD must be the hash block size.
-        return all(can_take_part(group) for group in caching) and (
-            unit or math.gcd(*(group["block_size_tokens"] for group in caching), *sliding) == hash_block
-        )
-    # Otherwise some of those SlidingWindowMLASpec groups take part, or no group does and vLLM hashes every block.
     blocks = [group["block_size_tokens"] for group in groups]
-    if unit:
-        return bool(sliding) or all(block % hash_block == 0 for block in blocks)
-    return math.gcd(*sliding) == hash_block or math.gcd(*blocks) == hash_block
+
+    def fits(out: int | None) -> bool:
+        caching = [
+            group for group in groups if group["spec_type"] not in {*runtime_memory._NO_PREFIX_CACHING_SPECS, unknown}
+        ] + [group for group, window in windows if window not in (None, out)]
+        sliding = [
+            group["block_size_tokens"] for group, window in windows if window in (None, out) and can_take_part(group)
+        ]
+        if caching:
+            # The groups that surely take part meet both rules under every choice or under none. A unit is the hash
+            # block size of every choice. Without one, the smallest GCD must be the hash block size.
+            return all(can_take_part(group) for group in caching) and (
+                unit or math.gcd(*(group["block_size_tokens"] for group in caching), *sliding) == hash_block
+            )
+        # Otherwise some of the groups that may stay out take part, or no group does and vLLM hashes every block.
+        if unit:
+            return bool(sliding) or all(block % hash_block == 0 for block in blocks)
+        return math.gcd(*sliding) == hash_block or math.gcd(*blocks) == hash_block
+
+    return any(fits(out) for out in {window for _, window in windows if window is not None} or {None})
 
 
 def _phase_prefix_caching(
@@ -1310,6 +1831,24 @@ def _phase_prefix_caching(
     shared = (
         None if scheduled is None else {key: scheduled[key] for key in ("enable_prefix_caching", "mamba_cache_mode")}
     )
+    if scheduled is not None and scheduled["enable_prefix_caching"]:
+        # Under VLLM_BATCH_INVARIANT, an attention layer of the TRITON_MLA or FLASHINFER backend turns prefix caching
+        # off in the cache config of its own worker process (layers/attention/mla_attention.py:550-563,
+        # layers/attention/attention.py:373-388), and the engine core keeps it on. Only a well-formed worker block gets
+        # this text; every other shape of the worker evidence is left to _prefix_caching_settings.
+        for _, record in sorted(workers.items()):
+            value = record["cache"]["prefix_caching"]
+            if (
+                isinstance(value, dict)
+                and set(value) == {"enable_prefix_caching", "mamba_cache_mode"}
+                and value["enable_prefix_caching"] is False
+                and value["mamba_cache_mode"] in ("none", "align")
+            ):
+                raise ValueError(
+                    f"{phase} worker turned prefix caching off while its scheduler keeps it on; vLLM does this under "
+                    "VLLM_BATCH_INVARIANT with the TRITON_MLA or FLASHINFER backend; run the probe without that "
+                    "variable"
+                )
     for _, record in sorted(workers.items()):
         _same(_prefix_caching_settings(record["cache"], scheduler=False, hybrid=hybrid), shared, label)
     if scheduled is None:
@@ -1354,6 +1893,14 @@ def _phase_prefix_caching(
                 [resolved.get(name) for name in names]
             ):
                 raise ValueError("runtime prefix-caching evidence contradicts the resolved cache settings")
+        # The prefix-match unit is a launch argument that vLLM only reads afterwards (config/cache.py:203,
+        # engine/arg_utils.py:2324, v1/core/kv_cache_utils.py:846, :890, mamba/abstract.py:126-127), and each process
+        # gets a copy of one configuration, so a worker holds the unit of the scheduler of its DP rank.
+        for (dp, _), record in sorted(workers.items()):
+            if canonical_json(record["resolved_config"]["cache_config"].get("prefix_match_unit")) != canonical_json(
+                schedulers[dp]["resolved_config"]["cache_config"].get("prefix_match_unit")
+            ):
+                raise ValueError("runtime prefix-match unit differs between scheduler and worker")
         # A scheduler copies its own block size and hash block size into the evidence
         # (runtime/instrumentation/observer.py, _prefix_caching).
         sizes = ("block_size", "hash_block_size")
@@ -1425,9 +1972,7 @@ def _validate_startup_concurrency(record: dict[str, Any]) -> None:
         else:
             blocks += -(-context // group["block_size_tokens"])
     label = f"{record['phase']} scheduler of DP rank {record['dp_rank']}"
-    concurrency = cache.get("kv_cache_max_concurrency")
-    if isinstance(concurrency, bool) or not isinstance(concurrency, (int, float)) or not 0 < concurrency < math.inf:
-        raise ValueError(f"{label} lacks a positive kv_cache_max_concurrency")
+    concurrency = runtime_evidence.scheduler_concurrency(record, label)
     # vLLM keeps the quotient as a float. The tolerance covers its rounding, far below the change of one block.
     if not math.isclose(concurrency, cache["num_blocks"] / blocks, rel_tol=1e-9):
         raise ValueError(
@@ -1453,6 +1998,295 @@ def _mode_free(groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return result
 
 
+def _runtime_settings(config: dict[str, Any]) -> dict[str, Any]:
+    """Compare complete validated settings, excluding phase-local prefix caching."""
+    return {
+        **config,
+        "cache_config": {key: value for key, value in config["cache_config"].items() if key != "enable_prefix_caching"},
+    }
+
+
+_TRANSFER_PHASE_REFUSAL = "the record comes from a probe phase without prefix caching"
+_TRANSFER_VALUES_DIFFER = "the worker records of the phases with prefix caching give different values"
+_TRANSFER_EVIDENCE_GAP = (
+    "the record lacks a field that the transfer rule reads, or holds a value that the import does not know"
+)
+_TRANSFER_HYBRID_REFUSAL = f"the record holds no hybrid cache evidence of vLLM {HYBRID_EVIDENCE_VERSION}"
+_TRANSFER_LAYOUT_REFUSAL = "the worker did not establish the DS convolution state layout required by NIXL"
+_TRANSFER_SOURCE_REFUSAL = "the worker lacks matching hashes for the audited vLLM 0.33.0 NIXL transfer sources"
+_TRANSFER_SPLIT_REFUSAL = "the NIXL DS convolution split is missing or contradicts the observed Mamba state"
+_RING_SPEC = _SPEC_MODULE + "CircularBufferSpec"
+_MLA_SPEC = _SPEC_MODULE + "MLAAttentionSpec"
+
+
+# The bytes that the NIXL connector of vLLM 0.33.0 (4ba787ec9959e566d3b587a796dff07673324da5) reads for one block
+# of each cache group on one TP rank, in a model with Mamba layers and a ring. A modified port of the region rule of
+# vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py (bw below):
+# https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py
+# - A ring model registers its layers in the order of the manager views (bw:1573-1580). vLLM builds these views in
+#   the order of the allocation plan (vllm/v1/worker/utils.py:598-627), which tensor_allocations of the record keeps.
+# - In storage of whole block rows (bw:1670-1672), each layer gives one region at the address of its page in block
+#   0, with the page as its length (bw:1646-1657 for a Mamba layer, bw:1716-1719 for every other layer).
+# - Layers at one address share one region. An MLA layer sets its length, and a layer of another group gives it
+#   the group ID -1 (bw:1747-1766). A Mamba layer marks an SSM region, and a ring layer a scratch region
+#   (bw:1774-1786). The connector then sorts the scratch regions (bw:1820).
+# - For one block, a ring group reads its scratch regions, every other attention group reads every region, and a
+#   Mamba group reads its state bytes in every SSM region (bw:237-278). The state bytes are the two state tensors
+#   without padding (vllm/distributed/kv_transfer/kv_connector/v1/ssm_conv_transfer_utils.py:155-156).
+# The pinned worker and connector source establish further properties of this layout. Storage of
+# whole block rows starts only with one kernel block for one manager block (bw:1611-1615, :1670-1672, :1720-1730),
+# because vLLM never splits the block of a group whose layers share block rows (vllm/v1/worker/utils.py:663-675).
+# A ring model accepts a tp_replicated state only in a group of one layer (bw:680-697). The connector asks for
+# another layout only for a model without MLA (vllm/distributed/kv_transfer/kv_connector/v1/nixl/connector.py:148-166).
+# The worker separately verifies DS convolution layout and calls the pinned connector's native split for its actual
+# Mamba specs (bw:699-720, ssm_conv_transfer_utils.py:127-208). The split must cover the observed state tensors.
+# benchmarks/evidence/nixl-pd-transfer-bytes-20261117 holds the measured bytes and the region table of a live run.
+def _transfer_shape_refusal(cache: dict[str, Any], runtime_version: str) -> str | None:
+    """The text of the first transfer-writer condition that the cache does not meet, or None when it meets them all.
+
+    After condition 1, layer specs or an allocation plan that lack a field of the rule give _TRANSFER_EVIDENCE_GAP,
+    which is the text of no condition. After condition 5, a Mamba state of an unknown data type gives it too.
+    """
+    if not _hybrid_record(cache, runtime_version):
+        return _TRANSFER_HYBRID_REFUSAL
+    layers = _transfer_layers(cache)
+    if isinstance(layers, str):
+        return layers
+    storages = cache.get("storages")
+    strides = {allocation["block_stride"] for allocation in cache["tensor_allocations"]}
+    if (
+        not isinstance(storages, list)
+        or len(storages) != 1
+        or not isinstance(storages[0], dict)
+        or len(strides) != 1
+        or not _nonnegative_int(cache.get("num_blocks"))
+        or storages[0].get("size_bytes") != cache["num_blocks"] * next(iter(strides))
+    ):
+        return "the cache is not one storage of whole block rows with one block stride"
+    groups = cache["groups"]
+    classes = [{group["layer_specs"][name]["spec_type"] for name in group["layer_names"]} for group in groups]
+    mamba = [group for group, kinds in zip(groups, classes, strict=True) if kinds == {_MAMBA_SPEC}]
+    if not mamba or {_RING_SPEC} not in classes:
+        return "the cache groups hold no Mamba group or no ring group"
+    if (
+        {_MLA_SPEC} not in classes
+        or any(kinds not in ({_MAMBA_SPEC}, {_RING_SPEC}, {_MLA_SPEC}) for kinds in classes)
+        or any(group.get("sliding_window") is not None for group in groups)
+    ):
+        return (
+            "the cache holds no MLA attention layer, a layer outside the Mamba and ring groups is no MLA attention "
+            "layer, or a group holds a sliding window"
+        )
+    tensors = [_state_tensors(group.get("state")) for group in mamba]
+    if (
+        any(len(group["layer_names"]) < 2 for group in mamba)
+        or any(tensor != tensors[0] for tensor in tensors)
+        or tensors[0] is None
+        or not all(isinstance(part, list) and len(part) == 2 for part in tensors[0])
+    ):
+        return "a Mamba group holds fewer than two layers, or the Mamba layers do not hold the same two state tensors"
+    state = mamba[0]["state"]
+    sizes = _state_sizes(state)
+    if sizes is None:
+        return _TRANSFER_EVIDENCE_GAP
+    if _record_prefix_caching(cache) is not True:
+        return _TRANSFER_PHASE_REFUSAL
+    evidence = cache.get("nixl_transfer")
+    if not isinstance(evidence, dict):
+        return _TRANSFER_LAYOUT_REFUSAL
+    if evidence.get("source_files") != NIXL_TRANSFER_SOURCE_HASHES:
+        return _TRANSFER_SOURCE_REFUSAL
+    if evidence.get("conv_state_layout") != "DS":
+        return _TRANSFER_LAYOUT_REFUSAL
+    if (
+        "error" in evidence
+        or canonical_json(evidence.get("conv_shape")) != canonical_json(state["shapes"][0])
+        or canonical_json(evidence.get("state_bytes")) != canonical_json(sizes)
+    ):
+        return _TRANSFER_SPLIT_REFUSAL
+    return None
+
+
+def _hybrid_record(cache: dict[str, Any], runtime_version: str) -> bool:
+    """Whether the record holds hybrid cache evidence of vLLM 0.33.0, which condition 1 requires."""
+    return runtime_version == HYBRID_EVIDENCE_VERSION and runtime_memory._hybrid_evidence(cache)
+
+
+def _record_prefix_caching(cache: dict[str, Any]) -> bool | None:
+    """Whether the worker record comes from a probe phase with prefix caching, or None when it does not say."""
+    phase = cache.get("prefix_caching")
+    value = phase.get("enable_prefix_caching") if isinstance(phase, dict) else None
+    return value if isinstance(value, bool) else None
+
+
+def _transfer_outcome(cache: dict[str, Any], runtime_version: str) -> list[int] | str:
+    """The transfer bytes of one worker record, or the text that explains their absence.
+
+    A record without the evidence of condition 1 gives its text first. Then a record of a phase without prefix caching
+    gives _TRANSFER_PHASE_REFUSAL before the other conditions, so that the merge of a role takes its value from the
+    phases with prefix caching alone.
+    """
+    if not _hybrid_record(cache, runtime_version):
+        return _TRANSFER_HYBRID_REFUSAL
+    if _record_prefix_caching(cache) is False:
+        return _TRANSFER_PHASE_REFUSAL
+    refusal = _transfer_shape_refusal(cache, runtime_version)
+    return refusal if refusal is not None else _region_table_bytes(_nixl_region_table(cache))
+
+
+def _nonnegative_int(value: Any) -> bool:
+    """Whether a record value is an integer of zero or more."""
+    return type(value) is int and value >= 0
+
+
+def _transfer_layers(cache: Any) -> dict[str, tuple[int, dict[str, Any]]] | str:
+    """The group index and the spec of each layer of a cache, or the refusal text for its layer specs or allocations."""
+    groups = cache.get("groups") if isinstance(cache, dict) else None
+    allocations = cache.get("tensor_allocations") if isinstance(cache, dict) else None
+    if not isinstance(groups, list) or not isinstance(allocations, list) or not allocations:
+        return _TRANSFER_EVIDENCE_GAP
+    layers: dict[str, tuple[int, dict[str, Any]]] = {}
+    for index, group in enumerate(groups):
+        specs = group.get("layer_specs") if isinstance(group, dict) else None
+        if not isinstance(specs, dict):
+            # A hybrid record holds the spec of every layer (runtime_memory._hybrid_evidence).
+            return _TRANSFER_HYBRID_REFUSAL
+        names = group.get("layer_names")
+        if not isinstance(names, list) or not names:
+            return _TRANSFER_EVIDENCE_GAP
+        for name in names:
+            if not isinstance(name, str):
+                return _TRANSFER_EVIDENCE_GAP
+            spec = specs.get(name)
+            if spec is None:
+                return _TRANSFER_HYBRID_REFUSAL
+            if (
+                not isinstance(spec, dict)
+                or not isinstance(spec.get("spec_type"), str)
+                or not _nonnegative_int(spec.get("page_size_bytes"))
+                or name in layers
+            ):
+                return _TRANSFER_EVIDENCE_GAP
+            layers[name] = (index, spec)
+    for allocation in allocations:
+        if (
+            not isinstance(allocation, dict)
+            or not all(_nonnegative_int(allocation.get(key)) for key in ("offset", "layer_stride", "block_stride"))
+            or not isinstance(allocation.get("layers"), list)
+            or any(not isinstance(name, str) for name in allocation["layers"])
+        ):
+            return _TRANSFER_EVIDENCE_GAP
+    return layers
+
+
+def _state_tensors(state: Any) -> tuple[Any, Any] | None:
+    """The shapes and the data types of the state tensors of a Mamba group, or None without a state."""
+    return (state.get("shapes"), state.get("dtypes")) if isinstance(state, dict) else None
+
+
+def _state_sizes(state: Any) -> list[int] | None:
+    """The bytes of each of the two state tensors of a Mamba group, or None without two known state tensors."""
+    shapes, dtypes = _state_tensors(state) or (None, None)
+    if (
+        not isinstance(shapes, list)
+        or not isinstance(dtypes, list)
+        or len(shapes) != 2
+        or len(dtypes) != 2
+        or any(not isinstance(shape, list) or not all(_nonnegative_int(size) for size in shape) for shape in shapes)
+        or any(not isinstance(dtype, str) or dtype not in _STATE_DTYPE_BYTES for dtype in dtypes)
+    ):
+        return None
+    return [math.prod(shape) * _STATE_DTYPE_BYTES[dtype] for shape, dtype in zip(shapes, dtypes, strict=True)]
+
+
+def _nixl_region_table(cache: dict[str, Any]) -> dict[str, Any]:
+    """The region table of the vLLM 0.33.0 NIXL connector for a ring model with Mamba layers in whole block rows.
+
+    For another cache the result is not the connector's table. It is empty without the layer specs or the allocation
+    plan, or without a Mamba group with two known state tensors.
+    """
+    layers = _transfer_layers(cache)
+    if isinstance(layers, str):
+        return {}
+    groups = cache["groups"]
+    mamba = [
+        group
+        for group in groups
+        if {group["layer_specs"][name]["spec_type"] for name in group["layer_names"]} == {_MAMBA_SPEC}
+    ]
+    sizes = _state_sizes(mamba[0].get("state")) if mamba else None
+    if sizes is None:
+        return {}
+    addresses: list[int] = []
+    lengths: list[int] = []
+    group_ids: list[int] = []
+    names: list[str] = []
+    ssm: list[int] = []
+    scratch: list[int] = []
+    for allocation in cache["tensor_allocations"]:
+        for position, name in enumerate(allocation["layers"]):
+            if name not in layers:  # The connector skips a layer without a spec (bw:1587-1594).
+                continue
+            group, spec = layers[name]
+            kind, page = spec["spec_type"], spec["page_size_bytes"]
+            address = allocation["offset"] + position * allocation["layer_stride"]
+            if address in addresses:
+                region = addresses.index(address)
+                if kind == _MLA_SPEC:
+                    lengths[region] = page
+                if group_ids[region] != group:
+                    group_ids[region] = -1
+            else:
+                region = len(addresses)
+                addresses.append(address)
+                lengths.append(page)
+                group_ids.append(group)
+                names.append(name)
+            marks = ssm if kind == _MAMBA_SPEC else scratch if kind == _RING_SPEC else None
+            if marks is not None and region not in marks:
+                marks.append(region)
+    return {
+        "num_regions": len(addresses),
+        "physical_blocks_per_logical": 1,
+        "group_spec_types": [
+            group["layer_specs"][group["layer_names"][0]]["spec_type"].removeprefix(_SPEC_MODULE) for group in groups
+        ],
+        "block_len_per_layer": lengths,
+        "region_group_ids": group_ids,
+        "region_names": names,
+        "ssm_region_indices": ssm,
+        "scratch_region_indices": sorted(scratch),
+        "mamba_ssm_size": sizes,
+    }
+
+
+def _region_table_bytes(table: dict[str, Any]) -> list[int]:
+    """The bytes that one block of each cache group reads from the regions of a region table."""
+    lengths = table.get("block_len_per_layer", [])
+    values = []
+    for kind in table.get("group_spec_types", []):
+        if kind == _MAMBA_SPEC.removeprefix(_SPEC_MODULE):
+            values.append(len(table["ssm_region_indices"]) * sum(table["mamba_ssm_size"]))
+        elif kind == _RING_SPEC.removeprefix(_SPEC_MODULE):
+            values.append(sum(lengths[region] for region in table["scratch_region_indices"]))
+        else:
+            values.append(sum(lengths))
+    return values
+
+
+def _merged_transfer_bytes(outcomes: list[list[int] | str]) -> list[int] | str:
+    """The transfer bytes of a role from the outcomes of its worker records, or the text that explains their absence."""
+    left = [outcome for outcome in outcomes if outcome != _TRANSFER_PHASE_REFUSAL]
+    if not left:
+        return _TRANSFER_PHASE_REFUSAL
+    texts = [outcome for outcome in left if isinstance(outcome, str)]
+    if texts:
+        return texts[0]
+    if any(outcome != left[0] for outcome in left):
+        return _TRANSFER_VALUES_DIFFER
+    return left[0]
+
+
 def _configuration(
     root: Path,
     label: str,
@@ -1461,6 +2295,7 @@ def _configuration(
     *,
     phase: str | None = None,
     attempt_id: str | None = None,
+    collector_binding: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     _same(saved.get("launch"), launch, "reviewed configuration launch")
     ranks = expected_ranks(launch["topology"])
@@ -1485,10 +2320,16 @@ def _configuration(
     _same(bundle.sha256, attempt["bundle"].get("sha256"), "instrumentation bundle hash")
     if not bundle.manifest.get("source_notes") or not bundle.manifest["runtime"].get("source_files"):
         raise ValueError("runtime source mapping requires hashed source_notes and runtime.source_files")
+    bulk_import = phase is None
     # Reuse the memory observer's audited releases and patch-release policy. This route also supports the exact
     # campaign-local 0.28.0 adapter audited in runtime/instrumentation/vllm-0.28.0.md, which uses shared slots.
     runtime_version = bundle.manifest["runtime"]["version"]
     release = audited_release(runtime_version, (*MEMORY_SUPPORTED_VERSIONS, "0.28.0"))
+    from .runtime_k31 import LEGACY_SOURCE_REVISION, is_audited_runtime
+
+    is_k31_runtime = is_audited_runtime(bundle.manifest["runtime"])
+    if is_k31_runtime:
+        release = runtime_version
     if release is None:
         raise ValueError(f"runtime observation import requires audited vLLM; the bundle names vLLM {runtime_version}")
     phases = attempt.get("phases", {})
@@ -1503,15 +2344,36 @@ def _configuration(
     capacities, artifacts, launch_artifacts, runtime_artifacts, import_bindings = [], [], [], [], []
     prefix_caching: dict[str, dict[str, Any] | None] = {}
     geometry_differences: list[str] = []
+    transfer_outcomes: list[list[int] | str] = []
     used_paths: set[str] = set()
     for phase in required_phases:
+        checkpoint_config = None
         result = phases[phase]
+        collector_phase = all(
+            isinstance(result.get(key), str) and result[key] for key in ("cell_id", "collector_attempt_id")
+        )
+        if any(key in result for key in ("cell_id", "collector_attempt_id")) and not collector_phase:
+            raise ValueError("Collector phase requires both cell_id and collector_attempt_id")
+        expected_status = "passed" if collector_phase else "completed"
+        if bulk_import and result.get("status") != expected_status:
+            raise ValueError(
+                f"{phase} runtime probe phase status is {result.get('status')!r}, expected {expected_status}"
+            )
         binding = {"attempt_id": active, "configuration": label, "phase": phase, "bundle_sha256": bundle.sha256}
         launch_path, digest = _artifact(root, result["launch_manifest"])
-        context = read_json(launch_path)
+        context = read_json(launch_path, expected_sha256=digest)
         if context.get("schema_version") != LAUNCH_SCHEMA:
             raise ValueError("unsupported runtime launch manifest schema")
         for name, value in {**binding, "launch": launch, "expected_ranks": ranks}.items():
+            _same(context.get(name), value, f"launch manifest {name}")
+        for name, value in (
+            {key: result[key] for key in ("cell_id", "collector_attempt_id")} if collector_phase else {}
+        ).items():
+            _same(context.get(name), value, f"launch manifest {name}")
+        if not collector_phase and any(name in context for name in ("cell_id", "collector_attempt_id")):
+            raise ValueError("standalone phase includes Collector identities in its launch manifest")
+        for name, value in (collector_binding or {}).items():
+            _same(result.get(name), value, f"selected phase {name}")
             _same(context.get(name), value, f"launch manifest {name}")
         launch_artifacts.append({**result["launch_manifest"], "sha256": digest})
         import_binding = context.get("instrumentation_binding")
@@ -1521,35 +2383,75 @@ def _configuration(
         references = result.get("artifacts")
         if not isinstance(references, list):
             raise ValueError("runtime phase is missing its artifact manifest")
+        fmha_references = references
+        if is_k31_runtime and has_checkpoint_fmha(cell.kv_cache_dtype):
+            # Historical Kimi archives bind phase-local config files through
+            # the launch hashes, even when the artifact index lists only ranks.
+            fmha_references = list(references)
+            for name, expected in {
+                "model-config.json": launch["model_config"]["sha256"],
+                **_source_files(launch),
+            }.items():
+                if not any(PurePosixPath(ref["path"]).name == name for ref in references):
+                    fmha_references.append(
+                        {"path": str((launch_path.parent / name).relative_to(root)), "sha256": expected}
+                    )
         # Only an AIC KV-cache mode other than bfloat16 reads the staged model configuration.
-        checkpoint_fmha = (
-            _staged_checkpoint_fmha(root, references, launch, cell.kv_cache_dtype)
-            if has_checkpoint_fmha(cell.kv_cache_dtype)
-            else None
-        )
-        for reference in references:
-            path, digest = _artifact(root, reference)
+        checkpoint_fmha = None
+        if has_checkpoint_fmha(cell.kv_cache_dtype):
+            checkpoint_config, checkpoint_fmha = _staged_checkpoint(root, fmha_references, launch, cell.kv_cache_dtype)
+        for reference in fmha_references:
+            if checkpoint_fmha is not None and PurePosixPath(reference["path"]).name in {
+                "model-config.json",
+                "hf_quant_config.json",
+            }:
+                # _staged_checkpoint verified these exact bytes before deriving both views.
+                path, digest = contained_file(root, reference["path"]), reference["sha256"]
+            else:
+                path, digest = _artifact(root, reference)
             if str(path.resolve()) in used_paths:
                 raise ValueError("duplicate runtime artifact path across ranks or phases")
             used_paths.add(str(path.resolve()))
             if reference.get("kind") != "observation":
                 runtime_artifacts.append(copy.deepcopy(reference))
                 continue
-            record = read_json(path)
+            record = read_json(path, expected_sha256=digest)
+            from .runtime_k31 import LAYOUT
+
+            if (
+                checkpoint_config is None
+                and record.get("kind") == "worker"
+                and isinstance(record.get("cache"), dict)
+                and record["cache"].get("allocation_layout") == LAYOUT
+            ):
+                checkpoint_config = _checkpoint_config(
+                    launch,
+                    root=root,
+                    references=references,
+                    phase_dir=launch_path.parent,
+                    fallback_artifacts=runtime_artifacts,
+                )
+            if not collector_phase and any(name in record for name in ("cell_id", "collector_attempt_id")):
+                raise ValueError("standalone runtime observation contains Collector binding fields")
             config = _validate_record(
-                record, launch=launch, bundle=bundle, binding=binding, cell=cell, checkpoint_fmha=checkpoint_fmha
+                record,
+                launch=launch,
+                bundle=bundle,
+                binding={
+                    **binding,
+                    **({key: result[key] for key in ("cell_id", "collector_attempt_id")} if collector_phase else {}),
+                    **(collector_binding or {}),
+                },
+                cell=cell,
+                checkpoint_config=checkpoint_config,
+                checkpoint_fmha=checkpoint_fmha,
             )
             if import_binding is not None:
                 _validate_import_binding(record, import_binding, bundle)
             elif "instrumentation_binding" in record:
                 raise ValueError("observed instrumentation imports lack their frozen launch binding")
-            dp = record.get("dp_rank")
-            if type(dp) is not int or not 0 <= dp < cell.topology.dp:
-                raise ValueError("invalid observed DP rank")
-            if record["kind"] == "worker":
-                tp, pp = record.get("tp_rank"), record.get("pp_rank")
-                if type(tp) is not int or not 0 <= tp < cell.topology.tp or type(pp) is not int or pp != 0:
-                    raise ValueError("invalid observed TP/PP rank")
+            kind, dp, tp, _ = observation_rank(record, launch["topology"])
+            if kind == "worker":
                 if (dp, tp) in workers:
                     raise ValueError("duplicate observed worker rank")
                 workers[(dp, tp)] = record
@@ -1584,7 +2486,7 @@ def _configuration(
                         )
                     _same(settings, canonical_settings, "effective runtime/graph settings across phases/ranks")
             else:
-                if dp in schedulers or record.get("tp_rank") is not None or record.get("pp_rank") is not None:
+                if dp in schedulers:
                     raise ValueError("duplicate or invalid observed scheduler rank")
                 schedulers[dp] = record
             artifacts.append({"path": reference["path"], "sha256": digest, "evidence": record})
@@ -1594,14 +2496,25 @@ def _configuration(
             raise ValueError(f"{phase} worker/scheduler rank evidence is incomplete")
         phase_geometry = None
         for (dp, tp), worker in sorted(workers.items()):
+            from .runtime_k31 import metadata_builder_count
+
             scheduler = schedulers[dp]
             runtime_memory._validate_scheduler_config(worker, scheduler)
             groups, accounting = _physical_views(
                 worker["cache"],
                 scheduler["cache"],
-                runtime_memory._resolved_cache_dtype(worker["resolved_config"]),
+                runtime_memory._resolved_cache_dtype(worker["resolved_config"], cell),
                 release,
+                record=worker,
+                runtime_source_revision=worker["runtime"]["source_revision"],
+                context=launch["collection"]["max_model_len"],
+                sequences=launch["collection"]["max_num_seqs"],
+                metadata_builders=metadata_builder_count(worker["resolved_config"])
+                if worker["cache"].get("kernel_block_views")
+                else 1,
             )
+            transfer_outcomes.append(_transfer_outcome(worker["cache"], release))
+
             geometry = [
                 {key: value for key, value in group.items() if key != "pool_id"} for group in worker["cache"]["groups"]
             ]
@@ -1634,11 +2547,33 @@ def _configuration(
                     "kv_cache_bytes": accounting["initial_free_blocks"] * accounting["page_size_bytes"],
                 }
             )
+        if is_k31_runtime and bundle.manifest["runtime"]["source_revision"] != LEGACY_SOURCE_REVISION:
+            # The captured default builder consumes the TP workers' profiled budgets; historical receipts
+            # do not bind the selected builder. Physical allocation and budget bounds apply to both.
+            runtime_evidence.validate_rank_block_counts(phase, workers, schedulers)
         prefix_caching[phase] = _phase_prefix_caching(phase, workers, schedulers)
         # Only vLLM 0.33.0 records hold prefix-caching evidence and the startup concurrency.
         if prefix_caching[phase] is not None:
             for _, scheduler in sorted(schedulers.items()):
                 _validate_startup_concurrency(scheduler)
+            # The evidence checks of a vLLM 0.33.0 phase run after the checks above, so a refusal of one of those
+            # keeps its text.
+            runtime_evidence.validate_phase(phase, workers, schedulers, bundle.manifest["runtime"]["source_files"])
+        # An indexed hybrid capture first reconciles each raw record with its own process and peers.
+        # Then check GPU placement and the complete allocation plan where its writer is known.
+        for record in (*workers.values(), *schedulers.values()):
+            _validate_raw_cache_groups(record)
+        for _, worker in sorted(workers.items()):
+            _validate_raw_cache(worker)
+    # The import of one phase writes the transfer bytes only for a phase with prefix caching. Another record gets no
+    # value, and the result gives the reason in its own key, outside the provenance and the profile.
+    transfer_bytes = _merged_transfer_bytes(transfer_outcomes)
+    # The writer never makes an import fail: values that do not cover each cache group once give no value.
+    if not isinstance(transfer_bytes, str) and len(transfer_bytes) != len(normalized):
+        transfer_bytes = _TRANSFER_EVIDENCE_GAP
+    if not isinstance(transfer_bytes, str):
+        for group, value in zip(normalized, transfer_bytes, strict=True):
+            group["transfer_bytes_per_block"] = value
     # The record holds the prefix-caching values of the role's first collection phase that this validation covers.
     record_phase = next(item for item in collection_phases(launch.get("worker_type")) if item in required_phases)
     # Only vLLM 0.33.0 evidence adds these keys. Its records carry prefix caching, which every
@@ -1691,7 +2626,10 @@ def _configuration(
             # differ from the dataset label of the launch. Records without hybrid evidence, of vLLM 0.27.0, 0.28.0
             # and 0.32.0, keep their bytes.
             **(
-                {"runtime_framework_version": bundle.manifest["runtime"]["version"]}
+                {
+                    "runtime_framework_version": bundle.manifest["runtime"]["version"],
+                    "model_dtype": canonical_settings["model_config"]["dtype"],
+                }
                 if prefix_caching[record_phase] is not None
                 else {}
             ),
@@ -1701,7 +2639,18 @@ def _configuration(
         "and ranks, including padding and permanent reservations.",
     }
     FpmResourceProfile.model_validate(resources)
-    return {"status": "complete", "resources": resources, "diagnostics": [], "provenance": provenance}
+    result = {
+        "status": "complete",
+        "resources": resources,
+        "diagnostics": [],
+        "provenance": provenance,
+        # Bind the exact manifest bytes parsed above without changing serialized
+        # provenance, which existing finalized campaigns compare byte for byte.
+        "instrumentation_manifest_sha256": bundle.manifest_sha256,
+    }
+    if isinstance(transfer_bytes, str):
+        result["transfer_bytes_reason"] = transfer_bytes
+    return result
 
 
 def validate_observation_phase(
@@ -1710,7 +2659,10 @@ def validate_observation_phase(
     launch: dict[str, Any],
     *,
     phase: str,
+    _index_snapshot: tuple[dict[str, Any], bytes] | None = None,
     attempt_id: str,
+    expected_cell_id: str | None = None,
+    expected_collector_attempt_id: str | None = None,
 ) -> dict[str, Any]:
     """Validate one explicitly bound active phase; does not qualify a serving role.
 
@@ -1720,7 +2672,7 @@ def validate_observation_phase(
     index_path = Path(index_path).absolute()
     if index_path.is_symlink():
         raise ValueError("runtime observation index cannot be a symlink")
-    index = read_json(index_path)
+    index, index_bytes = _index_snapshot if _index_snapshot is not None else read_json_snapshot(index_path)
     if index.get("schema_version") != INDEX_SCHEMA or not isinstance(index.get("configurations"), dict):
         raise ValueError("unsupported runtime observation index schema")
     result = _configuration(
@@ -1730,10 +2682,18 @@ def validate_observation_phase(
         launch,
         phase=phase,
         attempt_id=_text(attempt_id, "selected phase attempt identity"),
+        collector_binding={
+            key: value
+            for key, value in {
+                "cell_id": expected_cell_id,
+                "collector_attempt_id": expected_collector_attempt_id,
+            }.items()
+            if value is not None
+        },
     )
     result["provenance"]["observations_index"] = {
         "path": str(index_path),
-        "sha256": sha256_bytes(index_path.read_bytes()),
+        "sha256": sha256_bytes(index_bytes),
     }
     result["resources"]["runtime_memory"]["provenance"] = canonical_json(result["provenance"])
     return result
@@ -1751,7 +2711,7 @@ def validate_observations(
     index_path = Path(index_path).absolute()
     if index_path.is_symlink():
         raise ValueError("runtime observation index cannot be a symlink")
-    index = read_json(index_path)
+    index, index_bytes = read_json_snapshot(index_path)
     if index.get("schema_version") != INDEX_SCHEMA or not isinstance(index.get("configurations"), dict):
         raise ValueError("unsupported runtime observation index schema")
     if not isinstance(expected_configurations, dict) or not expected_configurations:
@@ -1764,7 +2724,7 @@ def validate_observations(
             results[label] = _configuration(index_path.parent, label, index["configurations"][label], launch)
             results[label]["provenance"]["observations_index"] = {
                 "path": str(index_path),
-                "sha256": sha256_bytes(index_path.read_bytes()),
+                "sha256": sha256_bytes(index_bytes),
             }
             results[label]["resources"]["runtime_memory"]["provenance"] = canonical_json(results[label]["provenance"])
         except (ValueError, TypeError, KeyError, AttributeError, IndexError, OSError) as error:

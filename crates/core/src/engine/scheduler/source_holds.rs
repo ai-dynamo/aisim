@@ -7,7 +7,7 @@ use anyhow::{Result, bail};
 use rustc_hash::FxHashMap;
 use uuid::Uuid;
 
-use crate::engine::common::protocols::DirectRequest;
+use crate::engine::common::protocols::{DirectRequest, WorkerType};
 use crate::engine::{HandoffId, HandoffTransferTiming, TtftMilestone};
 
 pub enum SchedulerCommand {
@@ -40,6 +40,33 @@ pub enum SchedulerCommand {
     CancelDestination {
         handoff_id: HandoffId,
     },
+}
+
+impl SchedulerCommand {
+    /// Refuse a KV handoff command of the opposite role: a decode rank holds
+    /// no source and a prefill rank loads no destination. An aggregated rank
+    /// has no opposite role.
+    pub(crate) fn ensure_handoff_role(&self, worker_type: WorkerType) -> Result<()> {
+        // The command and, of the prefill and decode roles, the one that takes it.
+        let (kind, role) = match self {
+            Self::SubmitHandoffPrefill { .. } => ("SubmitHandoffPrefill", WorkerType::Prefill),
+            Self::ReleaseSource { .. } => ("ReleaseSource", WorkerType::Prefill),
+            Self::CancelSource { .. } => ("CancelSource", WorkerType::Prefill),
+            Self::ReserveDestination { .. } => ("ReserveDestination", WorkerType::Decode),
+            Self::ActivateDestination { .. } => ("ActivateDestination", WorkerType::Decode),
+            Self::CancelDestination { .. } => ("CancelDestination", WorkerType::Decode),
+            Self::Submit(_) | Self::CancelRequest { .. } => return Ok(()),
+        };
+        match (worker_type, role) {
+            (WorkerType::Decode, WorkerType::Prefill) => bail!(
+                "a decode rank holds no KV handoff source, so it refuses {kind}; a prefill rank takes it"
+            ),
+            (WorkerType::Prefill, WorkerType::Decode) => bail!(
+                "a prefill rank loads no KV handoff destination, so it refuses {kind}; a decode rank takes it"
+            ),
+            _ => Ok(()),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -171,6 +198,14 @@ impl<T> SourceHolds<T> {
         let previous = self.held_by_request.insert(request_id, handoff_id);
         debug_assert!(previous.is_none());
         SourceCompletion::Held { handoff_id }
+    }
+
+    /// The payload of a held source.
+    pub(crate) fn held_payload_mut(&mut self, request_id: Uuid) -> Option<&mut T> {
+        let handoff_id = self.held_by_request.get(&request_id)?;
+        self.held_prefills
+            .get_mut(handoff_id)
+            .map(|(_, payload)| payload)
     }
 
     pub(crate) fn remove(&mut self, handoff_id: HandoffId) -> RemovedSource<T> {

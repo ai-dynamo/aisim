@@ -45,12 +45,12 @@ from ..aiperf_metrics import AIPerfMetric, NoSamplesError, metric_value
 from ..power import POWER_FIELDS, normalize_power_summary
 from ..resources import ResourceLimitError
 from .config import Candidate, OptimizationGoal, OptimizationTarget, SmartSearchConfig
-from .deploy import build_backend_deployment
+from .deploy import InfeasibleEngineSetting, build_backend_deployment
 from .discovery import resolve_providers
 from .epd import add_encoder_choices, apply_encoder_overlay, language_replay_key, resolve_encoder_catalog
 from .forward_pass_estimator import ForwardPassEstimatorResolver
 from .kv_estimate import resolve_backend_version
-from .kv_load import InfeasibleKVCapacity, resolve_kv_load
+from .kv_load import InfeasibleKVCapacity, check_grouped_window_startup, resolve_kv_load
 from .provider import (
     SEARCH_SPACE_FRAGMENT_API_VERSION,
     AdapterReplaySpec,
@@ -672,6 +672,7 @@ def _materialize_one(
         # select a different backend version.
         sample["backend_version"] = backend_version
         sample["forward_pass_estimators"] = {role: asdict(value) for role, value in forward_pass_estimators.items()}
+        check_grouped_window_startup(sample, config.search_space, parallel_config, backend_version)
         concurrency = config.workload.concurrency
         workload_payload = config.workload.model_dump(mode="json")
         if "traffic_load" in selection:
@@ -788,6 +789,16 @@ def _materialize_one(
             outcome="infeasible",
             reason=f"candidate adapter selection infeasible: {exc}",
             reason_category=ReasonCategory.ADAPTER_CONSTRAINT,
+            runner_metadata={},
+            config_snapshot=deepcopy(sample) if epd_snapshot is not None else None,
+        )
+    except InfeasibleEngineSetting as exc:
+        return None, _EvalResult(
+            candidate=None,
+            observe_metrics=None,
+            outcome="infeasible",
+            reason=f"candidate engine settings infeasible: {exc}",
+            reason_category=ReasonCategory.BACKEND_TOPOLOGY,
             runner_metadata={},
             config_snapshot=deepcopy(sample) if epd_snapshot is not None else None,
         )
@@ -1089,6 +1100,7 @@ def _score_prepared(
     sample_metrics = {
         OptimizationTarget.E2E_LATENCY: "num_e2e_latency_samples",
         OptimizationTarget.TTFT: "num_ttft_samples",
+        OptimizationTarget.THROUGHPUT_PER_USER: "num_tpot_samples",
     }
     for target in effective_targets:
         sample_metric = sample_metrics.get(target)
@@ -1109,6 +1121,13 @@ def _score_prepared(
                 if goal.is_pareto
                 else {"objective": observation_candidate.score}
             )
+            if target is OptimizationTarget.THROUGHPUT_PER_USER or (
+                goal.is_pareto and OptimizationTarget.THROUGHPUT_PER_USER in goal.resolved_pareto_objectives
+            ):
+                # A per-user objective with no TPOT samples carries no usable
+                # value, so the sampler gets observe_infeasible instead of a
+                # fabricated observation that reads as a mediocre real result.
+                observation_metrics = None
             sample_detail = "missing" if sample_count is None else f"{sample_count:g}"
             return _EvalResult(
                 candidate=None,

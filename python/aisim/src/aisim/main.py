@@ -36,11 +36,11 @@ from .output import (
     OutputDirectoryOwnership,
     adopt_inherited_output_lock,
     discard_inherited_output_lock,
+    format_prediction_stdout,
     format_recommendation_stdout,
     prepare_output_directory,
     write_fpm_coverage,
     write_prediction_report,
-    write_prediction_stdout,
     write_recommendation_csv,
     write_recommendation_result,
     write_recommendations,
@@ -248,13 +248,14 @@ def _predict(args: argparse.Namespace, raw: dict[str, Any], factory) -> int:
             raise RuntimeError(f"HTML dashboard rendering failed; native outputs saved to {root}: {exc}") from exc
     if preparation_aborted:
         return 1
-    write_prediction_stdout(
-        sys.stdout,
-        summary,
-        args.format,
-        details=details,
-        power_diagnostics=power_diagnostics,
-        diagnostics_top_n=args.diagnostics_top_n,
+    sys.stdout.write(
+        format_prediction_stdout(
+            summary,
+            args.format,
+            details=details,
+            power_diagnostics=power_diagnostics,
+            diagnostics_top_n=args.diagnostics_top_n,
+        )
     )
     sys.stdout.write("\n")
     if args.format == "table":
@@ -413,6 +414,15 @@ def main(argv: Sequence[str] | None = None, *, _prepared_config: dict[str, Any] 
 def _main(argv: Sequence[str] | None = None, *, _prepared_config: dict[str, Any] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(list(sys.argv[1:] if argv is None else argv))
+    if args.command in ("data", "fetch", "init"):
+        if args.command != "data":
+            args.data_command = args.command
+        from .data_cli import run_data_command
+
+        try:
+            return run_data_command(args)
+        except KeyboardInterrupt:
+            return 130
     if args.command == "onboard":
         try:
             return run_support_command(args)

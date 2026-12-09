@@ -127,18 +127,30 @@ still selects the regression, then Runner preflight rejects its untrained fit;
 it does not retry OP. Select `estimation_mode: op_level` explicitly for OP
 timing. See
 [engine replay timing](../../perf-model/configuration.md#engine-replay-timing).
+An explicit `fpm_learned` artifact trained on MTP-on step captures also accepts
+MTP (`nextn: N` or `kind: mtp` with `depth: N`) on vLLM or SGLang workers. It
+prices each speculative decode step as one measured round and requires the
+artifact's recorded training depth (`metadata.nextn`) to equal N; an artifact
+trained without MTP is rejected. Each decode request is queried at its verify
+width: SGLang supplies `nextn + 1` for every request, while vLLM supplies each
+request's scheduled query width, which can be smaller at token or context
+limits, and includes the padding a one-token waiting request computes.
+Such a model also rejects `draft_length` scaling, since the round is already
+measured. See
+[learned MTP](../../perf-model/fpm_ml/configuration.md#mtp-speculative-decoding).
+Other schemes remain rejected for both fitted estimators.
 
 `kind: mtp` also supports [G2 host offload](kv-cache.md#host-offload-g2)
 on aggregated and P/D vLLM workers with prefix caching enabled and
-any `attention_data`, including agentic traffic on static workers. An
-aggregated worker needs `host_offload.scope: dp_rank_local`; with a uniform
-token cache it uses synchronous, single-module MTP with a uniform shared
-FullAttention cache. Prefill and decode workers take either scope. They, and
-workers with a sliding-window state cache, keep the lifecycle described
+any `attention_data`, including agentic traffic on static workers. Every
+worker type takes a local or a shared pool. An aggregated worker with a uniform
+token cache uses synchronous, single-module MTP with a uniform shared
+FullAttention cache. Prefill and decode workers, and workers with a
+sliding-window state cache, keep the lifecycle described
 under [MTP](#mtp); see [what G2 supports](kv-cache.md#supported). Separate
 draft models, other speculative schemes,
-asynchronous scheduling, and G3 are outside this combined
-scope. Keep the canonical `engine.speculation` block, fixed KV capacity and
+and asynchronous scheduling are outside this combined
+scope. [G3](kv-cache.md#g3-offload) can sit below this G2. Keep the canonical `engine.speculation` block, fixed KV capacity and
 default timing; acceptance and seed remain workload assumptions. This composition
 defaults `scheduler.async_scheduling` to `false` and rejects an explicit `true`.
 A [hybrid G2](kv-cache.md#hybrid-g2) takes MTP separately: it needs
@@ -151,7 +163,7 @@ of [vLLM v0.32.0](https://github.com/vllm-project/vllm/tree/5df63a7203cdb9328d82
 Copyright contributors to the vLLM project, Apache-2.0. It does not change the
 backend-version labels or provenance of the selected performance data.
 
-Grouped caches, other G2 speculation (except MTP for a [hybrid G2](kv-cache.md#hybrid-g2)), G3 offload,
+Grouped caches, other G2 speculation (except MTP for a [hybrid G2](kv-cache.md#hybrid-g2)),
 sub-block state-cache `prefix_match_unit` without `state_cache.num_speculative_states`, AFD/EPD,
 TensorRT-LLM, and optional Dynamo-stack execution are outside this generic
 replay path. Functional replay does not establish AgentX prediction accuracy,
@@ -267,7 +279,33 @@ budget is small. Fresh requests and requests recomputing after preemption have
 no drafts yet: their first output is one base token. An aggregated request's
 first token comes from its final prefill forward, without a second decode
 forward. Rejected speculative reservations are released, and preemption clears
-draft readiness. TensorRT-LLM retains its existing scheduling approximation.
+draft readiness.
+
+TensorRT-LLM (`backend: trtllm`) follows its PyExecutor with one-model MTP:
+
+- The last prompt chunk emits one token, the first token, at the end of its
+  pass, with no decode forward. The MTP heads run in that context forward, so
+  the request's next pass verifies a full round.
+- Each later generation pass emits 1 to `nextn + 1` tokens and charges
+  `1 + nextn` tokens against `max_batched_tokens`. A context chunk carries no
+  drafts. A round that does not fit the budget left is not narrowed: the
+  generation phase stops there and the request runs in a later pass, while
+  context chunks, including a prompt already in progress, still take the
+  budget left in first-come order. A TensorRT-LLM worker that drafts must set
+  `max_batched_tokens` to at least `nextn + 1`, or no round would ever fit.
+- Acceptance follows `nextn_accepted` as above. TensorRT-LLM's forced
+  acceptance (`TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=f`) emits
+  `1 + floor(f)` tokens, plus one more with probability `frac(f)`: the same
+  distribution with `nextn_accepted: f`; only the random stream differs.
+- A request on a disaggregated decode worker keeps the earlier approximation:
+  its first round charges no drafts and may emit `nextn + 1` tokens. An
+  activated handoff still waits if an earlier round stopped generation in
+  that pass.
+
+These rules adapt `PyExecutor._prepare_and_schedule_batch`,
+`KVCacheV2Scheduler._try_schedule_generation` and `MTPWorker` in
+[TensorRT-LLM 7a44720abe](https://github.com/NVIDIA/TensorRT-LLM/tree/7a44720abe0f72f78f45a9db4cf95d1d443aec77)
+(Apache-2.0).
 
 These are scheduling/progress semantics, not a new timing estimator: the
 current timing callback still prices the configured verification round for a
@@ -289,7 +327,7 @@ are unchanged. See [AFD batch pricing](../../sweeper/afd-topology.md#batch-prici
 
 For MTP with G2, use the scoped canonical `engine.speculation` composition
 above, or a [hybrid G2](kv-cache.md#hybrid-g2) with `engine.speculation.disable_eagle_block_drop`
-(legacy `nextn` cannot set the switch). Grouped caches, G3 offload, and state-cache prefix matching with
+(legacy `nextn` cannot set the switch). Grouped caches and state-cache prefix matching with
 `prefix_match_unit` smaller than `block_size` remain unsupported unless
 `state_cache.num_speculative_states` is set. Full-block alignment is supported. Combinations accepted by the
 timing model are not necessarily supported by Replay; see

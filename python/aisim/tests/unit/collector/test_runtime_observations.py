@@ -7,11 +7,12 @@ import copy
 import hashlib
 import json
 import math
+import re
 import shutil
 from pathlib import Path
 
 import pytest
-from collector.fpm_forward import runtime_memory, runtime_observations
+from collector.fpm_forward import runtime_evidence, runtime_memory, runtime_observations
 from collector.fpm_forward.runtime import fpm_memory_observer as legacy
 from collector.fpm_forward.runtime_instrumentation import load_instrumentation
 from collector.fpm_forward.runtime_observations import validate_observations
@@ -24,6 +25,66 @@ from .test_fpm_runtime_memory import _probe_backed_glm_plan, _vllm_config
 from .test_runtime_instrumentation import _manifest
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.mark.parametrize(
+    "version,layout",
+    [("0.27.0", "attention"), ("0.28.0", "attention"), ("0.32.0", "attention"), ("0.33.0", "mamba_hybrid")],
+)
+def test_import_keeps_serialized_instrumentation_provenance_compatible(tmp_path, version, layout):
+    if version == "0.32.0":
+        path, launches = _strided_fixture(tmp_path)
+    else:
+        path, launches = observation_fixture(tmp_path, version=version, layout=layout)
+    result = validate_observations(path, launches)["tp2"]
+    assert result["status"] == "complete", result
+    instrumentation = result["provenance"]["instrumentation"]
+    assert set(instrumentation) == {"manifest", "files", "import_binding"}
+    assert json.loads(result["resources"]["runtime_memory"]["provenance"])["instrumentation"] == instrumentation
+    manifest = path.parent / instrumentation["manifest"]
+    assert result["instrumentation_manifest_sha256"] == hashlib.sha256(manifest.read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize("layout", ["attention", "mamba_hybrid"])
+def test_preexisting_finalized_provenance_remains_verifiable(tmp_path, capsys, monkeypatch, layout):
+    from aisim.support.finalization import finalize
+    from aisim.support.plan import check_plan
+    from aisim.support.runtime import verify_runtime_profile
+    from aisim.support.schema import SupportRequest
+    from aisim_core.sdk import perf_database
+
+    from ..test_onboard_runtime import _completed_runtime_collection
+
+    # Finalization needs hardware capacity, not operation measurements. Use the
+    # packaged hardware specs with the fixture's synthetic FPM table explicitly.
+    specs = Path(perf_database.__file__).resolve().parents[1] / "systems"
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(specs))
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(specs)])
+    current = runtime_observations._configuration
+
+    def historical_import(*args, **kwargs):
+        result = current(*args, **kwargs)
+        # Previously finalized campaigns serialized this exact instrumentation
+        # shape, including hybrid vLLM 0.33.0 campaigns. Keep their old bytes.
+        result["provenance"]["instrumentation"].pop("manifest_sha256", None)
+        return result
+
+    target = tmp_path / "finalized"
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime_observations, "_configuration", historical_import)
+        _, request, _, root = _completed_runtime_collection(tmp_path, capsys, layout=layout)
+        finalize(request, root, target)
+    resolved = SupportRequest.from_yaml(target / "request.yaml")
+    assert verify_runtime_profile(resolved) is None
+    check_plan(resolved, target)
+
+
+def test_nixl_transfer_source_digest_matches_rust_width_validator():
+    rust_path = Path(__file__).resolve().parents[5] / "crates/core/src/perfmodel/fpm/nixl/transfer_widths.rs"
+    digest_literal = re.search(r'^const SOURCE_DIGEST: &str = "([0-9a-f]{64})";$', rust_path.read_text(), re.MULTILINE)
+    assert digest_literal is not None, "Rust transfer-width source digest must be pinned"
+    sources = json.dumps(runtime_observations.NIXL_TRANSFER_SOURCE_HASHES, sort_keys=True, separators=(",", ":"))
+    assert hashlib.sha256(sources.encode()).hexdigest() == digest_literal.group(1)
 
 
 @pytest.mark.parametrize("observed", [None, {}, {"hf_quant_config.json": "b" * 64}, {"hf_quant_config.json": "a" * 64}])
@@ -64,6 +125,46 @@ def test_cpu_sidecars_are_archived_without_changing_memory_import(tmp_path):
     assert reference in result["provenance"]["runtime_artifacts"]
 
 
+@pytest.mark.parametrize(
+    "policy, native",
+    [("flashmla", "FLASHMLA_SPARSE"), ("trtllm_mla", "FLASHINFER_MLA_SPARSE")],
+)
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_k31_native_attention_names_match_explicit_policy(policy, native, hybrid):
+    from collector.fpm_forward.runtime_observations import _validate_attention_backend
+
+    # Raw get_name() output from initialized native groups, not public aliases.
+    # This isolates identity validation and does not qualify hybrid cache memory.
+    names = ["KIMI_K3_KDA", "DEEPSEEK_V32_INDEXER", native] if hybrid else native
+    config = {
+        "model_config": {"architectures": ["KimiK31ForConditionalGeneration"], "dtype": "torch.bfloat16"},
+        "attention_config": {"backend": native, "indexer_kv_dtype": "fp8"},
+    }
+    launch = {"precision": {"attention_backend": policy}}
+    worker = {"kind": "worker", "attention_backend": names, "hardware": {"sm": 103}}
+    scheduler = {"kind": "scheduler", "hardware": {"sm": 103}}
+    _validate_attention_backend(worker, launch, config)
+    _validate_attention_backend(scheduler, launch, config)
+    # The real scheduler producer does not own a GPU or emit hardware.
+    _validate_attention_backend({"kind": "scheduler"}, launch, config)
+    for sm in (None, True, 80):
+        with pytest.raises(ValueError, match="observed GPU SM"):
+            _validate_attention_backend({**worker, "hardware": {"sm": sm}}, launch, config)
+    for invalid in (None, policy, ["KIMI_K3_KDA"], [native, "FLASH_ATTN"], [native, native], [native, {}]):
+        with pytest.raises(ValueError, match="native K3.1 attention backend"):
+            _validate_attention_backend({**worker, "attention_backend": invalid}, launch, config)
+    for key, value in (("backend", "FLASH_ATTN"), ("indexer_kv_dtype", "mxfp4")):
+        bad = copy.deepcopy(config)
+        bad["attention_config"][key] = value
+        with pytest.raises(ValueError, match="native K3.1 attention configuration"):
+            _validate_attention_backend(scheduler, launch, bad)
+        with pytest.raises(ValueError, match="native K3.1 attention configuration"):
+            _validate_attention_backend({"kind": "scheduler"}, launch, bad)
+    config["model_config"]["architectures"] = ["KimiK3ForConditionalGeneration"]
+    with pytest.raises(ValueError, match="selected attention backend evidence"):
+        _validate_attention_backend(worker, launch, config)
+
+
 def _write(path, payload):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload))
@@ -71,6 +172,138 @@ def _write(path, payload):
 
 
 _V033_SPEC = "vllm.v1.kv_cache_interface."
+_V033_BACKEND = "vllm.v1.attention.backends.flash_attn.FlashAttentionBackend"
+# The runner and backend sources of the vLLM 0.33.0 test records, beside the block pool of every manifest.
+_V033_SOURCE_FILES = {
+    "vllm/v1/worker/gpu/model_runner.py": "c" * 64,
+    "vllm/v1/attention/backends/flash_attn.py": "d" * 64,
+}
+
+
+def _raw_allocations(cache: dict) -> list[dict]:
+    """The tensor allocations of a worker cache as a raw cache block holds them: without the storage id."""
+    return [
+        {key: copy.deepcopy(value) for key, value in item.items() if key != "storage_id"}
+        for item in cache["tensor_allocations"]
+    ]
+
+
+def _raw_cache_config(record: dict, allocations: list[dict] | None = None) -> dict:
+    """The raw cache block that the observer writes beside ``record["cache"]`` (observer._raw_cache).
+
+    Each group holds the fields of its vLLM spec that the cache record determines. A UniformTypeKVCacheSpecs group
+    holds only its names, type, block and page, as in the live worker records. A worker holds its own tensor
+    allocations. A scheduler holds ``allocations``, the list of the first worker of its DP rank, because vLLM builds
+    the scheduler configuration as a deep copy of that worker's (kv_cache_utils.py:1109). A live block also holds
+    kv_cache_layout and, in each attention group, head_size, num_kv_heads and kv_quant_mode: the cache record does not
+    determine them, and no import check reads them.
+    """
+    cache = record["cache"]
+    groups = []
+    for group in cache["groups"]:
+        spec_type = group["spec_type"]
+        entry = {
+            "layer_names": list(group["layer_names"]),
+            "spec_type": spec_type,
+            "block_size": group["block_size_tokens"],
+            "page_size_bytes": group["spec_page_size_bytes"],
+        }
+        if spec_type != _V033_SPEC + "UniformTypeKVCacheSpecs":
+            first = group["layer_specs"][group["layer_names"][0]]
+            entry["tokens_per_state"] = first["tokens_per_state"]
+            if spec_type == _V033_SPEC + "MambaSpec":
+                state = group["state"]
+                for key in (
+                    "mamba_cache_mode",
+                    "num_speculative_blocks",
+                    "num_prefill_checkpoint_blocks",
+                    "prefill_checkpoint_alignment",
+                    "shapes",
+                    "dtypes",
+                ):
+                    entry[key] = copy.deepcopy(state[key])
+                page = group["spec_page_size_bytes"]
+                entry["page_size_padded"] = page if page != state["real_page_size_bytes"] else None
+            else:
+                entry.update(dtype=group["dtype"], page_size_padded=None)
+                if spec_type != _V033_SPEC + "CircularBufferSpec":
+                    entry["sliding_window"] = group["sliding_window"]
+                    # SlidingWindowSpec and SlidingWindowMLASpec hold no attention_chunk_size
+                    # (kv_cache_interface.py:901-908, :1008).
+                    if spec_type.startswith(_V033_SPEC + "SlidingWindow"):
+                        entry["extra_retained_tokens"] = group["extra_retained_tokens"]
+                    else:
+                        entry["attention_chunk_size"] = group["attention_chunk_size"]
+                if spec_type == _V033_SPEC + "MLAAttentionSpec":
+                    entry["cache_role"] = first["cache_role"]
+        groups.append(entry)
+    if record["kind"] == "worker":
+        allocations = _raw_allocations(cache)
+    return {"num_blocks": cache["num_blocks"], "groups": groups, "tensor_allocations": allocations}
+
+
+def _attention_groups(cache: dict) -> list[dict]:
+    """The attention groups that the observer writes for a worker (observer._layer_views).
+
+    vLLM 0.33.0 builds one attention group for each backend, layer spec and Q-head count of a cache group, in the
+    order of their first layers (v1/worker/gpu/attn_utils.py:233-265). The test records name one backend and no head
+    count, so the layers of a cache group split by their layer spec and by the kernel blocks of their views. An
+    attention group holds a kernel block size only when it differs from the block size of its spec
+    (v1/worker/utils.py:292-299), and the stride of its kernel-block view, which is 0 when vLLM binds the view
+    unchanged (:402-403, :419-423). A Mamba view keeps the group block (:677-679).
+
+    A live worker record also holds attention_backend, the backend name or the list of the names
+    (observer.observe). The test records hold none: the import reads it only for a launch that names a backend.
+    """
+    entries = []
+    for index, group in enumerate(cache["groups"]):
+        parts: dict[tuple, dict] = {}
+        for name in group["layer_names"]:
+            view = cache["layer_tensors"][name][0]
+            kernel, stride = view["kernel_block_size_tokens"], view["kernel_block_stride"]
+            if kernel == group["block_size_tokens"]:
+                kernel = None
+            key = (json.dumps(group["layer_specs"][name], sort_keys=True), kernel, stride)
+            if key not in parts:
+                parts[key] = {
+                    "kv_cache_group_id": index,
+                    "backend_class": _V033_BACKEND,
+                    "layer_names": [],
+                    "kernel_block_size": kernel,
+                    "kernel_block_stride": stride,
+                }
+            parts[key]["layer_names"].append(name)
+        entries.extend(parts.values())
+    return entries
+
+
+def _derive_observer_copies(record: dict, first_workers: dict) -> None:
+    """Write the raw cache block, and for a worker the attention groups, into a vLLM 0.33.0 record.
+
+    ``first_workers`` maps a phase and a DP rank to the raw tensor allocations of the first worker that the caller
+    derived with it. A scheduler takes that list, so derive the workers of a phase before its schedulers, as the
+    fixture writes them. A scheduler whose workers were not derived keeps the list of its own raw block.
+    A record without layer specs is left as it is. So is a cache that an edit made malformed: an older check refuses
+    it first.
+    """
+    if not runtime_memory._hybrid_evidence(record.get("cache")):
+        return
+    key = (record.get("phase"), record.get("dp_rank"))
+    try:
+        if record["kind"] == "worker":
+            raw, attention = _raw_cache_config(record), _attention_groups(record["cache"])
+            if key not in first_workers:
+                first_workers[key] = copy.deepcopy(raw["tensor_allocations"])
+        else:
+            allocations = first_workers.get(key)
+            if allocations is None:
+                allocations = record["raw_cache_config"]["tensor_allocations"]
+            raw, attention = _raw_cache_config(record, copy.deepcopy(allocations)), None
+    except (KeyError, TypeError, AttributeError, IndexError):
+        return
+    record["raw_cache_config"] = raw
+    if attention is not None:
+        record["attention_groups"] = attention
 
 
 def _v033_records(layout, *, prefix_caching, dp, max_model_len=4096, checkpoint=None):
@@ -193,7 +426,7 @@ def _v033_records(layout, *, prefix_caching, dp, max_model_len=4096, checkpoint=
                     "state",
                     None,
                     "vllm.models.glm5next.common.kda.Glm5NextLinearAttention",
-                    mamba_state([[3, 6144], [16, 128, 128]], ["torch.bfloat16", "torch.float32"], 1_085_440),
+                    mamba_state([[6144, 3], [16, 128, 128]], ["torch.bfloat16", "torch.float32"], 1_085_440),
                 )
                 for names in members
             ),
@@ -238,7 +471,7 @@ def _v033_records(layout, *, prefix_caching, dp, max_model_len=4096, checkpoint=
             for position, name in enumerate(names):
                 region = position * 1_114_112
                 views[name] = [
-                    view(region, [blocks, 3, 6144], [page, 12_288, 2], 2, mamba_block),
+                    view(region, [blocks, 6144, 3], [page, 6, 2], 2, mamba_block),
                     view(region + 36_864, [blocks, 16, 128, 128], [page, 65_536, 512, 4], 4, mamba_block),
                 ]
         place(indexers, 0, 71_808, page)
@@ -295,7 +528,9 @@ def _v033_records(layout, *, prefix_caching, dp, max_model_len=4096, checkpoint=
         # Generic block-outer layout: one tensor per (group, spec), every group from byte 0, the
         # layer stride is the spec page and the block stride the largest group's bytes per block
         # (kv_cache_planning.py:574-605, :685-732). G0 packs two specs; G2 is the short last group.
-        # A block-outer view cannot split kernel blocks (kv_cache_interface.py:438-452).
+        # A block-outer view cannot split kernel blocks (kv_cache_interface.py:438-452). With layer pages of more
+        # than one size, as here, vLLM builds the groups of a block-outer layout on its packed path, where each bucket
+        # becomes a uniform group (kv_cache_planning.py:929-932, :1159).
         blocks, free, page, block, hash_block = 10, 9, 10_240, 64, 64
         mamba_block = block if prefix_caching else max_model_len
         wide = spec("FullAttentionSpec", 4096, "torch.bfloat16", 1)
@@ -316,9 +551,9 @@ def _v033_records(layout, *, prefix_caching, dp, max_model_len=4096, checkpoint=
             *(
                 group(
                     names,
-                    "MambaSpec",
+                    "UniformTypeKVCacheSpecs",
                     mamba_block,
-                    5120,
+                    len(names) * 5120,
                     dict.fromkeys(names, spec("MambaSpec", 5120, None, -1)),
                     "state",
                     None,
@@ -336,7 +571,7 @@ def _v033_records(layout, *, prefix_caching, dp, max_model_len=4096, checkpoint=
                 dtype="torch.bfloat16",
                 layer_specs=dict.fromkeys(attention, wide),
             ),
-            *(scheduled(item) for item in groups[1:]),
+            *(scheduled(item, spec_type=_V033_SPEC + "MambaSpec", spec_page_size_bytes=5120) for item in groups[1:]),
         ]
         for names, offset, layer_stride, shape, strides in (
             (["attn.0", "attn.1"], 0, 4096, [10, 1, 64, 32], [10_240, 4096, 64, 2]),
@@ -443,6 +678,14 @@ def _v033_records(layout, *, prefix_caching, dp, max_model_len=4096, checkpoint=
         "model_runner": {"class": "vllm.v1.worker.gpu.model_runner.GPUModelRunner", "kernel_block_sizes": kernels},
         "layer_tensors": views,
     }
+    if layout == "glm_tp4":
+        # This synthetic record follows the DS launch of the NIXL measurement. The archived probe used SD.
+        worker["nixl_transfer"] = {
+            "conv_state_layout": "DS",
+            "conv_shape": [6144, 3],
+            "state_bytes": [36_864, 1_048_576],
+            "source_files": dict(runtime_observations.NIXL_TRANSFER_SOURCE_HASHES),
+        }
     scheduler = {
         "num_blocks": blocks,
         "initial_free_blocks": free,
@@ -504,6 +747,7 @@ def observation_fixture(
     layout="attention",
     decode_prefix_caching=True,
     checkpoint=None,
+    runtime_sources=None,
 ):
     """Synthetic source, rank and runtime records; no GPU or runtime qualification.
 
@@ -517,7 +761,14 @@ def observation_fixture(
     root.mkdir(parents=True, exist_ok=True)
     path, manifest = _manifest(root)
     manifest["runtime"]["version"] = version
-    manifest["runtime"]["source_files"] = {"vllm/v1/core/block_pool.py": "b" * 64}
+    if runtime_sources is None:
+        runtime_sources = {"vllm/v1/core/block_pool.py": "b" * 64}
+        if version == "0.33.0":
+            runtime_sources.update(_V033_SOURCE_FILES)
+            if layout == "attention":
+                # The layer-strided control of the attention layout records the runner of gpu_model_runner.py.
+                runtime_sources["vllm/v1/worker/gpu_model_runner.py"] = "e" * 64
+    manifest["runtime"]["source_files"] = runtime_sources
     path.write_text(json.dumps(manifest))
     bundle = load_instrumentation(path)
     model = root / "model.json"
@@ -581,6 +832,7 @@ def observation_fixture(
         "schema_version": "aisimulate-runtime-observations/v1",
         "configurations": {"tp2": {"launch": launch, "active_attempt_id": "attempt-001", "attempts": [attempt]}},
     }
+    first_workers: dict = {}
     for phase in ("prefill", "decode"):
         expected = {
             "workers": [
@@ -601,7 +853,7 @@ def observation_fixture(
         }
         ref = _write(root / phase / "launch.json", context)
         ref["path"] = str(Path(ref["path"]).relative_to(root))
-        result = {"launch_manifest": ref, "artifacts": []}
+        result = {"status": "completed", "launch_manifest": ref, "artifacts": []}
         attempt["phases"][phase] = result
         v033 = (
             None
@@ -738,6 +990,7 @@ def observation_fixture(
             }
             record["resolved_config"]["parallel_config"]["enable_expert_parallel"] = not dense
             record["resolved_config"]["parallel_config"]["tensor_parallel_size"] = tp
+            _derive_observer_copies(record, first_workers)
             ref = _write(
                 root / phase / (f"worker-{dp}-{rank['tp_rank']}.json" if worker else f"scheduler-{dp}.json"), record
             )
@@ -772,9 +1025,10 @@ def stage_model_config(index_path):
     index_path.write_text(json.dumps(index))
 
 
-def _mutate(index_path, edit):
+def _mutate(index_path, edit, *, derive=True, configuration="tp2"):
     index = json.loads(index_path.read_text())
-    attempt = index["configurations"]["tp2"]["attempts"][0]
+    attempt = index["configurations"][configuration]["attempts"][0]
+    first_workers: dict = {}
     for phase in attempt["phases"].values():
         for artifact in phase["artifacts"]:
             if artifact.get("kind") != "observation":
@@ -782,6 +1036,8 @@ def _mutate(index_path, edit):
             path = index_path.parent / artifact["path"]
             record = json.loads(path.read_text())
             edit(record)
+            if derive:
+                _derive_observer_copies(record, first_workers)
             path.write_text(json.dumps(record))
             artifact["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
     index_path.write_text(json.dumps(index))
@@ -795,6 +1051,12 @@ def _replace_launch(index_path, launches):
         path = index_path.parent / phase["launch_manifest"]["path"]
         context = json.loads(path.read_text())
         context["launch"] = launch
+        model = Path(launch["model_config"]["path"])
+        (path.parent / "model-config.json").write_bytes(model.read_bytes())
+        for name in launch["model_config"].get("source_files", {}):
+            source = model.parent / name
+            if source.is_file():
+                (path.parent / name).write_bytes(source.read_bytes())
         path.write_text(json.dumps(context))
         phase["launch_manifest"]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
     index_path.write_text(json.dumps(index))
@@ -904,6 +1166,48 @@ def _shared_stride_fixture(root, *, stride=8, offsets=(0, 32), storage_bytes=64,
 
     _mutate(path, place)
     return path, launches
+
+
+@pytest.mark.parametrize("field", [None, "size", "offset", "block_stride", "duplicate_owner", "unknown_owner"])
+def test_shared_by_raw_allocations_bind_retained_geometry(tmp_path, field):
+    from aisim import _runtime
+
+    path, launches = _shared_stride_fixture(tmp_path)
+    original = validate_observations(path, launches)["tp2"]
+    assert original["status"] == "complete", original["diagnostics"]
+
+    def edit(record):
+        if record["kind"] == "worker":
+            rows = [
+                {k: a[k] for k in ("shared_by", "size", "offset", "block_stride")}
+                for a in record["cache"]["tensor_allocations"]
+            ]
+            for row in rows:
+                row["shared_by"] = list(reversed(row["shared_by"]))
+            aliases = next(row["shared_by"] for row in rows if len(row["shared_by"]) > 1)
+            if field == "duplicate_owner":
+                aliases[0] = aliases[1]
+            elif field == "unknown_owner":
+                aliases[0] = "unowned-layer"
+            elif field:
+                rows[0][field] += 2
+            record.setdefault("raw_cache_config", {})["tensor_allocations"] = list(reversed(rows))
+
+    _mutate(path, edit, derive=False)
+    result = validate_observations(path, launches)["tp2"]
+    assert (result["status"] == "complete") == (field is None), result["diagnostics"]
+    provenance = original["provenance"]
+    if "observations_index" in provenance:
+        provenance["observations_index"]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    for artifact in provenance["artifacts"]:
+        data = (path.parent / artifact["path"]).read_bytes()
+        artifact.update(evidence=json.loads(data), sha256=hashlib.sha256(data).hexdigest())
+    args = "decode", (json.dumps(provenance), None, "auto")
+    if field:
+        with pytest.raises(ValueError, match="kv_cache_bytes"):
+            _runtime.GroupedPdObservation(*args)
+    else:
+        _runtime.GroupedPdObservation(*args)
 
 
 @pytest.mark.parametrize(
@@ -1426,6 +1730,21 @@ def test_invented_observer_verdict_does_not_authorize_invalid_physical_evidence(
     assert "overlap" in " ".join(result["diagnostics"])
 
 
+@pytest.mark.parametrize("status", ["failed", "cleanup_failed", "interrupted", "running", None])
+def test_bulk_import_retains_terminal_phase_status_without_blocking_staged_validation(tmp_path, status):
+    from collector.fpm_forward.runtime_observations import validate_observation_phase
+
+    path, launches = observation_fixture(tmp_path)
+    index = json.loads(path.read_text())
+    index["configurations"]["tp2"]["attempts"][0]["phases"]["decode"]["status"] = status
+    path.write_text(json.dumps(index))
+    result = validate_observations(path, launches)["tp2"]
+    assert result["status"] == "incomplete"
+    assert any(f"decode runtime probe phase status is {status!r}" in item for item in result["diagnostics"])
+    staged = validate_observation_phase(path, "tp2", launches["tp2"], phase="decode", attempt_id="attempt-001")
+    assert staged["status"] == "complete"
+
+
 # vLLM 0.32.0 kv_cache_layout.py:KVCacheLayout permutations of logical [L, B, H, N, C].
 _LAYOUTS = {
     "LBHNC": (0, 1, 2, 3, 4),
@@ -1448,12 +1767,13 @@ def _layout_strides(order, shape):
     return strides
 
 
-def _layer_strided(record, *, layout="LBNHC", groups=_ONE_GROUP, kernel=16, heads=2, content=8):
+def _layer_strided(record, *, layout="LBNHC", groups=_ONE_GROUP, kernel=16, heads=2, content=8, block=16):
     """Rewrite a record into the vLLM 0.32 single-buffer plan; every group aliases from byte 0."""
     cache = record["cache"]
     count = cache["num_blocks"]
     template = {key: value for key, value in cache["groups"][0].items() if key not in ("layer_names", "layer_classes")}
-    page = heads * 16 * content
+    template["block_size_tokens"] = block
+    page = heads * block * content
     cache["groups"] = [{**template, "layer_names": list(names), "spec_page_size_bytes": page} for names in groups]
     if record["kind"] == "scheduler":
         cache["group_pool_ids"] = ["pool"] * len(groups)
@@ -1461,7 +1781,7 @@ def _layer_strided(record, *, layout="LBNHC", groups=_ONE_GROUP, kernel=16, head
     size = max(len(names) for names in groups) * count * page
     cache.update(allocated_cache_bytes=size, available_cache_bytes=size + 256)
     cache["storages"][0]["size_bytes"] = size
-    ratio = 16 // kernel
+    ratio = block // kernel
     cache["tensor_allocations"], cache["layer_tensors"] = [], {}
     for group, names in zip(cache["groups"], groups, strict=True):
         group["layer_classes"] = dict.fromkeys(names, "vllm.model_executor.layers.attention.Attention")
@@ -1490,15 +1810,174 @@ def _layer_strided(record, *, layout="LBNHC", groups=_ONE_GROUP, kernel=16, head
             }
 
 
-def _strided_fixture(root, version="0.32.0", **layout):
-    path, launch = observation_fixture(root, dense=True, version=version)
+def _strided_fixture(root, version="0.32.0", *, runtime_sources=None, **layout):
+    path, launch = observation_fixture(root, dense=True, version=version, runtime_sources=runtime_sources)
     _mutate(path, lambda record: _layer_strided(record, **layout))
     return path, launch
+
+
+@pytest.mark.parametrize(
+    "layout,kernel,recorded_kernel,runner,change,valid",
+    [
+        ("BLHNC", 8, 8, "GPUModelRunner", None, False),
+        ("BLHNC", 16, 16, "GPUModelRunner", None, True),
+        ("LBHNC", 8, 8, "GPUModelRunner", None, True),
+        ("LBHNC", 16, 16, "GPUModelRunner", None, True),
+        ("LBHNC", 8, 16, "GPUModelRunner", None, False),
+        ("BLHNC", 8, 8, "CustomRunner", None, True),
+        ("BLHNC", 8, 8, "GPUModelRunner", "vllm/v1/worker/utils.py", True),
+        ("BLHNC", 8, 8, "GPUModelRunner", "vllm/v1/worker/gpu_model_runner.py", True),
+        ("BLHNC", 8, 8, "GPUModelRunner", "vllm/v1/kv_cache_interface.py", True),
+        ("BLHNC", 8, None, "GPUModelRunner", None, False),
+        ("LBHNC", 8, None, "GPUModelRunner", None, True),
+        ("LBHNC", 8, 8, "GPUModelRunner", "padded", False),
+        ("LBHNC", 16, 16, "GPUModelRunner", "padded", True),
+        ("LBHNC", 8, 8, "GPUModelRunner", "declared_padding", False),
+        ("LBHNC", 16, None, "GPUModelRunner", "two_rows", True),
+        ("LBHNC", 16, None, "GPUModelRunner", "two_kernel_sizes", False),
+        ("BLHNC", 16, 32, "V2", None, False),
+        ("BLHNC", 16, 16, "V2", None, False),
+        ("BLHNC", 32, 32, "V2", None, True),
+        ("LBHNC", 16, 16, "V2", None, True),
+        ("LBHNC", 16, 16, "V2", "padded", False),
+        ("LBHNC", 32, 32, "V2", "padded", True),
+        ("BLHNC", 16, 32, "V2", "vllm/v1/worker/gpu/model_runner.py", True),
+        ("BLHNC", 16, 32, "V2", "vllm/v1/worker/gpu/attn_utils.py", True),
+        ("BLHNC", 16, 32, "V2", "missing_helper", True),
+        ("BLHNC", 16, 32, "V2", "unobserved_allocator", True),
+        ("BLHNC", 16, 32, "V2", "stock_hisparse_binding", False),
+        ("BLHNC", 16, 32, "V2", "custom_hisparse_binding", True),
+        ("BLHNC", 32, 32, "V2", "enabled_stock_hisparse", False),
+        ("LBHNC", 16, 16, "V2", "enabled_stock_hisparse", False),
+        ("BLHNC", 32, 32, "V2", "disabled_stock_hisparse", True),
+        ("BLHNC", 32, 32, "V2", "stock_hisparse_binding", True),
+        ("LBHNC", 16, 16, "V2", "unrecorded_hisparse_binding", True),
+        ("LBHNC", 16, 16, "V2", "enabled_hisparse_missing_helper", True),
+        ("LBHNC", 16, 16, "V2", "enabled_hisparse_other_version", True),
+        ("LBHNC", 16, 16, "V2", "custom_hisparse_binding", True),
+    ],
+)
+def test_stock_vllm_032_split_blocks_before_import_and_compaction(
+    tmp_path, layout, kernel, recorded_kernel, runner, change, valid
+):
+    from aisim import _runtime
+    from aisim.support.finalization import _merge_resources
+
+    # Hashes of the installed allocator, runner and view constructor at vLLM 5df63a720.
+    sources = {
+        "vllm/v1/worker/utils.py": "85b23497017e5db07ea8f3fa56807c44dd7dd269f1977031bd86acdadfb0b5ec",
+        "vllm/v1/worker/gpu_model_runner.py": "4cf95efe4ea8caa3110dcd231ff95ceb97e8136f5056e6bdd388300a484c4a81",
+        "vllm/v1/kv_cache_interface.py": "39ea5be3054f97238f81ba070ea661f1b5975a6268ced5f413d4a057ea449d4a",
+    }
+    runner_class = f"vllm.v1.worker.gpu_model_runner.{runner}"
+    if runner == "V2":
+        runner_class = "vllm.v1.worker.gpu.model_runner.GPUModelRunner"
+        del sources["vllm/v1/worker/gpu_model_runner.py"]
+        sources["vllm/v1/worker/gpu/model_runner.py"] = (
+            "5240fe8d62d403e466a4aa07a28fb7af5c0f1e9b9c3bb08c4003185bde461f87"
+        )
+        sources["vllm/v1/worker/gpu/attn_utils.py"] = "4ff080ab9c815037b53daceae4bd4654b5e9077b02e534bfb86b40f2a0edbe82"
+        if change in ("missing_helper", "enabled_hisparse_missing_helper"):
+            del sources["vllm/v1/worker/gpu/attn_utils.py"]
+        if change in (
+            "stock_hisparse_binding",
+            "enabled_stock_hisparse",
+            "enabled_hisparse_missing_helper",
+            "enabled_hisparse_other_version",
+            "disabled_stock_hisparse",
+            "custom_hisparse_binding",
+        ):
+            sources["vllm/v1/hisparse/binding.py"] = (
+                "56cbcbaa9e4b7c92b00efd93c8e828aaaf8b0ac2936fad52fa653c277507bada"
+                if change != "custom_hisparse_binding"
+                else "a" * 64
+            )
+    if change in sources:
+        sources[change] = "a" * 64
+    path, launch = _strided_fixture(
+        tmp_path,
+        layout=layout,
+        kernel=kernel,
+        block=32 if runner == "V2" else 16,
+        version="0.32.1" if change == "enabled_hisparse_other_version" else "0.32.0",
+        heads=1 if runner == "V2" else 2,
+        runtime_sources=sources,
+    )
+    if runner == "V2" and change not in ("unobserved_allocator", "stock_hisparse_binding"):
+        enabled = change in (
+            "enabled_stock_hisparse",
+            "custom_hisparse_binding",
+            "unrecorded_hisparse_binding",
+            "enabled_hisparse_missing_helper",
+            "enabled_hisparse_other_version",
+        )
+        _mutate(
+            path,
+            lambda r: r["resolved_config"]
+            .setdefault("attention_config", {})
+            .update(hisparse_config={} if enabled else None),
+        )
+    original = validate_observations(path, launch)["tp2"]
+    assert original["status"] == "complete", original["diagnostics"]
+    resources = original["resources"]
+
+    def identify(record):
+        if record["kind"] == "worker":
+            record["cache"]["model_runner"] = {"class": runner_class}
+            if recorded_kernel is not None:
+                record["cache"]["model_runner"]["kernel_block_sizes"] = [recorded_kernel]
+            if change == "padded":
+                for view in record["cache"]["layer_tensors"].values():
+                    view["shape"][-1] //= 2
+            if change == "declared_padding":
+                page = record["cache"]["groups"][0]["spec_page_size_bytes"]
+                record["raw_cache_config"] = {"groups": [{"page_size_padded": page}]}
+            if change in ("two_rows", "two_kernel_sizes"):
+                cache = record["cache"]
+                (allocation,) = cache["tensor_allocations"]
+                cache["tensor_allocations"] = [
+                    {**allocation, "layers": [name], "offset": i * allocation["layer_stride"]}
+                    for i, name in enumerate(allocation["layers"])
+                ]
+                if change == "two_kernel_sizes":
+                    view = cache["layer_tensors"][allocation["layers"][1]]
+                    view["shape"][0] *= 2
+                    view["shape"][2] //= 2
+                    view["stride_bytes"][0] //= 2
+                    view["stride_bytes"][1] //= 2
+                    view["kernel_block_size_tokens"] //= 2
+
+    _mutate(path, identify)
+    imported = validate_observations(path, launch)["tp2"]
+    assert (imported["status"] == "complete") == valid, imported["diagnostics"]
+    # Detached evidence also enters replay and the public profile saver without rerunning indexed import.
+    provenance = json.loads(resources["runtime_memory"]["provenance"])
+    for artifact in provenance["artifacts"]:
+        identify(artifact["evidence"])
+    resources["runtime_memory"]["provenance"] = json.dumps(provenance)
+
+    def bind():
+        _runtime.GroupedPdObservation("decode", (resources["runtime_memory"]["provenance"], None, "auto"))
+
+    if valid:
+        bind()
+        _merge_resources([resources], {}, source_references=True)
+    else:
+        diagnostic = (
+            "requires a host-resident cache allocation" if change == "enabled_stock_hisparse" else "kernel block"
+        )
+        assert diagnostic in " ".join(imported["diagnostics"])
+        with pytest.raises(ValueError, match="kv_cache_bytes"):
+            bind()
+        with pytest.raises(ValueError, match="kv_cache_bytes"):
+            _merge_resources([resources], {}, source_references=True)
 
 
 @pytest.mark.parametrize("layout", sorted(_LAYOUTS))
 @pytest.mark.parametrize("groups", [_ONE_GROUP, _TWO_GROUPS], ids=["one-group", "aliased-groups"])
 def test_vllm_032_layer_strided_plan_imports_every_layout(tmp_path, layout, groups):
+    from aisim import _runtime
+
     path, launch = _strided_fixture(tmp_path, layout=layout, groups=groups)
     result = validate_observations(path, launch)["tp2"]
     assert result["status"] == "complete", result["diagnostics"]
@@ -1508,6 +1987,514 @@ def test_vllm_032_layer_strided_plan_imports_every_layout(tmp_path, layout, grou
     assert resources.runtime_memory.kv_cache_bytes == 93 * 2 * 256
     assert [group.num_layers for group in resources.cache_groups] == [2] * len(groups)
     assert {group.page_size_bytes for group in resources.cache_groups} == {512}
+    _runtime.GroupedPdObservation("decode", (resources.runtime_memory.provenance, None, "auto"))
+
+
+@pytest.mark.parametrize("mutation", ["block_axis", "rank", "storages"])
+def test_vllm_032_typed_attention_layout_cannot_drop_its_binding(tmp_path, mutation):
+    from aisim import _runtime
+    from aisim.support.finalization import _merge_resources
+
+    path, launch = _strided_fixture(tmp_path, layout="BLHNC", heads=1, content=16)
+    original = validate_observations(path, launch)["tp2"]
+    assert original["status"] == "complete", original["diagnostics"]
+
+    def edit(record):
+        if record["kind"] != "worker":
+            return
+        cache = record["cache"]
+        if mutation == "storages":
+            (allocation,) = cache["tensor_allocations"]
+            (storage,) = cache["storages"]
+            page, size = allocation["block_stride"] // 2, storage["size_bytes"] // 2
+            cache["storages"], cache["tensor_allocations"] = [], []
+            for i, name in enumerate(allocation["layers"]):
+                key = f"storage{i}"
+                cache["storages"].append({**storage, "storage_id": key, "size_bytes": size, "pointer": 1024 + i * size})
+                cache["tensor_allocations"].append(
+                    {
+                        **allocation,
+                        "storage_id": key,
+                        "layers": [name],
+                        "size": size,
+                        "layer_stride": size,
+                        "block_stride": page,
+                    }
+                )
+                view = cache["layer_tensors"][name]
+                view.update(storage_id=key, storage_offset_bytes=0)
+                view["stride_bytes"][0] = page
+        else:
+            for view in cache["layer_tensors"].values():
+                for field in ("shape", "stride_bytes"):
+                    if mutation == "block_axis":
+                        view[field][0], view[field][1] = view[field][1], view[field][0]
+                    else:
+                        view[field].pop(1)  # Removing a singleton head preserves every byte offset.
+                view["block_axis"] = int(mutation == "block_axis")
+
+    _mutate(path, edit)
+    imported = validate_observations(path, launch)["tp2"]
+    assert imported["status"] == "incomplete", imported["diagnostics"]
+    for artifact in original["provenance"]["artifacts"]:
+        edit(artifact["evidence"])
+    resources = original["resources"]
+    provenance = json.dumps(original["provenance"])
+    resources["runtime_memory"]["provenance"] = provenance
+    with pytest.raises(ValueError, match="kv_cache_bytes"):
+        _runtime.GroupedPdObservation("decode", (provenance, None, "auto"))
+    with pytest.raises(ValueError, match="kv_cache_bytes"):
+        _merge_resources([resources], {}, source_references=True)
+
+
+@pytest.mark.parametrize("field", ["cache", "raw_cache_config"])
+@pytest.mark.parametrize("heads,named,valid", [(2, "LBHNC", False), (2, "LBNHC", True), (1, "LBHNC", True)])
+@pytest.mark.parametrize("prefix_lm", [False, True])
+def test_nixl_compaction_checks_named_and_physical_layouts(tmp_path, field, heads, named, valid, prefix_lm):
+    from aisim import _runtime
+    from aisim.support.finalization import _merge_resources
+
+    path, launch = _strided_fixture(tmp_path, layout="LBNHC", heads=heads)
+
+    def name_worker_layout(row):
+        if prefix_lm:
+            row["resolved_config"]["cache_config"]["enable_prefix_caching"] = False
+            row["resolved_config"]["scheduler_config"]["enable_chunked_prefill"] = False
+        if row["kind"] == "worker":
+            row.setdefault(field, {})["kv_cache_layout"] = named
+            if prefix_lm:
+                cls = "vllm.model_executor.layers.attention.prefill_prefix_lm_attention.PrefillPrefixLMAttention"
+                for group in row["cache"]["groups"]:
+                    group["layer_classes"] = dict.fromkeys(group["layer_names"], cls)
+
+    _mutate(path, name_worker_layout)
+    result = validate_observations(path, launch)["tp2"]
+    assert result["status"] == "complete", result["diagnostics"]
+    memory = result["resources"]["runtime_memory"]
+    if valid:
+        _runtime.observed_model_dtype(memory["provenance"])
+        _merge_resources([result["resources"]], {}, source_references=True)
+    else:
+        with pytest.raises(ValueError, match="kv_cache_layout"):
+            _runtime.observed_model_dtype(memory["provenance"])
+        with pytest.raises(ValueError, match="kv_cache_layout"):
+            _merge_resources([result["resources"]], {}, source_references=True)
+
+
+def test_nixl_archive_checks_selected_groups_in_both_phases(tmp_path):
+    from aisim import _runtime
+    from aisim.support.finalization import _merge_resources
+
+    path, launch = _strided_fixture(tmp_path)
+    result = validate_observations(path, launch)["tp2"]
+    assert result["status"] == "complete", result["diagnostics"]
+    resources = result["resources"]
+
+    def raw():
+        _runtime.GroupedPdObservation(
+            "decode",
+            (resources["runtime_memory"]["provenance"], None, "auto"),
+            groups=json.dumps(resources["cache_groups"]),
+        )
+
+    raw()
+    _merge_resources([resources], {}, source_references=True)
+    group = resources["cache_groups"][0]
+    original = group["block_size_tokens"]
+    group["block_size_tokens"] = 2 * original
+    with pytest.raises(ValueError, match="block_size_tokens"):
+        raw()
+    with pytest.raises(ValueError, match="block_size_tokens"):
+        _merge_resources([resources], {}, source_references=True)
+    group["block_size_tokens"] = original
+
+    evidence = result["provenance"]
+    for file in evidence["artifacts"]:
+        record = file["evidence"]
+        if record["phase"] == "decode":
+            group = record["cache"]["groups"][0]
+            group.update(spec_type="vllm.v1.kv_cache_interface.SlidingWindowSpec", sliding_window=32)
+    resources["runtime_memory"]["provenance"] = json.dumps(evidence)
+    with pytest.raises(ValueError, match="sliding_window"):
+        raw()
+    with pytest.raises(ValueError, match="sliding_window"):
+        _merge_resources([resources], {}, source_references=True)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "scheduler_raw_blocks",
+        "worker_tp",
+        "scheduler_dp",
+        "allocation_offset",
+        "second_layer_offset",
+        "overlap",
+        "host",
+        "shared_slot",
+        "element_width",
+    ],
+)
+def test_nixl_archive_checks_recorded_pool_topology_and_view_offsets(tmp_path, change):
+    from aisim import _runtime
+    from aisim.support.finalization import _merge_resources
+
+    # Two layers of one non-dense allocation use different byte offsets.
+    path, launch = _strided_fixture(tmp_path, layout="BLHNC" if change in ("overlap", "host") else "LHBNC")
+    result = validate_observations(path, launch)["tp2"]
+    assert result["status"] == "complete", result["diagnostics"]
+    resources = result["resources"]
+    _runtime.observed_model_dtype(resources["runtime_memory"]["provenance"])
+    _merge_resources([resources], {}, source_references=True)
+
+    def edit(record):
+        if change == "element_width" and record["kind"] == "worker":
+            # Both ends must reject a one-byte view of the resolved bfloat16 cache.
+            for view in record["cache"]["layer_tensors"].values():
+                view["element_size_bytes"] = 1
+            return
+        if record["phase"] != "decode" or record["dp_rank"] != 0:
+            return
+        cache = record["cache"]
+        if record["kind"] == "scheduler":
+            if change == "scheduler_raw_blocks":
+                record.setdefault("raw_cache_config", {})["num_blocks"] = cache["num_blocks"] - 1
+            elif change == "scheduler_dp":
+                record["resolved_config"]["parallel_config"]["data_parallel_size"] *= 2
+        elif record["tp_rank"] == 1:
+            if change == "worker_tp":
+                record["resolved_config"]["parallel_config"]["tensor_parallel_size"] *= 2
+            elif change == "allocation_offset":
+                cache["tensor_allocations"][0]["offset"] = cache["storages"][0]["size_bytes"]
+            elif change == "second_layer_offset":
+                # Keep the view inside the backing storage while moving it outside its layer.
+                cache["layer_tensors"]["layer1"]["storage_offset_bytes"] -= 2
+            elif change == "overlap":
+                # Each 512-byte block has two 256-byte layers. Move the second into the first.
+                allocation = cache["tensor_allocations"][0]
+                cache["tensor_allocations"] = [
+                    {**allocation, "layers": ["layer0"]},
+                    {**allocation, "layers": ["layer1"], "offset": 128},
+                ]
+                cache["layer_tensors"]["layer1"]["storage_offset_bytes"] = 128
+            elif change == "host":
+                cache["tensor_allocations"][0]["host_resident"] = True
+            elif change == "shared_slot":
+                allocation = cache["tensor_allocations"][0]
+                allocation["shared_by"] = allocation.pop("layers")
+                del allocation["layer_stride"]
+                cache["layer_tensors"]["layer1"]["storage_offset_bytes"] = 0
+
+    if change != "scheduler_raw_blocks":
+        _mutate(path, edit)
+        assert validate_observations(path, launch)["tp2"]["status"] == "incomplete"
+    for file in result["provenance"]["artifacts"]:
+        edit(file["evidence"])
+    memory = resources["runtime_memory"]
+    memory["provenance"] = json.dumps(result["provenance"])
+    diagnostic = "worker roster" if change in ("worker_tp", "scheduler_dp") else "kv_cache_bytes"
+    with pytest.raises(ValueError, match=diagnostic):
+        _runtime.observed_model_dtype(memory["provenance"])
+    with pytest.raises(ValueError, match=diagnostic):
+        _merge_resources([resources], {}, source_references=True)
+
+
+def test_detached_window_retention_must_fit_the_selected_cache_group(tmp_path):
+    from aisim import _runtime
+
+    path, launches = observation_fixture(tmp_path)
+    original = validate_observations(path, launches)["tp2"]
+    assert original["status"] == "complete", original["diagnostics"]
+    source = original["provenance"]
+    for count in (None, 0, 32):
+        for artifact in source["artifacts"]:
+            record = artifact["evidence"]
+            for group in record["cache"]["groups"][:1] + record.get("raw_cache_config", {}).get("groups", [])[:1]:
+                group.update(spec_type=_V033_SPEC + "SlidingWindowSpec", sliding_window=32)
+                if count is None:
+                    group.pop("extra_retained_tokens", None)
+                else:
+                    group["extra_retained_tokens"] = count
+        captured = (json.dumps(source), None, "auto")
+        if count in (None, 0):
+            _runtime.GroupedPdObservation("decode", captured)
+        else:
+            with pytest.raises(ValueError, match="retention|kv_cache_bytes"):
+                _runtime.GroupedPdObservation("decode", captured)
+
+
+@pytest.mark.parametrize(
+    "version,plan",
+    [
+        ("0.33.0", "reordered"),
+        ("0.33.0", "duplicate"),
+        ("0.33.0", "omitted"),
+        ("0.33.0", "empty"),
+        ("0.33.0", "scalar_only"),
+        ("0.33.0", "scalar_extra"),
+        ("0.33.0", "scalar_changed"),
+        ("0.33.0", "mixed"),
+        ("0.33.0", "mixed_reversed"),
+        ("0.33.0", "mixed_duplicate"),
+        ("0.33.0", "mixed_duplicate_reversed"),
+        ("0.33.0", "device_resident"),
+        ("0.33.0", "host_resident"),
+        ("0.33.0", "bound_host_resident"),
+        ("0.32.0", "reordered"),
+        ("0.32.0", "scalar_only"),
+        ("0.32.0", "scalar_extra"),
+        ("0.32.0", "scalar_changed"),
+        ("0.32.0", "mixed"),
+        ("0.32.0", "mixed_reversed"),
+        ("0.32.0", "mixed_duplicate"),
+        ("0.32.0", "mixed_duplicate_reversed"),
+        ("0.32.0", "scalar_device_resident"),
+        ("0.32.0", "scalar_host_resident"),
+        ("0.32.0", "geometry_free"),
+    ],
+)
+def test_nixl_raw_allocation_plan_accounts_for_every_bound_allocation(tmp_path, monkeypatch, version, plan):
+    import sys
+    from types import SimpleNamespace
+
+    monkeypatch.setitem(sys.modules, "fpm_memory_observer", legacy)
+    from collector.fpm_forward.runtime.instrumentation.observer import _raw_cache
+
+    from aisim import _runtime
+    from aisim.support.finalization import _merge_resources
+
+    if version == "0.32.0":
+        path, launch = _strided_fixture(tmp_path, layout="LBHNC", groups=_TWO_GROUPS, block=32, kernel=16, heads=1)
+        if plan.startswith("mixed"):
+
+            def split_offsets(record):
+                if record["kind"] != "worker":
+                    return
+                cache = record["cache"]
+                width = cache["allocated_cache_bytes"]
+                cache["allocated_cache_bytes"] = cache["storages"][0]["size_bytes"] = 2 * width
+                cache["available_cache_bytes"] += width
+                for i, allocation in enumerate(cache["tensor_allocations"]):
+                    allocation.update(size=2 * width, offset=i * width)
+                    for name in allocation["layers"]:
+                        cache["layer_tensors"][name]["storage_offset_bytes"] += i * width
+
+            _mutate(path, split_offsets)
+    else:
+        path, launch = observation_fixture(tmp_path, layout="glm_tp4" if plan.startswith("mixed") else "mamba_hybrid")
+    original = validate_observations(path, launch)["tp2"]
+    assert original["status"] == "complete", original["diagnostics"]
+
+    def edit(record):
+        if record["kind"] != "worker" or record["phase"] != "decode" or record["tp_rank"] != 0:
+            return
+        fields = ("layers", "offset", "size", "block_stride", "layer_stride")
+        raw = [{key: row[key] for key in fields} for row in reversed(record["cache"]["tensor_allocations"])]
+        assert len(raw) > 1
+        if plan.startswith("scalar_"):
+            config = SimpleNamespace(
+                num_blocks=record["cache"]["num_blocks"],
+                kv_cache_groups=[],
+                kv_cache_tensors=[SimpleNamespace(**row) for row in raw],
+            )
+            raw = _raw_cache(config)["tensor_allocations"]
+            assert all(row.keys() == {"offset", "size", "block_stride"} for row in raw)
+        if plan == "bound_host_resident":
+            record["cache"]["tensor_allocations"][0]["host_resident"] = True
+        elif plan.endswith("_resident"):
+            raw[0]["host_resident"] = "host" in plan
+        elif plan.startswith("mixed"):
+            zero = next(row for row in reversed(raw) if row["offset"] == 0)
+            other = next(row for row in raw if row["offset"] > 0)
+            raw.remove(zero)
+            raw.remove(other)
+            # Both rows share block_stride and size. Only one can satisfy the specific offset.
+            # The two anonymous projections still have to bind distinct allocations.
+            flexible = {"size": zero["size"], "block_stride": zero["block_stride"]}
+            specific = {"size": zero["size"], "offset": zero["offset"]}
+            if "duplicate" in plan:
+                flexible = {"block_stride": other["block_stride"], "offset": other["offset"]}
+                specific["offset"] = other["offset"]
+            raw.extend([specific, flexible] if plan.endswith("reversed") else [flexible, specific])
+        elif plan == "geometry_free":
+            raw = [{} for _ in raw]
+        elif plan == "scalar_extra":
+            raw.append(raw[0])
+        elif plan == "scalar_changed":
+            raw[0]["block_stride"] *= 2
+        elif plan == "duplicate":
+            raw[1] = raw[0]
+        elif plan == "omitted":
+            raw.pop()
+        elif plan == "empty":
+            raw.clear()
+        record.setdefault("raw_cache_config", {})["tensor_allocations"] = raw
+
+    _mutate(path, edit, derive=False)
+    imported = validate_observations(path, launch)["tp2"]
+    resources = original["resources"]
+    for artifact in original["provenance"]["artifacts"]:
+        edit(artifact["evidence"])
+        assert artifact["evidence"] == json.loads((path.parent / artifact["path"]).read_text())
+    memory = resources["runtime_memory"]
+    memory["provenance"] = json.dumps(original["provenance"])
+    valid = plan in ("reordered", "scalar_only", "mixed", "mixed_reversed", "device_resident", "scalar_device_resident")
+    if version == "0.33.0":
+        # The indexed hybrid writer preserves the exact ordered raw copy. Older or custom
+        # standalone observations can retain a projection of the same bound allocations.
+        kind = "scheduler" if plan == "bound_host_resident" else "worker"
+        assert imported["diagnostics"] == [_raw_refusal("decode", kind, 0, "tensor_allocations")]
+    elif valid:
+        assert imported["status"] == "complete", imported["diagnostics"]
+    else:
+        assert imported["status"] == "incomplete"
+        assert "cache allocation" in " ".join(imported["diagnostics"])
+    if valid:
+        records = [artifact["evidence"] for artifact in original["provenance"]["artifacts"]]
+        assert json.loads(_runtime.nixl_worker_observations(json.dumps(records)))
+        _runtime.GroupedPdObservation("decode", (memory["provenance"], None, "auto"))
+        _merge_resources([resources], {}, source_references=True)
+    else:
+        with pytest.raises(ValueError, match="kv_cache_bytes"):
+            _runtime.GroupedPdObservation("decode", (memory["provenance"], None, "auto"))
+        with pytest.raises(ValueError, match="kv_cache_bytes"):
+            _merge_resources([resources], {}, source_references=True)
+
+
+@pytest.mark.parametrize(
+    "group,offset,valid",
+    [
+        ({}, 1, False),
+        ({}, 2, True),
+        ({"host_resident": True}, 0, False),
+        ({"enable_kv_transfer": False}, 0, False),
+        ({"is_eagle_group": True}, 0, False),
+        ({"role": "hisparse_indexer"}, 0, False),
+        ({"role": "HISPARSE_SOURCE"}, 0, False),
+        ({"host_resident": False, "enable_kv_transfer": True, "is_eagle_group": False, "role": "DEFAULT"}, 0, True),
+        ({"role": "default"}, 0, True),
+    ],
+)
+def test_grouped_gpu_pool_checks_retained_group_placement_and_tensor_offset(tmp_path, group, offset, valid):
+    from aisim import _runtime
+    from aisim.support.finalization import _merge_resources
+
+    path, launch = _strided_fixture(tmp_path, layout="LBHNC")
+    original = validate_observations(path, launch)["tp2"]
+    assert original["status"] == "complete", original["diagnostics"]
+
+    def edit(record):
+        if record["kind"] != "worker":
+            return
+        cache = record["cache"]
+        allocation = cache["tensor_allocations"][0]
+        allocation["offset"] = offset
+        record["raw_cache_config"] = {"groups": [group], "tensor_allocations": [dict(allocation)]}
+        for view in cache["layer_tensors"].values():
+            # Leave two padding bytes in each row. Either offset fits the allocation.
+            view["shape"][-1] -= 1
+            view["storage_offset_bytes"] += offset
+
+    _mutate(path, edit)
+    imported = validate_observations(path, launch)["tp2"]
+    assert (imported["status"] == "complete") == valid, imported["diagnostics"]
+    resources = original["resources"]
+    for artifact in original["provenance"]["artifacts"]:
+        edit(artifact["evidence"])
+    memory = resources["runtime_memory"]
+    memory["provenance"] = json.dumps(original["provenance"])
+    if valid:
+        _runtime.GroupedPdObservation("decode", (memory["provenance"], None, "auto"))
+        _merge_resources([resources], {}, source_references=True)
+    else:
+        diagnostic = "tensor storage byte offset" if offset else "raw cache group"
+        assert diagnostic in " ".join(imported["diagnostics"])
+        with pytest.raises(ValueError, match="kv_cache_bytes"):
+            _runtime.GroupedPdObservation("decode", (memory["provenance"], None, "auto"))
+        with pytest.raises(ValueError, match="kv_cache_bytes"):
+            _merge_resources([resources], {}, source_references=True)
+
+
+@pytest.mark.parametrize("device", ["cuda:0", None, "cpu"])
+def test_bare_strided_worker_layout_requires_gpu_backing_when_recorded(tmp_path, device):
+    from aisim import _runtime
+
+    path, launches = _strided_fixture(tmp_path, layout="LBNHC", heads=2)
+    result = validate_observations(path, launches)["tp2"]
+    assert result["status"] == "complete", result["diagnostics"]
+    worker = next(
+        item["evidence"] for item in result["provenance"]["artifacts"] if item["evidence"]["kind"] == "worker"
+    )
+    for row in worker["cache"]["tensor_allocations"]:
+        row["host_resident"] = False
+    for storage in worker["cache"]["storages"]:
+        if device is None:
+            storage.pop("device", None)
+        else:
+            storage["device"] = device
+    if device == "cpu":
+        with pytest.raises(ValueError, match="storage device"):
+            _runtime.nixl_worker_observations(json.dumps([worker]))
+    else:
+        [observed] = json.loads(_runtime.nixl_worker_observations(json.dumps([worker])))
+        assert observed["gpu_cache_layout"] == "LBNHC"
+
+
+@pytest.mark.parametrize("split_buffer", [False, True])
+def test_v033_layer_strided_cache_uses_one_backing_buffer_before_compaction(tmp_path, split_buffer):
+    from aisim import _runtime
+    from aisim.support.finalization import _merge_resources
+
+    path, launch = observation_fixture(tmp_path, layout="mamba_hybrid")
+    original = validate_observations(path, launch)["tp2"]
+    assert original["status"] == "complete", original["diagnostics"]
+
+    def edit(record):
+        if record["kind"] != "worker":
+            return
+        cache = record["cache"]
+        (storage,) = cache["storages"]
+        half = storage["size_bytes"] // 2
+        if split_buffer:
+            cache["storages"] = [
+                {**storage, "storage_id": f"s{i}", "size_bytes": half, "pointer": storage["pointer"] + i * half}
+                for i in range(2)
+            ]
+        rows = []
+        for allocation in cache["tensor_allocations"]:
+            for i, name in enumerate(allocation["layers"]):
+                row = {**allocation, "layers": [name]}
+                if split_buffer:
+                    row.update(storage_id=f"s{i}", size=half)
+                    for view in cache["layer_tensors"][name]:
+                        view["storage_id"] = row["storage_id"]
+                        view["storage_offset_bytes"] -= i * half
+                else:
+                    row["offset"] += i * row["layer_stride"]
+                rows.append(row)
+        cache["tensor_allocations"] = rows
+        record.setdefault("raw_cache_config", {})["tensor_allocations"] = [
+            {field: row[field] for field in ("size", "offset", "block_stride")} for row in rows
+        ]
+
+    _mutate(path, edit)
+    imported = validate_observations(path, launch)["tp2"]
+    resources = original["resources"]
+    for artifact in original["provenance"]["artifacts"]:
+        edit(artifact["evidence"])
+    memory = resources["runtime_memory"]
+    memory["provenance"] = json.dumps(original["provenance"])
+    if split_buffer:
+        assert imported["status"] == "incomplete"
+        assert "require one backing storage" in " ".join(imported["diagnostics"])
+        with pytest.raises(ValueError, match="kv_cache_bytes"):
+            _runtime.GroupedPdObservation("decode", (memory["provenance"], None, "auto"))
+        with pytest.raises(ValueError, match="kv_cache_bytes"):
+            _merge_resources([resources], {}, source_references=True)
+    else:
+        assert imported["status"] == "complete", imported["diagnostics"]
+        _runtime.GroupedPdObservation("decode", (memory["provenance"], None, "auto"))
+        _merge_resources([resources], {}, source_references=True)
 
 
 @pytest.mark.parametrize("layout", ["LBHNC", "LBNHC"])
@@ -1520,6 +2507,8 @@ def test_vllm_032_kernel_block_subdivision_keeps_manager_block_stride(tmp_path, 
 
 @pytest.mark.parametrize("layout", ["LBHNC", "LBNHC", "LHBNC"])
 def test_vllm_032_layer_outer_aliases_allow_a_smaller_last_group(tmp_path, layout):
+    from aisim import _runtime
+
     groups = (*_TWO_GROUPS, ("layer4",))
     path, launch = _strided_fixture(tmp_path, layout=layout, groups=groups)
 
@@ -1528,6 +2517,7 @@ def test_vllm_032_layer_outer_aliases_allow_a_smaller_last_group(tmp_path, layou
     assert result["status"] == "complete", result["diagnostics"]
     resources = FpmResourceProfile.model_validate(result["resources"])
     assert [group.num_layers for group in resources.cache_groups] == [2, 2, 1]
+    _runtime.GroupedPdObservation("decode", (resources.runtime_memory.provenance, None, "auto"))
     # The smaller alias uses only part of the two-layer backing pool; it does
     # not add storage or change which block owns any shared byte.
     assert resources.runtime_memory.kv_cache_bytes == 93 * 2 * 256
@@ -1602,7 +2592,11 @@ def test_vllm_032_layer_strided_plan_rejects_unproven_placement(tmp_path, layout
 
 
 def test_vllm_032_aliased_groups_must_agree_on_block_ownership(tmp_path):
+    from aisim import _runtime
+
     path, launch = _strided_fixture(tmp_path, groups=_TWO_GROUPS)
+    original = validate_observations(path, launch)["tp2"]
+    assert original["status"] == "complete", original["diagnostics"]
 
     def block_outer_second_group(record):
         # Group 1 reuses the same bytes in BLNHC order, so one byte would
@@ -1621,6 +2615,10 @@ def test_vllm_032_aliased_groups_must_agree_on_block_ownership(tmp_path):
     result = validate_observations(path, launch)["tp2"]
     assert result["status"] == "incomplete"
     assert "pool block ownership" in " ".join(result["diagnostics"])
+    worker = next(a["evidence"] for a in original["provenance"]["artifacts"] if a["evidence"]["kind"] == "worker")
+    block_outer_second_group(worker)
+    with pytest.raises(ValueError, match="kv_cache_bytes"):
+        _runtime.nixl_worker_observations(json.dumps([worker]), None)
 
 
 def test_vllm_032_allocations_at_different_offsets_cannot_overlap(tmp_path):
@@ -1661,13 +2659,13 @@ def _evidence(result):
 
 
 def glm_tp4_cache_groups():
-    """The imported cache groups of GLM-5.3-Flash at TP 4, as the import of its live vLLM 0.33.0 record gives them.
+    """GLM-5.3-Flash groups with the audited DS layout of the vLLM 0.33.0 P/D run.
 
     The four KDA groups come first, each with one prefill checkpoint block aligned to 16 tokens, then the attention
     group and the tail group. Every page is one 13,516,800-byte pool block.
 
-    Only the tail ring takes no part in prefix caching. No group holds transfer bytes, which the record does not
-    decide.
+    Only the tail ring takes no part in prefix caching. Every group holds the transfer bytes that the import computes
+    for this cache shape.
     """
     page = 13_516_800
     return [
@@ -1683,6 +2681,7 @@ def glm_tp4_cache_groups():
                 "prefill_checkpoint_blocks": 1,
                 "prefill_checkpoint_alignment": 16,
                 "prefix_cacheable": True,
+                "transfer_bytes_per_block": 9_768_960,
             }
             for index, layers in enumerate((9, 9, 8, 8))
         ),
@@ -1694,6 +2693,7 @@ def glm_tp4_cache_groups():
             "page_size_bytes": page,
             "sliding_window": None,
             "prefix_cacheable": True,
+            "transfer_bytes_per_block": 21_978_496,
         },
         {
             "name": "runtime_group_5",
@@ -1704,6 +2704,7 @@ def glm_tp4_cache_groups():
             "sliding_window": None,
             "blocks_per_request": 1,
             "prefix_cacheable": False,
+            "transfer_bytes_per_block": 92_288,
         },
     ]
 
@@ -2063,6 +3064,21 @@ def test_aggregated_phases_with_different_prefix_caching_import_the_prefill_valu
         "decode: runtime_group_1 block_size_tokens 4096 != 64",
         "decode: runtime_group_2 block_size_tokens 4096 != 64",
     ]
+    from aisim import _runtime
+
+    resources = result["resources"]
+    memory = resources["runtime_memory"]
+    _runtime.GroupedPdObservation(
+        "prefill",
+        (memory["provenance"], None, "auto"),
+        None,
+        2,
+        json.dumps(resources["cache_groups"]),
+        memory=json.dumps({key: val for key, val in memory.items() if key != "provenance"}),
+    )
+    from aisim.support.finalization import _merge_resources
+
+    _merge_resources([resources], {}, source_references=True)
     # The mode-dependent settings and the engine-core block size leave the compared runtime settings.
     cache = provenance["runtime_settings"]["cache_config"]
     assert not {
@@ -2126,6 +3142,111 @@ def test_prefix_caching_evidence_must_be_modeled_and_agree_across_ranks(tmp_path
     result = validate_observations(path, launches)["tp2"]
     assert result["status"] == "incomplete"
     assert diagnostic in " ".join(result["diagnostics"])
+
+
+@pytest.mark.parametrize("workers", ["every_worker", "first_worker", "middle_worker", "last_worker"])
+@pytest.mark.parametrize("mode", ["align", "none"])
+@pytest.mark.parametrize("layout", ["kernel_view", "mamba_hybrid"])
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+def test_v033_worker_that_turned_prefix_caching_off_names_batch_invariance(tmp_path, layout, phase, mode, workers):
+    path, launches = observation_fixture(tmp_path, layout=layout)
+
+    def edit(record):
+        if record["phase"] != phase:
+            return
+        if mode == "none":
+            # A model without Mamba layers records the mode none with prefix caching on.
+            record["cache"]["prefix_caching"]["mamba_cache_mode"] = "none"
+            record["resolved_config"]["cache_config"]["mamba_cache_mode"] = "none"
+        # The worker process changed its own cache configuration, and the engine core kept prefix caching on.
+        ranks = {"first_worker": (0, 0), "middle_worker": (0, 1), "last_worker": (1, 1)}
+        if record["kind"] == "worker" and (
+            workers == "every_worker" or (record["dp_rank"], record["tp_rank"]) == ranks[workers]
+        ):
+            record["cache"]["prefix_caching"]["enable_prefix_caching"] = False
+            record["resolved_config"]["cache_config"]["enable_prefix_caching"] = False
+
+    _mutate(path, edit)
+    result = validate_observations(path, launches)["tp2"]
+    assert (result["status"], result["diagnostics"]) == (
+        "incomplete",
+        [
+            f"tp2: {phase} worker turned prefix caching off while its scheduler keeps it on; vLLM does this under "
+            "VLLM_BATCH_INVARIANT with the TRITON_MLA or FLASHINFER backend; run the probe without that variable"
+        ],
+    )
+
+
+_INCOMPLETE_PREFIX_CACHING = "runtime observation requires complete prefix-caching evidence"
+
+
+@pytest.mark.parametrize(
+    "shape,diagnostic",
+    [
+        ("integer", _INCOMPLETE_PREFIX_CACHING),
+        ("null", _INCOMPLETE_PREFIX_CACHING),
+        ("missing", _INCOMPLETE_PREFIX_CACHING),
+        ("not_a_mapping", _INCOMPLETE_PREFIX_CACHING),
+        # The worker block holds false, but it is not the block that one vLLM process writes.
+        ("false_with_extra_key", _INCOMPLETE_PREFIX_CACHING),
+        ("false_without_mode", _INCOMPLETE_PREFIX_CACHING),
+        ("false_with_unknown_mode", _INCOMPLETE_PREFIX_CACHING),
+        (
+            "false_with_mode_all",
+            "mamba_cache_mode all is not modeled; run the probe with prefix caching off (none) or on (align)",
+        ),
+    ],
+)
+def test_v033_worker_prefix_caching_evidence_that_is_not_well_formed_keeps_its_text(tmp_path, shape, diagnostic):
+    path, launches = observation_fixture(tmp_path, layout="mamba_hybrid")
+
+    def edit(record):
+        # Only the worker evidence is malformed; every scheduler records prefix caching on.
+        if record["kind"] != "worker":
+            return
+        evidence = record["cache"]["prefix_caching"]
+        if shape == "integer":
+            evidence["enable_prefix_caching"] = 0
+        elif shape == "null":
+            evidence["enable_prefix_caching"] = None
+        elif shape == "missing":
+            evidence.pop("enable_prefix_caching")
+        elif shape == "not_a_mapping":
+            record["cache"]["prefix_caching"] = sorted(evidence)
+        else:
+            evidence["enable_prefix_caching"] = False
+            if shape == "false_with_extra_key":
+                evidence["block_size"] = 64
+            elif shape == "false_without_mode":
+                evidence.pop("mamba_cache_mode")
+            elif shape == "false_with_unknown_mode":
+                evidence["mamba_cache_mode"] = "auto"
+            else:
+                evidence["mamba_cache_mode"] = "all"
+
+    _mutate(path, edit)
+    result = validate_observations(path, launches)["tp2"]
+    assert result["status"] == "incomplete"
+    assert result["diagnostics"] == [f"tp2: {diagnostic}"]
+
+
+@pytest.mark.parametrize("layout", ["kernel_view", "mamba_hybrid"])
+def test_v033_worker_on_under_a_scheduler_off_keeps_the_mismatch_text(tmp_path, layout):
+    # The engine core can turn prefix caching off in its own process only (v1/engine/core.py:266-280), so the decode
+    # scheduler records it off and its workers on. That is not the record of VLLM_BATCH_INVARIANT.
+    path, launches = observation_fixture(tmp_path, layout=layout, decode_prefix_caching=False)
+
+    def edit(record):
+        if (record["kind"], record["phase"]) == ("worker", "decode"):
+            record["cache"]["prefix_caching"]["enable_prefix_caching"] = True
+            record["resolved_config"]["cache_config"]["enable_prefix_caching"] = True
+
+    _mutate(path, edit)
+    result = validate_observations(path, launches)["tp2"]
+    assert (result["status"], result["diagnostics"]) == (
+        "incomplete",
+        ["tp2: runtime observation decode prefix-caching settings across ranks mismatch"],
+    )
 
 
 @pytest.mark.parametrize("change", ["speculative", "checkpoint"])
@@ -2219,6 +3340,7 @@ def test_import_refuses_a_dp_rank_that_disagrees_on_the_checkpoint_count(tmp_pat
         if record["kind"] == "scheduler":
             reserved = round(cache["num_blocks"] / cache["kv_cache_max_concurrency"]) + len(mamba)
             cache["kv_cache_max_concurrency"] = cache["num_blocks"] / reserved
+            cache["kv_cache_size_tokens"] = int(cache["kv_cache_max_concurrency"] * 1_048_576)
 
     _mutate(path, edit)
     result = validate_observations(path, launches)["tp2"]
@@ -2671,6 +3793,42 @@ def test_v033_views_of_one_layer_must_share_a_kernel_block_and_stride(tmp_path, 
     assert result["diagnostics"] == ["tp2: layer view kernel block contradicts its cache spec: mamba.0"]
 
 
+@pytest.mark.parametrize(
+    "layout,entry,field,value,layer",
+    [
+        ("mamba_hybrid", 0, "kernel_block_size", 32, "attn.0"),
+        ("mamba_hybrid", 0, "kernel_block_stride", False, "attn.0"),
+        ("mamba_hybrid", 0, "kernel_block_size", 16.0, "attn.0"),
+        # The runner gives this group 16 tokens, so an unset override still matches both layers.
+        ("mamba_hybrid", 0, "kernel_block_size", None, None),
+        # The Mamba state views use the manager block and stride zero independently of these group fields.
+        ("mamba_hybrid", 1, "kernel_block_size", 32, None),
+        ("mamba_hybrid", 1, "kernel_block_stride", 16, None),
+        # The two layers of this uniform cache group have separate attention groups. The indexer uses a
+        # 32-token kernel and a stride of 32, while the runner gives the cache group 64 tokens.
+        ("kernel_view", 1, "kernel_block_size", None, "indexer.0"),
+        ("kernel_view", 1, "kernel_block_stride", 16, "indexer.0"),
+        ("kernel_view", 1, "kernel_block_stride", 32, None),
+    ],
+)
+def test_v033_attention_group_geometry_must_match_its_layer_views(tmp_path, layout, entry, field, value, layer):
+    path, launches = observation_fixture(tmp_path, layout=layout)
+
+    def edit(record):
+        if (record["kind"], record["phase"], record["tp_rank"]) == ("worker", "decode", 1):
+            record["attention_groups"][entry][field] = value
+
+    _mutate(path, edit, derive=False)
+    result = validate_observations(path, launches)["tp2"]
+    if layer is None:
+        assert (result["status"], result["diagnostics"]) == ("complete", [])
+    else:
+        assert (result["status"], result["diagnostics"]) == (
+            "incomplete",
+            [f"tp2: layer view kernel block contradicts its attention group: {layer}"],
+        )
+
+
 def _edit_view(path, name, **change):
     """Change the one view of layer ``name`` in every worker record."""
 
@@ -2739,8 +3897,111 @@ def test_import_uses_the_audited_layer_strided_mapping_for_patch_releases(tmp_pa
     assert result["status"] == "complete", result["diagnostics"]
 
 
-def test_import_accepts_the_kernel_block_view_of_the_indexer(tmp_path):
+def test_indexed_gpu_manager_rows_constrain_only_a_measured_cuda_mla_handoff(tmp_path):
+    from aisim import _runtime
+    from aisim.support import runtime
+
+    def worker(phase, swap):
+        path, launches = observation_fixture(tmp_path / f"{phase}-{swap}", layout="kernel_view")
+
+        def relocate(record):
+            if swap and record["kind"] == "worker":
+                cache = record["cache"]
+                for allocation in cache["tensor_allocations"]:
+                    offset = 0 if allocation["layers"] == ["indexer.0"] else 256
+                    allocation["offset"] = offset
+                    for name in allocation["layers"]:
+                        cache["layer_tensors"][name][0]["storage_offset_bytes"] = offset
+
+        _mutate(path, relocate)
+        batch = runtime_observations.validate_observation_phase(
+            path, "tp2", launches["tp2"], phase=phase, attempt_id="attempt-001"
+        )
+        receipt = json.loads(batch["resources"]["runtime_memory"]["provenance"])
+        return next(
+            entry["evidence"]
+            for entry in receipt["artifacts"]
+            if entry["evidence"]["kind"] == "worker" and entry["evidence"]["phase"] == phase
+        )
+
+    def observation(record, device, compact):
+        phase = record["phase"]
+        selected = {key: record[key] for key in ("kind", "phase", "tp_rank", "dp_rank", "runtime")}
+        selected.update(
+            cache={"kv_cache_layout": "BLHNC"},
+            resolved_config={
+                "model_config": {"use_mla": True},
+                "kv_transfer_config": {"kv_connector": "NixlConnector", "kv_buffer_device": device},
+            },
+        )
+        evidence = {"artifacts": [{"evidence": row} for row in (record, selected)]}
+        if compact:
+            workers = runtime._worker_observations(evidence)
+            pages = next(w["gpu_mla_pages"]["members"] for w in workers if "gpu_mla_pages" in w)
+            assert pages["indexer.0"][1] == 256 and pages["latent.0"][1] == 3840
+            assert not any(
+                "gpu_mla_pages" in w
+                for w in runtime._worker_observations(evidence, include_page_or_query_geometry=False)
+            )
+            evidence = {"worker_observations": workers}
+        return _runtime.GroupedPdObservation(phase, (json.dumps(evidence), None, "auto"))
+
+    prefill = worker("prefill", False)
+    same, swapped = (worker("decode", other_order) for other_order in (False, True))
+    for compact in (False, True):
+        for device in ("cuda", "cpu", None):
+            source = observation(prefill, device, compact)
+            assert source.requirement(observation(same, device, compact)) is None
+            reason = source.requirement(observation(swapped, device, compact))
+            if device == "cuda":
+                assert reason and ("packed" in reason or "layout" in reason)
+            else:
+                assert reason is None
+
+
+def test_compressed_kernel_requires_evidence_of_the_manager_view_remap():
+    group = {
+        "kind": "attention",
+        "block_size_tokens": 64,
+        "layer_names": ["x"],
+        "layer_specs": {
+            "x": {
+                "spec_type": "vllm.v1.kv_cache_interface.MLAAttentionSpec",
+                "cache_role": "INDEXER",
+                "tokens_per_state": "2",
+                "page_size_bytes": 192,
+                "dtype": "torch.uint8",
+            }
+        },
+        "layer_classes": {"x": "vllm.model_executor.models.deepseek_v2.DeepseekV32IndexerCache"},
+    }
+
+    def check(kernel, stride, shape, strides):
+        view = {
+            "storage_id": "s",
+            "storage_offset_bytes": 0,
+            "element_size_bytes": 1,
+            "kernel_block_size_tokens": kernel,
+            "kernel_block_stride": stride,
+            "shape": shape,
+            "stride_bytes": strides,
+            "block_axis": 0,
+            "dtype": "torch.uint8",
+        }
+        return runtime_observations._layer_views("x", [view], "s", 0, 192, 2, 384, group, "fp8", 64)
+
+    with pytest.raises(ValueError, match="kernel block contradicts"):
+        check(32, 0, [4, 16, 4], [96, 4, 1])
+    check(32, 3, [5, 16, 4], [64, 4, 1])
+    check(64, 0, [2, 32, 4], [192, 4, 1])
+
+
+@pytest.mark.parametrize("byte_offset", [3840, 3841])
+def test_import_accepts_the_kernel_block_view_of_the_indexer(tmp_path, byte_offset):
     path, launches = observation_fixture(tmp_path, layout="kernel_view")
+    if byte_offset == 3841:
+        # The uint8 view can start one byte into the page when the last dimension leaves room.
+        _edit_view(path, "indexer.0", shape=[226, 8, 15], storage_offset_bytes=byte_offset)
     result = validate_observations(path, launches)["tp2"]
     assert result["status"] == "complete", result["diagnostics"]
     (group,) = result["resources"]["cache_groups"]
@@ -2768,11 +4029,48 @@ def test_import_refuses_a_kernel_block_stride_below_the_blocks_of_one_block(tmp_
     assert _import_diagnostics(path, launches) == [f"tp2: {error}"]
 
 
+def test_compressed_layer_kernel_cannot_exceed_its_group_kernel(tmp_path):
+    path, launches = observation_fixture(tmp_path, layout="kernel_view")
+    # The observed runner picked 64. Its compressed indexer normally uses the supported divisor 32.
+    assert validate_observations(path, launches)["tp2"]["status"] == "complete"
+    _edit_view(path, "indexer.0", kernel_block_size_tokens=128)
+    assert _import_diagnostics(path, launches) == ["tp2: layer view kernel block contradicts its cache spec: indexer.0"]
+
+
 def test_import_refuses_a_kernel_block_of_a_layer_that_stores_one_state_per_token(tmp_path):
     path, launches = observation_fixture(tmp_path, layout="kernel_view")
     # vLLM maps only a cache with more than one token per state (v1/worker/utils.py:404-411).
     _edit_view(path, "latent.0", kernel_block_size_tokens=32, kernel_block_stride=32, shape=[226, 8, 16])
     assert _import_diagnostics(path, launches) == ["tp2: layer view kernel block contradicts its cache spec: latent.0"]
+
+
+def test_split_sparse_mla_kernel_pages_must_use_the_state_axis_stride(tmp_path):
+    from aisim import _runtime
+
+    path, launches = observation_fixture(tmp_path, layout="kernel_view")
+    result = validate_observations(path, launches)["tp2"]
+    archive = json.loads(result["resources"]["runtime_memory"]["provenance"])
+    # Older raw archives contain the stock layer class and view, but omit the writer binding.
+    for artifact in archive["artifacts"]:
+        artifact["evidence"].pop("instrumentation_binding", None)
+    original = json.dumps(archive)
+    assert _runtime.GroupedPdObservation("prefill", (original, None, "auto"))
+    compact = {"worker_observations": json.loads(_runtime.nixl_worker_observations(original))}
+    assert _runtime.GroupedPdObservation("prefill", (json.dumps(compact), None, "auto"))
+    for artifact in archive["artifacts"]:
+        record = artifact["evidence"]
+        if record["kind"] == "worker":
+            (view,) = record["cache"]["layer_tensors"]["indexer.0"]
+            view.update(shape=[226, 8, 8], stride_bytes=[128, 15, 1])
+    invalid = json.dumps(archive)
+    with pytest.raises(ValueError, match="kv_cache_bytes"):
+        _runtime.GroupedPdObservation("prefill", (invalid, None, "auto"))
+    with pytest.raises(ValueError, match="kv_cache_bytes"):
+        _runtime.nixl_worker_observations(invalid)
+    _edit_view(path, "indexer.0", shape=[226, 8, 8], stride_bytes=[128, 15, 1])
+    assert _import_diagnostics(path, launches) == [
+        "tp2: layer view stride contradicts its sparse MLA kernel states: indexer.0"
+    ]
 
 
 def test_import_refuses_a_hybrid_view_without_a_kernel_block_stride(tmp_path):
@@ -3019,6 +4317,1175 @@ def test_v033_records_must_hold_what_vllm_derives_from_them(tmp_path, case, layo
         return
     assert result["status"] == "incomplete"
     assert result["diagnostics"] == [f"tp2: {diagnostic}"]
+
+
+_PLAIN_SPECS = "cache group layer specs contradict its group spec: ['attn.0', 'attn.1']"
+_LAYER_SPEC_EVIDENCE = "runtime memory cache lacks complete layer spec evidence"
+
+
+def _prefill(edit):
+    return lambda record: edit(record) if record["phase"] == "prefill" else None
+
+
+@pytest.mark.parametrize(
+    "case,diagnostic",
+    [
+        ("tokens_per_state", _PLAIN_SPECS),
+        ("group_dtype", _PLAIN_SPECS),
+        ("mamba_tokens_per_state", "cache group layer specs contradict its group spec: ['mamba.0', 'mamba.2']"),
+    ],
+    ids=["tokens_per_state", "group_dtype", "mamba_tokens_per_state"],
+)
+def test_v033_plain_group_layer_specs_must_equal_the_group_spec(tmp_path, case, diagnostic):
+    path, launches = observation_fixture(tmp_path, layout="mamba_hybrid")
+
+    # Every record of every phase holds the edit, so the phases keep one cache geometry and only this relation breaks.
+    def edit(record):
+        groups = record["cache"]["groups"]
+        if case == "tokens_per_state":
+            group = groups[0]  # the FullAttentionSpec group of attn.0 and attn.1
+            group["layer_specs"]["attn.1"] = {**group["layer_specs"]["attn.1"], "tokens_per_state": 2}
+        elif case == "group_dtype":
+            groups[0]["dtype"] = "torch.float16"
+        else:
+            group = groups[1]  # the MambaSpec group of mamba.0 and mamba.2
+            group["layer_specs"]["mamba.2"] = {**group["layer_specs"]["mamba.2"], "tokens_per_state": 1}
+
+    _mutate(path, edit)
+    result = validate_observations(path, launches)["tp2"]
+    assert (result["status"], result["diagnostics"]) == ("incomplete", [f"tp2: {diagnostic}"])
+
+
+@pytest.mark.parametrize(
+    "kinds,ranks,complete",
+    [
+        (("worker",), (0, 1), False),
+        (("scheduler",), (0, 1), False),
+        (("worker", "scheduler"), (0, 1), True),
+        # Each DP rank runs its own engine core with its own scheduler (v1/engine/core.py:150, :180), so a worker
+        # holds the unit of the scheduler of its DP rank and not of another rank.
+        (("scheduler",), (1,), False),
+        (("worker", "scheduler"), (1,), True),
+    ],
+    ids=["workers", "schedulers", "both", "scheduler_of_rank_1", "rank_1"],
+)
+def test_v033_prefix_match_unit_must_agree_between_worker_and_scheduler(tmp_path, kinds, ranks, complete):
+    path, launches = observation_fixture(tmp_path, layout="mamba_hybrid")
+
+    def edit(record):
+        # 64 tokens is the hash block size that the scheduler records, so the unit changes no block size.
+        if record["kind"] in kinds and record["dp_rank"] in ranks:
+            record["resolved_config"]["cache_config"]["prefix_match_unit"] = 64
+
+    _mutate(path, _prefill(edit))
+    result = validate_observations(path, launches)["tp2"]
+    if complete:
+        # The decode phase keeps no unit: two phases may differ.
+        assert (result["status"], result["diagnostics"]) == ("complete", [])
+        return
+    assert result["diagnostics"] == ["tp2: runtime prefix-match unit differs between scheduler and worker"]
+
+
+# The indexer view has the same 128-byte page of 8 states for every element width.
+_INDEXER_VIEWS = {
+    width: {"element_size_bytes": width, "shape": [226, 8, 16 // width], "stride_bytes": [128, 16, width]}
+    for width in (1, 2, 4, 8, 16)
+}
+
+
+@pytest.mark.parametrize(
+    "dtype,width,complete",
+    [
+        # vLLM's element sizes of these dtypes (torch_utils.py:347-349). The indexer caches of vLLM 0.33.0 store
+        # uint8 (models/deepseek_v2.py:733), float8_e4m3fn or bfloat16 (models/minimax_m3/common/indexer.py:118-121).
+        *[
+            (dtype, width, True)
+            for dtype, width in [
+                ("torch.uint8", 1),
+                ("torch.int8", 1),
+                ("torch.float8_e4m3fn", 1),
+                ("torch.float8_e5m2", 1),
+                ("torch.float16", 2),
+                ("torch.bfloat16", 2),
+                ("torch.float32", 4),
+                ("torch.qint8", 1),
+                ("torch.qint32", 4),
+                ("torch.float64", 8),
+                ("torch.complex128", 16),
+            ]
+        ],
+        *[
+            (dtype, width, False)
+            for dtype, width in [
+                ("torch.uint8", 2),
+                ("torch.int8", 4),
+                ("torch.float8_e4m3fn", 2),
+                ("torch.float8_e5m2", 4),
+                ("torch.float16", 1),
+                ("torch.bfloat16", 1),
+                ("torch.bfloat16", 4),
+                ("torch.float32", 2),
+                ("torch.qint8", 2),
+                ("torch.qint32", 1),
+                ("not-a-torch-dtype", 1),
+                ("torch.float33", 4),
+            ]
+        ],
+        # The observer records a dtype by its name, so a dtype that is not a string is no dtype.
+        (["torch.uint8"], 1, False),
+    ],
+)
+def test_v033_indexer_view_width_must_match_its_spec_dtype(tmp_path, dtype, width, complete):
+    path, launches = observation_fixture(tmp_path, layout="kernel_view")
+
+    def edit(record):
+        if record["kind"] != "worker":
+            return
+        cache, group = record["cache"], record["cache"]["groups"][0]
+        cache["layer_tensors"]["indexer.0"][0].update(copy.deepcopy(_INDEXER_VIEWS[width]))
+        group["layer_specs"]["indexer.0"]["dtype"] = dtype
+        # The group holds the dtype of its layers when they share one (runtime/fpm_memory_observer.py, cache_groups).
+        group["dtype"] = dtype if dtype == group["layer_specs"]["latent.0"]["dtype"] else None
+
+    _mutate(path, edit)
+    result = validate_observations(path, launches)["tp2"]
+    if complete:
+        assert (result["status"], result["diagnostics"]) == ("complete", [])
+        return
+    assert result["diagnostics"] == ["tp2: tensor element size contradicts cache dtype"]
+
+
+# The specs that a row edits, in every record. A scheduler group of a uniform worker group holds the first inner spec
+# for each layer name, so the rows select by spec and not by layer name.
+_SPEC_OF = {
+    "attention": lambda spec: spec["spec_type"].endswith(".FullAttentionSpec"),
+    "mamba": lambda spec: spec["spec_type"].endswith(".MambaSpec"),
+    "latent": lambda spec: spec["spec_type"].endswith(".MLAAttentionSpec") and spec.get("cache_role") == "SPARSE",
+}
+
+
+@pytest.mark.parametrize(
+    "layout,which,change,complete",
+    [
+        ("mamba_hybrid", "attention", "absent", False),
+        ("mamba_hybrid", "attention", None, False),
+        ("mamba_hybrid", "mamba", None, False),
+        ("kernel_view", "latent", "no_role", False),
+        ("kernel_view", "latent", "null_role", False),
+        # SparseCacheRole has the members SPARSE and INDEXER (kv_cache_interface.py:196-198), and the observer records
+        # a member by its name. Another name and the value of a member are refused.
+        ("kernel_view", "latent", "DEFAULT", False),
+        ("kernel_view", "latent", "sparse", False),
+        # A spec inside a uniform group (kv_cache_interface.py:1291-1298).
+        ("kernel_view", "latent", None, False),
+        ("glm_tp4", "mamba", None, False),
+        # floor(64 / (129/130)) remains 64, the state extent of this kernel view.
+        ("kernel_view", "latent", "129/130", True),
+        ("kernel_view", "latent", "garbage", False),
+        ("kernel_view", "latent", "1/0", False),
+        ("kernel_view", "latent", True, False),
+        ("mamba_hybrid", "attention", "1/4", True),
+    ],
+)
+def test_v033_layer_specs_must_hold_tokens_per_state_and_the_mla_role(tmp_path, layout, which, change, complete):
+    path, launches = observation_fixture(tmp_path, layout=layout)
+
+    def edit(record):
+        for group in record["cache"]["groups"]:
+            for spec in [item for item in group["layer_specs"].values() if _SPEC_OF[which](item)]:
+                if change == "absent":
+                    del spec["tokens_per_state"]
+                elif change == "no_role":
+                    spec.pop("cache_role")
+                elif change == "null_role":
+                    spec["cache_role"] = None
+                elif change in ("DEFAULT", "sparse"):
+                    spec["cache_role"] = change
+                else:
+                    spec["tokens_per_state"] = change
+
+    _mutate(path, edit)
+    result = validate_observations(path, launches)["tp2"]
+    if complete:
+        assert (result["status"], result["diagnostics"]) == ("complete", [])
+        return
+    assert result["diagnostics"] == [f"tp2: {_LAYER_SPEC_EVIDENCE}"]
+
+
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+@pytest.mark.parametrize("dp", [0, 1])
+def test_v033_worker_block_count_must_follow_the_cache_budget(tmp_path, phase, dp):
+    path, launches = observation_fixture(tmp_path, layout="mamba_hybrid")
+
+    def edit(record, ranks):
+        # One more 16,384-byte pool block fits in the budget of these workers.
+        if (record["kind"], record["phase"], record["dp_rank"]) == ("worker", phase, dp) and record["tp_rank"] in ranks:
+            record["cache"]["available_cache_bytes"] += 16_384
+
+    _mutate(path, lambda record: edit(record, (1,)))
+    # The smallest count of the DP rank decides, and TP rank 0 still fits 10 blocks.
+    assert validate_observations(path, launches)["tp2"]["status"] == "complete"
+    _mutate(path, lambda record: edit(record, (0,)))
+    result = validate_observations(path, launches)["tp2"]
+    assert result["diagnostics"] == [
+        f"tp2: {phase} worker block count of DP rank {dp} contradicts the profiled cache budgets: "
+        "10 blocks recorded, 11 fit"
+    ]
+
+
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+@pytest.mark.parametrize("dp", [0, 1])
+def test_v033_worker_block_count_follows_the_smallest_budget_of_its_dp_rank(tmp_path, phase, dp):
+    path, launches = observation_fixture(tmp_path, layout="mamba_hybrid")
+
+    def edit(record):
+        # One more 16,384-byte pool block fits in the budget of TP rank 0 only. TP rank 1 still fits 10 blocks.
+        if (record["kind"], record["phase"], record["dp_rank"], record["tp_rank"]) == ("worker", phase, dp, 0):
+            record["cache"]["available_cache_bytes"] += 16_384
+
+    _mutate(path, edit)
+    result = validate_observations(path, launches)["tp2"]
+    assert (result["status"], result["diagnostics"]) == ("complete", [])
+
+
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+@pytest.mark.parametrize("dp", [0, 1])
+@pytest.mark.parametrize(
+    "value,expected",
+    [(29_802_496, False), (None, False), (29_014_839.0, False), (True, False), (29_014_839, True)],
+)
+def test_v033_scheduler_size_tokens_must_follow_its_concurrency(tmp_path, phase, dp, value, expected):
+    path, launches = observation_fixture(tmp_path, layout="glm_tp4")
+
+    def edit(record):
+        if (record["kind"], record["phase"], record["dp_rank"]) == ("scheduler", phase, dp):
+            record["cache"]["kv_cache_size_tokens"] = value
+
+    _mutate(path, edit)
+    result = validate_observations(path, launches)["tp2"]
+    if expected:
+        assert (result["status"], result["diagnostics"]) == ("complete", [])
+        return
+    # 29,802,496 is 13,696 usable blocks of 2,176 tokens, which is not vLLM's rule.
+    assert result["diagnostics"] == [
+        f"tp2: {phase} scheduler of DP rank {dp} records kv_cache_size_tokens {value!r}, "
+        "but its kv_cache_max_concurrency and max_model_len give 29014839"
+    ]
+
+
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+@pytest.mark.parametrize("dp", [0, 1])
+@pytest.mark.parametrize("value,expected", [(29_251_212, True), (29_251_213, False), ("absent", False)])
+def test_v033_scheduler_size_tokens_truncate_the_capacity_product(tmp_path, phase, dp, value, expected):
+    # Without a checkpoint block, each of the four Mamba groups reserves 2 blocks in align mode, the MLA group
+    # cdiv(1,048,576, 2,176) = 482 and the ring 1: 491 blocks for one request. The concurrency is 13,697 / 491 =
+    # 27.896130..., and the product with 1,048,576 tokens is 29,251,212.774. vLLM keeps the integer part, 29,251,212,
+    # where rounding would give 29,251,213.
+    path, launches = observation_fixture(tmp_path, layout="glm_tp4", checkpoint=(0, None))
+
+    def edit(record):
+        if (record["kind"], record["phase"], record["dp_rank"]) == ("scheduler", phase, dp):
+            if value == "absent":
+                del record["cache"]["kv_cache_size_tokens"]
+            else:
+                record["cache"]["kv_cache_size_tokens"] = value
+
+    _mutate(path, edit)
+    result = validate_observations(path, launches)["tp2"]
+    if expected:
+        assert (result["status"], result["diagnostics"]) == ("complete", [])
+        return
+    recorded = None if value == "absent" else value
+    assert result["diagnostics"] == [
+        f"tp2: {phase} scheduler of DP rank {dp} records kv_cache_size_tokens {recorded!r}, "
+        "but its kv_cache_max_concurrency and max_model_len give 29251212"
+    ]
+
+
+def test_v033_size_tokens_check_refuses_an_infinite_concurrency():
+    # read_json refuses Infinity before any check of the import, so only a direct call reaches this bound.
+    record = {
+        "phase": "prefill",
+        "dp_rank": 0,
+        "cache": {"kv_cache_max_concurrency": math.inf, "kv_cache_size_tokens": 0},
+        "resolved_config": {"model_config": {"max_model_len": 4096}},
+    }
+    with pytest.raises(ValueError, match="^prefill scheduler of DP rank 0 lacks a positive kv_cache_max_concurrency$"):
+        runtime_evidence._check_size_tokens(record)
+
+
+def _window_attention(record):
+    # The attention group of the mamba_hybrid layout as a sliding-window group. The startup concurrency check does not
+    # model the blocks that vLLM reserves for a window group, so it skips this layout.
+    for group in record["cache"]["groups"]:
+        if group["spec_type"] == _V033_SPEC + "FullAttentionSpec":
+            group.update(spec_type=_V033_SPEC + "SlidingWindowSpec", sliding_window=32)
+            for spec in group["layer_specs"].values():
+                spec["spec_type"] = _V033_SPEC + "SlidingWindowSpec"
+
+
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+@pytest.mark.parametrize("dp", [0, 1])
+@pytest.mark.parametrize(
+    "concurrency,tokens,diagnostic",
+    [
+        # The fixture value: 10 pool blocks over 68 blocks of one request, int(10 / 68 * 4,096) = 602.
+        ("keep", 602, None),
+        ("keep", 603, "tokens 603 602"),
+        # A pool that holds exactly two requests, written as a JSON integer: int(2 * 4,096) = 8,192.
+        (2, 8_192, None),
+        (2, 8_193, "tokens 8193 8192"),
+        # int(1 / 4,096 * 4,096) = 1, which a boolean equals.
+        (1 / 4096, 1, None),
+        (1 / 4096, True, "tokens True 1"),
+        ("absent", 602, "concurrency"),
+        (None, 602, "concurrency"),
+        (True, 602, "concurrency"),
+        ("0.147", 602, "concurrency"),
+        (0, 0, "concurrency"),
+        (-0.5, 602, "concurrency"),
+    ],
+)
+def test_v033_scheduler_size_tokens_follow_the_concurrency_of_a_window_layout(
+    tmp_path, phase, dp, concurrency, tokens, diagnostic
+):
+    path, launches = observation_fixture(tmp_path, layout="mamba_hybrid")
+
+    def edit(record):
+        _window_attention(record)
+        if (record["kind"], record["phase"], record["dp_rank"]) == ("scheduler", phase, dp):
+            cache = record["cache"]
+            if concurrency == "absent":
+                del cache["kv_cache_max_concurrency"]
+            elif concurrency != "keep":
+                cache["kv_cache_max_concurrency"] = concurrency
+            cache["kv_cache_size_tokens"] = tokens
+
+    _mutate(path, edit)
+    records = []
+    _mutate(path, records.append)
+    assert all(record["cache"]["groups"][0]["spec_type"] == _V033_SPEC + "SlidingWindowSpec" for record in records)
+    result = validate_observations(path, launches)["tp2"]
+    if diagnostic is None:
+        assert (result["status"], result["diagnostics"]) == ("complete", [])
+        return
+    if diagnostic == "concurrency":
+        expected = f"tp2: {phase} scheduler of DP rank {dp} lacks a positive kv_cache_max_concurrency"
+    else:
+        _, value, rule = diagnostic.split()
+        expected = (
+            f"tp2: {phase} scheduler of DP rank {dp} records kv_cache_size_tokens {value}, "
+            f"but its kv_cache_max_concurrency and max_model_len give {rule}"
+        )
+    assert result["diagnostics"] == [expected]
+
+
+def _legacy_blocks(record):
+    # A real record of vLLM 0.27.0 or 0.28.0 holds both blocks too (observer.observe). These contradict the cache
+    # record and name a backend file that the bundle does not hold, so an evidence check that read them would refuse
+    # the record.
+    record["raw_cache_config"] = {"num_blocks": 0, "groups": [], "tensor_allocations": []}
+    if record["kind"] == "worker":
+        record["attention_groups"] = [
+            {"kv_cache_group_id": 0, "backend_class": "vllm.unaudited.Backend", "layer_names": []}
+        ]
+
+
+@pytest.mark.parametrize("version", ["0.27.0", "0.28.0"])
+@pytest.mark.parametrize("blocks", [False, True])
+def test_legacy_records_get_no_new_evidence_check(tmp_path, version, blocks):
+    path, launches = observation_fixture(tmp_path, version=version)
+    if blocks:
+        _mutate(path, _legacy_blocks)
+    # Every process of the launch also holds configuration overrides, which a vLLM 0.33.0 worker may not hold.
+    _mutate(
+        path, lambda record: record["resolved_config"]["model_config"].update(hf_overrides={"num_hidden_layers": 2})
+    )
+    records = []
+    _mutate(path, records.append)
+    worker = next(record for record in records if record["kind"] == "worker")["cache"]
+    # The record breaks the vLLM 0.33.0 relations: its budget fits two more 128-byte blocks, and it holds no capacity
+    # tokens.
+    assert worker["available_cache_bytes"] // 128 == worker["num_blocks"] + 2
+    assert all("kv_cache_size_tokens" not in record["cache"] for record in records)
+    assert all(("raw_cache_config" in record) == blocks for record in records)
+    result = validate_observations(path, launches)["tp2"]
+    assert (result["status"], result["diagnostics"]) == ("complete", [])
+    assert "prefix_caching" not in result["provenance"]
+
+
+def test_vllm_032_records_get_no_block_count_check(tmp_path):
+    path, launches = _strided_fixture(tmp_path)
+
+    def edit(record):
+        # One more 512-byte pool block fits in the budget of every worker.
+        if record["kind"] == "worker":
+            record["cache"]["available_cache_bytes"] += 512
+
+    _mutate(path, edit)
+    records = []
+    _mutate(path, records.append)
+    workers = [record["cache"] for record in records if record["kind"] == "worker"]
+    assert all(
+        cache["available_cache_bytes"] // (cache["allocated_cache_bytes"] // cache["num_blocks"])
+        == cache["num_blocks"] + 1
+        for cache in workers
+    )
+    result = validate_observations(path, launches)["tp2"]
+    assert (result["status"], result["diagnostics"]) == ("complete", [])
+    assert "prefix_caching" not in result["provenance"]
+
+
+@pytest.mark.parametrize(
+    "value,complete",
+    [
+        ({"num_hidden_layers": 2}, False),
+        ("<function overrides>", False),
+        # Empty values of another JSON type are no empty mapping.
+        ([], False),
+        ("", False),
+        (0, False),
+        (False, False),
+        ({}, True),
+        (None, True),
+        ("absent", True),
+    ],
+)
+def test_v033_import_refuses_hf_overrides(tmp_path, value, complete):
+    path, launches = observation_fixture(tmp_path, layout="mamba_hybrid")
+
+    def edit(record):
+        # Every process of the launch holds the setting, as vLLM copies one configuration to each.
+        model = record["resolved_config"]["model_config"]
+        model.pop("hf_overrides", None) if value == "absent" else model.update(hf_overrides=value)
+
+    _mutate(path, edit)
+    result = validate_observations(path, launches)["tp2"]
+    if complete:
+        assert (result["status"], result["diagnostics"]) == ("complete", [])
+        return
+    assert result["diagnostics"] == [
+        f"tp2: loaded model configuration overrides require another source mapping: hf_overrides={value!r}"
+    ]
+
+
+def test_v033_import_refuses_hf_overrides_of_a_worker_before_the_scheduler_comparison(tmp_path):
+    path, launches = observation_fixture(tmp_path, layout="mamba_hybrid")
+
+    def edit(record):
+        if record["kind"] == "worker":
+            record["resolved_config"]["model_config"]["hf_overrides"] = {"num_hidden_layers": 2}
+
+    _mutate(path, edit)
+    result = validate_observations(path, launches)["tp2"]
+    assert result["diagnostics"] == [
+        "tp2: loaded model configuration overrides require another source mapping: "
+        "hf_overrides={'num_hidden_layers': 2}"
+    ]
+
+
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+def test_v033_import_refuses_hf_overrides_of_one_phase(tmp_path, phase):
+    path, launches = observation_fixture(tmp_path, layout="mamba_hybrid")
+
+    def edit(record):
+        if record["phase"] == phase:
+            record["resolved_config"]["model_config"]["hf_overrides"] = {"num_hidden_layers": 2}
+
+    _mutate(path, edit)
+    result = validate_observations(path, launches)["tp2"]
+    assert result["diagnostics"] == [
+        "tp2: loaded model configuration overrides require another source mapping: "
+        "hf_overrides={'num_hidden_layers': 2}"
+    ]
+
+
+_VIEWS = "attention backend views do not cover every physical cache layer"
+_UNAUDITED = "selected backend source has not been audited: vllm/v1/attention/backends/unknown.py"
+_UNAUDITED_RUNNER = "selected model runner source has not been audited: vllm/v1/worker/gpu_model_runner.py"
+_OUTSIDE = "attention group layers lie outside their cache group: ['attn.0', 'attn.1']"
+
+
+@pytest.mark.parametrize(
+    "layout,case,diagnostic",
+    [
+        ("mamba_hybrid", "backend", _UNAUDITED),
+        ("mamba_hybrid", "runner", _UNAUDITED_RUNNER),
+        ("mamba_hybrid", "other_group", _OUTSIDE),
+        ("mamba_hybrid", "group_index", _OUTSIDE),
+        ("mamba_hybrid", "layer_missing", _VIEWS),
+        ("mamba_hybrid", "no_groups", _VIEWS),
+        ("mamba_hybrid", "empty", _VIEWS),
+        ("mamba_hybrid", "not_a_list", _VIEWS),
+        ("mamba_hybrid", "entry_not_an_object", _VIEWS),
+        ("mamba_hybrid", "nested_class", None),
+        # The one cache group of kernel_view has two attention groups, latent.0 and indexer.0, as the MLA cache group
+        # of the live record has.
+        ("kernel_view", "second_backend", _UNAUDITED),
+        ("kernel_view", "second_entry_missing", _VIEWS),
+        ("kernel_view", "layer_twice", "duplicate attention group layer: latent.0"),
+        ("kernel_view", "merged_entries", "layer view kernel block contradicts its attention group: indexer.0"),
+        ("kernel_view", "nested_class", None),
+        # Only the last worker of the second DP rank names the backend.
+        ("mamba_hybrid", "one_rank_backend", _UNAUDITED),
+        # A module path alone is no class of that module.
+        ("mamba_hybrid", "module_only", "selected backend source has not been audited: vllm/v1/attention/backends.py"),
+        ("mamba_hybrid", "missing_backend", "selected backend source has not been audited: backend class None"),
+        ("mamba_hybrid", "missing_group_id", _OUTSIDE),
+        (
+            "mamba_hybrid",
+            "bool_group_id",
+            "attention group layers lie outside their cache group: ['mamba.0', 'mamba.2']",
+        ),
+        (
+            "mamba_hybrid",
+            "negative_group_id",
+            "attention group layers lie outside their cache group: ['mamba.1', 'mamba.3']",
+        ),
+        ("mamba_hybrid", "missing_layer_names", "attention group layers lie outside their cache group: None"),
+        (
+            "mamba_hybrid",
+            "layer_name_not_a_string",
+            "attention group layers lie outside their cache group: [['attn.0'], 'attn.1']",
+        ),
+        # A module whose name only starts with the name of an audited module.
+        (
+            "mamba_hybrid",
+            "sibling_module",
+            "selected backend source has not been audited: vllm/v1/attention/backends/flash_attn_diffkv.py",
+        ),
+        ("mamba_hybrid", "a_number", _VIEWS),
+        ("mamba_hybrid", "true", _VIEWS),
+        # vLLM gives every cache group an attention group, a state or a ring group too
+        # (v1/worker/gpu/attn_utils.py:217-265); only a spec without layer views gets none (:221-223), and the observer
+        # supports no such spec.
+        ("mamba_hybrid", "attention_group_without_entry", _VIEWS),
+        ("mamba_hybrid", "state_group_without_entry", _VIEWS),
+        ("glm_tp4", "ring_group_without_entry", _VIEWS),
+        # The state groups and the ring group of glm_tp4 each hold their own attention group.
+        ("glm_tp4", "unchanged", None),
+        ("mamba_hybrid", "layer_twice_in_one_entry", "duplicate attention group layer: attn.0"),
+        ("mamba_hybrid", "entry_twice", "duplicate attention group layer: attn.0"),
+    ],
+)
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+def test_v033_import_requires_audited_runner_and_backends(tmp_path, phase, layout, case, diagnostic):
+    path, launches = observation_fixture(tmp_path, layout=layout)
+
+    def edit(record):
+        if (record["kind"], record["phase"]) != ("worker", phase):
+            return
+        groups = record["attention_groups"]
+        if case == "one_rank_backend":
+            if (record["dp_rank"], record["tp_rank"]) == (1, 1):
+                groups[0]["backend_class"] = "vllm.v1.attention.backends.unknown.Backend"
+        elif case == "module_only":
+            groups[0]["backend_class"] = "vllm.v1.attention.backends.flash_attn"
+        elif case.startswith("missing_"):
+            del groups[0][{"backend": "backend_class", "group_id": "kv_cache_group_id"}.get(case[8:], case[8:])]
+        elif case == "bool_group_id":
+            # True indexes the second cache group in Python.
+            groups[1]["kv_cache_group_id"] = True
+        elif case == "negative_group_id":
+            # -1 indexes the last cache group in Python.
+            groups[2]["kv_cache_group_id"] = -1
+        elif case == "sibling_module":
+            groups[0]["backend_class"] = "vllm.v1.attention.backends.flash_attn_diffkv.FlashAttentionDiffKVBackend"
+        elif case == "a_number":
+            record["attention_groups"] = 7
+        elif case == "true":
+            record["attention_groups"] = True
+        elif case == "attention_group_without_entry":
+            del groups[0]
+        elif case == "state_group_without_entry":
+            del groups[1]
+        elif case == "ring_group_without_entry":
+            # The last cache group holds the rings, and only the last attention group names it.
+            ring = len(record["cache"]["groups"]) - 1
+            specs = record["cache"]["groups"][ring]["layer_specs"].values()
+            assert {spec["spec_type"] for spec in specs} == {_V033_SPEC + "CircularBufferSpec"}
+            assert [entry["kv_cache_group_id"] for entry in groups].index(ring) == len(groups) - 1
+            del groups[-1]
+        elif case == "unchanged":
+            pass
+        elif case == "layer_twice_in_one_entry":
+            groups[0]["layer_names"].append(groups[0]["layer_names"][0])
+        elif case == "entry_twice":
+            groups.append(copy.deepcopy(groups[0]))
+        elif case == "layer_name_not_a_string":
+            groups[0]["layer_names"][0] = ["attn.0"]
+        elif case == "backend":
+            groups[0]["backend_class"] = "vllm.v1.attention.backends.unknown.Backend"
+        elif case == "second_backend":
+            groups[1]["backend_class"] = "vllm.v1.attention.backends.unknown.Backend"
+        elif case == "runner":
+            # The other audited runner class, whose file the manifest of this fixture does not name.
+            record["cache"]["model_runner"]["class"] = "vllm.v1.worker.gpu_model_runner.GPUModelRunner"
+        elif case == "other_group":
+            groups[0]["kv_cache_group_id"] = 1
+        elif case == "group_index":
+            groups[0]["kv_cache_group_id"] = 7
+        elif case == "layer_missing":
+            groups[1]["layer_names"] = groups[1]["layer_names"][:1]
+        elif case == "second_entry_missing":
+            del groups[1]
+        elif case == "layer_twice":
+            groups[1]["layer_names"] = ["latent.0", "indexer.0"]
+        elif case == "merged_entries":
+            groups[0]["layer_names"].extend(groups.pop(1)["layer_names"])
+        elif case == "no_groups":
+            del record["attention_groups"]
+        elif case == "empty":
+            record["attention_groups"] = []
+        elif case == "not_a_list":
+            record["attention_groups"] = {"0": groups[0]}
+        elif case == "entry_not_an_object":
+            groups[0] = "attn.0"
+        else:
+            groups[0]["backend_class"] = _V033_BACKEND + ".Inner"
+
+    _mutate(path, edit, derive=False)
+    result = validate_observations(path, launches)["tp2"]
+    if diagnostic is None:
+        assert (result["status"], result["diagnostics"]) == ("complete", [])
+        return
+    assert (result["status"], result["diagnostics"]) == ("incomplete", [f"tp2: {diagnostic}"])
+
+
+_RAW = "raw cache configuration contradicts the cache record: "
+
+
+def _raw_refusal(phase, kind, dp, what):
+    """The refusal of the raw cache check for the first record of a phase that breaks it: a worker is TP rank 0."""
+    record = f"{phase} {kind} of DP rank {dp}" + (" and TP rank 0" if kind == "worker" else "")
+    return f"tp2: {record}: {_RAW}{what}"
+
+
+_MAMBA = _V033_SPEC + "MambaSpec"
+
+
+def _raw_edit(what):
+    def edit(raw):
+        groups = raw.get("groups")
+        if what == "num_blocks":
+            raw["num_blocks"] += 1
+        elif what == "group count":
+            groups.pop()
+        elif what == "group 0 layer_names":
+            groups[0]["layer_names"] = groups[0]["layer_names"][::-1]
+        elif what == "group 5 spec_type":
+            groups[5]["spec_type"] = _MAMBA
+        elif what == "group 4 block_size":
+            groups[4]["block_size"] = 16
+        elif what == "group 4 page_size_bytes":
+            groups[4]["page_size_bytes"] += 1
+        elif what == "group 4 tokens_per_state":
+            groups[4]["tokens_per_state"] = 1
+        elif what == "group 4 cache_role":
+            groups[4]["cache_role"] = "SPARSE"
+        elif what == "group 5 dtype":
+            groups[5]["dtype"] = "torch.float16"
+        elif what == "group 4 sliding_window":
+            groups[4]["sliding_window"] = 64
+        elif what == "group 4 attention_chunk_size":
+            groups[4]["attention_chunk_size"] = 64
+        elif what == "group 0 num_prefill_checkpoint_blocks":
+            groups[0]["num_prefill_checkpoint_blocks"] = 0
+        elif what == "tensor_allocations":
+            raw["tensor_allocations"][0]["offset"] += 4096
+
+    return edit
+
+
+@pytest.mark.parametrize(
+    "kind,what",
+    [
+        ("worker", "num_blocks"),
+        ("scheduler", "num_blocks"),
+        ("worker", "group count"),
+        ("worker", "group 0 layer_names"),
+        ("worker", "group 5 spec_type"),
+        ("scheduler", "group 4 block_size"),
+        ("worker", "group 4 page_size_bytes"),
+        # The scheduler groups of glm_tp4 are plain: 0 to 3 MambaSpec, 4 the indexer spec of the MLA group, 5 the ring.
+        ("scheduler", "group 4 tokens_per_state"),
+        ("scheduler", "group 4 cache_role"),
+        ("scheduler", "group 5 dtype"),
+        ("scheduler", "group 4 sliding_window"),
+        ("scheduler", "group 4 attention_chunk_size"),
+        ("scheduler", "group 0 num_prefill_checkpoint_blocks"),
+        ("worker", "tensor_allocations"),
+        # The scheduler block holds the list of its workers, and its cache record holds none.
+        ("scheduler", "tensor_allocations"),
+        ("worker", "missing"),
+        ("scheduler", "missing"),
+        ("worker", "not an object"),
+    ],
+)
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+def test_v033_raw_cache_config_must_match_the_cache_record(tmp_path, phase, kind, what):
+    path, launches = observation_fixture(tmp_path, layout="glm_tp4")
+
+    def edit(record):
+        if (record["kind"], record["phase"]) != (kind, phase):
+            return
+        if what == "missing":
+            del record["raw_cache_config"]
+        elif what == "not an object":
+            record["raw_cache_config"] = [record["raw_cache_config"]]
+        else:
+            _raw_edit(what)(record["raw_cache_config"])
+
+    _mutate(path, edit, derive=False)
+    result = validate_observations(path, launches)["tp2"]
+    expected = "missing" if what == "not an object" else what
+    assert (result["status"], result["diagnostics"]) == ("incomplete", [_raw_refusal(phase, kind, 0, expected)])
+
+
+@pytest.mark.parametrize(
+    "layout,kind,case,what",
+    [
+        # A value of another JSON type that Python compares equal, a missing key and an empty value of each type.
+        ("glm_tp4", "scheduler", "num_blocks_float", "num_blocks"),
+        # A number written as a string, for each kind of compared number.
+        ("glm_tp4", "scheduler", "num_blocks_string", "num_blocks"),
+        ("glm_tp4", "worker", "block_size_string", "group 4 block_size"),
+        ("glm_tp4", "worker", "page_size_string", "group 0 page_size_bytes"),
+        ("glm_tp4", "scheduler", "tokens_per_state_string", "group 4 tokens_per_state"),
+        ("glm_tp4", "scheduler", "speculative_string", "group 0 num_speculative_blocks"),
+        ("glm_tp4", "scheduler", "checkpoint_string", "group 0 num_prefill_checkpoint_blocks"),
+        ("glm_tp4", "scheduler", "alignment_string", "group 0 prefill_checkpoint_alignment"),
+        ("glm_tp4", "scheduler", "shape_string", "group 0 shapes"),
+        ("glm_tp4", "worker", "allocation_offset_string", "tensor_allocations"),
+        ("glm_tp4", "scheduler", "allocation_size_string", "tensor_allocations"),
+        ("mamba_hybrid", "worker", "attention_sliding_window_none_string", "group 0 sliding_window"),
+        # An allocation number of another JSON type that Python compares equal.
+        ("glm_tp4", "worker", "allocation_size_float", "tensor_allocations"),
+        ("glm_tp4", "scheduler", "allocation_size_float", "tensor_allocations"),
+        ("glm_tp4", "worker", "allocation_offset_false", "tensor_allocations"),
+        ("glm_tp4", "scheduler", "allocation_offset_false", "tensor_allocations"),
+        ("glm_tp4", "scheduler", "allocation_stride_float", "tensor_allocations"),
+        # More raw groups than cache groups.
+        ("glm_tp4", "worker", "group_extra", "group count"),
+        ("glm_tp4", "worker", "num_blocks_missing", "num_blocks"),
+        ("glm_tp4", "worker", "groups_missing", "group count"),
+        ("glm_tp4", "worker", "groups_object", "group count"),
+        ("glm_tp4", "worker", "groups_empty", "group count"),
+        ("glm_tp4", "worker", "group_not_an_object", "group 0 layer_names"),
+        ("glm_tp4", "worker", "group_empty", "group 0 layer_names"),
+        ("glm_tp4", "worker", "group_number", "group 0 layer_names"),
+        ("glm_tp4", "scheduler", "block_size_float", "group 4 block_size"),
+        ("glm_tp4", "scheduler", "ring_tokens_per_state_true", "group 5 tokens_per_state"),
+        ("glm_tp4", "scheduler", "tokens_per_state_missing", "group 4 tokens_per_state"),
+        ("glm_tp4", "scheduler", "dtype_missing", "group 4 dtype"),
+        ("glm_tp4", "scheduler", "dtypes_reversed", "group 0 dtypes"),
+        ("glm_tp4", "scheduler", "shapes_reversed", "group 0 shapes"),
+        ("glm_tp4", "scheduler", "speculative_false", "group 0 num_speculative_blocks"),
+        ("glm_tp4", "scheduler", "mode_missing", "group 0 mamba_cache_mode"),
+        ("glm_tp4", "worker", "allocations_missing", "tensor_allocations"),
+        ("glm_tp4", "worker", "allocations_object", "tensor_allocations"),
+        ("glm_tp4", "worker", "allocations_empty", "tensor_allocations"),
+        ("glm_tp4", "scheduler", "allocations_reversed", "tensor_allocations"),
+        ("glm_tp4", "worker", "allocation_storage_id", "tensor_allocations"),
+        # The groups of a mamba_hybrid worker are plain: 0 FullAttentionSpec, 1 and 2 MambaSpec without a checkpoint.
+        ("mamba_hybrid", "worker", "attention_dtype", "group 0 dtype"),
+        ("mamba_hybrid", "worker", "attention_sliding_window", "group 0 sliding_window"),
+        ("mamba_hybrid", "worker", "attention_tokens_per_state", "group 0 tokens_per_state"),
+        ("mamba_hybrid", "worker", "attention_cache_role", "group 0 cache_role"),
+        ("mamba_hybrid", "worker", "mamba_cache_role", "group 1 cache_role"),
+        # The alignment of the state is None, so the key must be there: a missing key is no None.
+        ("mamba_hybrid", "worker", "alignment_missing", "group 1 prefill_checkpoint_alignment"),
+        ("mamba_hybrid", "worker", "alignment_zero", "group 2 prefill_checkpoint_alignment"),
+        ("mamba_hybrid", "scheduler", "alignment_missing", "group 1 prefill_checkpoint_alignment"),
+    ],
+)
+def test_v033_raw_cache_config_refuses_each_malformed_value(tmp_path, layout, kind, case, what):
+    path, launches = observation_fixture(tmp_path, layout=layout)
+
+    def edit(record):
+        if (record["kind"], record["phase"], record["dp_rank"]) != (kind, "decode", 1):
+            return
+        raw = record["raw_cache_config"]
+        groups = raw["groups"]
+        allocation = raw["tensor_allocations"][0] if isinstance(raw.get("tensor_allocations"), list) else None
+        if case == "num_blocks_float":
+            raw["num_blocks"] = float(raw["num_blocks"])
+        elif case == "num_blocks_string":
+            raw["num_blocks"] = str(raw["num_blocks"])
+        elif case == "block_size_string":
+            groups[4]["block_size"] = str(groups[4]["block_size"])
+        elif case == "page_size_string":
+            groups[0]["page_size_bytes"] = str(groups[0]["page_size_bytes"])
+        elif case == "tokens_per_state_string":
+            assert groups[4]["tokens_per_state"] == 4
+            groups[4]["tokens_per_state"] = "4"
+        elif case == "speculative_string":
+            groups[0]["num_speculative_blocks"] = str(groups[0]["num_speculative_blocks"])
+        elif case == "checkpoint_string":
+            groups[0]["num_prefill_checkpoint_blocks"] = str(groups[0]["num_prefill_checkpoint_blocks"])
+        elif case == "alignment_string":
+            assert groups[0]["prefill_checkpoint_alignment"] == 16
+            groups[0]["prefill_checkpoint_alignment"] = "16"
+        elif case == "shape_string":
+            groups[0]["shapes"][0][0] = str(groups[0]["shapes"][0][0])
+        elif case == "allocation_offset_string":
+            allocation["offset"] = str(allocation["offset"])
+        elif case == "allocation_size_string":
+            allocation["size"] = str(allocation["size"])
+        elif case == "attention_sliding_window_none_string":
+            assert groups[0]["sliding_window"] is None
+            groups[0]["sliding_window"] = "None"
+        elif case == "allocation_size_float":
+            allocation["size"] = float(allocation["size"])
+        elif case == "allocation_offset_false":
+            assert allocation["offset"] == 0
+            allocation["offset"] = False
+        elif case == "allocation_stride_float":
+            allocation["block_stride"] = float(allocation["block_stride"])
+        elif case == "group_extra":
+            groups.append(copy.deepcopy(groups[-1]))
+        elif case == "num_blocks_missing":
+            del raw["num_blocks"]
+        elif case == "groups_missing":
+            del raw["groups"]
+        elif case == "groups_object":
+            raw["groups"] = {}
+        elif case == "groups_empty":
+            raw["groups"] = []
+        elif case == "group_not_an_object":
+            groups[0] = "group"
+        elif case == "group_empty":
+            groups[0] = {}
+        elif case == "group_number":
+            groups[0] = 7
+        elif case == "block_size_float":
+            groups[4]["block_size"] = float(groups[4]["block_size"])
+        elif case == "ring_tokens_per_state_true":
+            assert groups[5]["tokens_per_state"] == 1
+            groups[5]["tokens_per_state"] = True
+        elif case == "tokens_per_state_missing":
+            del groups[4]["tokens_per_state"]
+        elif case == "dtype_missing":
+            del groups[4]["dtype"]
+        elif case == "dtypes_reversed":
+            groups[0]["dtypes"] = groups[0]["dtypes"][::-1]
+        elif case == "shapes_reversed":
+            groups[0]["shapes"] = groups[0]["shapes"][::-1]
+        elif case == "speculative_false":
+            assert groups[0]["num_speculative_blocks"] == 0
+            groups[0]["num_speculative_blocks"] = False
+        elif case == "mode_missing":
+            del groups[0]["mamba_cache_mode"]
+        elif case == "allocations_missing":
+            del raw["tensor_allocations"]
+        elif case == "allocations_object":
+            raw["tensor_allocations"] = {}
+        elif case == "allocations_empty":
+            raw["tensor_allocations"] = []
+        elif case == "allocations_reversed":
+            raw["tensor_allocations"] = raw["tensor_allocations"][::-1]
+        elif case == "allocation_storage_id":
+            raw["tensor_allocations"][0]["storage_id"] = record["cache"]["tensor_allocations"][0]["storage_id"]
+        elif case == "attention_dtype":
+            groups[0]["dtype"] = "torch.float16"
+        elif case == "attention_sliding_window":
+            groups[0]["sliding_window"] = 64
+        elif case == "attention_tokens_per_state":
+            groups[0]["tokens_per_state"] = 2
+        elif case == "attention_cache_role":
+            groups[0]["cache_role"] = "SPARSE"
+        elif case == "mamba_cache_role":
+            groups[1]["cache_role"] = "SPARSE"
+        elif case == "alignment_missing":
+            assert groups[1]["prefill_checkpoint_alignment"] is None
+            del groups[1]["prefill_checkpoint_alignment"]
+        elif case == "alignment_zero":
+            groups[2]["prefill_checkpoint_alignment"] = 0
+
+    _mutate(path, edit, derive=False)
+    result = validate_observations(path, launches)["tp2"]
+    assert (result["status"], result["diagnostics"]) == ("incomplete", [_raw_refusal("decode", kind, 1, what)])
+
+
+@pytest.mark.parametrize("kind", ["worker", "scheduler"])
+@pytest.mark.parametrize("value", [1, True])
+def test_v033_raw_tensor_allocation_number_one_is_no_boolean(tmp_path, kind, value):
+    # Move the adjacent byte-typed indexer and latent allocations together, preserving their
+    # disjoint pages in every worker. The indexer then has integer offset 1.
+    path, launches = observation_fixture(tmp_path, layout="glm_tp4")
+
+    def move(record):
+        if record["kind"] == "worker":
+            cache = record["cache"]
+            for allocation in cache["tensor_allocations"]:
+                if allocation["layers"][0] in cache["groups"][4]["layer_names"]:
+                    allocation["offset"] += 1
+                    for name in allocation["layers"]:
+                        for view in cache["layer_tensors"][name]:
+                            assert view["element_size_bytes"] == 1
+                            view["storage_offset_bytes"] += 1
+
+    _mutate(path, move)
+
+    def edit(record):
+        if (record["kind"], record["phase"], record["dp_rank"]) == (kind, "decode", 1):
+            (allocation,) = [item for item in record["raw_cache_config"]["tensor_allocations"] if item["offset"] == 1]
+            allocation["offset"] = value
+
+    _mutate(path, edit, derive=False)
+    result = validate_observations(path, launches)["tp2"]
+    if value is True:
+        assert result["diagnostics"] == [_raw_refusal("decode", kind, 1, "tensor_allocations")]
+    else:
+        assert (result["status"], result["diagnostics"]) == ("complete", [])
+
+
+@pytest.mark.parametrize(
+    "kind,field,value,complete",
+    [
+        ("worker", "sliding_window", 32, True),
+        ("worker", "sliding_window", 64, False),
+        ("scheduler", "sliding_window", "missing", False),
+        ("worker", "sliding_window", 32.0, False),
+        ("scheduler", "sliding_window", "32", False),
+        ("worker", "extra_retained_tokens", 64, False),
+        ("scheduler", "extra_retained_tokens", 64, False),
+        ("worker", "extra_retained_tokens", False, False),
+        ("scheduler", "extra_retained_tokens", "missing", False),
+    ],
+)
+def test_v033_raw_window_must_be_the_window_of_the_cache_record(tmp_path, kind, field, value, complete):
+    # The attention group of mamba_hybrid as a sliding-window group of 32 tokens. Its raw group takes the form that
+    # vLLM writes for SlidingWindowSpec, which has extra_retained_tokens and no attention_chunk_size
+    # (vLLM 0.33.0 v1/kv_cache_interface.py:901-908).
+    path, launches = observation_fixture(tmp_path, layout="mamba_hybrid")
+    _mutate(path, _window_attention)
+
+    def edit(record):
+        group = record["raw_cache_config"]["groups"][0]
+        assert (group["spec_type"], group["sliding_window"]) == (_V033_SPEC + "SlidingWindowSpec", 32)
+        assert "attention_chunk_size" not in group
+        assert group["extra_retained_tokens"] == 0
+        if (record["kind"], record["phase"], record["dp_rank"]) != (kind, "decode", 1):
+            return
+        if value == "missing":
+            del group[field]
+        else:
+            group[field] = value
+
+    _mutate(path, edit, derive=False)
+    result = validate_observations(path, launches)["tp2"]
+    if complete:
+        assert (result["status"], result["diagnostics"]) == ("complete", [])
+    else:
+        assert (result["status"], result["diagnostics"]) == (
+            "incomplete",
+            [_raw_refusal("decode", kind, 1, f"group 0 {field}")],
+        )
+
+
+def test_v033_scheduler_window_retention_must_be_an_integer_in_both_copies(tmp_path):
+    path, launches = observation_fixture(tmp_path, layout="mamba_hybrid")
+    _mutate(path, _window_attention)
+
+    def edit(record):
+        if (record["kind"], record["phase"], record["dp_rank"]) == ("scheduler", "decode", 1):
+            for key in ("cache", "raw_cache_config"):
+                record[key]["groups"][0]["extra_retained_tokens"] = False
+
+    _mutate(path, edit, derive=False)
+    assert _import_diagnostics(path, launches) == [
+        _raw_refusal("decode", "scheduler", 1, "group 0 extra_retained_tokens")
+    ]
+
+
+def _reorder_allocations(record):
+    """Reverse the tensor allocations of a worker cache and its views keep their bytes: no other check reads order."""
+    record["cache"]["tensor_allocations"].reverse()
+
+
+def test_v033_raw_cache_config_of_a_scheduler_follows_the_workers_of_its_own_rank_and_phase(tmp_path):
+    # Only the workers of DP rank 1 in decode hold their allocations in another order. Their scheduler takes the list
+    # of its first worker, and every other scheduler keeps the list of its own workers.
+    path, launches = observation_fixture(tmp_path, layout="glm_tp4")
+
+    def edit(record):
+        if (record["kind"], record["phase"], record["dp_rank"]) == ("worker", "decode", 1):
+            _reorder_allocations(record)
+
+    _mutate(path, edit)
+    records = []
+    _mutate(path, records.append, derive=False)
+    lists = {
+        (record["phase"], record["dp_rank"], record["kind"]): canonical
+        for record in records
+        for canonical in [json.dumps(record["raw_cache_config"]["tensor_allocations"])]
+    }
+    assert lists[("decode", 1, "scheduler")] == lists[("decode", 1, "worker")]
+    assert lists[("decode", 1, "scheduler")] != lists[("decode", 0, "scheduler")]
+    assert lists[("decode", 0, "scheduler")] == lists[("prefill", 1, "scheduler")] == lists[("prefill", 0, "worker")]
+    result = validate_observations(path, launches)["tp2"]
+    assert (result["status"], result["diagnostics"]) == ("complete", [])
+
+
+@pytest.mark.parametrize("change", ["reordered", "moved"])
+def test_v033_raw_cache_config_of_a_scheduler_must_match_each_worker_of_its_rank(tmp_path, change):
+    # The second worker of DP rank 1 holds its allocations in another order, or one Mamba group 4,096 bytes further in
+    # the second worker of every rank, and its own raw block follows it. The scheduler holds the list of the first
+    # worker, which vLLM gives every worker of an engine core.
+    path, launches = observation_fixture(tmp_path, layout="glm_tp4")
+    move = _shift_group(3, tp=1)
+
+    def edit(record):
+        if change == "moved":
+            move(record)
+        elif (record["kind"], record["phase"], record["dp_rank"], record["tp_rank"]) == ("worker", "decode", 1, 1):
+            _reorder_allocations(record)
+
+    _mutate(path, edit)
+    result = validate_observations(path, launches)["tp2"]
+    phase, dp = ("prefill", 0) if change == "moved" else ("decode", 1)
+    assert (result["status"], result["diagnostics"]) == (
+        "incomplete",
+        [_raw_refusal(phase, "scheduler", dp, "tensor_allocations")],
+    )
+
+
+@pytest.mark.parametrize("kind", ["worker", "scheduler"])
+@pytest.mark.parametrize("padded", [8200, None, "absent", "8192", 8192.0, True])
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+def test_v033_mamba_group_page_must_be_its_padded_page(tmp_path, kind, padded, phase):
+    # Group 1 of mamba_hybrid is a plain MambaSpec group: page 8,192, state tensors 8,000, so vLLM padded it to 8,192.
+    path, launches = observation_fixture(tmp_path, layout="mamba_hybrid")
+
+    def edit(record):
+        if (record["kind"], record["phase"], record["dp_rank"]) != (kind, phase, 1):
+            return
+        raw = record["raw_cache_config"]["groups"][1]
+        raw.pop("page_size_padded") if padded == "absent" else raw.update(page_size_padded=padded)
+
+    _mutate(path, edit, derive=False)
+    result = validate_observations(path, launches)["tp2"]
+    assert result["diagnostics"] == ["tp2: Mamba group page contradicts its padded page: ['mamba.0', 'mamba.2']"]
+
+
+def _unpad_mamba_groups(record):
+    """Give every Mamba state of a mamba_hybrid record 8,192 bytes of tensors, the page of its group."""
+    cache = record["cache"]
+    for group in cache["groups"]:
+        if group["spec_type"] == _MAMBA:
+            group["state"]["shapes"][0] = [4, 124]
+            group["state"]["real_page_size_bytes"] = 8192
+            if record["kind"] == "worker":
+                for name in group["layer_names"]:
+                    first, second = cache["layer_tensors"][name]
+                    first["shape"][2] = 124
+                    first["stride_bytes"][1] = 248
+                    second["storage_offset_bytes"] += 192
+
+
+@pytest.mark.parametrize(
+    "kind,padded,complete",
+    [
+        ("scheduler", "derived", True),
+        ("scheduler", 8192, True),
+        ("worker", 8192, True),
+        ("scheduler", "absent", False),
+        ("worker", "absent", False),
+        ("scheduler", 8000, False),
+    ],
+)
+def test_v033_unpadded_mamba_group_page_is_its_state_tensors(tmp_path, kind, padded, complete):
+    # vLLM pads no Mamba page that equals the attention page (vLLM 0.33.0 platforms/interface.py:1121-1122), and then
+    # page_size_padded is None. The derived raw block writes None for these groups.
+    path, launches = observation_fixture(tmp_path, layout="mamba_hybrid")
+    _mutate(path, _unpad_mamba_groups)
+
+    def edit(record):
+        if (record["kind"], record["phase"], record["dp_rank"]) != (kind, "decode", 1):
+            return
+        raw = record["raw_cache_config"]["groups"][1]
+        assert raw["page_size_padded"] is None
+        raw.pop("page_size_padded") if padded == "absent" else raw.update(page_size_padded=padded)
+
+    if padded != "derived":
+        _mutate(path, edit, derive=False)
+    result = validate_observations(path, launches)["tp2"]
+    if complete:
+        assert (result["status"], result["diagnostics"]) == ("complete", [])
+    else:
+        assert result["diagnostics"] == ["tp2: Mamba group page contradicts its padded page: ['mamba.0', 'mamba.2']"]
+
+
+def test_v033_mamba_layers_of_one_group_must_have_one_page(tmp_path):
+    # Group 1 of block_outer_short is a uniform group of mamba.0 and mamba.2 with 5,120-byte pages.
+    path, launches = observation_fixture(tmp_path, layout="block_outer_short")
+
+    def edit(record):
+        if record["kind"] == "worker":
+            group = record["cache"]["groups"][1]
+            group["layer_specs"]["mamba.2"]["page_size_bytes"] = 5000
+            group["spec_page_size_bytes"] = 10_120
+
+    _mutate(path, edit)
+    result = validate_observations(path, launches)["tp2"]
+    assert result["diagnostics"] == [
+        "tp2: Mamba layers of one cache group disagree on their page: ['mamba.0', 'mamba.2']"
+    ]
+
+
+def test_v033_mamba_page_below_its_state_tensors_is_refused_by_the_view_checks(tmp_path):
+    path, launches = observation_fixture(tmp_path, layout="block_outer_short")
+
+    def edit(record):
+        if record["kind"] == "worker":
+            group = record["cache"]["groups"][1]
+            # 4,800 bytes are below the 4,896 bytes of the two state tensors.
+            group["layer_specs"]["mamba.2"]["page_size_bytes"] = 4800
+            group["spec_page_size_bytes"] = 9920
+
+    _mutate(path, edit)
+    result = validate_observations(path, launches)["tp2"]
+    assert result["diagnostics"] == ["tp2: layer view lies outside the page of its layer: mamba.2"]
+
+
+@pytest.mark.parametrize(
+    "kinds,diagnostic",
+    [
+        # vLLM adds a KV-sharing layer to the group of its target in the worker only (v1/worker/utils.py:795-805).
+        (("worker",), "worker and scheduler cache group geometry disagrees"),
+        (("worker", "scheduler"), "runtime memory cache lacks complete layer spec evidence"),
+    ],
+)
+def test_v033_import_refuses_a_layer_that_shares_the_cache_of_another(tmp_path, kinds, diagnostic):
+    path, launches = observation_fixture(tmp_path, layout="mamba_hybrid")
+    _mutate(
+        path,
+        lambda record: record["cache"]["groups"][0]["layer_names"].append("shared.0")
+        if record["kind"] in kinds
+        else None,
+    )
+    result = validate_observations(path, launches)["tp2"]
+    assert (result["status"], result["diagnostics"]) == ("incomplete", [f"tp2: {diagnostic}"])
+
+
+@pytest.mark.parametrize(
+    "layout,parameters",
+    [
+        # The scheduler record of glm_tp4 keeps the Mamba block size of configuration time.
+        ("glm_tp4", {}),
+        ("mamba_hybrid", {}),
+        ("block_outer_short", {}),
+        ("layer_outer_short", {}),
+        ("kernel_view", {}),
+        ("mamba_hybrid", {"decode_prefix_caching": False}),
+        ("mamba_hybrid", {"checkpoint": (1, 16)}),
+    ],
+)
+def test_v033_records_of_every_layout_pass_the_raw_cache_and_mamba_page_checks(tmp_path, layout, parameters):
+    path, launches = observation_fixture(tmp_path, layout=layout, **parameters)
+    result = validate_observations(path, launches)["tp2"]
+    assert (result["status"], result["diagnostics"]) == ("complete", [])
 
 
 @pytest.mark.parametrize(
@@ -3272,6 +5739,192 @@ def test_v033_scheduler_hash_block_size_fits_its_cache_groups(specs, unit, expec
     assert runtime_observations._scheduler_hash_block_size_fits(record) is expected
 
 
+@pytest.mark.parametrize(
+    "windows,sizes,fits_with_a_unit",
+    [
+        # Two replay windows: the two groups cannot both stay out. 64 tokens, which needs that, is no hash block size.
+        ((64, 128), [16, 32], False),
+        # One window, and records without the field: both window groups may stay out, so 64 tokens is a size.
+        ((64, 64), [16, 32, 64], True),
+        ((None, None), [16, 32, 64], True),
+        # A group without a positive integer window may stay out with any window.
+        ((None, 64), [16, 32, 64], True),
+        (("64", 64), [16, 32, 64], True),
+        ((True, 64), [16, 32, 64], True),
+        ((-64, 64), [16, 32, 64], True),
+        ((0, 64), [16, 32, 64], True),
+    ],
+)
+def test_v033_replay_windows_of_sliding_mla_groups_must_agree(windows, sizes, fits_with_a_unit):
+    def record(unit):
+        groups = [
+            {
+                "spec_type": _V033_SPEC + spec,
+                "block_size_tokens": block,
+                "layer_specs": {"layer": {"tokens_per_state": 1}},
+            }
+            | ({} if window is None else {"sliding_window": window})
+            for spec, block, window in (
+                ("SlidingWindowMLASpec", 96, windows[0]),
+                ("FullAttentionSpec", 64, None),
+                ("SlidingWindowMLASpec", 80, windows[1]),
+            )
+        ]
+        return {
+            "cache": {"groups": groups, "block_size": 960, "hash_block_size": 64},
+            "resolved_config": {"cache_config": {"enable_prefix_caching": True, "prefix_match_unit": unit}},
+        }
+
+    assert runtime_observations._scheduler_hash_block_sizes(record(None)) == sizes
+    # With a unit of 64 tokens, only the fit test can refuse: neither window group has a block that 64 divides, so
+    # both must stay out.
+    assert runtime_observations._scheduler_hash_block_sizes(record(64)) == [64]
+    assert runtime_observations._scheduler_hash_block_size_fits(record(64)) is fits_with_a_unit
+
+
+@pytest.mark.parametrize(
+    "specs,unit,hash_block,sizes,fits",
+    [
+        # Each window gives a hash block size that the other does not: 96 tokens when the 64-token group stays out,
+        # 64 tokens when the 96-token group does, and 32 tokens when both take part. Both cannot stay out, so 192
+        # tokens is none.
+        (
+            [("FullAttentionSpec", 192, None), ("SlidingWindowMLASpec", 64, 1), ("SlidingWindowMLASpec", 96, 2)],
+            None,
+            32,
+            [32, 64, 96],
+            True,
+        ),
+        (
+            [("FullAttentionSpec", 192, None), ("SlidingWindowMLASpec", 64, 1), ("SlidingWindowMLASpec", 96, 2)],
+            None,
+            192,
+            [32, 64, 96],
+            False,
+        ),
+        # A 64-token unit fits when the 96-token group stays out and the 128-token group takes part.
+        (
+            [("FullAttentionSpec", 64, None), ("SlidingWindowMLASpec", 96, 1), ("SlidingWindowMLASpec", 128, 2)],
+            64,
+            64,
+            [32, 64],
+            True,
+        ),
+        # The same unit fits only with the larger window out: the 96-token group of window 2 stays out, and the
+        # 128-token group of window 1 takes part.
+        (
+            [("FullAttentionSpec", 64, None), ("SlidingWindowMLASpec", 96, 2), ("SlidingWindowMLASpec", 128, 1)],
+            64,
+            64,
+            [32, 64],
+            True,
+        ),
+        # The group without a window may stay out or take part with the group of window 64. When it takes part, vLLM
+        # hashes in 32 tokens.
+        (
+            [("FullAttentionSpec", 64, None), ("SlidingWindowMLASpec", 96, None), ("SlidingWindowMLASpec", 128, 64)],
+            None,
+            32,
+            [32, 64],
+            True,
+        ),
+    ],
+    ids=[
+        "two_windows_gcd",
+        "two_windows_both_out",
+        "two_windows_unit",
+        "two_windows_unit_larger_window_out",
+        "group_without_a_window",
+    ],
+)
+def test_v033_groups_of_one_replay_window_stay_out(specs, unit, hash_block, sizes, fits):
+    groups = [
+        {"spec_type": _V033_SPEC + spec, "block_size_tokens": block, "layer_specs": {"layer": {"tokens_per_state": 1}}}
+        | ({} if window is None else {"sliding_window": window})
+        for spec, block, window in specs
+    ]
+    cache = {"groups": groups, "block_size": math.lcm(*(block for _, block, _ in specs)), "hash_block_size": hash_block}
+    settings = {"enable_prefix_caching": True}
+    assert (
+        runtime_observations._scheduler_hash_block_sizes(
+            {"cache": cache, "resolved_config": {"cache_config": {**settings, "prefix_match_unit": None}}}
+        )
+        == sizes
+    )
+    assert (
+        runtime_observations._scheduler_hash_block_size_fits(
+            {"cache": cache, "resolved_config": {"cache_config": {**settings, "prefix_match_unit": unit}}}
+        )
+        is fits
+    )
+
+
+def _sliding_mla_groups(record, windows, hash_block):
+    # The two Mamba groups of mamba_hybrid as SlidingWindowMLASpec groups of 96 and 80 tokens, beside the attention
+    # group of 64 tokens. Each layer keeps its place in the tensor: 10 blocks of one 8,192-byte page.
+    cache, mla = record["cache"], _V033_SPEC + "SlidingWindowMLASpec"
+    for index, (block, window) in enumerate(zip((96, 80), windows, strict=True), start=1):
+        group = cache["groups"][index]
+        names = group["layer_names"]
+        spec = {
+            "spec_type": mla,
+            "page_size_bytes": 8192,
+            "dtype": "torch.bfloat16",
+            "tokens_per_state": 1,
+            "cache_role": None,
+        }
+        group.update(spec_type=mla, block_size_tokens=block, dtype="torch.bfloat16", sliding_window=window)
+        group["layer_specs"] = {name: dict(spec) for name in names}
+        group.pop("state", None)
+        if record["kind"] == "worker":
+            group.update(kind="attention", layer_classes=dict.fromkeys(names, "example.SlidingCache"))
+            for position, name in enumerate(names):
+                cache["layer_tensors"][name] = [
+                    {
+                        "storage_id": "s0",
+                        "storage_offset_bytes": position * 81_920,
+                        "shape": [10, 2, 64, 32],
+                        "stride_bytes": [8192, 4096, 64, 2],
+                        "element_size_bytes": 2,
+                        "block_axis": 0,
+                        "kernel_block_size_tokens": block,
+                        "kernel_block_stride": 0,
+                    }
+                ]
+    if record["kind"] == "worker":
+        cache["model_runner"]["kernel_block_sizes"] = [16, 96, 80]
+        cache["prefix_caching"]["mamba_cache_mode"] = "none"
+    else:
+        # The scheduler block is the LCM of 64, 96 and 80 tokens.
+        cache.update(block_size=960, hash_block_size=hash_block, mamba_cache_mode="none")
+        cache["prefix_caching"].update(block_size=960, hash_block_size=hash_block, mamba_cache_mode="none")
+    record["resolved_config"]["cache_config"]["mamba_cache_mode"] = "none"
+
+
+@pytest.mark.parametrize(
+    "windows,hash_block,diagnostic",
+    [
+        # One window: both window groups stay out, and vLLM hashes in the 64 tokens of the attention group.
+        ((64, 64), 64, None),
+        # Two windows: the 80-token group stays out, and vLLM hashes in gcd(64, 96) = 32 tokens.
+        ((64, 128), 32, None),
+        # Two windows: 64 tokens needs both groups out.
+        ((64, 128), 64, _BLOCK_SIZES),
+    ],
+    ids=["one_window_both_out", "two_windows_one_out", "two_windows_both_out"],
+)
+def test_v033_import_lets_window_groups_stay_out_only_when_their_windows_are_one(
+    tmp_path, windows, hash_block, diagnostic
+):
+    path, launches = observation_fixture(tmp_path, layout="mamba_hybrid")
+    _mutate(path, lambda record: _sliding_mla_groups(record, windows, hash_block))
+    result = validate_observations(path, launches)["tp2"]
+    if diagnostic is None:
+        assert (result["status"], result["diagnostics"]) == ("complete", [])
+        return
+    assert result["diagnostics"] == [f"tp2: {diagnostic}"]
+
+
 @pytest.mark.parametrize("spec", ["MLAAttentionSpec", "MambaSpec"])
 def test_legacy_records_refuse_classes_outside_the_legacy_allow_list(tmp_path, spec):
     path, launches = observation_fixture(tmp_path)
@@ -3380,6 +6033,31 @@ def test_v033_mamba_layer_views_must_match_the_recorded_state_tensors(tmp_path, 
     result = validate_observations(path, launches)["tp2"]
     assert result["status"] == "incomplete"
     assert result["diagnostics"] == ["tp2: layer views do not match the recorded state tensors: mamba.0"]
+
+
+@pytest.mark.parametrize("first_state_elements,valid", [(398, True), (399, False)])
+def test_v033_mamba_float32_state_starts_at_a_whole_element(tmp_path, first_state_elements, valid):
+    path, launches = observation_fixture(tmp_path, layout="mamba_hybrid")
+    first_state_bytes = 2 * first_state_elements
+
+    def edit(record):
+        cache = record["cache"]
+        group = cache["groups"][1]
+        state = group["state"]
+        state["shapes"][0] = [1, first_state_elements]
+        state["real_page_size_bytes"] += first_state_bytes - 800
+        if record["kind"] == "worker":
+            for name in group["layer_names"]:
+                first, second = cache["layer_tensors"][name]
+                first["shape"][1:] = state["shapes"][0]
+                first["stride_bytes"][1] = first_state_bytes
+                second["storage_offset_bytes"] = first["storage_offset_bytes"] + first_state_bytes
+
+    _mutate(path, edit)
+    result = validate_observations(path, launches)["tp2"]
+    assert (result["status"] == "complete") == valid, result["diagnostics"]
+    if not valid:
+        assert "tensor storage byte offset" in str(result["diagnostics"])
 
 
 def test_v033_state_group_layer_specs_stay_compared_across_phases(tmp_path):
@@ -3549,6 +6227,7 @@ def _make_layer_strided(record):
             "class": "vllm.v1.worker.gpu_model_runner.GPUModelRunner",
             "kernel_block_sizes": [16] * len(cache["groups"]),
         }
+        cache["available_cache_bytes"] = cache["allocated_cache_bytes"] + 100
     else:
         sizes = {"block_size": 16, "hash_block_size": 16}
         cache.update(
@@ -3558,6 +6237,7 @@ def _make_layer_strided(record):
             mamba_cache_mode="none",
             # For one request at 4,096 tokens, vLLM counts 256 blocks of each of the two 16-token groups.
             kv_cache_max_concurrency=cache["num_blocks"] / 512,
+            kv_cache_size_tokens=int(cache["num_blocks"] / 512 * 4096),
             **sizes,
         )
         evidence.update(sizes)
@@ -3583,7 +6263,7 @@ def test_v033_role_phases_cannot_mix_hybrid_and_plain_records(tmp_path, hybrid, 
                     "spec_type": group["spec_type"],
                     "page_size_bytes": group["spec_page_size_bytes"],
                     "dtype": group["dtype"],
-                    "tokens_per_state": None,
+                    "tokens_per_state": 1,
                     "cache_role": None,
                 }
                 for name in group["layer_names"]
@@ -3659,6 +6339,94 @@ def _import(campaign):
     return runtime_observations.validate_observation_phase(path, label, launch, phase="prefill", attempt_id=attempt_id)
 
 
+@pytest.mark.parametrize(
+    "field", ["raw_cache_config", "tensor_allocations", "size", "offset", "layer_stride", "block_stride"]
+)
+def test_live_v033_observer_requires_its_complete_raw_allocation_plan(tmp_path, field):
+    from aisim import _runtime
+
+    campaign = _campaign_from_fixture(tmp_path, FIXTURES / "glm53flash_vllm_0330_probe")
+    path, label, _, _ = campaign
+    index = json.loads(path.read_text())
+    artifacts = index["configurations"][label]["attempts"][0]["phases"]["prefill"]["artifacts"]
+    reference = next(a for a in artifacts if Path(a["path"]).name == "runtime-observation-worker-dp0-tp0-pp0.json")
+    source = path.parent / reference["path"]
+    worker = json.loads(source.read_text())
+    if field == "raw_cache_config":
+        del worker[field]
+    elif field == "tensor_allocations":
+        del worker["raw_cache_config"][field]
+    else:
+        del worker["raw_cache_config"]["tensor_allocations"][0][field]
+    source.write_text(json.dumps(worker))
+    reference["sha256"] = hashlib.sha256(source.read_bytes()).hexdigest()
+    path.write_text(json.dumps(index))
+    detail = "missing" if field == "raw_cache_config" else "tensor_allocations"
+    with pytest.raises(ValueError, match=f"prefill worker of DP rank 0 and TP rank 0: {_RAW}{detail}"):
+        _import(campaign)
+    with pytest.raises(ValueError, match="kv_cache_bytes"):
+        _runtime.nixl_worker_observations(json.dumps([worker]), None)
+
+
+@pytest.mark.parametrize("stock", [True, False], ids=["stock", "custom"])
+def test_v033_mamba_view_gap_in_indexed_raw_and_compact_observations(tmp_path, stock):
+    from aisim import _runtime
+    from aisim.support.finalization import _merge_resources
+
+    if stock:
+        campaign = _campaign_from_fixture(tmp_path, FIXTURES / "glm53flash_vllm_0330_probe")
+    else:
+        path, launches = observation_fixture(tmp_path, layout="mamba_hybrid")
+        attempt = json.loads(path.read_text())["configurations"]["tp2"]["active_attempt_id"]
+        campaign = (path, "tp2", launches["tp2"], attempt)
+
+    path, label, _, _ = campaign
+    result = _import(campaign)
+    resources, provenance = result["resources"], result["provenance"]
+
+    def select(payload):
+        _runtime.GroupedPdObservation(
+            "prefill",
+            (payload["runtime_memory"]["provenance"], None, "auto"),
+            groups=json.dumps(payload["cache_groups"]),
+        )
+
+    select(resources)
+    select(_merge_resources([resources], {}, source_references=True))
+    artifact = next(item for item in provenance["artifacts"] if item["evidence"]["kind"] == "worker")
+    worker = artifact["evidence"]
+    group = next(g for g in worker["cache"]["groups"] if len((g.get("state") or {}).get("shapes", [])) == 2)
+    name = group["layer_names"][-1]
+    first, second = worker["cache"]["layer_tensors"][name]
+    first_bytes, second_bytes = (math.prod(v["shape"][1:]) * v["element_size_bytes"] for v in (first, second))
+    assert second["storage_offset_bytes"] == first["storage_offset_bytes"] + first_bytes
+    page = (group.get("layer_specs") or {}).get(name, {}).get("page_size_bytes", group["spec_page_size_bytes"])
+    assert first_bytes + second_bytes + 4 <= page
+    second["storage_offset_bytes"] += 4
+
+    index = json.loads(path.read_text())
+    refs = index["configurations"][label]["attempts"][0]["phases"]["prefill"]["artifacts"]
+    ref = next(ref for ref in refs if ref["path"] == artifact["path"])
+    source = path.parent / ref["path"]
+    source.write_text(json.dumps(worker))
+    ref["sha256"] = artifact["sha256"] = hashlib.sha256(source.read_bytes()).hexdigest()
+    path.write_text(json.dumps(index))
+    provenance["observations_index"]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    resources["runtime_memory"]["provenance"] = json.dumps(provenance)
+
+    with pytest.raises(ValueError, match="state tensors"):
+        _import(campaign)
+    if stock:
+        with pytest.raises(ValueError, match="kv_cache_bytes"):
+            select(resources)
+        with pytest.raises(ValueError, match="kv_cache_bytes"):
+            _merge_resources([resources], {}, source_references=True)
+    else:
+        # A custom recorder may store disjoint states with its own padding.
+        select(resources)
+        select(_merge_resources([resources], {}, source_references=True))
+
+
 def test_import_accepts_the_live_glm53flash_record_of_vllm_0330(tmp_path):
     campaign = _campaign_from_fixture(tmp_path, FIXTURES / "glm53flash_vllm_0330_probe")
     result = _import(campaign)
@@ -3701,7 +6469,188 @@ def test_import_accepts_the_live_glm53flash_record_of_vllm_0330(tmp_path):
     assert result["provenance"]["launch"]["precision"]["fmha_quant_mode"] == "fp8"
     assert result["provenance"]["launch"]["precision"]["kvcache_quant_mode"] == "fp8"
     references = json.loads(path.read_text())["configurations"][label]["attempts"][0]["phases"]["prefill"]["artifacts"]
-    assert runtime_observations._staged_checkpoint_fmha(path.parent, references, launch, "fp8") == "fp8"
+    assert runtime_observations._staged_checkpoint(path.parent, references, launch, "fp8")[1] == "fp8"
+
+
+def test_live_glm_record_passes_every_evidence_check(tmp_path, monkeypatch):
+    from collector.fpm_forward import runtime_evidence
+
+    calls = {}
+    for name in (
+        "_check_hf_overrides",
+        "_check_size_tokens",
+        "_check_worker_block_count",
+        "_check_layer_specs",
+        "_check_audited_sources",
+        "_check_raw_cache_config",
+        "_check_mamba_pages",
+    ):
+        original = getattr(runtime_evidence, name)
+
+        def counted(*args, _name=name, _original=original, **kwargs):
+            calls[_name] = calls.get(_name, 0) + 1
+            return _original(*args, **kwargs)
+
+        monkeypatch.setattr(runtime_evidence, name, counted)
+    result = _import(_campaign_from_fixture(tmp_path, FIXTURES / "glm53flash_vllm_0330_probe"))
+    assert result["status"] == "complete"
+    # One scheduler and four workers of one DP rank: no check is skipped for the live record.
+    assert calls == {
+        "_check_hf_overrides": 4,
+        "_check_size_tokens": 1,
+        "_check_worker_block_count": 1,
+        "_check_layer_specs": 5,
+        "_check_audited_sources": 4,
+        "_check_raw_cache_config": 5,
+        "_check_mamba_pages": 5,
+    }
+
+
+def _live_records():
+    root = FIXTURES / "glm53flash_vllm_0330_probe"
+    return [json.loads(path.read_text()) for path in sorted(root.rglob("runtime-observation-*.json"))]
+
+
+def test_observer_copies_agree_with_the_live_records():
+    live = _live_records()
+    assert [record["kind"] for record in live] == ["scheduler", "worker", "worker", "worker", "worker"]
+    first_workers: dict = {}
+    # The workers come first, as in the fixture: the scheduler block holds the tensor allocations of the first one.
+    for recorded in [*live[1:], live[0]]:
+        record = {
+            key: value
+            for key, value in copy.deepcopy(recorded).items()
+            if key not in ("raw_cache_config", "attention_groups")
+        }
+        _derive_observer_copies(record, first_workers)
+        derived, raw = record["raw_cache_config"], recorded["raw_cache_config"]
+        # The derived block holds every key of the live block but the layout name, with the live value.
+        assert derived.keys() == raw.keys() - {"kv_cache_layout"}
+        assert (derived["num_blocks"], derived["tensor_allocations"]) == (raw["num_blocks"], raw["tensor_allocations"])
+        assert len(derived["groups"]) == len(raw["groups"])
+        for mine, theirs in zip(derived["groups"], raw["groups"], strict=True):
+            # A derived group holds every key of the live group but the three that the cache record does not
+            # determine, with the live value.
+            assert mine.keys() == theirs.keys() - {"head_size", "num_kv_heads", "kv_quant_mode"}
+            assert mine == {key: theirs[key] for key in mine}
+        if recorded["kind"] == "worker":
+            # Entry by entry: the cache group, the layers and the kernel fields of the live record. The test records
+            # name one backend class.
+            assert record["attention_groups"] == [
+                {**entry, "backend_class": _V033_BACKEND} for entry in recorded["attention_groups"]
+            ]
+            assert all(type(entry["backend_class"]) is str for entry in recorded["attention_groups"])
+        else:
+            assert "attention_groups" not in record
+        # The copies share no list with the cache record.
+        for group in derived["groups"]:
+            group["layer_names"].append("extra")
+            for shape in group.get("shapes", []):
+                shape.append(0)
+        for item in derived["tensor_allocations"]:
+            item["layers"].append("extra")
+        for entry in record.get("attention_groups", []):
+            entry["layer_names"].append("extra")
+        assert record["cache"] == recorded["cache"]
+
+
+@pytest.mark.parametrize(
+    "layout,kernels",
+    [
+        # The indexers of the MLA group read kernel blocks of 128 tokens, 3,200 apart, as in the live record.
+        ("glm_tp4", [(None, 0)] * 4 + [(128, 3200), (None, 0), (None, 0)]),
+        ("kernel_view", [(None, 0), (32, 32)]),
+        # The attention group of 64-token blocks reads kernel blocks of 16 tokens in place.
+        ("mamba_hybrid", [(16, 0), (None, 0), (None, 0)]),
+        ("layer_outer_short", [(16, 0), (None, 0), (None, 0)]),
+        # The attention group holds two layer specs, so it has two attention groups.
+        ("block_outer_short", [(None, 0)] * 4),
+    ],
+)
+def test_synthetic_v033_records_hold_the_observer_copies(tmp_path, layout, kernels):
+    path, launches = observation_fixture(tmp_path, layout=layout)
+    records = []
+    _mutate(path, records.append, derive=False)
+    assert {record["kind"] for record in records} == {"worker", "scheduler"}
+    for record in records:
+        raw, cache = record["raw_cache_config"], record["cache"]
+        assert raw.keys() == {"num_blocks", "groups", "tensor_allocations"}
+        assert (raw["num_blocks"], len(raw["groups"])) == (cache["num_blocks"], len(cache["groups"]))
+        # Every process of a DP rank holds the tensor allocations of its workers.
+        rank = [
+            item["cache"]
+            for item in records
+            if (item["kind"], item["phase"], item["dp_rank"]) == ("worker", record["phase"], record["dp_rank"])
+        ]
+        assert rank and all(raw["tensor_allocations"] == _raw_allocations(item) for item in rank)
+        if record["kind"] == "scheduler":
+            assert "attention_groups" not in record
+            continue
+        entries = record["attention_groups"]
+        assert [(entry["kernel_block_size"], entry["kernel_block_stride"]) for entry in entries] == kernels
+        for index, group in enumerate(cache["groups"]):
+            names = [name for entry in entries if entry["kv_cache_group_id"] == index for name in entry["layer_names"]]
+            assert sorted(names) == sorted(group["layer_names"])
+        for entry in entries:
+            group = cache["groups"][entry["kv_cache_group_id"]]
+            assert entry["backend_class"] == _V033_BACKEND
+            # An entry holds one layer spec, and every view of its layers reads the kernel blocks that it names.
+            assert len({json.dumps(group["layer_specs"][name], sort_keys=True) for name in entry["layer_names"]}) == 1
+            kernel = group["block_size_tokens"] if entry["kernel_block_size"] is None else entry["kernel_block_size"]
+            for name in entry["layer_names"]:
+                assert {
+                    (view["kernel_block_size_tokens"], view["kernel_block_stride"])
+                    for view in cache["layer_tensors"][name]
+                } == {(kernel, entry["kernel_block_stride"])}
+    files = json.loads((tmp_path / "manifest.yaml").read_text())["runtime"]["source_files"]
+    assert _V033_SOURCE_FILES.items() <= files.items()
+    assert validate_observations(path, launches)["tp2"]["status"] == "complete"
+
+
+def test_legacy_fixture_records_hold_no_observer_copies(tmp_path):
+    # A real record of vLLM 0.27.0 or 0.28.0 holds both blocks too, in the shape of its version (observer.observe).
+    # The fixture writes none: no import check reads the blocks of a record without layer specs.
+    path, _ = observation_fixture(tmp_path)
+    seen = []
+    _mutate(path, lambda record: seen.append({"raw_cache_config", "attention_groups"} & record.keys()))
+    assert seen and not any(seen)
+    files = json.loads((tmp_path / "manifest.yaml").read_text())["runtime"]["source_files"]
+    assert files == {"vllm/v1/core/block_pool.py": "b" * 64}
+
+
+def test_mutate_derives_the_observer_copies_again(tmp_path):
+    path, _ = observation_fixture(tmp_path, layout="mamba_hybrid")
+
+    def edit(record):
+        record["cache"].update(num_blocks=11)
+        if (record["kind"], record["tp_rank"]) == ("worker", 0):
+            record["cache"]["tensor_allocations"][0]["offset"] = 4096
+
+    _mutate(path, edit)
+    records = []
+    _mutate(path, records.append, derive=False)
+    assert {record["raw_cache_config"]["num_blocks"] for record in records} == {11}
+    # The scheduler block follows the first worker of its DP rank, and each worker block its own cache record.
+    offsets = {
+        (record["kind"], record["tp_rank"]): record["raw_cache_config"]["tensor_allocations"][0]["offset"]
+        for record in records
+    }
+    assert offsets == {("worker", 0): 4096, ("worker", 1): 0, ("scheduler", None): 4096}
+    # derive=False keeps a copy that an edit changed.
+    _mutate(path, lambda record: record["raw_cache_config"].update(num_blocks=12), derive=False)
+    values = []
+    _mutate(path, lambda record: values.append(record["raw_cache_config"]["num_blocks"]), derive=False)
+    assert set(values) == {12}
+
+
+def test_block_outer_layout_holds_uniform_mamba_groups():
+    worker, scheduler, _, _ = _v033_records("block_outer_short", prefix_caching=True, dp=2)
+    uniform, mamba = _V033_SPEC + "UniformTypeKVCacheSpecs", _V033_SPEC + "MambaSpec"
+    assert [group["spec_type"] for group in worker["groups"]] == [uniform] * 3
+    assert [group["spec_page_size_bytes"] for group in worker["groups"]] == [10_240, 10_240, 5120]
+    assert [(group["spec_type"], group["spec_page_size_bytes"]) for group in scheduler["groups"][1:]] == [
+        (mamba, 5120)
+    ] * 2
 
 
 def test_import_refuses_the_live_glm53flash_record_declared_with_bfloat16_attention(tmp_path):
@@ -3747,11 +6696,13 @@ def test_import_records_the_vllm_version_of_the_cache_group_evidence(tmp_path):
 
     resources = _import(_campaign_from_fixture(tmp_path / "live", FIXTURES / "glm53flash_vllm_0330_probe"))["resources"]
     assert resources["runtime_memory"]["runtime_framework_version"] == "0.33.0"
+    assert resources["runtime_memory"]["model_dtype"] == "torch.bfloat16"
     # The import of a vLLM 0.28.0 record holds no prefix-caching evidence, and its result keeps its bytes.
     path, launches = observation_fixture(tmp_path / "attention", layout="attention")
     result = validate_observations(path, launches)["tp2"]
     assert result["status"] == "complete", result["diagnostics"]
     assert "runtime_framework_version" not in result["resources"]["runtime_memory"]
+    assert "model_dtype" not in result["resources"]["runtime_memory"]
     # A vLLM 0.33.0 record of one attention group has a linear layout. That layout has no cache groups, so it does not
     # hold the version of their evidence.
     path, launches = observation_fixture(tmp_path / "kernel", layout="kernel_view")
@@ -3760,23 +6711,125 @@ def test_import_records_the_vllm_version_of_the_cache_group_evidence(tmp_path):
     linear = linear_runtime_resources(result["resources"])
     assert linear is not None and "cache_groups" not in linear
     assert "runtime_framework_version" not in linear["runtime_memory"]
+    assert "model_dtype" not in linear["runtime_memory"]
 
 
-def test_import_writes_no_transfer_bytes_for_a_record_of_vllm_0330(tmp_path):
-    groups = _import(_campaign_from_fixture(tmp_path, FIXTURES / "glm53flash_vllm_0330_probe"))["resources"][
-        "cache_groups"
+def test_the_live_glm53flash_record_of_vllm_0330_passes_the_grouped_prefix_caching_gate(tmp_path):
+    from types import SimpleNamespace
+
+    from aisim.config.engine import grouped_prefix_caching_requirements
+
+    resources = _import(_campaign_from_fixture(tmp_path, FIXTURES / "glm53flash_vllm_0330_probe"))["resources"]
+    # The groups of the native replay test grouped_prefix_cache_replays_the_vllm_0330_probe_groups.
+    assert [
+        (
+            group["name"],
+            group["kind"],
+            group["num_layers"],
+            group["block_size_tokens"],
+            group["page_size_bytes"],
+            group.get("blocks_per_request"),
+            group.get("prefill_checkpoint_blocks"),
+            group.get("prefill_checkpoint_alignment"),
+            group["prefix_cacheable"],
+        )
+        for group in resources["cache_groups"]
+    ] == [
+        ("runtime_group_0", "state", 9, 2176, 13_516_800, 1, 1, 16, True),
+        ("runtime_group_1", "state", 9, 2176, 13_516_800, 1, 1, 16, True),
+        ("runtime_group_2", "state", 8, 2176, 13_516_800, 1, 1, 16, True),
+        ("runtime_group_3", "state", 8, 2176, 13_516_800, 1, 1, 16, True),
+        ("runtime_group_4", "attention", 22, 2176, 13_516_800, None, None, None, True),
+        ("runtime_group_5", "state", 11, 4, 13_516_800, 1, None, None, False),
     ]
-    # What the P/D connector of vLLM 0.33.0 moves for one block depends on facts that the record does not hold, so no
-    # group holds the key. The marker of every group: the four KDA groups and the attention group take part in prefix
-    # caching, the ring does not.
-    assert [(group["name"], group["prefix_cacheable"], "transfer_bytes_per_block" in group) for group in groups] == [
-        *((f"runtime_group_{index}", True, False) for index in range(5)),
-        (LIVE_RING_GROUP, False, False),
+    memory = resources["runtime_memory"]
+    assert (memory["kv_cache_bytes"], memory["max_model_len"]) == (13_696 * 13_516_800, 1_048_576)
+    assert (memory["enable_prefix_caching"], memory["mamba_cache_mode"], memory["hash_block_size_tokens"]) == (
+        True,
+        "align",
+        2176,
+    )
+    assert memory["runtime_framework_version"] == "0.33.0"
+
+    def gate(label):
+        deployment = SimpleNamespace(resources=FpmResourceProfile.model_validate(resources), backend_version=label)
+        return grouped_prefix_caching_requirements(
+            deployment,
+            backend_version=label,
+            architecture="Glm5NextForConditionalGeneration",
+            prefix_match_unit=None,
+            max_batched_tokens=8192,
+        )
+
+    # The label of the probe passes and gives the hash block. Another label does not take the evidence.
+    assert gate("0.33.0") == 2176
+    error = r"runtime_framework_version \(0.33.0\) to equal the deployment's backend_version \(0.32.0\)"
+    with pytest.raises(ValueError, match=error):
+        gate("0.32.0")
+
+
+def test_archived_sd_glm_probe_imports_memory_without_nixl_transfer_bytes(tmp_path):
+    result = _import(_campaign_from_fixture(tmp_path, FIXTURES / "glm53flash_vllm_0330_probe"))
+    groups = result["resources"]["cache_groups"]
+    assert result["status"] == "complete"
+    assert [group["prefix_cacheable"] for group in groups] == [True] * 5 + [False]
+    assert all("transfer_bytes_per_block" not in group for group in groups)
+    assert "DS convolution state layout" in result["transfer_bytes_reason"]
+    assert _live_worker_caches()[0]["groups"][0]["state"]["shapes"][0] == [3, 6144]
+
+
+@pytest.mark.parametrize("fault", ["sd", "missing-source", "patched-source", "wrong-shape", "wrong-size"])
+def test_nixl_requires_observed_ds_state_and_audited_sources_on_each_worker(tmp_path, fault):
+    from aisim import _runtime
+    from aisim.support.finalization import _merge_resources
+
+    path, launches = observation_fixture(tmp_path, layout="glm_tp4")
+
+    def edit(record):
+        if (record["kind"], record["tp_rank"], record["phase"]) != ("worker", 1, "prefill"):
+            return
+        evidence = record["cache"].setdefault("nixl_transfer", {})
+        if fault == "sd":
+            evidence["conv_state_layout"] = "SD"
+        elif fault == "wrong-shape":
+            evidence["conv_shape"] = [3, 6144]
+        elif fault == "wrong-size":
+            evidence["state_bytes"] = [36_865, 1_048_576]
+        else:
+            sources = evidence.setdefault("source_files", {})
+            name = "vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py"
+            if fault == "missing-source":
+                sources.pop(name, None)
+            else:
+                sources[name] = "b" * 64
+
+    _mutate(path, edit)
+    result = validate_observations(path, launches)["tp2"]
+    assert result["status"] == "complete", result["diagnostics"]
+    assert all("transfer_bytes_per_block" not in group for group in result["resources"]["cache_groups"])
+    # An unavailable measurement permits a declaration. A pinned observation that
+    # contradicts the worker's raw state tensor dimensions disproves the declaration.
+    resources = result["resources"]
+    declared = [
+        {**group, "transfer_bytes_per_block": width}
+        for group, width in zip(resources["cache_groups"], LIVE_TRANSFER_BYTES, strict=True)
     ]
+    FpmResourceProfile.model_validate({**resources, "cache_groups": declared})
+    compact = _merge_resources([resources], {}, source_references=True)
+    for profile in (resources, compact):
+        evidence = (profile["runtime_memory"]["provenance"], None, "auto")
+        _runtime.GroupedPdObservation("prefill", evidence, groups=json.dumps(resources["cache_groups"]))
+        if fault in ("wrong-shape", "wrong-size"):
+            with pytest.raises(ValueError, match="transfer_bytes_per_block"):
+                _runtime.GroupedPdObservation("prefill", evidence, groups=json.dumps(declared))
+        else:
+            _runtime.GroupedPdObservation("prefill", evidence, groups=json.dumps(declared))
+    assert ("source" if fault.endswith("source") else "DS convolution") in result["transfer_bytes_reason"]
 
 
-def test_import_writes_no_transfer_bytes_for_a_padded_page_of_an_attention_layer(tmp_path):
-    # The latent layer views 64 x 28 bf16 values of its 3,840-byte page, so 256 bytes of the page are padding.
+def test_import_writes_no_transfer_bytes_for_a_cache_outside_the_measured_shape(tmp_path):
+    # One MLA group without a Mamba group and without a ring. The connector reads such a cache in another way, which
+    # no run measured. The latent layer views 64 x 28 bf16 values of its 3,840-byte page, so 256 bytes are padding.
     path, launches = observation_fixture(tmp_path, layout="kernel_view")
     _edit_view(path, "latent.0", shape=[8, 64, 28])
     result = validate_observations(path, launches)["tp2"]
@@ -3784,3 +6837,1064 @@ def test_import_writes_no_transfer_bytes_for_a_padded_page_of_an_attention_layer
     (group,) = result["resources"]["cache_groups"]
     assert group["prefix_cacheable"] is True
     assert "transfer_bytes_per_block" not in group
+    assert result["transfer_bytes_reason"] == "the cache groups hold no Mamba group or no ring group"
+
+
+# The vLLM 0.33.0 DS P/D run measured these block bytes per TP rank for the KDA, attention and ring groups
+# (benchmarks/evidence/nixl-pd-transfer-bytes-20261117).
+LIVE_TRANSFER_BYTES = [9_768_960] * 4 + [21_978_496, 92_288]
+_REGION_TABLE = (
+    Path(__file__).resolve().parents[5] / "benchmarks/evidence/nixl-pd-transfer-bytes-20261117/region-table.json"
+)
+# The text for a record outside each of the six conditions of the transfer writer, in their order.
+_TRANSFER_REFUSALS = (
+    "the record holds no hybrid cache evidence of vLLM 0.33.0",
+    "the cache is not one storage of whole block rows with one block stride",
+    "the cache groups hold no Mamba group or no ring group",
+    "the cache holds no MLA attention layer, a layer outside the Mamba and ring groups is no MLA attention layer, or a "
+    "group holds a sliding window",
+    "a Mamba group holds fewer than two layers, or the Mamba layers do not hold the same two state tensors",
+    "the record comes from a probe phase without prefix caching",
+)
+# The text for a record that lacks a field of the rule or holds a value that the import does not know (condition None).
+_TRANSFER_EVIDENCE_GAP = (
+    "the record lacks a field that the transfer rule reads, or holds a value that the import does not know"
+)
+
+
+def _live_worker_caches():
+    paths = sorted((FIXTURES / "glm53flash_vllm_0330_probe").rglob("runtime-observation-worker-*.json"))
+    return [json.loads(path.read_text())["cache"] for path in paths]
+
+
+def test_region_table_of_the_live_glm53flash_record_equals_the_table_of_the_live_connector():
+    logged = json.loads(_REGION_TABLE.read_text())
+    for key in ("schema", "vllm_version", "source"):
+        logged.pop(key)
+    caches = _live_worker_caches()
+    assert len(caches) == 4
+    for cache in caches:
+        assert (
+            runtime_observations._transfer_shape_refusal(cache, "0.33.0")
+            == runtime_observations._TRANSFER_LAYOUT_REFUSAL
+        )
+        table = runtime_observations._nixl_region_table(cache)
+        assert table == logged
+        assert runtime_observations._region_table_bytes(table) == LIVE_TRANSFER_BYTES
+
+
+def _plain(cache):
+    for group in cache["groups"]:
+        del group["layer_specs"]
+
+
+def _second_storage(cache):
+    cache["storages"].append({**cache["storages"][0], "storage_id": "other"})
+
+
+def _storage_beyond_the_block_rows(cache):
+    cache["storages"][0]["size_bytes"] += 13_516_800
+
+
+def _second_block_stride(cache):
+    cache["tensor_allocations"][-1]["block_stride"] = 2048
+
+
+def _respec(cache, group, name):
+    for spec in cache["groups"][group]["layer_specs"].values():
+        spec["spec_type"] = _V033_SPEC + name
+
+
+def _one_full_attention_layer(cache):
+    group = cache["groups"][3]
+    group["layer_specs"][group["layer_names"][0]]["spec_type"] = _V033_SPEC + "FullAttentionSpec"
+
+
+def _mamba_group_of_one_layer(cache):
+    group = cache["groups"][3]
+    group["layer_names"] = group["layer_names"][:1]
+
+
+def _no_mla_layer(cache):
+    names = set(cache["groups"].pop(4)["layer_names"])
+    cache["tensor_allocations"] = [
+        allocation for allocation in cache["tensor_allocations"] if names.isdisjoint(allocation["layers"])
+    ]
+
+
+@pytest.mark.parametrize(
+    ("version", "edit", "condition"),
+    [
+        ("0.32.0", lambda cache: None, 1),
+        ("0.33.0", _plain, 1),
+        ("0.33.0", _second_storage, 2),
+        ("0.33.0", _storage_beyond_the_block_rows, 2),
+        ("0.33.0", _second_block_stride, 2),
+        ("0.33.0", lambda cache: _respec(cache, 5, "MLAAttentionSpec"), 3),
+        ("0.33.0", lambda cache: [_respec(cache, index, "MLAAttentionSpec") for index in range(4)], 3),
+        ("0.33.0", _one_full_attention_layer, 4),
+        ("0.33.0", lambda cache: _respec(cache, 3, "SlidingWindowMLASpec"), 4),
+        ("0.33.0", lambda cache: cache["groups"][4].update(sliding_window=4096), 4),
+        ("0.33.0", _mamba_group_of_one_layer, 5),
+        ("0.33.0", lambda cache: cache["groups"][0]["state"].update(shapes=[[3, 6144], [16, 64, 128]]), 5),
+        ("0.33.0", lambda cache: cache["groups"][0]["state"].update(dtypes=["torch.bfloat16", "torch.bfloat16"]), 5),
+        ("0.33.0", lambda cache: [group["state"]["shapes"].append([1]) for group in cache["groups"][:4]], 5),
+        ("0.33.0", lambda cache: cache["prefix_caching"].update(enable_prefix_caching=False), 6),
+        ("0.33.0", lambda cache: cache["storages"][0].update(size_bytes=cache["storages"][0]["size_bytes"] + 1), 2),
+        ("0.33.0", _no_mla_layer, 4),
+        ("0.33.0", lambda cache: cache.pop("prefix_caching"), 6),
+        ("0.33.0", lambda cache: cache.update(prefix_caching=True), 6),
+        ("0.33.0", lambda cache: cache["prefix_caching"].pop("enable_prefix_caching"), 6),
+        ("0.33.0", lambda cache: cache["prefix_caching"].update(enable_prefix_caching=1), 6),
+        ("0.33.0", lambda cache: cache["groups"][5].pop("layer_specs"), 1),
+        ("0.33.0", lambda cache: cache["groups"][5].update(layer_names=[]), None),
+        ("0.33.0", lambda cache: cache.pop("tensor_allocations"), None),
+        ("0.33.0", lambda cache: cache["storages"][0].pop("size_bytes"), 2),
+        (
+            "0.33.0",
+            lambda cache: [
+                group["state"].update(dtypes=["torch.bfloat16", "torch.float64"]) for group in cache["groups"][:4]
+            ],
+            None,
+        ),
+        ("0.33.0", lambda cache: [group.pop("state") for group in cache["groups"][:4]], 5),
+    ],
+    ids=[
+        "another_version",
+        "no_hybrid_evidence",
+        "two_storages",
+        "storage_beyond_the_block_rows",
+        "two_block_strides",
+        "no_ring_group",
+        "no_mamba_group",
+        "full_attention_layer",
+        "sliding_window_mla_layer",
+        "sliding_window",
+        "mamba_group_of_one_layer",
+        "other_state_shapes",
+        "other_state_dtypes",
+        "three_state_tensors",
+        "phase_without_prefix_caching",
+        "storage_tail_below_one_block_row",
+        "no_mla_layer",
+        "no_prefix_caching_evidence",
+        "prefix_caching_no_mapping",
+        "no_enable_prefix_caching",
+        "enable_prefix_caching_not_a_bool",
+        "group_without_layer_specs",
+        "ring_group_without_layers",
+        "no_tensor_allocations",
+        "storage_without_size",
+        "unknown_state_dtype",
+        "no_state",
+    ],
+)
+def test_transfer_writer_refuses_a_record_outside_each_condition(version, edit, condition):
+    cache = _live_worker_caches()[0]
+    edit(cache)
+    expected = _TRANSFER_EVIDENCE_GAP if condition is None else _TRANSFER_REFUSALS[condition - 1]
+    assert runtime_observations._transfer_shape_refusal(cache, version) == expected
+
+
+def test_transfer_bytes_of_a_role_follow_its_phases_with_prefix_caching():
+    merge = runtime_observations._merged_transfer_bytes
+    phase, shape = _TRANSFER_REFUSALS[5], _TRANSFER_REFUSALS[2]
+    assert phase == runtime_observations._TRANSFER_PHASE_REFUSAL
+    assert merge([[1, 2], [1, 2]]) == [1, 2]
+    # A phase without prefix caching takes no part.
+    assert merge([phase, [1, 2], phase]) == [1, 2]
+    assert merge([phase, phase]) == phase
+    assert merge([[1, 2], [1, 3]]) == "the worker records of the phases with prefix caching give different values"
+    # One record outside another condition leaves the role without a value.
+    assert merge([[1, 2], shape]) == shape
+    assert merge([phase, shape]) == shape
+    # The first text of a record outside a condition wins.
+    other = _TRANSFER_REFUSALS[1]
+    assert merge([[1, 2], shape, other]) == shape
+    assert merge([other, shape]) == other
+
+
+def test_region_table_sorts_the_scratch_regions_as_the_connector_does():
+    # The first tail page ends where the first latent page starts, so the first ring layer opens a region after the
+    # latent regions and the second joins the region of the first latent page. The connector sorts the scratch regions
+    # (base_worker.py:1820).
+    cache = _live_worker_caches()[0]
+    cache["tensor_allocations"][-1]["offset"] = 787_840
+    table = runtime_observations._nixl_region_table(cache)
+    assert table["scratch_region_indices"] == [19, *range(30, 40)]
+    assert runtime_observations._region_table_bytes(table)[5] == 1_134_592
+
+
+def test_region_table_skips_an_allocated_layer_without_a_spec():
+    # The connector skips a layer without a spec (base_worker.py:1587-1594).
+    logged = json.loads(_REGION_TABLE.read_text())
+    for key in ("schema", "vllm_version", "source"):
+        logged.pop(key)
+    cache = _live_worker_caches()[0]
+    cache["tensor_allocations"][0]["layers"].append("language_model.model.layers.99.self_attn")
+    assert runtime_observations._nixl_region_table(cache) == logged
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        lambda cache: cache["groups"][5].pop("layer_specs"),
+        lambda cache: cache.pop("tensor_allocations"),
+        lambda cache: [_respec(cache, index, "MLAAttentionSpec") for index in range(4)],
+        lambda cache: [
+            group["state"].update(dtypes=["torch.bfloat16", "torch.float64"]) for group in cache["groups"][:4]
+        ],
+        lambda cache: [group.pop("state") for group in cache["groups"][:4]],
+    ],
+    ids=["group_without_layer_specs", "no_tensor_allocations", "no_mamba_group", "unknown_state_dtype", "no_state"],
+)
+def test_region_table_of_a_cache_without_its_evidence_is_empty(edit):
+    cache = _live_worker_caches()[0]
+    edit(cache)
+    assert runtime_observations._nixl_region_table(cache) == {}
+    assert runtime_observations._region_table_bytes({}) == []
+
+
+@pytest.mark.parametrize("decode_prefix_caching", [True, False])
+def test_import_takes_the_transfer_bytes_from_the_phases_with_prefix_caching(tmp_path, decode_prefix_caching):
+    # These synthetic records have the DS cache shape of the P/D run, in a launch of two TP ranks.
+    path, launches = observation_fixture(tmp_path, layout="glm_tp4", decode_prefix_caching=decode_prefix_caching)
+    result = validate_observations(path, launches)["tp2"]
+    assert result["status"] == "complete", result["diagnostics"]
+    groups = result["resources"]["cache_groups"]
+    assert [group["transfer_bytes_per_block"] for group in groups] == LIVE_TRANSFER_BYTES
+    assert "transfer_bytes_reason" not in result
+    # The values are no part of the provenance, which a finalized session compares byte for byte.
+    assert "transfer_bytes" not in result["resources"]["runtime_memory"]["provenance"]
+    # The import of the decode phase alone.
+    attempt_id = json.loads(path.read_text())["configurations"]["tp2"]["active_attempt_id"]
+    decode = runtime_observations.validate_observation_phase(
+        path, "tp2", launches["tp2"], phase="decode", attempt_id=attempt_id
+    )
+    values = [group.get("transfer_bytes_per_block") for group in decode["resources"]["cache_groups"]]
+    if decode_prefix_caching:
+        assert values == LIVE_TRANSFER_BYTES and "transfer_bytes_reason" not in decode
+    else:
+        assert values == [None] * 6 and decode["transfer_bytes_reason"] == _TRANSFER_REFUSALS[5]
+
+
+def _attention_without_mla(record):
+    """Give the attention layers of the glm_tp4 records the spec of full attention, which is no MLA spec."""
+    group = record["cache"]["groups"][4]
+    for spec in group["layer_specs"].values():
+        spec["spec_type"] = "vllm.v1.kv_cache_interface.FullAttentionSpec"
+        spec.pop("cache_role", None)
+    if record["kind"] == "scheduler":
+        group["spec_type"] = "vllm.v1.kv_cache_interface.FullAttentionSpec"
+
+
+def _other_state_dtype(record):
+    """Give one Mamba group of the glm_tp4 records other state data types of the same sizes."""
+    record["cache"]["groups"][3]["state"]["dtypes"] = ["torch.float16", "torch.float32"]
+
+
+def _shift_group(index, *, tp=None):
+    """Move the allocation and the layer views of one cache group by 4,096 bytes in the worker records of ``tp``.
+
+    The cache groups stay the same. Only the region table of the connector, and so the transfer bytes, change.
+    """
+
+    def edit(record):
+        if record["kind"] != "worker" or (tp is not None and record["tp_rank"] != tp):
+            return
+        cache = record["cache"]
+        names = set(cache["groups"][index]["layer_names"])
+        for allocation in cache["tensor_allocations"]:
+            if set(allocation["layers"]) <= names:
+                allocation["offset"] += 4096
+                for name in allocation["layers"]:
+                    for view in cache["layer_tensors"][name]:
+                        view["storage_offset_bytes"] += 4096
+
+    return edit
+
+
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+def test_selected_transfer_widths_match_the_measured_regions_before_compaction(tmp_path, phase):
+    from aisim import _runtime
+    from aisim.support.finalization import _merge_resources
+
+    path, launches = observation_fixture(tmp_path, layout="glm_tp4")
+    _mutate(path, _shift_group(3))
+    imported = runtime_observations.validate_observation_phase(
+        path, "tp2", launches["tp2"], phase=phase, attempt_id="attempt-001"
+    )
+    resources = imported["resources"]
+    groups = resources["cache_groups"]
+    field = "transfer_bytes_per_block"
+    measured = [g[field] for g in groups]
+    assert measured == [18_452_480] * 4 + [30_889_344, 1_204_352]
+    evidence = (resources["runtime_memory"]["provenance"], None, "auto")
+
+    for values in [measured, [None] * len(groups), LIVE_TRANSFER_BYTES, [*measured[:-1], None], [*measured[:-1], 0]]:
+        selected = [{k: v for k, v in group.items() if k != field} for group in groups]
+        for group, nbytes in zip(selected, values, strict=True):
+            if nbytes is not None:
+                group[field] = nbytes
+        cell = {**resources, "cache_groups": selected}
+        if values == measured or all(n is None for n in values):
+            # Profiles saved before the optional transfer writer had no widths.
+            _runtime.GroupedPdObservation(phase, evidence, groups=json.dumps(selected))
+            _merge_resources([cell], {}, source_references=True)
+        else:
+            with pytest.raises(ValueError, match=field):
+                _runtime.GroupedPdObservation(phase, evidence, groups=json.dumps(selected))
+            with pytest.raises(ValueError, match=field):
+                _merge_resources([cell], {}, source_references=True)
+
+
+@pytest.mark.parametrize("layout", ["glm_tp4", "mamba_hybrid"])
+def test_declared_widths_bind_an_audited_ds_split_error_only_on_its_supported_layout(tmp_path, layout):
+    from aisim import _runtime
+
+    path, launches = observation_fixture(tmp_path, layout=layout)
+    resources = runtime_observations.validate_observation_phase(
+        path, "tp2", launches["tp2"], phase="prefill", attempt_id="attempt-001"
+    )["resources"]
+    source = json.loads(resources["runtime_memory"]["provenance"])
+    artifact = next(
+        a
+        for a in source["artifacts"]
+        if a["evidence"]["kind"] == "worker" and a["evidence"]["cache"]["prefix_caching"]["enable_prefix_caching"]
+    )
+    rank = artifact["evidence"]
+    rank["cache"].setdefault("nixl_transfer", {}).update(
+        conv_state_layout="DS", source_files=runtime_observations.NIXL_TRANSFER_SOURCE_HASHES, error="split failed"
+    )
+    artifact["sha256"] = hashlib.sha256((json.dumps(rank, sort_keys=True) + "\n").encode()).hexdigest()
+    groups = resources["cache_groups"]
+    evidence = (json.dumps(source), None, "auto")
+    field = "transfer_bytes_per_block"
+    declared = json.dumps([{**g, field: g.get(field, g["page_size_bytes"])} for g in groups])
+    if layout == "glm_tp4":
+        with pytest.raises(ValueError, match="transfer_bytes_per_block"):
+            _runtime.GroupedPdObservation("prefill", evidence, groups=declared)
+    else:
+        _runtime.GroupedPdObservation("prefill", evidence, groups=declared)
+    omitted = json.dumps([{k: v for k, v in group.items() if k != field} for group in groups])
+    _runtime.GroupedPdObservation("prefill", evidence, groups=omitted)
+
+
+def test_selected_widths_preserve_every_measurement_of_the_same_rank_across_cells(tmp_path):
+    from aisim import _runtime
+    from aisim.support.finalization import _merge_resources
+
+    def cell(name):
+        path, launches = observation_fixture(tmp_path / name, layout="glm_tp4")
+
+        def change(row):
+            if row["kind"] == "worker":
+                if name == "unmeasured":
+                    row["cache"].pop("nixl_transfer", None)
+                elif name == "contradictory" and (row["phase"], row["tp_rank"]) == ("prefill", 1):
+                    row["cache"]["nixl_transfer"]["conv_shape"] = [3, 6144]
+
+        _mutate(path, change)
+        result = validate_observations(path, launches)["tp2"]
+        assert result["status"] == "complete", result["diagnostics"]
+        resources = result["resources"]
+        for group in resources["cache_groups"]:
+            group.pop("transfer_bytes_per_block", None)
+        return resources
+
+    missing = cell("unmeasured")
+    for mode in ("measured", "contradictory"):
+        other = cell(mode)
+        for ordered in ([missing, other], [other, missing]):
+            for compact in (False, True):
+                merged = _merge_resources(ordered, {}, source_references=compact)
+                evidence = (merged["runtime_memory"]["provenance"], None, "auto")
+                groups = merged["cache_groups"]
+                _runtime.GroupedPdObservation("prefill", evidence, groups=json.dumps(groups))
+                for widths in [LIVE_TRANSFER_BYTES, [1] * len(groups)]:
+                    selected = [
+                        dict(group, transfer_bytes_per_block=n) for group, n in zip(groups, widths, strict=True)
+                    ]
+                    if mode == "measured" and widths == LIVE_TRANSFER_BYTES:
+                        _runtime.GroupedPdObservation("prefill", evidence, groups=json.dumps(selected))
+                    else:
+                        with pytest.raises(ValueError, match="transfer_bytes_per_block"):
+                            _runtime.GroupedPdObservation("prefill", evidence, groups=json.dumps(selected))
+
+
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+@pytest.mark.parametrize("peer", ["different", "unmeasured", "split_error"])
+def test_declared_transfer_widths_require_agreement_across_warm_ranks(tmp_path, phase, peer):
+    from aisim import _runtime
+    from aisim.support.finalization import _merge_resources
+
+    path, launches = observation_fixture(tmp_path, layout="glm_tp4")
+    resources = runtime_observations.validate_observation_phase(
+        path, "tp2", launches["tp2"], phase=phase, attempt_id="attempt-001"
+    )["resources"]
+    groups = resources["cache_groups"]
+    provenance = json.loads(resources["runtime_memory"]["provenance"])
+    shift = _shift_group(3)
+
+    def change_peer(row):
+        if row["kind"] == "worker" and row["dp_rank"] == 1:
+            if peer == "different":
+                shift(row)
+            elif peer == "split_error":
+                row["cache"]["nixl_transfer"]["error"] = "audited DS split failed"
+            else:
+                row["cache"].pop("nixl_transfer", None)
+
+    _mutate(path, change_peer)
+    if peer in ("unmeasured", "split_error"):
+        imported = runtime_observations.validate_observation_phase(
+            path, "tp2", launches["tp2"], phase=phase, attempt_id="attempt-001"
+        )["resources"]
+        assert all("transfer_bytes_per_block" not in group for group in imported["cache_groups"])
+    provenance["observations_index"]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    for artifact in provenance["artifacts"]:
+        data = (path.parent / artifact["path"]).read_bytes()
+        artifact.update(evidence=json.loads(data), sha256=hashlib.sha256(data).hexdigest())
+    legacy = [{k: v for k, v in group.items() if k != "transfer_bytes_per_block"} for group in groups]
+    cell = {
+        **resources,
+        "cache_groups": legacy,
+        "runtime_memory": {**resources["runtime_memory"], "provenance": json.dumps(provenance)},
+    }
+    compact = _merge_resources([cell], {}, source_references=True)
+    for profile in (cell, compact):
+        evidence = (profile["runtime_memory"]["provenance"], None, "auto")
+        _runtime.GroupedPdObservation(phase, evidence, groups=json.dumps(legacy))
+        for widths in [LIVE_TRANSFER_BYTES, [18_452_480] * 4 + [30_889_344, 1_204_352]]:
+            declared = [{**group, "transfer_bytes_per_block": n} for group, n in zip(legacy, widths, strict=True)]
+            if peer == "unmeasured" and widths == LIVE_TRANSFER_BYTES:
+                _runtime.GroupedPdObservation(phase, evidence, groups=json.dumps(declared))
+            else:
+                with pytest.raises(ValueError, match="transfer_bytes_per_block"):
+                    _runtime.GroupedPdObservation(phase, evidence, groups=json.dumps(declared))
+
+
+def _stock_probe_record(observer, kind):
+    fixture = FIXTURES / "glm53flash_vllm_0330_probe"
+    record = json.loads(next(fixture.rglob(f"runtime-observation-{kind}-dp0*.json")).read_text())
+    root = (
+        next(fixture.rglob("instrumentation/manifest.json")).parent
+        if observer != "packaged"
+        else Path(runtime_observations.__file__).parent / "runtime"
+    )
+    binding = record["instrumentation_binding"]
+    for module in (
+        "instrumentation.vllm_033",
+        "instrumentation.hooks",
+        "instrumentation.observer",
+        "fpm_memory_observer",
+    ):
+        relative = module.replace(".", "/") + ".py"
+        digest = hashlib.sha256((root / relative).read_bytes()).hexdigest()
+        if observer == "minimax" and module == "fpm_memory_observer":
+            # The MiniMax M2.7 GB300 capture used c4eb77f47, with the same cache_groups as the GLM archive.
+            digest = "da24fb239330f93926e6066da0b8405c8c1e530071171bdf2e3278799b457dfa"
+        if observer == "grouped_pd":
+            # The v0.33 writer and normalizer shipped together in 2bf1e6af1.
+            digest = {
+                "instrumentation.observer": "1f4528a39d1797a18d46da3cf1be655ce4a98a9fa0afd92a23a27f9a114db116",
+                "fpm_memory_observer": "5ebe41da804861bb90ff4a27169c2b2e45f23098e26c188270ef0f5e99aba17b",
+            }.get(module, digest)
+        binding["files"][relative] = binding["imports"][module]["sha256"] = digest
+    return record
+
+
+@pytest.mark.parametrize("observer", ["archived", "grouped_pd", "packaged"])
+def test_verified_stock_writers_keep_the_whole_allocation_plan(observer):
+    from aisim import _runtime
+
+    worker = _stock_probe_record(observer, "worker")
+    runtime_observations._validate_raw_cache(worker)
+    assert json.loads(_runtime.nixl_worker_observations(json.dumps([worker])))
+    for field in ("offset", "tensor_allocations"):
+        changed = copy.deepcopy(worker)
+        raw = changed["raw_cache_config"]
+        del (raw if field == "tensor_allocations" else raw["tensor_allocations"][0])[field]
+        with pytest.raises(ValueError, match="raw cache allocation"):
+            runtime_observations._validate_raw_cache(changed)
+        with pytest.raises(ValueError, match="kv_cache_bytes"):
+            _runtime.nixl_worker_observations(json.dumps([changed]))
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "scheduler_missing",
+        "scheduler_stride",
+        "worker_order",
+        "storage_id",
+        "tp3_order",
+        "member_missing_tokens",
+        "member_null_tokens",
+        "member_invalid_role",
+        "member_wrong_kind",
+        "tp3_role",
+    ],
+)
+def test_stock_cache_plans_match_each_worker_before_compaction(tmp_path, change):
+    from aisim import _runtime
+    from aisim.support.finalization import _merge_resources
+
+    campaign = _campaign_from_fixture(tmp_path, FIXTURES / "glm53flash_vllm_0330_probe")
+    path, label, _, _ = campaign
+    resources = _import(campaign)["resources"]
+    compact = _merge_resources([resources], {}, source_references=True)
+    _runtime.GroupedPdObservation("prefill", (compact["runtime_memory"]["provenance"], None, "auto"))
+
+    def edit(record):
+        raw = record["raw_cache_config"]
+        plan = raw["tensor_allocations"]
+        if record["kind"] == "scheduler":
+            if change == "scheduler_missing":
+                del raw["tensor_allocations"]
+            elif change == "scheduler_stride":
+                plan[0]["block_stride"] += 1
+        elif record["tp_rank"] == 3 or change == "member_wrong_kind":
+            if change.startswith("member_") or change == "tp3_role":
+                group = record["cache"]["groups"][4]
+                member = group["layer_specs"][group["layer_names"][-1]]
+                assert group["spec_type"] == _V033_SPEC + "UniformTypeKVCacheSpecs"
+                assert len(group["layer_names"]) == 22 and member["cache_role"] == "SPARSE"
+                if change == "member_missing_tokens":
+                    del member["tokens_per_state"]
+                elif change == "member_null_tokens":
+                    member["tokens_per_state"] = None
+                elif change == "member_wrong_kind":
+                    member["spec_type"] = _MAMBA
+                else:
+                    member["cache_role"] = "INDEXER" if change == "tp3_role" else "unknown"
+            elif change == "storage_id":
+                plan[0]["storage_id"] = record["cache"]["tensor_allocations"][0]["storage_id"]
+            elif change in ("worker_order", "tp3_order"):
+                assert len(plan) > 1 and plan[0] != plan[-1]
+                plan.reverse()
+                if change == "tp3_order":
+                    # This worker still agrees with its own raw plan, but its scheduler kept the original order.
+                    record["cache"]["tensor_allocations"].reverse()
+
+    _mutate(path, edit, configuration=label, derive=False)
+    diagnostic = _RAW + "tensor_allocations"
+    if change == "member_wrong_kind":
+        diagnostic = "cache group kind contradicts its spec classes"
+    elif change.startswith("member_"):
+        diagnostic = "lacks complete layer spec evidence"
+    elif change == "tp3_role":
+        diagnostic = "cache geometry across phases/ranks"
+    worker_refused = change.startswith("member_") or change in ("storage_id", "worker_order")
+    _check_rejected_stock_capture(campaign, resources, diagnostic, worker_refused=worker_refused)
+
+
+def _check_rejected_stock_capture(campaign, resources, diagnostic, *, worker_refused=True):
+    from aisim import _runtime
+    from aisim.support.finalization import _merge_resources
+
+    path = campaign[0]
+    provenance = json.loads(resources["runtime_memory"]["provenance"])
+    with pytest.raises(ValueError, match=diagnostic):
+        _import(campaign)
+    provenance["observations_index"]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    for artifact in provenance["artifacts"]:
+        data = (path.parent / artifact["path"]).read_bytes()
+        artifact.update(evidence=json.loads(data), sha256=hashlib.sha256(data).hexdigest())
+    records = [a["evidence"] for a in provenance["artifacts"]]
+    worker = next(r for r in records if r["kind"] == "worker" and r["tp_rank"] == 3)
+    if worker_refused:
+        with pytest.raises(ValueError, match="kv_cache_bytes"):
+            _runtime.nixl_worker_observations(json.dumps([worker]))
+    else:
+        assert json.loads(_runtime.nixl_worker_observations(json.dumps([worker])))
+    with pytest.raises(ValueError, match="kv_cache_bytes"):
+        _runtime.nixl_worker_observations(json.dumps(records))
+    saved = resources["runtime_memory"]["provenance"] = json.dumps(provenance)
+    with pytest.raises(ValueError, match="kv_cache_bytes"):
+        _runtime.GroupedPdObservation("prefill", (saved, None, "auto"))
+    with pytest.raises(ValueError, match="kv_cache_bytes"):
+        _merge_resources([resources], {}, source_references=True)
+
+
+@pytest.mark.parametrize(
+    ("change", "diagnostic"),
+    [
+        ("uniform_page", "cache group page contradicts"),
+        ("mamba_page", "Mamba layers of one cache group disagree on their page"),
+        ("mamba_width", "layer views do not match the recorded state tensors"),
+        ("mamba_shape", "layer views do not match the recorded state tensors"),
+        ("mamba_order", "layer views do not match the recorded state tensors"),
+        ("indexer_dtype", "tensor element size contradicts cache dtype"),
+        ("sparse_dtype", "cache group dtype contradicts requested KV precision"),
+        ("sparse_view", "tensor element size contradicts cache dtype"),
+        ("missing_class", "lacks complete layer class evidence"),
+        ("convolution_class", "cache kind contradicts actual layer classes"),
+    ],
+)
+def test_stock_worker_layer_specs_match_the_bound_tensors(tmp_path, change, diagnostic):
+    campaign = _campaign_from_fixture(tmp_path, FIXTURES / "glm53flash_vllm_0330_probe")
+    path, label, _, _ = campaign
+    resources = _import(campaign)["resources"]
+
+    def edit(record):
+        if record["kind"] != "worker":
+            return
+        cache = record["cache"]
+        index = 0 if change.startswith("mamba") else 4
+        group = cache["groups"][index]
+        names = group["layer_names"]
+        role = "INDEXER" if change == "indexer_dtype" else "SPARSE"
+        name = names[-1] if index == 0 else next(n for n in names[1:] if group["layer_specs"][n]["cache_role"] == role)
+        spec = group["layer_specs"][name]
+        views = cache["layer_tensors"][name]
+        if change in ("mamba_page", "uniform_page"):
+            delta = -4096 if change == "mamba_page" else 1
+            group["spec_page_size_bytes"] += delta
+            record["raw_cache_config"]["groups"][index]["page_size_bytes"] += delta
+            if change == "mamba_page":
+                spec["page_size_bytes"] += delta
+        elif change in ("indexer_dtype", "sparse_dtype"):
+            spec["dtype"] = "torch.float32"
+            group["dtype"] = None
+        elif change == "sparse_view":
+            # Keep the tensor's byte span: it now binds two-byte elements to a one-byte FP8 layer.
+            view = views[0]
+            view["shape"][-1] //= 2
+            view["stride_bytes"][-1] = view["element_size_bytes"] = 2
+        elif change == "mamba_width":
+            views[0]["element_size_bytes"] = 1
+        elif change == "mamba_shape":
+            views[0]["shape"][-1] -= 1
+        elif change == "mamba_order":
+            views.reverse()
+        elif change == "missing_class":
+            del group["layer_classes"][name]
+        else:
+            group["layer_classes"][name] = "vllm.models.inkling.nvidia.sconv_swa_attn.InklingConvState"
+
+    _mutate(path, edit, configuration=label, derive=False)
+    _check_rejected_stock_capture(campaign, resources, diagnostic)
+
+
+def test_stock_indexer_binds_its_own_dtype_in_a_mixed_group(tmp_path):
+    from aisim.support.finalization import _merge_resources
+
+    campaign = _campaign_from_fixture(tmp_path, FIXTURES / "glm53flash_vllm_0330_probe")
+    path, label, _, _ = campaign
+
+    def edit(record):
+        if record["kind"] != "worker":
+            return
+        group = record["cache"]["groups"][4]
+        name = next(n for n in group["layer_names"][1:] if group["layer_specs"][n]["cache_role"] == "INDEXER")
+        group["layer_specs"][name]["dtype"] = "torch.float32"
+        group["dtype"] = None
+        for view in record["cache"]["layer_tensors"][name]:
+            view["shape"][-1] //= 4
+            view["stride_bytes"][-1] = view["element_size_bytes"] = 4
+
+    _mutate(path, edit, configuration=label, derive=False)
+    resources = _import(campaign)["resources"]
+    compact = _merge_resources([resources], {}, source_references=True)
+    assert json.loads(compact["runtime_memory"]["provenance"])["observation_provenance"] == "source_references_v2"
+
+
+def test_stock_worker_groups_agree_across_dp_pools_while_allocation_order_can_differ():
+    from aisim import _runtime
+
+    worker = _stock_probe_record("archived", "worker")
+    peer = copy.deepcopy(worker)
+    peer["dp_rank"] = 1
+    peer["cache"]["pool_id"] = "dp1-shared-pool"
+    for group in peer["cache"]["groups"]:
+        group["pool_id"] = peer["cache"]["pool_id"]
+    peer["cache"]["tensor_allocations"].reverse()
+    peer["raw_cache_config"]["tensor_allocations"].reverse()
+    assert json.loads(_runtime.nixl_worker_observations(json.dumps([worker, peer])))
+    group = peer["cache"]["groups"][4]
+    group["layer_specs"][group["layer_names"][-1]]["cache_role"] = "INDEXER"
+    with pytest.raises(ValueError, match="kv_cache_bytes"):
+        _runtime.nixl_worker_observations(json.dumps([worker, peer]))
+    peer["phase"] = peer["instrumentation_binding"]["phase"] = "decode"
+    assert json.loads(_runtime.nixl_worker_observations(json.dumps([peer])))
+    with pytest.raises(ValueError, match="kv_cache_bytes"):
+        _runtime.nixl_worker_observations(json.dumps([worker, peer]))
+    peer["attempt_id"] = peer["instrumentation_binding"]["attempt_id"] = "independent-attempt"
+    assert json.loads(_runtime.nixl_worker_observations(json.dumps([worker, peer])))
+
+
+def test_bare_stock_records_match_scheduler_plans_within_each_capture():
+    from aisim import _runtime
+
+    first = [_stock_probe_record("archived", kind) for kind in ("worker", "scheduler")]
+    second = copy.deepcopy(first)
+    for record in second:
+        record["attempt_id"] = record["instrumentation_binding"]["attempt_id"] = "independent-attempt"
+        record["raw_cache_config"]["tensor_allocations"].reverse()
+        if record["kind"] == "worker":
+            record["cache"]["tensor_allocations"].reverse()
+    projected = json.loads(_runtime.nixl_worker_observations(json.dumps(first)))
+    assert json.loads(_runtime.nixl_worker_observations(json.dumps(first + second))) == projected * 2
+
+
+@pytest.mark.parametrize("observer", ["archived", "minimax", "grouped_pd", "packaged"])
+@pytest.mark.parametrize("kind", ["worker", "scheduler"])
+def test_verified_stock_writers_bind_the_raw_block_count_and_group_specs(observer, kind):
+    from aisim import _runtime
+
+    record = _stock_probe_record(observer, kind)
+    raw = record["raw_cache_config"]
+    _runtime.nixl_worker_observations(json.dumps([record]))
+    edits = [
+        lambda r: r.pop("num_blocks"),
+        lambda r: r.update(num_blocks=True),
+        lambda r: r.pop("groups"),
+        lambda r: r["groups"].pop(),
+        lambda r: r.update(groups=[42, *r["groups"][1:]]),
+        lambda r: r["groups"][0].update(layer_names=None),
+    ]
+    for field in ("layer_names", "spec_type", "block_size", "page_size_bytes"):
+        edits.append(lambda r, k=field: r["groups"][0].pop(k))
+        edits.append(lambda r, k=field: r["groups"][0].update({k: "wrong"}))
+    if kind == "scheduler":
+        # The scheduler's first group is a concrete MambaSpec. The worker records the UniformType wrapper.
+        assert raw["groups"][0]["spec_type"] == _MAMBA
+        edits.extend(
+            [
+                lambda r: r["groups"][0].pop("prefill_checkpoint_alignment"),
+                lambda r: r["groups"][0].update(num_prefill_checkpoint_blocks=0),
+                lambda r: r["groups"][4].update(cache_role="SPARSE"),
+                lambda r: r["groups"][5].update(dtype="torch.float16"),
+            ]
+        )
+    else:
+        assert raw["groups"][0].keys() == {"layer_names", "spec_type", "block_size", "page_size_bytes"}
+    for edit in edits:
+        record["raw_cache_config"] = copy.deepcopy(raw)
+        edit(record["raw_cache_config"])
+        with pytest.raises(ValueError, match="kv_cache_bytes"):
+            _runtime.nixl_worker_observations(json.dumps([record]))
+
+
+@pytest.mark.parametrize(
+    "value,states,accepted",
+    [
+        (-(1 << 63), 1, True),
+        ((1 << 64) - 1, 2176, False),
+        (-(1 << 63) - 1, 2176, False),
+        (1 << 64, 2176, False),
+        (0, 1, True),
+        (-1, 1, True),
+        (-1, 2176, False),
+        (2, 2176, False),
+        (2, 1088, True),
+        ("2361183241434822606849/1180591620717411303427", 2176, False),
+        ("2361183241434822606849/1180591620717411303427", 1088, True),
+        ("-1180591620717411303425/1180591620717411303427", 2176, False),
+        ("0", 1, True),
+        ("-2", 1, True),
+        ("-1/3", 1, True),
+        ("9223372036854775809/9223372036854775811", 2176, True),
+        ("18446744073709551617/18446744073709551619", 2176, True),
+        ("-18446744073709551617", 1, True),
+        ("18446744073709551618/18446744073709551620", 2176, False),
+        ("0/3", 2176, False),
+        ("2/1", 2176, False),
+        ("-0", 2176, False),
+        ("+2", 2176, False),
+        ("02/3", 2176, False),
+        ("1e1000", 2176, False),
+        ("1/0", 2176, False),
+        (1.0, 2176, False),
+        (True, 2176, False),
+    ],
+)
+def test_sparse_layer_token_state_agrees_in_index_detached_and_compact_archives(tmp_path, value, states, accepted):
+    from aisim import _runtime
+    from aisim.support.finalization import _merge_resources
+
+    campaign = _campaign_from_fixture(tmp_path, FIXTURES / "glm53flash_vllm_0330_probe")
+    index, label, _, _ = campaign
+    resources = _import(campaign)["resources"]
+
+    def edit(record):
+        if record["kind"] == "worker":
+            group = record["cache"]["groups"][4]
+            layer = next(
+                name for name in group["layer_names"][1:] if group["layer_specs"][name]["cache_role"] == "SPARSE"
+            )
+            group["layer_specs"][layer]["tokens_per_state"] = value
+            # The 512-byte rows can occupy the whole page or only its unpadded prefix.
+            record["cache"]["layer_tensors"][layer][0]["shape"][1] = states
+
+    _mutate(index, edit, configuration=label, derive=False)
+    if not accepted:
+        _check_rejected_stock_capture(campaign, resources, "sparse MLA kernel states|complete layer spec evidence")
+        return
+
+    resources = _import(campaign)["resources"]
+    _runtime.GroupedPdObservation("prefill", (resources["runtime_memory"]["provenance"], None, "auto"))
+    compact = _merge_resources([resources], {}, source_references=True)
+    _runtime.GroupedPdObservation("prefill", (compact["runtime_memory"]["provenance"], None, "auto"))
+
+
+@pytest.mark.parametrize(
+    "value,states,accepted",
+    [
+        (1, 4, True),
+        ("18446744073709551617/18446744073709551619", 4, True),
+        ("2361183241434822606849/1180591620717411303427", 4, False),
+        ("2361183241434822606849/1180591620717411303427", 2, True),
+        (0, 4, False),
+        (0, 1, True),
+    ],
+)
+def test_tail_cache_token_state_agrees_in_index_detached_and_compact_archives(tmp_path, value, states, accepted):
+    from aisim import _runtime
+    from aisim.support.finalization import _merge_resources
+
+    campaign = _campaign_from_fixture(tmp_path, FIXTURES / "glm53flash_vllm_0330_probe")
+    index, label, _, _ = campaign
+    resources = _import(campaign)["resources"]
+
+    def edit(record):
+        if record["kind"] == "worker":
+            group = record["cache"]["groups"][5]
+            layer = group["layer_names"][2]
+            assert group["layer_classes"][layer] == "vllm.models.glm5next.common.attention.Glm5NextTailCache"
+            group["layer_specs"][layer]["tokens_per_state"] = value
+            shape = record["cache"]["layer_tensors"][layer][0]["shape"]
+            assert shape[1:3] == [2, 4]
+            shape[2] = states
+
+    _mutate(index, edit, configuration=label, derive=False)
+    if not accepted:
+        _check_rejected_stock_capture(campaign, resources, "tail-cache kernel states|complete layer spec evidence")
+        return
+    resources = _import(campaign)["resources"]
+    _runtime.GroupedPdObservation("prefill", (resources["runtime_memory"]["provenance"], None, "auto"))
+    compact = _merge_resources([resources], {}, source_references=True)
+    _runtime.GroupedPdObservation("prefill", (compact["runtime_memory"]["provenance"], None, "auto"))
+
+
+def test_token_state_rejects_scientific_notation_before_numeric_conversion(monkeypatch):
+    from fractions import Fraction
+
+    def unexpected(*args):
+        pytest.fail("an exponent reached numeric conversion")
+
+    monkeypatch.setattr(Fraction, "__new__", unexpected)
+    monkeypatch.setattr(runtime_memory, "Decimal", unexpected, raising=False)
+    assert not runtime_memory._recorded_token_state("1e1000")
+    assert not runtime_memory._recorded_token_state("1/2e1000")
+
+
+@pytest.mark.parametrize(
+    "kind,field",
+    [
+        ("worker", "groups"),
+        ("scheduler", "num_prefill_checkpoint_blocks"),
+        ("scheduler", "host_resident"),
+        ("scheduler", "tokens_per_state"),
+        ("scheduler", "dtype"),
+        ("worker", "invalid_token_state"),
+    ],
+)
+def test_stock_raw_groups_agree_through_indexed_import_and_compaction(tmp_path, kind, field):
+    from aisim import _runtime
+    from aisim.support.finalization import _merge_resources
+
+    campaign = _campaign_from_fixture(tmp_path, FIXTURES / "glm53flash_vllm_0330_probe")
+    path, label, _, _ = campaign
+    resources = _import(campaign)["resources"]
+    provenance = json.loads(resources["runtime_memory"]["provenance"])
+    worker = next(a["evidence"] for a in provenance["artifacts"] if a["evidence"]["kind"] == "worker")
+    mla = worker["cache"]["groups"][4]
+    assert mla["spec_type"] == _V033_SPEC + "UniformTypeKVCacheSpecs"
+    assert {s["cache_role"] for s in mla["layer_specs"].values()} == {"INDEXER", "SPARSE"}
+    compact = _merge_resources([resources], {}, source_references=True)
+    _runtime.GroupedPdObservation("prefill", (compact["runtime_memory"]["provenance"], None, "auto"))
+
+    def edit(record):
+        if record["kind"] != kind:
+            return
+        raw = record["raw_cache_config"]
+        if field == "groups":
+            del raw["groups"]
+        elif field == "invalid_token_state":
+            group = record["cache"]["groups"][4]
+            name = next(
+                name for name in group["layer_names"][1:] if group["layer_specs"][name]["cache_role"] == "SPARSE"
+            )
+            group["layer_specs"][name]["tokens_per_state"] = "garbage"
+        elif field == "num_prefill_checkpoint_blocks":
+            raw["groups"][0]["num_prefill_checkpoint_blocks"] = 0
+        elif field == "host_resident":
+            raw["groups"][0]["host_resident"] = True
+        else:
+            # The scheduler broadcasts its first concrete MLA spec to every layer in this group.
+            group = record["cache"]["groups"][4]
+            assert group["spec_type"] == _V033_SPEC + "MLAAttentionSpec"
+            group["layer_specs"][group["layer_names"][1]][field] = 2 if field == "tokens_per_state" else "torch.float16"
+
+    _mutate(path, edit, configuration=label, derive=False)
+    with pytest.raises(
+        ValueError,
+        match="layer spec evidence|raw cache group"
+        if field in ("invalid_token_state", "host_resident")
+        else "cache group geometry disagrees"
+        if field in ("tokens_per_state", "dtype")
+        else _RAW,
+    ):
+        _import(campaign)
+    provenance["observations_index"]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    for artifact in provenance["artifacts"]:
+        data = (path.parent / artifact["path"]).read_bytes()
+        artifact.update(evidence=json.loads(data), sha256=hashlib.sha256(data).hexdigest())
+        if artifact["evidence"]["kind"] == kind:
+            with pytest.raises(ValueError, match="kv_cache_bytes"):
+                _runtime.nixl_worker_observations(json.dumps([artifact["evidence"]]))
+    saved = resources["runtime_memory"]["provenance"] = json.dumps(provenance)
+    with pytest.raises(ValueError, match="kv_cache_bytes"):
+        _runtime.GroupedPdObservation("prefill", (saved, None, "auto"))
+    with pytest.raises(ValueError, match="kv_cache_bytes"):
+        _merge_resources([resources], {}, source_references=True)
+
+
+@pytest.mark.parametrize(
+    ("layout", "edit", "condition"),
+    [
+        ("attention", None, 1),
+        ("mamba_hybrid", None, 2),
+        ("block_outer_short", None, 3),
+        ("kernel_view", None, 3),
+        ("glm_tp4", _attention_without_mla, 4),
+        ("glm_tp4", _other_state_dtype, 5),
+    ],
+    ids=["attention", "mamba_hybrid", "block_outer_short", "kernel_view", "attention_without_mla", "other_state_dtype"],
+)
+def test_import_of_a_record_outside_the_conditions_is_complete_and_gives_the_reason(tmp_path, layout, edit, condition):
+    path, launches = observation_fixture(tmp_path, layout=layout)
+    if edit is not None:
+        _mutate(path, edit)
+    result = validate_observations(path, launches)["tp2"]
+    assert (result["status"], result["diagnostics"]) == ("complete", [])
+    assert all("transfer_bytes_per_block" not in group for group in result["resources"]["cache_groups"])
+    assert result["transfer_bytes_reason"] == _TRANSFER_REFUSALS[condition - 1]
+    # The reason is no part of the provenance, which a finalized session compares byte for byte.
+    assert "transfer_bytes" not in result["resources"]["runtime_memory"]["provenance"]
+
+
+@pytest.mark.parametrize("moved", ["dp_rank_1", "decode_phase"])
+def test_import_of_ranks_that_give_different_values_is_complete_and_gives_the_reason(tmp_path, moved):
+    # One Mamba group lies 4,096 bytes further in its block row in the worker records of DP rank 1, or in those of the
+    # decode phase, which runs with prefix caching too, so the ranks or the phases give different values. The import
+    # compares the allocations inside one engine core only: the TP workers of one get the same tensors
+    # (vLLM 0.33.0 v1/core/kv_cache_planning.py:1505-1508, :1583-1595, :1620-1628). The DP row is a built difference
+    # between two engine cores that tests how the writer handles values that differ, not a record of one launch.
+    path, launches = observation_fixture(tmp_path, layout="glm_tp4")
+    if moved == "dp_rank_1":
+        move = _shift_group(3)
+        _mutate(path, lambda record: move(record) if record["dp_rank"] == 1 else None)
+    else:
+        move = _shift_group(3)
+        _mutate(path, lambda record: move(record) if record["phase"] == "decode" else None)
+    result = validate_observations(path, launches)["tp2"]
+    assert (result["status"], result["diagnostics"]) == ("complete", [])
+    assert all("transfer_bytes_per_block" not in group for group in result["resources"]["cache_groups"])
+    assert result["transfer_bytes_reason"] == runtime_observations._TRANSFER_VALUES_DIFFER
+
+
+def test_import_of_values_that_do_not_cover_each_cache_group_is_complete_and_gives_the_reason(tmp_path, monkeypatch):
+    # With every cache shape let through, the records of one MLA group give a region table without groups.
+    monkeypatch.setattr(runtime_observations, "_transfer_shape_refusal", lambda cache, runtime_version: None)
+    path, launches = observation_fixture(tmp_path, layout="kernel_view")
+    result = validate_observations(path, launches)["tp2"]
+    assert (result["status"], result["diagnostics"]) == ("complete", [])
+    assert all("transfer_bytes_per_block" not in group for group in result["resources"]["cache_groups"])
+    assert result["transfer_bytes_reason"] == _TRANSFER_EVIDENCE_GAP
+
+
+def _without_prefix_caching(cache):
+    cache["prefix_caching"]["enable_prefix_caching"] = False
+
+
+@pytest.mark.parametrize(
+    ("edits", "expected"),
+    [
+        ((_without_prefix_caching, _storage_beyond_the_block_rows), _TRANSFER_REFUSALS[5]),
+        ((_storage_beyond_the_block_rows,), _TRANSFER_REFUSALS[1]),
+        ((), runtime_observations._TRANSFER_LAYOUT_REFUSAL),
+        ((_plain, _without_prefix_caching), _TRANSFER_REFUSALS[0]),
+    ],
+    ids=["no_prefix_caching_and_a_storage_tail", "a_storage_tail", "live_record", "no_hybrid_evidence"],
+)
+def test_transfer_outcome_of_a_record_without_prefix_caching_is_the_phase_text(edits, expected):
+    # The merge of a role takes its value from the records of the phases with prefix caching alone, so a record of a
+    # phase without prefix caching gives the phase text before the other conditions, after the text of condition 1.
+    cache = _live_worker_caches()[0]
+    for edit in edits:
+        edit(cache)
+    assert runtime_observations._transfer_outcome(cache, "0.33.0") == expected
+
+
+def _shorter_block_rows(record):
+    """Space the block rows of a glm_tp4 worker record one indexer kernel page closer, with its views.
+
+    The pages of every layer still fit in the shorter row, so the import accepts the record, and its storage keeps a
+    tail after the last row: the record is outside condition 2.
+    """
+    if record["kind"] != "worker":
+        return
+    cache = record["cache"]
+    stride = 13_512_576  # 3,199 indexer kernel pages of 4,224 bytes, one page less than the pool page
+    for allocation in cache["tensor_allocations"]:
+        allocation["block_stride"] = stride
+    for entries in cache["layer_tensors"].values():
+        for view in entries:
+            if view["kernel_block_stride"]:
+                view["kernel_block_stride"] = stride // view["stride_bytes"][0]
+                view["shape"][0] = (cache["num_blocks"] - 1) * view["kernel_block_stride"] + 17
+            else:
+                view["stride_bytes"][0] = stride
+
+
+def test_import_takes_the_transfer_bytes_from_prefill_when_decode_without_prefix_caching_has_a_storage_tail(tmp_path):
+    # The decode phase runs without prefix caching, and its block rows leave a tail in the storage, so its records
+    # are outside condition 2. They do not change the value, which the prefill phase with prefix caching gives.
+    path, launches = observation_fixture(tmp_path, layout="glm_tp4", decode_prefix_caching=False)
+    _mutate(path, lambda record: _shorter_block_rows(record) if record["phase"] == "decode" else None)
+    result = validate_observations(path, launches)["tp2"]
+    assert (result["status"], result["diagnostics"]) == ("complete", [])
+    assert [group["transfer_bytes_per_block"] for group in result["resources"]["cache_groups"]] == LIVE_TRANSFER_BYTES
+    assert "transfer_bytes_reason" not in result
+
+
+def test_import_of_a_decode_phase_without_prefix_caching_gives_the_phase_text(tmp_path):
+    # The mamba_hybrid records are outside condition 2 too. A phase without prefix caching gives the phase text first.
+    path, launches = observation_fixture(tmp_path, layout="mamba_hybrid", decode_prefix_caching=False)
+    attempt_id = json.loads(path.read_text())["configurations"]["tp2"]["active_attempt_id"]
+    decode = runtime_observations.validate_observation_phase(
+        path, "tp2", launches["tp2"], phase="decode", attempt_id=attempt_id
+    )
+    assert (decode["status"], decode["diagnostics"]) == ("complete", [])
+    assert decode["transfer_bytes_reason"] == _TRANSFER_REFUSALS[5]
+
+
+@pytest.mark.unit
+def test_detached_selection_rejects_conflicting_rank_transfer_vectors(tmp_path):
+    from aisim import _runtime
+
+    path, launches = observation_fixture(tmp_path, layout="glm_tp4")
+    move = _shift_group(3)
+    _mutate(path, lambda record: move(record) if record["dp_rank"] == 1 else None)
+    result = validate_observations(path, launches)["tp2"]
+    resources = result["resources"]
+    evidence = (resources["runtime_memory"]["provenance"], None, "auto")
+    groups = resources["cache_groups"]
+    _runtime.GroupedPdObservation("prefill", evidence, groups=json.dumps(groups))
+    for widths in (LIVE_TRANSFER_BYTES, [18_452_480] * 4 + [30_889_344, 1_204_352]):
+        declared = [{**group, "transfer_bytes_per_block": width} for group, width in zip(groups, widths, strict=True)]
+        with pytest.raises(ValueError, match="transfer_bytes_per_block"):
+            _runtime.GroupedPdObservation("prefill", evidence, groups=json.dumps(declared))

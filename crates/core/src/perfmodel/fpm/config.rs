@@ -357,6 +357,9 @@ pub struct ForwardPassPerfModelConfig {
     /// Full independent model identity, precision and resource profile.
     #[serde(default)]
     pub fpm_profile: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Resolved profile checkpoint: the exact Hub repository or an absolute local directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fpm_checkpoint_source: Option<String>,
 
     /// `tp`, `pp`, `attention_dp`, `moe_tp_size` and `moe_ep_size` hold
     /// [`UNKNOWN_SIZE`] for a fact recorded as `"unknown"`.
@@ -485,6 +488,13 @@ impl<'de> Deserialize<'de> for ForwardPassPerfModelConfig {
     }
 }
 
+/// Checkpoint facts held only while selecting and building a model.
+#[derive(Debug, PartialEq)]
+pub(crate) struct ProfileRegistration {
+    pub registered: bool,
+    pub source: String,
+}
+
 impl ForwardPassPerfModelConfig {
     pub fn new(
         model: impl Into<String>,
@@ -501,6 +511,7 @@ impl ForwardPassPerfModelConfig {
             worker_type,
             backend_version: None,
             fpm_profile: None,
+            fpm_checkpoint_source: None,
             tp: 1,
             pp: 1,
             attention_dp: 1,
@@ -603,7 +614,9 @@ impl ForwardPassPerfModelConfig {
 
     /// Retain registry availability for native candidate selection without
     /// adding transient registry facts to the serialized request.
-    pub(crate) fn resolve_with_registration(self) -> Result<(Self, Option<bool>), AicError> {
+    pub(crate) fn resolve_with_registration(
+        self,
+    ) -> Result<(Self, Option<ProfileRegistration>), AicError> {
         // Normalization already reads snapshot members (learned artifacts and
         // checkpoints), so their I/O failures are snapshot I/O, never missing
         // performance data, exactly as during restoration.
@@ -614,7 +627,7 @@ impl ForwardPassPerfModelConfig {
         }
     }
 
-    fn normalize(mut self) -> Result<(Self, Option<bool>), AicError> {
+    fn normalize(mut self) -> Result<(Self, Option<ProfileRegistration>), AicError> {
         self.estimator_config.resolve_defaults();
         // Resolve the inputs a snapshot owns against its directory before
         // anything validates or reads them.
@@ -658,11 +671,16 @@ impl ForwardPassPerfModelConfig {
         {
             self.speculation = None;
         }
-        let registered = if self.fpm_profile.is_some() {
+        let (registered, supports_sol) = if self.fpm_profile.is_some() {
             self.estimator_config
                 .fpm_interpolation
                 .validate_profile_options()?;
-            if self.dcp.is_some() {
+            let direct_sglang_dcp1 = self.backend == BackendKind::Sglang
+                && self.dcp == Some(1)
+                && self.estimation_mode == EstimationMode::FpmInterpolation
+                && self.estimator_config.fpm_interpolation.method
+                    == super::FpmInterpolationMethod::Direct;
+            if self.dcp.is_some() && !direct_sglang_dcp1 {
                 return Err(invalid_config(
                     "fpm_profile does not describe recorded DCP identity",
                 ));
@@ -681,7 +699,19 @@ impl ForwardPassPerfModelConfig {
             }
             #[cfg(feature = "python")]
             {
-                let facts = crate::py::validate_forward_pass_profile(&self)?;
+                let facts = crate::py::validate_forward_pass_profile(
+                    &self,
+                    self.fpm_checkpoint_source.as_deref(),
+                )?;
+                if self.estimation_mode == EstimationMode::FpmInterpolation
+                    && self.estimator_config.fpm_interpolation.method
+                        == super::FpmInterpolationMethod::Sol
+                {
+                    if let Some(reason) = facts.unsupported_sol_reason {
+                        return Err(invalid_config(&reason));
+                    }
+                }
+                self.fpm_checkpoint_source = Some(facts.source.clone());
                 self.fpm_profile = Some(facts.profile);
                 self.gemm_quant_mode = Some(facts.gemm_quant_mode);
                 self.moe_quant_mode = Some(facts.moe_quant_mode);
@@ -689,22 +719,58 @@ impl ForwardPassPerfModelConfig {
                 self.kvcache_quant_mode = Some(facts.kvcache_quant_mode);
                 self.comm_quant_mode = Some(facts.comm_quant_mode);
                 self.attention_backend = Some(facts.attention_backend);
-                self.fpm_resources()?;
-                Some(facts.registered)
+                // A draft profile still identifies measured timing rows. vLLM PP1 cache
+                // sizing and replay call fpm_resources themselves and require the missing
+                // block. Other configurations never read it: replay sizes capacity with the
+                // analytical estimate and uses the profile for timing only.
+                if self
+                    .fpm_deployment()?
+                    .is_some_and(|deployment| deployment.get("resources").is_some())
+                    || self.validate_fpm_execution()?.is_some()
+                {
+                    self.fpm_resources()?;
+                }
+                // Auto must have a roofline for the observed state precision.
+                // Preserve explicit SOL's measured-hit/query-time contract:
+                // unsupported KDA transfer still fails at the operator boundary.
+                let supports_sol = facts.supports_sol
+                    && (self.estimator_config.fpm_interpolation.method
+                        != super::FpmInterpolationMethod::Auto
+                        || facts.supports_sol_state);
+                (
+                    Some(ProfileRegistration {
+                        registered: facts.registered,
+                        source: facts.source,
+                    }),
+                    Some(supports_sol),
+                )
             }
             #[cfg(not(feature = "python"))]
             return Err(invalid_config(
                 "FPM profile validation requires the python feature",
             ));
         } else {
-            None
+            (None, None)
         };
-        self.estimator_config.fpm_interpolation.method = self
-            .estimator_config
-            .fpm_interpolation
-            .method
-            .resolve(registered)?;
-        if self.estimator_config.fpm_interpolation.method == super::FpmInterpolationMethod::Direct
+        self.estimator_config.fpm_interpolation.method =
+            self.estimator_config.fpm_interpolation.method.resolve(
+                if self.estimation_mode != EstimationMode::FpmInterpolation
+                    && self.estimator_config.fpm_interpolation.method
+                        == super::FpmInterpolationMethod::Sol
+                {
+                    // The op-level candidate does not use this roofline.
+                    // Auto validates it if selection reaches FPM compilation.
+                    None
+                } else {
+                    supports_sol
+                },
+            )?;
+        // An unused inner method cannot restrict op-level timing, including
+        // after normalized configuration round trips. Automatic selection
+        // checks this again at the direct compiler boundary if it attempts FPM.
+        if self.estimation_mode == EstimationMode::FpmInterpolation
+            && self.estimator_config.fpm_interpolation.method
+                == super::FpmInterpolationMethod::Direct
             && self.database_mode != DatabaseMode::Silicon
         {
             return Err(invalid_config(
@@ -719,6 +785,9 @@ impl ForwardPassPerfModelConfig {
     }
 
     pub(crate) fn validate(&self) -> Result<(), AicError> {
+        if self.fpm_checkpoint_source.is_some() && self.fpm_profile.is_none() {
+            return Err(invalid_config("fpm_checkpoint_source requires fpm_profile"));
+        }
         crate::perfmodel::execution_profile::validate_config(self)?;
         if self.estimator_config.state_snapshot.is_some()
             && (self.estimation_mode == EstimationMode::Auto
@@ -811,14 +880,26 @@ impl ForwardPassPerfModelConfig {
                     ));
                 }
             }
-            if self.nextn != 0
+            // MTP (`nextn > 0` or an `mtp` scheme) is priced from measured
+            // rounds; construction checks the artifact's recorded depth. The
+            // mixed composition's interpolation fallback cannot price MTP.
+            let speculative = self.nextn != 0
                 || self
                     .speculation
                     .as_ref()
-                    .is_some_and(|speculation| speculation.kind != "none")
+                    .is_some_and(|speculation| speculation.kind != "none");
+            if speculative && self.estimator_config.temporary_mixed_composition.is_some() {
+                return Err(invalid_config(
+                    "temporary_mixed_composition does not support speculative decoding",
+                ));
+            }
+            if self
+                .speculation
+                .as_ref()
+                .is_some_and(|speculation| !matches!(speculation.kind.as_str(), "none" | "mtp"))
             {
                 return Err(invalid_config(
-                    "fpm_learned does not support speculative decoding",
+                    "fpm_learned supports MTP speculative decoding only",
                 ));
             }
         } else if learned.artifact_path.is_some() || learned.checkpoint_path.is_some() {
@@ -1255,7 +1336,13 @@ mod tests {
         }
         let mut speculative = companion;
         speculative.nextn = 1;
-        assert!(speculative.validate().is_err());
+        assert!(
+            speculative
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("temporary_mixed_composition does not support speculative decoding")
+        );
     }
 
     #[test]
@@ -1517,10 +1604,27 @@ mod tests {
     }
 
     #[test]
-    fn learned_normalization_rejects_mtp_before_reading_the_artifact() {
+    fn learned_configuration_accepts_mtp_and_rejects_other_schemes() {
+        // MTP passes configuration validation; construction then checks the
+        // artifact's recorded training depth.
+        for fields in [
+            serde_json::json!({"nextn": 3}),
+            serde_json::json!({"speculation": {"kind": "mtp", "params": {"depth": 3}}}),
+        ] {
+            let mut value = serde_json::json!({
+                "estimation_mode": "fpm_learned",
+                "estimator_config": {"fpm_learned": {"artifact_path": "seed.json", "adaptation": "frozen"}}
+            });
+            value
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            config(value).validate().unwrap();
+        }
         let error = config(serde_json::json!({
             "estimation_mode": "fpm_learned",
-            "speculation": {"kind": "mtp", "params": {"depth": 3}},
+            "backend": "vllm",
+            "speculation": {"kind": "ngram", "params": {"num_speculative_tokens": 2}},
             "estimator_config": {"fpm_learned": {"artifact_path": "missing-seed.json", "adaptation": "frozen"}}
         }))
         .normalize()
@@ -1528,7 +1632,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("fpm_learned does not support speculative decoding"),
+                .contains("fpm_learned supports MTP speculative decoding only"),
             "{error}"
         );
     }
@@ -1561,7 +1665,7 @@ mod tests {
                 .validate()
                 .unwrap_err()
                 .to_string()
-                .contains("fpm_learned does not support speculative decoding")
+                .contains("fpm_learned supports MTP speculative decoding only")
         );
     }
 
@@ -2250,6 +2354,51 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("deployment_limits.context_length must be a positive integer")
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "embed-python")]
+    fn explicit_profile_accepts_text_only_but_rejects_unrecorded_quantization() {
+        pyo3::Python::initialize();
+        let checkpoint = tempfile::tempdir().unwrap();
+        std::fs::write(
+            checkpoint.path().join("config.json"),
+            r#"{"architectures":["TestDecoderForCausalLM"]}"#,
+        )
+        .unwrap();
+        let model = checkpoint.path().to_str().unwrap();
+        let mut cfg = config(serde_json::json!({
+            "model": model, "system": "test_gpu", "backend_version": "0.27.0",
+            "estimation_mode": "fpm_interpolation",
+            "fpm_profile": {
+                "schema_version": 1, "model": model, "model_revision": "test-v1",
+                "architecture": "TestDecoderForCausalLM", "context_length": 4096,
+                "num_experts": 1, "provenance": "Synthetic validation fixture",
+                "deployments": [{
+                    "system": "test_gpu", "backend": "vllm", "backend_version": "0.27.0",
+                    "tp": 1, "dp": 1, "moe_tp": 1, "moe_ep": 1,
+                    "gemm_quant_mode": "bfloat16", "moe_quant_mode": "bfloat16",
+                    "fmha_quant_mode": "bfloat16", "comm_quant_mode": "half", "kv_cache_dtype": "fp8",
+                    "resources": {
+                        "weights_bytes": 100, "activations_bytes": 20, "runtime_overhead_bytes": 30,
+                        "comm_overhead_bytes": 10, "cache_layout": "linear", "kv_bytes_per_token": 10,
+                        "max_num_tokens": 4096, "max_batch_size": 32,
+                        "provenance": "Synthetic rank-local resource fixture"
+                    }
+                }]
+            },
+            "estimator_config": {"fpm_interpolation": {"text_only": true}}
+        }));
+        cfg.clone().resolve().unwrap();
+        cfg.estimator_config
+            .fpm_interpolation
+            .unrecorded_quant_modes = vec![super::super::UnrecordedFpmQuantMode::Fmha];
+        assert!(
+            cfg.resolve()
+                .unwrap_err()
+                .to_string()
+                .contains("fpm_profile does not support unrecorded_quant_modes")
         );
     }
 

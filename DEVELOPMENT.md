@@ -25,9 +25,7 @@ their compatibility tests; for that work, install Git LFS and run
 
 ### 2. Install Development Dependencies
 
-Install Python 3.11–3.13, `uv`, Rust/Cargo, and a C/C++ compiler plus platform
-linker first. Maturin builds the native extension during sync; see the
-[platform and source-build requirements](docs/getting-started/installation.md#use-current-source).
+Install Python 3.11–3.14, `uv`, Rust/Cargo, and a C/C++ compiler plus platform linker first. Maturin builds the native extension during sync; see the [platform and source-build requirements](docs/getting-started/installation.md#use-current-source).
 
 ```bash
 uv sync --project python/aisim --extra dev
@@ -46,6 +44,20 @@ To activate the environment:
 ```bash
 source python/aisim/.venv/bin/activate
 ```
+
+### Operation data for Rust tests
+
+Operation tables are not in the repository. Python tests fetch the pinned Hugging Face dataset on first use. Rust
+tests read a systems directory instead; compose it once and export it before `cargo test`
+(about 180 MB downloaded to the data cache on the first run):
+
+```bash
+export AICONFIGURATOR_SYSTEMS_PATH="$(python scripts/ci/compose_systems_root.py)"
+cargo test --workspace
+```
+
+Rust tests locate data through `crate::test_systems::path`; spec YAML files always come from the in-tree packaged
+directory.
 
 ### 3. Install Pre-Commit Hooks
 
@@ -133,8 +145,8 @@ python scripts/ci/check_documentation_links.py
 It checks inline/image links and reference definitions in the root README,
 development/contribution guides, `docs/`, the application README, and
 `python/aisim/docs/`. It also checks `REVIEW.md`, scoped `AGENTS.md` and
-`CLAUDE.md` files, and Markdown in the project and package skill directories
-and package Claude rules. It uses Markdown parsing to ignore code examples and HTML
+`CLAUDE.md` files, and Markdown in the project skill directories and package
+Claude rules. It uses Markdown parsing to ignore code examples and HTML
 comments. Diagnostics point to the containing Markdown block. Remote URLs,
 heading anchors, and HTML links require separate review. Run the actual
 documented commands when their behavior changes; link checks do not validate
@@ -188,8 +200,6 @@ Explore the automation helpers under `python/aisim/tools/automation/`.
   `python/aisim/docs/`
 - **Issues**: Open an issue on
   [GitHub](https://github.com/ai-dynamo/aisim/issues)
-- **Examples**: Explore `python/aisim/tools/simple_sdk_demo/` for SDK usage
-  examples
 
 ## License
 

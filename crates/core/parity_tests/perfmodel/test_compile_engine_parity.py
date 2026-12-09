@@ -37,6 +37,9 @@ import collections
 import contextlib
 import io
 import json
+from importlib.resources import files
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 
@@ -80,7 +83,7 @@ pytestmark = pytest.mark.integration
 #            Fallback-MLA path and the sglang perf tables.
 #   trtllm : gpt-oss-20b (MoE -> exercises the `TrtllmAlltoall` flavor +
 #            trtllm comm quant + trtllm MoE) and Nemotron-Super-49B (dense,
-#            CustomAllReduce-heavy), both b200_sxm/trtllm/current (1.3.0rc20). The MoE
+#            CustomAllReduce-heavy), both b200_sxm/trtllm/current. The MoE
 #            case is the load-bearing one: it is the only subset member that
 #            hits the trtllm dispatch-flavor branch.
 _SUBSET_IDS_BY_BACKEND = {
@@ -311,6 +314,55 @@ _CHUNKED_PREFILL_SHAPES = [
 
 def _chunked_prefill_key(ctx_tokens: int, gen_tokens: int, isl: int, osl: int, prefix: int) -> str:
     return f"chunked_prefill::ctx{ctx_tokens}_gen{gen_tokens}_isl{isl}_osl{osl}_prefix{prefix}::mixed_step"
+
+
+# One full-model decode forward at batch 1 with 1,024 past tokens.
+_KIMI_K31_GB300_OPS = {
+    "kimi_k31_gb300_tp8::fused_allreduce_ms": "generation_kimi_fused_allreduce",
+    "kimi_k31_gb300_tp8::fused_moe_ms": "generation_kimi_fused_moe",
+}
+
+
+def _kimi_k31_gb300_references() -> dict[str, float]:
+    # Extend the bundled K3 geometry with the supported DSA indexer, as in the K3.1 model tests.
+    model = "moonshotai/Kimi-K3.1-Pro"
+    config_file = files("aisim_core").joinpath("model_configs/moonshotai--Kimi-K3_config.json")
+    raw = json.loads(config_file.read_bytes())
+    raw["architectures"] = ["KimiK31ForConditionalGeneration"]
+    raw["model_type"] = "kimi_k31"
+    text_config = raw["text_config"]
+    text_config["dsa_config"] = {
+        "dsa_layers": text_config["linear_attn_config"]["full_attn_layers"],
+        "index_topk": 2048,
+        "index_head_dim": 128,
+        "index_num_heads": 32,
+        "index_rope_dim": 0,
+        "index_k_norm_type": "layernorm",
+        "index_topk_freq": 1,
+        "index_skip_topk_offset": 1,
+    }
+    with TemporaryDirectory() as tmp, contextlib.chdir(tmp):
+        checkpoint = Path(model)
+        checkpoint.mkdir(parents=True)
+        (checkpoint / "config.json").write_text(json.dumps(raw))
+        spec = engine.compile_engine(
+            model,
+            "gb300",
+            "sglang",
+            "0.5.21",
+            tp_size=8,
+            moe_tp_size=8,
+            moe_quant_mode="w4a8_mxfp4_mxfp8",
+            attention_backend="flashmla",
+        )
+        _, entries = engine.EngineHandle(spec).run_static_per_op(batch_size=1, isl=1024, osl=2, mode="static_gen")
+    results = _fold_per_op_entries(entries)
+    return {key: results[name][0] for key, name in _KIMI_K31_GB300_OPS.items()}
+
+
+def test_kimi_k31_gb300_calibrated_decode():
+    for key, actual in _kimi_k31_gb300_references().items():
+        _assert_within(key, _golden_reference(key), actual, backend="sglang")
 
 
 class TestCompileEngineStaticParity:
@@ -598,8 +650,9 @@ def _build_wideep_sglang():
         _WIDEEP_SGLANG_SYSTEM,
         "sglang",
         _WIDEEP_SGLANG_VERSION,
-        # Current-slot primary data plus approved cross-version donors for
-        # the large-EP tables form the production H200 query shape.
+        # This version's primary data plus approved cross-version donors for
+        # the large-EP tables; a frozen data coordinate outside the slots.
+        allow_unlisted_version=True,
     )
     assert database is not None, f"missing shipped {_WIDEEP_SGLANG_SYSTEM}/sglang/{_WIDEEP_SGLANG_VERSION} database"
     compute_eps = database.moe_expert_compute_coverage(
@@ -649,8 +702,9 @@ def _build_gb200_wideep_sglang():
         _GB200_WIDEEP_SGLANG_SYSTEM,
         "sglang",
         _GB200_WIDEEP_SGLANG_VERSION,
-        # Current-slot primary data plus approved cross-version donors for
-        # the large-EP tables form the production GB200 query shape.
+        # This version's primary data plus approved cross-version donors for
+        # the large-EP tables; a frozen data coordinate outside the slots.
+        allow_unlisted_version=True,
     )
     assert database is not None, (
         f"missing shipped {_GB200_WIDEEP_SGLANG_SYSTEM}/sglang/{_GB200_WIDEEP_SGLANG_VERSION} database"
@@ -826,7 +880,8 @@ def _build_wideep_trtllm():
     shared by the parity test (handle side) and the golden capture."""
     from aisim.sdk import common
 
-    database = _quiet(perf_database.get_database, "gb200", "trtllm", "1.3.0rc20")
+    # A frozen data coordinate outside the queryable slots.
+    database = _quiet(perf_database.get_database, "gb200", "trtllm", "1.3.0rc20", allow_unlisted_version=True)
     if database is None:
         pytest.skip("no perf database for gb200/trtllm/1.3.0rc20")
     model_config = config.ModelConfig(

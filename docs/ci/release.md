@@ -5,7 +5,7 @@ SPDX-License-Identifier: Apache-2.0
 
 # Release artifacts and qualification
 
-AISim 0.15.0 has one product version and exactly two release artifacts:
+AISim 0.16.0 has one product version and exactly two release artifacts:
 
 | Artifact | Build manifest | Public purpose |
 | --- | --- | --- |
@@ -22,7 +22,7 @@ Python import namespaces are removed. See the [migration guide](../aic-backward-
 builds and validates the output directory afterward. A release build fails if
 an additional wheel, source distribution, or crate appears.
 
-Both artifacts use version `0.15.0`. The wheel builds its native extension from
+Both artifacts use version `0.16.0`. The wheel builds its native extension from
 the same Rust source as the published crate; it does not install a second core
 distribution.
 
@@ -144,8 +144,8 @@ with different or unrecorded bytes fails; backport its provenance rather than
 silently skipping the check.
 
 Nightly builds stamp a dev suffix with `scripts/release/apply_dev_version.py` before
-building: the wheel becomes `0.15.0.devYYYYMMDD` (PEP 440) and the crate
-`0.15.0-dev.YYYYMMDD` (SemVer — cargo rejects the PEP 440 spelling, and the
+building: the wheel becomes `0.16.0.devYYYYMMDD` (PEP 440) and the crate
+`0.16.0-dev.YYYYMMDD` (SemVer — cargo rejects the PEP 440 spelling, and the
 dotted date is a numeric identifier so pre-release versions order
 numerically). The wheel form follows the ai-dynamo/dynamo nightly
 convention. The release script accepts only this suffix pair and still
@@ -160,7 +160,11 @@ Full CI uploads `license-artifacts` for trusted PR copies and post-merge pushes
 to `main` and `release/*`. It contains `deps.csv` (Python and Rust dependency
 versions and licenses), `deps-diff.csv`, and `evidence.json` with the source and
 comparison commit identities. PR evidence compares with the validated PR base;
-post-merge evidence compares with the push's previous commit. Missing baseline
+`release/*` evidence and superseded `main` commits compare with the push's
+previous commit. Other `main` evidence compares with the last full-scope main
+commit whose prediction and license comparisons completed successfully, with a
+selection failure when no validated ancestor can be established
+([batched main validation](README.md#batched-main-validation)). Missing baseline
 inputs fail CI. Python inventories resolve runtime requirements at collection
 time on amd64/Python 3.12; they are not a wheel payload or a frozen PyPI lock.
 An unchanged Python manifest reuses the same resolution for both commits.
@@ -197,7 +201,7 @@ Main branch nightly CI builds the approved release surface: one `aisim` wheel pe
 architecture and one `aisim-core` Rust source crate. A changes guard compares
 `main` with the last successful scheduled nightly. The build stamps a dev version using the original UTC run-creation date followed
 by its zero-padded ten-digit workflow run number, for example
-`0.15.0.dev202609170000001234`. Scheduled and manual runs have distinct versions;
+`0.16.0.dev202609170000001234`. Scheduled and manual runs have distinct versions;
 retries retain the same version, and later dates sort after earlier dates. Builds
 use pinned tooling and record checksums and provenance.
 

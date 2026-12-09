@@ -116,7 +116,7 @@ Use the [Collector README](../../python/aisim/collector/README.md) and the colle
 required by `AGENTS.md`. Cases live under `python/aisim/collector/cases/`;
 model-specific cases belong under `models/`, and reusable operation shapes
 under `base_ops/`. For a new collector operation, follow the
-[collector operation runbook](../../python/aisim/.claude/skills/aic-collector-op-development/SKILL.md).
+[collector operation runbook](../../.agents/skills/aisim-onboard-op-collector-code/SKILL.md).
 
 Run the intended backend/runtime on the intended hardware, retain the effective
 model and runtime identity, and finalize accepted staging output as Parquet
@@ -219,7 +219,14 @@ with its derivation beside the native entry. Validation must admit only the
 relations enabled by the chosen transfer policy and available reference data.
 
 Exercise SILICON failure without data, permitted HYBRID/EMPIRICAL transfer,
-restrictive-policy failure, reference ordering, and eventual own-data precedence.
-`fp8_static` additionally requires its overhead tables. Checkpoint-to-precision
-resolution and hardware compatibility are separate contracts; reachability of an
-estimate does not prove that the backend can execute the checkpoint.
+restrictive-policy failure, reference ordering, and eventual own-data
+precedence. `fp8_static` additionally requires its overhead tables. A GEMM table
+with its own `fp8_static` rows needs no `compute_scale` table. Rows that the
+shared layer takes from a sibling version also count. The engine then needs
+`scale_matrix` only for a low-precision input, but the list of supported GEMM
+modes contains the mode only when the `scale_matrix` table has `fp8` rows. The
+measurement contract of a `fp8_static` row is in
+[GEMM precision transfer](methods/op-level.md#gemm-precision-transfer).
+Checkpoint-to-precision resolution and hardware compatibility are separate
+contracts; reachability of an estimate does not prove that the backend can
+execute the checkpoint.

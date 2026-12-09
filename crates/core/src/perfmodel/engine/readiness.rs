@@ -14,6 +14,7 @@ use crate::common::enums::{
 use crate::config::PerfSource;
 use crate::operators::Op;
 use crate::operators::fpm_forward::{FpmForwardOp, FpmInterpolation, FpmPhase};
+use crate::operators::kimi_fused_allreduce::needs_component_fallback;
 use crate::perf_database::moe::MoeKernel;
 use crate::perf_database::{PerfDatabase, kernel_source_ok, parquet_loader::PerfReader};
 
@@ -587,18 +588,11 @@ impl Availability<'_> {
                 } else {
                     self.op(&group.primary)
                 };
-                match primary {
-                    Ok(()) => return Ok(()),
-                    Err(error)
-                        if error.is_missing_perf_data() || matches!(error, AicError::Io { .. }) =>
-                    {
-                        for child in &group.fallback {
-                            self.op(child)?;
-                        }
-                        return Ok(());
-                    }
-                    Err(error) => return Err(error),
-                }
+                return match primary {
+                    Ok(()) if !needs_component_fallback(&group.primary) => Ok(()),
+                    Err(error) if !error.is_missing_perf_data() => Err(error),
+                    _ => group.fallback.iter().try_for_each(|child| self.op(child)),
+                };
             }
             TokenScale(scale) => return self.op(&scale.op),
             FpmForward(fpm) => return validate_fpm(self.db, fpm),
@@ -622,8 +616,13 @@ impl Availability<'_> {
             Gemm(gemm) => {
                 self.any(&["gemm_perf.parquet"])?;
                 if gemm.quant_mode == GemmQuantMode::Fp8Static {
-                    self.any(&["computescale_perf.parquet"])?;
+                    // Direct `fp8_static` rows need no compute_scale subtraction.
+                    if !self.db.gemm.has_direct_fp8_static()? {
+                        self.any(&["computescale_perf.parquet"])?;
+                    }
                     if gemm.low_precision_input {
+                        // Like other GEMM tables, check availability here;
+                        // the query validates the normalized fp8 slice.
                         self.any(&["scale_matrix_perf.parquet"])?;
                     }
                 }
@@ -676,6 +675,8 @@ impl Availability<'_> {
                     Ok(())
                 }
             }
+            KimiK31FusedAllReduce(op) => op.validate_database(self.db),
+            KimiK31FusedMoe(op) => op.validate_readiness(self.db),
             MeasuredComposite(op) => {
                 op.validate()?;
                 op.validate_database(self.db)
@@ -820,8 +821,7 @@ mod tests {
 
     fn systems() -> tempfile::TempDir {
         let root = tempfile::tempdir().unwrap();
-        let spec = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../python/aisim/src/aisim_core/systems/b200_sxm.yaml");
+        let spec = crate::test_systems::path("b200_sxm.yaml");
         std::fs::copy(spec, root.path().join("b200_sxm.yaml")).unwrap();
         std::fs::create_dir_all(root.path().join("data/b200_sxm/vllm/0.24.0")).unwrap();
         root
@@ -936,8 +936,7 @@ mod tests {
     fn a100_fpm_precision_is_checked_before_table_readiness() {
         use crate::perf_database::fpm_forward::tests::default_identity;
         let root = systems();
-        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../python/aisim/src/aisim_core/systems/a100_sxm.yaml");
+        let source = crate::test_systems::path("a100_sxm.yaml");
         std::fs::copy(source, root.path().join("a100_sxm.yaml")).unwrap();
         std::fs::create_dir_all(root.path().join("data/a100_sxm/vllm/0.24.0")).unwrap();
         let db = PerfDatabase::load(root.path(), "a100_sxm", "vllm", "0.24.0").unwrap();
@@ -1349,8 +1348,7 @@ mod tests {
         // refuse that database, and without sharing the lookup must miss.
         use crate::operators::glm53flash::tests::{ctx, mhc_site};
         let root = tempfile::tempdir().unwrap();
-        let systems = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../python/aisim/src/aisim_core/systems");
+        let systems = crate::test_systems::path("");
         std::fs::copy(systems.join("gb300.yaml"), root.path().join("gb300.yaml")).unwrap();
         let data = root.path().join("data/gb300/mhc/vllm");
         for (version, role, latency) in [("0.31.0", "post", 0.03), ("0.30.0", "pre", 14.0)] {
@@ -1677,6 +1675,179 @@ mod tests {
         }
     }
 
+    #[test]
+    fn kimi_curve_requires_ready_children_for_unmeasured_shapes() {
+        let root = tempfile::tempdir().unwrap();
+        let spec = crate::test_systems::path("gb300.yaml");
+        std::fs::copy(spec, root.path().join("gb300.yaml")).unwrap();
+        std::fs::create_dir_all(root.path().join("data/gb300/sglang/0.5.21")).unwrap();
+        let db = PerfDatabase::load(root.path(), "gb300", "sglang", "0.5.21").unwrap();
+        let curve: Op = serde_json::from_value(serde_json::json!({
+            "KimiK31FusedAllReduce": {"name": "fused_ar", "scale_factor": 1.0,
+                "cells": [{"batch": 1, "past": 512, "exposed_ms": 0.05}]}
+        }))
+        .unwrap();
+        let child = crate::operators::CustomAllReduceOp::new("ar", 1.0, 3584, 8);
+        let norm = crate::operators::ElementwiseOp::new("norm", 8192.0);
+        let mut group = FallbackOp::new(
+            "fallback",
+            curve,
+            vec![Op::CustomAllReduce(child), Op::Elementwise(norm)],
+        );
+        let fallback = Op::Fallback(group.clone());
+        let error = validate(&db, [&fallback].into_iter()).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("custom_allreduce_perf.parquet"),
+            "{message}"
+        );
+        // Both diagnostics use the TP8 ring bound and the norm's memory traffic,
+        // even at a measured coordinate and with no silicon component table.
+        let ctx = crate::operators::RuntimeContext {
+            s: 513,
+            ..Default::default()
+        };
+        let ring_ms =
+            2.0 * (7.0 / 8.0) * (3584.0 * 2.0) / db.system_spec.get_p2p_bandwidth(8) * 1000.0;
+        let expected_ms = ring_ms + 8192.0 / db.system_spec.gpu.mem_bw * 1000.0;
+        let diagnostic = db.sol_full_view();
+        let result = fallback.query(&diagnostic, &ctx).unwrap();
+        assert_eq!(
+            (result.source, result.latency_ms),
+            (crate::operators::Source::Sol, expected_ms)
+        );
+        let roofline =
+            |op| crate::operators::fpm_sol::op_sol_latency_ms(op, &db, 1.0, 1.0, 512.0, 0.0);
+        assert!(
+            matches!(roofline(&group.primary), Err(AicError::PerfDatabase(s)) if s == "Kimi fused all-reduce and MoE calibrations use component SOL models")
+        );
+        assert_eq!(roofline(&fallback).unwrap(), expected_ms);
+
+        // A child that needs measured data even in SOL_FULL propagates its miss.
+        group.fallback.push(dsv4_op("Csa", true, 2));
+        assert!(matches!(Op::Fallback(group).query(&diagnostic, &ctx),
+            Err(AicError::PerfDatabase(s)) if s.contains("sparse tables")));
+
+        let mut moe = crate::perfmodel::engine::spec::tests::all_op_variants()
+            .into_iter()
+            .find(|op| matches!(op, Op::KimiK31FusedMoe(_)))
+            .unwrap();
+        assert!(matches!(
+            validate(&db, [&moe].into_iter()),
+            Err(AicError::InvalidEngineConfig(_))
+        ));
+        let Op::KimiK31FusedMoe(curve) = &mut moe else {
+            unreachable!()
+        };
+        curve.expert.scale_factor = 92.0;
+        curve.expert.moe_kernel_source = Some(crate::operators::kimi_fused_moe::KERNEL.into());
+        assert!(needs_component_fallback(&moe));
+        let wrapped = Op::Fallback(FallbackOp::new("moe", moe, vec![]));
+        assert!(
+            matches!(validate(&db, [&wrapped].into_iter()), Err(AicError::InvalidPerfData(s)) if s.contains("at 1 tokens"))
+        );
+    }
+
+    /// A GEMM table with `fp8_static` rows prices `fp8_static` directly, so
+    /// readiness asks for no `computescale` table. A low-precision input still
+    /// needs `scale_matrix`. A table with only `fp8` rows keeps the derived
+    /// path, which still needs `computescale`.
+    #[test]
+    fn fp8_static_direct_rows_drop_only_the_compute_scale_requirement() {
+        fn gemm_root(dtype: &'static str) -> tempfile::TempDir {
+            let root = systems();
+            // No computescale file and no scale_matrix file.
+            write_parquet(
+                &root
+                    .path()
+                    .join("data/b200_sxm/vllm/0.24.0/gemm_perf.parquet"),
+                &[
+                    Col::Str("gemm_dtype", vec![dtype, dtype]),
+                    Col::I64("m", vec![128, 256]),
+                    Col::I64("n", vec![1024, 1024]),
+                    Col::I64("k", vec![1024, 1024]),
+                    Col::F64("latency", vec![0.5, 1.5]),
+                ],
+            );
+            root
+        }
+        let plain = Op::Gemm(GemmOp::new("gemm", 1024, 1024, GemmQuantMode::Fp8Static));
+        let low = Op::Gemm(GemmOp {
+            low_precision_input: true,
+            ..GemmOp::new("gemm", 1024, 1024, GemmQuantMode::Fp8Static)
+        });
+        let root = gemm_root("fp8_static");
+        for mode in [
+            DatabaseMode::Silicon,
+            DatabaseMode::Hybrid,
+            DatabaseMode::Empirical,
+        ] {
+            let db = PerfDatabase::load(root.path(), "b200_sxm", "vllm", "0.24.0")
+                .unwrap()
+                .with_mode(mode, TransferPolicy::ALL);
+            validate(&db, [&plain].into_iter()).unwrap();
+            let err = validate(&db, [&low].into_iter()).unwrap_err();
+            assert!(
+                err.is_missing_perf_data() && err.to_string().contains("scale_matrix_perf.parquet"),
+                "{mode:?}: {err}"
+            );
+        }
+        // Readiness guarantees table availability, not quant-slice coverage
+        // (the module contract; changing it is tracked by AISIM-2453). A
+        // non-fp8 scale table is available but must fail loudly at query time.
+        // Reopen the database for each immutable table snapshot.
+        for dtype in ["fp8", "bfloat16"] {
+            write_parquet(
+                &root
+                    .path()
+                    .join("data/b200_sxm/vllm/0.24.0/scale_matrix_perf.parquet"),
+                &[
+                    Col::Str("quant_dtype", vec![dtype, dtype]),
+                    Col::I64("m", vec![128, 256]),
+                    Col::I64("k", vec![1024, 1024]),
+                    Col::F64("latency", vec![0.1, 0.2]),
+                ],
+            );
+            let db = PerfDatabase::load(root.path(), "b200_sxm", "vllm", "0.24.0")
+                .unwrap()
+                .with_mode(DatabaseMode::Silicon, TransferPolicy::ALL);
+            validate(&db, [&low].into_iter()).unwrap();
+            let Op::Gemm(gemm) = &low else { unreachable!() };
+            let result = gemm.query(&db, 192, None);
+            if dtype == "fp8" {
+                result.unwrap();
+            } else {
+                let err = result.unwrap_err();
+                assert!(err.is_missing_perf_data(), "{err}");
+                assert!(err.to_string().contains("quant 'fp8'"), "{err}");
+            }
+        }
+        // Second root, same rows with gemm_dtype "fp8", checked in SILICON
+        // only: the derived path still needs compute_scale, as before.
+        let root_fp8 = gemm_root("fp8");
+        let db_fp8 = PerfDatabase::load(root_fp8.path(), "b200_sxm", "vllm", "0.24.0")
+            .unwrap()
+            .with_mode(DatabaseMode::Silicon, TransferPolicy::ALL);
+        let err = validate(&db_fp8, [&plain].into_iter()).unwrap_err();
+        assert!(
+            err.to_string().contains("computescale_perf.parquet"),
+            "{err}"
+        );
+        // With a computescale table on that root, the plain op passes and a
+        // low-precision input still needs scale_matrix, as before.
+        table(
+            &root_fp8
+                .path()
+                .join("data/b200_sxm/vllm/0.24.0/computescale_perf.parquet"),
+        );
+        validate(&db_fp8, [&plain].into_iter()).unwrap();
+        let err = validate(&db_fp8, [&low].into_iter()).unwrap_err();
+        assert!(
+            err.is_missing_perf_data() && err.to_string().contains("scale_matrix_perf.parquet"),
+            "{err}"
+        );
+    }
+
     /// Shape columns of `load_mamba2_parquet`.
     const MAMBA2_SHAPE: &[(&str, i64)] = &[
         ("d_model", 4096),
@@ -1888,6 +2059,7 @@ mod tests {
             num_v_heads: 32,
             head_v_dim: 128,
             draft_tokens: 0,
+            recurrent_state_dtype: None,
         })
     }
 

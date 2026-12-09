@@ -55,6 +55,44 @@ def _restore_root_logger():
     root.setLevel(level)
 
 
+@pytest.fixture(autouse=True)
+def _no_vllm_batch_invariant(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run every test without VLLM_BATCH_INVARIANT in the environment.
+
+    Slurm passes the collector's setting into a vLLM probe. Tests that exercise its integer syntax and
+    runtime effects set the value explicitly.
+    """
+    monkeypatch.delenv("VLLM_BATCH_INVARIANT", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_hf_model_cache(request, monkeypatch):
+    """Keep unit tests off the user's Hugging Face model-metadata cache.
+
+    Non-bundled model configs are cached under the AISim data cache. A unit test gets an empty cache of its own, so it
+    neither reads nor pollutes the one on the machine running it.
+    """
+    if request.node.get_closest_marker("unit") is None:
+        return
+    from aisim_core.sdk import hf_model_files
+
+    monkeypatch.setattr(
+        hf_model_files, "default_cache_root", lambda: request.getfixturevalue("tmp_path") / "hf-model-configs"
+    )
+
+
+@pytest.fixture
+def raw_data_coordinates(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Admit perf-data versions outside the queryable slots.
+
+    For tests that pin one collection as a raw data coordinate (a version that
+    ``systems/query_versions.yaml`` no longer lists) through a surface without
+    an ``allow_unlisted_version`` parameter: model configs, the CLI, engine
+    compilation. Request it with ``pytest.mark.usefixtures``.
+    """
+    monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "1")
+
+
 @pytest.fixture
 def cli_parser() -> argparse.ArgumentParser:
     """Pre-configured CLI parser for testing."""

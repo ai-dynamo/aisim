@@ -213,6 +213,9 @@ class BackendDeploymentSpec:
     # Per-worker tokenization: ``{"workers", "base_ms", "per_input_token_ms"}``.
     # Omitted from canonical JSON when unset, so existing spec identities hold.
     tokenization: dict[str, JSONValue] | None = field(default=None, metadata={OMIT_IF_NONE: True})
+    # Unqueued request-path CPU overhead: ``{"base_ms", "per_input_token_ms"}``.
+    # Omitted from canonical JSON when unset.
+    extra_cpu_overhead: dict[str, JSONValue] | None = field(default=None, metadata={OMIT_IF_NONE: True})
     # Per-worker detokenization: ``{"workers", "base_ms", "per_output_ms"}``.
     # Omitted from canonical JSON when unset.
     detokenization: dict[str, JSONValue] | None = field(default=None, metadata={OMIT_IF_NONE: True})
@@ -475,9 +478,12 @@ class RunnerCapabilities:
     supports_scheduler_launch: bool = False
     supports_deferred_encoder_overlay: bool = False
     supports_mtp_host_offload: bool = False
+    supports_kv_connector: bool = field(default=False, kw_only=True)
 
     supports_agentic_primers_only: bool = False
     supports_weka_chat_template: bool = False
+    supports_kvcr_g3: bool = False
+    supports_telemetry: bool = False
 
     def supports_backend_topology(self, backend: str, topology: str) -> bool:
         """Return whether a backend/topology pair is supported.
@@ -520,6 +526,16 @@ class RunnerCapabilities:
                 f"ReplaySpec API version {api_version} is incompatible with "
                 f"runner version {self.replay_spec_api_version}"
             )
+
+    def require_output_support(self, output_requirements: ReplayOutputRequirements) -> None:
+        """Raise before runner creation when a requested capture is never produced.
+
+        The runner still rejects finer combinations, such as telemetry on paths
+        without native samples.
+        """
+
+        if output_requirements.capture_telemetry and not self.supports_telemetry:
+            raise ValueError("runner does not support replay telemetry; use --stack engine")
 
     def require_agentic_warmup_policy(self, policy: str) -> None:
         """Raise when the runner does not advertise an agentic warmup policy."""
@@ -579,6 +595,9 @@ class RunnerCapabilities:
             rank = args.get("rank", args)
             if not isinstance(rank, Mapping):
                 continue
+            kvcr = rank.get("kvcr")
+            if isinstance(kvcr, Mapping) and kvcr.get("g3") is not None and not self.supports_kvcr_g3:
+                raise ValueError("runner does not support kvcr.g3; use --stack engine")
             timing = rank.get("timing_model")
             identity = timing.get("config", {}) if isinstance(timing, Mapping) else {}
             if not isinstance(identity, Mapping):
@@ -666,6 +685,14 @@ class RunnerCapabilities:
                 raise ValueError("runner does not support explicit MTP expected acceptance; use --stack engine")
             if "afd" in rank and rank.get("enable_chunked_prefill") is not None:
                 raise ValueError("enable_chunked_prefill is unsupported for AFD")
+            if rank.get("kv_connector") is not None:
+                if not self.supports_kv_connector:
+                    raise ValueError(
+                        "runner does not support engine.kv_connector; select a stack that advertises this capability"
+                    )
+                # Loads and saves take real time, which only a wall-clock run spends.
+                if spec.execution_mode != "online":
+                    raise ValueError("engine.kv_connector requires online execution")
         if not self.supports_state_cache:
             for args in (deployment.agg_engine_args, deployment.prefill_engine_args, deployment.decode_engine_args):
                 if not args:
@@ -696,6 +723,11 @@ class RunnerCapabilities:
                 raise ValueError("runner does not support engine.tokenization; use --stack engine")
             if spec.execution_mode != "offline":
                 raise ValueError("engine.tokenization requires offline replay")
+        if deployment.extra_cpu_overhead is not None:
+            if not self.supports_tokenization:
+                raise ValueError("runner does not support engine.extra_cpu_overhead; use --stack engine")
+            if spec.execution_mode != "offline":
+                raise ValueError("engine.extra_cpu_overhead requires offline replay")
         if deployment.detokenization is not None:
             if is_afd:
                 raise ValueError("engine.detokenization is unsupported for AFD")
@@ -821,8 +853,6 @@ class RunnerCapabilities:
                 rank.get("native_host_offload") is not None for rank in ranks
             ):
                 raise ValueError("agentic replay requires HBM-only KV cache; host offload is unsupported")
-            if any(rank.get("g3_offload") is not None for rank in ranks):
-                raise ValueError("agentic replay does not support G3 offload")
             _require_agentic_g2_scope(spec, roles)
             for rank in ranks:
                 timing = rank.get("timing_model")

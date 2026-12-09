@@ -243,11 +243,11 @@ def _route_lane_density_through_the_stub(monkeypatch):
     monkeypatch.setattr(_etv, "fetch_attention_lane_density", _fetch)
 
 
-def test_engine_spec_schema_version_is_thirty():
-    """AFD appends after the main vision and GLM wire layouts."""
+def test_engine_spec_schema_version_includes_kda_recurrent_dtype():
+    """KDA recurrent dtype extends the positional op payload (schema 32)."""
     from aisim.sdk import engine
 
-    assert engine.ENGINE_SPEC_SCHEMA_VERSION == 30
+    assert engine.ENGINE_SPEC_SCHEMA_VERSION == 32
 
 
 def test_lanes_outside_the_known_vocabulary_stay_reachable():
@@ -968,6 +968,7 @@ def test_generation_qk_norm_is_present_in_rust_wire_spec():
     assert spec["use_qk_norm"] is True
 
 
+@pytest.mark.usefixtures("raw_data_coordinates")
 def test_generation_qk_norm_contributes_latency_through_python_query():
     from aisim.sdk import common
     from aisim_core.sdk.operations.attention import GenerationAttention
@@ -1063,7 +1064,7 @@ def test_explicit_override_stays_ahead_of_the_framework_default_lane(lane_system
 def test_explicit_flashinfer_override_resolves_the_shipped_b200_generation_label(version, expected_head):
     """Real-data companion: on b200 the explicit FlashInfer override must head
     the generation walk with the label the requested vLLM version collected
-    (0.30.0 and 0.25.0 are outside the slots on this tree, hence the
+    (0.25.0 and 0.24.0 are outside the slots on this tree, hence the
     allow_unlisted_version load)."""
     from aisim.sdk.perf_database import get_database
     from aisim_core.sdk.operations.attention import resolved_lane_order_for_op

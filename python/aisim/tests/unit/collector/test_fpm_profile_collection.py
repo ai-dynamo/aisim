@@ -1106,10 +1106,19 @@ def test_profile_version_label_is_independent_of_observed_runtime(
     monkeypatch.setattr(importlib.metadata, "version", package_version)
 
     def execute(_pod, command, timeout):
-        if command[:2] == ["python3", "-c"]:
-            with monkeypatch.context() as patch:
-                patch.setattr(sys, "argv", ["-c", *command[3:]])
-                exec(command[2], {})
+        if command[0] == "find":
+            return
+        # Preparation applies the same staged startup environment as the
+        # benchmark before reading runtime metadata inside the keepalive Pod.
+        assert command[:2] == ["bash", "-c"]
+        assert f"source {runner.REMOTE_WORKDIR}/{runner.RUNTIME_ENV_FILENAME}" in command[2]
+        assert 'exec "$@"' in command[2]
+        assert command[3] == "fpm-attempt-provenance"
+        command = command[4:]
+        assert command[:2] == ["python3", "-c"]
+        with monkeypatch.context() as patch:
+            patch.setattr(sys, "argv", ["-c", *command[3:]])
+            exec(command[2], {})
 
     resource._exec_checked = execute
     arguments = dict(
@@ -1223,6 +1232,20 @@ def test_observed_runtime_drift_fails_after_recording_provenance(tmp_path, monke
     assert provenance["backend_version"] == "custom-label"
     assert provenance["runtime"] == {"backend": "vllm", "backend_version": "0.28.0", "dynamo_version": "1.5.0"}
     assert provenance["dynamo_version"] == "custom-dynamo"
+
+
+def test_checkpoint_quantization_is_inferred_once_for_a_plan(monkeypatch, no_models_or_timing_data):
+    calls = []
+    infer = capabilities._infer_quant_modes_from_raw_config
+
+    def counted(*args, **kwargs):
+        calls.append(args)
+        return infer(*args, **kwargs)
+
+    monkeypatch.setattr(capabilities, "_infer_quant_modes_from_raw_config", counted)
+    plan = _plan(_profile())
+    assert {cell.kv_cache_dtype for cell in plan.cells} == {"fp8"}
+    assert len(calls) == 1
 
 
 @pytest.mark.parametrize("kv_dtype", ["bfloat16", "fp8"])

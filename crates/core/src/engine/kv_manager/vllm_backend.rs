@@ -3,8 +3,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Modified Rust simulation of the vLLM v0.29.0
 // (98dff2a81d747d1dba01a47f939f48c3526d4206) align-mode state cache and of
-// the v0.31.0 (db9527a46873454610df6dbedf79a36d6bf1a7f6) and v0.32.0
-// (5df63a7203cdb9328d824a27b682e77c7b9928be) grouped KV rules.
+// the v0.31.0 (db9527a46873454610df6dbedf79a36d6bf1a7f6), v0.32.0
+// (5df63a7203cdb9328d824a27b682e77c7b9928be) and v0.33.0
+// (4ba787ec9959e566d3b587a796dff07673324da5) grouped KV rules.
 // Immutable sources and license: THIRD_PARTY_NOTICES.md.
 
 // Modified persistent speculative-capacity semantics derived from vLLM:
@@ -25,20 +26,23 @@ use super::AllocationRequirement;
 use super::grouped::{GroupedBlockPool, GroupedKvPool, GroupedLease};
 use super::grouped_prefix::{
     AdmissionLimits, GroupedHit, GroupedPrefixCoordinator, GroupedPrefixRules, StoredGroupedHit,
+    destination_admission_bytes, remaining_bytes,
 };
-use super::state_cache_manager::{StateCacheManager, StateRequest};
+use super::grouped_transfer::GroupedTransferRules;
+use super::state_cache_manager::{StateAlignRules, StateCacheManager, StateRequest, StateRestore};
 use crate::engine::belady::BeladyOracle;
 use crate::engine::cache::vllm_block_pool::{
     BlockCopyId, BlockReservation, CacheKey, ReserveOutcome, VllmBlockPool,
 };
 pub(crate) use crate::engine::cache::vllm_block_pool::{SourceReleaseOrder, SourceReuseDependency};
 use crate::engine::common::hashing::{
-    BlockHash, SequenceHash, block_hashes, compute_next_sequence_hash,
+    BlockHash, SequenceHash, XXH3_SEED, block_hashes, compute_block_hash_for_tokens,
+    compute_next_sequence_hash,
 };
 use crate::engine::common::kv_cache_trace;
 use crate::engine::common::protocols::{KvEventPublishers, PrefillCost, SchedulingPolicy};
 use crate::engine::common::sequence::{BlockIdentity, RequestSequence};
-use crate::engine::{KvBlock, KvEvent, KvEventData, KvEventTier, StoredBlocks};
+use crate::engine::{KvBlock, KvEvent, KvEventData, KvEventDomain, KvEventTier, StoredBlocks};
 
 /// Apply vLLM's EAGLE/MTP prefix-cache rule.
 ///
@@ -108,62 +112,6 @@ pub(crate) fn apply_prefix_recompute(
     apply_mtp_prefix_recompute(policy, block_size, mtp_enabled, prefill_cost)
 }
 
-/// The align-mode boundaries where a prompt's state is retained: the last full
-/// block before its final token, a block-aligned resend's last full block, and
-/// the hash-unit tail. Under the EAGLE block drop each sits one block (or unit)
-/// earlier, and the first two differ when the prompt ends on a block.
-pub(crate) fn state_boundaries(
-    prompt: usize,
-    block_size: usize,
-    unit: usize,
-    eagle_block_drop: bool,
-) -> (usize, usize, usize) {
-    if eagle_block_drop {
-        (
-            (prompt / block_size * block_size).saturating_sub(block_size),
-            (prompt.saturating_sub(1) / block_size * block_size).saturating_sub(block_size),
-            (prompt / unit * unit).saturating_sub(unit),
-        )
-    } else {
-        let full = prompt.saturating_sub(1) / block_size * block_size;
-        (full, full, prompt / unit * unit)
-    }
-}
-
-/// vLLM 43b4aaea's internal Mamba prefill checkpoint for the prefill chunk
-/// `[query_start, query_end)`: `get_mamba_prefill_checkpoint_position` and
-/// `is_mamba_prefill_checkpoint_valid` (vllm/v1/kv_cache_interface.py), with
-/// Mamba2's `prefill_checkpoint_alignment = 1`. Returns the position of the
-/// state the chunk exports from inside its forward.
-///
-/// The scheduler keys the position on `prefill_end` to decide whether a chunk
-/// exports it; the block the manager reserves is keyed on the chunk end. They
-/// differ only for a resumed request whose chunk runs past `prefill_end`.
-pub(crate) fn mamba_prefill_checkpoint(
-    query_start: usize,
-    query_end: usize,
-    prefill_end: usize,
-    position_tokens: usize,
-    hash_block_size: usize,
-    block_size: usize,
-    drop_eagle_block: bool,
-) -> Option<usize> {
-    if position_tokens == 0 || query_end < prefill_end {
-        return None;
-    }
-    let mut position = (position_tokens - 1) / hash_block_size * hash_block_size;
-    if drop_eagle_block {
-        position = position.saturating_sub(hash_block_size);
-    }
-    // vLLM's `checkpoint_col > initial_state_col`, with both columns shifted
-    // up by one so they stay unsigned.
-    (query_start.is_multiple_of(hash_block_size)
-        && query_end.div_ceil(block_size) > query_start.div_ceil(block_size) + 1
-        && query_start + hash_block_size <= position
-        && position < query_end)
-        .then_some(position)
-}
-
 struct PendingStore {
     parent_hash: Option<SequenceHash>,
     local_hash: Option<BlockHash>,
@@ -203,6 +151,97 @@ struct StateMiss {
     overlap_blocks: usize,
 }
 
+/// Prefix hash units in one span of a [`PrefixHashMemo`].
+const PREFIX_MEMO_SPAN_UNITS: usize = 512;
+/// Spans a [`PrefixHashMemo`] records, marked or kept, before it starts
+/// over: at most 8 MiB of kept hashes. It only helps while the spans of the
+/// prompts still repeating fit.
+const PREFIX_MEMO_SPANS: usize = 2048;
+
+/// Appends the chained hashes of the `unit`-token blocks of `tokens`, which
+/// follow the blocks hashed in `hashes`.
+fn extend_prefix_hashes(hashes: &mut Vec<SequenceHash>, tokens: &[u32], unit: usize) {
+    let mut parent = hashes.last().copied();
+    hashes.extend(block_hashes(tokens, unit).map(|local| {
+        let hash = parent
+            .map(|p| compute_next_sequence_hash(p, local))
+            .unwrap_or(local);
+        parent = Some(hash);
+        hash
+    }));
+}
+
+/// The prefix hashes of the prompt spans one engine has hashed twice, so that
+/// a prompt that repeats a prefix (the next turn of a session, a shared
+/// system prompt) copies those spans instead of hashing the tokens again.
+///
+/// The key of a span is the identity of its last block, which, like the
+/// span's chained hashes, is a function of every token up to the end of the
+/// span. A span is only marked the first time it is hashed, so that a prompt
+/// that never repeats copies nothing.
+pub(crate) struct PrefixHashMemo {
+    unit: usize,
+    span_tokens: usize,
+    span_blocks: usize,
+    max_spans: usize,
+    /// Each recorded span, with its start in `hashes` once it is kept.
+    spans: FxHashMap<SequenceHash, Option<usize>>,
+    hashes: Vec<SequenceHash>,
+}
+
+impl PrefixHashMemo {
+    /// `None` when a span does not end on a block boundary.
+    pub(crate) fn new(unit: usize, block_size: usize) -> Option<Self> {
+        let span_tokens = PREFIX_MEMO_SPAN_UNITS * unit;
+        span_tokens.is_multiple_of(block_size).then(|| Self {
+            unit,
+            span_tokens,
+            span_blocks: span_tokens / block_size,
+            max_spans: PREFIX_MEMO_SPANS,
+            spans: FxHashMap::default(),
+            hashes: Vec::new(),
+        })
+    }
+
+    fn kept(&self, key: SequenceHash) -> Option<&[SequenceHash]> {
+        let start = (*self.spans.get(&key)?)?;
+        Some(&self.hashes[start..start + PREFIX_MEMO_SPAN_UNITS])
+    }
+
+    /// Records that the span under `key` was hashed to `span`: marks it the
+    /// first time and keeps `span` the second.
+    fn record(&mut self, key: SequenceHash, span: &[SequenceHash]) {
+        if let Some(start) = self.spans.get_mut(&key) {
+            if start.is_none() {
+                *start = Some(self.hashes.len());
+                self.hashes.extend_from_slice(span);
+            }
+            return;
+        }
+        if self.spans.len() == self.max_spans {
+            self.spans.clear();
+            self.hashes.clear();
+        }
+        self.spans.insert(key, None);
+    }
+}
+
+/// The last scheduled step of a request on a grouped pool or a state cache,
+/// for the processed token count of its next allocation. Only a grouped pool
+/// reads that count: its allocation frees held blocks on it, and the
+/// scheduler checks a grouped forward against it. A state cache records the
+/// step but does not read the count: an allocation of the request releases
+/// the copies that an earlier step held, with one batch and with two.
+#[derive(Debug, Clone, Copy)]
+struct ScheduledStep {
+    /// [`VllmKvManager`]'s step counter at the step.
+    step: u64,
+    /// The computed count before the step.
+    computed_before: usize,
+    /// The processed count of the step's allocation.
+    processed: usize,
+}
+
 /// Move-only native-G1 ownership token attached to one scheduler request.
 #[derive(Debug)]
 #[must_use = "a native block lease must be finished, aborted, retracted, or moved into a hold"]
@@ -213,7 +252,14 @@ pub(crate) struct BlockRequestLease {
     /// Anonymous request-owned slots, retained across draft rejection.
     opaque_copies: Vec<BlockCopyId>,
     prefix_hashes: Option<(usize, Vec<SequenceHash>)>,
-    /// The prompt length behind `prefix_hashes`.
+    /// The tokens after the last hash boundary, fewer than the hash unit, on
+    /// a rank with a grouped prefix cache. Each output token joins them, and
+    /// a full unit becomes the next prefix hash, as vLLM extends the block
+    /// hashes of a request with every output token that it appends (v0.31,
+    /// v0.32 and v0.33 `vllm/v1/request.py:272-288`). `None` on every other
+    /// rank, where the prefix hashes cover the prompt only.
+    hash_tail: Option<Vec<u32>>,
+    /// The length of the prompt that `configure_prefix_hashes` hashed.
     prompt_tokens: usize,
     /// Present only while newly acquired capacity awaits a scheduler-installed
     /// write fence. The default path does not allocate this state.
@@ -238,6 +284,8 @@ pub(crate) struct BlockRequestLease {
     junction: Option<usize>,
     /// See [`VllmKvManager::get_waiting_lease_prefill_cost`].
     state_miss: Option<StateMiss>,
+    /// See [`VllmKvManager::processed_tokens`]. Cleared by preemption.
+    scheduled_step: Option<ScheduledStep>,
     pub(crate) session_id: Option<String>,
 }
 
@@ -256,6 +304,7 @@ impl BlockRequestLease {
             allocated_tokens: 0,
             opaque_copies: Vec::new(),
             prefix_hashes: None,
+            hash_tail: None,
             prompt_tokens: 0,
             pending_capacity_writes: None,
             grouped: None,
@@ -265,6 +314,7 @@ impl BlockRequestLease {
             prefill_checkpoint: None,
             junction: None,
             state_miss: None,
+            scheduled_step: None,
             session_id: None,
         }
     }
@@ -283,21 +333,83 @@ impl BlockRequestLease {
     }
 
     pub(crate) fn configure_prefix_hashes(&mut self, tokens: &[u32], unit: usize) {
-        self.prompt_tokens = tokens.len();
-        let mut parent = None;
-        let hashes = block_hashes(tokens, unit)
-            .map(|local| {
-                let hash = parent
-                    .map(|p| compute_next_sequence_hash(p, local))
-                    .unwrap_or(local);
-                parent = Some(hash);
-                hash
-            })
-            .collect();
+        let mut hashes = Vec::with_capacity(tokens.len() / unit);
+        extend_prefix_hashes(&mut hashes, tokens, unit);
+        self.set_prefix_hashes(tokens.len(), unit, hashes);
+    }
+
+    /// [`Self::configure_prefix_hashes`] at the unit of `memo`, for a lease
+    /// whose block identities hash its tokens (prefix caching). The leading
+    /// spans that `memo` keeps are copied from it; the rest of the prompt is
+    /// hashed, and its spans recorded.
+    pub(crate) fn configure_prefix_hashes_memoized(
+        &mut self,
+        tokens: &[u32],
+        memo: &mut PrefixHashMemo,
+    ) {
+        let (unit, span_tokens, span_blocks) = (memo.unit, memo.span_tokens, memo.span_blocks);
+        let entries = &self.entries;
+        let key = |span: usize| {
+            entries
+                .get((span + 1) * span_blocks - 1)?
+                .identity
+                .sequence_hash
+        };
+        let spans = tokens.len() / span_tokens;
+        let mut hashes = Vec::with_capacity(tokens.len() / unit);
+        let mut copied = 0;
+        while copied < spans
+            && let Some(span) = key(copied).and_then(|key| memo.kept(key))
+        {
+            hashes.extend_from_slice(span);
+            copied += 1;
+        }
+        extend_prefix_hashes(&mut hashes, &tokens[copied * span_tokens..], unit);
+        for span in copied..spans {
+            if let Some(key) = key(span) {
+                let start = span * PREFIX_MEMO_SPAN_UNITS;
+                memo.record(key, &hashes[start..start + PREFIX_MEMO_SPAN_UNITS]);
+            }
+        }
+        self.set_prefix_hashes(tokens.len(), unit, hashes);
+    }
+
+    fn set_prefix_hashes(&mut self, prompt_tokens: usize, unit: usize, hashes: Vec<SequenceHash>) {
+        self.prompt_tokens = prompt_tokens;
         self.prefix_hashes = Some((unit, hashes));
         // The hashes are an input of the grouped search.
         if let Some(stored) = &mut self.grouped_hit {
             stored.drop_stamp();
+        }
+    }
+
+    /// Hash the output tokens of the request too, for a grouped prefix cache.
+    /// `tokens` is the prompt of `configure_prefix_hashes`: its tokens after
+    /// the last hash boundary start the next hash unit.
+    pub(crate) fn hash_output_tokens(&mut self, tokens: &[u32]) {
+        let (unit, _) = self
+            .prefix_hashes
+            .as_ref()
+            .expect("the prefix hashes are configured first");
+        self.hash_tail = Some(tokens[tokens.len() - tokens.len() % unit..].to_vec());
+    }
+
+    /// Add one output token to the hashed tokens. A full hash unit gets the
+    /// hash that `configure_prefix_hashes` gives a prompt with the same
+    /// tokens.
+    pub(crate) fn push_output_token(&mut self, token: u32) {
+        let (Some(tail), Some((unit, hashes))) = (&mut self.hash_tail, &mut self.prefix_hashes)
+        else {
+            return;
+        };
+        tail.push(token);
+        if tail.len() == *unit {
+            let local = compute_block_hash_for_tokens(tail, XXH3_SEED);
+            let hash = hashes
+                .last()
+                .map_or(local, |&parent| compute_next_sequence_hash(parent, local));
+            hashes.push(hash);
+            tail.clear();
         }
     }
 
@@ -313,8 +425,8 @@ impl BlockRequestLease {
     }
 
     /// The chained hash of the first `tokens` tokens, for a positive multiple
-    /// of the prefix hash unit. `None` otherwise, and without configured
-    /// prefix hashes.
+    /// of the prefix hash unit. `None` otherwise, past the hashed tokens, and
+    /// without configured prefix hashes.
     pub(crate) fn prefix_hash_at(&self, tokens: usize) -> Option<SequenceHash> {
         let (unit, hashes) = self.prefix_hashes.as_ref()?;
         if !tokens.is_multiple_of(*unit) {
@@ -338,6 +450,16 @@ impl BlockRequestLease {
             .as_ref()
             .map(StoredGroupedHit::hit)
             .map_or(0, |hit| hit.tokens + hit.junction_tokens)
+    }
+
+    /// The physical window floor of a remote load, zero for local compute.
+    pub(crate) fn grouped_loaded_tokens(&self) -> usize {
+        self.grouped.as_ref().map_or(0, |lease| lease.loaded_tokens)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn grouped_hit(&self) -> Option<&GroupedHit> {
+        self.grouped_hit.as_ref().map(StoredGroupedHit::hit)
     }
 
     #[cfg(test)]
@@ -463,19 +585,87 @@ pub(crate) struct DestinationReservation {
     block_count: usize,
     /// Fresh blocks for the transferred recurrent state; not prompt tokens.
     state_blocks: usize,
+    /// Empty for a grouped cache, whose blocks `grouped` holds.
     pool: BlockReservation,
+    // Boxed to keep the reservation small for the request states that embed it.
+    grouped: Option<Box<GroupedDestinationBlocks>>,
+}
+
+/// The blocks that a grouped cache charges a destination for its loaded
+/// tokens.
+struct GroupedDestinationBlocks {
+    /// Every group's blocks, including the pinned local hit and fresh pages
+    /// in block mode.
+    lease: GroupedLease,
+    /// The hit behind a block-mode reservation, stored on the request lease
+    /// at activation for its first allocation.
+    hit: Option<GroupedHit>,
+    /// The remote payload, including state and window bytes for a real read.
+    payload_bytes: usize,
 }
 
 impl DestinationReservation {
+    pub(crate) fn fresh_source_reads(&self) -> impl Iterator<Item = SourceReuseDependency> + '_ {
+        self.pool.fresh_source_reads()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixed_transfer_bytes(
+        &self,
+        rules: &super::GroupedTransferRules,
+        tokens: usize,
+    ) -> u64 {
+        let hit = self.grouped.as_ref().and_then(|g| g.hit.as_ref());
+        rules.fixed_bytes_after_hits(tokens, hit)
+    }
+
+    /// The destination footprint in the source timing model's units:
+    /// tokens for a linear cache and bytes for a grouped cache.
     pub(crate) fn transferable_prompt_tokens(&self, block_size: usize) -> usize {
+        if let Some(grouped) = &self.grouped {
+            return grouped.payload_bytes;
+        }
         self.pool
             .fresh_len()
             .saturating_sub(self.state_blocks)
             .saturating_mul(block_size)
     }
 
+    /// A complete local match includes its sub-block tail. A longer remote
+    /// load replaces that tail, leaving only the block-aligned local prefix.
+    pub(crate) fn grouped_local_prefix_tokens(&self) -> Option<usize> {
+        let load = self.grouped.as_ref()?;
+        if load
+            .lease
+            .block_lease
+            .as_ref()
+            .is_some_and(|blocks| !blocks.allocated)
+        {
+            return None;
+        }
+        Some(load.hit.as_ref().map_or(0, |hit| hit.tokens))
+    }
+
     pub(crate) fn len(&self) -> usize {
-        self.pool.len()
+        match &self.grouped {
+            Some(grouped) => grouped.lease.blocks(),
+            None => self.pool.len(),
+        }
+    }
+
+    fn linear(
+        request_id: Uuid,
+        block_count: usize,
+        state_blocks: usize,
+        pool: BlockReservation,
+    ) -> Self {
+        Self {
+            request_id,
+            block_count,
+            state_blocks,
+            pool,
+            grouped: None,
+        }
     }
 }
 
@@ -576,13 +766,41 @@ pub(crate) struct VllmKvManager {
     grouped: Option<GroupedKvPool>,
     /// The prefix cache rules of a grouped cache in block mode.
     grouped_prefix: Option<GroupedPrefixCoordinator>,
+    /// The P/D transfer rules of a grouped cache on a prefill or decode rank.
+    grouped_transfer: Option<GroupedTransferRules>,
+    /// The limits of the sliding-window admission cap, set for every grouped
+    /// rank. Byte mode counts the whole sequence of a waiting request, the
+    /// whole prompt of a destination reservation and the need of a load with
+    /// them.
+    grouped_limits: Option<AdmissionLimits>,
     state_cache: Option<StateCacheManager>,
     prefix_match_unit: Option<usize>,
     /// Present while a host tier takes recurrent-state stores.
     state_handoffs: Option<StateHandoffQueue>,
-    /// Scheduler steps begun, for the one-step block lifetimes of the
-    /// grouped coordinator.
+    /// Scheduler steps begun. The grouped coordinator times its one-step
+    /// block lifetimes with it, and the record of a lease's last scheduled
+    /// step holds it, so that [`Self::processed_tokens`] can tell whether
+    /// that step is in flight.
     step: u64,
+    /// Whether the processed token count of this step leaves out the tokens
+    /// of the step in flight, as vLLM's count does. The scheduler sets it
+    /// when the step before this one is still in flight and the rank is a
+    /// grouped prefill or decode rank, or an aggregated rank whose layout
+    /// passes [`GroupedPrefixRules::keeps_in_flight_hold`] or
+    /// has no grouped prefix rules: with async scheduling
+    /// vLLM forms a step before it processes the outputs of the step before
+    /// (v0.33 `vllm/v1/engine/core.py:735`, `:778-793`). On a linear prefill
+    /// or decode rank it stays false, also with a step in flight. Only
+    /// [`Self::processed_tokens`] reads it, and only a grouped pool frees held
+    /// blocks on that count: a linear state cache releases its held copies by
+    /// the step. [`Self::begin_step`] clears it.
+    previous_pass_in_flight: bool,
+    /// The sum of `first_pass_need` over the grouped destination loads in
+    /// flight: reserved, or activated before their first pass. vLLM keeps
+    /// the same blocks free for its in-flight prefills when it admits an
+    /// async load (V32 `sched:1241-1251`, `:3088-3092`, V31
+    /// `sched:1194-1204`, `:3032-3036`).
+    grouped_inflight_need: u64,
 }
 
 impl VllmKvManager {
@@ -607,14 +825,75 @@ impl VllmKvManager {
         self.grouped_prefix = Some(GroupedPrefixCoordinator::new(rules, limits));
     }
 
+    /// Set the limits of the sliding-window admission cap of the grouped
+    /// cache.
+    pub(crate) fn set_grouped_admission_limits(&mut self, limits: AdmissionLimits) {
+        assert!(
+            self.grouped.is_some(),
+            "grouped admission limits need a grouped cache"
+        );
+        self.grouped_limits = Some(limits);
+    }
+
+    /// Set the P/D transfer rules of the grouped cache.
+    pub(crate) fn set_grouped_transfer_rules(&mut self, rules: GroupedTransferRules) {
+        assert!(
+            self.grouped.is_some(),
+            "grouped transfer rules need a grouped cache"
+        );
+        self.grouped_transfer = Some(rules);
+    }
+
+    /// The bytes of the whole sequence of `tokens` tokens of a request
+    /// without blocks in a byte-mode pool, as the first test of vLLM's
+    /// `allocate_slots` counts them (v0.33 `mgr:531-548`): the blocks of
+    /// `min(tokens, max_model_len)` tokens with the admission cap of a
+    /// window group (v0.33 `single:214-227`), and the fixed blocks of the
+    /// state groups, which vLLM counts for a request without blocks: a
+    /// Mamba group with prefix caching off (v0.33 `single:1713-1729`) and a
+    /// ring buffer (v0.33 `single:1203-1214`).
+    pub(crate) fn grouped_whole_sequence_bytes(&self, tokens: usize) -> u64 {
+        let grouped = self.grouped.as_ref().expect("a grouped cache");
+        let limits = self
+            .grouped_limits
+            .expect("the limits are set for every grouped rank");
+        remaining_bytes(
+            grouped.groups(),
+            0,
+            tokens.min(limits.max_model_len),
+            limits,
+        )
+        .saturating_add(grouped.fixed_request_bytes())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn grouped_mut(&mut self) -> &mut super::grouped::GroupedKvPool {
+        self.grouped.as_mut().expect("grouped test pool")
+    }
+
     pub(crate) fn grouped(&self) -> Option<&GroupedKvPool> {
         self.grouped.as_ref()
+    }
+
+    pub(crate) fn grouped_inflight_need(&self) -> u64 {
+        self.grouped_inflight_need
+    }
+
+    /// The grouped prefix coordinator's published epoch, or 0 without one.
+    pub(crate) fn grouped_published_epoch(&self) -> u64 {
+        self.grouped_prefix
+            .as_ref()
+            .map_or(0, GroupedPrefixCoordinator::published_epoch)
     }
 
     pub(crate) fn grouped_prefix_rules(&self) -> Option<&GroupedPrefixRules> {
         self.grouped_prefix
             .as_ref()
             .map(GroupedPrefixCoordinator::rules)
+    }
+
+    pub(crate) fn grouped_transfer(&self) -> Option<&GroupedTransferRules> {
+        self.grouped_transfer.as_ref()
     }
 
     pub(crate) fn set_belady_oracle(&mut self, oracle: BeladyOracle) {
@@ -647,10 +926,14 @@ impl VllmKvManager {
             next_event_id: 0,
             grouped: None,
             grouped_prefix: None,
+            grouped_transfer: None,
+            grouped_limits: None,
             state_cache: None,
             prefix_match_unit: None,
             state_handoffs: None,
             step: 0,
+            previous_pass_in_flight: false,
+            grouped_inflight_need: 0,
         }
     }
 
@@ -786,64 +1069,28 @@ impl VllmKvManager {
         reserved_blocks: usize,
     ) -> AllocationRequirement {
         let token_blocks = known_tokens.div_ceil(self.block_size);
-        if let Some(manager) = &self.state_cache
-            && cost.cached_tokens > 0
-            && lease
-                .state_hash(cost.cached_tokens, self.block_size)
-                .is_some_and(|hash| manager.defers_same_step_hit(hash))
-        {
+        let token_growth = token_blocks
+            .saturating_sub((cost.active_cached_tokens / self.block_size).max(reserved_blocks));
+        let Some(manager) = &self.state_cache else {
+            return AllocationRequirement::Blocks(token_growth);
+        };
+        let prefix = lease.state_hash(cost.cached_tokens, self.block_size);
+        if prefix.is_some_and(|hash| manager.defers_same_step_hit(hash)) {
             // vLLM cannot allocate a hit on a state cached in this step: it
             // asks for num_gpu_blocks + 1, so the request waits.
             return AllocationRequirement::Blocks(self.pool.capacity() + 1);
         }
-        let checkpoint_blocks = self.admission_checkpoint_blocks(cost.cached_tokens, known_tokens);
-        if let Some(state) = &self.state_cache {
-            let copies = if cost.cached_tokens > 0 { 2 } else { 1 };
-            if known_tokens == 0
-                || token_blocks
-                    .saturating_add(state.blocks_per_state.saturating_mul(copies))
-                    .saturating_add(state.speculative_blocks)
-                    .saturating_add(checkpoint_blocks)
-                    .saturating_add(usize::from(
-                        !cost.cached_tokens.is_multiple_of(self.block_size),
-                    ))
-                    > self.pool.capacity()
-            {
-                return AllocationRequirement::Impossible;
-            }
-        }
-        AllocationRequirement::Blocks(
-            token_blocks
-                .saturating_sub((cost.active_cached_tokens / self.block_size).max(reserved_blocks))
-                .saturating_add(self.state_restore_overhead(lease, cost.cached_tokens))
-                .saturating_add(checkpoint_blocks),
-        )
-    }
-
-    /// vLLM's full-ISL admission counts the checkpoint block of the prefill
-    /// that resumes at the hit (vLLM 43b4aaea MambaManager's
-    /// `get_num_blocks_to_allocate` with `apply_admission_cap`).
-    fn admission_checkpoint_blocks(&self, cached_tokens: usize, known_tokens: usize) -> usize {
-        let Some(manager) = &self.state_cache else {
-            return 0;
+        let Some(additional) = manager.admission_blocks(
+            &self.pool,
+            lease.state.as_deref(),
+            cost.cached_tokens,
+            known_tokens,
+            self.block_size,
+            || prefix.map(|hash| self.state_restore(lease, cost.cached_tokens, hash)),
+        ) else {
+            return AllocationRequirement::Impossible;
         };
-        let Some(block_size) = manager
-            .align_block_size
-            .filter(|_| manager.prefill_checkpoint)
-        else {
-            return 0;
-        };
-        // The gate's query runs to the full sequence, which reaches prefill_end.
-        mamba_prefill_checkpoint(
-            cached_tokens,
-            known_tokens,
-            known_tokens,
-            known_tokens,
-            block_size,
-            block_size,
-            manager.speculative_drop(),
-        )
-        .map_or(0, |_| manager.blocks_per_state)
+        AllocationRequirement::Blocks(token_growth.saturating_add(additional))
     }
 
     /// Check the operation's peak, including any required preservation copy.
@@ -902,14 +1149,62 @@ impl VllmKvManager {
         if let Some(manager) = &mut self.state_cache {
             manager.begin_step(&mut self.pool);
         }
+        self.begin_grouped_lookup_step();
+        self.step = self.step.checked_add(1).expect("scheduler step overflow");
+        self.previous_pass_in_flight = false;
+    }
+
+    pub(crate) fn begin_grouped_lookup_step(&mut self) {
         if let Some(coordinator) = &mut self.grouped_prefix {
             coordinator.begin_step();
         }
-        self.step = self.step.checked_add(1).expect("scheduler step overflow");
     }
 
-    /// Release the copy sources that the grouped prefix hits inside a block
-    /// of this scheduling pass hold.
+    /// Tell the manager if the processed token count of this step leaves out
+    /// the tokens of the step in flight: the step before this one is still in
+    /// flight, and the rank is a grouped prefill or decode rank or an
+    /// aggregated rank whose layout keeps the hold (see the scheduler).
+    /// Call it after [`Self::begin_step`].
+    pub(crate) fn set_previous_pass_in_flight(&mut self, in_flight: bool) {
+        self.previous_pass_in_flight = in_flight;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn previous_pass_in_flight(&self) -> bool {
+        self.previous_pass_in_flight
+    }
+
+    /// The processed token count of the request's allocation in this step:
+    /// vLLM's `max(0, total_computed_tokens - request.num_in_flight_tokens)`
+    /// (v0.33 `vllm/v1/core/kv_cache_manager.py:561-568`). A scheduled step
+    /// adds its tokens to the in-flight count (v0.33
+    /// `vllm/v1/core/sched/scheduler.py:1859`), and processing its outputs
+    /// takes them off (v0.33 `scheduler.py:2318`). Only the step before can
+    /// be in flight, so processed is the computed count before that step when
+    /// the flag of this step is set and that step ran the request, and
+    /// `computed_before` otherwise. The scheduler sets the flag only on an
+    /// aggregated rank and on a grouped prefill or decode rank, so a linear
+    /// prefill or decode rank gets `computed_before` also with a step in
+    /// flight. After the finalize of a step it is the
+    /// count of that step's allocation, whatever `computed_before` is,
+    /// because the step's own tokens are in flight too.
+    pub(crate) fn processed_tokens(
+        &self,
+        lease: &BlockRequestLease,
+        computed_before: usize,
+    ) -> usize {
+        match lease.scheduled_step {
+            Some(record) if record.step == self.step => record.processed,
+            Some(record) if self.previous_pass_in_flight && record.step + 1 == self.step => {
+                record.computed_before
+            }
+            _ => computed_before,
+        }
+    }
+
+    /// Release the copy sources of this scheduling pass: the blocks that the
+    /// grouped prefix hits inside a block copied, and the state blocks that a
+    /// request wrote past after it published a state in them.
     pub(crate) fn release_grouped_copy_sources(&mut self) {
         if let (Some(grouped), Some(coordinator)) = (&mut self.grouped, &mut self.grouped_prefix)
             && let Some(pool) = grouped.block_pool_mut()
@@ -971,44 +1266,18 @@ impl VllmKvManager {
         })
     }
 
-    fn state_restore_overhead(&self, lease: &BlockRequestLease, cached_tokens: usize) -> usize {
-        let Some(manager) = &self.state_cache else {
-            return 0;
+    fn state_restore(
+        &self,
+        lease: &BlockRequestLease,
+        cached_tokens: usize,
+        prefix: SequenceHash,
+    ) -> StateRestore {
+        let token_tail = if cached_tokens.is_multiple_of(self.block_size) {
+            None
+        } else {
+            self.partial_token_key(lease, cached_tokens)
         };
-        // A window a host load landed is resumed in place: its next write
-        // goes into the landed state, with no copy of the window G1 cached.
-        if manager.sliding_window.is_some()
-            && let Some(state) = lease.state.as_deref()
-            && !state.working.is_empty()
-            && state.computed_tokens == cached_tokens
-        {
-            return 0;
-        }
-        let inactive_source_blocks =
-            lease
-                .state_hash(cached_tokens, self.block_size)
-                .map_or(0, |hash| {
-                    let states: usize = manager
-                        .snapshot_keys(&self.pool, hash)
-                        .filter(|&key| self.pool.key_hit(key).is_some_and(|hit| !hit.is_active))
-                        .map(|key| self.pool.key_blocks(key))
-                        .sum();
-                    states
-                        + usize::from(
-                            !cached_tokens.is_multiple_of(self.block_size)
-                                && self
-                                    .partial_token_key(lease, cached_tokens)
-                                    .and_then(|key| self.pool.key_hit(key))
-                                    .is_some_and(|hit| !hit.is_active),
-                        )
-                });
-        // A state restored from G2 landed with its speculative blocks; vLLM
-        // adds them only for a request that holds no blocks yet.
-        let held = lease
-            .state
-            .as_ref()
-            .map_or(0, |state| state.speculative.len());
-        manager.reserved_blocks() - held + inactive_source_blocks
+        StateRestore { prefix, token_tail }
     }
 
     /// Atomically allocate the native lease through `cumulative_tokens`.
@@ -1023,9 +1292,44 @@ impl VllmKvManager {
         reusable_prefix_blocks: usize,
     ) -> NativeAllocation<usize> {
         lease.debug_assert_owner(owner);
-        if let Some(grouped) = &mut self.grouped {
+        // The processed count of a grouped allocation, read before the
+        // grouped pool is borrowed, with the computed count that it falls
+        // back to. A first allocation in block mode starts from its hit,
+        // every other allocation from the tokens it holds.
+        let counts = self.grouped.is_some().then(|| {
+            let first_with_hit = self.grouped_prefix.is_some()
+                && !lease
+                    .grouped
+                    .as_ref()
+                    .and_then(|grouped| grouped.block_lease.as_ref())
+                    .is_some_and(|block_lease| block_lease.allocated);
+            let fallback = match &lease.grouped_hit {
+                Some(hit) if first_with_hit => hit.hit().tokens,
+                _ => lease.allocated_tokens,
+            };
+            (fallback, self.processed_tokens(lease, fallback))
+        });
+        if let (Some(grouped), Some((fallback, processed))) = (&mut self.grouped, counts) {
             assert!(self.enable_prefix_caching || reusable_prefix_blocks == 0);
+            // Most decode steps stay inside the blocks the request holds, so
+            // the coordinator has nothing to release or take for them.
+            if lease
+                .grouped
+                .as_ref()
+                .and_then(|grouped| grouped.block_lease.as_ref())
+                .is_some_and(|block_lease| cumulative_tokens < block_lease.quiet_until)
+            {
+                lease.allocated_tokens = lease.allocated_tokens.max(cumulative_tokens);
+                return NativeAllocation::Ready {
+                    value: 0,
+                    dependencies: Vec::new(),
+                };
+            }
             let previous_blocks = lease.resident_block_count();
+            let first_pass_need = lease
+                .grouped
+                .as_ref()
+                .map_or(0, |grouped| grouped.first_pass_need);
             if let Some(coordinator) = &mut self.grouped_prefix {
                 let pool = grouped.block_pool_mut().expect("block mode");
                 let hit = lease
@@ -1077,13 +1381,23 @@ impl VllmKvManager {
                 } else {
                     lease.allocated_tokens
                 };
+                debug_assert_eq!(
+                    fallback, computed_before,
+                    "the count of an allocation without a record is its computed count"
+                );
+                // Held blocks go on the processed count (v0.31
+                // `mgr:549-556`, v0.32 `mgr:552-559`, v0.33 `mgr:561-568`). A
+                // first allocation has no record of a step, so its count is
+                // its hit, the count that vLLM pads null window blocks below
+                // (v0.33 `single:293-312`).
                 if !coordinator.allocate(
                     pool,
                     block_lease,
                     prefill_end,
                     computed_before,
                     cumulative_tokens,
-                    self.step,
+                    processed,
+                    self.grouped_transfer.is_none().then_some(self.step),
                 ) {
                     if first {
                         // Undo the pin, so that the hit blocks return to the
@@ -1092,14 +1406,20 @@ impl VllmKvManager {
                     }
                     return NativeAllocation::CapacityExhausted;
                 }
-            } else if !grouped.allocate(
-                &mut lease.grouped,
-                lease.allocated_tokens,
-                cumulative_tokens,
-            ) {
+            } else if !grouped.allocate(&mut lease.grouped, processed, cumulative_tokens) {
                 return NativeAllocation::CapacityExhausted;
             }
             lease.allocated_tokens = cumulative_tokens;
+            // A destination load leaves the loads in flight once its first
+            // pass has allocated (V32 `sched:1640-1642`, V31 `:1607-1609`).
+            if first_pass_need > 0 {
+                self.grouped_inflight_need -= first_pass_need;
+                lease
+                    .grouped
+                    .as_mut()
+                    .expect("an allocated grouped lease")
+                    .first_pass_need = 0;
+            }
             return NativeAllocation::Ready {
                 value: lease.resident_block_count().saturating_sub(previous_blocks),
                 dependencies: Vec::new(),
@@ -1322,52 +1642,35 @@ impl VllmKvManager {
             .div_ceil(self.block_size)
             .min(lease.entries.len());
         let new_tokens = target.saturating_sub(previous);
-        let new_work = lease
-            .state
-            .as_ref()
-            .is_none_or(|state| state.working.is_empty());
+        let state_plan = manager.plan(
+            &self.pool,
+            lease.state.as_deref(),
+            cumulative_tokens,
+            lease.prefill_checkpoint,
+        );
+        let state_blocks = manager.fresh_blocks(&state_plan);
         let reused_tokens = reusable_prefix_blocks.saturating_sub(previous);
         assert!(reused_tokens <= new_tokens);
         let mut keys = lease.entries[previous..previous + reused_tokens]
             .iter()
             .map(|entry| CacheKey::Token(entry.identity.sequence_hash.expect("cached token hash")))
             .collect::<Vec<_>>();
-        if new_work && reusable_tokens > 0 {
+        if state_plan.starts() && reusable_tokens > 0 {
             let prefix = lease
                 .state_hash(reusable_tokens, self.block_size)
                 .expect("cached state hash");
+            let hit = self.state_restore(lease, reusable_tokens, prefix);
             assert!(
-                manager.has_snapshot(&self.pool, prefix),
+                manager.has_snapshot(&self.pool, hit.prefix),
                 "authorized state checkpoint disappeared"
             );
-            if partial_source {
-                keys.push(
-                    self.partial_token_key(lease, reusable_tokens)
-                        .expect("authorized attention tail disappeared"),
-                );
-            }
-            keys.extend(manager.snapshot_keys(&self.pool, prefix));
+            assert!(
+                !partial_source || hit.token_tail.is_some(),
+                "authorized attention tail disappeared"
+            );
+            keys.extend(manager.restore_keys(&self.pool, hit));
         }
-        let write_blocks = self.state_write_blocks(lease, cumulative_tokens);
-        // vLLM reserves one checkpoint block per Mamba group for a pass that
-        // exports the prompt's last full-block state from inside its forward.
-        let checkpoint_blocks = if lease.prefill_checkpoint.is_some()
-            && lease
-                .state
-                .as_ref()
-                .is_none_or(|state| state.checkpoint.is_empty())
-        {
-            manager.blocks_per_state
-        } else {
-            0
-        };
-        let fresh = write_blocks + new_tokens - reused_tokens
-            + checkpoint_blocks
-            + if new_work {
-                manager.reserved_blocks()
-            } else {
-                0
-            };
+        let fresh = state_blocks + new_tokens - reused_tokens;
         let total = keys
             .len()
             .checked_add(fresh)
@@ -1391,34 +1694,18 @@ impl VllmKvManager {
             entry.pending_cache =
                 self.enable_prefix_caching && entry.identity.sequence_hash.is_some();
         }
-        if new_work {
-            let state = lease.state.get_or_insert_with(Default::default);
-            state.working = (0..manager.blocks_per_state)
-                .map(|_| self.pool.allocate_private(&mut outcome.reservation))
-                .collect();
-            state.speculative = (0..manager.speculative_blocks)
-                .map(|_| self.pool.allocate_private(&mut outcome.reservation))
-                .collect();
-            state.computed_tokens = reusable_tokens;
-            if self.prefix_match_unit.is_some() {
-                state.working_slot = Some(cumulative_tokens.saturating_sub(1) / self.block_size);
-            }
-        }
-        if let (Some(manager), Some(state)) = (&mut self.state_cache, &mut lease.state) {
-            manager.prepare_write(
-                &mut self.pool,
-                state,
-                cumulative_tokens,
-                &mut outcome.reservation,
-            );
-            if checkpoint_blocks > 0 {
-                manager.allocate_checkpoint(&mut self.pool, state, &mut outcome.reservation);
-            }
-        }
+        let state = lease.state.get_or_insert_with(Default::default);
+        let manager = self.state_cache.as_mut().expect("state cache enabled");
+        manager.apply(
+            &mut self.pool,
+            state,
+            state_plan,
+            reusable_tokens,
+            cumulative_tokens,
+            &mut outcome.reservation,
+        );
         for (key, copy) in sources {
             if self.prefix_match_unit.is_some() {
-                let manager = self.state_cache.as_mut().unwrap();
-                let state = lease.state.as_mut().unwrap();
                 if matches!(key, CacheKey::State { .. }) && !partial_source {
                     manager.hold_previous(state, copy);
                 } else {
@@ -1433,14 +1720,7 @@ impl VllmKvManager {
         lease.allocated_tokens = lease.allocated_tokens.max(cumulative_tokens);
         self.publish_removed(outcome.removed);
         NativeAllocation::Ready {
-            value: write_blocks
-                + new_tokens
-                + checkpoint_blocks
-                + if new_work {
-                    self.state_reserved_blocks()
-                } else {
-                    0
-                },
+            value: state_blocks + new_tokens,
             // A rank whose host tier stores state holds its store sources, so
             // this capacity has no pending reader.
             dependencies: Vec::new(),
@@ -1544,6 +1824,16 @@ impl VllmKvManager {
         computed_before: usize,
         computed_after: usize,
     ) {
+        // The scheduler finalizes every request of a step, also one that
+        // allocates nothing new, so the record follows vLLM's in-flight count.
+        if self.grouped.is_some() || self.state_cache.is_some() {
+            let processed = self.processed_tokens(lease, computed_before);
+            lease.scheduled_step = Some(ScheduledStep {
+                step: self.step,
+                computed_before,
+                processed,
+            });
+        }
         self.finalize_computed_prefix(
             owner,
             sequence,
@@ -1711,7 +2001,7 @@ impl VllmKvManager {
             manager.commit(&mut self.pool, state, computed_after, None);
             self.publish_removed(removed);
         } else if let (Some(manager), Some(state)) = (&mut self.state_cache, &mut lease.state) {
-            if !state.checkpoint.is_empty()
+            if !state.blocks.checkpoint.is_empty()
                 && let Some(copies) =
                     manager.publish_checkpoint(&mut self.pool, state, checkpoint_hash)
                 && let (Some(handoffs), Some(hash), Some(position)) = (
@@ -1733,22 +2023,19 @@ impl VllmKvManager {
             let speculative_drop = manager.speculative_drop();
             let prompt = sequence.num_input_tokens();
             let unit = self.prefix_match_unit.unwrap_or(self.block_size);
-            // Default retention keeps the final full replay boundary below
-            // the prompt, not every executed chunk or decode boundary; a
-            // block-aligned resend cannot match the final prompt block.
-            let (replay_full, resend_full, tail) =
-                state_boundaries(prompt, self.block_size, unit, speculative_drop);
-            let is_partial_tail = self.prefix_match_unit.is_some()
-                && computed_after == tail
-                && !computed_after.is_multiple_of(self.block_size);
-            // vLLM v0.29.0 also retains the shared-prefix junction state among
-            // its reachable boundaries.
-            let is_junction = manager.junction_checkpoints && junction == Some(computed_after);
+            let rules = StateAlignRules::state_cache(
+                self.block_size,
+                unit,
+                manager.prefill_checkpoint,
+                speculative_drop,
+            );
             let cacheable_boundary = self.prefix_match_unit.is_none()
-                || computed_after == replay_full
-                || computed_after == resend_full
-                || is_partial_tail
-                || is_junction;
+                || rules.retains(
+                    prompt,
+                    computed_after,
+                    self.block_size,
+                    junction.filter(|_| manager.junction_checkpoints),
+                );
             let hash = (publish_state
                 && cacheable_boundary
                 && self.enable_prefix_caching
@@ -1777,32 +2064,69 @@ impl VllmKvManager {
                 });
             }
         }
+        // The record of the step is written, so this is the count of its
+        // allocation.
+        #[cfg(debug_assertions)]
+        let processed = self.processed_tokens(lease, computed_before);
         if let (Some(grouped), Some(coordinator)) = (&mut self.grouped, &mut self.grouped_prefix)
             && publish_state
             && self.enable_prefix_caching
             && sequence.enable_prefix_caching()
-            && let Some(mut block_lease) = lease
-                .grouped
-                .as_mut()
-                .and_then(|grouped| grouped.block_lease.take())
+            // A step below the quiet position publishes and releases nothing.
+            // Debug builds run its walks and check that.
+            && let Some(mut block_lease) = lease.grouped.as_mut().and_then(|grouped| {
+                grouped.block_lease.take_if(|block_lease| {
+                    cfg!(debug_assertions) || computed_after >= block_lease.quiet_until
+                })
+            })
         {
             // The block lease leaves the request lease for the call, which
             // reads the request's prefix hashes.
             if block_lease.allocated {
+                // The quiet position counts on allocations that start at or
+                // above the finalized count.
+                debug_assert!(computed_after <= lease.allocated_tokens);
                 let hit = lease
                     .grouped_hit
                     .as_ref()
                     .map(StoredGroupedHit::hit)
                     .expect("a grouped prefill cost precedes the allocation");
+                let pool = grouped.block_pool_mut().expect("block mode");
+                // The `allocate` that `allocate_lease` skipped for the step.
+                #[cfg(debug_assertions)]
+                let quiet = (computed_after < block_lease.quiet_until).then(|| {
+                    let before = (block_lease.clone(), coordinator.hit_stamp(pool, 0));
+                    let prefill_end = lease
+                        .prompt_tokens
+                        .max(lease.grouped_known_tokens.saturating_sub(1));
+                    assert!(coordinator.allocate(
+                        pool,
+                        &mut block_lease,
+                        prefill_end,
+                        computed_before,
+                        computed_after,
+                        processed,
+                        self.grouped_transfer.is_none().then_some(self.step)
+                    ));
+                    before
+                });
                 coordinator.finalize(
-                    grouped.block_pool_mut().expect("block mode"),
+                    pool,
                     &mut block_lease,
                     lease,
                     sequence.num_input_tokens(),
                     computed_after,
                     hit,
-                    self.step,
+                    self.grouped_transfer.is_none().then_some(self.step),
                 );
+                #[cfg(debug_assertions)]
+                if let Some(before) = quiet {
+                    let after = (block_lease.clone(), coordinator.hit_stamp(pool, 0));
+                    assert_eq!(
+                        after, before,
+                        "a step below the quiet position changed the lease or the pool"
+                    );
+                }
             }
             lease
                 .grouped
@@ -1821,13 +2145,17 @@ impl VllmKvManager {
         );
     }
 
+    /// `local_prefill_need` is what the local prefills in flight still need,
+    /// as `grouped_remaining_need` counts it. A grouped destination keeps it
+    /// free, and the linear path ignores it.
     pub(crate) fn reserve_destination_lease(
         &mut self,
         owner: Uuid,
         sequence: &RequestSequence,
         lease: &BlockRequestLease,
         mode: super::DestinationReservationMode,
-        _eviction_now_ms: Option<f64>,
+        local_prefill_need: u64,
+        lookup: &mut Option<crate::engine::PrefixCacheLookupCounts>,
     ) -> VllmAcquire<DestinationReservation> {
         lease.debug_assert_owner(owner);
         assert_eq!(
@@ -1835,6 +2163,16 @@ impl VllmKvManager {
             0,
             "destination request already owns physical blocks"
         );
+        if self.grouped.is_some() {
+            return self.reserve_grouped_destination(
+                owner,
+                sequence,
+                lease,
+                mode,
+                local_prefill_need,
+                lookup,
+            );
+        }
         let prompt_blocks = sequence
             .num_input_tokens()
             .div_ceil(self.block_size)
@@ -1858,11 +2196,261 @@ impl VllmKvManager {
             return VllmAcquire::CapacityExhausted;
         };
         self.publish_removed(outcome.removed);
+        VllmAcquire::Ready(DestinationReservation::linear(
+            owner,
+            prompt_blocks,
+            state_blocks,
+            outcome.reservation,
+        ))
+    }
+
+    /// The blocks of every group for the tokens that the transfer loads. The
+    /// decode rank allocates the slots of the loaded tokens in every group
+    /// before the load (V32 `sched:1256-1273`), so the pool is charged now.
+    /// The loaded tokens count as computed, so a window group holds only
+    /// the blocks inside its window. A fresh destination holds no blocks to
+    /// free: vLLM counts only the blocks inside the window (V32
+    /// `vllm/v1/core/single_type_kv_cache_manager.py:245-248`, V31
+    /// `:248-251`) and pads the skipped ones with null blocks (V32
+    /// `:310-311`, V31 `:313-314`).
+    /// Before it allocates, the reservation makes vLLM's two tests of an async
+    /// load (V32 `vllm/v1/core/kv_cache_manager.py:522-539`, `:561-579`, V31
+    /// `:519-536`, `:558-576`). The whole prompt, with the loaded tokens
+    /// computed, must fit the free capacity. The loaded tokens must fit the
+    /// free capacity less what the prefills in flight still need, as vLLM
+    /// counts it. These are the other loads in flight (`first_pass_need`)
+    /// and the local prefills in flight (`local_prefill_need`), such as a
+    /// local prompt or the recompute of a preempted request. Replay adds one
+    /// count that vLLM does not have: the copy of a state that the
+    /// activation publishes inside its block. The second test also subtracts
+    /// that copy for this load, and the need of a load in flight holds it
+    /// from the reservation on. vLLM counts that block only once the load
+    /// has finished and the state is cached (V32 `sched:3155-3157`,
+    /// `single:1732-1739`, V31 `sched:3083-3085`, `single:1770-1777`). So
+    /// vLLM admits a load where replay makes it wait. The count of the
+    /// prefills in flight caps a window group at its admission blocks, so it
+    /// can leave out the window block that a first pass opens (V32
+    /// `vllm/v1/core/single_type_kv_cache_manager.py:213-235`, V31
+    /// `:216-238`). So, as in vLLM, a load admitted past the cap can wait for
+    /// its first pass, and with no request running the rank stops.
+    /// Byte mode charges the projected bytes. Block mode pins the hit blocks
+    /// of the local prefix that vLLM's connector path takes, when the mode
+    /// reuses the resident prefix (`find_destination_hit`). Only the
+    /// full-attention groups have such blocks. Block mode takes fresh blocks
+    /// for the rest. The state groups take fresh running blocks in both
+    /// modes, as the transferred state moves with the blocks. The request's
+    /// prompt is `N` and the loaded tokens end at `T`, so no checkpoint block
+    /// is taken: only a chunk that reaches the prompt does.
+    /// A failed reservation leaves the pool as it was.
+    fn reserve_grouped_destination(
+        &mut self,
+        owner: Uuid,
+        sequence: &RequestSequence,
+        lease: &BlockRequestLease,
+        mode: super::DestinationReservationMode,
+        local_prefill_need: u64,
+        lookup: &mut Option<crate::engine::PrefixCacheLookupCounts>,
+    ) -> VllmAcquire<DestinationReservation> {
+        let grouped = self.grouped.as_mut().expect("grouped cache");
+        let rules = self
+            .grouped_transfer
+            .as_ref()
+            .expect("a grouped destination needs the transfer rules of a decode rank");
+        let prompt = sequence.num_input_tokens();
+        let transfer = rules.transfer_tokens(prompt);
+        let computed = rules.computed_after_load(prompt);
+        let (mut lease, hit, no_read) = match &mut self.grouped_prefix {
+            Some(coordinator) => {
+                let pool = grouped.block_pool_mut().expect("block mode");
+                let reuse = matches!(mode, super::DestinationReservationMode::ReuseResidentPrefix)
+                    && self.enable_prefix_caching
+                    && sequence.enable_prefix_caching();
+                let (hit, matched_tokens, no_read) = if reuse {
+                    let (hit, matched, no_read) =
+                        coordinator.lookup_destination(pool, lease, prompt, transfer);
+                    lookup
+                        .get_or_insert_with(Default::default)
+                        .record(prompt, matched)
+                        .expect("destination lookup counters fit in u64");
+                    (hit, matched, no_read)
+                } else {
+                    (coordinator.empty_hit(), 0, false)
+                };
+                // A local resume may leave part of the prompt for decode.
+                let loaded = if no_read { matched_tokens } else { transfer };
+                let free = pool.capacity_blocks() - pool.active_blocks();
+                let state_copy = if no_read {
+                    0
+                } else {
+                    coordinator.destination_state_copy_blocks(lease, prompt, loaded)
+                };
+                // Both admission checks and the physical load use the transferred position.
+                // vLLM backs off one token for logits only after the load completes.
+                if coordinator.destination_admission_blocks(pool, &hit, loaded, prompt) > free
+                    || (coordinator.destination_load_blocks(pool, &hit, loaded, prompt) as u64)
+                        .saturating_add(self.grouped_inflight_need)
+                        .saturating_add(local_prefill_need)
+                        .saturating_add(state_copy as u64)
+                        > free as u64
+                {
+                    return VllmAcquire::CapacityExhausted;
+                }
+                let mut block_lease = coordinator.new_lease();
+                block_lease.pending_local_hit = no_read && matched_tokens != 0;
+                // An empty local resume has no KV to pin or transfer. Its first
+                // forward looks up the prefix after that step's state becomes visible.
+                if !no_read || loaded > 0 {
+                    if coordinator.pin_hit(pool, &mut block_lease, &hit).is_err() {
+                        return VllmAcquire::CapacityExhausted;
+                    }
+                    if !coordinator.allocate(
+                        pool,
+                        &mut block_lease,
+                        prompt,
+                        loaded,
+                        loaded,
+                        loaded,
+                        None,
+                    ) {
+                        // Return the pin to the inactive LRU.
+                        coordinator.release_request(pool, &mut block_lease);
+                        return VllmAcquire::CapacityExhausted;
+                    }
+                }
+                let mut grouped_lease = GroupedLease::default();
+                // What the load still needs for its whole prompt, as vLLM's
+                // `_request_remaining_blocks` counts it (V31
+                // `sched:3003-3017`, V32 `sched:3060-3076`), with the
+                // admission cap of a window group (V31 `single:216-229`, V32
+                // `single:213-226`). Grouped replay has no speculative tokens.
+                // Activation publishes a loaded partial state before the
+                // first pass, which then takes a block for its copy. vLLM
+                // counts that block only once the load has finished (see
+                // the comment of this function). Replay counts it from the
+                // reservation on, a known difference from vLLM. Activation
+                // counts the same need again.
+                grouped_lease.first_pass_need =
+                    (coordinator.remaining_blocks(&block_lease, prompt, loaded, prompt)
+                        + state_copy) as u64;
+                grouped_lease.block_lease = Some(block_lease);
+                (grouped_lease, Some(hit), no_read)
+            }
+            None => {
+                let free = grouped.capacity_bytes() - grouped.used_bytes();
+                let limits = self
+                    .grouped_limits
+                    .expect("the limits are set for every grouped rank");
+                let Some(load_bytes) = grouped.required_bytes(transfer, transfer) else {
+                    return VllmAcquire::CapacityExhausted;
+                };
+                // A full load still recomputes the final prompt token. Its forward may
+                // read one more page of each window than the load itself holds.
+                let Some(forward_bytes) = grouped.required_bytes(computed, transfer) else {
+                    return VllmAcquire::CapacityExhausted;
+                };
+                let recompute_bytes = forward_bytes.saturating_sub(load_bytes);
+                let prompt_bytes = destination_admission_bytes(
+                    grouped.groups(),
+                    grouped.fixed_request_bytes(),
+                    computed,
+                    prompt,
+                    limits,
+                );
+                if prompt_bytes.max(forward_bytes) > free
+                    || load_bytes
+                        .saturating_add(self.grouped_inflight_need)
+                        .saturating_add(local_prefill_need)
+                        > free
+                {
+                    return VllmAcquire::CapacityExhausted;
+                }
+                let mut grouped_lease = None;
+                if !grouped.allocate(&mut grouped_lease, transfer, transfer) {
+                    return VllmAcquire::CapacityExhausted;
+                }
+                let mut grouped_lease =
+                    grouped_lease.expect("a successful allocation sets the lease");
+                // The same count in bytes, where a state group holds its
+                // fixed blocks already.
+                grouped_lease.first_pass_need =
+                    remaining_bytes(grouped.groups(), transfer, prompt, limits)
+                        .saturating_add(recompute_bytes);
+                (grouped_lease, None, false)
+            }
+        };
+        lease.loaded_tokens = if no_read { 0 } else { transfer };
+        self.grouped_inflight_need += lease.first_pass_need;
+        let pool = self
+            .pool
+            .reserve(&[], 0)
+            .expect("an empty reservation always fits")
+            .reservation;
         VllmAcquire::Ready(DestinationReservation {
             request_id: owner,
-            block_count: prompt_blocks,
-            state_blocks,
-            pool: outcome.reservation,
+            block_count: 0,
+            state_blocks: 0,
+            pool,
+            grouped: Some(Box::new(GroupedDestinationBlocks {
+                lease,
+                payload_bytes: if no_read {
+                    0
+                } else {
+                    usize::try_from(rules.payload_bytes_after_hits(transfer, 0, hit.as_ref()))
+                        .unwrap_or(usize::MAX)
+                },
+                hit,
+            })),
+        })
+    }
+
+    /// What a request with `lease` still needs to hold its `tokens` tokens,
+    /// as vLLM's `_request_remaining_blocks` counts it (V31
+    /// `sched:3003-3017`, V32 `sched:3060-3076`): blocks in block mode, bytes
+    /// in byte mode. A lease without grouped blocks gives 0. Byte mode needs
+    /// the admission limits, which are set for every grouped rank.
+    pub(crate) fn grouped_remaining_need(&self, lease: &BlockRequestLease, tokens: usize) -> u64 {
+        let (Some(grouped), Some(grouped_lease)) = (&self.grouped, &lease.grouped) else {
+            return 0;
+        };
+        match &self.grouped_prefix {
+            Some(coordinator) => grouped_lease.block_lease.as_ref().map_or(0, |block_lease| {
+                coordinator.remaining_blocks(
+                    block_lease,
+                    // vLLM's prefill end (V32 `sched:3075`).
+                    lease.prompt_tokens.max(tokens.saturating_sub(1)),
+                    lease.allocated_tokens,
+                    tokens,
+                ) as u64
+            }),
+            None => {
+                let limits = self
+                    .grouped_limits
+                    .expect("the limits are set for every grouped rank");
+                remaining_bytes(grouped.groups(), lease.allocated_tokens, tokens, limits)
+            }
+        }
+    }
+
+    /// The cold destination footprint without the per-request admission cap.
+    /// Block mode loads the window at the transferred position and pads skipped
+    /// pages with null blocks (v0.32 `single:292-313`). Byte mode accounts for
+    /// the first forward at the post-load computed position. The reservation
+    /// also checks the capped whole-prompt count with its local hit
+    /// (v0.31 `mgr:519-536`, v0.32 `mgr:522-539`, v0.33 `mgr:531-548`).
+    pub(crate) fn grouped_destination_required_bytes(&self, prompt_tokens: usize) -> Option<u64> {
+        let grouped = self.grouped.as_ref()?;
+        let rules = self
+            .grouped_transfer
+            .as_ref()
+            .expect("a grouped destination needs the transfer rules of a decode rank");
+        // A prompt that the pool cannot project never fits.
+        Some(match grouped.block_pool() {
+            Some(pool) => grouped
+                .projected_blocks(rules.transfer_tokens(prompt_tokens), prompt_tokens)
+                .map_or(u64::MAX, |blocks| pool.bytes(blocks)),
+            None => grouped
+                .required_bytes(rules.computed_after_load(prompt_tokens), prompt_tokens)
+                .unwrap_or(u64::MAX),
         })
     }
 
@@ -1927,18 +2515,22 @@ impl VllmKvManager {
             "external reservation changed the exact tier boundary"
         );
         self.publish_removed(outcome.removed);
-        VllmAcquire::Ready(DestinationReservation {
-            request_id: owner,
+        VllmAcquire::Ready(DestinationReservation::linear(
+            owner,
             block_count,
             state_blocks,
-            pool: outcome.reservation,
-        })
+            outcome.reservation,
+        ))
     }
 
     pub(crate) fn destination_pending_dependencies(
         &self,
         reservation: &DestinationReservation,
     ) -> Vec<SourceReuseDependency> {
+        if reservation.grouped.is_some() {
+            // Grouped blocks have no pending readers.
+            return Vec::new();
+        }
         self.pool
             .reservation_pending_dependencies(&reservation.pool)
     }
@@ -2004,8 +2596,10 @@ impl VllmKvManager {
     pub(crate) fn satisfy_source_reuse_dependency(
         &mut self,
         dependency: SourceReuseDependency,
+        retain_source_read: bool,
     ) -> bool {
-        self.pool.satisfy_source_reuse_dependency(dependency)
+        self.pool
+            .satisfy_source_reuse_dependency(dependency, retain_source_read)
     }
 
     pub(crate) fn is_source_reuse_dependency_pending(
@@ -2029,6 +2623,11 @@ impl VllmKvManager {
             "destination request already owns physical blocks"
         );
         assert_eq!(reservation.request_id, owner, "destination owner mismatch");
+        if let Some(grouped) = reservation.grouped.take() {
+            self.activate_grouped_destination(sequence, lease, *grouped);
+            self.pool.cancel(reservation.pool);
+            return;
+        }
         let prompt_blocks = reservation.block_count;
         assert!(
             prompt_blocks
@@ -2071,16 +2670,7 @@ impl VllmKvManager {
             .then(|| lease.state_hash(tokens, self.block_size))
             .flatten();
             let state = lease.state.get_or_insert_with(Default::default);
-            state.working = (0..manager.blocks_per_state)
-                .map(|_| self.pool.allocate_private(&mut reservation.pool))
-                .collect();
-            state.speculative = (0..manager.speculative_blocks)
-                .map(|_| self.pool.allocate_private(&mut reservation.pool))
-                .collect();
-            state.computed_tokens = tokens;
-            if self.prefix_match_unit.is_some() {
-                state.working_slot = Some(tokens.saturating_sub(1) / self.block_size);
-            }
+            manager.start(&mut self.pool, state, &mut reservation.pool, tokens, tokens);
             if let Some(hash) = publish {
                 manager.publish_working(&mut self.pool, state, hash);
             }
@@ -2107,11 +2697,78 @@ impl VllmKvManager {
         }
     }
 
+    /// The copy sources that the grouped prefix coordinator holds.
+    #[cfg(test)]
+    pub(crate) fn grouped_copy_source_count(&self) -> usize {
+        self.grouped_prefix
+            .as_ref()
+            .map_or(0, |coordinator| coordinator.copy_source_count())
+    }
+
+    /// Move the grouped blocks of the loaded tokens onto the request lease.
+    /// In block mode the hit of the reservation becomes the lease's hit, and
+    /// the loaded blocks are published at once, as vLLM caches them when the
+    /// load completes (V32 `sched:3155-3157`, V31 `:3083-3085`), before the
+    /// first decode step.
+    fn activate_grouped_destination(
+        &mut self,
+        sequence: &RequestSequence,
+        lease: &mut BlockRequestLease,
+        blocks: GroupedDestinationBlocks,
+    ) {
+        let prompt = sequence.num_input_tokens();
+        // A remote read extends the retained hit. A local resume starts at the hit itself.
+        let transfer = blocks
+            .lease
+            .loaded_tokens
+            .max(blocks.hit.as_ref().map_or(0, |hit| hit.tokens));
+        lease.grouped = Some(blocks.lease);
+        // Keep the loaded pages, including the last one of a full load. The
+        // decode pass still schedules from the computed watermark.
+        lease.allocated_tokens = transfer.min(prompt.saturating_sub(1));
+        if let (Some(grouped), Some(coordinator)) = (&mut self.grouped, &mut self.grouped_prefix) {
+            let hit = blocks
+                .hit
+                .expect("a block-mode reservation carries its hit");
+            let mut block_lease = lease
+                .grouped
+                .as_mut()
+                .and_then(|grouped| grouped.block_lease.take())
+                .expect("a block-mode reservation carries its blocks");
+            // The block lease leaves the request lease for the call, which
+            // reads the request's prefix hashes.
+            if block_lease.allocated && !block_lease.pending_local_hit {
+                coordinator.finalize(
+                    grouped.block_pool_mut().expect("block mode"),
+                    &mut block_lease,
+                    lease,
+                    prompt,
+                    transfer,
+                    &hit,
+                    None,
+                );
+            }
+            // vLLM counts what the load still needs again at each test, and
+            // a state published here inside its running block adds the block
+            // of its copy (V31 `single:1770-1777`, V32 `single:1732-1739`).
+            let need = coordinator.remaining_blocks(&block_lease, prompt, transfer, prompt) as u64;
+            let grouped_lease = lease.grouped.as_mut().expect("grouped lease present");
+            self.grouped_inflight_need =
+                self.grouped_inflight_need - grouped_lease.first_pass_need + need;
+            grouped_lease.first_pass_need = need;
+            grouped_lease.block_lease = Some(block_lease);
+            // The hit of the reservation comes from no search of the
+            // lookup, so it holds no stamp and is never reused.
+            lease.grouped_hit = Some(StoredGroupedHit::unsearched(hit));
+        }
+    }
+
     pub(crate) fn preempt_lease(&mut self, owner: Uuid, lease: &mut BlockRequestLease) {
         lease.debug_assert_owner(owner);
         lease.prefill_checkpoint = None;
         lease.junction = None;
         lease.state_miss = None;
+        lease.scheduled_step = None;
         if let (Some(manager), Some(state)) = (&mut self.state_cache, &mut lease.state) {
             manager.preempt(&mut self.pool, state);
         }
@@ -2119,6 +2776,77 @@ impl VllmKvManager {
         lease.allocated_tokens = 0;
         // A re-admission searches the hit again. The stamp goes with the hit.
         lease.grouped_hit = None;
+    }
+
+    /// Free the grouped blocks that a next query of the `computed` tokens
+    /// would skip, for an ending request on a prefill or decode rank, before
+    /// the other blocks of the request. vLLM's `_free_request` runs
+    /// `_connector_finished` before it frees the blocks (V32
+    /// `sched:2714-2723`, V31 `:2650-2658`). `_connector_finished` frees the
+    /// skipped blocks on the processed-token basis before it hands the block
+    /// table to the connector (V32 `sched:3023-3031`, V31 `:2966-2974`). So
+    /// the skipped blocks reach the LRU first. vLLM runs both when it
+    /// processes the outputs of the pass that ended the request, so with
+    /// async scheduling the scheduler calls this in its deferred free, right
+    /// before it frees the other blocks. A held source that leaves first
+    /// calls it before its other blocks too; a later call frees nothing a
+    /// second time. A window group keeps its blocks inside the window, a
+    /// Mamba-type state group the block of the last computed token, and full
+    /// attention and a ring keep every block. The release is the one of a
+    /// pass, with its publish and LRU rules, but it takes no fresh block: a
+    /// state that the request published inside its running block gets no
+    /// copy, as vLLM copies it only at an allocation (V32
+    /// `single:1855-1900`, V31 `:1891-1936`).
+    pub(crate) fn release_skipped_blocks(
+        &mut self,
+        owner: Uuid,
+        lease: &mut BlockRequestLease,
+        computed: usize,
+    ) {
+        lease.debug_assert_owner(owner);
+        let Some(grouped) = &mut self.grouped else {
+            return;
+        };
+        match &mut self.grouped_prefix {
+            Some(coordinator) => {
+                // A block lease that never allocated holds no block, and
+                // vLLM frees only the blocks that a request holds (V31
+                // `single:718-725`, V32 `single:703-710`). An allocation here
+                // would take the blocks of a first pass.
+                if let Some(block_lease) = lease
+                    .grouped
+                    .as_mut()
+                    .and_then(|grouped| grouped.block_lease.as_mut())
+                    .filter(|block_lease| block_lease.allocated)
+                {
+                    // vLLM frees the skipped blocks of an ending request on
+                    // its processed count (V31 `sched:2968-2971`, V32
+                    // `sched:3025-3028`, v0.33 `sched:3369-3372`). Nothing of
+                    // a finished request is in flight when vLLM processes its
+                    // last step, so every held state block goes here. A
+                    // dropped request can have a step in flight. vLLM then
+                    // frees its held blocks with its other blocks, tail
+                    // first, and replay frees them here first. The blocks are
+                    // the same, and only their order in the free queue can
+                    // differ.
+                    let released = coordinator.allocate(
+                        grouped.block_pool_mut().expect("block mode"),
+                        block_lease,
+                        lease.prompt_tokens,
+                        computed,
+                        computed,
+                        computed,
+                        self.grouped_transfer.is_none().then_some(self.step),
+                    );
+                    debug_assert!(released, "a release takes no fresh block");
+                }
+            }
+            None => {
+                if let Some(lease) = &mut lease.grouped {
+                    grouped.release_skipped(lease, computed);
+                }
+            }
+        }
     }
 
     pub(crate) fn finish_lease(&mut self, owner: Uuid, mut lease: BlockRequestLease) {
@@ -2129,6 +2857,11 @@ impl VllmKvManager {
 
     fn release_lease_entries(&mut self, lease: &mut BlockRequestLease) {
         if let Some(grouped) = &mut self.grouped {
+            // A load dropped before its first pass leaves the loads in flight.
+            self.grouped_inflight_need -= lease
+                .grouped
+                .as_ref()
+                .map_or(0, |grouped| grouped.first_pass_need);
             if let Some(coordinator) = &self.grouped_prefix {
                 if let Some(block_lease) = lease
                     .grouped
@@ -2461,7 +3194,7 @@ impl VllmKvManager {
             && lease
                 .state
                 .as_deref()
-                .is_none_or(|state| state.working.is_empty())
+                .is_none_or(|state| state.blocks.working.is_empty())
             && lease
                 .sequence_hash(miss.overlap_blocks)
                 .and_then(|hash| self.pool.prefix_hit(hash))
@@ -2534,7 +3267,7 @@ impl VllmKvManager {
                     .find(|&tokens| {
                         // A host load's state, landed at its prefix end.
                         lease.state.as_deref().is_some_and(|state| {
-                            !state.working.is_empty()
+                            !state.blocks.working.is_empty()
                                 && state.computed_tokens == tokens
                                 && tokens <= overlap_blocks * self.block_size
                         }) || lease
@@ -2590,7 +3323,9 @@ impl VllmKvManager {
             // there: the host lookup that chose the boundary applied its own
             // bounds.
             let landed = (lease.state.as_deref())
-                .filter(|state| manager.sliding_window.is_some() && !state.working.is_empty())
+                .filter(|state| {
+                    manager.sliding_window.is_some() && !state.blocks.working.is_empty()
+                })
                 .map(|state| state.computed_tokens / self.block_size)
                 .filter(|&blocks| blocks <= overlap_blocks);
             let needs_logits = sequence.generated_tokens() < sequence.max_output_tokens();
@@ -2695,7 +3430,21 @@ impl VllmKvManager {
         self.pool.cancel(reservation.pool);
     }
 
-    pub(crate) fn cancel_destination(&mut self, reservation: DestinationReservation) {
+    pub(crate) fn cancel_destination(&mut self, mut reservation: DestinationReservation) {
+        if let (Some(grouped), Some(blocks)) = (&mut self.grouped, reservation.grouped.take()) {
+            let mut lease = blocks.lease;
+            self.grouped_inflight_need -= lease.first_pass_need;
+            match &self.grouped_prefix {
+                Some(coordinator) => coordinator.release_request(
+                    grouped.block_pool_mut().expect("block mode"),
+                    lease
+                        .block_lease
+                        .as_mut()
+                        .expect("a block-mode reservation carries its blocks"),
+                ),
+                None => grouped.release(&mut Some(lease)),
+            }
+        }
         self.pool.cancel(reservation.pool);
     }
 
@@ -2801,13 +3550,21 @@ impl VllmKvManager {
                 block_hashes: full_blocks,
             }
         };
-        self.publish_event(data, KvEventTier::Device, token_ids.as_deref());
+        let (tier, domain) = (KvEventTier::Device, KvEventDomain::Worker);
+        self.publish_event(data, tier, domain, token_ids.as_deref());
     }
 
-    /// Relay a cluster-shared G2 residency change in this rank's event order.
-    pub(crate) fn publish_host_pinned_event(&mut self, data: KvEventData) {
+    /// Relay a residency change of a tier behind G1 in this rank's event
+    /// order: a G2 pool as the worker's `HostPinned`; KVCR-owned memory and
+    /// disk as the cache owner's `HostPinned` and `Disk`.
+    pub(crate) fn publish_residency_event(
+        &mut self,
+        data: KvEventData,
+        tier: KvEventTier,
+        domain: KvEventDomain,
+    ) {
         if !self.kv_event_publishers.is_empty() {
-            self.publish_event(data, KvEventTier::HostPinned, None);
+            self.publish_event(data, tier, domain, None);
         }
     }
 
@@ -2815,6 +3572,7 @@ impl VllmKvManager {
         &mut self,
         data: KvEventData,
         tier: KvEventTier,
+        domain: KvEventDomain,
         token_ids: Option<&[Vec<u32>]>,
     ) {
         let event = KvEvent {
@@ -2822,6 +3580,7 @@ impl VllmKvManager {
             data,
             dp_rank: self.dp_rank,
             tier,
+            domain,
         };
         self.next_event_id = self
             .next_event_id
@@ -3327,7 +4086,7 @@ mod tests {
                 .is_some(),
             "a new store may follow the compute fenced behind the old reader"
         );
-        assert!(manager.satisfy_source_reuse_dependency(dependency));
+        assert!(manager.satisfy_source_reuse_dependency(dependency, false));
         assert!(
             manager
                 .snapshot_store_sources(owner, &lease, &[0])
@@ -3375,7 +4134,7 @@ mod tests {
 
         manager.finalize_lease_computed_prefix(owner, &mut sequence, &mut lease, 0, 4);
         manager.finalize_lease_computed_prefix(owner, &mut sequence, &mut lease, 4, 8);
-        assert!(manager.satisfy_source_reuse_dependency(dependency));
+        assert!(manager.satisfy_source_reuse_dependency(dependency, false));
         assert!(manager.pool.prefix_hit(9).is_some());
         assert!(manager.pool.prefix_hit(10).is_some());
     }
@@ -3546,7 +4305,7 @@ mod tests {
         );
         manager.finish_lease(owner, lease);
         assert_eq!(manager.num_active_blocks(), 0);
-        assert!(manager.satisfy_source_reuse_dependency(dependency));
+        assert!(manager.satisfy_source_reuse_dependency(dependency, false));
     }
 
     #[test]
@@ -3573,7 +4332,7 @@ mod tests {
         manager.finalize_lease_computed_prefix(owner, &mut sequence, &mut lease, 0, 8);
         assert!(manager.pool.prefix_hit(2).is_some());
         manager.finish_lease(owner, lease);
-        assert!(manager.satisfy_source_reuse_dependency(dependency));
+        assert!(manager.satisfy_source_reuse_dependency(dependency, false));
     }
 
     #[test]
@@ -3605,5 +4364,49 @@ mod tests {
         manager.finish_lease(owner, lease);
         assert_eq!(manager.num_active_blocks(), 0);
         assert_eq!(manager.num_inactive_blocks(), 1);
+    }
+
+    #[test]
+    fn memoized_prefix_hashes_equal_the_chain_over_the_prompt() {
+        // 16-token blocks hashed in 4-token units: a span is 2,048 tokens.
+        let owner = Uuid::nil();
+        let lease = |tokens: &[u32]| {
+            let (_, identities) =
+                RequestSequence::new(owner, tokens.into(), 0, 0, 16, true, false, false, None);
+            BlockRequestLease::new(owner, identities)
+        };
+        // A span that does not end on a block boundary has no key.
+        assert!(PrefixHashMemo::new(4, 24).is_none());
+        let mut memo = PrefixHashMemo::new(4, 16).unwrap();
+        // Room for three spans: a fourth starts the memo over.
+        memo.max_spans = 3;
+        // Two spans and a tail.
+        let first: Vec<u32> = (0..5000).collect();
+        // The first span of `first`, then another span and a tail.
+        let second: Vec<u32> = (0..3000).chain(9000..12_000).collect();
+        // One span, unlike the first span of `first` only in its last block.
+        let third: Vec<u32> = (0..2040).chain(30_000..30_060).collect();
+        // Each prompt with the spans the memo has recorded and kept after it.
+        // A span is marked the first time, kept the second and copied from
+        // the third; `second` copies the span it shares with `first`.
+        for (tokens, recorded, kept) in [
+            (&first, 2, 0),
+            (&first, 2, 2),
+            (&first, 2, 2),
+            (&second, 3, 2),
+            (&second, 3, 3),
+            (&second, 3, 3),
+            (&third, 1, 0),
+            (&first, 3, 0),
+        ] {
+            let mut plain = lease(tokens);
+            plain.configure_prefix_hashes(tokens, 4);
+            let mut memoized = lease(tokens);
+            memoized.configure_prefix_hashes_memoized(tokens, &mut memo);
+            assert_eq!(memoized.prefix_hashes, plain.prefix_hashes);
+            assert_eq!(memoized.prompt_tokens, tokens.len());
+            assert_eq!(memo.spans.len(), recorded);
+            assert_eq!(memo.hashes.len(), kept * PREFIX_MEMO_SPAN_UNITS);
+        }
     }
 }

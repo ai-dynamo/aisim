@@ -11,6 +11,7 @@ pub(crate) mod belady;
 mod cache;
 mod common;
 mod config;
+mod external_kv_connector;
 pub(crate) mod fitted_timing;
 pub(crate) mod g3_offload;
 pub mod generalized;
@@ -47,25 +48,29 @@ pub use common::speculative::normalize_conditional_accept_rates;
 pub use config::{AfdAPoolConfig, AfdEngineConfig, AfdFPoolConfig};
 pub use config::{
     Backend, EngineConfig, FrontendConfig, FrontendStage, G2Connector, G2Scope, G3OffloadConfig,
-    G3Scope, KvcrConfig, KvcrLocalG2Config, KvcrLocalG2Policy, NativeHostOffloadConfig,
-    PassLaunchConfig, PreemptionMode, SglangConfig, SglangHiCacheConfig, SglangHiCacheWritePolicy,
-    SglangMambaCacheConfig, SglangSchedulePolicy, SlidingWindowStateConfig, StateCacheConfig,
-    TrtllmCapacityPolicy, TrtllmConfig, WorkerType,
+    G3Scope, KvcrConfig, KvcrG3Config, KvcrLocalG2Config, KvcrLocalG2Policy,
+    NativeHostOffloadConfig, PassLaunchConfig, PreemptionMode, SglangConfig, SglangHiCacheConfig,
+    SglangHiCacheWritePolicy, SglangMambaCacheConfig, SglangSchedulePolicy,
+    SlidingWindowStateConfig, StateCacheConfig, TrtllmCapacityPolicy, TrtllmConfig, WorkerType,
 };
 pub(crate) use config::{MAX_PIPELINE_FILL_PASSES, afd_total_gpus};
-pub use fitted_timing::FittedIterationTiming;
+pub use external_kv_connector::{KvConnector, KvConnectorConfig};
+pub use fitted_timing::{FittedIterationTiming, missing_iteration_stores};
 pub use g3_offload::{G3IoStats, G3Stats};
 pub use handoff::{
     HandoffId, HandoffTransferTiming, TransferTimingMode, prefill_handoff_delay_ms,
     transfer_delay_ms,
 };
-pub use kvcr::{KvcrLocalG2Stats, KvcrPullCounts, KvcrStats};
+pub(crate) use kv_manager::GroupedPrefixRules;
+#[cfg(feature = "python")]
+pub(crate) use kv_manager::VllmRuleVersion;
+pub use kvcr::{KvcrG3Stats, KvcrLocalG2Stats, KvcrPullCounts, KvcrStats};
 pub use protocol::{
     Admission, CacheTierAttribution, Command, CommandEffects, CommandResult, DecodeAcceptance,
     EncoderShape, ForwardPassMetrics, HostCacheMetrics, ImageSpec, KvBlock, KvEvent, KvEventData,
-    KvEventTier, KvHintSource, LifecycleEvent, Metrics, Output, PassCompletionEffects,
-    PassStartEffects, PrefixCacheLookupCounts, PressureEvent, PressureKind, PressureState, Request,
-    StoredBlocks, TtftMilestone,
+    KvEventDomain, KvEventTier, KvHintSource, LifecycleEvent, Metrics, Output,
+    PassCompletionEffects, PassStartEffects, PrefixCacheLookupCounts, PressureEvent, PressureKind,
+    PressureState, Request, StoredBlocks, TtftMilestone,
 };
 pub use runtime::{Engine, EngineFactory};
 pub use scheduler::SchedulerRank;

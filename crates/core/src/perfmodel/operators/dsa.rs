@@ -21,8 +21,8 @@ use crate::operators::util_empirical::{self, UtilGrid};
 use crate::perf_database::PerfDatabase;
 use crate::perf_database::dsa::{
     DsaHeadGrid, DsaKey, DsaSparseTables, bs_slice, dsa_context_sol, dsa_context_sol_flops,
-    dsa_context_sol_ms, dsa_dims, dsa_generation_sol, dsa_generation_sol_flops,
-    dsa_generation_sol_ms, dsa_sparse_file_prefix, lookup_2d,
+    dsa_context_sol_ms, dsa_dims, dsa_dims_for_backend, dsa_generation_sol,
+    dsa_generation_sol_flops, dsa_generation_sol_ms, dsa_sparse_file_prefix, lookup_2d,
 };
 use crate::perf_database::perf_interp::LeafValue;
 use serde::{Deserialize, Serialize};
@@ -75,6 +75,10 @@ pub struct DsaModuleOp {
         deserialize_with = "crate::operators::gemm::deserialize_positive_split"
     )]
     pub dcp_size: u32,
+    /// Explicit K3.1 sparse kernel/cache layout. Legacy architectures retain
+    /// their original backend selection when unset (engine schema v30).
+    #[serde(default)]
+    pub attention_backend: Option<String>,
 }
 
 /// The four DSA projection groups' quant modes (weight bytes only).
@@ -153,6 +157,7 @@ impl DsaModuleOp {
             full_frac: 1.0,
             attn_projection_quant_modes: None,
             dcp_size: 1,
+            attention_backend: None,
         }
     }
 
@@ -183,10 +188,19 @@ impl DsaModuleOp {
             + kv_lora * local_heads * (dims.qk_nope_head_dim as f64 + v);
         let o_params = local_heads * v * h;
         let indexer_params = q_lora * idx + h * dims.index_n_heads as f64;
+        // Kimi's native module owns g_proj and a separate replicated index-K
+        // projection. Keep the legacy DeepSeek/GLM weight ledger unchanged.
+        let gated_bytes = if dims.output_gate {
+            o_params * quants.o.mapping().memory
+                + h * dims.index_head_dim as f64 * quants.indexer.mapping().memory
+        } else {
+            0.0
+        };
         let bytes = q_params * quants.q.mapping().memory
             + kv_params * quants.kv.mapping().memory
             + o_params * quants.o.mapping().memory
-            + indexer_params * quants.indexer.mapping().memory;
+            + indexer_params * quants.indexer.mapping().memory
+            + gated_bytes;
         bytes * self.scale_factor
     }
 
@@ -223,12 +237,60 @@ impl DsaModuleOp {
         }
     }
 
-    fn context_table_backend(&self) -> &'static str {
+    pub(crate) fn context_table_backend(&self) -> &'static str {
+        if self.architecture == "KimiK31ForConditionalGeneration" {
+            return self.generation_table_backend();
+        }
         if self.cp_size > 1 {
             "flashmla_kv"
         } else {
             "trtllm"
         }
+    }
+
+    pub(crate) fn generation_table_backend(&self) -> &'static str {
+        if self.architecture == "KimiK31ForConditionalGeneration"
+            && self.attention_backend.as_deref() == Some("flashmla")
+        {
+            "flashmla_kv"
+        } else {
+            "trtllm"
+        }
+    }
+
+    pub(crate) fn validate_kimi_backend(&self) -> Result<(), AicError> {
+        if self.architecture != "KimiK31ForConditionalGeneration" {
+            return Ok(());
+        }
+        if !matches!(
+            self.kv_cache_dtype,
+            KvCacheQuantMode::Bfloat16 | KvCacheQuantMode::Fp8
+        ) {
+            return Err(AicError::InvalidEngineConfig(
+                "Kimi K3.1 supports only bfloat16 or fp8 KV cache".into(),
+            ));
+        }
+        match self.attention_backend.as_deref() {
+            Some("flashmla" | "trtllm_mla") => Ok(()),
+            None if self.kv_cache_dtype == KvCacheQuantMode::Bfloat16 => Ok(()),
+            _ => Err(AicError::InvalidEngineConfig(
+                "Kimi K3.1 FP8 KV requires attention_backend=flashmla or trtllm_mla; BF16 also permits the default".into(),
+            )),
+        }
+    }
+
+    pub(crate) fn validate_kimi_geometry(&self) -> Result<(), AicError> {
+        if self.architecture == "KimiK31ForConditionalGeneration"
+            && (self.cp_size != 1
+                || self.dcp_size != 1
+                || self.full_frac != 1.0
+                || self.index_topk != 2048)
+        {
+            return Err(AicError::InvalidEngineConfig(
+                "Kimi K3.1 DSA requires CP=1, DCP=1, index_topk=2048 and an indexer on every sparse layer".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn query_context(
@@ -238,6 +300,8 @@ impl DsaModuleOp {
         isl: u32,
         prefix: u32,
     ) -> Result<PerformanceResult, AicError> {
+        self.validate_kimi_geometry()?;
+        self.validate_kimi_backend()?;
         // CP composes latency-only sparse MQA/top-k deltas with the base DSA
         // and all-gather results. Those collected deltas do not provide a
         // defensible math-vs-memory split, so reject decomposition requests
@@ -421,21 +485,33 @@ impl DsaModuleOp {
         )
     }
 
-    /// CP (round-robin split) per-layer DSA composition. Verbatim mirror of
-    /// Python `ContextDSAModule._query_cp` (2026-06-11 strategy):
+    /// CP (round-robin split) per-layer DSA composition:
     ///
     /// ```text
     /// result = dsa(isl/cp, prefix)
     ///        + [mqa(isl, prefix)/cp       - mqa(isl/cp, prefix)]
-    ///        + [topk_last(isl, prefix)/cp - topk_flat(isl/cp, prefix)]
+    ///        + [topk_last(isl, prefix)/cp - topk_module(isl/cp, prefix)]
     ///        + AG_KV + AG_LSE
     /// ```
     ///
+    /// The last bracket swaps the top-k time embedded in the per-card module
+    /// for the full-context top-k share. `topk_module` is the calibration
+    /// that matches how the module table was collected, read from the loaded
+    /// top-k table:
+    ///
+    /// - the table has `flat` rows: the module was timed on degenerate
+    ///   (all-tie) index scores, so `topk_module = topk_flat`;
+    /// - the table has no `flat` rows: the module was timed on written
+    ///   history with non-degenerate scores, so `topk_module = topk_last`
+    ///   (the same form as the DeepSeek-V4 CSA composition).
+    ///
+    /// The table decides as a whole. One with `flat` rows for only some
+    /// shapes still uses `topk_flat` for every query; the two calibrations
+    /// are never mixed within one table.
+    ///
     /// `base(per_card)` supplies the per-card monolithic dsa_module latency;
     /// `ag(elems)` the all-gather latency for an element volume (bf16). Both
-    /// are injected so the composition is unit-testable against the same
-    /// synthetic inputs as the Python test
-    /// (`tests/unit/sdk/test_cp_dsa_modeling.py::test_query_cp_composition`).
+    /// are injected so the composition is unit-testable on synthetic inputs.
     fn query_cp_with(
         &self,
         sparse: &DsaSparseTables,
@@ -456,18 +532,16 @@ impl DsaModuleOp {
         // that. Message shape mirrors Python's fail-loud contract.
         // skip_indexer layers carry NO indexer -> no mqa/topk deltas needed,
         // so don't require the sparse tables for them (Python dsa.py:835-837).
+        // `topk_flat` is not required: a top-k table without `flat` rows
+        // selects the `topk_last` per-card term below.
         let missing: Vec<&str> = if skip_indexer {
             Vec::new()
         } else {
-            [
-                ("mqa", &sparse.mqa),
-                ("topk_last", &sparse.topk_last),
-                ("topk_flat", &sparse.topk_flat),
-            ]
-            .into_iter()
-            .filter(|(_, grid)| grid.is_empty())
-            .map(|(name, _)| name)
-            .collect()
+            [("mqa", &sparse.mqa), ("topk_last", &sparse.topk_last)]
+                .into_iter()
+                .filter(|(_, grid)| grid.is_empty())
+                .map(|(name, _)| name)
+                .collect()
         };
         if !missing.is_empty() {
             return Err(AicError::PerfDatabase(format!(
@@ -485,25 +559,33 @@ impl DsaModuleOp {
         // (queried at b) WITHOUT an external x b linearity assumption.
         let mqa_tab = bs_slice(&sparse.mqa, b);
         let tl_tab = bs_slice(&sparse.topk_last, b);
-        let tf_tab = bs_slice(&sparse.topk_flat, b);
+        // Top-k calibration matching the top-k time inside the per-card
+        // module: `flat` when the table carries any `flat` row, `top_last`
+        // when it carries none (see the method docs).
+        let topk_module = if sparse.topk_flat.is_empty() {
+            &sparse.topk_last
+        } else {
+            &sparse.topk_flat
+        };
+        let tm_tab = bs_slice(topk_module, b);
         let empty = std::collections::BTreeMap::new();
         let mqa_tab = mqa_tab.unwrap_or(&empty);
         let tl_tab = tl_tab.unwrap_or(&empty);
-        let tf_tab = tf_tab.unwrap_or(&empty);
+        let tm_tab = tm_tab.unwrap_or(&empty);
         let mqa_full = lookup_2d(mqa_tab, isl, prefix)?;
         let mqa_perc = lookup_2d(mqa_tab, per_card, prefix)?;
         let tl_full = lookup_2d(tl_tab, isl, prefix)?;
-        let tf_perc = lookup_2d(tf_tab, per_card, prefix)?;
+        let tm_perc = lookup_2d(tm_tab, per_card, prefix)?;
         let mut latency = dsa_base;
         // skip layers reuse a sibling's topk index: no per-layer mqa/topk, so
         // no full/cp deltas — just the per-card skip base + the attention
         // all-gathers (Python dsa.py:871-876).
         if !skip_indexer {
-            if let (Some(mqa_full), Some(mqa_perc), Some(tl_full), Some(tf_perc)) =
-                (mqa_full, mqa_perc, tl_full, tf_perc)
+            if let (Some(mqa_full), Some(mqa_perc), Some(tl_full), Some(tm_perc)) =
+                (mqa_full, mqa_perc, tl_full, tm_perc)
             {
                 let delta_mqa = mqa_full / f64::from(cp) - mqa_perc;
-                let delta_topk = tl_full / f64::from(cp) - tf_perc;
+                let delta_topk = tl_full / f64::from(cp) - tm_perc;
                 latency += delta_mqa + delta_topk;
             }
         }
@@ -535,9 +617,11 @@ impl DsaModuleOp {
         batch_size: u32,
         s: u32,
     ) -> Result<PerformanceResult, AicError> {
+        self.validate_kimi_geometry()?;
+        self.validate_kimi_backend()?;
         // Same short-circuit as query_context: no probe for full_frac >= 1.0
         // or the analytic SOL modes.
-        let backend = "trtllm";
+        let backend = self.generation_table_backend();
         let w = if self.full_frac >= 1.0
             || matches!(db.database_mode, DatabaseMode::Sol | DatabaseMode::SolFull)
         {
@@ -638,7 +722,7 @@ fn query_context_table(
         // skip_indexer / gemm quant / the op's index_topk.
         DatabaseMode::Sol | DatabaseMode::SolFull => {
             let spec = &db.system_spec;
-            let dims = dsa_dims(&op.architecture);
+            let dims = dsa_dims_for_backend(&op.architecture, op.context_table_backend());
             let flops = dsa_context_sol_flops(spec, op.gemm_quant_mode, op.fmha_quant_mode)?;
             Ok(PerformanceResult::sol(dsa_context_sol(
                 spec,
@@ -692,7 +776,7 @@ fn query_generation_table(
     // full local stripe. Apportion the measured module time with the analytic
     // roofline ratio of the two geometries (the SOL leaf already carries it).
     let spec = &db.system_spec;
-    let dims = dsa_dims(&op.architecture);
+    let dims = dsa_dims_for_backend(&op.architecture, op.context_table_backend());
     let flops = dsa_generation_sol_flops(spec, op.gemm_quant_mode)?;
     let sol = |topk_divisor: i64| {
         dsa_generation_sol_ms(
@@ -750,7 +834,7 @@ fn query_generation_table_raw(
         // full-indexer approximation for generation.
         DatabaseMode::Sol | DatabaseMode::SolFull => {
             let spec = &db.system_spec;
-            let dims = dsa_dims(&op.architecture);
+            let dims = dsa_dims_for_backend(&op.architecture, op.context_table_backend());
             let flops = dsa_generation_sol_flops(spec, op.gemm_quant_mode)?;
             Ok(PerformanceResult::sol(dsa_generation_sol(
                 spec,
@@ -839,7 +923,7 @@ fn context_empirical(
     skip_indexer: bool,
 ) -> Result<f64, AicError> {
     let spec = &db.system_spec;
-    let dims = dsa_dims(&op.architecture);
+    let dims = dsa_dims_for_backend(&op.architecture, op.context_table_backend());
     let topk = op.index_topk as i64;
     let (kv, fmha, gemm) = (op.kv_cache_dtype, op.fmha_quant_mode, op.gemm_quant_mode);
     let flops = dsa_context_sol_flops(spec, gemm, fmha)?;
@@ -1082,7 +1166,7 @@ fn generation_empirical(
     skip_indexer: bool,
 ) -> Result<f64, AicError> {
     let spec = &db.system_spec;
-    let dims = dsa_dims(&op.architecture);
+    let dims = dsa_dims_for_backend(&op.architecture, op.context_table_backend());
     let (kv, gemm) = (op.kv_cache_dtype, op.gemm_quant_mode);
     let flops = dsa_generation_sol_flops(spec, gemm)?;
     // Python's inner `get_sol(b, s, num_heads, kv_cache_dtype)` (the
@@ -1283,7 +1367,6 @@ fn generation_points_all(slice: &DsaHeadGrid) -> Vec<(Vec<f64>, f64)> {
 mod tests {
     use super::*;
     use crate::perf_database::dsa::SparseGrid;
-    use std::path::PathBuf;
 
     fn glm_cp_op(cp_size: u32) -> DsaModuleOp {
         DsaModuleOp {
@@ -1299,6 +1382,7 @@ mod tests {
             full_frac: 1.0,
             attn_projection_quant_modes: None,
             dcp_size: 1,
+            attention_backend: None,
         }
     }
 
@@ -1362,10 +1446,90 @@ mod tests {
         );
     }
 
-    /// Composition parity with Python
-    /// `tests/unit/sdk/test_cp_dsa_modeling.py::test_query_cp_composition`,
-    /// same synthetic inputs (cp=8, isl=16384, prefix=0, b=1; base 4300,
-    /// each AG 50):
+    /// Run the CP composition on synthetic sparse tables with a fixed
+    /// per-card base (4300) and a fixed latency per all-gather (50), at
+    /// cp=8, isl=16384, prefix=0, b=1.
+    fn cp_latency(sparse: &DsaSparseTables) -> Result<f64, AicError> {
+        glm_cp_op(8)
+            .query_cp_with(sparse, 1, 16384, 0, false, &mut |_| Ok(4300.0), &mut |_| {
+                Ok(50.0)
+            })
+            .map(|r| r.latency_ms)
+    }
+
+    /// A top-k table without `flat` rows (module timed on non-degenerate
+    /// scores) takes the per-card top-k from `top_last`. Hand calculation,
+    /// same inputs as `cp_composition_matches_python_synthetic` minus the
+    /// `flat` row:
+    ///
+    ///   delta_mqa  = mqa_full/cp - mqa_perc = 1600/8 - 25  = 175
+    ///   delta_topk = tl_full/cp  - tl_perc  = 800/8  - 190 = -90
+    ///   latency    = 4300 + 175 - 90 + ag_kv 50 + ag_lse 50 = 4485
+    #[test]
+    fn cp_composition_without_flat_rows_uses_top_last_per_card() {
+        let sparse = DsaSparseTables {
+            mqa: grid(&[(1, 16384, 0, 1600.0), (1, 2048, 0, 25.0)]),
+            topk_last: grid(&[(1, 16384, 0, 800.0), (1, 2048, 0, 190.0)]),
+            topk_flat: SparseGrid::new(),
+            dsa_attn: SparseGrid::new(),
+        };
+        assert_eq!(cp_latency(&sparse).unwrap(), 4485.0);
+    }
+
+    /// A table with `flat` rows for only some shapes keeps the `flat`
+    /// per-card term for every query: the per-card shape (isl 2048) has no
+    /// `flat` row here, so the lookup takes the nearest collected `flat` isl
+    /// (4096 -> 100) and never the `top_last` row at 2048 (190).
+    ///
+    ///   delta_topk = tl_full/cp - tf_perc = 800/8 - 100 = 0
+    ///   latency    = 4300 + 175 + 0 + 50 + 50          = 4575
+    #[test]
+    fn cp_composition_with_partial_flat_rows_keeps_flat_per_card() {
+        let sparse = DsaSparseTables {
+            mqa: grid(&[(1, 16384, 0, 1600.0), (1, 2048, 0, 25.0)]),
+            topk_last: grid(&[(1, 16384, 0, 800.0), (1, 2048, 0, 190.0)]),
+            topk_flat: grid(&[(1, 4096, 0, 100.0)]),
+            dsa_attn: SparseGrid::new(),
+        };
+        assert_eq!(cp_latency(&sparse).unwrap(), 4575.0);
+    }
+
+    /// `mqa` and `topk_last` stay required whether or not the table carries
+    /// `flat` rows: an empty grid is a data error naming the missing table,
+    /// never a silent fall back to the per-card base.
+    #[test]
+    fn cp_missing_mqa_or_top_last_fails_loud() {
+        let mqa = grid(&[(1, 16384, 0, 1600.0), (1, 2048, 0, 25.0)]);
+        let topk_last = grid(&[(1, 16384, 0, 800.0), (1, 2048, 0, 190.0)]);
+        let topk_flat = grid(&[(1, 2048, 0, 100.0)]);
+        let cases = [
+            // (mqa, topk_last, topk_flat, tables named in the error)
+            (true, false, true, "['topk_last']"),
+            (true, false, false, "['topk_last']"),
+            (false, true, true, "['mqa']"),
+            (false, true, false, "['mqa']"),
+            (false, false, false, "['mqa', 'topk_last']"),
+        ];
+        for (has_mqa, has_last, has_flat, named) in cases {
+            let pick =
+                |keep: bool, g: &SparseGrid| if keep { g.clone() } else { SparseGrid::new() };
+            let sparse = DsaSparseTables {
+                mqa: pick(has_mqa, &mqa),
+                topk_last: pick(has_last, &topk_last),
+                topk_flat: pick(has_flat, &topk_flat),
+                dsa_attn: SparseGrid::new(),
+            };
+            let msg = cp_latency(&sparse).unwrap_err().to_string();
+            assert!(
+                msg.contains(&format!("DSA CP modeling needs sparse tables {named} for")),
+                "unexpected message: {msg}"
+            );
+        }
+    }
+
+    /// A top-k table with `flat` rows (module timed on degenerate scores)
+    /// keeps the `flat` per-card term. Synthetic inputs (cp=8, isl=16384,
+    /// prefix=0, b=1; base 4300, each AG 50), hand calculation:
     ///
     ///   delta_mqa  = mqa_full/cp - mqa_perc  = 1600/8 - 25  = 175
     ///   delta_topk = tl_full/cp  - tf_perc   = 800/8  - 100 = 0
@@ -1440,15 +1604,13 @@ mod tests {
         );
     }
 
-    /// Fail-loud symmetry with Python's absent-sparse-table contract: the
-    /// glm5_* / dsv32_* sparse parquets ship nowhere, so a CP context query
-    /// against a real perf DB must error, naming the missing tables and the
-    /// files to collect — never degrade silently to the per-card base.
+    /// Absent-sparse-table contract on a real perf DB: this system/backend/
+    /// version loads no glm5_* sparse rows, so a CP context query must
+    /// error, naming the required tables and the files to collect — never
+    /// degrade silently to the per-card base.
     #[test]
     fn cp_missing_sparse_tables_fail_loud() {
-        let systems_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .join("python/aisim/src/aisim_core/systems");
+        let systems_root = crate::test_systems::path("");
         let db = PerfDatabase::load(&systems_root, "b200_sxm", "vllm", "0.24.0")
             .expect("b200_sxm/vllm/0.24.0 must load");
         let op = glm_cp_op(8);
@@ -1456,7 +1618,7 @@ mod tests {
         let msg = err.to_string();
         assert!(
             msg.contains("DSA CP modeling needs sparse tables")
-                && msg.contains("['mqa', 'topk_last', 'topk_flat']")
+                && msg.contains("['mqa', 'topk_last']")
                 && msg.contains("GlmMoeDsaForCausalLM")
                 && msg.contains("num_heads=64")
                 && msg.contains("collect glm5_mqa_logits/glm5_topk first."),
@@ -1507,9 +1669,7 @@ mod tests {
     const GLM: &str = "GlmMoeDsaForCausalLM";
 
     fn b200_db(backend: &str, version: &str, mode: DatabaseMode) -> PerfDatabase {
-        let systems_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .join("python/aisim/src/aisim_core/systems");
+        let systems_root = crate::test_systems::path("");
         let mut db = PerfDatabase::load(&systems_root, "b200_sxm", backend, version)
             .expect("b200_sxm db must load");
         db.database_mode = mode;
@@ -1569,9 +1729,7 @@ mod tests {
             );
             sources.insert(basename, vec![PerfSource(path, None)]);
         }
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .join("python/aisim/src/aisim_core/systems");
+        let root = crate::test_systems::path("");
         let version = if backend == "sglang" {
             "0.5.14"
         } else {
@@ -1584,9 +1742,7 @@ mod tests {
     }
 
     fn sglang_db(system: &str, version: &str, mode: DatabaseMode) -> PerfDatabase {
-        let systems_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .join("python/aisim/src/aisim_core/systems");
+        let systems_root = crate::test_systems::path("");
         let mut db = PerfDatabase::load(&systems_root, system, "sglang", version)
             .unwrap_or_else(|e| panic!("{system} db must load: {e}"));
         db.database_mode = mode;
@@ -1894,15 +2050,13 @@ mod tests {
     /// `_query_{context,generation}_dsa_module_table` SOL branches).
     #[test]
     fn dsa_sol_mode_returns_roofline_with_sol_source() {
-        let systems_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .join("python/aisim/src/aisim_core/systems");
+        let systems_root = crate::test_systems::path("");
         let mut db =
             PerfDatabase::load(&systems_root, "b200_sxm", "vllm", "0.24.0").expect("db must load");
         db.database_mode = DatabaseMode::Sol;
         let spec = db.system_spec.clone();
         let op = glm_cp_op(1);
-        let dims = dsa_dims(&op.architecture);
+        let dims = dsa_dims_for_backend(&op.architecture, op.context_table_backend());
 
         let result = op.query_context(&db, 2, 4096, 512).expect("ctx sol");
         let flops = dsa_context_sol_flops(&spec, op.gemm_quant_mode, op.fmha_quant_mode).unwrap();
@@ -1942,5 +2096,84 @@ mod tests {
         );
         assert_eq!(result.latency_ms, expected);
         assert_eq!(result.source, Source::Sol);
+    }
+
+    #[test]
+    fn kimi_k31_weights_include_one_gate_and_index_k() {
+        let mut op = dsa_op(
+            "KimiK31ForConditionalGeneration",
+            12,
+            KvCacheQuantMode::Bfloat16,
+        );
+        // TP8: 48,136,192 projection parameters (including 11,010,048 gate
+        // and 917,504 index-K), plus 1,572,864 absorbed KV weights.
+        // All are BF16: 49,709,056 * 2 = 99,418,112 bytes per layer.
+        assert_eq!(op.weight_bytes(), 99_418_112.0);
+        op.scale_factor = 24.0;
+        assert_eq!(op.weight_bytes(), 2_386_034_688.0);
+    }
+
+    #[test]
+    fn kimi_k31_requires_explicit_fp8_cache_layout() {
+        let mut op = dsa_op("KimiK31ForConditionalGeneration", 12, KvCacheQuantMode::Fp8);
+        assert!(matches!(
+            op.validate_kimi_backend(),
+            Err(AicError::InvalidEngineConfig(_))
+        ));
+        for (backend, bucket) in [("flashmla", "flashmla_kv"), ("trtllm_mla", "trtllm")] {
+            op.attention_backend = Some(backend.into());
+            assert!(op.validate_kimi_backend().is_ok());
+            assert_eq!(op.context_table_backend(), bucket);
+            assert_eq!(op.generation_table_backend(), bucket);
+        }
+    }
+
+    #[test]
+    fn kimi_k31_rejects_unqualified_cp_and_index_reuse() {
+        let db = b200_db("vllm", "0.24.0", DatabaseMode::Sol);
+        for (cp, dcp, full_frac) in [(2, 1, 1.0), (1, 2, 1.0), (1, 1, 0.5)] {
+            let mut op = dsa_op(
+                "KimiK31ForConditionalGeneration",
+                12,
+                KvCacheQuantMode::Bfloat16,
+            );
+            op.cp_size = cp;
+            op.dcp_size = dcp;
+            op.full_frac = full_frac;
+            assert!(matches!(
+                op.query_context(&db, 1, 2048, 0),
+                Err(AicError::InvalidEngineConfig(_))
+            ));
+            assert!(matches!(
+                op.query_generation(&db, 1, 4096),
+                Err(AicError::InvalidEngineConfig(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn kimi_k31_requires_native_topk_in_both_phases() {
+        let db = b200_db("vllm", "0.24.0", DatabaseMode::Sol);
+        let mut op = dsa_op(
+            "KimiK31ForConditionalGeneration",
+            12,
+            KvCacheQuantMode::Bfloat16,
+        );
+        assert!(op.query_context(&db, 1, 2048, 0).is_ok());
+        assert!(op.query_generation(&db, 1, 4096).is_ok());
+        for topk in [0, 1024, 4096] {
+            op.index_topk = topk;
+            assert!(matches!(
+                op.query_context(&db, 1, 2048, 0),
+                Err(AicError::InvalidEngineConfig(_))
+            ));
+            assert!(matches!(
+                op.query_generation(&db, 1, 4096),
+                Err(AicError::InvalidEngineConfig(_))
+            ));
+        }
+        op.architecture = "DeepseekV32ForCausalLM".into();
+        op.index_topk = 1024;
+        assert!(op.validate_kimi_geometry().is_ok());
     }
 }

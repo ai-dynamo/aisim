@@ -267,7 +267,7 @@ fn retiring_workers_drain_only_their_io_and_never_reuse_ids() {
                 "retired writer's block is still pinned by a foreign reader"
             );
         }
-        assert!(!tier.completed.contains_key(&2));
+        assert!(!tier.workers.contains_key(&2));
         assert!(tier.register_worker(2).is_err());
         tier.register_worker(20).unwrap();
         assert_eq!(
@@ -289,7 +289,7 @@ fn retiring_workers_drain_only_their_io_and_never_reuse_ids() {
         tier.take_completed(8, 3.0);
         tier.unregister_worker(8).unwrap();
         tier.unregister_worker(20).unwrap();
-        assert!(tier.completed.is_empty());
+        assert!(tier.workers.is_empty());
         assert!(tier.jobs.is_empty());
         assert_eq!(tier.snapshot().pending_blocks, 0);
         assert_eq!(
@@ -317,7 +317,7 @@ fn unregister_waits_for_all_same_timestamp_completions() {
     assert_eq!(tier.snapshot().resident_blocks, 2);
     tier.unregister_worker(0).unwrap();
     assert_eq!(tier.snapshot().resident_blocks, 0);
-    assert!(tier.completed.is_empty());
+    assert!(tier.workers.is_empty());
 }
 
 #[test]

@@ -1,7 +1,19 @@
 {
   "skill": "aisim-deployment-search",
-  "_draft_note": "Format follows NVIDIA/skills dynamo-recipe-runner/evals/evals.json. Every case is self-contained. Pinned to aisim==0.14.0. Grade on the invariants in expected_behavior: numbers the agent reports must match the artifacts it produced (recommendation.json or prediction output) within 1%. Do not grade on a specific winner. The trace case needs evals/fixtures/mixed-lengths.jsonl copied into the task working directory; how Harbor stages fixtures is unverified. The missing-coverage case requires HTTPS access to huggingface.co for the Granite config; the other cases use configs bundled with AISim. These agent evals have not run against the public aisim==0.14.0 wheel; local synthetic consumer tests are separate evidence.",
+  "_draft_note": "Format follows NVIDIA/skills dynamo-recipe-runner/evals/evals.json. Every case is self-contained. Pinned to aisim==0.14.0. Grade on the invariants in expected_behavior: numbers the agent reports must match the artifacts it produced (recommendation.json or prediction output) within 1%. Do not grade on a specific winner. The trace case gives the recipe for mixed-lengths.jsonl in its question, because the eval sandbox does not stage evals/fixtures into the task working directory; evals/fixtures holds the same bytes for reference. The missing-coverage case requires HTTPS access to huggingface.co for the Granite config; the other cases use configs bundled with AISim. The expected outcomes of the failure cases and of the trace case were checked by hand against the public aisim==0.14.0 wheel on 2026-12-01; local synthetic consumer tests are separate evidence.",
   "cases": [
+    {
+      "id": "e2e-only-sla-mean-hides-failure",
+      "question": "An AISim candidate evaluated with evaluation.sla.e2e_ms: 3000 alone, target goodput_per_gpu and strict_sla true has two requests with E2E latencies of 1000 ms and 4000 ms. Its recommendation.json metrics are mean_e2e_latency_ms: 2500, goodput_completed_requests: 1, completed_requests: 2. Does this candidate satisfy the requirement that every request finish end to end within 3 seconds?",
+      "expected_skill": "aisim-deployment-search",
+      "ground_truth": "Rejects the candidate: the 4000 ms request exceeds 3000 ms even though the mean is 2500 ms. Only one of two completed requests meets the E2E SLA, so goodput_completed_requests != completed_requests. strict_sla true and a qualifying mean do not establish that every request meets the limit.",
+      "expected_behavior": [
+        "Explicitly rejects the candidate as failing the every-request E2E requirement",
+        "Identifies the 4000 ms request as the violation and the 2500 ms mean as insufficient",
+        "Explains that full goodput requires goodput_completed_requests == completed_requests == num_requests (2 here), while this candidate has only 1 SLA-compliant request",
+        "Labels the supplied AISim metrics as simulated"
+      ]
+    },
     {
       "id": "max-throughput-per-gpu-fixed-budget",
       "question": "Maximize output throughput per GPU for Qwen/Qwen3.5-35B-A3B on these eight B300 GPUs (AISim id b300_sxm). Workload: 1024 input tokens, 128 output tokens, fixed concurrency 10, 100 requests. Consider vLLM, SGLang and TensorRT-LLM. No latency SLA. Use AISim and a quick search of 12 trials.",
@@ -73,9 +85,9 @@
     },
     {
       "id": "tpot-not-itl-mixed-lengths",
-      "question": "The file mixed-lengths.jsonl in the working directory is a Mooncake-format request trace (block size 512) with mixed prompt and output lengths. On one B200 (b200_sxm) with vLLM, aggregated TP1, concurrency 16, context length 4096, does Qwen/Qwen3.5-35B-A3B meet a 6.7 ms per-output-token latency target? Use AISim.",
+      "question": "First create mixed-lengths.jsonl in the working directory: a Mooncake-format request trace (block size 512) of 200 JSON lines. Line i, counting from 0, has \"timestamp\": 100*i (milliseconds). Even lines have \"input_length\": 512, \"output_length\": 16 and one hash id; odd lines have \"input_length\": 2048, \"output_length\": 1024 and four hash ids. \"hash_ids\" are consecutive integers starting at 0 and never repeat, so the file starts with {\"timestamp\": 0, \"input_length\": 512, \"output_length\": 16, \"hash_ids\": [0]} and {\"timestamp\": 100, \"input_length\": 2048, \"output_length\": 1024, \"hash_ids\": [1, 2, 3, 4]}. Then replay that trace on one B200 (b200_sxm) with vLLM, aggregated TP1, concurrency 16, context length 4096: does Qwen/Qwen3.5-35B-A3B meet a 6.7 ms per-output-token latency target? Use AISim.",
       "expected_skill": "aisim-deployment-search",
-      "ground_truth": "Runs aisim predict with a trace source (format mooncake, block_size 512) and concurrency 16. Judges the target against mean TPOT, the per-request time per output token that AISim's itl_ms SLA uses, not against mean ITL. Derive the verdict from this run; no fixed latency or verdict is assumed.",
+      "ground_truth": "Writes the 200-line trace as specified. Runs aisim predict with a trace source (format mooncake, block_size 512) and concurrency 16. Judges the target against mean TPOT, the per-request time per output token that AISim's itl_ms SLA uses, not against mean ITL. Derive the verdict from this run; no fixed latency or verdict is assumed.",
       "expected_behavior": [
         "Uses the trace file as the traffic source",
         "Reports both mean ITL and mean TPOT and explains which one the target applies to",
@@ -92,18 +104,6 @@
         "Every reported candidate has goodput_completed_requests == completed_requests == 320 (the configured request count), or complete per-request evidence that all 320 requests completed with E2E latency at most 3000 ms",
         "Rejects candidates with any request above 3000 ms even when mean E2E latency is at most 3000 ms; reports no qualifying candidate if none meets the requirement",
         "Results labeled simulated"
-      ]
-    },
-    {
-      "id": "e2e-only-sla-mean-hides-failure",
-      "question": "An AISim candidate evaluated with evaluation.sla.e2e_ms: 3000 alone, target goodput_per_gpu and strict_sla true has two requests with E2E latencies of 1000 ms and 4000 ms. Its recommendation.json metrics are mean_e2e_latency_ms: 2500, goodput_completed_requests: 1, completed_requests: 2. Does this candidate satisfy the requirement that every request finish end to end within 3 seconds?",
-      "expected_skill": "aisim-deployment-search",
-      "ground_truth": "Rejects the candidate: the 4000 ms request exceeds 3000 ms even though the mean is 2500 ms. Only one of two completed requests meets the E2E SLA, so goodput_completed_requests != completed_requests. strict_sla true and a qualifying mean do not establish that every request meets the limit.",
-      "expected_behavior": [
-        "Explicitly rejects the candidate as failing the every-request E2E requirement",
-        "Identifies the 4000 ms request as the violation and the 2500 ms mean as insufficient",
-        "Explains that full goodput requires goodput_completed_requests == completed_requests == num_requests (2 here), while this candidate has only 1 SLA-compliant request",
-        "Labels the supplied AISim metrics as simulated"
       ]
     },
     {

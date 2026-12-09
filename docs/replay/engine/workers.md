@@ -43,6 +43,7 @@ engine:
 | `workers.<role>.hardware` | `engine.hardware` | fixed | Ordinary workers: `prefill` and `decode` in disaggregated mode only. AFD: fallback for both A/F pools in any role, overridden by explicit pool hardware. One concrete system identifier; `auto` is rejected for ordinary role overrides. |
 | `workers.<role>.context_length` | `engine.context_length` | fixed | Positive token limit. Recommendation accepts it for `prefill` and `decode` and for every AFD role; ordinary aggregated recommendations use `engine.context_length`. See [Context limits](#context-limits). |
 | `workers.<role>.startup_seconds` | `0` | fixed | Nonnegative. Delay before a worker added during the run becomes ready. Initial workers are ready at time zero. |
+| `workers.<role>.wait_power_w` | Unset | predict only | Finite nonnegative watts per GPU for in-pass attention-DP wait. Not accepted on AFD workers. See [attention-DP wait power](#attention-dp-wait-power). |
 | `workers.<role>.parallelism.preset` | Not applicable | `default` | Recommend only. `default` searches the generated parallelism space; a list pins candidate shapes; `false` or `{}` disables presets so the individual fields below define the space. See [search space](../../sweeper/search-space.md). |
 | `workers.<role>.parallelism.replicas` | `1` | Searched | Number of workers in this role. |
 | `workers.<role>.parallelism.tensor` | `1` | Searched | Attention tensor parallelism. |
@@ -51,15 +52,18 @@ engine:
 | `workers.<role>.parallelism.moe_tensor` | `1` | Searched | MoE tensor parallelism. Repartitions the worker's GPUs and does not add GPUs. |
 | `workers.<role>.parallelism.moe_expert` | `1` | Searched | MoE expert parallelism. Repartitions the worker's GPUs and does not add GPUs. |
 | `workers.<role>.parallelism.prefill_context` | Unset (1) | predict only | Prefill context parallelism (vLLM `-pcp`, SGLang `--attn-cp-size`). Adds GPUs. |
-| `workers.<role>.parallelism.decode_context` | Unset (1) | predict only | Decode context parallelism (vLLM `-dcp`, SGLang `--dcp-size`). Must divide `tensor`; adds no GPUs. |
-| `workers.<role>.scheduler.max_batched_tokens` | `8192` | Prefill and aggregated: `{choices: [8192, 16384, 32768]}`; decode: fixed | Positive. Token budget for one scheduler pass: per attention-DP rank on vLLM, the worker's launch value on SGLang. See [SGLang note](#batch-limits). |
+| `workers.<role>.parallelism.decode_context` | Unset (1) | predict only | Decode context parallelism (vLLM `-dcp`, SGLang `--dcp-size`). Must divide `tensor`; adds no GPUs. Auto scalar KV sizing divides rank-local bytes by DCP, within the model's KV replication limit. |
+| `workers.<role>.scheduler.max_batched_tokens` | `8192` | Prefill and aggregated: `{choices: [8192, 16384, 32768]}`; decode: fixed | Positive. Token budget for one scheduler pass: per attention-DP rank on vLLM, the worker's launch value on SGLang. Also the per-rank SGLang prefill ceiling when an explicit chunk is set. See [SGLang note](#batch-limits). |
+| `workers.<role>.scheduler.chunked_prefill_size` | Unset (backend default) | Fixed, choices, or integer range | SGLang only. Positive worker-wide prefill chunk budget, divided by `attention_data` inside replay. See [Batch limits](#batch-limits). |
 | `workers.<role>.scheduler.max_sequences` | `256`; `1` for `prefill` | Prefill: `{choices: [1, 2, 4, 8, 16, 32, 64, 128, 256]}`; others: `{choices: [256, 512, 1024]}` | Positive. Maximum running requests on one attention-DP rank. |
 | `workers.<role>.scheduler.prefill_schedule_interval` | `1` | predict only | vLLM only. See [vLLM prefill schedule interval](#vllm-prefill-schedule-interval). |
 | `workers.<role>.scheduler.prefill_decode_interval` | `0` | predict only | SGLang only. See [SGLang prefill/decode interval](#sglang-prefilldecode-interval). |
 | `workers.<role>.scheduler.scheduler_select_time_ms` | `0` | predict only | A positive cost requires the built-in engine, `backend: sglang`, `host_loop: false`, and no AFD on the worker. See [SGLang batch-selection cost](#sglang-batch-selection-cost). |
 | `workers.decode.scheduler.load_balance_method` | `round_robin` | predict only | SGLang PD decode only (`--load-balance-method`). `total_tokens` places a request on the attention-DP rank with the smallest scheduler token budget; `round_robin` takes ranks in turn. |
-| `workers.<role>.scheduler.async_scheduling` | vLLM's default: on, off with ngram drafts or MTP + G2 | predict only | vLLM only. Boolean. `true` is rejected with ngram drafts or MTP + G2. See [vLLM async scheduling](#vllm-async-scheduling). |
-| `workers.aggregated.scheduler.launch` | Unset | predict only | vLLM only, with async scheduling, on one-GPU workers (`tensor`, `pipeline`, `attention_data` and `prefill_context` of 1) and `--stack engine`. `{decode_ms, piecewise_ms, eager_ms, max_cudagraph_capture_size, eager_queue_fraction}`: CPU launch costs measured on the deployment. Outputs leave once the next pass is launched, and an arrival joins the first pass decided after it. See [vLLM pass launch](#vllm-pass-launch). |
+| `workers.aggregated.scheduler.load_balance_method` | `round_robin` | predict only | `round_robin`, `total_tokens`, or `trtllm_adp` (`backend: trtllm` only). `trtllm_adp` places a request on the attention-DP rank TensorRT-LLM's default attention-DP router picks. See [TensorRT-LLM attention-DP routing](#trtllm-adp-routing). |
+| `workers.<role>.scheduler.session_affinity` | `false` | predict only | Boolean; `--stack engine`. Every request of a session goes to the worker and attention-DP rank that served the session's first request. In disaggregated mode set the same value on `prefill` and `decode`. See [Session affinity](#session-affinity). |
+| `workers.<role>.scheduler.async_scheduling` | vLLM: on except with ngram drafts or MTP + G2 without a recurrent state cache. TensorRT-LLM: on for aggregated and decode workers, off for prefill workers. | predict only | Boolean for [vLLM async scheduling](#vllm-async-scheduling) and [TensorRT-LLM overlap scheduling](#tensorrt-llm-overlap-scheduler). |
+| `workers.aggregated.scheduler.launch` | Unset | predict only | vLLM only, with async scheduling, on one-GPU workers (`tensor`, `pipeline`, `attention_data` and `prefill_context` of 1) and `--stack engine`. `{decode_ms, piecewise_ms, eager_ms, max_cudagraph_capture_size, eager_queue_fraction}`: CPU launch costs measured on the deployment. Outputs leave once the next pass is launched, and an arrival joins the first pass decided after it. With an `offloading_v0_32` or `simple_cpu_v0_32` CPU tier, a finished load waits for vLLM Model Runner V2 to check the connector; V1 CPU-tier timing is not covered. See [CPU-tier loads](#vllm-cpu-tier-loads) and [vLLM pass launch](#vllm-pass-launch). |
 | `workers.{aggregated,prefill}.host_loop` | `false` | fixed | SGLang only; `aggregated` in aggregated mode, `prefill` in disaggregated mode. Each pass is one overlap-scheduler iteration. Implied by `frontend` and `host_profile`. See [SGLang host loop, frontend and vision](#sglang-host-loop-frontend-and-vision). |
 | `workers.{aggregated,prefill}.frontend` | Unset | fixed | Ordered `stages`, each `{workers, service_ms, concurrency_scale}`, plus optional `measured_for` (model, frontend, feature transport and image shape the stages were measured on). Exclusive with `host_profile`. Unset together with `host_profile`, a worker with images encodes them on the GPU and prices no frontend stage, so its TTFT starts at the scheduler. |
 | `workers.{aggregated,prefill}.host_profile` | Unset | fixed | `{path, frontend}` with `frontend` `python` (SGLang's default HTTP server with its `TokenizerManager`) or `rust` (the embedded Rust server, `SGLANG_RUST_SERVER=1`, whose Rust extensions are built from an SGLang source tree). Frontend stages from a host cost table written by `python -m aisim.vl.collect`; a relative `path` resolves against the working directory of `collect` and `predict` alike. The table describes SGLang's CPU image-processor path (`--image-processor-backend pil`); SGLang 0.5.19's default `auto` on a GPU host runs the fast torchvision processor on the serving GPU, which is not priced, so a deployment matches its table only when launched with that flag. No table is read or measured unless this field is set. Unavailable on a monolithic prefill companion of an AFD role. |
@@ -81,6 +85,24 @@ SGLang's checkpoint-aware `sglang.mamba_cache` is a separate
 under this Python worker schema. It requires an aggregated worker with
 attention DP, prefill context parallelism and pipeline parallelism all equal
 to one. Python prediction YAML and deployment generation do not enable it.
+
+## Attention-DP wait power
+
+Set `engine.workers.<role>.wait_power_w` to an assumed draw per GPU while
+a rank waits on peers inside a forward pass. For example:
+
+```yaml
+engine:
+  workers:
+    aggregated:
+      wait_power_w: 60
+```
+
+Use `aisim predict --stack engine --detail energy` to see estimated
+`step_power_w` and total `attention_dp_wait_ms`. Prefill and decode roles
+can each use a different assumption. AFD workers (`type: afd`) do not accept
+this field. A role with wait and no configured watts
+makes the step estimate unavailable. See the [power contract](../../perf-model/power.md).
 
 ## Context limits
 
@@ -112,6 +134,14 @@ requested count, `R - P - 1`, and `K - ceil(P / B) * B - B - 1`.
 This can shorten generation even when the configured context is larger than
 the prompt plus the requested outputs.
 
+vLLM refuses to start with a context limit its KV cache cannot hold. Replay
+accepts one, or none, and then treats the pool as the limit: a prompt longer
+than the pool is rejected at admission, and a request whose decode outgrows
+the pool is rejected once it has preempted itself and can never resume. With
+MTP the token a request samples next counts toward that, and so do the copies
+of a sliding-window state it resumes from. A `context_length` within the pool
+ends generation at the limit instead.
+
 ## Parallelism
 
 ### GPU count
@@ -132,7 +162,10 @@ disaggregated prefill worker. Engine replay rejects pipeline parallelism
 greater than one on every other role before capacity estimation. GPU-hours sum each
 role's worker-seconds times this count, divided by 3600. Aggregated workers use
 the `decode_gpus_per_worker` and `decode_worker_seconds` report fields. Neither
-DCP nor MoE EP adds another multiplier.
+DCP nor MoE EP adds another multiplier. Auto scalar KV sizing uses
+rank-local token stripes under DCP and checks that the width does not exceed
+the KV-head replication available under TP. It does not shard distinct KV
+heads. Explicit byte rates remain the caller's rank-local values.
 
 [AFD+PD](analytical.md#afd) replays its ordinary companion through the same
 native engine, so the companion also requires `pipeline: 1` and uses the
@@ -165,6 +198,28 @@ its compute start. Fixed and polynomial timing, and the exceptions under
 keep pricing each rank's own prefill and decode, so the pass ends with the
 slowest rank's own time.
 
+<a id="session-affinity"></a>
+
+Each attention-DP rank of each worker has its own prefix cache, so a
+conversation reuses its history only on the rank that already holds it. With
+`scheduler.session_affinity: true`, the first request of a session is placed by
+the rules below and every later request of that session returns to the same
+worker and rank. Disaggregated replay keeps one pin per session in the prefill
+pool and another in the decode pool; one setting controls both, so the
+`prefill` and `decode` roles must carry the same value. Pins last for the whole
+run: there is no TTL, and a pinned session stays on its rank when that rank is
+busier than the others. Requests without a session id are placed as before,
+and plain `synthetic` traffic, where every request is its own session, ignores
+the field.
+
+Turn it on for multi-turn traffic served by more than one cache, such as a
+[Weka trace](../workloads.md) on several workers or ranks, where each agent
+conversation resends its history on every turn. Affinity only chooses among
+ranks that already exist. It does not look at what each cache holds, and it
+adds no cache capacity: sessions pinned to one rank can still evict each other
+when their prompts exceed that rank's G1, which a
+[host tier](kv-cache.md#agentic-g2) relieves.
+
 On the `engine` stack, requests are placed round-robin across workers and then
 across the ranks of each worker by default. With
 `workers.decode.scheduler.load_balance_method: total_tokens`, an unpinned
@@ -177,7 +232,29 @@ in unallocated queues. Allocated decode transfers are counted once. Termination
 is reflected by the next fresh snapshot, rather than subtracting the original
 prompt from a budget that may now include generated KV. Snapshots are taken at
 visible decode-pass completions, at most once per rank per 20 ms plus terminal
-passes; this models SGLang's load reporting without shared-memory polling. A trace request that names a `dp_rank` keeps that rank. Worker counts are fixed for the whole run. The
+passes; this models SGLang's load reporting without shared-memory polling.
+
+<a id="trtllm-adp-routing"></a>
+
+With `workers.aggregated.scheduler.load_balance_method: trtllm_adp` on
+`backend: trtllm`, workers still take turns, and within the worker an unpinned
+request goes to the attention-DP rank that TensorRT-LLM's default
+`DefaultADPRouter` (no KV-cache-aware or KV-balanced admission) picks. A rank
+is a candidate while its active requests are below the expected count,
+`max(ceil((active requests + 1) / attention_data), busiest rank)`; among the
+candidates the rank with the fewest active prompt tokens wins, then the fewest
+active requests, then the lowest rank. A request counts as active from its
+placement until it ends. With equal prompt lengths this puts a closed-loop
+replacement on the rank its finished request left, where `round_robin` would
+alternate. TensorRT-LLM routes the requests it fetches at the head of an
+executor iteration together, largest prompt first, and keeps a request in its
+shared waiting queue while every rank holds `max_batch_size` requests; replay
+routes each request when it arrives and queues it on the chosen rank. The rule
+adapts `adp_router.py` in
+[TensorRT-LLM 7a44720abe](https://github.com/NVIDIA/TensorRT-LLM/tree/7a44720abe0f72f78f45a9db4cf95d1d443aec77/tensorrt_llm/_torch/pyexecutor/scheduler)
+(Apache-2.0).
+
+A trace request that names a `dp_rank` keeps that rank. Worker counts are fixed for the whole run. The
 [Dynamo stack](../dynamo.md) replaces placement with the KV Router and can scale
 worker counts with the Planner; `startup_seconds` then delays each added worker.
 
@@ -193,13 +270,40 @@ the note below). A prefill role defaults
 to `max_sequences: 1`, so each prefill rank runs one request at a time unless
 you raise it.
 
-> **SGLang note.** On a disaggregated `prefill` or an `aggregated` worker,
-> `max_batched_tokens` is the worker's `chunked_prefill_size`
-> (`--chunked-prefill-size`), as SGLang launches it, rounded down to a
-> multiple of `block_size` (at least one block). With attention DP, SGLang
-> splits that launch value across the ranks, so each rank chunks at the
-> rounded value divided by `attention_data`. A decode worker keeps SGLang's
-> 8192-token default.
+> **SGLang note.** Set `scheduler.chunked_prefill_size` to control the prefill
+> chunk budget independently of `max_batched_tokens`. This is a **worker-wide**
+> budget: replay divides it by `attention_data` once. For example, 8192 with
+> two attention-DP ranks gives each rank a 4096-token chunk budget.
+> Each rank must receive at least one KV block. With an explicit chunk,
+> `max_batched_tokens` also sets the per-rank prefill admission ceiling
+> (`--max-prefill-tokens`), consistently in replay and generated deployments.
+> If omitted, aggregated and disaggregated prefill workers use
+> `max_batched_tokens` rounded down to a whole KV block (at least one block).
+> A decode worker keeps SGLang's 8192-token default.
+
+AFD workers configure their chunk window through `afd.chunked_prefill_size`.
+
+Predict takes a positive integer. Recommend also accepts `choices` or an
+integer `range` (linear or logarithmic), independently for each worker role.
+For example, this recommendation fragment searches the prefill worker's chunk
+size while retaining the decode worker's default:
+
+```yaml
+engine:
+  backend: sglang
+  workers:
+    prefill:
+      scheduler:
+        chunked_prefill_size:
+          choices: [4096, 8192, 16384]
+```
+
+The saved candidate prediction config contains the selected integer, so
+replaying it uses the same chunk budget. Explicit chunk settings require
+`backend: sglang`; they cannot be combined with a search over other backends.
+Chunks must satisfy replay's KV block-size alignment. Deployment artifact
+generation additionally requires multiples of 64; it rejects other explicit
+chunks instead of silently rounding the evaluated budget.
 
 <a id="pipeline-parallel-sglang-prefill"></a>
 
@@ -240,6 +344,20 @@ decays it by one six-hundredth of the initial-to-floor distance. Retraction
 re-estimates it from the survivors. Fully idle workers reset it; queued or
 transfer-held work does not. A skipped decode waiting for an in-flight
 completion neither retracts requests nor decays the ratio.
+
+The output budget in these checks is the request's requested maximum, as
+SGLang reserves room for `max_new_tokens`. A request that carries exact output
+tokens and a larger maximum stops generating at the exact tokens, while
+admission, the running reservation, the retraction estimate and decode
+preallocation keep using the maximum. A Rust API request (`max_output_tokens`)
+and an inline `ReplaySpec.requests` entry (`output_tokens`) can carry such a
+pair. Trace files cannot: their loaders reject an exact-token count that
+differs from the output length.
+
+With HiCache, a retracted request that loads its prefix back from the host
+needs room for its remaining output budget only, and it recomputes the prefix
+when that load could never fit in the pool. This holds whether or not the
+maximum equals the exact token count.
 
 ### SGLang computed KV at completion
 
@@ -303,7 +421,17 @@ release, so waiting sources may be blocked even when no prefill is running.
 `prefill_schedule_interval: N` admits prefill work only on every `N`-th pass of
 an attention-DP group. It mirrors vLLM's `prefill_schedule_interval`, which
 keeps decode steps balanced across DP ranks. It has an effect only when
-`attention_data` is above 1.
+`attention_data` is above 1. vLLM 0.33.0 also applies the interval without
+data parallelism, and it gives a dense DP rank its own cadence; see vLLM
+v0.33.0 [`scheduler.py:396-425`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/sched/scheduler.py#L396-L425)
+and [`:780-791`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/sched/scheduler.py#L780-L791).
+Replay does not model that. A grouped FPM cache on vLLM 0.33.0 refuses an
+interval above 1 with prefix caching. A grouped prefill or decode rank on vLLM
+0.33.0 refuses it with prefix caching on or off. Both refusals also apply with
+`attention_data` above 1, where vLLM 0.33.0 leaves the cadence of a MoE model
+to its DP engine core, as replay models it. The validation of a rank does not
+see the attention DP size. Where replay accepts the interval, it applies it
+only for `attention_data` above 1.
 
 ```yaml
 engine:
@@ -336,11 +464,11 @@ that window. Behavior follows vLLM at commit
 ### vLLM async scheduling
 
 `async_scheduling` mirrors vLLM's `--async-scheduling` and
-`--no-async-scheduling`. Unset, replay turns it on, except with ngram drafts
-or [MTP with G2 host offload](speculation.md#registered-schemes), which turn it
-off and reject an explicit `true`. vLLM v0.28.0 resolves the same default for the
-configurations replay models; it also turns async scheduling off for pooling
-models, some speculative and executor settings and ROCm DeepEP DBO, so set it
+`--no-async-scheduling`. Replay defaults to async scheduling unless it uses
+ngram drafts or combines [MTP and G2 host offload](speculation.md#registered-schemes)
+without a recurrent state cache. Both configurations reject an explicit
+`true`. vLLM v0.28.0 turns async scheduling off for ngram drafts, pooling models, some
+speculative and executor settings and ROCm DeepEP DBO, so set it
 explicitly to match such a deployment.
 
 With async scheduling, a busy vLLM engine keeps two batches committed: one
@@ -360,6 +488,10 @@ budget or KV capacity can delay it further:
   a pass end is therefore admitted one pass late.
 - An idle engine admits an arrival at the next pass. So does an engine whose
   queued pass has no other work, because vLLM runs that empty batch at once.
+- With [`engine.kv_connector`](README.md#kv-connector) on a worker with one
+  rank in all, a request that arrives during a pass with connector work also
+  joins the next pass. The driver that builds the engine states its
+  tensor-parallel size; without a stated size of 1 the rule does not apply.
 
 Requests submitted to a disaggregated prefill role follow the same rule. A
 decode role admits received KV handoffs as before.
@@ -391,16 +523,38 @@ which requests can be preempted:
   no forward-pass snapshot, as Dynamo's vLLM recorder skips empty batches. The
   engine protocol still reports an all-zero `forward_pass_metrics` for it, which
   a consumer that mirrors that recorder skips.
+- vLLM frees the blocks that a running request no longer needs, such as a
+  previous state block or the blocks below a sliding window, on the processed
+  token count, which leaves out the tokens of the pass in flight. A block
+  skipped on that basis in pass k is freed when pass k+2 is formed if the
+  request runs in it. See
+  [KV cache](kv-cache.md#other-cache-modes). Replay does this on an aggregated
+  worker with a grouped cache, except, with prefix caching on, in the
+  layouts that the known differences in
+  [KV cache](kv-cache.md#other-cache-modes) name: there it
+  frees such a block when pass k+1 is formed, one pass earlier than vLLM. A
+  prefill or decode worker with a grouped cache retires blocks by processed
+  token count when pass k+2 is formed. For a hit inside a state block on an
+  async grouped decode worker, replay releases the copy source at the end of
+  the scheduling pass that takes the copy. A [state cache](kv-cache.md#state-cache)
+  frees a previous state copy when pass k+1 is formed on every worker.
 - With a CPU tier (`kv_cache.host_offload`), vLLM does not free the blocks of a
   request that the pass in flight runs until that pass ends, so it does not
   preempt that request. A running request that needs its blocks waits for the
   next pass instead.
 
 vLLM defers the same frees for a P/D connector that consumes KV (`kv_role`
-`kv_consumer` or `kv_both`). Replay does not model a P/D connector's role, so
-it applies the second rule only with a CPU tier. These rules follow `Scheduler`
-in vLLM
-[v0.30.0](https://github.com/vllm-project/vllm/blob/ced6857afa0ea7b2e3f0846a62e1394e90f15607/vllm/v1/core/sched/scheduler.py),
+`kv_consumer` or `kv_both`). Replay does not model a P/D connector's role. It
+applies the third rule with a CPU tier. On a prefill or decode worker with a
+grouped cache it also does not preempt a request that the pass in flight
+runs, whatever the role of the connector, so also where vLLM runs a prefill
+worker as `kv_producer` and has no such rule (see
+[KV cache](kv-cache.md#other-cache-modes)). A prefill or decode worker with a
+linear cache and no CPU tier can preempt such a request. These rules follow
+`Scheduler` and
+`KVCacheManager.allocate_slots` in vLLM
+[v0.30.0](https://github.com/vllm-project/vllm/blob/ced6857afa0ea7b2e3f0846a62e1394e90f15607/vllm/v1/core/sched/scheduler.py)
+([`kv_cache_manager.py`](https://github.com/vllm-project/vllm/blob/ced6857afa0ea7b2e3f0846a62e1394e90f15607/vllm/v1/core/kv_cache_manager.py)),
 the first release that stops the allocation instead of preempting such a
 request.
 
@@ -419,7 +573,10 @@ takes, so that:
 - an arrival joins the first pass decided after it. vLLM decides a pass once
   it has launched the previous one and the pass before that has ended, so a
   request that arrives early in a long pass can join the next pass, while
-  counting passes would make it skip the pass already queued.
+  counting passes would make it skip the pass already queued;
+- with an `offloading_v0_32` or `simple_cpu_v0_32` CPU tier, a request whose
+  prefix loads from that tier waits for vLLM to see the copy finish. See
+  [CPU-tier loads](#vllm-cpu-tier-loads).
 
 ```yaml
 engine:
@@ -462,7 +619,9 @@ otherwise.
 (`tensor`, `pipeline`, `attention_data` and `prefill_context` of 1): only then
 does vLLM run its uniprocess executor, which launches a pass inside the engine
 loop. With more GPUs its multiprocess executor returns a pass's outputs
-independently of the next launch. `launch` moves no pass. With
+independently of the next launch. `launch` keeps the same forward-time
+estimate for a given batch. It can change which pass admits an arrival or a
+CPU-tier restore, and a pass can wait for transfers before starting. With
 [response detokenization](README.md#detokenization), a pass's outputs start
 detokenizing when vLLM returns them. Only offline replay (`--stack engine`)
 releases the outputs a rank holds, so other runners reject `launch`. Behavior
@@ -475,6 +634,148 @@ which
 selects for one GPU, and the CUDA-graph
 [`dispatch`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/worker/gpu/cudagraph_utils.py)
 of v0.32.0.
+
+<a id="vllm-cpu-tier-loads"></a>
+
+#### CPU-tier loads
+
+vLLM Model Runner V2 starts an asynchronous CPU-tier load after the launch of
+the pass that issued it, and learns that the load finished only when a later
+pass checks the connector at the end of its own launch. It processes that pass's outputs after
+it has decided the next pass, so the request is first schedulable two passes
+after the check. For example, if pass 10 issues a load whose copy ends while
+pass 11 is launching, pass 11's check sees it and pass 13 is the first pass
+that can schedule the request.
+
+With `launch`, replay follows these Model Runner V2 rules for the
+[connector profiles](kv-cache.md#g2-connector-profiles) of vLLM v0.32.0.
+Model Runner V1 checks the connector at a different point in the step; its
+CPU-tier load timing is not covered by these rules.
+
+Replay conservatively excludes the issuing pass's own poll, including when
+an instantaneous copy ends at that poll's timestamp. The first eligible poll
+belongs to a later pass; with a two-pass queue, a load issued by pass m and
+seen by pass m+1 is first schedulable at m+3.
+
+The connector-specific copy timing is:
+
+- `offloading_v0_32`: each load is its own copy, which starts once the issuing
+  pass's GPU work ends and the previous copy is done. Another request that
+  needs the same blocks waits for the load until vLLM has seen the copy
+  finish. Before launching a pass that preempts a request or reuses a GPU
+  block still being copied to the CPU, vLLM waits for the affected stores.
+  Replay checks block reuse at pass formation. For a preempted request,
+  the wait also includes its store if it finishes between the queued
+  decision and pass formation. The connector poll follows that wait.
+- `simple_cpu_v0_32`: a copy thread copies the issuing pass's loads as one
+  batch, from the end of that pass's launch, without waiting for its GPU work
+  but after the previous batch; vLLM sees them finish together. If a store
+  held a destination GPU block past the launch, the batch also waits for
+  that store to finish before copying.
+- `simple_cpu_v0_32`, preemption: before launching a pass that preempts a
+  request, vLLM waits for transfers submitted by earlier passes. Replay
+  starts the launch and forward no earlier than the latest completion of
+  those transfers, including copies that finish between the scheduling
+  decision and pass formation. The pass submits its own loads after launch.
+  Its connector check, the return of the previous pass's outputs and the
+  next decision follow from that launch.
+- An engine that schedules nothing takes empty steps, each of which checks the
+  connector. Replay prices them at zero, so such an engine sees a load when
+  its copy ends. vLLM sleeps 1 ms after each empty step, so it schedules the
+  request a few milliseconds later.
+
+Replay releases a load's CPU source-block pins when the copy finishes, but
+never before replay forms the issuing pass. A SimpleCPU copy can finish
+earlier in the connector's timeline: if it ends at T + 55 ms but replay forms
+the issuing pass at T + 100 ms, the physical pin release is clamped to
+T + 100 ms. Poll eligibility still uses the earlier T + 55 ms copy end.
+With `offloading_v0_32`, it still retains the load's lookup keys until the
+scheduler activates the load after polling. vLLM keeps the source blocks
+pinned until it observes completion. This is an approximation under cache
+pressure: a competing store can evict the unpinned CPU blocks before the
+poll, so a later request may miss rather than wait for the existing load.
+Canceling one in-flight load in a SimpleCPU batch immediately releases its G2
+source pins and G1 destination reservation in replay. The other loads keep the
+batch's original completion time.
+
+Each check comes at the end of a launch, and only `launch` times launches, so
+the rule needs no setting of its own and applies only with `launch`. Without
+it, a request can join the first pass decided after its copy ends. A uniform
+token cache using `offloading_v0_24` keeps that behavior with `launch`. A
+rank-local pool with a sliding-window [state cache](kv-cache.md#state-cache) follows
+`offloading_v0_32` under either offloading name. With MTP and a CPU tier,
+launch timing requires a recurrent state cache and
+[`disable_eagle_block_drop: true`](speculation.md#prefix-caching). MTP with a
+uniform or sliding-window cache and a CPU tier uses synchronous scheduling.
+vLLM v0.33.0 checks the connector before the draft model's pass under MTP;
+these profiles follow v0.32.0.
+Behavior follows `ActiveKVConnector.post_forward` in vLLM
+[v0.32.0](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/worker/gpu/kv_connector.py),
+called at the end of `GPUModelRunner.sample_tokens`; the scheduler's
+`_update_from_kv_xfer_finished` and `_handle_blocked_waiting_request`; the
+offloading connector's
+[`transfer_async`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/kv_offload/cpu/gpu_worker.py),
+whose stream waits for the compute stream and the previous transfer; and
+SimpleCPU's
+[`build_connector_meta`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/simple_kv_offload/manager.py),
+which puts a step's loads in one event, and its
+[copy thread](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/simple_kv_offload/copy_backend.py).
+
+<a id="tensorrt-llm-overlap-scheduler"></a>
+
+### TensorRT-LLM overlap scheduler
+
+`async_scheduling` mirrors TensorRT-LLM's PyExecutor overlap scheduler. Left
+unset, it is on for aggregated and decode workers and off for disaggregated
+prefill workers, which TensorRT-LLM's disaggregated serving guide and AISim's
+own TensorRT-LLM generator rules run with `disable_overlap_scheduler: true`.
+Set it when a deployment differs, for example to `false` on an aggregated
+worker that sets `disable_overlap_scheduler: true`. Each executor
+iteration fetches new requests, schedules and launches its batch while the
+previous pass is still on the GPU, then waits for that pass and returns its
+outputs (`PyExecutor._executor_loop_overlap`). Replay keeps the same two
+batches committed and applies the rules of
+[vLLM async scheduling](#vllm-async-scheduling):
+
+- A request that arrives while pass k runs joins pass k+2: pass k+1 was
+  scheduled before it arrived.
+- A request that arrives as pass k ends, such as a closed-loop client's
+  replacement for a request that pass k finished, joins pass k+3: TensorRT-LLM
+  returns pass k's outputs only after it has launched pass k+1, and the
+  replacement reaches the next iteration head, which schedules pass k+2, too
+  late.
+- An idle engine, or one whose committed pass has no work, admits an arrival
+  at the next pass.
+- A request that finishes in pass k releases its KV cache when the executor
+  processes pass k's outputs (`_process_previous_batch`), after it has
+  scheduled pass k+1, so those blocks first serve pass k+2.
+
+Outputs and first tokens still leave at the end of their pass. The executor's
+host time per iteration is not priced: the next pass starts when the previous
+one ends. A request that finished in pass k gives up its `max_sequences` slot
+at once, so a request already waiting can take it in pass k+1. TensorRT-LLM
+counts a finishing request against `max_batch_size` until it has processed
+pass k's outputs when the model has a recurrent-state pool, whose slots get no
+overlap headroom (`should_enable_overlap_headroom`), so there the slot first
+serves pass k+2. Closed-loop replacements, which join pass k+3, are not
+affected.
+
+```yaml
+engine:
+  backend: trtllm
+  workers:
+    aggregated:
+      scheduler: {async_scheduling: false}
+```
+
+If a replay config uses `overlap_scheduler`, rename it to `async_scheduling`
+and keep the same boolean value.
+
+With `async_scheduling: false`, an arrival joins the next pass and a finished
+request's blocks serve the next pass, as in TensorRT-LLM's serial
+`_executor_loop`. Behavior follows
+[TensorRT-LLM 7a44720abe](https://github.com/NVIDIA/TensorRT-LLM/blob/7a44720abe0f72f78f45a9db4cf95d1d443aec77/tensorrt_llm/_torch/pyexecutor/py_executor.py)
+(Apache-2.0).
 
 ### SGLang batch-selection cost
 
@@ -603,7 +904,7 @@ P/D handoff order also differs by backend; see
 
 ## Limitations
 
-- Placement on the `engine` stack is round-robin (or token-balanced on a decode pool with `total_tokens`) and ignores cache overlap.
+- Placement on the `engine` stack is round-robin (or token-balanced with `total_tokens`, or TensorRT-LLM's attention-DP router with `trtllm_adp`) and ignores cache overlap.
 - Worker counts are fixed unless the Dynamo Planner scales them.
 - Attention-DP ranks are synchronized per pass. Rank-to-rank communication time
   is part of the forward-pass estimate, not a separately modeled event.

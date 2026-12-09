@@ -10,8 +10,10 @@ for a bounded search. Start with the [quickstart](../getting-started/quickstart.
 for a complete input, or consult [configuration](configuration.md) for the YAML
 shape. `aisim onboard` has its own [FPM self-service guide](../perf-model/fpm-self-service/implementation.md).
 `aisim perf-model` checks and converts perf-model inputs; see [perf-model tools](#perf-model).
-The separate [AIC compatibility CLI](../aic-backward-compatibility/cli.md) retains
-its six established workflows.
+The legacy `aiconfigurator` command is going away. The
+[AIC migration guide](../aic-backward-compatibility/migration.md#command-mapping)
+maps its commands to `predict` and `recommend` and lists the workflows that have
+no unified replacement.
 
 <a id="commands"></a>
 
@@ -29,6 +31,303 @@ and writes additional artifacts after recommendation.
 
 Unless labeled as captured output, metric values in example results are hypothetical and
 illustrate the output format. Captured detail examples are simulation results, not hardware measurements.
+
+### Fetch dataset files
+
+`aisim data fetch` (alias `aisim fetch`) downloads dataset files into a local cache ahead of use, so
+later runs need no network. It prints one JSON object on stdout; failures print a message and a
+typed JSON error (`{"error": code, "message": ...}`) on stderr.
+
+```bash
+aisim data fetch --dry-run                    # plan the whole op-latency database
+aisim data fetch                              # download it (same as --category op-latency --all)
+aisim fetch --hardware h200_sxm --framework vllm
+aisim data fetch --category fpm --model MiniMaxAI/MiniMax-M2.7 --hardware h200_sxm
+aisim data fetch --category model-config      # Hugging Face model configs, see below
+```
+
+With no arguments, `fetch` downloads the whole op-latency database. FPM, e2e and eval data are never part of
+that default: they need `--configuration` or `--hardware` (plus `--model`), and `--all` is refused for them.
+There is no default byte cap. When a download is large the planned size is printed on stderr before it starts;
+nothing waits for an answer. `AISIM_DATA_MAX_BYTES` stays an opt-in limit that `fetch` and `init` honor when you
+set it, and `--no-limit` ignores it for one command. The limit covers the catalog and manifest files that
+planning downloads as well as the artifacts.
+
+| Flag | Meaning |
+|---|---|
+| `--category` | `op-latency` (default), `fpm`, `e2e`, `eval` or `model-config` (Hugging Face model configs, see [Hugging Face model configs](#model-configs)). |
+| `--all` | Whole category. `op-latency` only; it is also what no selector means there. |
+| `--model`, `--hardware`, `--framework`, `--framework-version`, `--operation-family` | Catalog identity filters. For `model-config`, `--model` is the only one: Hugging Face model IDs, comma-separated. |
+| `--configuration ID` | Select by configuration ID; repeat or comma-separate for several. |
+| `--purpose` | `prediction` (default) selects the data a predictor reads (`op-latency` and `fpm` only); `full-evidence` applies no purpose filter. `validation` and `results` are reserved and exit `2` as unsupported. |
+| `--repo` | Hugging Face dataset repository, `owner/name`. Default: `$AISIM_DATASET`, then the saved `init` config, then `ai-dynamo/aisim-data`. |
+| `--revision` | Branch, tag or commit SHA. Default: `$AISIM_DATASET`, then the saved `init` config, then the revision shipped with the package (`aisim_core/data/op_latency_pin.json`; `main` while the package ships no pin). A ref resolves once to a full SHA, reported as `plan.revision`; the cache is keyed by that SHA. |
+| `--cache-dir` | Cache root. Defaults to `$AISIM_DATA_CACHE`, then the user cache directory. |
+| `--dry-run` | Print the plan (`files`, `total_bytes`, `uncached_bytes`) and download no artifacts. The small catalog and manifest files needed to expand the plan are still cached. |
+| `--offline` | Make no network requests. A missing file fails with `offline-missing` and the list of files; with `--dry-run` the list is reported in `missing` and the exit status is `0`. A non-SHA revision cannot be resolved offline. |
+| `--no-limit` | Ignore `AISIM_DATA_MAX_BYTES` for this download. |
+| `--refresh` | `model-config` only: resolve the model's branch again instead of reusing the commit recorded in the cache. |
+
+Selection precedence for repository and revision is flag, then environment, then saved config, then the
+shipped default. A selection must match at least one catalog entry. Repeating a fetch reuses verified cache
+entries and downloads nothing. Exit status is `0` on success, `2` for an invalid or unsupported selection or
+usage, and `1` for revision, transfer, integrity or offline failures.
+
+<a id="init-status-clear"></a>
+
+### Choose how data arrives: `init`, `status`, `clear`
+
+`aisim init` records how AISim gets op-latency data. In a terminal it asks `1) op database now` or
+`2) op data on demand`. Without a terminal it never prompts: pass a flag, or it exits `2` naming them.
+
+| Command | Effect |
+|---|---|
+| `aisim init --all` | Download the whole op-latency database now and save `all`. Also caches the [Hugging Face model configs](#model-configs) of the shipped manifest. |
+| `aisim init --hardware H` | Download op data for one hardware platform now and save `hardware`. Also caches the model configs. |
+| `aisim init --on-demand` | Download nothing now. A run downloads data only from a pinned source: `--repo`/`--revision` saved with this choice, or `AISIM_DATASET`. With neither, runs use the default op data: the dataset revision pinned in the release (see [Default operation data](#default-operation-data)). |
+
+`--repo`, `--revision`, `--cache-dir`, `--offline` and `--no-limit` behave as for `fetch`. `--no-models` skips the
+model configs of `--all` and `--hardware`; `--on-demand` never fetches them. The choice is saved
+only after the download succeeds (`--all` and `--hardware` also save the repository and revision they downloaded, so
+runs select that data), in `config.json` in the cache root: `~/.cache/aisim/config.json` (honoring
+`XDG_CACHE_HOME`), or `$AISIM_DATA_CACHE/config.json` when `AISIM_DATA_CACHE` is set. No file means on-demand.
+Precedence is flag, then environment variable, then config file, then shipped default; the config never
+overrides an environment variable.
+
+<a id="hugging-face-token"></a>
+
+Before any download, `init` checks for a Hugging Face token (`HF_TOKEN`, or a login saved by `hf auth login`).
+Anonymous downloads are rate limited (HTTP 429), and the op-latency database is thousands of files, so a first
+download without a token can stall for minutes. AISim retries a rate limit with backoff, but a token avoids it. When no token is found, `init` says so on stderr and, in a
+terminal, offers a hidden prompt: paste a free read-only token from <https://huggingface.co/settings/tokens>, or
+press Enter to continue anonymously. A pasted token is validated and saved by Hugging Face's own login, so every
+Hugging Face tool and later AISim downloads use it, including the `config.json` AISim fetches for a model it does not
+bundle; it is never written to AISim's config, logs or output. The lookup order is `HF_TOKEN`, then
+`HUGGING_FACE_HUB_TOKEN`, then the saved login (`$HF_HOME/token`), then anonymous requests;
+`HF_HUB_DISABLE_IMPLICIT_TOKEN=1` skips all three. Without a
+terminal `init` only prints the notice, so scripts set `HF_TOKEN`. `--offline` skips the step, and so does
+`AISIM_DATA_OFFLINE=1`, which makes every phase of `init` offline: the token step, the dataset and the model configs.
+
+`aisim data status` prints the pin, the cache path and size on disk, the saved init mode, and for every cached
+revision its size and how many files of the whole op-latency database are cached or missing (computed offline).
+`model_configs` reports the Hugging Face model-config cache: its path, the number of models and its size.
+
+`aisim data clear` removes every cached revision, the op tables built from them, the cached model configs and the
+init config after asking for confirmation. The next prediction downloads the data again, or fails when offline. Pass
+`--yes` to skip the question; without a terminal it exits `2` unless `--yes` is given.
+
+<a id="model-configs"></a>
+
+### Hugging Face model configs
+
+AISim bundles the `config.json` of a fixed set of models. For any other model ID, such as `Qwen/Qwen3-32B` when it
+is not bundled, AISim reads the model's small JSON files from its Hugging Face repository: `config.json`, the
+optional `hf_quant_config.json`, and the processor files (`preprocessor_config.json`,
+`video_preprocessor_config.json`) of the multimodal families that use them (Llama 4, Kimi and Qwen3-VL). They are
+cached on your machine under `model-configs/` in the data cache (`$AISIM_DATA_CACHE`, default
+`~/.cache/aisim/data`). AISim never ships or copies these files; each user downloads them from Hugging Face with
+their own token.
+
+| Behavior | Detail |
+|---|---|
+| Cache | A metadata file must contain a JSON object. It is stored after a successful download and read before any network call, keyed by repository and commit. A file the repository does not have (HTTP 404) is recorded too, so it is not requested again. |
+| Pinned revision | `main` (or any branch or tag) is resolved to a commit SHA once. The SHA is recorded in the cache and every later run of that model reads the same commit, so a moving branch never changes a prediction. `aisim data fetch --category model-config --model ID --refresh` resolves it again. Predictions read the commit pinned for `main`. An FPM profile's `model_revision` is read only to verify the checkpoint architecture; the model geometry still comes from the `main` pin. `--revision` (a branch, tag or SHA, with one `--model`) caches another commit for such a profile and leaves the `main` pin unchanged. |
+| Offline | With `AISIM_DATA_OFFLINE=1` AISim never connects. A model that is not cached fails with a `missing-data` error that names the file and the command that fetches it. A `model_revision` branch or tag reads the commit that `fetch --revision` recorded for it. |
+| Rate limits | HTTP 429 and the transient 500, 502, 503 and 504 are retried, up to 5 tries. AISim waits the `Retry-After` the server sends, else 1, 2, 4 and 8 seconds. A `Retry-After` above 60 seconds is reported instead of waited for. The final error names the token options: `HF_TOKEN`, `aisim init` and `hf auth login`. |
+| Quantization metadata | A missing `hf_quant_config.json` (HTTP 404) means the checkpoint has none. Any other failure (a rate limit that persists, a timeout, a server error) stops the run, because continuing would drop the quantization metadata and change the prediction. |
+| Token | The same lookup as for dataset downloads: `HF_TOKEN`, then `HUGGING_FACE_HUB_TOKEN`, then the login saved by `hf auth login` or `aisim init`. A gated model needs a token whose account accepted the model's terms. |
+
+To make a host work offline, cache the models before disconnecting. `aisim init --all` and
+`aisim init --hardware H` do it for the model IDs listed in `aisim_core/data/hf_model_manifest.json` (a list of
+Hugging Face IDs only, never model metadata) at `main`; `init --revision` selects the dataset revision, not a model
+revision. `fetch` does it for any models you name. An FPM profile that pins a model with `model_revision` also reads
+that commit to verify the checkpoint, so cache both `main` and the profile's revision. A run reads model configs from
+`$AISIM_DATA_CACHE` (default `~/.cache/aisim/data`): `--cache-dir` moves only where `fetch` writes, so set
+`AISIM_DATA_CACHE` to the same directory for later runs:
+
+```bash
+aisim data fetch --category model-config --dry-run        # what the manifest would cache
+aisim data fetch --category model-config                  # the manifest
+aisim data fetch --category model-config --model Qwen/Qwen3-32B,nvidia/Llama-3.1-8B-Instruct-FP8
+aisim data fetch --category model-config --model Qwen/Qwen3-32B --revision <40-hex-sha>
+AISIM_DATA_OFFLINE=1 aisim predict ...                    # later, with no network
+```
+
+`fetch --category model-config` prints one JSON object: `cache`, `counts` and one entry per model. Entries carry a
+`status`, the pinned `revision`, the per-file result (`files`) and a `reason` for a problem:
+
+| Status | Meaning | Effect on exit status |
+|---|---|---|
+| `bundled` | AISim ships this model's config; nothing to fetch. | none |
+| `cached` | Everything AISim reads for the model is already cached. | none |
+| `fetched` | Downloaded now. | none |
+| `skipped` | Gated, denied (HTTP 401 or 403) or missing `config.json` (HTTP 404). A warning on stderr names the model and the fix. | none |
+| `failed` | A rate limit that persisted, a network or server error, invalid metadata, or a missing required processor file. A warning names the reason. | `data fetch` exits `1`; `init` warns and exits `0`. Resolve the reported failure before relying on the cache: invalid metadata or a missing required file fails a run the same way, and an offline run cannot download anything |
+| `missing` | `--offline` and not cached. | `data fetch` exits `1` |
+
+Llama 4 requires `preprocessor_config.json` unless `config.json` contains inline `image_processor_config`.
+Its absence makes prefetch incomplete. Missing quantization metadata and optional Kimi/Qwen3-VL processor files
+remain supported when the repository confirms their absence with HTTP 404.
+
+`--dry-run` makes no request and reports `to-fetch` for what is not cached. `--repo`, `--hardware`, `--framework`,
+`--framework-version`, `--operation-family`, `--all` and `--configuration` do not apply to `model-config` and exit `2`.
+
+<a id="validate-dataset"></a>
+
+### Validate a dataset
+
+`aisim data validate PATH` checks a dataset root, a category directory or one `manifest.json` locally, with no
+network: manifest schema, configuration-ID hashes, artifact sizes, SHA-256 digests and Parquet row counts,
+catalog consistency, and stored names that are not canonical (hardware, framework, precision, deployment and,
+for e2e, every table value). `aisim data validate --repo OWNER/NAME --revision V` downloads that Hugging Face
+revision into the cache first (needs network, and every category is fetched) and then runs the same checks.
+It rewrites nothing and prints one JSON object:
+
+```bash
+aisim data validate ./my-contribution
+# {"ok": false, "source": {"path": "./my-contribution"}, "manifests": 3, "dataset_catalog_checked": true,
+#  "categories_without_offline_checker": [], "findings": [{"check": "names", "path": "...",
+#  "message": "'B300' is not canonical", "kind": "hardware", "location": "identity.hardware",
+#  "value": "B300", "canonical": "b300_sxm"}]}
+```
+
+Each finding has a `check` (`names`, `manifest`, `dataset` or a category check), a `path` and a `message`. A name
+finding's `canonical` of `null` means the registry does not know the name. Exit status is `0` when clean and
+`1` on findings; a missing path or bad flags exit `2`. e2e, eval and systems manifests get name and digest
+checks only. Category-specific entry checks register through `aisim.data_validate.register_entry_check`. This
+replaces the former `check-names` command; see [e2e schema](e2e-schema.md#canonical-names) for the naming rule.
+
+### Air-gapped and offline use
+
+Prepare on a connected machine, then move the cache; the disconnected machine makes no
+network request. Pin the dataset to a full commit SHA, because a branch or tag cannot be
+resolved offline.
+
+Historical full-SHA references to `nvidia/aisimulate-fpm-dataset` preserve their original repository and
+commit; they are never silently rewritten. Historical layouts without `catalog/dataset.json` are unsupported
+by `ensure_data` and the unified fetch planner, even when those commits and artifacts remain available.
+Re-record the pin against a commit of `ai-dynamo/aisim-data`, whose FPM files live under `data/fpm/`.
+
+```bash
+# 1. Connected: check the size of the selected version, then prepare the whole closure of the real run.
+aisim data fetch --repo OWNER/NAME --revision <40-hex-sha> --category op-latency \
+  --hardware b200_sxm --framework vllm --framework-version 0.24.0 --dry-run --cache-dir ./aisim-cache
+export AISIM_DATASET=OWNER/NAME@<40-hex-sha> AISIM_DATA_CACHE=./aisim-cache AISIM_DATA_CATEGORIES=op-latency
+python - <<'PY'
+from aisim_core.data.ensure import ensure_data, pin_from_environment
+
+# The configuration you will predict with: it decides the version, donors, collectives and shared-layer sources.
+ensure_data({"system": "b200_sxm", "backend": "vllm", "backend_version": "0.24.0"}, pin_from_environment())
+PY
+
+# 2. Copy ./aisim-cache to the air-gapped host (any file transfer).
+# 3. Disconnected: pin offline and run.
+export AISIM_DATASET=OWNER/NAME@<40-hex-sha> AISIM_DATA_CACHE=./aisim-cache AISIM_DATA_CATEGORIES=op-latency \
+  AISIM_DATA_OFFLINE=1
+```
+
+`aisim data fetch ... --offline --dry-run` (an empty `missing` list) only shows that the files of the one selected
+version are cached. The runtime closure also holds donor versions, collective libraries and shared-layer sources
+that `ensure_data` (or `materialize_systems_root`, below) fetches for the real configuration, so run it connected
+before moving the cache. `AISIM_DATA_CATEGORIES` defaults to `op-latency`; name `fpm` (or `op-latency,fpm`) for FPM data.
+
+`AISIM_DATASET` (with `AISIM_DATA_CACHE` and `AISIM_DATA_OFFLINE`) pins model construction through
+`RustForwardPassPerfModel.best_available`: the data a configuration needs is taken from the cached revision,
+a missing or corrupt file is a precise error, and there is no fallback to other data. `AISIM_DATASET` and
+`AISIM_DATA_LOCAL` apply even when a configuration names its own `systems_paths`; only a source saved by
+`aisim init` yields to named roots (see below). Other pin variables: `AISIM_DATA_CATEGORIES` (default `op-latency`),
+`AISIM_DATA_CONFIGURATION` (choose among several matches; with several categories it constrains only the category that lists the ID; for operation tables it resolves only that operation family's conflict and retains complementary families), `AISIM_DATA_MAX_BYTES` (auto-download
+threshold, default 256 MiB) and `AISIM_DATA_LOCAL` (a dataset-layout directory used instead of Hugging Face).
+The threshold covers discovery indexes and support files, selected artifacts, and dependency downloads together;
+verified cache hits cost zero bytes. When both `fpm` and `op-latency` are pinned, the prepared FPM settings
+apply before operation-table dependencies are planned, regardless of category order.
+Private datasets use the standard `HF_TOKEN` only while connected; the cache needs none.
+
+A pin without `AISIM_DATA_CATEGORIES` loads only `op-latency`; it used to load `fpm`. A run that needs FPM data
+sets `AISIM_DATA_CATEGORIES=fpm` (or `op-latency,fpm`). If the pinned dataset has no data for a category the pin
+loads, the run fails with a missing-data error that names this variable; it never switches to other data.
+A source saved by `aisim init` is a default for runs that read operation tables and name no roots. A
+configuration with `estimation_mode` `fpm_interpolation`, `fpm_regression` or `fpm_learned`, or one that sets its
+own `systems_paths` in any mode (`auto` reads FPM tables from them as a fallback), keeps its data. Roots set with
+`set_systems_paths` or `AICONFIGURATOR_SYSTEMS_PATH` count as your own too; only the default root, which the
+Sweeper fills in when you set none, does not. Name the source with
+`AISIM_DATASET` or a pin to apply it to the configurations that keep their data.
+`AICONFIGURATOR_SYSTEMS_PATH` also supplies the root when `systems_paths` is unset or holds only the expanded
+default root. A literal `default` (the default operation data) and explicit custom `systems_paths` retain their
+precedence over the environment variable.
+
+When a source is pinned through `AISIM_DATASET`, `AISIM_DATA_LOCAL` or `aisim init`, compiling a prediction
+selects the pinned data with the rules above, and the compiled timing model (`timing_model.config.systems_paths`
+in the replay specification) names the selected roots. When a source saved by `aisim init` yields to roots the
+configuration names, those roots are kept as requested: the roots set with `set_systems_paths` or
+`AICONFIGURATOR_SYSTEMS_PATH` are written out, a literal `default` stays `default` and still selects the default
+operation data, and a relative root such as `./systems` is written as an absolute path, so a moved specification
+still names the original directory. An FPM estimation mode with no roots keeps `[]`, which selects the default
+data. Without a pin, every root is expanded to a directory when the prediction is compiled, as before.
+
+An `op-latency` pin composes all matching operation families with the packaged system specs and support
+files into one systems root. That root replaces `systems_paths` for construction: a missing operation
+table fails instead of falling through to packaged or user-supplied operation tables. Packaged
+operation tables are never copied into the pinned root. The root also holds the other versions that a selected
+entry's `reuse.yaml` declares as donors, the `nccl`/`oneccl` entries the system spec names, and, unless
+`enable_shared_layer` is false, the sources the native shared-layer resolver may read: earlier versions of the
+same backend and the other backends the pinned `perf_data_reuse_manifest` allows. A donor or source the dataset
+does not publish is skipped. The root is rebuilt whenever the entries' artifact digests or the packaged specs
+change. An omitted `backend_version` or a slot alias (`current`, `previous`, `next`) is resolved from the pinned
+dataset's `query_versions` lookup, and the whole pin shares one `AISIM_DATA_MAX_BYTES` allowance,
+including catalog, configuration-owner and version-policy discovery. Warm cached files consume none of it.
+An FPM library pinned together with it is staged from that root alone, with no active systems root as a fallback.
+Indexed layouts must pin both lookup tables; only legacy local indexes that omit the `support` field may use
+embedded lookup checksums alone.
+
+For FPM dataset selection, a mapping that omits topology leaves parallelism unfiltered. If both TP1 and TP4 entries
+match, `ensure_data` raises an ambiguity error; supply an explicit topology or set
+`AISIM_DATA_CONFIGURATION` to choose an entry. An explicit all-ones topology selects TP1. A typed
+`ForwardPassPerfModelConfig` always carries topology (`tp=1` by default), so it requests the TP1 entry; pass a mapping
+that omits topology to be told about several matches. An FPM entry's manifest must match the digest its catalog
+records, also for a local root.
+
+<a id="non-python-consumers"></a>
+
+### Default operation data
+
+Operation tables are not in the wheel. The default `systems/` root is composed on first use from the Hugging Face
+dataset revision pinned in `aisim_core/data/op_latency_pin.json` (a full commit SHA that ships with the
+release): every `op-latency` entry is downloaded into the data cache, hash-verified, and written next to the
+packaged specs, profiles and version tables as one root that later processes reuse. The first use downloads about
+235 MB, under the 256 MiB auto-download threshold (files are fetched concurrently); a warm cache makes no
+network request. Missing, corrupt or offline-uncached data raises `missing-data`; there is no packaged fallback.
+
+| Setting | Effect |
+|---|---|
+| `systems_paths`, `AICONFIGURATOR_SYSTEMS_PATH` | Use that root directly; nothing is downloaded. |
+| `AISIM_OP_LATENCY_DATASET=<owner>/<name>@<full SHA>` | Read another revision instead of the pin. |
+| `AISIM_OP_LATENCY_LOCAL=<dir>` | Compose the root from a local dataset-layout directory (no network). |
+| `AISIM_DATA_OFFLINE=1`, `AISIM_DATA_CACHE`, `AISIM_DATA_MAX_BYTES` | Forbid downloads, move the cache, change the auto-download threshold (default 256 MiB). |
+
+Prefetch or air-gap by running any prediction once while connected, then copy the cache directory and set
+`AISIM_DATA_OFFLINE=1 AISIM_DATA_CACHE=<copy>`.
+
+Rust `perf_database` users, sweeper and planner embeddings and Rust tests read a `systems/` directory
+(`systems_paths`, `AICONFIGURATOR_SYSTEMS_PATH`) and never run the data library. Compose a root in Python once and
+point them at it:
+
+```python
+from aisim_core.data.default_systems import default_systems_path
+
+root = default_systems_path()  # then: export AICONFIGURATOR_SYSTEMS_PATH=$root
+```
+
+The root holds the packaged specs and support files plus copies of the verified pinned `data/` tables (never hard links,
+so editing the root cannot change the cache); it never mixes in packaged tables. The call fails if the destination exists.
+
+| Consumer | Preparation |
+|---|---|
+| Python predict/recommend/replay | Automatic on first use (above). |
+| Sweeper, planner, Python embedding of the Rust engine | Automatic through `get_systems_paths()`, or pass `systems_paths` / `AICONFIGURATOR_SYSTEMS_PATH`. |
+| Rust `perf_database` crate users | Same root as `systems_paths`/`DataRoots`; no Python at run time. |
+| Rust tests | `export AICONFIGURATOR_SYSTEMS_PATH="$(python scripts/ci/compose_systems_root.py)"` before `cargo test`; tests locate data through `crate::test_systems::path`. |
+| Air-gapped hosts | Prefetch once, copy the cache, run with `AISIM_DATA_OFFLINE=1`. |
 
 <a id="common-options"></a>
 
@@ -180,7 +479,8 @@ depends on operation-energy coverage. Supported schema-8 FPM runs report numeric
 at or above 90% coverage. Below the gate, `power_w` is null and coverage stays
 numeric. The SDK and legacy `aiconfigurator cli estimate` (`cli_estimate()`)
 apply the same coverage gate to supported static, aggregate, and disaggregated
-schema-8 FPM results. Static SDK callers can inspect operation energy through
+schema-8 FPM results. That command is going away, and `aisim predict` does not
+support static estimates. Static SDK callers can inspect operation energy through
 `get_context_energy_wms_dict()` and `get_generation_energy_wms_dict()`.
 
 Aggregate mixed steps retain prefill energy and the positive decode marginal
@@ -207,7 +507,8 @@ unavailable. See [FPM power](../perf-model/power.md).
 └── afd-qualification.json         # only for AFD
 ```
 
-- `prediction.json` preserves the selected runner's existing full prediction report.
+- `prediction.json` preserves the selected runner's existing full prediction report. It is
+  indented JSON; with `--capture-per-request`, each `per_request` row is on one compact line.
 - `requests.jsonl` contains one record per request when explicitly enabled. SGLang workers with
   `host_loop` add `scheduler_received_ms`, `selected_ms` and `prefill_complete_ms` to each
   record; a worker with `frontend` or `host_profile` also adds `frontend_ready_ms`, and a native
@@ -289,6 +590,8 @@ already removed by then.
 
 `--format table` prints a concise human-readable summary. `--format json` prints the same summary as
 one JSON value for shell automation. Durable artifact formats do not change with this option.
+The summary, on standard output and in the `summary` detail section, does not repeat the
+`per_request` rows of `--capture-per-request`; read them from `requests.jsonl` or `prediction.json`.
 
 Prediction JSON without `--detail` on standard output is a summary object. SGLang workers with
 `host_loop` add the mean time to first token split by stage: `mean_frontend_ms`,
@@ -702,7 +1005,7 @@ Check KV capacity against request lengths, context limits, and traffic stop limi
 | Symptom | What to check | Example fix |
 |---|---|---|
 | `aisim: command not found` | The environment containing AISim must be active. | From the tutorial directory, run `source .venv/bin/activate`, then `python -m pip show aisim`. |
-| Installation reports an unsupported Python version | AISim requires Python 3.11–3.13. | Check `python3 --version` and create the environment with a supported interpreter. |
+| Installation reports an unsupported Python version | AISim requires Python 3.11–3.14. | Check `python3 --version` and create the environment with a supported interpreter. |
 | Configuration or trace file cannot be found | Check the path and the directory where you ran the command. | Run from the directory containing `prediction.yaml`, or use absolute paths. |
 | Output directory is not empty | The directory holds results, files AISim did not write, or diagnostics without a failed-run report. Leftovers from a failed run are reused automatically. | Add `--output-dir ./another-prediction`, or `--overwrite` to replace known outputs. |
 | Stack or config adapter is unavailable | Use the Python environment containing the selected integration. `router` and `planner` are Dynamo-owned sections. | Install a matched pair from the [installation guide](../getting-started/installation.md#optional-dynamo-integration) and use `--stack dynamo`. |
@@ -712,6 +1015,8 @@ Check KV capacity against request lengths, context limits, and traffic stop limi
 | Resource refusal, exit `3` | Inspect resource diagnostics and any completed recommendation ledger. | Check the [local resource budget](local-resources.md); preserve completed results before choosing a smaller workload or another host. |
 | A candidate fails to resolve performance data | Check the model, hardware, backend version, and timing mode. FPM needs a matching collected cell. | Use a covered combination from the [support reference](../../README.md#support-and-accuracy) or the [FPM workflow](../perf-model/methods/whole-forward.md). |
 | `host cost table ... does not exist yet` (or a missing-row message) | A native SGLang VL prediction reads the frontend stage from a host cost table row measured on the serving host; the message prints the `collect` command that adds the row. | Run the printed `python -m aisim.vl.collect ...` with `--sglang-python` pointing at the serving venv, then rerun `predict`; see [SGLang VL host loop](../replay/engine/sglang-vl-host-loop.md). |
+| `HTTP error 429` while loading a model config or dataset | Hugging Face is rate limiting anonymous requests. AISim already retried with backoff. | Create a token, then export `HF_TOKEN` or run `aisim init` or `hf auth login`. |
+| `missing-data` error naming `aisim data fetch --category model-config` | `AISIM_DATA_OFFLINE=1` and the model's config is not cached. | While online, run the printed command, then copy the cache directory to the offline host. |
 | `--online` is rejected | The selected stack must advertise online support. | Use offline execution with `--stack engine`, or an integration that supports online execution. |
 
 For automation, check the exit code as well as standard output. `--format json` changes successful

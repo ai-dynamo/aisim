@@ -100,7 +100,7 @@ jobs:
           python scripts/ci/check_bundled_configs.py \
             --output-dir "${RUNNER_TEMP}/bundled-configs-source"
       - name: Preserve bundled configuration inventory
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bundled-configs-source
           path: ${{ runner.temp }}/bundled-configs-source/*
@@ -113,8 +113,7 @@ jobs:
         run: bash scripts/ci/check_codeowners.sh
       - name: Check active workflow contracts
         run: |
-          python scripts/prediction_regression/check_prediction_numerics.py --fetch-baseline-only
-          python -m pytest -c /dev/null tests/test_ci_workflow_contracts.py tests/test_full_ci_fail_fast.py tests/test_artifactory_wheel_handoff.py tests/test_ci_qualification.py tests/test_release_fpe.py tests/test_fast_ci_policy.py -q \
+          python -m pytest -c /dev/null tests/test_ci_workflow_contracts.py tests/test_full_ci_fail_fast.py tests/test_artifactory_wheel_handoff.py tests/test_ci_qualification.py tests/test_release_fpe.py tests/test_fast_ci_policy.py scripts/ci/test_op_latency_handoff.py scripts/ci/test_check_locked_versions.py -q \
             -p no:cacheprovider \
             --override-ini="addopts=" \
             --override-ini="filterwarnings=error"
