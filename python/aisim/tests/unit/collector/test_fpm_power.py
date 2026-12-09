@@ -891,18 +891,20 @@ def test_trtllm_manifest_loads_only_for_the_trtllm_framework(tmp_path):
         )
 
 
-def test_sglang_schema_two_is_not_admitted_for_publication(tmp_path):
+def test_schema_two_without_a_native_producer_is_not_admitted_for_publication(tmp_path):
     # A direct collector caller cannot route a backend without a trusted native producer into schema 7.
     plan, cell, cell_dir = _write_cell(tmp_path, phase="prefill", dp=2, schema_version=2)
-    plan.backend = "sglang"
+    plan.backend = "unregistered"
     for provenance in (cell_dir / "raw").glob(f"*/{COLLECTOR_PROVENANCE_FILENAME}"):
         record = json.loads(provenance.read_text())
-        record["runtime"] = {"backend": "sglang", "backend_version": "0.5.9"}
+        record["runtime"] = {"backend": "unregistered", "backend_version": "0.5.9"}
         provenance.write_text(json.dumps(record))
-    with pytest.raises(ValueError, match="no native FPM producer is admitted for backend 'sglang'"):
+    with pytest.raises(ValueError, match="no native FPM producer is admitted for backend 'unregistered'"):
         aggregate_cell(plan, cell, cell_dir, expected_attempt_id="attempt")
-    with pytest.raises(ValueError, match="no native FPM producer is admitted for backend 'sglang'"):
-        validate_native_collection(cell, cell_dir / "raw", expected_backend="sglang", expected_attempt_id="attempt")
+    with pytest.raises(ValueError, match="no native FPM producer is admitted for backend 'unregistered'"):
+        validate_native_collection(
+            cell, cell_dir / "raw", expected_backend="unregistered", expected_attempt_id="attempt"
+        )
     assert not (tmp_path / "systems").exists()
 
 

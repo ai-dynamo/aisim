@@ -165,7 +165,9 @@ def load_instrumentation(
             raise ValueError("invalid pinned TRT-LLM FPM observer manifest")
         files = {name: sha256_bytes(contained_file(path.parent, name).read_bytes()) for name in names}
         identity = sha256_bytes(canonical_json({"manifest": manifest, "files": files}).encode())
-        return InstrumentationBundle(path.parent, path, canonical_json(manifest), canonical_json(files), identity)
+        return InstrumentationBundle(
+            path.parent, path, canonical_json(manifest), canonical_json(files), identity, sha256_bytes(manifest_bytes)
+        )
     required = {"schema_version", "runtime", "files", "worker_class", "scheduler_class", "observation_schema"}
     if (
         not isinstance(manifest, dict)

@@ -3540,6 +3540,8 @@ TRTLLM_TIMING_BOUNDARY = "trtllm_pyexecutor_completion_interval"
 _NATIVE_SCHEMAS_BY_BACKEND = {
     "vllm": frozenset({FPM_NATIVE_BENCHMARK_RESULT_SCHEMA_VERSION, FPM_NATIVE_BENCHMARK_POWER_RESULT_SCHEMA_VERSION}),
     "trtllm": frozenset({FPM_NATIVE_BENCHMARK_POWER_RESULT_SCHEMA_VERSION}),
+    # The SGLang producer writes latency-only rank artifacts (sglang_native_fpm.py, "schema_version": 2).
+    "sglang": frozenset({FPM_NATIVE_BENCHMARK_RESULT_SCHEMA_VERSION}),
 }
 _TRTLLM_SETTINGS = {
     "enable_iter_perf_stats": True,
@@ -3966,9 +3968,9 @@ def plan_points_source(plan: object) -> SglangPointsSource | None:
     None for a plan of another backend, whose rank files are not held against it, and for a plan that does
     not say: the options of a plan are optional for the callers that hand over a stand-in.
 
-    A saved plan keeps the points and not their digest (runtime_memory.py ``saved_plan_identity``). The
-    digest is then made here as the freezer makes it (config.py ``_freeze_benchmark_points``): of the
-    canonical text of the points, which is the text the runner stages.
+    A saved plan keeps the points and the frozen digest (runtime_memory.py ``saved_plan_identity``). For a
+    stand-in without a digest, it is made here as the freezer makes it (config.py ``_freeze_benchmark_points``):
+    of the canonical text of the points, which is the text the runner stages.
     """
     options = getattr(plan, "options", None)
     if getattr(plan, "backend", None) != "sglang" or not hasattr(options, "benchmark_points_json"):

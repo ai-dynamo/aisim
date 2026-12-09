@@ -25,7 +25,6 @@ from .planner import (
     FPMCell,
     GlmProducerDigests,
     _canonical_hash,
-    pinned_container_sha256,
 )
 from .runtime.fpm_memory_observer import (
     _LEGACY_SPECS,
@@ -254,21 +253,6 @@ class SavedCollectionIdentity(CollectionEvidence):
     runtime_backend_version: str | None = None
     _runtime_observation_json: str | None = field(default=None, repr=False)
     _fpm_profile_json: str | None = field(default=None, repr=False)
-
-    @property
-    def runtime_instrumentation(self):
-        """The plan's frozen instrumentation bundle, reloaded and verified against its saved digest."""
-        if self._runtime_observation_json is None:
-            return None
-        from .runtime_instrumentation import load_planned_instrumentation
-
-        return load_planned_instrumentation(
-            self._runtime_observation_json, self.runtime_backend_version, framework=self.backend
-        )
-
-    @property
-    def container_sha256(self) -> str | None:
-        return pinned_container_sha256(self.options.slurm_container_image)
 
 
 def saved_plan_identity(payload: dict[str, Any]) -> SavedCollectionIdentity:
