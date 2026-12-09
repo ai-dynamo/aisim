@@ -4,6 +4,8 @@
 // Hybrid checkpoint contract adapted and modified from SGLang (Apache-2.0).
 // Copyright 2023-2026 SGLang Team.
 // Source: https://github.com/sgl-project/sglang/blob/94602c9c2b7cbdb8efd5c52802dac6a1c180089e/python/sglang/srt/runtime_context.py
+// TensorRT-LLM 7a44720abe0f72f78f45a9db4cf95d1d443aec77 overlap-scheduler batch depth
+// adapted (Apache-2.0); see THIRD_PARTY_NOTICES.md.
 // See THIRD_PARTY_NOTICES.md for the complete source list and modification scope.
 // Modified behavioral adaptation of SGLang v0.5.22; see THIRD_PARTY_NOTICES.md.
 // Source: https://github.com/sgl-project/sglang/tree/baa9befa381511cd4d56f83980951e5a45fffc6d
@@ -1353,10 +1355,11 @@ pub struct EngineConfig {
     /// Includes chunk continuation and idle rounds; zero disables the interval.
     #[serde(default)]
     pub prefill_decode_interval: usize,
-    /// vLLM `--async-scheduling`. The engine then keeps a second batch queued
-    /// behind the running one, which a request arriving at a busy engine
-    /// misses. Replay defaults to async scheduling unless it uses ngram drafts
-    /// or combines MTP and G2 host offload without a recurrent state cache.
+    /// vLLM `--async-scheduling` or TensorRT-LLM's overlap scheduler
+    /// (`disable_overlap_scheduler: false`). The engine keeps a second batch
+    /// committed behind the running one. vLLM defaults to async scheduling
+    /// except with ngram drafts or MTP and G2 without a recurrent state cache.
+    /// TensorRT-LLM defaults to async on aggregated and decode workers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub async_scheduling: Option<bool>,
     /// vLLM async scheduling's CPU launch costs: a pass's outputs leave once
@@ -1790,17 +1793,24 @@ impl EngineConfig {
     /// two with async scheduling and one without. Engine replay does not model
     /// pipeline parallelism, which would raise this depth. MTP with G2 runs
     /// synchronously, except with a recurrent state cache.
+    ///
+    /// TensorRT-LLM's overlap scheduler keeps the same two batches: iteration
+    /// k+1 schedules and launches its batch before it waits for pass k and
+    /// processes pass k's outputs (`PyExecutor._executor_loop_overlap`).
     pub(crate) fn max_concurrent_batches(&self) -> usize {
-        if self.backend == Backend::Vllm
-            && self.async_scheduling != Some(false)
-            && !(self.native_host_offload.is_some()
-                && self.aic_nextn.is_some()
-                && !self.has_recurrent_state())
-        {
-            2
-        } else {
-            1
-        }
+        let overlapped = match self.backend {
+            Backend::Vllm => {
+                self.async_scheduling != Some(false)
+                    && !(self.native_host_offload.is_some()
+                        && self.aic_nextn.is_some()
+                        && !self.has_recurrent_state())
+            }
+            Backend::Trtllm => self
+                .async_scheduling
+                .unwrap_or(self.worker_type != WorkerType::Prefill),
+            Backend::Sglang => false,
+        };
+        if overlapped { 2 } else { 1 }
     }
 
     /// The gate of a grouped prefill or decode rank. `VllmCore` construction
@@ -2129,13 +2139,14 @@ impl EngineConfig {
             "prefill_decode_interval is supported only for backend=sglang"
         );
         ensure!(
-            self.backend == Backend::Vllm || self.async_scheduling.is_none(),
-            "async_scheduling is supported only for backend=vllm"
+            matches!(self.backend, Backend::Vllm | Backend::Trtllm)
+                || self.async_scheduling.is_none(),
+            "async_scheduling is supported only for backend=vllm or backend=trtllm"
         );
         if let Some(launch) = &self.launch {
             launch.validate()?;
             ensure!(
-                self.max_concurrent_batches() > 1,
+                self.backend == Backend::Vllm && self.max_concurrent_batches() > 1,
                 "launch requires vLLM async_scheduling"
             );
             ensure!(
@@ -2237,6 +2248,14 @@ impl EngineConfig {
         );
         if let Some(nextn) = self.aic_nextn {
             normalize_conditional_accept_rates(nextn, self.aic_nextn_accept_rates.as_deref())?;
+            // TensorRT-LLM verifies a whole draft round or none, so a smaller
+            // budget would never schedule a generation step.
+            ensure!(
+                self.backend != Backend::Trtllm
+                    || self.worker_type == WorkerType::Prefill
+                    || self.max_num_batched_tokens > nextn,
+                "backend=trtllm with aic_nextn requires max_num_batched_tokens of at least aic_nextn + 1, one whole verification round"
+            );
             ensure!(
                 self.decode_speedup_ratio == 1.0,
                 "aic_nextn requires decode_speedup_ratio=1.0 because MTP output acceleration is modeled by burst sampling"
@@ -4959,41 +4978,71 @@ mod tests {
         }
     }
 
-    #[test]
-    fn async_scheduling_defaults_to_vllm_and_sets_the_batch_queue_depth() {
-        for (backend, depth) in [("vllm", 2), ("sglang", 1), ("trtllm", 1)] {
-            let mut config: EngineConfig =
-                serde_json::from_value(serde_json::json!({ "backend": backend })).unwrap();
-            assert_eq!(config.async_scheduling, None);
-            assert_eq!(config.max_concurrent_batches(), depth);
-            assert!(
-                !serde_json::to_value(&config)
-                    .unwrap()
-                    .as_object()
-                    .unwrap()
-                    .contains_key("async_scheduling")
-            );
-            config.validate().unwrap();
+    #[rstest::rstest]
+    #[case::vllm(Backend::Vllm, WorkerType::Aggregated, 2)]
+    #[case::sglang(Backend::Sglang, WorkerType::Aggregated, 1)]
+    #[case::trtllm_aggregated(Backend::Trtllm, WorkerType::Aggregated, 2)]
+    #[case::trtllm_decode(Backend::Trtllm, WorkerType::Decode, 2)]
+    #[case::trtllm_prefill(Backend::Trtllm, WorkerType::Prefill, 1)]
+    fn async_scheduling_sets_the_batch_queue_depth(
+        #[case] backend: Backend,
+        #[case] worker_type: WorkerType,
+        #[case] default_depth: usize,
+    ) {
+        let mut config = EngineConfig {
+            backend,
+            worker_type,
+            ..EngineConfig::default()
+        };
+        assert_eq!(config.async_scheduling, None);
+        assert_eq!(config.max_concurrent_batches(), default_depth);
+        assert!(
+            serde_json::to_value(&config)
+                .unwrap()
+                .get("async_scheduling")
+                .is_none()
+        );
+        config.validate().unwrap();
 
-            for enabled in [false, true] {
-                config.async_scheduling = Some(enabled);
-                if backend == "vllm" {
-                    config.validate().unwrap();
-                    assert_eq!(config.max_concurrent_batches(), if enabled { 2 } else { 1 });
-                    let decoded: EngineConfig =
-                        serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
-                    assert_eq!(decoded.async_scheduling, Some(enabled));
-                } else {
-                    assert!(
-                        config
-                            .validate()
-                            .unwrap_err()
-                            .to_string()
-                            .contains("async_scheduling is supported only for backend=vllm")
-                    );
-                }
+        for (enabled, depth) in [(false, 1), (true, 2)] {
+            config.async_scheduling = Some(enabled);
+            if backend == Backend::Sglang {
+                assert!(config.validate().unwrap_err().to_string().contains(
+                    "async_scheduling is supported only for backend=vllm or backend=trtllm"
+                ));
+            } else {
+                config.validate().unwrap();
+                assert_eq!(config.max_concurrent_batches(), depth);
+                let decoded: EngineConfig =
+                    serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
+                assert_eq!(decoded.async_scheduling, Some(enabled));
+                assert_eq!(decoded.max_concurrent_batches(), depth);
             }
         }
+    }
+
+    #[rstest::rstest]
+    #[case::aggregated(WorkerType::Aggregated, false)]
+    #[case::decode(WorkerType::Decode, false)]
+    #[case::prefill(WorkerType::Prefill, true)]
+    fn trtllm_draft_round_must_fit_the_token_budget(
+        #[case] worker_type: WorkerType,
+        #[case] accepted: bool,
+    ) {
+        let mut config: EngineConfig =
+            serde_json::from_value(serde_json::json!({ "backend": "trtllm" })).unwrap();
+        config.worker_type = worker_type;
+        config.aic_nextn = Some(3);
+        config.max_num_batched_tokens = 4;
+        config.validate().unwrap();
+        config.max_num_batched_tokens = 3;
+        let result = config.validate();
+        assert_eq!(result.is_ok(), accepted, "{result:?}");
+        if let Err(error) = result {
+            assert!(error.to_string().contains("one whole verification round"));
+        }
+        config.backend = Backend::Vllm;
+        config.validate().unwrap();
     }
 
     #[test]
@@ -5015,8 +5064,14 @@ mod tests {
         assert_eq!(decoded.launch, Some(launch));
         for (edit, message) in [
             (
-                (|config: &mut EngineConfig| config.async_scheduling = Some(false))
-                    as fn(&mut EngineConfig),
+                (|config: &mut EngineConfig| {
+                    config.backend = Backend::Trtllm;
+                    config.async_scheduling = Some(true);
+                }) as fn(&mut EngineConfig),
+                "launch requires vLLM async_scheduling",
+            ),
+            (
+                |config| config.async_scheduling = Some(false),
                 "launch requires vLLM async_scheduling",
             ),
             (

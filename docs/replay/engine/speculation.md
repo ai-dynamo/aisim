@@ -279,7 +279,33 @@ budget is small. Fresh requests and requests recomputing after preemption have
 no drafts yet: their first output is one base token. An aggregated request's
 first token comes from its final prefill forward, without a second decode
 forward. Rejected speculative reservations are released, and preemption clears
-draft readiness. TensorRT-LLM retains its existing scheduling approximation.
+draft readiness.
+
+TensorRT-LLM (`backend: trtllm`) follows its PyExecutor with one-model MTP:
+
+- The last prompt chunk emits one token, the first token, at the end of its
+  pass, with no decode forward. The MTP heads run in that context forward, so
+  the request's next pass verifies a full round.
+- Each later generation pass emits 1 to `nextn + 1` tokens and charges
+  `1 + nextn` tokens against `max_batched_tokens`. A context chunk carries no
+  drafts. A round that does not fit the budget left is not narrowed: the
+  generation phase stops there and the request runs in a later pass, while
+  context chunks, including a prompt already in progress, still take the
+  budget left in first-come order. A TensorRT-LLM worker that drafts must set
+  `max_batched_tokens` to at least `nextn + 1`, or no round would ever fit.
+- Acceptance follows `nextn_accepted` as above. TensorRT-LLM's forced
+  acceptance (`TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=f`) emits
+  `1 + floor(f)` tokens, plus one more with probability `frac(f)`: the same
+  distribution with `nextn_accepted: f`; only the random stream differs.
+- A request on a disaggregated decode worker keeps the earlier approximation:
+  its first round charges no drafts and may emit `nextn + 1` tokens. An
+  activated handoff still waits if an earlier round stopped generation in
+  that pass.
+
+These rules adapt `PyExecutor._prepare_and_schedule_batch`,
+`KVCacheV2Scheduler._try_schedule_generation` and `MTPWorker` in
+[TensorRT-LLM 7a44720abe](https://github.com/NVIDIA/TensorRT-LLM/tree/7a44720abe0f72f78f45a9db4cf95d1d443aec77)
+(Apache-2.0).
 
 These are scheduling/progress semantics, not a new timing estimator: the
 current timing callback still prices the configured verification round for a
