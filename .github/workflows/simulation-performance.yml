@@ -364,7 +364,9 @@ jobs:
           retention-days: 30
 
   compare:
-    environment: pr-wheel-staging
+    environment:
+      name: pr-wheel-staging
+      deployment: false
     needs: [select, build, op-latency-data]
     if: needs.select.outputs.run_comparison == 'true'
     name: Simulation Performance (advisory)
