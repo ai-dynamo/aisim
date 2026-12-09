@@ -1344,7 +1344,9 @@ def test_a_stop_request_after_the_worker_died_keeps_the_exit_classification(
         deadline = time.monotonic() + 5
         while worker.status() != psutil.STATUS_ZOMBIE and time.monotonic() < deadline:
             sleep(0.01)
-        sent.append(True)
+        # Record whether the worker had already exited, so a wait that expires while it is
+        # still alive fails the test instead of exercising a stop-before-death ordering.
+        sent.append(worker.status() == psutil.STATUS_ZOMBIE)
         signal.raise_signal(signal.SIGTERM)
 
     monkeypatch.setattr(supervision.time, "sleep", sleep_then_sigterm)
@@ -1357,7 +1359,7 @@ def test_a_stop_request_after_the_worker_died_keeps_the_exit_classification(
         "    time.sleep(0.01)\n"
         f"os.kill(os.getpid(), signal.{worker_signal})\n",
     )
-    assert sent
+    assert sent == [True], "the worker must have exited before the supervisor received SIGTERM"
     assert result["status"] == status
     assert result["exit_code"] == -getattr(signal, worker_signal)
     assert signal.getsignal(signal.SIGTERM) is previous
