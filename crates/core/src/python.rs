@@ -6012,8 +6012,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn public_live_agentic_warmup_keeps_only_formal_requests_in_the_report() {
+    #[rstest::rstest]
+    #[case::spread(None)]
+    #[case::burst(Some(true))]
+    fn public_live_agentic_warmup_keeps_only_formal_requests_in_the_report(
+        #[case] burst: Option<bool>,
+    ) {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("live-weka.jsonl");
         let rows = (0..3)
@@ -6034,7 +6038,7 @@ mod tests {
         )
         .unwrap();
         for backend in ["vllm", "sglang"] {
-            let payload = serde_json::json!({
+            let mut payload = serde_json::json!({
                 "spec": {
                     "version": 1, "topology": {"kind": "aggregated", "workers": {"initial_workers": 1}},
                     "engine": {"rank": {"backend": backend, "block_size": 4, "num_gpu_blocks": 64,
@@ -6046,8 +6050,15 @@ mod tests {
                     "agentic_lanes": 1, "agentic_snapshot": {"seed": 42}, "agentic_warmup": true,
                     "agentic_warmup_policy": "live_trajectory_v1", "agentic_profile": {"duration_seconds": 0.01}}
             });
+            if let Some(burst) = burst {
+                payload["traffic"]["agentic_profile"]["burst_phase_starts"] = burst.into();
+            }
             let report: serde_json::Value =
                 serde_json::from_str(&execute_json(&payload.to_string(), false).unwrap()).unwrap();
+            assert_eq!(
+                report["agentic_profile"]["options"].get("burst_phase_starts"),
+                burst.map(serde_json::Value::Bool).as_ref()
+            );
             let phases = &report["agentic_phases"];
             assert_eq!(phases["phase"], "profile", "{backend}: {report}");
             assert_eq!(phases["warmup_policy"], "live_trajectory_v1");
