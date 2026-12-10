@@ -218,6 +218,7 @@ def test_release_verifier_accepts_a_wheel_with_the_pin_and_no_operation_data(ver
         "aisim/sdk/task_v1_compat.py",
         "aisim/sdk/task_v2.py",
         "aisim/generator/module_bridge.py",
+        "aisim/generator/enumerate.py",
     ],
 )
 def test_release_verifier_rejects_retired_aic_archive_members(verifier, monkeypatch, tmp_path, retired):

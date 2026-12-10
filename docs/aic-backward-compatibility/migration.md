@@ -635,6 +635,7 @@ environment before upgrading.
 | `aiconfigurator.sdk.config_adapter` | None; it built requests for the removed `estimate` command. |
 | `aiconfigurator.generator` | `aisim.generator` |
 | `aiconfigurator.generator.module_bridge` | None; see [SDK entry points](#sdk-entry-points). |
+| `aiconfigurator.generator.enumerate` | None; the Dynamo profiler carries its own copy. |
 | `aiconfigurator.cli` | None; see the [command mapping](#command-mapping). `cli_generate` was `aisim.generator.api.generate_naive_config`. |
 
 For new estimator integrations, prefer the supported
