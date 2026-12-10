@@ -42,3 +42,11 @@ pub(super) fn curves(
     })
     .expect("valid curves")
 }
+
+/// `actual` is within `relative × |expected|` of `expected`.
+pub(super) fn assert_close(actual: f64, expected: f64, relative: f64) {
+    assert!(
+        (actual - expected).abs() <= relative * expected.abs(),
+        "expected {expected}, found {actual} (relative tolerance {relative})"
+    );
+}

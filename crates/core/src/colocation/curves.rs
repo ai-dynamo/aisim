@@ -6,8 +6,8 @@
 //! AISim has no SM-share axis in its performance data, so the curves are
 //! user-supplied measurements: one file per model, GPU, engine and workload
 //! (schema [`SHARE_CURVES_SCHEMA`]). Nothing here models how forward-pass
-//! time depends on the share. The paper's Remark 8.1 shows the dependence is
-//! neither proportional nor smooth, so:
+//! time depends on the share. Measured, the dependence is neither
+//! proportional nor smooth, so:
 //!
 //! - **Share axis: measured points only.** [`ShareCurves::get`] answers for
 //!   an exact measured share and nothing else. There is no interpolation and
@@ -43,14 +43,13 @@ pub struct CurveIdentity {
     /// How the SM share was enforced, such as `mps_static`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partitioning: Option<String>,
-    /// Power cap the curves were measured under, in watts. The paper's curves
-    /// are iso-power (Table 8).
+    /// Power cap the curves were measured under, in watts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub power_cap_w: Option<f64>,
 }
 
-/// The request shape the curves were measured for (paper Assumption A3:
-/// every request uses the full ISL and generates the full OSL).
+/// The request shape the curves were measured for. Every request is
+/// assumed to use the full ISL and generate the full OSL.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Workload {
@@ -64,8 +63,8 @@ pub struct Workload {
 }
 
 impl Workload {
-    /// Forward passes needed to prefill one prompt, `n_F = ⌈ISL / c_p⌉`
-    /// (paper Table 4). The last chunk may be partial; it still costs a pass.
+    /// Forward passes needed to prefill one prompt, `n_F = ⌈ISL / c_p⌉`.
+    /// The last chunk may be partial; it still costs a pass.
     pub fn prefill_passes(&self) -> u32 {
         self.isl.div_ceil(self.chunk_tokens.get())
     }
@@ -92,8 +91,8 @@ pub struct ShareCurvesFile {
     pub schema: String,
     pub identity: CurveIdentity,
     pub workload: Workload,
-    /// KV-cache footprint `γ` of one token of one request, in bytes (paper
-    /// Table 3). Required here; a front end may fill an analytic default
+    /// KV-cache footprint `γ` of one token of one request, in bytes.
+    /// Required here; a front end may fill an analytic default
     /// before the request reaches this type.
     pub kv_bytes_per_token: f64,
     /// One entry per measured share, in any order.
@@ -107,7 +106,7 @@ pub struct ShareCurveEntry {
     /// The SM share ϕ, a multiple of 0.001 in `(0, 1]`.
     pub phi: f64,
     /// Fixed memory overhead `K_oh` at this share, in bytes: weights, engine
-    /// and CUDA context, measured with the deployed KV pool (Remark 6.2).
+    /// and CUDA context, measured with the deployed KV pool.
     pub fixed_overhead_bytes: f64,
     /// `F_p`: one prefill chunk alone, in seconds. Read by a disaggregated
     /// prefill worker.
@@ -217,7 +216,7 @@ impl ShareCurves {
 
     /// The curve at exactly `share`, or `None` when that share was not
     /// measured. A share between two measured points is not interpolated and
-    /// a share outside them is not extrapolated (paper Remark 8.1).
+    /// a share outside them is not extrapolated.
     pub fn get(&self, share: Share) -> Option<&ShareCurve> {
         self.shares
             .binary_search_by_key(&share, ShareCurve::share)
@@ -230,7 +229,7 @@ impl ShareCurves {
     ///
     /// Currently: a batch where `decode_real_s` is shorter than
     /// `decode_gpu_s`, although the client-observed time per token is the
-    /// device time plus egress cost (paper Table 3).
+    /// device time plus egress cost.
     pub fn warnings(&self) -> Vec<String> {
         let mut warnings = Vec::new();
         for curve in &self.shares {
@@ -546,7 +545,7 @@ shares:
         );
     }
 
-    /// Hand calculation of `n_F = ⌈ISL / c_p⌉` (paper Table 4): 2048 tokens
+    /// Hand calculation of `n_F = ⌈ISL / c_p⌉`: 2048 tokens
     /// in one 2048-token chunk is 1 pass; 2049 needs a second, partial one;
     /// 16384 in 2048-token chunks is 8.
     #[test]
@@ -590,12 +589,13 @@ shares:
         }
     }
 
-    /// Paper Table 8 (Qwen3-8B prefill, iso-power): the measured shares are
-    /// the only shares that answer. 0.30 lies between 0.25 and 0.37 and is
-    /// not interpolated; 0.10 lies below 0.12 and is not extrapolated.
+    /// Measured prefill times for Qwen3-8B at six shares, iso-power: the
+    /// measured shares are the only shares that answer. 0.30 lies between 0.25
+    /// and 0.37 and is not interpolated; 0.10 lies below 0.12 and is not
+    /// extrapolated.
     #[test]
     fn share_lookup_answers_measured_points_only() {
-        let table_8 = [
+        let measured = [
             (1.00, 1.0079),
             (0.75, 1.8550),
             (0.50, 2.3471),
@@ -606,7 +606,7 @@ shares:
         let curves = curves(
             workload(16_384, 16, 16_384),
             147_456.0,
-            table_8
+            measured
                 .iter()
                 .map(|&(phi, prefill_chunk_s)| ShareCurveEntry {
                     phi,
@@ -626,7 +626,7 @@ shares:
             .map(|curve| curve.share().per_mille())
             .collect();
         assert_eq!(order, [120, 250, 370, 500, 750, 1000]);
-        for (phi, prefill_chunk_s) in table_8 {
+        for (phi, prefill_chunk_s) in measured {
             assert_eq!(
                 curves.get(share(phi)).unwrap().prefill_chunk_s(),
                 Ok(prefill_chunk_s)

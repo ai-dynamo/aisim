@@ -5,7 +5,7 @@ use thiserror::Error;
 
 pub type ColocationResult<T> = Result<T, ColocationError>;
 
-/// A rejected co-location input.
+/// A rejected co-location input or a numerical failure.
 ///
 /// These are errors of the request, not admission outcomes: a share whose
 /// curve lacks a needed measurement is reported through `CurveLookupError`.
@@ -19,6 +19,19 @@ pub enum ColocationError {
     /// and the field.
     #[error("invalid share curves: {0}")]
     InvalidCurves(String),
+
+    /// An arrival-process or reliability-target input that fails
+    /// validation. The message names the field.
+    #[error("invalid co-location input: {0}")]
+    InvalidInput(String),
+
+    /// Survival-chain arguments outside the supported domain.
+    #[error("invalid queueing input: {0}")]
+    InvalidQueue(String),
+
+    /// A numerical procedure that did not produce a trustworthy value.
+    #[error("co-location numerical failure: {0}")]
+    Numerical(String),
 }
 
 /// Why a measured share cannot answer a timing lookup.
