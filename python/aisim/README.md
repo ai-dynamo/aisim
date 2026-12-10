@@ -25,9 +25,9 @@ python3 -m pip install aisim
 aisim --help
 ```
 
-The `aisim` wheel provides both `aisim` and `aisimulate`; both commands
-use the same entry point. Import `aisim` and `aisim_core`: AISim 0.15.0 is the
-last release that ships the `aisimulate` and `aisimulate_core` import aliases.
+The `aisim` wheel provides the `aisim` command. AISim 0.15.0 is the last
+release that ships the `aisimulate` command and the `aisimulate` and
+`aisimulate_core` import aliases; run `aisim` and import `aisim` and `aisim_core`.
 
 The built-in engine runs without Dynamo. See the
 [installation guide](https://github.com/ai-dynamo/aisim/blob/main/docs/getting-started/installation.md)

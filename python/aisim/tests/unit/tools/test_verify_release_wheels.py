@@ -193,6 +193,30 @@ def _release_wheel(tmp_path, verifier, *, pin=PIN, extra=()):
     return wheel
 
 
+@pytest.mark.parametrize("scripts", [["aisim", "aisimulate"], ["aisimulate"]])
+def test_release_verifier_rejects_the_removed_aisimulate_command(verifier, monkeypatch, tmp_path, scripts):
+    # AISim 0.15.0 is the last release that ships the `aisimulate` command.
+    wheel = _release_wheel(tmp_path, verifier)
+    monkeypatch.setattr(verifier, "PACKAGE_ROOT", tmp_path)
+    entry_points = "aisim-1.2.0.dist-info/entry_points.txt"
+    with zipfile.ZipFile(wheel, "a") as archive:
+        archive.writestr(entry_points, "[console_scripts]\naisim = aisim.supervision:main\n")
+    verifier._verify_wheel(wheel, set())
+
+    rejected = tmp_path / "rejected" / wheel.name
+    rejected.parent.mkdir()
+    with zipfile.ZipFile(wheel) as source, zipfile.ZipFile(rejected, "w") as archive:
+        for name in source.namelist():
+            if name != entry_points:
+                archive.writestr(name, source.read(name))
+        archive.writestr(
+            entry_points,
+            "[console_scripts]\n" + "".join(f"{name} = aisim.supervision:main\n" for name in scripts),
+        )
+    with pytest.raises(RuntimeError, match="removed console script is still declared: aisimulate$"):
+        verifier._verify_wheel(rejected, set())
+
+
 def test_release_verifier_accepts_a_wheel_with_the_pin_and_no_operation_data(verifier, monkeypatch, tmp_path):
     wheel = _release_wheel(
         tmp_path,

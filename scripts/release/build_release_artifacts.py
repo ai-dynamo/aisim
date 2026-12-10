@@ -27,6 +27,9 @@ REQUIRE_CLI_ALIAS = True
 # AISim 0.15.0 is the last release that ships the `aiconfigurator` command. A
 # historical release root still declares it; `main()` reads that from its manifest.
 REQUIRE_LEGACY_COMMAND = False
+# AISim 0.15.0 is the last release that ships the `aisimulate` command. It is
+# expected in the same way: only from a release root whose manifest declares it.
+REQUIRE_AISIMULATE_COMMAND = False
 PYTHON_NAMESPACE = "aisim"
 # Nightly CI stamps a dev suffix via scripts/release/apply_dev_version.py:
 # PEP 440 `0.16.0.devYYYYMMDD` in the wheel, SemVer `0.16.0-dev.YYYYMMDD` in
@@ -57,7 +60,9 @@ def _project_root() -> Path:
 
 
 def _expected_scripts() -> dict[str, str]:
-    scripts = {"aisimulate": f"{PYTHON_NAMESPACE}.supervision:main"}
+    scripts = {}
+    if REQUIRE_AISIMULATE_COMMAND:
+        scripts["aisimulate"] = f"{PYTHON_NAMESPACE}.supervision:main"
     if REQUIRE_LEGACY_COMMAND:
         scripts["aiconfigurator"] = f"{PYTHON_NAMESPACE}.legacy_cli.entrypoint:main"
     if REQUIRE_CLI_ALIAS:
@@ -226,6 +231,7 @@ def verify_output(output: Path, py_version: str, crate_version: str) -> None:
 def main() -> None:
     global ROOT, VERSION, EXPECTED_PYTHON_PROJECTS, EXPECTED_CRATE
     global PYTHON_PACKAGE, CRATE_PACKAGE, REQUIRE_CLI_ALIAS, REQUIRE_LEGACY_COMMAND, PYTHON_NAMESPACE
+    global REQUIRE_AISIMULATE_COMMAND
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", type=Path, help="Release source checkout")
     parser.add_argument("--output-dir", type=Path, default=ROOT / "dist")
@@ -254,7 +260,9 @@ def main() -> None:
         CRATE_PACKAGE = f"{PYTHON_PACKAGE}-core"
         REQUIRE_CLI_ALIAS = "aisim" in committed_project["scripts"]
         REQUIRE_LEGACY_COMMAND = "aiconfigurator" in committed_project["scripts"]
-        PYTHON_NAMESPACE = committed_project["scripts"]["aisimulate"].split(".", 1)[0]
+        REQUIRE_AISIMULATE_COMMAND = "aisimulate" in committed_project["scripts"]
+        command = "aisimulate" if REQUIRE_AISIMULATE_COMMAND else "aisim"
+        PYTHON_NAMESPACE = committed_project["scripts"][command].split(".", 1)[0]
     EXPECTED_PYTHON_PROJECTS = {_project_root() / "pyproject.toml": PYTHON_PACKAGE}
     EXPECTED_CRATE = ROOT / "crates" / "core" / "Cargo.toml"
 

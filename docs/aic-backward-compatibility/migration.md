@@ -36,8 +36,8 @@ source provenance and synchronization, see
 ## Installation and package mapping
 
 Remove the standalone `aiconfigurator` and `aiconfigurator-core` distributions
-before installing the `aisim` wheel. The wheel installs the `aisim` command and
-its `aisimulate` alias; it installs no `aiconfigurator` command. There is no
+before installing the `aisim` wheel. The wheel installs the `aisim` command; it
+installs no `aisimulate` or `aiconfigurator` command. There is no
 separate core wheel. See the [installation guide](../getting-started/installation.md).
 
 | AIConfigurator 0.12.0 surface | AISim surface | Compatibility |

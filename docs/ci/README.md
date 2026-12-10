@@ -898,7 +898,7 @@ independent InfX jobs retain their existing behavior. See the
 
 ## Repository rename to AISim
 
-The repository's canonical name is `ai-dynamo/aisim`, the product name is AISim, and the project Pages URL is `https://ai-dynamo.org/aisim/`. The Python project lives under `python/aisim/`; canonical application and estimator imports are `aisim` and `aisim_core`, backed by `aisim._runtime`. The distribution and Rust crate are `aisim` and `aisim-core`, and the Rust library is `aisim_core`. New CLI examples use `aisim`. The `aisimulate` executable remains a compatibility alias. AISim 0.15.0 is the last release that ships the `aisimulate` and `aisimulate_core` import aliases. Existing plugin registrations under `aisimulate.*` are discovered alongside `aisim.*`. The `python/aisimulate` symlink preserves the former checkout path.
+The repository's canonical name is `ai-dynamo/aisim`, the product name is AISim, and the project Pages URL is `https://ai-dynamo.org/aisim/`. The Python project lives under `python/aisim/`; canonical application and estimator imports are `aisim` and `aisim_core`, backed by `aisim._runtime`. The distribution and Rust crate are `aisim` and `aisim-core`, and the Rust library is `aisim_core`. The command is `aisim`. AISim 0.15.0 is the last release that ships the `aisimulate` command and the `aisimulate` and `aisimulate_core` import aliases. Existing plugin registrations under `aisimulate.*` are discovered alongside `aisim.*`. The `python/aisimulate` symlink preserves the former checkout path.
 
 Serialized schema identifiers and v1 field names, historical measurements and release distribution identities, immutable upstream source citations, Hugging Face dataset identifiers, and Artifactory repository names remain compatibility/provenance contracts. This source rename does not migrate those external assets. Retained accuracy snapshots may record either GitHub repository URL.
 
@@ -910,7 +910,7 @@ Prediction regression collection uses GitHub-hosted runners and their default wr
 
 The team approved renaming the Weka corpus, Weka semantics, lifecycle, and synthetic token-generation hash domain tags from `aisimulate` to `aisim`. The pinned expectations were independently recalculated before testing. This intentionally changes source and lifecycle fingerprints and the generated token stream; the token generator records version 2 so saved manifests distinguish the new stream. The canonical graph-content digest remains unchanged for the pinned Weka fixture because its lowered graph contents are unchanged.
 
-Historical artifacts and measurement records retain their original identities. Regenerate derived artifacts and token manifests with the matching implementation when comparing the new namespace; changing test expectations does not migrate existing saved identities. The `aisimulate` CLI compatibility alias remains available.
+Historical artifacts and measurement records retain their original identities. Regenerate derived artifacts and token manifests with the matching implementation when comparing the new namespace; changing test expectations does not migrate existing saved identities.
 
 ### Replacement GitHub teams
 
