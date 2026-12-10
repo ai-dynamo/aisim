@@ -2849,6 +2849,54 @@ mod tests {
         .unwrap()
     }
 
+    #[rstest::rstest]
+    #[case::missing(None, None)]
+    #[case::blank(Some(" \t"), None)]
+    #[case::shared(Some(" shared "), Some(1))]
+    #[case::distinct(Some("other"), Some(2))]
+    fn running_sessions_deduplicate_ranks_and_propagate_missing_ids(
+        #[case] last_session: Option<&str>,
+        #[case] expected: Option<usize>,
+    ) {
+        let mut component = attention_dp_component(2, 2, None);
+        let mut collector = TraceCollector::default();
+        collector.set_capture_per_request(true);
+        let sessions = [Some("shared"), Some("shared"), Some("shared"), last_session];
+        for (scheduler_id, session) in sessions.into_iter().enumerate() {
+            let uuid = Uuid::from_u128(scheduler_id as u128 + 1);
+            collector.on_arrival(uuid, 0.0, 8, 2);
+            if let Some(session) = session {
+                collector.on_session_metadata(uuid, session.into(), scheduler_id);
+            }
+            component
+                .dispatch(
+                    scheduler_id,
+                    DirectRequest {
+                        tokens: vec![scheduler_id as u32; 8],
+                        max_output_tokens: 2,
+                        uuid: Some(uuid),
+                        ..Default::default()
+                    },
+                    None,
+                    0.0,
+                )
+                .unwrap();
+        }
+        for _ in 0..2 {
+            assert_eq!(
+                component.drive_ready(0.0, None).unwrap().admissions.len(),
+                2
+            );
+        }
+
+        let mut counts = RunningSessions::default();
+        component.collect_running_sessions("agg", &collector, &mut counts);
+        let counts = counts.finish();
+        assert_eq!(counts.workers[0].running_sessions, Some(1));
+        assert_eq!(counts.workers[1].running_sessions, expected);
+        assert_eq!(counts.fleet_running_sessions, expected);
+    }
+
     #[test]
     fn kv_hint_source_resolves_the_source_scheduler_to_worker_and_rank() {
         let mut component = attention_dp_component(2, 2, Some(KvcrConfig::default()));

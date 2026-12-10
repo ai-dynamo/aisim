@@ -1439,7 +1439,11 @@ impl TraceCollector {
         Some((
             None,
             request.play_id.as_deref(),
-            request.session_id.as_deref()?,
+            request
+                .session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())?,
         ))
     }
 
