@@ -971,6 +971,12 @@ saved model path (weights are unnecessary), or provide explicit manual state
 geometry under the vLLM G1 contract above. Restoring timing alone remains
 checkpoint-independent; it does not establish the cache resources for Replay.
 
+A recommendation rejects `state_cache`, so a search can supply this state only
+through a compatible FPM memory profile. Without one, `aisim recommend` does not
+search monolithic workers of these models: it stops before any candidate runs
+and reports the model and its checkpoint architecture. Use `aisim predict` with
+`state_cache` to model one deployment.
+
 For DeepSeek V4, `state_cache: {}` follows vLLM's allocation. vLLM stores
 `fp8_ds_mla` KV and gives every cache group the same pool row, as wide as the
 widest group. Replay models one row per 256 tokens of compressed KV and
