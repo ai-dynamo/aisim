@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from aisim.sdk.perf_database import (
+from aisim_core.sdk.perf_database import (
     get_latest_database_version,
     get_supported_databases,
 )
