@@ -1,0 +1,418 @@
+{
+  "models": [
+    {
+      "aic": {
+        "coverage_pct": 100.0,
+        "points": 2,
+        "status_counts": {
+          "failed": 0,
+          "success": 2,
+          "unknown": 0,
+          "unsupported": 0
+        },
+        "tpot_mape_pct": 50.0,
+        "tpot_shape_error_pct": 0.0,
+        "ttft_mape_pct": 25.0,
+        "ttft_shape_error_pct": 50.0
+      },
+      "aisim": {
+        "coverage_pct": 100.0,
+        "points": 2,
+        "status_counts": {
+          "failed": 0,
+          "success": 2,
+          "unknown": 0,
+          "unsupported": 0
+        },
+        "tpot_mape_pct": 40.0,
+        "tpot_shape_error_pct": 0.0,
+        "ttft_mape_pct": 27.5,
+        "ttft_shape_error_pct": 50.0
+      },
+      "frameworks": [
+        "vllm"
+      ],
+      "gpu_skus": [
+        "h200"
+      ],
+      "hf_model_paths": [
+        "example/Alpha"
+      ],
+      "model": "example/Alpha",
+      "precisions": [
+        "fp8"
+      ],
+      "rows": 2,
+      "workloads": [
+        {
+          "aic": {
+            "coverage_pct": 100.0,
+            "points": 2,
+            "status_counts": {
+              "failed": 0,
+              "success": 2,
+              "unknown": 0,
+              "unsupported": 0
+            },
+            "tpot_mape_pct": 50.0,
+            "tpot_shape_error_pct": 0.0,
+            "ttft_mape_pct": 25.0,
+            "ttft_shape_error_pct": 50.0
+          },
+          "aisim": {
+            "coverage_pct": 100.0,
+            "points": 2,
+            "status_counts": {
+              "failed": 0,
+              "success": 2,
+              "unknown": 0,
+              "unsupported": 0
+            },
+            "tpot_mape_pct": 40.0,
+            "tpot_shape_error_pct": 0.0,
+            "ttft_mape_pct": 27.5,
+            "ttft_shape_error_pct": 50.0
+          },
+          "gpu_skus": [
+            "h200"
+          ],
+          "gpus": [
+            {
+              "aic": {
+                "coverage_pct": 100.0,
+                "points": 2,
+                "status_counts": {
+                  "failed": 0,
+                  "success": 2,
+                  "unknown": 0,
+                  "unsupported": 0
+                },
+                "tpot_mape_pct": 50.0,
+                "tpot_shape_error_pct": 0.0,
+                "ttft_mape_pct": 25.0,
+                "ttft_shape_error_pct": 50.0
+              },
+              "aisim": {
+                "coverage_pct": 100.0,
+                "points": 2,
+                "status_counts": {
+                  "failed": 0,
+                  "success": 2,
+                  "unknown": 0,
+                  "unsupported": 0
+                },
+                "tpot_mape_pct": 40.0,
+                "tpot_shape_error_pct": 0.0,
+                "ttft_mape_pct": 27.5,
+                "ttft_shape_error_pct": 50.0
+              },
+              "gpu": "h200",
+              "precisions": [
+                "fp8"
+              ],
+              "rows": 2,
+              "topologies": [
+                {
+                  "aic": {
+                    "coverage_pct": 100.0,
+                    "points": 2,
+                    "status_counts": {
+                      "failed": 0,
+                      "success": 2,
+                      "unknown": 0,
+                      "unsupported": 0
+                    },
+                    "tpot_mape_pct": 50.0,
+                    "tpot_shape_error_pct": 0.0,
+                    "ttft_mape_pct": 25.0,
+                    "ttft_shape_error_pct": 50.0
+                  },
+                  "aisim": {
+                    "points": 2,
+                    "status_counts": {
+                      "failed": 0,
+                      "success": 2,
+                      "unknown": 0,
+                      "unsupported": 0
+                    },
+                    "tpot_mape_pct": 40.0,
+                    "tpot_shape_error_pct": 0.0,
+                    "ttft_mape_pct": 27.5,
+                    "ttft_shape_error_pct": 50.0
+                  },
+                  "framework": "vllm",
+                  "id": "4d7c77228f985efc",
+                  "is_multinode": false,
+                  "parallelism": {
+                    "attention_dp_size": 1,
+                    "moe_ep_size": null,
+                    "moe_tp_size": null,
+                    "pp_size": 1,
+                    "tp_size": 1
+                  },
+                  "points": [
+                    {
+                      "aic": {
+                        "e2e_ms": 1200.0,
+                        "interactivity_tok_s": 100.0,
+                        "output_per_gpu": 800.0,
+                        "total_per_gpu": null,
+                        "tpot_error_pct": 50.0,
+                        "tpot_ms": 10.0,
+                        "tpot_relative": 0.5,
+                        "ttft_error_pct": 0.0,
+                        "ttft_ms": 100.0,
+                        "ttft_relative": 1.0,
+                        "unavailable_metrics": {
+                          "total_per_gpu": "unsupported_by_predictor"
+                        }
+                      },
+                      "aic_status": "success",
+                      "aisim": {
+                        "e2e_ms": 1300.0,
+                        "interactivity_tok_s": 83.33333333333333,
+                        "output_per_gpu": 760.0,
+                        "total_per_gpu": 1520.0,
+                        "tpot_error_pct": 40.0,
+                        "tpot_ms": 12.0,
+                        "tpot_relative": 0.6,
+                        "ttft_error_pct": 10.0,
+                        "ttft_ms": 110.0,
+                        "ttft_relative": 1.1,
+                        "unavailable_metrics": {}
+                      },
+                      "aisim_error": null,
+                      "concurrency": 1,
+                      "configuration": {},
+                      "infx_run_id": null,
+                      "measured": {
+                        "e2e_ms": null,
+                        "interactivity_tok_s": 50.0,
+                        "output_per_gpu": null,
+                        "total_per_gpu": null,
+                        "tpot_ms": 20.0,
+                        "tpot_relative": 1.0,
+                        "ttft_ms": 100.0,
+                        "ttft_relative": 1.0,
+                        "unavailable_metrics": {
+                          "e2e_ms": "not_recorded",
+                          "output_per_gpu": "not_recorded",
+                          "total_per_gpu": "not_recorded"
+                        }
+                      },
+                      "status": "success"
+                    },
+                    {
+                      "aic": {
+                        "e2e_ms": 1200.0,
+                        "interactivity_tok_s": 100.0,
+                        "output_per_gpu": 800.0,
+                        "total_per_gpu": null,
+                        "tpot_error_pct": 50.0,
+                        "tpot_ms": 10.0,
+                        "tpot_relative": 0.5,
+                        "ttft_error_pct": 50.0,
+                        "ttft_ms": 100.0,
+                        "ttft_relative": 1.0,
+                        "unavailable_metrics": {
+                          "total_per_gpu": "unsupported_by_predictor"
+                        }
+                      },
+                      "aic_status": "success",
+                      "aisim": {
+                        "e2e_ms": 1300.0,
+                        "interactivity_tok_s": 83.33333333333333,
+                        "output_per_gpu": 760.0,
+                        "total_per_gpu": 1520.0,
+                        "tpot_error_pct": 40.0,
+                        "tpot_ms": 12.0,
+                        "tpot_relative": 0.6,
+                        "ttft_error_pct": 45.0,
+                        "ttft_ms": 110.0,
+                        "ttft_relative": 1.1,
+                        "unavailable_metrics": {}
+                      },
+                      "aisim_error": null,
+                      "concurrency": 2,
+                      "configuration": {},
+                      "infx_run_id": null,
+                      "measured": {
+                        "e2e_ms": null,
+                        "interactivity_tok_s": 50.0,
+                        "output_per_gpu": null,
+                        "total_per_gpu": null,
+                        "tpot_ms": 20.0,
+                        "tpot_relative": 1.0,
+                        "ttft_ms": 200.0,
+                        "ttft_relative": 2.0,
+                        "unavailable_metrics": {
+                          "e2e_ms": "not_recorded",
+                          "output_per_gpu": "not_recorded",
+                          "total_per_gpu": "not_recorded"
+                        }
+                      },
+                      "status": "success"
+                    }
+                  ],
+                  "precision": "fp8",
+                  "rows": 2,
+                  "serving": "aggregated",
+                  "spec_method": "none",
+                  "total_gpus": 1
+                }
+              ]
+            }
+          ],
+          "identity": "1024:128",
+          "label": "1k128",
+          "precisions": [
+            "fp8"
+          ],
+          "rows": 2
+        }
+      ]
+    }
+  ],
+  "schema_version": 2,
+  "scope": {
+    "claim": "Accuracy applies only to the exact measured operating points in this snapshot; it is not universal model, hardware, or deployment support.",
+    "excluded_multinode_rows": 0,
+    "latency_scope": "client_observed",
+    "measurement_scope": "end_to_end",
+    "metrics": [
+      "TTFT",
+      "TPOT"
+    ],
+    "multinode": "excluded",
+    "published_rows": 2,
+    "raw_rows": 2
+  },
+  "snapshot": {
+    "aic_commit_sha": "dddddddddddddddddddddddddddddddddddddddd",
+    "aic_source": {
+      "branch": "main",
+      "cli_entry_point": "aisim.legacy_cli.entrypoint:main",
+      "commit_sha": "dddddddddddddddddddddddddddddddddddddddd",
+      "repository": "https://github.com/ai-dynamo/aisim"
+    },
+    "aisim_completed_at": "2026-12-10T00:35:41.848221+00:00",
+    "aisim_method": "randomized_synthetic_engine_replay",
+    "aisim_packages": {
+      "aisim": "0.14.0"
+    },
+    "aisim_sot_sha256": "b0fbdffb7c6a68991a49e4a9db8d231c560bd97e65b68340bcf7ed133003f54e",
+    "campaign": {
+      "advisory": true,
+      "backend_versions": [
+        "0.10.0"
+      ],
+      "branch": "main",
+      "cohort_sha256": "03a36d01d49816c4810d4dd4d9803a647527726c54862e4dcb4122897deae10c",
+      "commit_sha": "dddddddddddddddddddddddddddddddddddddddd",
+      "completed_at": "2026-12-10T00:35:41.848221+00:00",
+      "dataset_sha256": "34320e151a69287598beeb8c6f27bca83764ddf3d4c9faf1ddd08089e3567514",
+      "driver_sha256": "b9c626387bfdd5e8c7b15fe7288817b25e48ccda35f013aaa9fb0402056e4d48",
+      "exclusion_reasons": {},
+      "measurement_filter_counts": {
+        "superseded_curve": 1
+      },
+      "measurement_sha256": "751e48cda5a4bd34447341c7b76c45c48cc05fa251ad4dab3c18090067b4db71",
+      "metric_contract": "serving-metrics-v1",
+      "outcomes": {
+        "evaluated": 2
+      },
+      "published": 2,
+      "release_tag": "db-dump/2026-09-14",
+      "run_attempt": "1",
+      "run_id": "123",
+      "schema_version": 1,
+      "selected": 2,
+      "selection_policy": "latest-complete-config-run-v1",
+      "started_at": "2026-12-10T00:35:41.847683+00:00",
+      "status": "complete",
+      "wheel_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "corrections": [],
+    "evaluated_revision": {
+      "branch": "main",
+      "commit_sha": "dddddddddddddddddddddddddddddddddddddddd"
+    },
+    "measurement_date_through": "2026-09-13",
+    "measurement_source": "SemiAnalysis InferenceX",
+    "measurement_source_url": "https://github.com/SemiAnalysisAI/InferenceX-app/releases/tag/db-dump/2026-09-14",
+    "prediction_generated_at": "2026-12-10T00:35:41.847683+00:00",
+    "predictions_sha256": "2e57c3e0dc360e08d6672cf1fabef6590c663fb5541865716c1f5adb2762d152",
+    "release_tag": "db-dump/2026-09-14"
+  },
+  "title": "AISim E2E Accuracy Overview",
+  "totals": {
+    "aic": {
+      "coverage_pct": 100.0,
+      "points": 2,
+      "status_counts": {
+        "failed": 0,
+        "success": 2,
+        "unknown": 0,
+        "unsupported": 0
+      },
+      "tpot_mape_pct": 50.0,
+      "tpot_shape_error_pct": 0.0,
+      "ttft_mape_pct": 25.0,
+      "ttft_shape_error_pct": 50.0
+    },
+    "aisim": {
+      "coverage_pct": 100.0,
+      "points": 2,
+      "status_counts": {
+        "failed": 0,
+        "success": 2,
+        "unknown": 0,
+        "unsupported": 0
+      },
+      "tpot_mape_pct": 40.0,
+      "tpot_shape_error_pct": 0.0,
+      "ttft_mape_pct": 27.5,
+      "ttft_shape_error_pct": 50.0
+    },
+    "by_configuration_quality": {
+      "not_recorded": {
+        "aic": {
+          "coverage_pct": 100.0,
+          "points": 2,
+          "status_counts": {
+            "failed": 0,
+            "success": 2,
+            "unknown": 0,
+            "unsupported": 0
+          },
+          "tpot_mape_pct": 50.0,
+          "tpot_shape_error_pct": 0.0,
+          "ttft_mape_pct": 25.0,
+          "ttft_shape_error_pct": 50.0
+        },
+        "aisim": {
+          "points": 2,
+          "tpot_mape_pct": 40.0,
+          "tpot_shape_error_pct": 0.0,
+          "ttft_mape_pct": 27.5,
+          "ttft_shape_error_pct": 50.0
+        },
+        "rows": 2
+      }
+    },
+    "frameworks": [
+      "vllm"
+    ],
+    "gpu_skus": [
+      "h200"
+    ],
+    "models": 1,
+    "precisions": [
+      "fp8"
+    ],
+    "rows": 2,
+    "workloads": [
+      "1024:128"
+    ]
+  }
+}

@@ -11,7 +11,9 @@ so users can assess whether the new CLI is comparable during migration. The AIC
 comparison series is temporary and will be removed when the AIC (legacy CLI) is deprecated.
 Successful-point counts matter: AISim errors cover successful engine replays,
 while the AIC baseline covers its own successful estimates. Both failures remain
-visible in coverage accounting.
+visible in coverage accounting. Campaigns no longer run the AIC (legacy CLI)
+estimate: a new snapshot records every AIC point as unsupported, and only
+snapshots published earlier carry AIC errors.
 
 ## Views and filters
 
@@ -194,7 +196,7 @@ The exporter, Pages validator, and browser restrict evaluated branch names to
 `main` or `release/[A-Za-z0-9][A-Za-z0-9._/-]*`, without a trailing slash, and
 commits to 40 lowercase hex characters. Nested release names such as
 `release/0.13.0/rc1` are allowed. Evaluated snapshots must include matching bundled AIC (legacy CLI) provenance;
-only historical snapshots may omit it. A wheel without the legacy CLI still records that source, without
+only historical snapshots may omit it. A campaign that runs no legacy estimate still records that source, without
 `cli_entry_point`. The browser checks catalog status and evaluated identity against the
 loaded summary before rendering. Contradictory evidence fails visibly rather
 than displaying another branch's results. A missing catalog permits direct
@@ -231,7 +233,7 @@ from release branches, never their HTML or JavaScript. Deleted branches disappea
 from the next catalog built with freshly fetched refs.
 Pages also consumes validated artifacts from the **E2E Accuracy Matrix** workflow.
 That workflow runs daily for `main` and every `release/*` branch, using one exact
-amd64 wheel per branch for both predictors. Completed matrix runs trigger Pages,
+amd64 wheel per branch. Completed matrix runs trigger Pages,
 which publishes only successfully qualified branch campaigns.
 The matrix supports at most 255 discovered release branches alongside `main`
 and fails explicitly if that limit is exceeded.
@@ -265,7 +267,7 @@ The SHA must belong to `main` or the selected `release/*` branch. Manual runs bu
 one wheel from that revision. Reused nightly wheels require matching checksums
 and producer provenance. The main-branch campaign code checks the installed
 native runtime, and the legacy CLI when the wheel contains one, against that wheel.
-A wheel without the legacy CLI is evaluated by replay only; see
+Every wheel is evaluated by replay only; see
 [E2E accuracy campaigns](../../docs/ci/accuracy.md#e2e-accuracy-campaigns).
 Historical release revisions
 must support these public APIs and the manylinux builder; an incompatible revision
@@ -275,7 +277,7 @@ fails without replacing its published evidence.
 
 A manual preview runs from an admitted `pull-request/<number>` copy and must
 match the open PR's exact SHA, head branch, and repository. It builds that
-revision's wheel and runs the same measurement, source-resolution, estimate,
+revision's wheel and runs the same measurement, source-resolution
 and replay pipeline. It does not publish to Pages.
 
 ```bash
@@ -337,6 +339,7 @@ checkout and committed snapshots unchanged.
 - Historical `gym-resolved-config-v2` and `latest-complete-config-run-v1` artifacts
   keep their original policies. The old dump reader remains available for local
   reproduction of schema-v1 manifests; scheduled CI uses schema v2 and HF only.
+  A manifest with `latest-complete-config-run-v1` can no longer be run.
 - The repository-only [source resolver](../../scripts/e2e_accuracy/source/README.md)
   joins immutable workflow revisions, reads pinned launchers without executing
   them, verifies reviewed framework defaults, and resolves checkpoint metadata.
@@ -348,18 +351,16 @@ checkout and committed snapshots unchanged.
   labels. Conflicts and unsupported mappings remain explicit exclusions.
   Runtime archives are fetched and hash-checked; reviewed, measurement-bound
   observations preserve verified settings when upstream archives expire.
-- The public `ResolvedInferenceXSource` adapter supplies the estimate request.
-  Replay consumes the same resolved deployment's per-role sequence/token limits,
+- Replay consumes the resolved deployment's per-role sequence/token limits,
   block size, memory fraction, KV dtype, prefix caching, chunked prefill, and
   context limit. Request count, length distribution, NumPy sampler, and seed
   come from the resolved workload. Source graph/kernel controls remain evidence
   when the engine does not model them. Assumptions are applied and labeled by
-  source preparation before either predictor runs.
+  source preparation before the replay runs.
 - Four independent CI jobs each run two CPU prediction workers (180 seconds per
   point). Selection happens before partitioning; sorted point IDs are distributed
   by stride across shards 0–3, before source resolution. No points are sampled out.
-  Every selected point must have one outcome. Estimate and replay run independently:
-  a failed baseline does not remove a successful replay. Failed predictions have
+  Every selected point must have one outcome. Failed predictions have
   no error value and remain visible in coverage. Missing/duplicate outcomes,
   killed/timed-out workers, or no successful replay fail qualification.
 - Full resolved inputs stay in each runner's evidence directory (also retained
@@ -475,8 +476,8 @@ Its `runtime.cli_entry_point` is `"aisim.legacy_cli.entrypoint:main"` or
 matching `baseline_api` and `config_adapter`; the public `aic_source` retains
 `cli_entry_point`. Both the site builder and browser validate the supported
 entry points, and the provenance panel displays the recorded value. Historical
-summaries without this field remain readable. A producer whose wheel has no
-legacy CLI sets `baseline_api`, `config_adapter` and `cli_entry_point` to `null`
+summaries without this field remain readable. A producer that ran no legacy
+estimate, as every campaign now does, sets `baseline_api`, `config_adapter` and `cli_entry_point` to `null`
 and marks every row `aic_status: "unsupported"`; the builder then omits
 `cli_entry_point` from the public `aic_source` and rejects any other AIC row
 status. Its `status`
@@ -652,7 +653,7 @@ the separate op-based UI change (#368).
 Prediction rows carry the source workflow's `github_run_id` as
 `silicon_github_run_id`; summary points export it as `infx_run_id`, a positive
 integer string. The details UI links it to the public InferenceX Actions run.
-Both resolved-source and legacy selection paths preserve this provenance,
+The resolved-source selection path preserves this provenance,
 including failed predictions. Missing historical IDs remain null; internal
 `workflow_run_id` database keys are never substituted for GitHub run IDs.
 The exporter and Pages validators reject malformed IDs. This metadata does not

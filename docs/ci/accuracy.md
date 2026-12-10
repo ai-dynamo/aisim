@@ -87,59 +87,63 @@ reusable workflow. The cache refreshes weekly; prediction campaigns remain daily
 A branch matrix runs at most two campaigns
 at once, with separate wheels, artifacts, and provenance. Main reuses a qualified
 amd64 wheel for its exact SHA when available, even while nightly staging waits for
-approval; otherwise it builds one. Each release builds its own wheel. Both the
-AISim replay and bundled legacy AIC baseline use their branch's wheel. The
-baseline is optional per wheel: a wheel without the legacy CLI is evaluated by
-replay only, as described below. Manual
+approval; otherwise it builds one. Each release builds its own wheel. The
+AISim replay uses its branch's wheel. The campaign runs no legacy AIC estimate
+for any wheel, as described below. Manual
 runs evaluate one explicit `main` or `release/*` SHA from the trusted main workflow.
 
 Campaign jobs use the configured `CI_JOB_CONTAINER_IMAGE`, Python 3.12, and
 `sudo` to install `libgomp1`. The HF reader downloads only the source index,
 snapshot manifest and observation Parquet files at the pinned commit. It verifies
 artifact sizes, hashes, schemas and identities before producing local tables.
-The evaluated wheel's baseline CLI and config adapter are selected from its own
-package layout: `aiconfigurator.*` on 0.12 releases or `aisim.*` after the
-namespace migration. Ambiguous wheels with both baseline APIs are rejected.
-Baseline provenance records the selected API, adapter, and actual console entry point;
-the public summary retains that entry point. Wheel byte checks and imports run before downloading measurements.
+The replay runner and the performance database are imported from the evaluated
+wheel's own namespace: `aisim` and `aisim_core`, or `aisimulate` and
+`aisimulate_core` on releases before the namespace migration. A 0.12 wheel has no
+performance database under `aisimulate_core`; the campaign imports it as
+`aiconfigurator.sdk.perf_database`. Wheel byte checks and imports run before
+downloading measurements.
 No PostgreSQL client or database dump is needed. Artifact upload
 uses the output directory so the runner container hook remaps the full path.
 
-A wheel that contains no `<package>/legacy_cli/api.py` (or `aiconfigurator/cli/api.py`)
-has no baseline, and the campaign still evaluates it:
+The campaign runs the replay prediction only. It does not run the legacy AIC
+estimate, including for a release wheel that still ships the legacy CLI (release
+wheels up to AISim 0.15.0 do):
 
-- Its identity records `baseline_api`, `config_adapter` and `cli_entry_point` as
-  `null`. The runtime byte and import checks are unchanged. AgentX campaigns,
-  which run replay only, use the same identity check.
-- Each point runs the replay prediction only. Its AIC result is recorded like any
-  other unsupported AIC row (for example MTP): `aic_status: "unsupported"` and no
-  AIC latency. The database version comes from `aisim_core.sdk.perf_database`.
+- The wheel identity is the wheel checksum and the installed package with its
+  version. Every file the wheel packages under `aisim`, `aisim_core`,
+  `aisimulate`, `aisimulate_core` or `aiconfigurator` is compared with the
+  installed copy, including a legacy CLI that the campaign never imports.
+  AgentX campaigns use the same identity check.
+- Each point's AIC result is recorded as `aic_status: "unsupported"` with no AIC
+  latency.
 - The public summary has the same fields. `aic_source` keeps the repository,
   branch and commit and omits the optional `cli_entry_point`; every point has
-  `aic_status: "unsupported"` and the AIC point counts are 0. The overview builder
-  rejects such a run if any row reports another AIC status, and rejects a runtime
-  that omits the three baseline fields instead of setting them to `null`.
+  `aic_status: "unsupported"` and the AIC point counts are 0. The campaign tells
+  the overview builder that no legacy estimate ran by setting `baseline_api`,
+  `config_adapter` and `cli_entry_point` to `null`. The builder rejects such a
+  run if any row reports another AIC status, and rejects a runtime that omits
+  the three fields instead of setting them to `null`.
 - Pages preparation, the site builder and the dashboard accept that summary
   without a change to their rules: an entry point, when present, must still be
   one of the known legacy entry points, and `null` is still rejected. The
   dashboard's provenance panel reports "No CLI entry point recorded. All published
   AIC points are unsupported." when the unfiltered point statuses support that
-  claim. Historical summaries can omit the entry point even when the wheel
-  shipped the CLI.
-- Only the source-resolved selection policies support such a wheel. The
-  pre-resolved policy (`latest-complete-config-run-v1`) builds its replay request
-  with the legacy adapter and stops before selecting points.
-
-A wheel that still contains the legacy CLI, such as an older release branch,
-produces the same baseline series as before.
+  claim.
+- Summaries published while the campaign still ran the legacy estimate keep
+  their AIC results and entry point. Retained artifacts and committed snapshots
+  are read as before. Historical summaries can omit the entry point even when
+  the wheel shipped the CLI.
+- A measurement manifest that names the retired pre-resolved selection policy
+  (`latest-complete-config-run-v1`) is rejected before any download. Pages
+  preparation still accepts that policy name in a stored qualification record.
 
 Each branch prepares measurements once and runs four independent prediction
 shards, with two CPU workers per shard and `fail-fast: false`. For revisions
 with an operation-latency dataset pin, the trusted measurement job reads the pin
 from the evaluated source as data and downloads its public operation tables once.
 Each shard restores that cache from the encrypted measurement artifact and uses
-its installed wheel to verify and assemble the systems directory offline. Both
-predictors reuse that directory within each shard. Older releases use the tables
+its installed wheel to verify and assemble the systems directory offline. The
+replay predictions reuse that directory within each shard. Older releases use the tables
 in their wheels. Results and incremental checkpoints are encrypted before upload
 and retained for seven days.
 Actions artifacts in a public repository are not private. AES-256-GCM encryption

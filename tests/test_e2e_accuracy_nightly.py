@@ -43,193 +43,6 @@ def legacy_manifest():
     }
 
 
-def tables():
-    return {
-        "configs": [{"id": 1, "is_multinode": False}],
-        "workflow_runs": [
-            {
-                "id": 1,
-                "run_started_at": "2026-09-12T12:00:00Z",
-                "status": "completed",
-                "conclusion": "success",
-            },
-            {
-                "id": 2,
-                "run_started_at": "2026-09-13T12:00:00Z",
-                "status": "completed",
-                "conclusion": "success",
-            },
-        ],
-        "benchmark_results": [
-            {
-                "id": 1,
-                "config_id": 1,
-                "workflow_run_id": 1,
-                "benchmark_type": "single_turn",
-                "date": "2026-09-12",
-                "isl": 1024,
-                "osl": 128,
-                "conc": 8,
-                "metrics": {"mean_ttft": 1.0, "mean_tpot": 0.01},
-                "image": "old",
-            },
-            {
-                "id": 2,
-                "config_id": 1,
-                "workflow_run_id": 2,
-                "benchmark_type": "single_turn",
-                "date": "2026-09-13",
-                "isl": 1024,
-                "osl": 128,
-                "conc": 1,
-                "metrics": {"mean_ttft": 0.1, "mean_tpot": 0.02},
-                "image": "new",
-            },
-            {
-                "id": 3,
-                "config_id": 1,
-                "workflow_run_id": 2,
-                "benchmark_type": "single_turn",
-                "date": "2026-09-13",
-                "isl": 1024,
-                "osl": 128,
-                "conc": 2,
-                "metrics": {"mean_ttft": 0.2, "mean_tpot": 0.03},
-                "image": "new",
-            },
-        ],
-    }
-
-
-def test_selection_keeps_one_complete_run_and_never_fills_missing_concurrency():
-    data = tables()
-    data["workflow_runs"][0]["github_run_id"] = "11111"
-    data["workflow_runs"][1]["github_run_id"] = "22222"
-    points, stats = campaign.select_points(data, 30)
-    assert {point["benchmark"]["id"] for point in points} == {2, 3}
-    assert {point["github_run_id"] for point in points} == {"22222"}
-    assert stats["selected"] == 2
-    assert stats["measurement_date_through"] == "2026-09-13"
-    assert stats["excluded"] == {"superseded_curve": 1}
-
-
-@pytest.mark.parametrize("reverse", [False, True])
-def test_selection_accounts_for_every_input_row(reverse):
-    data = tables()
-    if reverse:
-        data["benchmark_results"].reverse()
-    points, stats = campaign.select_points(data, 30)
-    assert len(points) + sum(stats["excluded"].values()) == len(data["benchmark_results"])
-
-
-@pytest.mark.parametrize("tp", [2, 4, 8])
-def test_selection_preserves_single_node_expert_parallel_curves(tp):
-    data = tables()
-    data["configs"][0].update(hardware="b200", decode_tp=tp, decode_ep=tp, decode_num_workers=0, num_decode_gpu=tp * tp)
-    original = deepcopy(data)
-    points, stats = campaign.select_points(data, 30)
-    assert len(points) == 2
-    assert "multinode" not in stats["excluded"]
-    assert data == original
-
-
-@pytest.mark.parametrize(
-    "overrides",
-    [{"is_multinode": True}, {"disagg": True}, {"decode_num_workers": 2}, {"decode_ep": 3}],
-)
-def test_gpu_selection_does_not_guess_other_topologies(overrides):
-    config = dict(is_multinode=False, decode_tp=4, decode_ep=4, decode_num_workers=0, num_decode_gpu=16)
-    config.update(overrides)
-    assert campaign.measurement_gpu_count(config) == 16
-
-
-def test_family_without_recent_measurements_retains_its_latest_evidence():
-    data = tables()
-    data["configs"].append({"id": 2, "model": "older-model", "is_multinode": False})
-    old = deepcopy(data["benchmark_results"][0])
-    old.update(id=4, config_id=2, date="2026-01-01")
-    data["benchmark_results"].append(old)
-    points, _ = campaign.select_points(data, 30)
-    assert {point["benchmark"]["id"] for point in points} == {2, 3, 4}
-
-
-@pytest.mark.parametrize(
-    "status,conclusion",
-    [("completed", "failure"), ("completed", "cancelled"), ("in_progress", None)],
-)
-def test_incomplete_new_source_run_preserves_the_previous_successful_curve(status, conclusion):
-    data = tables()
-    data["workflow_runs"][1].update(status=status, conclusion=conclusion)
-    points, stats = campaign.select_points(data, 30)
-    assert {point["benchmark"]["id"] for point in points} == {1}
-    assert stats["excluded"]["incomplete_measurement_run"] == 2
-
-
-@pytest.mark.parametrize(
-    "change,reason",
-    [
-        ("offload", "nonstandard_or_error"),
-        ("multinode", "multinode"),
-        ("gpu_limit", "multinode"),
-        ("missing_latency", "missing_mean_latency"),
-    ],
-)
-def test_new_ineligible_measurements_do_not_age_out_eligible_evidence(change, reason):
-    data = tables()
-    data["configs"][0].update(hardware="h200", num_decode_gpu=1)
-    newer = {**data["configs"][0], "id": 2}
-    data["configs"].append(newer)
-    data["benchmark_results"][0]["date"] = "2026-07-01"
-    for row in data["benchmark_results"][1:]:
-        row["config_id"] = 2
-        if change == "offload":
-            row["offload_mode"] = "cpu"
-        elif change == "missing_latency":
-            row["metrics"]["mean_ttft"] = 0
-    if change == "multinode":
-        newer["is_multinode"] = True
-    elif change == "gpu_limit":
-        newer["num_decode_gpu"] = 9
-    points, stats = campaign.select_points(data, 30)
-    assert {point["benchmark"]["id"] for point in points} == {1}
-    assert stats["excluded"] == {reason: 2}
-
-
-@pytest.mark.parametrize("field", ["num_decode_gpu", "num_prefill_gpu"])
-@pytest.mark.parametrize("value", [None, True, 1.5, -1])
-def test_invalid_gpu_counts_retain_the_older_eligible_curve(field, value):
-    data = tables()
-    data["configs"][0].update(hardware="h200", num_decode_gpu=1, num_prefill_gpu=1, disagg=True)
-    data["configs"].append({**data["configs"][0], "id": 2, field: value})
-    data["benchmark_results"][0]["date"] = "2026-07-01"
-    for row in data["benchmark_results"][1:]:
-        row["config_id"] = 2
-    points, stats = campaign.select_points(data, 30)
-    assert {point["benchmark"]["id"] for point in points} == {1}
-    assert stats["excluded"] == {"invalid_gpu_count": 2}
-
-
-@pytest.mark.parametrize(
-    "change",
-    ["duplicate_id", "duplicate_concurrency", "mixed_image", "multinode", "nonfinite"],
-)
-def test_bad_or_out_of_scope_measurements_cannot_be_published(change):
-    data = tables()
-    if change == "duplicate_id":
-        data["benchmark_results"].append(deepcopy(data["benchmark_results"][-1]))
-    elif change == "duplicate_concurrency":
-        data["benchmark_results"][-1]["conc"] = 1
-    elif change == "mixed_image":
-        data["benchmark_results"][-1]["image"] = "another"
-    elif change == "multinode":
-        data["configs"][0]["is_multinode"] = True
-    else:
-        for row in data["benchmark_results"]:
-            row["metrics"]["mean_ttft"] = float("nan")
-    with pytest.raises(ValueError):
-        campaign.select_points(data, 30)
-
-
 def copy_fixture():
     return "\n".join(
         [
@@ -284,6 +97,8 @@ def test_copy_reader_rejects_incomplete_or_ambiguous_data(text):
         {"schema_version": None},
         {"unexpected": 1},
         {"selection_policy": "unknown"},
+        # The retired policy selected whole runs for the legacy estimate adapter.
+        {"selection_policy": "latest-complete-config-run-v1"},
         {"release_tag": "../other"},
         {"max_age_days": -1},
         {"max_age_days": True},
@@ -391,93 +206,18 @@ def test_point_timeout_remains_an_explicit_incomplete_campaign(monkeypatch):
     }
 
 
-@pytest.fixture(params=["aisim", "aisimulate", "aiconfigurator"])
-def artifact(tmp_path, monkeypatch, request):
-    source = tmp_path / "tables.json"
-    source.write_text(json.dumps(tables()))
-    manifest = tmp_path / "manifest.json"
-    manifest_data = legacy_manifest()
-    manifest_data.update(selection_policy=fetch.POLICY, max_age_days=30)
-    manifest.write_text(json.dumps(manifest_data))
-    monkeypatch.setattr(
-        campaign,
-        "wheel_identity",
-        lambda path: {
-            "wheel_sha256": "a" * 64,
-            "packages": {
-                "aisim" if request.param == "aisim" else "aisimulate": "0.14.0"
-                if request.param == "aisim"
-                else "0.12.0"
-            },
-            "baseline_api": "aiconfigurator.cli.api"
-            if request.param == "aiconfigurator"
-            else request.param + ".legacy_cli.api",
-            "config_adapter": request.param + ".sdk.config_adapter",
-            "cli_entry_point": "aiconfigurator.main:main"
-            if request.param == "aiconfigurator"
-            else request.param + ".legacy_cli.entrypoint:main",
-        },
-    )
+STORED_SUMMARY = ROOT / "tests/fixtures/e2e_accuracy_aic_summary.json"
+# The packages and console entry point a stored summary records for each wheel
+# layout whose legacy estimate the campaign once ran.
+STORED_LAYOUTS = {
+    "aisim": ({"aisim": "0.14.0"}, "aisim.legacy_cli.entrypoint:main"),
+    "aisimulate": ({"aisimulate": "0.12.0"}, "aisimulate.legacy_cli.entrypoint:main"),
+    "aiconfigurator": ({"aisimulate": "0.12.0"}, "aiconfigurator.main:main"),
+}
 
-    def predictor(point, timeout):
-        b = point["benchmark"]
-        row = {
-            "config_id": "opaque",
-            "silicon_model": "Alpha",
-            "display_name": "Alpha",
-            "hf_model_path": "example/Alpha",
-            "hardware": "h200",
-            "framework": "vllm",
-            "precision": "fp8",
-            "spec_method": "none",
-            "disagg": False,
-            "isl": b["isl"],
-            "osl": b["osl"],
-            "conc": b["conc"],
-            "tp_size": 1,
-            "pp_size": 1,
-            "attention_dp_size": 1,
-            "moe_tp_size": None,
-            "moe_ep_size": None,
-            "silicon_ttft_ms": b["metrics"]["mean_ttft"] * 1000,
-            "silicon_tpot_ms": 20,
-            "aic_e2e_ms": 1200,
-            "aic_output_per_gpu": 800,
-            "dynamo_e2e_ms": 1300,
-            "dynamo_output_per_gpu": 760,
-            "dynamo_total_per_gpu": 1520,
-            "aic_ttft_ms": 100,
-            "aic_tpot_ms": 10,
-            "dynamo_ttft_ms": 110,
-            "dynamo_tpot_ms": 12,
-            "aisimulate_status": "success",
-            "aisimulate_runner": "aisim.engine_replay",
-        }
-        return {
-            "id": point["id"],
-            "outcome": "evaluated",
-            "row": row,
-            "backend_version": "0.10.0",
-        }
 
-    monkeypatch.setattr(campaign, "run_child", predictor)
-    out = tmp_path / "public"
-    campaign.campaign(
-        SimpleNamespace(
-            tables=source,
-            manifest=manifest,
-            wheel=tmp_path / "wheel.whl",
-            output=out,
-            branch="main",
-            commit="d" * 40,
-            run_id="123",
-            run_attempt="1",
-            workers=2,
-            point_timeout=10,
-        )
-    )
-    summary = json.loads((out / "summary.json").read_text())
-    run = {
+def workflow_run():
+    return {
         "id": 123,
         "run_attempt": 1,
         "status": "completed",
@@ -489,7 +229,21 @@ def artifact(tmp_path, monkeypatch, request):
         "repository": {"full_name": publish.REPO},
         "head_repository": {"full_name": publish.REPO},
     }
-    return summary, run
+
+
+@pytest.fixture(params=list(STORED_LAYOUTS))
+def artifact(request):
+    """A summary published while the campaign still ran the legacy estimate, and its workflow run.
+
+    The campaign no longer writes AIC results, but retained artifacts and committed
+    snapshots hold them, so Pages preparation and the site builder must keep reading
+    this form. The file is the output of that campaign for two fixture points.
+    """
+    summary = json.loads(STORED_SUMMARY.read_text())
+    packages, entry_point = STORED_LAYOUTS[request.param]
+    summary["snapshot"]["aisim_packages"] = packages
+    summary["snapshot"]["aic_source"]["cli_entry_point"] = entry_point
+    return summary, workflow_run()
 
 
 def archive(summary, *, qualification=None, extra=None):
@@ -507,46 +261,22 @@ def archive(summary, *, qualification=None, extra=None):
     return stream.getvalue()
 
 
-def test_campaign_hash_includes_nested_source_manifests(artifact, tmp_path, monkeypatch):
-    before, _ = artifact
+def test_campaign_hash_includes_nested_source_manifests(stub_campaign, tmp_path, monkeypatch):
+    campaign.campaign(stub_campaign())
+    before = json.loads((tmp_path / "public/summary.json").read_text())
     original_digest = campaign.digest
     monkeypatch.setattr(
         campaign, "digest", lambda path: "0" * 64 if path.parent.name == "manifests" else original_digest(path)
     )
     output = tmp_path / "changed-manifests"
-    campaign.campaign(
-        SimpleNamespace(
-            tables=tmp_path / "tables.json",
-            manifest=tmp_path / "manifest.json",
-            wheel=tmp_path / "wheel.whl",
-            output=output,
-            branch="main",
-            commit="d" * 40,
-            run_id="123",
-            run_attempt="1",
-            workers=2,
-            point_timeout=10,
-        )
-    )
+    campaign.campaign(stub_campaign(output=output))
     after = json.loads((output / "summary.json").read_text())
     assert after["snapshot"]["campaign"]["driver_sha256"] != before["snapshot"]["campaign"]["driver_sha256"]
 
 
-def test_pr_preview_records_actual_branch_and_cannot_publish(artifact, tmp_path):
+def test_pr_preview_records_actual_branch_and_cannot_publish(stub_campaign, tmp_path):
     output = tmp_path / "pr-preview"
-    args = SimpleNamespace(
-        tables=tmp_path / "tables.json",
-        manifest=tmp_path / "manifest.json",
-        wheel=tmp_path / "wheel.whl",
-        output=output,
-        branch="simonec/preview",
-        commit="d" * 40,
-        run_id="123",
-        run_attempt="1",
-        workers=2,
-        point_timeout=10,
-        preview=True,
-    )
+    args = stub_campaign(output=output, branch="feature/preview", preview=True)
     campaign.campaign(args)
     text = (output / "summary.json").read_text()
     summary = pages._accuracy_summary(text, allow_preview=True)
@@ -558,7 +288,7 @@ def test_pr_preview_records_actual_branch_and_cannot_publish(artifact, tmp_path)
     with pytest.raises(ValueError):
         publish.public_contract(summary)
     with pytest.raises(ValueError):
-        publish.validate_artifact(archive(summary), artifact[1])
+        publish.validate_artifact(archive(summary), workflow_run())
     args.preview = False
     with pytest.raises(ValueError, match="main or release"):
         campaign.campaign(args)
@@ -736,7 +466,9 @@ def test_nightly_accuracy_is_independent_from_release_staging_and_keeps_preview_
     assert shards["needs"] == ["wheel", "measurements"]
     assert shards["strategy"] == {"fail-fast": "false", "max-parallel": "4", "matrix": {"shard": ["0", "1", "2", "3"]}}
     assert "continue-on-error" not in shards
-    predictor = next(step for step in shards["steps"] if step.get("name") == "Run both predictors for this shard")
+    predictor = next(
+        step for step in shards["steps"] if step.get("name") == "Run the replay predictions for this shard"
+    )
     prepare_op_data = next(step for step in shards["steps"] if step.get("id") == "op_latency")
     assert shards["steps"].index(prepare_op_data) < shards["steps"].index(predictor)
     assert prepare_op_data["env"]["AISIM_DATA_OFFLINE"] == "1"
@@ -1283,20 +1015,18 @@ def test_dump_part_retry_fails_closed_after_three_attempts(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "api,adapter,application",
+    "application,other_files",
     [
-        ("aisim.legacy_cli.api", "aisim.sdk.config_adapter", "aisim"),
-        ("aisimulate.legacy_cli.api", "aisimulate.sdk.config_adapter", "aisimulate"),
-        ("aiconfigurator.cli.api", "aiconfigurator.sdk.config_adapter", "aisimulate"),
+        ("aisim", ["aisim_core/__init__.py"]),
+        # Released wheels also ship the legacy command and its adapter.
+        ("aisim", ["aisim/legacy_cli/api.py", "aisim/sdk/config_adapter/__init__.py"]),
+        ("aisimulate", ["aisimulate/legacy_cli/api.py", "aisimulate/sdk/config_adapter/__init__.py"]),
+        ("aisimulate", ["aiconfigurator/cli/api.py", "aiconfigurator/sdk/config_adapter/__init__.py"]),
     ],
 )
-def test_wheel_identity_checks_packaged_predictor_layouts(tmp_path, monkeypatch, api, adapter, application):
-    members = {
-        f"{application}/_runtime.py": b"runtime",
-        f"{application}/runner.py": b"runner",
-        api.replace(".", "/") + ".py": b"baseline",
-        adapter.replace(".", "/") + "/__init__.py": b"adapter",
-    }
+def test_wheel_identity_checks_runtime_bytes_and_imports(tmp_path, monkeypatch, application, other_files):
+    members = {f"{application}/_runtime.py": b"runtime", f"{application}/runner.py": b"runner"}
+    members.update(dict.fromkeys(other_files, b"packaged"))
     wheel = tmp_path / "test.whl"
     with zipfile.ZipFile(wheel, "w") as archive:
         for name, content in members.items():
@@ -1304,108 +1034,33 @@ def test_wheel_identity_checks_packaged_predictor_layouts(tmp_path, monkeypatch,
             path = tmp_path / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(content)
-    dist = SimpleNamespace(
-        locate_file=lambda name: tmp_path / name, version="test", files=list(members), metadata={"Name": application}
-    )
+    dist = SimpleNamespace(locate_file=lambda name: tmp_path / name, version="test", metadata={"Name": application})
     monkeypatch.setattr(campaign, "installed_distribution", lambda: dist)
     imported = []
+    outside = []
 
     def load(name):
         imported.append(name)
-        path = name.replace(".", "/") + ("/__init__.py" if name == adapter else ".py")
-        return SimpleNamespace(__file__=str(tmp_path / path))
+        root = tmp_path.parent if name in outside else tmp_path
+        return SimpleNamespace(__file__=str(root / (name.replace(".", "/") + ".py")))
 
     monkeypatch.setattr(campaign.importlib, "import_module", load)
+    # The identity is the wheel and its package; only the replay runtime is imported.
     assert campaign.wheel_identity(wheel) == {
         "wheel_sha256": hashlib.sha256(wheel.read_bytes()).hexdigest(),
         "packages": {application: "test"},
-        "baseline_api": api,
-        "config_adapter": adapter,
-        "cli_entry_point": "aiconfigurator.main:main"
-        if api.startswith("aiconfigurator.")
-        else f"{application}.legacy_cli.entrypoint:main",
     }
-    assert imported == [f"{application}._runtime", f"{application}.runner", api, adapter]
-    # Matching installed bytes cannot substitute for a complete baseline file record.
-    for missing in (api.replace(".", "/") + ".py", adapter.replace(".", "/") + "/__init__.py"):
-        dist.files = [name for name in members if name != missing]
-        with pytest.raises(ValueError, match="baseline layout differs|matching config adapter"):
+    assert imported == [f"{application}._runtime", f"{application}.runner"]
+    # Every packaged file is compared, including files the campaign never imports.
+    for name, content in members.items():
+        (tmp_path / name).write_bytes(b"tampered")
+        with pytest.raises(ValueError, match="differs from qualified wheel"):
             campaign.wheel_identity(wheel)
-    dist.files = list(members)
-    (tmp_path / (api.replace(".", "/") + ".py")).write_bytes(b"tampered")
-    with pytest.raises(ValueError, match="differs from qualified wheel"):
-        campaign.wheel_identity(wheel)
-
-
-@pytest.mark.parametrize("keeps_adapter", [False, True])
-def test_wheel_identity_accepts_a_wheel_without_the_legacy_api(tmp_path, monkeypatch, keeps_adapter):
-    members = {"aisim/_runtime.py": b"runtime", "aisim/runner.py": b"runner", "aisim_core/__init__.py": b"core"}
-    if keeps_adapter:
-        # The command can leave the wheel before the adapter does; the adapter alone is no baseline.
-        members["aisim/sdk/config_adapter/__init__.py"] = b"adapter"
-    wheel = tmp_path / "test.whl"
-    with zipfile.ZipFile(wheel, "w") as archive:
-        for name, content in members.items():
-            archive.writestr(name, content)
-            path = tmp_path / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(content)
-    dist = SimpleNamespace(
-        locate_file=lambda name: tmp_path / name, version="test", files=list(members), metadata={"Name": "aisim"}
-    )
-    monkeypatch.setattr(campaign, "installed_distribution", lambda: dist)
-    imported = []
-
-    def load(name):
-        imported.append(name)
-        return SimpleNamespace(__file__=str(tmp_path / (name.replace(".", "/") + ".py")))
-
-    monkeypatch.setattr(campaign.importlib, "import_module", load)
-    assert campaign.wheel_identity(wheel) == {
-        "wheel_sha256": hashlib.sha256(wheel.read_bytes()).hexdigest(),
-        "packages": {"aisim": "test"},
-        "baseline_api": None,
-        "config_adapter": None,
-        "cli_entry_point": None,
-    }
-    assert imported == ["aisim._runtime", "aisim.runner"]
-    assert campaign.installed_predictor_modules() == (None, None)
-    # The runtime byte check does not depend on a baseline.
-    (tmp_path / "aisim/runner.py").write_bytes(b"tampered")
-    with pytest.raises(ValueError, match="differs from qualified wheel"):
-        campaign.wheel_identity(wheel)
-
-
-@pytest.mark.parametrize(
-    "files",
-    [
-        [],
-        ["aisim/runner.py", "aisim/predict.py", "aisim_core/sdk/perf_database.py"],
-        ["aisim/runner.py", "aisim/sdk/config_adapter/__init__.py"],
-        ["aisim/legacy_cli/__init__.py", "aisim/legacy_cli/main.py", "aisim/sdk/config_adapter/__init__.py"],
-    ],
-)
-def test_predictor_layout_reports_a_wheel_without_the_legacy_api(files):
-    assert campaign.predictor_module_names(files) == (None, None)
-
-
-def test_predictor_layout_rejects_mixed_namespaces():
-    with pytest.raises(ValueError, match="matching config adapter"):
-        campaign.predictor_module_names(["aisim/legacy_cli/api.py", "aiconfigurator/sdk/config_adapter/__init__.py"])
-
-
-def test_unrecorded_installation_is_not_mistaken_for_a_wheel_without_the_legacy_api(monkeypatch):
-    monkeypatch.setattr(campaign, "installed_distribution", lambda: SimpleNamespace(files=None))
-    with pytest.raises(ValueError, match="does not record its files"):
-        campaign.installed_predictor_modules()
-
-
-@pytest.mark.parametrize("adapters", [[], ["aisimulate"], ["aiconfigurator"], ["aisimulate", "aiconfigurator"]])
-def test_predictor_layout_rejects_multiple_baseline_apis(adapters):
-    files = ["aisim/legacy_cli/api.py", "aiconfigurator/cli/api.py"]
-    files += [name + "/sdk/config_adapter/__init__.py" for name in adapters]
-    with pytest.raises(ValueError, match="ambiguous"):
-        campaign.predictor_module_names(files)
+        (tmp_path / name).write_bytes(content)
+    for name in imported[:2]:
+        outside[:] = [name]
+        with pytest.raises(ValueError, match="resolved outside installed wheel"):
+            campaign.wheel_identity(wheel)
 
 
 @pytest.mark.parametrize("systems_root", [None, "", "composed"])
@@ -1447,7 +1102,7 @@ def predict(point):
     return {"id": point["id"], "outcome": "success"}
 
 perf_database.set_systems_paths = record_paths
-campaign.predict_point = predict
+campaign.predict_resolved_point = predict
 sys.argv = ["run_e2e_accuracy.py", "point"]
 campaign.main()
 """
@@ -1461,55 +1116,6 @@ campaign.main()
     )
     assert result.stdout == campaign.encoded({"id": "test-point", "outcome": "success"}).decode()
     assert result.stderr == ""
-
-
-@pytest.mark.parametrize(
-    "api,adapter_name",
-    [
-        ("aisim.legacy_cli.api", "aisim.sdk.config_adapter"),
-        ("aisimulate.legacy_cli.api", "aisimulate.sdk.config_adapter"),
-        ("aiconfigurator.cli.api", "aiconfigurator.sdk.config_adapter"),
-    ],
-)
-def test_predict_point_calls_selected_api_and_adapter(monkeypatch, api, adapter_name):
-    files = [api.replace(".", "/") + ".py", adapter_name.replace(".", "/") + "/__init__.py"]
-    monkeypatch.setattr(campaign, "installed_distribution", lambda: SimpleNamespace(files=files))
-    application = "aisim" if api.startswith("aisim.") else "aisimulate"
-    calls = []
-    request = SimpleNamespace(
-        topology=SimpleNamespace(kind="agg", worker=SimpleNamespace(replicas=1, gpus_per_replica=0))
-    )
-
-    def adapt(source):
-        calls.append(("adapt", source))
-        return SimpleNamespace(requests=[request])
-
-    def kwargs(value):
-        assert value is request
-        return {"test_input": 42}
-
-    def estimate(**values):
-        calls.append(("estimate", values))
-        raise ValueError("test baseline failure")
-
-    modules = {
-        application + ".runner": SimpleNamespace(EngineReplayRunnerFactory=object),
-        api: SimpleNamespace(cli_estimate=estimate),
-        adapter_name: SimpleNamespace(
-            InferenceXSource=lambda **values: values, adapt_config=adapt, to_cli_estimate_kwargs=kwargs
-        ),
-    }
-    original_import = campaign.importlib.import_module
-
-    def import_evaluated_wheel(name, *args, **kwargs):
-        if application == "aisimulate" and name == "aisim.runner":
-            raise ModuleNotFoundError("canonical namespace absent from historical wheel", name="aisim")
-        return modules[name] if name in modules else original_import(name, *args, **kwargs)
-
-    monkeypatch.setattr(campaign.importlib, "import_module", import_evaluated_wheel)
-    result = campaign.predict_point({"id": "point", "config": {}, "benchmark": {}})
-    assert result["outcome"] == "baseline_failed"
-    assert calls == [("adapt", {"config": {}, "benchmark": {}}), ("estimate", {"test_input": 42})]
 
 
 def test_publication_rejects_unknown_baseline_entry_point(artifact):
@@ -1542,54 +1148,14 @@ def test_publication_checks_aic_success_count_against_point_statuses(artifact, s
 
 
 @pytest.mark.parametrize("output", [None, 0, -1, float("nan"), 400])
-def test_campaign_does_not_infer_measured_output_from_total(monkeypatch, output):
-    api, adapter_name = "aisim.legacy_cli.api", "aisim.sdk.config_adapter"
-    monkeypatch.setattr(campaign, "predictor_module_names", lambda _: (api, adapter_name))
-    monkeypatch.setattr(campaign, "installed_distribution", lambda: SimpleNamespace(files=[]))
-    monkeypatch.setitem(sys.modules, "aisim.runner", SimpleNamespace(EngineReplayRunnerFactory=object))
-    worker = SimpleNamespace(
-        tp_size=4, pp_size=1, attention_dp_size=1, moe_tp_size=4, moe_ep_size=1, replicas=1, gpus_per_replica=4
-    )
-    request = SimpleNamespace(
-        model=SimpleNamespace(path="example/model"), topology=SimpleNamespace(kind="agg", worker=worker)
-    )
-    modules = {
-        api: SimpleNamespace(cli_estimate=lambda **_: SimpleNamespace(ttft=100, tpot=10, backend_version="test")),
-        adapter_name: SimpleNamespace(
-            InferenceXSource=lambda **values: values,
-            adapt_config=lambda _: SimpleNamespace(requests=[request]),
-            to_cli_estimate_kwargs=lambda _: {},
-        ),
-    }
-    original_import = campaign.importlib.import_module
-    monkeypatch.setattr(
-        campaign.importlib,
-        "import_module",
-        lambda name, *a, **kw: modules[name] if name in modules else original_import(name, *a, **kw),
-    )
-    monkeypatch.setattr(campaign, "replay_spec", lambda *_: None)
-    config = dict(
-        id=1,
-        model="model",
-        hardware="h200",
-        framework="vllm",
-        precision="fp8",
-        spec_method="none",
-        disagg=False,
-        is_multinode=False,
-        num_decode_gpu=4,
-    )
-    bench = dict(
-        isl=1024,
-        osl=1024,
-        conc=1,
-        metrics=dict(mean_ttft=0.1, mean_tpot=0.01, tput_per_gpu=300, output_throughput=output),
-    )
-    row = campaign.predict_point({"id": "point", "config": config, "benchmark": bench})["row"]
+def test_campaign_does_not_infer_measured_output_from_total(monkeypatch, source_package, output):
+    stub_wheel(monkeypatch)
+    point = resolved_point()
+    point["benchmark"]["metrics"].update(tput_per_gpu=300, output_throughput=output)
+    row = campaign.predict_resolved_point(point)["row"]
+    assert row["aisimulate_total_gpus"] == 4
     assert row["silicon_total_per_gpu"] == 300
     assert row["silicon_output_per_gpu"] == (100 if output == 400 else None)
-    assert row["aisimulate_error_type"] == "AttributeError"
-    assert "create" in row["aisimulate_error"]
 
 
 def test_publication_accepts_failure_details_but_rejects_success_errors(artifact):
@@ -1669,193 +1235,19 @@ def expert_parallel_point():
 
 
 @pytest.fixture
-def source_config_adapter(monkeypatch):
+def source_package(monkeypatch):
     # Pages installs only its pinned Python dependencies, not an AISim wheel.
-    # The adapter/replay contracts are pure Python; the runner is stubbed below.
-    # The adapter stands in for the one inside an older released wheel: the
-    # current tree has no aisim.sdk.config_adapter, so the tests load the copy
-    # that releases up to 0.15.0 shipped (tests/fixtures/released_config_adapter).
+    # The replay contracts are pure Python; the runner is stubbed below.
     existing_modules = set(sys.modules)
     monkeypatch.syspath_prepend(str(ROOT / "python" / "aisim" / "src"))
-    monkeypatch.syspath_prepend(str(ROOT / "tests" / "fixtures"))
     try:
-        import released_config_adapter
-
-        yield released_config_adapter
+        yield
     finally:
         # Do not make later Pages tests mistake source imports for an installed
         # wheel with a native runtime, after monkeypatch restores sys.path.
         for name in set(sys.modules) - existing_modules:
-            if name.split(".")[0] in {
-                "aisim",
-                "aisimulate",
-                "aisim_core",
-                "aisimulate_core",
-                "released_config_adapter",
-            }:
+            if name.split(".")[0] in {"aisim", "aisimulate", "aisim_core", "aisimulate_core"}:
                 sys.modules.pop(name, None)
-
-
-@pytest.mark.parametrize("replay_fails", [False, True])
-@pytest.mark.parametrize("framework", ["vllm", "sglang", "trt"])
-def test_ep_prediction_preserves_physical_gpus_through_publication(
-    monkeypatch, source_config_adapter, replay_fails, framework
-):
-    point = expert_parallel_point()
-    point["config"]["framework"] = framework
-    point["github_run_id"] = "28196140241"
-    calls = []
-
-    def estimate(**kwargs):
-        assert kwargs["tp_size"] == 4
-        assert kwargs["attention_dp_size"] == 1
-        assert kwargs["batch_size"] == 64
-        return SimpleNamespace(
-            ttft=500.0,
-            tpot=20.0,
-            backend_version="0.25.0",
-            tokens_per_second=3200,
-            request_latency=3040,
-        )
-
-    class Runner:
-        def run(self, spec):
-            args = spec.backend_deployment.agg_engine_args
-            assert args["aic_tp_size"] == 4
-            assert args["aic_attention_dp_size"] == 1
-            assert args["aic_moe_ep_size"] == 4
-            assert spec.concurrency == 64
-            calls.append("run")
-            if replay_fails:
-                raise ValueError("missing performance data")
-            return SimpleNamespace(
-                metrics={
-                    "completed_requests": 640,
-                    "mean_ttft_ms": 600,
-                    "mean_tpot_ms": 22,
-                    "mean_e2e_latency_ms": 3500,
-                    "output_throughput_tok_s": 2400,
-                    "total_throughput_tok_s": 21600,
-                }
-            )
-
-        def close(self):
-            calls.append("close")
-
-    monkeypatch.setitem(
-        sys.modules,
-        "aisim.runner",
-        SimpleNamespace(EngineReplayRunnerFactory=lambda: SimpleNamespace(create=lambda _: Runner())),
-    )
-    modules = {
-        "aisim.legacy_cli.api": SimpleNamespace(cli_estimate=estimate),
-        "aisim.sdk.config_adapter": source_config_adapter,
-    }
-    files = ["aisim/legacy_cli/api.py", "aisim/sdk/config_adapter/__init__.py"]
-    monkeypatch.setattr(campaign, "installed_distribution", lambda: SimpleNamespace(files=files))
-    original_import = campaign.importlib.import_module
-    monkeypatch.setattr(
-        campaign.importlib,
-        "import_module",
-        lambda name, *a, **kw: modules[name] if name in modules else original_import(name, *a, **kw),
-    )
-    result = campaign.predict_point(point)
-    row = result["row"]
-    assert row["silicon_github_run_id"] == "28196140241"
-    assert row["aisimulate_total_gpus"] == 4
-    assert row["silicon_ttft_ms"] == 500
-    assert row["silicon_tpot_ms"] == 20
-    assert row["aisimulate_status"] == ("failed" if replay_fails else "success")
-    assert calls == ["run", "close"]
-    from scripts.e2e_accuracy.build_e2e_accuracy_overview import _is_multinode
-
-    assert not _is_multinode(row)
-    assert point["config"]["num_decode_gpu"] == 16
-
-
-@pytest.mark.parametrize(
-    ("framework", "memory_field"),
-    [("vllm", "gpu_memory_utilization"), ("sglang", "mem_fraction_static"), ("trt", "free_gpu_memory_fraction")],
-)
-@pytest.mark.parametrize(("disagg", "role_overrides"), [(False, False), (True, False), (True, True)])
-def test_replay_preserves_resolved_runtime_limits(
-    source_config_adapter, framework, memory_field, disagg, role_overrides
-):
-    point = expert_parallel_point()
-    point["config"]["framework"] = framework
-    adapter = source_config_adapter
-    overrides = {"free_gpu_memory_fraction": 0.83, "max_seq_len": 4096}
-    if disagg:
-        point["config"].update(
-            disagg=True,
-            num_decode_gpu=4,
-            decode_num_workers=1,
-            prefill_tp=2,
-            prefill_ep=2,
-            prefill_num_workers=1,
-            num_prefill_gpu=2,
-        )
-    if role_overrides:
-        overrides.update(
-            prefill_free_gpu_memory_fraction=0.76,
-            decode_free_gpu_memory_fraction=0.91,
-            prefill_max_seq_len=2048,
-            decode_max_seq_len=8192,
-            decode_system_name="h200_sxm",
-        )
-    request = adapter.adapt_config(
-        adapter.InferenceXSource(point["config"], point["benchmark"]), adapter.AdapterOverrides(**overrides)
-    ).requests[0]
-    request = adapter.EstimateRequestV1.model_validate_json(request.model_dump_json())
-    if disagg and not role_overrides:
-        # The canonical schema permits omitting decode hardware when shared.
-        request = request.model_copy(update={"systems": request.systems.model_copy(update={"decode": None})})
-    spec = campaign.replay_spec(request, "0.25.0")
-    deployment = spec.backend_deployment
-    if disagg:
-        expected = [(0.76, 2048), (0.91, 8192)] if role_overrides else [(0.83, 4096)] * 2
-        engines = [deployment.prefill_engine_args, deployment.decode_engine_args]
-        assert engines[1]["aic_system"] == ("h200_sxm" if role_overrides else "b200_sxm")
-    else:
-        expected = [(0.83, 4096)]
-        engines = [deployment.agg_engine_args]
-    for args, (memory, context) in zip(engines, expected, strict=True):
-        assert args[memory_field] == memory
-        assert args["max_model_len"] == context
-        assert set(args).intersection(
-            {"gpu_memory_utilization", "mem_fraction_static", "free_gpu_memory_fraction"}
-        ) == {memory_field}
-
-
-@pytest.mark.parametrize("dp_attention", [False, True])
-def test_old_wheel_incorrect_topology_cannot_publish(monkeypatch, dp_attention):
-    point = expert_parallel_point()
-    if dp_attention:
-        point["config"].update(decode_ep=1, decode_dp_attention=True, num_decode_gpu=4)
-    worker = SimpleNamespace(replicas=1, gpus_per_replica=4 if dp_attention else 16, tp_size=4)
-    request = SimpleNamespace(topology=SimpleNamespace(kind="agg", worker=worker))
-    adapter = SimpleNamespace(
-        InferenceXSource=lambda **values: values,
-        adapt_config=lambda _: SimpleNamespace(requests=[request]),
-    )
-    modules = {
-        "aisim.legacy_cli.api": SimpleNamespace(cli_estimate=None),
-        "aisim.sdk.config_adapter": adapter,
-    }
-    files = ["aisim/legacy_cli/api.py", "aisim/sdk/config_adapter/__init__.py"]
-    monkeypatch.setattr(campaign, "installed_distribution", lambda: SimpleNamespace(files=files))
-    original_import = campaign.importlib.import_module
-    monkeypatch.setattr(
-        campaign.importlib,
-        "import_module",
-        lambda name, *a, **kw: modules[name] if name in modules else original_import(name, *a, **kw),
-    )
-    monkeypatch.setitem(sys.modules, "aisim.runner", SimpleNamespace(EngineReplayRunnerFactory=object))
-    assert campaign.predict_point(point) == {
-        "id": "ep-point",
-        "outcome": "unsupported",
-        "reason": "adapter_topology_mismatch",
-    }
 
 
 def resolved_point(framework="vllm", disagg=False):
@@ -1918,33 +1310,15 @@ def resolved_tables():
 
 
 @pytest.mark.parametrize("resolution_stage", [None, "checkpoint_revision", "mtp_acceptance_missing"])
-def test_resolved_campaign_publishes_replay_when_baseline_fails(artifact, tmp_path, monkeypatch, resolution_stage):
-    _, run = artifact
+def test_resolved_campaign_publishes_replay_and_counts_unresolved_points(stub_campaign, monkeypatch, resolution_stage):
     data = resolved_tables()
     if resolution_stage:
         data["benchmark_results"].append({**data["benchmark_results"][0], "id": 2, "conc": 128})
         if resolution_stage == "mtp_acceptance_missing":
             data["configs"].append({**data["configs"][0], "id": "hf:mtp", "spec_method": "mtp"})
             data["benchmark_results"][-1]["config_id"] = "hf:mtp"
-    tables_path = tmp_path / "resolved-tables.json"
-    tables_path.write_text(json.dumps(data))
-    manifest = tmp_path / "resolved-manifest.json"
-    manifest.write_text((ROOT / ".github/e2e-accuracy-dataset.json").read_text())
-    predictor = campaign.run_child
-
-    def predict(point, timeout):
-        if point.get("resolution_error"):
-            return campaign.predict_resolved_point(point)
-        result = predictor(point, timeout)
-        result["row"].update(
-            aic_status="failed",
-            aic_ttft_ms=None,
-            aic_tpot_ms=None,
-            configuration_quality="verified",
-        )
-        return result
-
-    monkeypatch.setattr(campaign, "run_child", predict)
+    args = stub_campaign()
+    args.tables.write_text(json.dumps(data))
     monkeypatch.setattr(
         campaign,
         "resolve_points",
@@ -1962,47 +1336,32 @@ def test_resolved_campaign_publishes_replay_when_baseline_fails(artifact, tmp_pa
             for point in points
         ],
     )
-    output, evidence = tmp_path / "resolved-public", tmp_path / "evidence"
-    campaign.campaign(
-        SimpleNamespace(
-            tables=tables_path,
-            manifest=manifest,
-            wheel=tmp_path / "wheel.whl",
-            output=output,
-            branch="main",
-            commit="d" * 40,
-            run_id="123",
-            run_attempt="1",
-            workers=2,
-            point_timeout=10,
-            evidence=evidence,
-            source_cache=tmp_path / "source-cache",
-        )
-    )
-    summary = json.loads((output / "summary.json").read_text())
-    assert publish.validate_artifact(archive(summary), run) == summary
-    hf_manifest = json.loads(manifest.read_text())
+    campaign.campaign(args)
+    summary = json.loads((args.output / "summary.json").read_text())
+    assert publish.validate_artifact(archive(summary), workflow_run()) == summary
+    hf_manifest = json.loads(args.manifest.read_text())
     assert summary["snapshot"]["measurement_source_url"] == (
         "https://huggingface.co/datasets/ai-dynamo/aisim-infx-cache/tree/" + hf_manifest["revision"]
     )
     assert summary["snapshot"]["campaign"]["selection_policy"] == "hf-current-view-config-v2"
-    resolved = json.loads((evidence / "resolved-points.json").read_text())
-    qualification = json.loads((output / "qualification.json").read_text())
+    resolved = json.loads((args.evidence / "resolved-points.json").read_text())
+    qualification = json.loads((args.output / "qualification.json").read_text())
     assert qualification["cohort_sha256"] == campaign.sha(
         [
             {"id": point["id"], "source_row": point["source_row"], "deployment": point.get("deployment")}
             for point in resolved
         ]
     )
-    results = json.loads((evidence / "results.json").read_text())
+    results = json.loads((args.evidence / "results.json").read_text())
     evaluated = [result for result in results if result["outcome"] == "evaluated"]
-    assert evaluated[0]["row"]["aic_status"] == "failed"
+    assert [result["row"]["aic_status"] for result in evaluated] == ["unsupported"]
+    assert qualification["outcomes"] == {"evaluated": 1, **({"unsupported": 1} if resolution_stage else {})}
     if resolution_stage:
         assert qualification["exclusion_reasons"] == {"source_unresolved": 1}
         unresolved = next(point for point in resolved if point.get("resolution_error"))
         assert unresolved["resolution_error"][0]["stage"] == resolution_stage
     assert summary["totals"]["rows"] == 1
-    assert summary["totals"]["aic"]["status_counts"]["failed"] == 1
+    assert summary["totals"]["aic"]["status_counts"]["unsupported"] == 1
     assert summary["totals"]["aic"]["coverage_pct"] == 0
     assert summary["totals"]["by_configuration_quality"]["verified"]["aisim"]["points"] == 1
 
@@ -2040,55 +1399,13 @@ def test_resolved_cohort_joins_provenance_and_accounts_for_every_row():
 
 @pytest.mark.parametrize("framework", ["vllm", "sglang", "trt"])
 @pytest.mark.parametrize("disagg", [False, True])
-def test_historical_wheel_estimate_projection_matches_public_adapter(source_config_adapter, framework, disagg):
-    from scripts.e2e_accuracy.source.cohort import select_points
-    from scripts.e2e_accuracy.source.estimate import estimate_kwargs
-    from scripts.e2e_accuracy.source.schema import SiliconRow
-
-    point = resolved_point(framework, disagg)
-    points, _ = select_points(resolved_tables())
-    row = SiliconRow(**{**points[0]["source_row"], "disagg": disagg, "framework": framework})
-    expected = estimate_kwargs(row, point["deployment"]).to_call_kwargs()
-    adapter = source_config_adapter
-    report = adapter.adapt_config(
-        adapter.ResolvedInferenceXSource(
-            point["deployment"], point["config"], point["benchmark"], "https://example.com/source"
-        )
-    )
-    actual = adapter.to_cli_estimate_kwargs(report.requests[0])
-    for key, value in expected.items():
-        assert actual[key] == value, key
-
-
-@pytest.mark.parametrize("problem", ["workload", "topology", "kv_dtype", "override"])
-def test_resolved_adapter_rejects_unrepresentable_inputs(source_config_adapter, problem):
-    adapter = source_config_adapter
-    point = resolved_point(disagg=True)
-    deployment = point["deployment"]
-    overrides = adapter.AdapterOverrides()
-    if problem == "workload":
-        deployment["workload"]["concurrency"] += 1
-    elif problem == "topology":
-        deployment["roles"]["decode"]["topology"]["attention_dp"] = 0
-    elif problem == "kv_dtype":
-        deployment["roles"]["decode"]["args"]["kv_cache_dtype"] = "bf16"
-    else:
-        overrides = adapter.AdapterOverrides(batch_size=1)
-    report = adapter.adapt_config(
-        adapter.ResolvedInferenceXSource(deployment, point["config"], point["benchmark"], "https://example.com/source"),
-        overrides,
-    )
-    assert not report.requests
-    assert report.outcomes[0].status == "rejected"
-
-
-@pytest.mark.parametrize("framework", ["vllm", "sglang", "trt"])
-@pytest.mark.parametrize("disagg", [False, True])
-@pytest.mark.parametrize("baseline_fails", [False, True])
+@pytest.mark.parametrize("replay_fails", [False, True])
 @pytest.mark.parametrize("mtp", [False, True])
-def test_source_resolved_prediction_preserves_settings_and_independent_outcomes(
-    monkeypatch, source_config_adapter, framework, disagg, baseline_fails, mtp
+def test_source_resolved_prediction_preserves_settings_and_records_replay_only(
+    monkeypatch, source_package, framework, disagg, replay_fails, mtp
 ):
+    from scripts.e2e_accuracy.build_e2e_accuracy_overview import _is_multinode
+
     point = resolved_point(framework, disagg)
     point["source_row"]["github_run_id"] = "28196140241"
     point["benchmark"]["metrics"].update(mean_e2el=2.5, tput_per_gpu=600, output_tput_per_gpu=250)
@@ -2096,222 +1413,189 @@ def test_source_resolved_prediction_preserves_settings_and_independent_outcomes(
         point["config"]["spec_method"] = "mtp"
         for role in point["deployment"]["roles"].values():
             role["mtp"] = dict(depth=2, accepted_draft_tokens=1.25, kind="observed_counters")
-    calls = []
-
-    def estimate(**kwargs):
-        calls.append("estimate")
-        assert kwargs["model_path"] == "source/checkpoint"
-        assert kwargs["kvcache_quant_mode"] == "fp8"
-        assert kwargs["backend_version"] == "database-2.0"
-        assert kwargs["prefill_free_gpu_memory_fraction" if disagg else "free_gpu_memory_fraction"] == 0.85
-        if baseline_fails:
-            raise ValueError("baseline does not support this model")
-        return SimpleNamespace(ttft=500, tpot=20, tokens_per_second=3200, request_latency=3040)
-
-    class Runner:
-        def run(self, spec):
-            calls.append("replay")
-            deployment = spec.backend_deployment
-            args = deployment.decode_engine_args if disagg else deployment.agg_engine_args
-            if mtp:
-                assert args["aic_nextn"] == 2
-                assert args["aic_nextn_accepted"] == 1.25
-                assert args["aic_forward_model"] == "op_level"
-                if disagg:
-                    assert deployment.prefill_engine_args["aic_nextn"] == 2
-            else:
-                assert "aic_nextn" not in args
-            assert args["max_num_seqs"] == 48
-            assert args["max_num_batched_tokens"] == 16384
-            assert args["enable_prefix_caching"] is True
-            assert args["enable_chunked_prefill"] is False
-            assert args["aic_backend_version"] == "database-2.0"
-            assert args["aic_kv_cache_dtype"] == "fp8"
-            assert spec.workload["length_sampler"] == "numpy_random_state"
-            assert spec.workload["random_range_ratio"] == 0.5
-            assert spec.workload["random_seed"] == 47
-            assert spec.workload["request_count"] == 192
-            return SimpleNamespace(
-                metrics={
-                    "completed_requests": 192,
-                    "mean_ttft_ms": 510,
-                    "mean_tpot_ms": 21,
-                    "mean_e2e_latency_ms": 3200,
-                    "output_throughput_tok_s": 2400,
-                    "total_throughput_tok_s": 21000,
-                }
-            )
-
-        def close(self):
-            calls.append("close")
-
-    monkeypatch.setitem(
-        sys.modules,
-        "aisim.runner",
-        SimpleNamespace(EngineReplayRunnerFactory=lambda: SimpleNamespace(create=lambda _: Runner())),
-    )
-    modules = {
-        "aisim.legacy_cli.api": SimpleNamespace(cli_estimate=estimate),
-        "aisim.sdk.config_adapter": source_config_adapter,
-        "aisim.sdk.perf_database": SimpleNamespace(get_latest_database_version=lambda **_: "database-2.0"),
+    memory_fields = {
+        "vllm": "gpu_memory_utilization",
+        "sglang": "mem_fraction_static",
+        "trt": "free_gpu_memory_fraction",
     }
-    files = ["aisim/legacy_cli/api.py", "aisim/sdk/config_adapter/__init__.py"]
-    monkeypatch.setattr(campaign, "installed_distribution", lambda: SimpleNamespace(files=files))
-    original_import = campaign.importlib.import_module
-    monkeypatch.setattr(
-        campaign.importlib,
-        "import_module",
-        lambda name, *a, **kw: modules[name] if name in modules else original_import(name, *a, **kw),
-    )
-    result = campaign.predict_point(point)
-    assert result["outcome"] == "evaluated"
-    assert result["row"]["silicon_github_run_id"] == "28196140241"
-    assert result["row"]["aic_status"] == ("unsupported" if mtp else "failed" if baseline_fails else "success")
-    assert result["row"]["aisimulate_status"] == "success"
-    assert calls == (["replay", "close"] if mtp else ["estimate", "replay", "close"])
-    gpus = 8 if disagg else 4
-    assert result["row"]["aisimulate_total_gpus"] == gpus
-    assert result["row"]["dynamo_output_per_gpu"] == 2400 / gpus
-    assert result["row"]["dynamo_total_per_gpu"] == 21000 / gpus
-    assert result["row"]["dynamo_e2e_ms"] == 3200
-    if not baseline_fails and not mtp:
-        assert result["row"]["aic_output_per_gpu"] == 3200 / gpus
-        assert result["row"]["aic_e2e_ms"] == 3040
-        assert result["row"]["aic_total_per_gpu"] is None
 
+    def check(spec):
+        deployment = spec.backend_deployment
+        args = deployment.decode_engine_args if disagg else deployment.agg_engine_args
+        if mtp:
+            assert args["aic_nextn"] == 2
+            assert args["aic_nextn_accepted"] == 1.25
+            assert args["aic_forward_model"] == "op_level"
+            if disagg:
+                assert deployment.prefill_engine_args["aic_nextn"] == 2
+        else:
+            assert "aic_nextn" not in args
+        # The expert-parallel worker keeps its physical topology: four GPUs, not TP * EP.
+        assert args["aic_tp_size"] == 4
+        assert args["aic_attention_dp_size"] == 1
+        assert args["aic_moe_ep_size"] == 4
+        assert args["max_num_seqs"] == 48
+        assert args["max_num_batched_tokens"] == 16384
+        assert args["enable_prefix_caching"] is True
+        assert args["enable_chunked_prefill"] is False
+        assert args["max_model_len"] == 32768
+        # Only the evaluated framework's memory limit reaches the engine.
+        assert {field: args[field] for field in memory_fields.values() if field in args} == {
+            memory_fields[framework]: 0.85
+        }
+        assert args["aic_backend_version"] == "database-2.0"
+        assert args["aic_kv_cache_dtype"] == "fp8"
+        assert spec.workload["length_sampler"] == "numpy_random_state"
+        assert spec.workload["random_range_ratio"] == 0.5
+        assert spec.workload["random_seed"] == 47
+        assert spec.workload["request_count"] == 192
+        if replay_fails:
+            raise ValueError("missing performance data")
+
+    calls = stub_wheel(monkeypatch, check=check)
+    result = campaign.predict_resolved_point(point)
+    assert {key: result[key] for key in ("outcome", "backend_version")} == {
+        "outcome": "evaluated",
+        "backend_version": "database-2.0",
+    }
+    # A failed replay still closes its runner.
+    assert calls == ["replay", "close"]
     row = result["row"]
+    # No legacy estimate is run, with or without MTP: the AIC half holds a status and no value.
+    assert {key: value for key, value in row.items() if key.startswith("aic_")} == {
+        "aic_status": "unsupported",
+        "aic_ttft_ms": None,
+        "aic_tpot_ms": None,
+        "aic_error": "the campaign does not run the legacy estimate",
+    }
+    gpus = 8 if disagg else 4
+    assert row["aisimulate_total_gpus"] == gpus
+    assert not _is_multinode(row)
+    assert point["config"]["num_decode_gpu"] == 16
+    if replay_fails:
+        assert row["aisimulate_status"] == "failed"
+        assert (row["aisimulate_error_type"], row["aisimulate_error"]) == ("ValueError", "missing performance data")
+        assert not any(key.startswith("dynamo_") for key in row)
+    else:
+        assert row["aisimulate_status"] == "success"
+        assert (row["dynamo_ttft_ms"], row["dynamo_tpot_ms"]) == (510, 21)
+        assert row["dynamo_output_per_gpu"] == 2400 / gpus
+        assert row["dynamo_total_per_gpu"] == 21000 / gpus
+        assert row["dynamo_e2e_ms"] == 3200
     assert row["silicon_github_run_id"] == "28196140241"
+    assert (row["silicon_ttft_ms"], row["silicon_tpot_ms"]) == (500, 20)
     assert row["silicon_e2e_ms"] == 2500
     assert row["silicon_total_per_gpu"] == 600
     assert row["silicon_output_per_gpu"] == 250
-    if baseline_fails or mtp:
-        assert row.get("aic_e2e_ms") is None
-        assert row.get("aic_output_per_gpu") is None
     expected_config = {"backend_version": "database-2.0", "forward_model": "op_level"}
     if mtp:
         expected_config.update(mtp_depth=2, mtp_accepted_draft_tokens=1.25, mtp_acceptance_source="observed_counters")
     assert row["configuration"] == expected_config
 
 
-LEGACY_WHEEL_FILES = ["aisim/legacy_cli/api.py", "aisim/sdk/config_adapter/__init__.py"]
-# The command is gone; the adapter and the SDK aliases may or may not remain.
-WHEEL_FILES_WITHOUT_LEGACY_API = ["aisim/runner.py", "aisim/sdk/config_adapter/__init__.py"]
-MODULES_ABSENT_WITHOUT_LEGACY_API = ("aisim.legacy_cli.api", "aisim.sdk.config_adapter", "aisim.sdk.perf_database")
+@pytest.mark.parametrize("layout", ["aisimulate", "aiconfigurator"])
+def test_released_wheel_layouts_predict_the_same_replay_row(monkeypatch, source_package, layout):
+    def predict(layout):
+        with monkeypatch.context() as patch:
+            calls = stub_wheel(patch, layout)
+            return campaign.predict_resolved_point(resolved_point()), calls
+
+    result, calls = predict(layout)
+    assert calls == ["replay", "close"]
+    assert result["backend_version"] == "database-2.0"
+    assert result["row"]["aisimulate_status"] == "success"
+    assert result == predict("aisim")[0]
+
+
+def test_point_without_performance_data_is_unsupported(monkeypatch, source_package):
+    calls = stub_wheel(monkeypatch)
+    monkeypatch.setattr(DATABASE, "get_latest_database_version", lambda **_: None)
+    assert campaign.predict_resolved_point(resolved_point()) == {
+        "id": "ep-point",
+        "outcome": "unsupported",
+        "reason": "database_unavailable",
+    }
+    assert calls == []
+
+
 DATABASE = SimpleNamespace(get_latest_database_version=lambda **_: "database-2.0")
-NO_BASELINE_IDENTITY = {
-    "wheel_sha256": "a" * 64,
-    "packages": {"aisim": "0.15.0"},
-    "baseline_api": None,
-    "config_adapter": None,
-    "cli_entry_point": None,
+WHEEL_IDENTITY = {"wheel_sha256": "a" * 64, "packages": {"aisim": "0.15.0"}}
+REPLAY_METRICS = {
+    "completed_requests": 192,
+    "mean_ttft_ms": 510,
+    "mean_tpot_ms": 21,
+    "mean_e2e_latency_ms": 3200,
+    "output_throughput_tok_s": 2400,
+    "total_throughput_tok_s": 21000,
+}
+# The package that holds the replay runner and the module that holds the performance
+# database in each evaluated wheel layout. 0.12 wheels use the aisimulate namespace
+# and keep the database under aiconfigurator only.
+WHEEL_LAYOUTS = {
+    "aisim": ("aisim", "aisim_core.sdk.perf_database"),
+    "aisimulate": ("aisimulate", "aisimulate_core.sdk.perf_database"),
+    "aiconfigurator": ("aisimulate", "aiconfigurator.sdk.perf_database"),
 }
 
 
-def stub_resolved_wheel(monkeypatch, files, modules, absent=()):
-    """Install a fake evaluated wheel: its file record, importable modules and replay runner."""
+def stub_wheel(monkeypatch, layout="aisim", check=None):
+    """Make one wheel layout importable, with a fake replay runner and performance database.
+
+    ``check`` receives each replay spec before the runner reports its metrics.
+    """
     calls = []
 
     class Runner:
         def run(self, spec):
             calls.append("replay")
-            return SimpleNamespace(
-                metrics={
-                    "completed_requests": 192,
-                    "mean_ttft_ms": 510,
-                    "mean_tpot_ms": 21,
-                    "mean_e2e_latency_ms": 3200,
-                    "output_throughput_tok_s": 2400,
-                    "total_throughput_tok_s": 21000,
-                }
-            )
+            if check:
+                check(spec)
+            return SimpleNamespace(metrics=dict(REPLAY_METRICS))
 
         def close(self):
             calls.append("close")
 
-    monkeypatch.setitem(
-        sys.modules,
-        "aisim.runner",
-        SimpleNamespace(EngineReplayRunnerFactory=lambda: SimpleNamespace(create=lambda _: Runner())),
-    )
-    monkeypatch.setattr(campaign, "installed_distribution", lambda: SimpleNamespace(files=files))
+    application, database = WHEEL_LAYOUTS[layout]
     original_import = campaign.importlib.import_module
+    modules = {
+        f"{application}.runner": SimpleNamespace(
+            EngineReplayRunnerFactory=lambda: SimpleNamespace(create=lambda _: Runner())
+        ),
+        f"{application}.sweeper.replay": original_import("aisim.sweeper.replay"),
+        database: DATABASE,
+    }
+    # What a released wheel reports as missing for each module the driver asks for.
+    absent = {}
+    if application == "aisimulate":
+        absent.update({"aisim.runner": "aisim", "aisim.sweeper.replay": "aisim"})
+        absent["aisim_core.sdk.perf_database"] = "aisim_core"
+    if layout == "aiconfigurator":
+        absent["aisimulate_core.sdk.perf_database"] = "aisimulate_core.sdk.perf_database"
 
     def import_from_wheel(name, *args, **kwargs):
         if name in absent:
-            raise ModuleNotFoundError(f"No module named {name!r}", name=name)
+            raise ModuleNotFoundError(f"No module named {absent[name]!r}", name=absent[name])
         return modules[name] if name in modules else original_import(name, *args, **kwargs)
 
     monkeypatch.setattr(campaign.importlib, "import_module", import_from_wheel)
     return calls
 
 
-@pytest.mark.parametrize("framework", ["vllm", "sglang", "trt"])
-@pytest.mark.parametrize("disagg", [False, True])
-def test_wheel_without_legacy_api_predicts_by_replay_only(monkeypatch, source_config_adapter, framework, disagg):
-    def predict(files, modules, absent=(), mtp=False):
-        point = resolved_point(framework, disagg)
-        if mtp:
-            point["config"]["spec_method"] = "mtp"
-            for role in point["deployment"]["roles"].values():
-                role["mtp"] = dict(depth=2, accepted_draft_tokens=1.25, kind="observed_counters")
-        with monkeypatch.context() as patch:
-            calls = stub_resolved_wheel(patch, files, modules, absent)
-            return campaign.predict_point(point), calls
+@pytest.fixture
+def stub_campaign(tmp_path, monkeypatch, source_package):
+    """Arguments for a campaign that predicts in-process with a stubbed wheel.
 
-    legacy_modules = {
-        "aisim.legacy_cli.api": SimpleNamespace(
-            cli_estimate=lambda **_: SimpleNamespace(ttft=500, tpot=20, tokens_per_second=3200, request_latency=3040)
-        ),
-        "aisim.sdk.config_adapter": source_config_adapter,
-        "aisim.sdk.perf_database": DATABASE,
-    }
-    with_baseline, _ = predict(LEGACY_WHEEL_FILES, legacy_modules)
-    legacy_unsupported, _ = predict(LEGACY_WHEEL_FILES, legacy_modules, mtp=True)
-    without, calls = predict(
-        WHEEL_FILES_WITHOUT_LEGACY_API,
-        {"aisim_core.sdk.perf_database": DATABASE},
-        absent=MODULES_ABSENT_WITHOUT_LEGACY_API,
-    )
-
-    assert calls == ["replay", "close"]
-    assert {key: without[key] for key in ("outcome", "backend_version")} == {
-        "outcome": "evaluated",
-        "backend_version": "database-2.0",
-    }
-
-    def split(result):
-        row = result["row"]
-        return (
-            {key: value for key, value in row.items() if key.startswith("aic_")},
-            {key: value for key, value in row.items() if not key.startswith("aic_")},
-        )
-
-    aic, replay = split(without)
-    # The replay half is what a wheel with the baseline reports for the same point.
-    assert with_baseline["row"]["aic_status"] == "success"
-    assert replay["aisimulate_status"] == "success"
-    assert replay == split(with_baseline)[1]
-    # The AIC half is recorded like a row the legacy adapter cannot represent.
-    assert aic == {
-        "aic_status": "unsupported",
-        "aic_ttft_ms": None,
-        "aic_tpot_ms": None,
-        "aic_error": "the evaluated wheel has no legacy estimate API",
-    }
-    assert {**split(legacy_unsupported)[0], "aic_error": aic["aic_error"]} == aic
-
-
-def resolved_campaign(tmp_path, monkeypatch, identity, predict, *, benchmarks=2):
-    """Run one resolved campaign whose points are predicted in-process by ``predict``."""
+    The measurements are two concurrencies of one resolved configuration under the
+    pinned dataset manifest. Points are predicted by the real driver code over a
+    fake replay runner and performance database.
+    """
     data = resolved_tables()
-    for index in range(1, benchmarks):
-        data["benchmark_results"].append({**data["benchmark_results"][0], "id": index + 1, "conc": 64 * 2**index})
-    tables_path = tmp_path / "resolved-tables.json"
-    tables_path.write_text(json.dumps(data))
-    manifest = tmp_path / "resolved-manifest.json"
-    manifest.write_text((ROOT / ".github/e2e-accuracy-dataset.json").read_text())
-    monkeypatch.setattr(campaign, "wheel_identity", lambda path: deepcopy(identity))
-    monkeypatch.setattr(campaign, "run_child", lambda point, timeout: predict(point))
+    data["benchmark_results"].append({**data["benchmark_results"][0], "id": 2, "conc": 128})
+    (tmp_path / "tables.json").write_text(json.dumps(data))
+    (tmp_path / "manifest.json").write_text((ROOT / ".github/e2e-accuracy-dataset.json").read_text())
+    stub_wheel(monkeypatch)
+    monkeypatch.setattr(campaign, "wheel_identity", lambda path: deepcopy(WHEEL_IDENTITY))
+    monkeypatch.setattr(campaign, "run_child", lambda point, timeout: campaign.predict_resolved_point(point))
 
     def resolve(point):
         deployment = resolved_point()["deployment"]
@@ -2319,38 +1603,32 @@ def resolved_campaign(tmp_path, monkeypatch, identity, predict, *, benchmarks=2)
         return {**point, "deployment": deployment, "evidence": {"recipe_sha256": "f" * 64}}
 
     monkeypatch.setattr(campaign, "resolve_points", lambda points, *_, **kwargs: [resolve(point) for point in points])
-    output = tmp_path / "resolved-public"
-    campaign.campaign(
-        SimpleNamespace(
-            tables=tables_path,
-            manifest=manifest,
+
+    def arguments(**changes):
+        values = dict(
+            tables=tmp_path / "tables.json",
+            manifest=tmp_path / "manifest.json",
             wheel=tmp_path / "wheel.whl",
-            output=output,
+            output=tmp_path / "public",
+            evidence=tmp_path / "evidence",
+            source_cache=tmp_path / "source-cache",
             branch="main",
             commit="d" * 40,
             run_id="123",
             run_attempt="1",
             workers=2,
             point_timeout=10,
-            evidence=tmp_path / "evidence",
-            source_cache=tmp_path / "source-cache",
         )
-    )
-    return json.loads((output / "summary.json").read_text())
+        return SimpleNamespace(**{**values, **changes})
+
+    return arguments
 
 
-@pytest.mark.parametrize("artifact", ["aisim"], indirect=True)
-def test_wheel_without_legacy_api_publishes_through_preparation_and_site_builder(
-    artifact, tmp_path, monkeypatch, source_config_adapter
-):
-    _, run = artifact
-    stub_resolved_wheel(
-        monkeypatch,
-        WHEEL_FILES_WITHOUT_LEGACY_API,
-        {"aisim_core.sdk.perf_database": DATABASE},
-        absent=MODULES_ABSENT_WITHOUT_LEGACY_API,
-    )
-    summary = resolved_campaign(tmp_path, monkeypatch, NO_BASELINE_IDENTITY, campaign.predict_point)
+def test_campaign_publishes_replay_only_through_preparation_and_site_builder(stub_campaign):
+    args = stub_campaign()
+    campaign.campaign(args)
+    summary = json.loads((args.output / "summary.json").read_text())
+    run = workflow_run()
 
     # The public source keeps the evaluated revision and states no entry point.
     snapshot = summary["snapshot"]
@@ -2397,57 +1675,18 @@ def test_wheel_without_legacy_api_publishes_through_preparation_and_site_builder
         pages._accuracy_summary(json.dumps(invalid))
 
 
-@pytest.mark.parametrize("artifact", ["aisim"], indirect=True)
-def test_wheel_without_legacy_api_cannot_publish_aic_results(artifact, tmp_path, monkeypatch, source_config_adapter):
-    # The installed files carry a baseline that the qualified wheel did not declare.
-    stub_resolved_wheel(
-        monkeypatch,
-        LEGACY_WHEEL_FILES,
-        {
-            "aisim.legacy_cli.api": SimpleNamespace(
-                cli_estimate=lambda **_: SimpleNamespace(
-                    ttft=500, tpot=20, tokens_per_second=3200, request_latency=3040
-                )
-            ),
-            "aisim.sdk.config_adapter": source_config_adapter,
-            "aisim.sdk.perf_database": DATABASE,
-        },
-    )
+def test_campaign_cannot_publish_an_aic_result(stub_campaign, monkeypatch):
+    def predict(point, timeout):
+        # A child that reports a legacy estimate anyway, as an older driver would.
+        result = campaign.predict_resolved_point(point)
+        result["row"].update(aic_status="success", aic_ttft_ms=500, aic_tpot_ms=20)
+        return result
+
+    monkeypatch.setattr(campaign, "run_child", predict)
+    args = stub_campaign()
     with pytest.raises(ValueError, match="must record every AIC result as unsupported"):
-        resolved_campaign(tmp_path, monkeypatch, NO_BASELINE_IDENTITY, campaign.predict_point)
-    assert not (tmp_path / "resolved-public").exists()
-
-
-def test_pre_resolved_policy_requires_the_legacy_api(tmp_path, monkeypatch):
-    source = tmp_path / "tables.json"
-    source.write_text(json.dumps(tables()))
-    manifest = tmp_path / "manifest.json"
-    manifest.write_text(json.dumps({**legacy_manifest(), "selection_policy": fetch.POLICY, "max_age_days": 30}))
-    monkeypatch.setattr(campaign, "wheel_identity", lambda path: deepcopy(NO_BASELINE_IDENTITY))
-    children = []
-    monkeypatch.setattr(campaign, "run_child", lambda point, timeout: children.append(point))
-    with pytest.raises(ValueError, match="requires a wheel with the legacy CLI"):
-        campaign.campaign(
-            SimpleNamespace(
-                tables=source,
-                manifest=manifest,
-                wheel=tmp_path / "wheel.whl",
-                output=tmp_path / "public",
-                branch="main",
-                commit="d" * 40,
-                run_id="123",
-                run_attempt="1",
-                workers=2,
-                point_timeout=10,
-            )
-        )
-    assert children == []
-    monkeypatch.setattr(
-        campaign, "installed_distribution", lambda: SimpleNamespace(files=WHEEL_FILES_WITHOUT_LEGACY_API)
-    )
-    monkeypatch.setitem(sys.modules, "aisim.runner", SimpleNamespace(EngineReplayRunnerFactory=object))
-    with pytest.raises(ValueError, match="requires a wheel with the legacy CLI"):
-        campaign.predict_point({"id": "point", "config": {}, "benchmark": {}})
+        campaign.campaign(args)
+    assert not args.output.exists()
 
 
 def test_configuration_quality_is_public_and_counts_are_checked(artifact):
@@ -2466,15 +1705,6 @@ def test_configuration_quality_is_public_and_counts_are_checked(artifact):
     summary["snapshot"]["campaign"]["configuration"]["counts"]["estimated"] += 1
     with pytest.raises(pages.PagesBuildError, match="configuration counts"):
         publish.validate_artifact(archive(summary), run)
-
-
-def test_campaign_can_select_multinode_without_changing_legacy_selection():
-    data = tables()
-    data["configs"][0]["is_multinode"] = True
-    points, metadata = campaign.select_points(data, 30, include_multinode=True)
-    assert points and "multinode" not in metadata["excluded"]
-    with pytest.raises(ValueError, match="empty"):
-        campaign.select_points(data, 30)
 
 
 @pytest.mark.parametrize("conclusion", ["failure", "timed_out", "cancelled", "skipped"])
@@ -2562,28 +1792,17 @@ def test_serving_metrics_check_interactivity_definition(artifact):
 
 
 @pytest.fixture
-def shard_campaign(artifact, tmp_path):
-    args = SimpleNamespace(
-        tables=tmp_path / "tables.json",
-        manifest=tmp_path / "manifest.json",
-        wheel=tmp_path / "wheel.whl",
-        output=tmp_path / "shards",
-        branch="main",
-        commit="d" * 40,
-        run_id="123",
-        run_attempt="1",
-        workers=2,
-        point_timeout=10,
-        shard_count=4,
-        shard_index=0,
-    )
+def shard_campaign(stub_campaign, tmp_path):
+    merged_download = tmp_path / "shards"
+    merged_download.mkdir()
     for index in range(4):
-        args.shard_index = index
-        args.output = tmp_path / f"shard-job-{index}"
-        args.evidence = tmp_path / f"evidence-{index}"
+        args = stub_campaign(
+            output=tmp_path / f"shard-job-{index}",
+            evidence=tmp_path / f"evidence-{index}",
+            shard_count=4,
+            shard_index=index,
+        )
         campaign.campaign(args)
-        merged_download = tmp_path / "shards"
-        merged_download.mkdir(exist_ok=True)
         (args.output / f"shard-{index}.json").rename(merged_download / f"shard-{index}.json")
     return SimpleNamespace(
         shards=merged_download,
@@ -2600,7 +1819,7 @@ def shard_campaign(artifact, tmp_path):
     )
 
 
-def test_shards_reuse_successful_attempts_and_preserve_all_serving_metrics(artifact, shard_campaign):
+def test_shards_reuse_successful_attempts_and_preserve_all_serving_metrics(stub_campaign, shard_campaign):
     # Only shard 0 was rerun; the others still carry attempt 1 (including empty shards).
     path = shard_campaign.shards / "shard-0.json"
     bundle = json.loads(path.read_text())
@@ -2608,12 +1827,14 @@ def test_shards_reuse_successful_attempts_and_preserve_all_serving_metrics(artif
     path.write_bytes(campaign.encoded(bundle))
     campaign.merge_shards(shard_campaign)
     summary = json.loads((shard_campaign.output / "summary.json").read_text())
-    original, run = artifact
+    unsharded = stub_campaign()
+    campaign.campaign(unsharded)
+    original = json.loads((unsharded.output / "summary.json").read_text())
     assert summary["totals"] == original["totals"]
     assert summary["models"] == original["models"]
-    assert summary["snapshot"]["campaign"]["selected"] == original["snapshot"]["campaign"]["selected"]
+    assert summary["snapshot"]["campaign"]["selected"] == original["snapshot"]["campaign"]["selected"] == 2
     assert summary["snapshot"]["campaign"]["run_attempt"] == "2"
-    publish.validate_artifact(archive(summary), {**run, "run_attempt": 2})
+    publish.validate_artifact(archive(summary), {**workflow_run(), "run_attempt": 2})
 
 
 @pytest.mark.parametrize(
@@ -2673,15 +1894,15 @@ def test_merge_rejects_incomplete_or_mixed_shards(shard_campaign, change):
     assert not shard_campaign.output.exists()
 
 
-def test_checkpoint_is_flushed_before_another_worker_crashes(artifact, tmp_path, monkeypatch):
-    points, _ = campaign.select_points(tables(), 30)
-    first_id = sorted(point["id"] for point in points)[0]
+def test_checkpoint_is_flushed_before_another_worker_crashes(stub_campaign, tmp_path, monkeypatch):
     predictor = campaign.run_child
     evidence = tmp_path / "interrupted"
     checkpoint = evidence / "results.jsonl"
+    completed = []
 
     def fail_after_checkpoint(point, timeout):
-        if point["id"] == first_id:
+        if point["benchmark"]["id"] == 1:
+            completed.append(point["id"])
             return predictor(point, timeout)
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
@@ -2693,71 +1914,38 @@ def test_checkpoint_is_flushed_before_another_worker_crashes(artifact, tmp_path,
     monkeypatch.setattr(campaign, "run_child", fail_after_checkpoint)
     output = tmp_path / "incomplete"
     with pytest.raises(RuntimeError, match="simulated worker crash"):
-        campaign.campaign(
-            SimpleNamespace(
-                tables=tmp_path / "tables.json",
-                manifest=tmp_path / "manifest.json",
-                wheel=tmp_path / "wheel.whl",
-                output=output,
-                evidence=evidence,
-                branch="main",
-                commit="d" * 40,
-                run_id="123",
-                run_attempt="1",
-                workers=2,
-                point_timeout=10,
-            )
-        )
+        campaign.campaign(stub_campaign(output=output, evidence=evidence))
     saved = [json.loads(line) for line in checkpoint.read_text().splitlines()]
-    assert len(saved) == 1 and saved[0]["id"] == first_id
+    assert len(completed) == 1 and [result["id"] for result in saved] == completed
     assert not output.exists()
 
 
-def test_resolved_shards_partition_before_resolution(artifact, tmp_path, monkeypatch):
-    original_predictor = campaign.run_child
+def test_resolved_shards_partition_before_resolution(stub_campaign, tmp_path, monkeypatch):
+    resolve_points = campaign.resolve_points
     resolved_ids = []
 
     def resolve(points, *args, **kwargs):
         # Four partitions of the two selected fixture points: at most one each.
         assert len(points) <= 1
         resolved_ids.extend(point["id"] for point in points)
-        return [{**point, "source_row": {"benchmark": point["benchmark"]}} for point in points]
+        return resolve_points(points, *args, **kwargs)
 
-    def predict(point, timeout):
-        result = original_predictor(point, timeout)
-        result["row"]["configuration_quality"] = "verified"
-        return result
-
-    monkeypatch.setattr(campaign, "select_resolved_points", campaign.select_points)
     monkeypatch.setattr(campaign, "resolve_points", resolve)
-    monkeypatch.setattr(campaign, "run_child", predict)
+    # A pinned database dump selects points with the same resolved policy.
     manifest_path = tmp_path / "resolved-manifest.json"
-    manifest = json.loads((tmp_path / "manifest.json").read_text())
-    manifest.update(selection_policy=fetch.RESOLVED_POLICY, max_age_days=180)
-    manifest_path.write_bytes(campaign.encoded(manifest))
+    manifest_path.write_bytes(campaign.encoded({**legacy_manifest(), "selection_policy": fetch.RESOLVED_POLICY}))
     shards = tmp_path / "resolved-shards"
     shards.mkdir()
     for index in range(4):
-        output = tmp_path / f"resolved-job-{index}"
-        campaign.campaign(
-            SimpleNamespace(
-                tables=tmp_path / "tables.json",
-                manifest=manifest_path,
-                wheel=tmp_path / "wheel.whl",
-                output=output,
-                evidence=tmp_path / f"resolved-evidence-{index}",
-                source_cache=tmp_path / "cache",
-                branch="main",
-                commit="d" * 40,
-                run_id="123",
-                run_attempt="1",
-                workers=2,
-                point_timeout=10,
-                shard_index=index,
-                shard_count=4,
-            )
+        args = stub_campaign(
+            manifest=manifest_path,
+            output=tmp_path / f"resolved-job-{index}",
+            evidence=tmp_path / f"resolved-evidence-{index}",
+            shard_index=index,
+            shard_count=4,
         )
-        (output / f"shard-{index}.json").rename(shards / f"shard-{index}.json")
+        campaign.campaign(args)
+        (args.output / f"shard-{index}.json").rename(shards / f"shard-{index}.json")
     assert len(resolved_ids) == len(set(resolved_ids)) == 2
     output = tmp_path / "resolved-merged"
     campaign.merge_shards(
@@ -2777,6 +1965,7 @@ def test_resolved_shards_partition_before_resolution(artifact, tmp_path, monkeyp
     )
     qualification = json.loads((output / "qualification.json").read_text())
     assert qualification["selected"] == 2
+    assert qualification["selection_policy"] == fetch.RESOLVED_POLICY
     assert qualification["configuration"] == {"profile": "verified", "counts": {"verified": 2}}
     assert qualification["cohort_sha256"] == campaign.sha(
         [
@@ -2791,15 +1980,6 @@ def test_resolved_shards_partition_before_resolution(artifact, tmp_path, monkeyp
             for index in range(4)
         ]
     )
-
-
-def test_legacy_selection_uses_public_github_run_id_not_database_id():
-    data = tables()
-    for run in data["workflow_runs"]:
-        run["github_run_id"] = 28196140241 + run["id"]
-    points, _ = campaign.select_points(data, 30)
-    for point in points:
-        assert point["github_run_id"] == 28196140241 + point["benchmark"]["workflow_run_id"]
 
 
 @pytest.mark.parametrize("run_id", ["28196140241", None, "", "0", "12/3", "https://example.com", True, 123])
@@ -2849,20 +2029,6 @@ def test_unmodeled_speculation_is_excluded(method):
     points, stats = select_points(data)
     assert points == []
     assert stats["excluded"] == {"source_filter": 1}
-
-
-@pytest.mark.parametrize("pinned", [False, True])
-def test_resolved_adapter_warns_for_unpinned_backend(source_config_adapter, pinned):
-    adapter = source_config_adapter
-    point = resolved_point()
-    report = adapter.adapt_config(
-        adapter.ResolvedInferenceXSource(point["deployment"], point["config"], point["benchmark"], "fixture"),
-        adapter.AdapterOverrides(backend_version="1.0" if pinned else None),
-    )
-    assert report.requests
-    assert [diagnostic.code for diagnostic in report.outcomes[0].diagnostics] == (
-        [] if pinned else ["backend_version_unpinned"]
-    )
 
 
 @pytest.mark.parametrize("pinned,estimated", [(False, False), (False, True), (True, False)])

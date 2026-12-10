@@ -296,7 +296,7 @@ jobs:
           url: ${{ vars.WHEEL_STORAGE_URL }}
           repo: ${{ vars.WHEEL_STORAGE_REPO }}
           token: ${{ secrets.ARTIFACTORY_TOKEN }}
-      - name: Install the exact wheel shared by both predictors
+      - name: Install the exact evaluated wheel
         env:
           WHEEL_SHA256: ${{ needs.wheel.outputs.sha256 }}
         run: |
@@ -337,7 +337,7 @@ jobs:
           systems_root=$(python -I scripts/performance/prefetch_op_latency.py)
           test -d "${systems_root}"
           echo "systems_root=${systems_root}" >> "${GITHUB_OUTPUT}"
-      - name: Run both predictors for this shard
+      - name: Run the replay predictions for this shard
         shell: bash
         env:
           SHARD_INDEX: ${{ matrix.shard }}

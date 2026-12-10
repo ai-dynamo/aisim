@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Materialize checked checkpoint metadata for both predictors, without network."""
+"""Materialize checked checkpoint metadata for replay, without network."""
 
 from __future__ import annotations
 

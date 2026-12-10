@@ -48,8 +48,9 @@ every run for its warmup and cache policy.
   says. A default can depend on the GPU (GAP-002), and the compute precision can differ from the
   checkpoint's (GAP-001).
 - **One run per curve.** Compare the points of a curve only when one run and one image produced
-  them. The accuracy campaign's `select_points` (`scripts/e2e_accuracy/run_e2e_accuracy.py`)
-  never splices a curve across runs or images.
+  them. The accuracy campaign's `select_points` (`scripts/e2e_accuracy/source/cohort.py`)
+  keeps one image per configuration but takes the newest row for each concurrency, so a
+  published curve can mix runs: check each point's `infx_run_id`.
 - **Published accuracy points.** A point labelled `configuration_quality: estimated` was replayed
   with assumed values for settings its evidence lacked
   ([measurement and prediction policy](../../../../pages/e2e-accuracy/README.md#measurement-and-prediction-policy)).

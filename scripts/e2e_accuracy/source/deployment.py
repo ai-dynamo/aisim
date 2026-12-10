@@ -1,10 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Evidence-qualified deployment shared by estimates and native replay.
+"""Evidence-qualified deployment for native replay.
 
 No predictor result is used as source evidence. Unknown source layouts and
-required settings fail closed before either predictor is called.
+required settings fail closed before the predictor is called.
 """
 
 from __future__ import annotations

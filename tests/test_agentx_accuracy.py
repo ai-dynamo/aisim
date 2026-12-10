@@ -1198,7 +1198,8 @@ def test_a_published_campaign_identifies_a_wheel_without_the_legacy_api(tmp_path
         return SimpleNamespace(__file__=str(installed / (name.replace(".", "/") + ".py")))
 
     monkeypatch.setattr(run_e2e_accuracy.importlib, "import_module", import_from_wheel)
-    assert run_e2e_accuracy.wheel_identity(wheel)["baseline_api"] is None
+    wheel_sha256 = hashlib.sha256(wheel.read_bytes()).hexdigest()
+    assert run_e2e_accuracy.wheel_identity(wheel) == {"wheel_sha256": wheel_sha256, "packages": {"aisim": "test"}}
 
     run = current(result())
     run["simulation_features"] = simulation_record()
@@ -1207,7 +1208,6 @@ def test_a_published_campaign_identifies_a_wheel_without_the_legacy_api(tmp_path
     silicon_inputs(inputs, run)
     monkeypatch.setattr(run_agentx_accuracy, "run_one", lambda *args: run)
     monkeypatch.setattr(run_agentx_accuracy, "learned_supported", lambda: False)
-    wheel_sha256 = hashlib.sha256(wheel.read_bytes()).hexdigest()
     args = {
         "inputs": inputs,
         "output": tmp_path / "shards",
@@ -1226,12 +1226,12 @@ def test_a_published_campaign_identifies_a_wheel_without_the_legacy_api(tmp_path
         "serving_host_cpu": None,
     }
     imported.clear()
-    # Missing installation metadata must fail qualification before any shard output is created.
-    distribution.files = None
-    with pytest.raises(ValueError, match="does not record its files"):
+    # A failed identity check must stop qualification before any shard output is created.
+    (installed / "aisim/runner.py").write_bytes(b"tampered")
+    with pytest.raises(ValueError, match="differs from qualified wheel"):
         run_agentx_accuracy.campaign(Namespace(**args))
     assert not args["output"].exists()
-    distribution.files = list(members)
+    (installed / "aisim/runner.py").write_bytes(members["aisim/runner.py"])
     run_agentx_accuracy.campaign(Namespace(**args))
     assert imported == ["aisim._runtime", "aisim.runner"]
     shard = json.loads((args["output"] / "shard-0.json").read_text())
