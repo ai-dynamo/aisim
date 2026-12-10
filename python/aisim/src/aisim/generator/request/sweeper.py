@@ -11,7 +11,6 @@ does not import Sweeper or Dynamo implementation types.
 from __future__ import annotations
 
 import copy
-import functools
 import math
 from collections.abc import Mapping
 from dataclasses import asdict, is_dataclass, replace
@@ -115,38 +114,104 @@ def _positive_float(value: Any, *, path: str) -> float:
     return normalized
 
 
-@functools.cache
-def _fixed_kv_capacity_template(backend: str, backend_version: str) -> tuple[str | None, bool, str | None]:
-    """Return the selected flag template, whether it renders a fixed KV capacity, and the first capable version."""
+def _fixed_kv_capacity_template(
+    backend: str, backend_version: str | None, templates_dir: str | None
+) -> tuple[str | None, str | None]:
+    """Return the flag template ``backend_version`` selects and the first version whose template renders a capacity.
+
+    Only used to explain a rejection; the rendered artifact decides whether the capacity reached the deployment.
+    """
+    from pathlib import Path
+
     from ..rendering.engine import _TEMPLATE_ROOT, _parse_template_version, _select_versioned_template
 
     prefix, suffix, marker = _FIXED_KV_CAPACITY_TEMPLATES[backend]
-    candidates = sorted((_TEMPLATE_ROOT / backend).glob(f"{prefix}*{suffix}"))
-    renders = {path.name for path in candidates if marker in path.read_text(encoding="utf-8")}
+    root = Path(templates_dir) if templates_dir is not None else _TEMPLATE_ROOT / backend
+    candidates = sorted(root.glob(f"{prefix}*{suffix}"))
     selected = _select_versioned_template(candidates, prefix, suffix, backend_version)
     capable_versions = [
         version
-        for version in (_parse_template_version(name[len(prefix) + 1 : -len(suffix)]) for name in renders)
+        for version in (
+            _parse_template_version(path.name[len(prefix) + 1 : -len(suffix)])
+            for path in candidates
+            if marker in path.read_text(encoding="utf-8")
+        )
         if version is not None
     ]
     first = str(min(capable_versions)) if capable_versions else None
-    if selected is None:
-        return None, False, first
-    return selected.name, selected.name in renders, first
+    return (selected.name if selected is not None else None), first
 
 
-def _require_fixed_kv_capacity_template(backend: str, backend_version: str, *, path: str) -> None:
-    if backend not in _FIXED_KV_CAPACITY_TEMPLATES:
-        raise SweeperCandidateError(f"{path} cannot be rendered for backend {backend!r}")
-    template, renders, first = _fixed_kv_capacity_template(backend, backend_version)
-    if renders:
-        return
-    newer = f"{backend} >= {first}" if first else f"a newer {backend} backend_version"
-    raise SweeperCandidateError(
-        f"{path} requires a {backend} template that renders a fixed KV capacity; backend_version "
-        f"{backend_version!r} selects {template or 'no template'}, which does not, so the deployment would use the "
-        f"backend's default memory sizing instead. Use {newer} or a GPU memory utilization candidate"
-    )
+def _rendered_fixed_kv_capacity(backend: str, artifacts: Mapping[str, str], role: str) -> tuple[str, Any] | None:
+    """Return the artifact a role's fixed KV capacity renders into and the value found there.
+
+    ``None`` means this deployment target does not produce that artifact, so there is nothing to check.
+    """
+    if backend == "trtllm":
+        name = f"extra_engine_args_{role}.yaml"
+        if name not in artifacts:
+            return None
+        import yaml
+
+        engine = yaml.safe_load(artifacts[name] or "") or {}
+        kv_cache = engine.get("kv_cache_config") if isinstance(engine, Mapping) else None
+        return name, (kv_cache or {}).get("max_tokens") if isinstance(kv_cache, Mapping) else None
+    name = f"cli_args_{role}"
+    if name not in artifacts:
+        return None
+    import shlex
+
+    flag = "--num-gpu-blocks-override" if backend == "vllm" else "--max-total-tokens"
+    args = shlex.split(artifacts[name] or "")
+    value = None
+    for index, arg in enumerate(args):
+        if arg == flag and index + 1 < len(args):
+            value = args[index + 1]
+        elif arg.startswith(f"{flag}="):
+            value = arg.split("=", 1)[1]
+    return name, value
+
+
+def require_rendered_fixed_kv_capacity(
+    request: Any,
+    artifacts: Mapping[str, str],
+    *,
+    backend_version: str | None,
+    templates_dir: str | None = None,
+) -> None:
+    """Reject artifacts that dropped a role's fixed KV capacity.
+
+    Checked on what was rendered, so a custom ``templates_dir`` counts exactly as it renders: a template that emits
+    the capacity is accepted on any version, and one that leaves it out is rejected even on a version whose bundled
+    template would have emitted it. Without the line the deployment would fall back to the backend's default memory
+    sizing instead of the evaluated capacity.
+    """
+    backend = request.backend.name
+    for role, spec in request.topology.roles.items():
+        extra = spec.extra or {}
+        blocks = extra.get("num_gpu_blocks")
+        if blocks is None:
+            continue
+        path = f"{role}_num_gpu_blocks"
+        if backend not in _FIXED_KV_CAPACITY_TEMPLATES:
+            raise SweeperCandidateError(f"{path} cannot be rendered for backend {backend!r}")
+        rendered = _rendered_fixed_kv_capacity(backend, artifacts, role)
+        if rendered is None:
+            continue
+        artifact, value = rendered
+        expected = blocks if backend == "vllm" else extra.get("kv_cache_max_tokens")
+        if value is not None and str(value) == str(expected):
+            continue
+        template, first = _fixed_kv_capacity_template(backend, backend_version, templates_dir)
+        newer = f"{backend} >= {first}" if first else f"a newer {backend} backend_version"
+        source = f" in {templates_dir}" if templates_dir is not None else ""
+        found = "no fixed KV capacity" if value is None else f"a fixed KV capacity of {value}"
+        raise SweeperCandidateError(
+            f"{path} requires a {backend} template that renders a fixed KV capacity; backend_version "
+            f"{backend_version!r} selects {template or 'no template'}{source}, and {artifact} has {found} instead of "
+            f"{expected}, so the deployment would use the backend's default memory sizing instead. Use {newer} or a "
+            "GPU memory utilization candidate"
+        )
 
 
 def _flatten_overrides(overrides: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -244,7 +309,8 @@ def _role_sizing(
                     f"to a token capacity for {backend}; the runtime block size is unknown"
                 )
             extra["kv_cache_max_tokens"] = num_gpu_blocks * tokens_per_block
-        _require_fixed_kv_capacity_template(backend, backend_version, path=blocks_path)
+        if backend not in _FIXED_KV_CAPACITY_TEMPLATES:
+            raise SweeperCandidateError(f"{blocks_path} cannot be rendered for backend {backend!r}")
     else:
         if memory_value is None:
             memory_value = _DEFAULT_GPU_MEMORY_UTILIZATION.get(backend)
@@ -545,4 +611,4 @@ def from_sweeper_candidate(
     return request
 
 
-__all__ = ["SweeperCandidateError", "from_sweeper_candidate"]
+__all__ = ["SweeperCandidateError", "from_sweeper_candidate", "require_rendered_fixed_kv_capacity"]

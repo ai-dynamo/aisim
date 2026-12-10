@@ -150,9 +150,12 @@ A fixed KV capacity (`{role}_num_gpu_blocks`) renders as
 SGLang >= 0.5.11 and `kv_cache_config.max_tokens` on TRT-LLM >= 1.3.0rc14.
 The unversioned SGLang template, selected by `current` and by versions older
 than every versioned SGLang template, also renders `--max-total-tokens`; the
-unversioned vLLM and TRT-LLM templates do not. When the template a backend
-version selects has no line for the capacity, the bridge rejects the candidate
-instead of deploying the backend's default memory sizing.
+unversioned vLLM and TRT-LLM templates do not. `generate_from_request` checks
+the rendered artifacts, from the bundled templates or a custom
+`templates_dir`, before writing anything: when the capacity is missing from the
+role's `cli_args` (or TRT-LLM `extra_engine_args`), it raises
+`SweeperCandidateError` instead of deploying the backend's default memory
+sizing. A custom template that renders the capacity is accepted on any version.
 
 A trace workload has no fixed request length, so the bridge lowers it without
 ISL/OSL. It rejects lengths supplied for a trace, whether on the workload or

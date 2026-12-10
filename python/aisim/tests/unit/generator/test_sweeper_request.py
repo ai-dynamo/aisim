@@ -6,6 +6,7 @@ from __future__ import annotations
 import logging
 import re
 import shlex
+import shutil
 from pathlib import Path
 
 import pytest
@@ -796,40 +797,101 @@ _FIXED_CAPACITY_UNRENDERABLE_UNVERSIONED = [
     ("backend", "backend_version"),
     _FIXED_CAPACITY_UNRENDERABLE_VERSIONS + _FIXED_CAPACITY_UNRENDERABLE_UNVERSIONED,
 )
-def test_agg_fixed_kv_capacity_rejects_a_template_that_cannot_render_it(backend, backend_version):
+def test_agg_fixed_kv_capacity_rejects_a_template_that_cannot_render_it(backend, backend_version, tmp_path):
     minimum = {"vllm": "0.20.1", "sglang": "0.5.11", "trtllm": "1.3.0rc14"}[backend]
+    request = from_sweeper_candidate(
+        _agg_candidate(
+            backend=backend,
+            backend_version=backend_version,
+            agg_gpu_memory_utilization=None,
+            agg_num_gpu_blocks=256,
+        ),
+        workload={"isl": 4000, "osl": 1000},
+        model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+        generator_overrides={"K8sConfig": {"k8s_image": f"example/{backend}:{backend_version}"}},
+    )
+    output = tmp_path / "out"
     with pytest.raises(
         SweeperCandidateError,
         match=rf"agg_num_gpu_blocks requires a {backend} template that renders a fixed KV capacity; .* "
         rf"Use {backend} >= {minimum} or a GPU memory utilization candidate",
     ):
-        from_sweeper_candidate(
-            _agg_candidate(
-                backend=backend,
-                backend_version=backend_version,
-                agg_gpu_memory_utilization=None,
-                agg_num_gpu_blocks=256,
-            ),
-            workload={"isl": 4000, "osl": 1000},
-            model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
-        )
+        generate_from_request(request, output_dir=str(output))
+    # Rejected before anything is written.
+    assert not output.exists() or not any(output.iterdir())
 
 
 @pytest.mark.parametrize(
     ("backend", "backend_version"),
-    _FIXED_CAPACITY_UNRENDERABLE_VERSIONS + _FIXED_CAPACITY_UNRENDERABLE_UNVERSIONED,
+    # The disagg fixture's Dynamo config carries a KVBM connector, which SGLang generation rejects before any
+    # template renders; the agg test above covers SGLang.
+    [
+        (backend, version)
+        for backend, version in _FIXED_CAPACITY_UNRENDERABLE_VERSIONS + _FIXED_CAPACITY_UNRENDERABLE_UNVERSIONED
+        if backend != "sglang"
+    ],
 )
 @pytest.mark.parametrize("role", ["prefill", "decode"])
 def test_disagg_fixed_kv_capacity_rejects_a_template_that_cannot_render_it(backend, backend_version, role):
     candidate = _disagg_candidate(backend=backend, backend_version=backend_version)
     candidate["config"].update({f"{role}_gpu_memory_utilization": None, f"{role}_num_gpu_blocks": 256})
+    request = from_sweeper_candidate(
+        candidate,
+        workload={"isl": 8192, "osl": 1024},
+        model_facts=ModelFacts(is_moe=True, architecture="DeepseekV3ForCausalLM"),
+    )
 
     with pytest.raises(SweeperCandidateError, match=rf"{role}_num_gpu_blocks requires a {backend} template"):
-        from_sweeper_candidate(
-            candidate,
-            workload={"isl": 8192, "osl": 1024},
-            model_facts=ModelFacts(is_moe=True, architecture="DeepseekV3ForCausalLM"),
-        )
+        generate_from_request(request)
+
+
+def _custom_vllm_templates(tmp_path: Path) -> Path:
+    """A copy of the bundled vLLM templates that a test can edit as a custom ``templates_dir``."""
+    from aisim.generator.rendering.engine import _TEMPLATE_ROOT
+
+    custom = tmp_path / "vllm-templates"
+    shutil.copytree(_TEMPLATE_ROOT / "vllm", custom)
+    return custom
+
+
+def _fixed_capacity_vllm_request(backend_version: str):
+    return from_sweeper_candidate(
+        _agg_candidate(
+            backend="vllm",
+            backend_version=backend_version,
+            agg_gpu_memory_utilization=None,
+            agg_num_gpu_blocks=256,
+        ),
+        workload={"isl": 4000, "osl": 1000},
+        model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+        generator_overrides={"K8sConfig": {"k8s_image": f"example/vllm:{backend_version}"}},
+    )
+
+
+def test_custom_template_that_renders_fixed_kv_capacity_is_accepted_on_an_older_version(tmp_path):
+    custom = _custom_vllm_templates(tmp_path)
+    # A custom 0.20.0 template that renders the override, as the bundled 0.20.1 one does.
+    shutil.copy(custom / "cli_args.0.20.1.j2", custom / "cli_args.0.20.0.j2")
+
+    artifacts = generate_from_request(_fixed_capacity_vllm_request("0.20.0"), templates_dir=str(custom))
+
+    assert _cli_flag_value(artifacts["cli_args_agg"], "--num-gpu-blocks-override") == "256"
+
+
+def test_custom_template_without_fixed_kv_capacity_is_rejected_on_a_capable_version(tmp_path):
+    custom = _custom_vllm_templates(tmp_path)
+    template = custom / "cli_args.0.20.1.j2"
+    lines = template.read_text(encoding="utf-8").splitlines(keepends=True)
+    template.write_text("".join(line for line in lines if "num-gpu-blocks-override" not in line), encoding="utf-8")
+    output = tmp_path / "out"
+
+    with pytest.raises(
+        SweeperCandidateError,
+        match=r"agg_num_gpu_blocks requires a vllm template that renders a fixed KV capacity; backend_version "
+        r"'0\.20\.1' selects cli_args\.0\.20\.1\.j2 in .*cli_args_agg has no fixed KV capacity instead of 256",
+    ):
+        generate_from_request(_fixed_capacity_vllm_request("0.20.1"), output_dir=str(output), templates_dir=str(custom))
+    assert not output.exists() or not any(output.iterdir())
 
 
 @pytest.mark.parametrize(("backend", "backend_version"), _FIXED_CAPACITY_UNRENDERABLE_VERSIONS)
