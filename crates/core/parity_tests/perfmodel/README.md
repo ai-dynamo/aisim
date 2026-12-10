@@ -20,9 +20,10 @@ The suite compares the live Rust engine against **golden fixtures** for:
   which sit on the power-carrying database identities)
 - `mixed_step`: `estimate_mixed_step_latency_with_rust` for the same shape
 - `cp_static_ctx`: the context phase through the cp-aware model builder
-  (`cli_estimate` has no cp knob)
-- `agg`: public `cli_estimate(mode="agg")`
-- `disagg`: public `cli_estimate(mode="disagg")`
+  (the `static` surface has no cp knob)
+- `agg`: the backend's `run_agg` at the case's agg batch and context budget
+- `disagg`: prefill `static_ctx` plus decode `static_gen`, composed as a
+  single-point disagg estimate
 
 The case matrix: `SMOKE_CASES` x 4 surfaces, `POWER_CASES` (energy/power
 coverage) x 4, `CP_CASES` (mixed only), `DSV4_CP_CASES` (cp_static_ctx +
@@ -30,6 +31,9 @@ mixed), `HYBRID_CASES` x 4 at a 1e-4 rtol, `SOL_CASES` (static+mixed) at
 1e-4, and the two #1456 site-transfer tie-break anchors
 (`TIE_AGG_CASES`/`TIE_DISAGG_CASES`) — plus the typed-error/provenance
 contract tests and the anti-vacuous golden guards.
+`MTP_TARGET_CASES` pins the direct mixed-step surface, whose `ModelConfig`
+preserves the MTP depth. The CLI smoke helpers do not forward that depth and
+are not used to anchor MTP target-layer composition.
 If an assertion fails, the message prints the golden value, Rust value,
 absolute delta, percent delta, tolerance, and status for each metric.
 

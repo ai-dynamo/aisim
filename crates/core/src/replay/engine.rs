@@ -817,6 +817,8 @@ pub struct ReplayEngineFactory {
     encoder_timing: Option<Arc<dyn TimingModel>>,
     /// Whether the run is paced by the wall clock, which a KV connector needs.
     wall_clock: bool,
+    /// Replaces the backend's built-in scheduler on every rank of every role.
+    scheduler: Option<crate::engine::SchedulerBuilder>,
 }
 
 impl ReplayEngineFactory {
@@ -827,6 +829,7 @@ impl ReplayEngineFactory {
             decode_timing: None,
             encoder_timing: None,
             wall_clock: false,
+            scheduler: None,
         }
     }
 
@@ -837,6 +840,7 @@ impl ReplayEngineFactory {
             decode_timing: None,
             encoder_timing: None,
             wall_clock: false,
+            scheduler: None,
         }
     }
 
@@ -850,7 +854,24 @@ impl ReplayEngineFactory {
             decode_timing: decode,
             encoder_timing: None,
             wall_clock: false,
+            scheduler: None,
         }
+    }
+
+    /// Put the scheduler `build` returns behind every rank, in place of the
+    /// backend's own; see [`EngineFactory::with_scheduler`].
+    pub fn with_scheduler(
+        mut self,
+        build: impl Fn(
+            crate::engine::generalized::RankIdentity,
+            Arc<dyn TimingModel>,
+        ) -> anyhow::Result<Box<dyn crate::engine::Scheduler>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.scheduler = Some(Arc::new(build));
+        self
     }
 
     pub fn with_encoder_timing(mut self, timing: Arc<dyn TimingModel>) -> Self {
@@ -992,6 +1013,10 @@ impl ReplayEngineFactory {
         }
         .map_err(engine_error)?
         .with_tensor_parallel_size(role.tensor_parallel_size);
+        let factory = match &self.scheduler {
+            Some(build) => factory.with_scheduler_builder(Arc::clone(build)),
+            None => factory,
+        };
         Ok(ReplayRoleFactory {
             factory,
             needs_belady_oracle: config.kv_eviction_policy == KvEvictionPolicy::Belady,

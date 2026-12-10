@@ -155,7 +155,7 @@ fn spec_with(
         prefill_ms,
         decode_ms: 1.0,
     };
-    if backend == Backend::Vllm && prefill_ms == 0.0 {
+    if matches!(backend, Backend::Vllm | Backend::Trtllm) && prefill_ms == 0.0 {
         rank.async_scheduling = Some(false);
     }
     tune(&mut rank);
@@ -1792,4 +1792,94 @@ fn passes_start_in_ascending_worker_order_and_reactions_join_only_later_ones() {
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[test]
+fn trtllm_adp_placement_requires_aggregated_trtllm_workers() {
+    for (backend, disaggregated) in topologies() {
+        let mut spec = spec(backend, disaggregated);
+        spec.adapters.placement.config = serde_json::json!({"load_balance_method": "trtllm_adp"});
+        let result = Replayer::new(spec, ReplayEngineFactory::new());
+        if backend == Backend::Trtllm && !disaggregated {
+            assert!(result.is_ok(), "{backend:?} {disaggregated}");
+        } else {
+            let error = result.err().unwrap().to_string();
+            assert!(
+                error.contains(
+                    "trtllm_adp is supported only for aggregated workers with backend=trtllm"
+                ),
+                "{backend:?} {disaggregated}: {error}"
+            );
+        }
+    }
+}
+
+// Fixed 2 ms prefill and 1 ms decode. No MTP or prefix reuse.
+#[rstest::rstest]
+#[case::serial(Some(false), [(0.0, 2.0), (0.0, 2.0), (2.0, 5.0), (5.0, 8.0)])]
+#[case::overlap(None, [(0.0, 2.0), (0.0, 2.0), (3.0, 6.0), (6.0, 9.0)])]
+fn trtllm_overlap_default_changes_admission_under_kv_pressure(
+    #[case] async_scheduling: Option<bool>,
+    #[case] expected: [(f64, f64); 4],
+) {
+    let spec = spec_with(Backend::Trtllm, false, 1, 2.0, |rank| {
+        rank.async_scheduling = async_scheduling;
+        rank.num_gpu_blocks = 9;
+    });
+    // Completion footprints are 4, 3, 2 and 3 blocks, in request order.
+    // Request 3 fits while the initial pair runs, but overlap commits a
+    // 1 ms decode pass before it arrives. Request 4 needs the blocks of
+    // request 2, which finishes in the first decode pass. Those blocks
+    // are available after the mixed pass in both schedules: at 5 ms in
+    // serial replay or 6 ms after the additional committed pass.
+    let mut long = direct_request(1, 12, Some(0.0));
+    long.tokens.truncate(4);
+    let mut mid_pass = direct_request(3, 2, Some(0.5));
+    mid_pass.tokens.truncate(4);
+    let report = run_native(
+        spec,
+        [
+            long,
+            direct_request(2, 2, Some(0.0)),
+            mid_pass,
+            direct_request(4, 4, Some(0.75)),
+        ],
+    );
+    assert_eq!(report.request_counts.completed_requests, 4);
+    let admission_and_first_token = [1, 2, 3, 4].map(|id| {
+        let record = record(&report, id);
+        (
+            record.first_admit_ms.unwrap(),
+            record.first_token_ms.unwrap(),
+        )
+    });
+    println!("(admission ms, first token ms): {admission_and_first_token:?}");
+    assert_eq!(admission_and_first_token, expected);
+}
+
+#[rstest::rstest]
+#[case::adp("trtllm_adp", 1)]
+#[case::round_robin("round_robin", 0)]
+fn trtllm_adp_reuses_the_rank_of_a_completed_request(
+    #[case] load_balance_method: &str,
+    #[case] replacement_rank: u32,
+) {
+    let mut spec = spec(Backend::Trtllm, false);
+    spec.engine["dp_size"] = serde_json::json!(2);
+    spec.adapters.placement.config =
+        serde_json::json!({"load_balance_method": load_balance_method});
+    let report = run_native(
+        spec,
+        [
+            direct_request(1, 8, Some(0.0)),
+            direct_request(2, 1, Some(0.0)),
+            direct_request(3, 1, Some(3.0)),
+        ],
+    );
+    assert_eq!(report.request_counts.completed_requests, 3);
+    let [long, short, replacement] = [1, 2, 3].map(|id| record(&report, id));
+    assert!(short.terminal_time_ms < replacement.arrival_time_ms);
+    assert!(replacement.arrival_time_ms < long.terminal_time_ms);
+    let ranks = [long, short, replacement].map(|request| request.routing_history[0].dp_rank);
+    assert_eq!(ranks, [Some(0), Some(1), Some(replacement_rank)]);
 }

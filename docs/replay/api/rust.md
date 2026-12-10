@@ -29,7 +29,10 @@ composition. Construction validates the spec and composition. Running consumes
 the Replayer so ownership, virtual time and caches remain within one execution.
 `ReplayEngineFactory::default()` uses engine timing from the descriptor;
 `with_timing_model` or `with_optional_role_timing_models` supplies explicit
-`Arc<dyn TimingModel>` providers. Schedulers price each prefill batch with
+`Arc<dyn TimingModel>` providers. `with_scheduler` puts a caller's
+[`Scheduler`](../extending.md#scheduler-interface) behind every rank; it is
+reachable from Rust only, not from YAML or the CLI; such a scheduler decides
+how its passes are priced. The built-in schedulers price each prefill batch with
 `TimingModel::predict_prefill_totals_ms(batch_size, new_tokens, prefix_tokens)`:
 the tokens the batch computes and the cached or earlier-chunk KV its requests
 read. The default reduces these totals to the integer per-request means of
@@ -196,6 +199,18 @@ not export this block.
 Adding `completion_feedback` is source-breaking for downstream
 `ReplayTelemetrySnapshot` struct literals: include `completion_feedback: None`
 when feedback is absent, or preserve the field when rebuilding an observer sample.
+
+`prefill_rank_intervals` and `decode_rank_intervals` contain
+`ReplayRankSchedulerInterval` rows. Each row reports preemptions and G1
+prefix-cache lookups for one worker and data-parallel rank. Serialization
+omits each array when it is empty. See the
+[telemetry contract](../../getting-started/understand-results.md#replay-telemetry)
+for when a rank gets a row.
+
+Adding these fields is source-breaking for downstream
+`ReplayTelemetrySnapshot` struct literals. Use `prefill_rank_intervals: Vec::new()`
+and `decode_rank_intervals: Vec::new()` when there are no rank rows. Preserve the
+fields when rebuilding an observer sample.
 
 `with_telemetry_capture(interval_ms)` retains native telemetry in
 `ReplayReport.telemetry`, including preparation and profiling requests, periodic

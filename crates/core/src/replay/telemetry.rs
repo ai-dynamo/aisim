@@ -116,11 +116,31 @@ impl ReplaySchedulerIntervalMetrics {
     }
 }
 
+/// Client-visible output attributed to the rank that produced it.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+pub struct ReplayRankOutputTokens {
+    pub worker_id: usize,
+    pub dp_rank: u32,
+    pub delivered_output_tokens: u64,
+}
+
+/// Scheduler counters for a rank that made observations in this interval.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+pub struct ReplayRankSchedulerInterval {
+    pub worker_id: usize,
+    pub dp_rank: u32,
+    pub preemptions: u64,
+    pub g1_prefix_cache_lookup: Option<crate::engine::PrefixCacheLookupCounts>,
+}
+
 /// Traffic observations over one telemetry interval.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct ReplayTrafficMetricsSnapshot {
     /// Client-visible tokens delivered in this interval, after output limits.
     pub delivered_output_tokens: u64,
+    /// Sparse rows for emitting ranks, including ranks retired before receipt.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rank_output_tokens: Vec<ReplayRankOutputTokens>,
     /// Prompt tokens in completed native passes, including recomputation.
     pub committed_prefill_tokens: u64,
     /// Prompt-source accounting at first scheduler admission only.
@@ -184,6 +204,11 @@ pub struct ReplayTelemetrySnapshot {
     pub decode_scheduler_metrics: Vec<ReplaySchedulerMetricsSnapshot>,
     pub prefill_interval_metrics: ReplaySchedulerIntervalMetrics,
     pub decode_interval_metrics: ReplaySchedulerIntervalMetrics,
+    /// Sparse interval rows, including observations from ranks that retired.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub prefill_rank_intervals: Vec<ReplayRankSchedulerInterval>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub decode_rank_intervals: Vec<ReplayRankSchedulerInterval>,
     /// Requests admitted by Replay but still awaiting worker placement.
     pub router_pending_prefill_requests: usize,
     pub router_pending_decode_requests: usize,
@@ -660,7 +685,8 @@ pub(crate) struct ReplayTelemetryRuntime {
     next_sample_ordinal: u64,
     next_periodic_ordinal: u64,
     delivered_output_tokens: u64,
-    pending_output_receipts_ms: Vec<f64>,
+    pending_output_receipts_ms: Vec<(f64, (usize, u32))>,
+    delivered_by_rank: FxHashMap<(usize, u32), u64>,
     committed_prefill_tokens: u64,
     first_admission: ReplayPromptSourceCounters,
     sampling_origin_ms: Option<f64>,
@@ -676,6 +702,7 @@ impl ReplayTelemetryRuntime {
             next_periodic_ordinal: 1,
             delivered_output_tokens: 0,
             pending_output_receipts_ms: Vec::new(),
+            delivered_by_rank: FxHashMap::default(),
             committed_prefill_tokens: 0,
             first_admission: ReplayPromptSourceCounters::default(),
             sampling_origin_ms: None,
@@ -698,15 +725,17 @@ impl ReplayTelemetryRuntime {
     pub(crate) fn reset_counters(&mut self) {
         self.delivered_output_tokens = 0;
         self.pending_output_receipts_ms.clear();
+        self.delivered_by_rank.clear();
         self.committed_prefill_tokens = 0;
         self.first_admission = ReplayPromptSourceCounters::default();
     }
 
-    pub(crate) fn on_output_token(&mut self, now_ms: f64, received_ms: f64) {
+    pub(crate) fn on_output_token(&mut self, rank: (usize, u32), now_ms: f64, received_ms: f64) {
         if received_ms <= now_ms {
             self.delivered_output_tokens += 1;
+            *self.delivered_by_rank.entry(rank).or_default() += 1;
         } else {
-            self.pending_output_receipts_ms.push(received_ms);
+            self.pending_output_receipts_ms.push((received_ms, rank));
         }
     }
     pub(crate) fn on_prefill_work(&mut self, tokens: u64) {
@@ -762,14 +791,25 @@ impl ReplayTelemetryRuntime {
     pub(crate) fn publish(&mut self, mut snapshot: ReplayTelemetrySnapshot) -> anyhow::Result<()> {
         if snapshot.kind != ReplayTelemetrySampleKind::Baseline {
             // Detokenizer servers can deliver outputs out of engine completion order.
-            self.pending_output_receipts_ms.retain(|received_ms| {
-                if *received_ms <= snapshot.sampled_at_ms {
-                    self.delivered_output_tokens += 1;
-                    false
-                } else {
-                    true
-                }
-            });
+            self.pending_output_receipts_ms
+                .retain(|&(received_ms, rank)| {
+                    if received_ms <= snapshot.sampled_at_ms {
+                        self.delivered_output_tokens += 1;
+                        *self.delivered_by_rank.entry(rank).or_default() += 1;
+                        false
+                    } else {
+                        true
+                    }
+                });
+            let rows = &mut snapshot.traffic.rank_output_tokens;
+            rows.extend(self.delivered_by_rank.drain().map(
+                |((worker_id, dp_rank), delivered_output_tokens)| ReplayRankOutputTokens {
+                    worker_id,
+                    dp_rank,
+                    delivered_output_tokens,
+                },
+            ));
+            rows.sort_unstable_by_key(|row| (row.worker_id, row.dp_rank));
             snapshot.traffic.delivered_output_tokens =
                 std::mem::take(&mut self.delivered_output_tokens);
             snapshot.traffic.committed_prefill_tokens =
@@ -820,6 +860,8 @@ mod tests {
             traffic: ReplayTrafficMetricsSnapshot::default(),
             prefill_scheduler_metrics: Vec::new(),
             decode_scheduler_metrics: Vec::new(),
+            prefill_rank_intervals: Vec::new(),
+            decode_rank_intervals: Vec::new(),
             prefill_interval_metrics: ReplaySchedulerIntervalMetrics::default(),
             decode_interval_metrics: ReplaySchedulerIntervalMetrics::default(),
             router_pending_prefill_requests: 0,
@@ -830,6 +872,43 @@ mod tests {
             starting_decode_ids: Vec::new(),
             draining_prefill_ids: Vec::new(),
             draining_decode_ids: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn delivered_tokens_follow_their_producing_rank_and_receipt_interval() {
+        #[derive(Default)]
+        struct Sink(Arc<Mutex<Vec<ReplayTrafficMetricsSnapshot>>>);
+        impl ReplayTelemetryObserver for Sink {
+            fn on_sample(&mut self, snapshot: ReplayTelemetrySnapshot) -> anyhow::Result<()> {
+                self.0.lock().unwrap().push(snapshot.traffic);
+                Ok(())
+            }
+        }
+
+        let sink = Sink::default();
+        let captured = sink.0.clone();
+        let mut runtime = ReplayTelemetryRuntime::new(10.0, Box::new(sink));
+        runtime.on_output_token((0, 0), 2.0, 18.0);
+        runtime.on_output_token((1, 2), 3.0, 3.0);
+        runtime.on_output_token((1, 2), 4.0, 7.0);
+        runtime
+            .publish(sample(0, ReplayTelemetrySampleKind::Periodic, 0.0, 10.0))
+            .unwrap();
+        runtime
+            .publish(sample(1, ReplayTelemetrySampleKind::Final, 10.0, 18.0))
+            .unwrap();
+        let snapshots = captured.lock().unwrap();
+        for (traffic, (worker_id, dp_rank, count)) in snapshots.iter().zip([(1, 2, 2), (0, 0, 1)]) {
+            assert_eq!(traffic.delivered_output_tokens, count);
+            assert_eq!(
+                traffic.rank_output_tokens,
+                vec![ReplayRankOutputTokens {
+                    worker_id,
+                    dp_rank,
+                    delivered_output_tokens: count,
+                }]
+            );
         }
     }
 

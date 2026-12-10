@@ -628,6 +628,7 @@ where
     /// The client receives the signal's output at `received_ms`.
     fn process_output_signal(
         &mut self,
+        rank: Option<(usize, u32)>,
         signal: OutputSignal,
         received_ms: f64,
     ) -> anyhow::Result<()> {
@@ -648,7 +649,8 @@ where
                 self.collector.on_token(signal.uuid, received_ms);
             }
             if let Some(telemetry) = &mut self.telemetry {
-                telemetry.on_output_token(self.now_ms, received_ms);
+                let rank = rank.context("telemetry output has no producing rank")?;
+                telemetry.on_output_token(rank, self.now_ms, received_ms);
             }
         }
         if signal.completed {
@@ -740,9 +742,13 @@ where
         self.traffic
             .on_accept_length_sample(accept_length_output_tokens, accept_length_decode_forwards);
         let receipt = self.receive_pass(rank_id, &output_signals)?;
+        let rank = self
+            .telemetry
+            .as_ref()
+            .and_then(|_| self.engine.rank_identity(rank_id));
         for signal in output_signals {
             let received_ms = receipt.received_ms(signal.uuid);
-            self.process_output_signal(signal, received_ms)?;
+            self.process_output_signal(rank, signal, received_ms)?;
         }
         Ok(())
     }
@@ -846,7 +852,11 @@ where
         payload: WorkerCompletionPayload<Observation::Batch>,
     ) -> anyhow::Result<()> {
         debug_assert_eq!(payload.stage, SimulationWorkerStage::Aggregated);
-        if let Some(fpm) = payload.fpm.as_ref().filter(|_| !payload.prefill_work_counted) {
+        if let Some(fpm) = payload
+            .fpm
+            .as_ref()
+            .filter(|_| !payload.prefill_work_counted)
+        {
             self.collector
                 .on_completed_prefill_work(fpm.sum_prefill_tokens);
             if let Some(telemetry) = &mut self.telemetry {
@@ -1326,17 +1336,25 @@ where
         };
         let sample_ordinal = telemetry.next_sample_ordinal();
         let interval_start_ms = telemetry.interval_start_ms();
-        let (decode_scheduler_metrics, decode_interval_metrics, traffic) = match kind {
-            ReplayTelemetrySampleKind::Baseline => (
-                self.engine.telemetry_gauges_snapshot(),
-                ReplaySchedulerIntervalMetrics::default(),
-                ReplayTrafficMetricsSnapshot::default(),
-            ),
-            ReplayTelemetrySampleKind::Periodic | ReplayTelemetrySampleKind::Final => {
-                let (gauges, interval) = self.engine.take_telemetry_snapshot()?;
-                (gauges, interval, self.traffic.drain_telemetry(self.now_ms))
-            }
-        };
+        let (decode_scheduler_metrics, decode_interval_metrics, decode_rank_intervals, traffic) =
+            match kind {
+                ReplayTelemetrySampleKind::Baseline => (
+                    self.engine.telemetry_gauges_snapshot(),
+                    ReplaySchedulerIntervalMetrics::default(),
+                    Vec::new(),
+                    ReplayTrafficMetricsSnapshot::default(),
+                ),
+                ReplayTelemetrySampleKind::Periodic | ReplayTelemetrySampleKind::Final => {
+                    let (gauges, interval, rank_intervals) =
+                        self.engine.take_telemetry_snapshot()?;
+                    (
+                        gauges,
+                        interval,
+                        rank_intervals,
+                        self.traffic.drain_telemetry(self.now_ms),
+                    )
+                }
+            };
         let host_caches = self
             .engine
             .host_cache_snapshots(true)
@@ -1361,6 +1379,8 @@ where
             decode_scheduler_metrics,
             prefill_interval_metrics: ReplaySchedulerIntervalMetrics::default(),
             decode_interval_metrics,
+            prefill_rank_intervals: Vec::new(),
+            decode_rank_intervals,
             router_pending_prefill_requests: 0,
             router_pending_decode_requests: self.placement.pending_count(),
             active_prefill_ids: Vec::new(),
@@ -3118,6 +3138,18 @@ mod agentic_warmup_tests {
                         .sum::<u64>(),
                     12
                 );
+                for row in &capture.samples {
+                    let traffic = &row.sample.traffic;
+                    let count: u64 = traffic
+                        .rank_output_tokens
+                        .iter()
+                        .map(|rank| {
+                            assert_eq!((rank.worker_id, rank.dp_rank), (0, 0));
+                            rank.delivered_output_tokens
+                        })
+                        .sum();
+                    assert_eq!(count, traffic.delivered_output_tokens);
+                }
                 assert_eq!(
                     capture
                         .samples
@@ -3392,6 +3424,7 @@ mod agentic_warmup_tests {
                 let now_ms = replay.now_ms;
                 replay
                     .process_output_signal(
+                        None,
                         OutputSignal {
                             uuid,
                             token_id: Some(999),
@@ -3410,6 +3443,7 @@ mod agentic_warmup_tests {
             assert!(
                 replay
                     .process_output_signal(
+                        None,
                         OutputSignal {
                             uuid: Uuid::from_u128(99_999),
                             token_id: None,

@@ -24,22 +24,22 @@ verification round, including draft operations for schemes that model them.
 
 | Knob | Default | Recommend | Rules |
 |---|---|---|---|
-| `engine.speculation` | Unset (off) | Ngram only, fixed | Ngram block or registered-scheme block below. Rejected together with `nextn` or `nextn_accepted`; omit it to disable speculation. |
-| `engine.speculation.kind` | Required | Ngram only, fixed | `ngram` for prompt lookup; registered schemes include `mtp`, `eagle3`, `dflash`, `dspark`, and `draft_model`, subject to model/backend and replay limits below. Only `mtp` supports the scoped G2 composition below. |
-| `engine.speculation.params` | `{}` | Rejected | Scheme-specific cost parameters. The scheme must resolve to 1–5 draft tokens; EAGLE requires a chain. |
+| `engine.speculation` | Unset (off) | Fixed ngram or MTP depth choices | Ngram block or registered-scheme block below. Rejected together with `nextn` or `nextn_accepted`; omit it to disable speculation. |
+| `engine.speculation.kind` | Required | Fixed ngram or MTP depth choices | `ngram` for prompt lookup; registered schemes include `mtp`, `eagle3`, `dflash`, `dspark`, and `draft_model`, subject to model/backend and replay limits below. Only `mtp` supports the scoped G2 composition below. |
+| `engine.speculation.depth.choices` | Required for an MTP depth search | Searched | Unique integers from 0 to 7. Zero disables speculation. |
+| `engine.speculation.params` | `{}` | Rejected | Scheme-specific cost parameters. MTP accepts 1–7 draft tokens. Other replay schemes accept 1–5 and EAGLE requires a chain. |
 | `engine.speculation.draft_model_path` | Unset | Rejected | Draft checkpoint path or model ID, when required by the scheme. |
 | `engine.speculation.draft_config` | Unset | Rejected | Resolved draft geometry retained with the cost identity. See the [cost configuration](../../perf-model/configuration.md#speculative-decoding-configuration) for checkpoint requirements. |
 | `engine.speculation.expected_accepted_tokens` | Required for registered-scheme input | Rejected | Expected accepted draft tokens per round, excluding the base token, in `[0, resolved draft depth]`. |
 | `engine.speculation.num_speculative_tokens` | Required for flat ngram input | fixed | Integer from 1 to 5. |
-| `engine.speculation.acceptance_rates` | Required for flat ngram input | fixed | Exactly one conditional acceptance probability per draft token, each in `[0, 1]`. |
+| `engine.speculation.acceptance_rates` | Required for ngram and MTP depth search. Optional for MTP prediction. | fixed | One conditional acceptance probability per draft position, each in `[0, 1]`. A depth search supplies rates through its largest depth. |
 | `engine.speculation.seed` | `42` | fixed | Unsigned 64-bit sampling seed. |
-| `engine.speculation.disable_eagle_block_drop` | `false` | Rejected | Registered schemes only. Prefix-cache hits keep their last matched block; see [prefix caching](#prefix-caching). |
+| `engine.speculation.disable_eagle_block_drop` | `false` | Fixed for MTP | Registered schemes only. Prefix-cache hits keep their last matched block; see [prefix caching](#prefix-caching). |
 | `engine.nextn` | `0` (off) | fixed | MTP/EAGLE draft tokens, 0 to 5. For a measured SD-round FPM profile, must equal its recorded draft depth. AFD decode communication also uses the model’s MTP work scale. |
 | `engine.nextn_accepted` | Unset | fixed | Required when `nextn > 0`. Expected accepted **draft** tokens per round, excluding the base token, in `[0, nextn]`. |
 
 `recommend` retains the flat ngram and legacy `nextn` inputs, fixed for every
-candidate. Registered-scheme blocks are prediction-only. Recommendation does
-not search draft length or acceptance.
+candidate. [MTP depth choices](../../sweeper/search-space.md#mtp-draft-depth) compare positive depths and an optional depth-zero baseline in one search.
 
 ## Registered schemes
 
@@ -70,6 +70,10 @@ capacity. Legacy `nextn` and flat ngram keep their existing capacity paths.
 For a full draft-ready round, `expected_accepted_tokens: 1.5` means one draft
 token is always accepted and a second is accepted with probability 0.5, before
 clipping to the remaining output length. The base token is additional.
+For fixed MTP, you can also supply `acceptance_rates` with one conditional
+probability per draft position. Then `expected_accepted_tokens` must equal the
+sum of the cumulative products of those rates. For example, rates
+`[0.5, 0.5, 0.25]` give `0.5 + 0.25 + 0.0625 = 0.8125` accepted drafts.
 Acceptance and `seed` control progress;
 they are excluded from the cost configuration passed to
 `ForwardPassPerfModel::best_available`. The scheme parameters and resolved draft
@@ -104,7 +108,7 @@ compile that OP graph; it follows the fitted-snapshot requirements below.
 MiniMax EAGLE3 remains unsupported.
 Selecting a scheme does not override these model-family gates.
 
-Replay uses the existing NextN executor for a linear chain of 1–5 draft tokens.
+Replay uses the NextN executor for a linear chain of up to seven MTP drafts, or five drafts for other schemes.
 EAGLE trees, a verification budget inconsistent with the chain, and wider
 blocks are rejected even when the cost API can estimate them. A scheme name
 does not enable a separate scheduler, tree traversal, dynamic verification
@@ -128,9 +132,10 @@ it does not retry OP. Select `estimation_mode: op_level` explicitly for OP
 timing. See
 [engine replay timing](../../perf-model/configuration.md#engine-replay-timing).
 An explicit `fpm_learned` artifact trained on MTP-on step captures also accepts
-MTP (`nextn: N` or `kind: mtp` with `depth: N`) on vLLM or SGLang workers. It
-prices each speculative decode step as one measured round and requires the
-artifact's recorded training depth (`metadata.nextn`) to equal N; an artifact
+MTP (`nextn: N` or `kind: mtp` with `depth: N`) through depth 5 on vLLM or
+SGLang workers. Select operation-level timing for MTP depths 6 and 7. The
+learned estimator prices each speculative decode step as one measured round.
+The artifact's recorded training depth (`metadata.nextn`) must equal N. An artifact
 trained without MTP is rejected. Each decode request is queried at its verify
 width: SGLang supplies `nextn + 1` for every request, while vLLM supplies each
 request's scheduled query width, which can be smaller at token or context
@@ -279,7 +284,33 @@ budget is small. Fresh requests and requests recomputing after preemption have
 no drafts yet: their first output is one base token. An aggregated request's
 first token comes from its final prefill forward, without a second decode
 forward. Rejected speculative reservations are released, and preemption clears
-draft readiness. TensorRT-LLM retains its existing scheduling approximation.
+draft readiness.
+
+TensorRT-LLM (`backend: trtllm`) follows its PyExecutor with one-model MTP:
+
+- The last prompt chunk emits one token, the first token, at the end of its
+  pass, with no decode forward. The MTP heads run in that context forward, so
+  the request's next pass verifies a full round.
+- Each later generation pass emits 1 to `nextn + 1` tokens and charges
+  `1 + nextn` tokens against `max_batched_tokens`. A context chunk carries no
+  drafts. A round that does not fit the budget left is not narrowed: the
+  generation phase stops there and the request runs in a later pass, while
+  context chunks, including a prompt already in progress, still take the
+  budget left in first-come order. A TensorRT-LLM worker that drafts must set
+  `max_batched_tokens` to at least `nextn + 1`, or no round would ever fit.
+- Acceptance follows `nextn_accepted` as above. TensorRT-LLM's forced
+  acceptance (`TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=f`) emits
+  `1 + floor(f)` tokens, plus one more with probability `frac(f)`: the same
+  distribution with `nextn_accepted: f`; only the random stream differs.
+- A request on a disaggregated decode worker keeps the earlier approximation:
+  its first round charges no drafts and may emit `nextn + 1` tokens. An
+  activated handoff still waits if an earlier round stopped generation in
+  that pass.
+
+These rules adapt `PyExecutor._prepare_and_schedule_batch`,
+`KVCacheV2Scheduler._try_schedule_generation` and `MTPWorker` in
+[TensorRT-LLM 7a44720abe](https://github.com/NVIDIA/TensorRT-LLM/tree/7a44720abe0f72f78f45a9db4cf95d1d443aec77)
+(Apache-2.0).
 
 These are scheduling/progress semantics, not a new timing estimator: the
 current timing callback still prices the configured verification round for a

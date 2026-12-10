@@ -42,7 +42,7 @@ from collector.fpm_forward.planner import (
 from collector.fpm_forward.topology import enumerate_fpm_topologies
 from collector.fpm_forward.types import ParallelTopology
 
-from aisim.sdk.utils import HuggingFaceDownloadError
+from aisim_core.sdk.utils import HuggingFaceDownloadError
 
 pytestmark = pytest.mark.unit
 
@@ -2179,7 +2179,7 @@ def test_render_keeps_the_decoder_geometry_of_a_registered_wrapper_whose_decoder
     assert parsed["raw_config"]["linear_attn_config"]
     # Rendering dimensions do not qualify a scalar allocator for its separate
     # token/state pools. Keep that allocation refusal intact.
-    from aisim.sdk.memory import NaiveKVCacheEstimator
+    from aisim_core.sdk.memory import NaiveKVCacheEstimator
 
     with pytest.raises(ValueError, match="token and recurrent-state pools"):
         NaiveKVCacheEstimator.from_hf_config(parsed["raw_config"], tp_size=1, pp_size=1)
@@ -2334,8 +2334,9 @@ def test_huggingface_config_is_used_when_model_is_not_in_aic_cache(monkeypatch):
 def test_huggingface_config_and_quant_metadata_come_from_one_commit(monkeypatch, tmp_path):
     """A refresh that moves the cached pin between the two reads must not pair one commit's geometry with
     another commit's quantization metadata."""
-    from aisim.sdk import hf_model_files
     from collector.fpm_forward import model_capability
+
+    from aisim_core.sdk import hf_model_files
 
     repo, sha_a, sha_b = "new-org/New-MoE-Model", "a" * 40, "b" * 40
     files = {
@@ -2375,7 +2376,7 @@ def test_huggingface_config_and_quant_metadata_come_from_one_commit(monkeypatch,
 def test_a_rejected_huggingface_commit_is_not_pinned(monkeypatch, tmp_path):
     """A commit whose sidecar contradicts its inline quantization is rejected without being pinned, so a retry
     after main moves to a corrected commit reads that commit."""
-    from aisim.sdk import hf_model_files
+    from aisim_core.sdk import hf_model_files
 
     repo, sha_a, sha_b = "new-org/New-MoE-Model", "a" * 40, "b" * 40
     quant = {"quantization": {"quant_algo": "FP8"}}
@@ -2410,7 +2411,7 @@ def test_a_rejected_huggingface_commit_is_not_pinned(monkeypatch, tmp_path):
 
 
 def test_a_huggingface_commit_the_render_parse_rejects_is_not_pinned(monkeypatch, tmp_path):
-    from aisim.sdk import hf_model_files
+    from aisim_core.sdk import hf_model_files
 
     repo, sha_a, sha_b = "new-org/Llama-Clone", "a" * 40, "b" * 40
     complete = {

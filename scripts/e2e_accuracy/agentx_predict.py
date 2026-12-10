@@ -17,7 +17,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from scripts.e2e_accuracy.simulation_features import build as build_features
 from scripts.release.package_identity import runtime_module
 
-
 LEGACY_PROBE = object()
 
 
@@ -55,7 +54,7 @@ def predict(config_path, output):
     try:
         api = runtime_module("aisim")
         compiler = runtime_module("aisim.compiler")
-        database = runtime_module("aisim.sdk.perf_database")
+        database = runtime_module("aisim_core.sdk.perf_database")
         dashboard = runtime_module("aisim.replay.dashboard")
         requirements = api.ReplayOutputRequirements(
             include_raw_report=True, capture_per_request=True, capture_telemetry=True
