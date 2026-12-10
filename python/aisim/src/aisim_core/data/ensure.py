@@ -327,6 +327,18 @@ def _command(pin: DataPin, selection: Selection) -> str:
 # --------------------------------------------------------------------------- ensure
 
 
+def _resolve_pinned_revision(transport: Transport | None, pin: DataPin) -> str:
+    """Resolve the pin to one commit, holding the supervisor's marker while a branch or tag lookup runs online.
+
+    The lookup is a Hub round trip made before any marked transfer, so a slow metadata response on first use must
+    not count toward the initialization deadline either. A full SHA or an offline pin needs no network and no marker.
+    """
+    if pin.offline or transport is None or _FULL_SHA.fullmatch(pin.revision):
+        return resolve_revision(transport, pin.repo, pin.revision, offline=pin.offline)
+    with download_marker():
+        return resolve_revision(transport, pin.repo, pin.revision, offline=pin.offline)
+
+
 def ensure_data(
     config: Mapping[str, Any],
     pin: DataPin | None,
@@ -352,7 +364,7 @@ def ensure_data(
         # One commit for the whole call: policy, primary and dependency fetches must read the same revision even if
         # a branch moves meanwhile. A full SHA needs no network.
         try:
-            pin = replace(pin, revision=resolve_revision(transport, pin.repo, pin.revision, offline=pin.offline))
+            pin = replace(pin, revision=_resolve_pinned_revision(transport, pin))
         except RevisionError as exc:
             raise MissingDataError(f"cannot resolve {pin.repo}@{pin.revision} to a commit: {exc}") from exc
     with _guard():

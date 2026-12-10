@@ -819,6 +819,43 @@ def test_a_pinned_download_is_marked_for_the_supervisor(tmp_path, files, monkeyp
     assert marked == [] and not marker.exists()  # warm cache: no transfer, no marker
 
 
+def test_an_online_branch_lookup_is_marked_for_the_supervisor(tmp_path, files, monkeypatch):
+    """Resolving a branch or tag is a Hub round trip before any transfer, so it holds the marker as well; a full SHA
+    resolves without network and without the marker."""
+    marker = tmp_path / "downloading"
+    monkeypatch.setenv(ensure_mod.DOWNLOAD_MARKER_ENV, str(marker))
+    resolving = []
+
+    class Watched(FakeTransport):
+        def resolve_revision(self, repo, revision):
+            resolving.append(marker.exists())
+            return super().resolve_revision(repo, revision)
+
+    branch = DataPin(repo=REPO, revision="main", categories=("fpm",), cache_dir=tmp_path / "cache")
+    out = ensure_data(CONFIG, branch, transport=Watched(files, refs={"main": SHA}))
+    assert resolving == [True] and not marker.exists()
+    assert out.revisions == {"fpm": SHA}
+
+    resolving.clear()
+    ensure_data(CONFIG, pin(tmp_path), transport=Watched(files))  # full SHA, warm cache
+    assert resolving == [] and not marker.exists()
+
+
+def test_a_failed_branch_lookup_releases_the_marker(tmp_path, files, monkeypatch):
+    marker = tmp_path / "downloading"
+    monkeypatch.setenv(ensure_mod.DOWNLOAD_MARKER_ENV, str(marker))
+
+    class Unreachable(FakeTransport):
+        def resolve_revision(self, repo, revision):
+            assert marker.exists()
+            raise OSError("hub unreachable")
+
+    branch = DataPin(repo=REPO, revision="main", categories=("fpm",), cache_dir=tmp_path / "cache")
+    with pytest.raises(OSError):
+        ensure_data(CONFIG, branch, transport=Unreachable(files))
+    assert not marker.exists()
+
+
 def test_a_nested_download_marker_leaves_the_outer_hold_in_place(tmp_path, monkeypatch):
     marker = tmp_path / "downloading"
     monkeypatch.setenv(ensure_mod.DOWNLOAD_MARKER_ENV, str(marker))
