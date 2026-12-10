@@ -429,7 +429,7 @@ Workers:
   agg:
     extra_cli_args:
       - --scheduler-cls
-      - InstrumentedScheduler
+      - dynamo.vllm.instrumented_scheduler.InstrumentedScheduler
       - --benchmark-mode
       - prefill
       - --dump-config-to
