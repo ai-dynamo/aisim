@@ -151,6 +151,12 @@ def _role_systems_paths(
 def _role_deployment_config(config: Mapping[str, Any], role: str, *, hardware_sku: str) -> tuple[dict[str, Any], str]:
     """Resolve precision and serving version from the evaluated role's deployment."""
     model_config = _role_model_config(config, role)
+    # Native timing accepts both spellings for one field. Normalize before
+    # profile override validation as well as runtime capability checks.
+    if "kv_cache_dtype" in model_config:
+        if "kvcache_quant_mode" in model_config:
+            raise SweeperCandidateError(f"{role}: specify only one of kv_cache_dtype and kvcache_quant_mode")
+        model_config["kvcache_quant_mode"] = model_config.pop("kv_cache_dtype")
     version = model_config.get("backend_version") or config["backend_version"]
     profile_value = model_config.get("fpm_profile", config.get("fpm_profile"))
     if profile_value is None and version == "unknown":
@@ -176,6 +182,10 @@ def _role_deployment_config(config: Mapping[str, Any], role: str, *, hardware_sk
             # Replay uses the timing config's complete canonical identity, not
             # just its version. Never switch to a different target profile row.
             identity = {key: model_config.get(key, value) for key, value in target_identity.items()}
+            # The public timing serializer uses null for disabled prefill CP;
+            # Replay prices that identity with one context-parallel rank.
+            if identity["cp_size"] is None:
+                identity["cp_size"] = 1
             deployment = load_fpm_profile(profile_value).select(
                 model=identity["model"],
                 system=identity["system"],
@@ -539,6 +549,16 @@ def from_sweeper_candidate(
         evaluated_kv_dtype = _runtime_kv_cache_dtype(
             model_config.get("kvcache_quant_mode"), backend=backend, backend_version=runtime_version, role=role
         )
+        if (
+            backend == "sglang"
+            and not resolved_model_facts.architecture
+            and (evaluated_kv_dtype == "bf16" or mode == "disagg")
+        ):
+            # Partial caller facts must not bypass Kimi's native precision or
+            # cross-worker cache-layout checks. Preserve all supplied facts.
+            resolved_model_facts = replace(
+                resolved_model_facts, architecture=_resolve_model_facts(model_path, config).architecture
+            )
         if (
             backend == "sglang"
             and resolved_model_facts.architecture == "KimiK31ForConditionalGeneration"

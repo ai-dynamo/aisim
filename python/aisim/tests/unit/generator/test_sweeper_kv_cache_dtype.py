@@ -580,9 +580,12 @@ def test_fpm_export_preserves_profile_precision_without_redundant_override(mode,
         subprocess.run(["bash", "-n", str(tmp_path / "generated" / "run_0.sh")], check=True)
 
 
-def test_fpm_export_rejects_precision_override_conflicting_with_profile(tmp_path):
+@pytest.mark.parametrize("key", ["kvcache_quant_mode", "kv_cache_dtype"])
+def test_fpm_export_rejects_precision_override_conflicting_with_profile(key, tmp_path):
     candidate = _candidate_with_runtime_profile("agg", "my-vllm-patch-3", "0.25.1", resolved=True)
-    candidate["config"]["forward_pass_estimators"]["agg"]["config"]["kvcache_quant_mode"] = "bfloat16"
+    identity = candidate["config"]["forward_pass_estimators"]["agg"]["config"]
+    identity.pop("kvcache_quant_mode")
+    identity[key] = "bfloat16"
     with pytest.raises(SweeperCandidateError, match="FPM profile identity conflict: kvcache_quant_mode"):
         from_sweeper_candidate(
             candidate,

@@ -37,6 +37,51 @@ def _with_identity(candidate, source, identity):
 
 @pytest.mark.parametrize("mode", ["agg", "disagg"])
 @pytest.mark.parametrize("source", ["external", "estimator"])
+@pytest.mark.parametrize("backend,version", [("sglang", "0.5.18"), ("vllm", "0.29.0"), ("trtllm", "1.4.0rc2")])
+def test_timing_kv_cache_aliases_produce_identical_worker_arguments(mode, source, backend, version, tmp_path):
+    outputs = []
+    for key in ("kvcache_quant_mode", "kv_cache_dtype"):
+        candidate = _with_identity(
+            (_agg_candidate if mode == "agg" else _disagg_candidate)(
+                model_name="Qwen/Qwen3-32B",
+                backend=backend,
+                backend_version=version,
+                kvcache_quant_mode="bfloat16",
+                adapters={},
+            ),
+            source,
+            {key: "fp8"},
+        )
+        candidate = json.loads(json.dumps(candidate))
+        original = copy.deepcopy(candidate)
+        output_dir = tmp_path / key
+        request = from_sweeper_candidate(
+            candidate,
+            workload={"isl": 1024, "osl": 128},
+            model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+            output_dir=str(output_dir),
+        )
+        artifacts = generate_from_request(request)
+        worker_args = {}
+        for role, sizing in request.topology.roles.items():
+            assert sizing.extra["kv_cache_dtype"] == "fp8"
+            cli = artifacts[f"cli_args_{role}"]
+            if backend == "trtllm":
+                engine = artifacts[f"extra_engine_args_{role}.yaml"]
+                assert yaml.safe_load(engine)["kv_cache_config"]["dtype"] == "fp8"
+                worker_args[f"engine_{role}"] = engine
+            else:
+                expected = "fp8_e4m3" if backend == "sglang" else "fp8"
+                assert _cli_flag_value(cli, "--kv-cache-dtype") == expected
+            worker_args[role] = cli
+        outputs.append(worker_args)
+        assert candidate == original
+        subprocess.run(["bash", "-n", str(output_dir / "run_0.sh")], check=True)
+    assert outputs[0] == outputs[1]
+
+
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+@pytest.mark.parametrize("source", ["external", "estimator"])
 @pytest.mark.parametrize("slot,expected", [("current", "0.5.18"), ("previous", "0.5.2"), ("next", "0.5.18")])
 @pytest.mark.parametrize("identity_version", ["literal", "slot", "omitted"])
 @pytest.mark.parametrize("roots_key", ["systems_paths", "systems_path"])
@@ -250,23 +295,27 @@ def test_fpm_export_rejects_timing_identity_different_from_target(source, coordi
 
 @pytest.mark.parametrize("source", ["external", "estimator"])
 @pytest.mark.parametrize("nullable_moe", [False, True])
-def test_fpm_export_preserves_matching_complete_timing_identity(source, nullable_moe, tmp_path):
+@pytest.mark.parametrize("cp_size", [None, 1])
+def test_fpm_export_preserves_matching_complete_timing_identity(source, nullable_moe, cp_size, tmp_path):
+    from aisim_core.sdk import ForwardPassPerfModelConfig
+
     candidate = _candidate_with_runtime_profile("agg", "profile-label", "0.29.0", resolved=False)
     config = candidate["config"]
-    identity = {
-        "fpm_profile": config.pop("fpm_profile"),
-        "model": config["model_name"],
-        "system": config["hardware_sku"],
-        "backend": config["backend"],
-        "backend_version": "profile-label",
-        "tp": config["tp"],
-        "pp": config["pp"],
-        "attention_dp": config["attention_dp"],
-        "moe_tp_size": None if nullable_moe else config["moe_tp"],
-        "moe_ep_size": None if nullable_moe else config["moe_ep"],
-        "cp_size": 1,
-        "worker_type": "aggregated",
-    }
+    identity = ForwardPassPerfModelConfig(
+        fpm_profile=config.pop("fpm_profile"),
+        model=config["model_name"],
+        system=config["hardware_sku"],
+        backend=config["backend"],
+        backend_version="profile-label",
+        tp=config["tp"],
+        pp=config["pp"],
+        attention_dp=config["attention_dp"],
+        moe_tp_size=None if nullable_moe else config["moe_tp"],
+        moe_ep_size=None if nullable_moe else config["moe_ep"],
+        worker_type="aggregated",
+        **({} if cp_size is None else {"cp_size": cp_size}),
+    ).to_dict(resolve_systems_paths=False)
+    assert identity["cp_size"] == cp_size
     config["backend_version"] = "0.19.0"
     _with_identity(candidate, source, identity)
     request = from_sweeper_candidate(
@@ -281,10 +330,35 @@ def test_fpm_export_preserves_matching_complete_timing_identity(source, nullable
     subprocess.run(["bash", "-n", str(tmp_path / "generated/run_0.sh")], check=True)
 
 
+@pytest.fixture
+def kimi_k31_checkpoint(tmp_path):
+    from aisim_core.sdk.utils import get_model_config_from_model_path
+
+    # Synthetic extension of the bundled K3 config, with no Hub dependency.
+    raw = copy.deepcopy(get_model_config_from_model_path("moonshotai/Kimi-K3")["raw_config"])
+    raw["architectures"] = ["KimiK31ForConditionalGeneration"]
+    raw["model_type"] = "kimi_k31"
+    raw["text_config"]["dsa_config"] = {
+        "dsa_layers": list(raw["text_config"]["linear_attn_config"]["full_attn_layers"]),
+        "index_topk": 2048,
+        "index_head_dim": 128,
+        "index_num_heads": 32,
+        "index_rope_dim": 0,
+        "index_k_norm_type": "layernorm",
+        "index_topk_freq": 1,
+        "index_skip_topk_offset": 1,
+    }
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    (checkpoint / "config.json").write_text(json.dumps(raw))
+    return str(checkpoint)
+
+
 @pytest.mark.parametrize("mode", ["agg", "disagg"])
-def test_kimi_k31_analytical_bf16_is_rejected_before_artifacts(mode, tmp_path):
+@pytest.mark.parametrize("partial_facts", [False, True])
+def test_kimi_k31_analytical_bf16_is_rejected_before_artifacts(mode, partial_facts, kimi_k31_checkpoint, tmp_path):
     candidate = (_agg_candidate if mode == "agg" else _disagg_candidate)(
-        model_name="moonshotai/Kimi-K3.1",
+        model_name=kimi_k31_checkpoint,
         backend="sglang",
         backend_version="0.5.21",
         hardware_sku="gb300",
@@ -298,7 +372,9 @@ def test_kimi_k31_analytical_bf16_is_rejected_before_artifacts(mode, tmp_path):
             from_sweeper_candidate(
                 candidate,
                 workload={"isl": 1024, "osl": 128},
-                model_facts=ModelFacts(is_moe=True, architecture="KimiK31ForConditionalGeneration"),
+                model_facts=ModelFacts(
+                    is_moe=True, architecture=None if partial_facts else "KimiK31ForConditionalGeneration"
+                ),
                 output_dir=str(tmp_path / "generated"),
             )
         )
@@ -315,10 +391,13 @@ def test_kimi_k31_analytical_bf16_is_rejected_before_artifacts(mode, tmp_path):
         (None, "flashmla"),
     ],
 )
-def test_kimi_k31_disagg_requires_matching_physical_cache_layout(prefill, decode, tmp_path):
+@pytest.mark.parametrize("partial_facts", [False, True])
+def test_kimi_k31_disagg_requires_matching_physical_cache_layout(
+    prefill, decode, partial_facts, kimi_k31_checkpoint, tmp_path
+):
     candidate = _with_identity(
         _disagg_candidate(
-            model_name="moonshotai/Kimi-K3.1",
+            model_name=kimi_k31_checkpoint,
             backend="sglang",
             backend_version="0.5.21",
             hardware_sku="gb300",
@@ -331,14 +410,19 @@ def test_kimi_k31_disagg_requires_matching_physical_cache_layout(prefill, decode
         candidate["config"][f"{role}_timing_model"]["config"]["attention_backend"] = attention_backend
 
     def export():
-        return generate_from_request(
-            from_sweeper_candidate(
-                candidate,
-                workload={"isl": 1024, "osl": 128},
-                model_facts=ModelFacts(is_moe=True, architecture="KimiK31ForConditionalGeneration"),
-                output_dir=str(tmp_path / "generated"),
-            )
+        request = from_sweeper_candidate(
+            candidate,
+            workload={"isl": 1024, "osl": 128},
+            model_facts=ModelFacts(
+                is_moe=True,
+                architecture=None if partial_facts else "KimiK31ForConditionalGeneration",
+                prefix=128,
+            ),
+            output_dir=str(tmp_path / "generated"),
         )
+        assert request.model_facts.architecture == "KimiK31ForConditionalGeneration"
+        assert request.model_facts.prefix == 128
+        return generate_from_request(request)
 
     if (prefill or "flashmla") != decode:
         with pytest.raises(SweeperCandidateError, match="Kimi K3.1.*matching.*cache layouts"):
