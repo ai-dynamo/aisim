@@ -188,7 +188,7 @@ def _role_deployment_config(config: Mapping[str, Any], role: str, *, hardware_sk
         # Regression identities can leave the serving version unspecified.
         version = config["backend_version"]
     if profile_value is not None:
-        from aisim_core.sdk.fpm_profile import load_fpm_profile
+        from aisim_core.sdk.fpm_profile import _load_fpm_timing_profile
 
         prefix = "" if role == "agg" else f"{role}_"
         target_dcp = _positive_int(config.get(f"{prefix}dcp", 1), path=f"candidate.config.{prefix}dcp")
@@ -237,7 +237,7 @@ def _role_deployment_config(config: Mapping[str, Any], role: str, *, hardware_sk
             # Replay prices that identity with one context-parallel rank.
             if identity["cp_size"] is None:
                 identity["cp_size"] = 1
-            deployment = load_fpm_profile(profile_value).select(
+            deployment = _load_fpm_timing_profile(profile_value).select(
                 model=identity["model"],
                 system=identity["system"],
                 backend=identity["backend"],
@@ -258,12 +258,14 @@ def _role_deployment_config(config: Mapping[str, Any], role: str, *, hardware_sk
                 )
             modes = deployment.quantization_kwargs()
             deployment.validate_overrides(**{key: model_config.get(key) for key in modes})
+            # Timing admission permits pending resources on other topologies.
+            # Only the evaluated deployment must be ready for export.
+            memory = deployment.require_resources().runtime_memory
         except (KeyError, TypeError, ValueError) as exc:
             raise SweeperCandidateError(f"{role}: could not select the evaluated FPM deployment: {exc}") from exc
         # External timing configs need not repeat the profile's precision.
         # Use the same selected deployment for runtime and dtype checks.
         model_config.update(modes)
-        memory = deployment.resources.runtime_memory
         # Historical profiles without observed version evidence use their
         # literal release coordinate, as in support.plan's runtime selection.
         if memory is not None and memory.runtime_framework_version is not None:
@@ -297,6 +299,10 @@ def _runtime_kv_cache_dtype(dtype: str | None, *, backend: str, backend_version:
         # Use one spelling before role comparison and backend rules. TRT-LLM
         # maps bfloat16 to auto; vLLM's NIXL handshake compares literal names.
         dtype = "bfloat16"
+    if backend == "vllm" and dtype == "bfloat16" and Version(backend_version) < Version("0.10.2"):
+        # The unversioned fallback emits bfloat16, which these releases reject.
+        # The first legacy template with a qualified auto mapping is 0.10.2.
+        raise SweeperCandidateError(f"{role}: BF16 KV-cache deployment requires vLLM templates >= 0.10.2")
     # 0.20.0 omits precision; rc3 needs obsolete dynamo_config context and
     # cannot render a request's engine YAML. rc4 emits kv_cache_config.dtype.
     if backend == "trtllm" and dtype not in {None, "auto"} and Version(backend_version) < Version("1.0.0rc4"):
@@ -599,6 +605,69 @@ def _validate_sglang_page_geometry(
         )
 
 
+def _validate_sglang_fa4_page_size(
+    model_path: str, *, sizing: RoleSizing, role: str, hardware_sku: str, systems_paths: str | list[str] | None
+) -> None:
+    if sizing.extra.get("attention_backend") != "fa4" or sizing.extra.get("tokens_per_block") in {None, 128}:
+        return
+    if _deployment_sm_version(hardware_sku, systems_paths, role=role, family="SGLang FA4") // 10 != 10:
+        return
+    from aisim_core.decoder_config import decoder_config_key
+    from aisim_core.sdk.utils import _load_model_config_documents
+
+    try:
+        _, checkpoint = _load_model_config_documents(model_path, include_processor=False)
+        key = decoder_config_key(checkpoint)
+        text = checkpoint[key] if key else checkpoint
+    except (TypeError, ValueError, OSError) as exc:
+        raise SweeperCandidateError(f"{role}: could not qualify SGLang FA4 page size: {exc}") from exc
+    # FA4 changes non-MLA SM10x workers to page 128 at startup.
+    if not text.get("kv_lora_rank"):
+        raise SweeperCandidateError(f"{role}: SGLang FA4 non-MLA on SM10x requires a block size of 128")
+
+
+def _trtllm_architecture_kv_dtype(
+    architecture: str | None,
+    *,
+    dtype: str | None,
+    role: str,
+    hardware_sku: str,
+    systems_paths: str | list[str] | None,
+    tokens_per_block: int | None,
+) -> str | None:
+    # Packed sparse MLA is a layout of evaluated FP8, not another precision.
+    if dtype == "fp8_ds_mla":
+        dtype = "fp8"
+    if (
+        architecture == "DeepseekV4ForCausalLM"
+        and dtype == "bfloat16"
+        and _deployment_sm_version(hardware_sku, systems_paths, role=role, family="DeepSeek V4", dtype="BF16") == 90
+    ):
+        raise SweeperCandidateError(
+            f"{role}: TRT-LLM DeepSeek V4 on Hopper requires packed FP8 KV (fp8_ds_mla); "
+            "cannot preserve evaluated BF16 KV"
+        )
+    if architecture in {"DeepseekV4ForCausalLM", "DeepseekV32ForCausalLM", "GlmMoeDsaForCausalLM"} and dtype == "fp8":
+        family = "DeepSeek V4" if architecture == "DeepseekV4ForCausalLM" else "DSA"
+        sm_version = _deployment_sm_version(hardware_sku, systems_paths, role=role, family=family)
+        if sm_version == 90 and architecture == "DeepseekV4ForCausalLM":
+            # TRT-LLM v1.4.0rc2 deepseek_v4/cache_manager.py requires
+            # packed sparse MLA on Hopper, as used by collect_dsv4_attn.
+            dtype = "fp8_ds_mla"
+        if sm_version == 120:
+            raise SweeperCandidateError(
+                f"{role}: TRT-LLM {family} FP8 KV-cache deployment on SM120 requires "
+                "the packed fp8_ds_mla layout and qualified block geometry; export is unsupported"
+            )
+    if (
+        architecture == "DeepseekV4ForCausalLM"
+        and dtype in {"fp8", "fp8_ds_mla"}
+        and tokens_per_block not in {None, 128, 256}
+    ):
+        raise SweeperCandidateError(f"{role}: TRT-LLM DeepSeek V4 FP8 requires a block size of 128 or 256")
+    return dtype
+
+
 def _role_sizing(
     config: Mapping[str, Any],
     role: str,
@@ -770,6 +839,25 @@ def _resolve_model_facts(model_path: str, config: Mapping[str, Any]) -> ModelFac
     )
 
 
+def _resolve_checkpoint_architecture(model_path: str) -> str:
+    """Cache-layout rules need metadata, not an op-level model implementation."""
+    from aisim_core.sdk.utils import _load_model_config_documents
+
+    try:
+        _, checkpoint = _load_model_config_documents(model_path, include_processor=False)
+        architectures = checkpoint.get("architectures")
+        if not isinstance(architectures, list) or not architectures or not isinstance(architectures[0], str):
+            raise ValueError("config.json must name its architecture in a non-empty 'architectures' list")
+        if not architectures[0].strip():
+            raise ValueError("config.json architecture must be nonempty")
+        return architectures[0]
+    except (TypeError, ValueError, OSError) as exc:
+        raise SweeperCandidateError(
+            f"could not resolve checkpoint architecture for {model_path!r}; "
+            f"provide checkpoint metadata or pass model_facts explicitly: {exc}"
+        ) from exc
+
+
 def _is_trace_workload(workload: Mapping[str, Any]) -> bool:
     return bool(workload.get("trace_path") or workload.get("trace_paths")) or workload.get("source_type") == "trace"
 
@@ -877,6 +965,7 @@ def from_sweeper_candidate(
     expected_gpus = 0
     vllm_bf16_systems_paths: dict[str, Any] = {}
     sglang_systems_paths: dict[str, Any] = {}
+    trtllm_systems_paths: dict[str, Any] = {}
     for role in active_roles:
         model_config, runtime_version = _role_deployment_config(config, role, hardware_sku=hardware_sku)
         runtime_versions.add(Version(runtime_version))
@@ -987,7 +1076,7 @@ def from_sweeper_candidate(
             and not resolved_model_facts.architecture
         ):
             resolved_model_facts = replace(
-                resolved_model_facts, architecture=_resolve_model_facts(model_path, config).architecture
+                resolved_model_facts, architecture=_resolve_checkpoint_architecture(model_path)
             )
         if (
             backend == "vllm"
@@ -1020,7 +1109,7 @@ def from_sweeper_candidate(
             # cache-layout checks on Hopper. Unavailable metadata requires
             # caller facts there; Blackwell's default FP8 layout stays offline.
             resolved_model_facts = replace(
-                resolved_model_facts, architecture=_resolve_model_facts(model_path, config).architecture
+                resolved_model_facts, architecture=_resolve_checkpoint_architecture(model_path)
             )
             if not resolved_model_facts.architecture:
                 raise SweeperCandidateError(f"{role}: SGLang KV-cache qualification requires model_facts.architecture")
@@ -1060,40 +1149,16 @@ def from_sweeper_candidate(
         if (
             backend == "trtllm"
             and not resolved_model_facts.architecture
-            and (kv_cache_dtype == "fp8" or (kv_cache_dtype == "bfloat16" and _has_available_checkpoint(model_path)))
+            and (
+                kv_cache_dtype in {"fp8", "fp8_ds_mla"}
+                or (kv_cache_dtype == "bfloat16" and _has_available_checkpoint(model_path))
+            )
         ):
             # Partial caller facts must not bypass architecture-specific cache
             # rules, including packed-FP8-only deployments for BF16 candidates.
             resolved_model_facts = replace(
-                resolved_model_facts, architecture=_resolve_model_facts(model_path, config).architecture
+                resolved_model_facts, architecture=_resolve_checkpoint_architecture(model_path)
             )
-        if (
-            backend == "trtllm"
-            and resolved_model_facts.architecture == "DeepseekV4ForCausalLM"
-            and kv_cache_dtype == "bfloat16"
-            and _role_sm_version(config, model_config, role, hardware_sku, family="DeepSeek V4", dtype="BF16") == 90
-        ):
-            raise SweeperCandidateError(
-                f"{role}: TRT-LLM DeepSeek V4 on Hopper requires packed FP8 KV (fp8_ds_mla); "
-                "cannot preserve evaluated BF16 KV"
-            )
-        if (
-            backend == "trtllm"
-            and resolved_model_facts.architecture
-            in {"DeepseekV4ForCausalLM", "DeepseekV32ForCausalLM", "GlmMoeDsaForCausalLM"}
-            and kv_cache_dtype == "fp8"
-        ):
-            # TRT-LLM v1.4.0rc2 deepseek_v4/cache_manager.py requires the packed
-            # FP8 sparse-MLA layout on Hopper, as used by collect_dsv4_attn.
-            family = "DeepSeek V4" if resolved_model_facts.architecture == "DeepseekV4ForCausalLM" else "DSA"
-            sm_version = _role_sm_version(config, model_config, role, hardware_sku, family=family)
-            if sm_version == 90 and resolved_model_facts.architecture == "DeepseekV4ForCausalLM":
-                kv_cache_dtype = "fp8_ds_mla"
-            elif sm_version == 120:
-                raise SweeperCandidateError(
-                    f"{role}: TRT-LLM {family} FP8 KV-cache deployment on SM120 requires "
-                    "the packed fp8_ds_mla layout and qualified block geometry; export is unsupported"
-                )
         sizing, count = _role_sizing(
             config,
             role,
@@ -1105,25 +1170,14 @@ def from_sweeper_candidate(
             # Keep role-specific data roots for the checkpoint check after the
             # serving path overrides have been applied by request lowering.
             vllm_bf16_systems_paths[role] = _role_systems_paths(config, model_config, role)
-        if (
-            backend == "sglang"
-            and attention_backend == "fa4"
-            and sizing.extra.get("tokens_per_block") not in {None, 128}
-            and _role_sm_version(config, model_config, role, hardware_sku, family="SGLang FA4") // 10 == 10
-        ):
-            from aisim_core.decoder_config import decoder_config_key
-            from aisim_core.sdk.utils import _load_model_config_documents
-
-            try:
-                _, checkpoint = _load_model_config_documents(model_path, include_processor=False)
-                key = decoder_config_key(checkpoint)
-                text = checkpoint[key] if key else checkpoint
-            except (TypeError, ValueError, OSError) as exc:
-                raise SweeperCandidateError(f"{role}: could not qualify SGLang FA4 page size: {exc}") from exc
-            # collect_attn.py records serving's non-MLA SM10x
-            # override. Do not let startup change the evaluated cache geometry.
-            if not text.get("kv_lora_rank"):
-                raise SweeperCandidateError(f"{role}: SGLang FA4 non-MLA on SM10x requires a block size of 128")
+        if backend == "sglang":
+            _validate_sglang_fa4_page_size(
+                model_path,
+                sizing=replace(sizing, extra={**sizing.extra, "attention_backend": attention_backend}),
+                role=role,
+                hardware_sku=hardware_sku,
+                systems_paths=sglang_systems_paths[role],
+            )
         if backend == "sglang" and attention_backend in {"trtllm_mha", "trtllm_mla"}:
             # SGLang's _mla_backend_page_constraints replaces unsupported pages
             # with 64. MHA added 128-token pages in 0.5.17; MLA still needs 32/64.
@@ -1135,13 +1189,16 @@ def from_sweeper_candidate(
                 raise SweeperCandidateError(
                     f"{role}: SGLang {attention_backend} requires a block size in {{{choices}}} on {runtime_version}"
                 )
-        if (
-            backend == "trtllm"
-            and resolved_model_facts.architecture == "DeepseekV4ForCausalLM"
-            and kv_cache_dtype in {"fp8", "fp8_ds_mla"}
-            and sizing.extra.get("tokens_per_block") not in {None, 128, 256}
-        ):
-            raise SweeperCandidateError(f"{role}: TRT-LLM DeepSeek V4 FP8 requires a block size of 128 or 256")
+        if backend == "trtllm":
+            trtllm_systems_paths[role] = _role_systems_paths(config, model_config, role)
+            kv_cache_dtype = _trtllm_architecture_kv_dtype(
+                resolved_model_facts.architecture,
+                dtype=kv_cache_dtype,
+                role=role,
+                hardware_sku=hardware_sku,
+                systems_paths=trtllm_systems_paths[role],
+                tokens_per_block=sizing.extra.get("tokens_per_block"),
+            )
         if kv_cache_dtype is not None:
             sizing.extra["kv_cache_dtype"] = kv_cache_dtype
         if backend == "sglang" and attention_backend not in {None, "auto", "default", "unknown"}:
@@ -1215,6 +1272,8 @@ def from_sweeper_candidate(
         raw["_sweeper_vllm_bf16_systems_paths"] = vllm_bf16_systems_paths
     if sglang_systems_paths:
         raw["_sweeper_sglang_systems_paths"] = sglang_systems_paths
+    if trtllm_systems_paths:
+        raw["_sweeper_trtllm_systems_paths"] = trtllm_systems_paths
     raw["NodeConfig.system_name"] = hardware_sku
     if isl is not None:
         raw["SlaConfig.isl"] = isl
@@ -1296,6 +1355,7 @@ def _validate_sweeper_deployment(
         # ServiceConfig.model_path and later request edits, rather than the
         # model identity used to price the candidate.
         for role, sizing in request.topology.roles.items():
+            dtype = sizing.extra.get("kv_cache_dtype")
             if request.backend.name in {"trtllm", "vllm"} and sizing.extra.get("kv_cache_dtype") in {
                 "bf16",
                 "bfloat16",
@@ -1311,20 +1371,57 @@ def _validate_sweeper_deployment(
                         system=system,
                         systems_paths=(raw.get("_sweeper_vllm_bf16_systems_paths") or {}).get(role),
                     )
+            if request.backend.name == "trtllm" and dtype in {"fp8", "fp8_ds_mla", "bf16", "bfloat16"}:
+                # An override may require a different packed layout even when
+                # the element precision matches. Preserve the evaluated layout.
+                architecture = request.model_facts.architecture if request.model_facts else None
+                if _has_available_checkpoint(model_path):
+                    architecture = _resolve_checkpoint_architecture(model_path)
+                required = _trtllm_architecture_kv_dtype(
+                    architecture,
+                    dtype=dtype,
+                    role=role,
+                    hardware_sku=system,
+                    systems_paths=(raw.get("_sweeper_trtllm_systems_paths") or {}).get(role),
+                    tokens_per_block=sizing.extra.get("tokens_per_block"),
+                )
+                if required != dtype:
+                    raise SweeperCandidateError(
+                        f"{role}: checkpoint {model_path!r} requires TRT-LLM KV-cache layout {required!r}, "
+                        f"which differs from evaluated layout {dtype!r}"
+                    )
             if request.backend.name == "sglang":
                 systems_paths = (raw.get("_sweeper_sglang_systems_paths") or {}).get(role)
-                if _has_available_checkpoint(model_path):
+                attention_backend = sizing.extra.get("attention_backend")
+                if _has_available_checkpoint(model_path) and (
+                    dtype in {"bf16", "bfloat16", "fp8", "fp8_e4m3"}
+                    or attention_backend not in {None, "auto", "default", "unknown"}
+                    or sizing.extra.get("context_parallel_size", 1) > 1
+                ):
                     # Caller facts describe the evaluated model. An override's
                     # available metadata owns its architecture qualification.
-                    facts = _resolve_model_facts(model_path, {})
+                    architecture = _resolve_checkpoint_architecture(model_path)
                     _validate_sglang_architecture(
-                        facts.architecture,
-                        dtype=sizing.extra.get("kv_cache_dtype"),
-                        attention_backend=sizing.extra.get("attention_backend"),
+                        architecture,
+                        dtype=dtype,
+                        attention_backend=attention_backend,
                         role=role,
                         hardware_sku=system,
                         systems_paths=systems_paths,
                     )
+                    cp_params = context_parallel_params(
+                        backend="sglang",
+                        backend_version=evaluated,
+                        context_parallel_size=sizing.extra.get("context_parallel_size", 1),
+                        architecture=architecture,
+                    )
+                    if cp_params.get("cp_strategy") != sizing.extra.get("cp_strategy"):
+                        raise SweeperCandidateError(
+                            f"{role}: checkpoint {model_path!r} requires a different SGLang CP cache layout"
+                        )
+                _validate_sglang_fa4_page_size(
+                    model_path, sizing=sizing, role=role, hardware_sku=system, systems_paths=systems_paths
+                )
                 _validate_sglang_page_geometry(
                     model_path, sizing=sizing, role=role, hardware_sku=system, systems_paths=systems_paths
                 )

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shlex
 import socket
 from copy import deepcopy
 from dataclasses import asdict
@@ -189,6 +190,78 @@ def _engine(profile):
         "backend_version": "0.25.1",
         "workers": {"aggregated": _worker()},
     }
+
+
+def test_native_replay_and_export_ignore_unused_pending_fpm_resources(profile, timing_systems, tmp_path):
+    from aisim import _runtime
+    from aisim.generator.api import generate_from_request
+    from aisim.generator.request import ModelFacts, from_sweeper_candidate
+    from aisim.runner import _materialize_engine_execution_spec
+
+    # Timing rows already exist for both deployments. Only TP2 is evaluated;
+    # the independent DEP row is still awaiting its resource evidence.
+    evaluated = {
+        "model": profile["model"],
+        "system": "h200_sxm",
+        "backend": "vllm",
+        "backend_version": "0.25.1",
+        "tp": 2,
+        "moe_tp_size": 2,
+        "moe_ep_size": 1,
+        "worker_type": "aggregated",
+        "fpm_profile": profile,
+        "systems_paths": [timing_systems],
+        "estimation_mode": "fpm_interpolation",
+        "fallback_policy": "deny",
+        "estimator_config": {"fpm_interpolation": {"method": "direct"}},
+    }
+    candidate = {
+        "config": {
+            "deployment_mode": "agg",
+            "model_name": profile["model"],
+            "backend": "vllm",
+            "backend_version": "0.25.1",
+            "hardware_sku": "h200_sxm",
+            "tp": 2,
+            "pp": 1,
+            "attention_dp": 1,
+            "moe_tp": 2,
+            "moe_ep": 1,
+            "replicas": 1,
+            "agg_max_num_batched_tokens": 1024,
+            "agg_max_num_seqs": 4,
+            "agg_num_gpu_blocks": 32,
+            "agg_block_size": 64,
+            "agg_gpu_memory_utilization": None,
+            "agg_enable_prefix_caching": False,
+            "agg_timing_model": {"type": "external", "provider": "aic", "config": evaluated},
+        }
+    }
+    spec = ReplaySpec(
+        backend_deployment=build_backend_deployment(candidate["config"], backend_version="0.25.1"),
+        workload={"isl": 1, "osl": 2, "concurrency": 1, "num_request_ratio": 1},
+        goal={"target": "throughput"},
+    )
+    execution = _materialize_engine_execution_spec(spec, trace_block_size=64, record_per_request=False)
+    # Direct native replay admits pending resources on unused rows. Python's
+    # resource-dependent public config still requires complete profiles.
+    profile["deployments"][1].pop("resources")
+    execution["engine"]["rank"]["timing_model"]["config"]["fpm_profile"] = profile
+    result = json.loads(_runtime.run_replay_json(json.dumps(execution)))
+    assert result["completed_requests"] == 1
+    assert result["mean_ttft_ms"] == pytest.approx(1.0)
+    artifacts = generate_from_request(
+        from_sweeper_candidate(
+            candidate,
+            workload={"isl": 1, "osl": 2},
+            model_facts=ModelFacts(is_moe=True, architecture=profile["architecture"]),
+            generator_overrides={"K8sConfig.k8s_image": "vllm/vllm-openai:v0.25.1"},
+            output_dir=str(tmp_path / "generated"),
+        )
+    )
+    args = shlex.split(artifacts["cli_args_agg"])
+    assert args[args.index("--kv-cache-dtype") + 1] == "fp8"
+    assert args[args.index("--num-gpu-blocks-override") + 1] == "32"
 
 
 def test_prediction_materializes_rank_local_capacity_without_a_model(profile, timing_systems):
