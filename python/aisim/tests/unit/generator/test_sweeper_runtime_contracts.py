@@ -68,6 +68,8 @@ def test_non_fpm_runtime_version_reaches_artifacts(mode, source, slot, expected,
     artifacts = generate_from_request(request)
     for role in request.topology.roles:
         assert _cli_flag_value(artifacts[f"cli_args_{role}"], "--kv-cache-dtype") == "fp8_e4m3"
+        assert "--cuda-graph-bs " in artifacts[f"cli_args_{role}"]
+        assert "--cuda-graph-bs-decode" not in artifacts[f"cli_args_{role}"]
     subprocess.run(["bash", "-n", str(tmp_path / "generated/run_0.sh")], check=True)
     assert explicit_systems_paths() == previous_roots
 
@@ -143,6 +145,72 @@ def test_non_fpm_disagg_export_rejects_different_evaluated_versions(tmp_path):
     candidate["config"]["decode_timing_model"]["config"]["backend_version"] = "0.5.23"
     with pytest.raises(SweeperCandidateError, match="one serving runtime version for all roles"):
         from_sweeper_candidate(candidate, workload={"isl": 1024, "osl": 128}, model_facts=ModelFacts(is_moe=False))
+
+
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+def test_trtllm_bf16_export_does_not_require_serving_checkpoint(mode, tmp_path):
+    checkpoint = tmp_path / "serving-host-only" / "checkpoint"
+    assert not checkpoint.exists()
+    candidate = (_agg_candidate if mode == "agg" else _disagg_candidate)(
+        model_name=str(checkpoint),
+        backend="trtllm",
+        backend_version="1.4.0rc2",
+        hardware_sku="h200_sxm",
+        kvcache_quant_mode="bfloat16",
+        adapters={},
+    )
+    facts = ModelFacts(is_moe=False)
+    request = from_sweeper_candidate(
+        candidate,
+        workload={"isl": 1024, "osl": 128},
+        model_facts=facts,
+        output_dir=str(tmp_path / "generated"),
+    )
+    assert request.model_facts == facts
+    artifacts = generate_from_request(request)
+    for role in request.topology.roles:
+        assert request.topology.roles[role].extra["kv_cache_dtype"] == "bfloat16"
+        engine = yaml.safe_load(artifacts[f"extra_engine_args_{role}.yaml"])
+        # trtllm.rule maps BF16 to auto: TRT-LLM rejects the literal spelling.
+        assert engine["kv_cache_config"]["dtype"] == "auto"
+    subprocess.run(["bash", "-n", str(tmp_path / "generated/run_0.sh")], check=True)
+
+
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+def test_hopper_deepseek_v4_export_uses_environment_systems_root(mode, monkeypatch, tmp_path):
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from aisim_core.sdk import perf_database
+
+    roots = tmp_path / "environment-systems"
+    roots.mkdir()
+    (roots / "h200_sxm.yaml").write_bytes((PACKAGED_SYSTEMS_DIR / "h200_sxm.yaml").read_bytes())
+    # Isolate the environment root from process overrides and the default dataset.
+    default_roots = tmp_path / "default-systems"
+    default_roots.mkdir()
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.setattr(perf_database, "_default_systems_path", lambda: str(default_roots))
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(roots))
+    candidate = (_agg_candidate if mode == "agg" else _disagg_candidate)(
+        model_name="deepseek-ai/DeepSeek-V4-Flash",
+        backend="trtllm",
+        backend_version="1.4.0rc2",
+        hardware_sku="h200_sxm",
+        kvcache_quant_mode="fp8",
+        adapters={},
+    )
+    for role in ("agg",) if mode == "agg" else ("prefill", "decode"):
+        candidate["config"][f"{role}_block_size"] = 128
+    request = from_sweeper_candidate(
+        candidate,
+        workload={"isl": 1024, "osl": 128},
+        model_facts=ModelFacts(is_moe=True, architecture="DeepseekV4ForCausalLM"),
+        output_dir=str(tmp_path / "generated"),
+    )
+    artifacts = generate_from_request(request)
+    for role in request.topology.roles:
+        engine = yaml.safe_load(artifacts[f"extra_engine_args_{role}.yaml"])
+        assert engine["kv_cache_config"]["dtype"] == "fp8_ds_mla"
+    subprocess.run(["bash", "-n", str(tmp_path / "generated/run_0.sh")], check=True)
 
 
 @pytest.mark.parametrize("mode", ["agg", "disagg"])
@@ -225,7 +293,9 @@ def test_sflow_only_advertises_cache_dtype_controls_used_by_workers(prefill, dec
         task = next(task for task in sflow["workflow"]["tasks"] if task["name"] == f"{role}_server")
         script = "\n".join(task["script"])
         assert "${{ variables." + variable + " }}" in script
-        env = Environment(variable_start_string="${{", variable_end_string="}}", undefined=StrictUndefined)
+        env = Environment(
+            variable_start_string="${{", variable_end_string="}}", undefined=StrictUndefined, autoescape=True
+        )
         expanded = env.from_string(script).render(
             variables={**variables, variable: "bf16"},
             artifacts={"LOCAL_MODEL_PATH": {"path": "/model"}},

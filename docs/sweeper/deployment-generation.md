@@ -160,7 +160,11 @@ An evaluated BF16 or other conflicting KV mode is rejected rather than replaced
 with FP8; matching FP8 and its `fp8_e4m3` alias keep the explicit `fp8` spelling.
 TRT-LLM DeepSeek V4 workers on Hopper translate logical FP8 to the required
 `fp8_ds_mla` cache layout, resolving missing architecture even when the caller
-supplies partial model facts. DeepSeek V4 FP8 exports on SM120 are rejected
+supplies partial model facts. Architecture lookup is required only for FP8;
+BF16 candidates with supplied model facts can be exported without a local
+checkpoint. GPU layout checks use the same explicit, process and environment
+systems-root resolution as the serving-version lookup.
+DeepSeek V4 FP8 exports on SM120 are rejected
 before writing artifacts: that runtime also requires a packed layout, but its
 block geometry is not qualified by this exporter. Expanded sflow SGLang workers use the shared
 `KV_CACHE_DTYPE` override when all roles render the same dtype. Its initial value
@@ -268,13 +272,17 @@ See the [FPM precision contract](../perf-model/fpm-self-service/implementation.m
 Pin `request.backend.generated_config_version` to the SGLang version installed
 in the serving image. For example, Dynamo 1.6.0's SGLang 0.5.21 image needs
 `generated_config_version="0.5.21"`. The image override alone does not select
-a backend template. A candidate with `backend_version: current` uses the
-unversioned template, which emits the current flag names below.
+a backend template. For a Sweeper candidate, `backend_version: current`,
+`previous` or `next` is resolved against the evaluated role's systems paths
+before template selection. For example, `current` resolving to `0.5.18` emits
+`--cuda-graph-bs`, while a slot resolving to `0.5.21` emits
+`--cuda-graph-bs-decode`. Direct generator requests without a pinned version
+use the unversioned template.
 
 | SGLang template version | `cuda_graph_batch_sizes` | `cuda_graph_max_batch_size` |
 |---|---|---|
 | Explicit supported versions before 0.5.20 | `--cuda-graph-bs` | `--cuda-graph-max-bs` |
-| 0.5.20 and newer, or unversioned/`current` | `--cuda-graph-bs-decode` | `--cuda-graph-max-bs-decode` |
+| 0.5.20 and newer, or unversioned | `--cuda-graph-bs-decode` | `--cuda-graph-max-bs-decode` |
 
 Both inputs retain their original **decode request-batch** meaning, including
 when benchmark rules set them on a prefill worker. SGLang's separate
@@ -282,7 +290,8 @@ when benchmark rules set them on a prefill worker. SGLang's separate
 leaves it at the runtime default instead of copying request batch sizes into it.
 Kubernetes, run scripts, sflow and Slurm use the same versioned CLI output.
 Expanded sflow preserves the graph capture maximum separately from the serving batch limit.
-Older runtime images should use an explicit backend version rather than `current`.
+For a fixed runtime image, use an explicit backend version so a later slot update
+cannot select flags for a different runtime.
 
 ## 4. Launch on the serving host
 

@@ -497,11 +497,6 @@ def from_sweeper_candidate(
     # Resolved before role sizing: SGLang's prefill-CP layout (--cp-strategy)
     # depends on the model architecture.
     resolved_model_facts = model_facts or _resolve_model_facts(model_path, config)
-    if backend == "trtllm" and not resolved_model_facts.architecture:
-        # Partial caller facts must not bypass architecture-specific cache rules.
-        resolved_model_facts = replace(
-            resolved_model_facts, architecture=_resolve_model_facts(model_path, config).architecture
-        )
 
     active_roles = ("agg",) if mode == "agg" else ("prefill", "decode")
     roles: dict[str, RoleSizing] = {}
@@ -534,16 +529,22 @@ def from_sweeper_candidate(
                 f"conflicts with the vLLM DSA prescription {dsa_kv_dtype!r}"
             )
         kv_cache_dtype = dsa_kv_dtype or evaluated_kv_dtype
+        if backend == "trtllm" and kv_cache_dtype == "fp8" and not resolved_model_facts.architecture:
+            # Partial caller facts must not bypass architecture-specific FP8
+            # cache rules. Other dtypes do not require checkpoint metadata.
+            resolved_model_facts = replace(
+                resolved_model_facts, architecture=_resolve_model_facts(model_path, config).architecture
+            )
         if (
             backend == "trtllm"
             and resolved_model_facts.architecture == "DeepseekV4ForCausalLM"
             and kv_cache_dtype == "fp8"
         ):
-            from aisim_core.sdk.perf_database import load_system_spec
+            from aisim_core.sdk.perf_database import load_system_spec, resolve_deployment_systems_paths
 
             # TRT-LLM v1.4.0rc2 deepseek_v4/cache_manager.py requires the packed
             # FP8 sparse-MLA layout on Hopper, as used by collect_dsv4_attn.
-            roots = _role_systems_paths(config, model_config, role)
+            roots = resolve_deployment_systems_paths(_role_systems_paths(config, model_config, role))
             spec = load_system_spec(hardware_sku, systems_paths=roots)
             sm_version = spec.get("gpu", {}).get("sm_version")
             if type(sm_version) is not int or sm_version <= 0:
