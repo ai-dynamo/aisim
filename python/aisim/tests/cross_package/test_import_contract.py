@@ -105,6 +105,7 @@ CORE_SDK_LEAF_MODULES = [
     "models.hybrid_moe",
     "models.kimi_k3",
     "models.kimi_k31_allreduce",
+    "models.kimi_k31_moe",
     "models.llama",
     "models.minimax_m3",
     "models.mistral3",
@@ -132,6 +133,7 @@ CORE_SDK_LEAF_MODULES = [
     "operations.msa",
     "operations.overlap",
     "operations.util_empirical",
+    "parallel_lists",
     "perf_database",
     # perf_interp.* retired with the Python per-call query stack (#1357 PR-5):
     # per-op interpolation lives in the compiled engine.

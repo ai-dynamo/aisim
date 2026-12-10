@@ -6,6 +6,7 @@
 
 use crate::AicError;
 use crate::common::enums::DatabaseMode;
+use crate::operators::kimi_fused_moe::KimiK31FusedMoeOp;
 use crate::operators::{Op, PerformanceResult, RuntimeContext, Source};
 use crate::perf_database::PerfDatabase;
 use crate::perfmodel::DataType;
@@ -66,6 +67,16 @@ fn qualified_model(name: &str) -> bool {
         })
 }
 
+// Only a primary consisting of the curve itself is certain to succeed at its
+// calibrated coordinates. A sibling in a compound primary could trigger fallback.
+fn is_curve_primary(op: &Op) -> bool {
+    match op.without_identity_wrappers() {
+        Op::Fallback(f) => is_curve_primary(&f.primary),
+        Op::KimiK31FusedAllReduce(_) | Op::KimiK31FusedMoe(_) => true,
+        _ => false,
+    }
+}
+
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum ShapeCoverage {
     Total,
@@ -80,7 +91,7 @@ fn shape_coverage(op: &Op) -> ShapeCoverage {
     use ShapeCoverage::*;
     let combined = |ops: &[Op]| ops.iter().map(shape_coverage).max().unwrap_or(Total);
     match op {
-        Op::KimiK31FusedAllReduce(_) => KimiCurve,
+        Op::KimiK31FusedAllReduce(_) | Op::KimiK31FusedMoe(_) => KimiCurve,
         Op::Embedding(_) | Op::Elementwise(_) | Op::P2P(_) => Total,
         Op::CustomAllReduce(comm) if comm.tp_size <= 1 => Total,
         Op::Nccl(comm) if comm.num_gpus <= 1 => Total,
@@ -110,7 +121,7 @@ enum MissPath {
 fn miss_path<'a>(ops: impl Iterator<Item = &'a Op>) -> MissPath {
     use MissPath::*;
     ops.map(|op| match op {
-        Op::KimiK31FusedAllReduce(_) => Uncovered,
+        Op::KimiK31FusedAllReduce(_) | Op::KimiK31FusedMoe(_) => Uncovered,
         Op::Overlap(group) => miss_path(group.group_a.iter().chain(&group.group_b)),
         Op::TokenScale(scale) => miss_path(std::iter::once(scale.op.as_ref())),
         Op::Fallback(group) => match miss_path(std::iter::once(group.primary.as_ref())) {
@@ -125,56 +136,122 @@ fn miss_path<'a>(ops: impl Iterator<Item = &'a Op>) -> MissPath {
 }
 
 pub(crate) fn validate_spec(spec: &EngineSpec, db: &PerfDatabase) -> Result<(), AicError> {
-    fn visit(
-        ops: &[Op],
+    #[derive(Default)]
+    struct Curves<'a> {
+        allreduce: Vec<(&'a KimiK31FusedAllReduceOp, &'a [Op], bool)>,
+        moe: Vec<(&'a KimiK31FusedMoeOp, &'a [Op], bool)>,
+    }
+
+    fn visit<'a>(
+        ops: &'a [Op],
         decode: bool,
         spec: &EngineSpec,
         db: &PerfDatabase,
+        serial_group: &'a [Op],
+        component_fallback: bool,
+        curves: &mut Curves<'a>,
     ) -> Result<(), AicError> {
         for op in ops {
-            if let Op::KimiK31FusedAllReduce(curve) = op {
-                if !decode || !qualified_deployment(spec, db) {
+            let op = op.without_identity_wrappers();
+            match op {
+                Op::KimiK31FusedAllReduce(_) | Op::KimiK31FusedMoe(_)
+                    if !decode || !qualified_deployment(spec, db) =>
+                {
                     return Err(AicError::InvalidEngineConfig(
-                        "Kimi fused all-reduce requires its native Kimi-K3.1-Pro GB300 TP8 decode deployment".into(),
+                        "Kimi graph calibration requires its native Kimi-K3.1-Pro GB300 TP8 decode deployment".into(),
                     ));
                 }
-                curve.validate_database(db)?;
-            } else {
-                if let Op::Fallback(group) = op
-                    && needs_component_fallback(&group.primary)
-                    && miss_path(group.fallback.iter()) != MissPath::Components
-                {
-                    return Err(AicError::InvalidEngineConfig(format!(
-                        "Kimi graph fallback {} requires component operations for unmeasured shapes",
-                        group.name
-                    )));
+                Op::KimiK31FusedAllReduce(ar) => {
+                    ar.validate_database(db)?;
+                    curves
+                        .allreduce
+                        .push((ar, serial_group, component_fallback));
                 }
-                let preserves_shape = match op {
-                    Op::Fallback(_) | Op::Overlap(_) => true,
-                    Op::TokenScale(scale) => {
-                        scale.numerator != 0 && scale.numerator == scale.denominator
+                Op::KimiK31FusedMoe(moe) => {
+                    moe.validate_database(db)?;
+                    curves.moe.push((moe, serial_group, component_fallback));
+                }
+                _ => {
+                    let covers_primary = if let Op::Fallback(group) = op {
+                        let covered = miss_path(group.fallback.iter()) == MissPath::Components;
+                        if !covered && needs_component_fallback(&group.primary) {
+                            return Err(AicError::InvalidEngineConfig(format!(
+                                "Kimi graph fallback {} requires component operations for unmeasured shapes",
+                                group.name
+                            )));
+                        }
+                        covered
+                    } else {
+                        false
+                    };
+                    let preserves_shape = matches!(op, Op::Fallback(_) | Op::Overlap(_));
+                    for (i, group) in op.child_groups().into_iter().enumerate() {
+                        if group.is_empty() {
+                            continue;
+                        }
+                        // Both sides of a nonempty overlap compete under max. A
+                        // fallback arm executes conditionally. Neither can pay
+                        // the finalize cost on behalf of a different serial arm.
+                        let additive = match op {
+                            Op::Overlap(g) => g.group_a.is_empty() || g.group_b.is_empty(),
+                            Op::Fallback(g) => i == 0 && is_curve_primary(&g.primary),
+                            _ => false,
+                        };
+                        let scope = if additive { serial_group } else { group };
+                        // A missing primary can run this fallback. A missing
+                        // alternate can only be caught by a further ancestor.
+                        let covered = component_fallback || (i == 0 && covers_primary);
+                        visit(
+                            group,
+                            decode && preserves_shape,
+                            spec,
+                            db,
+                            scope,
+                            covered,
+                            curves,
+                        )?;
                     }
-                    _ => false,
-                };
-                for group in op.child_groups().into_iter().filter(|g| !g.is_empty()) {
-                    visit(group, decode && preserves_shape, spec, db)?;
                 }
             }
         }
         Ok(())
     }
-    visit(&spec.generation_ops, true, spec, db)?;
-    visit(&spec.context_ops, false, spec, db)?;
+    let mut curves = Curves::default();
+    let mut validate = |ops, decode| visit(ops, decode, spec, db, ops, false, &mut curves);
+    validate(&spec.generation_ops, true)?;
+    validate(&spec.context_ops, false)?;
     if let Some(vision) = &spec.vision {
         for ops in [
             &vision.patch_ops,
             &vision.transformer_ops,
             &vision.output_ops,
         ] {
-            visit(ops, false, spec, db)?;
+            validate(ops, false)?;
         }
     }
-    Ok(())
+    if curves.moe.is_empty() {
+        return Ok(());
+    }
+    if let ([(ar, ar_group, ar_covered)], [(moe, moe_group, moe_covered)]) =
+        (curves.allreduce.as_slice(), curves.moe.as_slice())
+        && std::ptr::eq(*ar_group, *moe_group)
+        && ar.scale_factor == moe.scale_factor
+        && ar
+            .cells
+            .iter()
+            .map(|r| (r.batch, r.past))
+            .eq(moe.cells.iter().map(|r| (r.batch, r.past)))
+    {
+        if !ar_covered || !moe_covered {
+            return Err(AicError::InvalidEngineConfig(
+                "Kimi deferred-finalize pair requires component operations for unmeasured shapes of both curves".into(),
+            ));
+        }
+        return Ok(());
+    }
+    Err(AicError::InvalidEngineConfig(
+        "Kimi deferred-finalize MoE requires one serial all-reduce/MoE pair with matching scale and coordinates".into(),
+    ))
 }
 
 fn qualified_deployment(spec: &EngineSpec, db: &PerfDatabase) -> bool {
@@ -220,50 +297,74 @@ fn qualified_deployment(spec: &EngineSpec, db: &PerfDatabase) -> bool {
         && qualified_model(&engine.model_name)
 }
 
+pub(super) fn validate_graph_database(
+    scale_factor: f64,
+    db: &PerfDatabase,
+) -> Result<(), AicError> {
+    if !scale_factor.is_finite() || scale_factor <= 0.0 {
+        return Err(AicError::InvalidPerfData("invalid Kimi graph scale".into()));
+    }
+    if db.database_mode != DatabaseMode::Silicon
+        || db.backend != "sglang"
+        || db.system != "gb300"
+        || db.system_spec.gpu.sm_version != Some(103)
+        || db.system_spec.node.num_gpus_per_node != 4
+        || db.system_spec.node.num_gpus_per_rack != Some(72)
+        || !matches!(
+            db.version.as_str(),
+            "0.5.21" | "0.0.0.dev1+ge79de62d2.d20261104"
+        )
+    {
+        return Err(AicError::InvalidEngineConfig(
+            "Kimi calibration requires its GB300 NVL72 SGLang graph data view".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn graph_decode(ctx: &RuntimeContext) -> bool {
+    ctx.num_tokens == ctx.batch_size
+        && ctx.beam_width == 1
+        && ctx.prefix == 0
+        && ctx.num_image_tokens == 0
+        && ctx.gen_seq_imbalance_correction_scale == 1.0
+}
+
+pub(super) fn bracket<T>(
+    cells: &[T],
+    key: impl Fn(&T) -> (u32, u32),
+    batch: u32,
+    past: u32,
+) -> Option<(&T, &T, f64)> {
+    match cells.binary_search_by_key(&(batch, past), &key) {
+        Ok(i) => Some((&cells[i], &cells[i], 0.0)),
+        Err(i) => {
+            let lo = cells.get(i.checked_sub(1)?)?;
+            let hi = cells.get(i)?;
+            if key(lo).0 != batch || key(hi).0 != batch {
+                return None;
+            }
+            let w = f64::from(past - key(lo).1) / f64::from(key(hi).1 - key(lo).1);
+            Some((lo, hi, w))
+        }
+    }
+}
+
 impl KimiK31FusedAllReduceOp {
     pub(crate) fn validate_database(&self, db: &PerfDatabase) -> Result<(), AicError> {
-        if !self.scale_factor.is_finite() || self.scale_factor <= 0.0 {
-            return Err(AicError::InvalidPerfData(
-                "invalid Kimi all-reduce scale".into(),
-            ));
-        }
-        if db.database_mode != DatabaseMode::Silicon
-            || db.backend != "sglang"
-            || db.system != "gb300"
-            || db.system_spec.gpu.sm_version != Some(103)
-            || db.system_spec.node.num_gpus_per_node != 4
-            || db.system_spec.node.num_gpus_per_rack != Some(72)
-            || !matches!(
-                db.version.as_str(),
-                "0.5.21" | "0.0.0.dev1+ge79de62d2.d20261104"
-            )
-        {
-            return Err(AicError::InvalidEngineConfig(
-                "Kimi all-reduce curve requires its GB300 NVL72 SGLang graph data view".into(),
-            ));
-        }
+        validate_graph_database(self.scale_factor, db)?;
         validate_cells(&self.cells)
     }
-
     fn lookup(&self, batch: u32, past: u32) -> Option<(f64, Source)> {
-        match self
-            .cells
-            .binary_search_by_key(&(batch, past), |c| (c.batch, c.past))
-        {
-            Ok(i) => Some((self.cells[i].exposed_ms, Source::Silicon)),
-            Err(i) => {
-                let lo = self.cells.get(i.checked_sub(1)?)?;
-                let hi = self.cells.get(i)?;
-                if lo.batch != batch || hi.batch != batch {
-                    return None;
-                }
-                let w = f64::from(past - lo.past) / f64::from(hi.past - lo.past);
-                Some((
-                    lo.exposed_ms * (1.0 - w) + hi.exposed_ms * w,
-                    Source::Estimated,
-                ))
-            }
-        }
+        let (lo, hi, w) = bracket(&self.cells, |c| (c.batch, c.past), batch, past)?;
+        Some((
+            lo.exposed_ms * (1.0 - w) + hi.exposed_ms * w,
+            if w == 0.0 {
+                Source::Silicon
+            } else {
+                Source::Estimated
+            },
+        ))
     }
 
     pub fn query(
@@ -272,11 +373,7 @@ impl KimiK31FusedAllReduceOp {
         ctx: &RuntimeContext,
     ) -> Result<PerformanceResult, AicError> {
         self.validate_database(db)?;
-        if ctx.num_tokens == ctx.batch_size
-            && ctx.beam_width == 1
-            && ctx.prefix == 0
-            && ctx.num_image_tokens == 0
-            && ctx.gen_seq_imbalance_correction_scale == 1.0
+        if graph_decode(ctx)
             && let Some((cost, source)) = self.lookup(ctx.batch_size, ctx.s)
         {
             let latency = cost * self.scale_factor;

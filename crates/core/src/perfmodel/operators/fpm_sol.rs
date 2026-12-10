@@ -111,10 +111,9 @@ pub(crate) fn op_sol_latency_ms(
             let ratio = f64::from(o.numerator) / f64::from(o.denominator);
             op_sol_latency_ms(&o.op, db, x * ratio, batch * ratio, s, prefix)
         }
-        // This calibration is a silicon-only primary inside Fallback. Its original
-        // communication and norm children still provide the analytic SOL.
-        Op::KimiK31FusedAllReduce(_) => Err(AicError::PerfDatabase(
-            "the Kimi fused all-reduce curve has no SOL model".into(),
+        // The silicon-only primaries use the retained components for the FPM roofline.
+        Op::KimiK31FusedAllReduce(_) | Op::KimiK31FusedMoe(_) => Err(AicError::PerfDatabase(
+            "Kimi fused all-reduce and MoE calibrations use component SOL models".into(),
         )),
         Op::MeasuredComposite(_) => Err(AicError::InvalidEngineConfig(
             "measured composite has no SOL model".into(),

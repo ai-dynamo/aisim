@@ -533,6 +533,24 @@ aisim onboard init \
 
 Replace the model, runtime and hardware inputs with your deployment's values. Framework support currently selects vLLM. Optional tokenizer, chat-template, and AISim revisions are recorded only when supplied.
 
+For a GPU whose system YAML is kept outside the AISim package, add
+`--system-spec /path/to/system.yaml` to the init command. Set `--gpu` to the
+system identifier in the existing FPM data and use its backend version label.
+These options are available in guided and scripted initialization, including
+when using `--model-config`.
+
+| Field or option | Meaning |
+| --- | --- |
+| `system_spec` / `--system-spec PATH` | Local AISim hardware YAML. The request embeds a normalized copy and the plan installs it as `systems/<gpu>.yaml`. Its data directory is `data/<gpu>`. `gpu.sm_version` supplies the request SM, and an explicit `--sm` must agree. |
+| `identity.system_device_name` / `--system-device-name NAME` | Optional CUDA device name recorded with the supplied spec for provenance. Setup and planning do not query the GPU. |
+
+The generated prediction and recommendation configurations search the plan's
+`systems/` directory. Install matching measured timings under
+`systems/data/<gpu>/` and supply the corresponding FPM model/resource profile
+when needed. Collect new measurements with a launcher qualified for that
+hardware. The built-in `onboard collect-fpm --execute` requires packaged
+hardware support.
+
 The backend identity and collection provenance have separate roles:
 
 | Field or option | Meaning |
@@ -1225,6 +1243,8 @@ In addition to the preflight observation, the collector records the actual vLLM 
 ```bash
 python3 -c "import importlib.metadata; print(importlib.metadata.version('vllm'))"
 ```
+
+The pinned TRT-LLM 1.3.0rc29 observer writes `collector-provenance.json` beside its rank file and binds that file to its collection attempt. Besides `cell_id`, `plan_sha256` and `attempt_id`, it records `run_id` and `grid_digest` from the runner's attempt context, `runtime.image_digest` as `sha256:<hex>` of the pinned container, and `rank_artifacts`, which maps each published rank file name to the SHA-256 of its bytes. Aggregation rejects the attempt before it writes any row when a rank file's digest, `run_id` or `grid_digest` differs from that record, when the recorded grid differs from the plan's frozen benchmark points, or when the image digest is missing or differs from the plan's container pin. It also requires the plan's observer bundle to be a verified TRT-LLM 1.3.0rc29 manifest, not only a bundle with a matching digest.
 
 Retain the immutable image/build identity and actual runtime observations when reviewing custom builds. The label does not prove benchmark API support, native result-schema compatibility, memory-adapter support or model/topology/precision compatibility; those checks still apply. In particular, a custom label does not expand the audited memory observer's supported runtime builds.
 

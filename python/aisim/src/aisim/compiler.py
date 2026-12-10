@@ -1270,7 +1270,9 @@ def _worker_engine_args(
     if cache.kvcr is not None:
         payload["kvcr"] = cache.kvcr.model_dump(mode="json")
     if engine.kv_connector is not None:
-        payload["kv_connector"] = engine.kv_connector.model_dump(mode="json")
+        if engine.kv_connector.endpoint is None:
+            raise ValueError("engine.kv_connector.launch starts its workers in predict only")
+        payload["kv_connector"] = engine.kv_connector.model_dump(mode="json", exclude={"launch"})
     if engine.kv_transfer is not None:
         transfer = engine.kv_transfer
         if transfer.bandwidth_gb_per_second is not None:

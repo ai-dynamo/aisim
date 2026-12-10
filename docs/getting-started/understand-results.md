@@ -186,7 +186,11 @@ physical residency during transfers. `capacity_blocks` and `capacity_bytes`
 report the pool's configured capacity.
 
 G1 denotes the device cache. Its lookup counters are summed across workers and
-ranks within each role and sampling interval.
+ranks within each role and sampling interval. The optional
+`prefill_rank_intervals` and `decode_rank_intervals` arrays report preemptions and
+G1 prefix lookups by `worker_id` and `dp_rank`, including ranks that retired
+during the interval. Rows with no observations are omitted. Aggregated
+replay uses the decode array.
 SGLang's pass-local cache-hit/total counters and G1 prefix-cache lookup counters
 describe different populations. Router overlap and averages of per-request hit ratios
 are not substitutes for either. Missing metrics remain unavailable, and a zero
@@ -195,6 +199,12 @@ is not evidence that an unmodeled host metric was measured as zero.
 The exported pass-local cache counters are null when no such observation was
 made in that interval. A measured cold miss has zero hits and a positive token
 denominator. Grouped-cache `total_blocks` is null; use its byte capacity.
+
+The optional `traffic.rank_output_tokens` array attributes delivered tokens
+to the producing worker and attention DP rank. Rows with zero delivered tokens
+are omitted. Disaggregated replay attributes client-visible output to decode
+workers. A row can refer to a worker that retired before the client received
+its output.
 
 Delivered-token counters include tokens delivered before cancellation; headline
 output throughput still uses the existing completed-request cohort. When

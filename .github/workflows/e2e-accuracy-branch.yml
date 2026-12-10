@@ -179,7 +179,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: python/aisim/src/aisim_core/data/op_latency_pin.json
           sparse-checkout-cone-mode: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       - name: Install the CPU campaign environment
@@ -238,7 +238,9 @@ jobs:
           retention-days: 7
 
   shards:
-    environment: ${{ inputs.preview && 'pr-wheel-staging' || 'automated-release' }}
+    environment:
+      name: ${{ inputs.preview && 'pr-wheel-staging' || 'automated-release' }}
+      deployment: ${{ !inputs.preview }}
     name: Evaluate E2E shard ${{ matrix.shard }} (${{ inputs.artifact_key }})
     needs: [wheel, measurements]
     strategy:
@@ -269,7 +271,7 @@ jobs:
           ref: main
           path: trusted
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       - name: Install the trusted credentialed tooling (never receives the evaluated wheel)
@@ -422,7 +424,7 @@ jobs:
           ref: main
           path: trusted
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       - name: Install the trusted credentialed tooling (never receives the evaluated wheel)
@@ -495,7 +497,9 @@ jobs:
           retention-days: 90
 
   agentx:
-    environment: ${{ inputs.preview && 'pr-wheel-staging' || 'automated-release' }}
+    environment:
+      name: ${{ inputs.preview && 'pr-wheel-staging' || 'automated-release' }}
+      deployment: ${{ !inputs.preview }}
     name: Evaluate AgentX shard ${{ matrix.shard }} (${{ inputs.artifact_key }})
     needs: wheel
     strategy:
@@ -525,7 +529,7 @@ jobs:
           ref: main
           path: trusted
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       - name: Install the trusted credentialed tooling (never receives the evaluated wheel)
@@ -642,7 +646,7 @@ jobs:
           ref: main
           path: trusted
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       - name: Install the trusted credentialed tooling (never receives the evaluated wheel)

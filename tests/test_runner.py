@@ -6,8 +6,13 @@
 import json
 import math
 import pickle
+import socket
+import sys
 from dataclasses import fields, replace
+from pathlib import Path
+from types import SimpleNamespace
 
+import psutil
 import pytest
 from pydantic import ValidationError
 
@@ -17,6 +22,7 @@ from aisim.cli_args import build_parser
 from aisim.compiler import prediction_to_replay_spec
 from aisim.config.cli import CorePredictionConfig
 from aisim.config.traffic import SyntheticSource
+from aisim.predict import PredictionExecutionError, run_prediction
 from aisim.replay.config import ReplayCliConfig, ReplayOutputConfig
 from aisim.runner import (
     EngineReplayRunner,
@@ -4060,6 +4066,8 @@ def _aggregated(**worker) -> dict:
             _aggregated(kv_cache={"bytes_per_token": 16, "host_offload": {"num_host_blocks": 16}}),
             "cannot be combined with host_offload",
         ),
+        ({"launch": {"out_dir": "kv", "engine": "fake"}}, {}, "exactly one of endpoint and launch"),
+        ({"endpoint": None, "launch": {"out_dir": "kv"}}, {}, "needs lmcache_config with engine=lmcache"),
         ({"endpoint": "/run/kv-{dp_rank}.sock"}, _aggregated(parallelism={"replicas": 2}), "needs {worker}"),
         ({"endpoint": "/run/kv-{worker}.sock"}, _aggregated(parallelism={"attention_data": 2}), "needs {dp_rank}"),
         (
@@ -4080,6 +4088,150 @@ def test_kv_connector_accepts_distinct_socket_paths_for_multiple_digit_ranks() -
         {"endpoint": endpoint}, **_aggregated(parallelism={"replicas": 12, "attention_data": 11})
     )
     assert config.engine.kv_connector.endpoint == endpoint
+
+
+@pytest.mark.parametrize(
+    ("flag", "value"),
+    [
+        ("--socket", "/tmp/shared.sock"),
+        ("--out-dir", "shared"),
+        ("--tp", "2"),
+        ("--block-size", "32"),
+        ("--engine", "fake"),
+        ("--lmcache-config", "other.yaml"),
+    ],
+)
+@pytest.mark.parametrize("equals", [False, True])
+def test_kv_connector_rejects_launcher_option_overrides(flag, value, equals) -> None:
+    args = [f"{flag}={value}"] if equals else [flag, value]
+    with pytest.raises(ValidationError, match=f"cannot override launcher-owned {flag}"):
+        _kv_connector_prediction(
+            {"endpoint": None, "launch": {"out_dir": "kv", "lmcache_config": "cache.yaml", "args": args}},
+            **_aggregated(parallelism={"replicas": 2}),
+        )
+
+
+class _ConnectingRunner:
+    """Connects to every launched worker as the engine would, then fails the run."""
+
+    def run(self, spec, *, output_requirements=None):
+        endpoint = spec.backend_deployment.agg_engine_args["kv_connector"]["endpoint"]
+        self.sockets = [endpoint.replace("{worker}", str(worker)).replace("{dp_rank}", "0") for worker in range(2)]
+        self.workers = [child for child in psutil.Process().children() if "aisim.kv_connector" in child.cmdline()]
+        self.commands = [worker.cmdline() for worker in self.workers]
+        self.hash_seeds = [worker.environ()["PYTHONHASHSEED"] for worker in self.workers]
+        for path in self.sockets:
+            with socket.socket(socket.AF_UNIX) as client:
+                client.connect(path)
+        raise RuntimeError("the run stops here")
+
+    def close(self) -> None:
+        pass
+
+
+def _script(path: Path, body: str) -> str:
+    path.write_text(f"#!/bin/sh\n{body}\n")
+    path.chmod(0o755)
+    return str(path)
+
+
+def _launched_prediction(runner, out_dir, *, attention_data=1, **launch) -> None:
+    config = _kv_connector_prediction(
+        {"endpoint": None, "launch": {"out_dir": str(out_dir), "engine": "fake", **launch}},
+        **_aggregated(parallelism={"replicas": 2, "attention_data": attention_data}),
+        kvcache_quant_mode="fp8",
+    )
+    with pytest.raises(ValueError, match="starts its workers in predict only"):
+        prediction_to_replay_spec(config, execution_mode="online")
+    capabilities = replace(
+        EngineReplayRunnerFactory(runtime=RecordingRuntime()).capabilities(),
+        supported_execution_modes=("offline", "online"),
+        supports_kv_connector=True,
+    )
+    factory = SimpleNamespace(capabilities=lambda: capabilities, create=lambda _: runner)
+    run_prediction(config, stack="engine", runner_factory=factory, execution_mode="online")
+
+
+def test_launched_kv_connector_workers_serve_the_run_and_leave_with_it(tmp_path) -> None:
+    runner = _ConnectingRunner()
+    python = _script(tmp_path / "python", f'touch "{tmp_path}/used"; exec "{sys.executable}" "$@"')
+    with pytest.raises(PredictionExecutionError, match="the run stops here"):
+        _launched_prediction(runner, tmp_path, python=python, hash_seed=7, args=["--chunk-size", "4"])
+
+    assert (tmp_path / "used").exists()
+    assert runner.hash_seeds == ["7", "7"]
+
+    assert len(runner.workers) == 2
+    assert all(command[-2:] == ["--chunk-size", "4"] for command in runner.commands)
+    assert {command[command.index("--out-dir") + 1] for command in runner.commands} == {
+        str(tmp_path / name) for name in ("0-0", "1-0")
+    }
+    # The worker sizes KV objects with the engine's KV quantization.
+    assert all(command[command.index("--kv-dtype") + 1] == "uint8" for command in runner.commands)
+    assert not any(worker.is_running() for worker in runner.workers)
+    assert not Path(runner.sockets[0]).parent.exists()
+    for name in ("0-0", "1-0"):
+        assert "client disconnected" in json.loads((tmp_path / name / "stats.json").read_text())["error"]
+
+
+def test_a_launched_kv_connector_worker_that_fails_to_start_stops_the_run(tmp_path) -> None:
+    runner = _ConnectingRunner()
+    with pytest.raises(PredictionExecutionError, match="(?s)worker 0-0 exited with status 2; see .*must be positive"):
+        _launched_prediction(runner, tmp_path, args=["--chunk-size", "0"])
+    assert not hasattr(runner, "sockets")
+
+    python = _script(tmp_path / "python", "exec sleep 60")
+    before = set(psutil.Process().children(recursive=True))
+    with pytest.raises(PredictionExecutionError, match="worker 0-0 was not ready after 0.2 s; see"):
+        _launched_prediction(runner, tmp_path, python=python, startup_timeout_s=0.2)
+    assert set(psutil.Process().children(recursive=True)) <= before
+
+
+@pytest.mark.parametrize("attention_data", [1, 2])
+def test_successful_launched_workers_close_normally_and_invalidate_results_on_retry(tmp_path, attention_data) -> None:
+    class SuccessfulRunner:
+        def run(self, spec, *, output_requirements=None):
+            endpoint = spec.backend_deployment.agg_engine_args["kv_connector"]["endpoint"]
+            self.sockets = []
+            for worker in range(2):
+                for rank in range(attention_data):
+                    path = endpoint.format(worker=worker, dp_rank=rank)
+                    self.sockets.append(path)
+                    with socket.socket(socket.AF_UNIX) as client:
+                        client.settimeout(10)
+                        client.connect(path)
+                        with client.makefile("rwb") as stream:
+                            for message in (
+                                {"op": "hello", "v": 1, "dp_rank": rank, "block_size": 64},
+                                {"op": "request", "id": "done", "tokens": [1, 2, 3, 4]},
+                                {"op": "close", "finished": ["done"]},
+                            ):
+                                stream.write(json.dumps(message).encode() + b"\n")
+                                stream.flush()
+                                if message["op"] != "request":
+                                    assert json.loads(stream.readline())["ok"]
+            return ReplayReport(metrics={})
+
+        def close(self):
+            pass
+
+    runner = SuccessfulRunner()
+    _launched_prediction(runner, tmp_path, attention_data=attention_data)
+    assert len(set(runner.sockets)) == 2 * attention_data
+    assert not Path(runner.sockets[0]).parent.exists()
+    for worker in range(2):
+        for rank in range(attention_data):
+            directory = tmp_path / f"{worker}-{rank}"
+            stats = json.loads((directory / "stats.json").read_text())
+            assert "error" not in stats
+            assert stats["client"]["dp_rank"] == rank
+            assert json.loads((directory / "requests.jsonl").read_text())["id"] == "done"
+    with pytest.raises(PredictionExecutionError, match="exited with status 2"):
+        _launched_prediction(runner, tmp_path, attention_data=attention_data, args=["--chunk-size", "0"])
+    for worker in range(2):
+        for rank in range(attention_data):
+            directory = tmp_path / f"{worker}-{rank}"
+            assert not any((directory / name).exists() for name in ("stats.json", "requests.jsonl", "steps.jsonl"))
 
 
 def test_native_replay_tokenizes_on_the_placed_worker() -> None:

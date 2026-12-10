@@ -176,6 +176,7 @@ pub(crate) fn wrap_op(py: Python<'_>, op: Op) -> PyResult<Py<PyAny>> {
         | Op::Glm53Ffn(_)
         | Op::Glm53Primitive(_)
         | Op::KimiK31FusedAllReduce(_)
+        | Op::KimiK31FusedMoe(_)
         | Op::MeasuredComposite(_)
         | Op::Dsv41Linear(_)
         | Op::TokenScale(_) => Ok(Py::new(py, PyOperation { inner: op })?.into_any()),

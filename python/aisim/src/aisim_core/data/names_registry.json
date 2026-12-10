@@ -114,6 +114,14 @@
           ],
           "note": "no AISim system yet; e2e only"
         },
+        "vr_nvl72": {
+          "aliases": [
+            "Vera Rubin NVL72",
+            "NVIDIA Vera Rubin NVL72",
+            "NVIDIA VR NVL72"
+          ],
+          "catalog_placeholder_layers": ["op", "fpm"]
+        },
         "vr200": {
           "aliases": [
             "VR200"

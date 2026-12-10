@@ -676,6 +676,7 @@ impl Availability<'_> {
                 }
             }
             KimiK31FusedAllReduce(op) => op.validate_database(self.db),
+            KimiK31FusedMoe(op) => op.validate_readiness(self.db),
             MeasuredComposite(op) => {
                 op.validate()?;
                 op.validate_database(self.db)
@@ -1718,7 +1719,7 @@ mod tests {
         let roofline =
             |op| crate::operators::fpm_sol::op_sol_latency_ms(op, &db, 1.0, 1.0, 512.0, 0.0);
         assert!(
-            matches!(roofline(&group.primary), Err(AicError::PerfDatabase(s)) if s == "the Kimi fused all-reduce curve has no SOL model")
+            matches!(roofline(&group.primary), Err(AicError::PerfDatabase(s)) if s == "Kimi fused all-reduce and MoE calibrations use component SOL models")
         );
         assert_eq!(roofline(&fallback).unwrap(), expected_ms);
 
@@ -1726,6 +1727,25 @@ mod tests {
         group.fallback.push(dsv4_op("Csa", true, 2));
         assert!(matches!(Op::Fallback(group).query(&diagnostic, &ctx),
             Err(AicError::PerfDatabase(s)) if s.contains("sparse tables")));
+
+        let mut moe = crate::perfmodel::engine::spec::tests::all_op_variants()
+            .into_iter()
+            .find(|op| matches!(op, Op::KimiK31FusedMoe(_)))
+            .unwrap();
+        assert!(matches!(
+            validate(&db, [&moe].into_iter()),
+            Err(AicError::InvalidEngineConfig(_))
+        ));
+        let Op::KimiK31FusedMoe(curve) = &mut moe else {
+            unreachable!()
+        };
+        curve.expert.scale_factor = 92.0;
+        curve.expert.moe_kernel_source = Some(crate::operators::kimi_fused_moe::KERNEL.into());
+        assert!(needs_component_fallback(&moe));
+        let wrapped = Op::Fallback(FallbackOp::new("moe", moe, vec![]));
+        assert!(
+            matches!(validate(&db, [&wrapped].into_iter()), Err(AicError::InvalidPerfData(s)) if s.contains("at 1 tokens"))
+        );
     }
 
     /// A GEMM table with `fp8_static` rows prices `fp8_static` directly, so

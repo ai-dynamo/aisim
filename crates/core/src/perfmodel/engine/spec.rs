@@ -992,6 +992,31 @@ pub(crate) mod tests {
                     }],
                 },
             ),
+            OpSpec::KimiK31FusedMoe(crate::operators::kimi_fused_moe::KimiK31FusedMoeOp {
+                name: "generation_kimi_fused_moe".into(),
+                scale_factor: 1.0,
+                expert: crate::operators::moe::MoeOp::new(
+                    "expert",
+                    3584,
+                    3072,
+                    16,
+                    896,
+                    8,
+                    1,
+                    crate::common::enums::MoeQuantMode::W4a8Mxfp4Mxfp8Trtllm,
+                    "power_law_1.01",
+                ),
+                cells: vec![crate::operators::kimi_fused_moe::MoeCell {
+                    reference: crate::operators::kimi_fused_moe::MoeReference::StandaloneLaneMs(
+                        92.0,
+                    ),
+                    batch: 1,
+                    past: 512,
+                    exposed_front_ms: 1.0,
+                    routed_scale: 0.9,
+                    shared_exposed_ms: 0.0,
+                }],
+            }),
         ];
 
         // Exhaustiveness guard: if a variant is added to `Op`, this match
@@ -1042,6 +1067,7 @@ pub(crate) mod tests {
                 | OpSpec::Glm53Router(_)
                 | OpSpec::Glm53Ffn(_)
                 | OpSpec::Glm53Primitive(_)
+                | OpSpec::KimiK31FusedMoe(_)
                 | OpSpec::KimiK31FusedAllReduce(_)
                 | OpSpec::MeasuredComposite(_)
                 | OpSpec::Dsv41Linear(_)
@@ -1190,7 +1216,12 @@ pub(crate) mod tests {
             "Kimi fused all-reduce index moved"
         );
         assert_eq!(
+            index_of(&all_op_variants()[52]),
             52,
+            "Kimi fused MoE index moved"
+        );
+        assert_eq!(
+            53,
             all_op_variants().len(),
             "all_op_variants() must cover exactly the pinned variant count"
         );

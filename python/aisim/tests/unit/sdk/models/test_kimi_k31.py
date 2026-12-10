@@ -13,12 +13,23 @@ import pytest
 
 from aisim_core import _native
 from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
-from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel, common, config, engine, memory
+from aisim_core.sdk import (
+    ForwardPassPerfModelConfig,
+    RustForwardPassPerfModel,
+    common,
+    config,
+    engine,
+    memory,
+    perf_database,
+)
 from aisim_core.sdk.config_builders import resolve_dspark_nextn, resolve_nextn_auto
 from aisim_core.sdk.errors import InvalidEngineConfigurationError
-from aisim_core.sdk.models import get_model
+from aisim_core.sdk.models import get_model, resolve_context_fmha_by_data
 from aisim_core.sdk.models.helpers import attention_op_keys, resolve_kimi_k3_moe_arch_mode
-from aisim_core.sdk.models.kimi_k31_allreduce import apply_kimi_fused_allreduce, generation_inventory_digest
+from aisim_core.sdk.models.kimi_k31_allreduce import (
+    apply_kimi_fused_allreduce,
+    generation_inventory_digest,
+)
 from aisim_core.sdk.speculation.base import SpeculationConfig
 from aisim_core.sdk.utils import _parse_hf_config_json, get_model_config_from_model_path
 
@@ -84,13 +95,14 @@ def test_k31_gb300_compiles_shipped_allreduce_profile(tmp_path, k31_config, monk
     checkpoint = _write_checkpoint(tmp_path, k31_config)
     monkeypatch.setattr("aisim_core.sdk.models.helpers._resolve_model_checkpoint", lambda *_: (checkpoint, None))
 
-    def compile_wire(version, root):
+    def compile_wire(version, root, shared_layer=False):
         spec = engine.compile_engine(
             "moonshotai/Kimi-K3.1-Pro",
             "gb300",
             "sglang",
             version,
             systems_path=str(root),
+            shared_layer=shared_layer,
             tp_size=8,
             moe_tp_size=8,
             moe_quant_mode="w4a8_mxfp4_mxfp8",
@@ -98,7 +110,8 @@ def test_k31_gb300_compiles_shipped_allreduce_profile(tmp_path, k31_config, monk
         )
         return json.loads(_native.engine_spec_json_from_bincode(spec))
 
-    wire = compile_wire("0.5.21", PACKAGED_SYSTEMS_DIR)
+    wire = compile_wire("0.5.21", PACKAGED_SYSTEMS_DIR, shared_layer=True)
+    (moe,) = [op for op in wire["generation_ops"] if "KimiK31FusedMoe" in op.get("Fallback", {}).get("primary", {})]
     (fused,) = [
         op for op in wire["generation_ops"] if "KimiK31FusedAllReduce" in op.get("Fallback", {}).get("primary", {})
     ]
@@ -118,11 +131,18 @@ def test_k31_gb300_compiles_shipped_allreduce_profile(tmp_path, k31_config, monk
     missing = compile_wire(card["native_version"], custom_root)
     assert fused not in missing["generation_ops"] and all(op in missing["generation_ops"] for op in components)
     assert str(native_slot / path.name) in caplog.text
-    native_slot.symlink_to(path.parent, target_is_directory=True)
+    native_slot.mkdir()
+    (native_slot / path.name).symlink_to(path)
+    native_ar = compile_wire(card["native_version"], custom_root)
+    for ar_only in (native_ar, compile_wire("0.5.21", PACKAGED_SYSTEMS_DIR)):
+        assert fused in ar_only["generation_ops"] and moe not in ar_only["generation_ops"]
+        assert all(op in ar_only["generation_ops"] for op in moe["Fallback"]["fallback"])
+    moe_card = (PACKAGED_SYSTEMS_DIR / profile).with_name("kimi_k31_fused_moe_graph.json")
+    (native_slot / moe_card.name).symlink_to(moe_card)
     native = compile_wire(card["native_version"], custom_root)
     assert native["engine"]["backend_version"] == card["native_version"]
     assert native.get("afd_plan") is None
-    assert fused in native["generation_ops"]
+    assert fused in native["generation_ops"] and moe in native["generation_ops"]
     assert native["context_ops"] == missing["context_ops"] == wire["context_ops"]
     deployment = {**wire["engine"], "backend_version": "0.5.21"}
     for key in ("native_version", "native_image_digest", "config_sha256", "generation_inventory_sha256"):
@@ -157,31 +177,31 @@ def test_k31_gb300_compiles_shipped_allreduce_profile(tmp_path, k31_config, monk
     caplog.clear()
     assert apply_kimi_fused_allreduce(components, wire["engine"], str(tmp_path)) is components
     assert "native calibration is missing" in caplog.text
-    wrapped = _native.op_from_spec_json(json.dumps(fused))
-    assert json.loads(pickle.loads(pickle.dumps(wrapped._primary))._spec_json()) == fused["Fallback"]["primary"]
-    for op in (wrapped, pickle.loads(pickle.dumps(wrapped))):
-        assert json.loads(op._primary._spec_json()) == fused["Fallback"]["primary"]
-        assert [json.loads(child._spec_json()) for child in op._fallback] == components
+    for spec in (fused, moe):
+        wrapped = _native.op_from_spec_json(json.dumps(spec))
+        assert json.loads(pickle.loads(pickle.dumps(wrapped._primary))._spec_json()) == spec["Fallback"]["primary"]
+        for op in (wrapped, pickle.loads(pickle.dumps(wrapped))):
+            assert json.loads(op._primary._spec_json()) == spec["Fallback"]["primary"]
+            assert [json.loads(child._spec_json()) for child in op._fallback] == spec["Fallback"]["fallback"]
+
+    moe_components = moe["Fallback"]["fallback"]
+    gemm = next(op for op in moe_components if "Gemm" in op)
+    serial = [fused["Fallback"]["primary"], moe["Fallback"]["primary"], gemm]
+    primary = {"Overlap": {"name": "serial", "group_a": serial, "group_b": []}}
+    fallback = [*components, *moe_components, gemm]
+    wrapped = _native.op_from_spec_json(
+        json.dumps({"Fallback": {"name": "paired", "primary": primary, "fallback": fallback}})
+    )
+    assert wrapped.get_weights() == sum(child.get_weights() for child in wrapped._fallback)
 
 
 @pytest.mark.parametrize("explicit", [None, common.KVCacheQuantMode.bfloat16])
-def test_k31_unspecified_kv_uses_fp8_in_model_and_task(tmp_path, k31_config, explicit):
-    from aisim.sdk.task_v2 import Task
-
+def test_k31_unspecified_kv_uses_fp8_in_model(tmp_path, k31_config, explicit):
     path = _write_checkpoint(tmp_path, k31_config)
     mc = _model_config(kvcache_quant_mode=explicit, attention_backend="flashmla")
     model = get_model(path, mc, "sglang")
     expected = explicit or common.KVCacheQuantMode.fp8
     assert model.config.kvcache_quant_mode == expected
-    task = Task(
-        serving_mode="agg",
-        model_path=path,
-        system_name="b300_sxm",
-        backend_name="sglang",
-        attention_backend="flashmla",
-        kvcache_quant_mode=explicit,
-    )
-    assert task.kvcache_quant_mode == expected
 
 
 def test_k31_unspecified_kv_requires_fp8_layout(tmp_path, k31_config):
@@ -189,81 +209,45 @@ def test_k31_unspecified_kv_requires_fp8_layout(tmp_path, k31_config):
         get_model(_write_checkpoint(tmp_path, k31_config), _model_config(kvcache_quant_mode=None), "sglang")
 
 
-@pytest.mark.parametrize("database_mode", ["SOL", "sol", "SILICON", "silicon"])
-def test_k31_bf16_analytic_task_validation_does_not_claim_measured_coverage(
-    tmp_path, k31_config, monkeypatch, database_mode
-):
-    from aisim.sdk.task_v2 import Task
-
-    task = Task(
-        serving_mode="agg",
-        model_path=_write_checkpoint(tmp_path, k31_config),
-        system_name="b300_sxm",
-        backend_name="sglang",
-        database_mode=database_mode,
-        kvcache_quant_mode=common.KVCacheQuantMode.bfloat16,
-        fmha_quant_mode=common.FMHAQuantMode.bfloat16,
+def test_k31_bf16_analytic_sol_prices_without_measured_coverage(tmp_path, k31_config):
+    # Analytic BF16 SOL needs no measured DSA rows.
+    model = RustForwardPassPerfModel.best_available(
+        ForwardPassPerfModelConfig(
+            model=_write_checkpoint(tmp_path, k31_config),
+            system="b300_sxm",
+            backend="sglang",
+            worker_type="aggregated",
+            tp=8,
+            moe_tp_size=1,
+            moe_ep_size=8,
+            database_mode="SOL",
+            estimation_mode="op_level",
+            kvcache_quant_mode="bfloat16",
+        )
     )
-    # A packed-FP8-only data-presence list must not veto analytic BF16 SOL.
-    db = SimpleNamespace(supported_quant_mode={"dsa_context_module": ["bfloat16"], "dsa_generation_module": ["fp8"]})
-    monkeypatch.setattr(Task, "_try_load_role_database", lambda self, role: db)
-    if database_mode.upper() == "SILICON":
-        with pytest.raises(ValueError, match="Unsupported dsa_generation_module quant mode 'bfloat16'"):
-            task._check_role_against_db("agg", validate_context=True, validate_generation=True)
-    else:
-        task._check_role_against_db("agg", validate_context=True, validate_generation=True)
-        model = RustForwardPassPerfModel.best_available(
-            ForwardPassPerfModelConfig(
-                model=task.model_path,
-                system="b300_sxm",
-                backend="sglang",
-                worker_type="aggregated",
-                tp=8,
-                moe_tp_size=1,
-                moe_ep_size=8,
-                database_mode=database_mode.upper(),
-                estimation_mode="op_level",
-                kvcache_quant_mode="bfloat16",
-            )
+    assert (
+        model.estimate_forward_pass_time_ms(
+            [
+                {
+                    "version": 1,
+                    "wall_time": 0.0,
+                    "scheduled_requests": {
+                        "num_prefill_requests": 0,
+                        "sum_prefill_tokens": 0,
+                        "num_decode_requests": 1,
+                        "sum_decode_kv_tokens": 4096,
+                    },
+                }
+            ]
         )
-        assert (
-            model.estimate_forward_pass_time_ms(
-                [
-                    {
-                        "version": 1,
-                        "wall_time": 0.0,
-                        "scheduled_requests": {
-                            "num_prefill_requests": 0,
-                            "sum_prefill_tokens": 0,
-                            "num_decode_requests": 1,
-                            "sum_decode_kv_tokens": 4096,
-                        },
-                    }
-                ]
-            )
-            > 0
-        )
+        > 0
+    )
 
 
-@pytest.mark.parametrize("database_mode", ["SILICON", "silicon"])
 @pytest.mark.parametrize("phase", ["context", "generation"])
 @pytest.mark.parametrize("backend", ["flashmla", "trtllm_mla"])
 @pytest.mark.parametrize("has_requested_lane", [False, True])
-def test_k31_silicon_task_requires_selected_physical_lane(
-    tmp_path, k31_config, monkeypatch, phase, backend, has_requested_lane, database_mode
-):
-    from aisim.sdk.task_v2 import Task
-
-    task = Task(
-        model_path=_write_checkpoint(tmp_path, k31_config),
-        system_name="b300_sxm",
-        backend_name="sglang",
-        database_mode=database_mode,
-        attention_backend=backend,
-        gemm_quant_mode=common.GEMMQuantMode.bfloat16,
-        kvcache_quant_mode=common.KVCacheQuantMode.fp8,
-        fmha_quant_mode=common.FMHAQuantMode.bfloat16,
-    )
+def test_k31_silicon_capability_requires_selected_physical_lane(phase, backend, has_requested_lane):
     requested = "flashmla_kv" if backend == "flashmla" else "trtllm"
     other = "trtllm" if backend == "flashmla" else "flashmla_kv"
     bucket = requested if has_requested_lane else other
@@ -273,89 +257,29 @@ def test_k31_silicon_task_requires_selected_physical_lane(
         _context_dsa_module_data={common.FMHAQuantMode.bfloat16: {common.KVCacheQuantMode.fp8: gemm_slice}},
         _generation_dsa_module_data={common.KVCacheQuantMode.fp8: gemm_slice},
     )
-    monkeypatch.setattr(Task, "_try_load_role_database", lambda self, role: db)
-    kwargs = dict(validate_context=phase == "context", validate_generation=phase == "generation")
-    if has_requested_lane:
-        task._check_role_against_db("agg", **kwargs)
+    identity = dict(architecture=ARCHITECTURE, attention_backend=backend, gemm_quant_mode=common.GEMMQuantMode.bfloat16)
+    # BF16 FMHA on an FP8 KV cache: the context table is keyed by FMHA, the generation one by KV.
+    if phase == "context":
+        modes = perf_database.context_fmha_supported_modes(
+            db, "dsa_context_module", common.KVCacheQuantMode.fp8, **identity
+        )
+        assert ("bfloat16" in modes) is has_requested_lane
     else:
-        with pytest.raises(ValueError, match=f"Unsupported dsa_{phase}_module quant mode"):
-            task._check_role_against_db("agg", **kwargs)
+        modes = perf_database.dsa_generation_supported_modes(db, **identity)
+        assert ("fp8" in modes) is has_requested_lane
 
 
-def test_fpm_cell_precision_is_independent_of_context_op_precision(tmp_path, k31_config, monkeypatch):
-    from aisim.sdk.task_v2 import Task
-
+def test_fpm_cell_precision_is_independent_of_context_op_precision(tmp_path, k31_config):
     k31_config["quantization_config"] = {"quant_method": "fp8"}
     k31_config["quant_algo"] = "fp8"
     db = SimpleNamespace(
         supported_quant_mode={"dsa_context_module": ["bfloat16"], "dsa_generation_module": ["bfloat16"]},
     )
-    monkeypatch.setattr(Task, "_try_load_role_database", lambda self, role: db)
-    monkeypatch.setattr(Task, "_context_fmha_supported_modes", lambda *args: {"bfloat16"})
-    task = Task(
-        model_path=_write_checkpoint(tmp_path, k31_config),
-        system_name="b300_sxm",
-        backend_name="sglang",
-        database_mode="SILICON",
-        attention_backend="flashmla",
-        kvcache_quant_mode=common.KVCacheQuantMode.fp8,
-        forward_model="fpm",
+    mc = _model_config(
+        kvcache_quant_mode=common.KVCacheQuantMode.fp8, attention_backend="flashmla", forward_model="fpm"
     )
-    assert task.build_model_config(role="agg").fmha_quant_mode == common.FMHAQuantMode.fp8
-    task._check_role_against_db("agg", validate_context=True, validate_generation=True)
-
-
-@pytest.mark.parametrize("backend", ["flashmla", "trtllm_mla", None])
-@pytest.mark.parametrize("fmha", [common.FMHAQuantMode.bfloat16, common.FMHAQuantMode.fp8])
-def test_k31_fp8_sol_task_does_not_require_measured_generation_dtype(tmp_path, k31_config, monkeypatch, backend, fmha):
-    from aisim.sdk.task_v2 import Task
-
-    task = Task(
-        model_path=_write_checkpoint(tmp_path, k31_config),
-        system_name="b300_sxm",
-        backend_name="sglang",
-        database_mode="SOL",
-        attention_backend=backend,
-        kvcache_quant_mode=common.KVCacheQuantMode.fp8,
-        fmha_quant_mode=fmha,
-    )
-    db = SimpleNamespace(
-        supported_quant_mode={"dsa_context_module": ["bfloat16"], "dsa_generation_module": ["bfloat16"]}
-    )
-    monkeypatch.setattr(Task, "_try_load_role_database", lambda self, role: db)
-    if backend is None:
-        with pytest.raises(ValueError, match="FP8 KV requires attention_backend"):
-            task._check_role_against_db("agg", validate_context=True, validate_generation=True)
-    else:
-        task._check_role_against_db("agg", validate_context=True, validate_generation=True)
-
-
-@pytest.mark.parametrize("has_fp8_compute", [False, True])
-def test_k31_analytic_fp8_fmha_still_requires_hardware_compute(tmp_path, k31_config, monkeypatch, has_fp8_compute):
-    from aisim.sdk.task_v2 import Task
-    from aisim_core.sdk.errors import MissingSystemFlopsError
-
-    task = Task(
-        model_path=_write_checkpoint(tmp_path, k31_config),
-        system_name="b300_sxm",
-        backend_name="sglang",
-        database_mode="SOL",
-        attention_backend="flashmla",
-        gemm_quant_mode=common.GEMMQuantMode.bfloat16,
-        moe_quant_mode=common.MoEQuantMode.bfloat16,
-        kvcache_quant_mode=common.KVCacheQuantMode.fp8,
-        fmha_quant_mode=common.FMHAQuantMode.fp8,
-    )
-    gpu = {"bfloat16_tc_flops": 1.0}
-    if has_fp8_compute:
-        gpu["fp8_tc_flops"] = 1.0
-    db = SimpleNamespace(supported_quant_mode={"dsa_context_module": ["bfloat16"]}, system_spec={"gpu": gpu})
-    monkeypatch.setattr(Task, "_try_load_role_database", lambda self, role: db)
-    if has_fp8_compute:
-        task._check_role_against_db("agg", validate_context=True, validate_generation=False)
-    else:
-        with pytest.raises(MissingSystemFlopsError, match="fp8_tc_flops"):
-            task._check_role_against_db("agg", validate_context=True, validate_generation=False)
+    resolve_context_fmha_by_data(mc, _write_checkpoint(tmp_path, k31_config), db, "sglang", is_context_role=True)
+    assert mc.fmha_quant_mode == common.FMHAQuantMode.fp8
 
 
 def test_k31_parser_preserves_backbone_and_marks_sparse_layers(k31_config):
@@ -722,11 +646,9 @@ def test_local_kimi_moe_mode_matches_checkpoint_identity(tmp_path, k31_config, a
     assert resolve_kimi_k3_moe_arch_mode(local, "h200_sxm", "sglang") is None
 
 
-@pytest.mark.parametrize("mode", ["SOL", "sol", "SILICON", "silicon"])
+@pytest.mark.parametrize("mode", ["SOL", "SILICON"])
 @pytest.mark.parametrize("measured", [False, True])
-def test_inferred_k31_fmha_sol_is_independent_of_measured_rows(tmp_path, k31_config, monkeypatch, mode, measured):
-    from aisim.sdk.task_v2 import Task
-
+def test_inferred_k31_fmha_sol_is_independent_of_measured_rows(tmp_path, k31_config, mode, measured):
     # Declare FP8 compute inference while the exact physical DSA slice is BF16.
     k31_config["quantization_config"] = {"quant_method": "fp8"}
     k31_config["quant_algo"] = "fp8"
@@ -734,7 +656,7 @@ def test_inferred_k31_fmha_sol_is_independent_of_measured_rows(tmp_path, k31_con
     kv = common.KVCacheQuantMode.fp8
     gemm = common.GEMMQuantMode.bfloat16
     db = SimpleNamespace(
-        _default_database_mode=common.DatabaseMode[mode.upper()],
+        _default_database_mode=common.DatabaseMode[mode],
         supported_quant_mode={"dsa_context_module": ["bfloat16"]} if measured else {},
         _context_dsa_module_data={
             common.FMHAQuantMode.bfloat16: {kv: {gemm: {ARCHITECTURE: {"flashmla_kv": {12: object()}}}}}
@@ -742,17 +664,7 @@ def test_inferred_k31_fmha_sol_is_independent_of_measured_rows(tmp_path, k31_con
         if measured
         else {},
     )
-    monkeypatch.setattr(Task, "_try_load_role_database", lambda self, role: db)
-    monkeypatch.setattr("aisimulate.sdk.task_v2.resolve_sglang_mla_compute", lambda *args, **kwargs: None)
-    task = Task(
-        model_path=path,
-        system_name="b300_sxm",
-        backend_name="sglang",
-        database_mode=mode,
-        attention_backend="flashmla",
-        gemm_quant_mode=gemm,
-        kvcache_quant_mode=kv,
-    )
-    expected = common.FMHAQuantMode.bfloat16 if measured and mode.upper() == "SILICON" else common.FMHAQuantMode.fp8
-    assert task.fmha_quant_mode == expected
-    assert task.build_model_config(role="agg").fmha_quant_mode == expected
+    mc = _model_config(gemm_quant_mode=gemm, kvcache_quant_mode=kv, attention_backend="flashmla")
+    resolve_context_fmha_by_data(mc, path, db, "sglang", is_context_role=True)
+    expected = common.FMHAQuantMode.bfloat16 if measured and mode == "SILICON" else common.FMHAQuantMode.fp8
+    assert get_model(path, mc, "sglang").config.fmha_quant_mode == expected

@@ -107,13 +107,14 @@ from its mutable tag alone.
 
 ### DSA operations
 
-The [pinned operation dataset](https://huggingface.co/datasets/ai-dynamo/aisim-data/tree/e5e998aca50175005e703c353d60cadefc7aaa87/data/op-latency)
+The [pinned operation dataset](https://huggingface.co/datasets/ai-dynamo/aisim-data/tree/f8fa028b6baab37fa6e427ab9cf8d9769f4a57e9/data/op-latency)
 provides native CUDA graph decode rows on H100 SXM, H200 SXM, B200 SXM,
 B300 SXM, GB200 and GB300. Each system covers the original 11 decode
-coordinates at TP1/2/4/8. GB300 TP8 also includes batch 1 and 4 at history
-512. The 312 prefill rows use the native eager context path. The strict
-native Rust `silicon` lookup reproduces the published latency at all 578
-coordinates. The manifests link graph timings to rank samples and runtime
+coordinates at TP1/2/4/8. GB300 and B300 SXM also include TP8 at batch 1 and 4
+with history 512. The 312 prefill rows use the native eager context path. The strict
+native Rust `silicon` lookup reproduced the 578 coordinates in the preceding
+[DSA release](https://huggingface.co/datasets/ai-dynamo/aisim-data/tree/e5e998aca50175005e703c353d60cadefc7aaa87/data/op-latency).
+The manifests link graph timings to rank samples and runtime
 provenance.
 
 The November 9 expanded dataset covers H100, H200, B200, GB200 and GB300 at
@@ -141,6 +142,9 @@ For op-level decode on the qualified SGLang graph, including the packaged 0.5.21
 `kimi_k31_fused_allreduce_graph.json` prices the collective time exposed after compute
 overlap at batches 1 and 4 and past lengths of 512–6,144 tokens. Other shapes use component pricing.
 Recompiling without this optional card logs its absence and uses the components.
+The paired `kimi_k31_fused_moe_graph.json` card uses native MXFP4 expert timings.
+The packaged 0.5.21 profile reads these timings from the shared data layer.
+Disabling that layer keeps component MoE pricing. [Four-point validation](https://github.com/ai-dynamo/aisim/blob/dbefe703be8b380798515e3358a1f4aa7ca68220/benchmarks/evidence/collector/kimi-k31-moe-gb300-tp8/gb300-tp8-graph-refresh.json)
 
 The text-decoder FPM roofline combines gated DSA with KDA state traffic. The
 measured vLLM configuration used FP8 sparse KV, BF16 convolution state and FP32
