@@ -221,7 +221,10 @@ DP, the sample counts one pass and the longest modeled forward among working
 ranks. Different workers can overlap, so this sum is worker time. An interval
 counts the full duration of each forward that completes in it. Empty passes
 are excluded. Aggregated replay uses the decode field.
-SGLang multimodal prefill includes the modeled vision encoder time.
+For SGLang, the forward time of a pass with multimodal prefill includes any
+modeled vision encoder time. See where AISim
+[adds the encoder time](https://github.com/ai-dynamo/aisim/blob/5843b958bcb732a2b8e697a0079e0fd18c6b7f0f/crates/core/src/engine/scheduler/sglang/core.rs#L1345-L1351)
+and [records the batch duration](https://github.com/ai-dynamo/aisim/blob/3a7fb7d7113e75bb19aa7bbf1963417e64d0b71a/crates/core/src/engine/scheduler/rank.rs#L576-L583).
 
 Capture adds memory proportional to requests, lifecycle events, and samples
 times live ranks, plus output tokens awaiting detokenization receipt. The CLI
