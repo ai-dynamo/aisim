@@ -134,6 +134,8 @@ and explicit SGLang attention backend. When a role uses external AIC timing,
 its saved timing-model config supplies these settings and its FPM runtime version;
 roles without either evaluated config use the top-level selections.
 TRT-LLM's Hopper cache-layout selection reads the evaluated role's systems paths.
+If those paths cannot establish the GPU's SM version, DeepSeek V4 FP8 export
+raises `SweeperCandidateError`; restore the evaluated system specification before exporting.
 Snapshot `unknown` sentinels for KV precision and
 attention backend leave those runtime choices unset. Explicit SGLang attention
 backends require templates for 0.5.11 or newer; older templates omit the selector,
@@ -145,6 +147,8 @@ Disaggregated exports also reject different KV dtypes, including a runtime-defau
 choice paired with an explicit choice whose compatibility cannot be established.
 SGLang accepts equivalent `fp8`/`fp8_e4m3` aliases; vLLM NIXL requires identical
 literal dtype settings for its handshake.
+TRT-LLM also rejects mixed role dtypes before rendering; mixed-precision KV
+transfer is not qualified by this export path.
 NVFP4 KV requires vLLM 0.20.0rc1 or newer, or SGLang 0.5.16 or newer.
 Both roles may leave precision unset or `unknown`, retaining the same runtime
 default choice. A mixed default/explicit pair is rejected before writing artifacts.
@@ -166,6 +170,10 @@ even when `backend_version` is a numeric dataset label. Historical profiles
 without this evidence use a literal release version from `backend_version`;
 an unparseable label requires recorded runtime evidence or export fails with
 `SweeperCandidateError`. All roles must use the same serving version.
+Profile lookup uses the evaluated role's `backend_version` when present, falling
+back to the top-level version. Precision comes from that deployment, so external
+timing configs need not repeat its quantization fields. Conflicting precision
+overrides are rejected.
 Environment overrides must not silently replace
 those choices. It rejects combinations it cannot lower, including analytical
 AFD/EPD and heterogeneous P/D hardware. AFD predictions instead produce their

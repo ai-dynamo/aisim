@@ -135,15 +135,15 @@ def _role_model_config(config: Mapping[str, Any], role: str) -> dict[str, Any]:
     return resolved
 
 
-def _role_runtime_version(
-    config: Mapping[str, Any], model_config: Mapping[str, Any], role: str, *, hardware_sku: str
-) -> str:
-    """Select templates and capabilities by serving version, never an FPM dataset label."""
+def _role_deployment_config(config: Mapping[str, Any], role: str, *, hardware_sku: str) -> tuple[dict[str, Any], str]:
+    """Resolve precision and serving version from the evaluated role's deployment."""
+    model_config = _role_model_config(config, role)
     version = config["backend_version"]
     profile_value = model_config.get("fpm_profile", config.get("fpm_profile"))
     if profile_value is not None:
         from aisim_core.sdk.fpm_profile import load_fpm_profile
 
+        version = model_config.get("backend_version") or version
         prefix = "" if role == "agg" else f"{role}_"
         try:
             deployment = load_fpm_profile(profile_value).select(
@@ -159,17 +159,22 @@ def _role_runtime_version(
                 cp_size=config.get(f"{prefix}cp", 1),
                 worker_type="aggregated" if role == "agg" else role,
             )
+            modes = deployment.quantization_kwargs()
+            deployment.validate_overrides(**{key: model_config.get(key) for key in modes})
         except (KeyError, TypeError, ValueError) as exc:
             raise SweeperCandidateError(f"{role}: could not select the evaluated FPM deployment: {exc}") from exc
+        # External timing configs need not repeat the profile's precision.
+        # Use the same selected deployment for runtime and dtype checks.
+        model_config.update(modes)
         memory = deployment.resources.runtime_memory
         # Historical profiles without observed version evidence use their
         # literal release coordinate, as in support.plan's runtime selection.
         if memory is not None and memory.runtime_framework_version is not None:
             version = memory.runtime_framework_version
     if version == "current" and profile_value is None:
-        return version
+        return model_config, version
     try:
-        return str(Version(version))
+        return model_config, str(Version(version))
     except (InvalidVersion, TypeError) as exc:
         raise SweeperCandidateError(
             f"{role}: could not establish the serving runtime version; "
@@ -477,8 +482,7 @@ def from_sweeper_candidate(
     runtime_versions: set[str] = set()
     expected_gpus = 0
     for role in active_roles:
-        model_config = _role_model_config(config, role)
-        runtime_version = _role_runtime_version(config, model_config, role, hardware_sku=hardware_sku)
+        model_config, runtime_version = _role_deployment_config(config, role, hardware_sku=hardware_sku)
         runtime_versions.add(runtime_version)
         if len(runtime_versions) != 1:
             raise SweeperCandidateError("deployment generation requires one serving runtime version for all roles")
@@ -519,7 +523,13 @@ def from_sweeper_candidate(
                 or config.get("systems_paths")
             )
             spec = load_system_spec(hardware_sku, systems_paths=roots)
-            if int(spec.get("gpu", {}).get("sm_version", -1)) == 90:
+            sm_version = spec.get("gpu", {}).get("sm_version")
+            if type(sm_version) is not int or sm_version <= 0:
+                raise SweeperCandidateError(
+                    f"{role}: DeepSeek V4 FP8 KV-cache layout requires a known GPU SM version for "
+                    f"{hardware_sku!r}; make the evaluated systems specification available"
+                )
+            if sm_version == 90:
                 kv_cache_dtype = "fp8_ds_mla"
         sizing, count = _role_sizing(
             config,
@@ -545,15 +555,17 @@ def from_sweeper_candidate(
         workers[role] = count
         expected_gpus += count * int(sizing.extra["gpus_per_worker"])
 
-    if mode == "disagg" and backend in {"sglang", "vllm"}:
+    if mode == "disagg" and backend in {"sglang", "vllm", "trtllm"}:
         # SGLang compares effective types; vLLM NIXL also hashes their literal
-        # runtime spelling. An unset/auto choice cannot establish compatibility
-        # with an explicit choice without resolving the checkpoint and runtime.
+        # runtime spelling. TRT-LLM's shared dtype rule and unqualified mixed-
+        # precision KV transfer also require matching choices. An unset/auto
+        # choice cannot establish compatibility with an explicit choice without
+        # resolving the checkpoint and runtime.
         kv_dtypes = {role: sizing.extra.get("kv_cache_dtype") or "auto" for role, sizing in roles.items()}
         if backend == "sglang":
             kv_dtypes = {role: "fp8_e4m3" if dtype == "fp8" else dtype for role, dtype in kv_dtypes.items()}
         if len(set(kv_dtypes.values())) > 1:
-            runtime = "SGLang" if backend == "sglang" else "vLLM NIXL"
+            runtime = {"sglang": "SGLang", "vllm": "vLLM NIXL", "trtllm": "TRT-LLM"}[backend]
             raise SweeperCandidateError(
                 f"{runtime} disaggregated workers require matching KV-cache dtypes; "
                 f"got {kv_dtypes}. Use the saved prediction YAML for this candidate."

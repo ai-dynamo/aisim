@@ -329,20 +329,27 @@ def test_sglang_sflow_rejects_unproven_cache_compatibility(profile, prefill, dec
     "prefill,decode",
     [("bfloat16", "fp8"), ("fp8", "bfloat16"), ("fp8", "nvfp4"), (None, "fp8"), ("fp8", None)],
 )
-def test_sglang_disagg_rejects_incompatible_kv_dtypes_before_writing_artifacts(prefill, decode, tmp_path):
+@pytest.mark.parametrize(
+    "backend,version,runtime", [("sglang", "0.5.18", "SGLang"), ("trtllm", "1.3.0rc14", "TRT-LLM")]
+)
+def test_disagg_rejects_incompatible_kv_dtypes_before_writing_artifacts(
+    prefill, decode, backend, version, runtime, tmp_path
+):
     # SGLang v0.5.18 disaggregation/common/conn.py checks the cache dtype
     # advertised by prefill against decode's dtype during bootstrap.
     candidate = _disagg_candidate(
         model_name="Qwen/Qwen3-32B",
-        backend="sglang",
-        backend_version="0.5.18",
+        backend=backend,
+        backend_version=version,
         adapters={},
         forward_pass_estimators={
             "prefill": {"config": {"kvcache_quant_mode": prefill}},
             "decode": {"config": {"kvcache_quant_mode": decode}},
         },
     )
-    with pytest.raises(SweeperCandidateError, match="SGLang disaggregated workers require matching KV-cache dtypes"):
+    with pytest.raises(
+        SweeperCandidateError, match=f"{runtime} disaggregated workers require matching KV-cache dtypes"
+    ):
         request = from_sweeper_candidate(
             json.loads(json.dumps(candidate)),
             workload={"isl": 1024, "osl": 128},
@@ -491,6 +498,11 @@ def _candidate_with_runtime_profile(mode, label, runtime, *, resolved):
 @pytest.mark.parametrize("label", ["my-vllm-patch-3", "0.1.0"])
 def test_fpm_export_uses_observed_runtime_for_capabilities_and_templates(mode, source, label, tmp_path):
     candidate = _candidate_with_runtime_profile(mode, label, "0.25.1", resolved=source != "top-level")
+    if source != "top-level":
+        # External roles can use a dataset coordinate different from the search's.
+        candidate["config"]["backend_version"] = "0.29.0"
+        for estimator in candidate["config"]["forward_pass_estimators"].values():
+            estimator["config"]["backend_version"] = label
     if source == "external":
         for role, estimator in candidate["config"].pop("forward_pass_estimators").items():
             candidate["config"][f"{role}_timing_model"] = {
@@ -510,6 +522,63 @@ def test_fpm_export_uses_observed_runtime_for_capabilities_and_templates(mode, s
         assert _cli_flag_value(artifacts[f"cli_args_{role}"], "--kv-cache-dtype") == "nvfp4"
     assert label not in artifacts["run_0.sh"]
     subprocess.run(["bash", "-n", str(tmp_path / "run_0.sh")], check=True)
+
+
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+@pytest.mark.parametrize("source", ["top-level", "estimator", "external"])
+@pytest.mark.parametrize("runtime", ["0.25.1", "0.19.0"])
+def test_fpm_export_preserves_profile_precision_without_redundant_override(mode, source, runtime, tmp_path):
+    candidate = _candidate_with_runtime_profile(mode, "my-vllm-patch-3", runtime, resolved=source != "top-level")
+    config = candidate["config"]
+    if source == "top-level":
+        config.pop("kvcache_quant_mode")
+    else:
+        # The raw role delegates precision to its FPM deployment, even though
+        # the unresolved search inputs contain a different precision.
+        config["kvcache_quant_mode"] = "bfloat16"
+        for role, estimator in config["forward_pass_estimators"].items():
+            estimator["config"].pop("kvcache_quant_mode")
+            if source == "external":
+                config[f"{role}_timing_model"] = {"type": "external", "provider": "aic", "config": estimator["config"]}
+        if source == "external":
+            config.pop("forward_pass_estimators")
+
+    def export():
+        return generate_from_request(
+            from_sweeper_candidate(
+                json.loads(json.dumps(candidate)),
+                workload={"isl": 1024, "osl": 128},
+                model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+                output_dir=str(tmp_path / "generated"),
+            )
+        )
+
+    if runtime == "0.19.0":
+        with pytest.raises(SweeperCandidateError, match="NVFP4 KV-cache deployment requires vLLM"):
+            export()
+        assert not (tmp_path / "generated").exists()
+    else:
+        artifacts = export()
+        roles = ("agg",) if mode == "agg" else ("prefill", "decode")
+        for role in roles:
+            assert _cli_flag_value(artifacts[f"cli_args_{role}"], "--kv-cache-dtype") == "nvfp4"
+        tokens = shlex.split(artifacts["run_0.sh"])
+        assert tokens.count("--kv-cache-dtype") == len(roles)
+        assert all(tokens[i + 1] == "nvfp4" for i, token in enumerate(tokens) if token == "--kv-cache-dtype")
+        subprocess.run(["bash", "-n", str(tmp_path / "generated" / "run_0.sh")], check=True)
+
+
+def test_fpm_export_rejects_precision_override_conflicting_with_profile(tmp_path):
+    candidate = _candidate_with_runtime_profile("agg", "my-vllm-patch-3", "0.25.1", resolved=True)
+    candidate["config"]["forward_pass_estimators"]["agg"]["config"]["kvcache_quant_mode"] = "bfloat16"
+    with pytest.raises(SweeperCandidateError, match="FPM profile identity conflict: kvcache_quant_mode"):
+        from_sweeper_candidate(
+            candidate,
+            workload={"isl": 1024, "osl": 128},
+            model_facts=ModelFacts(is_moe=False),
+            output_dir=str(tmp_path / "generated"),
+        )
+    assert not (tmp_path / "generated").exists()
 
 
 @pytest.mark.parametrize("mode", ["agg", "disagg"])
@@ -683,3 +752,32 @@ def test_trtllm_deepseek_v4_export_uses_evaluated_system_roots(mode, source, roo
         assert engine["kv_cache_config"]["dtype"] == "fp8_ds_mla"
     # No process-global systems-path mutation was needed to find SM90.
     assert explicit_systems_paths() == previous_roots
+
+
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+@pytest.mark.parametrize("sm_version", [None, -1, "invalid", False])
+def test_trtllm_deepseek_v4_export_rejects_unknown_gpu_generation(mode, sm_version, tmp_path):
+    roots = tmp_path / "systems-on-sweep-host"
+    if sm_version is not None:
+        roots.mkdir()
+        (roots / "h200_sxm.yaml").write_text(yaml.safe_dump({"gpu": {"sm_version": sm_version}}))
+    candidate = (_agg_candidate if mode == "agg" else _disagg_candidate)(
+        model_name="deepseek-ai/DeepSeek-V4-Flash",
+        backend="trtllm",
+        backend_version="1.4.0rc2",
+        hardware_sku="h200_sxm",
+        adapters={},
+    )
+    roles = ("agg",) if mode == "agg" else ("prefill", "decode")
+    candidate["config"]["forward_pass_estimators"] = {
+        role: {"config": {"kvcache_quant_mode": "fp8", "systems_paths": [str(roots)]}} for role in roles
+    }
+    with pytest.raises(SweeperCandidateError, match="DeepSeek V4 FP8 KV-cache layout requires a known GPU SM version"):
+        request = from_sweeper_candidate(
+            json.loads(json.dumps(candidate)),
+            workload={"isl": 1024, "osl": 128},
+            model_facts=ModelFacts(is_moe=True, architecture="DeepseekV4ForCausalLM"),
+            output_dir=str(tmp_path / "generated"),
+        )
+        generate_from_request(request)
+    assert not (tmp_path / "generated").exists()
