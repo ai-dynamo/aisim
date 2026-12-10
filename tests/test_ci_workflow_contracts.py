@@ -5680,16 +5680,17 @@ def test_current_release_tools_stamp_and_validate_historical_manifests(
         text = re.sub(r"(?m)^crate-type = .*\n", "", core_manifest.read_text())
         core_manifest.write_text(text.replace("[lib]\n", '[lib]\ncrate-type = ["rlib", "cdylib"]\n', 1))
         assert tomllib.loads(core_manifest.read_text())["lib"]["crate-type"] == ["rlib", "cdylib"]
-        # Releases through 0.15.0 also declare the `aiconfigurator` command that main removed.
+        # Releases through 0.15.0 also declare the `aiconfigurator` and `aisimulate` commands that main removed.
         project = tmp_path / "python/aisim/pyproject.toml"
         project.write_text(
             project.read_text().replace(
                 "[project.scripts]\n",
-                '[project.scripts]\naiconfigurator = "aisim.legacy_cli.entrypoint:main"\n',
+                '[project.scripts]\naiconfigurator = "aisim.legacy_cli.entrypoint:main"\n'
+                'aisimulate = "aisim.supervision:main"\n',
                 1,
             )
         )
-        assert "aiconfigurator" in tomllib.loads(project.read_text())["project"]["scripts"]
+        assert {"aiconfigurator", "aisimulate"} <= tomllib.loads(project.read_text())["project"]["scripts"].keys()
     if not inherit_version:
         core_manifest.write_text(
             core_manifest.read_text().replace("version.workspace = true", f'version = "{base_version}"')
@@ -5701,7 +5702,11 @@ def test_current_release_tools_stamp_and_validate_historical_manifests(
                 target.read_text()
                 .replace('name = "aisim"', 'name = "aisimulate"')
                 .replace('name = "aisim-core"', 'name = "aisimulate-core"')
-                .replace('aisim = "aisim.supervision:main"\n', "")
+                # A release under the old name declares its command under that name.
+                .replace(
+                    'aisim = "aisim.supervision:main"\n',
+                    "" if base_version != current_version else 'aisimulate = "aisim.supervision:main"\n',
+                )
                 .replace("aisim.supervision", "aisimulate.supervision")
                 .replace("aisim.legacy_cli", "aisimulate.legacy_cli")
             )
@@ -6244,6 +6249,31 @@ def test_release_manifest_discovery_rejects_unknown_tool_only_manifests(tmp_path
         release_artifacts.check_manifests()
 
 
+def test_current_manifest_check_rejects_the_removed_aisimulate_command(tmp_path, monkeypatch):
+    # AISim 0.15.0 is the last release that ships the `aisimulate` command. Only a release root
+    # whose committed manifest declares it is still checked with it.
+    for name in ("Cargo.toml", "crates/core/Cargo.toml", "python/aisim/pyproject.toml", "scripts/pyproject.toml"):
+        target = tmp_path / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes((REPOSITORY_ROOT / name).read_bytes())
+    monkeypatch.setattr(release_artifacts, "ROOT", tmp_path)
+    monkeypatch.setattr(
+        release_artifacts, "EXPECTED_PYTHON_PROJECTS", {tmp_path / "python/aisim/pyproject.toml": "aisim"}
+    )
+    monkeypatch.setattr(release_artifacts, "EXPECTED_CRATE", tmp_path / "crates/core/Cargo.toml")
+    release_artifacts.check_manifests()
+    project = tmp_path / "python/aisim/pyproject.toml"
+    project.write_text(
+        project.read_text().replace(
+            "[project.scripts]\n", '[project.scripts]\naisimulate = "aisim.supervision:main"\n', 1
+        )
+    )
+    with pytest.raises(AssertionError):
+        release_artifacts.check_manifests()
+    monkeypatch.setattr(release_artifacts, "REQUIRE_AISIMULATE_COMMAND", True)
+    release_artifacts.check_manifests()
+
+
 def test_core_crate_builds_only_as_an_rlib():
     # Any other crate type makes Cargo finish this crate's whole compile before it
     # starts a dependent such as Dynamo. maturin adds the wheel's cdylib on its own
@@ -6270,8 +6300,14 @@ def test_wheel_identity_rejects_missing_and_mixed_product_builds(tmp_path, packa
 
 
 @pytest.mark.parametrize(
-    "package,alias,legacy_command",
-    [("aisim", True, False), ("aisim", True, True), ("aisimulate", False, True), ("aisimulate", True, True)],
+    "package,alias,legacy_command,former_command",
+    [
+        ("aisim", True, False, False),
+        ("aisim", True, False, True),
+        ("aisim", True, True, True),
+        ("aisimulate", False, True, True),
+        ("aisimulate", True, True, True),
+    ],
 )
 @pytest.mark.parametrize(
     "failure",
@@ -6288,12 +6324,13 @@ def test_wheel_identity_rejects_missing_and_mixed_product_builds(tmp_path, packa
         "missing-command",
         "alias",
         "legacy-command",
+        "former-command",
         "wrong-target",
         "extra-script",
     ],
 )
 def test_release_output_checks_embedded_identity_and_scripts(
-    tmp_path, monkeypatch, package, alias, legacy_command, failure
+    tmp_path, monkeypatch, package, alias, legacy_command, former_command, failure
 ):
     version = "0.14.0" if package == "aisim" else "0.13.0"
     monkeypatch.setattr(release_artifacts, "ROOT", tmp_path)
@@ -6301,6 +6338,7 @@ def test_release_output_checks_embedded_identity_and_scripts(
     monkeypatch.setattr(release_artifacts, "CRATE_PACKAGE", f"{package}-core")
     monkeypatch.setattr(release_artifacts, "REQUIRE_CLI_ALIAS", alias)
     monkeypatch.setattr(release_artifacts, "REQUIRE_LEGACY_COMMAND", legacy_command)
+    monkeypatch.setattr(release_artifacts, "REQUIRE_AISIMULATE_COMMAND", former_command)
     output = tmp_path / "dist"
     output.mkdir()
     (output / f"{package}-core-{version}.crate").write_bytes(b"crate fixture")
@@ -6308,13 +6346,17 @@ def test_release_output_checks_embedded_identity_and_scripts(
         (tmp_path / name).write_text(f"fixture legal text for {name}\n")
     namespace = "aisim" if package == "aisim" else "aisimulate"
     monkeypatch.setattr(release_artifacts, "PYTHON_NAMESPACE", namespace)
-    scripts = {"aisimulate": f"{namespace}.supervision:main"}
+    # The command every release of this shape has: `aisimulate` through 0.15.0, `aisim` after it.
+    command = "aisimulate" if former_command else "aisim"
+    scripts = {}
+    if former_command:
+        scripts["aisimulate"] = f"{namespace}.supervision:main"
     if legacy_command:
         scripts["aiconfigurator"] = f"{namespace}.legacy_cli.entrypoint:main"
     if alias:
         scripts["aisim"] = f"{namespace}.supervision:main"
     if failure == "missing-command":
-        del scripts["aisimulate"]
+        del scripts[command]
     elif failure == "alias":
         if alias:
             del scripts["aisim"]
@@ -6326,8 +6368,14 @@ def test_release_output_checks_embedded_identity_and_scripts(
             del scripts["aiconfigurator"]
         else:
             scripts["aiconfigurator"] = f"{namespace}.legacy_cli.entrypoint:main"
+    elif failure == "former-command":
+        # A release ships the `aisimulate` command exactly when its committed manifest declares it.
+        if former_command:
+            del scripts["aisimulate"]
+        else:
+            scripts["aisimulate"] = f"{namespace}.supervision:main"
     elif failure == "wrong-target":
-        scripts["aisimulate"] = "wrong.module:main"
+        scripts[command] = "wrong.module:main"
     elif failure == "extra-script":
         scripts["unexpected"] = f"{namespace}.supervision:main"
     embedded_name = "other-product" if failure == "name" else package

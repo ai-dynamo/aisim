@@ -48,6 +48,14 @@ def _forbid_distribution_files(name: str, fragments: tuple[str, ...]) -> None:
         raise RuntimeError(f"distribution {name!r} contains forbidden files: {forbidden}")
 
 
+def _forbid_console_scripts(name: str, scripts: tuple[str, ...]) -> None:
+    entry_points = importlib.metadata.distribution(name).entry_points
+    commands = {entry.name for entry in entry_points if entry.group == "console_scripts"}
+    declared = sorted(commands.intersection(scripts))
+    if declared:
+        raise RuntimeError(f"distribution {name!r} declares removed console scripts: {declared}")
+
+
 def _verify_metadata() -> str:
     wheel_version = _distribution_version("aisim")
     if wheel_version is None:
@@ -115,6 +123,8 @@ def _verify_payload() -> None:
             "aisimulate_core/",
         ),
     )
+    # AISim 0.15.0 is the last release that ships the `aisimulate` command.
+    _forbid_console_scripts("aisim", ("aisimulate",))
 
     resources = importlib.resources.files("aisim_core")
     required_resources = (

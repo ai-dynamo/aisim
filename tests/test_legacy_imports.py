@@ -9,6 +9,7 @@ import importlib.util
 import os
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -55,6 +56,12 @@ def test_removed_alias_package_cannot_be_run_as_a_module():
     assert "No module named aisimulate" in result.stderr
 
 
+def test_project_declares_only_the_aisim_command():
+    # AISim 0.15.0 is the last release that ships the `aisimulate` command.
+    manifest = Path(__file__).resolve().parents[1] / "python/aisim/pyproject.toml"
+    assert tomllib.loads(manifest.read_text())["project"]["scripts"] == {"aisim": "aisim.supervision:main"}
+
+
 def test_legacy_plugin_namespace_remains_discoverable(monkeypatch):
     from aisim._legacy import plugin_entry_points
 
@@ -73,19 +80,13 @@ def test_legacy_plugin_namespace_remains_discoverable(monkeypatch):
 def test_module_execution_and_console_commands_share_cli():
     environment = {**os.environ, "NO_COLOR": "1"}
     results = []
-    for program, command in (
-        ("aisim", [sys.executable, "-m", "aisim", "--help"]),
-        ("aisim", [str(Path(sys.executable).parent / "aisim"), "--help"]),
-        ("aisimulate", [str(Path(sys.executable).parent / "aisimulate"), "--help"]),
+    for command in (
+        [sys.executable, "-m", "aisim", "--help"],
+        [str(Path(sys.executable).parent / "aisim"), "--help"],
     ):
         output = subprocess.run(command, capture_output=True, text=True, check=True, env=environment, timeout=30).stdout
-        prefix = f"usage: {program} "
-        assert output.startswith(prefix), output
-        # Launcher identity intentionally differs; all remaining help must match.
-        # argparse indents wrapped usage lines by the program name's width, so
-        # compare the usage block without its line breaks and indentation.
-        usage, separator, rest = output.partition("\n\n")
-        results.append("usage: <command> " + " ".join(usage.removeprefix(prefix).split()) + separator + rest)
+        assert output.startswith("usage: aisim "), output
+        results.append(output)
     assert len(set(results)) == 1
 
 

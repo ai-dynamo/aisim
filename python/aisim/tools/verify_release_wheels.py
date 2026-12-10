@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import configparser
 import json
 import re
 import subprocess
@@ -56,6 +57,16 @@ def _wheel_files(wheel: Path) -> tuple[set[str], Message]:
             raise RuntimeError(f"{wheel.name}: expected one METADATA file, found {metadata_paths}")
         metadata = message_from_bytes(archive.read(metadata_paths[0]))
     return names, metadata
+
+
+def _console_scripts(wheel: Path, names: set[str]) -> set[str]:
+    entry_points = configparser.RawConfigParser()
+    entry_points.optionxform = str
+    with zipfile.ZipFile(wheel) as archive:
+        for name in sorted(names):
+            if name.endswith(".dist-info/entry_points.txt"):
+                entry_points.read_string(archive.read(name).decode("utf-8"))
+    return set(entry_points.options("console_scripts")) if entry_points.has_section("console_scripts") else set()
 
 
 def _payload_files(names: set[str]) -> set[str]:
@@ -211,6 +222,9 @@ def _verify_wheel(wheel: Path, expected_payload: set[str]) -> set[str]:
     )
     if legacy:
         raise RuntimeError(f"{wheel.name}: removed legacy import packages are still present: {legacy}")
+    # AISim 0.15.0 is the last release that ships the ``aisimulate`` command.
+    if "aisimulate" in _console_scripts(wheel, names):
+        raise RuntimeError(f"{wheel.name}: removed console script is still declared: aisimulate")
     removed = _spica_entries(names)
     if removed:
         raise RuntimeError(f"{wheel.name}: removed Spica payload is still present: {removed}")
