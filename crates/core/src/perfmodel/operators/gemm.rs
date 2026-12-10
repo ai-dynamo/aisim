@@ -1660,7 +1660,7 @@ mod tests {
                         GemmQuantMode::Fp8,
                         GemmQuantMode::Sq,
                         GemmQuantMode::Fp8Block,
-                        GemmQuantMode::Fp8Ootb,
+                        GemmQuantMode::Nvfp4,
                         GemmQuantMode::Bfloat16,
                         GemmQuantMode::Int4Wo,
                     ] {

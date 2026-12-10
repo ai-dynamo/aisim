@@ -609,7 +609,6 @@ pub(crate) fn gemm_quant_by_name(name: &str) -> Option<GemmQuantMode> {
         "fp8_static" => Fp8Static,
         "sq" => Sq,
         "fp8_block" => Fp8Block,
-        "fp8_ootb" => Fp8Ootb,
         "nvfp4" => Nvfp4,
         "nvfp4_wo" => Nvfp4Wo,
         "w4a16_nvfp4" => W4a16Nvfp4,

@@ -244,10 +244,13 @@ def _route_lane_density_through_the_stub(monkeypatch):
 
 
 def test_engine_spec_schema_version_includes_kda_recurrent_dtype():
-    """KDA recurrent dtype extends the positional op payload (schema 32)."""
+    """KDA recurrent dtype extends the positional op payload (schema 32).
+
+    Schema 33 removed ``fp8_ootb`` from the GEMM modes, which renumbers the modes after it.
+    """
     from aisim_core.sdk import engine
 
-    assert engine.ENGINE_SPEC_SCHEMA_VERSION == 32
+    assert engine.ENGINE_SPEC_SCHEMA_VERSION == 33
 
 
 def test_lanes_outside_the_known_vocabulary_stay_reachable():
