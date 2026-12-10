@@ -64,6 +64,8 @@ from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
+from aisim_core.fpm_profile import MAX_DRAFT_TOKENS
+
 logger = logging.getLogger(__name__)
 
 SCHEMA_NAME = "aic_fpm_learned_forward_perf"
@@ -949,8 +951,9 @@ def _write_training_checkpoint(
 _MAX_NEXTN = 2**32 - 1
 
 
-# Configuration validation accepts nextn (and MTP depth) 0..=5, so a deeper artifact could never be constructed.
-_MAX_TRAINED_NEXTN = 5
+# Configuration validation accepts nextn (and MTP depth) up to this limit, so a deeper artifact could never be
+# constructed.
+_MAX_TRAINED_NEXTN = MAX_DRAFT_TOKENS
 
 
 def _is_nextn(value: Any) -> bool:
@@ -1510,8 +1513,8 @@ def _build_parser() -> argparse.ArgumentParser:
         "--nextn",
         type=int,
         default=None,
-        help="MTP draft depth of the steps (0 to 5), for telemetry that does not record spec_num_steps "
-        "(default: read from the steps, else 0); recorded as metadata.nextn",
+        help=f"MTP draft depth of the steps (0 to {MAX_DRAFT_TOKENS}), for telemetry that does not record "
+        "spec_num_steps (default: read from the steps, else 0); recorded as metadata.nextn",
     )
     tr.add_argument(
         "--early-stopping",

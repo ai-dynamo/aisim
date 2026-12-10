@@ -19,6 +19,7 @@ from aisim.config.engine import NgramSpeculationConfig
 from aisim.main import main
 from aisim.recommend import recommendation_to_sweeper
 from aisim.sweeper.config import SearchSpace
+from aisim_core.fpm_profile import MAX_DRAFT_TOKENS
 
 # Reuse the SDK's attributed checkpoint fixtures for actual draft cost graphs.
 from python.aisim.tests.unit.sdk.speculation.test_dense_draft_schemes import REPLAY_SCHEMES, REPLAY_TARGET
@@ -76,7 +77,7 @@ def _run(raw, *, capture_per_request=False):
     "overrides",
     [
         {"num_speculative_tokens": 0},
-        {"num_speculative_tokens": 6},
+        {"num_speculative_tokens": MAX_DRAFT_TOKENS + 1},
         {"num_speculative_tokens": True},
         {"num_speculative_tokens": 2.5},
         {"acceptance_rates": [1.0]},

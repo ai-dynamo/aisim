@@ -26,6 +26,7 @@ from aisim.sweeper.config import SearchSpace
 from aisim.sweeper.forward_pass_estimator import ForwardPassEstimatorResolutionError, ForwardPassEstimatorResolver
 from aisim.sweeper.state_snapshot import SnapshotRole, _validate_fitted
 from aisim_core.data.default_systems import default_systems_path
+from aisim_core.fpm_profile import MAX_DRAFT_TOKENS
 from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel
 from aisim_core.sdk.perf_database import resolve_query_version
 
@@ -223,6 +224,10 @@ def test_a_snapshot_pins_only_its_own_role(snapshots):
         (lambda raw, w: raw["engine"].update(backend_version="0.10.0"), r"engine.backend_version='0.10.0' conflicts"),
         (lambda raw, w: raw["engine"].update(gemm_quant_mode="fp8"), r"engine.gemm_quant_mode='fp8' conflicts"),
         (lambda raw, w: raw["engine"].update(nextn=1, nextn_accepted=0.5), r"engine.nextn=1 conflicts"),
+        (
+            lambda raw, w: raw["engine"].update(nextn={"choices": [0, 1]}, nextn_accepted={1: 0.5}),
+            r"a nextn domain conflicts with .*fitted at one draft depth",
+        ),
         (lambda raw, w: raw["engine"].update(hardware="b200_sxm"), r"hardware='b200_sxm' conflicts"),
         (
             lambda raw, w: w["timing"].update(estimation_mode="fpm_interpolation"),
@@ -1053,15 +1058,15 @@ def test_regression_snapshot_restores_equivalent_mtp_depths(tmp_path, depth, sav
         model.close()
 
 
-@pytest.mark.parametrize("depth", [6, 6.0])
+@pytest.mark.parametrize("depth", [MAX_DRAFT_TOKENS + 1, float(MAX_DRAFT_TOKENS + 1)])
 def test_a_regression_fitted_with_more_mtp_drafts_than_replay_runs_restores(tmp_path, depth):
-    # Cost schemes may exceed Replay's 1-5 limit; legacy nextn may not.
+    # Cost schemes may exceed Replay's draft-depth limit; legacy nextn may not.
     model = _planner("decode", kinds=("decode",), speculation={"kind": "mtp", "params": {"depth": depth}})
     try:
         saved = model.save_state_snapshot(tmp_path / "snapshot")
         query = [_rank(0, 2, 2048)]
         expected = model.estimate_forward_pass_time_ms(query)
-        for spelling in (6, 6.0):
+        for spelling in (MAX_DRAFT_TOKENS + 1, float(MAX_DRAFT_TOKENS + 1)):
             restored = RustForwardPassPerfModel.best_available(
                 {**saved, "speculation": {"kind": "mtp", "params": {"depth": spelling}}}
             )
@@ -1070,8 +1075,8 @@ def test_a_regression_fitted_with_more_mtp_drafts_than_replay_runs_restores(tmp_
                 assert restored.estimate_forward_pass_time_ms(query) == expected
             finally:
                 restored.close()
-        with pytest.raises(ValueError, match="nextn must be in 0..=5"):
-            RustForwardPassPerfModel.best_available({**saved, "nextn": 6, "speculation": None})
+        with pytest.raises(ValueError, match=f"nextn must be in 0..={MAX_DRAFT_TOKENS}"):
+            RustForwardPassPerfModel.best_available({**saved, "nextn": MAX_DRAFT_TOKENS + 1, "speculation": None})
     finally:
         model.close()
 

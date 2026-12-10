@@ -249,7 +249,7 @@ checkpoint, so an `mtp` deployment records the profile `model` and
 enforce this, but selectors compare these fields exactly. A table recorded with
 other draft values fails with `No FPM cell matches`.
 
-The initial identity contract permits vLLM pure TP with DP1/PP1/CP1 and 1–5
+The initial identity contract permits vLLM pure TP with DP1/PP1/CP1 and 1–16
 draft tokens. Acceptance length belongs to replay progress, not this timing
 selector. Omitting `execution_profile` preserves existing AR profile JSON and
 cell keys. Consumption requires explicit `estimation_mode: fpm_interpolation`,

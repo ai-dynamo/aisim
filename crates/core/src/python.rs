@@ -18,6 +18,7 @@ use crate::engine::{
 };
 use crate::memo::{Memo, OnThread};
 use crate::perfmodel::afd::model::{AfdForwardPassPerfModel, AfdTimingConfig};
+use crate::perfmodel::config::MAX_DRAFT_TOKENS;
 use crate::perfmodel::engine::runtime::{
     FpmRankTerms, IterationDispatch, MixedPass, PerOpSlotValue, RANK_MEMO_CAPACITY, RankDetail,
     RankDiagnostics, RankOperation, RankPricing,
@@ -593,7 +594,10 @@ impl AicTimingConfig {
             "AIC timing parallel sizes tp, pp, attention_dp, moe_tp_size, \
              moe_ep_size, cp_size, and dcp must be positive"
         );
-        ensure!(self.nextn <= 5, "AIC nextn must be in 0..=5");
+        ensure!(
+            self.nextn <= MAX_DRAFT_TOKENS,
+            "AIC nextn must be in 0..={MAX_DRAFT_TOKENS}"
+        );
         self.speculative_depth()?;
         ensure!(
             self.moe_tp_size.is_some() == self.moe_ep_size.is_some(),
@@ -7933,8 +7937,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut identity = unknown_regression_identity(ForwardPassWorkerType::Decode);
         identity.speculation = Some(
-            serde_json::from_value(serde_json::json!({"kind": "mtp", "params": {"depth": 6}}))
-                .unwrap(),
+            serde_json::from_value(
+                serde_json::json!({"kind": "mtp", "params": {"depth": MAX_DRAFT_TOKENS + 1}}),
+            )
+            .unwrap(),
         );
         let mut model = ForwardPassPerfModel::best_available(identity).unwrap();
         model
@@ -7942,7 +7948,7 @@ mod tests {
             .unwrap();
         let saved = model
             .save_state_snapshot(
-                dir.path().join("depth-six"),
+                dir.path().join("too-deep"),
                 &crate::StateSnapshotOptions::default(),
             )
             .unwrap();
@@ -7954,7 +7960,7 @@ mod tests {
         };
         for missing_state in [false, true] {
             if missing_state {
-                std::fs::remove_file(dir.path().join("depth-six/state.bin")).unwrap();
+                std::fs::remove_file(dir.path().join("too-deep/state.bin")).unwrap();
             }
             let error = resolve_role_timing(
                 &mut role.clone(),
@@ -7966,13 +7972,14 @@ mod tests {
                 &mut serde_json::Map::new(),
             )
             .err()
-            .expect("depth six is valid for cost prediction, but not replay");
+            .expect("a depth past the limit is valid for cost prediction, but not replay");
             let error = format!("{error:#}");
+            let depth_error = format!("1..{MAX_DRAFT_TOKENS} draft tokens");
             if missing_state {
                 assert!(error.contains("state.bin"), "{error}");
-                assert!(!error.contains("1..5 draft tokens"), "{error}");
+                assert!(!error.contains(&depth_error), "{error}");
             } else {
-                assert!(error.contains("1..5 draft tokens"), "{error}");
+                assert!(error.contains(&depth_error), "{error}");
             }
         }
     }
@@ -8537,7 +8544,7 @@ mod tests {
         config.nextn = 0;
         config.speculation = Some(
             serde_json::from_value(serde_json::json!({
-                "kind": "ngram", "params": {"num_speculative_tokens": 6}
+                "kind": "ngram", "params": {"num_speculative_tokens": MAX_DRAFT_TOKENS + 1}
             }))
             .unwrap(),
         );
@@ -8617,7 +8624,7 @@ mod tests {
     #[test]
     fn replay_rejects_unsupported_depth_and_unmodeled_ngram_parameters() {
         for payload in [
-            serde_json::json!({"kind": "mtp", "params": {"depth": 6}}),
+            serde_json::json!({"kind": "mtp", "params": {"depth": MAX_DRAFT_TOKENS + 1}}),
             serde_json::json!({"kind": "ngram", "params": {"num_speculative_tokens": 2, "trigger_rate": 0.5}}),
         ] {
             let mut config = aic_config();

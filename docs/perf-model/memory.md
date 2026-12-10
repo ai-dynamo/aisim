@@ -805,7 +805,7 @@ slots are unsupported.
 | `page_size_bytes` | Padded page size shared by attention and state groups. |
 | `state_groups` | Number of state pages in one complete working state. |
 | `prefix_match_unit` | Positive divisor of the block length. |
-| `num_speculative_states` | Full-state scratch copies, equal to the measured draft depth, from zero through five. |
+| `num_speculative_states` | Full-state scratch copies, equal to the measured draft depth, from zero through sixteen. |
 
 The native budget returns `replay_cache`. This descriptor excludes one reserved
 null page and includes working-state and speculative scratch reservations.

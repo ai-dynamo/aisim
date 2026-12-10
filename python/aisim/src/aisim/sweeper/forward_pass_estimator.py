@@ -180,7 +180,8 @@ class ForwardPassEstimatorResolver:
             transfer_policy = tuple(transfer_policy)
         controls = self._search_space.role_estimator_controls.get(role, {})
         nextn = sample.get("aic_nextn")
-        if nextn is None:
+        # Under a searched depth, None is the candidate without speculative decoding.
+        if nextn is None and self._search_space.aic_nextn_choices is None:
             nextn = self._search_space.aic_nextn
         estimator_config = deepcopy(controls.get("estimator_config", self._search_space.estimator_config))
         path = sample.get(f"{role}_fpm_parquet_path")

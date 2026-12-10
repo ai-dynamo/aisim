@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     ForwardPassPerfModel, ForwardPassPerfModelConfig, ForwardPassWorkerType, FpmExecutionBinding,
 };
+use crate::perfmodel::config::MAX_DRAFT_TOKENS;
 use crate::{AicError, BackendKind, MemoryBreakdown};
 
 const MAX_EXACT_BYTES: u64 = 1 << 53;
@@ -350,8 +351,10 @@ impl FpmMambaCache {
             .is_none_or(|bytes| bytes > MAX_EXACT_BYTES)
         {
             "mamba_cache.page_size_bytes times state_groups must not exceed 2**53"
-        } else if self.num_speculative_states > 5 {
-            "mamba_cache.num_speculative_states must be at most 5"
+        } else if self.num_speculative_states > MAX_DRAFT_TOKENS {
+            return Err(invalid(format!(
+                "mamba_cache.num_speculative_states must be at most {MAX_DRAFT_TOKENS}"
+            )));
         } else {
             return Ok(());
         };
@@ -1324,6 +1327,11 @@ mod tests {
             );
         }
         resources.mamba_cache.as_mut().unwrap().state_storage = "full_state".into();
+        for (states, valid) in [(MAX_DRAFT_TOKENS, true), (MAX_DRAFT_TOKENS + 1, false)] {
+            let mut cache = resources.mamba_cache.clone().unwrap();
+            cache.num_speculative_states = states;
+            assert_eq!(cache.validate().is_ok(), valid, "{states} states");
+        }
         let mut missing_policy = serde_json::to_value(&resources).unwrap();
         missing_policy["mamba_cache"]
             .as_object_mut()

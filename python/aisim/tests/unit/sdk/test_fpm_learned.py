@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from aisim_core.fpm_profile import MAX_DRAFT_TOKENS
 from aisim_core.sdk import fpm_learned
 
 from . import fpm_reference
@@ -772,18 +773,19 @@ def test_training_nextn_requires_verify_widths_in_request_lists():
 
 
 def test_trained_depth_must_be_one_a_configuration_accepts():
-    """Configuration validation accepts nextn and MTP depth 0..=5; validate_artifact keeps the loader's u32 bound."""
-    with pytest.raises(ValueError, match=r"nextn must be an integer in \[0, 5\]"):
-        fpm_learned.training_nextn([[_decode_fpm(1, 50, 0.01)]], 6)
-    assert fpm_learned.training_nextn([[_decode_fpm(1, 50, 0.01)]], 5) == 5
-    for steps in (6, 2**32):
+    """Configuration validation bounds nextn and MTP depth; validate_artifact keeps the loader's u32 bound."""
+    deepest = MAX_DRAFT_TOKENS
+    with pytest.raises(ValueError, match=rf"nextn must be an integer in \[0, {deepest}\]"):
+        fpm_learned.training_nextn([[_decode_fpm(1, 50, 0.01)]], deepest + 1)
+    assert fpm_learned.training_nextn([[_decode_fpm(1, 50, 0.01)]], deepest) == deepest
+    for steps in (deepest + 1, 2**32):
         for width_only in (False, True):
             fpm = _mtp_fpm(1, 50, 0.01, steps=steps)
             if width_only:
                 del fpm["scheduled_requests"]["spec_num_steps"]
-            with pytest.raises(ValueError, match=rf"recorded MTP depth {steps} is outside \[0, 5\]"):
+            with pytest.raises(ValueError, match=rf"recorded MTP depth {steps} is outside \[0, {deepest}\]"):
                 fpm_learned.training_nextn([[fpm]])
-    assert fpm_learned.training_nextn([[_mtp_fpm(1, 50, 0.01, steps=5)]]) == 5
+    assert fpm_learned.training_nextn([[_mtp_fpm(1, 50, 0.01, steps=deepest)]]) == deepest
 
 
 def test_train_rejects_an_identity_at_another_depth(monkeypatch):

@@ -18,7 +18,7 @@ from aisim_core.sdk.rust_engine_step import UNKNOWN_IDENTITY
 from .capacity import resolve_model_context_length
 from .config.cli import CorePredictionConfig, CoreRecommendationConfig
 from .config.common import ENGINE_MODEL_CONTROL_FIELDS
-from .config.engine import is_afd_worker, resolve_block_size
+from .config.engine import accepted_draft_tokens, draft_depths, is_afd_worker, resolve_block_size
 from .config.traffic import TrafficPredictionConfig
 from .config_adapter import (
     CompiledSweepProvider,
@@ -258,8 +258,7 @@ def recommendation_to_sweeper(
             if name in engine and name in config.engine.model_fields_set
         }
     )
-    if engine.get("nextn"):
-        search_space["aic_nextn"] = engine["nextn"]
+    search_space.update(_draft_depth_search_space(config.engine))
     search_space["role_estimator_controls"] = {
         ("agg" if role == "aggregated" else role): {
             name: deepcopy(raw.get("timing", {})[name])
@@ -368,6 +367,25 @@ def recommendation_to_sweeper(
             "sweep": sweep,
         }
     )
+
+
+def _draft_depth_search_space(engine: Any) -> dict[str, Any]:
+    """Lower ``engine.nextn`` and ``engine.nextn_accepted``, fixed or as a search domain.
+
+    ``aic_nextn`` and ``nextn_accepted`` carry the deepest depth, at which the
+    Sweeper enumerates the parallel shapes that fit before a candidate is drawn.
+    A domain adds the choices and the acceptance of each.
+    """
+    depths = draft_depths(engine.nextn)
+    deepest = max(depths)
+    if not deepest:
+        return {}
+    accepted = {depth: accepted_draft_tokens(engine.nextn_accepted, depth) for depth in depths if depth}
+    lowered: dict[str, Any] = {"aic_nextn": deepest, "nextn_accepted": accepted[deepest]}
+    if len(depths) > 1:
+        lowered["aic_nextn_choices"] = depths
+        lowered["nextn_accepted_by_nextn"] = accepted
+    return lowered
 
 
 def _choices(value: Any, *, default: list[Any]) -> list[Any]:

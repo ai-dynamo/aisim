@@ -24,6 +24,7 @@ from aisim_core._native import (
     validate_afd_attention_tp,
     validate_afd_routing_location,
 )
+from aisim_core.fpm_profile import MAX_DRAFT_TOKENS
 from aisim_core.sdk.rust_engine_step import UNKNOWN_IDENTITY
 
 from .capacity import materialize_aic_num_gpu_blocks, reject_pipeline_parallelism, resolve_model_context_length
@@ -668,8 +669,8 @@ def _materialize_afd_engine_role(
     raw_nextn = _pop_matching_aliases(dict(raw), "nextn", ("aic_nextn", "nextn"), None)
     if raw_nextn is not None and metadata.get("nextn") is not None and raw_nextn != metadata["nextn"]:
         raise ValueError("AFD nextn conflicts with performance model metadata")
-    if raw_nextn is not None and (type(raw_nextn) is not int or not 0 <= raw_nextn <= 5):
-        raise ValueError("AFD aic_nextn must be an integer in 0..=5")
+    if raw_nextn is not None and (type(raw_nextn) is not int or not 0 <= raw_nextn <= MAX_DRAFT_TOKENS):
+        raise ValueError(f"AFD aic_nextn must be an integer in 0..={MAX_DRAFT_TOKENS}")
     nextn = raw_nextn if raw_nextn is not None else int(metadata.get("nextn") or 0)
     context_length = metadata.get("context_length")
     if raw.get("max_model_len") is not None:
@@ -810,8 +811,8 @@ def _materialize_afd_engine_role(
         # accepted tokens is built by the scheduling core from the RANK
         # config's aic_nextn — without it the decode passes silently emit one
         # token per pass.
-        if nextn > 5:
-            raise InvalidRunnerError(f"AFD aic_nextn must be in 1..=5, got {nextn}")
+        if nextn > MAX_DRAFT_TOKENS:
+            raise InvalidRunnerError(f"AFD aic_nextn must be in 1..={MAX_DRAFT_TOKENS}, got {nextn}")
         nextn_accepted = _pop_matching_aliases(
             dict(raw), "nextn_accepted", ("aic_nextn_accepted", "nextn_accepted"), metadata.get("nextn_accepted")
         )
@@ -1886,8 +1887,8 @@ def _materialize_engine_role(
     nextn = _pop_alias(rank, "aic_nextn", ("aic_nextn", "nextn"))
     if nextn is not None:
         nextn = _positive_int(nextn, f"engine provider {role} aic_nextn")
-        if nextn > 5:
-            raise ValueError(f"engine provider {role} aic_nextn must be in 1..=5")
+        if nextn > MAX_DRAFT_TOKENS:
+            raise ValueError(f"engine provider {role} aic_nextn must be in 1..={MAX_DRAFT_TOKENS}")
         rank["aic_nextn"] = nextn
 
     accept_rates = _pop_alias(

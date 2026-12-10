@@ -716,6 +716,8 @@ def _pin_engine_identity(value: dict[str, Any], snapshots: list[SnapshotRole]) -
             value[name] = saved
 
     nextn, owner = _agreed(snapshots, lambda snapshot: snapshot.nextn)
+    if value.get("aic_nextn_choices") is not None:
+        raise ValueError(f"a nextn domain conflicts with {owner.describe()}, which was fitted at one draft depth")
     current = value.get("aic_nextn")
     if (current or 0) != nextn and current is not None:
         raise _conflict(owner, "engine.nextn", current, nextn)

@@ -10,7 +10,7 @@ import pytest
 from pydantic import ValidationError
 
 import aisim_core
-from aisim_core.fpm_profile import FpmModelProfile, FpmSpeculativeExecutionProfile
+from aisim_core.fpm_profile import MAX_DRAFT_TOKENS, FpmModelProfile, FpmSpeculativeExecutionProfile
 from aisim_core.sdk import RustForwardPassPerfModel, fpm_profile
 from aisim_core.sdk.fpm_identity import LEGACY_EXECUTION_IDENTITY, speculative_execution_identity
 
@@ -108,7 +108,7 @@ def test_legacy_profile_json_and_identity_do_not_gain_default_execution_fields()
     "field,value",
     [
         ("num_draft_tokens", 0),
-        ("num_draft_tokens", 6),
+        ("num_draft_tokens", MAX_DRAFT_TOKENS + 1),
         ("num_draft_tokens", True),
         ("num_draft_tokens", 3.0),
         ("method", "ngram"),
