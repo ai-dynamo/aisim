@@ -39,14 +39,15 @@ does not participate in source generation. Open-loop and existing trace inputs
 retain their current behavior. Integrations such as Dynamo must opt into the
 generated source after adopting a crate release containing this API.
 
-## Source layout and upstream syncs
+## Source layout
 
-The former AIConfigurator Rust crate is kept as a stable mirror subtree under
-`src/perfmodel/`. The crate root contains only the small compatibility aliases
-needed by that imported source and the public namespace boundary. Keeping the
-implementation together instead of interleaving it with replay makes future
-AIConfigurator commits path-rewritable and reviewable while still producing a
-single crates.io package.
+The former AIConfigurator Rust crate lives under `src/perfmodel/`. It was
+imported once and is maintained here; AISim no longer synchronizes it with
+AIConfigurator. The crate root contains only the small compatibility aliases
+needed by that imported source and the public namespace boundary. The
+implementation stays together in that directory, instead of interleaved with
+replay, because moving it has no benefit. The crate still produces a single
+crates.io package.
 
 The default feature set is Rust-only and does not depend on PyO3. The `python`
 feature exposes registration hooks for the unified `aisim._runtime`

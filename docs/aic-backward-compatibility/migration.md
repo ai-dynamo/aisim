@@ -17,8 +17,7 @@ replacement are listed under
 [Workflows without a replacement](#workflows-without-a-replacement).
 
 Published AIC and AISim artifacts retain their original behavior. For upstream
-source provenance and synchronization, see
-[AIC synchronization](../ci/aic-sync.md).
+source provenance, see the [AIC import record](../ci/aic-sync.md).
 
 > [!WARNING]
 > Replay and Sweeper interfaces are experimental. Validate selected deployments

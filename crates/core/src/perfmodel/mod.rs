@@ -13,9 +13,9 @@
 //! and Sweeper use [`ForwardPassPerfModel::best_available`] and the canonical
 //! [`ForwardPassPerfModelConfig`] contract.
 //!
-//! This directory remains a stable mirror of the former AIConfigurator Rust
-//! crate. Keeping the imported implementation behind one namespace makes
-//! upstream syncs mechanical while the crate root remains owned by replay.
+//! This directory holds the former AIConfigurator Rust crate. It was imported
+//! once and is maintained here. The implementation stays behind one namespace
+//! because moving it has no benefit; the crate root remains owned by replay.
 
 use std::path::PathBuf;
 

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Cargo only discovers integration-test crates directly under `tests/`.
-// Keep the imported AIC test in its mirror subtree and use this glue module
-// solely to make it discoverable.
+// Keep the imported AIC test under `tests/perfmodel/` and use this glue
+// module solely to make it discoverable.
 #[path = "perfmodel/memory_round_trip.rs"]
 mod memory_round_trip;
