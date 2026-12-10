@@ -181,6 +181,7 @@ impl SchedulerRank {
         match &self.core {
             EngineCore::Vllm(core) => core.running_request_ids().iter().try_for_each(visit),
             EngineCore::Sglang(core) => core.running_request_ids().try_for_each(visit),
+            EngineCore::Custom(_) => None,
         }
     }
 
