@@ -1806,7 +1806,8 @@ mod wall_clock_tests {
         connector_worker_with_loads(socket, load_error, |_| LOAD_MS)
     }
 
-    /// As [`connector_worker`], with its `index`th load taking `load_ms(index)`.
+    /// As [`connector_worker`], with its `index`th load taking
+    /// `load_ms(index)`. A load of 0 ms is a step that moves no KV data.
     fn connector_worker_with_loads(
         socket: &Path,
         load_error: Option<&'static str>,
@@ -1822,12 +1823,13 @@ mod wall_clock_tests {
                     "lookup" => serde_json::json!({"external": 0}),
                     "start_load" => {
                         let started = Instant::now();
-                        std::thread::sleep(Duration::from_millis(load_ms(loads)));
+                        let load_ms = load_ms(loads);
+                        std::thread::sleep(Duration::from_millis(load_ms));
                         loads += 1;
                         first_load.get_or_insert((started, Instant::now()));
                         match load_error {
                             Some(error) => serde_json::json!({"error": error}),
-                            None => ok(),
+                            None => serde_json::json!({"ok": true, "transfers": load_ms > 0}),
                         }
                     }
                     "wait_for_save" => {
@@ -2086,14 +2088,19 @@ mod wall_clock_tests {
     }
 
     #[rstest::rstest]
-    #[case::in_the_engine_process(true)]
-    #[case::in_a_worker_process(false)]
+    #[case::in_the_engine_process(true, |_| LOAD_MS, true)]
+    #[case::in_a_worker_process(false, |_| LOAD_MS, false)]
+    // The second pass's step loads and saves nothing, as when LMCache has no
+    // request to act on (a prefill continued short of its next chunk).
+    #[case::without_kv_data_to_move(true, |index| [LOAD_MS, 0][index], false)]
     fn an_in_process_connector_step_delays_the_outputs_of_the_pass_before_it(
         #[case] async_scheduling: bool,
+        #[case] load_ms: fn(usize) -> u64,
+        #[case] delayed: bool,
     ) {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("kv.sock");
-        let worker = connector_worker(&socket, None);
+        let worker = connector_worker_with_loads(&socket, None, load_ms);
         let mut engine = engine(Some(&socket));
         engine.rank.async_scheduling = Some(async_scheduling);
 
@@ -2115,14 +2122,16 @@ mod wall_clock_tests {
 
         // The first request's first token leaves the first pass and the
         // second's the second pass. vLLM processes the first pass's outputs
-        // after the second pass's step when it runs that step itself, which
-        // is when it processes the second pass's, and before it otherwise.
+        // after the second pass's step when it runs that step itself and the
+        // step moves KV data, which is when it processes the second pass's,
+        // and before it otherwise.
         let first_tokens_ms = first_tokens_ms(&report);
+        let second_step_ms = load_ms(1) as f64 + FORWARD_MS + SAVE_MS as f64;
         assert!(
-            first_tokens_ms[1] >= 2.0 * STEP_PASS_MS,
+            first_tokens_ms[1] >= STEP_PASS_MS + second_step_ms,
             "{first_tokens_ms:?}"
         );
-        if async_scheduling {
+        if delayed {
             assert_eq!(first_tokens_ms[0], first_tokens_ms[1]);
         } else {
             assert!(
@@ -2156,13 +2165,30 @@ mod wall_clock_tests {
         let mut spec = spec(engine, ReplayTopology::aggregated(1), arrivals(arrivals_ms));
         spec.max_sim_time_ms = Some(max_sim_time_ms);
 
-        let report = run(spec, true).unwrap();
+        let report = Replayer::new(spec, ReplayEngineFactory::new())
+            .unwrap()
+            .with_wall_clock()
+            .with_telemetry_capture(100.0)
+            .unwrap()
+            .run()
+            .unwrap();
         let returned = Instant::now();
 
         assert_eq!(
             report.committed_prefill_tokens,
             if first_pass_completes { 8 } else { 0 }
         );
+        // A completed pass's prefill work is sampled when the pass completes,
+        // not when its held outputs leave or the run ends.
+        let sampled_by_400_ms = report
+            .telemetry
+            .unwrap()
+            .samples
+            .iter()
+            .filter(|row| row.sample.sampled_at_ms <= 400.0)
+            .map(|row| row.sample.traffic.committed_prefill_tokens)
+            .sum::<u64>();
+        assert_eq!(sampled_by_400_ms, report.committed_prefill_tokens);
         let served = worker.join().unwrap();
         // The run does not wait for a load that outlasts its limit.
         assert_eq!(
@@ -2175,38 +2201,81 @@ mod wall_clock_tests {
         assert!(told.contains("time limit"), "{told}");
     }
 
+    #[test]
+    fn a_time_limit_during_the_forward_of_a_connector_step_tells_the_worker() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("kv.sock");
+        let worker = connector_worker(&socket, None);
+        let mut engine = engine(Some(&socket));
+        engine.rank.timing_model = TimingModelConfig::Fixed {
+            prefill_ms: 2_000.0,
+            decode_ms: FORWARD_MS,
+        };
+        let mut spec = spec(engine, ReplayTopology::aggregated(1), arrivals(&[0.0]));
+        spec.max_sim_time_ms = Some(600.0);
+
+        run(spec, true).unwrap();
+
+        // No load or save is running then, and the step is still open.
+        let served = worker.join().unwrap();
+        assert_eq!(
+            served.ops,
+            ["hello", "request", "lookup", "start_load", "close"]
+        );
+        let told = served.close_error.unwrap();
+        assert!(told.contains("time limit"), "{told}");
+    }
+
     struct SlowObserver;
 
     impl ReplayTelemetryObserver for SlowObserver {
         fn on_sample(&mut self, _: ReplayTelemetrySnapshot) -> anyhow::Result<()> {
-            std::thread::sleep(Duration::from_millis(3 * LOAD_MS));
+            std::thread::sleep(Duration::from_millis(600));
             Ok(())
         }
     }
 
-    #[test]
-    fn a_connector_step_that_fails_after_the_time_limit_does_not_fail_the_run() {
+    #[rstest::rstest]
+    #[case::fails(Some("disk full"))]
+    #[case::succeeds(None)]
+    fn a_late_replay_loop_ends_the_run_at_its_time_limit_whatever_the_cut_load_does(
+        #[case] load_error: Option<&'static str>,
+    ) {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("kv.sock");
-        let worker = connector_worker(&socket, Some("disk full"));
+        let worker = connector_worker_with_loads(&socket, load_error, |_| 400);
+        // The second request arrives during the load, well after it started.
         let mut spec = spec(
             engine(Some(&socket)),
             ReplayTopology::aggregated(1),
-            arrivals(&[0.0]),
+            arrivals(&[0.0, 100.0]),
         );
-        spec.max_sim_time_ms = Some(20.0);
+        spec.max_sim_time_ms = Some(200.0);
 
-        // The observer keeps the replay away until the load has failed.
+        // The observer keeps the replay loop away from 150 ms until 750 ms,
+        // past the limit and the load's reply.
         let report = Replayer::new(spec, ReplayEngineFactory::new())
             .unwrap()
             .with_wall_clock()
-            .with_telemetry_observer(10.0, Box::new(SlowObserver))
+            .with_telemetry_observer(150.0, Box::new(SlowObserver))
             .unwrap()
             .run()
             .unwrap();
 
         assert_eq!(report.request_counts.completed_requests, 0);
-        worker.join().unwrap();
+        // The reply came after the limit, so the request registered during
+        // the load is not written after it.
+        let served = worker.join().unwrap();
+        let requests = served.ops.iter().filter(|op| *op == "request").count();
+        assert_eq!(requests, 1, "{:?}", served.ops);
+    }
+
+    #[test]
+    fn the_wall_clock_reads_its_lag_after_a_wait() {
+        let mut clock = crate::replay::runtime_utils::WallClock::default();
+        clock.start();
+        clock.wait_until(5.0);
+        assert!(clock.max_lag_ms() > 0.0);
     }
 
     #[test]

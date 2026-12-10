@@ -126,6 +126,9 @@ struct Reply {
     external: Option<usize>,
     /// The worker's protocol version, in its reply to `hello`.
     v: Option<u32>,
+    /// In the reply to `start_load`: `false` when the step loads and saves
+    /// nothing. A worker that does not say moves data.
+    transfers: Option<bool>,
 }
 
 /// The reading half of a connection.
@@ -142,9 +145,15 @@ struct Connection {
     writer: UnixStream,
     buffer: Vec<u8>,
     /// Requests registered during a load or save. The worker reads nothing
-    /// until it has replied, so they are written when the reply arrives
-    /// instead of blocking on a full socket.
+    /// until it has replied, so they are written after the reply, by
+    /// [`KvConnector::flush_deferred`], instead of blocking on a full socket.
     deferred: Vec<u8>,
+    /// Set from the start of a load or save until `flush_deferred`: the
+    /// driver may see the reply later than it arrived, and for the driver
+    /// the load or save lasts until then.
+    deferring: bool,
+    /// Whether the last started step moves KV data.
+    transfers: bool,
     phase: Phase,
     finished: Vec<Uuid>,
     /// Unfinished requests the worker has seen in a step. Admitting one of
@@ -302,6 +311,8 @@ impl KvConnector {
             }),
             buffer: Vec::new(),
             deferred: Vec::new(),
+            deferring: false,
+            transfers: true,
             phase: Phase::Idle,
             finished: Vec::new(),
             told: FxHashSet::default(),
@@ -331,23 +342,40 @@ impl KvConnector {
         &self,
         mut connection: MutexGuard<'_, Connection>,
         message: &Message,
-    ) -> Result<()> {
+    ) -> Result<Reply> {
         connection.send(message)?;
         let Some(mut replies) = connection.replies.take() else {
             return Err(connection.fail("a load or save is waiting for its reply"));
         };
+        connection.deferring = true;
         drop(connection);
         let reply = replies.read();
         let mut connection = self.connection();
         connection.replies = Some(replies);
-        reply.map_err(|error| connection.fail(error))?;
+        let reply = reply.map_err(|error| connection.fail(error))?;
         // A run that failed meanwhile has closed the session.
         connection.check()?;
+        Ok(reply)
+    }
+
+    /// Write the requests registered during a load or save. A driver that
+    /// ran it off its loop calls this once the run has reached the reply: a
+    /// run that ends before the reply then writes none of them.
+    pub(crate) fn flush_deferred(&self) -> Result<()> {
+        let mut connection = self.connection();
+        connection.check()?;
+        connection.deferring = false;
         let deferred = std::mem::take(&mut connection.deferred);
         connection
             .writer
             .write_all(&deferred)
             .map_err(|error| connection.fail(format!("send failed: {error}")))
+    }
+
+    /// Whether the step [`Self::start_load`] last started moves KV data. A
+    /// step that moves none blocks its worker for neither loads nor saves.
+    pub fn step_transfers(&self) -> bool {
+        self.connection().transfers
     }
 
     /// Whether the pass left a step. Reads no socket, so a driver can skip
@@ -362,6 +390,15 @@ impl KvConnector {
     /// `false` when the pass left no step. Call once per pass, before the
     /// modeled forward.
     pub fn start_load(&self) -> Result<bool> {
+        let started = self.start_load_deferring()?;
+        self.flush_deferred()?;
+        Ok(started)
+    }
+
+    /// As [`Self::start_load`], for a driver that runs it off its loop and
+    /// sees it return later: the requests registered until then wait for
+    /// [`Self::flush_deferred`].
+    pub(crate) fn start_load_deferring(&self) -> Result<bool> {
         let mut connection = self.connection();
         connection.check()?;
         match std::mem::replace(&mut connection.phase, Phase::Loaded) {
@@ -370,7 +407,8 @@ impl KvConnector {
                 Ok(false)
             }
             Phase::StepPending(step) => {
-                self.call_unlocked(connection, &Message::StartLoad { step: &step })?;
+                let reply = self.call_unlocked(connection, &Message::StartLoad { step: &step })?;
+                self.connection().transfers = reply.transfers.unwrap_or(true);
                 Ok(true)
             }
             Phase::Loaded => Err(connection.fail("start_load twice for one step")),
@@ -380,6 +418,13 @@ impl KvConnector {
     /// Wait until every save of the started step has finished. Call after the
     /// modeled forward, only when [`Self::start_load`] returned `true`.
     pub fn wait_for_save(&self) -> Result<()> {
+        self.wait_for_save_deferring()?;
+        self.flush_deferred()
+    }
+
+    /// As [`Self::wait_for_save`], with the requests registered meanwhile
+    /// left for [`Self::flush_deferred`].
+    pub(crate) fn wait_for_save_deferring(&self) -> Result<()> {
         let mut connection = self.connection();
         connection.check()?;
         if !matches!(connection.phase, Phase::Loaded) {
@@ -446,7 +491,7 @@ impl KvConnector {
             "request {id} is already active in the KV connector"
         );
         let message = Message::Request { id, tokens };
-        if connection.replies.is_none() {
+        if connection.deferring {
             serde_json::to_writer(&mut connection.deferred, &message)
                 .expect("protocol messages serialize");
             connection.deferred.push(b'\n');

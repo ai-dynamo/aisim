@@ -33,6 +33,12 @@ alongside the next scheduled event and the run's time limit, and `finish_connect
 the completion. Keep that pairing: a pass in flight must have a scheduled
 completion or connector I/O in flight.
 
+A late loop can find I/O that ended after the next scheduled event or the time
+limit. `finish_connector_io` leaves it unfinished until the loop has reached
+its end time, so events keep their order whatever the host does. Nothing that
+follows a reply, such as writing the requests registered during the call, may
+run on the I/O thread.
+
 ## Eager forward-pass execution
 
 Starting an epoch commits one non-preemptive batch. Later arrivals or commands

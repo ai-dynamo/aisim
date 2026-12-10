@@ -441,9 +441,15 @@ def test_round_trip_writes_per_request_and_step_outputs(tmp_path, worker_factory
     prompt = [token // 256 for token in range(800)]
     worker.send("request", id="a", tokens=prompt[:600])
     assert worker.call("lookup", id="a", local=0, len=600) == {"external": 0}
-    assert worker.call("start_load", step=step(new=[new("a", 0, 0, 300)])) == {"ok": True, "load_ms": 0.0}
+    assert worker.call("start_load", step=step(new=[new("a", 0, 0, 300)])) == {
+        "ok": True, "load_ms": 0.0, "transfers": True
+    }  # fmt: skip
     assert worker.call("wait_for_save") == {"ok": True, "save_ms": 0.0}
-    worker.call("start_load", step=step(running=[{"id": "a", "computed": 300, "scheduled": 300}]))
+    # A prefill continued short of the next chunk loads and saves nothing.
+    reply = worker.call("start_load", step=step(running=[{"id": "a", "computed": 300, "scheduled": 100}]))
+    assert reply["transfers"] is False
+    worker.call("wait_for_save")
+    worker.call("start_load", step=step(running=[{"id": "a", "computed": 400, "scheduled": 200}]))
     worker.call("wait_for_save")
 
     worker.send("request", id="b", tokens=prompt)
@@ -466,12 +472,13 @@ def test_round_trip_writes_per_request_and_step_outputs(tmp_path, worker_factory
     steps = [json.loads(line) for line in (tmp_path / "steps.jsonl").read_text().splitlines()]
     assert [(row["id"], row["new"], row["finished"], row["loaded_tokens"], row["saved_tokens"]) for row in steps] == [
         (0, 1, 0, 0, 256),
-        (1, 0, 0, 0, 256),
-        (2, 1, 1, 256, 256),
+        (1, 0, 0, 0, 0),
+        (2, 0, 0, 0, 256),
+        (3, 1, 1, 256, 256),
     ]
     assert stats["client"] == {"dp_rank": 0}
     assert stats["totals"] | {"load_ms": 0, "save_ms": 0} == {
-        "requests": 2, "lookups": 3, "steps": 3, "external_tokens": 240, "loaded_tokens": 256, "saved_tokens": 768,
+        "requests": 2, "lookups": 3, "steps": 4, "external_tokens": 240, "loaded_tokens": 256, "saved_tokens": 768,
         "load_ms": 0, "save_ms": 0,
     }  # fmt: skip
 

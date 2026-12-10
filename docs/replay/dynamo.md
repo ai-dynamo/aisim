@@ -15,8 +15,9 @@ replaying a saved recommendation. The YAML does not embed stack selection.
 The engine stack remains sufficient for reading native Dynamo trace files.
 
 `predict --online` requests wall-clock-paced simulation only when the selected
-stack advertises it, as the engine stack and this integration do; it does not
-launch a serving endpoint. `recommend` is
+stack advertises it. The engine stack does; `--stack dynamo --online` is
+rejected unless the installed integration advertises online execution. It does
+not launch a serving endpoint. `recommend` is
 always offline. AgentX, G2 and telemetry support require qualification in the
 installed Dynamo integration, independently of Engine-stack acceptance.
 

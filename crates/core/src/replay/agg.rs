@@ -814,20 +814,31 @@ where
         // splitting router state mutation from pending-admission draining.
         while let Some(completion) = pop_ready_worker_completions(&mut self.events, self.now_ms) {
             // A pass with a connector step completes when its saves end.
-            if self.engine.start_connector_saves(completion.worker_id)? {
-                changed = true;
-                continue;
-            }
-            for payload in self
-                .engine
-                .on_scheduled_completion(completion, self.now_ms)?
-            {
+            let payloads = match self.engine.advance_connector_step(completion.worker_id)? {
+                Some(released) => released,
+                None => self
+                    .engine
+                    .on_scheduled_completion(completion, self.now_ms)?,
+            };
+            for payload in payloads {
                 self.process_worker_completion_payload(payload)?;
             }
             changed = true;
         }
+        self.count_held_prefill_work();
 
         Ok(changed)
+    }
+
+    /// Count the prefill work of passes whose outputs a worker still holds.
+    fn count_held_prefill_work(&mut self) {
+        let tokens = self.engine.take_held_prefill_tokens();
+        if tokens > 0 {
+            self.collector.on_completed_prefill_work(tokens);
+            if let Some(telemetry) = &mut self.telemetry {
+                telemetry.on_prefill_work(tokens);
+            }
+        }
     }
 
     fn process_worker_completion_payload(
@@ -835,7 +846,7 @@ where
         payload: WorkerCompletionPayload<Observation::Batch>,
     ) -> anyhow::Result<()> {
         debug_assert_eq!(payload.stage, SimulationWorkerStage::Aggregated);
-        if let Some(fpm) = &payload.fpm {
+        if let Some(fpm) = payload.fpm.as_ref().filter(|_| !payload.prefill_work_counted) {
             self.collector
                 .on_completed_prefill_work(fpm.sum_prefill_tokens);
             if let Some(telemetry) = &mut self.telemetry {
@@ -1960,11 +1971,15 @@ where
                     (Some(next_ms), Some(cap_ms)) => Some(next_ms.min(cap_ms)),
                     (next_ms, cap_ms) => next_ms.or(cap_ms),
                 };
-                if let Some(scheduled) =
-                    self.engine
-                        .finish_connector_io(self.now_ms, until_ms, cap_ms)?
-                {
-                    push_worker_completions(&mut self.events, &mut self.next_event_seq, scheduled);
+                let scheduled = self.engine.finish_connector_io(self.now_ms, until_ms)?;
+                if !scheduled.is_empty() {
+                    for scheduled in scheduled {
+                        push_worker_completions(
+                            &mut self.events,
+                            &mut self.next_event_seq,
+                            scheduled,
+                        );
+                    }
                     continue;
                 }
                 // A telemetry tick can end this wait while I/O still owns
@@ -2027,15 +2042,8 @@ where
     fn run_to_completion(&mut self) -> anyhow::Result<()> {
         while let ReplayStepOutcome::Settled { .. } = self.step()? {}
         if !self.drive_finalized {
-            // A run can end while a worker holds a completed pass's outputs.
-            // The pass has run, so its prefill work counts although its
-            // outputs never leave.
-            let held_prefill_tokens = self.engine.take_held_prefill_tokens()?;
-            self.collector
-                .on_completed_prefill_work(held_prefill_tokens);
-            if let Some(telemetry) = &mut self.telemetry {
-                telemetry.on_prefill_work(held_prefill_tokens);
-            }
+            // A pass that completed at once reports its work here at the latest.
+            self.count_held_prefill_work();
             self.publish_final_telemetry_sample()?;
             self.drive_finalized = true;
         }
@@ -2053,10 +2061,9 @@ where
             self.collector.begin_batch_reporting();
         }
         let ran = self.run_to_completion();
-        // Every run that ends with a connector step unfinished ends the
-        // sessions with the reason, so that no request registered during the
-        // step is written once its reply arrives. A run cut short between
-        // steps only drops its connections, which the workers report.
+        // Every run that does not finish ends the sessions with the reason, so
+        // that the workers report what they did and write no request that was
+        // registered during a step the run did not see end.
         match &ran {
             Err(failure) => self.engine.fail_kv_connectors(failure),
             Ok(()) if self.profile_canceled_requests > 0 && !self.engine.is_drained() => {
@@ -2071,12 +2078,9 @@ where
             Ok(()) if self.cluster_in_flight() == 0 && !self.engine.connector_io_in_flight() => {
                 self.engine.close_kv_connectors()?;
             }
-            Ok(()) if self.engine.connector_io_in_flight() => {
-                self.engine.fail_kv_connectors(&anyhow::anyhow!(
-                    "the run reached its time limit during a connector step"
-                ));
-            }
-            Ok(()) => {}
+            Ok(()) => self.engine.fail_kv_connectors(&anyhow::anyhow!(
+                "the run reached its time limit with requests unfinished"
+            )),
         }
         ran?;
         if let Some(clock) = &self.wall_clock {
@@ -2433,13 +2437,33 @@ mod agentic_warmup_tests {
         }
     }
 
-    #[test]
-    fn profile_cancel_during_connector_forward_preserves_report_and_fails_session() {
+    #[rstest::rstest]
+    #[case::during_the_forward(false)]
+    #[case::before_a_load_that_fails_later(true)]
+    fn profile_cancel_during_a_connector_step_preserves_report_and_fails_session(
+        #[case] load_fails_later: bool,
+    ) {
         use crate::engine::KvConnectorConfig;
 
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("kv.sock");
-        let worker = crate::engine::kv_connector_tests::empty_worker(&socket);
+        let worker = if load_fails_later {
+            let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            std::thread::spawn(move || {
+                crate::engine::kv_connector_tests::serve(listener.accept().unwrap().0, |message| {
+                    Some(match message["op"].as_str().unwrap() {
+                        "lookup" => serde_json::json!({"external": 0}),
+                        "start_load" => {
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                            serde_json::json!({"error": "disk full"})
+                        }
+                        _ => crate::engine::kv_connector_tests::ok(),
+                    })
+                })
+            })
+        } else {
+            crate::engine::kv_connector_tests::empty_worker(&socket)
+        };
         let graph = ValidatedAgenticGraph::from_agentic_mooncake_rows(
             AgenticMooncakeHeader {
                 schema: AGENTIC_MOONCAKE_SCHEMA.into(),
@@ -2515,29 +2539,38 @@ mod agentic_warmup_tests {
             })
             .unwrap();
 
-        // Settle the real load explicitly so the cutoff lands in the modeled
-        // forward, independently of how the OS schedules the I/O thread.
         replay.ensure_drive_started().unwrap();
         assert!(replay.engine.connector_io_in_flight());
-        let scheduled = replay
-            .engine
-            .finish_connector_io(0.0, None, None)
-            .unwrap()
-            .unwrap();
-        assert!(scheduled.at_ms > 10.0);
-        push_worker_completions(&mut replay.events, &mut replay.next_event_seq, scheduled);
+        if load_fails_later {
+            // The replay loop is late: the 10 ms cutoff has passed and the
+            // load has failed after it. The cutoff still comes first.
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        } else {
+            // Settle the real load explicitly so the cutoff lands in the modeled
+            // forward, independently of how the OS schedules the I/O thread.
+            let scheduled = replay
+                .engine
+                .finish_connector_io(0.0, None)
+                .unwrap()
+                .pop()
+                .unwrap();
+            assert!(scheduled.at_ms > 10.0);
+            push_worker_completions(&mut replay.events, &mut replay.next_event_seq, scheduled);
+        }
 
         // The run returns its report, and the session ends with the reason.
         let result = replay.run();
         let messages = worker.join().unwrap();
         let report = result.unwrap().0.finish();
         assert_eq!(report.agentic_profile.unwrap().canceled_requests, 1);
-        let close = messages.last().unwrap();
-        assert_eq!(close["op"], "close");
-        assert_eq!(
-            close["error"],
-            "agentic profile ended with unfinished server work after client cancellation"
-        );
+        if !load_fails_later {
+            let close = messages.last().unwrap();
+            assert_eq!(close["op"], "close");
+            assert_eq!(
+                close["error"],
+                "agentic profile ended with unfinished server work after client cancellation"
+            );
+        }
     }
 
     #[rstest::rstest]

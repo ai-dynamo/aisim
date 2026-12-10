@@ -293,7 +293,7 @@ class _Rank:
         external, _ = self._scheduler.get_num_new_matched_tokens(request, local)
         return external, self._scheduler._lmcache_engine.load_specs[request_id].lmcache_cached_tokens
 
-    def schedule(self, step: dict) -> bytes:
+    def schedule(self, step: dict) -> tuple[bytes, bool]:
         output = self._vllm.SchedulerOutput.make_empty()
         for request_id in step["finished"]:
             request = self._requests.pop(request_id)
@@ -320,7 +320,8 @@ class _Rank:
         for name in ("new", "resumed", "running"):
             for entry in step[name]:
                 output.num_scheduled_tokens[entry["id"]] = entry["scheduled"]
-        return pickle.dumps(self._scheduler.build_connector_meta(output))
+        metadata = self._scheduler.build_connector_meta(output)
+        return pickle.dumps(metadata), bool(metadata.requests)
 
     # Worker role (every rank): what vLLM's model runner does around the forward.
 

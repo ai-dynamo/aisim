@@ -51,14 +51,13 @@ impl WallClock {
         let Some(origin) = self.origin else {
             return;
         };
-        let elapsed_ms = origin.elapsed().as_secs_f64() * 1_000.0;
-        if at_ms > elapsed_ms {
-            std::thread::sleep(std::time::Duration::from_secs_f64(
-                (at_ms - elapsed_ms) / 1_000.0,
-            ));
-        } else {
-            self.max_lag_ms = self.max_lag_ms.max(elapsed_ms - at_ms);
+        let elapsed_ms = || origin.elapsed().as_secs_f64() * 1_000.0;
+        let early_ms = at_ms - elapsed_ms();
+        if early_ms > 0.0 {
+            std::thread::sleep(std::time::Duration::from_secs_f64(early_ms / 1_000.0));
         }
+        // A sleep can end late too, so the lag is read after it.
+        self.max_lag_ms = self.max_lag_ms.max(elapsed_ms() - at_ms);
     }
 
     /// The longest the run reached a virtual time after the wall clock did.

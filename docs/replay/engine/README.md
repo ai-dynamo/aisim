@@ -385,7 +385,9 @@ workload it replays.
 - vLLM runs the connector inside the engine process on a worker with one GPU
   and async scheduling. It then issues the next pass before it processes a
   pass's outputs, so those outputs wait for the next pass's loads, forward and
-  saves when that pass has connector work.
+  saves when that pass has connector work. A pass whose connector work loads
+  and saves nothing, such as a prefill continued short of the next LMCache
+  chunk, keeps them only until the worker has answered it.
 - If the host cannot keep up with the wall clock, connector work starts late
   and the times after it include the delay. AISim then logs a warning with
   the largest delay.
