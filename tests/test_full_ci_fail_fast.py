@@ -227,8 +227,23 @@ def test_supported_full_ci_sources(branch, kind):
     assert target.verify(run_record(head_branch=branch, event=kind))
 
 
+@pytest.mark.parametrize("target_branch", ["main", "release/0.8.0"])
+def test_merge_queue_entries_of_lifecycle_branches_are_supported_sources(target_branch):
+    branch = f"gh-readonly-queue/{target_branch}/pr-100-{SHA}"
+    target = controller.Target.from_event(event(head_branch=branch, event="merge_group"), REPOSITORY)
+    assert target.verify(run_record(head_branch=branch, event="merge_group"))
+
+
 @pytest.mark.parametrize(
-    "changes", [{"id": True}, {"run_attempt": 0}, {"head_sha": "short"}, {"head_branch": "feature/untrusted"}]
+    "changes",
+    [
+        {"id": True},
+        {"run_attempt": 0},
+        {"head_sha": "short"},
+        {"head_branch": "feature/untrusted"},
+        {"head_branch": f"gh-readonly-queue/feature/pr-100-{SHA}"},
+        {"head_branch": "gh-readonly-queue/main"},
+    ],
 )
 def test_invalid_event_target_is_rejected(changes):
     with pytest.raises(controller.WatchError):

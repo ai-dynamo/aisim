@@ -600,6 +600,27 @@ def test_manual_full_ci_can_reuse_a_same_branch_push_or_manual_fast_run():
         assert latest_run([{"workflow_runs": [run]}], "a" * 40, "main", "workflow_dispatch", "ai-dynamo/aisim") == run
 
 
+def test_merge_queue_full_ci_requires_the_fast_run_of_its_own_queue_entry():
+    branch = "gh-readonly-queue/main/pr-1278-" + "b" * 40
+    queue_run = _fast_run(event="merge_group", head_branch=branch)
+    # A newer push or manual run on the same branch and commit is not queue evidence.
+    others = [_fast_run(id=11, event=event, head_branch=branch) for event in ("push", "workflow_dispatch")]
+    pages = [{"workflow_runs": [queue_run, *others]}]
+    assert latest_run(pages, "a" * 40, branch, "merge_group", "ai-dynamo/aisim") == queue_run
+    assert latest_run([{"workflow_runs": others}], "a" * 40, branch, "merge_group", "ai-dynamo/aisim") is None
+    # A queue run cannot stand in for a lifecycle push, or for another entry.
+    assert latest_run([{"workflow_runs": [queue_run]}], "a" * 40, branch, "push", "ai-dynamo/aisim") is None
+    assert latest_run([{"workflow_runs": [queue_run]}], "a" * 40, "main", "merge_group", "ai-dynamo/aisim") is None
+
+    def api(endpoint):
+        return [{"jobs": _fast_jobs()}] if "/jobs?" in endpoint else [{"workflow_runs": [queue_run]}]
+
+    run = require_fast_ci("ai-dynamo/aisim", "a" * 40, f"refs/heads/{branch}", "merge_group", api=api)
+    assert run == queue_run
+    with pytest.raises(GateError, match="supported only"):
+        require_fast_ci("ai-dynamo/aisim", "a" * 40, f"refs/heads/{branch}", "pull_request", api=api)
+
+
 @pytest.mark.parametrize("conclusion", ["failure", "cancelled", "skipped", "neutral", "timed_out", None])
 def test_fast_prerequisite_cannot_fall_back_to_an_older_success(conclusion):
     pages = [{"workflow_runs": [_fast_run(), _fast_run(id=11, conclusion=conclusion)]}]
@@ -1796,8 +1817,30 @@ def test_full_ci_comparison_base_fails_closed(tmp_path: Path, before: str, api_s
     assert output == {}
 
 
+@pytest.mark.parametrize("queue_base", ["e" * 40, "", "main", "e" * 39])
+def test_full_ci_merge_queue_comparison_uses_only_the_entry_base(tmp_path: Path, queue_base: str) -> None:
+    # The base is the target branch or the entry ahead; a later main (the API
+    # answer) or the event's `before` must never replace a missing one.
+    ref = "refs/heads/gh-readonly-queue/main/pr-1278-" + "e" * 40
+    result, output = _run_comparison_base(tmp_path, "merge_group", ref, "a" * 40, queue_base=queue_base)
+    if queue_base == "e" * 40:
+        assert result.returncode == 0, result.stderr
+        assert output == {"sha": queue_base}
+    else:
+        assert result.returncode != 0
+        assert output == {}
+    assert not (tmp_path / "gh-called").exists()
+
+
 def _run_comparison_base(
-    tmp_path: Path, event: str, ref: str, before: str, api_sha: str = "c" * 40, api_status: int = 0, pr_base: str = ""
+    tmp_path: Path,
+    event: str,
+    ref: str,
+    before: str,
+    api_sha: str = "c" * 40,
+    api_status: int = 0,
+    pr_base: str = "",
+    queue_base: str = "",
 ) -> tuple[subprocess.CompletedProcess, dict[str, str]]:
     jobs = _workflow("ci.yml")["jobs"]
     assert jobs["verify-target"]["outputs"]["comparison-base"] == "${{ steps.comparison-base.outputs.sha }}"
@@ -1810,6 +1853,7 @@ def _run_comparison_base(
     assert jobs["prediction-regression"]["with"]["old-ref"] == "${{ needs.select-full-ci.outputs.comparison-base }}"
     step = next(step for step in jobs["verify-target"]["steps"] if step.get("id") == "comparison-base")
     assert step["env"]["PR_BASE_SHA"] == "${{ steps.pr-target.outputs.base }}"
+    assert step["env"]["MERGE_GROUP_BASE_SHA"] == "${{ github.event.merge_group.base_sha }}"
     gh = tmp_path / "gh"
     gh.write_text(
         '#!/bin/bash\n[[ "$*" == "api -X GET repos/ai-dynamo/aisim/commits/main --jq .sha" ]] || exit 9\n'
@@ -1826,6 +1870,7 @@ def _run_comparison_base(
             "GITHUB_REF": ref,
             "BEFORE_SHA": before,
             "PR_BASE_SHA": pr_base,
+            "MERGE_GROUP_BASE_SHA": queue_base,
             "REPOSITORY": "ai-dynamo/aisim",
             "GITHUB_OUTPUT": str(output_path),
             "GH_CALLED": str(tmp_path / "gh-called"),
@@ -1883,6 +1928,45 @@ def test_full_ci_preserves_every_lifecycle_and_tag_run(event, ref):
     assert _full_ci_concurrency_group(event, ref, "101") != _full_ci_concurrency_group(event, ref, "102")
 
 
+def test_full_and_fast_ci_run_for_every_merge_queue_entry():
+    # The queue waits for `Fast CI Success`, `codeowners` and `Full CI Success`
+    # on each entry's own ref; a workflow without the trigger never reports.
+    for name in ("ci.yml", "fast-ci.yml"):
+        assert _workflow(name)["on"]["merge_group"] == ""
+    entry = "refs/heads/gh-readonly-queue/main/pr-159-" + "a" * 40
+    # No entry replaces another run: the queue cancels its own entries.
+    assert _full_ci_concurrency_group("merge_group", entry, "101") == "full-ci-101"
+    assert _full_ci_concurrency_group("merge_group", entry, "102") == "full-ci-102"
+    fast_group = _workflow("fast-ci.yml")["concurrency"]["group"]
+    assert "github.event_name == 'pull_request'" in fast_group and "merge_group" not in fast_group
+    # Only post-merge and release pushes stage wheels; a queue entry never does.
+    assert "github.event_name == 'push'" in _workflow("ci.yml")["jobs"]["stage-application-wheel"]["if"]
+
+
+@pytest.mark.parametrize(
+    ("event", "ref", "accepted"),
+    [
+        ("merge_group", "refs/heads/gh-readonly-queue/main/pr-159-" + "a" * 40, True),
+        ("merge_group", "refs/heads/gh-readonly-queue/release/0.15.0/pr-159-" + "a" * 40, True),
+        ("merge_group", "refs/heads/gh-readonly-queue/feature/pr-159-" + "a" * 40, False),
+        ("merge_group", "refs/heads/gh-readonly-queue/main", False),
+        ("merge_group", "refs/heads/main", False),
+        ("push", "refs/heads/pull-request/159", True),
+    ],
+)
+def test_full_ci_accepts_only_merge_queue_entries_of_lifecycle_branches(event: str, ref: str, accepted: bool) -> None:
+    job = _workflow("ci.yml")["jobs"]["verify-target"]
+    step = next(step for step in job["steps"] if step.get("name") == "Reject a mismatched requested commit")
+    result = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]],
+        env={**os.environ, "GITHUB_EVENT_NAME": event, "GITHUB_REF": ref, "EXPECTED_SHA": "", "RUN_SHA": "a" * 40},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert (result.returncode == 0) is accepted, result.stdout + result.stderr
+
+
 def test_copy_pr_bot_syncs_ready_prs_but_not_drafts():
     # Every trusted-copy push starts Full CI and the advisory performance
     # workflows on the self-hosted pools; drafts keep Fast CI only until they
@@ -1905,7 +1989,8 @@ def test_fast_ci_is_standalone_with_an_exact_commit_prerequisite() -> None:
     whitespace = _run_commands(fast_ci["jobs"]["python-static"])
     assert "[.head.sha, .base.sha] | @tsv" in whitespace
     assert fast_ci["jobs"]["python-static"]["env"]["BASE_SHA"] == (
-        "${{ inputs.base_sha || github.event.pull_request.base.sha || github.event.before }}"
+        "${{ inputs.base_sha || github.event.pull_request.base.sha"
+        " || github.event.merge_group.base_sha || github.event.before }}"
     )
 
 
@@ -2101,7 +2186,8 @@ def test_fast_ci_manual_base_selects_the_whitespace_range(tmp_path: Path, suppli
     # A manual event has neither pull_request.base.sha nor before; the workflow
     # expression selects this input or its empty default.
     assert workflow["jobs"]["python-static"]["env"]["BASE_SHA"] == (
-        "${{ inputs.base_sha || github.event.pull_request.base.sha || github.event.before }}"
+        "${{ inputs.base_sha || github.event.pull_request.base.sha"
+        " || github.event.merge_group.base_sha || github.event.before }}"
     )
     result = _run_whitespace_step(
         tmp_path,
@@ -2590,6 +2676,116 @@ def test_full_ci_scope_resolver_handles_copy_manual_and_race_cases(
     )
     assert manual.returncode == 0, manual.stdout + manual.stderr
     assert "force_all=true" in manual_output.read_text(encoding="utf-8")
+
+
+def _run_merge_queue_scope(
+    repository: Path, base: str, head: str, ref: str = "", **overrides: str
+) -> tuple[subprocess.CompletedProcess[str], str, list[str]]:
+    selector = _workflow("ci.yml")["jobs"]["select-full-ci"]
+    checkout = next(step for step in selector["steps"] if step.get("uses", "").startswith("actions/checkout@"))
+    # The entry and its parent: enough to prove the shape and read the diff.
+    assert checkout["with"] == {"ref": "${{ github.sha }}", "fetch-depth": "2", "persist-credentials": "false"}
+    step = next(step for step in selector["steps"] if step.get("name") == "Resolve the trusted change set")
+    assert step["env"]["MERGE_GROUP_BASE_SHA"] == "${{ github.event.merge_group.base_sha }}"
+    work = repository.parent / "runner"
+    (work / "bin").mkdir(parents=True, exist_ok=True)
+    # The entry's change set comes from Git alone; any API call fails the step.
+    gh = work / "bin" / "gh"
+    gh.write_text("#!/bin/bash\nexit 9\n")
+    gh.chmod(0o755)
+    output = work / "output"
+    output.unlink(missing_ok=True)
+    paths = work / "full-ci-paths.b64"
+    paths.unlink(missing_ok=True)
+    result = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]],
+        cwd=repository,
+        env={
+            **os.environ,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GITHUB_EVENT_NAME": "merge_group",
+            "GITHUB_REF": ref or f"refs/heads/gh-readonly-queue/main/pr-1278-{base}",
+            "GITHUB_SHA": head,
+            "GITHUB_OUTPUT": str(output),
+            "RUNNER_TEMP": str(work),
+            "REPOSITORY": "ai-dynamo/aisim",
+            "MERGE_GROUP_BASE_SHA": base,
+            "PATH": f"{work / 'bin'}{os.pathsep}{os.environ['PATH']}",
+            **overrides,
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    encoded = paths.read_text(encoding="ascii").splitlines() if paths.exists() else []
+    return result, output.read_text() if output.exists() else "", [base64.b64decode(line).decode() for line in encoded]
+
+
+def test_full_ci_merge_queue_entry_selects_from_its_own_complete_diff(tmp_path: Path) -> None:
+    repository = tmp_path / "repository"
+    repository.mkdir()
+    _git(repository, "init", "--quiet")
+    _commit_file(repository, "README.md", "base\n")
+    _commit_file(repository, "old name.rs", "fn old() {}\n")
+    # The entry ahead in the queue is this entry's base; its files are not ours.
+    base = _commit_file(repository, "ahead.py", "ahead = True\n")
+    _git(repository, "mv", "old name.rs", "new\nname.rs")
+    (repository / "README.md").write_text("changed\n")
+    _git(repository, "add", "--all")
+    _git(repository, "commit", "--quiet", "-m", "squashed pull request")
+    head = _git(repository, "rev-parse", "HEAD").stdout.strip()
+
+    result, output, paths = _run_merge_queue_scope(repository, base, head)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "force_all=false" in output
+    # Both sides of the rename, with a space and a newline intact.
+    assert sorted(paths) == ["README.md", "new\nname.rs", "old name.rs"]
+
+    unsupported = _run_merge_queue_scope(repository, base, head, ref="refs/heads/feature")[0]
+    assert unsupported.returncode != 0
+    assert "unsupported Full CI event/ref" in unsupported.stdout
+
+
+def test_full_ci_merge_queue_entry_built_as_a_merge_commit_selects_the_pull_request(tmp_path: Path) -> None:
+    repository = tmp_path / "repository"
+    repository.mkdir()
+    _git(repository, "init", "--quiet")
+    base = _commit_file(repository, "README.md", "base\n")
+    _git(repository, "checkout", "--quiet", "-b", "pull-request")
+    _commit_file(repository, "first.py", "first = 1\n")
+    _commit_file(repository, "second.py", "second = 2\n")
+    _git(repository, "checkout", "--quiet", "--detach", base)
+    _git(repository, "merge", "--quiet", "--no-ff", "-m", "merge pull request", "pull-request")
+    head = _git(repository, "rev-parse", "HEAD").stdout.strip()
+
+    result, output, paths = _run_merge_queue_scope(repository, base, head)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "force_all=false" in output
+    assert sorted(paths) == ["first.py", "second.py"]
+
+
+@pytest.mark.parametrize("case", ["two-commits", "other-checkout", "missing-base", "mutable-base", "empty-diff"])
+def test_full_ci_merge_queue_entry_of_any_other_shape_runs_every_component(tmp_path: Path, case: str) -> None:
+    repository = tmp_path / "repository"
+    repository.mkdir()
+    _git(repository, "init", "--quiet")
+    base = _commit_file(repository, "README.md", "base\n")
+    if case == "empty-diff":
+        _git(repository, "commit", "--quiet", "--allow-empty", "-m", "nothing")
+        head = _git(repository, "rev-parse", "HEAD").stdout.strip()
+    else:
+        if case == "two-commits":
+            _commit_file(repository, "first.py", "first = 1\n")
+        head = _commit_file(repository, "docs.md", "docs\n")
+    event_head = "f" * 40 if case == "other-checkout" else head
+    event_base = {"missing-base": "", "mutable-base": "main"}.get(case, base)
+
+    result, output, paths = _run_merge_queue_scope(repository, event_base, event_head)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "force_all=true" in output
+    assert "running all components" in result.stdout
+    assert paths == []
 
 
 def test_full_ci_aggregate_accepts_only_explicit_na_results() -> None:

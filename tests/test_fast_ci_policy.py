@@ -143,6 +143,17 @@ def test_lifecycle_push_covers_every_commit_in_the_push(repository):
     assert select_locks(root, environment(base, head, event="push", ref="refs/heads/main"))[0]
 
 
+def test_merge_queue_entry_compares_with_the_commit_it_is_applied_to(repository):
+    root, base = repository
+    ahead = commit(root, "scripts/pyproject.toml")
+    head = commit(root, "docs/design.md")
+    ref = f"refs/heads/gh-readonly-queue/main/pr-42-{ahead}"
+    # The entry ahead in the queue validated its own lock change.
+    assert not select_locks(root, environment(ahead, head, event="merge_group", ref=ref))[0]
+    assert select_locks(root, environment(base, head, event="merge_group", ref=ref))[0]
+    assert select_locks(root, environment("", head, event="merge_group", ref=ref))[0]
+
+
 def test_output_is_appended_for_the_workflow(monkeypatch, tmp_path):
     output = tmp_path / "output"
     output.write_text("prior=value\n")
