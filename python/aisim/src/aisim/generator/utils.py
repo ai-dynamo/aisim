@@ -34,6 +34,25 @@ def has_fixed_request_lengths(bench_config: Optional[dict], sla_config: Optional
     return all(bench_config.get(key) or sla_config.get(key) for key in ("isl", "osl"))
 
 
+def dynamo_pvc_kwargs(k8s_config: dict[str, Any]) -> dict[str, str]:
+    """Resolve the PVC checkpoint passed to Dynamo's Python config modifier."""
+    pvc_name = (k8s_config.get("k8s_pvc_name") or k8s_config.get("k8s_model_cache") or "").strip()
+    if not pvc_name:
+        return {}
+    mount = (k8s_config.get("k8s_pvc_mount_path") or "/workspace/model_cache").strip()
+    relative = (
+        k8s_config.get("k8s_model_path_in_pvc")
+        or k8s_config.get("k8s_pvc_model_path")
+        or k8s_config.get("k8s_hf_home")
+        or ""
+    ).strip(" /")
+    return {
+        "pvc_name": pvc_name,
+        "pvc_mount_path": mount,
+        "model_path": f"{mount}/{relative}".rstrip("/") if relative else mount,
+    }
+
+
 def coerce_bool(value: Optional[Any]) -> Optional[bool]:
     """Best-effort conversion of user input into booleans."""
     if value is None:

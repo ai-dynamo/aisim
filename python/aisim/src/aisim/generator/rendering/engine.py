@@ -26,7 +26,7 @@ from aisim.generator.dynamo_features import (
     vllm_worker_role_args,
 )
 from aisim.generator.jinja_env import text_environment
-from aisim.generator.utils import has_fixed_request_lengths
+from aisim.generator.utils import dynamo_pvc_kwargs, has_fixed_request_lengths
 
 from .rule_engine import _align_token_budgets, apply_rule_plugins
 
@@ -203,18 +203,7 @@ def _generate_k8s_via_dynamo(
         )
 
     # PVC support
-    pvc_name = (k8s_cfg.get("k8s_pvc_name") or k8s_cfg.get("k8s_model_cache") or "").strip()
-    if pvc_name:
-        pvc_mount = (k8s_cfg.get("k8s_pvc_mount_path") or "/workspace/model_cache").strip()
-        model_in_pvc = (
-            k8s_cfg.get("k8s_model_path_in_pvc")
-            or k8s_cfg.get("k8s_pvc_model_path")
-            or k8s_cfg.get("k8s_hf_home")
-            or ""
-        ).strip(" /")
-        kwargs["pvc_name"] = pvc_name
-        kwargs["pvc_mount_path"] = pvc_mount
-        kwargs["model_path"] = f"{pvc_mount}/{model_in_pvc}".rstrip("/") if model_in_pvc else pvc_mount
+    kwargs.update(dynamo_pvc_kwargs(k8s_cfg))
 
     config_dict = modifier.build_dgd_config(**kwargs)
     return yaml.dump(config_dict, sort_keys=False)

@@ -2220,9 +2220,13 @@ class NaiveKVCacheEstimator:
             moe_tp_size=moe_tp_size,
         )
         estimator.architecture = architecture
+        # Execution-dtype compatibility is independent of the geometry parser.
+        # Flat, registered decoders need the same explicit-KV check as wrappers.
+        estimator._checkpoint_dir = checkpoint_dir
+        estimator._vllm_dtype_target = dtype_target
+        estimator._set_vllm_model_dtype(precision, backend, parse_support_matrix_version(backend_version), hf_config)
         if architecture == "Llama4ForConditionalGeneration":
             estimator._wrapper_config = hf_config
-            estimator._checkpoint_dir = checkpoint_dir
         if effective.get("model_type") == "deepseek_v41_text" or (
             effective.get("compress_ratios") is not None and "deepseek_v4" not in estimator.geometry
         ):
@@ -2234,6 +2238,26 @@ class NaiveKVCacheEstimator:
                 _attach_inferred_quant_fields(dict(hf_config)), backend, backend_version
             )
         return estimator
+
+    def _set_vllm_model_dtype(self, raw: dict, backend: str, release: Version | None, parent: dict) -> None:
+        """Initialize execution-dtype validation without changing cache geometry or precision."""
+        # vLLM resolves model dtype from the parent, text, vision, then encoder config.
+        self._vllm_model_dtype = next(
+            (
+                value
+                for config in (parent, raw, parent.get("vision_config"), parent.get("encoder_config"))
+                if isinstance(config, dict) and (value := config.get("dtype") or config.get("torch_dtype"))
+            ),
+            None,
+        )
+        # These model types are recast by vLLM's automatic dtype selection.
+        model_type = parent.get("model_type") or raw.get("model_type")
+        self._vllm_check_model_dtype = (
+            backend == "vllm"
+            and release is not None
+            and release >= Version("0.32.1rc0")
+            and model_type not in _VLLM_NO_FP16_MODEL_TYPES
+        )
 
     def _set_checkpoint_cache_precision(
         self,
@@ -2248,25 +2272,9 @@ class NaiveKVCacheEstimator:
         release = parse_support_matrix_version(backend_version)
         self._cache_backend = backend
         self._cache_release = release
-        # vLLM resolves model dtype from the parent, text, vision, then encoder config.
         parent = document or {}
-        dtype = next(
-            (
-                value
-                for config in (parent, raw, parent.get("vision_config"), parent.get("encoder_config"))
-                if isinstance(config, dict) and (value := config.get("dtype") or config.get("torch_dtype"))
-            ),
-            None,
-        )
-        # These model types cannot run FP16 in vLLM and are recast by its automatic dtype selection.
         model_type = parent.get("model_type") or raw.get("model_type")
-        self._vllm_model_dtype = dtype
-        self._vllm_check_model_dtype = (
-            backend == "vllm"
-            and release is not None
-            and release >= Version("0.32.1rc0")
-            and model_type not in _VLLM_NO_FP16_MODEL_TYPES
-        )
+        self._set_vllm_model_dtype(raw, backend, release, parent)
         mode = _automatic_decoder_kv_mode(document or {}, raw, backend, backend_version)
         if self._nested_index_head_dim is not None:
             system_spec = _config_only_system_spec(*self._vllm_dtype_target)

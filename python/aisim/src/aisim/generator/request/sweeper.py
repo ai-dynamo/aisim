@@ -352,8 +352,9 @@ def _has_available_checkpoint(model_path: str) -> bool:
     return ModelFileCache().pinned(model_path, DEFAULT_REVISION) is not None
 
 
-def _validate_vllm_legacy_bf16_checkpoint(model_path: str, *, role: str) -> None:
+def _validate_vllm_legacy_bf16_checkpoint(model_path: str, *, backend_version: str, role: str) -> None:
     """The 0.10.2 template uses auto, which may retain checkpoint quantization."""
+    from aisim_core.sdk.memory.kv_cache import _automatic_decoder_kv_mode, _vllm_weight_config
     from aisim_core.sdk.utils import _get_language_quantization_config, _load_model_config_documents
 
     try:
@@ -367,6 +368,17 @@ def _validate_vllm_legacy_bf16_checkpoint(model_path: str, *, role: str) -> None
     companion = checkpoint.get("hf_quant_config") or {}
     quant = {**companion.get("quantization", companion), **(_get_language_quantization_config(checkpoint) or {})}
     dtype = quant.get("kv_cache_quant_algo", quant.get("kv_cache_scheme"))
+    weight_quant = _vllm_weight_config(checkpoint) or quant
+    if str(weight_quant.get("quant_method", "")).lower().replace("_", "-") == "compressed-tensors":
+        # Before vLLM 0.22 a valid FP8 scheme does not change automatic KV.
+        # Reuse capacity's release-aware resolver, including scheme validation.
+        try:
+            mode = _automatic_decoder_kv_mode(
+                checkpoint, checkpoint.get("text_config") or checkpoint, "vllm", backend_version
+            )
+        except ValueError as exc:
+            raise SweeperCandidateError(f"{role}: could not resolve vLLM checkpoint KV-cache defaults: {exc}") from exc
+        dtype = mode.name if mode is not None else None
     if dtype is not None and str(dtype).strip().lower() not in {"bf16", "bfloat16", "none", "no_quant"}:
         raise SweeperCandidateError(
             f"{role}: vLLM cannot preserve evaluated BF16 KV: the legacy template's dtype 'auto' retains "
@@ -394,7 +406,7 @@ def _validate_vllm_bf16_checkpoint(
 ) -> None:
     """Apply vLLM's release-aware execution-dtype check to the serving checkpoint."""
     if Version("0.10.2") <= Version(backend_version) < Version("0.11.0"):
-        _validate_vllm_legacy_bf16_checkpoint(model_path, role=role)
+        _validate_vllm_legacy_bf16_checkpoint(model_path, backend_version=backend_version, role=role)
         return
     if Version(backend_version) < Version("0.32.1rc0") or not _has_available_checkpoint(model_path):
         return
@@ -494,9 +506,22 @@ def _role_sm_version(
     family: str,
     dtype: str = "FP8",
 ) -> int:
+    return _deployment_sm_version(
+        hardware_sku, _role_systems_paths(config, model_config, role), role=role, family=family, dtype=dtype
+    )
+
+
+def _deployment_sm_version(
+    hardware_sku: str,
+    systems_paths: str | list[str] | None,
+    *,
+    role: str,
+    family: str,
+    dtype: str = "FP8",
+) -> int:
     from aisim_core.sdk.perf_database import load_system_spec, resolve_deployment_systems_paths
 
-    roots = resolve_deployment_systems_paths(_role_systems_paths(config, model_config, role))
+    roots = resolve_deployment_systems_paths(systems_paths)
     sm_version = load_system_spec(hardware_sku, systems_paths=roots).get("gpu", {}).get("sm_version")
     if type(sm_version) is not int or sm_version <= 0:
         raise SweeperCandidateError(
@@ -504,6 +529,74 @@ def _role_sm_version(
             f"{hardware_sku!r}; make the evaluated systems specification available"
         )
     return sm_version
+
+
+def _validate_sglang_architecture(
+    architecture: str | None,
+    *,
+    dtype: str | None,
+    attention_backend: str | None,
+    role: str,
+    hardware_sku: str,
+    systems_paths: str | list[str] | None,
+) -> None:
+    if (
+        architecture == "Glm5NextForConditionalGeneration"
+        and dtype in {"fp8", "fp8_e4m3"}
+        and _deployment_sm_version(hardware_sku, systems_paths, role=role, family="GLM-5.3-Flash") == 90
+    ):
+        raise SweeperCandidateError(
+            f"{role}: SGLang GLM-5.3-Flash FP8 on Hopper requires "
+            "--dsa-prefill-backend tilelang and --dsa-decode-backend tilelang; "
+            "generator templates cannot express these selectors"
+        )
+    if architecture == "KimiK31ForConditionalGeneration":
+        if dtype in {"bf16", "bfloat16"}:
+            raise SweeperCandidateError(
+                f"{role}: Kimi K3.1 native SGLang deployment requires FP8 KV; BF16 is analytical only"
+            )
+        if attention_backend not in {None, "auto", "default", "unknown"}:
+            raise SweeperCandidateError(
+                f"{role}: SGLang Kimi K3.1 explicit attention layouts require "
+                "--dsa-prefill-backend and --dsa-decode-backend; "
+                "generator templates cannot express these selectors"
+            )
+
+
+def _validate_sglang_page_geometry(
+    model_path: str, *, sizing: RoleSizing, role: str, hardware_sku: str, systems_paths: str | list[str] | None
+) -> None:
+    if sizing.extra.get("attention_backend") != "trtllm_mha" or sizing.extra.get("tokens_per_block") != 128:
+        return
+    sm = _deployment_sm_version(hardware_sku, systems_paths, role=role, family="SGLang trtllm_mha")
+    # SGLang 0.5.17's SM100 dynamic-page kernel needs GQA even after KV-head
+    # replication. SM90/SM120 use XQA and do not impose this page-128 check.
+    if sm // 10 != 10:
+        return
+    from aisim_core.decoder_config import decoder_config_key
+    from aisim_core.sdk.utils import _load_model_config_documents
+
+    try:
+        _, checkpoint = _load_model_config_documents(model_path, include_processor=False)
+        key = decoder_config_key(checkpoint)
+        text = checkpoint[key] if key else checkpoint
+        heads = _positive_int(text.get("num_attention_heads"), path="checkpoint.num_attention_heads")
+        kv_heads = _positive_int(text.get("num_key_value_heads", heads), path="checkpoint.num_key_value_heads")
+        head_dim = text.get("head_dim") or text.get("attention_head_dim")
+        if head_dim is None:
+            head_dim = _positive_int(text.get("hidden_size"), path="checkpoint.hidden_size") // heads
+        head_dim = _positive_int(head_dim, path="checkpoint.head_dim")
+        value_dim = _positive_int(text.get("v_head_dim") or head_dim, path="checkpoint.v_head_dim")
+        tp = sizing.tensor_parallel_size or 1
+        rank_heads, rank_kv_heads = heads // tp, max(kv_heads // tp, 1)
+    except (TypeError, ValueError, OSError) as exc:
+        raise SweeperCandidateError(f"{role}: could not qualify SGLang trtllm_mha page-128 geometry: {exc}") from exc
+    if rank_heads // rank_kv_heads <= 1 or head_dim != value_dim:
+        raise SweeperCandidateError(
+            f"{role}: SGLang trtllm_mha page size 128 on SM10x requires GQA with more than one query head "
+            f"per KV head and equal QK/V head dimensions; got {rank_heads}/{rank_kv_heads} heads "
+            f"and {head_dim}/{value_dim} dimensions"
+        )
 
 
 def _role_sizing(
@@ -783,6 +876,7 @@ def from_sweeper_candidate(
     runtime_versions: set[Version] = set()
     expected_gpus = 0
     vllm_bf16_systems_paths: dict[str, Any] = {}
+    sglang_systems_paths: dict[str, Any] = {}
     for role in active_roles:
         model_config, runtime_version = _role_deployment_config(config, role, hardware_sku=hardware_sku)
         runtime_versions.add(Version(runtime_version))
@@ -930,24 +1024,15 @@ def from_sweeper_candidate(
             )
             if not resolved_model_facts.architecture:
                 raise SweeperCandidateError(f"{role}: SGLang KV-cache qualification requires model_facts.architecture")
-        if (
-            backend == "sglang"
-            and resolved_model_facts.architecture == "Glm5NextForConditionalGeneration"
-            and evaluated_kv_dtype in {"fp8", "fp8_e4m3"}
-            and _role_sm_version(config, model_config, role, hardware_sku, family="GLM-5.3-Flash") == 90
-        ):
-            raise SweeperCandidateError(
-                f"{role}: SGLang GLM-5.3-Flash FP8 on Hopper requires "
-                "--dsa-prefill-backend tilelang and --dsa-decode-backend tilelang; "
-                "generator templates cannot express these selectors"
-            )
-        if (
-            backend == "sglang"
-            and resolved_model_facts.architecture == "KimiK31ForConditionalGeneration"
-            and evaluated_kv_dtype == "bf16"
-        ):
-            raise SweeperCandidateError(
-                f"{role}: Kimi K3.1 native SGLang deployment requires FP8 KV; BF16 is analytical only"
+        if backend == "sglang":
+            sglang_systems_paths[role] = _role_systems_paths(config, model_config, role)
+            _validate_sglang_architecture(
+                resolved_model_facts.architecture,
+                dtype=evaluated_kv_dtype,
+                attention_backend=attention_backend,
+                role=role,
+                hardware_sku=hardware_sku,
+                systems_paths=sglang_systems_paths[role],
             )
         # NVFP4 DSA checkpoints need vLLM's explicit fp8 spelling (as in the
         # former Task bridge); auto can resolve to rejected fp8_e4m3.
@@ -1060,15 +1145,6 @@ def from_sweeper_candidate(
         if kv_cache_dtype is not None:
             sizing.extra["kv_cache_dtype"] = kv_cache_dtype
         if backend == "sglang" and attention_backend not in {None, "auto", "default", "unknown"}:
-            if resolved_model_facts.architecture == "KimiK31ForConditionalGeneration":
-                # K3.1 must keep the global 'dsa' selection. The current
-                # templates cannot express its separate per-phase selectors;
-                # --attention-backend trtllm_mla would still use FlashMLA KV.
-                raise SweeperCandidateError(
-                    f"{role}: SGLang Kimi K3.1 explicit attention layouts require "
-                    "--dsa-prefill-backend and --dsa-decode-backend; "
-                    "generator templates cannot express these selectors"
-                )
             # Earlier versioned templates omit this flag. Reject rather than
             # silently deploy a different kernel from the evaluated candidate.
             if runtime_version != "current" and Version(runtime_version) < Version("0.5.11"):
@@ -1137,6 +1213,8 @@ def from_sweeper_candidate(
     raw["_sweeper_runtime_version"] = runtime_version
     if vllm_bf16_systems_paths:
         raw["_sweeper_vllm_bf16_systems_paths"] = vllm_bf16_systems_paths
+    if sglang_systems_paths:
+        raw["_sweeper_sglang_systems_paths"] = sglang_systems_paths
     raw["NodeConfig.system_name"] = hardware_sku
     if isl is not None:
         raw["SlaConfig.isl"] = isl
@@ -1200,19 +1278,28 @@ def _validate_sweeper_deployment(
     request: GeneratorRequest, params: Mapping[str, Any], *, template_version: str | None = None
 ) -> None:
     """Check effective checkpoints and images after request lowering applies overrides."""
-    from ..utils import resolve_backend_version_for_dynamo
+    from ..utils import dynamo_pvc_kwargs, resolve_backend_version_for_dynamo
 
     raw = request.overrides.raw
     evaluated = raw.get("_sweeper_runtime_version")
     if evaluated is None:
         return
-    if request.backend.name in {"trtllm", "vllm"}:
+    target = request.emit.deployment_target
+    model_paths = [params["ServiceConfig"]["model_path"]]
+    if target == "dynamo-python":
+        pvc_model = dynamo_pvc_kwargs(params.get("K8sConfig") or {}).get("model_path")
+        if pvc_model and pvc_model not in model_paths:
+            model_paths.append(pvc_model)
+    system = (params.get("NodeConfig") or {}).get("system_name") or request.platform.hardware_profile
+    for model_path in model_paths:
         # Inspect the checkpoint the worker actually loads, including
         # ServiceConfig.model_path and later request edits, rather than the
         # model identity used to price the candidate.
-        model_path = params["ServiceConfig"]["model_path"]
         for role, sizing in request.topology.roles.items():
-            if sizing.extra.get("kv_cache_dtype") in {"bf16", "bfloat16"}:
+            if request.backend.name in {"trtllm", "vllm"} and sizing.extra.get("kv_cache_dtype") in {
+                "bf16",
+                "bfloat16",
+            }:
                 if request.backend.name == "trtllm":
                     _validate_trtllm_bf16_checkpoint(model_path, backend_version=evaluated, role=role)
                 else:
@@ -1221,9 +1308,26 @@ def _validate_sweeper_deployment(
                         backend_version=evaluated,
                         role=role,
                         sizing=sizing,
-                        system=(params.get("NodeConfig") or {}).get("system_name") or request.platform.hardware_profile,
+                        system=system,
                         systems_paths=(raw.get("_sweeper_vllm_bf16_systems_paths") or {}).get(role),
                     )
+            if request.backend.name == "sglang":
+                systems_paths = (raw.get("_sweeper_sglang_systems_paths") or {}).get(role)
+                if _has_available_checkpoint(model_path):
+                    # Caller facts describe the evaluated model. An override's
+                    # available metadata owns its architecture qualification.
+                    facts = _resolve_model_facts(model_path, {})
+                    _validate_sglang_architecture(
+                        facts.architecture,
+                        dtype=sizing.extra.get("kv_cache_dtype"),
+                        attention_backend=sizing.extra.get("attention_backend"),
+                        role=role,
+                        hardware_sku=system,
+                        systems_paths=systems_paths,
+                    )
+                _validate_sglang_page_geometry(
+                    model_path, sizing=sizing, role=role, hardware_sku=system, systems_paths=systems_paths
+                )
     if template_version is None:
         template_version = request.backend.generated_config_version
     if template_version is not None and Version(template_version) != Version(evaluated):
@@ -1232,7 +1336,6 @@ def _validate_sweeper_deployment(
             "use the evaluated template version"
         )
 
-    target = request.emit.deployment_target
     if target == "slurm":
         images = [(params.get("SlurmConfig") or {}).get("container_image")]
     elif target in {"llm-d-helm", "llm-d-kustomize"}:
@@ -1240,10 +1343,12 @@ def _validate_sweeper_deployment(
         images = [(params.get("LlmdConfig") or {}).get(f"{request.backend.name}_image")]
     else:
         k8s = params.get("K8sConfig") or {}
-        # The DGD builder deep-merges this pod overlay after k8s_image; FPM
-        # derives its worker from that same DGD, including the final image.
-        container = (k8s.get("worker_extra_pod_spec") or {}).get("mainContainer") or {}
-        image = container.get("image", k8s.get("k8s_image"))
+        image = k8s.get("k8s_image")
+        if target != "dynamo-python":
+            # The typed DGD builder deep-merges the pod overlay; FPM derives
+            # its worker from that DGD. Dynamo's Python modifier uses only the base.
+            container = (k8s.get("worker_extra_pod_spec") or {}).get("mainContainer") or {}
+            image = container.get("image", image)
         images = [image]
     if target not in {"fpm", "slurm"}:
         # sflow workers are also emitted for llm-d and trace workloads.
