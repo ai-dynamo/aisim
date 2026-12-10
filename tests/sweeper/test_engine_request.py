@@ -398,7 +398,7 @@ def test_kv_quantization_auto_aliases_preserve_model_dtype(monkeypatch, alias):
     estimator = SimpleNamespace(dtype_bytes=2)
     estimator.kv_bytes_per_token = lambda: 100 * estimator.dtype_bytes
     monkeypatch.setattr(
-        "aisimulate_core.sdk.utils._load_model_config_documents",
+        "aisim_core.sdk.utils._load_model_config_documents",
         lambda *a, **k: ({}, {"architectures": ["LlamaForCausalLM"]}),
     )
     monkeypatch.setattr(NaiveKVCacheEstimator, "from_hf_config", lambda *a, **k: estimator)

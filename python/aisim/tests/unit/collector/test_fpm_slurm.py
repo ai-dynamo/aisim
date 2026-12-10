@@ -316,9 +316,10 @@ def test_preparation_preserves_slurm_failure_streams_across_retries(runner, monk
 
 @pytest.mark.parametrize("overlay", [False, True], ids=["image-only", "pythonpath-overlay"])
 def test_detection_and_attempt_provenance_use_the_same_runtime_environment(runner, monkeypatch, overlay):
-    from aisimulate.support import versioning
-    from aisimulate.support.schema import FPMDeployment
     from collector.fpm_forward.runner import RUNTIME_ENV_FILENAME, _write_runtime_environment
+
+    from aisim.support import versioning
+    from aisim.support.schema import FPMDeployment
 
     # Real Python startup and importlib.metadata, with tiny synthetic package
     # metadata standing in for the image and its mounted runtime overlay.
@@ -1034,9 +1035,10 @@ def test_attempt_provenance_uses_configured_interpreter_path(runner, tmp_path, m
 
 
 def test_version_probe_and_attempt_provenance_share_startup_environment(runner, tmp_path, monkeypatch):
-    from aisimulate.support import versioning
-    from aisimulate.support.schema import FPMDeployment
     from collector.fpm_forward import runner as fpm_runner
+
+    from aisim.support import versioning
+    from aisim.support.schema import FPMDeployment
 
     # Two runnable Python homes share the host stdlib but have independent
     # site-packages and package metadata. PYTHONHOME can switch between them.

@@ -41,7 +41,6 @@ COMMAND_PATHS = tuple(path for path, _ in _parsers(build_parser()))
         (r"C:\venv\Scripts\aisimulate.exe", "aisimulate"),
         ("/venv/bin/aisim-script.py", "aisim"),
         ("/site-packages/aisim/__main__.py", "aisim"),
-        ("/site-packages/aisimulate/__main__.py", "aisimulate"),
         ("", "aisim"),
     ],
 )
@@ -50,11 +49,10 @@ def test_program_name_follows_the_invoked_command(monkeypatch, argv0, expected):
     assert package_identity.program_name(argv0) == expected
 
 
-@pytest.mark.parametrize("command", ["aisim", "aisimulate"])
-def test_module_spec_preserves_invocation_despite_canonical_source_path(monkeypatch, command):
-    monkeypatch.setattr(sys.modules["__main__"], "__spec__", SimpleNamespace(name=f"{command}.__main__"))
-    monkeypatch.setenv(package_identity.PROGRAM_ENVIRONMENT, "aisimulate" if command == "aisim" else "aisim")
-    assert package_identity.program_name("/site-packages/aisim/__main__.py") == command
+def test_module_execution_names_the_package_despite_an_inherited_command(monkeypatch):
+    monkeypatch.setattr(sys.modules["__main__"], "__spec__", SimpleNamespace(name="aisim.__main__"))
+    monkeypatch.setenv(package_identity.PROGRAM_ENVIRONMENT, "aisimulate")
+    assert package_identity.program_name("/site-packages/aisim/__main__.py") == "aisim"
 
 
 def test_worker_processes_inherit_the_invoked_command(monkeypatch):
@@ -173,8 +171,15 @@ def _launch(command, mode, arguments, tmp_path):
     return subprocess.run(argv, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30)
 
 
-@pytest.mark.parametrize("command", ["aisim", "aisimulate"])
-@pytest.mark.parametrize("mode", ["console", "module"])
+# Only the canonical package runs as a module: AISim 0.15.0 is the last release with `python -m aisimulate`.
+launchers = pytest.mark.parametrize(
+    ("command", "mode"),
+    [("aisim", "console"), ("aisim", "module"), ("aisimulate", "console")],
+    ids=["console-aisim", "module-aisim", "console-aisimulate"],
+)
+
+
+@launchers
 def test_real_launchers_report_the_distribution_version(command, mode, tmp_path):
     result = _launch(command, mode, ["--version"], tmp_path)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -187,8 +192,7 @@ def test_real_launchers_report_the_distribution_version(command, mode, tmp_path)
     [(), ("predict",), ("recommend",), ("onboard",), ("perf-model",)],
     ids=["root", "predict", "recommend", "onboard", "perf-model"],
 )
-@pytest.mark.parametrize("command", ["aisim", "aisimulate"])
-@pytest.mark.parametrize("mode", ["console", "module"])
+@launchers
 def test_real_launchers_preserve_command_identity(command, mode, path, tmp_path):
     result = _launch(command, mode, [*path, "--help"], tmp_path)
     assert result.returncode == 0, result.stdout + result.stderr

@@ -14,7 +14,7 @@ AISim 0.16.0 has one product version and exactly two release artifacts:
 
 The external public-API test fixture is `publish = false` and excluded from the
 product workspace. Imported AIConfigurator source does not retain another buildable `aiconfigurator`,
-`aiconfigurator-core`, or Python `aisim-core` manifest. The canonical `aisim` and `aisim_core` namespaces and their `aisimulate` / `aisimulate_core` compatibility aliases live inside the `aisim` wheel.
+`aiconfigurator-core`, or Python `aisim-core` manifest. The canonical `aisim` and `aisim_core` namespaces live inside the `aisim` wheel; AISim 0.15.0 is the last release that ships the `aisimulate` and `aisimulate_core` import aliases.
 The wheel installs no `aiconfigurator` executable, and the old
 Python import namespaces are removed. See the [migration guide](../aic-backward-compatibility/migration.md#python-imports-and-resources).
 
@@ -33,14 +33,14 @@ nightly consumption, see the [installation guide](../getting-started/installatio
 version in a manifest does not establish publication on an index.
 
 The current distribution names are `aisim` (Python) and `aisim-core` (Rust).
-Python imports use `aisim` and `aisim_core`, with forwarding aliases under `aisimulate` and `aisimulate_core`; `aisim` and `aisimulate` invoke the same CLI. Current release tooling also validates and qualifies historical `aisimulate` / `aisimulate-core` sources by their committed
+Python imports use `aisim` and `aisim_core`; `aisim` and `aisimulate` invoke the same CLI. Current release tooling also validates and qualifies historical `aisimulate` / `aisimulate-core` sources by their committed
 manifest identities. Nightly GitLab triggers select the project from the built
 wheel identity; renamed builds require release-automation MR !84 before cutover.
 
 ## Distribution migration
 
-The renamed `aisim` wheel owns the same Python packages and CLI files as the
-historical `aisimulate` wheel. Existing users must uninstall `aisimulate` before
+The renamed `aisim` wheel and the historical `aisimulate` wheel own overlapping
+files. Existing users must uninstall `aisimulate` before
 installing `aisim`, including upgrades; mixed installations must be repaired
 by removing the old distribution and force-reinstalling the selected new wheel,
 or by creating a fresh environment. See the [migration procedure](../getting-started/installation.md#migrate-to-the-renamed-distribution).

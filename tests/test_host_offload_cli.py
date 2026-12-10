@@ -607,7 +607,7 @@ def test_saved_prediction_preserves_kv_layout_precision_and_parallelism(
         calls.append((model, identity))
         return 9456
 
-    monkeypatch.setattr("aisimulate.compiler.estimate_kv_bytes_per_token", estimate)
+    monkeypatch.setattr("aisim.compiler.estimate_kv_bytes_per_token", estimate)
     config = CorePredictionConfig.model_validate({"engine": engine})
     reloaded = CorePredictionConfig.model_validate_json(config.model_dump_json())
     deployment = prediction_to_replay_spec(reloaded).backend_deployment
@@ -660,7 +660,7 @@ def test_kv_geometry_reads_saved_snapshot_controls_when_unspecified(tmp_path, mo
         seen.update(identity)
         return 18_912
 
-    monkeypatch.setattr("aisimulate.compiler.estimate_kv_bytes_per_token", estimate)
+    monkeypatch.setattr("aisim.compiler.estimate_kv_bytes_per_token", estimate)
     assert (
         _resolve_kv_bytes_per_token(config.engine, config.engine.workers.aggregated, "auto", role="aggregated")
         == 18_912

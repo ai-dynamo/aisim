@@ -147,7 +147,9 @@ def test_rust_crate_package_rejects_infra_roots(verifier, monkeypatch, root):
         verifier._verify_rust_crate_package()
 
 
-@pytest.mark.parametrize("package", ["aiconfigurator", "aiconfigurator_core", "aisim/sdk"])
+@pytest.mark.parametrize(
+    "package", ["aiconfigurator", "aiconfigurator_core", "aisim/sdk", "aisimulate", "aisimulate_core"]
+)
 def test_release_verifier_rejects_removed_import_packages(verifier, tmp_path, package):
     wheel = tmp_path / "aisim-1.2.0-py3-none-any.whl"
     with zipfile.ZipFile(wheel, "w") as archive:

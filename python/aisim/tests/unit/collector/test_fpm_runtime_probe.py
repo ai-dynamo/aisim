@@ -1394,9 +1394,10 @@ def test_k31_probe_binds_native_activation_candidate_and_private_decode_state(tm
 
 
 def test_probe_deployment_environment_reaches_startup_and_engine(tmp_path):
-    from aisimulate.support.schema import FPMDeployment
     from collector.fpm_forward import runner, runtime_probe
     from collector.fpm_forward.runtime_instrumentation import load_instrumentation
+
+    from aisim.support.schema import FPMDeployment
 
     launch, manifest, _ = _inputs(tmp_path)
     environment = [

@@ -4414,7 +4414,7 @@ def test_detokenization_requires_capability_and_offline_replay() -> None:
 
 
 def test_scheduler_launch_requires_capability_and_offline_replay() -> None:
-    from aisimulate.sweeper import RunnerCapabilities
+    from aisim.sweeper import RunnerCapabilities
 
     launch = {
         "decode_ms": 5.0,

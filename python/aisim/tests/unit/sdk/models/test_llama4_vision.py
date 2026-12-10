@@ -123,7 +123,7 @@ def test_llama4_standard_processor_defaults(tmp_path):
 
 @pytest.mark.parametrize("sidecar_limit", [8, 16])
 def test_pinned_llama4_uses_serving_processor_tile_limit(tmp_path, monkeypatch, sidecar_limit):
-    from aisimulate_core.sdk import fpm_profile
+    from aisim_core.sdk import fpm_profile
 
     raw = deepcopy(get_model_config_from_model_path(LLAMA4_MODEL_IDS[0])["raw_config"])
     assert raw["image_processor_config"]["max_patches"] == 16
