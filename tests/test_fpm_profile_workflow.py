@@ -268,6 +268,7 @@ def test_sweeper_generator_uses_profile_kv_precision_without_top_level_override(
         candidate,
         workload={"isl": 1024, "osl": 128},
         model_facts=ModelFacts(is_moe=True, architecture=profile["architecture"]),
+        generator_overrides={"K8sConfig.k8s_image": "vllm/vllm-openai:v0.25.1"},
         output_dir=str(tmp_path / "generated"),
     )
 

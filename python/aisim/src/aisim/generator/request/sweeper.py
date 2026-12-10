@@ -153,6 +153,10 @@ def _role_systems_paths(
 def _role_deployment_config(config: Mapping[str, Any], role: str, *, hardware_sku: str) -> tuple[dict[str, Any], str]:
     """Resolve precision and serving version from the evaluated role's deployment."""
     model_config = _role_model_config(config, role)
+    # Replay inherits the deployment pin before canonicalizing external timing.
+    # Retain it for estimator selection too, not just serving-version checks.
+    if model_config.get("backend_version") is None:
+        model_config["backend_version"] = config["backend_version"]
     # Match Replay's native timing identity spellings before selecting a row.
     for alias, canonical in (
         ("model_path", "model"),
@@ -346,6 +350,37 @@ def _has_available_checkpoint(model_path: str) -> bool:
     if path.is_absolute() or model_path.startswith(("./", "../", "~")):
         return False
     return ModelFileCache().pinned(model_path, DEFAULT_REVISION) is not None
+
+
+def _validate_vllm_legacy_bf16_checkpoint(model_path: str, *, role: str) -> None:
+    """The 0.10.2 template uses auto, which may retain checkpoint quantization."""
+    from aisim_core.sdk.utils import _get_language_quantization_config, _load_model_config_documents
+
+    try:
+        if not _has_available_checkpoint(model_path):
+            return
+        _, checkpoint = _load_model_config_documents(model_path, include_processor=False)
+    except Exception as exc:
+        raise SweeperCandidateError(f"{role}: could not read vLLM checkpoint KV-cache defaults: {exc}") from exc
+    # Read the explicit KV declaration, including ModelOpt's sidecar. Weight
+    # FP8 alone does not imply that vLLM's auto KV precision is also FP8.
+    companion = checkpoint.get("hf_quant_config") or {}
+    quant = {**companion.get("quantization", companion), **(_get_language_quantization_config(checkpoint) or {})}
+    dtype = quant.get("kv_cache_quant_algo", quant.get("kv_cache_scheme"))
+    if dtype is not None and str(dtype).strip().lower() not in {"bf16", "bfloat16", "none", "no_quant"}:
+        raise SweeperCandidateError(
+            f"{role}: vLLM cannot preserve evaluated BF16 KV: the legacy template's dtype 'auto' retains "
+            f"checkpoint KV-cache quantization {dtype!r}; use vLLM templates >= 0.11.0"
+        )
+    text = checkpoint.get("text_config") or {}
+    model_dtype = (
+        text.get("dtype") or text.get("torch_dtype") or checkpoint.get("dtype") or checkpoint.get("torch_dtype")
+    )
+    if model_dtype is not None and str(model_dtype).strip().lower() not in {"bf16", "bfloat16"}:
+        raise SweeperCandidateError(
+            f"{role}: vLLM cannot preserve evaluated BF16 KV: the legacy template's dtype 'auto' retains "
+            f"checkpoint model dtype {model_dtype!r}; use vLLM templates >= 0.11.0"
+        )
 
 
 def _validate_trtllm_bf16_checkpoint(model_path: str, *, backend_version: str, role: str) -> None:
@@ -873,6 +908,12 @@ def from_sweeper_candidate(
                 f"conflicts with the vLLM DSA prescription {dsa_kv_dtype!r}"
             )
         kv_cache_dtype = dsa_kv_dtype or evaluated_kv_dtype
+        if (
+            backend == "vllm"
+            and kv_cache_dtype == "bfloat16"
+            and Version("0.10.2") <= Version(runtime_version) < Version("0.11.0")
+        ):
+            _validate_vllm_legacy_bf16_checkpoint(model_path, role=role)
         if backend == "vllm" and kv_cache_dtype == "nvfp4":
             # vLLM's FlashInfer TRTLLM-gen NVFP4 kernel is SM100-family only
             # (v0.21.0 utils/flashinfer.py; v0.25.1 FlashInferBackend).

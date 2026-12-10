@@ -21,6 +21,68 @@ from .test_sweeper_request import _agg_candidate, _cli_flag_value, _disagg_candi
 pytestmark = pytest.mark.unit
 
 
+@pytest.mark.parametrize("provider", ["aic", "ais"])
+@pytest.mark.parametrize("version_field", [{}, {"backend_version": None}, {"backend_version": "0.25.1"}])
+@pytest.mark.usefixtures("raw_data_coordinates")
+def test_sweeper_external_fallback_inherits_deployment_version(provider, version_field, tmp_path):
+    import shutil
+    from pathlib import Path
+
+    from aisim.runner import canonical_performance_config
+    from aisim_core.sdk import RustForwardPassPerfModel
+
+    from ..sdk.test_fpm_forward import _median_pair_request
+
+    settings, _, _ = _median_pair_request(tmp_path, "vllm", model_path="Qwen/Qwen3-0.6B", version="0.25.1")
+    timing = settings.to_dict()
+    root = Path(settings.systems_paths[0])
+    parquet = Path(timing["estimator_config"]["fpm_interpolation"]["fpm_parquet_path"])
+    pinned = root / "data/gb300/vllm/0.25.1"
+    pinned.mkdir(parents=True)
+    for path in parquet.parent.iterdir():
+        shutil.move(path, pinned / path.name)
+    (root / "data/gb300/vllm/0.31.0").mkdir()
+    (root / "query_versions.yaml").write_text(
+        yaml.safe_dump({"schema_version": 1, "defaults": {"vllm": {"current": "0.31.0", "previous": "0.25.1"}}})
+    )
+    timing.update(estimator_config={}, fallback_policy="allow")
+    timing.pop("backend_version")
+    timing.update(version_field)
+    # Only the deployment-pinned directory contains synthetic timing rows.
+    # Replay supplies this pin before asking the native constructor to select.
+    canonical = canonical_performance_config({**timing, "backend_version": "0.25.1"}, worker_type="aggregated")
+    model = RustForwardPassPerfModel.best_available(canonical)
+    try:
+        diagnostics = model.diagnostics()
+        assert diagnostics["readiness"] == "ready"
+        assert diagnostics["provenance"]["selected_estimation_mode"] == "fpm_interpolation"
+        assert model.estimate_forward_pass_time_ms(
+            [{"scheduled_requests": {"num_decode_requests": 1, "sum_decode_kv_tokens": 512}}]
+        ) == pytest.approx(7.125)
+    finally:
+        model.close()
+    candidate = _agg_candidate(
+        model_name=settings.model,
+        hardware_sku=settings.system,
+        backend_version="0.25.1",
+        moe_tp=2,
+        agg_timing_model={"type": "external", "provider": provider, "config": timing},
+        adapters={},
+    )
+    original = copy.deepcopy(candidate)
+    request = from_sweeper_candidate(
+        json.loads(json.dumps(candidate)),
+        workload={"isl": 1024, "osl": 128},
+        model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+        generator_overrides={"K8sConfig.k8s_image": "vllm/vllm-openai:v0.25.1"},
+        output_dir=str(tmp_path / "generated"),
+    )
+    artifacts = generate_from_request(request)
+    assert request.backend.generated_config_version == "0.25.1"
+    assert "--tensor-parallel-size" in artifacts["cli_args_agg"]
+    assert candidate == original
+
+
 @pytest.mark.parametrize("mode", ["agg", "disagg"])
 @pytest.mark.parametrize("provider", ["aic", "ais"])
 @pytest.mark.parametrize(

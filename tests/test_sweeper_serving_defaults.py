@@ -29,6 +29,55 @@ def _isolate_checkpoint_cache(monkeypatch, tmp_path):
     monkeypatch.setattr(hf_model_files, "default_cache_root", lambda: tmp_path / "hf-model-configs")
 
 
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+@pytest.mark.parametrize("source", ["external", "estimator"])
+@pytest.mark.parametrize("version", ["0.10.2", "0.11.0"])
+@pytest.mark.parametrize("model", ["nvidia/Llama-3.1-70B-Instruct-FP8", "Qwen/Qwen3-32B-FP8"])
+def test_vllm_legacy_bf16_checks_checkpoint_auto_precision(mode, source, version, model, tmp_path):
+    from aisim_core.sdk.utils import _load_model_config_documents
+    from python.aisim.tests.unit.generator.test_sweeper_request import _cli_flag_value
+
+    _, checkpoint = _load_model_config_documents(model, include_processor=False)
+    # The ModelOpt sidecar explicitly requests FP8 KV. The block-FP8 weight
+    # checkpoint has BF16 compute and no KV quantization declaration.
+    quantized_kv = model.startswith("nvidia/")
+    if quantized_kv:
+        assert checkpoint["hf_quant_config"]["quantization"]["kv_cache_quant_algo"] == "FP8"
+    else:
+        assert checkpoint["torch_dtype"] == "bfloat16"
+        assert "kv_cache_scheme" not in checkpoint["quantization_config"]
+    candidate = _with_identity(
+        (_agg_candidate if mode == "agg" else _disagg_candidate)(
+            model_name=model, backend="vllm", backend_version=version, adapters={}
+        ),
+        source,
+        {"kvcache_quant_mode": "bfloat16"},
+    )
+
+    def export():
+        return generate_from_request(
+            from_sweeper_candidate(
+                candidate,
+                generator_overrides={"K8sConfig.k8s_image": f"vllm/vllm-openai:v{version}"},
+                workload={"isl": 1024, "osl": 128},
+                model_facts=ModelFacts(is_moe=False, architecture=checkpoint["architectures"][0]),
+                output_dir=str(tmp_path / "generated"),
+            )
+        )
+
+    if quantized_kv and version != "0.11.0":
+        with pytest.raises(SweeperCandidateError, match="vLLM cannot preserve evaluated BF16 KV"):
+            export()
+        assert not (tmp_path / "generated").exists()
+    else:
+        artifacts = export()
+        for role in ("agg",) if mode == "agg" else ("prefill", "decode"):
+            assert _cli_flag_value(artifacts[f"cli_args_{role}"], "--kv-cache-dtype") == (
+                "bfloat16" if version == "0.11.0" else "auto"
+            )
+        subprocess.run(["bash", "-n", str(tmp_path / "generated/run_0.sh")], check=True)
+
+
 @pytest.mark.parametrize("location", ["local", "cached"])
 @pytest.mark.parametrize("partial_facts", [False, True])
 @pytest.mark.parametrize(
