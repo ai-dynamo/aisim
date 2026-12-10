@@ -1208,7 +1208,12 @@ class EstimatorPolicyConfig(StrictModel):
             missing = [depth for depth in depths if accepted_draft_tokens(self.nextn_accepted, depth) is None]
             if missing:
                 raise ValueError(f"nextn_accepted has no entry for nextn {missing}")
-            if not depths or any(accepted_draft_tokens(self.nextn_accepted, depth) > depth for depth in depths):
+            values_by_depth = (
+                self.nextn_accepted.items()
+                if isinstance(self.nextn_accepted, dict)
+                else ((depth, self.nextn_accepted) for depth in depths)
+            )
+            if not depths or any(value > depth for depth, value in values_by_depth):
                 raise ValueError("nextn_accepted requires nextn > 0 and must be within [0, nextn]")
         active = bool(depths) or any(
             is_active_engine_model_control(name, getattr(self, name)) for name in ENGINE_MODEL_CONTROL_FIELDS

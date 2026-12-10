@@ -148,6 +148,15 @@ def test_recommendation_lowers_a_draft_depth_domain(nextn, depths):
     assert (space.aic_nextn, space.nextn_accepted) == (7, 3.5)
 
 
+def test_recommendation_allows_valid_extra_acceptance_depths():
+    accepted = {2: 1.0, 4: 2.0, 3: 1.5}
+    config = CoreRecommendationConfig.model_validate(_depth_domain({"choices": [2, 4]}, accepted))
+
+    assert config.engine.nextn_accepted == accepted
+    space = recommendation_to_sweeper(config).search_space
+    assert space.nextn_accepted_by_nextn == {2: 1.0, 4: 2.0}
+
+
 @pytest.mark.parametrize("nextn", [{"choices": [2]}, {"range": {"min": 2, "max": 2, "step": 1}}, 2])
 @pytest.mark.parametrize("accepted", [1.25, {2: 1.25}])
 def test_one_draft_depth_is_not_a_search_dimension(nextn, accepted):
@@ -212,6 +221,7 @@ def test_draft_depth_table_survives_the_worker_payload():
         ({"choices": [2, 7]}, 1.25, "requires nextn_accepted as a table"),
         ({"choices": [2, 7]}, {2: 1.25}, r"no entry for nextn \[7\]"),
         ({"choices": [2, 7]}, {2: 2.5, 7: 3.0}, r"within \[0, nextn\]"),
+        ({"choices": [2, 4]}, {2: 1.0, 4: 2.0, 3: 99.0}, r"within \[0, nextn\]"),
         ({"choices": [2, 7]}, {"2": 1.0, 2: 1.0, 7: 3.0}, "repeats a draft depth"),
         ({"choices": [0]}, {2: 1.0}, "requires nextn > 0"),
         ({"choices": [2, MAX_DRAFT_TOKENS + 1]}, {2: 1.0, MAX_DRAFT_TOKENS + 1: 3.0}, "less than or equal to"),
@@ -241,6 +251,9 @@ def test_prediction_rejects_a_draft_depth_domain():
         ({"aic_nextn": 2, "nextn_accepted": 1.25}, "must be the deepest"),
         ({"nextn_accepted_by_nextn": {7: 3.0}}, "one entry for each positive depth"),
         ({"nextn_accepted_by_nextn": {2: 2.5, 7: 3.0}}, r"within \[0, depth\]"),
+        ({"nextn_accepted_by_nextn": {"2": 1.25, 2: 0.0, 7: 3.0}}, "repeats a draft depth"),
+        ({"nextn_accepted_by_nextn": {"2": 1.25, 2: 1.25, 7: 3.0}}, "repeats a draft depth"),
+        ({"nextn_accepted_by_nextn": {"02": 1.25, "2": 0.0, "7": 3.0}}, "repeats a draft depth"),
         ({"nextn_accepted": 2.0}, "acceptance of the deepest"),
     ],
 )
@@ -249,6 +262,28 @@ def test_search_space_rejects_an_inconsistent_draft_depth_domain(changes, error)
     space = recommendation_to_sweeper(source).search_space
     with pytest.raises(ValidationError, match=error):
         type(space).model_validate({**space.model_dump(mode="python"), **changes})
+
+
+def test_search_space_preserves_string_key_acceptance_when_sampling():
+    source = CoreRecommendationConfig.model_validate(_depth_domain({"choices": [2, 7]}, {2: 1.25, 7: 3.0}))
+    smart = recommendation_to_sweeper(source)
+    space = type(smart.search_space).model_validate(
+        {**smart.search_space.model_dump(mode="python"), "nextn_accepted_by_nextn": {"2": 1.25, "7": 3.0}}
+    )
+    assert space.nextn_accepted_by_nextn == {2: 1.25, 7: 3.0}
+    assert type(space).model_validate_json(space.model_dump_json()) == space
+    sample = unroll_sample(
+        search_space=space,
+        selection={
+            "deployment_mode": "agg",
+            "backend": "sglang",
+            "agg_max_num_batched_tokens": 8192,
+            "agg_max_num_seqs": 256,
+            "aic_nextn": 2,
+        },
+        parallel_config=ReplicaParallelConfig(ParallelShape(tp=8, dp=1, moe_tp=1, moe_ep=8), replicas=1),
+    )
+    assert (sample["aic_nextn"], sample["nextn_accepted"]) == (2, 1.25)
 
 
 @pytest.mark.parametrize(

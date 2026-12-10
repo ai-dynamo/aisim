@@ -42,6 +42,7 @@ from ..config.common import (
     requested_backend_version,
 )
 from ..config.engine import (
+    AcceptedByDraftDepth,
     NgramSpeculationConfig,
     PositiveInt,
     ReplayEstimationMode,
@@ -648,7 +649,7 @@ class SearchSpace(BaseModel):
     # a candidate without speculative decoding. aic_nextn and nextn_accepted then hold the deepest depth, at which
     # the parallel shapes that fit are enumerated before a candidate is drawn.
     aic_nextn_choices: list[int] | None = None
-    nextn_accepted_by_nextn: dict[int, float] | None = None
+    nextn_accepted_by_nextn: AcceptedByDraftDepth | None = None
     enable_chunked_prefill: bool | None = Field(default=None, strict=True)
     enable_eplb: bool = Field(default=False, strict=True)
     wideep_num_slots: int | None = Field(default=None, strict=True, gt=0)
