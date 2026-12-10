@@ -302,7 +302,7 @@ def test_local_nvfp4_dsa_checkpoint_with_bf16_metadata_rejects_export(metadata_k
 
 @pytest.mark.parametrize("profile", ["expanded", "minimal"])
 @pytest.mark.parametrize("prefill,decode", [("unknown", "fp8"), ("fp8", "unknown")])
-def test_sglang_sflow_preserves_each_roles_rendered_kv_dtype(profile, prefill, decode, tmp_path):
+def test_sglang_sflow_rejects_unproven_cache_compatibility(profile, prefill, decode, tmp_path):
     candidate = _disagg_candidate(
         model_name="Qwen/Qwen3-32B",
         backend="sglang",
@@ -313,33 +313,22 @@ def test_sglang_sflow_preserves_each_roles_rendered_kv_dtype(profile, prefill, d
             "decode": {"config": {"kvcache_quant_mode": decode}},
         },
     )
-    request = from_sweeper_candidate(
-        json.loads(json.dumps(candidate)),
-        workload={"isl": 1024, "osl": 128},
-        model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
-        generator_overrides={"SflowConfig.variable_profile": profile},
-        output_dir=str(tmp_path),
-    )
-    artifacts = generate_from_request(request)
-    sflow = yaml.safe_load(artifacts["sflow.yaml"])
-    text = artifacts["sflow.yaml"]
-    for role, prefix in [("prefill", "CTX"), ("decode", "GEN")]:
-        cli = artifacts[f"cli_args_{role}"]
-        expected = _cli_flag_value(cli, "--kv-cache-dtype") if "--kv-cache-dtype" in cli else "auto"
-        if profile == "expanded":
-            assert sflow["variables"][f"{prefix}_KV_CACHE_DTYPE"]["value"] == expected
-            assert f"--kv-cache-dtype ${{{{ variables.{prefix}_KV_CACHE_DTYPE }}}}" in text
-        else:
-            task = next(task for task in sflow["workflow"]["tasks"] if task["name"] == f"{role}_server")
-            script = "\n".join(task["script"])
-            if expected == "auto":
-                assert "--kv-cache-dtype" not in shlex.split(script)
-            else:
-                assert _cli_flag_value(script, "--kv-cache-dtype") == expected
-    assert "--kv-cache-dtype ${{ variables.KV_CACHE_DTYPE }}" not in text
+    with pytest.raises(SweeperCandidateError, match="SGLang disaggregated workers require matching KV-cache dtypes"):
+        request = from_sweeper_candidate(
+            json.loads(json.dumps(candidate)),
+            workload={"isl": 1024, "osl": 128},
+            model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+            generator_overrides={"SflowConfig.variable_profile": profile},
+            output_dir=str(tmp_path / "generated"),
+        )
+        generate_from_request(request)
+    assert not (tmp_path / "generated").exists()
 
 
-@pytest.mark.parametrize("prefill,decode", [("bfloat16", "fp8"), ("fp8", "bfloat16"), ("fp8", "nvfp4")])
+@pytest.mark.parametrize(
+    "prefill,decode",
+    [("bfloat16", "fp8"), ("fp8", "bfloat16"), ("fp8", "nvfp4"), (None, "fp8"), ("fp8", None)],
+)
 def test_sglang_disagg_rejects_incompatible_kv_dtypes_before_writing_artifacts(prefill, decode, tmp_path):
     # SGLang v0.5.18 disaggregation/common/conn.py checks the cache dtype
     # advertised by prefill against decode's dtype during bootstrap.
@@ -392,7 +381,7 @@ def test_sglang_sflow_shared_kv_override_changes_every_worker(mode, selected, re
     sflow = yaml.safe_load(artifacts["sflow.yaml"])
     variables = {name: spec["value"] for name, spec in sflow["variables"].items()}
     assert variables["KV_CACHE_DTYPE"] == rendered
-    env = Environment(variable_start_string="${{", variable_end_string="}}", undefined=StrictUndefined)
+    env = Environment(variable_start_string="${{", variable_end_string="}}", undefined=StrictUndefined, autoescape=True)
     for role in request.topology.roles:
         task = next(task for task in sflow["workflow"]["tasks"] if task["name"] == f"{role}_server")
         script = env.from_string("\n".join(task["script"]))
@@ -498,10 +487,17 @@ def _candidate_with_runtime_profile(mode, label, runtime, *, resolved):
 
 
 @pytest.mark.parametrize("mode", ["agg", "disagg"])
-@pytest.mark.parametrize("resolved", [False, True])
+@pytest.mark.parametrize("source", ["top-level", "estimator", "external"])
 @pytest.mark.parametrize("label", ["my-vllm-patch-3", "0.1.0"])
-def test_fpm_export_uses_observed_runtime_for_capabilities_and_templates(mode, resolved, label, tmp_path):
-    candidate = _candidate_with_runtime_profile(mode, label, "0.25.1", resolved=resolved)
+def test_fpm_export_uses_observed_runtime_for_capabilities_and_templates(mode, source, label, tmp_path):
+    candidate = _candidate_with_runtime_profile(mode, label, "0.25.1", resolved=source != "top-level")
+    if source == "external":
+        for role, estimator in candidate["config"].pop("forward_pass_estimators").items():
+            candidate["config"][f"{role}_timing_model"] = {
+                "type": "external",
+                "provider": "aic",
+                "config": estimator["config"],
+            }
     request = from_sweeper_candidate(
         candidate,
         workload={"isl": 1024, "osl": 128},
@@ -550,3 +546,140 @@ def test_disagg_fpm_export_requires_one_runtime_version(tmp_path):
             output_dir=str(tmp_path / "generated"),
         )
     assert not (tmp_path / "generated").exists()
+
+
+@pytest.mark.parametrize("role", ["agg", "prefill", "decode"])
+def test_external_aic_role_settings_reach_launch_script(role, tmp_path):
+    candidate = (_agg_candidate if role == "agg" else _disagg_candidate)(
+        model_name="Qwen/Qwen3-32B",
+        backend="sglang",
+        backend_version="0.5.18",
+        kvcache_quant_mode="bfloat16",
+        attention_backend="fa3",
+        adapters={},
+    )
+    evaluated = {"kvcache_quant_mode": "fp8", "attention_backend": "flashinfer"}
+    candidate["config"][f"{role}_timing_model"] = {"type": "external", "provider": "aic", "config": evaluated}
+    # A sparse estimator map is normal when only one role uses external timing.
+    candidate["config"]["forward_pass_estimators"] = {
+        other: {"config": evaluated} for other in ("prefill", "decode") if role != "agg" and other != role
+    }
+    request = from_sweeper_candidate(
+        json.loads(json.dumps(candidate)),
+        workload={"isl": 1024, "osl": 128},
+        model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+        output_dir=str(tmp_path),
+    )
+    artifacts = generate_from_request(request)
+    for active_role in request.topology.roles:
+        cli = artifacts[f"cli_args_{active_role}"]
+        assert _cli_flag_value(cli, "--kv-cache-dtype") == "fp8_e4m3"
+        assert _cli_flag_value(cli, "--attention-backend") == "flashinfer"
+    tokens = shlex.split(artifacts["run_0.sh"])
+    for flag, expected in [("--kv-cache-dtype", "fp8_e4m3"), ("--attention-backend", "flashinfer")]:
+        assert tokens.count(flag) == len(request.topology.roles)
+        assert all(tokens[i + 1] == expected for i, token in enumerate(tokens) if token == flag)
+    subprocess.run(["bash", "-n", str(tmp_path / "run_0.sh")], check=True)
+
+
+@pytest.mark.parametrize("invalid", [None, "not-a-config", {}])
+def test_external_aic_export_rejects_missing_or_invalid_config(invalid, tmp_path):
+    candidate = _agg_candidate(agg_timing_model={"type": "external", "provider": "aic", "config": invalid})
+    with pytest.raises(SweeperCandidateError, match=r"agg_timing_model\.config"):
+        request = from_sweeper_candidate(
+            candidate,
+            workload={"isl": 1024, "osl": 128},
+            model_facts=ModelFacts(is_moe=False),
+            output_dir=str(tmp_path / "generated"),
+        )
+        generate_from_request(request)
+    assert not (tmp_path / "generated").exists()
+
+
+@pytest.mark.parametrize(
+    "prefill,decode",
+    [("bfloat16", "fp8"), ("fp8", "bfloat16"), ("fp8", "fp8")],
+)
+def test_vllm_linear_fpm_export_checks_nixl_cache_dtype(prefill, decode, tmp_path):
+    candidate = _candidate_with_runtime_profile("disagg", "linear-fpm", "0.31.0", resolved=True)
+    config = candidate["config"]
+    # Two GPUs, one TP1 worker per role, with synthetic linear-cache evidence.
+    candidate["used_gpus"] = config["used_gpus"] = 2
+    for role, dtype in [("prefill", prefill), ("decode", decode)]:
+        config.update({f"{role}_tp": 1, f"{role}_moe_tp": 1, f"{role}_replicas": 1})
+        resolved = config["forward_pass_estimators"][role]["config"]
+        resolved["kvcache_quant_mode"] = dtype
+        for deployment in resolved["fpm_profile"]["deployments"]:
+            deployment.update(tp=1, moe_tp=1)
+            deployment["kv_cache_dtype"] = prefill if deployment["worker_type"] == "prefill" else decode
+
+    def export():
+        return generate_from_request(
+            from_sweeper_candidate(
+                json.loads(json.dumps(candidate)),
+                workload={"isl": 1024, "osl": 128},
+                model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+                output_dir=str(tmp_path / "generated"),
+            )
+        )
+
+    if prefill != decode:
+        with pytest.raises(
+            SweeperCandidateError, match="vLLM NIXL disaggregated workers require matching KV-cache dtypes"
+        ):
+            export()
+        assert not (tmp_path / "generated").exists()
+    else:
+        artifacts = export()
+        tokens = shlex.split(artifacts["run_0.sh"])
+        assert tokens.count("--kv-cache-dtype") == 2
+        assert all(tokens[i + 1] == prefill for i, token in enumerate(tokens) if token == "--kv-cache-dtype")
+        assert artifacts["run_0.sh"].count("NixlConnector") == 2
+        subprocess.run(["bash", "-n", str(tmp_path / "generated" / "run_0.sh")], check=True)
+
+
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+@pytest.mark.parametrize("source", ["estimator", "external"])
+@pytest.mark.parametrize("roots_key", ["systems_paths", "systems_path"])
+def test_trtllm_deepseek_v4_export_uses_evaluated_system_roots(mode, source, roots_key, tmp_path):
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from aisim_core.sdk.perf_database import explicit_systems_paths, load_system_spec
+
+    previous_roots = explicit_systems_paths()
+    roots = tmp_path / "custom-systems"
+    roots.mkdir()
+    (roots / "custom_h200.yaml").write_text(
+        yaml.safe_dump(load_system_spec("h200_sxm", systems_paths=[str(PACKAGED_SYSTEMS_DIR)]))
+    )
+    candidate = (_agg_candidate if mode == "agg" else _disagg_candidate)(
+        model_name="deepseek-ai/DeepSeek-V4-Flash",
+        backend="trtllm",
+        backend_version="1.4.0rc2",
+        hardware_sku="custom_h200",
+        kvcache_quant_mode="fp8",
+        # The unresolved roots cannot locate the custom SKU.
+        systems_paths=["default"],
+        adapters={},
+    )
+    active_roles = ("agg",) if mode == "agg" else ("prefill", "decode")
+    for role in active_roles:
+        resolved = {
+            "kvcache_quant_mode": "fp8",
+            roots_key: [str(roots)] if roots_key == "systems_paths" else str(roots),
+        }
+        if source == "external":
+            candidate["config"][f"{role}_timing_model"] = {"type": "external", "provider": "aic", "config": resolved}
+        else:
+            candidate["config"].setdefault("forward_pass_estimators", {})[role] = {"config": resolved}
+    request = from_sweeper_candidate(
+        json.loads(json.dumps(candidate)),
+        workload={"isl": 1024, "osl": 128},
+        model_facts=ModelFacts(is_moe=True, architecture="DeepseekV4ForCausalLM"),
+        output_dir=str(tmp_path / "generated"),
+    )
+    artifacts = generate_from_request(request)
+    for role in active_roles:
+        engine = yaml.safe_load(artifacts[f"extra_engine_args_{role}.yaml"])
+        assert engine["kv_cache_config"]["dtype"] == "fp8_ds_mla"
+    # No process-global systems-path mutation was needed to find SM90.
+    assert explicit_systems_paths() == previous_roots

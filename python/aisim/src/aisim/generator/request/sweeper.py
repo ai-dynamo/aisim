@@ -119,6 +119,13 @@ def _role_model_config(config: Mapping[str, Any], role: str) -> dict[str, Any]:
     """Prefer the evaluated role's identity to the unresolved search inputs."""
     estimators = _as_mapping(config.get("forward_pass_estimators"), label="candidate.config.forward_pass_estimators")
     if role not in estimators:
+        path = f"candidate.config.{role}_timing_model"
+        timing = _as_mapping(config.get(f"{role}_timing_model"), label=path)
+        if timing.get("type") == "external" and timing.get("provider") == "aic":
+            resolved = _as_mapping(timing.get("config"), label=f"{path}.config")
+            if not resolved:
+                raise SweeperCandidateError(f"{path}.config is required")
+            return resolved
         return dict(config)
     path = f"candidate.config.forward_pass_estimators.{role}"
     estimator = _as_mapping(estimators.get(role), label=path)
@@ -501,11 +508,18 @@ def from_sweeper_candidate(
             and resolved_model_facts.architecture == "DeepseekV4ForCausalLM"
             and kv_cache_dtype == "fp8"
         ):
-            from aisim_core.sdk.perf_database import is_hopper_system
+            from aisim_core.sdk.perf_database import load_system_spec
 
             # TRT-LLM v1.4.0rc2 deepseek_v4/cache_manager.py requires the packed
             # FP8 sparse-MLA layout on Hopper, as used by collect_dsv4_attn.
-            if is_hopper_system(hardware_sku):
+            roots = (
+                model_config.get("systems_paths")
+                or model_config.get("systems_path")
+                or config.get(f"{role}_systems_paths")
+                or config.get("systems_paths")
+            )
+            spec = load_system_spec(hardware_sku, systems_paths=roots)
+            if int(spec.get("gpu", {}).get("sm_version", -1)) == 90:
                 kv_cache_dtype = "fp8_ds_mla"
         sizing, count = _role_sizing(
             config,
@@ -531,18 +545,21 @@ def from_sweeper_candidate(
         workers[role] = count
         expected_gpus += count * int(sizing.extra["gpus_per_worker"])
 
-    if backend == "sglang":
-        # Disaggregated bootstrap compares the actual cache dtypes. FP8's CLI
-        # alias is equivalent; an unset/auto choice supplies no dtype evidence.
-        kv_dtypes = {
-            role: "fp8_e4m3" if sizing.extra.get("kv_cache_dtype") == "fp8" else sizing.extra.get("kv_cache_dtype")
-            for role, sizing in roles.items()
-        }
-        if mode == "disagg" and len({dtype for dtype in kv_dtypes.values() if dtype not in (None, "auto")}) > 1:
+    if mode == "disagg" and backend in {"sglang", "vllm"}:
+        # SGLang compares effective types; vLLM NIXL also hashes their literal
+        # runtime spelling. An unset/auto choice cannot establish compatibility
+        # with an explicit choice without resolving the checkpoint and runtime.
+        kv_dtypes = {role: sizing.extra.get("kv_cache_dtype") or "auto" for role, sizing in roles.items()}
+        if backend == "sglang":
+            kv_dtypes = {role: "fp8_e4m3" if dtype == "fp8" else dtype for role, dtype in kv_dtypes.items()}
+        if len(set(kv_dtypes.values())) > 1:
+            runtime = "SGLang" if backend == "sglang" else "vLLM NIXL"
             raise SweeperCandidateError(
-                "SGLang disaggregated workers require matching KV-cache dtypes; "
+                f"{runtime} disaggregated workers require matching KV-cache dtypes; "
                 f"got {kv_dtypes}. Use the saved prediction YAML for this candidate."
             )
+
+    if backend == "sglang":
         # Keep the prefill ceiling separate from an explicitly evaluated chunk.
         for role, sizing in roles.items():
             extra = {**sizing.extra, "max_prefill_tokens": sizing.extra["max_num_tokens"]}

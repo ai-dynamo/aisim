@@ -130,19 +130,24 @@ print("Generated:", sorted(artifacts))
 
 The bridge preserves evaluated parallelism, worker counts, token limits, and
 supported cache settings. Each worker uses its resolved estimator's KV precision
-and explicit SGLang attention backend; candidates without a saved estimator use
-the top-level selections. Snapshot `unknown` sentinels for KV precision and
+and explicit SGLang attention backend. When a role uses external AIC timing,
+its saved timing-model config supplies these settings and its FPM runtime version;
+roles without either evaluated config use the top-level selections.
+TRT-LLM's Hopper cache-layout selection reads the evaluated role's systems paths.
+Snapshot `unknown` sentinels for KV precision and
 attention backend leave those runtime choices unset. Explicit SGLang attention
 backends require templates for 0.5.11 or newer; older templates omit the selector,
 so export rejects those candidates. SGLang BF16 KV uses the explicit `bf16` spelling
 (requires SGLang 0.5.4.post3 or newer), because `auto` can choose FP8 for DSA on
 Blackwell. The unversioned `current` template supports both explicit settings.
 vLLM and SGLang candidates with INT8 KV are rejected before artifacts are written.
+Disaggregated exports also reject different KV dtypes, including a runtime-default
+choice paired with an explicit choice whose compatibility cannot be established.
+SGLang accepts equivalent `fp8`/`fp8_e4m3` aliases; vLLM NIXL requires identical
+literal dtype settings for its handshake.
 NVFP4 KV requires vLLM 0.20.0rc1 or newer, or SGLang 0.5.16 or newer.
-SGLang disaggregated export rejects known incompatible prefill/decode KV dtypes
-before writing artifacts, because the serving runtime rejects them at bootstrap.
-Unset or `unknown` precision remains a runtime choice; export does not establish
-its compatibility with an explicitly selected precision on the other role.
+Both roles may leave precision unset or `unknown`, retaining the same runtime
+default choice. A mixed default/explicit pair is rejected before writing artifacts.
 For NVFP4 DSA checkpoints on vLLM, it applies the existing explicit
 `fp8` dtype rule to avoid the sparse MLA backend's rejection of the checkpoint's
 automatic `fp8_e4m3` spelling.
@@ -151,8 +156,8 @@ with FP8; matching FP8 and its `fp8_e4m3` alias keep the explicit `fp8` spelling
 TRT-LLM DeepSeek V4 workers on Hopper translate logical FP8 to the required
 `fp8_ds_mla` cache layout. Expanded sflow SGLang workers use the shared
 `KV_CACHE_DTYPE` override when all roles render the same dtype. Its initial value
-uses the CLI spelling, such as `fp8_e4m3`. When rendered choices differ, workers
-bind role-specific `CTX_KV_CACHE_DTYPE` and `GEN_KV_CACHE_DTYPE` overrides,
+uses the CLI spelling, such as `fp8_e4m3`. Direct generator requests with different
+rendered choices bind role-specific `CTX_KV_CACHE_DTYPE` and `GEN_KV_CACHE_DTYPE` overrides,
 including runtime `auto` when the role leaves it unset.
 
 For FPM candidates, capability checks and artifact templates use the selected
