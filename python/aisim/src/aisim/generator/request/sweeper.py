@@ -16,7 +16,7 @@ from collections.abc import Mapping
 from dataclasses import asdict, is_dataclass, replace
 from typing import Any
 
-from packaging.version import Version
+from packaging.version import InvalidVersion, Version
 
 from ..context_parallel import ContextParallelUnsupportedError, context_parallel_params
 from ..utils import vllm_dsa_kv_cache_dtype
@@ -126,6 +126,48 @@ def _role_model_config(config: Mapping[str, Any], role: str) -> dict[str, Any]:
     if not resolved:
         raise SweeperCandidateError(f"{path}.config is required")
     return resolved
+
+
+def _role_runtime_version(
+    config: Mapping[str, Any], model_config: Mapping[str, Any], role: str, *, hardware_sku: str
+) -> str:
+    """Select templates and capabilities by serving version, never an FPM dataset label."""
+    version = config["backend_version"]
+    profile_value = model_config.get("fpm_profile", config.get("fpm_profile"))
+    if profile_value is not None:
+        from aisim_core.sdk.fpm_profile import load_fpm_profile
+
+        prefix = "" if role == "agg" else f"{role}_"
+        try:
+            deployment = load_fpm_profile(profile_value).select(
+                model=config["model_name"],
+                system=hardware_sku,
+                backend=config["backend"],
+                backend_version=version,
+                tp_size=config[f"{prefix}tp"],
+                pp_size=config[f"{prefix}pp"],
+                attention_dp_size=config[f"{prefix}attention_dp"],
+                moe_tp_size=config[f"{prefix}moe_tp"],
+                moe_ep_size=config[f"{prefix}moe_ep"],
+                cp_size=config.get(f"{prefix}cp", 1),
+                worker_type="aggregated" if role == "agg" else role,
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise SweeperCandidateError(f"{role}: could not select the evaluated FPM deployment: {exc}") from exc
+        memory = deployment.resources.runtime_memory
+        # Historical profiles without observed version evidence use their
+        # literal release coordinate, as in support.plan's runtime selection.
+        if memory is not None and memory.runtime_framework_version is not None:
+            version = memory.runtime_framework_version
+    if version == "current" and profile_value is None:
+        return version
+    try:
+        return str(Version(version))
+    except (InvalidVersion, TypeError) as exc:
+        raise SweeperCandidateError(
+            f"{role}: could not establish the serving runtime version; "
+            "FPM profiles must record resources.runtime_memory.runtime_framework_version"
+        ) from exc
 
 
 def _runtime_kv_cache_dtype(dtype: str | None, *, backend: str, backend_version: str, role: str) -> str | None:
@@ -425,27 +467,51 @@ def from_sweeper_candidate(
     active_roles = ("agg",) if mode == "agg" else ("prefill", "decode")
     roles: dict[str, RoleSizing] = {}
     workers: dict[str, int] = {}
+    runtime_versions: set[str] = set()
     expected_gpus = 0
     for role in active_roles:
         model_config = _role_model_config(config, role)
+        runtime_version = _role_runtime_version(config, model_config, role, hardware_sku=hardware_sku)
+        runtime_versions.add(runtime_version)
+        if len(runtime_versions) != 1:
+            raise SweeperCandidateError("deployment generation requires one serving runtime version for all roles")
+        # Validate the evaluated choice before any model-specific spelling rule.
+        evaluated_kv_dtype = _runtime_kv_cache_dtype(
+            model_config.get("kvcache_quant_mode"), backend=backend, backend_version=runtime_version, role=role
+        )
         # NVFP4 DSA checkpoints need vLLM's explicit fp8 spelling (as in the
         # former Task bridge); auto can resolve to rejected fp8_e4m3.
-        kv_cache_dtype = vllm_dsa_kv_cache_dtype(
+        dsa_kv_dtype = vllm_dsa_kv_cache_dtype(
             backend,
             model_path,
             model_config.get("gemm_quant_mode"),
             model_config={"architecture": resolved_model_facts.architecture}
             if resolved_model_facts.architecture
             else None,
-        ) or model_config.get("kvcache_quant_mode")
-        kv_cache_dtype = _runtime_kv_cache_dtype(
-            kv_cache_dtype, backend=backend, backend_version=backend_version, role=role
         )
+        # fp8_e4m3 is the same evaluated precision; only its runtime spelling changes.
+        if dsa_kv_dtype and evaluated_kv_dtype not in (None, "fp8", "fp8_e4m3"):
+            raise SweeperCandidateError(
+                f"{role}: evaluated kvcache_quant_mode {evaluated_kv_dtype!r} "
+                f"conflicts with the vLLM DSA prescription {dsa_kv_dtype!r}"
+            )
+        kv_cache_dtype = dsa_kv_dtype or evaluated_kv_dtype
+        if (
+            backend == "trtllm"
+            and resolved_model_facts.architecture == "DeepseekV4ForCausalLM"
+            and kv_cache_dtype == "fp8"
+        ):
+            from aisim_core.sdk.perf_database import is_hopper_system
+
+            # TRT-LLM v1.4.0rc2 deepseek_v4/cache_manager.py requires the packed
+            # FP8 sparse-MLA layout on Hopper, as used by collect_dsv4_attn.
+            if is_hopper_system(hardware_sku):
+                kv_cache_dtype = "fp8_ds_mla"
         sizing, count = _role_sizing(
             config,
             role,
             backend=backend,
-            backend_version=backend_version,
+            backend_version=runtime_version,
             architecture=resolved_model_facts.architecture,
         )
         if kv_cache_dtype is not None:
@@ -456,7 +522,7 @@ def from_sweeper_candidate(
         if backend == "sglang" and attention_backend not in {None, "auto", "default", "unknown"}:
             # Earlier versioned templates omit this flag. Reject rather than
             # silently deploy a different kernel from the evaluated candidate.
-            if backend_version != "current" and Version(backend_version) < Version("0.5.11"):
+            if runtime_version != "current" and Version(runtime_version) < Version("0.5.11"):
                 raise SweeperCandidateError(
                     f"{role}: explicit attention_backend deployment requires SGLang templates >= 0.5.11"
                 )
@@ -540,7 +606,7 @@ def from_sweeper_candidate(
 
     request = GeneratorRequest(
         model=ModelSpec(model_path=model_path),
-        backend=BackendSpec(name=backend, generated_config_version=backend_version),
+        backend=BackendSpec(name=backend, generated_config_version=runtime_version),
         topology=Topology(mode=mode, roles=roles, workers=workers),
         sla=SlaSpec(isl=isl, osl=osl),
         platform=Platform(

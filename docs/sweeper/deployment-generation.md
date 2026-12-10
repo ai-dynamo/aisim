@@ -142,6 +142,18 @@ NVFP4 KV requires vLLM 0.20.0rc1 or newer, or SGLang 0.5.16 or newer.
 For NVFP4 DSA checkpoints on vLLM, it applies the existing explicit
 `fp8` dtype rule to avoid the sparse MLA backend's rejection of the checkpoint's
 automatic `fp8_e4m3` spelling.
+An evaluated BF16 or other conflicting KV mode is rejected rather than replaced
+with FP8; matching FP8 and its `fp8_e4m3` alias keep the explicit `fp8` spelling.
+TRT-LLM DeepSeek V4 workers on Hopper translate logical FP8 to the required
+`fp8_ds_mla` cache layout. Expanded sflow SGLang workers bind each role's rendered
+KV dtype independently, including runtime `auto` when the role leaves it unset.
+
+For FPM candidates, capability checks and artifact templates use the selected
+deployment's `resources.runtime_memory.runtime_framework_version` when recorded,
+even when `backend_version` is a numeric dataset label. Historical profiles
+without this evidence use a literal release version from `backend_version`;
+an unparseable label requires recorded runtime evidence or export fails with
+`SweeperCandidateError`. All roles must use the same serving version.
 Environment overrides must not silently replace
 those choices. It rejects combinations it cannot lower, including analytical
 AFD/EPD and heterogeneous P/D hardware. AFD predictions instead produce their

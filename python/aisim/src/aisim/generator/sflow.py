@@ -580,6 +580,15 @@ def _build_sflow_variables(
         )
 
         if backend == "sglang":
+            # Bind the final CLI spelling for each worker independently. Raw
+            # params can differ from rendered aliases (fp8 -> fp8_e4m3).
+            vars_out.append(
+                _var(
+                    f"{prefix}_KV_CACHE_DTYPE",
+                    f"{role_label} KV cache dtype",
+                    _extract_option_value(cli_args, "--kv-cache-dtype") or "auto",
+                )
+            )
             graph_bs = " ".join(
                 _extract_multi_option_values(cli_args, "--cuda-graph-bs-decode")
                 or _extract_multi_option_values(cli_args, "--cuda-graph-bs")
@@ -606,7 +615,8 @@ def _build_sflow_variables(
             )
         )
 
-    # Expose kv-cache dtype in expanded profile for compatibility with common reference style.
+    # Retain the shared variable as a compatibility alias. SGLang workers bind
+    # their role-specific rendered values above so one role cannot override another.
     primary_role = "agg" if mode == "agg" else "decode"
     kv_dtype = (wp.get(primary_role) or {}).get("kv_cache_dtype") or _extract_option_value(
         context.get(f"{primary_role}_cli_args", "") or "",
@@ -647,7 +657,7 @@ def _bind_sglang_cli_args(cli_args: str, prefix: str) -> str:
         "--max-total-tokens": f"$[[ variables.{prefix}_MAX_NUM_TOKENS ]]",
         "--context-length": f"$[[ variables.{prefix}_MAX_SEQ_LEN ]]",
         "--mem-fraction-static": f"$[[ variables.{prefix}_FREE_GPU_MEMORY_FRACTION ]]",
-        "--kv-cache-dtype": "$[[ variables.KV_CACHE_DTYPE ]]",
+        "--kv-cache-dtype": f"$[[ variables.{prefix}_KV_CACHE_DTYPE ]]",
         "--cuda-graph-bs": f"$[[ variables.{prefix}_CUDA_GRAPH_BS ]]",
         "--cuda-graph-bs-decode": f"$[[ variables.{prefix}_CUDA_GRAPH_BS ]]",
         "--speculative-algorithm": f"$[[ variables.{prefix}_SPECULATIVE_ALGORITHM ]]",
@@ -712,7 +722,7 @@ def _bind_sglang_cli_args(cli_args: str, prefix: str) -> str:
         ("--expert-parallel-size", f"$[[ variables.{prefix}_EP_SIZE ]]"),
         ("--max-running-requests", f"$[[ variables.{prefix}_BATCH_SIZE ]]"),
         ("--max-prefill-tokens", f"$[[ variables.{prefix}_MAX_NUM_TOKENS ]]"),
-        ("--kv-cache-dtype", "$[[ variables.KV_CACHE_DTYPE ]]"),
+        ("--kv-cache-dtype", f"$[[ variables.{prefix}_KV_CACHE_DTYPE ]]"),
     ]
     for flag, value in required_bindings:
         if flag not in present_flags:

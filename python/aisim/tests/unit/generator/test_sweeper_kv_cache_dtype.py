@@ -201,7 +201,7 @@ def test_sglang_rejects_bf16_without_qualified_explicit_spelling(tmp_path):
         ("nvidia/DeepSeek-V3.2-NVFP4", "DeepseekV32ForCausalLM"),
     ],
 )
-@pytest.mark.parametrize("selected", [None, "bfloat16", "fp8_e4m3", "fp8"])
+@pytest.mark.parametrize("selected", [None, "unknown", "fp8_e4m3", "fp8"])
 def test_nvfp4_dsa_candidate_prescribes_fp8_in_launch_script(mode, model, architecture, selected, tmp_path):
     candidate = (_agg_candidate if mode == "agg" else _disagg_candidate)(
         model_name=model,
@@ -234,3 +234,253 @@ def test_nvfp4_dsa_candidate_prescribes_fp8_in_launch_script(mode, model, archit
         if token == "--kv-cache-dtype":
             assert tokens[i + 1] == "fp8"
     subprocess.run(["bash", "-n", str(script)], check=True)
+
+
+@pytest.mark.parametrize("role", ["agg", "prefill", "decode"])
+@pytest.mark.parametrize("resolved", [False, True])
+@pytest.mark.parametrize("selected", ["int8", "bfloat16", "nvfp4"])
+def test_nvfp4_dsa_rejects_conflicting_evaluated_kv_before_artifacts(role, resolved, selected, tmp_path):
+    candidate = (_agg_candidate if role == "agg" else _disagg_candidate)(
+        model_name="nvidia/GLM-5.3-NVFP4",
+        backend="vllm",
+        backend_version="0.29.0",
+        gemm_quant_mode="nvfp4",
+        kvcache_quant_mode="fp8",
+        adapters={},
+    )
+    if resolved:
+        candidate["config"]["forward_pass_estimators"] = {
+            role: {"config": {"gemm_quant_mode": "nvfp4", "kvcache_quant_mode": selected}}
+        }
+    else:
+        candidate["config"]["kvcache_quant_mode"] = selected
+    message = (
+        "does not support KV-cache dtype 'int8'" if selected == "int8" else "conflicts with the vLLM DSA prescription"
+    )
+    with pytest.raises(SweeperCandidateError, match=message):
+        request = from_sweeper_candidate(
+            json.loads(json.dumps(candidate)),
+            workload={"isl": 1024, "osl": 128},
+            output_dir=str(tmp_path / "generated"),
+        )
+        generate_from_request(request)
+    assert not (tmp_path / "generated").exists()
+
+
+@pytest.mark.parametrize("metadata_kv", ["bfloat16", "none"])
+def test_local_nvfp4_dsa_checkpoint_with_bf16_metadata_rejects_export(metadata_kv, tmp_path):
+    from aisim_core.sdk.models.helpers import _infer_quant_modes_from_raw_config
+    from aisim_core.sdk.utils import get_model_config_from_model_path
+
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    raw = json.loads(json.dumps(get_model_config_from_model_path("nvidia/GLM-5.3-NVFP4")["raw_config"]))
+    # Start from checkpoint metadata, without the loader's cached derived fields.
+    for field in ("quant_algo", "kv_cache_quant_algo", "quant_dynamic", "hf_quant_config"):
+        raw.pop(field, None)
+    raw["quantization_config"] = {"quant_algo": "NVFP4", "kv_cache_quant_algo": metadata_kv}
+    (checkpoint / "config.json").write_text(json.dumps(raw))
+
+    parsed = get_model_config_from_model_path(str(checkpoint))
+    modes = _infer_quant_modes_from_raw_config(parsed["raw_config"], parsed["architecture"])
+    assert modes["gemm_quant_mode"].name == "nvfp4"
+    assert modes["kvcache_quant_mode"].name == "bfloat16"
+    candidate = _agg_candidate(
+        model_name=str(checkpoint),
+        backend_version="0.29.0",
+        **{key: value.name for key, value in modes.items()},
+    )
+    with pytest.raises(SweeperCandidateError, match="conflicts with the vLLM DSA prescription"):
+        from_sweeper_candidate(
+            candidate,
+            workload={"isl": 1024, "osl": 128},
+            output_dir=str(tmp_path / "generated"),
+        )
+    assert not (tmp_path / "generated").exists()
+
+
+@pytest.mark.parametrize("profile", ["expanded", "minimal"])
+@pytest.mark.parametrize("prefill,decode", [("unknown", "fp8"), ("fp8", "unknown"), ("bfloat16", "fp8")])
+def test_sglang_sflow_preserves_each_roles_rendered_kv_dtype(profile, prefill, decode, tmp_path):
+    candidate = _disagg_candidate(
+        model_name="Qwen/Qwen3-32B",
+        backend="sglang",
+        backend_version="0.5.18",
+        adapters={},
+        forward_pass_estimators={
+            "prefill": {"config": {"kvcache_quant_mode": prefill}},
+            "decode": {"config": {"kvcache_quant_mode": decode}},
+        },
+    )
+    request = from_sweeper_candidate(
+        json.loads(json.dumps(candidate)),
+        workload={"isl": 1024, "osl": 128},
+        model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+        generator_overrides={"SflowConfig.variable_profile": profile},
+        output_dir=str(tmp_path),
+    )
+    artifacts = generate_from_request(request)
+    sflow = yaml.safe_load(artifacts["sflow.yaml"])
+    text = artifacts["sflow.yaml"]
+    for role, prefix in [("prefill", "CTX"), ("decode", "GEN")]:
+        cli = artifacts[f"cli_args_{role}"]
+        expected = _cli_flag_value(cli, "--kv-cache-dtype") if "--kv-cache-dtype" in cli else "auto"
+        if profile == "expanded":
+            assert sflow["variables"][f"{prefix}_KV_CACHE_DTYPE"]["value"] == expected
+            assert f"--kv-cache-dtype ${{{{ variables.{prefix}_KV_CACHE_DTYPE }}}}" in text
+        else:
+            task = next(task for task in sflow["workflow"]["tasks"] if task["name"] == f"{role}_server")
+            script = "\n".join(task["script"])
+            if expected == "auto":
+                assert "--kv-cache-dtype" not in shlex.split(script)
+            else:
+                assert _cli_flag_value(script, "--kv-cache-dtype") == expected
+    assert "--kv-cache-dtype ${{ variables.KV_CACHE_DTYPE }}" not in text
+
+
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+@pytest.mark.parametrize(
+    "model,architecture,hardware,expected",
+    [
+        ("deepseek-ai/DeepSeek-V4-Flash", "DeepseekV4ForCausalLM", "h200_sxm", "fp8_ds_mla"),
+        ("deepseek-ai/DeepSeek-V4-Flash", "DeepseekV4ForCausalLM", "h100_sxm", "fp8_ds_mla"),
+        ("deepseek-ai/DeepSeek-V4-Flash", "DeepseekV4ForCausalLM", "b200_sxm", "fp8"),
+        ("Qwen/Qwen3-32B", "Qwen3ForCausalLM", "h200_sxm", "fp8"),
+    ],
+)
+def test_trtllm_deepseek_v4_fp8_uses_hardware_layout(mode, model, architecture, hardware, expected, tmp_path):
+    request = from_sweeper_candidate(
+        (_agg_candidate if mode == "agg" else _disagg_candidate)(
+            model_name=model,
+            backend="trtllm",
+            backend_version="1.4.0rc2",
+            hardware_sku=hardware,
+            kvcache_quant_mode="fp8",
+            adapters={},
+        ),
+        workload={"isl": 1024, "osl": 128},
+        model_facts=ModelFacts(is_moe=architecture == "DeepseekV4ForCausalLM", architecture=architecture),
+        output_dir=str(tmp_path),
+    )
+    artifacts = generate_from_request(request)
+    for role in request.topology.roles:
+        assert yaml.safe_load(artifacts[f"extra_engine_args_{role}.yaml"])["kv_cache_config"]["dtype"] == expected
+
+
+def _candidate_with_runtime_profile(mode, label, runtime, *, resolved):
+    """Synthetic cache evidence, validated by the production FPM profile selector."""
+    candidate = (_agg_candidate if mode == "agg" else _disagg_candidate)(
+        model_name="Qwen/Qwen3-32B",
+        backend="vllm",
+        backend_version=label,
+        kvcache_quant_mode="nvfp4",
+        adapters={},
+    )
+    config = candidate["config"]
+    deployments = []
+    for role in ("agg",) if mode == "agg" else ("prefill", "decode"):
+        prefix = "" if role == "agg" else f"{role}_"
+        deployments.append(
+            {
+                "system": config["hardware_sku"],
+                "backend": "vllm",
+                "backend_version": label,
+                "worker_type": "aggregated" if role == "agg" else role,
+                "tp": config[f"{prefix}tp"],
+                "dp": config[f"{prefix}attention_dp"],
+                "moe_tp": config[f"{prefix}moe_tp"],
+                "moe_ep": config[f"{prefix}moe_ep"],
+                "gemm_quant_mode": "bfloat16",
+                "moe_quant_mode": "bfloat16",
+                "fmha_quant_mode": "bfloat16",
+                "comm_quant_mode": "half",
+                "kv_cache_dtype": "nvfp4",
+                "resources": {
+                    "runtime_memory": {
+                        "kv_cache_bytes": 1024**3,
+                        "gpu_memory_utilization": 0.9,
+                        "max_model_len": 8192,
+                        "runtime_framework_version": runtime,
+                        "provenance": "Synthetic runtime-version regression fixture; no GPU measurement.",
+                    },
+                    "cache_layout": "linear",
+                    "kv_bytes_per_token": 512,
+                    "max_num_tokens": 16384,
+                    "max_batch_size": 512,
+                    "provenance": "Synthetic cache geometry for export tests.",
+                },
+            }
+        )
+    profile = {
+        "schema_version": 1,
+        "model": config["model_name"],
+        "model_revision": "export-regression-v1",
+        "architecture": "Qwen3ForCausalLM",
+        "context_length": 8192,
+        "num_experts": 0,
+        "provenance": "Synthetic profile, no timing or silicon accuracy claim.",
+        "deployments": deployments,
+    }
+    if resolved:
+        config["forward_pass_estimators"] = {
+            role: {"config": {"fpm_profile": profile, "kvcache_quant_mode": "nvfp4"}}
+            for role in (("agg",) if mode == "agg" else ("prefill", "decode"))
+        }
+    else:
+        config["fpm_profile"] = profile
+    return json.loads(json.dumps(candidate))
+
+
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+@pytest.mark.parametrize("resolved", [False, True])
+@pytest.mark.parametrize("label", ["my-vllm-patch-3", "0.1.0"])
+def test_fpm_export_uses_observed_runtime_for_capabilities_and_templates(mode, resolved, label, tmp_path):
+    candidate = _candidate_with_runtime_profile(mode, label, "0.25.1", resolved=resolved)
+    request = from_sweeper_candidate(
+        candidate,
+        workload={"isl": 1024, "osl": 128},
+        model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+        output_dir=str(tmp_path),
+    )
+    assert request.backend.generated_config_version == "0.25.1"
+    artifacts = generate_from_request(request)
+    for role in request.topology.roles:
+        assert _cli_flag_value(artifacts[f"cli_args_{role}"], "--kv-cache-dtype") == "nvfp4"
+    assert label not in artifacts["run_0.sh"]
+    subprocess.run(["bash", "-n", str(tmp_path / "run_0.sh")], check=True)
+
+
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+@pytest.mark.parametrize("runtime", ["0.19.0", "not-a-version", None])
+def test_fpm_export_rejects_unsupported_or_unknown_observed_runtime(mode, runtime, tmp_path):
+    label = "9.0.0" if runtime == "0.19.0" else "my-vllm-patch-3"
+    candidate = _candidate_with_runtime_profile(mode, label, runtime, resolved=True)
+    error = (
+        "NVFP4 KV-cache deployment requires vLLM"
+        if runtime == "0.19.0"
+        else "could not establish the serving runtime version"
+    )
+    with pytest.raises(SweeperCandidateError, match=error):
+        request = from_sweeper_candidate(
+            candidate,
+            workload={"isl": 1024, "osl": 128},
+            model_facts=ModelFacts(is_moe=False),
+            output_dir=str(tmp_path / "generated"),
+        )
+        generate_from_request(request)
+    assert not (tmp_path / "generated").exists()
+
+
+def test_disagg_fpm_export_requires_one_runtime_version(tmp_path):
+    candidate = _candidate_with_runtime_profile("disagg", "my-vllm-patch-3", "0.25.1", resolved=False)
+    candidate["config"]["fpm_profile"]["deployments"][1]["resources"]["runtime_memory"]["runtime_framework_version"] = (
+        "0.26.0"
+    )
+    with pytest.raises(SweeperCandidateError, match="one serving runtime version for all roles"):
+        from_sweeper_candidate(
+            candidate,
+            workload={"isl": 1024, "osl": 128},
+            model_facts=ModelFacts(is_moe=False),
+            output_dir=str(tmp_path / "generated"),
+        )
+    assert not (tmp_path / "generated").exists()
