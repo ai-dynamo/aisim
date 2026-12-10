@@ -383,6 +383,51 @@ def _validate_vllm_legacy_bf16_checkpoint(model_path: str, *, role: str) -> None
         )
 
 
+def _validate_vllm_bf16_checkpoint(
+    model_path: str,
+    *,
+    backend_version: str,
+    role: str,
+    sizing: RoleSizing,
+    system: str | None,
+    systems_paths: str | list[str] | None,
+) -> None:
+    """Apply vLLM's release-aware execution-dtype check to the serving checkpoint."""
+    if Version("0.10.2") <= Version(backend_version) < Version("0.11.0"):
+        _validate_vllm_legacy_bf16_checkpoint(model_path, role=role)
+        return
+    if Version(backend_version) < Version("0.32.1rc0") or not _has_available_checkpoint(model_path):
+        return
+    from aisim_core.sdk.common import DefaultHFModels
+    from aisim_core.sdk.memory.kv_cache import NaiveKVCacheEstimator
+    from aisim_core.sdk.utils import _load_model_config_documents
+
+    try:
+        # Fixed-block candidates bypass capacity estimation. Apply its
+        # release-aware execution-dtype validation before export too.
+        options = dict(
+            tp_size=sizing.tensor_parallel_size,
+            pp_size=sizing.pipeline_parallel_size,
+            moe_tp_size=sizing.moe_tensor_parallel_size,
+            moe_ep_size=sizing.moe_expert_parallel_size,
+            backend="vllm",
+            backend_version=backend_version,
+            system=system,
+            systems_paths=systems_paths,
+        )
+        if Path(model_path).is_dir() or model_path in DefaultHFModels:
+            # Preserve local checkpoint rereads and bundled loaders.
+            cache = NaiveKVCacheEstimator.from_model_path(model_path, allow_hf_config_download=False, **options)
+        else:
+            # The shared loader keeps cached Hub config and sidecar on
+            # the same pin. The naive path loader cannot read that pin.
+            _, checkpoint = _load_model_config_documents(model_path, include_processor=False)
+            cache = NaiveKVCacheEstimator.from_hf_config(checkpoint, **options)
+        cache.set_kvcache_quant_mode("bfloat16")
+    except (TypeError, ValueError) as exc:
+        raise SweeperCandidateError(f"{role}: cannot preserve evaluated vLLM BF16 KV: {exc}") from exc
+
+
 def _validate_trtllm_bf16_checkpoint(model_path: str, *, backend_version: str, role: str) -> None:
     """Reject known non-BF16 checkpoint defaults that ``auto`` would retain.
 
@@ -737,6 +782,7 @@ def from_sweeper_candidate(
     workers: dict[str, int] = {}
     runtime_versions: set[Version] = set()
     expected_gpus = 0
+    vllm_bf16_systems_paths: dict[str, Any] = {}
     for role in active_roles:
         model_config, runtime_version = _role_deployment_config(config, role, hardware_sku=hardware_sku)
         runtime_versions.add(Version(runtime_version))
@@ -920,12 +966,6 @@ def from_sweeper_candidate(
                 f"conflicts with the vLLM DSA prescription {dsa_kv_dtype!r}"
             )
         kv_cache_dtype = dsa_kv_dtype or evaluated_kv_dtype
-        if (
-            backend == "vllm"
-            and kv_cache_dtype == "bfloat16"
-            and Version("0.10.2") <= Version(runtime_version) < Version("0.11.0")
-        ):
-            _validate_vllm_legacy_bf16_checkpoint(model_path, role=role)
         if backend == "vllm" and kv_cache_dtype == "nvfp4":
             # vLLM's FlashInfer TRTLLM-gen NVFP4 kernel is SM100-family only
             # (v0.21.0 utils/flashinfer.py; v0.25.1 FlashInferBackend).
@@ -976,40 +1016,10 @@ def from_sweeper_candidate(
             backend_version=runtime_version,
             architecture=resolved_model_facts.architecture,
         )
-        if (
-            backend == "vllm"
-            and kv_cache_dtype == "bfloat16"
-            and Version(runtime_version) >= Version("0.32.1rc0")
-            and _has_available_checkpoint(model_path)
-        ):
-            from aisim_core.sdk.common import DefaultHFModels
-            from aisim_core.sdk.memory.kv_cache import NaiveKVCacheEstimator
-            from aisim_core.sdk.utils import _load_model_config_documents
-
-            try:
-                # Fixed-block candidates bypass capacity estimation. Apply its
-                # release-aware execution-dtype validation before export too.
-                options = dict(
-                    tp_size=sizing.tensor_parallel_size,
-                    pp_size=sizing.pipeline_parallel_size,
-                    moe_tp_size=sizing.moe_tensor_parallel_size,
-                    moe_ep_size=sizing.moe_expert_parallel_size,
-                    backend=backend,
-                    backend_version=runtime_version,
-                    system=hardware_sku,
-                    systems_paths=_role_systems_paths(config, model_config, role),
-                )
-                if Path(model_path).is_dir() or model_path in DefaultHFModels:
-                    # Preserve local checkpoint rereads and bundled loaders.
-                    cache = NaiveKVCacheEstimator.from_model_path(model_path, allow_hf_config_download=False, **options)
-                else:
-                    # The shared loader keeps cached Hub config and sidecar on
-                    # the same pin. The naive path loader cannot read that pin.
-                    _, checkpoint = _load_model_config_documents(model_path, include_processor=False)
-                    cache = NaiveKVCacheEstimator.from_hf_config(checkpoint, **options)
-                cache.set_kvcache_quant_mode("bfloat16")
-            except (TypeError, ValueError) as exc:
-                raise SweeperCandidateError(f"{role}: cannot preserve evaluated vLLM BF16 KV: {exc}") from exc
+        if backend == "vllm" and kv_cache_dtype == "bfloat16":
+            # Keep role-specific data roots for the checkpoint check after the
+            # serving path overrides have been applied by request lowering.
+            vllm_bf16_systems_paths[role] = _role_systems_paths(config, model_config, role)
         if (
             backend == "sglang"
             and attention_backend == "fa4"
@@ -1029,14 +1039,17 @@ def from_sweeper_candidate(
             # override. Do not let startup change the evaluated cache geometry.
             if not text.get("kv_lora_rank"):
                 raise SweeperCandidateError(f"{role}: SGLang FA4 non-MLA on SM10x requires a block size of 128")
-        if (
-            backend == "sglang"
-            and attention_backend == "trtllm_mha"
-            and sizing.extra.get("tokens_per_block") not in {None, 16, 32, 64}
-        ):
-            # op_backend_catalog.yaml records the runtime's accepted pages.
-            # Startup must not reject or replace the evaluated geometry.
-            raise SweeperCandidateError(f"{role}: SGLang trtllm_mha requires a block size of 16, 32 or 64")
+        if backend == "sglang" and attention_backend in {"trtllm_mha", "trtllm_mla"}:
+            # SGLang's _mla_backend_page_constraints replaces unsupported pages
+            # with 64. MHA added 128-token pages in 0.5.17; MLA still needs 32/64.
+            supported_pages = {32, 64} if attention_backend == "trtllm_mla" else {16, 32, 64}
+            if attention_backend == "trtllm_mha" and Version(runtime_version) >= Version("0.5.17"):
+                supported_pages.add(128)
+            if sizing.extra.get("tokens_per_block") not in {None, *supported_pages}:
+                choices = ", ".join(map(str, sorted(supported_pages)))
+                raise SweeperCandidateError(
+                    f"{role}: SGLang {attention_backend} requires a block size in {{{choices}}} on {runtime_version}"
+                )
         if (
             backend == "trtllm"
             and resolved_model_facts.architecture == "DeepseekV4ForCausalLM"
@@ -1122,6 +1135,8 @@ def from_sweeper_candidate(
     # Retain provenance through dataclass replacements that pin the image later.
     # The renderer checks the final explicit image/release before emitting files.
     raw["_sweeper_runtime_version"] = runtime_version
+    if vllm_bf16_systems_paths:
+        raw["_sweeper_vllm_bf16_systems_paths"] = vllm_bf16_systems_paths
     raw["NodeConfig.system_name"] = hardware_sku
     if isl is not None:
         raw["SlaConfig.isl"] = isl
@@ -1191,14 +1206,24 @@ def _validate_sweeper_deployment(
     evaluated = raw.get("_sweeper_runtime_version")
     if evaluated is None:
         return
-    if request.backend.name == "trtllm":
-        # BF16 renders as auto on TRT-LLM. Inspect the checkpoint the worker
-        # actually loads, including ServiceConfig.model_path and later request
-        # edits, rather than the model identity used to price the candidate.
+    if request.backend.name in {"trtllm", "vllm"}:
+        # Inspect the checkpoint the worker actually loads, including
+        # ServiceConfig.model_path and later request edits, rather than the
+        # model identity used to price the candidate.
         model_path = params["ServiceConfig"]["model_path"]
         for role, sizing in request.topology.roles.items():
             if sizing.extra.get("kv_cache_dtype") in {"bf16", "bfloat16"}:
-                _validate_trtllm_bf16_checkpoint(model_path, backend_version=evaluated, role=role)
+                if request.backend.name == "trtllm":
+                    _validate_trtllm_bf16_checkpoint(model_path, backend_version=evaluated, role=role)
+                else:
+                    _validate_vllm_bf16_checkpoint(
+                        model_path,
+                        backend_version=evaluated,
+                        role=role,
+                        sizing=sizing,
+                        system=(params.get("NodeConfig") or {}).get("system_name") or request.platform.hardware_profile,
+                        systems_paths=(raw.get("_sweeper_vllm_bf16_systems_paths") or {}).get(role),
+                    )
     if template_version is None:
         template_version = request.backend.generated_config_version
     if template_version is not None and Version(template_version) != Version(evaluated):
@@ -1214,7 +1239,11 @@ def _validate_sweeper_deployment(
         # llm-d templates use their own image overrides, not K8sConfig.
         images = [(params.get("LlmdConfig") or {}).get(f"{request.backend.name}_image")]
     else:
-        image = (params.get("K8sConfig") or {}).get("k8s_image")
+        k8s = params.get("K8sConfig") or {}
+        # The DGD builder deep-merges this pod overlay after k8s_image; FPM
+        # derives its worker from that same DGD, including the final image.
+        container = (k8s.get("worker_extra_pod_spec") or {}).get("mainContainer") or {}
+        image = container.get("image", k8s.get("k8s_image"))
         images = [image]
     if target not in {"fpm", "slurm"}:
         # sflow workers are also emitted for llm-d and trace workloads.

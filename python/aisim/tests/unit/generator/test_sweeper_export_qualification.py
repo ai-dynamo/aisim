@@ -204,18 +204,28 @@ def test_sglang_fa4_fp8_kv_is_decode_only(role, dtype, tmp_path):
 
 
 @pytest.mark.parametrize("mode", ["agg", "disagg"])
-@pytest.mark.parametrize("block_size", [16, 32, 64, 128])
-def test_sglang_trtllm_mha_keeps_evaluated_page_size(mode, block_size, tmp_path):
+@pytest.mark.parametrize("block_size", [16, 32, 64, 128, 256])
+@pytest.mark.parametrize("release", ["0.5.14", "0.5.16", "0.5.17", "0.5.19"])
+@pytest.mark.parametrize(
+    "attention_backend,model",
+    [("trtllm_mha", "Qwen/Qwen3.5-35B-A3B"), ("trtllm_mla", "deepseek-ai/DeepSeek-V3")],
+)
+def test_sglang_trtllm_attention_keeps_evaluated_page_size(
+    mode, block_size, release, attention_backend, model, tmp_path
+):
     candidate = (_agg_candidate if mode == "agg" else _disagg_candidate)(
-        model_name="Qwen/Qwen3-8B",
+        model_name=model,
         backend="sglang",
-        backend_version="0.5.14",
+        backend_version=release,
         hardware_sku="b200_sxm",
         kvcache_quant_mode="bfloat16",
-        attention_backend="trtllm_mha",
+        attention_backend=attention_backend,
         agg_block_size=block_size,
         prefill_block_size=block_size,
         decode_block_size=block_size,
+        agg_enable_prefix_caching=False,
+        prefill_enable_prefix_caching=False,
+        decode_enable_prefix_caching=False,
         adapters={},
     )
 
@@ -229,16 +239,20 @@ def test_sglang_trtllm_mha_keeps_evaluated_page_size(mode, block_size, tmp_path)
             )
         )
 
-    if block_size == 128:
-        with pytest.raises(SweeperCandidateError, match="SGLang trtllm_mha requires a block size of 16, 32 or 64"):
+    supported = {32, 64} if attention_backend == "trtllm_mla" else {16, 32, 64}
+    if attention_backend == "trtllm_mha" and release in {"0.5.17", "0.5.19"}:
+        supported.add(128)
+    if block_size not in supported:
+        with pytest.raises(SweeperCandidateError, match=f"SGLang {attention_backend} requires a block size"):
             export()
         assert not (tmp_path / "generated").exists()
     else:
         artifacts = export()
         for role in ("agg",) if mode == "agg" else ("prefill", "decode"):
             args = artifacts[f"cli_args_{role}"]
-            assert _cli_flag_value(args, "--attention-backend") == "trtllm_mha"
+            assert _cli_flag_value(args, "--attention-backend") == attention_backend
             assert _cli_flag_value(args, "--page-size") == str(block_size)
+            assert "--disable-radix-cache" in args
 
 
 @pytest.mark.parametrize("mode", ["agg", "disagg"])
@@ -358,6 +372,126 @@ def test_trtllm_bf16_validates_effective_serving_checkpoint(mode, source, dtype,
         assert str(checkpoint) in artifacts["run_0.sh"]
         for role in ("agg",) if mode == "agg" else ("prefill", "decode"):
             assert yaml.safe_load(artifacts[f"extra_engine_args_{role}.yaml"])["kv_cache_config"]["dtype"] == "auto"
+
+
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+@pytest.mark.parametrize("source", ["model-name", "flat-override", "nested-override", "request-edit"])
+@pytest.mark.parametrize("release", ["0.10.2", "0.32.1rc0"])
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16", "FP8"])
+def test_vllm_bf16_validates_effective_serving_checkpoint(mode, source, release, dtype, tmp_path):
+    from dataclasses import replace
+
+    from aisim_core.sdk.utils import _load_pre_downloaded_hf_config
+
+    raw = _load_pre_downloaded_hf_config("Qwen/Qwen3-32B")
+    model_dtype = "bfloat16" if dtype == "FP8" else dtype
+    raw.update(dtype=model_dtype, torch_dtype=model_dtype)
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    # Use the same supported text wrapper as the execution-dtype regression
+    # above, so the release-aware vLLM checkpoint validator is exercised.
+    (checkpoint / "config.json").write_text(json.dumps({"text_config": raw}))
+    if dtype == "FP8":
+        (checkpoint / "hf_quant_config.json").write_text('{"quantization": {"kv_cache_quant_algo": "FP8"}}')
+    # Check both an incompatible override and a compatible override replacing
+    # an incompatible candidate checkpoint. Only the serving path is decisive.
+    original = tmp_path / "original"
+    original.mkdir()
+    other_dtype = "bfloat16" if dtype == "float16" else "float16"
+    (original / "config.json").write_text(
+        json.dumps({"text_config": {**raw, "dtype": other_dtype, "torch_dtype": other_dtype}})
+    )
+    candidate = (_agg_candidate if mode == "agg" else _disagg_candidate)(
+        model_name=str(checkpoint if source == "model-name" else original),
+        backend="vllm",
+        backend_version=release,
+        hardware_sku="h200_sxm",
+        kvcache_quant_mode="bfloat16",
+        adapters={},
+    )
+    overrides = {"K8sConfig.k8s_image": "serving:test"}
+    if source == "flat-override":
+        overrides["ServiceConfig.model_path"] = str(checkpoint)
+    elif source == "nested-override":
+        overrides["ServiceConfig"] = {"model_path": str(checkpoint)}
+
+    def export():
+        request = from_sweeper_candidate(
+            candidate,
+            workload={"isl": 1024, "osl": 128},
+            model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+            generator_overrides=overrides,
+            output_dir=str(tmp_path / "generated"),
+        )
+        if source == "request-edit":
+            request = replace(request, model=replace(request.model, model_path=str(checkpoint)))
+        return generate_from_request(request)
+
+    if dtype == "float16" or (dtype == "FP8" and release == "0.10.2"):
+        with pytest.raises(
+            SweeperCandidateError, match="(?:vLLM cannot preserve evaluated BF16 KV|vLLM float16 model dtype)"
+        ):
+            export()
+        assert not (tmp_path / "generated").exists()
+    else:
+        artifacts = export()
+        assert str(checkpoint) in artifacts["run_0.sh"]
+        for role in ("agg",) if mode == "agg" else ("prefill", "decode"):
+            assert _cli_flag_value(artifacts[f"cli_args_{role}"], "--kv-cache-dtype") == (
+                "auto" if release == "0.10.2" else "bfloat16"
+            )
+
+
+@pytest.mark.parametrize("mode,target", [("agg", "dynamo-j2"), ("disagg", "dynamo-j2"), ("agg", "fpm")])
+@pytest.mark.parametrize(
+    "release,image,error",
+    [
+        ("0.24.0", "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.6.0", "contains sglang"),
+        ("0.24.0", "nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.6.0", "serving image for Dynamo 1.6.0"),
+        ("0.31.0", "nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.6.0", None),
+    ],
+)
+def test_sweeper_validates_final_worker_pod_image(mode, target, release, image, error, tmp_path):
+    request = from_sweeper_candidate(
+        (_agg_candidate if mode == "agg" else _disagg_candidate)(
+            model_name="Qwen/Qwen3-32B",
+            backend="vllm",
+            backend_version=release,
+            replicas=1,
+            used_gpus=2 if mode == "agg" else 8,
+            adapters={},
+        ),
+        workload={"isl": 1024, "osl": 128},
+        deployment_target=target,
+        generator_overrides={
+            "K8sConfig.worker_extra_pod_spec": {"mainContainer": {"image": image}},
+            # sflow is a separate worker image; keep it compatible so the pod
+            # override is the only mismatch (or replacement of a stale default).
+            "SflowConfig.dynamo_image": "serving:test",
+        },
+        output_dir=str(tmp_path / "generated"),
+    )
+    if target == "fpm":
+        request.topology.roles["agg"].extra["extra_cli_args"] = ["--benchmark-mode", "agg"]
+    if error:
+        with pytest.raises(SweeperCandidateError, match=error):
+            generate_from_request(request)
+        assert not (tmp_path / "generated").exists()
+    else:
+        artifacts = generate_from_request(request)
+        docs = list(yaml.safe_load_all(artifacts["k8s_deploy.yaml"]))
+        if target == "fpm":
+            workers = [container for doc in docs if doc["kind"] == "Pod" for container in doc["spec"]["containers"]]
+        else:
+            workers = [
+                service["extraPodSpec"]["mainContainer"]
+                for doc in docs
+                if doc["kind"] == "DynamoGraphDeployment"
+                for service in doc["spec"]["services"].values()
+                if service["componentType"] == "worker"
+            ]
+        assert workers
+        assert all(worker["image"] == image for worker in workers)
 
 
 @pytest.mark.parametrize("provider", ["aic", "ais"])
