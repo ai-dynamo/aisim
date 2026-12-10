@@ -97,16 +97,16 @@ Analytical EPD does not provide raw native
 or per-request EPD reports. Large capture can require substantial memory.
 
 Dynamo owns the downstream `ReplayTelemetrySnapshot` TypedDict in `_core.pyi`.
-Dynamo updates that stub when it bumps its simulator pin to a release with the
-new fields. [Dynamo PR #18885](https://github.com/ai-dynamo/dynamo/pull/18885)
-tracks the update for `completion_feedback`.
-Telemetry capture includes `prefill_forward_batches` and `decode_forward_batches`
-in interval samples. Only the [Rust observer](rust.md#reports-and-capture)
-receives `completion_feedback`.
+Dynamo updates the stub when it changes its AISim dependency to a release with
+additional telemetry fields. [Dynamo PR #18885](https://github.com/ai-dynamo/dynamo/pull/18885)
+tracks the update for `completion_feedback`. Only the
+[Rust observer](rust.md#reports-and-capture) receives `completion_feedback`.
 
-In simulator releases with per-rank telemetry, capture samples include
+AISim telemetry capture includes `prefill_forward_batches` and
+`decode_forward_batches` in interval samples. Samples also include
 `prefill_rank_intervals` and `decode_rank_intervals` when their roles have rank
-rows. Dynamo's `ReplayTelemetrySnapshot` TypedDict in `_core.pyi` omits both keys.
+rows. Dynamo's `ReplayTelemetrySnapshot` TypedDict omits all four fields as of
+[Dynamo commit `820ef4da`](https://github.com/ai-dynamo/dynamo/blob/820ef4da20182b0242d9f8add46b472fa4e9cfec/lib/bindings/python/src/dynamo/_core.pyi#L2651-L2669).
 
 Offline telemetry capture includes `running_sessions` in the native report
 samples. Observer snapshots omit the key when capture is off. Dynamo's
