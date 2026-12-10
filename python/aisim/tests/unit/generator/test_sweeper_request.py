@@ -116,6 +116,47 @@ def _disagg_candidate(**overrides):
     }
 
 
+@pytest.mark.parametrize("dtype", [None, "bfloat16", "fp8", "nvfp4"])
+def test_vllm_candidate_cache_dtype_in_launch_artifacts(dtype):
+    request = from_sweeper_candidate(
+        _agg_candidate(kvcache_quant_mode=dtype),
+        workload={"isl": 128, "osl": 16},
+        model_facts=ModelFacts(is_moe=False),
+        generator_overrides={"K8sConfig": {"k8s_image": "example/vllm:0.20.1"}},
+    )
+    artifacts = generate_from_request(request)
+    flag = "--kv-cache-dtype"
+    for name in ("run_0.sh", "k8s_deploy.yaml"):
+        rendered = artifacts[name]
+        if dtype is None:
+            assert flag not in rendered
+        else:
+            assert re.search(rf"{flag}['\"]?\s+(?:-\s+)?['\"]?{dtype}\b", rendered)
+
+
+@pytest.mark.parametrize(("dtype", "version"), [("bfloat16", "0.10.2"), ("nvfp4", "0.19.0"), ("int8", "0.34.0")])
+def test_vllm_candidate_refuses_unrepresentable_dtype(dtype, version):
+    with pytest.raises(SweeperCandidateError, match="KV cache dtype|kvcache_quant_mode"):
+        from_sweeper_candidate(
+            _agg_candidate(kvcache_quant_mode=dtype, backend_version=version),
+            workload={"isl": 128, "osl": 16},
+            model_facts=ModelFacts(is_moe=False),
+        )
+
+
+@pytest.mark.parametrize("dp", [1, 2])
+def test_llmd_aggregate_requests_all_candidate_gpus(dp):
+    request = from_sweeper_candidate(
+        _agg_candidate(tp=1, attention_dp=dp, replicas=1, used_gpus=dp),
+        workload={"isl": 128, "osl": 16},
+        model_facts=ModelFacts(is_moe=False),
+        deployment_target="llm-d-kustomize",
+    )
+    patch = yaml.safe_load(generate_from_request(request)["patch-vllm.yaml"])
+    resources = patch["spec"]["template"]["spec"]["containers"][0]["resources"]
+    assert resources == {"limits": {"nvidia.com/gpu": str(dp)}, "requests": {"nvidia.com/gpu": str(dp)}}
+
+
 def test_agg_candidate_lowers_evaluated_engine_limits_and_deployment_overrides():
     request = from_sweeper_candidate(
         _agg_candidate(),

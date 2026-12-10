@@ -16,6 +16,8 @@ from collections.abc import Mapping
 from dataclasses import asdict, is_dataclass, replace
 from typing import Any
 
+from packaging.version import InvalidVersion, Version
+
 from ..context_parallel import ContextParallelUnsupportedError, context_parallel_params
 from .schema import (
     BackendSpec,
@@ -179,6 +181,20 @@ def _role_sizing(
         "disable_prefix_cache": not bool(config.get(f"{role}_enable_prefix_caching")),
         **cp_params,
     }
+    dtype = config.get("kvcache_quant_mode")
+    if backend == "vllm" and dtype is not None:
+        minimum = {"bfloat16": "0.11.0", "nvfp4": "0.20.0"}
+        dtype = "bfloat16" if dtype == "bf16" else dtype
+        if dtype not in ("auto", "bfloat16", "fp8", "nvfp4"):
+            raise SweeperCandidateError(f"vLLM cannot represent candidate.config.kvcache_quant_mode={dtype!r}")
+        if dtype in minimum and backend_version != "current":
+            try:
+                supported = Version(backend_version) >= Version(minimum[dtype])
+            except InvalidVersion as exc:
+                raise SweeperCandidateError(f"cannot verify KV cache dtype for vLLM {backend_version!r}") from exc
+            if not supported:
+                raise SweeperCandidateError(f"explicit {dtype} KV cache dtype requires vLLM >= {minimum[dtype]}")
+        extra["kv_cache_dtype"] = dtype
     # An unset block size delegates selection to the backend at startup.
     if tokens_per_block is not None:
         extra["tokens_per_block"] = tokens_per_block
