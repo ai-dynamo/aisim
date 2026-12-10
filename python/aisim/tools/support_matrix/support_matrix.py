@@ -390,8 +390,8 @@ class MatrixTask:
                 is_moe=self._is_moe,
                 prefill_system=self._system,
                 decode_system=self._system,
-                prefill_enable_wideep=large_ep,
-                decode_enable_wideep=large_ep,
+                prefill_large_ep=large_ep,
+                decode_large_ep=large_ep,
                 moe_backend=None,
             )
             return dict(zip(self._roles, pair, strict=True))

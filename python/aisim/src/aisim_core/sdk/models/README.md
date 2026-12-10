@@ -131,6 +131,8 @@ The per-regime wideEP model classes are gone, and so is the `create()` dispatch 
 - **`blocks/moe.py::register_moe_block`** is how family/framework/system deviations specialize the builder instead of adding model classes. Two variants ship registered: DEEPSEEK-on-sglang and DEEPSEEKV32-on-sglang strip the router GEMM under deepep backends (the legacy wideEP graphs never wired one there).
 - **`blocks/moe.py::LARGE_EP_READY_FAMILIES`** = `{MOE, DEEPSEEK, DEEPSEEKV32, KIMIK25}` — the families whose classes are wired for the large-EP emission. The enumerator assigns `moe_comm_backend` only inside this set.
 
+The `enable_wideep` flag is removed with those classes; AISim 0.15.0 is the last release that accepts it. `ModelConfig` has no such field, and the sweeper's `enumerate_worker_shapes`, `enumerate_parallel_configs` and `enumerate_disagg_configs` take no such keyword: passing it raises `TypeError`. `attention_op_keys` takes `is_large_ep`, and its error for the old keyword names the new one. `build_disagg_parallel_lists` takes `prefill_large_ep` / `decode_large_ep`. `aisim_core.sdk.utils.enumerate_parallel_config` still accepts and ignores `enable_wideep`, because Dynamo's profiler passes it. The name is otherwise kept only as recorded data: the `enable_wideep` column of FPM tables and the same key of FPM profile deployments, both always `false`.
+
 Current wiring status per family:
 
 | Family (module) | MoE block source | Large EP |

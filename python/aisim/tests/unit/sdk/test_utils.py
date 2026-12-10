@@ -18,6 +18,7 @@ import pytest
 from aisim_core.sdk import common, config, hf_model_files, utils
 from aisim_core.sdk.backends.base_backend import BaseBackend
 from aisim_core.sdk.models import Gemma4MixModel, HybridMoEModel
+from aisim_core.sdk.parallel_lists import build_disagg_parallel_lists
 from aisim_core.sdk.utils import (
     _parse_hf_config_json,
     enumerate_parallel_config,
@@ -2034,6 +2035,34 @@ class TestParseCompressedTensorsQuant:
 
         assert "moe_quant_mode" not in llama_overrides
         assert deepseek_v4_overrides["moe_quant_mode"] == common.MoEQuantMode.w4a8_mxfp4_mxfp8
+
+
+class TestBuildDisaggParallelLists:
+    """Default disaggregated search lists of a MoE model, per role."""
+
+    @staticmethod
+    def _trtllm(**switches):
+        return build_disagg_parallel_lists(
+            backend_name="trtllm",
+            is_moe=True,
+            prefill_system="h200_sxm",
+            decode_system="h200_sxm",
+            moe_backend=None,
+            **switches,
+        )
+
+    def test_each_role_takes_the_large_ep_ladder_on_its_own_switch(self):
+        fused = [1, 2, 4, 8, 16]
+        prefill, decode = self._trtllm(prefill_large_ep=True, decode_large_ep=False)
+        assert (prefill["moe_tp_list"], prefill["moe_ep_list"]) == ([1], [4, 8, 16, 32])
+        assert decode["moe_tp_list"] == decode["moe_ep_list"] == fused
+        prefill, decode = self._trtllm(prefill_large_ep=False, decode_large_ep=True)
+        assert prefill["moe_tp_list"] == prefill["moe_ep_list"] == fused
+        assert (decode["moe_tp_list"], decode["moe_ep_list"]) == ([1], [4, 8, 16, 32, 64])
+
+    def test_removed_enable_wideep_keywords_are_rejected(self):
+        with pytest.raises(TypeError, match="prefill_enable_wideep"):
+            self._trtllm(prefill_enable_wideep=True, decode_enable_wideep=True)
 
 
 class TestEnumerateParallelConfigSGLangMoE:

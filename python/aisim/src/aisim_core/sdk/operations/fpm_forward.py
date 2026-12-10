@@ -163,7 +163,10 @@ class FPMForwardOp(PythonOperation):
             "attention_backend": _norm_backend_request(
                 fpm_config.attention_backend or model_config.attention_backend, engine_default="flashinfer"
             ),
-            "enable_wideep": bool(getattr(model_config, "enable_wideep", False)),
+            # The stored tables keep this identity column. The collector records
+            # only False in it and FPM profiles accept only False, so a request
+            # always asks for those cells.
+            "enable_wideep": False,
             "enable_eplb": bool(getattr(model_config, "enable_eplb", False)),
             **dict(zip(EXECUTION_COLUMNS, execution, strict=True)),
         }

@@ -42,8 +42,8 @@ def build_disagg_parallel_lists(
     is_moe: bool,
     prefill_system: str,
     decode_system: str,
-    prefill_enable_wideep: bool,
-    decode_enable_wideep: bool,
+    prefill_large_ep: bool,
+    decode_large_ep: bool,
     moe_backend: str | None,
     should_enable_pp: bool = False,
 ) -> tuple[dict[str, list[int]], dict[str, list[int]]]:
@@ -51,7 +51,9 @@ def build_disagg_parallel_lists(
 
     Each dict holds ``num_gpu_per_worker``, ``tp_list``, ``pp_list``,
     ``dp_list``, ``moe_tp_list`` and ``moe_ep_list``. The algorithm is the one
-    the legacy ``sdk.task`` builder used.
+    the legacy ``sdk.task`` builder used. ``prefill_large_ep`` and
+    ``decode_large_ep`` give a MoE worker the multi-node large-EP ladder in
+    place of the single-node default.
 
     Raises:
         ValueError: If the model is MoE and ``backend_name`` is not one of
@@ -86,7 +88,7 @@ def build_disagg_parallel_lists(
         return prefill_cfg, decode_cfg
 
     if backend_name == "trtllm":
-        if prefill_enable_wideep:
+        if prefill_large_ep:
             prefill_cfg = {
                 "num_gpu_per_worker": [4, 8, 16, 32],
                 "tp_list": [1, 2, 4, 8],
@@ -105,7 +107,7 @@ def build_disagg_parallel_lists(
                 "moe_tp_list": x,
                 "moe_ep_list": x,
             }
-        if decode_enable_wideep:
+        if decode_large_ep:
             decode_cfg = {
                 "num_gpu_per_worker": [4, 8, 16, 32, 64],
                 "tp_list": [1, 2, 4, 8],
@@ -125,7 +127,7 @@ def build_disagg_parallel_lists(
                 "moe_ep_list": x,
             }
     elif backend_name == "sglang":
-        if prefill_enable_wideep or decode_enable_wideep:
+        if prefill_large_ep or decode_large_ep:
             prefill_cfg = {
                 "num_gpu_per_worker": [8, 16, 32],
                 "tp_list": [1, 2, 4, 8],

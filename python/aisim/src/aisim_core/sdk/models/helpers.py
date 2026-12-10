@@ -13,7 +13,6 @@ from __future__ import annotations
 import dataclasses
 import logging
 import re
-import warnings
 from fnmatch import fnmatchcase
 from functools import cache
 from typing import TYPE_CHECKING, Optional
@@ -421,7 +420,7 @@ def attention_op_keys(
     backend_name: str,
     is_large_ep: bool = False,
     *,
-    enable_wideep: bool | None = None,
+    enable_wideep: None = None,
     architecture: str | None = None,
 ) -> tuple[str, str]:
     """(context_op, generation_op) support-matrix keys for a model family /
@@ -431,14 +430,12 @@ def attention_op_keys(
     FMHA fallback) and the estimate-path FMHA guard
     (:func:`resolve_context_fmha_by_data`). Every context op keys on fmha at
     the top level; every generation op keys on kv dtype.
+
+    ``enable_wideep`` is the removed name of ``is_large_ep``. It is listed
+    only so that a caller who still passes it is told the new name.
     """
     if enable_wideep is not None:
-        warnings.warn(
-            "'enable_wideep' is deprecated; use 'is_large_ep' instead",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        is_large_ep = enable_wideep
+        raise TypeError("attention_op_keys() no longer takes 'enable_wideep'; pass 'is_large_ep' instead")
 
     if model_family == "DEEPSEEKV4":
         return "deepseek_v4_context_module", "deepseek_v4_generation_module"
