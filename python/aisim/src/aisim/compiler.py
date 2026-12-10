@@ -381,11 +381,25 @@ def _deployment(
         from .sweeper.forward_pass_estimator import resolve_systems_paths
 
         workers = (engine.workers.prefill, engine.workers.decode)
+        resolve_role_versions = engine.backend_version is None and any(
+            worker is not None and (worker.hardware is not None or worker.timing.systems_paths is not None)
+            for worker in workers
+        )
         root_kwargs = {}
         for role, worker in zip(("prefill", "decode"), workers, strict=True):
             paths = engine.systems_paths
             if worker is not None and worker.timing.systems_paths is not None:
                 paths = worker.timing.systems_paths
+            # Expanding an unset root can fetch operation tables. A fixed or polynomial
+            # role with no path or hardware override has nothing to validate here.
+            if (
+                worker is not None
+                and worker.timing.type != "default"
+                and worker.hardware is None
+                and paths is None
+                and not resolve_role_versions
+            ):
+                continue
             # Only AIC timing reads operation tables; fixed and polynomial roles keep directory-only resolution.
             dataset_config = None
             if worker is not None and worker.timing.type == "default":
@@ -409,10 +423,7 @@ def _deployment(
                 and not load_system_spec(worker.hardware, **root_kwargs[role])
             ):
                 raise ValueError(f"unknown workers.{role}.hardware {worker.hardware!r}: no system configuration found")
-        if engine.backend_version is None and any(
-            worker is not None and (worker.hardware is not None or worker.timing.systems_paths is not None)
-            for worker in workers
-        ):
+        if resolve_role_versions:
             versions = {
                 role: resolve_backend_version(worker.hardware or engine.hardware, engine.backend, **root_kwargs[role])
                 for role, worker in zip(("prefill", "decode"), workers, strict=True)

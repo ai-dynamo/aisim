@@ -474,6 +474,24 @@ def test_a_fixed_timing_replay_never_resolves_a_version_from_performance_data(lo
     assert stated.extra_cpu_overhead["base_ms"] == pytest.approx(_measured().extra_cpu_overhead["base_ms"])
 
 
+def test_fixed_prefill_and_decode_do_not_open_the_operation_dataset(monkeypatch):
+    import aisim.sweeper.forward_pass_estimator as estimator
+
+    monkeypatch.setattr(estimator, "resolve_systems_paths", lambda *a, **kw: pytest.fail("opened operation tables"))
+    worker = {
+        "timing": {"type": "fixed", "prefill_ms": 10, "decode_ms": 2},
+        "kv_cache": {"capacity": {"type": "fixed", "blocks": 256}},
+    }
+    config = _prediction(
+        model="Qwen/Qwen3-32B-FP8",
+        hardware="h200_sxm",
+        mode="disaggregated",
+        workers={"prefill": worker, "decode": worker},
+    )
+    deployment = prediction_to_replay_spec(config).backend_deployment
+    assert deployment.deployment_mode == "disagg"
+
+
 def test_two_host_cpus_of_one_sku_cannot_write_over_each_other(tmp_path):
     root = tmp_path / "dataset"
     first = _tokenizer_run(tmp_path, "first", framework="vllm", version="0.31.0", tokenizer="qwen2", per_token_us=1.5)
