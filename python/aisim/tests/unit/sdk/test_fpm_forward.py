@@ -32,6 +32,7 @@ import yaml
 
 from aisim.compiler import prediction_to_replay_spec
 from aisim.config import CorePredictionConfig
+from aisim.config.ais_perf_model_migrate import without_old_fields
 from aisim.main import main
 from aisim.runner import EngineReplayRunnerFactory
 from aisim.sweeper.replay import ReplayOutputRequirements
@@ -2054,7 +2055,8 @@ def test_fpm_detail_distinguishes_memory_budget_from_runtime_capacity(external_f
     path = tmp_path / "fpm.yaml"
     raw = config.model_dump(mode="json", exclude_none=True)
     raw["engine"]["workers"]["aggregated"]["kv_cache"]["capacity"] = {"type": "default"}
-    path.write_text(yaml.safe_dump(raw))
+    # A dump lists the estimator fields in their old places; the file states them under engine.ais_perf_model.
+    path.write_text(yaml.safe_dump(without_old_fields(raw, "predict", config_dir=tmp_path)))
     assert (
         main(["predict", "-c", str(path), "--detail", "all", "--format", "json", "--output-dir", str(tmp_path / "out")])
         == 0
@@ -2259,7 +2261,7 @@ def test_powered_fpm_pair_publishes_replay_and_prediction_power(schema8_fpm_conf
         assert result["power_coverage"] == pytest.approx(1.0)
 
     path = tmp_path / "powered.yaml"
-    path.write_text(yaml.safe_dump(raw))
+    path.write_text(yaml.safe_dump(without_old_fields(raw, "predict", config_dir=tmp_path)))
     output_dir = tmp_path / "out"
     assert (
         main(

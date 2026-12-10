@@ -286,7 +286,7 @@ hardware and explicit `prefill` or `decode` worker identity.
 
 For an independent prefill or decode request, stop the collection workflow at that role's verified quality and memory results. Its plan exports `worker.yaml`, the role-tagged FPM profile and an isolated systems directory; it does not create an executable full P/D prediction or recommendation. The other role must be accepted and qualified independently before composing an ordinary serving configuration. `onboard validate-fpm` currently handles aggregated replay only. Existing grouped-cache P/D handoff limitations concern subsequent replay, not collection: decode collection initializes representative state locally and does not require an actual P/D transfer. Keep this replay limitation in the checkpoint without blocking collection qualification.
 
-[Validate a local AgentX trace](#validate-fpm-query-coverage-with-agentx-replay) through `onboard validate-fpm`. It writes an inspectable ordinary prediction config, runs cold aggregated replay, and saves coverage evidence separately from the collection plan. Use the selected complete local corpus or one complete play for a first check, and state that selection. Keep `engine.systems_paths`, the target model projection and the direct-FPM profile intact. Report the command's exit status and exact missing coordinates. Missing timing stops replay; a partial report does not audit the rest of the trace.
+[Validate a local AgentX trace](#validate-fpm-query-coverage-with-agentx-replay) through `onboard validate-fpm`. It writes an inspectable ordinary prediction config, runs cold aggregated replay, and saves coverage evidence separately from the collection plan. Use the selected complete local corpus or one complete play for a first check, and state that selection. Keep the `systems_paths` of `engine.ais_perf_model`, the target model projection and the direct-FPM profile intact. Report the command's exit status and exact missing coordinates. Missing timing stops replay; a partial report does not audit the rest of the trace.
 
 [Run the generated ordinary configurations](#run-the-generated-ordinary-configurations) when a synthetic prediction or recommendation check is useful. For deployment prediction or optimization, set the desired replicas and GPU budget in the ordinary runtime configs. Do not change precision labels or silently switch timing methods to obtain a result. Return to stage 5 to address missing data, or stage 2 if the selected deployment or collection limits change. A different validation trace alone does not invalidate collected timings. Report the simulation stage as incomplete while required queries fail.
 
@@ -1158,7 +1158,7 @@ Each deterministic directory names its resolved tuple; each request embeds one d
 
 ## Provide identity and resource metadata
 
-For a model without an analytical class, create a JSON or YAML FPM profile and pass `--fpm-profile /path/to/model-profile.yaml` to `onboard init`. The request embeds the complete profile; ordinary prediction and recommendation use the same object under `engine.fpm_profile`. The profile schema is [FpmModelProfile](../../../python/aisim/src/aisim_core/fpm_profile.py). It rejects missing fields, unknown fields, conflicting identities and mutable revision placeholders.
+For a model without an analytical class, create a JSON or YAML FPM profile and pass `--fpm-profile /path/to/model-profile.yaml` to `onboard init`. The request embeds the complete profile; ordinary prediction and recommendation take the same object as `fpm_profile` of `engine.ais_perf_model`. The profile schema is [FpmModelProfile](../../../python/aisim/src/aisim_core/fpm_profile.py). It rejects missing fields, unknown fields, conflicting identities and mutable revision placeholders.
 
 | Profile fields | Required meaning |
 | --- | --- |
@@ -2362,8 +2362,8 @@ they are not additional guided topology choices.
 
 | Purpose | Configuration |
 | --- | --- |
-| Local profile and selection | `engine.systems_paths`, `engine.estimation_mode`, `engine.fallback_policy` |
-| Estimator-specific controls | `engine.estimator_config`, or per-role `timing.estimator_config` |
+| Local profile and selection | `systems_paths`, `estimation_mode` and `fallback_policy` of `engine.ais_perf_model` |
+| Estimator-specific controls | `estimator_config` of `engine.ais_perf_model`, in one config or in the entry of a role |
 | Recorded DCP | `engine.workers.<role>.parallelism.decode_context` |
 | Precision and attention implementation | Per-role `timing.gemm_quant_mode`, `moe_quant_mode`, `fmha_quant_mode`, `kvcache_quant_mode`, `comm_quant_mode`, `attention_backend` |
 | Scheduling and KV state | Per-role `scheduler` and `kv_cache` |
@@ -2402,7 +2402,7 @@ aisim recommend \
 
 Use fresh result directories and inspect each command's exit status and results. These examples validate one selected worker and workload. For an actual deployment run, copy the generated config and set `engine.workers.aggregated.parallelism.replicas` in prediction, or the replica values in recommendation's `parallelism.preset` and `optimization.constraints.max_candidate_gpus` to your intended deployment budget. Keep the exact worker topology and profile consistent with the measured data. Those runtime choices do not require changing the onboarding request or recollecting the same worker's timings.
 
-The generated configurations select `engine.workers.aggregated.timing.estimation_mode: fpm_interpolation` with `fallback_policy: deny`. With a profile, they also set `estimator_config.fpm_interpolation.method: direct`. `engine.systems_paths` contains the plan's absolute local systems directory, which supplies hardware and collected FPM data. Recommendation preserves the resolved root, interpolation method, and complete profile in exported prediction configs. Moving the plan to another machine requires updating absolute paths or regenerating it there. Existing configurations using the single-root `engine.systems_path` input are normalized to `engine.systems_paths` when saved. Both spellings resolve relative local paths against the working directory when the configuration is loaded, so saving and reloading from another directory preserves the selected roots. The canonical list's `default` entry continues to select the default root (packaged specs plus op-latency data composed from the pinned dataset). A worker’s `timing.systems_paths` overrides engine-level roots; performance metadata records those effective roots. Empty or whitespace-only roots are rejected by the shared root type in both prediction and recommendation configurations.
+The generated configurations state the estimator in one entry of `engine.ais_perf_model` for the worker type of the plan: `estimation_mode: fpm_interpolation` with `fallback_policy: deny`. With a profile, the entry also sets `estimator_config.fpm_interpolation.method: direct` and holds the profile as `fpm_profile`. Its `systems_paths` contains the plan's absolute local systems directory, which supplies hardware and collected FPM data. AISim 0.15.0 is the last release that writes these settings as estimator fields under `engine` and the worker's `timing`; the commands that verify a saved plan accept such a plan as it was saved, and `aisim onboard plan --overwrite` writes it again with the key. Recommendation preserves the resolved root, interpolation method, and complete profile in exported prediction configs. Moving the plan to another machine requires updating absolute paths or regenerating it there. Existing configurations using the single-root `engine.systems_path` input are normalized to `engine.systems_paths` when saved. Both spellings resolve relative local paths against the working directory when the configuration is loaded, so saving and reloading from another directory preserves the selected roots. The canonical list's `default` entry continues to select the default root (packaged specs plus op-latency data composed from the pinned dataset). A worker’s `timing.systems_paths` overrides engine-level roots; performance metadata records those effective roots. Empty or whitespace-only roots are rejected by the shared root type in both prediction and recommendation configurations.
 
 These configurations target AISim's standalone `predict` and `recommend` commands. Dynamo's replay Planner AIC session adapter does not currently forward custom systems roots; using that downstream path requires a separate adapter update.
 
@@ -2419,16 +2419,16 @@ Ordinary `predict` and `recommend` retain their existing defaults when no profil
 Hand off the saved request, pinned model configuration, and plan. Both routes need a canonical checkpoint identity, effective precision and topology, correct weight and KV-cache accounting, and matching whole-forward FPM measurements. Collected timings alone do not establish memory fit.
 
 - **Registered-model/SOL route:** reuse a compatible analytical class or follow the optional developer guide, [Add a model architecture for SOL-assisted FPM](../extending.md), when choosing to add one. Verify its operation graph, memory/cache accounting, and native FPM SOL execution.
-- **Class-independent direct route:** supply the identity/resource profile and configure the worker as shown below. The guided planner selects this route whenever a profile is supplied. No operation graph is constructed for resources, timing, or recommendation candidates.
+- **Class-independent direct route:** supply the identity/resource profile and configure the estimator as shown below. The guided planner selects this route whenever a profile is supplied. No operation graph is constructed for resources, timing, or recommendation candidates.
 
 ```yaml
-timing:
-  type: default
-  estimation_mode: fpm_interpolation
-  fallback_policy: deny
-  estimator_config:
-    fpm_interpolation:
-      method: direct
+engine:
+  ais_perf_model:
+    estimation_mode: fpm_interpolation
+    fallback_policy: deny
+    estimator_config:
+      fpm_interpolation:
+        method: direct
 ```
 
 Within `estimator_config.fpm_interpolation`, `method: auto` retains SOL for a registered architecture and chooses direct for a verified architecture without a registered class when a profile is supplied. Explicit `sol` requires a registered class; explicit `direct` requires a profile and is also valid for registered architectures. Rust validates and selects the method through `RustForwardPassPerfModel.best_available(ForwardPassPerfModelConfig)`, then pins it for queries and exported configurations. A model-construction error does not trigger a silent change of method. The engine's top-level `estimation_mode: auto` retains the normal priority of operation-level estimation, FPM interpolation, then FPM regression; providing a profile does not change that priority.

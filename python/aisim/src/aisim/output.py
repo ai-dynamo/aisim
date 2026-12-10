@@ -539,12 +539,22 @@ def write_recommendation_csv(root: Path, result: SweepResult, *, exclusive: bool
 
 
 def write_recommendations(root: Path, configs: list[Mapping[str, Any]], *, exclusive: bool = False) -> list[Path]:
+    """Write each candidate as ``recommendations/NNNN.yaml``, a config that ``aisim predict`` reads.
+
+    ``configs`` are dumps of validated prediction configs. A file states the
+    estimator under ``engine.ais_perf_model`` and no estimator field in its
+    old place, except for a config that the key cannot describe (see
+    ``without_old_fields``).
+    """
+    from .config.ais_perf_model_migrate import without_old_fields
+
     directory = root / "recommendations"
     directory.mkdir(parents=True, exist_ok=True)
     paths: list[Path] = []
     for index, config in enumerate(configs, start=1):
         path = directory / f"{index:04d}.yaml"
-        text = yaml.safe_dump(dict(config), sort_keys=False, allow_unicode=True)
+        written = without_old_fields(config, "predict", config_dir=directory)
+        text = yaml.safe_dump(written, sort_keys=False, allow_unicode=True)
         with _open_result(path, exclusive=exclusive) as output:
             output.write(text)
         paths.append(path)

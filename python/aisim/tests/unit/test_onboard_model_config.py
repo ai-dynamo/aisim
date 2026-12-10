@@ -22,11 +22,7 @@ from aisim.support.fpm import fpm_cli_args
 from aisim.support.plan import MEMORY_OBSERVATION_VERSIONS, check_plan, request_id
 from aisim.support.schema import SupportRequest
 
-pytestmark = [
-    pytest.mark.unit,
-    # Onboarding still writes the old estimator fields into its replay configs, so reading one back warns.
-    pytest.mark.filterwarnings("ignore::aisim_core.ais_perf_model.AisPerfModelDeprecationWarning"),
-]
+pytestmark = pytest.mark.unit
 
 # Synthetic geometry and explicit illustrative bounds, not checkpoint measurements.
 _CONFIG = {
@@ -121,11 +117,20 @@ def test_role_init_exports_independent_collection_config_without_claiming_replay
     from aisim.config.engine import WorkerPredictionConfig
 
     parsed_worker = WorkerPredictionConfig.model_validate(worker)
-    assert parsed_worker.timing.systems_paths == [str(root / "systems")]
-    assert worker["timing"]["estimation_mode"] == "fpm_interpolation"
-    assert worker["timing"]["fallback_policy"] == "deny"
-    assert artifact["engine"]["systems_paths"] == [str(root / "systems")]
-    assert artifact["engine"]["fpm_profile"] == request.fpm_profile.model_dump(mode="json")
+    assert parsed_worker.timing.type == "default"
+    # The role document states the estimator as the entry of its role, and in no old place.
+    assert worker["timing"] == {"type": "default"}
+    assert artifact["engine"]["ais_perf_model"] == [
+        {
+            "worker_type": role,
+            "estimation_mode": "fpm_interpolation",
+            "fallback_policy": "deny",
+            "estimator_config": {"fpm_interpolation": {"method": "direct"}},
+            "systems_paths": [str(root / "systems")],
+            "fpm_profile": request.fpm_profile.model_dump(mode="json"),
+        }
+    ]
+    assert not {"systems_paths", "fpm_profile"} & set(artifact["engine"])
     assert artifact["collection"]["cudagraph_mode"] == graph
     commands = json.loads((root / "commands.json").read_text())
     assert commands["predict"] == commands["recommend"] == []
@@ -1931,21 +1936,23 @@ def test_config_init_to_plan_replay_preserves_full_topology_without_source_files
         (recommendation, plan / "recommend/pilot.yaml"),
     ):
         assert generated.engine.systems_paths == [str(plan / "systems")]
-        timing = generated.engine.workers.aggregated.timing
-        assert timing.estimation_mode == "fpm_interpolation"
-        assert timing.fallback_policy == "deny"
-        assert timing.estimator_config["fpm_interpolation"]["method"] == "direct"
+        assert generated.engine.estimation_mode == "fpm_interpolation"
+        assert generated.engine.fallback_policy == "deny"
+        assert generated.engine.estimator_config["fpm_interpolation"]["method"] == "direct"
+        # The file states the estimator once, as the entry of the aggregated worker, and in no old place.
         saved_engine = yaml.safe_load(path.read_text())["engine"]
-        assert saved_engine["systems_paths"] == generated.engine.systems_paths
-        assert "systems_path" not in saved_engine
-        assert saved_engine["fpm_profile"] == request.fpm_profile.model_dump(mode="json")
-        saved_timing = saved_engine["workers"]["aggregated"]["timing"]
-        assert saved_timing == {
-            "type": "default",
-            "estimation_mode": "fpm_interpolation",
-            "fallback_policy": "deny",
-            "estimator_config": {"fpm_interpolation": {"method": "direct"}},
-        }
+        assert saved_engine["ais_perf_model"] == [
+            {
+                "worker_type": "aggregated",
+                "estimation_mode": "fpm_interpolation",
+                "fallback_policy": "deny",
+                "estimator_config": {"fpm_interpolation": {"method": "direct"}},
+                "systems_paths": generated.engine.systems_paths,
+                "fpm_profile": request.fpm_profile.model_dump(mode="json"),
+            }
+        ]
+        assert not {"systems_paths", "systems_path", "fpm_profile"} & set(saved_engine)
+        assert saved_engine["workers"]["aggregated"]["timing"] == {"type": "default"}
     assert prediction.engine.workers.aggregated.parallelism.tensor == tp
     assert prediction.engine.workers.aggregated.parallelism.attention_data == dp
     assert prediction.engine.workers.aggregated.parallelism.moe_tensor == moe_tp

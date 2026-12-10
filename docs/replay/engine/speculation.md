@@ -336,7 +336,7 @@ timing model are not necessarily supported by Replay; see
 ### Measured SD-round FPM
 
 Ordinary `predict` can consume an explicitly tagged EAGLE3 profile through
-`engine.fpm_profile`, including HBM-only AgentX traffic. Each deployment records
+`fpm_profile` of `engine.ais_perf_model`, including HBM-only AgentX traffic. Each deployment records
 the [SD execution identity](../../perf-model/methods/whole-forward.md#recorded-speculative-round-identity)
 and observed linear-cache `runtime_memory`. Select `fpm_interpolation`, direct
 interpolation and deny fallback in the worker's timing configuration; `nextn`

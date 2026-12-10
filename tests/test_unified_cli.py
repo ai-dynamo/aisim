@@ -2274,7 +2274,8 @@ def test_recommendation_yaml_failure_keeps_the_existing_file(tmp_path) -> None:
     existing.write_text("previous: true\n")
 
     with pytest.raises(yaml.representer.RepresenterError):
-        output_module.write_recommendations(root, [{"bad": object()}])
+        # A candidate has an engine section; the value that YAML cannot write is what fails.
+        output_module.write_recommendations(root, [{"engine": {}, "bad": object()}])
     assert existing.read_text() == "previous: true\n"
 
 

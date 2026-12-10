@@ -11,6 +11,7 @@ import yaml
 from pydantic import ValidationError
 
 from aisim.config import CorePredictionConfig, CoreRecommendationConfig
+from aisim.config.ais_perf_model import ESTIMATOR_KEYS, written_old_keys
 from aisim.config.common import load_config_with_text, split_config_sections
 from aisim.config.engine import (
     EngineRecommendationConfig,
@@ -260,16 +261,50 @@ def test_self_service_replay_template_preserves_learned_timing_after_config_roun
             return values[value]
         return value
 
-    config = CorePredictionConfig.model_validate(replace_placeholders(yaml.safe_load(template.read_text())))
+    raw = replace_placeholders(yaml.safe_load(template.read_text()))
+    config = CorePredictionConfig.model_validate(raw)
     restored = CorePredictionConfig.model_validate_json(config.model_dump_json())
-    assert restored == config
-    timing = restored.engine.workers.aggregated.timing
-    assert timing.estimation_mode == "fpm_learned"
-    assert timing.fallback_policy == "deny"
-    assert timing.estimator_config == {
+    # The validated config keeps the entries of the key next to the fields, and a dump has only the fields.
+    assert restored.model_dump() == config.model_dump()
+    assert written_old_keys(raw, "predict") == []
+    assert restored.engine.estimation_mode == "fpm_learned"
+    assert restored.engine.fallback_policy == "deny"
+    assert restored.engine.estimator_config == {
         "fpm_learned": {"artifact_path": str(tmp_path / "aggregated.learned.json"), "adaptation": "frozen"},
         "correction": {"enabled": False},
     }
+
+
+_OLD_NAMES = {*ESTIMATOR_KEYS, "systems_path", "forward_model", "fpm_parquet_path"}
+
+
+def _shipped_configs():
+    """The config files this repository ships: the examples, the self-service template and the end-to-end configs."""
+    root = Path(__file__).resolve().parents[1]
+    paths = [
+        *sorted((root / "examples").rglob("*.yaml")),
+        root / "scripts/fpm_self_service/replay-aggregated.yaml",
+        *sorted((root / "tests/e2e/configs/unified_cli/predict").rglob("*.yaml")),
+        *sorted((root / "tests/e2e/configs/unified_cli/recommend").rglob("*.yaml")),
+    ]
+    return [pytest.param(path, id=str(path.relative_to(root))) for path in paths]
+
+
+@pytest.mark.parametrize("path", _shipped_configs())
+def test_shipped_config_states_no_estimator_field_in_an_old_place(path):
+    documents = [raw for raw in yaml.safe_load_all(path.read_text()) if isinstance(raw, dict)]
+    assert documents
+    for raw in documents:
+        if "search_space" in raw:
+            assert written_old_keys(raw, "search") == []
+        if "engine" in raw:
+            # Stricter than the rule for a user's file: not even a key that only repeats a default.
+            engine = raw["engine"]
+            stated = sorted(_OLD_NAMES & set(engine))
+            for worker_type, worker in (engine.get("workers") or {}).items():
+                timing = (worker.get("timing") if isinstance(worker, dict) else None) or {}
+                stated += [f"workers.{worker_type}.timing.{name}" for name in sorted(_OLD_NAMES & set(timing))]
+            assert stated == []
 
 
 @pytest.mark.parametrize(

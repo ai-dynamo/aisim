@@ -15,6 +15,7 @@ import copy
 import datetime
 import json
 import os
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -26,9 +27,15 @@ from aisim import supervision
 from aisim.compiler import prediction_to_replay_spec
 from aisim.config import CorePredictionConfig, CoreRecommendationConfig
 from aisim.config import ais_perf_model_migrate as migrate_module
-from aisim.config.ais_perf_model import ESTIMATOR_KEYS, anchor_paths
-from aisim.config.ais_perf_model_migrate import CannotConvert, MigrationCheckError, migrate_mapping
-from aisim.config.cli import config_folder
+from aisim.config.ais_perf_model import ESTIMATOR_KEYS, anchor_paths, written_old_keys
+from aisim.config.ais_perf_model_migrate import (
+    CannotConvert,
+    MigrationCheckError,
+    migrate_mapping,
+    without_old_fields,
+)
+from aisim.config.cli import config_folder, prediction_mapping
+from aisim.output import write_recommendations
 from aisim.support.schema import SupportRequest
 from aisim.sweeper.config import SearchSpace, SmartSearchConfig
 from aisim.sweeper.forward_pass_estimator import ForwardPassEstimatorResolver
@@ -1487,23 +1494,142 @@ def test_command_line_reports_afd_roles_that_is_not_a_mapping_as_a_usage_error(a
     assert not output.exists()
 
 
+# --- The form AISim writes to a file -----------------------------------------------------------
+
+# Every name an estimator field has in an old place.
+OLD_NAMES = {*ESTIMATOR_KEYS, "systems_path", "forward_model", "fpm_parquet_path"}
+
+
+def _old_names_left(engine: dict[str, Any]) -> set[str]:
+    """The old estimator fields an engine mapping still lists, under engine or a worker's timing."""
+    left = OLD_NAMES & set(engine)
+    for role, worker in engine["workers"].items():
+        left |= {f"{role}.{name}" for name in OLD_NAMES & set(worker.get("timing", {}))}
+    return left
+
+
+@pytest.mark.parametrize(
+    ("kind", "mode", "engine", "block"),
+    [
+        ("predict", "aggregated", _engine("aggregated", **EST), EST),
+        ("recommend", "both", _engine("both", **EST), EST),
+        (
+            "predict",
+            "disaggregated",
+            _engine("disaggregated", timing={"prefill": EST, "decode": OTHER}),
+            [{"worker_type": "prefill", **EST}, {"worker_type": "decode", **OTHER}],
+        ),
+    ],
+    ids=["engine level", "engine level, recommend", "one worker each"],
+)
+def test_file_form_of_a_dump_states_the_estimator_under_the_key_and_lists_no_old_field(
+    kind, mode, engine, block, tmp_path
+):
+    config = _validated(kind, _config(kind, engine))
+    # A dump lists every estimator field in its old place, the defaults included.
+    dumped = config.model_dump(mode="python", exclude_none=True)
+    assert OLD_NAMES & set(dumped["engine"])
+    original = copy.deepcopy(dumped)
+
+    written = without_old_fields(dumped, kind, config_dir=tmp_path, cwd=tmp_path)
+
+    assert written["engine"]["ais_perf_model"] == block
+    assert _old_names_left(written["engine"]) == set()
+    assert written_old_keys(written, kind) == []
+    assert dumped == original
+    restored = _validated(kind, written, tmp_path)
+    assert _dump(restored) == _dump(config)
+    if kind == "predict":
+        assert _perf_model_configs(restored) == _perf_model_configs(config)
+
+
+def test_file_form_of_a_dump_that_states_nothing_has_neither_the_key_nor_an_old_field(tmp_path):
+    config = _validated("predict", _config("predict", _engine("aggregated")))
+    dumped = prediction_mapping(config)
+    assert {"estimation_mode", "fallback_policy", "estimator_config"} <= set(dumped["engine"])
+
+    written = without_old_fields(dumped, "predict", config_dir=tmp_path, cwd=tmp_path)
+
+    assert "ais_perf_model" not in written["engine"]
+    assert _old_names_left(written["engine"]) == set()
+    assert _dump(_validated("predict", written, tmp_path)) == _dump(config)
+
+
+def test_file_form_keeps_the_fields_of_a_config_the_key_cannot_describe(tmp_path):
+    engine = _engine("disaggregated", backend="sglang", **OP_LEVEL)
+    engine["workers"]["decode"].update(copy.deepcopy(AFD_DECODE["predict"]))
+    dumped = prediction_mapping(_validated("predict", _config("predict", engine)))
+
+    written = without_old_fields(dumped, "predict", config_dir=tmp_path, cwd=tmp_path)
+
+    # An AFD worker has no other spelling, so nothing is moved and nothing is dropped, the defaults included.
+    assert written == dumped and written is not dumped
+    assert written["engine"]["estimation_mode"] == "op_level"
+    assert written["engine"]["fallback_policy"] == "deny"
+
+
+def test_file_form_keeps_the_fields_when_one_of_them_cannot_be_moved(tmp_path):
+    engine = _engine("aggregated", systems_path=str(tmp_path / "a"), systems_paths=[str(tmp_path / "b")])
+    raw = _config("predict", engine)
+    with pytest.raises(CannotConvert):
+        _migrate(raw)
+
+    written = without_old_fields(raw, "predict", config_dir=tmp_path, cwd=tmp_path)
+
+    assert written == raw and written is not raw
+
+
+def test_file_form_is_for_predict_and_recommend_configs_only(tmp_path):
+    with pytest.raises(ValueError, match="unknown config kind 'search'; use predict or recommend"):
+        without_old_fields(_space("agg"), "search", config_dir=tmp_path)
+
+
+def test_candidate_file_of_recommend_states_the_key_and_reads_back_without_a_warning(tmp_path):
+    config = _validated("predict", _config("predict", _engine("aggregated", **EST)))
+    # recommend hands the writer the dump of each candidate, which lists the estimator fields in their old places.
+    candidate = prediction_mapping(config)
+    assert OLD_NAMES & set(candidate["engine"])
+
+    [path] = write_recommendations(tmp_path, [candidate])
+
+    assert path == tmp_path / "recommendations" / "0001.yaml"
+    written = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert written["engine"]["ais_perf_model"] == EST
+    assert _old_names_left(written["engine"]) == set()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        restored = CorePredictionConfig.from_yaml(path)
+    assert _dump(restored) == _dump(config)
+    assert _perf_model_configs(restored) == _perf_model_configs(config)
+
+
 # --- Known limit ------------------------------------------------------------------------------
 
 
-def test_converted_onboard_replay_config_is_not_the_config_onboard_reviewed(tmp_path):
-    """Onboard compares its replay config with the file as plain data, so it rejects a converted file."""
+def test_converted_replay_config_of_an_earlier_onboard_is_not_the_file_onboard_recorded(tmp_path, monkeypatch):
+    """Onboard records the bytes of its replay config, so it rejects the converted file of an earlier release."""
+    from aisim.support import plan as plan_module
     from aisim.support.validation import _prediction_config
 
     source, resources = _onboard_files(tmp_path)
     request_file, plan = tmp_path / "request.yaml", tmp_path / "plan"
     assert cli.main(_onboard_args(request_file, source, resources, model=str(tmp_path))) == 0
-    assert cli.main(["onboard", "plan", "--config", str(request_file), "--output-dir", str(plan)]) == 0
-    reviewed = _prediction_config(SupportRequest.from_yaml(request_file), plan, tmp_path / "trace.jsonl")
+    # An earlier planner wrote the estimator under engine and the worker's timing.
+    configs = plan_module._configs
+    with monkeypatch.context() as earlier:
+        earlier.setattr(
+            plan_module, "_configs", lambda *args, **kwargs: configs(*args, **{**kwargs, "old_estimator_fields": True})
+        )
+        assert cli.main(["onboard", "plan", "--config", str(request_file), "--output-dir", str(plan)]) == 0
+    request, trace = SupportRequest.from_yaml(request_file), tmp_path / "trace.jsonl"
+    reviewed = _prediction_config(request, plan, trace, old_estimator_fields=True)
 
     converted, moved, _ = migrate_mapping(reviewed, "predict", config_dir=plan, cwd=tmp_path)
 
     assert "engine.workers.aggregated.timing.estimation_mode" in moved
     before, after = _validated("predict", reviewed, plan), _validated("predict", converted, plan)
     assert _effective(after, "aggregated") == _effective(before, "aggregated")
-    # Onboard's check is this comparison of the two mappings, not a comparison of what they mean.
+    # The file an earlier validate-fpm wrote is this mapping, and onboard recorded its size and its hash.
     assert converted != reviewed
+    # validate-fpm of this release writes the converted config for the same plan.
+    assert _prediction_config(request, plan, trace) == converted

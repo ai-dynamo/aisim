@@ -1184,14 +1184,15 @@ _ONBOARD_RECORDS = (
 
 
 def _written_by_onboard(source: str | os.PathLike[str]) -> bool:
-    """Whether ``source`` is a replay config that ``aisim onboard`` wrote and that is still as written.
+    """Whether ``source`` is a config that ``aisim onboard`` wrote and that is still as written.
 
     The file itself carries no mark. Onboarding records the path, the size and
     the SHA-256 of each replay config it writes in a report near the file, and
-    later rejects the file when it differs from that record. The same
-    comparison is made here, so this holds exactly for a file that onboarding
-    accepts now and would reject once it is converted. A file or a report that
-    cannot be read gives False.
+    the SHA-256 of each config of a plan in the manifest of the plan. It later
+    rejects the file when it differs from that record. The same comparison is
+    made here, so this holds exactly for a file that onboarding accepts now
+    and would reject once it is converted. A file or a report that cannot be
+    read gives False.
     """
     try:
         path = os.path.realpath(source)
@@ -1210,6 +1211,18 @@ def _written_by_onboard(source: str | os.PathLike[str]) -> bool:
                 content = stream.read()
             if record["sha256"] == hashlib.sha256(content).hexdigest() and record["size_bytes"] == len(content):
                 return True
+        except (OSError, ValueError, LookupError, TypeError, RecursionError):
+            continue
+    # A plan keeps its configs in its folder (worker.yaml) or one folder below it (predict/pilot.yaml), and its
+    # manifest records the SHA-256 of each by its path from the plan folder.
+    folder = os.path.dirname(path)
+    for plan in (folder, os.path.dirname(folder)):
+        try:
+            with open(os.path.join(plan, "support-plan.json"), encoding="utf-8") as stream:
+                recorded = json.load(stream)["generated_files_sha256"][os.path.relpath(path, plan).replace(os.sep, "/")]
+            with open(path, "rb") as stream:
+                if recorded == hashlib.sha256(stream.read()).hexdigest():
+                    return True
         except (OSError, ValueError, LookupError, TypeError, RecursionError):
             continue
     return False

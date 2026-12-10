@@ -12,6 +12,8 @@ import yaml
 from aisim.cli_args import _apply_overrides
 from aisim.compiler import prediction_to_replay_spec
 from aisim.config import CorePredictionConfig, CoreRecommendationConfig
+from aisim.config.ais_perf_model import written_old_keys
+from aisim.config.ais_perf_model_migrate import without_old_fields
 from aisim.config.cli import prediction_mapping
 from aisim.recommend import _candidate_prediction, recommendation_to_sweeper
 from aisim.sweeper.config import SearchSpace
@@ -27,13 +29,9 @@ from aisim.sweeper.replay import (
     canonical_json,
 )
 from aisim.sweeper.sample import unroll_sample
-from aisim_core.ais_perf_model import AisPerfModelDeprecationWarning
 from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel
 
 pytestmark = [pytest.mark.unit, pytest.mark.pre_merge, pytest.mark.gpu_0]
-
-# AISim still writes the old estimator fields into the configs it saves, so reading one back warns.
-reads_saved_config = pytest.mark.filterwarnings("ignore::aisim_core.ais_perf_model.AisPerfModelDeprecationWarning")
 
 FITS = [
     {"kind": "linear"},
@@ -60,7 +58,7 @@ FITS = [
 ]
 
 
-def _engine():
+def _engine(**estimator):
     return {
         "model": "example/model",
         "hardware": "h200_sxm",
@@ -68,7 +66,7 @@ def _engine():
         "backend_version": "test",
         "mode": "aggregated",
         "context_length": 4096,
-        "estimation_mode": "fpm_regression",
+        "ais_perf_model": {"estimation_mode": "fpm_regression", **estimator},
         "workers": {
             "aggregated": {"kv_cache": {"capacity": {"type": "fixed", "blocks": 256}}},
         },
@@ -81,16 +79,19 @@ def test_spline_cli_yaml_and_replay_preserve_authored_settings(tmp_path, fit):
     encoded_fit = yaml.safe_dump(fit, default_flow_style=True).strip()
     _apply_overrides(
         raw,
-        [f"engine.estimator_config.fpm_regression.fit={encoded_fit}"],
+        [f"engine.ais_perf_model.estimator_config.fpm_regression.fit={encoded_fit}"],
         command="predict",
     )
     config = CorePredictionConfig.model_validate(raw)
     expected = {"fpm_regression": {"fit": fit}}
     assert config.engine.estimator_config == expected
+    # A validated config lists the estimator in the old fields; the file states it under the key again.
+    written = without_old_fields(prediction_mapping(config), "predict", config_dir=tmp_path)
+    assert written["engine"]["ais_perf_model"] == {"estimation_mode": "fpm_regression", "estimator_config": expected}
+    assert written_old_keys(written, "predict") == []
     saved = tmp_path / "prediction.yaml"
-    saved.write_text(yaml.safe_dump(prediction_mapping(config)))
-    with pytest.warns(AisPerfModelDeprecationWarning):
-        restored = CorePredictionConfig.from_yaml(saved)
+    saved.write_text(yaml.safe_dump(written))
+    restored = CorePredictionConfig.from_yaml(saved)
     deployment = prediction_to_replay_spec(restored).backend_deployment
     request = deployment.agg_engine_args["timing_model"]["config"]
     assert request["estimation_mode"] == "fpm_regression"
@@ -98,7 +99,7 @@ def test_spline_cli_yaml_and_replay_preserve_authored_settings(tmp_path, fit):
     assert request["worker_type"] == "aggregated"
     assert request["estimator_config"] == expected
     # The caller must not expand Rust defaults or reinterpret the linear alias.
-    assert raw["engine"]["estimator_config"] == expected
+    assert raw["engine"]["ais_perf_model"]["estimator_config"] == expected
     serialized = json.loads(
         canonical_json(ReplaySpec(backend_deployment=deployment, workload={}, goal={})),
     )
@@ -108,6 +109,8 @@ def test_spline_cli_yaml_and_replay_preserve_authored_settings(tmp_path, fit):
 
 def test_spline_role_settings_replace_global_dictionary_without_cross_role_mutation():
     raw = _engine()
+    # The subject is the old places: the dictionary on a worker's timing replaces the one under engine.
+    raw.update(raw.pop("ais_perf_model"))
     worker = raw["workers"].pop("aggregated")
     raw["mode"] = "disaggregated"
     global_controls = {
@@ -136,15 +139,11 @@ def test_spline_role_settings_replace_global_dictionary_without_cross_role_mutat
     assert config.engine.estimator_config == global_controls
 
 
-@reads_saved_config
 @pytest.mark.parametrize("fit", FITS[1:])
 def test_spline_recommendation_candidate_preserves_resolved_settings(tmp_path, fit):
     source = CoreRecommendationConfig.model_validate(
         {
-            "engine": {
-                **_engine(),
-                "estimator_config": {"fpm_regression": {"fit": deepcopy(fit)}},
-            },
+            "engine": _engine(estimator_config={"fpm_regression": {"fit": deepcopy(fit)}}),
             "optimization": {"constraints": {"max_candidate_gpus": 1}},
         }
     )
@@ -180,8 +179,11 @@ def test_spline_recommendation_candidate_preserves_resolved_settings(tmp_path, f
         ReplaySpec(backend_deployment=deployment, workload={}, goal={}),
         adapter_sections={},
     )
+    # As write_recommendations saves a candidate.
+    written = without_old_fields(prediction, "predict", config_dir=tmp_path)
+    assert written_old_keys(written, "predict") == []
     saved = tmp_path / "candidate.yaml"
-    saved.write_text(yaml.safe_dump(prediction))
+    saved.write_text(yaml.safe_dump(written))
     restored = CorePredictionConfig.from_yaml(saved)
     reloaded = prediction_to_replay_spec(restored).backend_deployment
     timing = reloaded.agg_engine_args["timing_model"]["config"]
