@@ -415,13 +415,19 @@ def test_sglang_sflow_shared_kv_override_changes_every_worker(mode, selected, re
     ],
 )
 def test_trtllm_deepseek_v4_fp8_uses_hardware_layout(mode, model, architecture, hardware, expected, tmp_path):
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+
     request = from_sweeper_candidate(
         (_agg_candidate if mode == "agg" else _disagg_candidate)(
             model_name=model,
             backend="trtllm",
             backend_version="1.4.0rc2",
             hardware_sku=hardware,
+            systems_paths=[str(PACKAGED_SYSTEMS_DIR)],
             kvcache_quant_mode="fp8",
+            agg_block_size=128,
+            prefill_block_size=128,
+            decode_block_size=128,
             adapters={},
         ),
         workload={"isl": 1024, "osl": 128},
@@ -430,7 +436,9 @@ def test_trtllm_deepseek_v4_fp8_uses_hardware_layout(mode, model, architecture, 
     )
     artifacts = generate_from_request(request)
     for role in request.topology.roles:
-        assert yaml.safe_load(artifacts[f"extra_engine_args_{role}.yaml"])["kv_cache_config"]["dtype"] == expected
+        cache = yaml.safe_load(artifacts[f"extra_engine_args_{role}.yaml"])["kv_cache_config"]
+        assert cache["dtype"] == expected
+        assert cache["tokens_per_block"] == 128
 
 
 def _candidate_with_runtime_profile(mode, label, runtime, *, resolved):
@@ -730,6 +738,9 @@ def test_trtllm_deepseek_v4_export_uses_evaluated_system_roots(mode, source, roo
         backend_version="1.4.0rc2",
         hardware_sku="custom_h200",
         kvcache_quant_mode="fp8",
+        agg_block_size=128,
+        prefill_block_size=128,
+        decode_block_size=128,
         # The unresolved roots cannot locate the custom SKU.
         systems_paths=["default"],
         adapters={},
@@ -754,6 +765,7 @@ def test_trtllm_deepseek_v4_export_uses_evaluated_system_roots(mode, source, roo
     for role in active_roles:
         engine = yaml.safe_load(artifacts[f"extra_engine_args_{role}.yaml"])
         assert engine["kv_cache_config"]["dtype"] == "fp8_ds_mla"
+        assert engine["kv_cache_config"]["tokens_per_block"] == 128
     # No process-global systems-path mutation was needed to find SM90.
     assert explicit_systems_paths() == previous_roots
 

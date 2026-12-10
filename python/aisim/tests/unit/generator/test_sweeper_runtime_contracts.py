@@ -3,6 +3,7 @@
 
 """Evaluated serving identities constrain the final deployment artifacts."""
 
+import copy
 import json
 import subprocess
 
@@ -14,6 +15,7 @@ from aisim.generator.api import generate_backend_artifacts, generate_from_reques
 from aisim.generator.request import ModelFacts, SweeperCandidateError, from_sweeper_candidate
 
 from .test_engine_limit_preservation import _params
+from .test_sweeper_kv_cache_dtype import _candidate_with_runtime_profile
 from .test_sweeper_request import _agg_candidate, _cli_flag_value, _disagg_candidate, _slot_systems
 
 pytestmark = pytest.mark.unit
@@ -148,6 +150,267 @@ def test_non_fpm_disagg_export_rejects_different_evaluated_versions(tmp_path):
 
 
 @pytest.mark.parametrize("mode", ["agg", "disagg"])
+@pytest.mark.parametrize("source", ["fixed", "external", "estimator"])
+@pytest.mark.parametrize("explicit_roots", [False, True])
+def test_serving_version_systems_roots_precedence(mode, source, explicit_roots, tmp_path):
+    roots = {}
+    for name, version in [("global", "0.5.18"), ("role", "0.5.21"), ("evaluated", "0.5.23")]:
+        parent = tmp_path / name
+        parent.mkdir()
+        roots[name] = _slot_systems(parent, system="gb200", current=version)
+    candidate = (_agg_candidate if mode == "agg" else _disagg_candidate)(
+        model_name="Qwen/Qwen3-32B",
+        backend="sglang",
+        backend_version="current",
+        hardware_sku="gb200",
+        systems_paths=[roots["global"]],
+        adapters={},
+    )
+    roles = ("agg",) if mode == "agg" else ("prefill", "decode")
+    for role in roles:
+        candidate["config"][f"{role}_systems_paths"] = [roots["role"]]
+    if source == "fixed":
+        for role in roles:
+            candidate["config"][f"{role}_timing_model"] = {"type": "fixed", "prefill_ms": 1, "decode_ms": 1}
+    else:
+        identity = {"kvcache_quant_mode": "fp8"}
+        if explicit_roots:
+            identity["systems_paths"] = [roots["evaluated"]]
+        _with_identity(candidate, source, identity)
+    request = from_sweeper_candidate(
+        json.loads(json.dumps(candidate)),
+        workload={"isl": 1024, "osl": 128},
+        model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+        output_dir=str(tmp_path / "generated"),
+    )
+    assert request.backend.generated_config_version == ("0.5.23" if source != "fixed" and explicit_roots else "0.5.21")
+    artifacts = generate_from_request(request)
+    for role in roles:
+        assert "--cuda-graph-bs-decode " in artifacts[f"cli_args_{role}"]
+        assert "--cuda-graph-bs " not in artifacts[f"cli_args_{role}"]
+    subprocess.run(["bash", "-n", str(tmp_path / "generated/run_0.sh")], check=True)
+
+
+@pytest.mark.parametrize("source", ["external", "estimator"])
+@pytest.mark.parametrize("coordinate", ["model", "system", "tp", "moe_tp_size", "worker_type"])
+def test_fpm_export_rejects_timing_identity_different_from_target(source, coordinate, tmp_path):
+    from aisim_core.sdk.fpm_profile import load_fpm_profile
+
+    candidate = _candidate_with_runtime_profile("agg", "profile-label", "0.29.0", resolved=False)
+    config = candidate["config"]
+    config.pop("kvcache_quant_mode")
+    profile = config["fpm_profile"]
+    target = profile["deployments"][0]
+    evaluated = copy.deepcopy(target)
+    identity = {"fpm_profile": profile}
+    field, value = {
+        "model": ("model", "Qwen/Qwen3-8B"),
+        "system": ("system", "gb200"),
+        "tp": ("tp", 4),
+        "moe_tp_size": ("moe_tp", 2),
+        "worker_type": ("worker_type", "decode"),
+    }[coordinate]
+    identity[coordinate] = value
+    if coordinate == "model":
+        profile["model"] = value
+    else:
+        evaluated[field] = value
+        evaluated["kv_cache_dtype"] = "fp8"
+        evaluated["resources"]["runtime_memory"]["runtime_framework_version"] = "0.19.0"
+        profile["deployments"].append(evaluated)
+    _with_identity(candidate, source, identity)
+    # Independently select the timing row using the replay identity contract.
+    selected = load_fpm_profile(profile).select(
+        model=identity.get("model", config["model_name"]),
+        system=identity.get("system", config["hardware_sku"]),
+        backend=identity.get("backend", config["backend"]),
+        backend_version="profile-label",
+        tp_size=identity.get("tp", config["tp"]),
+        pp_size=identity.get("pp", config["pp"]),
+        attention_dp_size=identity.get("attention_dp", config["attention_dp"]),
+        moe_tp_size=identity.get("moe_tp_size", config["moe_tp"]),
+        moe_ep_size=identity.get("moe_ep_size", config["moe_ep"]),
+        cp_size=identity.get("cp_size", 1),
+        worker_type=identity.get("worker_type", "aggregated"),
+    )
+    if coordinate != "model":
+        assert selected.kv_cache_dtype == "fp8"
+        assert selected.resources.runtime_memory.runtime_framework_version == "0.19.0"
+    with pytest.raises(SweeperCandidateError, match="evaluated FPM identity.*deployment target"):
+        generate_from_request(
+            from_sweeper_candidate(
+                json.loads(json.dumps(candidate)),
+                workload={"isl": 1024, "osl": 128},
+                model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+                output_dir=str(tmp_path / "generated"),
+            )
+        )
+    assert not (tmp_path / "generated").exists()
+
+
+@pytest.mark.parametrize("source", ["external", "estimator"])
+@pytest.mark.parametrize("nullable_moe", [False, True])
+def test_fpm_export_preserves_matching_complete_timing_identity(source, nullable_moe, tmp_path):
+    candidate = _candidate_with_runtime_profile("agg", "profile-label", "0.29.0", resolved=False)
+    config = candidate["config"]
+    identity = {
+        "fpm_profile": config.pop("fpm_profile"),
+        "model": config["model_name"],
+        "system": config["hardware_sku"],
+        "backend": config["backend"],
+        "backend_version": "profile-label",
+        "tp": config["tp"],
+        "pp": config["pp"],
+        "attention_dp": config["attention_dp"],
+        "moe_tp_size": None if nullable_moe else config["moe_tp"],
+        "moe_ep_size": None if nullable_moe else config["moe_ep"],
+        "cp_size": 1,
+        "worker_type": "aggregated",
+    }
+    config["backend_version"] = "0.19.0"
+    _with_identity(candidate, source, identity)
+    request = from_sweeper_candidate(
+        json.loads(json.dumps(candidate)),
+        workload={"isl": 1024, "osl": 128},
+        model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+        output_dir=str(tmp_path / "generated"),
+    )
+    artifacts = generate_from_request(request)
+    assert request.backend.generated_config_version == "0.29.0"
+    assert _cli_flag_value(artifacts["cli_args_agg"], "--kv-cache-dtype") == "nvfp4"
+    subprocess.run(["bash", "-n", str(tmp_path / "generated/run_0.sh")], check=True)
+
+
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+def test_kimi_k31_analytical_bf16_is_rejected_before_artifacts(mode, tmp_path):
+    candidate = (_agg_candidate if mode == "agg" else _disagg_candidate)(
+        model_name="moonshotai/Kimi-K3.1",
+        backend="sglang",
+        backend_version="0.5.21",
+        hardware_sku="gb300",
+        kvcache_quant_mode="bfloat16",
+        adapters={},
+    )
+    if mode == "agg":
+        candidate["config"]["moe_tp"] = candidate["config"]["tp"]
+    with pytest.raises(SweeperCandidateError, match="Kimi K3.1.*requires FP8 KV"):
+        generate_from_request(
+            from_sweeper_candidate(
+                candidate,
+                workload={"isl": 1024, "osl": 128},
+                model_facts=ModelFacts(is_moe=True, architecture="KimiK31ForConditionalGeneration"),
+                output_dir=str(tmp_path / "generated"),
+            )
+        )
+    assert not (tmp_path / "generated").exists()
+
+
+@pytest.mark.parametrize(
+    "prefill,decode",
+    [
+        ("flashmla", "trtllm_mla"),
+        ("trtllm_mla", "flashmla"),
+        ("flashmla", "flashmla"),
+        ("trtllm_mla", "trtllm_mla"),
+        (None, "flashmla"),
+    ],
+)
+def test_kimi_k31_disagg_requires_matching_physical_cache_layout(prefill, decode, tmp_path):
+    candidate = _with_identity(
+        _disagg_candidate(
+            model_name="moonshotai/Kimi-K3.1",
+            backend="sglang",
+            backend_version="0.5.21",
+            hardware_sku="gb300",
+            adapters={},
+        ),
+        "external",
+        {"kvcache_quant_mode": "fp8"},
+    )
+    for role, attention_backend in [("prefill", prefill), ("decode", decode)]:
+        candidate["config"][f"{role}_timing_model"]["config"]["attention_backend"] = attention_backend
+
+    def export():
+        return generate_from_request(
+            from_sweeper_candidate(
+                candidate,
+                workload={"isl": 1024, "osl": 128},
+                model_facts=ModelFacts(is_moe=True, architecture="KimiK31ForConditionalGeneration"),
+                output_dir=str(tmp_path / "generated"),
+            )
+        )
+
+    if (prefill or "flashmla") != decode:
+        with pytest.raises(SweeperCandidateError, match="Kimi K3.1.*matching.*cache layouts"):
+            export()
+        assert not (tmp_path / "generated").exists()
+    else:
+        artifacts = export()
+        for role, attention_backend in [("prefill", prefill), ("decode", decode)]:
+            cli = artifacts[f"cli_args_{role}"]
+            assert _cli_flag_value(cli, "--kv-cache-dtype") == "fp8_e4m3"
+            if attention_backend:
+                assert _cli_flag_value(cli, "--attention-backend") == attention_backend
+            assert _cli_flag_value(cli, "--disaggregation-transfer-backend") == "nixl"
+        subprocess.run(["bash", "-n", str(tmp_path / "generated/run_0.sh")], check=True)
+
+
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+@pytest.mark.parametrize("architecture", ["DeepseekV32ForCausalLM", "GlmMoeDsaForCausalLM"])
+def test_sm120_dsa_fp8_export_rejected_before_artifacts(mode, architecture, tmp_path):
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+
+    candidate = (_agg_candidate if mode == "agg" else _disagg_candidate)(
+        model_name="deepseek-ai/DeepSeek-V3.2" if architecture == "DeepseekV32ForCausalLM" else "zai-org/GLM-5",
+        backend="trtllm",
+        backend_version="1.4.0rc2",
+        hardware_sku="rtx_pro_6000_server",
+        systems_paths=[str(PACKAGED_SYSTEMS_DIR)],
+        kvcache_quant_mode="fp8",
+        adapters={},
+    )
+    with pytest.raises(SweeperCandidateError, match="SM120 requires the packed fp8_ds_mla layout"):
+        generate_from_request(
+            from_sweeper_candidate(
+                candidate,
+                workload={"isl": 1024, "osl": 128},
+                model_facts=ModelFacts(is_moe=True, architecture=architecture),
+                output_dir=str(tmp_path / "generated"),
+            )
+        )
+    assert not (tmp_path / "generated").exists()
+
+
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+@pytest.mark.parametrize("version", ["0.20.0", "1.0.0rc2", "1.0.0rc3", "1.0.0rc4"])
+def test_trtllm_explicit_kv_requires_a_template_that_emits_precision(mode, version, tmp_path):
+    candidate = (_agg_candidate if mode == "agg" else _disagg_candidate)(
+        model_name="Qwen/Qwen3-32B", backend="trtllm", backend_version=version, kvcache_quant_mode="fp8", adapters={}
+    )
+
+    def export():
+        return generate_from_request(
+            from_sweeper_candidate(
+                candidate,
+                workload={"isl": 1024, "osl": 128},
+                model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+                output_dir=str(tmp_path / "generated"),
+            )
+        )
+
+    if version in {"0.20.0", "1.0.0rc2", "1.0.0rc3"}:
+        with pytest.raises(SweeperCandidateError, match="explicit KV-cache precision.*TRT-LLM.*1.0.0rc4"):
+            export()
+        assert not (tmp_path / "generated").exists()
+    else:
+        artifacts = export()
+        for role in ("agg",) if mode == "agg" else ("prefill", "decode"):
+            engine = yaml.safe_load(artifacts[f"extra_engine_args_{role}.yaml"])
+            assert engine["kv_cache_config"]["dtype"] == "fp8"
+        subprocess.run(["bash", "-n", str(tmp_path / "generated/run_0.sh")], check=True)
+
+
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
 def test_trtllm_bf16_export_does_not_require_serving_checkpoint(mode, tmp_path):
     checkpoint = tmp_path / "serving-host-only" / "checkpoint"
     assert not checkpoint.exists()
@@ -210,6 +473,7 @@ def test_hopper_deepseek_v4_export_uses_environment_systems_root(mode, monkeypat
     for role in request.topology.roles:
         engine = yaml.safe_load(artifacts[f"extra_engine_args_{role}.yaml"])
         assert engine["kv_cache_config"]["dtype"] == "fp8_ds_mla"
+        assert engine["kv_cache_config"]["tokens_per_block"] == 128
     subprocess.run(["bash", "-n", str(tmp_path / "generated/run_0.sh")], check=True)
 
 

@@ -126,7 +126,9 @@ def _role_model_config(config: Mapping[str, Any], role: str) -> dict[str, Any]:
             if not resolved:
                 raise SweeperCandidateError(f"{path}.config is required")
             return resolved
-        return dict(config)
+        # Global roots are fallback inputs, not an evaluated estimator's roots.
+        # Normalize this fallback so they cannot shadow the role's own paths.
+        return {**config, "systems_paths": config.get(f"{role}_systems_paths") or config.get("systems_paths")}
     path = f"candidate.config.forward_pass_estimators.{role}"
     estimator = _as_mapping(estimators.get(role), label=path)
     resolved = _as_mapping(estimator.get("config"), label=f"{path}.config")
@@ -159,19 +161,40 @@ def _role_deployment_config(config: Mapping[str, Any], role: str, *, hardware_sk
 
         prefix = "" if role == "agg" else f"{role}_"
         try:
+            target_identity = {
+                "model": config["model_name"],
+                "system": hardware_sku,
+                "backend": config["backend"],
+                "tp": config[f"{prefix}tp"],
+                "pp": config[f"{prefix}pp"],
+                "attention_dp": config[f"{prefix}attention_dp"],
+                "moe_tp_size": config[f"{prefix}moe_tp"],
+                "moe_ep_size": config[f"{prefix}moe_ep"],
+                "cp_size": config.get(f"{prefix}cp", 1),
+                "worker_type": "aggregated" if role == "agg" else role,
+            }
+            # Replay uses the timing config's complete canonical identity, not
+            # just its version. Never switch to a different target profile row.
+            identity = {key: model_config.get(key, value) for key, value in target_identity.items()}
             deployment = load_fpm_profile(profile_value).select(
-                model=config["model_name"],
-                system=hardware_sku,
-                backend=config["backend"],
+                model=identity["model"],
+                system=identity["system"],
+                backend=identity["backend"],
                 backend_version=version,
-                tp_size=config[f"{prefix}tp"],
-                pp_size=config[f"{prefix}pp"],
-                attention_dp_size=config[f"{prefix}attention_dp"],
-                moe_tp_size=config[f"{prefix}moe_tp"],
-                moe_ep_size=config[f"{prefix}moe_ep"],
-                cp_size=config.get(f"{prefix}cp", 1),
-                worker_type="aggregated" if role == "agg" else role,
+                tp_size=identity["tp"],
+                pp_size=identity["pp"],
+                attention_dp_size=identity["attention_dp"],
+                moe_tp_size=identity["moe_tp_size"],
+                moe_ep_size=identity["moe_ep_size"],
+                cp_size=identity["cp_size"],
+                worker_type=identity["worker_type"],
             )
+            # Nullable MoE dimensions select the profile's canonical size 1.
+            identity.update(moe_tp_size=deployment.moe_tp, moe_ep_size=deployment.moe_ep)
+            if identity != target_identity:
+                raise SweeperCandidateError(
+                    f"{role}: evaluated FPM identity {identity} does not describe deployment target {target_identity}"
+                )
             modes = deployment.quantization_kwargs()
             deployment.validate_overrides(**{key: model_config.get(key) for key in modes})
         except (KeyError, TypeError, ValueError) as exc:
@@ -209,6 +232,10 @@ def _runtime_kv_cache_dtype(dtype: str | None, *, backend: str, backend_version:
     # A snapshot's unknown identity field is not a serving-runtime choice.
     if dtype == "unknown":
         return None
+    # 0.20.0 omits precision; rc3 needs obsolete dynamo_config context and
+    # cannot render a request's engine YAML. rc4 emits kv_cache_config.dtype.
+    if backend == "trtllm" and dtype not in {None, "auto"} and Version(backend_version) < Version("1.0.0rc4"):
+        raise SweeperCandidateError(f"{role}: explicit KV-cache precision requires TRT-LLM templates >= 1.0.0rc4")
     runtime = {"vllm": "vLLM", "sglang": "SGLang"}.get(backend)
     if runtime and dtype == "int8":
         raise SweeperCandidateError(f"{role}: {runtime} {backend_version} does not support KV-cache dtype 'int8'")
@@ -512,6 +539,14 @@ def from_sweeper_candidate(
         evaluated_kv_dtype = _runtime_kv_cache_dtype(
             model_config.get("kvcache_quant_mode"), backend=backend, backend_version=runtime_version, role=role
         )
+        if (
+            backend == "sglang"
+            and resolved_model_facts.architecture == "KimiK31ForConditionalGeneration"
+            and evaluated_kv_dtype == "bf16"
+        ):
+            raise SweeperCandidateError(
+                f"{role}: Kimi K3.1 native SGLang deployment requires FP8 KV; BF16 is analytical only"
+            )
         # NVFP4 DSA checkpoints need vLLM's explicit fp8 spelling (as in the
         # former Task bridge); auto can resolve to rejected fp8_e4m3.
         dsa_kv_dtype = vllm_dsa_kv_cache_dtype(
@@ -537,7 +572,8 @@ def from_sweeper_candidate(
             )
         if (
             backend == "trtllm"
-            and resolved_model_facts.architecture == "DeepseekV4ForCausalLM"
+            and resolved_model_facts.architecture
+            in {"DeepseekV4ForCausalLM", "DeepseekV32ForCausalLM", "GlmMoeDsaForCausalLM"}
             and kv_cache_dtype == "fp8"
         ):
             from aisim_core.sdk.perf_database import load_system_spec, resolve_deployment_systems_paths
@@ -547,16 +583,17 @@ def from_sweeper_candidate(
             roots = resolve_deployment_systems_paths(_role_systems_paths(config, model_config, role))
             spec = load_system_spec(hardware_sku, systems_paths=roots)
             sm_version = spec.get("gpu", {}).get("sm_version")
+            family = "DeepSeek V4" if resolved_model_facts.architecture == "DeepseekV4ForCausalLM" else "DSA"
             if type(sm_version) is not int or sm_version <= 0:
                 raise SweeperCandidateError(
-                    f"{role}: DeepSeek V4 FP8 KV-cache layout requires a known GPU SM version for "
+                    f"{role}: {family} FP8 KV-cache layout requires a known GPU SM version for "
                     f"{hardware_sku!r}; make the evaluated systems specification available"
                 )
-            if sm_version == 90:
+            if sm_version == 90 and resolved_model_facts.architecture == "DeepseekV4ForCausalLM":
                 kv_cache_dtype = "fp8_ds_mla"
             elif sm_version == 120:
                 raise SweeperCandidateError(
-                    f"{role}: TRT-LLM DeepSeek V4 FP8 KV-cache deployment on SM120 requires "
+                    f"{role}: TRT-LLM {family} FP8 KV-cache deployment on SM120 requires "
                     "the packed fp8_ds_mla layout and qualified block geometry; export is unsupported"
                 )
         sizing, count = _role_sizing(
@@ -598,6 +635,15 @@ def from_sweeper_candidate(
                 f"{runtime} disaggregated workers require matching KV-cache dtypes; "
                 f"got {kv_dtypes}. Use the saved prediction YAML for this candidate."
             )
+        if backend == "sglang" and resolved_model_facts.architecture == "KimiK31ForConditionalGeneration":
+            # Native K3.1 defaults to FlashMLA. Its FP8 latent entries occupy
+            # 656 bytes, whereas TRTLLM MLA uses 576: equal dtypes alone do not
+            # establish that NIXL can transfer the physical rows unchanged.
+            layouts = {role: sizing.extra.get("attention_backend", "flashmla") for role, sizing in roles.items()}
+            if len(set(layouts.values())) > 1:
+                raise SweeperCandidateError(
+                    f"SGLang Kimi K3.1 disaggregated workers require matching physical KV-cache layouts; got {layouts}"
+                )
 
     if backend == "sglang":
         # Keep the prefill ceiling separate from an explicitly evaluated chunk.

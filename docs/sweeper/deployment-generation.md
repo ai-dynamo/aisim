@@ -134,7 +134,7 @@ and explicit SGLang attention backend. When a role uses external AIC timing,
 its saved timing-model config supplies these settings and its FPM runtime version;
 roles without either evaluated config use the top-level selections.
 TRT-LLM's Hopper cache-layout selection reads the evaluated role's systems paths.
-If those paths cannot establish the GPU's SM version, DeepSeek V4 FP8 export
+If those paths cannot establish the GPU's SM version, DeepSeek V4 and DSA FP8 export
 raises `SweeperCandidateError`; restore the evaluated system specification before exporting.
 Snapshot `unknown` sentinels for KV precision and
 attention backend leave those runtime choices unset. Explicit SGLang attention
@@ -150,6 +150,13 @@ SGLang accepts equivalent `fp8`/`fp8_e4m3` aliases; vLLM NIXL requires identical
 literal dtype settings for its handshake.
 TRT-LLM also rejects mixed role dtypes before rendering; mixed-precision KV
 transfer is not qualified by this export path.
+Explicit KV precision on TRT-LLM requires templates for 1.0.0rc4 or newer;
+older templates omit the setting or cannot render request engine YAML, so export
+rejects those candidates.
+SGLang Kimi K3.1 exports reject analytical BF16 KV: the native runtime requires
+FP8. Disaggregated K3.1 workers must also use matching physical attention-cache
+layouts. `flashmla` (the runtime default) and `trtllm_mla` store different latent
+entry widths even when both use FP8, so a mixed pair is rejected before rendering.
 NVFP4 KV requires vLLM 0.20.0rc1 or newer, or SGLang 0.5.16 or newer.
 Both roles may leave precision unset or `unknown`, retaining the same runtime
 default choice. A mixed default/explicit pair is rejected before writing artifacts.
@@ -164,7 +171,7 @@ supplies partial model facts. Architecture lookup is required only for FP8;
 BF16 candidates with supplied model facts can be exported without a local
 checkpoint. GPU layout checks use the same explicit, process and environment
 systems-root resolution as the serving-version lookup.
-DeepSeek V4 FP8 exports on SM120 are rejected
+DeepSeek V4 and DSA (DeepSeek V3.2 and GLM DSA) FP8 exports on SM120 are rejected
 before writing artifacts: that runtime also requires a packed layout, but its
 block geometry is not qualified by this exporter. Expanded sflow SGLang workers use the shared
 `KV_CACHE_DTYPE` override when all roles render the same dtype. Its initial value
@@ -178,6 +185,9 @@ when available. Any remaining `current`, `previous`, or `next` slot resolves
 against that role's systems paths, as in replay. An unavailable slot is an export
 error; it cannot select an unversioned template instead. All roles must resolve
 to the same serving version.
+Explicit evaluated estimator or external timing-model paths take precedence,
+followed by the role's paths and then global paths. Fixed timing does not promote
+global paths ahead of role paths.
 
 For FPM candidates, capability checks and artifact templates use the selected
 deployment's `resources.runtime_memory.runtime_framework_version` when recorded,
@@ -185,8 +195,10 @@ even when `backend_version` is a numeric dataset label. Historical profiles
 without this evidence use a literal release version from `backend_version`;
 an unparseable label requires recorded runtime evidence or export fails with
 `SweeperCandidateError`. All roles must use the same serving version.
-Profile lookup uses the evaluated role's `backend_version` when present, falling
-back to the top-level version. Precision comes from that deployment, so external
+Profile lookup uses the evaluated role's model, system, backend, version, topology
+and worker type when present, falling back to the deployment target's fields.
+The selected timing identity must describe that target; export rejects a mismatch
+instead of switching to another profile row. Precision comes from that deployment, so external
 timing configs need not repeat its quantization fields. Conflicting precision
 overrides are rejected.
 Environment overrides must not silently replace
