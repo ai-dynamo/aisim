@@ -319,17 +319,13 @@ The two FPM speculative paths keep separate query rules:
   rank costs its measured prefill plus a full measured decode round, not a
   marginal decode share, because the measured rounds have no pass baseline.
 
-The legacy hybrid route, `forward_model="fpm"` with materialized OP draft
-operations, is deprecated and emits a construction warning. Existing hybrid
-calculations remain available during migration, and pure OP speculative decoding
-remains supported. The [migration guidance](methods/whole-forward.md#hybrid-fpmop-deprecation-and-migration)
+AISim 0.15.0 is the last release that builds the hybrid route,
+`forward_model="fpm"` with materialized OP draft operations. Later releases
+reject it at model construction; pure OP speculative decoding is unchanged. The
+[migration guidance](methods/whole-forward.md#hybrid-fpmop-removal-and-migration)
 describes Option 1 (an ordinary non-SD FPM queried with `draft_length`) and
-Option 2 (a measured complete SD-round profile). Transitional behavior preserves
-applicable OP draft estimates; Option 1 is currently an explicit query fallback,
-not an automatic conversion by `best_available` or Replay. Lower-level hybrid
-support does not imply support through the canonical ForwardPassMetrics API.
-Removal depends on replacement readiness for affected callers and workloads;
-there is no fixed removal date.
+Option 2 (a measured complete SD-round profile). Option 1 is an explicit query,
+not an automatic conversion by `best_available` or Replay.
 
 Acceptance assumptions and scheduler seeds belong to the prediction/Replay
 layer, not this cost configuration. The returned model continues to estimate
@@ -954,9 +950,9 @@ computes prefill and decode is reported with decode.
 
 A native estimator keeps per-rank phase timing, each rank pricing its own
 phases and the pass ending with the slowest rank, for a `decode_speedup_ratio`
-other than 1, bounded decoder replay, v1 execution profiles, hybrid speculative
-FPM (operation-level draft tails, or `nextn > 0` without a measured SD-round
-profile), a measured SD-round profile with attention DP above one, a scheduler
+other than 1, bounded decoder replay, v1 execution profiles, speculative FPM
+with `nextn > 0` and no measured SD-round profile, a measured SD-round profile
+with attention DP above one, a scheduler
 whose speculative depth differs from the model's, an operation graph whose
 measured scopes cannot compose a mix step when a rank computes prefill and
 decode, and totals beyond the query's 32-bit counters. Lookup coverage

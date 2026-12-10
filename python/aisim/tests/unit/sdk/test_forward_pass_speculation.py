@@ -18,7 +18,7 @@ import pytest
 from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel
 from aisim_core.sdk.engine import EngineHandle
 
-pytestmark = [pytest.mark.unit, pytest.mark.filterwarnings("error:Hybrid FPM/OP:FutureWarning")]
+pytestmark = pytest.mark.unit
 
 
 def _config(**kwargs):
@@ -120,6 +120,26 @@ def test_eagle_public_cost_matches_existing_sdk_engine(database_mode):
         assert model.diagnostics()["provenance"]["selected_estimation_mode"] == "op_level"
     finally:
         model.close()
+
+
+@pytest.mark.usefixtures("raw_data_coordinates")
+def test_engine_compile_rejects_an_fpm_target_with_op_draft_operations():
+    from aisim_core.sdk.errors import InvalidEngineConfigurationError
+
+    # AISim 0.15.0 was the last release whose engine compile priced an FPM target plus OP draft operations.
+    config = _config()
+    with pytest.raises(InvalidEngineConfigurationError, match="Hybrid FPM/OP speculative decoding.*Option 1.*Option 2"):
+        EngineHandle.compile(
+            config.model,
+            config.system,
+            config.backend,
+            backend_version=config.backend_version,
+            gemm_quant_mode=config.gemm_quant_mode,
+            fmha_quant_mode=config.fmha_quant_mode,
+            kvcache_quant_mode=config.kvcache_quant_mode,
+            speculation=_eagle_spec(),
+            forward_model="fpm",
+        )
 
 
 def _mtp_model(depth):

@@ -688,7 +688,6 @@ def test_legacy_single_sample_optional_row_policy_retains_prior_behavior(tmp_pat
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.filterwarnings("error:Hybrid FPM/OP:FutureWarning")
 class TestForwardModelRewrite:
     def test_default_keeps_op_level_lists(self):
         model = models.get_model("Qwen/Qwen3-0.6B", _model_config(), "vllm")
@@ -816,7 +815,7 @@ class TestForwardModelRewrite:
         with pytest.raises(NotImplementedError, match="MTP"):
             models.get_model("Qwen/Qwen3-0.6B", cfg, "vllm")
 
-    # -- Hybrid speculative shape (verify-on-FPM) --
+    # -- Speculative verification on the whole-model op --
 
     _EAGLE3_CONFIG: ClassVar[dict] = {
         "architectures": ["LlamaForCausalLMEagle3"],
@@ -833,78 +832,75 @@ class TestForwardModelRewrite:
         "use_sliding_window": False,
     }
 
-    def test_fpm_hybrid_ngram_sets_verify_width_without_draft_ops(self):
+    def test_fpm_ngram_sets_verify_width_without_draft_ops(self):
+        from aisim_core.sdk.engine import _fpm_spec_dict
         from aisim_core.sdk.speculation import SpeculationConfig
 
         cfg = _model_config(
             forward_model="fpm",
             speculation=SpeculationConfig(kind="ngram", params={"num_speculative_tokens": 3}),
         )
-        model = models.get_model("Qwen/Qwen3-0.6B", cfg, "vllm")
-        # ngram drafts on the host: no draft ops, pure verify-width change.
-        assert [op._name for op in model.generation_ops] == ["fpm_forward_decode"]
-        assert model.generation_ops[0]._verify_width == 4
-        assert model.context_ops[0]._verify_width == 1  # prefill untouched
-        assert model._nextn == 3  # engine widening channel stays consistent
-
-    def test_fpm_standalone_draft_keeps_native_ops(self):
-        from aisim_core.sdk.speculation import SpeculationConfig
-
-        cfg = _model_config(
-            forward_model="fpm",
-            speculation=SpeculationConfig(
-                kind="draft_model", params={"num_speculative_tokens": 3}, draft_model_path="Qwen/Qwen3-0.6B"
-            ),
-        )
-        with pytest.warns(FutureWarning, match="Hybrid FPM/OP.*OP-based draft estimation") as caught:
-            model = models.get_model("Qwen/Qwen3-8B", cfg, "vllm")
-        assert len(caught) == 1
-        assert model.generation_ops[0]._verify_width == 4
-        assert model.generation_ops[1:]
-        assert all(not isinstance(op, FPMForwardOp) for op in model.generation_ops[1:])
-        assert all(not isinstance(op, FPMForwardOp) for op in model.context_ops[1:])
-        draft = model.spec_scheme._draft_model
-        assert draft.config.forward_model == "op_level"
-        assert draft._nextn == 0
-
-    def test_fpm_hybrid_eagle3_keeps_draft_ops_op_level(self):
-        from aisim_core.sdk.engine import _fpm_spec_dict
-        from aisim_core.sdk.speculation import SpeculationConfig
-
-        cfg = _model_config(
-            forward_model="fpm",
-            speculation=SpeculationConfig(
-                kind="eagle3",
-                params={"num_speculative_tokens": 3},
-                draft_config=self._EAGLE3_CONFIG,
-            ),
-        )
         baseline = models.get_model("Qwen/Qwen3-0.6B", _model_config(), "vllm")
         target_weights = float(sum(op.get_weights() for op in baseline.context_ops))
-        with pytest.warns(FutureWarning, match="Hybrid FPM/OP.*OP-based draft estimation") as caught:
-            model = models.get_model("Qwen/Qwen3-0.6B", cfg, "vllm")
-        assert len(caught) == 1
-        assert caught[0].filename == __file__
-        guidance = str(caught[0].message)
-        assert "Option 1" in guidance and "draft_length" in guidance
-        assert "Option 2" in guidance and "measured SD-round" in guidance
-        assert "Pure OP-based SD remains supported" in guidance
-        assert "no removal release is set" in guidance
-
-        # Phase lists LEAD with the whole-model op; draft ops follow op-level.
-        assert isinstance(model.generation_ops[0], FPMForwardOp)
-        gen_tail = model.generation_ops[1:]
-        assert gen_tail and all(op._name.startswith("draft_") for op in gen_tail)
+        model = models.get_model("Qwen/Qwen3-0.6B", cfg, "vllm")
+        # ngram drafts on the host: no draft ops, pure verify-width change.
+        assert [op._name for op in model.context_ops] == ["fpm_forward_prefill"]
+        assert [op._name for op in model.generation_ops] == ["fpm_forward_decode"]
         assert model.generation_ops[0]._verify_width == model.verify_width == 4
-
-        # The whole-model fold covers the TARGET only: sol_ops and the weight
-        # inventory exclude draft ops (draft memory rides the scheme hooks).
-        assert not any(op._name.startswith("draft_") for op in model.generation_ops[0]._sol_ops)
+        assert model.context_ops[0]._verify_width == 1  # prefill untouched
+        assert model._nextn == 3  # engine widening channel stays consistent
+        # The whole-model fold keeps the target's weight inventory.
         assert model.context_ops[0].get_weights() == pytest.approx(target_weights)
 
         # Wire: verify_width rides the FpmForward opspec.
-        spec = _fpm_spec_dict(model.generation_ops[0])
-        assert spec["FpmForward"]["verify_width"] == 4
+        assert _fpm_spec_dict(model.generation_ops[0])["FpmForward"]["verify_width"] == 4
+        assert _fpm_spec_dict(model.context_ops[0])["FpmForward"]["verify_width"] == 1
+
+    @pytest.mark.parametrize(
+        "kind, target",
+        [
+            ("eagle3", "Qwen/Qwen3-0.6B"),
+            ("draft_model", "Qwen/Qwen3-8B"),
+            ("dflash", "Qwen/Qwen3-8B"),
+            ("dspark", "Qwen/Qwen3-8B"),
+        ],
+    )
+    def test_fpm_with_op_draft_scheme_is_rejected(self, kind, target):
+        from aisim_core.sdk.errors import InvalidEngineConfigurationError
+        from aisim_core.sdk.speculation import SpeculationConfig
+
+        from .speculation.test_dense_draft_schemes import DFLASH_CONFIG, DSPARK_8B_CONFIG
+
+        speculation = {
+            "eagle3": SpeculationConfig(
+                kind="eagle3", params={"num_speculative_tokens": 3}, draft_config=self._EAGLE3_CONFIG
+            ),
+            "draft_model": SpeculationConfig(
+                kind="draft_model", params={"num_speculative_tokens": 3}, draft_model_path="Qwen/Qwen3-0.6B"
+            ),
+            "dflash": SpeculationConfig(kind="dflash", params={}, draft_config=DFLASH_CONFIG),
+            "dspark": SpeculationConfig(kind="dspark", params={}, draft_config=DSPARK_8B_CONFIG),
+        }[kind]
+        # AISim 0.15.0 was the last release that priced an FPM target plus op-level draft ops.
+        with pytest.raises(InvalidEngineConfigurationError, match="Hybrid FPM/OP speculative decoding") as caught:
+            models.get_model(target, _model_config(forward_model="fpm", speculation=speculation), "vllm")
+        guidance = str(caught.value)
+        assert "removed after AISim 0.15.0" in guidance
+        assert "Option 1" in guidance and "draft_length" in guidance
+        assert "Option 2" in guidance and "measured SD-round" in guidance
+        assert "forward_model='op_level'" in guidance
+        assert "docs/perf-model/methods/whole-forward.md#hybrid-fpmop-removal-and-migration" in guidance
+
+        # The same scheme keeps building with operation-level timing.
+        model = models.get_model(target, _model_config(speculation=speculation), "vllm")
+        assert model.forward_model == "op_level"
+        assert any(op._name.startswith("draft_") for op in model.generation_ops)
+        assert not any(isinstance(op, FPMForwardOp) for op in (*model.context_ops, *model.generation_ops))
+        if kind == "draft_model":
+            # The standalone draft is its own autoregressive operation-level graph.
+            draft = model.spec_scheme._draft_model
+            assert draft.config.forward_model == "op_level"
+            assert draft._nextn == 0
 
 
 # ---------------------------------------------------------------------------
@@ -2678,15 +2674,11 @@ class TestFPMPowerPublication:
         from aisim_core.sdk.speculation import SpeculationConfig
 
         def draft_config():
-            speculation = SpeculationConfig(
-                kind="eagle3",
-                params={"num_speculative_tokens": 3},
-                draft_config=TestForwardModelRewrite._EAGLE3_CONFIG,
-            )
+            # N-gram is a draft scheme without draft operations: it only widens verification.
+            speculation = SpeculationConfig(kind="ngram", params={"num_speculative_tokens": 3})
             return _model_config(forward_model="fpm", speculation=speculation)
 
-        with pytest.warns(FutureWarning, match="Hybrid FPM/OP"):
-            model = models.get_model("Qwen/Qwen3-0.6B", draft_config(), BACKEND)
+        model = models.get_model("Qwen/Qwen3-0.6B", draft_config(), BACKEND)
         # Two requests verify four queries each: the decode row sits at batch 8.
         rows = _power_rows(_qwen_fpm())
         rows[1]["batch_size"] = 8
@@ -2695,20 +2687,20 @@ class TestFPMPowerPublication:
             prefill = decode = _run_static(model, database)
             _assert_power_withheld(prefill)
         else:
-            with pytest.warns(FutureWarning, match="Hybrid FPM/OP"):
-                prefill, decode = _run_disagg_workers(database, draft_config)
+            prefill, decode = _run_disagg_workers(database, draft_config)
             for summary in (prefill, decode):
                 assert summary.get_summary_df()["power_w"].iloc[0] is None
                 assert summary.get_e2e_power_avg() is None
                 assert summary.get_context_power_avg() is None
                 assert summary.get_generation_power_avg() is None
         # Coverage passes 0.9, so the draft-scheme rule alone withholds the
-        # watts; op-level draft energy survives next to the FPM target energy.
+        # watts; the FPM target energy survives.
         assert prefill.has_sufficient_power_data() and decode.has_sufficient_power_data()
         energy = {**prefill.get_context_energy_wms_dict(), **decode.get_generation_energy_wms_dict()}
-        assert any(name.startswith("draft_") and value > 0 for name, value in energy.items())
-        assert energy["fpm_forward_prefill"] == pytest.approx(40.0 * 300.0)
-        assert energy["fpm_forward_decode"] == pytest.approx(6.0 * 450.0)
+        assert energy == {
+            "fpm_forward_prefill": pytest.approx(40.0 * 300.0),
+            "fpm_forward_decode": pytest.approx(6.0 * 450.0),
+        }
 
     def test_text_only_multimodal_run_withholds_watts(self, fpm_power_root):
         visual_tokens = 256

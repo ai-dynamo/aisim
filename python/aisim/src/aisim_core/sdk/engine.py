@@ -236,8 +236,8 @@ def _fpm_spec_dict(op: FPMForwardOp) -> dict:
             "original_fmha_quant_mode": op._original_fmha_quant_mode,
             "weight_bytes": op._resident_weight_bytes,
             # Speculative verify width for the equivalent-AR decode mapping
-            # (1 = plain AR). Set by the fpm hybrid rewrite in models when a
-            # draft scheme is materialized.
+            # (1 = plain AR). Set by the fpm rewrite in models for a scheme
+            # that widens verification without a draft network (n-gram).
             "verify_width": int(getattr(op, "_verify_width", 1) or 1),
             "interpolation": "sol",
             "sol_ops": [json.loads(_as_engine_op(c)._spec_json()) for c in op._sol_ops],

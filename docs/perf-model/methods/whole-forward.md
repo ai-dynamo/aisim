@@ -98,40 +98,36 @@ from schema 31 or rolling back to it, regenerate saved binary engine specs
 from their model configuration using the destination version. Kimi K3.1
 appends fused all-reduce at tag 51 and fused MoE at tag 52.
 
-## Hybrid FPM/OP deprecation and migration
+## Hybrid FPM/OP removal and migration
 
-The legacy `forward_model="fpm"` route that combines an autoregressive target
-FPM with explicit operation-level draft operations is deprecated. Construction
-emits a deprecation warning when it retains a draft-operation tail; its existing
-timing and graph remain available during migration. Pure operation-level
-speculative decoding remains supported. Ordinary autoregressive FPM and n-gram
-FPM verification without a draft network are outside this deprecation.
+AISim 0.15.0 is the last release that builds the hybrid route:
+`forward_model="fpm"` with a speculation scheme that adds operation-level draft
+operations (`eagle3`, `dflash`, `dspark` or `draft_model`), priced as an
+autoregressive target FPM plus an OP draft tail. Later releases reject that
+combination at model construction, with an error that names the two
+replacements below. Pure operation-level speculative decoding, ordinary
+autoregressive FPM and n-gram FPM verification without a draft network are
+unchanged.
 
-Choose the replacement according to the evidence and caller you have:
+Use one of these instead:
 
-| Route | Migration use | Current readiness |
+| Route | Use | Limits |
 | --- | --- | --- |
-| **Option 1: non-SD FPM approximation** | Estimate a complete SD decode iteration from an ordinary STP FPM with query-only `draft_length`. | Available for pure-decode queries (including fully prefix-cached prefill records) through the canonical Rust/Python API. It does not yet replace prefill/mixed, static or Replay calls. |
-| **Option 2: measured SD FPM** | Query measurements of the complete target-plus-draft round at their recorded identity. | Available for the restricted measured-round profile contract below, with matching timing and observed memory evidence. |
-| Transitional hybrid FPM + OP | Preserve existing applicable OP draft estimates while callers and replacement coverage migrate. | The legacy route remains available with a warning; do not remove its draft cost or add an Option 1 estimate to it. |
+| **Option 1: non-SD FPM approximation** | Estimate a complete SD decode iteration from an ordinary STP FPM with query-only `draft_length`. | Pure-decode queries (including fully prefix-cached prefill records) through the canonical Rust/Python API. It does not cover prefill/mixed, static or Replay calls. |
+| **Option 2: measured SD FPM** | Query measurements of the complete target-plus-draft round at their recorded identity. | The restricted measured-round profile contract below, with matching timing and observed memory evidence. |
 
-The transition preserves applicable OP draft estimates, with Option 1 as the
-fallback destination when an ordinary STP FPM can support the request. Today that
-fallback requires explicitly constructing an STP model and using the query API
-below. `best_available` retains its existing estimator priority: `auto` prefers
-OP timing, and explicit `speculation` currently admits only OP candidates. It
-does not automatically convert an unsupported speculative configuration into
-Option 1, or switch a selected estimator after a query failure. See the
+Both options price the complete decode iteration: do not add an OP draft
+estimate to either. Where operation tables cover the target and the draft, the
+same scheme also keeps working with operation-level timing
+(`forward_model="op_level"`, or `estimation_mode: op_level` through
+`best_available`).
+
+`best_available` never built the hybrid route and is unchanged: `auto` prefers
+OP timing, and explicit `speculation` admits only OP candidates. It does not
+automatically convert an unsupported speculative configuration into Option 1,
+or switch a selected estimator after a query failure. Option 1 requires
+explicitly constructing an STP model and using the query API below. See the
 [configuration contract](../configuration.md#speculative-decoding-configuration).
-
-Removal has **no fixed date**. It depends on replacement readiness for affected
-callers and workloads: compatible timing coverage, accepted accuracy evidence,
-preserved draft memory and acceptance/progress semantics, and migrated caller
-queries. Option 1's decode-only API and Option 2's restricted measured profiles
-do not establish that readiness for every existing hybrid caller. Retain the
-legacy route where those conditions have not been met. Before changing defaults
-or removing it, document the supported native FPM replacements, validation
-evidence and caller migration plan; coordinate that switch with their availability.
 
 ## Estimate speculative decode from an STP FPM
 
@@ -167,8 +163,8 @@ detail = model.estimate_forward_pass_detailed(metrics, draft_length=3)
 The selected model/system/backend must have ordinary STP data; configure the
 existing [external FPM path](#external-whole-forward-fpm-data) or resource profile
 when needed. The example supplies logical request counts, not the packed OP
-verification counters. Do not retain a hybrid draft tail or add another draft
-estimate: this query already estimates the whole SD iteration.
+verification counters. Do not add an operation-level draft estimate: this
+query already estimates the whole SD iteration.
 
 The fixed rule is:
 
@@ -210,7 +206,7 @@ dispatch, a rank is prefill work only when it schedules fresh prefill tokens
 request and KV metadata but no computed token, is therefore decode-only; its
 prefill metadata passes to the STP reference unchanged. With per-request lists,
 its requests must carry extend length 0 and are not widened. Ranks with fresh
-prefill tokens, operation-level estimators and hybrid draft graphs are rejected.
+prefill tokens and operation-level estimators are rejected.
 A measured SD-round profile (Option 2) rejects `draft_length` with "a measured
 speculative-round profile already includes speculative decoding; omit
 draft_length": query it without the option. This option is a prediction API,
@@ -466,7 +462,7 @@ uncorrected native timings, in milliseconds:
 | Method | Coordinate contract |
 | --- | --- |
 | `predict_prefill_latency(batch_size, isl, prefix)` | Full input length and cached-prefix length per request; direct-FPM totals are `(batch_size, batch_size * (isl - prefix), batch_size * prefix)`. |
-| `predict_prefill_latency_total(batch_size, total_prefill_tokens, total_kv_read_tokens)` | Exact tokens computed and cached or earlier-chunk KV read across the prefill batch. Whole-forward FPM without operation-level draft tails queries these totals directly, so a ragged batch is never priced above its scheduled token count. Other graphs use the integer means of `predict_prefill_latency`; execution profiles reject totals that do not divide evenly across the batch. |
+| `predict_prefill_latency_total(batch_size, total_prefill_tokens, total_kv_read_tokens)` | Exact tokens computed and cached or earlier-chunk KV read across the prefill batch. Whole-forward FPM queries these totals directly, so a ragged batch is never priced above its scheduled token count. Other graphs use the integer means of `predict_prefill_latency`; execution profiles reject totals that do not divide evenly across the batch. |
 | `predict_decode_latency_total(batch_size, total_past_kv_tokens)` | Exact total past-KV across the decode batch, preserving the native FPM coordinate without a mean-context conversion. |
 | `fpm_decode_kv_ceiling()` | Largest collected decode KV total, or `None`; reading this bound does not record a timing lookup or prove shape-specific coverage. |
 
@@ -489,7 +485,7 @@ Measured SD-round profiles define no such decode share: their mixed rank costs
 the prefill plus a full decode round as one forward. Without online corrections
 that is the total of a separate prefill pass and decode pass; a tuned model
 applies the mixed iteration's correction to the sum instead of each phase's
-own. MTP drafts (`nextn > 0`) and operation-level draft tails keep pricing
+own. MTP drafts (`nextn > 0`) keep pricing
 their decode work as a separate decode pass. The CLI also saves
 `fpm-coverage.json`, including partial evidence when a native timing
 error stops replay; the Python exception retains a `fpm_query_coverage`
