@@ -12,6 +12,7 @@ __compat__ = "vllm==0.28.0"
 
 import math
 import os
+from typing import NamedTuple
 
 import torch
 import vllm
@@ -48,7 +49,6 @@ from collector.case_generator import (
     get_attention_head_configs,
 )
 from collector.helper import benchmark_with_power, get_device_module, log_perf, xpu_graph_measure_enabled
-from collector.vllm.plans_xpu import xpu_skipped
 from collector.vllm.utils_xpu import (
     BatchSpec,
     create_and_prepopulate_kv_cache,
@@ -510,22 +510,31 @@ def _kv_pool_does_not_fit(num_kv_heads, head_dim, total_memory) -> str | None:
     )
 
 
-# The positions of an attention row, which XPU_SKIPS entries name (collector/vllm/plans_xpu.py).
-_ROW_FIELDS = (
-    "batch_size",
-    "input_len",
-    "num_heads",
-    "num_kv_heads",
-    "head_dim",
-    "use_fp8_kv_cache",
-    "is_context",
-    "window_size",
-    "has_sink",
-)
-_ROW_PROPS = {"q_per_kv": lambda row: row.num_heads // row.num_kv_heads}
+class XpuAttentionCase(NamedTuple):
+    """One XPU attention case: run_attention_torch's arguments, named so collector/skips.py entries
+    can match them; it prints as the list case IDs, checkpoints and --case-filter use."""
+
+    batch_size: int
+    input_len: int
+    num_heads: int
+    num_kv_heads: int
+    head_dim: int
+    use_fp8_kv_cache: bool
+    is_context_phase: bool
+    window_size: int
+    has_sink: bool
+
+    def __str__(self) -> str:
+        return str(list(self))
+
+    __repr__ = __str__
+
+    @property
+    def q_per_kv(self) -> int:
+        """Query heads per KV head."""
+        return self.num_heads // self.num_kv_heads
 
 
-@xpu_skipped("attention_context", fields=_ROW_FIELDS, props=_ROW_PROPS)
 def get_context_attention_test_cases(if_unit_test=False):
     test_cases = []
 
@@ -572,7 +581,7 @@ def get_context_attention_test_cases(if_unit_test=False):
                         continue
                     for is_fp8_kv_cache in kv_cache_dtype_list:
                         test_cases.append(
-                            [
+                            XpuAttentionCase(
                                 b,
                                 s,
                                 n,
@@ -582,7 +591,7 @@ def get_context_attention_test_cases(if_unit_test=False):
                                 True,
                                 window_size,
                                 head_config.has_attention_sink,
-                            ]
+                            )
                         )
 
     return test_cases
@@ -610,7 +619,6 @@ def _generation_target_sequence_lengths(batch_sizes, sequence_lengths, num_heads
     return b_s_dict
 
 
-@xpu_skipped("attention_generation", fields=_ROW_FIELDS, props=_ROW_PROPS)
 def get_generation_attention_test_cases():
     test_cases = []
 
@@ -642,7 +650,7 @@ def get_generation_attention_test_cases():
                 for s in target_s_list:
                     for is_fp8_kv_cache in kv_cache_dtype_list:
                         test_cases.append(
-                            [
+                            XpuAttentionCase(
                                 b,
                                 s,
                                 n,
@@ -652,7 +660,7 @@ def get_generation_attention_test_cases():
                                 False,
                                 window_size,
                                 head_config.has_attention_sink,
-                            ]
+                            )
                         )
     return test_cases
 

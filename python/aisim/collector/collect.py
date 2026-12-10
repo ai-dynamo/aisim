@@ -2691,7 +2691,13 @@ def collect_ops(
                     cases = _get_test_cases_for_model(
                         get_func, model_path, include_long_context=bool(case_plan and case_plan.include_long_context)
                     )
-                cases, _skipped = skips.filter_cases(cases, backend=backend, op=op, sm_version=sm_version)
+                cases, _skipped = skips.filter_cases(
+                    cases,
+                    backend=backend,
+                    op=op,
+                    sm_version=sm_version,
+                    system=os.environ.get("COLLECTOR_SYSTEM") or None,
+                )
                 if case_filters:
                     before_count = len(cases)
                     cases = [case for case in cases if any(fragment in str(case) for fragment in case_filters)]
@@ -2858,8 +2864,10 @@ def collect_vllm(
     if _cuda_available():
         from collector.vllm.registry import REGISTRY
     elif _xpu_available():
+        from collector.skips import xpu_system
         from collector.vllm.registry import REGISTRY_XPU as REGISTRY
 
+        xpu_system()  # XPU has no SM: its collector/skips.py entries need the --gpu system
         is_xpu_backend = True
     else:
         raise RuntimeError("No supported hardware detected. Neither CUDA nor XPU is available.")
@@ -6448,6 +6456,13 @@ def _finalize_collector_outputs_transaction_locked(
     return converted
 
 
+def export_collector_system(gpu: str | None) -> None:
+    """Export the ``--gpu`` name as ``COLLECTOR_SYSTEM``: XPU has no SM, so collector/skips.py ``system``
+    entries select XPU leave-outs by this name."""
+    if gpu:
+        os.environ["COLLECTOR_SYSTEM"] = gpu
+
+
 def main():
     global logger
     parser = argparse.ArgumentParser(description="Collect performance data for backends")
@@ -6541,7 +6556,9 @@ def main():
         type=str,
         default=None,
         help="GPU type whose SM collector/skips.py applies, for example b200_sxm. "
-        "The SM version is read from src/aisim_core/systems/<gpu>.yaml unless --sm is provided.",
+        "The SM version is read from src/aisim_core/systems/<gpu>.yaml unless --sm is provided. "
+        "XPU collection requires it (for example --gpu b60): XPU has no SM, so the name selects its "
+        "collector/skips.py system entries.",
     )
     parser.add_argument(
         "--sm",
@@ -6808,10 +6825,7 @@ def main():
         logger.info(f"Starting collection with {num_processes} GPU processes")
 
     # Set environment variables for worker processes
-    # XPU has no SM: the --gpu name is the device key its getters' leave-outs select
-    # (collector/vllm/plans_xpu.py).
-    if args.gpu:
-        os.environ["COLLECTOR_SYSTEM"] = args.gpu
+    export_collector_system(args.gpu)
     if args.measure_power:
         os.environ["COLLECTOR_MEASURE_POWER"] = "true"
         os.environ["COLLECTOR_POWER_MIN_DURATION"] = str(args.power_test_duration_sec)
