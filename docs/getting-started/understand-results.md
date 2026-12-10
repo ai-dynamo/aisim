@@ -214,6 +214,15 @@ receives them. Executed prefill counters include recomputation but exclude
 unfinished passes at cutoff.
 Both counters work with fixed timing and without FPM artifact capture.
 
+`prefill_forward_batches` and `decode_forward_batches` report completed
+logical worker passes as prefill-only, decode-only, or mixed. Each entry
+includes a pass count and summed modeled forward milliseconds. For attention
+DP, the sample counts one pass and the longest modeled forward among working
+ranks. Different workers can overlap, so this sum is worker time. An interval
+counts the full duration of each forward that completes in it. Empty passes
+are excluded. Aggregated replay uses the decode field.
+SGLang multimodal prefill includes the modeled vision encoder time.
+
 Capture adds memory proportional to requests, lifecycle events, and samples
 times live ranks, plus output tokens awaiting detokenization receipt. The CLI
 retains host-memory supervision; low-level API callers
