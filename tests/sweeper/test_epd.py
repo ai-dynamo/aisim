@@ -735,11 +735,7 @@ from aisim.config.engine import FrontendMeasurementConfig
     workload=Workload.model_validate(workload),
 ).values()
 assert native_pool.native is not None and native_pool.latency_ms > 0
-legacy = sorted(
-    name
-    for name in sys.modules
-    if name.split(".")[:2] == ["aisim", "legacy_cli"] or name in ("aisim.sdk.sweep", "aisim.sdk.task_v2")
-)
+legacy = sorted(name for name in sys.modules if name in ("aisim.sdk.sweep", "aisim.sdk.task_v2"))
 assert not legacy, legacy
 """
     result = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, timeout=120)

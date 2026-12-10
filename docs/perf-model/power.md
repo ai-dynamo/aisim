@@ -10,8 +10,8 @@ schema-v8 FPM component energy. Unified prediction and recommendation display
 `power_w` and `power_coverage`. Use `predict --detail energy` for the
 breakdown. Combined EPD power remains unavailable.
 
-SDK static, aggregate, and disaggregated results and legacy `cli_estimate()`
-use the same 90% coverage threshold. For mixed FPM, measured prefill energy
+SDK static, aggregate, and disaggregated results use the same 90% coverage
+threshold. For mixed FPM, measured prefill energy
 is retained and decode marginal energy subtracts the measured KV-floor
 baseline. A marginal with zero latency or missing target or floor power
 contributes zero energy. A positive-latency marginal with zero energy is
@@ -259,10 +259,8 @@ or direct method over a schema-8 vLLM self-benchmark table, on these paths:
 - the SDK `InferenceSession.run_static` (`static`, `static_ctx`,
   `static_gen`), `InferenceSession.run_agg` and
   `DisaggInferenceSession.run_disagg`;
-- `aiconfigurator cli estimate` with `--estimate-mode static`, `static_ctx`,
-  `static_gen`, `agg` or `disagg`, and the aggregated and disaggregated rows
-  of the `default` and `exp` sweeps, all without `--enable-epd` (EPD rows are
-  [withheld](#withheld-or-unsupported)).
+- the aggregated and disaggregated rows of SDK `Task` sweeps, all without
+  `enable_epd` (EPD rows are [withheld](#withheld-or-unsupported)).
 
 An aggregated run combines mixed steps with pure-decode steps. Non-speculative
 mixed steps retain measured prefill energy and subtract measured KV-floor
@@ -281,7 +279,7 @@ unchanged. A disaggregated row weights each worker's watts by its time:
 with `decode_ms = tpot * (osl - 1)`.
 
 The SDK applies the 0.9 [publication gate](#publication-gate) to FPM models
-itself, so direct SDK callers and the legacy CLI see the same result: below
+itself, so every direct SDK caller sees the same result: below
 the gate, `power_w` and the context, generation and end-to-end power getters
 return `None`, while latency, energy and the true coverage stay available.
 A disaggregated row has no watts when either worker withheld its own.
@@ -394,7 +392,7 @@ These report no numeric FPM watts in V1. Latency is unaffected.
 | Draft-scheme FPM (FPM target with operation-level draft, such as EAGLE-3) | Watts withheld pending qualification. |
 | Speculative Option 1 (`draft_length`) and Option 2 (measured SD-round tables) | Latency-only. |
 | A multimodal model with `fpm_interpolation.text_only` | Watts withheld whenever the model has encoder operations, including runs without images and the decode worker of a disaggregated run. |
-| EPD (`--enable-epd`) with FPM language-model workers (`language_only`) | Watts withheld in E+agg (aggregate rule) and E+P+D, single point and sweep, because the row would mix op-level encoder energy with FPM energy. Single-point rows keep the true coverage. |
+| EPD (`enable_epd`) with FPM language-model workers (`language_only`) | Watts withheld in E+agg (aggregate rule) and E+P+D, single point and sweep, because the row would mix op-level encoder energy with FPM energy. Single-point rows keep the true coverage. |
 | Schema-6 and 7 tables, including every table published before schema 8 | `power_w: null`. |
 | GLM-5.3-Flash native-median, SGLang native-FPM and native-CUDA (`model_step_cuda`) tables | Latency-only. V1 covers the vLLM self-benchmark only. |
 | DeepSeek-V4.1 real-KV and GLM-5.3-Flash prefix-seed adapter cells | Collected without a power window. |

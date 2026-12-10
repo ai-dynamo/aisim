@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The generator imports without the legacy task module or the legacy command."""
+"""The generator imports without the legacy task module."""
 
 from __future__ import annotations
 
@@ -13,8 +13,8 @@ import pytest
 
 pytestmark = pytest.mark.unit
 
-# Runs in a fresh interpreter: this test session has already loaded the legacy
-# modules, because tests/conftest.py imports aisim.legacy_cli.main.
+# Runs in a fresh interpreter: another test of this session may already have
+# loaded the legacy task module.
 _PROBE = """
 import importlib
 import json
@@ -33,11 +33,7 @@ def _modules_loaded_by(*names: str) -> set[str]:
 
 
 def _legacy_modules(loaded: set[str]) -> list[str]:
-    return sorted(
-        name
-        for name in loaded
-        if name == "aisim.sdk.task_v2" or name == "aisim.legacy_cli" or name.startswith("aisim.legacy_cli.")
-    )
+    return sorted(name for name in loaded if name == "aisim.sdk.task_v2")
 
 
 @pytest.mark.parametrize(
@@ -49,7 +45,7 @@ def _legacy_modules(loaded: set[str]) -> list[str]:
         "aisim.generator.naive",
     ],
 )
-def test_generator_module_imports_without_legacy_task_or_command(module: str) -> None:
+def test_generator_module_imports_without_legacy_task(module: str) -> None:
     loaded = _modules_loaded_by(module)
 
     assert module in loaded
