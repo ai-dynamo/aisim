@@ -37,7 +37,6 @@ PATH_PATTERNS = (
     "python/aisim/src/aisim_core/model_configs/openai--gpt-oss-120b_config.json",
     "python/aisim/src/aisim_core/model_configs/nvidia--NVIDIA-Nemotron-3-Super-120B-A12B-FP8_config.json",
     "python/aisim/src/aisim_core/systems/*.yaml",
-    "python/aisim/src/aisim_core/systems/support_matrix/**",
     "python/aisim/src/aisim_core/systems/fpe_support_matrix/**",
     "python/aisim/src/aisim_core/systems/data/b200_sxm/**",
     "python/aisim/src/aisim_core/systems/data/h100_sxm/**",

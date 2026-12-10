@@ -165,7 +165,7 @@ def test_selector_ignores_unrelated_and_unknown_paths():
         [
             "python/aisim/src/aisim/predict.py",
             "README.md",
-            "python/aisim/src/aisim_core/systems/support_matrix/foo.yaml",
+            "python/aisim/src/aisim_core/systems/fpe_support_matrix/foo.yaml",
             "python/aisim/src/aisim_core/systems/data/unknown_system/gemm/trtllm/1.0/gemm_perf.parquet",
         ],
         _FAKE_SUPPORTED,

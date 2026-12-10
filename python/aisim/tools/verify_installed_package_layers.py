@@ -112,6 +112,8 @@ def _verify_payload() -> None:
             ".agents/",
             # AISim 0.15.0 is the last release that ships the aliases of the core SDK.
             "aisim/sdk/",
+            # The legacy support matrix is removed; the FPE matrix beside it stays.
+            "aisim_core/systems/support_matrix/",
         ),
     )
 

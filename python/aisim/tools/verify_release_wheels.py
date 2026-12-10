@@ -32,6 +32,7 @@ PAYLOAD_SUFFIXES = {
 LEGAL_FILES = ("LICENSE", "THIRD_PARTY_NOTICES.md")
 OP_LATENCY_PIN = "aisim_core/data/op_latency_pin.json"
 OP_DATA_PREFIX = "aisim_core/systems/data/"
+LEGACY_SUPPORT_MATRIX_PREFIX = "aisim_core/systems/support_matrix/"
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 RETIRED_AIC_FILES = {
     "aisim/generator/enumerate.py",
@@ -209,6 +210,9 @@ def _verify_wheel(wheel: Path, expected_payload: set[str]) -> set[str]:
     )
     if legacy:
         raise RuntimeError(f"{wheel.name}: removed legacy import packages are still present: {legacy}")
+    legacy_matrix = sorted(name for name in names if name.startswith(LEGACY_SUPPORT_MATRIX_PREFIX))
+    if legacy_matrix:
+        raise RuntimeError(f"{wheel.name}: the removed legacy support matrix is still present: {legacy_matrix[:5]}")
     removed = _spica_entries(names)
     if removed:
         raise RuntimeError(f"{wheel.name}: removed Spica payload is still present: {removed}")
