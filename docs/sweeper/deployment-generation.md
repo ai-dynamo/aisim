@@ -141,7 +141,8 @@ attention backend leave those runtime choices unset. Explicit SGLang attention
 backends require templates for 0.5.11 or newer; older templates omit the selector,
 so export rejects those candidates. SGLang BF16 KV uses the explicit `bf16` spelling
 (requires SGLang 0.5.4.post3 or newer), because `auto` can choose FP8 for DSA on
-Blackwell. The unversioned `current` template supports both explicit settings.
+Blackwell. Serving-version slots are resolved before selecting templates or
+checking these requirements.
 vLLM and SGLang candidates with INT8 KV are rejected before artifacts are written.
 Disaggregated exports also reject different KV dtypes, including a runtime-default
 choice paired with an explicit choice whose compatibility cannot be established.
@@ -158,11 +159,21 @@ automatic `fp8_e4m3` spelling.
 An evaluated BF16 or other conflicting KV mode is rejected rather than replaced
 with FP8; matching FP8 and its `fp8_e4m3` alias keep the explicit `fp8` spelling.
 TRT-LLM DeepSeek V4 workers on Hopper translate logical FP8 to the required
-`fp8_ds_mla` cache layout. Expanded sflow SGLang workers use the shared
+`fp8_ds_mla` cache layout, resolving missing architecture even when the caller
+supplies partial model facts. DeepSeek V4 FP8 exports on SM120 are rejected
+before writing artifacts: that runtime also requires a packed layout, but its
+block geometry is not qualified by this exporter. Expanded sflow SGLang workers use the shared
 `KV_CACHE_DTYPE` override when all roles render the same dtype. Its initial value
 uses the CLI spelling, such as `fp8_e4m3`. Direct generator requests with different
 rendered choices bind role-specific `CTX_KV_CACHE_DTYPE` and `GEN_KV_CACHE_DTYPE` overrides,
-including runtime `auto` when the role leaves it unset.
+including runtime `auto` when the role leaves it unset. They omit the shared
+control when no worker uses it.
+
+Without an FPM profile, export uses the evaluated role's concrete `backend_version`
+when available. Any remaining `current`, `previous`, or `next` slot resolves
+against that role's systems paths, as in replay. An unavailable slot is an export
+error; it cannot select an unversioned template instead. All roles must resolve
+to the same serving version.
 
 For FPM candidates, capability checks and artifact templates use the selected
 deployment's `resources.runtime_memory.runtime_framework_version` when recorded,

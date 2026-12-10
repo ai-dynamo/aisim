@@ -13,7 +13,7 @@ import pytest
 from aisim.generator.api import generate_backend_artifacts, generate_from_request
 from aisim.generator.request import ModelFacts, SweeperCandidateError, from_sweeper_candidate
 
-from .test_sweeper_request import _agg_candidate, _disagg_candidate
+from .test_sweeper_request import _agg_candidate, _disagg_candidate, _slot_systems
 
 pytestmark = pytest.mark.unit
 
@@ -35,6 +35,8 @@ def test_sweeper_attention_backend_reaches_every_worker(
     candidate = (_agg_candidate if mode == "agg" else _disagg_candidate)(
         model_name=model, backend="sglang", backend_version=version, adapters={}
     )
+    if version == "current":
+        candidate["config"]["systems_paths"] = [_slot_systems(tmp_path, system=candidate["config"]["hardware_sku"])]
     if architecture == "KimiK31ForConditionalGeneration":
         candidate["config"]["hardware_sku"] = "gb300"
         if mode == "agg":
@@ -69,9 +71,12 @@ def test_sweeper_attention_backend_reaches_every_worker(
 
 @pytest.mark.parametrize("selector", [None, "auto", "default", "unknown"])
 @pytest.mark.parametrize("version", ["0.5.10.post1", "0.5.14", "current"])
-def test_sweeper_automatic_sglang_attention_backend_is_omitted(selector, version):
+def test_sweeper_automatic_sglang_attention_backend_is_omitted(selector, version, tmp_path):
+    candidate = _agg_candidate(backend="sglang", backend_version=version, attention_backend=selector)
+    if version == "current":
+        candidate["config"]["systems_paths"] = [_slot_systems(tmp_path)]
     request = from_sweeper_candidate(
-        _agg_candidate(backend="sglang", backend_version=version, attention_backend=selector),
+        candidate,
         workload={"isl": 1024, "osl": 128},
         model_facts=ModelFacts(is_moe=False),
     )

@@ -135,15 +135,28 @@ def _role_model_config(config: Mapping[str, Any], role: str) -> dict[str, Any]:
     return resolved
 
 
+def _role_systems_paths(
+    config: Mapping[str, Any], model_config: Mapping[str, Any], role: str
+) -> str | list[str] | None:
+    return (
+        model_config.get("systems_paths")
+        or model_config.get("systems_path")
+        or config.get(f"{role}_systems_paths")
+        or config.get("systems_paths")
+    )
+
+
 def _role_deployment_config(config: Mapping[str, Any], role: str, *, hardware_sku: str) -> tuple[dict[str, Any], str]:
     """Resolve precision and serving version from the evaluated role's deployment."""
     model_config = _role_model_config(config, role)
-    version = config["backend_version"]
+    version = model_config.get("backend_version") or config["backend_version"]
     profile_value = model_config.get("fpm_profile", config.get("fpm_profile"))
+    if profile_value is None and version == "unknown":
+        # Regression identities can leave the serving version unspecified.
+        version = config["backend_version"]
     if profile_value is not None:
         from aisim_core.sdk.fpm_profile import load_fpm_profile
 
-        version = model_config.get("backend_version") or version
         prefix = "" if role == "agg" else f"{role}_"
         try:
             deployment = load_fpm_profile(profile_value).select(
@@ -171,8 +184,18 @@ def _role_deployment_config(config: Mapping[str, Any], role: str, *, hardware_sk
         # literal release coordinate, as in support.plan's runtime selection.
         if memory is not None and memory.runtime_framework_version is not None:
             version = memory.runtime_framework_version
-    if version == "current" and profile_value is None:
-        return model_config, version
+    elif version in {"current", "previous", "next"}:
+        from aisim_core.sdk.perf_database import resolve_deployment_systems_paths, resolve_query_version
+
+        try:
+            version = resolve_query_version(
+                hardware_sku,
+                config["backend"],
+                version,
+                systems_paths=resolve_deployment_systems_paths(_role_systems_paths(config, model_config, role)),
+            )
+        except ValueError as exc:
+            raise SweeperCandidateError(f"{role}: could not resolve the serving runtime version: {exc}") from exc
     try:
         return model_config, str(Version(version))
     except (InvalidVersion, TypeError) as exc:
@@ -198,7 +221,6 @@ def _runtime_kv_cache_dtype(dtype: str | None, *, backend: str, backend_version:
         # Auto may select FP8 for DSA on Blackwell, changing evaluated capacity.
         # server_args.py at v0.5.4.post3 is the first generator-supported
         # SGLang release with bf16/bfloat16 CLI choices (v0.5.3.post2 has neither).
-        # ``current`` selects the unversioned template and its current CLI.
         if backend_version != "current" and Version(backend_version) < Version("0.5.4.post3"):
             raise SweeperCandidateError(f"{role}: explicit BF16 KV-cache deployment requires SGLang >= 0.5.4.post3")
         return "bf16"
@@ -475,6 +497,11 @@ def from_sweeper_candidate(
     # Resolved before role sizing: SGLang's prefill-CP layout (--cp-strategy)
     # depends on the model architecture.
     resolved_model_facts = model_facts or _resolve_model_facts(model_path, config)
+    if backend == "trtllm" and not resolved_model_facts.architecture:
+        # Partial caller facts must not bypass architecture-specific cache rules.
+        resolved_model_facts = replace(
+            resolved_model_facts, architecture=_resolve_model_facts(model_path, config).architecture
+        )
 
     active_roles = ("agg",) if mode == "agg" else ("prefill", "decode")
     roles: dict[str, RoleSizing] = {}
@@ -516,12 +543,7 @@ def from_sweeper_candidate(
 
             # TRT-LLM v1.4.0rc2 deepseek_v4/cache_manager.py requires the packed
             # FP8 sparse-MLA layout on Hopper, as used by collect_dsv4_attn.
-            roots = (
-                model_config.get("systems_paths")
-                or model_config.get("systems_path")
-                or config.get(f"{role}_systems_paths")
-                or config.get("systems_paths")
-            )
+            roots = _role_systems_paths(config, model_config, role)
             spec = load_system_spec(hardware_sku, systems_paths=roots)
             sm_version = spec.get("gpu", {}).get("sm_version")
             if type(sm_version) is not int or sm_version <= 0:
@@ -531,6 +553,11 @@ def from_sweeper_candidate(
                 )
             if sm_version == 90:
                 kv_cache_dtype = "fp8_ds_mla"
+            elif sm_version == 120:
+                raise SweeperCandidateError(
+                    f"{role}: TRT-LLM DeepSeek V4 FP8 KV-cache deployment on SM120 requires "
+                    "the packed fp8_ds_mla layout and qualified block geometry; export is unsupported"
+                )
         sizing, count = _role_sizing(
             config,
             role,

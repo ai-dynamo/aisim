@@ -1,0 +1,233 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Evaluated serving identities constrain the final deployment artifacts."""
+
+import json
+import subprocess
+
+import pytest
+import yaml
+from jinja2 import Environment, StrictUndefined
+
+from aisim.generator.api import generate_backend_artifacts, generate_from_request
+from aisim.generator.request import ModelFacts, SweeperCandidateError, from_sweeper_candidate
+
+from .test_engine_limit_preservation import _params
+from .test_sweeper_request import _agg_candidate, _cli_flag_value, _disagg_candidate, _slot_systems
+
+pytestmark = pytest.mark.unit
+
+
+def _with_identity(candidate, source, identity):
+    roles = ("agg",) if candidate["config"]["deployment_mode"] == "agg" else ("prefill", "decode")
+    for role in roles:
+        if source == "external":
+            candidate["config"][f"{role}_timing_model"] = {
+                "type": "external",
+                "provider": "aic",
+                "config": dict(identity),
+            }
+        else:
+            candidate["config"].setdefault("forward_pass_estimators", {})[role] = {"config": dict(identity)}
+    return candidate
+
+
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+@pytest.mark.parametrize("source", ["external", "estimator"])
+@pytest.mark.parametrize("slot,expected", [("current", "0.5.18"), ("previous", "0.5.2"), ("next", "0.5.18")])
+@pytest.mark.parametrize("identity_version", ["literal", "slot", "omitted"])
+@pytest.mark.parametrize("roots_key", ["systems_paths", "systems_path"])
+def test_non_fpm_runtime_version_reaches_artifacts(mode, source, slot, expected, identity_version, roots_key, tmp_path):
+    from aisim_core.sdk.perf_database import explicit_systems_paths
+
+    previous_roots = explicit_systems_paths()
+    roots = _slot_systems(tmp_path)
+    identity = {"kvcache_quant_mode": "fp8", roots_key: [roots] if roots_key == "systems_paths" else roots}
+    if identity_version != "omitted":
+        identity["backend_version"] = expected if identity_version == "literal" else slot
+    candidate = _with_identity(
+        (_agg_candidate if mode == "agg" else _disagg_candidate)(
+            model_name="Qwen/Qwen3-32B",
+            backend="sglang",
+            backend_version=slot,
+            hardware_sku="h200_sxm",
+            systems_paths=[str(tmp_path / "unresolved-roots")],
+            adapters={},
+        ),
+        source,
+        identity,
+    )
+    request = from_sweeper_candidate(
+        json.loads(json.dumps(candidate)),
+        workload={"isl": 1024, "osl": 128},
+        model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+        output_dir=str(tmp_path / "generated"),
+    )
+    assert request.backend.generated_config_version == expected
+    artifacts = generate_from_request(request)
+    for role in request.topology.roles:
+        assert _cli_flag_value(artifacts[f"cli_args_{role}"], "--kv-cache-dtype") == "fp8_e4m3"
+    subprocess.run(["bash", "-n", str(tmp_path / "generated/run_0.sh")], check=True)
+    assert explicit_systems_paths() == previous_roots
+
+
+@pytest.mark.parametrize("source", ["external", "estimator"])
+@pytest.mark.parametrize("slot", ["current", "previous"])
+def test_non_fpm_old_serving_version_rejects_bf16_before_artifacts(source, slot, tmp_path):
+    roots = _slot_systems(tmp_path, current="0.5.3.post2")
+    candidate = _with_identity(
+        _agg_candidate(model_name="Qwen/Qwen3-32B", backend="sglang", backend_version=slot),
+        source,
+        {"backend_version": slot, "systems_paths": [roots], "kvcache_quant_mode": "bfloat16"},
+    )
+    with pytest.raises(SweeperCandidateError, match="explicit BF16 KV-cache deployment requires SGLang >= 0.5.4.post3"):
+        generate_from_request(
+            from_sweeper_candidate(
+                candidate,
+                workload={"isl": 1024, "osl": 128},
+                model_facts=ModelFacts(is_moe=False),
+                output_dir=str(tmp_path / "generated"),
+            )
+        )
+    assert not (tmp_path / "generated").exists()
+
+
+@pytest.mark.parametrize("source", ["external", "estimator"])
+def test_non_fpm_literal_role_version_wins_over_unresolved_search_slot(source, tmp_path):
+    candidate = _with_identity(
+        _agg_candidate(backend="sglang", backend_version="previous"),
+        source,
+        {"backend_version": "0.5.18", "kvcache_quant_mode": "bfloat16", "systems_paths": [str(tmp_path)]},
+    )
+    request = from_sweeper_candidate(
+        candidate,
+        workload={"isl": 1024, "osl": 128},
+        model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+        output_dir=str(tmp_path / "generated"),
+    )
+    artifacts = generate_from_request(request)
+    assert request.backend.generated_config_version == "0.5.18"
+    assert _cli_flag_value(artifacts["cli_args_agg"], "--kv-cache-dtype") == "bf16"
+
+
+def test_non_fpm_unknown_role_version_retains_concrete_deployment_version(tmp_path):
+    candidate = _with_identity(
+        _agg_candidate(backend="sglang", backend_version="0.5.18"),
+        "estimator",
+        {"backend_version": "unknown", "kvcache_quant_mode": "fp8"},
+    )
+    request = from_sweeper_candidate(
+        candidate,
+        workload={"isl": 1024, "osl": 128},
+        model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+        output_dir=str(tmp_path / "generated"),
+    )
+    artifacts = generate_from_request(request)
+    assert request.backend.generated_config_version == "0.5.18"
+    assert _cli_flag_value(artifacts["cli_args_agg"], "--kv-cache-dtype") == "fp8_e4m3"
+
+
+def test_non_fpm_unresolvable_slot_fails_before_artifacts(tmp_path):
+    candidate = _agg_candidate(backend="sglang", backend_version="previous", systems_paths=[str(tmp_path)])
+    with pytest.raises(SweeperCandidateError, match="could not resolve the serving runtime version"):
+        from_sweeper_candidate(candidate, workload={"isl": 1024, "osl": 128}, model_facts=ModelFacts(is_moe=False))
+
+
+def test_non_fpm_disagg_export_rejects_different_evaluated_versions(tmp_path):
+    candidate = _with_identity(
+        _disagg_candidate(backend="sglang", backend_version="current", adapters={}),
+        "external",
+        {"backend_version": "0.5.18", "kvcache_quant_mode": "fp8"},
+    )
+    candidate["config"]["decode_timing_model"]["config"]["backend_version"] = "0.5.23"
+    with pytest.raises(SweeperCandidateError, match="one serving runtime version for all roles"):
+        from_sweeper_candidate(candidate, workload={"isl": 1024, "osl": 128}, model_facts=ModelFacts(is_moe=False))
+
+
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+@pytest.mark.parametrize("facts", [None, ModelFacts(is_moe=True, nextn=1, prefix=128)])
+def test_partial_facts_preserve_hopper_deepseek_v4_cache_layout(mode, facts, tmp_path):
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+
+    candidate = (_agg_candidate if mode == "agg" else _disagg_candidate)(
+        model_name="deepseek-ai/DeepSeek-V4-Flash",
+        backend="trtllm",
+        backend_version="1.4.0rc2",
+        hardware_sku="h200_sxm",
+        kvcache_quant_mode="fp8",
+        systems_paths=[str(PACKAGED_SYSTEMS_DIR)],
+        adapters={},
+    )
+    roles = ("agg",) if mode == "agg" else ("prefill", "decode")
+    for role in roles:
+        candidate["config"][f"{role}_block_size"] = 128
+    request = from_sweeper_candidate(
+        candidate,
+        workload={"isl": 1024, "osl": 128},
+        model_facts=facts,
+        output_dir=str(tmp_path / "generated"),
+    )
+    assert request.model_facts.architecture == "DeepseekV4ForCausalLM"
+    if facts is not None:
+        assert (request.model_facts.is_moe, request.model_facts.nextn, request.model_facts.prefix) == (True, 1, 128)
+    artifacts = generate_from_request(request)
+    for role in roles:
+        engine = yaml.safe_load(artifacts[f"extra_engine_args_{role}.yaml"])
+        assert engine["kv_cache_config"]["dtype"] == "fp8_ds_mla"
+        assert engine["kv_cache_config"]["tokens_per_block"] == 128
+    subprocess.run(["bash", "-n", str(tmp_path / "generated/run_0.sh")], check=True)
+
+
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+@pytest.mark.parametrize("block_size", [128, 256])
+@pytest.mark.parametrize("partial_facts", [False, True])
+def test_sm120_deepseek_v4_export_rejected_before_artifacts(mode, block_size, partial_facts, tmp_path):
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+
+    candidate = (_agg_candidate if mode == "agg" else _disagg_candidate)(
+        model_name="deepseek-ai/DeepSeek-V4-Flash",
+        backend="trtllm",
+        backend_version="1.4.0rc2",
+        hardware_sku="rtx_pro_6000_server",
+        kvcache_quant_mode="fp8",
+        systems_paths=[str(PACKAGED_SYSTEMS_DIR)],
+        adapters={},
+    )
+    roles = ("agg",) if mode == "agg" else ("prefill", "decode")
+    for role in roles:
+        candidate["config"][f"{role}_block_size"] = block_size
+    with pytest.raises(
+        SweeperCandidateError, match="SM120 requires the packed fp8_ds_mla layout and qualified block geometry"
+    ):
+        generate_from_request(
+            from_sweeper_candidate(
+                candidate,
+                workload={"isl": 1024, "osl": 128},
+                model_facts=ModelFacts(is_moe=True, architecture=None if partial_facts else "DeepseekV4ForCausalLM"),
+                output_dir=str(tmp_path / "generated"),
+            )
+        )
+    assert not (tmp_path / "generated").exists()
+
+
+@pytest.mark.parametrize("prefill,decode", [("fp8", "auto"), ("auto", "fp8"), ("fp8", "fp8")])
+def test_sflow_only_advertises_cache_dtype_controls_used_by_workers(prefill, decode):
+    params = _params(preserve=True)
+    params["params"]["prefill"]["kv_cache_dtype"] = prefill
+    params["params"]["decode"]["kv_cache_dtype"] = decode
+    artifacts = generate_backend_artifacts(params, "sglang", backend_version="0.5.18")
+    sflow = yaml.safe_load(artifacts["sflow.yaml"])
+    variables = {name: spec["value"] for name, spec in sflow["variables"].items()}
+    assert ("KV_CACHE_DTYPE" in variables) == (prefill == decode)
+    for role, prefix in [("prefill", "CTX"), ("decode", "GEN")]:
+        variable = "KV_CACHE_DTYPE" if prefill == decode else f"{prefix}_KV_CACHE_DTYPE"
+        task = next(task for task in sflow["workflow"]["tasks"] if task["name"] == f"{role}_server")
+        script = "\n".join(task["script"])
+        assert "${{ variables." + variable + " }}" in script
+        env = Environment(variable_start_string="${{", variable_end_string="}}", undefined=StrictUndefined)
+        expanded = env.from_string(script).render(
+            variables={**variables, variable: "bf16"},
+            artifacts={"LOCAL_MODEL_PATH": {"path": "/model"}},
+        )
+        assert _cli_flag_value(expanded, "--kv-cache-dtype") == "bf16"

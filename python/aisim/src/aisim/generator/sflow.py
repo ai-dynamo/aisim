@@ -630,7 +630,10 @@ def _build_sflow_variables(
     )
     if backend != "sglang":
         kv_dtype = (wp.get(primary_role) or {}).get("kv_cache_dtype") or kv_dtype
-    vars_out.append(_var("KV_CACHE_DTYPE", "KV cache dtype", kv_dtype or "auto"))
+    if backend != "sglang" or any(
+        _sglang_kv_dtype_variable(context, role_key, mode) == "KV_CACHE_DTYPE" for role_key, _, _ in role_specs
+    ):
+        vars_out.append(_var("KV_CACHE_DTYPE", "KV cache dtype", kv_dtype or "auto"))
 
     return vars_out
 

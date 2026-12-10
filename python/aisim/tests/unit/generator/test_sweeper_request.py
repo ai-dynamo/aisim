@@ -29,6 +29,23 @@ _TRACE_WORKLOAD = {
 _TRTLLM_TRANSFER_BUFFER_LINE = re.compile(r"^[ \t]*max_tokens_in_buffer: \d+\n", re.MULTILINE)
 
 
+def _slot_systems(tmp_path, *, system="h200_sxm", current="0.5.18", previous="0.5.2"):
+    """Synthetic slot metadata and empty version directories; no timing data."""
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+
+    roots = tmp_path / "slot-systems"
+    roots.mkdir()
+    spec = yaml.safe_load((PACKAGED_SYSTEMS_DIR / f"{system}.yaml").read_text())
+    spec["data_dir"] = "slot-data"
+    (roots / f"{system}.yaml").write_text(yaml.safe_dump(spec))
+    (roots / "query_versions.yaml").write_text(
+        yaml.safe_dump({"schema_version": 1, "defaults": {"sglang": {"current": current, "previous": previous}}})
+    )
+    for version in {current, previous}:
+        (roots / "slot-data" / "sglang" / version).mkdir(parents=True)
+    return str(roots)
+
+
 def _agg_candidate(**overrides):
     config = {
         "deployment_mode": "agg",

@@ -103,9 +103,14 @@ def test_disagg_sglang_candidate_renders_each_role_prefill_token_limit():
 
 
 @pytest.mark.parametrize("backend_version", ["current", "0.5.10.post1", "0.5.9", "0.5.8"])
-def test_sglang_candidate_omits_unspecified_kv_cache_dtype(backend_version):
+def test_sglang_candidate_omits_unspecified_kv_cache_dtype(backend_version, tmp_path):
+    from .test_sweeper_request import _slot_systems
+
+    candidate = _agg_candidate(backend="sglang", backend_version=backend_version)
+    if backend_version == "current":
+        candidate["config"]["systems_paths"] = [_slot_systems(tmp_path)]
     request = from_sweeper_candidate(
-        _agg_candidate(backend="sglang", backend_version=backend_version),
+        candidate,
         workload={"isl": 1024, "osl": 128},
         model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
         generator_overrides={"K8sConfig": {"k8s_image": "example/sglang:release"}},

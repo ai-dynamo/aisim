@@ -13,7 +13,7 @@ import yaml
 from aisim.generator.api import generate_from_request
 from aisim.generator.request import ModelFacts, from_sweeper_candidate
 
-from .test_sweeper_request import _agg_candidate, _disagg_candidate
+from .test_sweeper_request import _agg_candidate, _disagg_candidate, _slot_systems
 
 pytestmark = pytest.mark.unit
 
@@ -21,12 +21,16 @@ pytestmark = pytest.mark.unit
 @pytest.mark.parametrize("version", ["0.5.11", "0.5.17", "0.5.19", "0.5.20", "0.5.21", "current"])
 @pytest.mark.parametrize("mode", ["agg", "disagg"])
 @pytest.mark.parametrize("target", ["dynamo-j2", "slurm"])
-def test_sglang_graph_options_match_runtime(version, mode, target):
+def test_sglang_graph_options_match_runtime(version, mode, target, tmp_path):
     candidate = (
         _agg_candidate(backend="sglang", backend_version=version, agg_max_num_seqs=4)
         if mode == "agg"
         else _disagg_candidate(backend="sglang", backend_version=version, adapters={}, decode_max_num_seqs=8)
     )
+    if version == "current":
+        candidate["config"]["systems_paths"] = [
+            _slot_systems(tmp_path, system=candidate["config"]["hardware_sku"], current="0.5.23")
+        ]
     request = from_sweeper_candidate(
         candidate,
         workload={"isl": 1024, "osl": 128},

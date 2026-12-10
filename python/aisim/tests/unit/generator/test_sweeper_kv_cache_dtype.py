@@ -14,7 +14,7 @@ from jinja2 import Environment, StrictUndefined
 from aisim.generator.api import generate_from_request
 from aisim.generator.request import ModelFacts, SweeperCandidateError, from_sweeper_candidate
 
-from .test_sweeper_request import _agg_candidate, _cli_flag_value, _disagg_candidate
+from .test_sweeper_request import _agg_candidate, _cli_flag_value, _disagg_candidate, _slot_systems
 
 pytestmark = pytest.mark.unit
 
@@ -44,6 +44,8 @@ def test_selected_kv_dtype_reaches_every_worker(mode, backend, version, selected
         kvcache_quant_mode=selected,
         adapters={},
     )
+    if version == "current":
+        candidate["config"]["systems_paths"] = [_slot_systems(tmp_path, system=candidate["config"]["hardware_sku"])]
     request = from_sweeper_candidate(
         candidate,
         workload={"isl": 1024, "osl": 128},
@@ -79,7 +81,7 @@ def test_selected_kv_dtype_reaches_every_worker(mode, backend, version, selected
     [
         ("vllm", "0.27.0", "int8", "vLLM 0.27.0 does not support KV-cache dtype 'int8'"),
         ("sglang", "0.5.18", "int8", "SGLang 0.5.18 does not support KV-cache dtype 'int8'"),
-        ("sglang", "current", "int8", "SGLang current does not support KV-cache dtype 'int8'"),
+        ("sglang", "current", "int8", "SGLang 0.5.18 does not support KV-cache dtype 'int8'"),
         ("sglang", "0.5.15.post1", "nvfp4", "NVFP4 KV-cache deployment requires SGLang >= 0.5.16"),
         ("sglang", "0.5.16rc1", "nvfp4", "NVFP4 KV-cache deployment requires SGLang >= 0.5.16"),
         ("vllm", "0.19.0", "nvfp4", "NVFP4 KV-cache deployment requires vLLM >= 0.20.0rc1"),
@@ -91,6 +93,8 @@ def test_saved_candidate_rejects_unsupported_kv_before_writing_artifacts(
     candidate = (_agg_candidate if role == "agg" else _disagg_candidate)(
         model_name="Qwen/Qwen3-8B", backend=backend, backend_version=version, adapters={}
     )
+    if version == "current":
+        candidate["config"]["systems_paths"] = [_slot_systems(tmp_path, system=candidate["config"]["hardware_sku"])]
     if resolved:
         candidate["config"]["forward_pass_estimators"] = {role: {"config": {"kvcache_quant_mode": selected}}}
     else:
