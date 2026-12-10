@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import shlex
 
 import pytest
@@ -21,7 +22,9 @@ pytestmark = pytest.mark.unit
 @pytest.mark.parametrize(
     ("model", "architecture", "version", "selector"),
     [
+        ("Qwen/Qwen3-32B-FP8", "Qwen3ForCausalLM", "0.5.11", "fa3"),
         ("Qwen/Qwen3-32B-FP8", "Qwen3ForCausalLM", "0.5.14", "fa3"),
+        ("Qwen/Qwen3-32B-FP8", "Qwen3ForCausalLM", "current", "fa3"),
         ("moonshotai/Kimi-K3.1", "KimiK31ForConditionalGeneration", "0.5.21", "trtllm_mla"),
     ],
 )
@@ -48,6 +51,7 @@ def test_sweeper_attention_backend_reaches_every_worker(
         workload={"isl": 1024, "osl": 128},
         model_facts=ModelFacts(is_moe=architecture == "KimiK31ForConditionalGeneration", architecture=architecture),
         output_dir=str(tmp_path),
+        generator_overrides={"K8sConfig.k8s_image": "serving:test"},
     )
 
     artifacts = generate_from_request(request)
@@ -63,10 +67,11 @@ def test_sweeper_attention_backend_reaches_every_worker(
     )
 
 
-@pytest.mark.parametrize("selector", [None, "auto", "default"])
-def test_sweeper_automatic_sglang_attention_backend_is_omitted(selector):
+@pytest.mark.parametrize("selector", [None, "auto", "default", "unknown"])
+@pytest.mark.parametrize("version", ["0.5.10.post1", "0.5.14", "current"])
+def test_sweeper_automatic_sglang_attention_backend_is_omitted(selector, version):
     request = from_sweeper_candidate(
-        _agg_candidate(backend="sglang", backend_version="0.5.14", attention_backend=selector),
+        _agg_candidate(backend="sglang", backend_version=version, attention_backend=selector),
         workload={"isl": 1024, "osl": 128},
         model_facts=ModelFacts(is_moe=False),
     )
@@ -74,6 +79,33 @@ def test_sweeper_automatic_sglang_attention_backend_is_omitted(selector):
     artifacts = generate_from_request(request)
 
     assert "--attention-backend" not in shlex.split(artifacts["cli_args_agg"])
+
+
+@pytest.mark.parametrize("role", ["agg", "prefill", "decode"])
+@pytest.mark.parametrize("resolved", [False, True])
+@pytest.mark.parametrize("version", ["0.5.9", "0.5.10.post1"])
+def test_saved_candidate_rejects_sglang_template_that_drops_attention_backend(role, resolved, version, tmp_path):
+    candidate = (_agg_candidate if role == "agg" else _disagg_candidate)(
+        model_name="Qwen/Qwen3-32B-FP8", backend="sglang", backend_version=version, adapters={}
+    )
+    if resolved:
+        candidate["config"]["forward_pass_estimators"] = {role: {"config": {"attention_backend": "fa3"}}}
+    else:
+        candidate["config"]["attention_backend"] = "fa3"
+    saved = tmp_path / "candidate.json"
+    saved.write_text(json.dumps(candidate))
+
+    with pytest.raises(
+        SweeperCandidateError, match="explicit attention_backend deployment requires SGLang templates >= 0.5.11"
+    ):
+        request = from_sweeper_candidate(
+            json.loads(saved.read_text()),
+            workload={"isl": 1024, "osl": 128},
+            model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+            output_dir=str(tmp_path / "generated"),
+        )
+        generate_from_request(request)
+    assert not (tmp_path / "generated").exists()
 
 
 def test_sweeper_rejects_sglang_fla_attention_selector():

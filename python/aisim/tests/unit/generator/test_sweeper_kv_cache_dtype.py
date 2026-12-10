@@ -3,6 +3,7 @@
 
 """Selected cache precision and vLLM's DSA spelling reach serving artifacts."""
 
+import json
 import shlex
 import subprocess
 
@@ -23,9 +24,13 @@ pytestmark = pytest.mark.unit
     [
         ("vllm", "0.29.0", "fp8", "fp8"),
         ("vllm", "0.29.0", "bfloat16", "bfloat16"),
+        ("vllm", "0.20.0rc1", "nvfp4", "nvfp4"),
         ("sglang", "0.5.18", "fp8", "fp8_e4m3"),
+        ("sglang", "0.5.16", "nvfp4", "nvfp4"),
+        ("sglang", "current", "nvfp4", "nvfp4"),
         ("sglang", "0.5.18", "bfloat16", "bf16"),
         ("sglang", "0.5.4.post3", "bfloat16", "bf16"),
+        ("sglang", "current", "bfloat16", "bf16"),
         ("trtllm", "1.3.0rc14", "fp8", "fp8"),
         ("trtllm", "1.3.0rc14", "bfloat16", "auto"),
     ],
@@ -43,6 +48,7 @@ def test_selected_kv_dtype_reaches_every_worker(mode, backend, version, selected
         workload={"isl": 1024, "osl": 128},
         model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
         output_dir=str(tmp_path),
+        generator_overrides={"K8sConfig.k8s_image": "serving:test"},
     )
 
     artifacts = generate_from_request(request)
@@ -65,29 +71,80 @@ def test_selected_kv_dtype_reaches_every_worker(mode, backend, version, selected
     subprocess.run(["bash", "-n", str(script)], check=True)
 
 
-@pytest.mark.parametrize("mode", ["agg", "disagg"])
+@pytest.mark.parametrize("role", ["agg", "prefill", "decode"])
 @pytest.mark.parametrize("resolved", [False, True])
-def test_vllm_rejects_int8_kv_before_writing_artifacts(mode, resolved, tmp_path):
-    candidate = (_agg_candidate if mode == "agg" else _disagg_candidate)(
-        model_name="Qwen/Qwen3-8B", backend="vllm", backend_version="0.27.0", adapters={}
+@pytest.mark.parametrize(
+    ("backend", "version", "selected", "error"),
+    [
+        ("vllm", "0.27.0", "int8", "vLLM 0.27.0 does not support KV-cache dtype 'int8'"),
+        ("sglang", "0.5.18", "int8", "SGLang 0.5.18 does not support KV-cache dtype 'int8'"),
+        ("sglang", "current", "int8", "SGLang current does not support KV-cache dtype 'int8'"),
+        ("sglang", "0.5.15.post1", "nvfp4", "NVFP4 KV-cache deployment requires SGLang >= 0.5.16"),
+        ("sglang", "0.5.16rc1", "nvfp4", "NVFP4 KV-cache deployment requires SGLang >= 0.5.16"),
+        ("vllm", "0.19.0", "nvfp4", "NVFP4 KV-cache deployment requires vLLM >= 0.20.0rc1"),
+    ],
+)
+def test_saved_candidate_rejects_unsupported_kv_before_writing_artifacts(
+    role, resolved, backend, version, selected, error, tmp_path
+):
+    candidate = (_agg_candidate if role == "agg" else _disagg_candidate)(
+        model_name="Qwen/Qwen3-8B", backend=backend, backend_version=version, adapters={}
     )
-    roles = ("agg",) if mode == "agg" else ("prefill", "decode")
     if resolved:
-        candidate["config"]["forward_pass_estimators"] = {
-            role: {"config": {"kvcache_quant_mode": "int8"}} for role in roles
-        }
+        candidate["config"]["forward_pass_estimators"] = {role: {"config": {"kvcache_quant_mode": selected}}}
     else:
-        candidate["config"]["kvcache_quant_mode"] = "int8"
+        candidate["config"]["kvcache_quant_mode"] = selected
+    saved = tmp_path / "candidate.json"
+    saved.write_text(json.dumps(candidate))
 
-    with pytest.raises(SweeperCandidateError, match="vLLM 0.27.0 does not support KV-cache dtype 'int8'"):
+    with pytest.raises(SweeperCandidateError, match=error):
         request = from_sweeper_candidate(
-            candidate,
+            json.loads(saved.read_text()),
             workload={"isl": 1024, "osl": 128},
             model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
             output_dir=str(tmp_path / "generated"),
         )
         generate_from_request(request)
     assert not (tmp_path / "generated").exists()
+
+
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+@pytest.mark.parametrize("resolved", [False, True])
+@pytest.mark.parametrize("backend,version", [("vllm", "0.32.0"), ("sglang", "0.5.18"), ("trtllm", "1.3.0rc14")])
+def test_snapshot_sentinels_do_not_reach_launch_scripts(mode, resolved, backend, version, tmp_path):
+    candidate = (_agg_candidate if mode == "agg" else _disagg_candidate)(
+        model_name="Qwen/Qwen3-8B", backend=backend, backend_version=version, adapters={}
+    )
+    unknown = {"kvcache_quant_mode": "unknown", "attention_backend": "unknown"}
+    if resolved:
+        # Resolved unknown fields must not fall back to a top-level selection.
+        candidate["config"].update(kvcache_quant_mode="fp8", attention_backend="fa3")
+        candidate["config"]["forward_pass_estimators"] = {
+            role: {"config": unknown} for role in (("agg",) if mode == "agg" else ("prefill", "decode"))
+        }
+    else:
+        candidate["config"].update(unknown)
+    request = from_sweeper_candidate(
+        json.loads(json.dumps(candidate)),
+        workload={"isl": 1024, "osl": 128},
+        model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+        output_dir=str(tmp_path),
+    )
+    for sizing in request.topology.roles.values():
+        assert "kv_cache_dtype" not in sizing.extra
+        assert "attention_backend" not in sizing.extra
+
+    artifacts = generate_from_request(request)
+
+    script = tmp_path / "run_0.sh"
+    assert script.read_text() == artifacts["run_0.sh"]
+    assert "unknown" not in script.read_text()
+    assert "--attention-backend" not in shlex.split(script.read_text())
+    for role in request.topology.roles:
+        assert "unknown" not in artifacts[f"cli_args_{role}"]
+        if backend == "trtllm":
+            assert yaml.safe_load(artifacts[f"extra_engine_args_{role}.yaml"])["kv_cache_config"]["dtype"] != "unknown"
+    subprocess.run(["bash", "-n", str(script)], check=True)
 
 
 @pytest.mark.parametrize("mode", ["agg", "disagg"])

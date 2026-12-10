@@ -129,14 +129,23 @@ def _role_model_config(config: Mapping[str, Any], role: str) -> dict[str, Any]:
 
 
 def _runtime_kv_cache_dtype(dtype: str | None, *, backend: str, backend_version: str, role: str) -> str | None:
-    if backend == "vllm" and dtype == "int8":
-        raise SweeperCandidateError(f"{role}: vLLM {backend_version} does not support KV-cache dtype 'int8'")
+    # A snapshot's unknown identity field is not a serving-runtime choice.
+    if dtype == "unknown":
+        return None
+    runtime = {"vllm": "vLLM", "sglang": "SGLang"}.get(backend)
+    if runtime and dtype == "int8":
+        raise SweeperCandidateError(f"{role}: {runtime} {backend_version} does not support KV-cache dtype 'int8'")
+    if runtime and dtype == "nvfp4" and backend_version != "current":
+        minimum = "0.20.0rc1" if backend == "vllm" else "0.5.16"
+        if Version(backend_version) < Version(minimum):
+            raise SweeperCandidateError(f"{role}: NVFP4 KV-cache deployment requires {runtime} >= {minimum}")
     if backend == "sglang" and dtype == "bfloat16":
         # SGLang's explicit alias bypasses the legacy bfloat16 -> auto mapping.
         # Auto may select FP8 for DSA on Blackwell, changing evaluated capacity.
         # server_args.py at v0.5.4.post3 is the first generator-supported
         # SGLang release with bf16/bfloat16 CLI choices (v0.5.3.post2 has neither).
-        if Version(backend_version) < Version("0.5.4.post3"):
+        # ``current`` selects the unversioned template and its current CLI.
+        if backend_version != "current" and Version(backend_version) < Version("0.5.4.post3"):
             raise SweeperCandidateError(f"{role}: explicit BF16 KV-cache deployment requires SGLang >= 0.5.4.post3")
         return "bf16"
     return dtype
@@ -444,7 +453,13 @@ def from_sweeper_candidate(
         attention_backend = model_config.get("attention_backend")
         if backend == "sglang" and attention_backend == "fla":
             raise SweeperCandidateError(f"{role}: SGLang {backend_version} does not support attention_backend='fla'")
-        if backend == "sglang" and attention_backend not in {None, "auto", "default"}:
+        if backend == "sglang" and attention_backend not in {None, "auto", "default", "unknown"}:
+            # Earlier versioned templates omit this flag. Reject rather than
+            # silently deploy a different kernel from the evaluated candidate.
+            if backend_version != "current" and Version(backend_version) < Version("0.5.11"):
+                raise SweeperCandidateError(
+                    f"{role}: explicit attention_backend deployment requires SGLang templates >= 0.5.11"
+                )
             sizing.extra["attention_backend"] = attention_backend
         roles[role] = sizing
         workers[role] = count
