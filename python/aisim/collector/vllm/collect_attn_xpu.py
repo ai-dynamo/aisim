@@ -48,6 +48,7 @@ from collector.case_generator import (
     get_attention_head_configs,
 )
 from collector.helper import benchmark_with_power, get_device_module, log_perf, xpu_graph_measure_enabled
+from collector.vllm.plans_xpu import xpu_skipped
 from collector.vllm.utils_xpu import (
     BatchSpec,
     create_and_prepopulate_kv_cache,
@@ -509,6 +510,22 @@ def _kv_pool_does_not_fit(num_kv_heads, head_dim, total_memory) -> str | None:
     )
 
 
+# The positions of an attention row, which XPU_SKIPS entries name (collector/vllm/plans_xpu.py).
+_ROW_FIELDS = (
+    "batch_size",
+    "input_len",
+    "num_heads",
+    "num_kv_heads",
+    "head_dim",
+    "use_fp8_kv_cache",
+    "is_context",
+    "window_size",
+    "has_sink",
+)
+_ROW_PROPS = {"q_per_kv": lambda row: row.num_heads // row.num_kv_heads}
+
+
+@xpu_skipped("attention_context", fields=_ROW_FIELDS, props=_ROW_PROPS)
 def get_context_attention_test_cases(if_unit_test=False):
     test_cases = []
 
@@ -532,14 +549,9 @@ def get_context_attention_test_cases(if_unit_test=False):
     # kv cache dtype fp8 to be supported
     kv_cache_dtype_list = [False, True]
 
-    # XPU paged flash attention kernel supports GQA ratio up to 16
-    max_gqa_ratio = 16
-
     for shape_sweep in shape_sweeps:
         batch_sizes = [int(value) for value in shape_sweep["batch_sizes"]]
         sequence_lengths = [int(value) for value in shape_sweep["sequence_lengths"]]
-        supported_head_dims = {int(value) for value in shape_sweep["head_dims"]}
-        supported_window_sizes = {int(value) for value in shape_sweep["window_sizes"]}
         max_tokens_self_attention = int(shape_sweep["max_tokens_self_attention"])
         max_tokens_grouped_query_attention = int(shape_sweep["max_tokens_grouped_query_attention"])
         max_kv_elements = int(shape_sweep["max_kv_elements"])
@@ -549,14 +561,6 @@ def get_context_attention_test_cases(if_unit_test=False):
             num_kv_heads = head_config.num_kv_heads
             head_dim = head_config.head_dim
             window_size = head_config.window_size
-            if head_dim not in supported_head_dims or window_size not in supported_window_sizes:
-                continue
-            # XPU paged flash attention only supports GQA ratio <= 16.
-            if n // num_kv_heads > max_gqa_ratio:
-                continue
-            # Keep the backend limitation from the previous enumerator.
-            if window_size > 0 and head_dim == 128:
-                continue
             for s in sorted(sequence_lengths, reverse=True):
                 for b in sorted(batch_sizes, reverse=True):
                     if num_kv_heads == n:
@@ -606,19 +610,16 @@ def _generation_target_sequence_lengths(batch_sizes, sequence_lengths, num_heads
     return b_s_dict
 
 
+@xpu_skipped("attention_generation", fields=_ROW_FIELDS, props=_ROW_PROPS)
 def get_generation_attention_test_cases():
     test_cases = []
 
     # kv cache dtype fp8 to be supported
     kv_cache_dtype_list = [False, True]
-    # XPU paged flash attention kernel supports GQA ratio up to 16
-    max_gqa_ratio = 16
 
     for shape_sweep in get_attention_generation_shape_sweeps("vllm_xpu"):
         batch_sizes = [int(value) for value in shape_sweep["batch_sizes"]]
         sequence_lengths = [int(value) for value in shape_sweep["sequence_lengths"]]
-        supported_head_dims = {int(value) for value in shape_sweep["head_dims"]}
-        supported_window_sizes = {int(value) for value in shape_sweep["window_sizes"]}
         min_drop_batch = int(shape_sweep["drop_largest_sequence_for_batch_at_least"])
 
         for head_config in get_attention_head_configs(shape_sweep, phase="generation"):
@@ -626,14 +627,6 @@ def get_generation_attention_test_cases():
             n_kv = head_config.num_kv_heads
             head_dim = head_config.head_dim
             window_size = head_config.window_size
-            if head_dim not in supported_head_dims or window_size not in supported_window_sizes:
-                continue
-            # XPU paged flash attention only supports GQA ratio <= 16.
-            if n // n_kv > max_gqa_ratio:
-                continue
-            # Keep the backend limitation from the previous enumerator.
-            if window_size > 0 and head_dim == 128:
-                continue
             max_tokens_key = "max_mha_tokens_per_step" if n == n_kv else "max_xqa_tokens_per_step"
             b_s_dict = _generation_target_sequence_lengths(
                 batch_sizes,

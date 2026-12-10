@@ -6808,6 +6808,10 @@ def main():
         logger.info(f"Starting collection with {num_processes} GPU processes")
 
     # Set environment variables for worker processes
+    # XPU has no SM: the --gpu name is the device key its getters' leave-outs select
+    # (collector/vllm/plans_xpu.py).
+    if args.gpu:
+        os.environ["COLLECTOR_SYSTEM"] = args.gpu
     if args.measure_power:
         os.environ["COLLECTOR_MEASURE_POWER"] = "true"
         os.environ["COLLECTOR_POWER_MIN_DURATION"] = str(args.power_test_duration_sec)

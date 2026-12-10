@@ -33,6 +33,7 @@ from collector.helper import (
     power_law_logits_v3,
     xpu_graph_measure_enabled,
 )
+from collector.vllm.plans_xpu import xpu_skipped
 from vllm.version import __version__ as vllm_version
 
 if torch.xpu.is_available():
@@ -62,6 +63,24 @@ def get_moe_xpu_test_cases():
     return get_moe_backend_test_cases("vllm_xpu")
 
 
+@xpu_skipped(
+    "moe",
+    fields=(
+        "moe_type",
+        "num_tokens",
+        "hidden_size",
+        "inter_size",
+        "topk",
+        "num_experts",
+        "tp",
+        "ep",
+        "model_name",
+        "distribution",
+        "power_law_alpha",
+    ),
+    # Derived field the XPU_SKIPS MoE entry names (collector/vllm/plans_xpu.py), as MoeCase.parallel.
+    props={"parallel": lambda row: "tp_ep" if row.tp > 1 and row.ep > 1 else ("ep" if row.ep > 1 else "tp")},
+)
 def get_moe_test_cases():
     """Generate MoE test cases"""
 
@@ -75,14 +94,7 @@ def get_moe_test_cases():
     test_cases = []
 
     for common_moe_testcase in get_moe_xpu_test_cases():
-        if common_moe_testcase.token_expert_distribution != "power_law":
-            continue
-
         model_name = common_moe_testcase.model_name
-
-        # vllm does not support TP when EP is enabled.
-        if common_moe_testcase.tp > 1 and common_moe_testcase.ep > 1:
-            continue
 
         for moe_type in enabled_moe_types:
             if not moe_model_allows_quantization("vllm_xpu", model_name, moe_type):
