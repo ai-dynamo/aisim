@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Nemotron shortcut (vLLM ``nemotron_shortcut``).
 
-The entry gives AISimulate what it cannot time: attention KV per token and the
+The entry gives AISim what it cannot time: attention KV per token and the
 resident weights (for memory-derived capacity). It refuses op-level timing;
 time it with a fitted estimator.
 
@@ -106,6 +106,12 @@ class NemotronShortcutModel(BaseModel):
                             f"Nemotron shortcut resident weights model MXFP8 routed experts only; "
                             f"{_LAYERS}.{index}.{name} is quantized in this checkpoint"
                         )
+            # vLLM quantizes an untied output head unless excluded; a tied head shares the BF16 embedding.
+            if not self._shortcut.tie_word_embeddings and not self._is_excluded("lm_head"):
+                raise ValueError(
+                    "Nemotron shortcut resident weights model MXFP8 routed experts only; "
+                    "lm_head is quantized in this checkpoint"
+                )
 
     # No op-level graph: BaseModel may assign empty op lists; any read or non-empty write refuses.
     @property

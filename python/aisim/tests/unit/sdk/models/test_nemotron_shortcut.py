@@ -8,6 +8,7 @@ chosen for hand-checkable arithmetic, not the geometry of a real checkpoint.
 """
 
 import json
+from importlib import resources
 
 import pytest
 
@@ -117,6 +118,7 @@ def test_full_attention_spelling_matches_attn():
         ({"index_head_dim": 0}, "128-dim indexer"),
         ({"index_topk": 0}, "index_topk must be a positive integer or null"),
         ({"index_topk": False}, "index_topk must be a positive integer or null"),
+        ({"num_key_value_heads": 2}, "sparse attention needs num_key_value_heads 1"),
         ({"tie_word_embeddings": None}, "must declare tie_word_embeddings"),
         ({"wide_residual_learned_retention": None}, "must declare wide_residual_learned_retention"),
         ({"moe_use_norm_before_up_proj": None}, "must declare moe_use_norm_before_up_proj"),
@@ -126,6 +128,16 @@ def test_full_attention_spelling_matches_attn():
 def test_invalid_config_is_refused(change, message):
     with pytest.raises(ValueError, match=message):
         NemotronShortcutConfig.from_text_config({**_text_config(), **change})
+
+
+def test_full_attention_accepts_several_kv_heads():
+    # Only vLLM's sparse attention is limited to one KV head; without index_topk it builds full attention.
+    text_config = {**_text_config(), "num_key_value_heads": 2}
+    del text_config["index_topk"]
+    assert not NemotronShortcutConfig.from_text_config(text_config).sparse_attention
+    # A sparse-attention config with no attention layer has nothing to limit.
+    text_config = {**_text_config(), "num_key_value_heads": 2, "layer_types": ["linear_attention", "mlp"]}
+    assert NemotronShortcutConfig.from_text_config(text_config).sparse_attention
 
 
 def test_unset_index_head_dim_uses_the_vllm_indexer_width():
@@ -238,6 +250,12 @@ def test_optional_modules_follow_their_flags(tmp_path, flag, value, delta):
     assert _model(str(tmp_path)).get_resident_weights_bytes() == 264_512 + delta
 
 
+# Bundled system metadata and a literal release keep the capacity tests offline: resolving "current"
+# would fetch the default op-latency dataset into a cold cache.
+_BUNDLED_SYSTEMS = str(resources.files("aisim_core").joinpath("systems"))
+_VLLM_RELEASE = "0.32.0"
+
+
 def test_capacity_from_a_memory_budget_is_refused(model_path):
     # The attention K/V rate alone would spend the whole budget on tokens, with no GDP state or indexer keys.
     with pytest.raises(ValueError, match="requires runtime cache reservations"):
@@ -248,12 +266,13 @@ def test_capacity_from_a_memory_budget_is_refused(model_path):
             model_path,
             "h200_sxm",
             "vllm",
-            "current",
+            _VLLM_RELEASE,
             max_num_tokens=8192,
             max_batch_size=256,
             memory_fraction_kind="of_total",
             memory_fraction_value=0.9,
             allow_naive_fallback=True,
+            systems_path=_BUNDLED_SYSTEMS,
         )
     assert CAPACITY_REFUSAL in str(error.value)
 
@@ -275,13 +294,14 @@ def test_config_only_capacity_is_refused_for_any_layout(tmp_path, monkeypatch, l
             str(tmp_path),
             "h200_sxm",
             "vllm",
-            "current",
+            _VLLM_RELEASE,
             max_num_tokens=8192,
             max_batch_size=256,
             memory_fraction_kind="of_total",
             memory_fraction_value=0.9,
             allow_naive_fallback=True,
             gpu_memory_capacity_bytes_override=80 * 2**30,
+            systems_path=_BUNDLED_SYSTEMS,
         )
 
 
@@ -308,8 +328,9 @@ def test_uneven_moe_tensor_parallelism_sizes_the_busiest_rank(model_path):
     assert _model(model_path, moe_tp_size=3, attention_dp_size=3).get_resident_weights_bytes() == expected
 
 
-# Every non-expert linear stays BF16 in a supported MXFP8 checkpoint; these wildcards exclude them.
-_NON_EXPERT_EXCLUSIONS = ["*mixer*", "*self_attn*", "*.mlp.*", "*latent_proj", "*shared_experts*"]
+# Every non-expert linear, the untied output head included, stays BF16 in a supported MXFP8 checkpoint;
+# these patterns exclude them.
+_NON_EXPERT_EXCLUSIONS = ["*mixer*", "*self_attn*", "*.mlp.*", "*latent_proj", "*shared_experts*", "lm_head"]
 
 
 def _mxfp8_model_path(tmp_path, exclusions, quant_algo="MXFP8"):
@@ -345,7 +366,7 @@ def test_excluded_mxfp8_experts_stay_bf16(tmp_path, expert_exclusions):
 
 def test_mxfp8_sparse_attention_indexer_is_refused(tmp_path):
     # vLLM quantizes the sparse-attention indexer unless excluded; only full attention has none.
-    exclusions = ["*mixer*", "*self_attn.?_proj", "*.mlp.*", "*latent_proj", "*shared_experts*"]
+    exclusions = ["*mixer*", "*self_attn.?_proj", "*.mlp.*", "*latent_proj", "*shared_experts*", "lm_head"]
     with pytest.raises(ValueError, match=r"model\.language_model\.layers\.2\.self_attn\.indexer\.q_proj"):
         _model(_mxfp8_model_path(tmp_path, exclusions))
     full = tmp_path / "full_attention"
@@ -361,6 +382,20 @@ def test_mxfp8_non_expert_linear_is_refused(tmp_path):
     exclusions = [pattern for pattern in _NON_EXPERT_EXCLUSIONS if pattern != "*.mlp.*"]
     with pytest.raises(ValueError, match=r"MXFP8 routed experts only; model\.language_model\.layers\.3\.mlp\.up_proj"):
         _model(_mxfp8_model_path(tmp_path, exclusions))
+
+
+def test_mxfp8_untied_output_head_is_refused(tmp_path):
+    # vLLM quantizes an untied lm_head unless excluded; a tied head shares the BF16 embedding.
+    exclusions = [pattern for pattern in _NON_EXPERT_EXCLUSIONS if pattern != "lm_head"]
+    with pytest.raises(ValueError, match="MXFP8 routed experts only; lm_head is quantized"):
+        _model(_mxfp8_model_path(tmp_path, exclusions))
+    tied = tmp_path / "tied"
+    tied.mkdir()
+    raw = _raw_config()
+    raw["text_config"]["tie_word_embeddings"] = True
+    (tied / "config.json").write_text(json.dumps(raw))
+    (tied / "hf_quant_config.json").write_text((tmp_path / "hf_quant_config.json").read_text())
+    _model(str(tied))
 
 
 def test_other_quantization_is_refused(tmp_path):

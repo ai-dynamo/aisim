@@ -116,6 +116,10 @@ class NemotronShortcutConfig:
             index_head_dim = INDEXER_HEAD_DIM
         if sparse_attention and index_head_dim != INDEXER_HEAD_DIM:
             raise ValueError(f"vLLM builds a {INDEXER_HEAD_DIM}-dim indexer; got index_head_dim {index_head_dim}")
+        # vLLM's sparse attention attends over one KV head; full attention takes any count.
+        kv_heads = config.get("num_key_value_heads", config.get("num_attention_heads"))
+        if sparse_attention and any(kind in ATTENTION_LAYER_KINDS for kind in layer_types) and kv_heads != 1:
+            raise ValueError(f"vLLM's Nemotron shortcut sparse attention needs num_key_value_heads 1, got {kv_heads!r}")
         return cls(
             layer_types=tuple(layer_types),
             **values,
