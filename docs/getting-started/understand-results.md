@@ -265,6 +265,9 @@ has Dashboard and Request timeline tabs. It contains:
 - Conversation-level input footprint, completion status, lifecycle records,
   and a searchable conversation/worker timeline with request details.
 
+The HTML dashboard omits `running_sessions`. These counts are available in
+`telemetry-samples.jsonl`.
+
 The timeline uses thin interval lines and horizontal scrolling without zoom.
 Profiling spans the native admission window; intervals crossing its end are
 clipped in the view. Complete terminal records, including grace tails, remain

@@ -1051,6 +1051,33 @@ mod tests {
     }
 
     #[test]
+    fn capture_distinguishes_absent_and_unknown_running_sessions() {
+        let mut row = ReplayTelemetrySample {
+            phase: "profile",
+            sample: sample(0, ReplayTelemetrySampleKind::Baseline, 0.0, 0.0),
+        };
+        let absent = serde_json::to_value(&row).unwrap();
+        assert!(absent.get("running_sessions").is_none());
+
+        let mut sessions = RunningSessions::default();
+        sessions.record_worker("prefill", 0, None);
+        sessions.record_worker("decode", 1, Some(FxHashSet::default()));
+        row.sample.running_sessions = Some(sessions.finish());
+
+        let encoded = serde_json::to_value(&row).unwrap();
+        assert_eq!(
+            encoded["running_sessions"],
+            serde_json::json!({
+                "fleet_running_sessions": null,
+                "workers": [
+                    {"role": "prefill", "worker_id": 0, "running_sessions": null},
+                    {"role": "decode", "worker_id": 1, "running_sessions": 0}
+                ]
+            })
+        );
+    }
+
+    #[test]
     fn capture_exports_unavailable_means_as_null() {
         let row = ReplayTelemetrySample {
             phase: "profile",
