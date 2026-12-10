@@ -92,9 +92,8 @@ pub use perfmodel::{
 };
 
 // The imported perf-model sources historically used additional crate-root
-// module paths. Keep these module aliases crate-private so the mirror subtree
-// can stay mechanically syncable while external users use `perfmodel::*` for
-// advanced APIs.
+// module paths. Keep these module aliases crate-private so that source keeps
+// its paths while external users use `perfmodel::*` for advanced APIs.
 #[allow(unused_imports)]
 pub(crate) use perfmodel::{
     common, config, fpm, memo, memory, operators, perf_database, repo_relative, session,
