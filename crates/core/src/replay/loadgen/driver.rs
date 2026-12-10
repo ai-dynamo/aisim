@@ -319,6 +319,27 @@ struct SessionRuntime {
     in_flight: Option<Uuid>,
 }
 
+impl SessionRuntime {
+    fn has_turns_left(&self) -> bool {
+        self.next_turn_index < self.turns.len()
+    }
+
+    // Every write of `next_turn_index` after construction goes through here,
+    // which keeps the driver's count of sessions with turns left exact.
+    fn set_next_turn(&mut self, next_turn_index: usize, unfinished_sessions: &mut usize) {
+        *unfinished_sessions -= usize::from(self.has_turns_left());
+        self.next_turn_index = next_turn_index;
+        *unfinished_sessions += usize::from(self.has_turns_left());
+    }
+}
+
+fn count_unfinished(sessions: &[SessionRuntime]) -> usize {
+    sessions
+        .iter()
+        .filter(|session| session.has_turns_left())
+        .count()
+}
+
 #[derive(Debug)]
 enum PromptTokens {
     // Trace prompts stay in their compact on-disk representation until
@@ -709,6 +730,7 @@ impl AgenticState {
     fn on_node_terminal(
         &mut self,
         sessions: &mut [SessionRuntime],
+        unfinished_sessions: &mut usize,
         ready_sessions: &mut BinaryHeap<ReadySession>,
         node_index: usize,
         now_ms: f64,
@@ -780,7 +802,7 @@ impl AgenticState {
                             self.node_states[pending_node] = AgenticNodeState::Skipped;
                             let session = &mut sessions[pending_node];
                             session.next_ready_at_ms = None;
-                            session.next_turn_index = session.turns.len();
+                            session.set_next_turn(session.turns.len(), unfinished_sessions);
                             self.record_lifecycle(
                                 now_ms,
                                 play_index,
@@ -951,6 +973,8 @@ pub struct WorkloadDriver {
     agentic_profile: Option<AgenticProfileState>,
     agentic_speedup: f64,
     sessions: Vec<SessionRuntime>,
+    // Sessions with unfinished turns (`next_turn_index < turns.len()`).
+    unfinished_sessions: usize,
     output_stream: SyntheticOutputStream,
     in_flight: FxHashMap<Uuid, InFlightTurn>,
     agentic_settling: FxHashMap<Uuid, usize>,
@@ -1108,8 +1132,9 @@ impl WorkloadDriver {
                         state.ready_nodes[state.node_to_play[index]] -= 1;
                     }
                     *node = AgenticNodeState::Censored;
-                    self.sessions[index].next_ready_at_ms = None;
-                    self.sessions[index].next_turn_index = self.sessions[index].turns.len();
+                    let session = &mut self.sessions[index];
+                    session.next_ready_at_ms = None;
+                    session.set_next_turn(session.turns.len(), &mut self.unfinished_sessions);
                     state.plays[state.node_to_play[index]].censored = true;
                     censored += 1;
                 }
@@ -1320,6 +1345,7 @@ impl WorkloadDriver {
             state.completion_dependents[index] = Vec::new();
         }
         self.sessions.extend(appended.sessions);
+        self.unfinished_sessions += appended.unfinished_sessions;
         state.identities.extend(added.identities);
         state.node_states.extend(added.node_states);
         state
@@ -2336,6 +2362,7 @@ impl WorkloadDriver {
             agentic_preparation: None,
             agentic_profile: None,
             agentic_speedup: speedup,
+            unfinished_sessions: count_unfinished(&sessions),
             sessions,
             output_stream: SyntheticOutputStream::new(),
             in_flight: FxHashMap::default(),
@@ -2694,6 +2721,7 @@ impl WorkloadDriver {
             agentic_preparation: None,
             agentic_profile: None,
             agentic_speedup: 1.0,
+            unfinished_sessions: count_unfinished(&sessions),
             sessions,
             output_stream: SyntheticOutputStream::new(),
             in_flight: FxHashMap::default(),
@@ -2820,6 +2848,7 @@ impl WorkloadDriver {
             agentic_preparation: None,
             agentic_profile: None,
             agentic_speedup: 1.0,
+            unfinished_sessions: count_unfinished(&sessions),
             sessions,
             output_stream: SyntheticOutputStream::new(),
             in_flight: FxHashMap::default(),
@@ -3652,7 +3681,7 @@ impl WorkloadDriver {
             .expect("validated in-flight request must still exist");
         let session = &mut self.sessions[in_flight.session_index];
         session.in_flight = None;
-        session.next_turn_index = next_turn_index;
+        session.set_next_turn(next_turn_index, &mut self.unfinished_sessions);
         session.next_ready_at_ms = next_ready_at_ms;
         if session_ended {
             session.cumulative_tokens = Vec::new();
@@ -3692,6 +3721,7 @@ impl WorkloadDriver {
             SchedulingPolicy::Agentic(state) => {
                 state.on_node_terminal(
                     &mut self.sessions,
+                    &mut self.unfinished_sessions,
                     &mut self.ready_sessions,
                     resolution.session_index,
                     now_ms,
@@ -3775,18 +3805,16 @@ impl WorkloadDriver {
         {
             return false;
         }
+        debug_assert_eq!(
+            self.unfinished_sessions,
+            count_unfinished(&self.sessions),
+            "unfinished-session count must match the sessions"
+        );
         self.in_flight.is_empty()
             && self.agentic_settling.is_empty()
             // Failed plays can leave queued entries for skipped nodes. Only a
             // session with unfinished turns proves that work remains.
-            && !self.ready_sessions.peek().is_some_and(|ready| {
-                let session = &self.sessions[ready.session_index];
-                session.next_turn_index < session.turns.len()
-            })
-            && self
-                .sessions
-                .iter()
-                .all(|session| session.next_turn_index >= session.turns.len())
+            && self.unfinished_sessions == 0
     }
 
     pub fn total_turns(&self) -> usize {
