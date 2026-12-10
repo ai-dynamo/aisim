@@ -283,6 +283,7 @@ impl SchedulerRank {
         Ok(Self {
             core: EngineCore::Custom(scheduler),
             handoff_requests: HashMap::new(),
+            request_handoffs: Box::default(),
             timing,
             dp_rank: identity.dp_rank,
             group_pricing: config.decode_speedup_ratio == 1.0,
