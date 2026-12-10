@@ -231,6 +231,10 @@ pub enum GemmQuantMode {
     Fp8Static,
     Sq,
     Fp8Block,
+    /// Reserved wire slot. Python no longer offers `fp8_ootb`, so nothing builds this
+    /// variant. It keeps its place because bincode encodes a variant by position:
+    /// removing it renumbers the three variants below it, which needs an
+    /// `ENGINE_SPEC_SCHEMA_VERSION` bump. Remove it together with that bump.
     Fp8Ootb,
     Nvfp4,
     Nvfp4Wo,
