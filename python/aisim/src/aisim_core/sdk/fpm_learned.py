@@ -1031,7 +1031,7 @@ def training_nextn(
         depth = nextn or 0
     if depth > _MAX_TRAINED_NEXTN:
         raise ValueError(
-            f"recorded MTP depth {depth} is outside [0, {_MAX_TRAINED_NEXTN}], the depths a configuration accepts"
+            f"recorded MTP depth {depth} is outside [0, {_MAX_TRAINED_NEXTN}], the learned FPM training range"
         )
     _require_verify_widths(iterations, depth, full=bool(recorded))
     return depth

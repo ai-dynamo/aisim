@@ -43,6 +43,7 @@ pub(crate) use common::hashing::{
 };
 #[cfg(all(test, feature = "python"))]
 pub(crate) use common::protocols::{DirectRequest, MockEngineArgs};
+pub use common::protocols::{DirectRequest as SchedulerRequest, OutputSignal};
 pub use common::running_mean::RunningMean;
 pub use common::speculative::normalize_conditional_accept_rates;
 pub use config::{AfdAPoolConfig, AfdEngineConfig, AfdFPoolConfig};
@@ -63,7 +64,7 @@ pub use handoff::{
 };
 pub(crate) use kv_manager::GroupedPrefixRules;
 #[cfg(feature = "python")]
-pub(crate) use kv_manager::VllmRuleVersion;
+pub(crate) use kv_manager::{StateAlignRules, VllmRuleVersion};
 pub use kvcr::{KvcrG3Stats, KvcrLocalG2Stats, KvcrPullCounts, KvcrStats};
 pub use protocol::{
     Admission, CacheTierAttribution, Command, CommandEffects, CommandResult, DecodeAcceptance,
@@ -73,13 +74,16 @@ pub use protocol::{
     PressureState, Request, StoredBlocks, TtftMilestone,
 };
 pub use runtime::{Engine, EngineFactory};
-pub use scheduler::SchedulerRank;
 #[cfg(all(test, feature = "python"))]
 pub(crate) use scheduler::VllmCore;
 #[cfg(feature = "python")]
 pub(crate) use scheduler::afd::timing::AfdTimingModel;
 #[cfg(test)]
 pub(crate) use scheduler::afd::timing::tests::provider_for as afd_timing_provider_for;
+pub use scheduler::{
+    AdmissionEvent, EnginePassResult, HandoffCommand, MockerMetrics, Scheduler, SchedulerBuilder,
+    SchedulerCommandEffects, SchedulerCommandResult, SchedulerLifecycleEvent, SchedulerRank,
+};
 #[cfg(all(test, feature = "python"))]
 pub(crate) use timing::tests::assert_phase_bits;
 pub use timing::{

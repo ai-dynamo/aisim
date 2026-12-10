@@ -1502,6 +1502,7 @@ fn canceled_handoff_completion_does_not_refinalize_a_finished_request() {
     let decode_completed_at = runtime.now_ms;
     runtime
         .process_decode_signal(
+            None,
             OutputSignal {
                 uuid,
                 token_id: Some(42),
@@ -4696,7 +4697,7 @@ mod agentic_pd_qualification {
                         replay.process_prefill_signal(signal).unwrap();
                     } else {
                         let now_ms = replay.now_ms;
-                        replay.process_decode_signal(signal, now_ms).unwrap();
+                        replay.process_decode_signal(None, signal, now_ms).unwrap();
                     }
                 }
                 assert_eq!(replay.admission.agentic_phase_evidence().unwrap(), before);

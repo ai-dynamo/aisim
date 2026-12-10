@@ -196,6 +196,12 @@ The exported pass-local cache counters are null when no such observation was
 made in that interval. A measured cold miss has zero hits and a positive token
 denominator. Grouped-cache `total_blocks` is null; use its byte capacity.
 
+The optional `traffic.rank_output_tokens` array attributes delivered tokens
+to the producing worker and attention DP rank. Rows with zero delivered tokens
+are omitted. Disaggregated replay attributes client-visible output to decode
+workers. A row can refer to a worker that retired before the client received
+its output.
+
 Delivered-token counters include tokens delivered before cancellation; headline
 output throughput still uses the existing completed-request cohort. When
 detokenization is configured, tokens enter the interval in which the client

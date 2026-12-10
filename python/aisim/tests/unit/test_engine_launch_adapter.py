@@ -231,6 +231,25 @@ def test_speculative_launch_and_mismatch_query_reject_unsupported_chain(local_ta
         _native_launch(engine)
 
 
+@pytest.mark.parametrize("backend", ["vllm", "sglang"])
+@pytest.mark.parametrize("depth", [6, 7])
+def test_expanded_mtp_depth_survives_native_launch_and_mismatch_query(local_target, backend, depth):
+    cost = {"kind": "mtp", "params": {"depth": depth}}
+    timing = {**_timing_config(local_target, backend), "speculation": cost}
+    engine = {
+        "backend": backend,
+        "worker_type": "decode",
+        "num_gpu_blocks": 64,
+        "aic_nextn_accept_rates": ",".join(["1"] * depth),
+        "timing_model": {"type": "external", "provider": "ais", "config": timing},
+    }
+    restored = _native_launch(engine)
+    assert restored["engine"]["aic_nextn"] == depth
+    assert restored["engine"]["timing_model"]["config"]["speculation"] == cost
+    assert RustForwardPassPerfModel.config_engine_launch_mismatches(restored, config=timing) == []
+    assert _native_launch(restored["engine"]) == restored
+
+
 @pytest.mark.parametrize("kind", ["ngram", "mtp", "eagle3"])
 @pytest.mark.parametrize("depth_input", ["omitted", "null", "explicit"])
 def test_canonical_depth_defaults_match_replay_role(local_target, kind, depth_input):

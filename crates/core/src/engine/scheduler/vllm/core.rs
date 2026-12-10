@@ -865,8 +865,8 @@ pub(crate) struct VllmCore {
     native_host_offload: Option<VllmHostOffloadAdapter>,
     /// A host transfer completed while destinations were deferred.
     destination_retry_ready: bool,
-    wave_step: u64,
-    attention_dp_size: u32,
+    /// Whether the next pass defers new prefills for attention-DP balancing.
+    pub(super) throttle_prefills: bool,
     prefill_capacity_bound: bool,
     passes_executed: u64,
     belady_oracle: Option<BeladyOracle>,
@@ -1413,8 +1413,7 @@ impl VllmCore {
             prefix_hash_memo,
             native_host_offload,
             destination_retry_ready: false,
-            wave_step: 0,
-            attention_dp_size: 1,
+            throttle_prefills: false,
             prefill_capacity_bound: false,
             passes_executed: 0,
             last_pass_end_ms: None,
@@ -1444,11 +1443,21 @@ impl VllmCore {
         })
     }
 
-    pub(crate) fn prepare_group_pass(&mut self, wave_step: u64, dp_size: u32) {
-        self.wave_step = wave_step;
-        self.attention_dp_size = dp_size;
-        // Idle siblings also participate in the shared completion boundary.
+    /// The rank's group is about to schedule a pass. Idle siblings also
+    /// participate in the shared completion boundary.
+    pub(crate) fn begin_group_pass(&mut self) {
         self.sampled_prompt_tokens = 0;
+    }
+
+    /// The rank's group is about to schedule step `wave_step` of its wave.
+    #[cfg(test)]
+    pub(crate) fn prepare_group_pass(&mut self, wave_step: u64, dp_size: u32) {
+        self.throttle_prefills = crate::engine::scheduler::interface::throttles_prefills(
+            wave_step,
+            dp_size,
+            self.args.prefill_schedule_interval,
+        );
+        self.begin_group_pass();
     }
 
     #[cfg(test)]
@@ -3513,19 +3522,14 @@ impl VllmCore {
         let poll_index = self.passes_executed;
         self.release_due_activations(poll_index, now_ms);
         let mut token_budget = self.args.max_num_batched_tokens.unwrap_or(usize::MAX);
-        let cadence_step = self.wave_step.is_multiple_of(
-            u64::try_from(self.args.prefill_schedule_interval)
-                .expect("prefill schedule interval fits in u64"),
-        );
         let has_running_decode = self.state.running.iter().any(|uuid| {
             self.state
                 .requests
                 .get(uuid)
                 .is_some_and(VllmRequestState::prompt_is_prebuilt)
         });
-        let defer_prefills = self.attention_dp_size > 1
+        let defer_prefills = self.throttle_prefills
             && self.args.engine_type == EngineType::Vllm
-            && !cadence_step
             && !self.prefill_capacity_bound
             && has_running_decode;
         let waiting_capacity_hint = self
