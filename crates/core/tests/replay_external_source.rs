@@ -10,7 +10,7 @@ use std::num::NonZeroU32;
 use std::rc::Rc;
 
 use aisim_core::engine::{Backend, EngineConfig, TimingModelConfig};
-use aisim_core::replay::loadgen::{WorkloadDriver, load_agentic_mooncake};
+use aisim_core::replay::loadgen::{AgenticSnapshotOptions, WorkloadDriver, load_agentic_mooncake};
 use aisim_core::replay::{
     AgenticRuntimeIdentity, CURRENT_REPLAY_SPEC_VERSION, DirectRequest, PerRequestRecord,
     ReplayCaptureOptions, ReplayComposition, ReplayDeterminism, ReplayEngineConfig,
@@ -674,6 +674,7 @@ fn disaggregated_running_sessions_use_authored_conversation_ids(
 fn running_sessions_report_unknown_for_synthetic_legacy_agentic_ids(
     #[values(false, true)] disaggregated: bool,
     #[values(None, Some("agentic-session"))] session_id: Option<&str>,
+    #[values(false, true)] snapshot: bool,
 ) {
     let file = tempfile::NamedTempFile::new().unwrap();
     let mut row = serde_json::json!({
@@ -687,7 +688,20 @@ fn running_sessions_report_unknown_for_synthetic_legacy_agentic_ids(
     }
     std::fs::write(file.path(), row.to_string()).unwrap();
     let graph = load_agentic_mooncake(file.path(), 4).unwrap();
-    let driver = WorkloadDriver::new_agentic_trace(graph, 4).unwrap();
+    let driver = if snapshot {
+        let prepared = graph
+            .into_prepared_snapshots(1, AgenticSnapshotOptions::seeded(0))
+            .unwrap();
+        let mut probe =
+            WorkloadDriver::new_agentic_snapshots(prepared.clone(), 4, true, 1.0).unwrap();
+        let ready = probe.pop_ready(0.0, 1);
+        let context = ready[0].request.replay_context.as_ref().unwrap();
+        let conversation_id = &context.agentic.as_ref().unwrap().conversation_id;
+        assert_eq!(context.session_id(), Some(conversation_id.as_str()));
+        WorkloadDriver::new_agentic_snapshots(prepared, 4, true, 1.0).unwrap()
+    } else {
+        WorkloadDriver::new_agentic_trace(graph, 4).unwrap()
+    };
     let report = Replayer::new(
         spec(Backend::Vllm, disaggregated),
         ReplayEngineFactory::new(),
@@ -712,6 +726,43 @@ fn running_sessions_report_unknown_for_synthetic_legacy_agentic_ids(
             .fleet_running_sessions,
         session_id.map(|_| 1)
     );
+}
+
+#[test]
+fn sglang_running_sessions_include_the_forward_awaiting_observation() {
+    let spec = spec_with(Backend::Sglang, false, 1, 10.0, |rank| {
+        rank.sglang.host_loop = true;
+    });
+    let request = DirectRequest {
+        replay_context: Some(ReplayRequestContext {
+            session_id: Some("session".into()),
+            ..Default::default()
+        }),
+        ..direct_request(1, 1, Some(0.0))
+    };
+    let report = Replayer::new(spec, ReplayEngineFactory::new())
+        .unwrap()
+        .with_runtime_input(ReplayRuntimeInput::Requests(VecDeque::from([request])))
+        .with_telemetry_capture(1.0)
+        .unwrap()
+        .run()
+        .unwrap();
+    let capture = report.telemetry.unwrap();
+    // The first forward produces the only output token at 10 ms.
+    for ms in 1..=10 {
+        let row = capture
+            .samples
+            .iter()
+            .find(|row| row.sample.sampled_at_ms == f64::from(ms))
+            .unwrap();
+        let counts = row.sample.running_sessions.as_ref().unwrap();
+        let expected = Some(usize::from(ms < 10));
+        assert_eq!(counts.fleet_running_sessions, expected, "sample at {ms} ms");
+        assert_eq!(
+            counts.workers[0].running_sessions, expected,
+            "sample at {ms} ms"
+        );
+    }
 }
 
 struct Failing {

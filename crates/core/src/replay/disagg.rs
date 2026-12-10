@@ -1391,6 +1391,8 @@ where
     ) -> Self {
         sink.set_preparing(self.admission.is_agentic_preparing());
         let mut runtime = self.with_telemetry_runtime(interval_ms, Box::new(sink.clone()));
+        runtime.prefill_engine.enable_running_session_capture();
+        runtime.decode_engine.enable_running_session_capture();
         runtime.telemetry_capture = Some(sink);
         runtime.collector.set_capture_per_request(true);
         runtime

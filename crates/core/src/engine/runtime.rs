@@ -13,7 +13,7 @@ use crate::engine::external_kv_connector::KvConnector;
 use crate::engine::generalized::{EngineIdentity, GeneralizedMockerEngine, RankIdentity};
 use crate::engine::host_offload::{G2Binding, SharedG2Pool};
 use crate::engine::scheduler::{Scheduler, SchedulerBuilder, SchedulerRank, engine_seed_offset};
-use crate::engine::{EngineConfig, TimingModel};
+use crate::engine::{Backend, EngineConfig, TimingModel};
 
 /// A single-rank or attention-DP engine.
 pub type Engine = GeneralizedMockerEngine<SchedulerRank>;
@@ -175,6 +175,12 @@ impl EngineFactory {
     /// (vLLM `launch`).
     pub(crate) fn can_hold_outputs(&self) -> bool {
         self.config.launch.is_some()
+    }
+
+    pub(crate) fn uses_sglang_host_loop(&self) -> bool {
+        self.scheduler.is_none()
+            && self.config.backend == Backend::Sglang
+            && self.config.sglang.host_loop
     }
 
     /// Build one scheduler/KV/timing rank with an explicit identity.

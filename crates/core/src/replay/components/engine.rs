@@ -61,6 +61,8 @@ struct LogicalWorker {
     /// accounting for cancellation before prefill completion.
     in_flight_by_rank: Vec<BTreeSet<Uuid>>,
     pending_pass: Option<PendingPass>,
+    // SGLang's host loop observes this forward in the next pass.
+    previous_forward_requests: Vec<Uuid>,
     consecutive_same_timestamp_retries: usize,
     same_timestamp_countdown: Option<usize>,
     #[cfg(test)]
@@ -201,6 +203,7 @@ where
     factory: ReplayRoleFactory,
     startup_time_ms: Option<f64>,
     capture_artifact_kv_events: bool,
+    capture_sglang_overlap: bool,
     observation: PhantomData<Observation>,
 }
 
@@ -247,6 +250,7 @@ where
             factory,
             startup_time_ms,
             capture_artifact_kv_events: false,
+            capture_sglang_overlap: false,
             observation: PhantomData,
         };
         for _ in 0..num_workers {
@@ -260,6 +264,10 @@ where
     /// Normal engine and Router runs leave this disabled and avoid the clone.
     pub(crate) fn set_artifact_kv_capture(&mut self, capture: bool) {
         self.capture_artifact_kv_events = capture;
+    }
+
+    pub(crate) fn enable_running_session_capture(&mut self) {
+        self.capture_sglang_overlap = self.factory.uses_sglang_host_loop();
     }
 
     /// Enable rank-level replay telemetry before execution starts.
@@ -478,6 +486,7 @@ where
             telemetry,
             in_flight_by_rank: vec![BTreeSet::new(); dp_size],
             pending_pass: None,
+            previous_forward_requests: Vec::new(),
             consecutive_same_timestamp_retries: 0,
             same_timestamp_countdown: None,
             #[cfg(test)]
@@ -790,19 +799,21 @@ where
                     Some(sessions)
                 },
             );
-            // The eager scheduler can finish a request internally before the
-            // shared pass boundary. Include committed IDs while Replay still
-            // owns them so such requests remain visible during the pass.
+            // Keep committed requests visible until Replay observes the
+            // forward, even if the eager scheduler has already removed them.
             let sessions = sessions.and_then(|mut sessions| {
-                if let Some(pass) = &worker.pending_pass {
-                    for uuid in &pass.committed_requests {
-                        if worker
-                            .in_flight_by_rank
-                            .iter()
-                            .any(|ids| ids.contains(uuid))
-                        {
-                            sessions.insert(collector.running_session_key(uuid)?);
-                        }
+                let committed = worker
+                    .pending_pass
+                    .iter()
+                    .flat_map(|pass| &pass.committed_requests)
+                    .chain(&worker.previous_forward_requests);
+                for uuid in committed {
+                    if worker
+                        .in_flight_by_rank
+                        .iter()
+                        .any(|ids| ids.contains(uuid))
+                    {
+                        sessions.insert(collector.running_session_key(uuid)?);
                     }
                 }
                 Some(sessions)
@@ -1261,19 +1272,22 @@ where
                 completion.stage
             );
         }
-        let pending = self
-            .required_worker_mut(completion.worker_id)?
+        let capture_sglang_overlap = self.capture_sglang_overlap;
+        let worker = self.required_worker_mut(completion.worker_id)?;
+        let pending = worker
             .pending_pass
             .take()
             .context("offline replay completed a worker with no pass in flight")?;
         if pending.pass_id != completion.pass_id {
             bail!("offline replay generalized-engine pass ID mismatch");
         }
-        let completed = self
-            .required_worker_mut(completion.worker_id)?
+        let completed = worker
             .engine
             .complete_pass(completion.pass_id, now_ms)
             .map_err(crate::replay::error::engine_boundary)?;
+        if capture_sglang_overlap {
+            worker.previous_forward_requests = pending.committed_requests;
+        }
         let mut payloads = Vec::with_capacity(completed.effects.by_rank.len());
         for rank in completed.effects.into_by_rank() {
             let worker = self.required_worker(completion.worker_id)?;
