@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import ast
-import csv
 import json
 import subprocess
 import sys
@@ -26,7 +25,6 @@ from collector.model_cases import (
 pytestmark = pytest.mark.unit
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-SUPPORT_MATRIX_ROOT = REPO_ROOT / "src" / "aisim_core" / "systems" / "support_matrix"
 
 
 def _planned_moe_modes(monkeypatch, backend: str, model_path: str, sm_version: int) -> set[str]:
@@ -1564,25 +1562,6 @@ def test_module_plan_keeps_only_the_heads_of_declared_tensor_parallel_shards(bac
         by_model.setdefault(case.model_path, set()).add(case.num_heads)
     assert by_model["zai-org/GLM-5.2"] == {64, 32, 16, 8, 4}
     assert by_model["deepseek-ai/DeepSeek-V3.2"] == {128, 64, 32, 16, 8}
-
-
-def test_support_matrix_models_have_model_case_aliases():
-    case_aliases = set()
-    for path in (REPO_ROOT / "collector" / "cases" / "models").glob("*_cases.yaml"):
-        data = path.read_text(encoding="utf-8")
-        for line in data.splitlines():
-            stripped = line.strip()
-            if stripped.startswith("model_path: "):
-                case_aliases.add(stripped.removeprefix("model_path: ").strip())
-            elif stripped.startswith("- "):
-                case_aliases.add(stripped.removeprefix("- ").strip())
-
-    support_matrix_models = set()
-    for path in SUPPORT_MATRIX_ROOT.glob("*.csv"):
-        with path.open(encoding="utf-8") as f:
-            support_matrix_models.update(row["HuggingFaceID"] for row in csv.DictReader(f))
-
-    assert support_matrix_models <= case_aliases
 
 
 def test_support_matrix_moe_alias_generates_targeted_cases(monkeypatch):

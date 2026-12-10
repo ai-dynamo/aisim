@@ -146,14 +146,7 @@ def test_model_graph_rejects_source_when_layer_override_removes_all_moe_operator
 
 
 class TestSupportedModels:
-    """Test default models configuration from support_matrix.csv."""
-
-    def test_get_default_models_function_exists(self):
-        """Test that get_default_models function exists and returns content."""
-        assert hasattr(common, "get_default_models")
-        models = common.get_default_models()
-        assert isinstance(models, set)
-        assert len(models) > 0
+    """Test the default models and their bundled configurations."""
 
     @pytest.mark.parametrize(
         "hf_id",
@@ -177,8 +170,7 @@ class TestSupportedModels:
     )
     def test_specific_models_are_in_default_list(self, hf_id):
         """Test that specific models are in the default list."""
-        models = common.get_default_models()
-        assert hf_id in models
+        assert hf_id in common.DefaultHFModels
 
     def test_model_configs_have_correct_structure(self):
         """Test that model configurations have the expected structure."""

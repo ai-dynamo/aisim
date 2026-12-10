@@ -1,6 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import csv
+from pathlib import Path
+
 import pytest
 from tools.support_matrix.support_matrix import SupportMatrix
 
@@ -8,6 +11,8 @@ from aisim_core.sdk import common
 from aisim_core.sdk.utils import get_model_config_from_model_path
 
 pytestmark = pytest.mark.unit
+
+FPE_SUPPORT_MATRIX_ROOT = Path(__file__).resolve().parents[3] / "src" / "aisim_core" / "systems" / "fpe_support_matrix"
 
 QWEN3_VL_MODELS = (
     "Qwen/Qwen3-VL-2B-Instruct",
@@ -45,8 +50,12 @@ def test_retired_models_are_excluded_only_from_default_matrix_generation():
 
 
 def test_retired_models_are_absent_from_checked_in_support_matrix():
-    checked_in_models = {row["HuggingFaceID"] for row in common.get_support_matrix()}
+    checked_in_models = set()
+    for path in FPE_SUPPORT_MATRIX_ROOT.glob("*.csv"):
+        with path.open(encoding="utf-8", newline="") as f:
+            checked_in_models.update(row["HuggingFaceID"] for row in csv.DictReader(f))
 
+    assert checked_in_models
     assert common.RetiredSupportMatrixHFModels.isdisjoint(checked_in_models)
 
 

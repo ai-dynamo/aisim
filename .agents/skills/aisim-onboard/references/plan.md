@@ -130,11 +130,9 @@ route, the plan has no GPU steps: it reuses published data and existing results 
    their own measurements and step captures.
 6. **Code support.** Whether this checkout builds and prices the model: run the CPU checks of
    [step 1](../../aisim-onboard-model-code/SKILL.md#1-check-what-already-works) for each cell. The
-   packaged support matrices under `python/aisim/src/aisim_core/systems/` record earlier probes:
-   `fpe_support_matrix/<system>.csv` with the source SHA each row ran at (`SourceSHA`), and
-   `support_matrix/<system>.csv` with no SHA, from the older `aiconfigurator cli default` command
-   rather than engine replay. That second matrix is frozen and is not updated. A passing row is
-   not accuracy; a missing row is unknown, not unsupported.
+   packaged support matrix under `python/aisim/src/aisim_core/systems/` records earlier probes:
+   `fpe_support_matrix/<system>.csv` with the source SHA each row ran at (`SourceSHA`). A passing
+   row is not accuracy; a missing row is unknown, not unsupported.
 
 ## Decide reuse
 

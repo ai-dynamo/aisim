@@ -8,12 +8,14 @@ import subprocess
 import sys
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 pytestmark = pytest.mark.unit
 
 VERIFY_RELEASE_WHEELS = Path(__file__).resolve().parents[3] / "tools" / "verify_release_wheels.py"
+VERIFY_INSTALLED_LAYERS = Path(__file__).resolve().parents[3] / "tools" / "verify_installed_package_layers.py"
 
 
 @pytest.fixture
@@ -234,6 +236,47 @@ def test_release_verifier_rejects_packaged_operation_data(verifier, monkeypatch,
     monkeypatch.setattr(verifier, "PACKAGE_ROOT", tmp_path)
     with pytest.raises(RuntimeError, match="must come from the pinned dataset"):
         verifier._verify_wheel(wheel, set())
+
+
+@pytest.mark.parametrize("member", ["h200_sxm.csv", "index.json", ""])
+def test_release_verifier_rejects_the_legacy_support_matrix(verifier, monkeypatch, tmp_path, member):
+    wheel = _release_wheel(
+        tmp_path,
+        verifier,
+        extra=["aisim_core/systems/fpe_support_matrix/h200_sxm.csv", f"aisim_core/systems/support_matrix/{member}"],
+    )
+    monkeypatch.setattr(verifier, "PACKAGE_ROOT", tmp_path)
+    with pytest.raises(RuntimeError, match="removed legacy support matrix") as exc:
+        verifier._verify_wheel(wheel, set())
+    assert f"aisim_core/systems/support_matrix/{member}" in str(exc.value)
+    assert "fpe_support_matrix" not in str(exc.value)
+
+
+def test_release_verifier_accepts_the_fpe_support_matrix(verifier, monkeypatch, tmp_path):
+    wheel = _release_wheel(tmp_path, verifier, extra=["aisim_core/systems/fpe_support_matrix/h200_sxm.csv"])
+    monkeypatch.setattr(verifier, "PACKAGE_ROOT", tmp_path)
+    assert "aisim_core/systems/fpe_support_matrix/h200_sxm.csv" in verifier._verify_wheel(wheel, set())
+
+
+@pytest.mark.parametrize(
+    ("matrix", "rejected"),
+    [("support_matrix", True), ("fpe_support_matrix", False)],
+)
+def test_installed_verifier_rejects_only_the_legacy_support_matrix(monkeypatch, matrix, rejected):
+    spec = importlib.util.spec_from_file_location("verify_installed_package_layers", VERIFY_INSTALLED_LAYERS)
+    installed = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(installed)
+    member = f"aisim_core/systems/{matrix}/h200_sxm.csv"
+    distribution = SimpleNamespace(files=("aisim/__init__.py", member))
+    monkeypatch.setattr(installed.importlib.metadata, "distribution", lambda name: distribution)
+    monkeypatch.setattr(installed, "_require_distribution_files", lambda name, required: None)
+
+    if rejected:
+        with pytest.raises(RuntimeError, match="contains forbidden files") as exc:
+            installed._verify_payload()
+        assert member in str(exc.value)
+    else:
+        installed._verify_payload()
 
 
 def test_release_verifier_requires_the_op_latency_pin(verifier, monkeypatch, tmp_path):
