@@ -957,6 +957,7 @@ where
             metadata,
             replay_hashes,
             session_id,
+            synthetic_session_id,
             turn_index,
         } = ready;
         let input_length = request.input_length();
@@ -975,6 +976,9 @@ where
             placement_session_id,
             registered,
         )?;
+        if synthetic_session_id {
+            self.collector.mark_synthetic_session(uuid);
+        }
         if let (Some(request_id), Some(play_id)) = (authored_request_id, play_id) {
             self.collector
                 .on_agentic_metadata(uuid, request_id, play_id, dispatched_at_ms);

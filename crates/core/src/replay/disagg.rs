@@ -2834,6 +2834,7 @@ where
             play_id,
             dispatched_at_ms,
             session_id,
+            synthetic_session_id,
             turn_index,
         } = ready;
         let session_metadata = session_id.clone().zip(turn_index);
@@ -2850,6 +2851,9 @@ where
             placement_session_id,
             registered,
         )?;
+        if synthetic_session_id {
+            self.collector.mark_synthetic_session(uuid);
+        }
         if let Some((session_id, turn_index)) = session_metadata {
             self.collector
                 .on_session_metadata(uuid, session_id, turn_index);
