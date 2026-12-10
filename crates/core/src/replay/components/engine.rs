@@ -144,14 +144,15 @@ impl RankMetricsState {
 
     fn rank_interval(&self, worker_id: usize) -> Option<ReplayRankSchedulerInterval> {
         let metrics = self.interval;
-        (metrics.preemptions != 0 || metrics.g1_prefix_cache_lookup.is_some()).then_some(
-            ReplayRankSchedulerInterval {
-                worker_id,
-                dp_rank: self.latest.dp_rank,
-                preemptions: metrics.preemptions,
-                g1_prefix_cache_lookup: metrics.g1_prefix_cache_lookup,
-            },
-        )
+        let observed_lookup = metrics
+            .g1_prefix_cache_lookup
+            .is_some_and(|counts| counts.query_count != 0);
+        (metrics.preemptions != 0 || observed_lookup).then_some(ReplayRankSchedulerInterval {
+            worker_id,
+            dp_rank: self.latest.dp_rank,
+            preemptions: metrics.preemptions,
+            g1_prefix_cache_lookup: metrics.g1_prefix_cache_lookup,
+        })
     }
 }
 
@@ -2443,6 +2444,11 @@ mod tests {
     fn retired_rank_interval_counters_are_folded_without_retaining_gauges() {
         let mut component = decode_component(1);
         component.enable_telemetry();
+        let lookup = crate::engine::PrefixCacheLookupCounts {
+            query_count: 1,
+            queried_tokens: 8,
+            matched_tokens: 4,
+        };
         component
             .update_scheduler_metrics(
                 0,
@@ -2452,11 +2458,7 @@ mod tests {
                     sglang_cache_hit_tokens: 3,
                     sglang_cache_total_tokens: 5,
                     preemptions_total: 4,
-                    g1_destination_lookup: Some(crate::engine::PrefixCacheLookupCounts {
-                        query_count: 1,
-                        queried_tokens: 8,
-                        matched_tokens: 4,
-                    }),
+                    g1_destination_lookup: Some(lookup),
                     ..Metrics::default()
                 },
                 true,
@@ -2474,12 +2476,13 @@ mod tests {
                 worker_id: 0,
                 dp_rank: 0,
                 preemptions: 4,
-                g1_prefix_cache_lookup: interval.g1_prefix_cache_lookup,
+                g1_prefix_cache_lookup: Some(lookup),
             }]
         );
         assert_eq!(interval.cache_hit_tokens, 3);
         assert_eq!(interval.cache_total_tokens, 5);
         assert_eq!(interval.preemptions, 4);
+        assert_eq!(interval.g1_prefix_cache_lookup, Some(lookup));
 
         let (_, next_interval, rows) = component.take_telemetry_snapshot().unwrap();
         assert_eq!(next_interval, ReplaySchedulerIntervalMetrics::default());
