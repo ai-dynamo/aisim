@@ -122,14 +122,15 @@ def test_trtllm_deepseek_v4_bf16_checks_packed_cache_requirement(mode, architect
 
 @pytest.mark.parametrize("mode", ["agg", "disagg"])
 @pytest.mark.parametrize("block_size", [64, 128])
-def test_sglang_fa4_keeps_evaluated_non_mla_page_size(mode, block_size, tmp_path):
+@pytest.mark.parametrize("hardware", ["b200_sxm", "gb200", "b300_sxm", "gb300"])
+def test_sglang_fa4_keeps_evaluated_non_mla_page_size(mode, block_size, hardware, tmp_path):
     from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
 
     candidate = (_agg_candidate if mode == "agg" else _disagg_candidate)(
         model_name="Qwen/Qwen3-8B",
         backend="sglang",
         backend_version="0.5.23",
-        hardware_sku="b200_sxm",
+        hardware_sku=hardware,
         systems_paths=[str(PACKAGED_SYSTEMS_DIR)],
         kvcache_quant_mode="bfloat16",
         attention_backend="fa4",
@@ -150,7 +151,7 @@ def test_sglang_fa4_keeps_evaluated_non_mla_page_size(mode, block_size, tmp_path
         )
 
     if block_size == 64:
-        with pytest.raises(SweeperCandidateError, match="SGLang FA4 non-MLA on SM100 requires a block size of 128"):
+        with pytest.raises(SweeperCandidateError, match="SGLang FA4 non-MLA on SM10.*requires a block size of 128"):
             export()
         assert not (tmp_path / "generated").exists()
     else:
@@ -161,11 +162,94 @@ def test_sglang_fa4_keeps_evaluated_non_mla_page_size(mode, block_size, tmp_path
             assert _cli_flag_value(args, "--page-size") == "128"
 
 
+@pytest.mark.parametrize("role", ["agg", "prefill", "decode"])
+@pytest.mark.parametrize("dtype", ["fp8", "fp8_e4m3", "bfloat16"])
+def test_sglang_fa4_fp8_kv_is_decode_only(role, dtype, tmp_path):
+    candidate = (_agg_candidate if role == "agg" else _disagg_candidate)(
+        model_name="Qwen/Qwen3-8B",
+        backend="sglang",
+        backend_version="0.5.23",
+        hardware_sku="b200_sxm",
+        kvcache_quant_mode=dtype,
+        attention_backend="flashinfer",
+        agg_block_size=128,
+        prefill_block_size=128,
+        decode_block_size=128,
+        adapters={},
+    )
+    candidate["config"][f"{role}_timing_model"] = {
+        "type": "external",
+        "provider": "ais",
+        "config": {"attention_backend": "fa4", "kvcache_quant_mode": dtype},
+    }
+
+    def export():
+        return generate_from_request(
+            from_sweeper_candidate(
+                candidate,
+                workload={"isl": 1024, "osl": 128},
+                generator_overrides={"K8sConfig.k8s_image": "serving:test"},
+                output_dir=str(tmp_path / "generated"),
+            )
+        )
+
+    if role != "decode" and dtype != "bfloat16":
+        with pytest.raises(SweeperCandidateError, match=f"{role}: SGLang FA4.*FP8 KV"):
+            export()
+        assert not (tmp_path / "generated").exists()
+    else:
+        args = export()[f"cli_args_{role}"]
+        assert _cli_flag_value(args, "--attention-backend") == "fa4"
+        assert _cli_flag_value(args, "--kv-cache-dtype") == ("bf16" if dtype == "bfloat16" else "fp8_e4m3")
+
+
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+@pytest.mark.parametrize("block_size", [16, 32, 64, 128])
+def test_sglang_trtllm_mha_keeps_evaluated_page_size(mode, block_size, tmp_path):
+    candidate = (_agg_candidate if mode == "agg" else _disagg_candidate)(
+        model_name="Qwen/Qwen3-8B",
+        backend="sglang",
+        backend_version="0.5.14",
+        hardware_sku="b200_sxm",
+        kvcache_quant_mode="bfloat16",
+        attention_backend="trtllm_mha",
+        agg_block_size=block_size,
+        prefill_block_size=block_size,
+        decode_block_size=block_size,
+        adapters={},
+    )
+
+    def export():
+        return generate_from_request(
+            from_sweeper_candidate(
+                candidate,
+                workload={"isl": 1024, "osl": 128},
+                generator_overrides={"K8sConfig.k8s_image": "serving:test"},
+                output_dir=str(tmp_path / "generated"),
+            )
+        )
+
+    if block_size == 128:
+        with pytest.raises(SweeperCandidateError, match="SGLang trtllm_mha requires a block size of 16, 32 or 64"):
+            export()
+        assert not (tmp_path / "generated").exists()
+    else:
+        artifacts = export()
+        for role in ("agg",) if mode == "agg" else ("prefill", "decode"):
+            args = artifacts[f"cli_args_{role}"]
+            assert _cli_flag_value(args, "--attention-backend") == "trtllm_mha"
+            assert _cli_flag_value(args, "--page-size") == str(block_size)
+
+
 @pytest.mark.parametrize("mode", ["agg", "disagg"])
 @pytest.mark.parametrize("release", ["0.32.0", "0.32.1rc0", "0.33.0"])
 @pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
-def test_vllm_fixed_blocks_validate_explicit_bf16_against_execution_dtype(mode, release, dtype, tmp_path):
+@pytest.mark.parametrize("source", ["directory", "cached-hub"])
+def test_vllm_fixed_blocks_validate_explicit_bf16_against_execution_dtype(
+    mode, release, dtype, source, monkeypatch, tmp_path
+):
     from aisim.capacity import estimate_kv_bytes_per_token
+    from aisim_core.sdk.hf_model_files import ModelFileCache
     from aisim_core.sdk.utils import _load_pre_downloaded_hf_config
 
     # Local text checkpoint uses existing bundled geometry; no weight files.
@@ -174,8 +258,18 @@ def test_vllm_fixed_blocks_validate_explicit_bf16_against_execution_dtype(mode, 
     checkpoint = tmp_path / "checkpoint"
     checkpoint.mkdir()
     (checkpoint / "config.json").write_text(json.dumps({"text_config": raw}))
+    model_path = str(checkpoint)
+    if source == "cached-hub":
+        monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+        model_path = f"test-org/cached-qwen-{mode}-{release}-{dtype}"
+        cache = ModelFileCache()
+        sha = "a" * 40
+        cache.write(model_path, sha, "config.json", (checkpoint / "config.json").read_bytes())
+        # A real sidecar, pinned beside the config, must also be available offline.
+        cache.write(model_path, sha, "hf_quant_config.json", b'{"quantization": {"quant_algo": "FP8"}}')
+        cache.pin(model_path, "main", sha)
     candidate = (_agg_candidate if mode == "agg" else _disagg_candidate)(
-        model_name=str(checkpoint),
+        model_name=model_path,
         backend="vllm",
         backend_version=release,
         hardware_sku="h200_sxm",
@@ -209,6 +303,119 @@ def test_vllm_fixed_blocks_validate_explicit_bf16_against_execution_dtype(mode, 
         artifacts = export()
         for role in ("agg",) if mode == "agg" else ("prefill", "decode"):
             assert _cli_flag_value(artifacts[f"cli_args_{role}"], "--kv-cache-dtype") == "bfloat16"
+
+
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+@pytest.mark.parametrize("source", ["model-name", "flat-override", "nested-override", "request-edit"])
+@pytest.mark.parametrize("dtype", ["FP8", "BF16"])
+def test_trtllm_bf16_validates_effective_serving_checkpoint(mode, source, dtype, tmp_path):
+    from dataclasses import replace
+
+    from aisim_core.sdk.utils import _load_pre_downloaded_hf_config
+
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    (checkpoint / "config.json").write_text(json.dumps(_load_pre_downloaded_hf_config("Qwen/Qwen3-32B")))
+    (checkpoint / "hf_quant_config.json").write_text(json.dumps({"quantization": {"kv_cache_quant_algo": dtype}}))
+    # Exercise a conflict introduced by the override, and a compatible override
+    # that supersedes the original FP8 checkpoint.
+    original_model = "Qwen/Qwen3-32B" if dtype == "FP8" else "Qwen/Qwen3-32B-FP8"
+    candidate = (_agg_candidate if mode == "agg" else _disagg_candidate)(
+        model_name=str(checkpoint) if source == "model-name" else original_model,
+        backend="trtllm",
+        backend_version="1.3.0rc21",
+        kvcache_quant_mode="bfloat16",
+        adapters={},
+    )
+    overrides = {"K8sConfig.k8s_image": "serving:test"}
+    if source == "flat-override":
+        overrides["ServiceConfig.model_path"] = str(checkpoint)
+    elif source == "nested-override":
+        overrides["ServiceConfig"] = {"model_path": str(checkpoint)}
+
+    def export():
+        request = from_sweeper_candidate(
+            candidate,
+            workload={"isl": 1024, "osl": 128},
+            generator_overrides=overrides,
+            output_dir=str(tmp_path / "generated"),
+        )
+        if source == "request-edit":
+            request = replace(
+                request,
+                overrides=replace(
+                    request.overrides, raw={**request.overrides.raw, "ServiceConfig.model_path": str(checkpoint)}
+                ),
+            )
+        return generate_from_request(request)
+
+    if dtype == "FP8":
+        with pytest.raises(SweeperCandidateError, match="TRT-LLM cannot preserve evaluated BF16 KV"):
+            export()
+        assert not (tmp_path / "generated").exists()
+    else:
+        artifacts = export()
+        assert str(checkpoint) in artifacts["run_0.sh"]
+        for role in ("agg",) if mode == "agg" else ("prefill", "decode"):
+            assert yaml.safe_load(artifacts[f"extra_engine_args_{role}.yaml"])["kv_cache_config"]["dtype"] == "auto"
+
+
+@pytest.mark.parametrize("provider", ["aic", "ais"])
+@pytest.mark.parametrize("available", [True, False])
+@pytest.mark.usefixtures("raw_data_coordinates")
+def test_legacy_regression_fallback_checks_native_selection_before_kv_inference(provider, available, tmp_path):
+    from pathlib import Path
+
+    from aisim_core.sdk import RustForwardPassPerfModel
+
+    from ..sdk.test_fpm_forward import _median_pair_request
+
+    settings, _, _ = _median_pair_request(tmp_path, "vllm", model_path="Qwen/Qwen3-0.6B", version="0.25.1")
+    timing = {**settings.to_dict(), "fallback_policy": "regression"}
+    model = RustForwardPassPerfModel.best_available(timing)
+    try:
+        assert model.diagnostics()["readiness"] == "ready"
+        assert model.diagnostics()["provenance"]["selected_estimation_mode"] == "fpm_interpolation"
+        # Synthetic fixture median; no claim about measured serving accuracy.
+        assert model.estimate_forward_pass_time_ms(
+            [{"scheduled_requests": {"num_decode_requests": 1, "sum_decode_kv_tokens": 512}}]
+        ) == pytest.approx(7.125)
+    finally:
+        model.close()
+    if not available:
+        Path(timing["estimator_config"]["fpm_interpolation"]["fpm_parquet_path"]).unlink()
+        model = RustForwardPassPerfModel.best_available(timing)
+        try:
+            diagnostics = model.diagnostics()
+            assert diagnostics["provenance"]["selected_estimation_mode"] == "fpm_regression"
+            assert diagnostics["readiness"] == "unsupported_config"
+        finally:
+            model.close()
+    candidate = _agg_candidate(
+        model_name=settings.model,
+        hardware_sku=settings.system,
+        backend_version=settings.backend_version,
+        agg_timing_model={"type": "external", "provider": provider, "config": timing},
+        adapters={},
+    )
+
+    def export():
+        return generate_from_request(
+            from_sweeper_candidate(
+                candidate,
+                workload={"isl": 1024, "osl": 128},
+                model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+                generator_overrides={"K8sConfig.k8s_image": "serving:test"},
+                output_dir=str(tmp_path / "generated"),
+            )
+        )
+
+    if available:
+        assert _cli_flag_value(export()["cli_args_agg"], "--kv-cache-dtype") == "bfloat16"
+    else:
+        with pytest.raises(SweeperCandidateError, match="evaluated timing estimator is not ready"):
+            export()
+        assert not (tmp_path / "generated").exists()
 
 
 @pytest.mark.parametrize("version", ["0.24.0", "0.26.0"])

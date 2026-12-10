@@ -1555,9 +1555,9 @@ def test_effective_official_image_backend_must_match_candidate(target, image_bac
         # Dynamo itself is an optional downstream dependency. The other targets
         # exercise actual emission; this one checks the effective image boundary.
         from aisim.generator.request import to_legacy_params
-        from aisim.generator.request.sweeper import _validate_sweeper_runtime_image
+        from aisim.generator.request.sweeper import _validate_sweeper_deployment
 
-        _validate_sweeper_runtime_image(request, to_legacy_params(request))
+        _validate_sweeper_deployment(request, to_legacy_params(request))
     else:
         artifacts = generate_from_request(request)
         assert any(image in content for content in artifacts.values())

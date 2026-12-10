@@ -771,7 +771,7 @@ def from_sweeper_candidate(
                         worker_type="aggregated" if role == "agg" else role,
                     )
                     selected = canonical["estimation_mode"]
-                    if selected == "auto" or canonical.get("fallback_policy") == "allow":
+                    if selected == "auto" or canonical.get("fallback_policy") in {"allow", "regression"}:
                         from aisim_core.sdk import RustForwardPassPerfModel
 
                         # Only the native model can decide which estimator is
@@ -831,6 +831,16 @@ def from_sweeper_candidate(
             if sm_version // 10 not in {10, 12}:
                 raise SweeperCandidateError(f"{role}: SGLang NVFP4 KV requires SM10x or SM12x; got SM{sm_version}")
         attention_backend = model_config.get("attention_backend")
+        if (
+            backend == "sglang"
+            and attention_backend == "fa4"
+            and role in {"agg", "prefill"}
+            and evaluated_kv_dtype in {"fp8", "fp8_e4m3"}
+        ):
+            # Match collector/skips.py's attention_context restriction: FA4
+            # prefill leaves Q in BF16, but its kernel requires Q and K to
+            # share a dtype. Decode-only workers do not take that path.
+            raise SweeperCandidateError(f"{role}: SGLang FA4 prefill does not support FP8 KV")
         if (
             backend == "vllm"
             and attention_backend in {"flashmla", "trtllm_mla"}
@@ -922,8 +932,6 @@ def from_sweeper_candidate(
             sm_version = _role_sm_version(config, model_config, role, hardware_sku, family="vLLM", dtype="NVFP4")
             if sm_version // 10 != 10:
                 raise SweeperCandidateError(f"{role}: vLLM NVFP4 KV requires SM10x; got SM{sm_version}")
-        if backend == "trtllm" and kv_cache_dtype in {"bf16", "bfloat16"}:
-            _validate_trtllm_bf16_checkpoint(model_path, backend_version=runtime_version, role=role)
         if (
             backend == "trtllm"
             and not resolved_model_facts.architecture
@@ -974,23 +982,31 @@ def from_sweeper_candidate(
             and Version(runtime_version) >= Version("0.32.1rc0")
             and _has_available_checkpoint(model_path)
         ):
+            from aisim_core.sdk.common import DefaultHFModels
             from aisim_core.sdk.memory.kv_cache import NaiveKVCacheEstimator
+            from aisim_core.sdk.utils import _load_model_config_documents
 
             try:
                 # Fixed-block candidates bypass capacity estimation. Apply its
                 # release-aware execution-dtype validation before export too.
-                cache = NaiveKVCacheEstimator.from_model_path(
-                    model_path,
+                options = dict(
                     tp_size=sizing.tensor_parallel_size,
                     pp_size=sizing.pipeline_parallel_size,
                     moe_tp_size=sizing.moe_tensor_parallel_size,
                     moe_ep_size=sizing.moe_expert_parallel_size,
-                    allow_hf_config_download=False,
                     backend=backend,
                     backend_version=runtime_version,
                     system=hardware_sku,
                     systems_paths=_role_systems_paths(config, model_config, role),
                 )
+                if Path(model_path).is_dir() or model_path in DefaultHFModels:
+                    # Preserve local checkpoint rereads and bundled loaders.
+                    cache = NaiveKVCacheEstimator.from_model_path(model_path, allow_hf_config_download=False, **options)
+                else:
+                    # The shared loader keeps cached Hub config and sidecar on
+                    # the same pin. The naive path loader cannot read that pin.
+                    _, checkpoint = _load_model_config_documents(model_path, include_processor=False)
+                    cache = NaiveKVCacheEstimator.from_hf_config(checkpoint, **options)
                 cache.set_kvcache_quant_mode("bfloat16")
             except (TypeError, ValueError) as exc:
                 raise SweeperCandidateError(f"{role}: cannot preserve evaluated vLLM BF16 KV: {exc}") from exc
@@ -998,7 +1014,7 @@ def from_sweeper_candidate(
             backend == "sglang"
             and attention_backend == "fa4"
             and sizing.extra.get("tokens_per_block") not in {None, 128}
-            and _role_sm_version(config, model_config, role, hardware_sku, family="SGLang FA4") == 100
+            and _role_sm_version(config, model_config, role, hardware_sku, family="SGLang FA4") // 10 == 10
         ):
             from aisim_core.decoder_config import decoder_config_key
             from aisim_core.sdk.utils import _load_model_config_documents
@@ -1009,10 +1025,18 @@ def from_sweeper_candidate(
                 text = checkpoint[key] if key else checkpoint
             except (TypeError, ValueError, OSError) as exc:
                 raise SweeperCandidateError(f"{role}: could not qualify SGLang FA4 page size: {exc}") from exc
-            # op_backend_catalog.yaml records server_args.py's non-MLA SM100
+            # collect_attn.py records serving's non-MLA SM10x
             # override. Do not let startup change the evaluated cache geometry.
             if not text.get("kv_lora_rank"):
-                raise SweeperCandidateError(f"{role}: SGLang FA4 non-MLA on SM100 requires a block size of 128")
+                raise SweeperCandidateError(f"{role}: SGLang FA4 non-MLA on SM10x requires a block size of 128")
+        if (
+            backend == "sglang"
+            and attention_backend == "trtllm_mha"
+            and sizing.extra.get("tokens_per_block") not in {None, 16, 32, 64}
+        ):
+            # op_backend_catalog.yaml records the runtime's accepted pages.
+            # Startup must not reject or replace the evaluated geometry.
+            raise SweeperCandidateError(f"{role}: SGLang trtllm_mha requires a block size of 16, 32 or 64")
         if (
             backend == "trtllm"
             and resolved_model_facts.architecture == "DeepseekV4ForCausalLM"
@@ -1157,16 +1181,24 @@ def from_sweeper_candidate(
     return request
 
 
-def _validate_sweeper_runtime_image(
+def _validate_sweeper_deployment(
     request: GeneratorRequest, params: Mapping[str, Any], *, template_version: str | None = None
 ) -> None:
-    """Check the effective worker images after request lowering applies defaults."""
+    """Check effective checkpoints and images after request lowering applies overrides."""
     from ..utils import resolve_backend_version_for_dynamo
 
     raw = request.overrides.raw
     evaluated = raw.get("_sweeper_runtime_version")
     if evaluated is None:
         return
+    if request.backend.name == "trtllm":
+        # BF16 renders as auto on TRT-LLM. Inspect the checkpoint the worker
+        # actually loads, including ServiceConfig.model_path and later request
+        # edits, rather than the model identity used to price the candidate.
+        model_path = params["ServiceConfig"]["model_path"]
+        for role, sizing in request.topology.roles.items():
+            if sizing.extra.get("kv_cache_dtype") in {"bf16", "bfloat16"}:
+                _validate_trtllm_bf16_checkpoint(model_path, backend_version=evaluated, role=role)
     if template_version is None:
         template_version = request.backend.generated_config_version
     if template_version is not None and Version(template_version) != Version(evaluated):
