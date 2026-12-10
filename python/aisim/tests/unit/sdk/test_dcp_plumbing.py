@@ -429,3 +429,41 @@ def test_striped_context_dsa_module_survives_a_deepcopy():
     # the striped-KV context gather must not silently drop to dcp=1.
     copied = copy.deepcopy(model)
     assert [op._dcp_size for op in _context_attention_ops(copied)] == before
+
+
+def test_dsa_dcp_scales_topk_collectives_by_full_indexer_fraction():
+    from aisim_core.sdk.config_builders import apply_nextn
+    from aisim_core.sdk.models import get_model
+
+    # GLM-5.3 has 78 layers with 21 full indexer layers (57 skip-indexer layers
+    # reuse the global merged top-k buffer without calling _merge_dcp_topk_global).
+    glm_cfg = config.ModelConfig(
+        tp_size=8, moe_tp_size=1, moe_ep_size=8, dcp_size=8, kvcache_quant_mode=common.KVCacheQuantMode.fp8
+    )
+    glm = get_model("nvidia/GLM-5.3-NVFP4", glm_cfg, "vllm")
+    glm_scales = {op._name: float(op._scale_factor) for op in glm.generation_ops if "_dcp_" in op._name}
+    assert glm_scales["generation_attention_dcp_q_all_gather"] == pytest.approx(78.0)
+    assert glm_scales["generation_attention_dcp_lse_all_gather"] == pytest.approx(78.0)
+    assert glm_scales["generation_attention_dcp_out_reduce_scatter"] == pytest.approx(78.0)
+    for suffix in ("_dcp_topk_pack", "_dcp_topk_all_gather", "_dcp_topk_merge"):
+        assert glm_scales[f"generation_attention{suffix}"] == pytest.approx(21.0)
+
+    # MTP3 scales the layer factor by (78 + 3) / 78 while preserving the 21/78 ratio.
+    glm_mtp_cfg = config.ModelConfig(
+        tp_size=8, moe_tp_size=1, moe_ep_size=8, dcp_size=8, kvcache_quant_mode=common.KVCacheQuantMode.fp8
+    )
+    apply_nextn(glm_mtp_cfg, 3)
+    glm_mtp = get_model("nvidia/GLM-5.3-NVFP4", glm_mtp_cfg, "vllm")
+    glm_mtp_scales = {op._name: float(op._scale_factor) for op in glm_mtp.generation_ops if "_dcp_" in op._name}
+    assert glm_mtp_scales["generation_attention_dcp_q_all_gather"] == pytest.approx(81.0)
+    for suffix in ("_dcp_topk_pack", "_dcp_topk_all_gather", "_dcp_topk_merge"):
+        assert glm_mtp_scales[f"generation_attention{suffix}"] == pytest.approx(21.0 * 81.0 / 78.0)
+
+    # DeepSeek-V3.2 has 61/61 full indexer layers, so top-k collectives stay 61.0.
+    dsv32_cfg = config.ModelConfig(
+        tp_size=8, moe_tp_size=1, moe_ep_size=8, dcp_size=8, kvcache_quant_mode=common.KVCacheQuantMode.fp8
+    )
+    dsv32 = get_model("deepseek-ai/DeepSeek-V3.2", dsv32_cfg, "vllm")
+    dsv32_scales = {op._name: float(op._scale_factor) for op in dsv32.generation_ops if "_dcp_" in op._name}
+    for suffix in ("_dcp_topk_pack", "_dcp_topk_all_gather", "_dcp_topk_merge"):
+        assert dsv32_scales[f"generation_attention{suffix}"] == pytest.approx(61.0)

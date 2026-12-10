@@ -2104,8 +2104,9 @@ def test_vllm_padding_uses_the_requested_version_and_a_bound_for_unverified_vers
 @pytest.mark.parametrize(
     ("name", "rate", "recurrent"),
     [
-        ("nvidia/GLM-5.2-NVFP4", 78 * (512 + 64) * 2, False),
-        ("nvidia/GLM-5.3-NVFP4", 78 * (512 + 64) * 2, False),
+        # DSA models with FP8 KV (fp8_ds_mla: 656 B/layer + 21 full indexer layers * 132 B = 53,940 B/token).
+        ("nvidia/GLM-5.2-NVFP4", 78 * (512 + 16 + 128) + 21 * 132, False),
+        ("nvidia/GLM-5.3-NVFP4", 78 * (512 + 16 + 128) + 21 * 132, False),
         # 23 full-attention layers * 2 (K, V) * 4 KV heads * 256 head_dim * 2 bytes. The other 69 layers are
         # Gated DeltaNet and keep recurrent state, not token-linear K/V.
         ("Qwen/Qwen3.8-2.4T-A95B", 23 * 2 * 4 * 256 * 2, True),
@@ -6074,7 +6075,7 @@ def test_nested_sparse_mla_marginal_includes_indexer_and_bf16_rope(tmp_path, nam
                 with pytest.raises(ValueError, match="runtime latent and indexer cache formats"):
                     estimate_kv_bytes_per_token(model, tp_size=16, pp_size=1, backend=backend, kvcache_quant_mode=mode)
             else:
-                marginal = estimate_kv_bytes_per_token(
+                legacy_marginal = estimate_kv_bytes_per_token(
                     model,
                     tp_size=16,
                     pp_size=1,
@@ -6082,13 +6083,78 @@ def test_nested_sparse_mla_marginal_includes_indexer_and_bf16_rope(tmp_path, nam
                     kvcache_quant_mode=mode,
                     backend_version="0.22.0" if backend == "vllm" else "0.5.16",
                 )
-                assert marginal == layers * (512 * width + 64 * 2 + 132)
-                assert marginal == native.get_kvcache_bytes_per_sequence(257) - native.get_kvcache_bytes_per_sequence(
-                    256
+                assert legacy_marginal == layers * (512 * width + 64 * 2 + 132)
+                shared_marginal = estimate_kv_bytes_per_token(
+                    model,
+                    tp_size=16,
+                    pp_size=1,
+                    backend=backend,
+                    kvcache_quant_mode=mode,
+                    backend_version="0.33.0" if backend == "vllm" else "0.5.20",
+                    system="h200_sxm",
                 )
+                assert shared_marginal == native.get_kvcache_bytes_per_sequence(
+                    257
+                ) - native.get_kvcache_bytes_per_sequence(256)
         for fn in (memory.estimate_kv_cache, memory.estimate_num_gpu_blocks):
             with pytest.raises(ValueError, match="runtime indexer allocations"):
                 fn(model, "missing", "sglang", "0.5.20", **opts, kvcache_quant_mode=mode)
+
+
+@pytest.mark.parametrize(
+    ("model_name", "expected_auto", "expected_fp8", "expected_bf16"),
+    [
+        # GLM-5.3 / GLM-5.2: 78 layers, 21 full indexer layers.
+        # fp8_ds_mla: 78 * (512 + 16 + 128) + 21 * 132 = 53,940 B/tok.
+        # bf16:       78 * (512 + 64) * 2   + 21 * 132 = 92,628 B/tok.
+        ("nvidia/GLM-5.3-NVFP4", 53_940, 53_940, 92_628),
+        ("zai-org/GLM-5.3", 53_940, 53_940, 92_628),
+        ("zai-org/GLM-5.3-BF16", 92_628, 53_940, 92_628),
+        ("nvidia/GLM-5.2-NVFP4", 53_940, 53_940, 92_628),
+        # DeepSeek-V3.2: 61 layers, all 61 full indexer layers.
+        # fp8_ds_mla: 61 * (656 + 132) = 48,068 B/tok; bf16: 61 * (1152 + 132) = 78,324 B/tok.
+        ("deepseek-ai/DeepSeek-V3.2", 48_068, 48_068, 78_324),
+        ("nvidia/DeepSeek-V3.2-NVFP4", 48_068, 48_068, 78_324),
+        # GLM-5: 78 layers, all 78 full indexer layers.
+        ("nvidia/GLM-5-NVFP4", 61_464, 61_464, 100_152),
+        ("zai-org/GLM-5", 100_152, 61_464, 100_152),
+    ],
+)
+def test_dsa_kv_bytes_per_token_matches_fp8_ds_mla_and_indexer_layers(
+    model_name, expected_auto, expected_fp8, expected_bf16
+):
+    from aisim.capacity import estimate_kv_bytes_per_token
+    from aisim_core.sdk.config_builders import build_model_config
+    from aisim_core.sdk.models import get_model
+
+    assert estimate_kv_bytes_per_token(model_name, tp_size=8, pp_size=1) == expected_auto
+    assert estimate_kv_bytes_per_token(model_name, tp_size=8, pp_size=1, kvcache_quant_mode="fp8") == expected_fp8
+    assert estimate_kv_bytes_per_token(model_name, tp_size=8, pp_size=1, kvcache_quant_mode="bfloat16") == expected_bf16
+    # DCP=8 stripes per-rank bytes by 8 (ceiling division).
+    assert estimate_kv_bytes_per_token(model_name, tp_size=8, pp_size=1, kvcache_quant_mode="fp8", dcp_size=8) == -(
+        -expected_fp8 // 8
+    )
+
+    # Native DeepSeekV32Model agrees byte-for-byte across auto, explicit fp8, and explicit bf16.
+    for mode, expected in [(None, expected_auto), ("fp8", expected_fp8), ("bfloat16", expected_bf16)]:
+        cfg = build_model_config(
+            tp_size=8, pp_size=1, attention_dp_size=1, moe_tp_size=1, moe_ep_size=8, kvcache_quant_mode=mode
+        )
+        model = get_model(model_name, cfg, "vllm")
+        assert int(model.get_kvcache_bytes_per_sequence(1)) == expected
+
+
+def test_dsa_indexer_types_only_config_counts_full_layers(tmp_path):
+    from aisim.capacity import estimate_kv_bytes_per_token
+    from aisim_core.sdk.utils import _load_pre_downloaded_hf_config
+
+    raw = dict(_load_pre_downloaded_hf_config("zai-org/GLM-5.3-BF16"))
+    raw.pop("index_topk_freq", None)
+    raw.pop("index_skip_topk_offset", None)
+    raw.pop("index_topk_pattern", None)
+    path = _write_config(tmp_path, raw)
+    assert estimate_kv_bytes_per_token(path, tp_size=8, pp_size=1) == 92_628
+    assert estimate_kv_bytes_per_token(path, tp_size=8, pp_size=1, kvcache_quant_mode="fp8") == 53_940
 
 
 def test_weight_only_sparse_mla_uses_the_default_cache_of_its_serving_gpu(tmp_path):

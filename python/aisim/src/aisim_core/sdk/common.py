@@ -465,13 +465,33 @@ def indexer_cache_entry_bytes(index_head_dim: int) -> int:
     return index_head_dim + ((index_head_dim + 127) // 128) * 4
 
 
+def dsa_latent_kv_entry_bytes(kv_lora_rank: int, rope_dim: int, kv_dtype_bytes: float) -> float:
+    """Per-layer latent + RoPE KV bytes per token for DSA models (fp8_ds_mla / bf16).
+
+    Under FP8 (vLLM ``fp8_ds_mla``), the latent carries one FP32 scale per 128 dims
+    while RoPE stays BF16 (for 512/64: 512 + 16 + 128 = 656 B/token/layer).
+    """
+    scales_bytes = ((kv_lora_rank + 127) // 128) * 4 if kv_dtype_bytes == KVCacheQuantMode.fp8.value.memory else 0
+    return kv_lora_rank * kv_dtype_bytes + scales_bytes + rope_dim * GEMMQuantMode.bfloat16.value.memory
+
+
 def dsa_kv_cache_entry_bytes(kv_lora_rank: int, rope_dim: int, index_dim: int, kv_dtype_bytes: float) -> float:
-    """One DSA layer stores its latent, BF16 RoPE and scaled FP8 index key on each rank."""
-    return (
-        kv_lora_rank * kv_dtype_bytes
-        + rope_dim * GEMMQuantMode.bfloat16.value.memory
-        + indexer_cache_entry_bytes(index_dim)
-    )
+    """One full-indexer DSA layer stores its latent, scales (if FP8), BF16 RoPE, and FP8 index key."""
+    return dsa_latent_kv_entry_bytes(kv_lora_rank, rope_dim, kv_dtype_bytes) + indexer_cache_entry_bytes(index_dim)
+
+
+def dsa_kv_cache_bytes_per_token(
+    num_layers: int,
+    num_full_indexer_layers: int,
+    kv_lora_rank: int,
+    rope_dim: int,
+    index_dim: int,
+    kv_dtype_bytes: float,
+) -> float:
+    """Per-token KV bytes across all DSA layers, charging indexer K cache only on full-indexer layers."""
+    return num_layers * dsa_latent_kv_entry_bytes(
+        kv_lora_rank, rope_dim, kv_dtype_bytes
+    ) + num_full_indexer_layers * indexer_cache_entry_bytes(index_dim)
 
 
 def deepseek_v4_indexer_cache_entry_bytes(index_head_dim: int) -> float:

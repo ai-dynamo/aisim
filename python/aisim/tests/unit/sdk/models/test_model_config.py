@@ -802,23 +802,13 @@ class TestHFModelSupport:
         extra = model.extra_params
         indexer_bytes = common.indexer_cache_entry_bytes(extra["index_head_dim"])
 
-        expected = (
-            model._num_layers
-            * seq_len
-            * (
-                extra["kv_lora_rank"] * model_config.kvcache_quant_mode.value.memory
-                + extra["qk_rope_head_dim"] * common.GEMMQuantMode.bfloat16.value.memory
-                + indexer_bytes
-            )
+        latent_bytes = common.dsa_latent_kv_entry_bytes(
+            extra["kv_lora_rank"],
+            extra["qk_rope_head_dim"],
+            model_config.kvcache_quant_mode.value.memory,
         )
-        old_without_indexer = (
-            model._num_layers
-            * seq_len
-            * (
-                extra["kv_lora_rank"] * model_config.kvcache_quant_mode.value.memory
-                + extra["qk_rope_head_dim"] * common.GEMMQuantMode.bfloat16.value.memory
-            )
-        )
+        expected = model._num_layers * seq_len * (latent_bytes + indexer_bytes)
+        old_without_indexer = model._num_layers * seq_len * latent_bytes
 
         assert model.get_kvcache_bytes_per_sequence(seq_len) == expected
         assert expected > old_without_indexer

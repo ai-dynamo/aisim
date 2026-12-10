@@ -64,12 +64,13 @@ pub struct DsaModuleOp {
     pub attn_projection_quant_modes: Option<DsaProjectionQuants>,
     /// Decode context parallelism for the sparse-MLA decode module (vLLM
     /// `flashmla_sparse` / `flashinfer_mla_sparse` and SGLang's DSA DCP path):
-    /// the indexer and the top-k attention run over this rank's `ceil(s / dcp)`
-    /// KV stripe for the DCP group's `num_heads * dcp` gathered query heads.
-    /// `index_topk` is kept whole (each rank's selected set is bounded by the
-    /// global top-k), so the sparse-attention term is an upper bound. Only the
-    /// generation query reads it; context DSA CP is `cp_size`. Defaults to 1;
-    /// appended at the struct tail (schema v26).
+    /// projections (`q_a`, `kv_a`, `q_b`, absorbed BMMs, `o_proj`) stay on
+    /// rank-local `num_heads`, the indexer scores this rank's `ceil(s / dcp)`
+    /// KV stripe, and only the sparse MLA core runs on the DCP group's
+    /// `num_heads * dcp` gathered query heads over this rank's
+    /// `ceil(index_topk / dcp)` owned KV slots. Only the generation query
+    /// reads it; context DSA CP is `cp_size`. Defaults to 1; appended at the
+    /// struct tail (schema v26).
     #[serde(
         default = "default_cp_size",
         deserialize_with = "crate::operators::gemm::deserialize_positive_split"
@@ -627,32 +628,28 @@ impl DsaModuleOp {
         {
             self.full_frac
         } else if matches!(db.backend.as_str(), "vllm" | "sglang") {
-            let (heads, _) =
-                crate::operators::attention::dcp_geometry(self.num_heads, s, self.dcp_size);
             self.effective_full_frac(db.dsa.has_generation_skip_slice(
                 &self.table_key(),
                 backend,
-                heads,
+                self.num_heads,
             )?)
         } else {
             self.effective_full_frac(db.dsa.has_generation_skip_rows()?)
         };
-        // Decode CP: price the DCP group's gathered heads over this rank's KV
-        // stripe (see the `dcp_size` field docs). A geometry-adjusted copy keeps
-        // the table dispatch below unchanged.
-        let (heads, s) =
-            crate::operators::attention::dcp_geometry(self.num_heads, s, self.dcp_size);
-        let geometry = if self.dcp_size > 1 {
-            let mut op = self.clone();
-            op.num_heads = heads;
-            op
+        // Decode CP: projections stay on rank-local `self.num_heads` while
+        // the indexer scores this rank's `ceil(s / dcp)` KV stripe. The table
+        // lookup stays on the rank-local head slice, and `query_generation_table`
+        // adjusts only the sparse MLA core for gathered heads over
+        // `ceil(index_topk / dcp)` owned slots.
+        let s_local = if self.dcp_size > 1 {
+            s.div_ceil(self.dcp_size)
         } else {
-            self.clone()
+            s
         };
         // `dsa_backend="trtllm"` mirrors Python's generation default
         // (`_query_generation_dsa_module_table(dsa_backend="trtllm")`).
         let q = |skip_indexer: bool| {
-            query_generation_table(db, &geometry, batch_size, s, backend, skip_indexer)
+            query_generation_table(db, self, batch_size, s_local, backend, skip_indexer)
         };
         let full = q(false)?;
         let result = if w >= 1.0 {
@@ -775,10 +772,14 @@ fn query_generation_table(
     // attention reads ~`topk / dcp` tokens while the indexer still scores the
     // full local stripe. Apportion the measured module time with the analytic
     // roofline ratio of the two geometries (the SOL leaf already carries it).
+    // `query_generation_table_raw` prices the rank-local module (`dcp=1`) over
+    // this rank's `s_local` KV stripe; scale by the analytic roofline ratio to
+    // price the gathered-head sparse MLA core over `ceil(topk / dcp)` owned slots
+    // while keeping projections on rank-local `op.num_heads`.
     let spec = &db.system_spec;
     let dims = dsa_dims_for_backend(&op.architecture, op.context_table_backend());
     let flops = dsa_generation_sol_flops(spec, op.gemm_quant_mode)?;
-    let sol = |topk_divisor: i64| {
+    let sol = |dcp_size: i64| {
         dsa_generation_sol_ms(
             spec,
             dims,
@@ -787,7 +788,7 @@ fn query_generation_table(
             b as i64,
             s as i64,
             op.num_heads as i64,
-            topk_divisor,
+            dcp_size,
             skip_indexer,
             db.dsa.reuse_sol_policy,
             flops,
@@ -795,7 +796,7 @@ fn query_generation_table(
     };
     let (full, striped) = (sol(1), sol(op.dcp_size as i64));
     let ratio = if full > 0.0 {
-        (striped / full).clamp(0.0, 1.0)
+        (striped / full).max(0.0)
     } else {
         1.0
     };
@@ -1170,7 +1171,9 @@ fn generation_empirical(
     let (kv, gemm) = (op.kv_cache_dtype, op.gemm_quant_mode);
     let flops = dsa_generation_sol_flops(spec, gemm)?;
     // Python's inner `get_sol(b, s, num_heads, kv_cache_dtype)` (the
-    // attention group is hardcoded bfloat16 inside).
+    // attention group is hardcoded bfloat16 inside). Calibration rows are
+    // measured at `dcp_size = 1`; `query_generation_table` applies the DCP
+    // sparse-core roofline ratio once on top of the returned `dcp=1` estimate.
     let sol = |b: f64, s: f64, num_heads: f64| {
         dsa_generation_sol_ms(
             spec,
@@ -1180,7 +1183,7 @@ fn generation_empirical(
             b as i64,
             s as i64,
             num_heads as i64,
-            op.dcp_size.max(1) as i64,
+            1,
             skip_indexer,
             db.dsa.reuse_sol_policy,
             flops,
@@ -2175,5 +2178,72 @@ mod tests {
         op.architecture = "DeepseekV32ForCausalLM".into();
         op.index_topk = 1024;
         assert!(op.validate_kimi_geometry().is_ok());
+    }
+
+    /// Decode CP on monolithic DSA must stay on the rank-local head slice
+    /// (both for the skip-indexer probe and the table lookup) instead of
+    /// querying `num_heads * dcp_size` and inflating projection weights by `dcp`.
+    #[test]
+    fn dcp_generation_keeps_rank_local_head_slice_and_skip_probe() {
+        use crate::config::{PerfDbSources, PerfSource};
+        use crate::perf_database::energy_test_fixtures::{Col, write_parquet};
+
+        let tmp = tempfile::tempdir().expect("DSA DCP fixture");
+        let path = tmp.path().join("dsa_generation_module_perf.parquet");
+        // Only h=8 has skip rows; h=64 is 5x slower (full-only) to catch any
+        // accidental head-multiplied lookup.
+        write_parquet(
+            &path,
+            &[
+                Col::Str("architecture", vec![GLM; 4]),
+                Col::Str("mla_dtype", vec!["bfloat16"; 4]),
+                Col::Str("kv_cache_dtype", vec!["fp8"; 4]),
+                Col::Str("gemm_type", vec!["bfloat16"; 4]),
+                Col::I64("num_heads", vec![8, 8, 8, 64]),
+                Col::I64("batch_size", vec![4, 4, 4, 4]),
+                Col::I64("isl", vec![2048, 2048, 16384, 2048]),
+                Col::I64("step", vec![0, 0, 0, 0]),
+                Col::Str(
+                    "op_name",
+                    vec![
+                        "dsa_generation_module",
+                        "dsa_generation_module_skip_indexer",
+                        "dsa_generation_module",
+                        "dsa_generation_module",
+                    ],
+                ),
+                Col::Str("kernel_source", vec!["vllm_dsa_trtllm"; 4]),
+                Col::F64("latency", vec![0.10, 0.06, 0.14, 0.50]),
+            ],
+        );
+        let mut sources = PerfDbSources::new();
+        sources.insert(
+            "dsa_generation_module_perf.parquet".into(),
+            vec![PerfSource(path, None)],
+        );
+        let root = crate::test_systems::path("");
+        let mut db = PerfDatabase::load_with_sources(&root, "h200_sxm", "vllm", "0.24.0", &sources)
+            .expect("DSA DCP fixture db loads");
+        db.database_mode = DatabaseMode::Silicon;
+
+        let mut dcp8 = dsa_op(GLM, 8, KvCacheQuantMode::Fp8);
+        dcp8.full_frac = GLM52_FULL_FRAC;
+        dcp8.dcp_size = 8;
+
+        let mut dcp1 = dsa_op(GLM, 8, KvCacheQuantMode::Fp8);
+        dcp1.full_frac = GLM52_FULL_FRAC;
+
+        let lat_dcp8 = dcp8.query_generation(&db, 4, 16384).unwrap().latency_ms;
+        let lat_dcp1 = dcp1.query_generation(&db, 4, 16384).unwrap().latency_ms;
+        // Must stay on h=8 (0.06..0.10 ms), never jump to h=64 (0.50 ms), and
+        // must undercut dcp=1 at 16K context.
+        assert!(
+            lat_dcp8 < 0.10,
+            "dcp=8 must stay on rank-local h=8 skip-blended slice, got {lat_dcp8}"
+        );
+        assert!(
+            lat_dcp8 < lat_dcp1,
+            "dcp=8 ({lat_dcp8}) must undercut dcp=1 ({lat_dcp1}) at s=16384"
+        );
     }
 }
