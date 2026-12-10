@@ -35,6 +35,149 @@ def _with_identity(candidate, source, identity):
     return candidate
 
 
+@pytest.mark.parametrize("versions", [("0.29.0", "0.29"), ("0.29.0", "0.29.0.0"), ("0.29.0", "0.30.0")])
+def test_fpm_role_runtime_versions_use_release_equality(versions, tmp_path):
+    from packaging.version import Version
+
+    candidate = _candidate_with_runtime_profile("disagg", "profile-label", versions[0], resolved=False)
+    candidate["config"]["fpm_profile"]["deployments"][1]["resources"]["runtime_memory"]["runtime_framework_version"] = (
+        versions[1]
+    )
+    original = copy.deepcopy(candidate)
+
+    def export():
+        return from_sweeper_candidate(
+            candidate,
+            workload={"isl": 1024, "osl": 128},
+            model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+            output_dir=str(tmp_path / "generated"),
+        )
+
+    if Version(versions[0]) != Version(versions[1]):
+        with pytest.raises(SweeperCandidateError, match="one serving runtime version for all roles"):
+            generate_from_request(export())
+        assert not (tmp_path / "generated").exists()
+    else:
+        request = export()
+        assert Version(request.backend.generated_config_version) == Version(versions[0])
+        artifacts = generate_from_request(request)
+        for role in ("prefill", "decode"):
+            assert _cli_flag_value(artifacts[f"cli_args_{role}"], "--kv-cache-dtype") == "nvfp4"
+        subprocess.run(["bash", "-n", str(tmp_path / "generated/run_0.sh")], check=True)
+    assert candidate == original
+
+
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+@pytest.mark.parametrize("partial_facts", [False, True])
+@pytest.mark.parametrize("system", ["h200_sxm", "gb200"])
+def test_glm53flash_sglang_fp8_requires_representable_dsa_layout(mode, partial_facts, system, tmp_path):
+    candidate = (_agg_candidate if mode == "agg" else _disagg_candidate)(
+        model_name="zai-org/GLM-5.3-Flash",
+        backend="sglang",
+        backend_version="0.5.22",
+        hardware_sku=system,
+        systems_paths=[_slot_systems(tmp_path, system=system, current="0.5.22")],
+        kvcache_quant_mode="fp8",
+        adapters={},
+    )
+    roles = ("agg",) if mode == "agg" else ("prefill", "decode")
+    for role in roles:
+        prefix = "" if role == "agg" else f"{role}_"
+        candidate["config"].update({f"{prefix}tp": 8, f"{prefix}moe_tp": 8, f"{role}_block_size": 64})
+        candidate["config"]["replicas" if role == "agg" else f"{role}_replicas"] = 1
+    candidate["used_gpus"] = candidate["config"]["used_gpus"] = 8 * len(roles)
+
+    def export():
+        return generate_from_request(
+            from_sweeper_candidate(
+                candidate,
+                workload={"isl": 1024, "osl": 128},
+                model_facts=ModelFacts(
+                    is_moe=True, architecture=None if partial_facts else "Glm5NextForConditionalGeneration"
+                ),
+                output_dir=str(tmp_path / "generated"),
+            )
+        )
+
+    if system == "h200_sxm":
+        with pytest.raises(SweeperCandidateError, match="GLM-5.3-Flash.*--dsa-prefill-backend.*--dsa-decode-backend"):
+            export()
+        assert not (tmp_path / "generated").exists()
+    else:
+        artifacts = export()
+        for role in roles:
+            assert _cli_flag_value(artifacts[f"cli_args_{role}"], "--kv-cache-dtype") == "fp8_e4m3"
+        subprocess.run(["bash", "-n", str(tmp_path / "generated/run_0.sh")], check=True)
+
+
+@pytest.mark.parametrize("location", ["local", "cached"])
+@pytest.mark.parametrize("partial_facts", [False, True])
+@pytest.mark.parametrize(
+    "version,inline,sidecar,expected",
+    [
+        ("1.3.0rc21", None, {"kv_cache_quant_algo": "FP8"}, "fp8"),
+        ("1.3.0rc21", "FP8", {"quantization": {"kv_cache_quant_algo": "NO_QUANT"}}, "bf16"),
+        ("1.3.0rc21", "NO_QUANT", {"quantization": {"kv_cache_quant_algo": "FP8"}}, "fp8"),
+        ("1.3.0rc21", "FP8", None, "fp8"),
+        ("1.3.0rc14", "FP8", {"quantization": {"kv_cache_quant_algo": "NO_QUANT"}}, "bf16"),
+        ("1.3.0rc14", None, {"kv_cache_quant_algo": "FP8"}, None),
+    ],
+)
+def test_trtllm_bf16_uses_available_checkpoint_and_serving_sidecar_precedence(
+    location, partial_facts, version, inline, sidecar, expected, monkeypatch, tmp_path
+):
+    from aisim_core.sdk import hf_model_files, utils
+    from scripts.e2e_accuracy.source.defaults.framework_defaults import _effective_auto_kv_dtype
+
+    raw = copy.deepcopy(utils._load_model_config_documents("Qwen/Qwen3-32B", include_processor=False)[1])
+    raw["torch_dtype"] = "bfloat16"
+    raw["quantization_config"] = {"quant_method": "modelopt", "kv_cache_quant_algo": inline}
+    checkpoint = {**raw, "hf_quant_config": sidecar}
+    assert _effective_auto_kv_dtype({}, "trtllm", version, checkpoint) == expected
+    if location == "local":
+        path = tmp_path / "checkpoint"
+        path.mkdir()
+        (path / "config.json").write_text(json.dumps(raw))
+        if sidecar is not None:
+            (path / "hf_quant_config.json").write_text(json.dumps(sidecar))
+        model = str(path)
+    else:
+        # Distinct immutable identities keep the loader's process cache from
+        # sharing metadata between independently parameterized checkpoints.
+        model, sha = f"synthetic/{tmp_path.name}", "a" * 40
+        cache = hf_model_files.ModelFileCache()
+        cache.write(model, sha, "config.json", json.dumps(raw).encode())
+        if sidecar is None:
+            cache.mark_absent(model, sha, "hf_quant_config.json")
+        else:
+            cache.write(model, sha, "hf_quant_config.json", json.dumps(sidecar).encode())
+        cache.pin(model, "main", sha)
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    monkeypatch.setattr(hf_model_files, "make_transport", lambda: pytest.fail("checkpoint lookup must use the cache"))
+    candidate = _agg_candidate(
+        model_name=model, backend="trtllm", backend_version=version, kvcache_quant_mode="bfloat16", adapters={}
+    )
+
+    def export():
+        return generate_from_request(
+            from_sweeper_candidate(
+                candidate,
+                workload={"isl": 1024, "osl": 128},
+                model_facts=ModelFacts(is_moe=False) if partial_facts else None,
+                output_dir=str(tmp_path / "generated"),
+            )
+        )
+
+    if expected == "bf16":
+        artifacts = export()
+        assert yaml.safe_load(artifacts["extra_engine_args_agg.yaml"])["kv_cache_config"]["dtype"] == "auto"
+        subprocess.run(["bash", "-n", str(tmp_path / "generated/run_0.sh")], check=True)
+    else:
+        with pytest.raises(SweeperCandidateError, match="cannot preserve evaluated BF16 KV"):
+            export()
+        assert not (tmp_path / "generated").exists()
+
+
 @pytest.mark.parametrize("mode", ["agg", "disagg"])
 @pytest.mark.parametrize("source", ["external", "estimator"])
 @pytest.mark.parametrize("backend,version", [("sglang", "0.5.18"), ("vllm", "0.29.0"), ("trtllm", "1.4.0rc2")])

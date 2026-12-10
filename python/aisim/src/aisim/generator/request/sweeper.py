@@ -273,28 +273,78 @@ def _runtime_kv_cache_dtype(dtype: str | None, *, backend: str, backend_version:
     return dtype
 
 
-def _validate_trtllm_bf16_checkpoint(model_path: str, *, role: str) -> None:
+def _has_available_checkpoint(model_path: str) -> bool:
+    """Include pinned Hub metadata without requiring a serving-host-only path."""
+    from aisim_core.sdk.common import DefaultHFModels
+    from aisim_core.sdk.hf_model_files import DEFAULT_REVISION, ModelFileCache
+
+    path = Path(model_path).expanduser()
+    if model_path in DefaultHFModels or path.exists():
+        return True
+    if path.is_absolute() or model_path.startswith(("./", "../", "~")):
+        return False
+    return ModelFileCache().pinned(model_path, DEFAULT_REVISION) is not None
+
+
+def _validate_trtllm_bf16_checkpoint(model_path: str, *, backend_version: str, role: str) -> None:
     """Reject known quantized checkpoint defaults that ``auto`` would retain.
 
     TRT-LLM cannot force unquantized KV with the literal BF16 spelling. Keep
     offline export with supplied facts available for serving-host-only paths,
-    but do not ignore a conflict in bundled or locally available metadata.
+    but do not ignore a conflict in bundled, local or cached metadata.
     """
-    from aisim_core.sdk.common import DefaultHFModels
-    from aisim_core.sdk.utils import _load_model_config_from_model_path
+    from aisim_core.sdk.utils import _get_language_quantization_config, _load_model_config_documents
 
-    if model_path not in DefaultHFModels and not Path(model_path).exists():
-        return
     try:
-        checkpoint = _load_model_config_from_model_path(model_path, include_processor=False)
+        if not _has_available_checkpoint(model_path):
+            return
+        _, checkpoint = _load_model_config_documents(model_path, include_processor=False)
     except Exception as exc:
         raise SweeperCandidateError(f"{role}: could not read TRT-LLM checkpoint KV-cache defaults: {exc}") from exc
-    dtype = checkpoint.get("kv_cache_quant_algo")
-    if dtype not in {None, "bfloat16", "none", "no_quant"}:
+    quant = _get_language_quantization_config(checkpoint) or {}
+    companion = checkpoint.get("hf_quant_config")
+    if companion is not None:
+        # TRT-LLM replaces the inline declaration with the sidecar, rather
+        # than merging it. Older readers require the quantization wrapper;
+        # the reviewed 1.3.0rc21 reader also accepts a flat declaration.
+        if "quantization" not in companion and Version(backend_version) < Version("1.3.0rc21"):
+            raise SweeperCandidateError(
+                f"{role}: TRT-LLM cannot preserve evaluated BF16 KV: "
+                f"flat hf_quant_config.json is not qualified for {backend_version}"
+            )
+        quant = companion.get("quantization", companion)
+    dtype = quant.get("kv_cache_quant_algo")
+    if dtype is None and quant.get("kv_cache_scheme") is not None:
+        # A declared scheme is itself a KV quantization choice; do not let
+        # the predictor's normalized (and version-independent) fields hide it.
+        dtype = quant["kv_cache_scheme"]
+    if isinstance(dtype, str):
+        dtype = dtype.strip().lower()
+    if quant.get("quant_algo") == "MIXED_PRECISION":
+        raise SweeperCandidateError(
+            f"{role}: TRT-LLM cannot preserve evaluated BF16 KV: "
+            "mixed-precision checkpoint defaults require quant_cfg.json validation"
+        )
+    if dtype is not None and (not isinstance(dtype, str) or dtype not in {"bf16", "bfloat16", "none", "no_quant"}):
         raise SweeperCandidateError(
             f"{role}: TRT-LLM cannot preserve evaluated BF16 KV: dtype 'auto' retains "
             f"checkpoint KV-cache quantization {dtype!r}; use the saved prediction YAML"
         )
+
+
+def _role_sm_version(
+    config: Mapping[str, Any], model_config: Mapping[str, Any], role: str, hardware_sku: str, *, family: str
+) -> int:
+    from aisim_core.sdk.perf_database import load_system_spec, resolve_deployment_systems_paths
+
+    roots = resolve_deployment_systems_paths(_role_systems_paths(config, model_config, role))
+    sm_version = load_system_spec(hardware_sku, systems_paths=roots).get("gpu", {}).get("sm_version")
+    if type(sm_version) is not int or sm_version <= 0:
+        raise SweeperCandidateError(
+            f"{role}: {family} FP8 KV-cache layout requires a known GPU SM version for "
+            f"{hardware_sku!r}; make the evaluated systems specification available"
+        )
+    return sm_version
 
 
 def _role_sizing(
@@ -571,11 +621,11 @@ def from_sweeper_candidate(
     active_roles = ("agg",) if mode == "agg" else ("prefill", "decode")
     roles: dict[str, RoleSizing] = {}
     workers: dict[str, int] = {}
-    runtime_versions: set[str] = set()
+    runtime_versions: set[Version] = set()
     expected_gpus = 0
     for role in active_roles:
         model_config, runtime_version = _role_deployment_config(config, role, hardware_sku=hardware_sku)
-        runtime_versions.add(runtime_version)
+        runtime_versions.add(Version(runtime_version))
         if len(runtime_versions) != 1:
             raise SweeperCandidateError("deployment generation requires one serving runtime version for all roles")
         # Validate the evaluated choice before any model-specific spelling rule.
@@ -588,12 +638,27 @@ def from_sweeper_candidate(
         if (
             backend == "sglang"
             and not resolved_model_facts.architecture
-            and (evaluated_kv_dtype == "bf16" or attention_backend not in {None, "auto", "default", "unknown"})
+            and (
+                evaluated_kv_dtype == "bf16"
+                or attention_backend not in {None, "auto", "default", "unknown"}
+                or (evaluated_kv_dtype in {"fp8", "fp8_e4m3"} and _has_available_checkpoint(model_path))
+            )
         ):
-            # Partial caller facts must not bypass Kimi's native precision or
-            # cross-worker cache-layout checks. Preserve all supplied facts.
+            # Partial caller facts must not bypass native precision or DSA
+            # cache-layout checks when checkpoint metadata is available.
             resolved_model_facts = replace(
                 resolved_model_facts, architecture=_resolve_model_facts(model_path, config).architecture
+            )
+        if (
+            backend == "sglang"
+            and resolved_model_facts.architecture == "Glm5NextForConditionalGeneration"
+            and evaluated_kv_dtype in {"fp8", "fp8_e4m3"}
+            and _role_sm_version(config, model_config, role, hardware_sku, family="GLM-5.3-Flash") == 90
+        ):
+            raise SweeperCandidateError(
+                f"{role}: SGLang GLM-5.3-Flash FP8 on Hopper requires "
+                "--dsa-prefill-backend tilelang and --dsa-decode-backend tilelang; "
+                "generator templates cannot express these selectors"
             )
         if (
             backend == "sglang"
@@ -621,7 +686,7 @@ def from_sweeper_candidate(
             )
         kv_cache_dtype = dsa_kv_dtype or evaluated_kv_dtype
         if backend == "trtllm" and kv_cache_dtype in {"bf16", "bfloat16"}:
-            _validate_trtllm_bf16_checkpoint(model_path, role=role)
+            _validate_trtllm_bf16_checkpoint(model_path, backend_version=runtime_version, role=role)
         if backend == "trtllm" and kv_cache_dtype == "fp8" and not resolved_model_facts.architecture:
             # Partial caller facts must not bypass architecture-specific FP8
             # cache rules. Other dtypes do not require checkpoint metadata.
@@ -634,19 +699,10 @@ def from_sweeper_candidate(
             in {"DeepseekV4ForCausalLM", "DeepseekV32ForCausalLM", "GlmMoeDsaForCausalLM"}
             and kv_cache_dtype == "fp8"
         ):
-            from aisim_core.sdk.perf_database import load_system_spec, resolve_deployment_systems_paths
-
             # TRT-LLM v1.4.0rc2 deepseek_v4/cache_manager.py requires the packed
             # FP8 sparse-MLA layout on Hopper, as used by collect_dsv4_attn.
-            roots = resolve_deployment_systems_paths(_role_systems_paths(config, model_config, role))
-            spec = load_system_spec(hardware_sku, systems_paths=roots)
-            sm_version = spec.get("gpu", {}).get("sm_version")
             family = "DeepSeek V4" if resolved_model_facts.architecture == "DeepseekV4ForCausalLM" else "DSA"
-            if type(sm_version) is not int or sm_version <= 0:
-                raise SweeperCandidateError(
-                    f"{role}: {family} FP8 KV-cache layout requires a known GPU SM version for "
-                    f"{hardware_sku!r}; make the evaluated systems specification available"
-                )
+            sm_version = _role_sm_version(config, model_config, role, hardware_sku, family=family)
             if sm_version == 90 and resolved_model_facts.architecture == "DeepseekV4ForCausalLM":
                 kv_cache_dtype = "fp8_ds_mla"
             elif sm_version == 120:

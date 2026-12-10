@@ -161,6 +161,10 @@ DSA cache layout and can deploy different latent-entry widths from the candidate
 Matching default layouts on both roles remain exportable without checkpoint
 lookup when the caller supplies model facts. BF16 or explicit attention choices
 require architecture resolution when that fact is missing.
+GLM-5.3-Flash FP8 exports on SGLang/Hopper are rejected before writing files:
+they need both DSA selectors set to `tilelang`, which the templates cannot
+express. Blackwell exports retain their existing default layout. Available
+checkpoint metadata supplies the architecture when caller facts omit it.
 NVFP4 KV requires vLLM 0.20.0rc1 or newer, or SGLang 0.5.16 or newer.
 Both roles may leave precision unset or `unknown`, retaining the same runtime
 default choice. A mixed default/explicit pair is rejected before writing artifacts.
@@ -174,8 +178,10 @@ TRT-LLM DeepSeek V4 workers on Hopper translate logical FP8 to the required
 `fp8_ds_mla` cache layout, resolving missing architecture even when the caller
 supplies partial model facts. TRT-LLM architecture lookup is required only for FP8.
 Its BF16 spelling renders as `auto`, which retains checkpoint quantization.
-Export rejects a conflicting KV quantization declaration in bundled or locally
-available checkpoint metadata, including ModelOpt sidecars. BF16 candidates
+Export rejects a conflicting KV quantization declaration in bundled, local or
+cached checkpoint metadata, including ModelOpt sidecars. The sidecar replaces
+inline quantization metadata, following TRT-LLM's precedence; flat sidecars require
+the qualified reader in 1.3.0rc21 or newer. BF16 candidates
 with supplied model facts and a serving-host-only checkpoint remain exportable;
 verify that checkpoint's effective KV precision on the serving host.
 GPU layout checks use the same explicit, process and environment
@@ -193,7 +199,8 @@ Without an FPM profile, export uses the evaluated role's concrete `backend_versi
 when available. Any remaining `current`, `previous`, or `next` slot resolves
 against that role's systems paths, as in replay. An unavailable slot is an export
 error; it cannot select an unversioned template instead. All roles must resolve
-to the same serving version.
+to the same serving version; equivalent release spellings such as `0.29` and
+`0.29.0` compare equal.
 Explicit evaluated estimator or external timing-model paths take precedence,
 followed by the role's paths and then global paths. Fixed timing does not promote
 global paths ahead of role paths.
