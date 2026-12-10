@@ -1232,7 +1232,7 @@ pub(crate) mod tests {
         use sha2::{Digest, Sha256};
 
         let spec: EngineSpec = serde_json::from_value(serde_json::json!({
-            "schema_version": 32,
+            "schema_version": ENGINE_SPEC_SCHEMA_VERSION,
             "engine": {
                 "schema_version": 1, "model_name": "moonshotai/Kimi-K3.1-Pro",
                 "system_name": "gb300", "backend": "sglang", "tp_size": 8, "pp_size": 1
@@ -1241,13 +1241,26 @@ pub(crate) mod tests {
             "generation_ops": [{"Elementwise": {"name": "norm", "scale_factor": 1, "bytes_per_token": 8192}}]
         }))
         .unwrap();
-        // SHA-256 of this complete EngineSpec written by the v32 reader/writer at 9d743d1af.
         let bytes = spec.to_bincode().unwrap();
+        // Schema 33 only renumbered GEMM quant modes, and this spec carries none. So its
+        // encoding must equal the v32 one in every byte after the leading version.
+        // SHA-256 of this complete EngineSpec written by the v32 reader/writer at 9d743d1af.
+        let mut v32_bytes = bytes.clone();
+        v32_bytes[..4].copy_from_slice(&32u32.to_le_bytes());
+        assert_ne!(v32_bytes, bytes);
         assert_eq!(
-            format!("{:x}", Sha256::digest(&bytes)),
+            format!("{:x}", Sha256::digest(&v32_bytes)),
             "045cb4007cdcd10dd26bdea4e4d006b21671c878ddf937a690d16d72ac5f0b75"
         );
         assert_eq!(EngineSpec::from_bincode(&bytes).unwrap(), spec);
+        assert!(matches!(
+            EngineSpec::from_bincode(&v32_bytes),
+            Err(AicError::UnsupportedSchemaVersion {
+                got: 32,
+                expected: ENGINE_SPEC_SCHEMA_VERSION,
+                ..
+            })
+        ));
     }
 
     #[test]

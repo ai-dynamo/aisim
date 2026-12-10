@@ -231,11 +231,6 @@ pub enum GemmQuantMode {
     Fp8Static,
     Sq,
     Fp8Block,
-    /// Reserved wire slot. Python no longer offers `fp8_ootb`, so nothing builds this
-    /// variant. It keeps its place because bincode encodes a variant by position:
-    /// removing it renumbers the three variants below it, which needs an
-    /// `ENGINE_SPEC_SCHEMA_VERSION` bump. Remove it together with that bump.
-    Fp8Ootb,
     Nvfp4,
     Nvfp4Wo,
     W4a16Nvfp4,
@@ -284,12 +279,6 @@ impl GemmQuantMode {
                 memory: 1.0,
                 compute: 2.0,
                 name: "fp8_block",
-                compute_dtype: Some(ComputeDtype::Fp8),
-            },
-            Self::Fp8Ootb => QuantMapping {
-                memory: 1.0,
-                compute: 2.0,
-                name: "fp8_ootb",
                 compute_dtype: Some(ComputeDtype::Fp8),
             },
             Self::Nvfp4 => QuantMapping {
