@@ -33,7 +33,7 @@ from collector.helper import (
     power_law_logits_v3,
     xpu_graph_measure_enabled,
 )
-from collector.vllm.plans_xpu import xpu_skipped
+from collector.op_plans import MoeCase
 from vllm.version import __version__ as vllm_version
 
 if torch.xpu.is_available():
@@ -63,24 +63,6 @@ def get_moe_xpu_test_cases():
     return get_moe_backend_test_cases("vllm_xpu")
 
 
-@xpu_skipped(
-    "moe",
-    fields=(
-        "moe_type",
-        "num_tokens",
-        "hidden_size",
-        "inter_size",
-        "topk",
-        "num_experts",
-        "tp",
-        "ep",
-        "model_name",
-        "distribution",
-        "power_law_alpha",
-    ),
-    # Derived field the XPU_SKIPS MoE entry names (collector/vllm/plans_xpu.py), as MoeCase.parallel.
-    props={"parallel": lambda row: "tp_ep" if row.tp > 1 and row.ep > 1 else ("ep" if row.ep > 1 else "tp")},
-)
 def get_moe_test_cases():
     """Generate MoE test cases"""
 
@@ -101,9 +83,10 @@ def get_moe_test_cases():
                 continue
 
             test_cases.append(
-                [
+                # MoeCase keeps run_moe_torch's argument order and prints as the list case IDs use.
+                MoeCase(
                     moe_type,
-                    common_moe_testcase.num_tokens_list,
+                    tuple(common_moe_testcase.num_tokens_list),
                     common_moe_testcase.hidden_size,
                     common_moe_testcase.inter_size,
                     common_moe_testcase.topk,
@@ -113,7 +96,7 @@ def get_moe_test_cases():
                     common_moe_testcase.model_name,
                     common_moe_testcase.token_expert_distribution,
                     common_moe_testcase.power_law_alpha,
-                ]
+                )
             )
 
     return test_cases
