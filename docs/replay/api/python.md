@@ -97,12 +97,12 @@ Analytical EPD does not provide raw native
 or per-request EPD reports. Large capture can require substantial memory.
 
 Dynamo owns the downstream `ReplayTelemetrySnapshot` TypedDict in `_core.pyi`.
-It is intentionally unsynchronized with the Rust observer's new
-`completion_feedback` field until Dynamo bumps its simulator pin to a release
-that includes the field. The stub update is deferred to that pin bump and
-tracked in [Dynamo PR #18885](https://github.com/ai-dynamo/dynamo/pull/18885).
-See the [Rust observer contract](rust.md#reports-and-capture) for the
-completion feedback fields; telemetry capture does not export this block.
+Dynamo updates that stub when it bumps its simulator pin to a release with the
+new fields. [Dynamo PR #18885](https://github.com/ai-dynamo/dynamo/pull/18885)
+tracks the update for `completion_feedback`.
+Telemetry capture includes `prefill_forward_batches` and `decode_forward_batches`
+in interval samples. Only the [Rust observer](rust.md#reports-and-capture)
+receives `completion_feedback`.
 
 In simulator releases with per-rank telemetry, capture samples include
 `prefill_rank_intervals` and `decode_rank_intervals` when their roles have rank
