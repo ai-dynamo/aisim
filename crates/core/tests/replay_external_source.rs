@@ -3791,6 +3791,32 @@ fn a_flush_is_refused_while_a_request_runs_and_leaves_the_cache() {
     }
 }
 
+/// A rank refuses a flush for a request that has reached it. One submitted in
+/// the step of the flush has, unless it is still being tokenized: with a 3 ms
+/// tokenizer the rank is idle at 10 ms and flushes, and the request reaches
+/// it at 13 ms.
+#[test]
+fn a_same_step_arrival_refuses_a_flush_only_once_it_has_reached_its_rank() {
+    for (tokenized, flushed) in [(false, false), (true, true)] {
+        let source = Canceller::default()
+            .submit(10.0, prompted(1, 7, 2))
+            .flush(10.0);
+        let log = source.log();
+        let mut replayer =
+            Replayer::new(caching_spec(false, 1), ReplayEngineFactory::new()).unwrap();
+        if tokenized {
+            replayer = replayer.with_tokenization(1, 3.0, 0.0).unwrap();
+        }
+        let report = replayer.run_with_source(Box::new(source)).unwrap();
+        assert_eq!(
+            log.borrow().flushes,
+            [(10.0, vec![(WorkerStage::Aggregated, flushed)])],
+            "tokenized={tokenized}"
+        );
+        assert_eq!(report.request_counts.completed_requests, 1);
+    }
+}
+
 /// Same-step arrivals must reserve their destination before a flush. A
 /// redundant cancellation of an already completed request must not change
 /// either rank's refusal or discard the cached prefix of an earlier request.

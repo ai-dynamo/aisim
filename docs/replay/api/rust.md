@@ -338,13 +338,15 @@ as a client calls SGLang's `/flush_cache` on each server; its default returns
 `false`. The flush applies after the step's requests are admitted and its
 cancellations applied, and takes no simulated time. `on_cache_flush` then
 reports, for each rank, its stage, worker, attention-DP rank and whether it
-flushed. A rank flushes only when idle, so a request submitted in the same
-step, or a cancelled request inside a pass not yet completed, makes its rank
+flushed. A rank flushes only when idle, so a request that reached it in the
+same step, or a cancelled request inside a pass not yet completed, makes it
 refuse; the source can ask again once `on_quiescent` has reported the
-request. The report is feedback, so the source is stepped again at that
-instant. Placement policies observe the `Cleared` events like other KV
+request. A request still being tokenized has not reached its rank and does
+not make it refuse. The report is feedback, so the source is stepped again at
+that instant. Placement policies observe the `Cleared` events like other KV
 events. The run fails with `Engine` on a backend other than SGLang and with
-HiCache, a Mamba cache or Belady eviction.
+HiCache or a Mamba cache. Belady eviction never gets that far: as listed
+above, `run_with_source` rejects it with `InvalidSpec`.
 
 In-tree workload import and snapshot
 APIs live under `replay::loadgen`; see [workloads](../workloads.md#agentic-load-controls) and
