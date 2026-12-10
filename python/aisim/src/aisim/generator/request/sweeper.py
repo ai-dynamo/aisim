@@ -250,7 +250,7 @@ def _role_deployment_config(config: Mapping[str, Any], role: str, *, hardware_sk
 
         try:
             version = resolve_query_version(
-                hardware_sku,
+                model_config.get("system", hardware_sku),
                 config["backend"],
                 version,
                 systems_paths=resolve_deployment_systems_paths(_role_systems_paths(config, model_config, role)),
@@ -270,6 +270,10 @@ def _runtime_kv_cache_dtype(dtype: str | None, *, backend: str, backend_version:
     # A snapshot's unknown identity field is not a serving-runtime choice.
     if dtype == "unknown":
         return None
+    if backend in {"vllm", "trtllm"} and dtype == "bf16":
+        # Use one spelling before role comparison and backend rules. TRT-LLM
+        # maps bfloat16 to auto; vLLM's NIXL handshake compares literal names.
+        dtype = "bfloat16"
     # 0.20.0 omits precision; rc3 needs obsolete dynamo_config context and
     # cannot render a request's engine YAML. rc4 emits kv_cache_config.dtype.
     if backend == "trtllm" and dtype not in {None, "auto"} and Version(backend_version) < Version("1.0.0rc4"):
@@ -910,36 +914,57 @@ def from_sweeper_candidate(
     return request
 
 
-def _validate_sweeper_runtime_image(request: GeneratorRequest) -> None:
-    """Check explicit image pins after callers finish editing the request."""
+def _validate_sweeper_runtime_image(request: GeneratorRequest, params: Mapping[str, Any]) -> None:
+    """Check the effective worker images after request lowering applies defaults."""
     from ..utils import resolve_backend_version_for_dynamo
 
     raw = request.overrides.raw
     evaluated = raw.get("_sweeper_runtime_version")
     if evaluated is None:
         return
-    images = [raw.get("K8sConfig.k8s_image")]
-    if request.emit.deployment_target == "slurm":
-        images = [raw.get("SlurmConfig.container_image")]
-    elif raw.get("SflowConfig.dynamo_image"):
-        # Dynamo artifacts include an sflow bundle with its own image override.
-        images.append(raw["SflowConfig.dynamo_image"])
+    template_version = request.backend.generated_config_version
+    if template_version is not None and Version(template_version) != Version(evaluated):
+        raise SweeperCandidateError(
+            f"Sweeper candidate was evaluated with {evaluated} but templates request {template_version}; "
+            "use the evaluated template version"
+        )
+
+    target = request.emit.deployment_target
+    if target == "slurm":
+        images = [(params.get("SlurmConfig") or {}).get("container_image")]
+    elif target in {"llm-d-helm", "llm-d-kustomize"}:
+        # llm-d templates use their own image overrides, not K8sConfig.
+        images = [(params.get("LlmdConfig") or {}).get(f"{request.backend.name}_image")]
+    else:
+        image = (params.get("K8sConfig") or {}).get("k8s_image")
+        images = [image]
+    if target not in {"fpm", "slurm"}:
+        # sflow workers are also emitted for llm-d and trace workloads.
+        images.append(
+            (params.get("SflowConfig") or {}).get("dynamo_image") or (params.get("K8sConfig") or {}).get("k8s_image")
+        )
     for image in images:
-        release = request.backend.dynamo_version or raw.get("generator_dynamo_version")
-        if image:
-            image_backend = {"trtllm": "tensorrtllm"}.get(request.backend.name, request.backend.name)
-            match = re.fullmatch(rf"nvcr\.io/nvidia/ai-dynamo/{image_backend}-runtime:([^/@]+)", image)
-            if not match:
-                continue  # Custom images must carry the evaluated runtime; see docs.
-            release = match[1]
-        if not release:
+        if not image:
             continue
+        match = re.fullmatch(
+            r"nvcr\.io/nvidia/ai-dynamo/(vllm|sglang|tensorrtllm)-runtime(?::([^/@]+))?(?:@[^/]+)?", image
+        )
+        if not match:
+            continue  # Custom images must carry the evaluated runtime; see docs.
+        image_backend = {"tensorrtllm": "trtllm"}.get(match[1], match[1])
+        if image_backend != request.backend.name:
+            raise SweeperCandidateError(
+                f"serving image {image!r} contains {image_backend}, but the Sweeper candidate requires "
+                f"{request.backend.name}; use a matching backend image"
+            )
+        release = match[2]
+        if not release:
+            continue  # A digest identifies the backend but not its version.
         try:
             image_version = resolve_backend_version_for_dynamo(release, request.backend.name)
         except (TypeError, ValueError):
             continue  # An opaque release tag provides no known backend identity.
-        template_version = request.backend.generated_config_version or image_version
-        if Version(image_version) != Version(evaluated) or Version(template_version) != Version(image_version):
+        if Version(image_version) != Version(evaluated):
             raise SweeperCandidateError(
                 f"serving image for Dynamo {release} contains {request.backend.name} {image_version}, "
                 f"but the Sweeper candidate was evaluated with {evaluated} and templates request "

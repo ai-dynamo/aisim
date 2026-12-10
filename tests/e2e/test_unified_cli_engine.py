@@ -459,7 +459,11 @@ def test_agentx_replay_cli_table_and_help_identify_qualification(tmp_path: Path)
     (*_RECOMMEND_CASES, _REPO_ROOT / "examples/cli/dynamo-deployment-recommend.yaml"),
     ids=lambda path: path.stem,
 )
-def test_engine_recommend_cli_cases_round_trip(config_path: Path, tmp_path: Path) -> None:
+def test_engine_recommend_cli_cases_round_trip(config_path: Path, tmp_path: Path, monkeypatch) -> None:
+    if config_path.name == "dynamo-deployment-recommend.yaml":
+        # The guide explicitly opts into retained 0.24.0 data to match Dynamo
+        # 1.3.0's serving image, rather than using the newer maintained slots.
+        monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "1")
     requested = CoreRecommendationConfig.from_yaml(config_path)
     output = tmp_path / config_path.stem
     result = _run_cli(
@@ -503,9 +507,8 @@ def test_engine_recommend_cli_cases_round_trip(config_path: Path, tmp_path: Path
         if config_path.name == "dynamo-deployment-recommend.yaml":
             assert json.loads(prediction.stdout)["completed_requests"] == 40
             assert raw["engine"]["model"] == "Qwen/Qwen3-32B-FP8"
-            # The example asks for `current`; the recommendation records the version it resolved to.
-            assert requested.engine.backend_version == "current"
-            assert raw["engine"]["backend_version"] == _current_version("h200_sxm", "vllm")
+            assert requested.engine.backend_version == "0.24.0"
+            assert raw["engine"]["backend_version"] == requested.engine.backend_version
         if config_path.name == "08-heterogeneous-pd.yaml":
             candidate = SweepResult.from_json((output / "recommendation.json").read_text()).selected_candidates[index]
             deployment = prediction_to_replay_spec(concrete).backend_deployment

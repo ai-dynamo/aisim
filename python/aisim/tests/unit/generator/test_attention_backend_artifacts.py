@@ -90,6 +90,7 @@ def test_kimi_k31_explicit_layout_requires_dsa_selectors(mode, version, resolved
         generate_from_request(
             from_sweeper_candidate(
                 candidate,
+                generator_overrides={"K8sConfig.k8s_image": "serving:test"},
                 workload={"isl": 1024, "osl": 128},
                 model_facts=ModelFacts(is_moe=True, architecture="KimiK31ForConditionalGeneration"),
                 output_dir=str(tmp_path / "generated"),
@@ -106,6 +107,7 @@ def test_sweeper_automatic_sglang_attention_backend_is_omitted(selector, version
         candidate["config"]["systems_paths"] = [_slot_systems(tmp_path)]
     request = from_sweeper_candidate(
         candidate,
+        generator_overrides={"K8sConfig.k8s_image": "serving:test"},
         workload={"isl": 1024, "osl": 128},
         model_facts=ModelFacts(is_moe=False),
     )
@@ -134,6 +136,7 @@ def test_saved_candidate_rejects_sglang_template_that_drops_attention_backend(ro
     ):
         request = from_sweeper_candidate(
             json.loads(saved.read_text()),
+            generator_overrides={"K8sConfig.k8s_image": "serving:test"},
             workload={"isl": 1024, "osl": 128},
             model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
             output_dir=str(tmp_path / "generated"),

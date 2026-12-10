@@ -223,6 +223,7 @@ def test_disagg_candidate_keeps_block_size_selection_role_local(backend, backend
             decode_block_size=16,
             adapters={},
         ),
+        generator_overrides={"K8sConfig.k8s_image": "serving:test"},
         workload={"isl": 4000, "osl": 1000},
         model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
     )
@@ -458,6 +459,7 @@ def test_trace_workload_rejects_supplied_request_lengths(workload, overrides, su
 def test_trtllm_trace_warns_when_max_seq_len_is_off_the_block_grid(caplog, workload, context_length, warned):
     request = from_sweeper_candidate(
         _disagg_candidate(context_length=context_length),
+        generator_overrides={"K8sConfig.k8s_image": "serving:test"},
         workload=workload,
         model_facts=ModelFacts(is_moe=True, architecture="DeepseekV3ForCausalLM"),
     )
@@ -492,7 +494,7 @@ def test_trace_candidate_benchmarks_only_with_explicit_benchmark_lengths():
                 _agg_candidate(),
                 workload=_TRACE_WORKLOAD,
                 model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
-                generator_overrides=overrides,
+                generator_overrides={"K8sConfig.k8s_image": "serving:test", **(overrides or {})},
             )
         )
 
@@ -624,6 +626,7 @@ def test_trtllm_candidate_enables_kv_transfer_without_changing_evaluated_limits(
     candidate = _disagg_candidate(backend_version=version)
     request = from_sweeper_candidate(
         candidate,
+        generator_overrides={"K8sConfig.k8s_image": "serving:test"},
         workload={"isl": 8192, "osl": 1024},
         model_facts=ModelFacts(is_moe=True, architecture="DeepseekV3ForCausalLM"),
     )
@@ -673,6 +676,7 @@ def test_trtllm_trace_candidate_keeps_kv_transfer_without_a_guessed_buffer(versi
         artifacts = generate_from_request(
             from_sweeper_candidate(
                 candidate,
+                generator_overrides={"K8sConfig.k8s_image": "serving:test"},
                 workload=workload,
                 model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
             )
@@ -823,6 +827,7 @@ def test_trtllm_unset_block_size_delegates_flashmla_buffer_alignment(rule, caplo
             context_length=10000,
             adapters={},
         ),
+        generator_overrides={"K8sConfig.k8s_image": "serving:test"},
         workload={"isl": 128, "osl": 1},
         model_facts=ModelFacts(is_moe=True, architecture="DeepseekV3ForCausalLM"),
     )

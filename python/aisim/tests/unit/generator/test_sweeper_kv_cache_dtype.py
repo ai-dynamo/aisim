@@ -108,6 +108,7 @@ def test_saved_candidate_rejects_unsupported_kv_before_writing_artifacts(
     with pytest.raises(SweeperCandidateError, match=error):
         request = from_sweeper_candidate(
             json.loads(saved.read_text()),
+            generator_overrides={"K8sConfig.k8s_image": "serving:test"},
             workload={"isl": 1024, "osl": 128},
             model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
             output_dir=str(tmp_path / "generated"),
@@ -134,6 +135,7 @@ def test_snapshot_sentinels_do_not_reach_launch_scripts(mode, resolved, backend,
         candidate["config"].update(unknown)
     request = from_sweeper_candidate(
         json.loads(json.dumps(candidate)),
+        generator_overrides={"K8sConfig.k8s_image": "serving:test"},
         workload={"isl": 1024, "osl": 128},
         model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
         output_dir=str(tmp_path),
@@ -171,6 +173,7 @@ def test_sglang_dsa_bf16_remains_explicit_on_blackwell(mode, tmp_path):
         candidate["config"]["moe_tp"] = candidate["config"]["tp"]
     request = from_sweeper_candidate(
         candidate,
+        generator_overrides={"K8sConfig.k8s_image": "serving:test"},
         workload={"isl": 1024, "osl": 128},
         model_facts=ModelFacts(is_moe=True, architecture="GlmMoeDsaForCausalLM"),
         output_dir=str(tmp_path),
@@ -224,6 +227,7 @@ def test_nvfp4_dsa_candidate_prescribes_fp8_in_launch_script(mode, model, archit
         candidate["config"].update(tp=8, replicas=1)
     request = from_sweeper_candidate(
         candidate,
+        generator_overrides={"K8sConfig.k8s_image": "serving:test"},
         workload={"isl": 1024, "osl": 128},
         output_dir=str(tmp_path),
     )
@@ -268,6 +272,7 @@ def test_nvfp4_dsa_rejects_conflicting_evaluated_kv_before_artifacts(role, resol
     with pytest.raises(SweeperCandidateError, match=message):
         request = from_sweeper_candidate(
             json.loads(json.dumps(candidate)),
+            generator_overrides={"K8sConfig.k8s_image": "serving:test"},
             workload={"isl": 1024, "osl": 128},
             output_dir=str(tmp_path / "generated"),
         )
@@ -359,6 +364,7 @@ def test_disagg_rejects_incompatible_kv_dtypes_before_writing_artifacts(
     ):
         request = from_sweeper_candidate(
             json.loads(json.dumps(candidate)),
+            generator_overrides={"K8sConfig.k8s_image": "serving:test"},
             workload={"isl": 1024, "osl": 128},
             model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
             output_dir=str(tmp_path / "generated"),
@@ -388,7 +394,7 @@ def test_sglang_sflow_shared_kv_override_changes_every_worker(mode, selected, re
         candidate,
         workload={"isl": 1024, "osl": 128},
         model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
-        generator_overrides={"SflowConfig.variable_profile": "expanded"},
+        generator_overrides={"K8sConfig.k8s_image": "serving:test", "SflowConfig.variable_profile": "expanded"},
         output_dir=str(tmp_path),
     )
     artifacts = generate_from_request(request)
@@ -433,6 +439,7 @@ def test_trtllm_deepseek_v4_fp8_uses_hardware_layout(mode, model, architecture, 
             decode_block_size=128,
             adapters={},
         ),
+        generator_overrides={"K8sConfig.k8s_image": "serving:test"},
         workload={"isl": 1024, "osl": 128},
         model_facts=ModelFacts(is_moe=architecture == "DeepseekV4ForCausalLM", architecture=architecture),
         output_dir=str(tmp_path),
@@ -527,6 +534,7 @@ def test_fpm_export_uses_observed_runtime_for_capabilities_and_templates(mode, s
             }
     request = from_sweeper_candidate(
         candidate,
+        generator_overrides={"K8sConfig.k8s_image": "serving:test"},
         workload={"isl": 1024, "osl": 128},
         model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
         output_dir=str(tmp_path),
@@ -562,6 +570,7 @@ def test_fpm_export_preserves_profile_precision_without_redundant_override(mode,
         return generate_from_request(
             from_sweeper_candidate(
                 json.loads(json.dumps(candidate)),
+                generator_overrides={"K8sConfig.k8s_image": "serving:test"},
                 workload={"isl": 1024, "osl": 128},
                 model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
                 output_dir=str(tmp_path / "generated"),
@@ -612,6 +621,7 @@ def test_fpm_export_rejects_unsupported_or_unknown_observed_runtime(mode, runtim
     with pytest.raises(SweeperCandidateError, match=error):
         request = from_sweeper_candidate(
             candidate,
+            generator_overrides={"K8sConfig.k8s_image": "serving:test"},
             workload={"isl": 1024, "osl": 128},
             model_facts=ModelFacts(is_moe=False),
             output_dir=str(tmp_path / "generated"),
@@ -653,6 +663,7 @@ def test_external_aic_role_settings_reach_launch_script(role, tmp_path):
     }
     request = from_sweeper_candidate(
         json.loads(json.dumps(candidate)),
+        generator_overrides={"K8sConfig.k8s_image": "serving:test"},
         workload={"isl": 1024, "osl": 128},
         model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
         output_dir=str(tmp_path),
@@ -675,6 +686,7 @@ def test_external_aic_export_rejects_missing_or_invalid_config(invalid, tmp_path
     with pytest.raises(SweeperCandidateError, match=r"agg_timing_model\.config"):
         request = from_sweeper_candidate(
             candidate,
+            generator_overrides={"K8sConfig.k8s_image": "serving:test"},
             workload={"isl": 1024, "osl": 128},
             model_facts=ModelFacts(is_moe=False),
             output_dir=str(tmp_path / "generated"),
@@ -704,6 +716,7 @@ def test_vllm_linear_fpm_export_checks_nixl_cache_dtype(prefill, decode, tmp_pat
         return generate_from_request(
             from_sweeper_candidate(
                 json.loads(json.dumps(candidate)),
+                generator_overrides={"K8sConfig.k8s_image": "serving:test"},
                 workload={"isl": 1024, "osl": 128},
                 model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
                 output_dir=str(tmp_path / "generated"),
@@ -763,6 +776,7 @@ def test_trtllm_deepseek_v4_export_uses_evaluated_system_roots(mode, source, roo
             candidate["config"].setdefault("forward_pass_estimators", {})[role] = {"config": resolved}
     request = from_sweeper_candidate(
         json.loads(json.dumps(candidate)),
+        generator_overrides={"K8sConfig.k8s_image": "serving:test"},
         workload={"isl": 1024, "osl": 128},
         model_facts=ModelFacts(is_moe=True, architecture="DeepseekV4ForCausalLM"),
         output_dir=str(tmp_path / "generated"),
@@ -797,6 +811,7 @@ def test_trtllm_deepseek_v4_export_rejects_unknown_gpu_generation(mode, sm_versi
     with pytest.raises(SweeperCandidateError, match="DeepSeek V4 FP8 KV-cache layout requires a known GPU SM version"):
         request = from_sweeper_candidate(
             json.loads(json.dumps(candidate)),
+            generator_overrides={"K8sConfig.k8s_image": "serving:test"},
             workload={"isl": 1024, "osl": 128},
             model_facts=ModelFacts(is_moe=True, architecture="DeepseekV4ForCausalLM"),
             output_dir=str(tmp_path / "generated"),

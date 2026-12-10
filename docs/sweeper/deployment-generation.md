@@ -28,16 +28,19 @@ the workflow; it does not establish the best possible deployment.
 | Version/identity | Choice |
 |---|---|
 | AISim | Your source checkout; retain `git rev-parse HEAD` and `uv.lock`. |
-| Prediction backend/data version | The `current` vLLM data version; the recommendation records the version it resolved to. |
+| Prediction backend/data version | vLLM `0.24.0`, matching Dynamo `1.3.0`. |
 | Generated backend configuration | That resolved vLLM version, taken from the selected candidate. |
 | Dynamo deployment target | `dynamo-j2`, Dynamo `1.3.0`. |
 | Serving image | `nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.3.0`; record the pulled digest. |
 
 The Dynamo/backend pair is recorded in the generator's
 [version matrix](../../python/aisim/src/aisim/generator/facts/runtimes/dynamo.yaml).
-That matrix pairs Dynamo `1.3.0` with vLLM `0.24.0`, which is older than the
-`current` data version this example predicts on, and it lists no Dynamo release
-for the `current` version.
+That matrix pairs Dynamo `1.3.0` with vLLM `0.24.0`, the explicit data version
+in the recommendation YAML. Keep this pin when running the example; `current`
+can resolve to a newer version without a matching published Dynamo image.
+This historical version is outside the maintained queryable slots. The commands
+below explicitly opt into its retained data with `AIC_ALLOW_UNLISTED_VERSIONS=1`;
+that opt-in does not qualify its prediction accuracy for your workload.
 These pins make the intended environment explicit; local artifact generation
 is not a GPU deployment qualification. Before serving, verify the image's
 actual versions and the target machine's driver/GPU requirements using the
@@ -54,11 +57,11 @@ From the AISim repository root with its virtual environment active:
 mkdir -p deployment-study
 git rev-parse HEAD > deployment-study/aisim-source-sha.txt
 uv pip freeze --python python/aisim/.venv/bin/python > deployment-study/python-packages.txt
-aisim recommend --stack engine \
+AIC_ALLOW_UNLISTED_VERSIONS=1 aisim recommend --stack engine \
   --config examples/cli/dynamo-deployment-recommend.yaml \
   --output-dir deployment-study/recommendation
 
-aisim predict --stack engine \
+AIC_ALLOW_UNLISTED_VERSIONS=1 aisim predict --stack engine \
   --config deployment-study/recommendation/recommendations/0001.yaml \
   --capture-per-request --output-dir deployment-study/prediction
 ```
@@ -146,8 +149,10 @@ checking these requirements.
 vLLM, SGLang and TRT-LLM candidates with INT8 KV are rejected before artifacts are written.
 Disaggregated exports also reject different KV dtypes, including a runtime-default
 choice paired with an explicit choice whose compatibility cannot be established.
-SGLang accepts equivalent `fp8`/`fp8_e4m3` aliases; vLLM NIXL requires identical
-literal dtype settings for its handshake.
+BF16's `bf16`/`bfloat16` aliases normalize to `bf16` for SGLang and `bfloat16`
+for vLLM and TRT-LLM before role comparison and rendering. SGLang also accepts
+equivalent `fp8`/`fp8_e4m3` aliases; vLLM NIXL requires identical literal dtype
+settings for its handshake after normalization.
 TRT-LLM also rejects mixed role dtypes before rendering; mixed-precision KV
 transfer is not qualified by this export path.
 Explicit KV precision on TRT-LLM requires templates for 1.0.0rc4 or newer;
@@ -206,7 +211,8 @@ control when no worker uses it.
 
 Without an FPM profile, export uses the evaluated role's concrete `backend_version`
 when available. Any remaining `current`, `previous`, or `next` slot resolves
-against that role's systems paths, as in replay. An unavailable slot is an export
+against that role's timing system (or target system when omitted) and systems
+paths, as in replay. An unavailable slot is an export
 error; it cannot select an unversioned template instead. All roles must resolve
 to the same serving version; equivalent release spellings such as `0.29` and
 `0.29.0` compare equal.
@@ -321,12 +327,15 @@ before template selection. For example, `current` resolving to `0.5.18` emits
 `--cuda-graph-bs-decode`. Direct generator requests without a pinned version
 use the unversioned template.
 
-For Sweeper requests, rendering checks explicit Dynamo release pins and known
-official runtime image tags against the evaluated backend version, including
-pins added to the request after candidate conversion. A known mismatch fails
-before files are written. Opaque custom image tags cannot be checked: the caller
+For Sweeper requests, rendering checks the effective worker images, including
+default images, llm-d overrides and separate sflow images, against the evaluated
+backend and version. Pins added after candidate conversion are checked too.
+Template versions must match the evaluated version even with custom images.
+A known mismatch fails before files are written. Opaque custom image tags cannot be checked: the caller
 must supply an image containing the evaluated runtime. An explicit custom image
 takes precedence over the Dynamo release's default image.
+For FPM collection, Dynamo release metadata is provenance only and is cleared
+before checking the effective worker image; an explicit image override still applies.
 
 | SGLang template version | `cuda_graph_batch_sizes` | `cuda_graph_max_batch_size` |
 |---|---|---|

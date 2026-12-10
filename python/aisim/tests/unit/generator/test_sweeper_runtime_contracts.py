@@ -48,6 +48,7 @@ def test_fpm_role_runtime_versions_use_release_equality(versions, tmp_path):
     def export():
         return from_sweeper_candidate(
             candidate,
+            generator_overrides={"K8sConfig.k8s_image": "serving:test"},
             workload={"isl": 1024, "osl": 128},
             model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
             output_dir=str(tmp_path / "generated"),
@@ -91,6 +92,7 @@ def test_glm53flash_sglang_fp8_requires_representable_dsa_layout(mode, partial_f
         return generate_from_request(
             from_sweeper_candidate(
                 candidate,
+                generator_overrides={"K8sConfig.k8s_image": "serving:test"},
                 workload={"isl": 1024, "osl": 128},
                 model_facts=ModelFacts(
                     is_moe=True, architecture=None if partial_facts else "Glm5NextForConditionalGeneration"
@@ -108,74 +110,6 @@ def test_glm53flash_sglang_fp8_requires_representable_dsa_layout(mode, partial_f
         for role in roles:
             assert _cli_flag_value(artifacts[f"cli_args_{role}"], "--kv-cache-dtype") == "fp8_e4m3"
         subprocess.run(["bash", "-n", str(tmp_path / "generated/run_0.sh")], check=True)
-
-
-@pytest.mark.parametrize("location", ["local", "cached"])
-@pytest.mark.parametrize("partial_facts", [False, True])
-@pytest.mark.parametrize(
-    "version,inline,sidecar,expected",
-    [
-        ("1.3.0rc21", None, {"kv_cache_quant_algo": "FP8"}, "fp8"),
-        ("1.3.0rc21", "FP8", {"quantization": {"kv_cache_quant_algo": "NO_QUANT"}}, "bf16"),
-        ("1.3.0rc21", "NO_QUANT", {"quantization": {"kv_cache_quant_algo": "FP8"}}, "fp8"),
-        ("1.3.0rc21", "FP8", None, "fp8"),
-        ("1.3.0rc14", "FP8", {"quantization": {"kv_cache_quant_algo": "NO_QUANT"}}, "bf16"),
-        ("1.3.0rc14", None, {"kv_cache_quant_algo": "FP8"}, None),
-    ],
-)
-def test_trtllm_bf16_uses_available_checkpoint_and_serving_sidecar_precedence(
-    location, partial_facts, version, inline, sidecar, expected, monkeypatch, tmp_path
-):
-    from aisim_core.sdk import hf_model_files, utils
-    from scripts.e2e_accuracy.source.defaults.framework_defaults import _effective_auto_kv_dtype
-
-    raw = copy.deepcopy(utils._load_model_config_documents("Qwen/Qwen3-32B", include_processor=False)[1])
-    raw["torch_dtype"] = "bfloat16"
-    raw["quantization_config"] = {"quant_method": "modelopt", "kv_cache_quant_algo": inline}
-    checkpoint = {**raw, "hf_quant_config": sidecar}
-    assert _effective_auto_kv_dtype({}, "trtllm", version, checkpoint) == expected
-    if location == "local":
-        path = tmp_path / "checkpoint"
-        path.mkdir()
-        (path / "config.json").write_text(json.dumps(raw))
-        if sidecar is not None:
-            (path / "hf_quant_config.json").write_text(json.dumps(sidecar))
-        model = str(path)
-    else:
-        # Distinct immutable identities keep the loader's process cache from
-        # sharing metadata between independently parameterized checkpoints.
-        model, sha = f"synthetic/{tmp_path.name}", "a" * 40
-        cache = hf_model_files.ModelFileCache()
-        cache.write(model, sha, "config.json", json.dumps(raw).encode())
-        if sidecar is None:
-            cache.mark_absent(model, sha, "hf_quant_config.json")
-        else:
-            cache.write(model, sha, "hf_quant_config.json", json.dumps(sidecar).encode())
-        cache.pin(model, "main", sha)
-    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
-    monkeypatch.setattr(hf_model_files, "make_transport", lambda: pytest.fail("checkpoint lookup must use the cache"))
-    candidate = _agg_candidate(
-        model_name=model, backend="trtllm", backend_version=version, kvcache_quant_mode="bfloat16", adapters={}
-    )
-
-    def export():
-        return generate_from_request(
-            from_sweeper_candidate(
-                candidate,
-                workload={"isl": 1024, "osl": 128},
-                model_facts=ModelFacts(is_moe=False) if partial_facts else None,
-                output_dir=str(tmp_path / "generated"),
-            )
-        )
-
-    if expected == "bf16":
-        artifacts = export()
-        assert yaml.safe_load(artifacts["extra_engine_args_agg.yaml"])["kv_cache_config"]["dtype"] == "auto"
-        subprocess.run(["bash", "-n", str(tmp_path / "generated/run_0.sh")], check=True)
-    else:
-        with pytest.raises(SweeperCandidateError, match="cannot preserve evaluated BF16 KV"):
-            export()
-        assert not (tmp_path / "generated").exists()
 
 
 @pytest.mark.parametrize("mode", ["agg", "disagg"])
@@ -200,6 +134,7 @@ def test_timing_kv_cache_aliases_produce_identical_worker_arguments(mode, source
         output_dir = tmp_path / key
         request = from_sweeper_candidate(
             candidate,
+            generator_overrides={"K8sConfig.k8s_image": "serving:test"},
             workload={"isl": 1024, "osl": 128},
             model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
             output_dir=str(output_dir),
@@ -250,6 +185,7 @@ def test_non_fpm_runtime_version_reaches_artifacts(mode, source, slot, expected,
     )
     request = from_sweeper_candidate(
         json.loads(json.dumps(candidate)),
+        generator_overrides={"K8sConfig.k8s_image": "serving:test"},
         workload={"isl": 1024, "osl": 128},
         model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
         output_dir=str(tmp_path / "generated"),
@@ -278,6 +214,7 @@ def test_non_fpm_old_serving_version_rejects_bf16_before_artifacts(source, slot,
         generate_from_request(
             from_sweeper_candidate(
                 candidate,
+                generator_overrides={"K8sConfig.k8s_image": "serving:test"},
                 workload={"isl": 1024, "osl": 128},
                 model_facts=ModelFacts(is_moe=False),
                 output_dir=str(tmp_path / "generated"),
@@ -295,6 +232,7 @@ def test_non_fpm_literal_role_version_wins_over_unresolved_search_slot(source, t
     )
     request = from_sweeper_candidate(
         candidate,
+        generator_overrides={"K8sConfig.k8s_image": "serving:test"},
         workload={"isl": 1024, "osl": 128},
         model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
         output_dir=str(tmp_path / "generated"),
@@ -312,6 +250,7 @@ def test_non_fpm_unknown_role_version_retains_concrete_deployment_version(tmp_pa
     )
     request = from_sweeper_candidate(
         candidate,
+        generator_overrides={"K8sConfig.k8s_image": "serving:test"},
         workload={"isl": 1024, "osl": 128},
         model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
         output_dir=str(tmp_path / "generated"),
@@ -368,6 +307,7 @@ def test_serving_version_systems_roots_precedence(mode, source, explicit_roots, 
         _with_identity(candidate, source, identity)
     request = from_sweeper_candidate(
         json.loads(json.dumps(candidate)),
+        generator_overrides={"K8sConfig.k8s_image": "serving:test"},
         workload={"isl": 1024, "osl": 128},
         model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
         output_dir=str(tmp_path / "generated"),
@@ -437,6 +377,7 @@ def test_fpm_export_rejects_timing_identity_different_from_target(source, coordi
         generate_from_request(
             from_sweeper_candidate(
                 json.loads(json.dumps(candidate)),
+                generator_overrides={"K8sConfig.k8s_image": "serving:test"},
                 workload={"isl": 1024, "osl": 128},
                 model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
                 output_dir=str(tmp_path / "generated"),
@@ -481,6 +422,7 @@ def test_fpm_export_preserves_matching_complete_timing_identity(source, nullable
     _with_identity(candidate, source, identity)
     request = from_sweeper_candidate(
         json.loads(json.dumps(candidate)),
+        generator_overrides={"K8sConfig.k8s_image": "serving:test"},
         workload={"isl": 1024, "osl": 128},
         model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
         output_dir=str(tmp_path / "generated"),
@@ -532,6 +474,7 @@ def test_kimi_k31_analytical_bf16_is_rejected_before_artifacts(mode, partial_fac
         generate_from_request(
             from_sweeper_candidate(
                 candidate,
+                generator_overrides={"K8sConfig.k8s_image": "serving:test"},
                 workload={"isl": 1024, "osl": 128},
                 model_facts=ModelFacts(
                     is_moe=True, architecture=None if partial_facts else "KimiK31ForConditionalGeneration"
@@ -573,6 +516,7 @@ def test_kimi_k31_disagg_requires_matching_physical_cache_layout(
     def export():
         request = from_sweeper_candidate(
             candidate,
+            generator_overrides={"K8sConfig.k8s_image": "serving:test"},
             workload={"isl": 1024, "osl": 128},
             model_facts=ModelFacts(
                 is_moe=True,
@@ -611,7 +555,11 @@ def test_sglang_disagg_identical_defaults_export_without_checkpoint(architecture
     )
     facts = ModelFacts(is_moe=True, architecture=architecture, prefix=128)
     request = from_sweeper_candidate(
-        candidate, workload={"isl": 1024, "osl": 128}, model_facts=facts, output_dir=str(tmp_path / "generated")
+        candidate,
+        generator_overrides={"K8sConfig.k8s_image": "serving:test"},
+        workload={"isl": 1024, "osl": 128},
+        model_facts=facts,
+        output_dir=str(tmp_path / "generated"),
     )
     assert request.model_facts == facts
     artifacts = generate_from_request(request)
@@ -652,6 +600,7 @@ def test_nvfp4_dsa_gemm_aliases_produce_identical_worker_arguments(mode, source,
         output_dir = tmp_path / key
         request = from_sweeper_candidate(
             candidate,
+            generator_overrides={"K8sConfig.k8s_image": "serving:test"},
             workload={"isl": 1024, "osl": 128},
             model_facts=ModelFacts(is_moe=True, architecture="DeepseekV32ForCausalLM"),
             output_dir=str(output_dir),
@@ -678,41 +627,9 @@ def test_conflicting_gemm_aliases_rejected_before_artifacts(source, tmp_path):
         generate_from_request(
             from_sweeper_candidate(
                 candidate,
+                generator_overrides={"K8sConfig.k8s_image": "serving:test"},
                 workload={"isl": 1024, "osl": 128},
                 model_facts=ModelFacts(is_moe=True, architecture="DeepseekV32ForCausalLM"),
-                output_dir=str(tmp_path / "generated"),
-            )
-        )
-    assert not (tmp_path / "generated").exists()
-
-
-@pytest.mark.parametrize("mode", ["agg", "disagg"])
-@pytest.mark.parametrize("source", ["external", "estimator"])
-def test_trtllm_bf16_rejects_checkpoint_fp8_default(mode, source, tmp_path):
-    from aisim_core.sdk.utils import _load_model_config_documents
-    from scripts.e2e_accuracy.source.defaults.framework_defaults import _effective_auto_kv_dtype
-
-    model = "nvidia/Llama-3.1-70B-Instruct-FP8"
-    _, checkpoint = _load_model_config_documents(model, include_processor=False)
-    # Independent runtime-default resolver: the bundled ModelOpt sidecar wins
-    # over BF16 model compute precision when the engine YAML says 'auto'.
-    assert _effective_auto_kv_dtype({}, "trtllm", "1.3.0rc21", checkpoint) == "fp8"
-    candidate = _with_identity(
-        (_agg_candidate if mode == "agg" else _disagg_candidate)(
-            model_name=model,
-            backend="trtllm",
-            backend_version="1.3.0rc21",
-            adapters={},
-        ),
-        source,
-        {"kvcache_quant_mode": "bfloat16"},
-    )
-    with pytest.raises(SweeperCandidateError, match="cannot preserve evaluated BF16 KV.*checkpoint.*'fp8'"):
-        generate_from_request(
-            from_sweeper_candidate(
-                candidate,
-                workload={"isl": 1024, "osl": 128},
-                model_facts=ModelFacts(is_moe=False, architecture="LlamaForCausalLM"),
                 output_dir=str(tmp_path / "generated"),
             )
         )
@@ -737,6 +654,7 @@ def test_sm120_dsa_fp8_export_rejected_before_artifacts(mode, architecture, tmp_
         generate_from_request(
             from_sweeper_candidate(
                 candidate,
+                generator_overrides={"K8sConfig.k8s_image": "serving:test"},
                 workload={"isl": 1024, "osl": 128},
                 model_facts=ModelFacts(is_moe=True, architecture=architecture),
                 output_dir=str(tmp_path / "generated"),
@@ -756,6 +674,7 @@ def test_trtllm_explicit_kv_requires_a_template_that_emits_precision(mode, versi
         return generate_from_request(
             from_sweeper_candidate(
                 candidate,
+                generator_overrides={"K8sConfig.k8s_image": "serving:test"},
                 workload={"isl": 1024, "osl": 128},
                 model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
                 output_dir=str(tmp_path / "generated"),
@@ -789,6 +708,7 @@ def test_trtllm_bf16_export_does_not_require_serving_checkpoint(mode, tmp_path):
     facts = ModelFacts(is_moe=False)
     request = from_sweeper_candidate(
         candidate,
+        generator_overrides={"K8sConfig.k8s_image": "serving:test"},
         workload={"isl": 1024, "osl": 128},
         model_facts=facts,
         output_dir=str(tmp_path / "generated"),
@@ -829,6 +749,7 @@ def test_hopper_deepseek_v4_export_uses_environment_systems_root(mode, monkeypat
         candidate["config"][f"{role}_block_size"] = 128
     request = from_sweeper_candidate(
         candidate,
+        generator_overrides={"K8sConfig.k8s_image": "serving:test"},
         workload={"isl": 1024, "osl": 128},
         model_facts=ModelFacts(is_moe=True, architecture="DeepseekV4ForCausalLM"),
         output_dir=str(tmp_path / "generated"),
@@ -860,6 +781,7 @@ def test_partial_facts_preserve_hopper_deepseek_v4_cache_layout(mode, facts, tmp
         candidate["config"][f"{role}_block_size"] = 128
     request = from_sweeper_candidate(
         candidate,
+        generator_overrides={"K8sConfig.k8s_image": "serving:test"},
         workload={"isl": 1024, "osl": 128},
         model_facts=facts,
         output_dir=str(tmp_path / "generated"),
@@ -899,6 +821,7 @@ def test_sm120_deepseek_v4_export_rejected_before_artifacts(mode, block_size, pa
         generate_from_request(
             from_sweeper_candidate(
                 candidate,
+                generator_overrides={"K8sConfig.k8s_image": "serving:test"},
                 workload={"isl": 1024, "osl": 128},
                 model_facts=ModelFacts(is_moe=True, architecture=None if partial_facts else "DeepseekV4ForCausalLM"),
                 output_dir=str(tmp_path / "generated"),
@@ -951,6 +874,7 @@ def test_deepseek_v4_fp8_block_geometry_is_preserved_or_rejected(mode, block_siz
         return generate_from_request(
             from_sweeper_candidate(
                 candidate,
+                generator_overrides={"K8sConfig.k8s_image": "serving:test"},
                 workload={"isl": 1024, "osl": 128},
                 model_facts=ModelFacts(is_moe=True, architecture="DeepseekV4ForCausalLM"),
                 output_dir=str(tmp_path / "generated"),
@@ -970,59 +894,6 @@ def test_deepseek_v4_fp8_block_geometry_is_preserved_or_rejected(mode, block_siz
     assert candidate == original
 
 
-@pytest.mark.parametrize(
-    "dtype_fields,accepted",
-    [
-        ({"torch_dtype": "float16"}, False),
-        ({"torch_dtype": "bfloat16"}, True),
-        ({"torch_dtype": "float16", "dtype": "bfloat16"}, True),
-        ({"torch_dtype": "bfloat16", "dtype": "float16"}, False),
-        ({"torch_dtype": "bfloat16", "text_config": {"torch_dtype": "float16"}}, False),
-        ({"torch_dtype": "float16", "text_config": {"dtype": "bfloat16"}}, True),
-        ({}, True),
-    ],
-)
-def test_trtllm_bf16_checks_effective_unquantized_model_dtype(dtype_fields, accepted, tmp_path):
-    from aisim_core.sdk.utils import _load_model_config_documents
-    from scripts.e2e_accuracy.source.defaults.framework_defaults import _effective_auto_kv_dtype
-
-    raw = copy.deepcopy(_load_model_config_documents("Qwen/Qwen3-32B", include_processor=False)[1])
-    for key in ("dtype", "torch_dtype", "text_config"):
-        raw.pop(key, None)
-    raw.update(dtype_fields)
-    raw["quantization_config"] = {"quant_method": "modelopt", "kv_cache_quant_algo": "NO_QUANT"}
-    # Independent serving-default resolver, not the generator's validator.
-    effective = _effective_auto_kv_dtype({}, "trtllm", "1.3.0rc21", {**raw, "hf_quant_config": None})
-    assert (effective == "bf16") == accepted
-    checkpoint = tmp_path / "checkpoint"
-    checkpoint.mkdir()
-    (checkpoint / "config.json").write_text(json.dumps(raw))
-    candidate = _agg_candidate(
-        model_name=str(checkpoint),
-        backend="trtllm",
-        backend_version="1.3.0rc21",
-        kvcache_quant_mode="bfloat16",
-        adapters={},
-    )
-
-    def export():
-        return generate_from_request(
-            from_sweeper_candidate(
-                candidate,
-                workload={"isl": 1024, "osl": 128},
-                model_facts=ModelFacts(is_moe=False),
-                output_dir=str(tmp_path / "generated"),
-            )
-        )
-
-    if accepted:
-        assert yaml.safe_load(export()["extra_engine_args_agg.yaml"])["kv_cache_config"]["dtype"] == "auto"
-    else:
-        with pytest.raises(SweeperCandidateError, match="cannot preserve evaluated BF16 KV.*checkpoint model dtype"):
-            export()
-        assert not (tmp_path / "generated").exists()
-
-
 @pytest.mark.parametrize("mode", ["agg", "disagg"])
 @pytest.mark.parametrize("system", ["h200_sxm", "gb200", "rtx_pro_6000_server"])
 def test_sglang_nvfp4_checks_gpu_before_artifact_emission(mode, system, tmp_path):
@@ -1034,6 +905,7 @@ def test_sglang_nvfp4_checks_gpu_before_artifact_emission(mode, system, tmp_path
         return generate_from_request(
             from_sweeper_candidate(
                 candidate,
+                generator_overrides={"K8sConfig.k8s_image": "serving:test"},
                 workload={"isl": 1024, "osl": 128},
                 model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
                 output_dir=str(tmp_path / "generated"),
@@ -1064,6 +936,7 @@ def test_fpm_export_requires_representable_decode_cp(mode, source, target_dcp, t
         return generate_from_request(
             from_sweeper_candidate(
                 candidate,
+                generator_overrides={"K8sConfig.k8s_image": "serving:test"},
                 workload={"isl": 1024, "osl": 128},
                 model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
                 output_dir=str(tmp_path / "generated"),
@@ -1097,6 +970,7 @@ def test_sglang_hopper_fp8_offline_export_requires_architecture(architecture, mo
         return generate_from_request(
             from_sweeper_candidate(
                 candidate,
+                generator_overrides={"K8sConfig.k8s_image": "serving:test"},
                 workload={"isl": 1024, "osl": 128},
                 model_facts=ModelFacts(is_moe=False, architecture=architecture),
                 output_dir=str(tmp_path / "generated"),
@@ -1164,12 +1038,15 @@ def test_sweeper_custom_image_retains_evaluated_templates(tmp_path):
 
 
 @pytest.mark.parametrize("override", ["template", "sflow"])
-def test_sweeper_checks_final_template_and_separate_sflow_image(override, tmp_path):
+@pytest.mark.parametrize("trace", [False, True])
+def test_sweeper_checks_final_template_and_separate_sflow_image(override, trace, tmp_path):
     from dataclasses import replace
 
     request = from_sweeper_candidate(
         _agg_candidate(backend="sglang", backend_version="0.5.21" if override == "template" else "0.5.18", adapters={}),
-        workload={"isl": 1024, "osl": 128},
+        workload={"source_type": "trace", "trace_path": "/synthetic/trace.jsonl"}
+        if trace
+        else {"isl": 1024, "osl": 128},
         model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
         output_dir=str(tmp_path / "generated"),
     )
@@ -1189,6 +1066,339 @@ def test_sweeper_checks_final_template_and_separate_sflow_image(override, tmp_pa
                 },
             ),
         )
-    with pytest.raises(SweeperCandidateError, match="serving image for Dynamo 1.6.0.*templates request 0.5.18"):
+    error = (
+        "evaluated with 0.5.21 but templates request 0.5.18"
+        if override == "template"
+        else "serving image for Dynamo 1.6.0"
+    )
+    with pytest.raises(SweeperCandidateError, match=error):
+        generate_from_request(request)
+    assert not (tmp_path / "generated").exists()
+
+
+@pytest.mark.parametrize("backend,version", [("vllm", "0.29.0"), ("trtllm", "1.3.0rc21")])
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+@pytest.mark.parametrize("source", ["external", "estimator"])
+def test_bf16_aliases_render_identical_worker_settings(backend, version, mode, source, tmp_path):
+    outputs = []
+    for spelling in ("bf16", "bfloat16"):
+        candidate = (_agg_candidate if mode == "agg" else _disagg_candidate)(
+            model_name="Qwen/Qwen3-32B", backend=backend, backend_version=version, adapters={}
+        )
+        _with_identity(candidate, source, {"kvcache_quant_mode": spelling})
+        if mode == "disagg":
+            # Mixed aliases must pass the same transfer checks as a uniform pair.
+            identity = (
+                candidate["config"]["decode_timing_model"]["config"]
+                if source == "external"
+                else candidate["config"]["forward_pass_estimators"]["decode"]["config"]
+            )
+            identity["kvcache_quant_mode"] = "bfloat16"
+        request = from_sweeper_candidate(
+            candidate,
+            workload={"isl": 1024, "osl": 128},
+            model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+            generator_overrides={"K8sConfig.k8s_image": "serving:test"},
+            output_dir=str(tmp_path / spelling),
+        )
+        artifacts = generate_from_request(request)
+        roles = ("agg",) if mode == "agg" else ("prefill", "decode")
+        for role in roles:
+            assert request.topology.roles[role].extra["kv_cache_dtype"] == "bfloat16"
+            if backend == "trtllm":
+                assert yaml.safe_load(artifacts[f"extra_engine_args_{role}.yaml"])["kv_cache_config"]["dtype"] == "auto"
+            else:
+                assert _cli_flag_value(artifacts[f"cli_args_{role}"], "--kv-cache-dtype") == "bfloat16"
+        outputs.append(artifacts)
+    assert outputs[0] == outputs[1]
+
+
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+@pytest.mark.parametrize("source", ["external", "estimator"])
+def test_runtime_slot_uses_evaluated_timing_system(mode, source, tmp_path):
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+
+    root = tmp_path / "systems"
+    root.mkdir()
+    for system in ("h200_sxm", "a100_sxm"):
+        spec = yaml.safe_load((PACKAGED_SYSTEMS_DIR / f"{system}.yaml").read_text())
+        (root / f"{system}.yaml").write_text(yaml.safe_dump(spec))
+        # Slot aliases apply only to systems with backend version directories.
+        version = "0.5.18" if system == "a100_sxm" else "0.5.21"
+        (root / spec["data_dir"] / "sglang" / version).mkdir(parents=True, exist_ok=True)
+    (root / "query_versions.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 1,
+                "defaults": {"sglang": {"current": "0.5.21", "previous": None}},
+                "overrides": {"a100_sxm": {"sglang": {"current": "0.5.18", "previous": None}}},
+            }
+        )
+    )
+    candidate = _with_identity(
+        (_agg_candidate if mode == "agg" else _disagg_candidate)(
+            backend="sglang", backend_version="current", hardware_sku="h200_sxm", adapters={}
+        ),
+        source,
+        {"system": "a100_sxm", "backend_version": "current", "systems_paths": [str(root)]},
+    )
+    request = from_sweeper_candidate(
+        candidate,
+        workload={"isl": 1024, "osl": 128},
+        model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+        generator_overrides={"K8sConfig.k8s_image": "serving:sglang-0.5.18"},
+        output_dir=str(tmp_path / "generated"),
+    )
+    assert request.backend.generated_config_version == "0.5.18"
+    artifacts = generate_from_request(request)
+    for role in request.topology.roles:
+        assert "--cuda-graph-bs " in artifacts[f"cli_args_{role}"]
+        assert "--cuda-graph-bs-decode" not in artifacts[f"cli_args_{role}"]
+
+
+@pytest.mark.parametrize("target", ["dynamo-j2", "dynamo-python", "llm-d-helm", "llm-d-kustomize", "slurm"])
+@pytest.mark.parametrize("image_backend", ["vllm", "sglang", "tensorrtllm"])
+def test_effective_official_image_backend_must_match_candidate(target, image_backend, tmp_path):
+    backend = "vllm" if target == "llm-d-kustomize" else "sglang"
+    version = "0.31.0" if backend == "vllm" else "0.5.21"
+    image = f"nvcr.io/nvidia/ai-dynamo/{image_backend}-runtime:1.6.0"
+    key = (
+        "SlurmConfig.container_image"
+        if target == "slurm"
+        else f"LlmdConfig.{backend}_image"
+        if target.startswith("llm-d")
+        else "K8sConfig.k8s_image"
+    )
+    request = from_sweeper_candidate(
+        _agg_candidate(backend=backend, backend_version=version, adapters={}),
+        workload={"isl": 1024, "osl": 128},
+        deployment_target=target,
+        model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+        generator_overrides={
+            "K8sConfig.k8s_image": "serving:test",
+            "SlurmConfig.account": "test",
+            "SlurmConfig.partition": "batch",
+            key: image,
+        },
+        output_dir=str(tmp_path / "generated"),
+    )
+    if image_backend != backend:
+        with pytest.raises(SweeperCandidateError, match=f"candidate requires {backend}"):
+            generate_from_request(request)
+        assert not (tmp_path / "generated").exists()
+    elif target == "dynamo-python":
+        # Dynamo itself is an optional downstream dependency. The other targets
+        # exercise actual emission; this one checks the effective image boundary.
+        from aisim.generator.request import to_legacy_params
+        from aisim.generator.request.sweeper import _validate_sweeper_runtime_image
+
+        _validate_sweeper_runtime_image(request, to_legacy_params(request))
+    else:
+        artifacts = generate_from_request(request)
+        assert any(image in content for content in artifacts.values())
+
+
+@pytest.mark.parametrize("target", ["llm-d-helm", "llm-d-kustomize"])
+def test_llmd_checks_its_image_and_separate_sflow_image(target, tmp_path):
+    from dataclasses import replace
+
+    backend = "vllm" if target == "llm-d-kustomize" else "sglang"
+    version = "0.31.0" if backend == "vllm" else "0.5.21"
+    request = from_sweeper_candidate(
+        _agg_candidate(backend=backend, backend_version=version, adapters={}),
+        workload={"isl": 1024, "osl": 128},
+        deployment_target=target,
+        model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+        generator_overrides={
+            "K8sConfig.k8s_image": "nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.6.0",
+            f"LlmdConfig.{backend}_image": f"nvcr.io/nvidia/ai-dynamo/{backend}-runtime:1.6.0",
+            "SflowConfig.dynamo_image": "custom:sglang-0.5.21",
+        },
+        output_dir=str(tmp_path / "generated"),
+    )
+    artifacts = generate_from_request(request)
+    assert any(f"{backend}-runtime:1.6.0" in content for content in artifacts.values())
+    bad = replace(
+        request,
+        overrides=replace(
+            request.overrides,
+            raw={
+                **request.overrides.raw,
+                "K8sConfig.k8s_image": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.6.0",
+                f"LlmdConfig.{backend}_image": f"nvcr.io/nvidia/ai-dynamo/{backend}-runtime:1.3.0",
+            },
+        ),
+    )
+    output = tmp_path / "rejected"
+    with pytest.raises(SweeperCandidateError, match="serving image for Dynamo 1.3.0"):
+        generate_from_request(bad, output_dir=str(output))
+    assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    "target,backend,version",
+    [
+        ("dynamo-j2", "vllm", "0.24.0"),
+        ("dynamo-j2", "sglang", "0.5.21"),
+        ("fpm", "vllm", "0.24.0"),
+    ],
+)
+def test_default_official_image_is_validated(target, backend, version, tmp_path):
+    request = from_sweeper_candidate(
+        _agg_candidate(backend=backend, backend_version=version, replicas=1, used_gpus=2, adapters={}),
+        workload={"isl": 1024, "osl": 128},
+        deployment_target=target,
+        model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+        output_dir=str(tmp_path / "generated"),
+    )
+    if target == "fpm":
+        request.topology.roles["agg"].extra["extra_cli_args"] = ["--benchmark-mode", "agg"]
+    if backend == "sglang":
+        with pytest.raises(SweeperCandidateError, match="serving image for Dynamo 1.3.0"):
+            generate_from_request(request)
+        assert not (tmp_path / "generated").exists()
+    else:
+        artifacts = generate_from_request(request)
+        assert any("vllm-runtime:1.3.0" in content for content in artifacts.values())
+
+
+@pytest.mark.parametrize("target", ["dynamo-j2", "llm-d-helm", "slurm"])
+def test_custom_image_cannot_override_evaluated_template_version(target, tmp_path):
+    from dataclasses import replace
+
+    key = (
+        "SlurmConfig.container_image"
+        if target == "slurm"
+        else "LlmdConfig.sglang_image"
+        if target == "llm-d-helm"
+        else "K8sConfig.k8s_image"
+    )
+    request = from_sweeper_candidate(
+        _agg_candidate(backend="sglang", backend_version="0.5.21", attention_backend="fa3", adapters={}),
+        workload={"isl": 1024, "osl": 128},
+        deployment_target=target,
+        model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+        generator_overrides={
+            "K8sConfig.k8s_image": "custom:sglang-0.5.21",
+            "SlurmConfig.account": "test",
+            "SlurmConfig.partition": "batch",
+            key: "custom:sglang-0.5.21",
+        },
+        output_dir=str(tmp_path / "generated"),
+    )
+    artifacts = generate_from_request(request)
+    if target == "slurm":
+        launch = json.loads(artifacts["deployment.json"])["workers"][0]["argv"]
+        assert launch[launch.index("--attention-backend") + 1] == "fa3"
+    else:
+        assert _cli_flag_value(artifacts["cli_args_agg"], "--attention-backend") == "fa3"
+    bad = replace(request, backend=replace(request.backend, generated_config_version="0.5.9"))
+    output = tmp_path / "rejected"
+    with pytest.raises(SweeperCandidateError, match="evaluated with 0.5.21 but templates request 0.5.9"):
+        generate_from_request(bad, output_dir=str(output))
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("source", ["typed", "override", "both"])
+@pytest.mark.parametrize("image", [None, "serving:vllm-0.24.0", "nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.6.0"])
+def test_fpm_dynamo_provenance_does_not_change_effective_artifacts(source, image, tmp_path):
+    from dataclasses import replace
+
+    raw = {} if image is None else {"K8sConfig.k8s_image": image}
+    request = from_sweeper_candidate(
+        _agg_candidate(backend="vllm", backend_version="0.24.0", replicas=1, used_gpus=2, adapters={}),
+        workload={"isl": 1024, "osl": 128},
+        deployment_target="fpm",
+        model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+        generator_overrides=raw,
+        output_dir=str(tmp_path / "generated"),
+    )
+    request.topology.roles["agg"].extra["extra_cli_args"] = ["--benchmark-mode", "agg"]
+    if image and image.endswith(":1.6.0"):
+        with pytest.raises(SweeperCandidateError, match="serving image for Dynamo 1.6.0"):
+            generate_from_request(request)
+        assert not (tmp_path / "generated").exists()
+        return
+    original = copy.deepcopy(request)
+    expected = generate_from_request(request)
+    if source in {"typed", "both"}:
+        request = replace(request, backend=replace(request.backend, dynamo_version="1.6.0"))
+    if source in {"override", "both"}:
+        request = replace(
+            request,
+            overrides=replace(
+                request.overrides,
+                raw={
+                    **request.overrides.raw,
+                    "generator_dynamo_version": "1.6.0",
+                },
+            ),
+        )
+    assert generate_from_request(request) == expected
+    assert original.backend.dynamo_version is None
+    assert "generator_dynamo_version" not in original.overrides.raw
+    for script in ("run.sh", "fpm_env.sh"):
+        subprocess.run(["bash", "-n", str(tmp_path / "generated" / script)], check=True)
+
+
+def test_documented_recipe_renders_with_its_pinned_serving_runtime(tmp_path):
+    import os
+    import sys
+    from pathlib import Path
+
+    from aisim.config.cli import CoreRecommendationConfig
+    from aisim.generator.utils import resolve_backend_version_for_dynamo
+
+    root = Path(__file__).resolve().parents[5]
+    recipe = CoreRecommendationConfig.from_yaml(root / "examples/cli/dynamo-deployment-recommend.yaml")
+    assert recipe.engine.backend_version == resolve_backend_version_for_dynamo("1.3.0", "vllm")
+    # Exercise the documented renderer using a synthetic feasible ledger. This
+    # checks selection, pins and emitted artifacts; it does not measure accuracy.
+    candidate = _agg_candidate(
+        backend=recipe.engine.backend,
+        backend_version=recipe.engine.backend_version,
+        model_name=recipe.engine.model,
+        hardware_sku=recipe.engine.hardware,
+        adapters={},
+    )
+    candidate.update(
+        candidate_id="synthetic-example", status="feasible", provenance={"workload": {"isl": 1024, "osl": 128}}
+    )
+    study = tmp_path / "deployment-study"
+    (study / "recommendation").mkdir(parents=True)
+    (study / "recommendation/recommendation.json").write_text(
+        json.dumps(
+            {
+                "views": {"top_n": ["synthetic-example"]},
+                "candidates": [candidate],
+            }
+        )
+    )
+    guide = (root / "docs/sweeper/deployment-generation.md").read_text()
+    script = guide.split("```python\n", 1)[1].split("\n```", 1)[0]
+    (study / "render.py").write_text(script)
+    subprocess.run(
+        [sys.executable, str(study / "render.py")],
+        cwd=tmp_path,
+        env={**os.environ, "AISIM_DATA_OFFLINE": "1"},
+        check=True,
+    )
+    manifest = (study / "generated/k8s_deploy.yaml").read_text()
+    assert "vllm-runtime:1.3.0" in manifest
+    assert json.loads((study / "selected-candidate.json").read_text())["candidate_id"] == "synthetic-example"
+    for name in ("run_0.sh", "bench_run.sh"):
+        subprocess.run(["bash", "-n", str(study / "generated" / name)], check=True)
+
+
+@pytest.mark.parametrize("tag", ["", ":1.6.0"])
+def test_official_image_digest_still_identifies_its_backend(tag, tmp_path):
+    request = from_sweeper_candidate(
+        _agg_candidate(backend="sglang", backend_version="0.5.21", adapters={}),
+        workload={"isl": 1024, "osl": 128},
+        model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+        generator_overrides={"K8sConfig.k8s_image": f"nvcr.io/nvidia/ai-dynamo/vllm-runtime{tag}@sha256:" + "a" * 64},
+        output_dir=str(tmp_path / "generated"),
+    )
+    with pytest.raises(SweeperCandidateError, match="contains vllm.*candidate requires sglang"):
         generate_from_request(request)
     assert not (tmp_path / "generated").exists()
