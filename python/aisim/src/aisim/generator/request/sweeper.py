@@ -210,6 +210,25 @@ def _role_deployment_config(config: Mapping[str, Any], role: str, *, hardware_sk
             # Replay uses the timing config's complete canonical identity, not
             # just its version. Never switch to a different target profile row.
             identity = {key: model_config.get(key, value) for key, value in target_identity.items()}
+            timing = config.get(f"{role}_timing_model") or {}
+            if (
+                role not in (config.get("forward_pass_estimators") or {})
+                and timing.get("type") == "external"
+                and timing.get("provider") == "aic"
+            ):
+                # These are defaults of the external timing configuration,
+                # independent of the deployment geometry. In particular,
+                # omitted MoE widths select size 1 even for a dense TP>1 model.
+                from aisim_core.sdk import ForwardPassPerfModelConfig
+
+                defaults = ForwardPassPerfModelConfig(
+                    model=identity["model"],
+                    system=identity["system"],
+                    backend=identity["backend"],
+                    worker_type=identity["worker_type"],
+                )
+                for key in ("tp", "pp", "attention_dp", "moe_tp_size", "moe_ep_size", "cp_size"):
+                    identity[key] = model_config.get(key, getattr(defaults, key))
             # The public timing serializer uses null for disabled prefill CP;
             # Replay prices that identity with one context-parallel rank.
             if identity["cp_size"] is None:
@@ -294,6 +313,24 @@ def _runtime_kv_cache_dtype(dtype: str | None, *, backend: str, backend_version:
             raise SweeperCandidateError(f"{role}: explicit BF16 KV-cache deployment requires SGLang >= 0.5.4.post3")
         return "bf16"
     return dtype
+
+
+def _inferred_kv_cache_dtype(model_path: str, *, backend: str, role: str) -> str:
+    """Reuse the checkpoint precision resolution used when compiling op models."""
+    from aisim_core.sdk.config import ModelConfig
+    from aisim_core.sdk.models.helpers import _apply_model_quant_defaults
+    from aisim_core.sdk.utils import get_model_config_from_model_path
+
+    try:
+        info = get_model_config_from_model_path(model_path)
+        resolved = ModelConfig()
+        _apply_model_quant_defaults(resolved, info["raw_config"], info["architecture"], backend)
+        return resolved.kvcache_quant_mode.name
+    except Exception as exc:
+        raise SweeperCandidateError(
+            f"{role}: could not resolve evaluated KV-cache precision for {model_path!r}; "
+            "provide the checkpoint metadata or an explicit evaluated kvcache_quant_mode"
+        ) from exc
 
 
 def _has_available_checkpoint(model_path: str) -> bool:
@@ -668,15 +705,43 @@ def from_sweeper_candidate(
         runtime_versions.add(Version(runtime_version))
         if len(runtime_versions) != 1:
             raise SweeperCandidateError("deployment generation requires one serving runtime version for all roles")
+        kv_dtype = model_config.get("kvcache_quant_mode")
+        if kv_dtype is None:
+            # None in op-level provenance means checkpoint inference, not the
+            # serving framework's auto precision. Fixed/custom timing exports
+            # with serving-host-only paths can still supply model facts offline.
+            estimator = (config.get("forward_pass_estimators") or {}).get(role, {})
+            provenance = (estimator.get("diagnostics") or {}).get("provenance") or {}
+            selected = provenance.get("selected_estimation_mode")
+            if selected == "op_level" or model_config.get("estimation_mode") == "op_level":
+                kv_dtype = _inferred_kv_cache_dtype(model_path, backend=backend, role=role)
         # Validate the evaluated choice before any model-specific spelling rule.
         evaluated_kv_dtype = _runtime_kv_cache_dtype(
-            model_config.get("kvcache_quant_mode"), backend=backend, backend_version=runtime_version, role=role
+            kv_dtype, backend=backend, backend_version=runtime_version, role=role
         )
         if backend == "sglang" and evaluated_kv_dtype == "nvfp4":
             sm_version = _role_sm_version(config, model_config, role, hardware_sku, family="SGLang", dtype="NVFP4")
             if sm_version // 10 not in {10, 12}:
                 raise SweeperCandidateError(f"{role}: SGLang NVFP4 KV requires SM10x or SM12x; got SM{sm_version}")
         attention_backend = model_config.get("attention_backend")
+        if (
+            backend == "vllm"
+            and attention_backend in {"flashmla", "trtllm_mla"}
+            and not resolved_model_facts.architecture
+        ):
+            resolved_model_facts = replace(
+                resolved_model_facts, architecture=_resolve_model_facts(model_path, config).architecture
+            )
+        if (
+            backend == "vllm"
+            and attention_backend in {"flashmla", "trtllm_mla"}
+            and resolved_model_facts.architecture == "KimiK31ForConditionalGeneration"
+        ):
+            raise SweeperCandidateError(
+                f"{role}: vLLM Kimi K3.1 explicit cache layouts require "
+                "--attention-config with backend and indexer_kv_dtype=fp8; "
+                "generator templates cannot express these selectors"
+            )
         if backend == "sglang" and attention_backend == "fla":
             raise SweeperCandidateError(f"{role}: SGLang {backend_version} does not support attention_backend='fla'")
         if (
@@ -914,7 +979,9 @@ def from_sweeper_candidate(
     return request
 
 
-def _validate_sweeper_runtime_image(request: GeneratorRequest, params: Mapping[str, Any]) -> None:
+def _validate_sweeper_runtime_image(
+    request: GeneratorRequest, params: Mapping[str, Any], *, template_version: str | None = None
+) -> None:
     """Check the effective worker images after request lowering applies defaults."""
     from ..utils import resolve_backend_version_for_dynamo
 
@@ -922,7 +989,8 @@ def _validate_sweeper_runtime_image(request: GeneratorRequest, params: Mapping[s
     evaluated = raw.get("_sweeper_runtime_version")
     if evaluated is None:
         return
-    template_version = request.backend.generated_config_version
+    if template_version is None:
+        template_version = request.backend.generated_config_version
     if template_version is not None and Version(template_version) != Version(evaluated):
         raise SweeperCandidateError(
             f"Sweeper candidate was evaluated with {evaluated} but templates request {template_version}; "
@@ -946,8 +1014,11 @@ def _validate_sweeper_runtime_image(request: GeneratorRequest, params: Mapping[s
     for image in images:
         if not image:
             continue
+        # Pyxis uses registry#repository for Slurm containers. Preserve the
+        # launch spelling while validating the same official image identity.
+        checked_image = image.replace("#", "/", 1) if target == "slurm" else image
         match = re.fullmatch(
-            r"nvcr\.io/nvidia/ai-dynamo/(vllm|sglang|tensorrtllm)-runtime(?::([^/@]+))?(?:@[^/]+)?", image
+            r"nvcr\.io/nvidia/ai-dynamo/(vllm|sglang|tensorrtllm)-runtime(?::([^/@]+))?(?:@[^/]+)?", checked_image
         )
         if not match:
             continue  # Custom images must carry the evaluated runtime; see docs.

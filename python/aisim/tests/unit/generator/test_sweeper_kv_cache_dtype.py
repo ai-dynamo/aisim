@@ -507,7 +507,22 @@ def _candidate_with_runtime_profile(mode, label, runtime, *, resolved):
     }
     if resolved:
         config["forward_pass_estimators"] = {
-            role: {"config": {"fpm_profile": profile, "kvcache_quant_mode": "nvfp4"}}
+            role: {
+                "config": {
+                    "fpm_profile": profile,
+                    "kvcache_quant_mode": "nvfp4",
+                    **{
+                        key: config[f"{'' if role == 'agg' else role + '_'}{field}"]
+                        for key, field in (
+                            ("tp", "tp"),
+                            ("pp", "pp"),
+                            ("attention_dp", "attention_dp"),
+                            ("moe_tp_size", "moe_tp"),
+                            ("moe_ep_size", "moe_ep"),
+                        )
+                    },
+                }
+            }
             for role in (("agg",) if mode == "agg" else ("prefill", "decode"))
         }
     else:
@@ -707,7 +722,7 @@ def test_vllm_linear_fpm_export_checks_nixl_cache_dtype(prefill, decode, tmp_pat
     for role, dtype in [("prefill", prefill), ("decode", decode)]:
         config.update({f"{role}_tp": 1, f"{role}_moe_tp": 1, f"{role}_replicas": 1})
         resolved = config["forward_pass_estimators"][role]["config"]
-        resolved["kvcache_quant_mode"] = dtype
+        resolved.update(kvcache_quant_mode=dtype, tp=1, moe_tp_size=1)
         for deployment in resolved["fpm_profile"]["deployments"]:
             deployment.update(tp=1, moe_tp=1)
             deployment["kv_cache_dtype"] = prefill if deployment["worker_type"] == "prefill" else decode

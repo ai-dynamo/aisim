@@ -21,14 +21,205 @@ from .test_sweeper_request import _agg_candidate, _cli_flag_value, _disagg_candi
 pytestmark = pytest.mark.unit
 
 
+@pytest.mark.parametrize("explicit_kv", [None, "bfloat16"])
+def test_op_level_inferred_kv_precision_reaches_worker(explicit_kv, tmp_path):
+    from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel
+
+    roots = _slot_systems(tmp_path, current="0.5.23")
+    estimator = RustForwardPassPerfModel.best_available(
+        ForwardPassPerfModelConfig(
+            model="Qwen/Qwen3-32B-FP8",
+            system="h200_sxm",
+            backend="sglang",
+            backend_version="0.5.23",
+            worker_type="aggregated",
+            tp=2,
+            systems_paths=(roots,),
+            database_mode="SOL",
+            estimation_mode="auto",
+            kvcache_quant_mode=explicit_kv,
+        )
+    )
+    diagnostics = estimator.diagnostics()
+    estimator.close()
+    assert diagnostics["readiness"] == "ready"
+    identity = diagnostics["provenance"]["config"]
+    assert identity["kvcache_quant_mode"] == explicit_kv
+    candidate = _with_identity(
+        _agg_candidate(backend="sglang", backend_version="0.5.23", adapters={}), "estimator", identity
+    )
+    request = from_sweeper_candidate(
+        json.loads(json.dumps(candidate)),
+        workload={"isl": 1024, "osl": 128},
+        generator_overrides={"K8sConfig.k8s_image": "serving:test"},
+        output_dir=str(tmp_path / "generated"),
+    )
+    artifacts = generate_from_request(request)
+    # Block-FP8 checkpoint inference prices one byte per KV element; the
+    # explicit BF16 override prices two. SGLang's auto would choose BF16 here.
+    expected = "fp8_e4m3" if explicit_kv is None else "bf16"
+    assert _cli_flag_value(artifacts["cli_args_agg"], "--kv-cache-dtype") == expected
+    subprocess.run(["bash", "-n", str(tmp_path / "generated/run_0.sh")], check=True)
+
+
+def test_external_fpm_omitted_moe_width_uses_replay_default(tmp_path):
+    from aisim_core.sdk.fpm_profile import load_fpm_profile
+
+    candidate = _candidate_with_runtime_profile("agg", "profile-label", "0.29.0", resolved=False)
+    config = candidate["config"]
+    config["moe_tp"] = 2
+    config.pop("kvcache_quant_mode")
+    profile = config.pop("fpm_profile")
+    evaluated = profile["deployments"][0]
+    target = copy.deepcopy(evaluated)
+    target["moe_tp"] = 2
+    evaluated["kv_cache_dtype"] = "fp8"
+    profile["deployments"].append(target)
+    identity = {
+        "model": config["model_name"],
+        "system": config["hardware_sku"],
+        "backend": config["backend"],
+        "backend_version": "profile-label",
+        "worker_type": "aggregated",
+        "tp": config["tp"],
+        "fpm_profile": profile,
+    }
+    # Replay defaults omitted pp/DP/CP to 1 and nullable MoE widths to
+    # the selector's canonical 1, independently of the deployment target.
+    selected = load_fpm_profile(profile).select(
+        model=identity["model"],
+        system=identity["system"],
+        backend=identity["backend"],
+        backend_version="profile-label",
+        worker_type="aggregated",
+        tp_size=identity["tp"],
+        pp_size=1,
+        attention_dp_size=1,
+    )
+    assert selected.kv_cache_dtype == "fp8"
+    config["agg_timing_model"] = {"type": "external", "provider": "aic", "config": identity}
+    with pytest.raises(SweeperCandidateError, match="evaluated FPM identity.*deployment target"):
+        generate_from_request(
+            from_sweeper_candidate(
+                candidate,
+                workload={"isl": 1024, "osl": 128},
+                model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+                generator_overrides={"K8sConfig.k8s_image": "serving:test"},
+                output_dir=str(tmp_path / "generated"),
+            )
+        )
+    assert not (tmp_path / "generated").exists()
+
+
+@pytest.mark.parametrize("attention", ["flashmla", "trtllm_mla"])
+@pytest.mark.parametrize("partial_facts", [False, True])
+@pytest.mark.parametrize("source", ["op", "fpm"])
+def test_vllm_kimi_k31_explicit_cache_layout_fails_before_emission(
+    attention, partial_facts, source, kimi_k31_checkpoint, tmp_path
+):
+    candidate = _agg_candidate(
+        model_name=kimi_k31_checkpoint,
+        backend="vllm",
+        backend_version="0.31.0",
+        hardware_sku="gb300",
+        kvcache_quant_mode="fp8",
+        attention_backend=attention,
+        adapters={},
+    )
+    if source == "fpm":
+        profile = _candidate_with_runtime_profile("agg", "0.31.0", "0.31.0", resolved=False)["config"]["fpm_profile"]
+        profile.update(model=kimi_k31_checkpoint, architecture="KimiK31ForConditionalGeneration", num_experts=384)
+        row = profile["deployments"][0]
+        row.update(system="gb300", moe_tp=2, kv_cache_dtype="fp8", attention_backend=attention)
+        candidate["config"].update(fpm_profile=profile, moe_tp=2)
+    with pytest.raises(SweeperCandidateError, match="Kimi K3.1.*--attention-config.*indexer_kv_dtype"):
+        generate_from_request(
+            from_sweeper_candidate(
+                candidate,
+                workload={"isl": 1024, "osl": 128},
+                model_facts=ModelFacts(is_moe=True) if partial_facts else None,
+                generator_overrides={"K8sConfig.k8s_image": "serving:test"},
+                output_dir=str(tmp_path / "generated"),
+            )
+        )
+    assert not (tmp_path / "generated").exists()
+
+
+@pytest.mark.parametrize("dynamo_version", ["1.0.0", None])
+def test_sweeper_validates_resolved_default_template_version(dynamo_version, tmp_path):
+    from dataclasses import replace
+
+    from aisim.generator.request import BackendSpec
+
+    request = from_sweeper_candidate(
+        _agg_candidate(backend="sglang", backend_version="0.5.21", attention_backend="fa3", adapters={}),
+        workload={"isl": 1024, "osl": 128},
+        model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+        generator_overrides={"K8sConfig.k8s_image": "nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.6.0"},
+    )
+    request = replace(request, backend=BackendSpec(name="sglang", dynamo_version=dynamo_version))
+    output = tmp_path / "generated"
+    if dynamo_version is not None:
+        with pytest.raises(SweeperCandidateError, match="evaluated with 0.5.21 but templates request 0.5.9"):
+            generate_from_request(request, output_dir=str(output))
+        assert not output.exists()
+    else:
+        # No version intent must retain the evaluated templates, rather than
+        # silently rendering the unversioned (older) base template.
+        artifacts = generate_from_request(request, output_dir=str(output))
+        assert _cli_flag_value(artifacts["cli_args_agg"], "--attention-backend") == "fa3"
+        assert "--cuda-graph-bs-decode " in artifacts["cli_args_agg"]
+
+
+@pytest.mark.parametrize("image_backend,release", [("vllm", "1.6.0"), ("sglang", "1.0.0"), ("sglang", "1.6.0")])
+def test_slurm_pyxis_official_image_identity_is_validated(image_backend, release, tmp_path):
+    image = f"nvcr.io#nvidia/ai-dynamo/{image_backend}-runtime:{release}"
+    request = from_sweeper_candidate(
+        _agg_candidate(backend="sglang", backend_version="0.5.21", adapters={}),
+        workload={"isl": 1024, "osl": 128},
+        deployment_target="slurm",
+        model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+        generator_overrides={
+            "SlurmConfig.container_image": image,
+            "SlurmConfig.account": "test",
+            "SlurmConfig.partition": "batch",
+        },
+        output_dir=str(tmp_path / "generated"),
+    )
+    if image_backend != "sglang" or release != "1.6.0":
+        with pytest.raises(SweeperCandidateError, match="candidate requires sglang|serving image for Dynamo 1.0.0"):
+            generate_from_request(request)
+        assert not (tmp_path / "generated").exists()
+    else:
+        artifacts = generate_from_request(request)
+        assert image in artifacts["environment.sh"]
+        assert "dynamo.sglang" in artifacts["deployment.json"]
+
+
 def _with_identity(candidate, source, identity):
     roles = ("agg",) if candidate["config"]["deployment_mode"] == "agg" else ("prefill", "decode")
     for role in roles:
         if source == "external":
+            prefix = "" if role == "agg" else f"{role}_"
+            # External timing is parsed independently by Replay. Use complete
+            # geometry when this fixture intends to price the candidate's row.
+            geometry = {
+                key: candidate["config"].get(f"{prefix}{field}", 1)
+                for key, field in (
+                    ("tp", "tp"),
+                    ("pp", "pp"),
+                    ("attention_dp", "attention_dp"),
+                    ("moe_tp_size", "moe_tp"),
+                    ("moe_ep_size", "moe_ep"),
+                    ("cp_size", "cp"),
+                )
+                if key not in identity
+                and {"tp": "tp_size", "pp": "pp_size", "attention_dp": "attention_dp_size"}.get(key) not in identity
+            }
             candidate["config"][f"{role}_timing_model"] = {
                 "type": "external",
                 "provider": "aic",
-                "config": dict(identity),
+                "config": {**geometry, **identity},
             }
         else:
             candidate["config"].setdefault("forward_pass_estimators", {})[role] = {"config": dict(identity)}

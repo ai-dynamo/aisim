@@ -831,12 +831,16 @@ def generate_from_request(
         )
 
     params = to_legacy_params(req)
-    _validate_sweeper_runtime_image(req, params)
     backend = req.backend.name
 
     backend_version = req.backend.generated_config_version
     if backend_version is None and req.backend.dynamo_version:
         backend_version = resolve_backend_version_for_dynamo(req.backend.dynamo_version, backend)
+    if backend_version is None:
+        # A Sweeper request with no remaining version intent still owns its
+        # evaluated runtime. Do not switch it to unversioned base templates.
+        backend_version = req.overrides.raw.get("_sweeper_runtime_version")
+    _validate_sweeper_runtime_image(req, params, template_version=backend_version)
 
     out = output_dir if output_dir is not None else req.emit.output_dir
     return generate_backend_artifacts(
