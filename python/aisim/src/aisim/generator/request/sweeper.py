@@ -322,7 +322,7 @@ def _runtime_kv_cache_dtype(dtype: str | None, *, backend: str, backend_version:
 
 
 def _inferred_kv_cache_dtype(model_path: str, *, backend: str, role: str) -> str:
-    """Reuse the checkpoint precision resolution used when compiling op models."""
+    """Reuse the checkpoint precision used by op models and FPM row identity."""
     from aisim_core.sdk.config import ModelConfig
     from aisim_core.sdk.models.helpers import _apply_model_quant_defaults
     from aisim_core.sdk.utils import get_model_config_from_model_path
@@ -788,19 +788,21 @@ def from_sweeper_candidate(
                     raise SweeperCandidateError(f"{role}: could not resolve evaluated timing mode: {exc}") from exc
             elif selected is None:
                 selected = model_config.get("estimation_mode")
-            if selected == "op_level":
+            if selected in {"op_level", "fpm_interpolation"}:
                 evaluated_model = model_config.get("model", model_path)
                 evaluated_backend = model_config.get("backend", backend)
                 # Checkpoint inference is specific to the evaluated model and
                 # backend. Equivalence to a different serving identity is not
-                # established by an op-level timing estimate.
+                # established by a timing estimate. Profile-free FPM rows use
+                # the same compiled model's KV precision in their match key.
                 for field, evaluated, target in (
                     ("model", evaluated_model, model_path),
                     ("backend", evaluated_backend, backend),
                 ):
                     if evaluated != target:
                         raise SweeperCandidateError(
-                            f"{role}: evaluated op-level {field} {evaluated!r} "
+                            f"{role}: evaluated {'op-level' if selected == 'op_level' else 'FPM'} "
+                            f"{field} {evaluated!r} "
                             f"differs from deployment target {target!r}; "
                             "cannot infer a lossless serving KV-cache precision"
                         )
@@ -922,11 +924,25 @@ def from_sweeper_candidate(
                 raise SweeperCandidateError(f"{role}: vLLM NVFP4 KV requires SM10x; got SM{sm_version}")
         if backend == "trtllm" and kv_cache_dtype in {"bf16", "bfloat16"}:
             _validate_trtllm_bf16_checkpoint(model_path, backend_version=runtime_version, role=role)
-        if backend == "trtllm" and kv_cache_dtype == "fp8" and not resolved_model_facts.architecture:
-            # Partial caller facts must not bypass architecture-specific FP8
-            # cache rules. Other dtypes do not require checkpoint metadata.
+        if (
+            backend == "trtllm"
+            and not resolved_model_facts.architecture
+            and (kv_cache_dtype == "fp8" or (kv_cache_dtype == "bfloat16" and _has_available_checkpoint(model_path)))
+        ):
+            # Partial caller facts must not bypass architecture-specific cache
+            # rules, including packed-FP8-only deployments for BF16 candidates.
             resolved_model_facts = replace(
                 resolved_model_facts, architecture=_resolve_model_facts(model_path, config).architecture
+            )
+        if (
+            backend == "trtllm"
+            and resolved_model_facts.architecture == "DeepseekV4ForCausalLM"
+            and kv_cache_dtype == "bfloat16"
+            and _role_sm_version(config, model_config, role, hardware_sku, family="DeepSeek V4", dtype="BF16") == 90
+        ):
+            raise SweeperCandidateError(
+                f"{role}: TRT-LLM DeepSeek V4 on Hopper requires packed FP8 KV (fp8_ds_mla); "
+                "cannot preserve evaluated BF16 KV"
             )
         if (
             backend == "trtllm"
@@ -952,6 +968,51 @@ def from_sweeper_candidate(
             backend_version=runtime_version,
             architecture=resolved_model_facts.architecture,
         )
+        if (
+            backend == "vllm"
+            and kv_cache_dtype == "bfloat16"
+            and Version(runtime_version) >= Version("0.32.1rc0")
+            and _has_available_checkpoint(model_path)
+        ):
+            from aisim_core.sdk.memory.kv_cache import NaiveKVCacheEstimator
+
+            try:
+                # Fixed-block candidates bypass capacity estimation. Apply its
+                # release-aware execution-dtype validation before export too.
+                cache = NaiveKVCacheEstimator.from_model_path(
+                    model_path,
+                    tp_size=sizing.tensor_parallel_size,
+                    pp_size=sizing.pipeline_parallel_size,
+                    moe_tp_size=sizing.moe_tensor_parallel_size,
+                    moe_ep_size=sizing.moe_expert_parallel_size,
+                    allow_hf_config_download=False,
+                    backend=backend,
+                    backend_version=runtime_version,
+                    system=hardware_sku,
+                    systems_paths=_role_systems_paths(config, model_config, role),
+                )
+                cache.set_kvcache_quant_mode("bfloat16")
+            except (TypeError, ValueError) as exc:
+                raise SweeperCandidateError(f"{role}: cannot preserve evaluated vLLM BF16 KV: {exc}") from exc
+        if (
+            backend == "sglang"
+            and attention_backend == "fa4"
+            and sizing.extra.get("tokens_per_block") not in {None, 128}
+            and _role_sm_version(config, model_config, role, hardware_sku, family="SGLang FA4") == 100
+        ):
+            from aisim_core.decoder_config import decoder_config_key
+            from aisim_core.sdk.utils import _load_model_config_documents
+
+            try:
+                _, checkpoint = _load_model_config_documents(model_path, include_processor=False)
+                key = decoder_config_key(checkpoint)
+                text = checkpoint[key] if key else checkpoint
+            except (TypeError, ValueError, OSError) as exc:
+                raise SweeperCandidateError(f"{role}: could not qualify SGLang FA4 page size: {exc}") from exc
+            # op_backend_catalog.yaml records server_args.py's non-MLA SM100
+            # override. Do not let startup change the evaluated cache geometry.
+            if not text.get("kv_lora_rank"):
+                raise SweeperCandidateError(f"{role}: SGLang FA4 non-MLA on SM100 requires a block size of 128")
         if (
             backend == "trtllm"
             and resolved_model_facts.architecture == "DeepseekV4ForCausalLM"
