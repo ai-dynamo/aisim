@@ -280,8 +280,9 @@ def test_nvfp4_dsa_rejects_conflicting_evaluated_kv_before_artifacts(role, resol
     assert not (tmp_path / "generated").exists()
 
 
-@pytest.mark.parametrize("metadata_kv", ["bfloat16", "none"])
-def test_local_nvfp4_dsa_checkpoint_with_bf16_metadata_rejects_export(metadata_kv, tmp_path):
+@pytest.mark.parametrize("source", ["top-level", "external", "estimator"])
+@pytest.mark.parametrize("metadata_kv", ["bfloat16", "none", "fp8"])
+def test_local_nvfp4_dsa_checkpoint_metadata_controls_export(source, metadata_kv, tmp_path):
     from aisim_core.sdk.models.helpers import _infer_quant_modes_from_raw_config
     from aisim_core.sdk.utils import get_model_config_from_model_path
 
@@ -297,19 +298,42 @@ def test_local_nvfp4_dsa_checkpoint_with_bf16_metadata_rejects_export(metadata_k
     parsed = get_model_config_from_model_path(str(checkpoint))
     modes = _infer_quant_modes_from_raw_config(parsed["raw_config"], parsed["architecture"])
     assert modes["gemm_quant_mode"].name == "nvfp4"
-    assert modes["kvcache_quant_mode"].name == "bfloat16"
+    assert modes["kvcache_quant_mode"].name == ("fp8" if metadata_kv == "fp8" else "bfloat16")
     candidate = _agg_candidate(
         model_name=str(checkpoint),
         backend_version="0.29.0",
         **{key: value.name for key, value in modes.items()},
     )
-    with pytest.raises(SweeperCandidateError, match="conflicts with the vLLM DSA prescription"):
-        from_sweeper_candidate(
-            candidate,
-            workload={"isl": 1024, "osl": 128},
-            output_dir=str(tmp_path / "generated"),
+    if source != "top-level":
+        identity = {
+            "model": str(checkpoint),
+            "system": "h200_sxm",
+            "backend": "vllm",
+            "estimation_mode": "op_level",
+            "gemm_quant_mode": "nvfp4",
+        }
+        candidate["config"].pop("kvcache_quant_mode")
+        if source == "external":
+            candidate["config"]["agg_timing_model"] = {"type": "external", "provider": "aic", "config": identity}
+        else:
+            candidate["config"]["forward_pass_estimators"] = {"agg": {"config": identity}}
+
+    def export():
+        return generate_from_request(
+            from_sweeper_candidate(
+                candidate,
+                workload={"isl": 1024, "osl": 128},
+                generator_overrides={"K8sConfig.k8s_image": "serving:test"},
+                output_dir=str(tmp_path / "generated"),
+            )
         )
-    assert not (tmp_path / "generated").exists()
+
+    if metadata_kv == "fp8":
+        assert _cli_flag_value(export()["cli_args_agg"], "--kv-cache-dtype") == "fp8"
+    else:
+        with pytest.raises(SweeperCandidateError, match="conflicts with the vLLM DSA prescription"):
+            export()
+        assert not (tmp_path / "generated").exists()
 
 
 @pytest.mark.parametrize("profile", ["expanded", "minimal"])

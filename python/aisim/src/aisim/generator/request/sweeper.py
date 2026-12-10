@@ -123,7 +123,7 @@ def _role_model_config(config: Mapping[str, Any], role: str) -> dict[str, Any]:
     if role not in estimators:
         path = f"candidate.config.{role}_timing_model"
         timing = _as_mapping(config.get(f"{role}_timing_model"), label=path)
-        if timing.get("type") == "external" and timing.get("provider") == "aic":
+        if timing.get("type") == "external" and timing.get("provider") in {"aic", "ais"}:
             resolved = _as_mapping(timing.get("config"), label=f"{path}.config")
             if not resolved:
                 raise SweeperCandidateError(f"{path}.config is required")
@@ -214,7 +214,7 @@ def _role_deployment_config(config: Mapping[str, Any], role: str, *, hardware_sk
             if (
                 role not in (config.get("forward_pass_estimators") or {})
                 and timing.get("type") == "external"
-                and timing.get("provider") == "aic"
+                and timing.get("provider") in {"aic", "ais"}
             ):
                 # These are defaults of the external timing configuration,
                 # independent of the deployment geometry. In particular,
@@ -717,31 +717,40 @@ def from_sweeper_candidate(
             selected = provenance.get("selected_estimation_mode")
             timing = config.get(f"{role}_timing_model") or {}
             if selected is None and (
-                estimator or (timing.get("type") == "external" and timing.get("provider") == "aic")
+                estimator or (timing.get("type") == "external" and timing.get("provider") in {"aic", "ais"})
             ):
                 from aisim.runner import canonical_performance_config
 
                 try:
                     # Replay owns legacy forward_model and omitted-mode defaults,
                     # including their dependence on an explicit worker_type.
-                    # Only these fields determine the mode; topology and data
-                    # selection are handled by the evaluated role's own paths.
+                    # Preserve estimator controls (including learned artifact
+                    # paths), topology and data roots during normalization.
                     canonical = canonical_performance_config(
                         {
                             "model": model_path,
                             "system": hardware_sku,
                             "backend": backend,
-                            **{
-                                key: model_config[key]
-                                for key in ("estimation_mode", "forward_model", "worker_type")
-                                if key in model_config
-                            },
+                            **model_config,
                         },
                         worker_type="aggregated" if role == "agg" else role,
                     )
-                except (TypeError, ValueError) as exc:
+                    selected = canonical["estimation_mode"]
+                    if selected == "auto" or canonical.get("fallback_policy") == "allow":
+                        from aisim_core.sdk import RustForwardPassPerfModel
+
+                        # Only the native model can decide which estimator is
+                        # ready. A requested mode does not record that decision.
+                        model = RustForwardPassPerfModel.best_available(canonical)
+                        try:
+                            diagnostics = model.diagnostics()
+                            if diagnostics["readiness"] != "ready":
+                                raise ValueError("evaluated timing estimator is not ready")
+                            selected = diagnostics["provenance"]["selected_estimation_mode"]
+                        finally:
+                            model.close()
+                except (TypeError, ValueError, RuntimeError) as exc:
                     raise SweeperCandidateError(f"{role}: could not resolve evaluated timing mode: {exc}") from exc
-                selected = canonical["estimation_mode"]
             elif selected is None:
                 selected = model_config.get("estimation_mode")
             if selected == "op_level":
@@ -760,17 +769,22 @@ def from_sweeper_candidate(
                             f"differs from deployment target {target!r}; "
                             "cannot infer a lossless serving KV-cache precision"
                         )
-                # A supplied DSA architecture and NVFP4 GEMM fact already pin
-                # FP8 KV. Keep that established offline path usable even when
-                # the checkpoint exists only on the serving host.
-                kv_dtype = vllm_dsa_kv_cache_dtype(
+                # Available checkpoint metadata determines evaluated precision.
+                # The DSA prescription is an offline fallback only when the
+                # checkpoint exists solely on the serving host.
+                dsa_kv_dtype = vllm_dsa_kv_cache_dtype(
                     evaluated_backend,
                     evaluated_model,
                     model_config.get("gemm_quant_mode"),
                     model_config={"architecture": resolved_model_facts.architecture}
                     if resolved_model_facts.architecture
                     else None,
-                ) or _inferred_kv_cache_dtype(evaluated_model, backend=evaluated_backend, role=role)
+                )
+                kv_dtype = (
+                    dsa_kv_dtype
+                    if dsa_kv_dtype and not _has_available_checkpoint(evaluated_model)
+                    else _inferred_kv_cache_dtype(evaluated_model, backend=evaluated_backend, role=role)
+                )
         # Validate the evaluated choice before any model-specific spelling rule.
         evaluated_kv_dtype = _runtime_kv_cache_dtype(
             kv_dtype, backend=backend, backend_version=runtime_version, role=role
@@ -1082,24 +1096,35 @@ def _validate_sweeper_runtime_image(
         match = re.fullmatch(
             r"nvcr\.io/nvidia/ai-dynamo/(vllm|sglang|tensorrtllm)-runtime(?::([^/@]+))?(?:@[^/]+)?", checked_image
         )
-        if not match:
+        upstream = re.fullmatch(
+            r"(?:(?:docker\.io|index\.docker\.io)/)?(lmsysorg/sglang|vllm/vllm-openai)(?::([^/@]+))?(?:@[^/]+)?",
+            checked_image,
+        )
+        if match:
+            image_backend = {"tensorrtllm": "trtllm"}.get(match[1], match[1])
+            release = match[2]
+        elif upstream:
+            image_backend = "sglang" if upstream[1] == "lmsysorg/sglang" else "vllm"
+            release = upstream[2]
+        else:
             continue  # Custom images must carry the evaluated runtime; see docs.
-        image_backend = {"tensorrtllm": "trtllm"}.get(match[1], match[1])
         if image_backend != request.backend.name:
             raise SweeperCandidateError(
                 f"serving image {image!r} contains {image_backend}, but the Sweeper candidate requires "
                 f"{request.backend.name}; use a matching backend image"
             )
-        release = match[2]
         if not release:
             continue  # A digest identifies the backend but not its version.
         try:
-            image_version = resolve_backend_version_for_dynamo(release, request.backend.name)
+            image_version = (
+                resolve_backend_version_for_dynamo(release, image_backend) if match else str(Version(release))
+            )
         except (TypeError, ValueError):
             continue  # An opaque release tag provides no known backend identity.
         if Version(image_version) != Version(evaluated):
             raise SweeperCandidateError(
-                f"serving image for Dynamo {release} contains {request.backend.name} {image_version}, "
+                f"serving image for {'Dynamo ' + release if match else image!s} "
+                f"contains {request.backend.name} {image_version}, "
                 f"but the Sweeper candidate was evaluated with {evaluated} and templates request "
                 f"{template_version}; use a matching image and template version"
             )

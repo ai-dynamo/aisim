@@ -22,8 +22,11 @@ pytestmark = pytest.mark.unit
 
 
 @pytest.mark.parametrize("mode", ["agg", "disagg"])
-@pytest.mark.parametrize("selection", [{"estimation_mode": "op_level"}, {"forward_model": "op_level"}, {}])
-def test_external_op_level_kv_inference_uses_replay_mode(mode, selection, tmp_path):
+@pytest.mark.parametrize("provider", ["aic", "ais"])
+@pytest.mark.parametrize(
+    "selection", [{"estimation_mode": "op_level"}, {"estimation_mode": "auto"}, {"forward_model": "op_level"}, {}]
+)
+def test_external_op_level_kv_inference_uses_replay_mode(mode, provider, selection, tmp_path):
     from aisim.runner import canonical_performance_config
     from aisim_core.sdk import RustForwardPassPerfModel
 
@@ -47,12 +50,14 @@ def test_external_op_level_kv_inference_uses_replay_mode(mode, selection, tmp_pa
     }
     _with_identity(candidate, "external", identity)
     for role in ("agg",) if mode == "agg" else ("prefill", "decode"):
+        candidate["config"][f"{role}_timing_model"]["provider"] = provider
         timing = candidate["config"][f"{role}_timing_model"]["config"]
         canonical = canonical_performance_config(timing, worker_type="aggregated" if role == "agg" else role)
-        assert canonical["estimation_mode"] == "op_level"
+        assert canonical["estimation_mode"] in {"op_level", "auto"}
         estimator = RustForwardPassPerfModel.best_available(canonical)
         try:
             assert estimator.diagnostics()["readiness"] == "ready"
+            assert estimator.diagnostics()["provenance"]["selected_estimation_mode"] == "op_level"
         finally:
             estimator.close()
     original = copy.deepcopy(candidate)
@@ -169,7 +174,8 @@ def test_op_level_inferred_kv_precision_reaches_worker(explicit_kv, tmp_path):
     subprocess.run(["bash", "-n", str(tmp_path / "generated/run_0.sh")], check=True)
 
 
-def test_external_fpm_omitted_moe_width_uses_replay_default(tmp_path):
+@pytest.mark.parametrize("provider", ["aic", "ais"])
+def test_external_fpm_omitted_moe_width_uses_replay_default(provider, tmp_path):
     from aisim_core.sdk.fpm_profile import load_fpm_profile
 
     candidate = _candidate_with_runtime_profile("agg", "profile-label", "0.29.0", resolved=False)
@@ -204,7 +210,7 @@ def test_external_fpm_omitted_moe_width_uses_replay_default(tmp_path):
         attention_dp_size=1,
     )
     assert selected.kv_cache_dtype == "fp8"
-    config["agg_timing_model"] = {"type": "external", "provider": "aic", "config": identity}
+    config["agg_timing_model"] = {"type": "external", "provider": provider, "config": identity}
     with pytest.raises(SweeperCandidateError, match="evaluated FPM identity.*deployment target"):
         generate_from_request(
             from_sweeper_candidate(
@@ -888,12 +894,11 @@ def test_nvfp4_dsa_gemm_aliases_produce_identical_worker_arguments(mode, source,
                 backend="vllm",
                 backend_version="0.29.0",
                 adapters={},
+                **({"tp": 8, "moe_tp": 8, "replicas": 1} if mode == "agg" else {}),
             ),
             source,
             identity,
         )
-        if mode == "agg":
-            candidate["config"].update(tp=8, moe_tp=8, replicas=1)
         original = copy.deepcopy(candidate)
         output_dir = tmp_path / key
         request = from_sweeper_candidate(
@@ -1435,7 +1440,7 @@ def test_runtime_slot_uses_evaluated_timing_system(mode, source, tmp_path):
     )
     candidate = _with_identity(
         (_agg_candidate if mode == "agg" else _disagg_candidate)(
-            backend="sglang", backend_version="current", hardware_sku="h200_sxm", adapters={}
+            backend="sglang", backend_version="current", hardware_sku="h200_sxm", moe_tp=2, adapters={}
         ),
         source,
         {"system": "a100_sxm", "backend_version": "current", "systems_paths": [str(root)]},
@@ -1700,3 +1705,135 @@ def test_official_image_digest_still_identifies_its_backend(tag, tmp_path):
     with pytest.raises(SweeperCandidateError, match="contains vllm.*candidate requires sglang"):
         generate_from_request(request)
     assert not (tmp_path / "generated").exists()
+
+
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+def test_external_provider_aliases_preserve_evaluated_worker_settings(mode, tmp_path):
+    outputs = []
+    for provider in ("aic", "ais"):
+        candidate = _with_identity(
+            (_agg_candidate if mode == "agg" else _disagg_candidate)(
+                model_name="Qwen/Qwen3-32B-FP8",
+                backend="sglang",
+                backend_version="0.5.23",
+                kvcache_quant_mode="bfloat16",
+                attention_backend="auto",
+                adapters={},
+            ),
+            "external",
+            {"kvcache_quant_mode": "fp8", "attention_backend": "fa3"},
+        )
+        for role in ("agg",) if mode == "agg" else ("prefill", "decode"):
+            candidate["config"][f"{role}_timing_model"]["provider"] = provider
+        original = copy.deepcopy(candidate)
+        artifacts = generate_from_request(
+            from_sweeper_candidate(
+                json.loads(json.dumps(candidate)),
+                workload={"isl": 1024, "osl": 128},
+                model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+                generator_overrides={"K8sConfig.k8s_image": "serving:test"},
+                output_dir=str(tmp_path / provider),
+            )
+        )
+        for role in ("agg",) if mode == "agg" else ("prefill", "decode"):
+            assert _cli_flag_value(artifacts[f"cli_args_{role}"], "--kv-cache-dtype") == "fp8_e4m3"
+            assert _cli_flag_value(artifacts[f"cli_args_{role}"], "--attention-backend") == "fa3"
+        assert candidate == original
+        outputs.append(artifacts)
+    assert outputs[0] == outputs[1]
+
+
+@pytest.mark.parametrize("provider", ["aic", "ais"])
+def test_external_learned_timing_preserves_artifact_configuration(provider, tmp_path):
+    from aisim.runner import canonical_performance_config
+    from aisim_core.sdk import RustForwardPassPerfModel
+
+    from ..sdk.test_fpm_learned import _stump_artifact
+
+    artifact = tmp_path / "learned.json"
+    artifact.write_text(json.dumps(_stump_artifact()))
+    identity = {
+        "model": "Qwen/Qwen3-32B",
+        "system": "h200_sxm",
+        "backend": "sglang",
+        "backend_version": "0.5.23",
+        "tp": 4,
+        "worker_type": "decode",
+        "estimation_mode": "fpm_learned",
+        "estimator_config": {"fpm_learned": {"artifact_path": str(artifact), "adaptation": "frozen"}},
+    }
+    canonical = canonical_performance_config(identity, worker_type="decode")
+    model = RustForwardPassPerfModel.best_available(canonical)
+    try:
+        assert model.diagnostics()["readiness"] == "ready"
+        assert model.estimate_forward_pass_time_ms(
+            [
+                {
+                    "version": 1,
+                    "wall_time": 0.0,
+                    "scheduled_requests": {"num_decode_requests": 2, "sum_decode_kv_tokens": 100},
+                }
+            ]
+        ) == pytest.approx(10.0)
+    finally:
+        model.close()
+    candidate = _disagg_candidate(
+        model_name="Qwen/Qwen3-32B",
+        backend="sglang",
+        backend_version="0.5.23",
+        hardware_sku="h200_sxm",
+        decode_timing_model={"type": "external", "provider": provider, "config": identity},
+        adapters={},
+    )
+    original = copy.deepcopy(candidate)
+    artifacts = generate_from_request(
+        from_sweeper_candidate(
+            json.loads(json.dumps(candidate)),
+            workload={"isl": 1024, "osl": 128},
+            generator_overrides={"K8sConfig.k8s_image": "serving:test"},
+            output_dir=str(tmp_path / "generated"),
+        )
+    )
+    assert _cli_flag_value(artifacts["cli_args_decode"], "--tensor-parallel-size") == "4"
+    assert "--kv-cache-dtype" not in artifacts["cli_args_decode"]
+    assert candidate == original
+
+
+@pytest.mark.parametrize(
+    "target,backend,version,repository",
+    [
+        ("llm-d-helm", "sglang", "0.5.16", "lmsysorg/sglang"),
+        ("llm-d-helm", "vllm", "0.24.0", "vllm/vllm-openai"),
+        ("llm-d-kustomize", "vllm", "0.24.0", "vllm/vllm-openai"),
+    ],
+)
+@pytest.mark.parametrize("tag_kind", ["matching", "different", "opaque"])
+@pytest.mark.parametrize("registry", ["", "docker.io/"])
+def test_llmd_upstream_worker_release_tags_match_evaluated_runtime(
+    target, backend, version, repository, tag_kind, registry, tmp_path
+):
+    tag = "v" + (version if tag_kind == "matching" else "0.5.21" if backend == "sglang" else "0.31.0")
+    if tag_kind == "opaque":
+        tag = "custom-build"
+    image = f"{registry}{repository}:{tag}"
+    request = from_sweeper_candidate(
+        _agg_candidate(backend=backend, backend_version=version, adapters={}),
+        workload={"isl": 1024, "osl": 128},
+        deployment_target=target,
+        model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+        generator_overrides={
+            f"LlmdConfig.{backend}_image": image,
+            "SflowConfig.dynamo_image": f"nvcr.io/nvidia/ai-dynamo/{backend}-runtime:1.3.0",
+        },
+        output_dir=str(tmp_path / "generated"),
+    )
+    if tag_kind == "different":
+        with pytest.raises(SweeperCandidateError, match="serving image .*but the Sweeper candidate was evaluated"):
+            generate_from_request(request)
+        assert not (tmp_path / "generated").exists()
+    else:
+        artifacts = generate_from_request(request)
+        assert any(image in content for content in artifacts.values())
+        if backend == "sglang":
+            assert "--cuda-graph-bs " in artifacts["cli_args_agg"]
+            assert "--cuda-graph-bs-decode" not in artifacts["cli_args_agg"]

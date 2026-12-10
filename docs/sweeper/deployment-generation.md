@@ -133,14 +133,17 @@ print("Generated:", sorted(artifacts))
 
 The bridge preserves evaluated parallelism, worker counts, token limits, and
 supported cache settings. Each worker uses its resolved estimator's KV precision
-and explicit SGLang attention backend. When a role uses external AIC timing,
-its saved timing-model config supplies these settings and its FPM runtime version;
+and explicit SGLang attention backend. When a role uses external AIC timing
+(`aic` or `ais`), its saved timing-model config supplies these settings and its FPM runtime version;
 roles without either evaluated config use the top-level selections.
 KV inference uses Replay's canonical timing mode, including legacy
 `forward_model: op_level` and the legacy default when both mode and worker type
 are omitted. An op-level timing model with a different checkpoint or backend
 from the deployment target is rejected when KV precision must be inferred;
 export cannot establish that the inferred serving precision is equivalent.
+When selection is `auto` or allows fallback, export uses the recorded estimator
+selection, or resolves it through the native model with the complete timing
+configuration. Learned artifact and checkpoint settings are preserved.
 TRT-LLM's Hopper cache-layout selection reads the evaluated role's systems paths.
 If those paths cannot establish the GPU's SM version, DeepSeek V4 and DSA FP8 export
 raises `SweeperCandidateError`; restore the evaluated system specification before exporting.
@@ -189,6 +192,9 @@ automatic `fp8_e4m3` spelling. Both native timing spellings, `gemm_dtype` and
 `gemm_quant_mode`, supply that evaluated GEMM precision.
 An evaluated BF16 or other conflicting KV mode is rejected rather than replaced
 with FP8; matching FP8 and its `fp8_e4m3` alias keep the explicit `fp8` spelling.
+Checkpoint inference takes precedence over that prescription when bundled,
+local or cached metadata is available. Supplied model facts still allow offline
+export when the checkpoint exists only on the serving host.
 TRT-LLM DeepSeek V4 workers on Hopper translate logical FP8 to the required
 `fp8_ds_mla` cache layout, resolving missing architecture even when the caller
 supplies partial model facts. TRT-LLM architecture lookup is required only for FP8.
@@ -341,6 +347,9 @@ Template versions must match the evaluated version even with custom images.
 A known mismatch fails before files are written. Opaque custom image tags cannot be checked: the caller
 must supply an image containing the evaluated runtime. An explicit custom image
 takes precedence over the Dynamo release's default image.
+Plain release tags on the upstream `lmsysorg/sglang` and `vllm/vllm-openai`
+worker images are checked against the evaluated framework version too, including
+images qualified with `docker.io`.
 For FPM collection, Dynamo release metadata is provenance only and is cleared
 before checking the effective worker image; an explicit image override still applies.
 
