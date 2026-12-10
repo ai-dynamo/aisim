@@ -973,8 +973,7 @@ pub struct WorkloadDriver {
     agentic_profile: Option<AgenticProfileState>,
     agentic_speedup: f64,
     sessions: Vec<SessionRuntime>,
-    // Sessions with turns left to dispatch. `is_drained` runs on every replay
-    // loop pass and reads this count instead of scanning the sessions.
+    // Sessions with unfinished turns (`next_turn_index < turns.len()`).
     unfinished_sessions: usize,
     output_stream: SyntheticOutputStream,
     in_flight: FxHashMap<Uuid, InFlightTurn>,
