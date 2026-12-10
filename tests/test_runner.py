@@ -1444,6 +1444,80 @@ def test_runner_lowers_sglang_with_prefix_caching_disabled():
     assert runtime.execution_spec["engine"]["rank"]["enable_prefix_caching"] is False
 
 
+@pytest.mark.parametrize("hicache", [False, True])
+def test_runner_replays_sglang_mamba_cache_natively_with_state_bounded_reuse(hicache):
+    from aisim import _runtime
+
+    cache = {
+        "block_size": 64,
+        "capacity": {"type": "fixed", "blocks": 64},
+        "mamba_cache": {"max_states": 8, "strategy": "extra_buffer_lazy", "max_states_per_path": 4},
+    }
+    if hicache:
+        cache.update(bytes_per_token=1024, hicache={"num_host_blocks": 256, "write_policy": "write_back"})
+        cache["mamba_cache"]["max_host_states"] = 16
+    public = {
+        "engine": {
+            "mode": "aggregated",
+            "backend": "sglang",
+            "model": "sglang-mamba-smoke",
+            "hardware": "h200_sxm",
+            "context_length": 4096,
+            "workers": {
+                "aggregated": {
+                    "kv_cache": cache,
+                    "timing": {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0},
+                }
+            },
+        },
+        "traffic": {
+            "source": {"type": "synthetic", "input_tokens": 128, "output_tokens": 1},
+            "load": {"type": "concurrency", "concurrency": 1},
+            "stop": {"requests": 1},
+        },
+    }
+    recording = RecordingRuntime()
+    EngineReplayRunnerFactory(runtime=recording).create(0).run(
+        prediction_to_replay_spec(CorePredictionConfig.model_validate(public))
+    )
+    execution = recording.execution_spec.get("spec", recording.execution_spec)
+    rank = execution["engine"]["rank"]
+    assert rank["sglang"]["mamba_cache"] == {
+        "prefill_checkpoint_interval": 64,
+        "decode_checkpoint_interval": 256,
+        **cache["mamba_cache"],
+    }
+    # MTP: fixed timing cannot carry engine speculation, so set the native rank's draft depth.
+    rank.update(aic_nextn=2, aic_nextn_accept_rates="1,1")
+
+    def request(name, tokens, at, output):
+        return {
+            "id": name,
+            "arrival_time_ms": at,
+            "input_tokens": len(tokens),
+            "input_token_ids": tokens,
+            "output_tokens": output,
+        }
+
+    first = list(range(300))
+    payload = {
+        "version": 1,
+        "topology": execution["topology"],
+        "engine": execution["engine"],
+        "adapters": execution["adapters"],
+        "record_per_request": True,
+        "requests": [
+            request("first", first, 0.0, 4),
+            request("second", first + list(range(10_000, 10_100)), 1000.0, 1),
+        ],
+    }
+    report = json.loads(_runtime.run_replay_json(json.dumps(payload)))
+    assert report["completed_requests"] == 2
+    rows = {row["request_id"]: row for row in report["per_request"]}
+    # The KV hit covers all 300 prompt tokens, but the first prompt's last state is at 256.
+    assert rows["second"]["first_admission_reused_input_tokens"] == 256
+
+
 def test_runner_preserves_native_host_offload_rank_config():
     runtime = RecordingRuntime()
     engine_args = _engine_args()

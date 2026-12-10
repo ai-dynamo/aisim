@@ -3210,8 +3210,33 @@ Source: https://github.com/sgl-project/sglang/tree/94602c9c2b7cbdb8efd5c52802dac
 Copyright 2023-2024 SGLang Team and contributors; `runtime_context.py` is
 Copyright 2023-2026 SGLang Team. Apache-2.0 (included in `LICENSE`).
 Upstream license: https://github.com/sgl-project/sglang/blob/94602c9c2b7cbdb8efd5c52802dac6a1c180089e/LICENSE
-The simulation adaptation rejects state/KV eviction pressure; no upstream GPU
-allocator, production prompts, or external trace fixtures are included.
+State and KV eviction pressure follow the SGLang v0.5.23 section below; no
+upstream GPU allocator, production prompts, or external trace fixtures are included.
+
+## SGLang v0.5.23 hybrid state pool and HiCache states
+
+The hybrid (Mamba/GDN) state LRU, state-bounded matching, per-path state cap,
+lazy tracking slots and HiCache host states in repository-root
+`crates/core/src/engine/cache/{radix_cache.rs,radix_cache/mamba.rs,radix_cache/hicache.rs}`,
+`crates/core/src/engine/kv_manager/{sglang_backend.rs,sglang_backend/hicache.rs}`,
+`crates/core/src/engine/{config.rs,mod.rs}`,
+`crates/core/src/engine/scheduler/sglang/{decode.rs,tests.rs}`,
+`crates/core/tests/sglang_fidelity.rs`, the Python configuration in
+`src/aisim/{compiler.py,config/engine.py}` and repository-root
+`tests/{test_cli_config.py,test_runner.py}`, and the descriptions in repository-root
+`docs/replay/engine/{kv-cache.md,workers.md}` are modified behavioral adaptations of
+SGLang v0.5.23 at commit `297e54fd105e974cdf401e5b4d20253a22c16f90`:
+https://github.com/sgl-project/sglang/tree/297e54fd105e974cdf401e5b4d20253a22c16f90
+
+Original paths under `python/sglang/srt/`:
+`mem_cache/unified_cache/components/{mamba.py,base.py,full.py}`,
+`mem_cache/unified_cache/unified_tree_core.py`, `mem_cache/unified_radix_cache.py`,
+`mem_cache/{allocation.py,allocation_sizing.py,memory_pool.py}`,
+`managers/schedule_batch.py` and `arg_groups/fields/exec_.py`.
+Copyright 2023-2026 SGLang Team. Licensed under Apache-2.0; the upstream license
+is at the pinned repository's `LICENSE`, and the full license is included here as
+`LICENSE`. Modified for AISim's discrete-event radix cache; no upstream source file
+is vendored.
 
 ## AIConfigurator PR #1613 migration
 

@@ -205,6 +205,9 @@ mod tests {
                     prefill_checkpoint_interval: 64,
                     decode_checkpoint_interval: 256,
                     max_states: 16,
+                    strategy: Default::default(),
+                    max_states_per_path: None,
+                    max_host_states: None,
                 });
             }
             let factory = EngineFactory::new(config).unwrap();
