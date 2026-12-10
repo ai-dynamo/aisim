@@ -3357,7 +3357,8 @@ fn a_host_loop_cancellation_settles_after_a_pass_that_completes_at_once() {
 /// no output and no completion for the request, also when that pass would
 /// have completed it. Only request 2, with eight input tokens and one
 /// output, is counted. On vLLM the request is quiescent at 4.5 ms, when the
-/// prefill pass ends and `CancelSource` reaches its worker.
+/// prefill pass ends and `CancelSource` reaches its worker. On SGLang it is
+/// quiescent at 4 ms, when the decode pass that had committed it ends.
 #[test]
 fn a_cancellation_with_an_open_handoff_reports_no_decode_output_or_completion() {
     for backend in [Backend::Vllm, Backend::Sglang] {
@@ -3388,11 +3389,8 @@ fn a_cancellation_with_an_open_handoff_reports_no_decode_output_or_completion() 
                 .filter(|(id, _)| *id == 1)
                 .map(|(_, at_ms)| *at_ms)
                 .collect();
-            if backend == Backend::Vllm {
-                assert_eq!(settled, [4.5], "{case}");
-            } else {
-                assert_eq!(settled.len(), 1, "{case}: {settled:?}");
-            }
+            let quiescent_ms = if backend == Backend::Vllm { 4.5 } else { 4.0 };
+            assert_eq!(settled, [quiescent_ms], "{case}");
             let cancelled = record(&report, 1);
             assert_eq!(
                 cancelled.terminal_status,
