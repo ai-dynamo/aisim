@@ -196,9 +196,7 @@ def test_dense_literal_shard_disagreement_precedes_packed_glob():
 
 
 def test_dense_literal_exclusions_are_compared_without_regex(monkeypatch):
-    # zai-org/GLM-5.3 excludes 541 module paths and no glob. That is more than
-    # `re` caches, so matching them as regexes recompiles every one for each
-    # dense layer and projection.
+    # zai-org/GLM-5.3 lists 541 literal module paths and no globs.
     info = get_model_config_from_model_path("zai-org/GLM-5.3")
     fp8 = common.GEMMQuantMode.fp8_block
     monkeypatch.setattr(re, "fullmatch", lambda *_: pytest.fail("a literal exclusion was matched as a regex"))
@@ -211,6 +209,15 @@ def test_dense_exclusion_with_regex_syntax_is_still_matched_as_regex():
     raw = {"first_k_dense_replace": 1, "quantization_config": {"ignore": ["model.layers.0.mlp.down_pro[j]"]}}
     nvfp4, bf16 = common.GEMMQuantMode.nvfp4, common.GEMMQuantMode.bfloat16
     assert _dense_mlp_groups(raw, 78, nvfp4) == [(1, nvfp4, bf16)]
+
+
+def test_dense_invalid_regex_exclusion_still_raises_in_order():
+    raw = {
+        "first_k_dense_replace": 1,
+        "quantization_config": {"ignore": ["[invalid", "model.layers.0.mlp.gate_up_proj"]},
+    }
+    with pytest.raises(re.error):
+        _dense_mlp_groups(raw, 78, common.GEMMQuantMode.nvfp4)
 
 
 @pytest.mark.parametrize("count", [-1, 79, 1.5, True, False, 0.0, "", [], {}])

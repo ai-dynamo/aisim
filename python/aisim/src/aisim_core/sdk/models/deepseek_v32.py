@@ -147,16 +147,12 @@ def _dense_mlp_groups(
     if raw_config.get("hidden_act", "silu") != "silu":
         raise ValueError("DSA dense-prefix composition requires the silu activation")
     patterns = [str(pattern) for pattern in quant_exclude_patterns(raw_config)]
-    # Each pattern as the regex the packed-module check matches, or None when
-    # the pattern has no wildcard or other regex syntax: that regex matches only
-    # the pattern itself, so the check compares strings. FP8 GLM checkpoints
-    # list 541-712 such module paths, more than `re` caches (512), and matching
-    # them by regex recompiled every one for each layer and projection.
-    expressions = [
-        None if expression == re.escape(pattern) else expression
-        for pattern in patterns
-        for expression in (pattern.replace(".", r"\.").replace("*", ".*"),)
-    ]
+    # Compare patterns with no wildcard or regex syntax as strings so large
+    # exclusion lists (e.g. FP8 GLM's 541-712 paths) don't thrash re's 512-entry cache.
+    matchers = []
+    for pattern in patterns:
+        expression = pattern.replace(".", r"\.").replace("*", ".*")
+        matchers.append((pattern, None if expression == re.escape(pattern) else expression))
     targets_only = modelopt_mixed_precision_targets(raw_config) is not None
 
     def quant_mode(layer: int, projection: str) -> common.GEMMQuantMode:
@@ -174,7 +170,7 @@ def _dense_mlp_groups(
         if all(skipped):
             return common.GEMMQuantMode.bfloat16
         candidates = (name, *name.split("."))
-        for pattern, expression in zip(patterns, expressions, strict=True):
+        for pattern, expression in matchers:
             if expression is None:
                 if pattern in candidates:
                     return common.GEMMQuantMode.bfloat16
