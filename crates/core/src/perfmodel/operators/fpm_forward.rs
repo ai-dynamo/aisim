@@ -108,8 +108,7 @@ pub struct FpmForwardOp {
     /// `(tokens = batch, total_kv = batch / width * s)` — total new tokens
     /// AND total KV bytes both match the real verify step exactly; only the
     /// per-token QK-PV compute (memory-shadowed in decode) is folded onto
-    /// the AR curve. Prefill is unaffected (draft prefill work rides
-    /// separate op-level draft ops).
+    /// the AR curve. Prefill is unaffected.
     #[serde(default = "default_verify_width")]
     pub verify_width: u32,
     #[serde(default)]

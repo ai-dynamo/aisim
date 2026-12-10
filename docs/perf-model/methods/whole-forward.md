@@ -105,7 +105,9 @@ AISim 0.15.0 is the last release that builds the hybrid route:
 operations (`eagle3`, `dflash`, `dspark` or `draft_model`), priced as an
 autoregressive target FPM plus an OP draft tail. Later releases reject that
 combination at model construction, with an error that names the two
-replacements below. Pure operation-level speculative decoding, ordinary
+replacements below. The engine itself also rejects a hand-built engine
+specification that has any operation after an `FpmForward` operation, with the
+same guidance. Pure operation-level speculative decoding, ordinary
 autoregressive FPM and n-gram FPM verification without a draft network are
 unchanged.
 
