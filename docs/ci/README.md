@@ -240,60 +240,6 @@ wrong-commit evidence, and incomplete evidence at the deadline block admission.
 
 ## Full CI
 
-### Reusing pinned README dependencies
-
-The Dynamo README profile uses fixed AISim/Dynamo RC source revisions. Its
-three-wheel bundle is built on a miss and reused through Artifactory on matching
-subsequent runs. The key includes both source revisions, the build recipe and
-storage tooling, locked harness dependencies, Python/Rust/uv versions, the job
-image reference, the OS ID and version, the native build packages, and storage
-endpoint/repository. The native build packages are the job's `apt-get`
-prerequisites except `gh`, plus every installed package they depend on: the
-compilers, linker, glibc, kernel headers, libclang, protoc, CMake, and linked
-libraries. Each is keyed by its full installed version, including epochs and
-Ubuntu packaging revisions: security and stable updates can change headers,
-compilers, or libraries without changing the upstream version. For example,
-`linux-libc-dev` `6.8.0-149.149` and `6.8.0-151.151` ship different public
-headers and must use different keys. Packages the build cannot reach keep the
-key. The full `dpkg` inventory and its hash are recorded outside
-the key in `rc-build-environment.json` in the job's `readme-rc-build-inputs`
-artifact. A changed key or expired manifest rebuilds
-the bundle. Cross-run reuse accepts successful Full CI producers from this
-repository's `main`, or the exact same admitted PR head; another PR cannot
-populate the cache for this PR or for `main`.
-
-Pinned RCs are test dependencies, so the Dynamo profile uses `pr-wheel-staging`
-on both main and PR refs. Main seeds its RC bundle under `preview/` in that test
-repository; PR producers use their verified `pr/<number>/` namespace. This
-enables trusted-main reuse without giving PR jobs access to official release
-storage. Source, development, release, and macOS README profiles run in a
-separate job with no environment binding or storage secrets. The reusable
-workflow receives only the named `ARTIFACTORY_TOKEN`; only the Dynamo job
-references it, using the selected environment's value. The release-artifact
-contract now binds the same ref-selected storage environment as its application
-wheel producer; other wheel handoffs keep their existing environments.
-The `pr_number` input comes from Full CI's verified target validation; a nonempty
-value selects `pr` upload scope and enables discovery of that exact admitted PR
-head alongside trusted main preview producers.
-
-The Dynamo profile runs in the existing NVIDIA-connected AMD64 pool and CI job
-image because GitHub-hosted runners cannot resolve NVIDIA Artifactory. It checks
-storage DNS before compilation. Native prerequisites are prepared before key
-generation so cold and reused jobs have the same fingerprint. The other four
-README profiles keep their original runner placement; all README commands and
-the separate platform/Python compatibility matrices remain in place.
-
-The existing wheel-storage action checks the source SHA, producer run/attempt,
-architecture, scope, sizes, and checksums. The README job additionally verifies
-the build-input record and the complete three-package wheel set. Only the
-completion manifest and provenance reports are retained in GitHub Actions; wheels stay in Artifactory.
-On a cache hit, the consumer identity is preserved as diagnostic evidence and
-then removed from the restore directory; verification requires the producer's
-checksum-verified build-input record, including when a manifest omits it.
-Every README command and result assertion still executes in a fresh environment
-on both cold and reused builds. Full CI selection, test suites, platforms,
-Python versions, and required gates are unchanged.
-
 Release-artifact contracts consume the same exact-source, per-architecture
 manylinux wheel already built for application tests. They continue to build the
 Rust crate, verify the complete two-artifact package contract, install into a
@@ -555,14 +501,13 @@ round trips, with wheel hashes and request counts in `installed-cli-*` artifacts
 
 ## Application test inventory and exceptions
 
-Full CI uses **7 application jobs per architecture, 14 total**. Paths in this
+Full CI uses **6 application jobs per architecture, 12 total**. Paths in this
 table are relative to `python/aisim/` unless marked repository-root.
 
 | Shard | Test selection | Parallelism per architecture |
 | --- | --- | --- |
 | `contracts` | Repository-root `tests/`, `tests/cross_package/`, CLI compatibility, and collection inventory | One job; four workers for repository-root tests |
 | `unit` | Entire `tests/unit/` and `tests/golden/`, including unmarked tests | Four disjoint groups, four workers each |
-| `cli-build` | Build-marked `tests/e2e/cli/`; recommendation E2E runs first, separately | One job, four workers; recommendation runs serially |
 | `integration-build` | Entire `tests/integration/` against the installed native wheel and packaged data, then build-marked `tests/e2e/support_matrix/` and `tests/e2e/tools/`; installed FPM verification reuses the wheel | One job; two workers for integration, pytest automatic worker count for the build-marked suites |
 
 Each job pays for runner start-up, checkout and dependency installation, so
@@ -595,11 +540,10 @@ model/system/backend matrix remains in nightly. The tests resolve each selector
 through the installed wheel's current version policy using nightly's discovery
 helper, so version-policy changes are exercised before release.
 
-Unit groups use pytest-split's `least_duration` partitioning. The CLI job keeps
-the same options with a single group, so splitting it again only needs more
-matrix entries. Every group is scheduled when application tests are selected.
+Unit groups use pytest-split's `least_duration` partitioning. Every group is
+scheduled when application tests are selected.
 Integration coverage
-includes configuration-adapter estimates, memory estimation, configuration
+includes memory estimation, configuration
 picking, and TRT-LLM KV capacity; selecting the whole directory includes newly
 added modules without requiring a marker.
 
@@ -612,26 +556,15 @@ that a test executed or passed.
 
 [Explicit exceptions](../../.github/application-test-inventory.json) are:
 
-- **Manual extended CLI coverage:** API equivalence, broad model/system/backend
-  compatibility, static estimates, estimate-versus-default comparisons, and
-  non-build experiment cases. Their build-marked subsets still run in CI.
 - **Optional real-PyTorch collection:** DeepSeek V4 MegaMoE workload, helper MoE
   distribution, and SGLang MoE EP routing tensor suites. Run these in a Collector
   environment with real PyTorch; a collection skip is recorded, not a pass.
 - **Runtime fixture/dependency skips:** inspect the shard's reasons, including
   any integration fixture or optional downstream dependency that is absent.
 
-Nightly does not automatically execute the manual suites or fill optional
+Nightly does not automatically fill optional
 dependency gaps. Downstream Dynamo runtime qualification also needs separate
 evidence; the AISim wheel remains standalone.
-
-After installing and activating the [development environment](../../DEVELOPMENT.md),
-run this from the repository root for extended CLI coverage:
-
-```bash
-cd python/aisim
-python -m pytest tests/e2e/cli -m 'not build'
-```
 
 On macOS, add `-p no:timeout` for local runs to avoid the project's SIGALRM
 timeout behavior. Local editable installs do not replace installed-wheel CI.
@@ -834,10 +767,17 @@ an executed shard or an explicit exception; verify actual collection.
 
 ## README command checks
 
-Full CI runs the README source and pinned Dynamo examples when README, Python,
+Full CI runs the README source and Dynamo examples when README, Python,
 Rust, or CI changes. Their results remain required by `Full CI Success` when
 selected. The standalone daily README scan and report workflows are removed;
 README checks have no independent schedule.
+
+The Dynamo profile installs stable releases from the public package indexes in
+a fresh Python 3.12 environment on a GitHub-hosted Linux x86-64 runner. It runs
+the README commands for dependency checks, prediction, recommendation, and
+prediction from the top-ranked recommendation. The job summary lists the installed `aisim`,
+`ai-dynamo`, and `ai-dynamo-runtime` versions. The `readme-dynamo` Actions
+artifact retains the environment log and per-command results, including failed checks.
 
 The local harness remains available:
 

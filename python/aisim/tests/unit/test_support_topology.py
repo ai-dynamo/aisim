@@ -116,6 +116,25 @@ def test_model_size_and_hardware_capacity_change_starting_widths(tmp_path):
     assert all(item.status == "estimated_fit" for item in large.candidates + bigger_gpu.candidates)
 
 
+def test_caller_supplied_system_drives_topology_and_profile_estimates(tmp_path):
+    payload = _request(gpu="sample_gpu", context_length=2048).model_dump(mode="json")
+    payload["system_spec"] = yaml.safe_dump(
+        {
+            "gpu": {"sm_version": 99, "mem_capacity": 2 * 1024**3},
+            "node": {"num_gpus_per_node": 2, "intra_node_bw": 1000, "inter_node_bw": 100},
+            "misc": {"other_mem": 123, "nccl_mem": {1: 0, 2: 678}},
+        }
+    )
+    request = SupportRequest.model_validate(payload)
+    report = suggest_topologies(_config(tmp_path), request, _runtime())
+    assert report.hardware.source == "caller-supplied systems/sample_gpu.yaml"
+    assert report.hardware.per_gpu_bytes == 2 * 1024**3
+    assert report.hardware.fast_domain_gpus == 2
+    candidate = next(item for item in report.candidates if item.required_gpus == 2)
+    assert candidate.draft.resolved["runtime_overhead_bytes"] == 123
+    assert candidate.draft.resolved["comm_overhead_bytes"] == 678
+
+
 def test_grouped_fit_uses_windowed_native_peak_instead_of_linear_context_rate(tmp_path, monkeypatch):
     # The budget fits the short window plus a prefill chunk but not the full
     # retained context at TP1. The existing linear route requires TP2.

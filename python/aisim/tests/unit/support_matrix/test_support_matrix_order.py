@@ -17,7 +17,7 @@ from tools.support_matrix.support_matrix import (
     _support_matrix_row_command,
 )
 
-from aisim.sdk import common
+from aisim_core.sdk import common
 
 pytestmark = pytest.mark.unit
 
@@ -133,7 +133,7 @@ def test_task_uses_silicon_database_mode(monkeypatch):
         def __init__(self, **kwargs):
             captured_kwargs.update(kwargs)
 
-    monkeypatch.setattr(support_matrix_module, "Task", FakeTask)
+    monkeypatch.setattr(support_matrix_module, "MatrixTask", FakeTask)
 
     SupportMatrix._create_task(
         mode="agg",
@@ -156,7 +156,7 @@ def test_qwen35_support_matrix_runs_and_replays_with_image_workload(monkeypatch)
         def __init__(self, **kwargs):
             captured_kwargs.update(kwargs)
 
-    monkeypatch.setattr(support_matrix_module, "Task", FakeTask)
+    monkeypatch.setattr(support_matrix_module, "MatrixTask", FakeTask)
     constraints = TestConstraints(total_gpus=32, isl=256, osl=256, prefix=128, ttft=2000.0, tpot=50.0)
     coverage = _get_encoder_coverage("Qwen/Qwen3.5-27B")
     assert coverage.aic_encoder_implemented
