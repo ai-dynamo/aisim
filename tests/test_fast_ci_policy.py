@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -170,6 +171,45 @@ def test_codeowners_is_provided_once_and_fast_ci_keeps_its_other_checks():
         "Check active workflow contracts",
     ]:
         assert "if" not in steps[name]
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["path-list", "legacy-command"])
+@pytest.mark.parametrize("missing", [False, True], ids=["head-suite", "missing-listed-file"])
+def test_workflow_contracts_use_the_checked_out_test_list(repository, legacy, missing):
+    root, _ = repository
+    test_path = "tests/test_head_contract.py"
+    commit(root, test_path, "def test_contract():\n    assert True\n")
+    tests = test_path + (" tests/test_missing_contract.py" if missing else "")
+    step = next(
+        item
+        for item in yaml.safe_load(FAST.read_text())["jobs"]["policy"]["steps"]
+        if item.get("name") == "Check active workflow contracts"
+    )
+    head_step = {"name": step["name"]}
+    if legacy:
+        head_step["run"] = (
+            f"python -m pytest -c /dev/null {tests} -q \\\n"
+            '  -p no:cacheprovider \\\n  --override-ini="addopts=" \\\n  --override-ini="filterwarnings=error"\n'
+        )
+    else:
+        head_step["env"] = {"WORKFLOW_CONTRACT_TESTS": tests}
+    commit(root, str(FAST.relative_to(ROOT)), yaml.safe_dump({"jobs": {"policy": {"steps": [head_step]}}}))
+
+    assert not any((root / path).exists() for path in step["env"]["WORKFLOW_CONTRACT_TESTS"].split())
+    executable_path = f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}"
+    result = subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c", step["run"]],
+        cwd=root,
+        env={**os.environ, **step["env"], "PATH": executable_path},
+        capture_output=True,
+        text=True,
+    )
+    if missing:
+        assert result.returncode != 0, result.stdout + result.stderr
+        assert "file or directory not found: tests/test_missing_contract.py" in result.stderr
+    else:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "1 passed" in result.stdout
 
 
 @pytest.mark.parametrize("same_tree,fail", [(True, False), (False, False), (False, True)])

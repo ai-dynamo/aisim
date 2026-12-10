@@ -207,6 +207,8 @@ exact PR head first, including rejection of shadow `.github/CODEOWNERS` and
 when that commit's tree differs from the head. Identical trees reuse the head
 result. Both checks use the same ownership-test, full-tree coverage, and
 generated-file validation commands. Other policy checks run once on the head.
+The contract test step reads the test paths from the workflow at the checked-out
+commit, so a newer proposed merge cannot require files that only exist on the base.
 Pushes and manual runs validate their exact target. The required `codeowners`
 status and its Infra/maintainer review routing remain in place.
 
