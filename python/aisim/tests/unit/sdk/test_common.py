@@ -9,6 +9,7 @@ Tests supported systems, model families, and other common configurations.
 
 import csv
 import json
+import warnings
 from collections import Counter
 from pathlib import Path
 
@@ -158,6 +159,48 @@ class TestSupportMatrix:
         assert systems == common.sort_support_matrix_systems(systems)
 
     @pytest.mark.parametrize(
+        "reader,args",
+        [
+            ("get_support_matrix", ()),
+            ("check_support", ("Qwen/Qwen3-32B", "h200_sxm")),
+            ("get_supported_architectures", ()),
+            ("get_default_models", ()),
+        ],
+    )
+    def test_legacy_matrix_readers_warn_once_per_call(self, reader, args):
+        """Each public reader of the frozen legacy matrix warns its caller, once per call."""
+        for _ in range(2):  # the rows are cached; the warning is not
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                getattr(common, reader)(*args)
+
+            legacy = [w for w in caught if "legacy support matrix" in str(w.message)]
+            assert len(legacy) == 1
+            assert legacy[0].category is DeprecationWarning
+            assert legacy[0].filename == __file__
+            message = str(legacy[0].message)
+            assert message.startswith(f"aisim_core.sdk.common.{reader}() reads the legacy support matrix")
+            assert "is frozen and is not updated" in message
+            assert "AISim 0.16 is the first release that warns" in message
+            assert "removed once the Dynamo profiler no longer calls check_support()" in message
+
+    def test_legacy_matrix_readers_return_the_packaged_rows(self):
+        """The warning changes no result: the readers still answer from every packaged row."""
+        rows = common.get_support_matrix()
+
+        assert rows is common.get_support_matrix()
+        assert {row["System"] for row in rows} == {
+            path.stem
+            for path in (_find_repo_root(Path(__file__)) / "src" / "aisim_core" / "systems" / "support_matrix").glob(
+                "*.csv"
+            )
+        }
+        assert common.get_default_models() == {row["HuggingFaceID"] for row in rows} | common.DefaultHFModels
+        assert common.get_supported_architectures() == {
+            row["Architecture"] for row in rows if row["Status"] == "PASS" and row["Source"] == "silicon"
+        }
+
+    @pytest.mark.parametrize(
         "model,system,backend,version,architecture,expected_agg,expected_disagg",
         [
             # Known supported combination (Qwen3-32B on H200)
@@ -192,7 +235,7 @@ class TestSupportMatrix:
     def test_check_support_does_not_count_hybrid_estimability_as_silicon_support(self, monkeypatch, status, source):
         monkeypatch.setattr(
             common,
-            "get_support_matrix",
+            "_legacy_support_matrix_rows",
             lambda: [
                 {
                     "HuggingFaceID": "test/hybrid-only",
@@ -217,7 +260,7 @@ class TestSupportMatrix:
     def test_check_support_accepts_legacy_pass_without_source_column(self, monkeypatch):
         monkeypatch.setattr(
             common,
-            "get_support_matrix",
+            "_legacy_support_matrix_rows",
             lambda: [
                 {
                     "HuggingFaceID": "test/legacy-silicon",
@@ -241,7 +284,7 @@ class TestSupportMatrix:
     def test_architecture_fallback_does_not_count_hybrid_pass(self, monkeypatch):
         monkeypatch.setattr(
             common,
-            "get_support_matrix",
+            "_legacy_support_matrix_rows",
             lambda: [
                 {
                     "HuggingFaceID": "test/hybrid-reference",
@@ -270,17 +313,13 @@ class TestSupportMatrix:
     def test_supported_architectures_excludes_hybrid_only_rows(self, monkeypatch):
         monkeypatch.setattr(
             common,
-            "get_support_matrix",
+            "_legacy_support_matrix_rows",
             lambda: [
                 {"Architecture": "SiliconArch", "Status": "PASS", "Source": "silicon"},
                 {"Architecture": "HybridArch", "Status": "HYBRID_PASS", "Source": "xshape"},
             ],
         )
-        common.get_supported_architectures.cache_clear()
-        try:
-            assert common.get_supported_architectures() == {"SiliconArch"}
-        finally:
-            common.get_supported_architectures.cache_clear()
+        assert common.get_supported_architectures() == {"SiliconArch"}
 
     @pytest.mark.parametrize(
         "model,backend,version,expected_agg,expected_disagg",
@@ -324,7 +363,7 @@ class TestSupportMatrix:
         """Test system/backend case normalization for architecture-based fallback."""
         monkeypatch.setattr(
             common,
-            "get_support_matrix",
+            "_legacy_support_matrix_rows",
             lambda: [
                 {
                     "HuggingFaceID": "Qwen/Qwen3-32B",
@@ -363,7 +402,7 @@ class TestSupportMatrix:
         """Hardware-incompatible quantized variants should not skew architecture majority voting."""
         monkeypatch.setattr(
             common,
-            "get_support_matrix",
+            "_legacy_support_matrix_rows",
             lambda: [
                 {
                     "HuggingFaceID": "Qwen/Qwen3-32B",

@@ -187,6 +187,20 @@ The 0.28.0 measurements cannot fill those gaps because automatic fallback
 only uses earlier versions. Keep this older table until the supported versions
 have replacement coverage. Primary measurements still take precedence.
 
+## Legacy support matrix
+
+The wheel also ships an older matrix, `aisim_core/systems/support_matrix/`,
+written by the removed `aiconfigurator cli default` runner. It is frozen and is
+not updated, so it has no rows for anything added since. Nothing in AISim
+reads it. Four functions in `aisim_core.sdk.common` still read it for callers
+outside this repository: `check_support`, `get_support_matrix`,
+`get_default_models` and `get_supported_architectures`. Their results are
+unchanged. AISim 0.16 is the first release in which each call emits a
+`DeprecationWarning`. The functions and the matrix are removed once the Dynamo
+profiler no longer calls `check_support`. Support queries have no replacement:
+the FPE matrix above has no aggregated or disaggregated mode column, and no
+SDK function reads it.
+
 ## Accuracy and replay
 
 The [accuracy dashboards](https://ai-dynamo.org/aisim/) publish separate
