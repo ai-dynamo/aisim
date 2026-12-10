@@ -210,7 +210,9 @@ class _TerminationSignal:
     the worker in its own session never receives. A signal the supervisor
     inherited as ignored (SIGHUP under ``nohup``) stays ignored, and so does a
     handler installed outside Python, which ``signal.getsignal`` reports as
-    ``None`` and ``signal.signal`` could not put back.
+    ``None`` and ``signal.signal`` could not put back. A Python callback that an
+    embedding application registered before the run still gets each received
+    signal once, after the owned tree is closed and the callback is restored.
     """
 
     SIGNALS = tuple(getattr(signal, name) for name in ("SIGTERM", "SIGHUP") if hasattr(signal, name))
@@ -219,6 +221,7 @@ class _TerminationSignal:
         self.received = False
         self.signals: set[int] = set()
         self._previous: dict[int, Any] = {}
+        self._restored: dict[int, Any] = {}
 
     def __enter__(self) -> _TerminationSignal:
         # Only the main thread may install handlers; SDK callers in other threads keep their own.
@@ -236,7 +239,18 @@ class _TerminationSignal:
     def __exit__(self, *exc: object) -> None:
         for signum, previous in self._previous.items():
             signal.signal(signum, previous)
+        self._restored = dict(self._previous)
         self._previous.clear()
+
+    def deliver_to_previous_handlers(self) -> None:
+        # Call this after the context exits: the owned tree is closed and the previous
+        # handlers are back, so a callback that exits or raises cannot strand the worker.
+        # SIG_DFL is not replayed; the run already stopped, which is what the request asked for.
+        restored, self._restored = self._restored, {}
+        for signum in sorted(self.signals):
+            handler = restored.get(signum)
+            if callable(handler):
+                handler(signum, None)
 
     def _handle(self, signum: int, frame: Any) -> None:
         # The polling loop acts on the flag; raising here could interrupt OwnedTree.close().
@@ -332,6 +346,7 @@ def run_process(
     # was already classified, so a timeout, resource refusal or ordinary failure is kept.
     if termination.received and _stopped_by_the_same_request(report, termination.signals):
         report["status"], report["reason"] = "cancelled", "execution cancelled"
+    termination.deliver_to_previous_handlers()
     return report
 
 

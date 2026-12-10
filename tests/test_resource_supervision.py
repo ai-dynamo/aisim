@@ -1173,6 +1173,95 @@ Path({str(report)!r}).write_text(json.dumps(result))
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+@pytest.mark.parametrize("signal_name", ["SIGTERM", "SIGHUP"])
+def test_signal_reaches_an_application_callback_after_the_owned_tree_is_closed(tmp_path, signal_name):
+    import os
+    import signal
+    import subprocess
+    import time
+
+    import aisim.supervision as supervision
+
+    owned = tmp_path / "pid"
+    calls = tmp_path / "calls"
+    report = tmp_path / "report.json"
+    worker = tmp_path / "worker.py"
+    worker.write_text(f"""
+import os, time
+from pathlib import Path
+Path({str(owned)!r}).write_text(str(os.getpid()))
+time.sleep(30)
+""")
+    supervisor = tmp_path / "supervisor.py"
+    supervisor.write_text(f"""
+import json, signal, sys
+from pathlib import Path
+import psutil
+from aisim.config.common import ResourceConfig
+from aisim.supervision import run_process
+
+def callback(signum, frame):
+    # Record each delivery and whether the owned worker was still running at that point.
+    worker_pid = int(Path({str(owned)!r}).read_text())
+    alive = psutil.pid_exists(worker_pid) and psutil.Process(worker_pid).status() != psutil.STATUS_ZOMBIE
+    with open({str(calls)!r}, "a") as handle:
+        handle.write(f"{{signum}} {{int(alive)}}\\n")
+
+signal.signal(signal.{signal_name}, callback)
+policy = ResourceConfig(cpu_limit=1, reserve_memory_gb=0.0, reserve_memory_fraction=0.0)
+result = run_process([sys.executable, {str(worker)!r}], policy=policy, timeout=30)
+result["callback_after"] = signal.getsignal(signal.{signal_name}) is callback
+Path({str(report)!r}).write_text(json.dumps(result))
+""")
+    package_root = str(Path(supervision.__file__).resolve().parent.parent)
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, [package_root, os.environ.get("PYTHONPATH")]))}
+    signum = getattr(signal, signal_name)
+    process = subprocess.Popen([sys.executable, str(supervisor)], env=env)
+    worker = None
+    try:
+        deadline = time.monotonic() + 20
+        while not owned.exists() or not owned.read_text():
+            assert process.poll() is None, "supervisor exited before its worker started"
+            assert time.monotonic() < deadline, "worker did not start"
+            time.sleep(0.05)
+        worker = psutil.Process(int(owned.read_text()))
+        process.send_signal(signum)
+        assert process.wait(timeout=20) == 0
+        result = json.loads(report.read_text())
+        assert result["status"] == "cancelled"
+        assert result["termination_complete"] is True
+        assert result["callback_after"] is True
+        # Delivered exactly once, and only after the worker tree was gone.
+        assert calls.read_text().splitlines() == [f"{int(signum)} 0"]
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        if worker is not None and worker.is_running():
+            worker.kill()
+
+
+def test_previous_handlers_get_nothing_without_a_stop_request(tmp_path):
+    import signal
+
+    from aisim.supervision import _TerminationSignal
+
+    received = []
+
+    def previous(signum, frame):
+        received.append(signum)
+
+    original = {signum: signal.signal(signum, previous) for signum in _TerminationSignal.SIGNALS}
+    try:
+        result = _run_script(tmp_path, "pass")
+        assert result["status"] == "completed"
+        assert received == []
+    finally:
+        for signum, handler in original.items():
+            signal.signal(signum, handler)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
 def test_run_process_off_the_main_thread_leaves_signal_handlers_alone(tmp_path):
     import signal
     import threading
@@ -1523,10 +1612,14 @@ def test_sigterm_during_report_serialization_reports_the_run_as_cancelled(tmp_pa
         if not raised:
             raised.append(True)
             signal.raise_signal(signal.SIGTERM)
+            # The supervisor's handler took it; the previous one only gets it after run_process is done.
+            assert received == [], "SIGTERM reached the previous handler instead of the supervisor"
         return dump(self, *args, **kwargs)
 
+    received = []
+
     def previous(signum, frame):
-        raise AssertionError("SIGTERM reached the previous handler instead of the supervisor")
+        received.append(signum)
 
     monkeypatch.setattr(ResourceConfig, "model_dump", dump_then_sigterm)
     original = signal.signal(signal.SIGTERM, previous)
@@ -1537,6 +1630,7 @@ def test_sigterm_during_report_serialization_reports_the_run_as_cancelled(tmp_pa
         assert result["reason"] == "execution cancelled"
         assert result["exit_code"] == 0
         assert signal.getsignal(signal.SIGTERM) is previous
+        assert received == [signal.SIGTERM]
     finally:
         signal.signal(signal.SIGTERM, original)
 
@@ -1561,9 +1655,12 @@ def test_sigterm_during_monitor_directory_cleanup_reaches_the_supervisor(
         if Path(self.name).name.startswith("aisim-monitor-") and not raised:
             raised.append(True)
             signal.raise_signal(signal.SIGTERM)
+            assert received == [], "SIGTERM reached the previous handler during monitor directory cleanup"
+
+    received = []
 
     def previous(signum, frame):
-        raise AssertionError("SIGTERM reached the previous handler during monitor directory cleanup")
+        received.append(signum)
 
     monkeypatch.setattr(tempfile.TemporaryDirectory, "cleanup", cleanup_then_sigterm)
     original = signal.signal(signal.SIGTERM, previous)
@@ -1573,6 +1670,8 @@ def test_sigterm_during_monitor_directory_cleanup_reaches_the_supervisor(
         # A completed run becomes cancelled; an already-selected timeout is kept.
         assert result["status"] == status
         assert signal.getsignal(signal.SIGTERM) is previous
+        # Delivered once, after the owned tree is closed and the handler is back.
+        assert received == [signal.SIGTERM]
     finally:
         signal.signal(signal.SIGTERM, original)
 
