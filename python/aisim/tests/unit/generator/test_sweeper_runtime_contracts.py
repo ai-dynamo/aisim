@@ -21,6 +21,113 @@ from .test_sweeper_request import _agg_candidate, _cli_flag_value, _disagg_candi
 pytestmark = pytest.mark.unit
 
 
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+@pytest.mark.parametrize("selection", [{"estimation_mode": "op_level"}, {"forward_model": "op_level"}, {}])
+def test_external_op_level_kv_inference_uses_replay_mode(mode, selection, tmp_path):
+    from aisim.runner import canonical_performance_config
+    from aisim_core.sdk import RustForwardPassPerfModel
+
+    roots = _slot_systems(tmp_path, current="0.5.23")
+    candidate = (_agg_candidate if mode == "agg" else _disagg_candidate)(
+        model_name="Qwen/Qwen3-32B-FP8",
+        backend="sglang",
+        backend_version="0.5.23",
+        hardware_sku="h200_sxm",
+        moe_tp=2,
+        adapters={},
+    )
+    identity = {
+        "model": "Qwen/Qwen3-32B-FP8",
+        "system": candidate["config"]["hardware_sku"],
+        "backend": "sglang",
+        "backend_version": "0.5.23",
+        "systems_paths": [roots],
+        "database_mode": "SOL",
+        **selection,
+    }
+    _with_identity(candidate, "external", identity)
+    for role in ("agg",) if mode == "agg" else ("prefill", "decode"):
+        timing = candidate["config"][f"{role}_timing_model"]["config"]
+        canonical = canonical_performance_config(timing, worker_type="aggregated" if role == "agg" else role)
+        assert canonical["estimation_mode"] == "op_level"
+        estimator = RustForwardPassPerfModel.best_available(canonical)
+        try:
+            assert estimator.diagnostics()["readiness"] == "ready"
+        finally:
+            estimator.close()
+    original = copy.deepcopy(candidate)
+    artifacts = generate_from_request(
+        from_sweeper_candidate(
+            json.loads(json.dumps(candidate)),
+            workload={"isl": 1024, "osl": 128},
+            generator_overrides={"K8sConfig.k8s_image": "serving:test"},
+            output_dir=str(tmp_path / "generated"),
+        )
+    )
+    for role in ("agg",) if mode == "agg" else ("prefill", "decode"):
+        assert _cli_flag_value(artifacts[f"cli_args_{role}"], "--kv-cache-dtype") == "fp8_e4m3"
+    assert candidate == original
+
+
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+@pytest.mark.parametrize("source", ["external", "estimator"])
+@pytest.mark.parametrize("changed_identity", [{"model": "Qwen/Qwen3-32B-FP8"}, {"backend": "vllm"}])
+def test_op_level_kv_inference_rejects_different_evaluated_identity(mode, source, changed_identity, tmp_path):
+    candidate = _with_identity(
+        (_agg_candidate if mode == "agg" else _disagg_candidate)(
+            model_name="Qwen/Qwen3-32B", backend="sglang", backend_version="0.5.23", moe_tp=2, adapters={}
+        ),
+        source,
+        {"estimation_mode": "op_level", **changed_identity},
+    )
+    with pytest.raises(SweeperCandidateError, match="evaluated op-level .* differs from deployment target"):
+        generate_from_request(
+            from_sweeper_candidate(
+                candidate,
+                workload={"isl": 1024, "osl": 128},
+                generator_overrides={"K8sConfig.k8s_image": "serving:test"},
+                output_dir=str(tmp_path / "generated"),
+            )
+        )
+    assert not (tmp_path / "generated").exists()
+
+
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+@pytest.mark.parametrize("version", ["0.20.0rc1", "0.25.1"])
+@pytest.mark.parametrize("system", ["h200_sxm", "gb200", "rtx_pro_6000_server"])
+def test_vllm_nvfp4_checks_runtime_and_gpu_before_artifact_emission(mode, version, system, tmp_path):
+    candidate = (_agg_candidate if mode == "agg" else _disagg_candidate)(
+        model_name="Qwen/Qwen3-32B-FP8",
+        backend="vllm",
+        backend_version=version,
+        hardware_sku=system,
+        kvcache_quant_mode="nvfp4",
+        adapters={},
+    )
+
+    def export():
+        return generate_from_request(
+            from_sweeper_candidate(
+                candidate,
+                workload={"isl": 1024, "osl": 128},
+                generator_overrides={"K8sConfig.k8s_image": "serving:test"},
+                output_dir=str(tmp_path / "generated"),
+            )
+        )
+
+    if version == "0.20.0rc1" or system != "gb200":
+        with pytest.raises(
+            SweeperCandidateError, match="NVFP4 KV-cache deployment requires vLLM|vLLM NVFP4 KV requires SM10x"
+        ):
+            export()
+        assert not (tmp_path / "generated").exists()
+    else:
+        artifacts = export()
+        for role in ("agg",) if mode == "agg" else ("prefill", "decode"):
+            assert _cli_flag_value(artifacts[f"cli_args_{role}"], "--kv-cache-dtype") == "nvfp4"
+        subprocess.run(["bash", "-n", str(tmp_path / "generated/run_0.sh")], check=True)
+
+
 @pytest.mark.parametrize("explicit_kv", [None, "bfloat16"])
 def test_op_level_inferred_kv_precision_reaches_worker(explicit_kv, tmp_path):
     from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel
@@ -526,7 +633,7 @@ def test_fpm_export_rejects_timing_identity_different_from_target(source, coordi
     identity = {"fpm_profile": profile}
     field, value = {
         "model": ("model", "Qwen/Qwen3-8B"),
-        "system": ("system", "gb200"),
+        "system": ("system", "h200_sxm"),
         "tp": ("tp", 4),
         "moe_tp_size": ("moe_tp", 2),
         "worker_type": ("worker_type", "decode"),

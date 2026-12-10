@@ -25,7 +25,7 @@ pytestmark = pytest.mark.unit
     [
         ("vllm", "0.29.0", "fp8", "fp8"),
         ("vllm", "0.29.0", "bfloat16", "bfloat16"),
-        ("vllm", "0.20.0rc1", "nvfp4", "nvfp4"),
+        ("vllm", "0.25.1", "nvfp4", "nvfp4"),
         ("sglang", "0.5.18", "fp8", "fp8_e4m3"),
         ("sglang", "0.5.16", "nvfp4", "nvfp4"),
         ("sglang", "current", "nvfp4", "nvfp4"),
@@ -43,7 +43,7 @@ def test_selected_kv_dtype_reaches_every_worker(mode, backend, version, selected
         backend=backend,
         backend_version=version,
         kvcache_quant_mode=selected,
-        hardware_sku="gb200" if backend == "sglang" and selected == "nvfp4" else "h200_sxm",
+        hardware_sku="gb200" if selected == "nvfp4" else "h200_sxm",
         adapters={},
     )
     if version == "current":
@@ -87,7 +87,7 @@ def test_selected_kv_dtype_reaches_every_worker(mode, backend, version, selected
         ("trtllm", "1.4.0rc2", "int8", "TRT-LLM 1.4.0rc2 does not support KV-cache dtype 'int8'"),
         ("sglang", "0.5.15.post1", "nvfp4", "NVFP4 KV-cache deployment requires SGLang >= 0.5.16"),
         ("sglang", "0.5.16rc1", "nvfp4", "NVFP4 KV-cache deployment requires SGLang >= 0.5.16"),
-        ("vllm", "0.19.0", "nvfp4", "NVFP4 KV-cache deployment requires vLLM >= 0.20.0rc1"),
+        ("vllm", "0.19.0", "nvfp4", "NVFP4 KV-cache deployment requires vLLM >= 0.21.0"),
     ],
 )
 def test_saved_candidate_rejects_unsupported_kv_before_writing_artifacts(
@@ -458,6 +458,7 @@ def _candidate_with_runtime_profile(mode, label, runtime, *, resolved):
         backend="vllm",
         backend_version=label,
         kvcache_quant_mode="nvfp4",
+        hardware_sku="gb200",
         adapters={},
     )
     config = candidate["config"]

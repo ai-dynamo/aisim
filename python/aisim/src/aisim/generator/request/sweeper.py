@@ -301,7 +301,9 @@ def _runtime_kv_cache_dtype(dtype: str | None, *, backend: str, backend_version:
     if runtime and dtype == "int8":
         raise SweeperCandidateError(f"{role}: {runtime} {backend_version} does not support KV-cache dtype 'int8'")
     if backend in {"vllm", "sglang"} and dtype == "nvfp4" and backend_version != "current":
-        minimum = "0.20.0rc1" if backend == "vllm" else "0.5.16"
+        # vLLM v0.20.0rc1/v0.20.1 accept the CLI spelling but FlashInfer's
+        # initializer rejects it. v0.21.0 implements its TRTLLM-gen path.
+        minimum = "0.21.0" if backend == "vllm" else "0.5.16"
         if Version(backend_version) < Version(minimum):
             raise SweeperCandidateError(f"{role}: NVFP4 KV-cache deployment requires {runtime} >= {minimum}")
     if backend == "sglang" and dtype in {"bf16", "bfloat16"}:
@@ -713,8 +715,62 @@ def from_sweeper_candidate(
             estimator = (config.get("forward_pass_estimators") or {}).get(role, {})
             provenance = (estimator.get("diagnostics") or {}).get("provenance") or {}
             selected = provenance.get("selected_estimation_mode")
-            if selected == "op_level" or model_config.get("estimation_mode") == "op_level":
-                kv_dtype = _inferred_kv_cache_dtype(model_path, backend=backend, role=role)
+            timing = config.get(f"{role}_timing_model") or {}
+            if selected is None and (
+                estimator or (timing.get("type") == "external" and timing.get("provider") == "aic")
+            ):
+                from aisim.runner import canonical_performance_config
+
+                try:
+                    # Replay owns legacy forward_model and omitted-mode defaults,
+                    # including their dependence on an explicit worker_type.
+                    # Only these fields determine the mode; topology and data
+                    # selection are handled by the evaluated role's own paths.
+                    canonical = canonical_performance_config(
+                        {
+                            "model": model_path,
+                            "system": hardware_sku,
+                            "backend": backend,
+                            **{
+                                key: model_config[key]
+                                for key in ("estimation_mode", "forward_model", "worker_type")
+                                if key in model_config
+                            },
+                        },
+                        worker_type="aggregated" if role == "agg" else role,
+                    )
+                except (TypeError, ValueError) as exc:
+                    raise SweeperCandidateError(f"{role}: could not resolve evaluated timing mode: {exc}") from exc
+                selected = canonical["estimation_mode"]
+            elif selected is None:
+                selected = model_config.get("estimation_mode")
+            if selected == "op_level":
+                evaluated_model = model_config.get("model", model_path)
+                evaluated_backend = model_config.get("backend", backend)
+                # Checkpoint inference is specific to the evaluated model and
+                # backend. Equivalence to a different serving identity is not
+                # established by an op-level timing estimate.
+                for field, evaluated, target in (
+                    ("model", evaluated_model, model_path),
+                    ("backend", evaluated_backend, backend),
+                ):
+                    if evaluated != target:
+                        raise SweeperCandidateError(
+                            f"{role}: evaluated op-level {field} {evaluated!r} "
+                            f"differs from deployment target {target!r}; "
+                            "cannot infer a lossless serving KV-cache precision"
+                        )
+                # A supplied DSA architecture and NVFP4 GEMM fact already pin
+                # FP8 KV. Keep that established offline path usable even when
+                # the checkpoint exists only on the serving host.
+                kv_dtype = vllm_dsa_kv_cache_dtype(
+                    evaluated_backend,
+                    evaluated_model,
+                    model_config.get("gemm_quant_mode"),
+                    model_config={"architecture": resolved_model_facts.architecture}
+                    if resolved_model_facts.architecture
+                    else None,
+                ) or _inferred_kv_cache_dtype(evaluated_model, backend=evaluated_backend, role=role)
         # Validate the evaluated choice before any model-specific spelling rule.
         evaluated_kv_dtype = _runtime_kv_cache_dtype(
             kv_dtype, backend=backend, backend_version=runtime_version, role=role
@@ -803,6 +859,12 @@ def from_sweeper_candidate(
                 f"conflicts with the vLLM DSA prescription {dsa_kv_dtype!r}"
             )
         kv_cache_dtype = dsa_kv_dtype or evaluated_kv_dtype
+        if backend == "vllm" and kv_cache_dtype == "nvfp4":
+            # vLLM's FlashInfer TRTLLM-gen NVFP4 kernel is SM100-family only
+            # (v0.21.0 utils/flashinfer.py; v0.25.1 FlashInferBackend).
+            sm_version = _role_sm_version(config, model_config, role, hardware_sku, family="vLLM", dtype="NVFP4")
+            if sm_version // 10 != 10:
+                raise SweeperCandidateError(f"{role}: vLLM NVFP4 KV requires SM10x; got SM{sm_version}")
         if backend == "trtllm" and kv_cache_dtype in {"bf16", "bfloat16"}:
             _validate_trtllm_bf16_checkpoint(model_path, backend_version=runtime_version, role=role)
         if backend == "trtllm" and kv_cache_dtype == "fp8" and not resolved_model_facts.architecture:

@@ -136,6 +136,11 @@ supported cache settings. Each worker uses its resolved estimator's KV precision
 and explicit SGLang attention backend. When a role uses external AIC timing,
 its saved timing-model config supplies these settings and its FPM runtime version;
 roles without either evaluated config use the top-level selections.
+KV inference uses Replay's canonical timing mode, including legacy
+`forward_model: op_level` and the legacy default when both mode and worker type
+are omitted. An op-level timing model with a different checkpoint or backend
+from the deployment target is rejected when KV precision must be inferred;
+export cannot establish that the inferred serving precision is equivalent.
 TRT-LLM's Hopper cache-layout selection reads the evaluated role's systems paths.
 If those paths cannot establish the GPU's SM version, DeepSeek V4 and DSA FP8 export
 raises `SweeperCandidateError`; restore the evaluated system specification before exporting.
@@ -171,7 +176,9 @@ they need both DSA selectors set to `tilelang`, which the templates cannot
 express. Blackwell exports retain their existing default layout. Hopper FP8
 requires an architecture from caller facts or checkpoint metadata; for an
 unavailable serving-host-only checkpoint, supply that fact explicitly.
-NVFP4 KV requires vLLM 0.20.0rc1 or newer, or SGLang 0.5.16 or newer.
+NVFP4 KV requires vLLM 0.21.0 or newer on an SM10x GPU, or SGLang 0.5.16 or newer.
+vLLM 0.20.0rc1 and 0.20.1 accept the dtype flag but cannot initialize its
+FlashInfer kernel, so those versions are rejected even on Blackwell.
 SGLang NVFP4 also requires a GPU with compute-capability major 10 or 12;
 Hopper (SM90) and unavailable GPU specifications are rejected.
 Both roles may leave precision unset or `unknown`, retaining the same runtime
