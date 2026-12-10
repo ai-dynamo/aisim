@@ -8,7 +8,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
@@ -17,7 +17,7 @@ from pydantic import ValidationError
 
 from .afd_artifacts import write_afd_qualification_artifacts
 from .cli_args import _apply_overrides, _CliConfigError, _extract_output_configs, _load_mapping, build_parser
-from .config.ais_perf_model import anchor_paths
+from .config.ais_perf_model import anchor_paths, reject_old_keys
 from .config.cli import (
     CorePredictionConfig,
     CoreRecommendationConfig,
@@ -136,9 +136,11 @@ def _resolve_section_adapters(sections: dict[str, dict[str, Any]], stack: str) -
     return adapters
 
 
-def _predict(args: argparse.Namespace, raw: dict[str, Any], factory) -> int:
+def _predict(args: argparse.Namespace, raw: dict[str, Any], factory, file_raw: Mapping[str, Any] | None = None) -> int:
     core_raw, adapter_raw = split_config_sections(raw, command="predict")
     config = CorePredictionConfig.model_validate(core_raw)
+    # The supervisor refuses old estimator fields before it starts this worker. A direct call is checked here.
+    reject_old_keys(raw, "predict", source=getattr(args, "config", None), file_raw=file_raw)
     capture_telemetry = args.capture_telemetry or args.export_html
     if capture_telemetry and (args.stack != "engine" or args.online):
         raise ValueError("telemetry capture requires offline --stack engine")
@@ -289,13 +291,17 @@ def _scheduler_variant_key(candidate, concrete: dict[str, Any]) -> str | None:
     )
 
 
-def _recommend(args: argparse.Namespace, raw: dict[str, Any], factory) -> int:
+def _recommend(
+    args: argparse.Namespace, raw: dict[str, Any], factory, file_raw: Mapping[str, Any] | None = None
+) -> int:
     from .recommend import run_recommendation
 
     raw, output_configs = _extract_output_configs(raw, getattr(args, "outputs", []), stack=args.stack)
     output_adapters = resolve_output_adapters(output_configs)
     core_raw, adapter_raw = split_config_sections(raw, command="recommend")
     config = CoreRecommendationConfig.model_validate(core_raw)
+    # As in _predict: a direct call is checked here.
+    reject_old_keys(raw, "recommend", source=getattr(args, "config", None), file_raw=file_raw)
     adapters = _resolve_section_adapters(adapter_raw, args.stack)
     result = run_recommendation(
         config,
@@ -447,12 +453,15 @@ def _main(argv: Sequence[str] | None = None, *, _prepared_config: dict[str, Any]
             raw = _load_mapping(args.config)
             # Paths written in the file start at the file's folder; --set paths start at the working directory.
             raw = anchor_paths(raw, config_folder(args.config), args.command)
+            # --set edits the mapping in place; the message about old estimator fields needs what the file said.
+            file_raw = deepcopy(raw) if args.overrides else raw
             _apply_overrides(raw, args.overrides, command=args.command)
         else:
-            raw = _prepared_config
+            # The supervisor checked this mapping, overrides included.
+            raw = file_raw = _prepared_config
         if args.command == "predict":
-            return _predict(args, raw, factory)
-        return _recommend(args, raw, factory)
+            return _predict(args, raw, factory, file_raw)
+        return _recommend(args, raw, factory, file_raw)
     except (
         _CliConfigError,
         ConfigAdapterResolutionError,

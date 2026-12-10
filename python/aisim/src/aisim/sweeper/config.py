@@ -28,7 +28,7 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator,
 from aisim.config.traffic import AgenticProfileOptions, AgenticSnapshotOptions, WekaChatTemplate
 
 from ..aiperf_metrics import AIPerfMetric, MetricConstraint
-from ..config.ais_perf_model import anchor_paths, reject_repeated_keys, warn_old_keys
+from ..config.ais_perf_model import anchor_paths, reject_old_keys, reject_repeated_keys
 from ..config.cli import config_folder
 from ..config.common import (
     AFD_UNSUPPORTED_MODEL_CONTROLS,
@@ -1507,13 +1507,13 @@ class SmartSearchConfig(BaseModel):
 
         Relative paths inside ``search_space.ais_perf_model`` start at the
         folder of the file. The key written twice, or a key written twice
-        inside it, is an error (see ``reject_repeated_keys``). Old estimator
-        fields in the file give one deprecation warning, raised only after
-        the file validated.
+        inside it, is an error (see ``reject_repeated_keys``). So are old
+        estimator fields in the file (see ``reject_old_keys``), reported only
+        after the file validated.
         """
         data, text = load_config_with_text(path)
         reject_repeated_keys(text, "search", path)
         data = anchor_paths(data, config_folder(path), "search")
         config = cls.model_validate(data)
-        warn_old_keys(data, "search", source=path)
+        reject_old_keys(data, "search", source=path)
         return config

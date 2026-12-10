@@ -76,7 +76,7 @@ domains instead of the single values above; see
 | `engine.workers.<role>.afd`, `engine.workers.encoder` | [Analytical AFD and EPD](analytical.md) |
 | `engine.workers.{aggregated,prefill}.{host_loop, frontend, host_profile, vision}` | [Workers](workers.md#sglang-host-loop-frontend-and-vision); design on [SGLang VL host loop](sglang-vl-host-loop.md) |
 | `engine.ais_perf_model` | [This page](#ais-perf-model); the value format is on [Performance-model configuration](../../perf-model/configuration.md#unified-perf-model-input) |
-| `engine.workers.<role>.timing`, quantization and kernel selectors, and the deprecated estimator fields (`estimation_mode`, `database_mode` and the others listed under [Perf model](#ais-perf-model)) | [Performance-model configuration](../../perf-model/configuration.md) |
+| `engine.workers.<role>.timing`, quantization and kernel selectors, and the old estimator fields (`estimation_mode`, `database_mode` and the others listed under [Perf model](#ais-perf-model)) | [Performance-model configuration](../../perf-model/configuration.md) |
 
 Engine prediction and recommendation accept `auto`, `op_level`,
 `fpm_interpolation`, `fpm_regression`, and `fpm_learned` in their global and
@@ -109,7 +109,7 @@ Field tables on these pages use the following columns:
 | `engine.backend_version` | `current` without an FPM profile | fixed | Selects performance data. Without an FPM profile, use a queryable alias or its version for the hardware and backend. An FPM profile requires the literal version of a matching deployment. A grouped cache with prefix caching enabled or with prefill and decode ranks requires `0.31.0`, `0.32.0` or `0.33.0`. Replay passes this release to the rank as `vllm_version` for its prefix and transfer rules. See [backend versions](#backend-versions) and [grouped caches](kv-cache.md#other-cache-modes). |
 | `engine.context_length` | `max` | fixed | Positive prompt-plus-output token limit, or `max`. With a number, prompts at or above the limit are rejected and generation stops at the limit. `max` applies the model config's maximum on vLLM; SGLang and TensorRT-LLM then run without a limit. |
 | `engine.workers` | Required | Per mode | Role mappings; see [Worker roles](#worker-roles). A role may be `{}` to use all defaults. |
-| `engine.ais_perf_model` | Unset | fixed | One perf-model config, or a list with one config per worker type. Sets the estimator of each worker and replaces the deprecated estimator fields; see [Perf model](#ais-perf-model). Rejected with AFD, an encoder pool, and `fixed` or `polynomial` timing. |
+| `engine.ais_perf_model` | Unset | fixed | One perf-model config, or a list with one config per worker type. Sets the estimator of each worker and replaces the old estimator fields, which a file must not state; see [Perf model](#ais-perf-model). Rejected with AFD, an encoder pool, and `fixed` or `polynomial` timing. |
 | `engine.tokenization` | Unset (off) | predict only | Optional `workers` (positive integer, default `1`), `base_ms` and `per_input_token_us` (finite and non-negative, default `0`). Tokenizes each request on its worker before the engine; see [Request tokenization](#tokenization). A caller that opts in to [measured CPU overhead](#measured-cpu-overhead) fills it when unset. Aggregated and disaggregated token replay on `--stack engine` only; online replay, worker scaling, AFD, encoder pools and SGLang frontend stages (which already price the tokenizer) are rejected. |
 | `engine.extra_cpu_overhead` | Unset (off) | predict only | Optional `base_ms` and `per_input_token_us` (finite and non-negative, default `0`). Delays every request before the engine by `base_ms + per_input_token_us × input tokens` without queueing; see [Extra CPU overhead](#extra-cpu-overhead). Filled like `engine.tokenization` by [measured CPU overhead](#measured-cpu-overhead). Same replay support and rejections as `engine.tokenization`. |
 | `engine.detokenization` | Unset (off) | predict only | Optional `workers` (positive integer, default `1`), `base_ms` and `per_output_us` (finite and non-negative, default `0`). Detokenizes each pass's outputs on the worker that emits tokens before the client receives them; see [Response detokenization](#detokenization). Aggregated and disaggregated token replay on `--stack engine` only; online replay, worker scaling, AFD, encoder pools and `traffic.load.agentic_profile` are rejected. |
@@ -629,19 +629,20 @@ engine:
   directory. A value given with `--set` is not checked, and any other
   repeated key in the file keeps its last value.
 
-In this release the key is another spelling of the estimator fields. Entries
-that agree are the engine-level spelling, entries that differ the per-worker
-spelling. The example above is the same as the three prefill keys under
-`engine.workers.prefill.timing` and `estimation_mode: op_level` under
-`engine.workers.decode.timing`. A dump of a validated configuration shows
-those fields, not `ais_perf_model`. The candidate YAML of `recommend` and the
-other files AISim writes state the key.
+Validation rewrites the key into the estimator fields that the validated
+configuration stores. Entries that agree become engine-level fields, entries
+that differ become per-worker fields. The example above is stored as the three
+prefill keys under `engine.workers.prefill.timing` and
+`estimation_mode: op_level` under `engine.workers.decode.timing`. A dump of a
+validated configuration shows those fields, not `ais_perf_model`. The
+candidate YAML of `recommend` and the other files AISim writes state the key.
 
 Limits in this release:
 
 - An AFD worker (`engine.workers.<role>.type: afd`), an encoder pool
   (`engine.workers.encoder`), and `timing.type: fixed` or `polynomial` on an
-  active worker reject the key. They keep the estimator fields.
+  active worker reject the key. They keep the estimator fields, also in a
+  file.
 - A dataset entry (`from: {dataset: ...}`) is rejected in `predict` and
   `recommend`.
 - A snapshot entry in `predict` still needs every saved estimator control
@@ -650,27 +651,32 @@ Limits in this release:
 The full rules, with the checks for each command, are in
 [Unified perf-model input](../../perf-model/configuration.md#unified-perf-model-input).
 
-### Deprecated estimator fields
+### Old estimator fields
 
-These fields are deprecated. They work as before in this release, and the next
-release removes them. Use `engine.ais_perf_model`.
+A configuration file must not state these fields. AISim 0.15.0 is the last
+release that reads them from a file, with a warning. Use
+`engine.ais_perf_model`.
 
-| Deprecated field | In an entry of `engine.ais_perf_model` |
+| Old field | In an entry of `engine.ais_perf_model` |
 |---|---|
 | `engine.estimation_mode`, `fallback_policy`, `estimator_config`, `systems_paths`, `database_mode`, `transfer_policy`, `fpm_profile` | The same key, in one config or in every entry. |
 | `engine.workers.<role>.timing.estimation_mode`, `fallback_policy`, `estimator_config`, `systems_paths`, `database_mode`, `transfer_policy` | The same key, in the entry for that worker type. |
 | `engine.systems_path`, `engine.workers.<role>.timing.forward_model`, `engine.workers.<role>.timing.fpm_parquet_path` | See the [list of old fields](../../perf-model/configuration.md#old-estimator-fields). |
 
-- A configuration file that writes one of them prints one deprecation warning
-  that lists the fields. A field that only repeats its default does not count.
+- A configuration file that writes one of them, or a `--set` that does, is an
+  error that lists the fields. `predict` and `recommend` exit with code `2`
+  before they touch the output directory. A field that only repeats its
+  default does not count.
 - `aisim perf-model migrate prediction.yaml` shows the converted block
   and writes nothing. Add `--output prediction.yaml` to convert the file in
   place; comments and formatting of the file are not kept. See
   [perf-model tools](../../reference/cli.md#perf-model).
-- An old field next to `engine.ais_perf_model` is an error, unless it holds
-  the value the entries produce.
-- `timing.type`, `timing.prefill_ms` and `timing.decode_ms` are not
-  deprecated.
+- The fields are still read in a configuration that the key cannot describe
+  (the first limit above) and in Python data passed to `model_validate`. The
+  [list of old fields](../../perf-model/configuration.md#old-estimator-fields)
+  names every case and the reason for it.
+- `timing.type`, `timing.prefill_ms` and `timing.decode_ms` are not estimator
+  fields and stay.
 
 ## A complete P/D example
 
