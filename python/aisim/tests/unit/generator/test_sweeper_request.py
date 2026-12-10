@@ -145,16 +145,53 @@ def test_vllm_candidate_refuses_unrepresentable_dtype(dtype, version):
 
 
 @pytest.mark.parametrize("dp", [1, 2])
-def test_llmd_aggregate_requests_all_candidate_gpus(dp):
+@pytest.mark.parametrize("cp", [1, 2])
+def test_llmd_aggregate_requests_all_candidate_gpus(dp, cp):
     request = from_sweeper_candidate(
-        _agg_candidate(tp=1, attention_dp=dp, replicas=1, used_gpus=dp),
+        _agg_candidate(tp=1, attention_dp=dp, cp=cp, replicas=1, used_gpus=dp * cp),
         workload={"isl": 128, "osl": 16},
         model_facts=ModelFacts(is_moe=False),
         deployment_target="llm-d-kustomize",
     )
     patch = yaml.safe_load(generate_from_request(request)["patch-vllm.yaml"])
     resources = patch["spec"]["template"]["spec"]["containers"][0]["resources"]
-    assert resources == {"limits": {"nvidia.com/gpu": str(dp)}, "requests": {"nvidia.com/gpu": str(dp)}}
+    assert resources == {"limits": {"nvidia.com/gpu": str(dp * cp)}, "requests": {"nvidia.com/gpu": str(dp * cp)}}
+
+
+@pytest.mark.parametrize(("cp", "dcp"), [(1, 2), (2, 1), (2, 2)])
+def test_llmd_disagg_decode_counts_pcp_gpus_without_counting_dcp(cp, dcp):
+    request = from_sweeper_candidate(
+        _disagg_candidate(
+            backend="vllm",
+            backend_version="0.20.1",
+            model_name="Qwen/Qwen3-32B-FP8",
+            prefill_replicas=1,
+            decode_tp=2,
+            decode_moe_tp=2,
+            decode_cp=cp,
+            decode_dcp=dcp,
+            used_gpus=1 + 2 * cp,
+            adapters={},
+        ),
+        workload={"isl": 128, "osl": 16},
+        model_facts=ModelFacts(is_moe=False),
+        deployment_target="llm-d-kustomize",
+        generator_overrides={"LlmdConfig": {"kustomize_layout": "deployment"}},
+    )
+    artifacts = generate_from_request(request)
+    decode = yaml.safe_load(artifacts["patch-decode.yaml"])["spec"]["template"]["spec"]["containers"][0]
+    # PCP adds ranks to the two-GPU TP group; DCP stripes KV inside that group.
+    assert decode["resources"] == {
+        "limits": {"nvidia.com/gpu": str(2 * cp)},
+        "requests": {"nvidia.com/gpu": str(2 * cp)},
+    }
+    args = decode["args"]
+    if cp > 1:
+        assert args[args.index("--prefill-context-parallel-size") + 1] == str(cp)
+    if dcp > 1:
+        assert args[args.index("--decode-context-parallel-size") + 1] == str(dcp)
+    prefill = yaml.safe_load(artifacts["patch-prefill.yaml"])["spec"]["template"]["spec"]["containers"][0]
+    assert prefill["resources"] == {"limits": {"nvidia.com/gpu": "1"}, "requests": {"nvidia.com/gpu": "1"}}
 
 
 def test_agg_candidate_lowers_evaluated_engine_limits_and_deployment_overrides():
