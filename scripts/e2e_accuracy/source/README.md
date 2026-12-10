@@ -32,7 +32,7 @@ JSON data in `manifests/` and orchestration/shared contracts at the root:
 | Source I/O and hash verification | `sources.py` |
 | Checkpoint identity | `checkpoint_quantization.py`, `model_config_snapshot.py` |
 | Source resolution | `deployment.py` |
-| Prediction projections | `estimate.py` (historical wheels), `replay.py` |
+| Prediction projection | `replay.py` |
 
 `defaults/` groups related responsibilities. Verification status is recorded in
 code and evidence: framework/workload defaults require reviewed sources, while
@@ -46,7 +46,7 @@ them. Manifest contents and recorded filenames are unchanged by their folder
 location. The campaign hashes Python and JSON files recursively, so moving a
 manifest cannot silently exclude it from driver provenance.
 
-Prediction workers import the small projection modules; source resolution runs
+Prediction workers import the small projection module; source resolution runs
 in the parent before those workers start.
 
 Keep backend rules separate: similar knob names can have different release,
@@ -61,14 +61,10 @@ nesting would add import churn without simplifying those rules.
 - Resolution runs once per selected point before predictor subprocesses. Source
   files and framework/checkpoint lookups are cached, so there is no discovery in
   the simulated request/token loop.
-- `ResolvedInferenceXSource` lowers resolved evidence into the wheel's public
-  estimate contract. Older wheels use the equivalent source-derived estimate
-  arguments, with backend memory aliases normalized consistently and dense-model
-  MoE overrides omitted. Both paths materialize the same verified checkpoint bytes.
 - `replay.py` carries gym's modeled per-role engine controls and source workload
   into `ReplaySpec`, including the NumPy length sampler and benchmark seed.
   Performance-database versions are selected independently of measured framework
-  versions. Estimate failure does not suppress replay or its coverage.
+  versions.
 - CI selects the complete cohort, then partitions sorted point IDs across four
   independent jobs before resolution. Each job runs two prediction workers and
   flushes completed outcomes to `--evidence/results.jsonl`. Internal Actions
@@ -132,8 +128,7 @@ in force. Prefill/decode roles carry separate timing inputs; a speculative
 prefill role uses acceptance from its matching decode workload.
 
 Replay receives `aic_nextn`, `aic_nextn_accepted`, and explicit
-`aic_forward_model=op_level`. No public SDK interface changes. The legacy estimate
-adapter is unsupported for MTP until it can represent these inputs faithfully.
+`aic_forward_model=op_level`. No public SDK interface changes.
 The public summary exports only scalar MTP settings and provenance categories;
 raw logs and full configuration evidence stay in workflow artifacts. Existing
 v1/v2 published snapshots continue to validate.

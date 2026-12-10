@@ -129,7 +129,7 @@ areas:
       - tests/test_fpm_accuracy_workflow.mjs
       - tests/test_e2e_accuracy_ui.mjs
       - tests/test_e2e_accuracy_nightly.py
-      - tests/fixtures/released_config_adapter/
+      - tests/fixtures/e2e_accuracy_aic_summary.json
       - tests/test_agentx_accuracy.py
       - tests/test_agentx_metrics.py
       - tests/test_agentx_inputs.py
@@ -277,7 +277,7 @@ shared:
     owners: [forward-pass-engine, infra, maintainers]
   - glob: tests/test_e2e_accuracy_nightly.py
     owners: [forward-pass-engine, replay, infra, maintainers]
-  - glob: tests/fixtures/released_config_adapter/
+  - glob: tests/fixtures/e2e_accuracy_aic_summary.json
     owners: [forward-pass-engine, replay, infra, maintainers]
   - glob: tests/test_agentx_accuracy.py
     owners: [forward-pass-engine, replay, infra, maintainers]

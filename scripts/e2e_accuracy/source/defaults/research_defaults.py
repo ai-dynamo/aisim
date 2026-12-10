@@ -58,9 +58,8 @@ MODEL_PATH_LOOKUP: dict[tuple[str, str], str] = {
     ("glm5.2", "bf16"): "zai-org/GLM-5.2",
     ("glm5.2", "fp4"): "nvidia/GLM-5.2-NVFP4",
     ("glm5.2", "fp8"): "zai-org/GLM-5.2-FP8",
-    # Registered AISim family member. Individual SILICON points remain subject to
-    # cli_estimate validation even when the model is absent from the active
-    # support-matrix roster.
+    # Registered AISim family member, even though the model is absent from the
+    # active support-matrix roster.
     ("minimaxm3", "bf16"): "MiniMaxAI/MiniMax-M3",
     ("minimaxm3", "fp4"): "MiniMaxAI/MiniMax-M3",
     ("minimaxm3", "fp8"): "MiniMaxAI/MiniMax-M3",

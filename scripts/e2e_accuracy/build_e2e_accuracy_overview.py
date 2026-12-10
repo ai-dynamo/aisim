@@ -424,7 +424,7 @@ def _aic_source(
         raise SnapshotError("predictions, metadata, and coverage AIC provenance disagree")
     runtime = run.get("runtime")
     source = runtime.get("source_checkout") if isinstance(runtime, dict) else None
-    # A wheel without the legacy CLI states that with explicit nulls. A runtime
+    # A campaign that ran no legacy estimate states that with explicit nulls. A runtime
     # that merely omits these fields did not identify its baseline and is rejected.
     no_baseline = isinstance(runtime, dict) and all(
         field in runtime and runtime[field] is None for field in ("baseline_api", "config_adapter", "cli_entry_point")
@@ -454,7 +454,7 @@ def _aic_source(
     result = {key: source[key] for key in ("repository", "branch", "commit_sha")}
     if no_baseline:
         if any(row.get("aic_status") != "unsupported" for row in predictions["rows"]):
-            raise SnapshotError("a wheel without the legacy CLI must record every AIC result as unsupported")
+            raise SnapshotError("a campaign without the legacy estimate must record every AIC result as unsupported")
         # The public source omits cli_entry_point; readers already accept that.
         return result
     if "baseline_api" in runtime or "config_adapter" in runtime:

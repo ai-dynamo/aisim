@@ -2,10 +2,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Run both bundled predictors over a fixed public measurement cohort.
+"""Replay a fixed public measurement cohort with the engine of one exact wheel.
 
-A wheel without the legacy CLI has no baseline predictor: it is evaluated by
-replay only and every AIC result is recorded as unsupported.
+The campaign runs no legacy estimate, whether or not the evaluated wheel ships
+that command: every AIC result is recorded as unsupported.
 
 Per-point checkpoints and shard results are internal workflow artifacts. Only a
 complete, validated summary and qualification record are eligible for Pages.
@@ -27,21 +27,16 @@ import tempfile
 import zipfile
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import nullcontext, redirect_stderr, redirect_stdout
-from datetime import UTC, date, datetime
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import UTC, datetime
 from numbers import Real
 from pathlib import Path
 
 # Support direct execution as well as package imports.
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from scripts.e2e_accuracy.build_e2e_accuracy_overview import (
-    GPUS_PER_NODE_BY_FAMILY,
-    build_summary,
-    measurement_source_url,
-)
-from scripts.e2e_accuracy.fetch_accuracy_measurements import MTP_POLICY, RESOLVED_POLICY, digest, validate_manifest
+from scripts.e2e_accuracy.build_e2e_accuracy_overview import build_summary, measurement_source_url
+from scripts.e2e_accuracy.fetch_accuracy_measurements import MTP_POLICY, digest, validate_manifest
 from scripts.e2e_accuracy.hf_measurements import MTP_POLICY as HF_MTP_POLICY
-from scripts.e2e_accuracy.hf_measurements import POLICY as HF_POLICY
 from scripts.e2e_accuracy.hf_measurements import check_pinned_dataset, read_dataset
 from scripts.e2e_accuracy.source.cohort import select_points as select_resolved_points
 from scripts.e2e_accuracy.source.recipes.runtime_evidence import prepare_runtime_evidence
@@ -63,188 +58,12 @@ def positive(value) -> bool:
     return isinstance(value, Real) and not isinstance(value, bool) and math.isfinite(value) and value > 0
 
 
-def measurement_gpu_count(config: dict) -> int:
-    """Keep legacy TP*EP candidates for the adapter to validate before prediction.
-
-    This is a selection rule, not a substitute for the wheel's adapter. The
-    adapted deployment must confirm the physical count in ``predict_point``.
-    """
-    decode = config.get("num_decode_gpu", 0)
-    prefill = config.get("num_prefill_gpu", 0) if config.get("disagg") else 0
-    if any(type(count) is not int or count < 0 for count in (decode, prefill)):
-        raise ValueError("invalid GPU count")
-    tp, ep = config.get("decode_tp"), config.get("decode_ep")
-    if (
-        config.get("is_multinode") is False
-        and not config.get("disagg")
-        and type(config.get("decode_num_workers")) is int
-        and config["decode_num_workers"] in (0, 1)
-        and type(tp) is int
-        and type(ep) is int
-        and tp > 0
-        and ep > 1
-        and tp % ep == 0
-        and decode == tp * ep
-    ):
-        return tp
-    return decode + prefill
-
-
-def select_points(tables: dict, max_age_days: int, *, include_multinode: bool = False) -> tuple[list[dict], dict]:
-    configs = {row["id"]: row for row in tables["configs"]}
-    runs = {row["id"]: row for row in tables["workflow_runs"]}
-    if len(configs) != len(tables["configs"]) or len(runs) != len(tables["workflow_runs"]):
-        raise ValueError("duplicate measurement config/run IDs")
-    cutoff = max(date.fromisoformat(row["date"]) for row in tables["benchmark_results"])
-
-    def family(bench):
-        config = configs[bench["config_id"]]
-        return tuple(
-            config.get(key)
-            for key in (
-                "model",
-                "hardware",
-                "framework",
-                "precision",
-                "disagg",
-                "spec_method",
-            )
-        ) + (bench["isl"], bench["osl"])
-
-    def eligibility_exclusion(bench):
-        config, run = configs[bench["config_id"]], runs[bench["workflow_run_id"]]
-        if run.get("status") != "completed" or run.get("conclusion") != "success":
-            return "incomplete_measurement_run"
-        if (
-            bench["benchmark_type"] != "single_turn"
-            or bench.get("error") is not None
-            or bench.get("offload_mode", "off") != "off"
-        ):
-            return "nonstandard_or_error"
-        try:
-            total_gpus = measurement_gpu_count(config)
-        except ValueError:
-            return "invalid_gpu_count"
-        per_node = GPUS_PER_NODE_BY_FAMILY.get(config.get("hardware"))
-        if not include_multinode and (config["is_multinode"] or (per_node is not None and total_gpus > per_node)):
-            return "multinode"
-        if not all(positive(bench["metrics"].get(key)) for key in ("mean_ttft", "mean_tpot")):
-            return "missing_mean_latency"
-        return None
-
-    latest_by_family = {}
-    for bench in tables["benchmark_results"]:
-        if eligibility_exclusion(bench) is None:
-            key = family(bench)
-            latest_by_family[key] = max(latest_by_family.get(key, date.min), date.fromisoformat(bench["date"]))
-    groups = {}
-    excluded = Counter()
-    ids = set()
-    for bench in tables["benchmark_results"]:
-        if bench["id"] in ids:
-            raise ValueError("duplicate benchmark ID")
-        ids.add(bench["id"])
-        run = runs[bench["workflow_run_id"]]
-        reason = eligibility_exclusion(bench)
-        if reason is not None:
-            excluded[reason] += 1
-            continue
-        if (latest_by_family[family(bench)] - date.fromisoformat(bench["date"])).days > max_age_days:
-            excluded["stale"] += 1
-            continue
-        if not all(type(bench.get(key)) is int and bench[key] > 0 for key in ("isl", "osl", "conc")):
-            raise ValueError("invalid benchmark workload")
-        # Select one complete run for each topology/workload, retaining all its
-        # concurrency points. Never splice curves from different images/runs.
-        key = (
-            bench["config_id"],
-            bench["isl"],
-            bench["osl"],
-            bench.get("recipe_fingerprint"),
-        )
-        rank = (bench["date"], run.get("run_started_at") or "", run["id"])
-        previous = groups.get(key)
-        if previous is None or rank > previous[0]:
-            if previous is not None:
-                excluded["superseded_curve"] += len(previous[1])
-            groups[key] = (rank, [bench])
-        elif rank == previous[0]:
-            previous[1].append(bench)
-        else:
-            excluded["superseded_curve"] += 1
-    points = []
-    for _, benches in groups.values():
-        if len({row.get("image") for row in benches}) != 1:
-            excluded["mixed_image_curve"] += len(benches)
-            continue
-        concs = [row["conc"] for row in benches]
-        if len(concs) != len(set(concs)):
-            raise ValueError("duplicate concurrency in a selected curve")
-        for bench in benches:
-            points.append(
-                {
-                    "id": sha([bench["id"], bench["config_id"]]),
-                    "config": configs[bench["config_id"]],
-                    "benchmark": bench,
-                    "github_run_id": runs[bench["workflow_run_id"]].get("github_run_id"),
-                }
-            )
-    if not points:
-        raise ValueError("measurement selection is empty")
-    points.sort(key=lambda point: point["id"])
-    return points, {
-        "measurement_date_through": cutoff.isoformat(),
-        "selected": len(points),
-        "excluded": dict(sorted(excluded.items())),
-    }
-
-
-def predictor_module_names(files) -> tuple[str, str] | tuple[None, None]:
-    """Select the namespace shipped by the evaluated wheel, not the evaluator.
-
-    A wheel without a legacy CLI API has no baseline predictor: ``(None, None)``.
-    """
-    members = {str(path) for path in files}
-    layouts = [
-        (api, adapter)
-        for api, adapter in (
-            ("aisim.legacy_cli.api", "aisim.sdk.config_adapter"),
-            ("aisimulate.legacy_cli.api", "aisimulate.sdk.config_adapter"),
-            ("aiconfigurator.cli.api", "aiconfigurator.sdk.config_adapter"),
-        )
-        if api.replace(".", "/") + ".py" in members
-    ]
-    if not layouts:
-        return None, None
-    if len(layouts) != 1:
-        raise ValueError("wheel contains ambiguous baseline CLI layouts")
-    api, adapter = layouts[0]
-    if adapter.replace(".", "/") + "/__init__.py" not in members:
-        raise ValueError("wheel is missing its matching config adapter")
-    return api, adapter
-
-
-def installed_predictor_modules(dist=None) -> tuple[str, str] | tuple[None, None]:
-    """Read the baseline layout of the installed wheel from its file record."""
-    files = (dist if dist is not None else installed_distribution()).files
-    if files is None:
-        # Without a record, a missing baseline cannot be told from an unreadable installation.
-        raise ValueError("installed wheel does not record its files")
-    return predictor_module_names(files)
-
-
 def wheel_identity(wheel: Path) -> dict:
-    """Check the installed baseline layout and runtime bytes against the single wheel.
-
-    The baseline fields are ``None`` for a wheel without the legacy CLI.
-    """
+    """Check the installed runtime bytes and imports against the single wheel."""
     dist = installed_distribution()
     checked = 0
     with zipfile.ZipFile(wheel) as archive:
         members = archive.namelist()
-        api, adapter = predictor_module_names(members)
-        if installed_predictor_modules(dist) != (api, adapter):
-            raise ValueError("installed baseline layout differs from qualified wheel")
         application = "aisim" if "aisim/runner.py" in members else "aisimulate"
         for member in archive.namelist():
             if member.endswith("/") or not member.startswith(
@@ -257,242 +76,11 @@ def wheel_identity(wheel: Path) -> dict:
             checked += 1
     if checked < 3:
         raise ValueError("wheel does not contain the unified package")
-    baseline = () if api is None else (api, adapter)
-    for name in (f"{application}._runtime", f"{application}.runner", *baseline):
+    for name in (f"{application}._runtime", f"{application}.runner"):
         module = importlib.import_module(name)
         if not Path(module.__file__).resolve().is_relative_to(Path(dist.locate_file("")).resolve()):
             raise ValueError("import resolved outside installed wheel")
-    if api is None:
-        entry_point = None
-    elif api.startswith("aiconfigurator."):
-        entry_point = "aiconfigurator.main:main"
-    else:
-        entry_point = api.removesuffix("api") + "entrypoint:main"
-    return {
-        "wheel_sha256": digest(wheel),
-        "packages": {dist.metadata["Name"]: dist.version},
-        "baseline_api": api,
-        "config_adapter": adapter,
-        "cli_entry_point": entry_point,
-    }
-
-
-def replay_spec(request, backend_version: str):
-    replay = runtime_module("aisim.sweeper.replay")
-    deployment_type, replay_type = replay.BackendDeploymentSpec, replay.ReplaySpec
-
-    def engine(worker, system, role):
-        args = {
-            "engine_type": request.backend.name,
-            "aic_model_path": request.model.path,
-            "aic_system": system,
-            "aic_backend_version": backend_version,
-            "aic_tp_size": worker.tp_size,
-            "aic_pp_size": worker.pp_size,
-            "aic_attention_dp_size": worker.attention_dp_size,
-            "max_num_seqs": max(256, request.workload.concurrency),
-            "max_num_batched_tokens": 8192,
-            "enable_prefix_caching": False,
-            # Both legacy releases and current runners default to op-level timing.
-            # Legacy native engines reject the newer aic_forward_model selector.
-        }
-        for field, target in (
-            ("max_seq_len", "max_model_len"),
-            (
-                "free_gpu_memory_fraction",
-                {
-                    "vllm": "gpu_memory_utilization",
-                    "sglang": "mem_fraction_static",
-                    "trtllm": "free_gpu_memory_fraction",
-                }[request.backend.name],
-            ),
-        ):
-            value = getattr(request.runtime, f"{role}_{field}", None) if role != "agg" else None
-            if value is None:
-                value = getattr(request.runtime, field)
-            if value is not None:
-                args[target] = value
-        for name in ("moe_tp_size", "moe_ep_size"):
-            if getattr(worker, name) is not None:
-                args["aic_" + name] = getattr(worker, name)
-        for field, name in (
-            ("gemm", "gemm_dtype"),
-            ("moe", "moe_dtype"),
-            ("fmha", "fmha_dtype"),
-            ("kvcache", "kv_cache_dtype"),
-            ("communication", "comm_dtype"),
-        ):
-            if getattr(request.quantization, field) is not None:
-                args["aic_" + name] = getattr(request.quantization, field)
-        return args
-
-    topology = request.topology
-    kwargs = {}
-    if topology.kind == "agg":
-        kwargs.update(
-            agg_engine_args=engine(topology.worker, request.systems.prefill, "agg"),
-            num_workers=topology.worker.replicas,
-        )
-    else:
-        kwargs.update(
-            prefill_engine_args=engine(topology.prefill, request.systems.prefill, "prefill"),
-            decode_engine_args=engine(topology.decode, request.systems.decode or request.systems.prefill, "decode"),
-            num_prefill_workers=topology.prefill.replicas,
-            num_decode_workers=topology.decode.replicas,
-        )
-    return replay_type(
-        backend_deployment=deployment_type(
-            deployment_mode=topology.kind,
-            backend=request.backend.name,
-            backend_version=backend_version,
-            **kwargs,
-        ),
-        workload={
-            "isl": request.workload.isl,
-            "osl": request.workload.osl,
-            "request_count": request.workload.concurrency * 10,
-            "random_range_ratio": 0.8,
-            "random_seed": 0,
-        },
-        goal={},
-        concurrency=request.workload.concurrency,
-    )
-
-
-def predict_point(point: dict) -> dict:
-    if "source_row" in point:
-        return predict_resolved_point(point)
-    runner_factory_type = runtime_module("aisim.runner").EngineReplayRunnerFactory
-
-    api_name, adapter_name = installed_predictor_modules()
-    if api_name is None:
-        # This policy builds the replay request from the legacy adapter and estimate.
-        raise ValueError("the pre-resolved selection policy requires a wheel with the legacy CLI")
-    cli_estimate = importlib.import_module(api_name).cli_estimate
-    adapter = importlib.import_module(adapter_name)
-
-    config, bench = point["config"], point["benchmark"]
-    # A fingerprint alone cannot reconstruct non-normalized recipe knobs.
-    # Keep those points visible in campaign exclusions until a reviewed recipe
-    # adapter can resolve them; speculative acceptance is never guessed.
-    if bench.get("recipe_fingerprint"):
-        return {
-            "id": point["id"],
-            "outcome": "unsupported",
-            "reason": "recipe_required",
-        }
-    adaptation = adapter.adapt_config(adapter.InferenceXSource(config=config, benchmark=bench))
-    if len(adaptation.requests) != 1:
-        return {
-            "id": point["id"],
-            "outcome": "unsupported",
-            "reason": "adapter_unsupported",
-        }
-    request = adaptation.requests[0]
-    topology = request.topology
-    workers = (
-        (("decode", topology.worker),)
-        if topology.kind == "agg"
-        else (("prefill", topology.prefill), ("decode", topology.decode))
-    )
-    total_gpus = sum(worker.replicas * worker.gpus_per_replica for _, worker in workers)
-    if total_gpus != measurement_gpu_count(config) or any(
-        config.get(f"{role}_dp_attention") is True and worker.tp_size != 1 for role, worker in workers
-    ):
-        # Historical wheels may inflate TP*EP or ignore attention DP. Keep
-        # their unsupported coverage visible rather than publish wrong scores.
-        return {"id": point["id"], "outcome": "unsupported", "reason": "adapter_topology_mismatch"}
-    try:
-        baseline = cli_estimate(**adapter.to_cli_estimate_kwargs(request))
-        if not all(positive(value) for value in (baseline.ttft, baseline.tpot)):
-            raise ValueError("invalid baseline latency")
-    except Exception:
-        return {
-            "id": point["id"],
-            "outcome": "baseline_failed",
-            "reason": "baseline_failed",
-        }
-    worker = request.topology.worker if request.topology.kind == "agg" else request.topology.decode
-    row = {
-        "silicon_github_run_id": point.get("github_run_id"),
-        "silicon_model": config["model"],
-        "display_name": config["model"],
-        "hf_model_path": request.model.path,
-        "hardware": config["hardware"],
-        "framework": config["framework"],
-        "precision": config["precision"],
-        "spec_method": config["spec_method"],
-        "disagg": config["disagg"],
-        "config_id": sha([config["id"], bench.get("recipe_fingerprint")]),
-        "isl": bench["isl"],
-        "osl": bench["osl"],
-        "conc": bench["conc"],
-        "is_multinode": config["is_multinode"],
-        "silicon_ttft_ms": bench["metrics"]["mean_ttft"] * 1000,
-        "silicon_tpot_ms": bench["metrics"]["mean_tpot"] * 1000,
-        "aic_ttft_ms": float(baseline.ttft),
-        "aic_tpot_ms": float(baseline.tpot),
-        "aisimulate_total_gpus": total_gpus,
-        **{
-            name: getattr(worker, name)
-            for name in (
-                "tp_size",
-                "pp_size",
-                "attention_dp_size",
-                "moe_tp_size",
-                "moe_ep_size",
-            )
-        },
-    }
-    row.update(measurement_chart_metrics(bench["metrics"], total_gpus, decode_gpus=config.get("num_decode_gpu")))
-    row.update(baseline_chart_metrics(baseline, total_gpus))
-    row["configuration"] = {
-        "backend_version": baseline.backend_version,
-        "max_num_seqs": max(256, bench["conc"]),
-        "max_num_batched_tokens": 8192,
-        "enable_prefix_caching": False,
-        "forward_model": "op_level",
-        **{
-            key: config.get(key)
-            for key in (
-                "prefill_tp",
-                "prefill_ep",
-                "prefill_num_workers",
-                "decode_tp",
-                "decode_ep",
-                "decode_num_workers",
-                "num_prefill_gpu",
-                "num_decode_gpu",
-            )
-        },
-    }
-    try:
-        spec = replay_spec(request, baseline.backend_version)
-        runner = runner_factory_type().create(0)
-        try:
-            metrics = runner.run(spec).metrics
-        finally:
-            runner.close()
-        if metrics.get("completed_requests") != bench["conc"] * 10:
-            raise ValueError("replay did not complete every request")
-        ttft, tpot = metrics.get("mean_ttft_ms"), metrics.get("mean_tpot_ms")
-        if not all(positive(value) for value in (ttft, tpot)):
-            raise ValueError("replay returned invalid latency")
-        row.update(
-            aisimulate_status="success",
-            dynamo_ttft_ms=ttft,
-            dynamo_tpot_ms=tpot,
-            aisimulate_runner="aisim.engine_replay",
-            **replay_chart_metrics(metrics, total_gpus),
-        )
-    except Exception as exc:
-        row.update(aisimulate_status="failed", aisimulate_error_type=type(exc).__name__, aisimulate_error=str(exc))
-    return {
-        "id": point["id"],
-        "outcome": "evaluated",
-        "row": row,
-        "backend_version": baseline.backend_version,
-    }
+    return {"wheel_sha256": digest(wheel), "packages": {dist.metadata["Name"]: dist.version}}
 
 
 def optional_positive(value):
@@ -520,16 +108,6 @@ def measurement_chart_metrics(metrics, total_gpus, decode_gpus=None):
     }
 
 
-def baseline_chart_metrics(baseline, total_gpus):
-    output = optional_positive(getattr(baseline, "tokens_per_second", None))
-    output = output / total_gpus if output is not None else None
-    return {
-        "aic_e2e_ms": optional_positive(getattr(baseline, "request_latency", None)),
-        "aic_output_per_gpu": output,
-        "aic_total_per_gpu": None,  # The baseline API has no native total-token throughput.
-    }
-
-
 def replay_chart_metrics(metrics, total_gpus):
     return {
         "dynamo_e2e_ms": optional_positive(metrics.get("mean_e2e_latency_ms")),
@@ -554,20 +132,16 @@ def predict_resolved_point(point):
     runner_factory_type = runtime_module("aisim.runner").EngineReplayRunnerFactory
     replay = runtime_module("aisim.sweeper.replay")
     deployment_type, replay_type = replay.BackendDeploymentSpec, replay.ReplaySpec
-    from scripts.e2e_accuracy.source.estimate import estimate_kwargs
-    from scripts.e2e_accuracy.source.model_config_snapshot import materialize_model_config
     from scripts.e2e_accuracy.source.replay import replay_spec as resolved_replay_spec
-    from scripts.e2e_accuracy.source.schema import SiliconRow
 
     deployment = point["deployment"]
     config, bench = point["config"], point["benchmark"]
-    api_name, adapter_name = installed_predictor_modules()
     try:
-        if api_name is None:
+        try:
             database = runtime_module("aisim_core.sdk.perf_database")
-        else:
-            namespace = "aiconfigurator" if api_name.startswith("aiconfigurator.") else api_name.split(".")[0]
-            database = importlib.import_module(namespace + ".sdk.perf_database")
+        except ModuleNotFoundError:
+            # 0.12 wheels ship the performance database under the aiconfigurator namespace only.
+            database = importlib.import_module("aiconfigurator.sdk.perf_database")
         version = database.get_latest_database_version(system=deployment["system"], backend=deployment["backend"])
         if not version:
             raise ValueError("no performance-data version")
@@ -594,9 +168,11 @@ def predict_resolved_point(point):
         "silicon_tpot_ms": bench["metrics"]["mean_tpot"] * 1000,
         "configuration_quality": deployment["configuration_quality"],
         "configuration": {"backend_version": version, "forward_model": "op_level"},
-        "aic_status": "failed",
+        # The public summary keeps its AIC series for stored results; the campaign no longer fills it.
+        "aic_status": "unsupported",
         "aic_ttft_ms": None,
         "aic_tpot_ms": None,
+        "aic_error": "the campaign does not run the legacy estimate",
         "aisimulate_status": "failed",
         "aisimulate_total_gpus": sum(
             spec["topology"]["tp"]
@@ -624,49 +200,6 @@ def predict_resolved_point(point):
         )
     total_gpus = row["aisimulate_total_gpus"]
     row.update(measurement_chart_metrics(bench["metrics"], total_gpus, decode_gpus=config.get("num_decode_gpu")))
-    try:
-        if api_name is None:
-            row["aic_status"] = "unsupported"
-            raise ValueError("the evaluated wheel has no legacy estimate API")
-        if config["spec_method"] == "mtp":
-            row["aic_status"] = "unsupported"
-            raise ValueError("MTP is not projected into the legacy estimate adapter")
-        adapter = importlib.import_module(adapter_name)
-        model_path = (
-            materialize_model_config(deployment["checkpoint_config"])
-            if deployment.get("checkpoint_config")
-            else deployment["model_path"]
-        )
-        if hasattr(adapter, "ResolvedInferenceXSource"):
-            source = adapter.ResolvedInferenceXSource(
-                deployment,
-                config,
-                bench,
-                "https://github.com/SemiAnalysisAI/InferenceX/tree/" + point["source_row"]["head_sha"],
-            )
-            report = adapter.adapt_config(
-                source,
-                adapter.AdapterOverrides(model_path=model_path, backend_version=version),
-            )
-            if not report.requests:
-                raise ValueError("resolved source cannot be represented by estimate API")
-            kwargs = adapter.to_cli_estimate_kwargs(report.requests[0])
-        else:
-            # Historical wheels predate the resolved adapter. Use the same
-            # source-derived kwargs as gym, never the alias-only DB adapter.
-            kwargs = estimate_kwargs(SiliconRow(**point["source_row"]), deployment).to_call_kwargs()
-            kwargs.update(model_path=model_path, backend_version=version)
-        baseline = importlib.import_module(api_name).cli_estimate(**kwargs)
-        if not all(positive(value) for value in (baseline.ttft, baseline.tpot)):
-            raise ValueError("invalid baseline latency")
-        row.update(
-            aic_status="success",
-            aic_ttft_ms=float(baseline.ttft),
-            aic_tpot_ms=float(baseline.tpot),
-        )
-        row.update(baseline_chart_metrics(baseline, total_gpus))
-    except Exception as error:
-        row["aic_error"] = str(error)
     try:
         spec = resolved_replay_spec(deployment, version, deployment_type, replay_type)
         runner = runner_factory_type().create(0)
@@ -765,8 +298,8 @@ def validate_outcomes(points: list[dict], results: list[dict]) -> None:
     actual = [result["id"] for result in results]
     if len(expected) != len(points) or len(actual) != len(set(actual)) or set(actual) != expected:
         raise ValueError("campaign is incomplete or has overlapping points")
-    if any(result.get("outcome") not in {"evaluated", "unsupported", "baseline_failed"} for result in results):
-        raise ValueError("campaign child failed before recording both predictor outcomes")
+    if any(result.get("outcome") not in {"evaluated", "unsupported"} for result in results):
+        raise ValueError("campaign child failed before recording its outcome")
 
 
 def qualify_results(points: list[dict], results: list[dict]) -> list[dict]:
@@ -790,17 +323,10 @@ def campaign(args) -> None:
     validate_manifest(manifest)
     identity = wheel_identity(args.wheel)
     tables = json.loads(args.tables.read_text())
-    resolved = manifest["selection_policy"] in {RESOLVED_POLICY, MTP_POLICY, HF_POLICY, HF_MTP_POLICY}
-    if not resolved and identity["baseline_api"] is None:
-        # Fail before selecting points: this policy cannot replay without the legacy adapter.
-        raise ValueError("the pre-resolved selection policy requires a wheel with the legacy CLI")
-    if resolved:
-        options = {"include_mtp": True} if manifest["selection_policy"] in {MTP_POLICY, HF_MTP_POLICY} else {}
-        points, selection = select_resolved_points(tables, manifest["max_age_days"], **options)
-        for point in points:
-            point["id"] = sha([point["benchmark"]["id"], point["config"]["id"]])
-    else:
-        points, selection = select_points(tables, manifest["max_age_days"])
+    options = {"include_mtp": True} if manifest["selection_policy"] in {MTP_POLICY, HF_MTP_POLICY} else {}
+    points, selection = select_resolved_points(tables, manifest["max_age_days"], **options)
+    for point in points:
+        point["id"] = sha([point["benchmark"]["id"], point["config"]["id"]])
     del tables
     points.sort(key=lambda point: point["id"])
     point_ids = [point["id"] for point in points]
@@ -832,43 +358,35 @@ def campaign(args) -> None:
     }
     points = points[shard_index::shard_count]
     started = datetime.now(UTC).isoformat()
-    if resolved:
-        args.evidence.mkdir(parents=True, exist_ok=True)
-        if getattr(args, "fetch_runtime_evidence", False):
-            acquired = prepare_runtime_evidence(points, args.source_cache)
-            (args.evidence / "runtime-fetch.json").write_bytes(encoded(acquired))
-            print("Runtime evidence: " + json.dumps(acquired["counts"]), flush=True)
-        points = resolve_points(
-            points,
-            args.source_cache,
-            args.workers,
-            allow_estimated_defaults=getattr(args, "configuration_mode", "verified") == "estimated",
-        )
-        args.evidence.mkdir(parents=True, exist_ok=True)
-        (args.evidence / "resolved-points.json").write_bytes(encoded(points))
-        print(
-            f"Resolved {sum(not p.get('resolution_error') for p in points)}/{len(points)} source deployments",
-            flush=True,
-        )
+    args.evidence.mkdir(parents=True, exist_ok=True)
+    if getattr(args, "fetch_runtime_evidence", False):
+        acquired = prepare_runtime_evidence(points, args.source_cache)
+        (args.evidence / "runtime-fetch.json").write_bytes(encoded(acquired))
+        print("Runtime evidence: " + json.dumps(acquired["counts"]), flush=True)
+    points = resolve_points(
+        points,
+        args.source_cache,
+        args.workers,
+        allow_estimated_defaults=getattr(args, "configuration_mode", "verified") == "estimated",
+    )
+    (args.evidence / "resolved-points.json").write_bytes(encoded(points))
+    print(
+        f"Resolved {sum(not p.get('resolution_error') for p in points)}/{len(points)} source deployments",
+        flush=True,
+    )
     results = []
-    evidence = getattr(args, "evidence", None)
-    if evidence:
-        evidence.mkdir(parents=True, exist_ok=True)
     # Completion order preserves progress even when an earlier point stalls.
-    checkpoint = (evidence / "results.jsonl").open("wb") if evidence else nullcontext()
-    with checkpoint as stream, ThreadPoolExecutor(max_workers=args.workers) as pool:
+    with (args.evidence / "results.jsonl").open("wb") as stream, ThreadPoolExecutor(max_workers=args.workers) as pool:
         futures = [pool.submit(run_child, point, args.point_timeout) for point in points]
         for future in as_completed(futures):
             result = future.result()
             results.append(result)
-            if stream:
-                stream.write(encoded(result))
-                stream.flush()
+            stream.write(encoded(result))
+            stream.flush()
             if len(results) % 50 == 0:
                 print(f"Recorded {len(results)}/{len(points)} point outcomes", flush=True)
     results.sort(key=lambda result: result["id"])
-    if evidence:
-        (evidence / "results.json").write_bytes(encoded(results))
+    (args.evidence / "results.json").write_bytes(encoded(results))
     validate_outcomes(points, results)
     if wheel_identity(args.wheel) != identity:
         raise ValueError("runtime changed during campaign")
@@ -877,8 +395,6 @@ def campaign(args) -> None:
             {"id": point["id"], "source_row": point["source_row"], "deployment": point.get("deployment")}
             for point in points
         ]
-        if resolved
-        else [point["id"] for point in points]
     )
     if shard_count > 1:
         args.output.mkdir(parents=True, exist_ok=True)
@@ -965,7 +481,6 @@ def merge_shards(args) -> None:
 
 def publish_campaign(metadata, results, cohort_sha, started, output, run_attempt) -> None:
     manifest, identity, selection = (metadata[key] for key in ("manifest", "identity", "selection"))
-    resolved = manifest["selection_policy"] in {RESOLVED_POLICY, MTP_POLICY, HF_POLICY, HF_MTP_POLICY}
     preview = metadata["preview"]
     points = [{"id": id_} for id_ in metadata["point_ids"]]
     rows = qualify_results(points, results)
@@ -984,6 +499,10 @@ def publish_campaign(metadata, results, cohort_sha, started, output, run_attempt
         "status": "complete",
         "runtime": {
             **identity,
+            # The summary builder takes these explicit nulls as "no legacy estimate was run".
+            "baseline_api": None,
+            "config_adapter": None,
+            "cli_entry_point": None,
             "source_checkout": {**source, "repository": REPOSITORY},
         },
     }
@@ -1006,7 +525,7 @@ def publish_campaign(metadata, results, cohort_sha, started, output, run_attempt
         source_url=measurement_source_url(manifest["release_tag"]),
         branch=metadata["branch"],
         preview=preview,
-        exclude_multinode=not resolved,
+        exclude_multinode=False,
     )
     campaign_info = {
         "metric_contract": "serving-metrics-v1",
@@ -1038,11 +557,10 @@ def publish_campaign(metadata, results, cohort_sha, started, output, run_attempt
     if metadata.get("dataset") is not None:
         # Exact input identity: repository, commit and snapshot; reruns reuse these.
         campaign_info["dataset"] = metadata["dataset"]
-    if resolved:
-        campaign_info["configuration"] = {
-            "profile": "coverage-experiment/1" if metadata["configuration_mode"] == "estimated" else "verified",
-            "counts": dict(Counter(row["configuration_quality"] for row in rows)),
-        }
+    campaign_info["configuration"] = {
+        "profile": "coverage-experiment/1" if metadata["configuration_mode"] == "estimated" else "verified",
+        "counts": dict(Counter(row["configuration_quality"] for row in rows)),
+    }
     summary["snapshot"]["campaign"] = campaign_info
     if preview:
         campaign_info["preview"] = True
@@ -1069,7 +587,7 @@ def main():
             with redirect_stdout(logs), redirect_stderr(logs):
                 if systems_root := os.environ.get("AISIM_E2E_SYSTEMS_ROOT"):
                     importlib.import_module("aisim_core.sdk.perf_database").set_systems_paths([systems_root])
-                result = predict_point(point)
+                result = predict_resolved_point(point)
             sys.stdout.flush()
             os.dup2(saved, 1)
         os.close(saved)
