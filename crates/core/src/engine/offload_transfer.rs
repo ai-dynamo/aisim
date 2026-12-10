@@ -123,12 +123,12 @@ fn drain(bytes: f64, elapsed: f64, rate: f64) -> f64 {
     (bytes - elapsed * rate).max(0.0)
 }
 
-/// Jobs that name the same links in the same direction. They hold the same
-/// budgets, so a refill gives them one rate.
+/// Jobs that name the same finite links in the same direction. They hold the
+/// same budgets, so a refill gives them one rate.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Class {
     direction: Direction,
-    /// Each link's ID and the bits of its rate.
+    /// Each finite link's ID and rate bits; an unlimited link has no ID.
     links: [(u64, u64); 2],
 }
 
@@ -136,7 +136,13 @@ impl Class {
     fn of(job: &Job) -> Self {
         Self {
             direction: job.direction,
-            links: job.links.map(|link| (link.id, link.rate.to_bits())),
+            links: job.links.map(|link| {
+                if link.rate.is_infinite() {
+                    (0, f64::INFINITY.to_bits())
+                } else {
+                    (link.id, link.rate.to_bits())
+                }
+            }),
         }
     }
 }
@@ -181,8 +187,9 @@ struct ClassState {
     group: Option<usize>,
 }
 
-/// Buffers the rate refresh reuses across events. Apart from `classes`, no
-/// state survives a call.
+/// Buffers the rate refresh reuses across events. Apart from `classes`, and
+/// `present` tracking the `states` entries whose `jobs` need zeroing on the
+/// next fill, no state survives a call.
 #[derive(Default)]
 struct RateScratch {
     /// Kept in step with the moving jobs by their owner.
@@ -190,6 +197,7 @@ struct RateScratch {
     index: FxHashMap<(usize, u64, Direction), usize>,
     budgets: Vec<Budget>,
     /// By class number; a refill sets the states of the `present` classes.
+    /// Never shrinks so `present` stays in bounds after `classes` resets.
     states: Vec<ClassState>,
     /// Classes with a moving job, in the order of their first jobs.
     present: Vec<usize>,
@@ -486,9 +494,8 @@ pub(crate) struct FairTransfers {
     /// `jobs` by rate, rebuilt with `rates` and stepped with the bytes; a
     /// step reads its next completion here instead of pricing every job.
     groups: RefCell<Vec<RateGroup>>,
-    /// `rates` hold the current jobs' rates while the clock is before this
-    /// time. `jobs` has no waiter, so that is until the job set changes.
-    rates_valid_until: Cell<f64>,
+    /// Whether `rates` and `groups` match the current moving jobs.
+    rates_valid: Cell<bool>,
     /// `next_event`, kept until the clock or the job set changes; every client
     /// of a shared pool asks between changes.
     cached_event: Cell<Option<Option<f64>>>,
@@ -554,7 +561,7 @@ impl FairTransfers {
 
     /// Forget the rates and the next event after a job set change.
     fn invalidate(&mut self) {
-        *self.rates_valid_until.get_mut() = f64::NEG_INFINITY;
+        *self.rates_valid.get_mut() = false;
         *self.cached_event.get_mut() = None;
     }
 
@@ -591,10 +598,9 @@ impl FairTransfers {
             .min_by(f64::total_cmp)
     }
 
-    /// Recompute `rates` and their groups unless they still hold at the
-    /// current instant.
+    /// Recompute `rates` and their groups unless they still hold.
     fn refresh_rates(&self) {
-        if self.now < self.rates_valid_until.get() {
+        if self.rates_valid.get() {
             debug_assert_eq!(self.rates.borrow().len(), self.jobs.len());
             return;
         }
@@ -602,7 +608,7 @@ impl FairTransfers {
         self.rate_refreshes.set(self.rate_refreshes.get() + 1);
         let scratch = &mut *self.scratch.borrow_mut();
         fill_rates(scratch);
-        self.rates_valid_until.set(f64::INFINITY);
+        self.rates_valid.set(true);
         let RateScratch {
             classes,
             states,
@@ -1173,7 +1179,7 @@ mod tests {
             seed % bound
         };
         let mut transfers = FairTransfers::default();
-        let (mut shared, mut idle) = (0, 0);
+        let (mut shared, mut idle, mut resets, mut canceled) = (0, 0, 0, 0);
         for id in 0..2_000 {
             // Four sources and three destinations, so most jobs share their
             // class with another. One job in three waits for its first byte
@@ -1182,6 +1188,7 @@ mod tests {
                 id,
                 rate: bytes_per_ms(1.0 + id as f64),
             };
+            let was_empty = transfers.jobs.is_empty();
             transfers.submit(Job {
                 id,
                 direction: Direction::Write,
@@ -1189,10 +1196,20 @@ mod tests {
                 bytes: MB * (1 + next(4)) as f64,
                 links: [link(next(4)), link(next(3))],
             });
+            if was_empty && !transfers.jobs.is_empty() {
+                let classes = &transfers.scratch.borrow().classes;
+                assert_eq!(classes.numbered.len(), 1);
+                assert_eq!(classes.numbers.len(), 1);
+                resets += 1;
+            }
             match next(40) {
                 // Run dry: the next job starts the class numbers again.
                 0 => drop(transfers.advance(transfers.now() + 100.0)),
-                1..=4 => drop(transfers.cancel(next(id + 1))),
+                1..=4 if !transfers.jobs.is_empty() => {
+                    let victim = transfers.jobs[next(transfers.jobs.len() as u64) as usize].id;
+                    assert!(transfers.cancel(victim));
+                    canceled += 1;
+                }
                 5..=19 => drop(transfers.advance(transfers.now() + 0.25 * next(4) as f64)),
                 _ => {}
             }
@@ -1203,6 +1220,51 @@ mod tests {
         }
         assert!(shared > 1_000, "only {shared} job sets shared a class");
         assert!(idle > 10, "only {idle} job sets were empty");
+        assert!(resets > 10, "only {resets} idle class resets");
+        assert!(canceled > 50, "only {canceled} moving jobs were canceled");
+    }
+
+    #[test]
+    fn classes_reset_before_refresh_and_ignore_unlimited_link_ids() {
+        // Cancel every moving job without an intermediate empty refresh so
+        // `present` still holds indices beyond `classes.numbered` on the next
+        // fill.
+        let mut transfers = FairTransfers::default();
+        transfers.submit(pd_job(0, 0, 10));
+        transfers.submit(pd_job(1, 1, 11));
+        assert_reference_rates(&transfers);
+        assert!(transfers.cancel(0) && transfers.cancel(1));
+        transfers.submit(pd_job(2, 2, 12));
+        assert_reference_rates(&transfers);
+        assert_eq!(transfers.scratch.borrow().classes.numbered.len(), 1);
+
+        // Distinct IDs on an unlimited link collapse into one class in either
+        // slot.
+        for unlimited_slot in [0, 1] {
+            let mut transfers = FairTransfers::default();
+            for id in 0..3 {
+                let mut links = [
+                    Link { id: 0, rate: MB },
+                    Link {
+                        id,
+                        rate: f64::INFINITY,
+                    },
+                ];
+                if unlimited_slot == 0 {
+                    links.swap(0, 1);
+                }
+                transfers.submit(Job {
+                    id,
+                    direction: Direction::Write,
+                    ready: 0.0,
+                    bytes: MB,
+                    links,
+                });
+            }
+            transfers.refresh_rates();
+            assert_eq!(transfers.scratch.borrow().classes.numbered.len(), 1);
+            assert_eq!(*transfers.rates.borrow(), [MB / 3.0; 3]);
+        }
     }
 
     #[test]
