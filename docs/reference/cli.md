@@ -477,8 +477,8 @@ state that reason. Native AFD exports operation-energy evidence; numeric power
 depends on operation-energy coverage. Supported schema-8 FPM runs report numeric
 `power_coverage` in native Replay and unified prediction and publish `power_w`
 at or above 90% coverage. Below the gate, `power_w` is null and coverage stays
-numeric. The SDK applies the same coverage gate to supported static, aggregate,
-and disaggregated schema-8 FPM results. `aisim predict` does not
+numeric. The SDK applies the same coverage gate to supported static and aggregate
+schema-8 FPM results. `aisim predict` does not
 support static estimates. Static SDK callers can inspect operation energy through
 `get_context_energy_wms_dict()` and `get_generation_energy_wms_dict()`.
 

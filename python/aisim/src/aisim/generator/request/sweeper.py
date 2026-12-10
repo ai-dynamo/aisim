@@ -532,6 +532,17 @@ def from_sweeper_candidate(
         expected_gpus += count * int(sizing.extra["gpus_per_worker"])
 
     if backend == "sglang":
+        # Disaggregated bootstrap compares the actual cache dtypes. FP8's CLI
+        # alias is equivalent; an unset/auto choice supplies no dtype evidence.
+        kv_dtypes = {
+            role: "fp8_e4m3" if sizing.extra.get("kv_cache_dtype") == "fp8" else sizing.extra.get("kv_cache_dtype")
+            for role, sizing in roles.items()
+        }
+        if mode == "disagg" and len({dtype for dtype in kv_dtypes.values() if dtype not in (None, "auto")}) > 1:
+            raise SweeperCandidateError(
+                "SGLang disaggregated workers require matching KV-cache dtypes; "
+                f"got {kv_dtypes}. Use the saved prediction YAML for this candidate."
+            )
         # Keep the prefill ceiling separate from an explicitly evaluated chunk.
         for role, sizing in roles.items():
             extra = {**sizing.extra, "max_prefill_tokens": sizing.extra["max_num_tokens"]}

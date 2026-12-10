@@ -219,7 +219,11 @@ def _sglang_server_script(
     expanded_profile = context.get("sflow_variable_profile") == "expanded"
     var_prefix = _role_variable_prefix(role, "agg" if disagg_mode is None else "disagg")
     if expanded_profile:
-        cli_args = _bind_sglang_cli_args(cli_args, var_prefix)
+        cli_args = _bind_sglang_cli_args(
+            cli_args,
+            var_prefix,
+            kv_dtype_variable=_sglang_kv_dtype_variable(context, role, "agg" if disagg_mode is None else "disagg"),
+        )
     tp = _int(role_params.get("tensor_parallel_size"), 1)
     dp = _int(role_params.get("data_parallel_size"), 1)
     pp = _int(role_params.get("pipeline_parallel_size"), 1)
@@ -580,15 +584,17 @@ def _build_sflow_variables(
         )
 
         if backend == "sglang":
-            # Bind the final CLI spelling for each worker independently. Raw
-            # params can differ from rendered aliases (fp8 -> fp8_e4m3).
-            vars_out.append(
-                _var(
-                    f"{prefix}_KV_CACHE_DTYPE",
-                    f"{role_label} KV cache dtype",
-                    _extract_option_value(cli_args, "--kv-cache-dtype") or "auto",
+            # A common rendered dtype uses the existing shared override. Only
+            # expose role-specific overrides when the rendered choices differ.
+            kv_dtype_variable = _sglang_kv_dtype_variable(context, role_key, mode)
+            if kv_dtype_variable != "KV_CACHE_DTYPE":
+                vars_out.append(
+                    _var(
+                        kv_dtype_variable,
+                        f"{role_label} KV cache dtype",
+                        _extract_option_value(cli_args, "--kv-cache-dtype") or "auto",
+                    )
                 )
-            )
             graph_bs = " ".join(
                 _extract_multi_option_values(cli_args, "--cuda-graph-bs-decode")
                 or _extract_multi_option_values(cli_args, "--cuda-graph-bs")
@@ -615,13 +621,15 @@ def _build_sflow_variables(
             )
         )
 
-    # Retain the shared variable as a compatibility alias. SGLang workers bind
-    # their role-specific rendered values above so one role cannot override another.
+    # SGLang's shared override must start from the final CLI spelling, including
+    # aliases such as fp8 -> fp8_e4m3 and bfloat16 -> auto on the raw render path.
     primary_role = "agg" if mode == "agg" else "decode"
-    kv_dtype = (wp.get(primary_role) or {}).get("kv_cache_dtype") or _extract_option_value(
+    kv_dtype = _extract_option_value(
         context.get(f"{primary_role}_cli_args", "") or "",
         "--kv-cache-dtype",
     )
+    if backend != "sglang":
+        kv_dtype = (wp.get(primary_role) or {}).get("kv_cache_dtype") or kv_dtype
     vars_out.append(_var("KV_CACHE_DTYPE", "KV cache dtype", kv_dtype or "auto"))
 
     return vars_out
@@ -642,7 +650,18 @@ def _role_variable_prefix(role_key: str, mode: str) -> str:
     return role_key.upper()
 
 
-def _bind_sglang_cli_args(cli_args: str, prefix: str) -> str:
+def _sglang_kv_dtype_variable(context: dict[str, Any], role: str, mode: str) -> str:
+    roles = ("agg",) if mode == "agg" else ("prefill", "decode")
+    dtypes = {
+        _extract_option_value(context.get(f"{active_role}_cli_args", "") or "", "--kv-cache-dtype") or "auto"
+        for active_role in roles
+    }
+    if len(dtypes) == 1:
+        return "KV_CACHE_DTYPE"
+    return f"{_role_variable_prefix(role, mode)}_KV_CACHE_DTYPE"
+
+
+def _bind_sglang_cli_args(cli_args: str, prefix: str, *, kv_dtype_variable: str) -> str:
     tokens = shlex.split(cli_args) if cli_args else []
     if not tokens:
         return cli_args
@@ -657,7 +676,7 @@ def _bind_sglang_cli_args(cli_args: str, prefix: str) -> str:
         "--max-total-tokens": f"$[[ variables.{prefix}_MAX_NUM_TOKENS ]]",
         "--context-length": f"$[[ variables.{prefix}_MAX_SEQ_LEN ]]",
         "--mem-fraction-static": f"$[[ variables.{prefix}_FREE_GPU_MEMORY_FRACTION ]]",
-        "--kv-cache-dtype": f"$[[ variables.{prefix}_KV_CACHE_DTYPE ]]",
+        "--kv-cache-dtype": f"$[[ variables.{kv_dtype_variable} ]]",
         "--cuda-graph-bs": f"$[[ variables.{prefix}_CUDA_GRAPH_BS ]]",
         "--cuda-graph-bs-decode": f"$[[ variables.{prefix}_CUDA_GRAPH_BS ]]",
         "--speculative-algorithm": f"$[[ variables.{prefix}_SPECULATIVE_ALGORITHM ]]",
@@ -722,7 +741,7 @@ def _bind_sglang_cli_args(cli_args: str, prefix: str) -> str:
         ("--expert-parallel-size", f"$[[ variables.{prefix}_EP_SIZE ]]"),
         ("--max-running-requests", f"$[[ variables.{prefix}_BATCH_SIZE ]]"),
         ("--max-prefill-tokens", f"$[[ variables.{prefix}_MAX_NUM_TOKENS ]]"),
-        ("--kv-cache-dtype", f"$[[ variables.{prefix}_KV_CACHE_DTYPE ]]"),
+        ("--kv-cache-dtype", value_bindings["--kv-cache-dtype"]),
     ]
     for flag, value in required_bindings:
         if flag not in present_flags:

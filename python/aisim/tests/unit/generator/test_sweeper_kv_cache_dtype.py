@@ -9,6 +9,7 @@ import subprocess
 
 import pytest
 import yaml
+from jinja2 import Environment, StrictUndefined
 
 from aisim.generator.api import generate_from_request
 from aisim.generator.request import ModelFacts, SweeperCandidateError, from_sweeper_candidate
@@ -300,7 +301,7 @@ def test_local_nvfp4_dsa_checkpoint_with_bf16_metadata_rejects_export(metadata_k
 
 
 @pytest.mark.parametrize("profile", ["expanded", "minimal"])
-@pytest.mark.parametrize("prefill,decode", [("unknown", "fp8"), ("fp8", "unknown"), ("bfloat16", "fp8")])
+@pytest.mark.parametrize("prefill,decode", [("unknown", "fp8"), ("fp8", "unknown")])
 def test_sglang_sflow_preserves_each_roles_rendered_kv_dtype(profile, prefill, decode, tmp_path):
     candidate = _disagg_candidate(
         model_name="Qwen/Qwen3-32B",
@@ -336,6 +337,71 @@ def test_sglang_sflow_preserves_each_roles_rendered_kv_dtype(profile, prefill, d
             else:
                 assert _cli_flag_value(script, "--kv-cache-dtype") == expected
     assert "--kv-cache-dtype ${{ variables.KV_CACHE_DTYPE }}" not in text
+
+
+@pytest.mark.parametrize("prefill,decode", [("bfloat16", "fp8"), ("fp8", "bfloat16"), ("fp8", "nvfp4")])
+def test_sglang_disagg_rejects_incompatible_kv_dtypes_before_writing_artifacts(prefill, decode, tmp_path):
+    # SGLang v0.5.18 disaggregation/common/conn.py checks the cache dtype
+    # advertised by prefill against decode's dtype during bootstrap.
+    candidate = _disagg_candidate(
+        model_name="Qwen/Qwen3-32B",
+        backend="sglang",
+        backend_version="0.5.18",
+        adapters={},
+        forward_pass_estimators={
+            "prefill": {"config": {"kvcache_quant_mode": prefill}},
+            "decode": {"config": {"kvcache_quant_mode": decode}},
+        },
+    )
+    with pytest.raises(SweeperCandidateError, match="SGLang disaggregated workers require matching KV-cache dtypes"):
+        request = from_sweeper_candidate(
+            json.loads(json.dumps(candidate)),
+            workload={"isl": 1024, "osl": 128},
+            model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+            output_dir=str(tmp_path / "generated"),
+        )
+        generate_from_request(request)
+    assert not (tmp_path / "generated").exists()
+
+
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+@pytest.mark.parametrize("selected,rendered", [("unknown", "auto"), ("fp8", "fp8_e4m3"), ("bfloat16", "bf16")])
+def test_sglang_sflow_shared_kv_override_changes_every_worker(mode, selected, rendered, tmp_path):
+    candidate = (_agg_candidate if mode == "agg" else _disagg_candidate)(
+        model_name="Qwen/Qwen3-32B",
+        backend="sglang",
+        backend_version="0.5.18",
+        kvcache_quant_mode=selected,
+        adapters={},
+    )
+    if mode == "disagg" and selected == "fp8":
+        # Both spellings select the same runtime cache dtype and remain a
+        # compatible pair even though their saved identities differ.
+        candidate["config"]["forward_pass_estimators"] = {
+            "prefill": {"config": {"kvcache_quant_mode": "fp8"}},
+            "decode": {"config": {"kvcache_quant_mode": "fp8_e4m3"}},
+        }
+    request = from_sweeper_candidate(
+        candidate,
+        workload={"isl": 1024, "osl": 128},
+        model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+        generator_overrides={"SflowConfig.variable_profile": "expanded"},
+        output_dir=str(tmp_path),
+    )
+    artifacts = generate_from_request(request)
+    sflow = yaml.safe_load(artifacts["sflow.yaml"])
+    variables = {name: spec["value"] for name, spec in sflow["variables"].items()}
+    assert variables["KV_CACHE_DTYPE"] == rendered
+    env = Environment(variable_start_string="${{", variable_end_string="}}", undefined=StrictUndefined)
+    for role in request.topology.roles:
+        task = next(task for task in sflow["workflow"]["tasks"] if task["name"] == f"{role}_server")
+        script = env.from_string("\n".join(task["script"]))
+        for override in (rendered, "fp8_e5m2"):
+            resolved = script.render(
+                variables={**variables, "KV_CACHE_DTYPE": override},
+                artifacts={"LOCAL_MODEL_PATH": {"path": "/models/Qwen3-32B"}},
+            )
+            assert _cli_flag_value(resolved, "--kv-cache-dtype") == override
 
 
 @pytest.mark.parametrize("mode", ["agg", "disagg"])
