@@ -51,6 +51,7 @@ from .epd import add_encoder_choices, apply_encoder_overlay, language_replay_key
 from .forward_pass_estimator import ForwardPassEstimatorResolver
 from .kv_estimate import resolve_backend_version
 from .kv_load import InfeasibleKVCapacity, check_grouped_window_startup, resolve_kv_load
+from .model_hw import FixedCapacityResolver
 from .provider import (
     SEARCH_SPACE_FRAGMENT_API_VERSION,
     AdapterReplaySpec,
@@ -760,6 +761,63 @@ def _materialize_one(
             if prediction_config_factory is not None
             else None
         )
+        if (
+            "mtp_depth" in sample
+            and prediction_config is not None
+            and any(
+                worker.get("kv_cache", {}).get("state_cache") is not None
+                for worker in prediction_config["engine"]["workers"].values()
+                if worker is not None
+            )
+        ):
+            from .. import _runtime
+            from ..compiler import prediction_to_replay_spec
+            from ..config.cli import CorePredictionConfig
+
+            # Predict resolves hybrid state geometry for this topology and draft depth.
+            compiled = prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction_config))
+            deployment = compiled.backend_deployment
+            for role, args in (
+                ("aggregated", deployment.agg_engine_args),
+                ("prefill", deployment.prefill_engine_args),
+                ("decode", deployment.decode_engine_args),
+            ):
+                if args is None or (state := args.get("state_cache")) is None:
+                    continue
+                # Enumeration keeps a topology if any depth/page size can fit.
+                # Reuse prediction's resolved rank-local sizing for this trial,
+                # reserving its working state and explicit scratch copies.
+                state_blocks = deployment.performance_model_metadata[role]["state_cache"]["state_blocks"]
+                scratch = state.get("num_speculative_states", 0)
+                free_blocks = args["num_gpu_blocks"] - state_blocks * (1 + scratch)
+                block_size = args["block_size"]
+                context = args["max_model_len"]
+                capacity_tokens = max(0, free_blocks) * block_size
+                if capacity_tokens < context:
+                    raise InfeasibleKVCapacity(
+                        f"workers.{role} hybrid KV capacity {capacity_tokens} tokens per rank "
+                        f"cannot hold context_length={context}"
+                    )
+                # vLLM requires one token of context beyond the prompt.
+                prompt_tokens = context - 1
+                checkpoint_capacity = max(0, free_blocks - state_blocks) * block_size
+                if (
+                    checkpoint_capacity < context
+                    and state.get("prefill_checkpoint")
+                    and args["enable_prefix_caching"]
+                    and _runtime._needs_state_cache_prefill_checkpoint(
+                        block_size,
+                        prompt_tokens,
+                        scratch > 0 and not args.get("speculation", {}).get("disable_eagle_block_drop", False),
+                    )
+                ):
+                    raise InfeasibleKVCapacity(
+                        f"workers.{role} hybrid KV capacity {checkpoint_capacity} tokens per rank "
+                        f"with a prefill checkpoint cannot hold context_length={context}"
+                    )
+            replay_spec = replace(replay_spec, backend_deployment=compiled.backend_deployment)
+            runner_factory.capabilities().require_compatible(replay_spec)
+            sample["deployment_artifact_generation_supported"] = False
         if encoder is not None and prediction_config_factory is not None:
             from ..config.epd import validate_epd_prediction_mapping
 
@@ -1236,6 +1294,7 @@ class Sweeper:
         show_progress: bool = True,
         prediction_config_factory: Callable[[dict[str, Any], ReplaySpec], dict[str, Any]] | None = None,
         output_requirements: ReplayOutputRequirements | None = None,
+        fixed_capacity_resolver: FixedCapacityResolver | None = None,
     ) -> None:
         self._runner_factory = runner_factory
         self._output_requirements = output_requirements
@@ -1243,6 +1302,7 @@ class Sweeper:
         self._sampler_factory = sampler_factory
         self._show_progress = show_progress
         self._prediction_config_factory = prediction_config_factory
+        self._fixed_capacity_resolver = fixed_capacity_resolver
 
     def run(
         self,
@@ -1321,6 +1381,7 @@ class Sweeper:
             config,
             max_seq_len=config.search_space.context_length,
             runner_capabilities=capabilities,
+            **({"fixed_capacity_resolver": self._fixed_capacity_resolver} if self._fixed_capacity_resolver else {}),
         )
         if encoder_catalog is not None:
             branches = add_encoder_choices(branches, encoder_catalog)

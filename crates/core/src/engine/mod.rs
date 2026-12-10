@@ -64,7 +64,7 @@ pub use handoff::{
 };
 pub(crate) use kv_manager::GroupedPrefixRules;
 #[cfg(feature = "python")]
-pub(crate) use kv_manager::VllmRuleVersion;
+pub(crate) use kv_manager::{StateAlignRules, VllmRuleVersion};
 pub use kvcr::{KvcrG3Stats, KvcrLocalG2Stats, KvcrPullCounts, KvcrStats};
 pub use protocol::{
     Admission, CacheTierAttribution, Command, CommandEffects, CommandResult, DecodeAcceptance,

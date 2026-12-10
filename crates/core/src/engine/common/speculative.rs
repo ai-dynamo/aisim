@@ -18,8 +18,8 @@ pub fn normalize_conditional_accept_rates(
     rates: Option<&str>,
 ) -> anyhow::Result<Vec<f64>> {
     anyhow::ensure!(
-        (1..=5).contains(&nextn),
-        "aic_nextn must be in 1..=5, got {nextn}"
+        (1..=7).contains(&nextn),
+        "aic_nextn must be in 1..=7, got {nextn}"
     );
     let mut parsed = match rates.map(str::trim).filter(|rates| !rates.is_empty()) {
         Some(rates) => rates
@@ -101,6 +101,18 @@ mod tests {
     fn sampling_stops_at_first_rejection() {
         let mut sampler = SpeculativeDecodeSampler::new(vec![1.0, 0.0, 1.0], 42);
         assert_eq!(sampler.sample_accepted_tokens(), 2);
+    }
+
+    #[test]
+    fn depth_seven_accepts_all_drafts_when_the_budget_allows() {
+        let curve = Some("1,1,1,1,1,1,1");
+        let mut sampler = SpeculativeDecodeSampler::new(
+            normalize_conditional_accept_rates(7, curve).unwrap(),
+            42,
+        );
+        assert_eq!(sampler.sample_accepted_tokens(), 8);
+        assert_eq!(sampler.sample_accepted_tokens_up_to(7), 7);
+        assert!(normalize_conditional_accept_rates(8, curve).is_err());
     }
 
     #[test]
