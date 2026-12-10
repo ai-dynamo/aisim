@@ -72,8 +72,8 @@ struct ConnectorIo {
     origin: Instant,
     sender: Sender<ConnectorIoDone>,
     receiver: Receiver<ConnectorIoDone>,
-    /// A call that finished after the instant the run has reached.
-    early: Option<ConnectorIoDone>,
+    /// Calls that finished after the instant the run has reached.
+    early: Vec<ConnectorIoDone>,
     /// Calls the run has not consumed, running or finished.
     in_flight: usize,
 }
@@ -85,7 +85,7 @@ impl ConnectorIo {
             origin,
             sender,
             receiver,
-            early: None,
+            early: Vec::new(),
             in_flight: 0,
         }
     }
@@ -123,25 +123,36 @@ impl ConnectorIo {
         });
     }
 
-    /// The next call that finished by wall-clock `until_ms`, waiting until
-    /// then at most. A replay loop that is late finds calls that finished
-    /// after `until_ms`: they stay unfinished until the run reaches them, so
-    /// that what is scheduled before them, the run's end included, comes first.
+    /// The earliest call that finished by wall-clock `until_ms`, waiting
+    /// until then at most. A replay loop that is late finds calls that
+    /// finished after `until_ms`: they stay unfinished until the run reaches
+    /// them, so that what is scheduled before them, the run's end included,
+    /// comes first. Calls leave in the order they finished, not the order
+    /// their threads reported them.
     fn wait(&mut self, until_ms: Option<f64>) -> Option<ConnectorIoDone> {
-        let done = self.early.take().or_else(|| match until_ms {
-            None => self.receiver.recv().ok(),
-            Some(until_ms) => {
-                let now_ms = self.origin.elapsed().as_secs_f64() * 1_000.0;
-                let wait = Duration::from_secs_f64((until_ms - now_ms).max(0.0) / 1_000.0);
-                self.receiver.recv_timeout(wait).ok()
+        self.early.extend(self.receiver.try_iter());
+        let due = |done: &ConnectorIoDone| until_ms.is_none_or(|until_ms| done.at_ms <= until_ms);
+        loop {
+            let first = (0..self.early.len())
+                .min_by(|&a, &b| self.early[a].at_ms.total_cmp(&self.early[b].at_ms));
+            if let Some(first) = first.filter(|&first| due(&self.early[first])) {
+                self.in_flight -= 1;
+                return Some(self.early.swap_remove(first));
             }
-        })?;
-        if until_ms.is_some_and(|until_ms| done.at_ms > until_ms) {
-            self.early = Some(done);
-            return None;
+            // Only a call still running can finish by `until_ms`.
+            if self.early.len() == self.in_flight {
+                return None;
+            }
+            let done = match until_ms {
+                None => self.receiver.recv().ok(),
+                Some(until_ms) => {
+                    let now_ms = self.origin.elapsed().as_secs_f64() * 1_000.0;
+                    let wait = Duration::from_secs_f64((until_ms - now_ms).max(0.0) / 1_000.0);
+                    self.receiver.recv_timeout(wait).ok()
+                }
+            }?;
+            self.early.push(done);
         }
-        self.in_flight -= 1;
-        Some(done)
     }
 }
 
@@ -2012,6 +2023,28 @@ fn native_fpm(dp_rank: u32, fpm: ForwardPassMetrics) -> ForwardPassSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connector_calls_leave_in_the_order_they_finished_and_not_before_the_run_reaches_them() {
+        let mut io = ConnectorIo::new(Instant::now());
+        // The call that finished second reports first.
+        for at_ms in [220.0, 140.0] {
+            io.in_flight += 1;
+            let done = ConnectorIoDone {
+                worker_id: at_ms as usize,
+                at_ms,
+                result: Ok(true),
+                connectors: Vec::new(),
+            };
+            io.sender.send(done).unwrap();
+        }
+        let mut next = |until_ms| io.wait(until_ms).map(|done| done.worker_id);
+        assert_eq!(next(Some(100.0)), None);
+        assert_eq!(next(Some(200.0)), Some(140));
+        assert_eq!(next(Some(200.0)), None);
+        assert_eq!(next(None), Some(220));
+        assert_eq!(io.in_flight, 0);
+    }
     use crate::engine::{
         Backend, EngineConfig, FrontendConfig, FrontendStage, KvEvent, KvcrConfig,
         NativeHostOffloadConfig, SglangConfig, TimingModelConfig,
