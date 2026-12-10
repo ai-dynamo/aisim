@@ -134,7 +134,7 @@ def test_vllm_donor_cannot_defeat_the_fused_decode_reroute(tmp_path, monkeypatch
         "  other_mem: 3758096384\n"
         "  nccl_version: '2.26.2'\n"
     )
-    nccl_dir = systems_root / "data" / "h100_sxm" / "nccl" / "2.26.2"
+    nccl_dir = systems_root / "data" / "h100_sxm" / "comm" / "nccl" / "2.26.2"
     nccl_dir.mkdir(parents=True)
     (nccl_dir / "nccl_perf.txt").write_text(
         "framework,version,device,op_name,kernel_source,nccl_dtype,num_gpus,message_size,latency\n"
@@ -143,12 +143,12 @@ def test_vllm_donor_cannot_defeat_the_fused_decode_reroute(tmp_path, monkeypatch
     # sglang owns ONLY the fused generation row for the 12-head shard — the
     # Triton generation key is deliberately absent (fused dispatch truth).
     _write_kda_csv(
-        systems_root / "data" / "h100_sxm" / "sglang" / "1.0" / "kda_perf.parquet",
+        systems_root / "data" / "h100_sxm" / "kda" / "sglang" / "1.0" / "kda_perf.parquet",
         [_kda_rows("SGLang", "kda_fused_decode", _FUSED_LATENCY)],
     )
     # The vllm sibling carries genuine Triton-pair rows for the SAME shard.
     _write_kda_csv(
-        systems_root / "data" / "h100_sxm" / "vllm" / "1.0" / "kda_perf.parquet",
+        systems_root / "data" / "h100_sxm" / "kda" / "vllm" / "1.0" / "kda_perf.parquet",
         [
             _kda_rows("VLLM", "causal_conv1d_update", _DONOR_LATENCY),
             _kda_rows("VLLM", "fused_recurrent_kda_packed_decode", _DONOR_LATENCY),

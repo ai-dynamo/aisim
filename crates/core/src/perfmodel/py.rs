@@ -1764,15 +1764,24 @@ fn compile_engine_from_request(
     // failure means the model cannot be built natively, so it maps to
     // `UnsupportedModel` — the variant `best_available` treats as
     // fallback-safe. Hard caller/config errors use `InvalidEngineConfig` (which
-    // is NOT fallback-safe) so they surface instead of silently degrading.
+    // is NOT fallback-safe) so they surface instead of silently degrading. A
+    // data root in a retired shape is `InvalidPerfData` for the same reason:
+    // the next root or estimator must not answer in its place.
     .map_err(|error| {
-        let invalid = Python::attach(|py| {
-            py.import("aisim_core.sdk.engine")
-                .and_then(|module| module.getattr("InvalidEngineConfigurationError"))
-                .is_ok_and(|kind| error.is_instance(py, &kind))
-        });
-        if invalid {
+        let is_kind = |module: &str, name: &str| {
+            Python::attach(|py| {
+                py.import(module)
+                    .and_then(|module| module.getattr(name))
+                    .is_ok_and(|kind| error.is_instance(py, &kind))
+            })
+        };
+        if is_kind("aisim_core.sdk.engine", "InvalidEngineConfigurationError") {
             AicError::InvalidEngineConfig(format!("compile_engine: {error}"))
+        } else if is_kind(
+            "aisim_core.sdk.operations.base",
+            "RetiredPerfDataLayoutError",
+        ) {
+            AicError::InvalidPerfData(format!("compile_engine: {error}"))
         } else {
             AicError::UnsupportedModel(format!("compile_engine: {error}"))
         }

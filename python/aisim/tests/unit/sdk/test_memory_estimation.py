@@ -3055,10 +3055,8 @@ def test_gemma4_calibrated_xpu_adapter_uses_the_official_image(tmp_path):
             assert estimate_kv_bytes_per_token(path, tp_size=4, **args) == 61_440
             assert get_model(path, config, "vllm", database=database).get_kvcache_bytes_per_sequence(1) == 225_280
     first = tmp_path / "first-root"
-    incomplete = first / directory.relative_to(tmp_path)
-    incomplete.mkdir(parents=True)
+    first.mkdir()
     (first / "test_xpu.yaml").write_bytes((tmp_path / "test_xpu.yaml").read_bytes())
-    (incomplete / "INCOMPLETE.txt").write_text("collection failed")
     pending = metadata.with_suffix(".pending")
     pending.write_text(json.dumps({"schema_version": 1, "runtime": runtime, "tables": table}))
     pending.replace(metadata)
@@ -3072,10 +3070,16 @@ def test_gemma4_calibrated_xpu_adapter_uses_the_official_image(tmp_path):
     for kwargs in ({"database": database}, {"backend_version": "0.32.0"}):
         model = get_model(target, draft_config, "vllm", **kwargs)
         assert model.spec_scheme.draft_kv_bytes_per_sequence(model, 1) == 225_280
-    assert (
-        estimate_kv_bytes_per_token(path, tp_size=4, **(args | {"systems_paths": [str(first), str(tmp_path)]}))
-        == 61_440
-    )
+    both_roots = args | {"systems_paths": [str(first), str(tmp_path)]}
+    # A first root without this release hands the lookup to the next root.
+    assert estimate_kv_bytes_per_token(path, tp_size=4, **both_roots) == 61_440
+    # A retired marker in the first root's release stops the lookup: leaving that directory out
+    # would qualify the runtime from the next root's collection.
+    incomplete = first / directory.relative_to(tmp_path)
+    incomplete.mkdir(parents=True)
+    (incomplete / "INCOMPLETE.txt").write_text("collection failed")
+    with pytest.raises(memory.perf_database.RetiredPerfDataLayoutError, match="INCOMPLETE.txt is a retired marker"):
+        estimate_kv_bytes_per_token(path, tp_size=4, **both_roots)
     event = dict(collector_ref="test", collector_hash="test", case_plan_hash="test", collected_at="2026-01-01")
     custom = runtime | {"image": "custom/vllm:v0.28.0"}
     for default, measured, stock in (

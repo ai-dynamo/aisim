@@ -1992,14 +1992,12 @@ pub fn view_generation_dsv4_kind_module(
 /// wide-leaf MegaMoE table; single-source only, boolean invariants enforced,
 /// DUPLICATE rows are a load error (not first-wins).
 pub fn view_dsv4_megamoe_module(data_root: &std::path::Path) -> Result<Option<ViewNode>, AicError> {
-    // Python passed the PRIMARY path only — resolve_op_data_path's
-    // family-first-then-legacy walk, never the shared-layer source list. A
-    // legacy INCOMPLETE veto (or an admitted donor) must not substitute a
-    // sibling file here, and an empty source list must not re-resolve a
-    // vetoed primary; resolving directly reproduces the retired loader
-    // (find_in_family_dirs carries resolve_op_data_path's INCOMPLETE veto
-    // and dot-dir skip; the legacy fallback below stays unvetoed, exactly
-    // like resolve_op_data_path's final branch).
+    // Python passed the PRIMARY path only — resolve_op_data_path's family
+    // walk, never the shared-layer source list. An admitted donor must not
+    // substitute a sibling file here; resolving directly reproduces the
+    // retired loader (find_in_family_dirs carries resolve_op_data_path's
+    // dot-dir skip). A retired marker file next to the primary already failed
+    // the load that resolved this table's sources, as for every other table.
     let basename = "dsv4_megamoe_module_perf.parquet";
     let primary = crate::perf_database::find_in_family_dirs(data_root, basename)
         .unwrap_or_else(|| data_root.join(basename));
@@ -2445,14 +2443,10 @@ pub fn table_view_json(tables: &PerfTables, attribute: &str) -> Result<Option<St
     };
     let comm_src = |root: Option<&std::path::Path>, basename: &str| -> Vec<PerfSource> {
         match root {
-            // _build_op_sources refused an EXISTING primary whose version dir
-            // carries the legacy INCOMPLETE veto ("Not admitting primary
-            // source ..."), leaving the comm op with no sources at all — the
-            // view answers None there, never the vetoed rows.
-            Some(dir) if !crate::perf_database::version_dir_is_unusable(dir) => {
-                vec![PerfSource(dir.join(basename), None)]
-            }
-            _ => Vec::new(),
+            // The load already rejected a retired marker file in this dir
+            // (`comm_root`), so the dir is read as it is.
+            Some(dir) => vec![PerfSource(dir.join(basename), None)],
+            None => Vec::new(),
         }
     };
     let node = match attribute {

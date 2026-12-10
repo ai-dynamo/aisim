@@ -22,7 +22,7 @@ use crate::config::{PerfDbSources, PerfSource};
 use crate::operators::moe::MoeReferenceMemo;
 use crate::operators::util_empirical::{DeltaLookupCache, ProvenanceTier, UtilGridCache};
 
-/// The five known legacy/framework-agnostic backend directory names. Mirrors the
+/// The five known framework and framework-agnostic backend directory names. Mirrors the
 /// SDK loader's `KNOWN_BACKEND_DIRS`
 /// (`python/aisim/src/aisim_core/sdk/perf_database.py`): any other
 /// first-level directory under a system's data dir is a family dir containing
@@ -125,25 +125,11 @@ fn unshare_tables_in(
     });
 }
 
-/// Whether a version dir is excluded from data loading wholesale: a legacy
-/// `INCOMPLETE.txt` marker with NO structured `collection_meta.yaml` sidecar.
-/// Mirrors the CANONICAL `operations/base.py::_version_dir_is_unusable`
-/// (a structured sidecar supersedes a stale legacy marker; `status: partial`
-/// validation is the Python admission layer's job, not this existence check).
-pub(crate) fn version_dir_is_unusable(version_dir: &Path) -> bool {
-    if version_dir.join("collection_meta.yaml").is_file() {
-        return false;
-    }
-    version_dir.join("INCOMPLETE.txt").is_file()
-}
-
 /// Scan family-first sibling dirs for `<family>/<backend>/<version>/<basename>`,
 /// where `<data_dir>` (the family dirs' parent) and `<backend>/<version>` are
 /// derived from `data_root` (`<data_dir>/<backend>/<version>`). Mirrors
 /// `operations/base.py::resolve_op_data_path`'s family walk: dot-dirs are
-/// skipped and a version dir carrying the legacy INCOMPLETE veto is never
-/// admitted (the legacy `<backend>/<version>` fallback stays UNvetoed there,
-/// so callers falling back to `data_root` keep that behavior).
+/// skipped.
 pub(crate) fn find_in_family_dirs(data_root: &Path, basename: &str) -> Option<PathBuf> {
     let version = data_root.file_name()?.to_str()?;
     let backend = data_root.parent()?.file_name()?.to_str()?;
@@ -157,11 +143,7 @@ pub(crate) fn find_in_family_dirs(data_root: &Path, basename: &str) -> Option<Pa
         if name.starts_with('.') || KNOWN_BACKEND_DIRS.contains(&name) {
             continue;
         }
-        let version_dir = entry.path().join(backend).join(version);
-        if version_dir_is_unusable(&version_dir) {
-            continue;
-        }
-        let candidate = version_dir.join(basename);
+        let candidate = entry.path().join(backend).join(version).join(basename);
         if candidate.is_file() {
             return Some(candidate);
         }
@@ -172,10 +154,10 @@ pub(crate) fn find_in_family_dirs(data_root: &Path, basename: &str) -> Option<Pa
 /// True when at least one family-first dir directly under `system_data_root`
 /// (any first-level entry whose name is not in `KNOWN_BACKEND_DIRS`) contains
 /// a `<backend>/<version>` subdirectory. Lets [`PerfDatabase::load_with_sources`]
-/// accept a tuple whose data has migrated entirely off the legacy
-/// `<backend>/<version>` layout — no legacy dir needs to exist as long as some
-/// family dir holds the tuple. The actual per-file resolution then happens
-/// inside each table's `resolver.sources_for` call via `find_in_family_dirs`.
+/// accept a tuple whose operation tables live in family dirs — no
+/// `<backend>/<version>` dir needs to exist as long as some family dir holds
+/// the tuple. The actual per-file resolution then happens inside each table's
+/// `resolver.sources_for` call via `find_in_family_dirs`.
 fn has_family_backend_version(system_data_root: &Path, backend: &str, version: &str) -> bool {
     let entries = match std::fs::read_dir(system_data_root) {
         Ok(entries) => entries,
@@ -197,8 +179,7 @@ fn has_family_backend_version(system_data_root: &Path, backend: &str, version: &
     false
 }
 
-/// NCCL/OneCCL system-wide perf data is migrating from the legacy
-/// `<system_data_root>/{nccl,oneccl}/<version>` layout to family-first
+/// NCCL/OneCCL system-wide perf data lives under
 /// `<system_data_root>/comm/{nccl,oneccl}/<version>` (the collector always
 /// writes NCCL/OneCCL under the single `comm` family, unlike the per-backend
 /// families gemm/attention/etc. use — there is only ever one comm family).
@@ -207,19 +188,22 @@ fn has_family_backend_version(system_data_root: &Path, backend: &str, version: &
 /// `system_data_root`; Rust hardcodes the one `comm` candidate instead, since
 /// NCCL/OneCCL only ever land under that name in practice — a plain path
 /// check is simpler than a directory scan and behaves identically here.
-fn comm_root(system_data_root: &Path, backend_dir: &str, version: &str) -> PathBuf {
+///
+/// Tables in `<system_data_root>/{nccl,oneccl}/<version>` and a retired
+/// marker file in the family dir are errors: both used to change which
+/// directory is read, so neither is skipped silently.
+fn comm_root(
+    system_data_root: &Path,
+    backend_dir: &str,
+    version: &str,
+) -> Result<PathBuf, AicError> {
+    reject_backend_first_op_data(system_data_root, backend_dir)?;
     let family_root = system_data_root
         .join("comm")
         .join(backend_dir)
         .join(version);
-    // A family dir under the legacy INCOMPLETE veto is never admitted —
-    // Python's resolve_op_data_path skipped it and fell through to the
-    // legacy layout (which _build_op_sources admission-checks separately).
-    if family_root.is_dir() && !version_dir_is_unusable(&family_root) {
-        family_root
-    } else {
-        system_data_root.join(backend_dir).join(version)
-    }
+    reject_retired_markers(&family_root)?;
+    Ok(family_root)
 }
 
 /// Whether a row's `kernel_source` passes a source's filter, mirroring Python
@@ -285,6 +269,7 @@ pub use moe_expert_compute::MoeExpertComputeTable;
 pub use msa::MsaTable;
 #[allow(unused_imports)]
 pub use source_resolution::{ResolveCtx, SourceResolver, resolve_one};
+use source_resolution::{reject_backend_first_op_data, reject_retired_markers};
 pub use state_space::StateSpaceTable;
 pub use trtllm_alltoall::TrtllmAlltoallTable;
 pub use wideep_mla::WideEpMlaTable;
@@ -532,12 +517,15 @@ impl PerfDatabase {
         let spec = SystemSpec::load(&system_yaml)?;
         let system_data_root = systems_root.join(&spec.data_dir);
         let data_root = system_data_root.join(backend).join(version);
-        // Accept either layout: the legacy `<backend>/<version>` dir itself,
-        // or at least one family-first `<family>/<backend>/<version>` dir
-        // (family = any first-level dir under `system_data_root` other than
-        // the known legacy backend names). `data_root` stays the legacy path
-        // either way — each table's `resolver.sources_for` call resolves the
-        // actual per-file location (legacy or family) independently.
+        // Operation tables live in `<family>/<backend>/<version>` dirs (family
+        // = any first-level dir under `system_data_root` other than the known
+        // backend names). The backend-first `<backend>/<version>` dir holds
+        // only the FPM table; operation data there is an error, not a
+        // fallback. `data_root` stays the backend-first path — each table's
+        // `resolver.sources_for` call resolves the actual per-file location.
+        if resolver.is_live() {
+            reject_backend_first_op_data(&system_data_root, backend)?;
+        }
         // External FPM cells do not need op data. This allowance is separate
         // from estimate-only tolerance, so external tables remain memoized.
         if !tolerate_missing_data
@@ -546,15 +534,14 @@ impl PerfDatabase {
             && !has_family_backend_version(&system_data_root, backend, version)
         {
             return Err(AicError::PerfDatabase(format!(
-                "perf data directory not found in either the legacy layout ({}) or a family-first layout \
-                 (<family>/{backend}/{version} under {}) (system={system}, backend={backend}, version={version})",
-                data_root.display(),
-                system_data_root.display()
+                "perf data directory not found: no <family>/{backend}/{version} directory under {} \
+                 and no FPM directory {} (system={system}, backend={backend}, version={version})",
+                system_data_root.display(),
+                data_root.display()
             )));
         }
         // NCCL/OneCCL parquet files live under `<system_data_root>/comm/
-        // {nccl, oneccl}/<version>/` (family-first, preferred) or the legacy
-        // `<system_data_root>/{nccl, oneccl}/<version>/`, NOT under the
+        // {nccl, oneccl}/<version>/`, NOT under the
         // backend/version data dir — see `comm_root`. The version comes from
         // `SystemSpec.misc.{nccl,oneccl}_version` and is optional — XPU
         // systems decl ``oneccl_version`` only, GPU systems typically decl
@@ -564,12 +551,14 @@ impl PerfDatabase {
             .misc
             .nccl_version
             .as_ref()
-            .map(|v| comm_root(&system_data_root, "nccl", v));
+            .map(|v| comm_root(&system_data_root, "nccl", v))
+            .transpose()?;
         let oneccl_root = spec
             .misc
             .oneccl_version
             .as_ref()
-            .map(|v| comm_root(&system_data_root, "oneccl", v));
+            .map(|v| comm_root(&system_data_root, "oneccl", v))
+            .transpose()?;
         let tables = PerfTables {
             system: system.to_string(),
             backend: backend.to_string(),
@@ -1552,25 +1541,22 @@ mod tests {
     }
 
     #[test]
-    fn resolve_op_sources_falls_back_to_family_dir_when_legacy_file_missing() {
+    fn resolve_op_sources_finds_the_table_in_a_family_dir() {
         let tmp = tempfile::tempdir().unwrap();
         let backend = "sglang";
         let version = "0.5.14";
 
-        // Legacy <data_dir>/<backend>/<version> dir exists but doesn't hold the file.
-        let legacy_data_root = tmp.path().join(backend).join(version);
-        std::fs::create_dir_all(&legacy_data_root).unwrap();
+        // The <data_dir>/<backend>/<version> dir exists but doesn't hold the file.
+        let data_root = tmp.path().join(backend).join(version);
+        std::fs::create_dir_all(&data_root).unwrap();
 
         // Family dir <data_dir>/gemm/<backend>/<version>/gemm_perf.parquet does.
         let family_data_root = tmp.path().join("gemm").join(backend).join(version);
         std::fs::create_dir_all(&family_data_root).unwrap();
         std::fs::write(family_data_root.join("gemm_perf.parquet"), b"stub").unwrap();
 
-        let sources = resolve_op_sources(
-            &PerfDbSources::default(),
-            "gemm_perf.parquet",
-            &legacy_data_root,
-        );
+        let sources =
+            resolve_op_sources(&PerfDbSources::default(), "gemm_perf.parquet", &data_root);
         assert_eq!(sources.len(), 1);
         assert_eq!(sources[0].0, family_data_root.join("gemm_perf.parquet"));
         assert!(sources[0].1.is_none());
@@ -1581,24 +1567,21 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let backend = "nccl";
         let version = "2.19";
-        let legacy_data_root = tmp.path().join(backend).join(version);
-        std::fs::create_dir_all(&legacy_data_root).unwrap();
+        let data_root = tmp.path().join(backend).join(version);
+        std::fs::create_dir_all(&data_root).unwrap();
 
-        // A sibling top-level dir named like a known legacy backend must not be
+        // A sibling top-level dir named like a known backend must not be
         // treated as a family dir, even though it holds a matching path.
         let decoy = tmp.path().join("vllm").join(backend).join(version);
         std::fs::create_dir_all(&decoy).unwrap();
         std::fs::write(decoy.join("nccl_perf.parquet"), b"stub").unwrap();
 
-        let sources = resolve_op_sources(
-            &PerfDbSources::default(),
-            "nccl_perf.parquet",
-            &legacy_data_root,
-        );
-        // Falls back to the legacy (nonexistent) path since "vllm" is a known
-        // backend dir, not a family dir, and must be skipped during the scan.
+        let sources =
+            resolve_op_sources(&PerfDbSources::default(), "nccl_perf.parquet", &data_root);
+        // Resolves to the (nonexistent) path in `data_root` since "vllm" is a
+        // known backend dir, not a family dir, and must be skipped during the scan.
         assert_eq!(sources.len(), 1);
-        assert_eq!(sources[0].0, legacy_data_root.join("nccl_perf.parquet"));
+        assert_eq!(sources[0].0, data_root.join("nccl_perf.parquet"));
     }
 
     /// Minimal `SystemSpec` YAML with `data_dir: data` (relative to
@@ -1619,14 +1602,14 @@ node:
     }
 
     #[test]
-    fn load_succeeds_on_family_only_layout() {
+    fn load_succeeds_on_family_layout() {
         let tmp = tempfile::tempdir().unwrap();
         let systems_root = tmp.path();
         let (system, backend, version) = ("synth_family", "vllm", "1.2.3");
         write_synthetic_system_yaml(systems_root, system);
 
-        // Family-first layout only: <data>/gemm/<backend>/<version>/gemm_perf.parquet.
-        // No legacy <data>/<backend>/<version> dir exists at all.
+        // Family layout: <data>/gemm/<backend>/<version>/gemm_perf.parquet.
+        // No <data>/<backend>/<version> dir exists at all.
         let family_dir = systems_root
             .join("data")
             .join("gemm")
@@ -1635,54 +1618,103 @@ node:
         std::fs::create_dir_all(&family_dir).unwrap();
         std::fs::write(family_dir.join("gemm_perf.parquet"), b"stub").unwrap();
 
-        let legacy_data_root = systems_root.join("data").join(backend).join(version);
+        let data_root = systems_root.join("data").join(backend).join(version);
         assert!(
-            !legacy_data_root.is_dir(),
-            "fixture must not have a legacy dir"
+            !data_root.is_dir(),
+            "fixture must not have a backend-first dir"
         );
 
         let db = PerfDatabase::load(systems_root, system, backend, version)
-            .expect("family-only layout must load");
+            .expect("family layout must load");
         assert_eq!(db.system, system);
-        // `data_root` stays the legacy path by contract; per-file resolution
-        // (tested separately above) is what actually finds the family file.
-        assert_eq!(db.data_root, legacy_data_root);
+        // `data_root` stays the backend-first path by contract; per-file
+        // resolution (tested separately above) is what finds the family file.
+        assert_eq!(db.data_root, data_root);
+        let db =
+            PerfDatabase::load_resolved(systems_root, system, backend, version, true, false, false)
+                .expect("family layout must load with live resolution");
+        assert_eq!(db.data_root, data_root);
+    }
+
+    fn load_live(
+        systems_root: &Path,
+        system: &str,
+        version: &str,
+    ) -> Result<PerfDatabase, AicError> {
+        PerfDatabase::load_resolved(systems_root, system, "vllm", version, false, false, false)
     }
 
     #[test]
-    fn load_succeeds_on_legacy_only_layout() {
+    fn load_rejects_operation_tables_in_a_backend_first_dir() {
         let tmp = tempfile::tempdir().unwrap();
         let systems_root = tmp.path();
-        let (system, backend, version) = ("synth_legacy", "vllm", "1.2.3");
+        let system = "synth_backend_first";
         write_synthetic_system_yaml(systems_root, system);
+        let data = systems_root.join("data");
 
-        let legacy_dir = systems_root.join("data").join(backend).join(version);
-        std::fs::create_dir_all(&legacy_dir).unwrap();
-        std::fs::write(legacy_dir.join("gemm_perf.parquet"), b"stub").unwrap();
+        // The FPM table is the one table that lives in <data>/<backend>/<version>.
+        let fpm_dir = data.join("vllm").join("1.2.3");
+        std::fs::create_dir_all(&fpm_dir).unwrap();
+        std::fs::write(fpm_dir.join("fpm_forward_perf.parquet"), b"stub").unwrap();
+        std::fs::write(fpm_dir.join("fpm_forward_perf.metadata.json"), b"{}").unwrap();
+        let db = load_live(systems_root, system, "1.2.3").expect("an FPM-only directory must load");
+        assert_eq!(db.data_root, fpm_dir);
 
-        let db = PerfDatabase::load(systems_root, system, backend, version)
-            .expect("legacy-only layout must load");
-        assert_eq!(db.data_root, legacy_dir);
+        // An operation table there fails the load, for this version and for
+        // any other version of the backend, also when a family dir has data.
+        let family_dir = data.join("gemm").join("vllm").join("1.2.3");
+        std::fs::create_dir_all(&family_dir).unwrap();
+        std::fs::write(family_dir.join("gemm_perf.parquet"), b"stub").unwrap();
+        load_live(systems_root, system, "1.2.3").expect("family and FPM directories must load");
+        for op_version in ["1.2.3", "1.0.0"] {
+            let op_dir = data.join("vllm").join(op_version);
+            std::fs::create_dir_all(&op_dir).unwrap();
+            std::fs::write(op_dir.join("gemm_perf.parquet"), b"stub").unwrap();
+            let message = match load_live(systems_root, system, "1.2.3") {
+                // Invalid data, not a miss: the estimator search must stop here.
+                Err(AicError::InvalidPerfData(message)) => message,
+                Ok(_) => panic!(
+                    "operation tables in {} must fail the load",
+                    op_dir.display()
+                ),
+                Err(other) => panic!("expected InvalidPerfData error, got {other:?}"),
+            };
+            assert!(
+                message.contains(&format!("{}:", op_dir.display())),
+                "{message}"
+            );
+            assert!(
+                message.contains(&format!("{}/<family>/vllm/<version>/", data.display())),
+                "{message}"
+            );
+            std::fs::remove_file(op_dir.join("gemm_perf.parquet")).unwrap();
+            load_live(systems_root, system, "1.2.3").expect("loads again once the table is gone");
+        }
     }
 
     #[test]
-    fn load_errors_mentioning_both_layouts_on_total_miss() {
+    fn load_error_names_the_family_layout_on_total_miss() {
         let tmp = tempfile::tempdir().unwrap();
         let systems_root = tmp.path();
         let (system, backend, version) = ("synth_missing", "vllm", "9.9.9");
         write_synthetic_system_yaml(systems_root, system);
-        std::fs::create_dir_all(systems_root.join("data")).unwrap();
+        let data = systems_root.join("data");
+        std::fs::create_dir_all(&data).unwrap();
 
         match PerfDatabase::load(systems_root, system, backend, version) {
             Err(AicError::PerfDatabase(msg)) => {
                 assert!(
-                    msg.contains("legacy"),
-                    "error should mention legacy layout: {msg}"
+                    msg.contains(&format!(
+                        "no <family>/vllm/9.9.9 directory under {}",
+                        data.display()
+                    )),
+                    "error should name the family layout: {msg}"
                 );
                 assert!(
-                    msg.contains("family"),
-                    "error should mention family layout: {msg}"
+                    msg.contains(&data.join("vllm/9.9.9").display().to_string()),
+                    "error should name the FPM directory: {msg}"
                 );
+                assert!(!msg.contains("legacy"), "{msg}");
             }
             Ok(_) => panic!("expected load to fail for a totally missing tuple"),
             Err(other) => panic!("expected PerfDatabase error, got {other:?}"),
@@ -1690,20 +1722,57 @@ node:
     }
 
     #[test]
-    fn comm_root_prefers_family_comm_dir_over_legacy_nccl() {
+    fn comm_root_is_the_family_comm_dir() {
         let tmp = tempfile::tempdir().unwrap();
         let system_data_root = tmp.path();
         let version = "2.27.3";
-
-        // Only the legacy dir exists: fall back to it.
-        let legacy = system_data_root.join("nccl").join(version);
-        std::fs::create_dir_all(&legacy).unwrap();
-        assert_eq!(comm_root(system_data_root, "nccl", version), legacy);
-
-        // Once the family-first `comm/nccl/<version>` dir also exists, it
-        // takes priority over the legacy dir.
         let family = system_data_root.join("comm").join("nccl").join(version);
+
+        // The family dir is the answer whether or not it exists, and an empty
+        // <system_data_root>/nccl/<version> dir is never a substitute.
+        let backend_first = system_data_root.join("nccl").join(version);
+        std::fs::create_dir_all(&backend_first).unwrap();
+        assert_eq!(
+            comm_root(system_data_root, "nccl", version).unwrap(),
+            family
+        );
         std::fs::create_dir_all(&family).unwrap();
-        assert_eq!(comm_root(system_data_root, "nccl", version), family);
+        assert_eq!(
+            comm_root(system_data_root, "nccl", version).unwrap(),
+            family
+        );
+
+        // A table in <system_data_root>/nccl/<version> is an error that names
+        // the directory and the family layout.
+        std::fs::write(backend_first.join("nccl_perf.parquet"), b"stub").unwrap();
+        let message = comm_root(system_data_root, "nccl", version)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.contains(&format!("{}:", backend_first.display())),
+            "{message}"
+        );
+        assert!(message.contains("<family>/nccl/<version>/"), "{message}");
+        // Another backend dir is not affected.
+        assert_eq!(
+            comm_root(system_data_root, "oneccl", version).unwrap(),
+            system_data_root.join("comm").join("oneccl").join(version)
+        );
+        std::fs::remove_file(backend_first.join("nccl_perf.parquet")).unwrap();
+
+        // A retired marker file in the family dir is an error too.
+        for marker in ["INCOMPLETE.txt", "SHARED_LAYER_REUSE.txt"] {
+            std::fs::write(family.join(marker), b"").unwrap();
+            let message = comm_root(system_data_root, "nccl", version)
+                .unwrap_err()
+                .to_string();
+            assert!(message.contains(&family.display().to_string()), "{message}");
+            assert!(message.contains(marker), "{message}");
+            std::fs::remove_file(family.join(marker)).unwrap();
+        }
+        assert_eq!(
+            comm_root(system_data_root, "nccl", version).unwrap(),
+            family
+        );
     }
 }

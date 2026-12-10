@@ -125,8 +125,8 @@ def _rehydrate(node: dict, layers: tuple[KeyConverter, ...], depth: int) -> dict
 
 def _database_has_data_dir(database) -> bool:
     """Whether the database's backend/version has ANY on-disk data, in either
-    the legacy ``<data>/<backend>/<version>`` or the family-first
-    ``<data>/<family>/<backend>/<version>`` layout — the same existence gate
+    the backend-first ``<data>/<backend>/<version>`` directory (FPM tables) or
+    a family ``<data>/<family>/<backend>/<version>`` directory — the same existence gate
     the Rust engine applies at (strict-mode) load. When it is absent the
     probe must be built under the SOL view, the one mode the engine loads
     with missing-data tolerance (``load_with_sources_opts``, landed with

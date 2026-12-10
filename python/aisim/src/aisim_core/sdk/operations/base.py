@@ -32,7 +32,7 @@ def _resolve_perf_data_path(perf_file: str) -> str:
 
 
 # CANONICAL definition of the first-level dirs under <system>/ that are
-# backend dirs (legacy layout) rather than family dirs. The SDK loader
+# backend dirs (the home of FPM tables) rather than family dirs. The SDK loader
 # imports this (perf_database.KNOWN_BACKEND_DIRS is an alias); the standalone
 # copies that cannot import aic-core must stay textually identical and each
 # cross-reference this site:
@@ -44,9 +44,84 @@ def _resolve_perf_data_path(perf_file: str) -> str:
 _KNOWN_BACKEND_DIRS = frozenset({"trtllm", "sglang", "vllm", "nccl", "oneccl"})
 
 
+class RetiredPerfDataLayoutError(ValueError):
+    """A data root still uses a directory layout or marker file that is no longer read.
+
+    AISim 0.15.0 is the last release that reads operation tables from
+    ``<data_dir>/<backend>/<version>`` and honors ``INCOMPLETE.txt`` and
+    ``SHARED_LAYER_REUSE.txt``. Both used to decide which rows a query reads,
+    so the loader stops instead of skipping them: with several data roots a
+    skipped directory would silently hand the query to another root.
+    """
+
+
+_FPM_FORWARD_FILENAME = "fpm_forward_perf.parquet"
+# Retired marker file -> the sidecar that records the same state.
+_RETIRED_MARKERS = {"INCOMPLETE.txt": "collection_meta.yaml", "SHARED_LAYER_REUSE.txt": "reuse.yaml"}
+
+
+def _backend_first_dir_holds_op_data(version_dir: str) -> bool:
+    """Whether a ``<backend>/<version>`` directory holds a file the retired layout read there.
+
+    Those are the operation tables (``<table>_perf.parquet`` or ``<table>_perf.txt``),
+    their sidecar files and the retired marker files. No other file was ever read
+    from such a directory, so it may sit next to the FPM table.
+    """
+    try:
+        entries = os.listdir(version_dir)
+    except OSError:
+        return False
+    return any(
+        not entry.startswith(".")
+        and entry != _FPM_FORWARD_FILENAME
+        and (
+            entry.endswith(("_perf.parquet", "_perf.txt"))
+            or entry in {"reuse.yaml", "collection_meta.yaml"}
+            or entry in _RETIRED_MARKERS
+        )
+        and os.path.isfile(os.path.join(version_dir, entry))
+        for entry in entries
+    )
+
+
+def _retired_layout_error(version_dir: str, data_dir: str, backend: str) -> RetiredPerfDataLayoutError:
+    return RetiredPerfDataLayoutError(
+        f"{version_dir}: operation tables in a <backend>/<version> directory are no longer read "
+        "(AISim 0.15.0 is the last release that reads them). Move them to "
+        f"{os.path.join(data_dir, '<family>', backend, '<version>')}{os.sep}; only {_FPM_FORWARD_FILENAME} "
+        "is read from a <backend>/<version> directory"
+    )
+
+
+def _reject_backend_first_op_data(data_dir: str, backend: str) -> None:
+    """Raise when a ``<data_dir>/<backend>/<version>`` directory holds operation data."""
+    backend_dir = os.path.join(data_dir, backend)
+    try:
+        versions = os.listdir(backend_dir)
+    except OSError:
+        return
+    for version in versions:
+        version_dir = os.path.join(backend_dir, version)
+        if (
+            not version.startswith((".", "_"))
+            and os.path.isdir(version_dir)
+            and _backend_first_dir_holds_op_data(version_dir)
+        ):
+            raise _retired_layout_error(version_dir, data_dir, backend)
+
+
+def _reject_retired_markers(version_dir: str) -> None:
+    """Raise when a version directory still carries a retired marker file."""
+    for marker, replacement in _RETIRED_MARKERS.items():
+        if os.path.isfile(os.path.join(version_dir, marker)):
+            raise RetiredPerfDataLayoutError(
+                f"{version_dir}: {marker} is a retired marker file (AISim 0.15.0 is the last release that "
+                f"reads it); record the same state in {replacement} and delete {marker}"
+            )
+
+
 def _version_dir_is_partial(version_dir: str) -> bool:
-    """Yaml-first partial-dir check: collection_meta.yaml status:partial, with
-    INCOMPLETE.txt as the legacy fallback.
+    """Partial-dir check: collection_meta.yaml status:partial.
 
     Duplicated (not imported) from aisim_core.sdk.perf_database
     ._version_dir_state, the source of truth for this semantic — perf_database
@@ -65,6 +140,8 @@ def _version_dir_is_partial(version_dir: str) -> bool:
                                        (_version_dir_state — strict, canonical)
       tools/prediction_regression_gate/grid.py  (_dir_is_incomplete — strict)
       tools/sanity_check/create_charts.py       (_dir_is_incomplete — strict)
+    The two tool copies also skip a directory that carries only the retired
+    ``INCOMPLETE.txt``; the SDK rejects such a directory (``_reject_retired_markers``).
     """
     meta_path = os.path.join(version_dir, "collection_meta.yaml")
     if os.path.isfile(meta_path):
@@ -77,35 +154,23 @@ def _version_dir_is_partial(version_dir: str) -> bool:
         if not isinstance(tables, dict):
             return False
         return any(isinstance(t, dict) and t.get("status") == "partial" for t in tables.values())
-    return os.path.isfile(os.path.join(version_dir, "INCOMPLETE.txt"))
-
-
-def _version_dir_is_unusable(version_dir: str) -> bool:
-    """Whether the whole directory must be excluded from data loading.
-
-    ``collection_meta.yaml`` with ``status: partial`` is structured coverage
-    metadata: successfully collected rows are valid and must remain primary,
-    while older versions fill missing coordinates. Only legacy
-    ``INCOMPLETE.txt`` lacks enough granularity to admit any of its rows.
-
-    A structured sidecar supersedes a stale legacy marker. Parse validation is
-    owned by perf_database's admission layer; this hot-path resolver only needs
-    to know that the structured sidecar exists.
-    """
-    if os.path.isfile(os.path.join(version_dir, "collection_meta.yaml")):
-        return False
-    return os.path.isfile(os.path.join(version_dir, "INCOMPLETE.txt"))
+    return False
 
 
 def resolve_op_data_path(system_data_root: str, backend: str, version: str, op_filename: str) -> str:
-    """Resolve one op table under the family-first layout, legacy fallback.
+    """Resolve one op table under ``<family>/<backend>/<version>``.
 
     Family dirs are discovered structurally (any first-level dir that is not
     a known backend dir). Structured partial tables are loadable and use
-    older-version shape fill; only legacy whole-dir-incomplete directories
-    (see ``_version_dir_is_unusable``) are skipped. Candidates run through the
-    .parquet->.txt fallback. When nothing exists, returns the legacy-shaped
-    path so callers keep their missing-file semantics.
+    older-version shape fill. Candidates run through the .parquet->.txt
+    fallback. When no family dir holds the table, returns the backend-first
+    path ``<backend>/<version>/<table>``: the FPM table lives there, and for
+    an operation table it names a file that must not exist, so callers keep
+    their missing-file semantics.
+
+    Raises ``RetiredPerfDataLayoutError`` when the operation table does exist
+    in the backend-first directory, or when the family directory that holds
+    it carries a retired marker file.
     """
     op_filename = str(op_filename)
     try:
@@ -116,13 +181,17 @@ def resolve_op_data_path(system_data_root: str, backend: str, version: str, op_f
         if entry.startswith(".") or entry in _KNOWN_BACKEND_DIRS:
             continue
         version_dir = os.path.join(system_data_root, entry, backend, version)
-        if not os.path.isdir(version_dir) or _version_dir_is_unusable(version_dir):
+        if not os.path.isdir(version_dir):
             continue
         candidate = _resolve_perf_data_path(os.path.join(version_dir, op_filename))
         if os.path.exists(candidate):
+            _reject_retired_markers(version_dir)
             return candidate
-    legacy = _resolve_perf_data_path(os.path.join(system_data_root, backend, version, op_filename))
-    return legacy
+    backend_first_dir = os.path.join(system_data_root, backend, version)
+    backend_first = _resolve_perf_data_path(os.path.join(backend_first_dir, op_filename))
+    if op_filename != _FPM_FORWARD_FILENAME and os.path.isfile(backend_first):
+        raise _retired_layout_error(backend_first_dir, system_data_root, backend)
+    return backend_first
 
 
 # The op base class IS the compiled engine's: every engine-backed op family

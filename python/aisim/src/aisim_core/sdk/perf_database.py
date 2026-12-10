@@ -77,15 +77,11 @@ def _moe_a2a_dtype_candidates(
     return names
 
 
-SHARED_LAYER_REUSE_MARKER = "SHARED_LAYER_REUSE.txt"
-INCOMPLETE_MARKER = "INCOMPLETE.txt"
-# Structured provenance markers (Collector V3 design §5/§6.3), yaml-first with the
-# two legacy .txt markers above kept as a one-transition-window fallback.
+# Structured provenance markers (Collector V3 design §5/§6.3). The two .txt
+# markers they replaced are rejected (``_reject_retired_markers``).
 REUSE_YAML_MARKER = "reuse.yaml"
 COLLECTION_META_MARKER = "collection_meta.yaml"
 _DATABASE_VERSION_METADATA_FILES = {
-    SHARED_LAYER_REUSE_MARKER,
-    INCOMPLETE_MARKER,
     REUSE_YAML_MARKER,
     COLLECTION_META_MARKER,
 }
@@ -301,6 +297,8 @@ def get_version_slots(system: str, backend: str, systems_paths: str | list[str] 
             if any(True for _ in _iter_backend_version_dirs(data_dir, backend)):
                 has_any_version_dir = True
                 break
+        except RetiredPerfDataLayoutError:
+            raise
         except Exception:
             continue
     if not has_any_version_dir:
@@ -357,10 +355,13 @@ def _derive_fleet_next(
                 if not os.path.isdir(data_dir):
                     continue
                 for version, version_path in _iter_backend_version_dirs(data_dir, backend):
-                    if _version_sort_tuple(version) > current_key and _database_version_dir_has_perf_files(
-                        version_path
-                    ):
+                    if _version_sort_tuple(version) <= current_key:
+                        continue
+                    _reject_retired_markers(version_path)
+                    if _database_version_dir_has_perf_files(version_path):
                         candidates.add(version)
+            except RetiredPerfDataLayoutError:
+                raise
             except Exception as e:
                 logger.warning("could not derive next slot from %s: %s", entry, e)
     return max(candidates, key=_version_sort_tuple) if candidates else None
@@ -631,6 +632,9 @@ def context_fmha_supported_modes(
 # last Python parser — the engine table view serves every table.)
 from aisim_core.sdk.operations.base import (  # noqa: F401
     _KNOWN_BACKEND_DIRS,
+    RetiredPerfDataLayoutError,
+    _reject_backend_first_op_data,
+    _reject_retired_markers,
     _resolve_perf_data_path,
     resolve_op_data_path,
 )
@@ -671,6 +675,8 @@ def get_supported_databases(
                     versions = _declared_versions(data_dir, backend.value)
                     if versions:
                         supported_sets[system][backend.value].update(versions)
+            except RetiredPerfDataLayoutError:
+                raise
             except Exception as e:
                 logger.warning(f"Could not process system config {os.path.basename(system_yaml_path)}: {e}")
 
@@ -731,21 +737,6 @@ def _database_version_dir_has_perf_files(version_path: str) -> bool:
 
 
 _REUSE_ENTRY_REQUIRED_KEYS = ("table", "from_version", "reason", "approved_by")
-_LEGACY_MARKER_WARNED: set[tuple[str, str]] = set()
-
-
-def _warn_legacy_marker_once(scope: str, marker_name: str, replacement: str) -> None:
-    """One-time-per-(scope, marker) deprecation warning, mirroring _LEGACY_LAYOUT_WARNED."""
-    key = (scope, marker_name)
-    if key in _LEGACY_MARKER_WARNED:
-        return
-    _LEGACY_MARKER_WARNED.add(key)
-    logger.warning(
-        "Legacy marker file %s honored under %s; migrate to %s (Collector V3 design §5/§6.3)",
-        marker_name,
-        scope,
-        replacement,
-    )
 
 
 def _parse_reuse_yaml(path: str) -> dict:
@@ -966,99 +957,62 @@ def _collection_meta_has_partial_table(meta: dict) -> bool:
     return bool(_collection_meta_partial_tables(meta))
 
 
-def _version_dir_state(
-    version_path: str, *, data_dir: str | None = None, cache_collection_meta: bool = False
-) -> dict[str, object]:
-    """Consolidated per-version-dir marker state, yaml-first with legacy .txt fallback.
+def _version_dir_state(version_path: str, *, cache_collection_meta: bool = False) -> dict[str, object]:
+    """Consolidated per-version-dir sidecar state.
 
     - ``declared_reuse``: parsed ``reuse.yaml`` contents (design §6.3) when it has
-      >=1 entry; the legacy marker-only sentinel when only ``SHARED_LAYER_REUSE.txt``
-      is present; ``None`` when neither declares reuse.
+      >=1 entry; ``None`` otherwise.
     - ``partial`` / ``partial_tables``: informational collection-coverage
       state from ``collection_meta.yaml``. Partial tables still contribute all
       successfully collected rows; older versions fill only missing shapes.
-    - ``unusable``: whole-directory exclusion. This is reserved for the legacy
-      ``INCOMPLETE.txt`` marker, which has no table/shape granularity. A present
-      ``collection_meta.yaml`` supersedes that legacy marker.
     - ``has_perf``: whether the dir holds real perf output files.
 
-    ``data_dir`` scopes the one-time-per-tree legacy-marker deprecation warning
-    (mirrors ``_LEGACY_LAYOUT_WARNED``); callers that have it in scope should pass
-    it so honoring many legacy marker dirs under one tree warns once, not per dir.
+    A retired marker file (``INCOMPLETE.txt``, ``SHARED_LAYER_REUSE.txt``)
+    raises ``RetiredPerfDataLayoutError``; a malformed sidecar raises
+    ``ValueError``.
     """
-    warn_scope = data_dir if data_dir is not None else version_path
+    _reject_retired_markers(version_path)
 
     declared_reuse: dict | None = None
     reuse_yaml_path = os.path.join(version_path, REUSE_YAML_MARKER)
-    legacy_reuse_path = os.path.join(version_path, SHARED_LAYER_REUSE_MARKER)
     if os.path.isfile(reuse_yaml_path):
         parsed = _parse_reuse_yaml(reuse_yaml_path)
         declared_reuse = parsed if parsed["entries"] else None
-    elif os.path.isfile(legacy_reuse_path):
-        _warn_legacy_marker_once(warn_scope, SHARED_LAYER_REUSE_MARKER, REUSE_YAML_MARKER)
-        declared_reuse = {"entries": [], "legacy": True}
 
     partial_tables: frozenset[str] = frozenset()
-    unusable = False
     meta_yaml_path = os.path.join(version_path, COLLECTION_META_MARKER)
-    legacy_incomplete_path = os.path.join(version_path, INCOMPLETE_MARKER)
     if os.path.isfile(meta_yaml_path):
         partial_tables = _collection_meta_partial_tables(
             _load_collection_meta_yaml(meta_yaml_path, cache=cache_collection_meta)
         )
-    elif os.path.isfile(legacy_incomplete_path):
-        _warn_legacy_marker_once(warn_scope, INCOMPLETE_MARKER, COLLECTION_META_MARKER)
-        # INCOMPLETE.txt predates per-table provenance, so there is no safe way
-        # to identify which rows/tables succeeded. Keep the legacy fail-closed
-        # whole-directory behavior only for this unstructured marker.
-        unusable = True
 
     return {
         "declared_reuse": declared_reuse,
-        "partial": bool(partial_tables) or unusable,
+        "partial": bool(partial_tables),
         "partial_tables": partial_tables,
-        "unusable": unusable,
         "has_perf": _database_version_dir_has_perf_files(version_path),
     }
 
 
-def _database_version_dir_is_declared(version_path: str, *, data_dir: str | None = None) -> bool:
+def _database_version_dir_is_declared(version_path: str) -> bool:
     if not os.path.isdir(version_path):
         return False
-    state = _version_dir_state(version_path, data_dir=data_dir)
-    if state["unusable"]:
-        return False
+    state = _version_dir_state(version_path)
     return bool(state["has_perf"]) or state["declared_reuse"] is not None
 
 
 # Alias of the canonical set in operations/base.py (which lists every
 # standalone copy that must stay in sync).
 KNOWN_BACKEND_DIRS = _KNOWN_BACKEND_DIRS
-_LEGACY_LAYOUT_WARNED: set[str] = set()
-
-
-def _has_legacy_op_layout(version_path: str) -> bool:
-    """Backend-first FPM tables are canonical; only OP data needs migration."""
-    try:
-        entries = os.listdir(version_path)
-    except OSError:
-        return False
-    return any(
-        not entry.startswith(".")
-        and entry != "fpm_forward_perf.parquet"
-        and (entry.endswith((".parquet", ".txt")) or entry in {"reuse.yaml", "collection_meta.yaml"})
-        and os.path.isfile(os.path.join(version_path, entry))
-        for entry in entries
-    )
 
 
 def _iter_backend_version_dirs(data_dir: str, backend: str):
-    """Yield (version, version_path) for a backend across BOTH tree layouts.
+    """Yield (version, version_path) for a backend.
 
     Family layout: <data_dir>/<family>/<backend>/<version> — any first-level
-    directory whose name is not a known backend dir is a family dir. Legacy
-    layout: <data_dir>/<backend>/<version> (warns once per tree for OP data;
-    this is the canonical layout for FPM tables).
+    directory whose name is not a known backend dir is a family dir.
+    Backend-first: <data_dir>/<backend>/<version>, the layout of FPM tables;
+    operation data there raises ``RetiredPerfDataLayoutError``.
     A (backend, version) may yield several paths — one per family dir holding
     it — and callers aggregate.
     """
@@ -1070,16 +1024,9 @@ def _iter_backend_version_dirs(data_dir: str, backend: str):
         entry_path = os.path.join(data_dir, entry)
         if entry.startswith(".") or not os.path.isdir(entry_path):
             continue
-        if entry == backend:  # canonical FPM or legacy OP layout
-            for version, version_path in _iter_version_subdirs(entry_path):
-                if data_dir not in _LEGACY_LAYOUT_WARNED and _has_legacy_op_layout(version_path):
-                    _LEGACY_LAYOUT_WARNED.add(data_dir)
-                    logger.warning(
-                        "Legacy perf-data layout (<backend>/<version>) found under %s; "
-                        "migrate to <family>/<backend>/<version> (Collector V3 design §3)",
-                        data_dir,
-                    )
-                yield version, version_path
+        if entry == backend:  # FPM tables only
+            _reject_backend_first_op_data(data_dir, backend)
+            yield from _iter_version_subdirs(entry_path)
         elif entry not in KNOWN_BACKEND_DIRS:  # family dir
             backend_path = os.path.join(entry_path, backend)
             if os.path.isdir(backend_path):
@@ -1101,7 +1048,8 @@ def _declared_versions(data_dir: str, backend: str) -> set[str]:
     """Versions declared for a backend: >=1 path passes the per-dir check."""
     declared: set[str] = set()
     for version, version_path in _iter_backend_version_dirs(data_dir, backend):
-        if version not in declared and _database_version_dir_is_declared(version_path, data_dir=data_dir):
+        _reject_retired_markers(version_path)  # every path, whatever the listing order
+        if version not in declared and _database_version_dir_is_declared(version_path):
             declared.add(version)
     return declared
 
@@ -1112,12 +1060,15 @@ def is_shared_layer_marker_only_version(
     version: str,
     systems_paths: str | list[str] | None = None,
 ) -> bool:
-    """True when a declared version has only the shared-layer marker and no measured files."""
+    """True when a declared version has only declared reuse (``reuse.yaml``) and no measured files."""
+    version_paths = [
+        path for path, _data_dir in _iter_database_version_paths(system, backend, version, systems_paths=systems_paths)
+    ]
+    for version_path in version_paths:
+        _reject_retired_markers(version_path)  # every path, whatever the listing order
     saw_marker = False
-    for version_path, data_dir in _iter_database_version_paths(system, backend, version, systems_paths=systems_paths):
-        state = _version_dir_state(version_path, data_dir=data_dir)
-        if state["unusable"]:
-            continue
+    for version_path in version_paths:
+        state = _version_dir_state(version_path)
         if state["has_perf"]:
             return False
         saw_marker = saw_marker or state["declared_reuse"] is not None
@@ -1280,7 +1231,7 @@ def _strict_provenance_enabled(strict_provenance: bool | None) -> bool:
 
 def _warn_strict_provenance_once(kind: str, key: str, message: str) -> None:
     """One-time-per-(kind, key) warning, mirroring this module's other
-    warn-once helpers (e.g. ``_warn_legacy_marker_once``)."""
+    warn-once helpers (e.g. ``_warn_unparseable_sibling_version_once``)."""
     dedupe_key = (kind, key)
     if dedupe_key in _STRICT_PROVENANCE_WARNED:
         return
@@ -1290,7 +1241,7 @@ def _warn_strict_provenance_once(kind: str, key: str, message: str) -> None:
 
 def _version_dir_data_filenames(version_path: str) -> list[str]:
     """Real perf-data filenames physically present in a version dir (excludes
-    dotfiles and the structured/legacy provenance marker files themselves).
+    dotfiles and the structured provenance marker files themselves).
 
     A nonexistent dir is a legitimate "no files" answer; any other ``OSError``
     (e.g. permission denied) propagates so ``_check_strict_provenance_coverage``
@@ -1388,16 +1339,12 @@ def _check_strict_provenance_coverage(version_path: str, *, strict: bool, only_t
 
 def _is_family_layout_version_dir(version_path: str, data_dir: str) -> bool:
     """True when ``version_path`` is ``<data_dir>/<family>/<backend>/<version>``
-    (3 path components under ``data_dir``), false for the legacy
-    ``<data_dir>/<backend>/<version>`` layout (2 components) or an
+    (3 path components under ``data_dir``), false for the backend-first
+    ``<data_dir>/<backend>/<version>`` directory (2 components) or an
     otherwise-unresolved path. ``collection_meta.yaml``/``reuse.yaml`` are a
-    family-layout-paired concept (design §7 item 1: "family tree first,
-    legacy layout as deprecated fallback for one transition window") -- a
-    legacy-shaped dir predates the V3 metadata regime entirely, so strict
-    provenance does not apply to it, mirroring how the engine resolver's
-    ``op_file_namespace_from_path`` (``perf_database/source_resolution.rs``)
-    treats legacy-shaped paths as structurally outside the comm-family
-    exclusion (Task 1's FIX-2).
+    family-layout-paired concept: a backend-first directory holds only the
+    FPM table, which carries its own metadata file, so strict provenance
+    does not apply to it.
     """
     try:
         rel = os.path.relpath(version_path, data_dir)
@@ -1414,7 +1361,7 @@ def _check_strict_provenance_for_request(paths: list[str], backend: str, data_di
     path's own ``reuse.yaml`` declares (design §6.3). A malformed
     ``reuse.yaml`` surfaces its existing ``ValueError`` in strict mode;
     non-strict warns instead (same contract as the sidecar-coverage check).
-    Legacy-layout primary dirs (see ``_is_family_layout_version_dir``) are
+    Backend-first FPM dirs (see ``_is_family_layout_version_dir``) are
     skipped entirely -- out of the V3 metadata regime's scope.
     """
     for version_path in paths:
@@ -1438,34 +1385,33 @@ def _check_strict_provenance_for_request(paths: list[str], backend: str, data_di
             _check_strict_provenance_coverage(os.path.dirname(donor_path), strict=strict, only_table=entry["table"])
 
 
-def _version_dir_unusable_for_request(
-    version_path: str, data_dir: str, *, strict: bool, cache_collection_meta: bool = False
-) -> bool:
-    """Return whether a request must reject the whole version directory.
+def _check_version_dir_for_request(version_path: str, *, strict: bool, cache_collection_meta: bool = False) -> None:
+    """Check one version directory that a request reads.
 
-    Structured ``collection_meta.yaml`` partial status is intentionally *not*
-    grounds for rejection: valid primary rows are loaded and sibling versions
-    fill only missing shapes. Whole-directory rejection remains only for the
-    unstructured legacy ``INCOMPLETE.txt`` marker.
+    A retired marker file raises ``RetiredPerfDataLayoutError`` in both modes:
+    the file used to exclude or declare the directory, so the directory
+    cannot be read as if the file were absent. Structured
+    ``collection_meta.yaml`` partial status is intentionally *not* grounds for
+    rejection: valid primary rows are loaded and sibling versions fill only
+    missing shapes.
 
     A malformed sidecar raises in strict mode; non-strict mode warns and lets
     normal loading continue, matching the existing request-scoped behavior.
 
     LOAD-GATE ONLY since the deprecation-cleanup PR: per-op source admission
     (the four-channel walk) moved into the engine
-    (``perf_database/source_resolution.rs``), which applies this same
-    predicate to every candidate dir. This Python copy remains the
-    ``get_database`` request gate's incomplete-check.
+    (``perf_database/source_resolution.rs``), which applies this same check
+    to every directory that contributes a source. This Python copy remains
+    the ``get_database`` request gate's check.
     """
     try:
-        return bool(
-            _version_dir_state(version_path, data_dir=data_dir, cache_collection_meta=cache_collection_meta)["unusable"]
-        )
+        _version_dir_state(version_path, cache_collection_meta=cache_collection_meta)
+    except RetiredPerfDataLayoutError:
+        raise
     except ValueError as e:
         if strict:
             raise StrictProvenanceError(str(e)) from e
         _warn_strict_provenance_once("malformed-sidecar", version_path, str(e))
-        return False
 
 
 def get_database(
@@ -1552,11 +1498,14 @@ def get_database(
             continue
 
         data_dir_abs = os.path.join(systems_root, data_dir)
+        # A root in a retired shape stops the search: skipping it would hand
+        # the query to a later root or to sibling versions without a word.
         paths = [p for v, p in _iter_backend_version_dirs(data_dir_abs, backend) if v == version]
-        is_incomplete = bool(paths) and all(
-            _version_dir_unusable_for_request(p, data_dir_abs, strict=effective_strict) for p in paths
-        )
-        if paths and not is_incomplete:
+        for comm_backend in ("nccl", "oneccl"):
+            _reject_backend_first_op_data(data_dir_abs, comm_backend)
+        for path in paths:
+            _check_version_dir_for_request(path, strict=effective_strict)
+        if paths:
             request_key = (tuple(sorted(paths)), backend)
             try:
                 database = databases_cache[cache_key][backend][version]
@@ -1576,6 +1525,8 @@ def get_database(
                     )
                     databases_cache[cache_key][backend][version] = database
                     return database
+                except RetiredPerfDataLayoutError:
+                    raise
                 except Exception:
                     if effective_strict:
                         raise
@@ -1613,15 +1564,7 @@ def get_database(
                 if missing_data_candidate is None:
                     missing_data_candidate = (systems_root, cache_key)
                 continue
-            if is_incomplete:
-                logger.warning(
-                    f"data for {system=}, {backend=}, {version=} is marked incomplete in either layout, "
-                    "continuing searching"
-                )
-            else:
-                logger.warning(
-                    f"no data found for {system=}, {backend=}, {version=} in either layout, continuing searching"
-                )
+            logger.warning(f"no data found for {system=}, {backend=}, {version=}, continuing searching")
 
     if dirless_next_candidate is not None:
         systems_root, cache_key = dirless_next_candidate
@@ -1852,9 +1795,8 @@ def _iter_database_refs_for_system(systems_root: str, system: str, system_spec: 
             version_paths[version].append(version_path)
 
         for version in sorted(version_paths):
-            paths = version_paths[version]
-            if all(_version_dir_state(p, data_dir=data_dir)["unusable"] for p in paths):
-                continue
+            for version_path in version_paths[version]:
+                _version_dir_state(version_path)  # a retired marker file or a malformed sidecar raises
             yield system, backend_name, version, systems_root
 
 
@@ -2812,10 +2754,11 @@ class PerfDatabase:
         ``self.data_provenance[op_file_basename]`` (entry shape
         ``{version, path, channel, exists}``), and re-emits the resolver's
         structured warnings through the module's established registries
-        (legacy-marker/layout deprecations, unparseable siblings, strict
-        sidecar problems, low-fidelity cross-backend fills). Strict-mode
-        failures (malformed sidecar metadata with ``strict_provenance``)
-        raise ``ValueError`` exactly like the retired in-Python resolver.
+        (unparseable siblings, strict sidecar problems, low-fidelity
+        cross-backend fills). Strict-mode failures (malformed sidecar
+        metadata with ``strict_provenance``) raise ``ValueError`` exactly
+        like the retired in-Python resolver, and so does operation data in a
+        ``<backend>/<version>`` directory or a retired marker file.
         """
         import aisim_core as _core
 
@@ -2844,30 +2787,11 @@ class PerfDatabase:
         """Re-emit the engine resolver's structured warning events through the
         module's own loggers and warn-once registries, preserving the retired
         in-Python resolver's exact messages and dedupe granularity (global
-        per-tree for layout/marker/unparseable warnings; per-database for the
+        per-tree for unparseable warnings; per-database for the
         low-fidelity cross-backend warning)."""
         for event in events:
             kind, args = event["kind"], event["args"]
-            if kind == "primary_veto":
-                logger.warning(
-                    "Not admitting primary source %s for %s: version dir %s carries legacy %s "
-                    "without table/shape-level coverage metadata; sibling sources may still fill.",
-                    args[0],
-                    args[1],
-                    args[2],
-                    INCOMPLETE_MARKER,
-                )
-            elif kind == "legacy_layout":
-                if args[0] not in _LEGACY_LAYOUT_WARNED:
-                    _LEGACY_LAYOUT_WARNED.add(args[0])
-                    logger.warning(
-                        "Legacy perf-data layout (<backend>/<version>) found under %s; "
-                        "migrate to <family>/<backend>/<version> (Collector V3 design §3)",
-                        args[0],
-                    )
-            elif kind == "legacy_marker":
-                _warn_legacy_marker_once(args[0], args[1], args[2])
-            elif kind == "malformed_sidecar":
+            if kind == "malformed_sidecar":
                 _warn_strict_provenance_once("malformed-sidecar", args[0], args[1])
             elif kind == "malformed_reuse":
                 _warn_strict_provenance_once("malformed-reuse", args[0], args[1])

@@ -39,6 +39,20 @@ python/aisim/src/aisim_core/systems/data/
     reuse.yaml                  # only when reuse is declared
 ```
 
+Operation tables are read only from `<system>/<family>/<backend>/<version>/`. From a
+`<system>/<backend>/<version>/` directory only the whole-forward FPM table
+(`fpm_forward_perf.parquet`, with its metadata) is read. AISim 0.15.0 is the last release
+that reads operation tables (`<table>_perf.parquet`, `<table>_perf.txt`) and their
+`collection_meta.yaml` and `reuse.yaml` from `<system>/<backend>/<version>/`, and the last
+that reads the `INCOMPLETE.txt` and `SHARED_LAYER_REUSE.txt` marker files. A data root that
+still has one of these fails with an error that names the directory; it is not read and not
+skipped, so another root or version cannot answer in its place. Record a partial collection
+in `collection_meta.yaml` and declared reuse in `reuse.yaml`. To convert an old data root,
+first move its tables with
+[`migrate_family_layout.py`](../../../python/aisim/tools/perf_database/migrate_family_layout.py),
+then convert its marker files with
+[`migrate_markers.py`](../../../python/aisim/tools/perf_database/migrate_markers.py).
+
 `collector/<backend>/registry.py` names runnable operations; `PerfFile` names
 tables; `collector/op_backend_catalog.yaml` maps tables to management families.
 `collector/framework_manifest.yaml` resolves each producing framework/family to

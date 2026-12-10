@@ -19,7 +19,7 @@ admitted source is recorded into ``PerfDatabase.data_provenance``.
 These tests call ``PerfDatabase._build_op_sources`` directly against
 synthetic on-disk trees — no CSV/parquet content is ever read by that
 function, only path existence, so stub file contents are fine (mirrors
-``tests/unit/sdk/database/test_dual_layout_discovery.py``).
+``tests/unit/sdk/database/test_layout_discovery.py``).
 """
 
 from __future__ import annotations
@@ -37,7 +37,7 @@ from aisim_core.data.default_systems import default_systems_path
 from aisim_core.sdk import common
 from aisim_core.sdk.engine_table_view import fetch_table_view
 from aisim_core.sdk.operations.base import resolve_op_data_path
-from aisim_core.sdk.perf_database import PerfDatabase, get_database
+from aisim_core.sdk.perf_database import PerfDatabase, RetiredPerfDataLayoutError, get_database
 
 pytestmark = pytest.mark.unit
 
@@ -158,15 +158,14 @@ def test_primary_only_when_no_siblings(systems_root: Path) -> None:
     assert db.data_provenance["gemm_perf.parquet"][0]["exists"] is True
 
 
-@pytest.mark.parametrize("op_layout", [None, "family", "legacy"], ids=["fpm-only", "family-op", "legacy-op"])
-def test_fpm_source_report_preserves_paths_and_warning_contract(systems_root: Path, caplog, op_layout) -> None:
+@pytest.mark.parametrize("family_op", [False, True], ids=["fpm-only", "family-op"])
+def test_fpm_source_report_preserves_paths(systems_root: Path, caplog, family_op) -> None:
     caplog.set_level(logging.WARNING)
     fpm_path = "data/h100_sxm/vllm/0.29.0/fpm_forward_perf.parquet"
     _write(systems_root, fpm_path)
     _write(systems_root, "data/h100_sxm/vllm/0.29.0/fpm_forward_perf.metadata.json", b"{}")
-    if op_layout is not None:
-        prefix = "gemm/" if op_layout == "family" else ""
-        _write(systems_root, f"data/h100_sxm/{prefix}vllm/0.29.0/gemm_perf.parquet")
+    if family_op:
+        _write(systems_root, "data/h100_sxm/gemm/vllm/0.29.0/gemm_perf.parquet")
 
     db = _build_db(systems_root, backend="vllm", version="0.29.0")
     for _ in range(2):
@@ -178,8 +177,110 @@ def test_fpm_source_report_preserves_paths_and_warning_contract(systems_root: Pa
     assert db.data_provenance["fpm_forward_perf.parquet"] == [
         {"version": "0.29.0", "path": str(systems_root / fpm_path), "channel": "primary", "exists": True}
     ]
-    layout_warnings = [record for record in caplog.records if "Legacy perf-data layout" in record.getMessage()]
-    assert len(layout_warnings) == (1 if op_layout == "legacy" else 0)
+    # The backend-first directory is where the FPM table belongs: nothing to report.
+    assert not caplog.records
+
+
+def _retired_layout_message(systems_root: Path, backend: str, version: str) -> str:
+    data_dir = systems_root / "data/h100_sxm"
+    return (
+        f"{data_dir / backend / version}: operation tables in a <backend>/<version> directory are no longer read "
+        f"(AISim 0.15.0 is the last release that reads them). Move them to {data_dir}/<family>/{backend}/<version>/"
+    )
+
+
+@pytest.mark.parametrize("shared_layer", [True, False], ids=["shared-layer", "own-rows-only"])
+def test_operation_table_next_to_fpm_table_is_an_error(systems_root: Path, shared_layer: bool) -> None:
+    """An operation table in the FPM directory used to be read as the
+    primary. Both the Python path lookup and the engine resolver refuse it."""
+    _write(systems_root, "data/h100_sxm/vllm/0.29.0/fpm_forward_perf.parquet")
+    _write(systems_root, "data/h100_sxm/vllm/0.29.0/fpm_forward_perf.metadata.json", b"{}")
+    _write(systems_root, "data/h100_sxm/vllm/0.29.0/gemm_perf.parquet")
+    expected = _retired_layout_message(systems_root, "vllm", "0.29.0")
+
+    db = _build_db(systems_root, backend="vllm", version="0.29.0", database_mode="HYBRID" if shared_layer else "SOL")
+    assert db.enable_shared_layer is shared_layer
+    with pytest.raises(RetiredPerfDataLayoutError) as excinfo:
+        _sources_for(db, systems_root, common.PerfDataFilename.gemm)
+    assert str(excinfo.value).startswith(expected)
+
+    # The engine resolver on its own, handed the path directly.
+    system_data_root = str(systems_root / "data" / "h100_sxm")
+    primary = str(systems_root / "data/h100_sxm/vllm/0.29.0/gemm_perf.parquet")
+    with pytest.raises(ValueError) as excinfo:
+        db._build_op_sources(common.PerfDataFilename.gemm, primary, system_data_root)
+    assert expected in str(excinfo.value)
+    assert "gemm_perf.parquet" not in db.data_provenance
+
+
+@pytest.mark.parametrize("channel", ["declared_reuse", "fallback", "cross_backend"])
+def test_backend_first_donor_table_is_an_error(systems_root: Path, channel: str) -> None:
+    """A table in ``<backend>/<version>`` used to fill gaps through every
+    reuse channel. It is an error wherever it would have been a source."""
+    backend, requested = "trtllm", "1.0.0"
+    _write(systems_root, f"data/h100_sxm/gemm/{backend}/{requested}/gemm_perf.parquet")
+    donor_backend, donor_version = ("sglang", "0.5.14") if channel == "cross_backend" else (backend, "0.9.0")
+    if channel == "declared_reuse":
+        _write_yaml(
+            systems_root,
+            f"data/h100_sxm/gemm/{backend}/{requested}/reuse.yaml",
+            {"reuse": [_reuse_entry("gemm_perf", donor_version)]},
+        )
+    if channel == "cross_backend":
+        _write_manifest(systems_root, [("gemm_perf.parquet", "shared_kernel", "shared", [backend, donor_backend])])
+
+    db = _build_db(systems_root, backend=backend, version=requested)
+    _sources_for(db, systems_root, common.PerfDataFilename.gemm)
+    assert _channels(db, "gemm_perf.parquet") == ["primary"]
+
+    _write(systems_root, f"data/h100_sxm/{donor_backend}/{donor_version}/gemm_perf.parquet")
+    db = _build_db(systems_root, backend=backend, version=requested)
+    with pytest.raises(ValueError) as excinfo:
+        _sources_for(db, systems_root, common.PerfDataFilename.gemm)
+    assert _retired_layout_message(systems_root, donor_backend, donor_version) in str(excinfo.value)
+
+    # The same donor in the family layout is admitted.
+    (systems_root / f"data/h100_sxm/{donor_backend}/{donor_version}/gemm_perf.parquet").unlink()
+    _write(systems_root, f"data/h100_sxm/gemm/{donor_backend}/{donor_version}/gemm_perf.parquet")
+    db = _build_db(systems_root, backend=backend, version=requested)
+    _sources_for(db, systems_root, common.PerfDataFilename.gemm)
+    assert _channels(db, "gemm_perf.parquet") == ["primary", channel]
+
+
+@pytest.mark.parametrize("marker", ["INCOMPLETE.txt", "SHARED_LAYER_REUSE.txt"])
+@pytest.mark.parametrize("channel", ["declared_reuse", "fallback", "cross_backend"])
+def test_retired_marker_in_a_donor_directory_is_an_error(systems_root: Path, channel: str, marker: str) -> None:
+    """``INCOMPLETE.txt`` used to take a donor directory out of every reuse
+    channel without a word. A donor directory that carries a retired marker
+    file is an error that names the directory and the file."""
+    backend, requested = "trtllm", "1.0.0"
+    _write(systems_root, f"data/h100_sxm/gemm/{backend}/{requested}/gemm_perf.parquet")
+    donor_backend, donor_version = ("sglang", "0.5.14") if channel == "cross_backend" else (backend, "0.9.0")
+    donor_dir = f"data/h100_sxm/gemm/{donor_backend}/{donor_version}"
+    _write(systems_root, f"{donor_dir}/gemm_perf.parquet")
+    if channel == "declared_reuse":
+        _write_yaml(
+            systems_root,
+            f"data/h100_sxm/gemm/{backend}/{requested}/reuse.yaml",
+            {"reuse": [_reuse_entry("gemm_perf", donor_version)]},
+        )
+    if channel == "cross_backend":
+        _write_manifest(systems_root, [("gemm_perf.parquet", "shared_kernel", "shared", [backend, donor_backend])])
+
+    db = _build_db(systems_root, backend=backend, version=requested)
+    _sources_for(db, systems_root, common.PerfDataFilename.gemm)
+    assert _channels(db, "gemm_perf.parquet") == ["primary", channel]
+
+    _write(systems_root, f"{donor_dir}/{marker}", b"left over from an older collector\n")
+    db = _build_db(systems_root, backend=backend, version=requested)
+    with pytest.raises(ValueError) as excinfo:
+        _sources_for(db, systems_root, common.PerfDataFilename.gemm)
+    assert f"{systems_root / donor_dir}: {marker} is a retired marker file" in str(excinfo.value)
+
+    # With the shared layer off the donor is never read, so its marker is not either.
+    db = _build_db(systems_root, backend=backend, version=requested, database_mode="SOL")
+    _sources_for(db, systems_root, common.PerfDataFilename.gemm)
+    assert _channels(db, "gemm_perf.parquet") == ["primary"]
 
 
 # ---------------------------------------------------------------------------
@@ -206,25 +307,6 @@ def test_declared_reuse_channel_admits_newer_donor_in_isolation(systems_root: Pa
     assert sources[1][0].endswith(f"moe/{backend}/{donor}/moe_perf.parquet")
     assert sources[1][1] is None  # declared donors are unfiltered, same as primary
     assert _channels(db, "moe_perf.parquet") == ["primary", "declared_reuse"]
-
-
-def test_declared_reuse_rejects_legacy_incomplete_donor(systems_root: Path) -> None:
-    """A declared legacy-layout donor carrying INCOMPLETE.txt is unusable."""
-    backend, requested, donor = "sglang", "0.5.12", "0.5.14"
-    _write(systems_root, f"data/h100_sxm/gemm/{backend}/{requested}/gemm_perf.parquet")
-    _write_yaml(
-        systems_root,
-        f"data/h100_sxm/gemm/{backend}/{requested}/reuse.yaml",
-        {"reuse": [_reuse_entry("gemm_perf", donor)]},
-    )
-    _write(systems_root, f"data/h100_sxm/{backend}/{donor}/gemm_perf.parquet")
-    _write(systems_root, f"data/h100_sxm/{backend}/{donor}/INCOMPLETE.txt", b"partial collection\n")
-
-    db = _build_db(systems_root, backend=backend, version=requested)
-    sources = _sources_for(db, systems_root, common.PerfDataFilename.gemm)
-
-    assert _channels(db, "gemm_perf.parquet") == ["primary"]
-    assert all(donor not in path for path, _ in sources)
 
 
 def test_declared_reuse_works_with_no_primary_data_at_all(systems_root: Path) -> None:
@@ -268,20 +350,6 @@ def test_fallback_nearest_earlier_descending_no_manifest_needed(systems_root: Pa
 
     assert _versions(db, "gemm_perf.parquet") == ["1.0.0", "0.9.0", "0.8.0"]
     assert _channels(db, "gemm_perf.parquet") == ["primary", "fallback", "fallback"]
-
-
-def test_fallback_rejects_legacy_incomplete_donor(systems_root: Path) -> None:
-    """Implicit same-backend fallback must honor the legacy whole-dir veto."""
-    backend, requested, donor = "trtllm", "1.0.0", "0.9.0"
-    _write(systems_root, f"data/h100_sxm/gemm/{backend}/{requested}/gemm_perf.parquet")
-    _write(systems_root, f"data/h100_sxm/{backend}/{donor}/gemm_perf.parquet")
-    _write(systems_root, f"data/h100_sxm/{backend}/{donor}/INCOMPLETE.txt", b"partial collection\n")
-
-    db = _build_db(systems_root, backend=backend, version=requested)
-    sources = _sources_for(db, systems_root, common.PerfDataFilename.gemm)
-
-    assert _channels(db, "gemm_perf.parquet") == ["primary"]
-    assert all(donor not in path for path, _ in sources)
 
 
 def test_fallback_excludes_newer_than_requested(systems_root: Path) -> None:
@@ -448,29 +516,6 @@ def test_full_channel_order_declared_then_fallback_nearest_then_cross_backend(sy
 # ---------------------------------------------------------------------------
 
 
-def test_cross_backend_rejects_legacy_incomplete_donor(systems_root: Path) -> None:
-    """Cross-backend fill must not admit an INCOMPLETE legacy directory."""
-    backend, requested = "trtllm", "1.0.0"
-    donor_backend, donor_version = "sglang", "0.5.14"
-    _write(systems_root, f"data/h100_sxm/gemm/{backend}/{requested}/gemm_perf.parquet")
-    _write(systems_root, f"data/h100_sxm/{donor_backend}/{donor_version}/gemm_perf.parquet")
-    _write(
-        systems_root,
-        f"data/h100_sxm/{donor_backend}/{donor_version}/INCOMPLETE.txt",
-        b"partial collection\n",
-    )
-    _write_manifest(
-        systems_root,
-        [("gemm_perf.parquet", "shared_kernel", "shared", [backend, donor_backend])],
-    )
-
-    db = _build_db(systems_root, backend=backend, version=requested)
-    sources = _sources_for(db, systems_root, common.PerfDataFilename.gemm)
-
-    assert _channels(db, "gemm_perf.parquet") == ["primary"]
-    assert all(donor_backend not in path for path, _ in sources)
-
-
 def test_loaded_rows_keep_primary_and_fill_only_missing_shapes(systems_root: Path) -> None:
     """Exercise the LOADED table (the engine view): overlap is first-wins;
     fallback fills only gaps."""
@@ -622,12 +667,11 @@ def test_missing_framework_comm_primary_reuses_earlier_table(systems_root: Path)
     assert _channels(db, "trtllm_alltoall_perf.parquet") == ["primary", "fallback"]
 
 
-def test_legacy_primary_infers_comm_namespace_and_blocks_forbidden_channels(systems_root: Path) -> None:
-    """An existing legacy primary still gets the comm policy when canonical
-    family-first copies identify its namespace. This pins default-engine
-    parity for user-provided transition trees."""
+def test_missing_comm_primary_infers_namespace_and_blocks_forbidden_channels(systems_root: Path) -> None:
+    """A missing primary still gets the comm policy when family copies of
+    the table identify its namespace: a declared donor and a cross-backend
+    donor are both refused."""
     backend, requested, older, declared = "trtllm", "2.0.0", "1.0.0", "3.0.0"
-    _write(systems_root, f"data/h100_sxm/{backend}/{requested}/custom_allreduce_perf.parquet")
     _write(systems_root, f"data/h100_sxm/comm/{backend}/{older}/custom_allreduce_perf.parquet")
     _write(systems_root, f"data/h100_sxm/comm/{backend}/{declared}/custom_allreduce_perf.parquet")
     _write(systems_root, "data/h100_sxm/comm/sglang/0.5.14/custom_allreduce_perf.parquet")
@@ -647,6 +691,7 @@ def test_legacy_primary_infers_comm_namespace_and_blocks_forbidden_channels(syst
     assert len(sources) == 2
     assert _channels(db, "custom_allreduce_perf.parquet") == ["primary", "fallback"]
     assert _versions(db, "custom_allreduce_perf.parquet") == [requested, older]
+    assert db.data_provenance["custom_allreduce_perf.parquet"][0]["exists"] is False
 
 
 def test_unknown_comm_storage_backend_fails_closed(systems_root: Path) -> None:
@@ -672,15 +717,14 @@ def test_unknown_comm_storage_backend_fails_closed(systems_root: Path) -> None:
 
 
 @pytest.mark.parametrize("storage_backend", ["vllm", "futurelib"])
-def test_legacy_comm_override_preserves_physical_backend(systems_root: Path, storage_backend: str) -> None:
-    """Family inference must not replace a legacy path's physical backend.
+def test_comm_override_preserves_physical_backend(systems_root: Path, storage_backend: str) -> None:
+    """Family inference must not replace a backend-first path's physical backend.
 
     Both a validated-but-mismatched framework and an unknown backend are
     primary-only for a TRT-LLM request.
     """
     requested, older = "2.0.0", "1.0.0"
     primary = systems_root / f"data/h100_sxm/{storage_backend}/{requested}/custom_allreduce_perf.parquet"
-    _write(systems_root, str(primary.relative_to(systems_root)))
     _write(systems_root, f"data/h100_sxm/comm/trtllm/{older}/custom_allreduce_perf.parquet")
 
     db = _build_db(systems_root, backend="trtllm", version=requested)
@@ -725,50 +769,31 @@ def test_library_communication_stays_primary_only(
 # ---------------------------------------------------------------------------
 
 
-def test_legacy_incomplete_primary_not_admitted_donors_still_fill(
-    systems_root: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """The unstructured legacy INCOMPLETE marker remains a whole-dir veto."""
+@pytest.mark.parametrize("marker", ["INCOMPLETE.txt", "SHARED_LAYER_REUSE.txt"])
+def test_retired_marker_in_the_primary_directory_is_an_error(systems_root: Path, marker: str) -> None:
+    """``INCOMPLETE.txt`` used to veto the primary and let earlier versions
+    answer in its place. The primary is neither read nor replaced: the
+    request fails and names the directory."""
     backend, requested, earlier = "trtllm", "1.0.0", "0.9.0"
-    _write(systems_root, f"data/h100_sxm/{backend}/{requested}/gemm_perf.parquet")
-    _write(systems_root, f"data/h100_sxm/{backend}/{requested}/INCOMPLETE.txt", b"partial collection\n")
+    primary_dir = systems_root / f"data/h100_sxm/gemm/{backend}/{requested}"
+    _write(systems_root, f"data/h100_sxm/gemm/{backend}/{requested}/gemm_perf.parquet")
+    _write(systems_root, f"data/h100_sxm/gemm/{backend}/{requested}/{marker}", b"partial collection\n")
     _write(systems_root, f"data/h100_sxm/gemm/{backend}/{earlier}/gemm_perf.parquet")
+    expected = f"{primary_dir}: {marker} is a retired marker file"
 
     db = _build_db(systems_root, backend=backend, version=requested)
-    with caplog.at_level(logging.WARNING):
-        sources = _sources_for(db, systems_root, common.PerfDataFilename.gemm)
+    with pytest.raises(RetiredPerfDataLayoutError) as excinfo:
+        _sources_for(db, systems_root, common.PerfDataFilename.gemm)
+    assert str(excinfo.value).startswith(expected)
 
-    provenance = db.data_provenance["gemm_perf.parquet"]
-    assert [e["channel"] for e in provenance] == ["fallback"]
-    assert provenance[0]["version"] == earlier
-    assert [path for path, _ in sources] == [e["path"] for e in provenance]
-    assert not any(f"{backend}/{requested}/gemm_perf.parquet" in path for path, _ in sources)
-    assert any("INCOMPLETE.txt" in r.getMessage() and requested in r.getMessage() for r in caplog.records)
-
-
-def test_structured_partial_legacy_primary_is_admitted_before_fallback(systems_root: Path) -> None:
-    """Structured partial means missing coverage, not invalid successful rows."""
-    backend, requested, earlier = "trtllm", "1.0.0", "0.9.0"
-    _write(systems_root, f"data/h100_sxm/{backend}/{requested}/gemm_perf.parquet")
-    _write_yaml(
-        systems_root,
-        f"data/h100_sxm/{backend}/{requested}/collection_meta.yaml",
-        {
-            "schema_version": 1,
-            "runtime": {"framework": backend, "version": requested},
-            "tables": {"gemm_perf": {"status": "partial"}},
-        },
-    )
-    _write(systems_root, f"data/h100_sxm/gemm/{backend}/{earlier}/gemm_perf.parquet")
-
-    db = _build_db(systems_root, backend=backend, version=requested)
-    sources = _sources_for(db, systems_root, common.PerfDataFilename.gemm)
-
-    provenance = db.data_provenance["gemm_perf.parquet"]
-    assert [e["channel"] for e in provenance] == ["primary", "fallback"]
-    assert [e["version"] for e in provenance] == [requested, earlier]
-    assert provenance[0]["exists"] is True
-    assert [path for path, _ in sources] == [e["path"] for e in provenance]
+    # The engine resolver on its own, with and without the shared layer.
+    system_data_root = str(systems_root / "data" / "h100_sxm")
+    for database_mode in ("HYBRID", "SOL"):
+        db = _build_db(systems_root, backend=backend, version=requested, database_mode=database_mode)
+        with pytest.raises(ValueError) as excinfo:
+            db._build_op_sources(common.PerfDataFilename.gemm, str(primary_dir / "gemm_perf.parquet"), system_data_root)
+        assert expected in str(excinfo.value)
+        assert "gemm_perf.parquet" not in db.data_provenance
 
 
 def test_structured_partial_family_primary_is_resolved_and_admitted(systems_root: Path) -> None:
@@ -790,24 +815,6 @@ def test_structured_partial_family_primary_is_resolved_and_admitted(systems_root
     assert [e["channel"] for e in provenance] == ["primary", "fallback"]
     assert provenance[0]["path"] == str(systems_root / primary_rel)
     assert provenance[0]["exists"] is True
-    assert [path for path, _ in sources] == [e["path"] for e in provenance]
-
-
-def test_legacy_incomplete_family_dir_is_skipped_by_resolver(systems_root: Path) -> None:
-    """Legacy INCOMPLETE still skips the family path because it has no coverage detail."""
-    backend, requested, earlier = "trtllm", "1.0.0", "0.9.0"
-    _write(systems_root, f"data/h100_sxm/gemm/{backend}/{requested}/gemm_perf.parquet")
-    _write(systems_root, f"data/h100_sxm/gemm/{backend}/{requested}/INCOMPLETE.txt", b"partial collection\n")
-    _write(systems_root, f"data/h100_sxm/gemm/{backend}/{earlier}/gemm_perf.parquet")
-
-    db = _build_db(systems_root, backend=backend, version=requested)
-    sources = _sources_for(db, systems_root, common.PerfDataFilename.gemm)
-
-    provenance = db.data_provenance["gemm_perf.parquet"]
-    assert [e["channel"] for e in provenance] == ["primary", "fallback"]
-    assert provenance[0]["exists"] is False
-    assert f"gemm/{backend}/{requested}" not in provenance[0]["path"]
-    assert provenance[1]["version"] == earlier
     assert [path for path, _ in sources] == [e["path"] for e in provenance]
 
 
@@ -856,11 +863,10 @@ def test_data_provenance_populated_per_op_file(systems_root: Path) -> None:
     assert set(db.data_provenance.keys()) == {"gemm_perf.parquet", "moe_perf.parquet"}
 
 
-def test_vetoed_primary_with_no_donor_loads_nothing_through_the_engine_view(systems_root: Path) -> None:
-    """An explicitly EMPTY source list must stay empty end to end (review
-    #1555 P1): a legacy INCOMPLETE.txt vetoes the primary, no donor is
-    admissible, ``_build_op_sources`` returns ``[]`` — and the engine view
-    must NOT fall back to re-resolving the vetoed primary file."""
+def test_retired_marker_fails_the_engine_view(systems_root: Path) -> None:
+    """End to end through the engine: a primary directory with a retired
+    marker file fails the table fetch. It must neither load the rows as if
+    the file were absent nor answer with an empty table."""
     import pyarrow as pa
     import pyarrow.parquet as pq
 
@@ -889,9 +895,7 @@ def test_vetoed_primary_with_no_donor_loads_nothing_through_the_engine_view(syst
         ),
         encoding="utf-8",
     )
-    # Legacy layout: the primary carries rows AND a legacy INCOMPLETE.txt
-    # (whole-dir veto, no collection_meta.yaml); no sibling/donor exists.
-    version_dir = systems_root / "data" / "h100_sxm" / "trtllm" / "1.0.0"
+    version_dir = systems_root / "data" / "h100_sxm" / "gemm" / "trtllm" / "1.0.0"
     version_dir.mkdir(parents=True)
     pq.write_table(
         pa.table(
@@ -909,14 +913,14 @@ def test_vetoed_primary_with_no_donor_loads_nothing_through_the_engine_view(syst
         ),
         version_dir / "gemm_perf.parquet",
     )
-    (version_dir / "INCOMPLETE.txt").write_text("partial collection\n")
-
     db = _build_db(systems_root, backend="trtllm", version="1.0.0")
-    sources = _sources_for(db, systems_root, common.PerfDataFilename.gemm)
-    assert sources == [], "the veto must yield an explicitly empty source list"
-
     view = fetch_table_view(db, "_gemm_data")
-    assert view is None or not view, f"the vetoed primary leaked into the engine view: {view!r}"
+    assert view[common.GEMMQuantMode.bfloat16][128][256][512]["latency"] == 7.25
+
+    (version_dir / "INCOMPLETE.txt").write_text("partial collection\n")
+    db = _build_db(systems_root, backend="trtllm", version="1.0.0")
+    with pytest.raises(ValueError, match=r"1\.0\.0: INCOMPLETE\.txt is a retired marker file"):
+        fetch_table_view(db, "_gemm_data")
 
 
 @pytest.mark.usefixtures("raw_data_coordinates")
