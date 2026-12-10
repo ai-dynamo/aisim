@@ -130,6 +130,13 @@ impl HeldPrefix {
 /// no tier time is.
 const NO_DEADLINE: u64 = u64::MAX;
 
+/// vLLM's sleep after an engine step that ran no forward
+/// (vllm/v1/engine/core.py, `_process_engine_step`). Replay prices other
+/// empty steps at zero, since they only poll. A repeated lookup stages
+/// restores: at zero, the repeats vLLM runs a sleep apart would all stage
+/// theirs at one timestamp.
+const EMPTY_STEP_SLEEP_MS: f64 = 1.0;
+
 pub(super) struct VllmG3OffloadAdapter {
     registry: SharedG3Tier,
     worker: usize,
@@ -143,6 +150,11 @@ pub(super) struct VllmG3OffloadAdapter {
     observed_completion_epoch: u64,
     /// Passes in which this rank scheduled work or emitted output.
     rank_progress: u64,
+    /// When the rank's waiting lookups repeat without a completion: one
+    /// empty step after a promotion evicted a G2 block that its own
+    /// request's lookup had counted. A worker in a pass reads it when the
+    /// pass ends, which is vLLM's next step.
+    relookup_at: Option<f64>,
     /// Bits of the deadline this rank last read, or [`NO_DEADLINE`].
     deadline: AtomicU64,
     /// The tier's epoch when `deadline` was read.
@@ -162,6 +174,7 @@ impl VllmG3OffloadAdapter {
             epoch: 0,
             observed_completion_epoch: 0,
             rank_progress: 0,
+            relookup_at: None,
             deadline: AtomicU64::new(NO_DEADLINE),
             // No tier reaches this epoch, so the first read misses.
             deadline_epoch: AtomicU64::new(u64::MAX),
@@ -232,6 +245,7 @@ impl VllmG3OffloadAdapter {
         // its own `prepare_write([key])`, a promotion protects only the blocks
         // it reserves: it may evict a later G2 hit of this same prefix, which
         // the walk then sees as missing.
+        let mut walked = held_len;
         for key in keys[held_len..].iter().copied() {
             match tier.planned_lookup(plan.as_ref(), key) {
                 Lookup::Hit => {}
@@ -272,6 +286,7 @@ impl VllmG3OffloadAdapter {
                     Probe::Miss => break,
                 },
             }
+            walked += 1;
         }
         // A walk that met no resident block has only counted its probes.
         let stats = &registry.stats;
@@ -286,6 +301,16 @@ impl VllmG3OffloadAdapter {
             RestWalk::read(tier, &registry, self.worker, keys, held)
         );
         let plan = plan.filter(|plan| !plan.reserved().is_empty());
+        // A victim among the keys the walk had passed is a block this lookup
+        // counted as held. Evicting any other block leaves the lookup as it
+        // was.
+        let stale = plan
+            .as_ref()
+            .is_some_and(|plan| keys[..walked].iter().any(|key| plan.evicts(*key)));
+        if stale {
+            // An earlier promotion's repeat comes first and covers this one.
+            self.relookup_at.get_or_insert(now + EMPTY_STEP_SLEEP_MS);
+        }
         let missing = plan
             .as_ref()
             .map(|plan| plan.reserved().to_vec())
@@ -333,7 +358,13 @@ impl VllmG3OffloadAdapter {
             let done = registry.take_completed_of(self.worker, self.client, now);
             (done, registry.completion_epoch)
         };
-        let progressed = !done.is_empty() || completion_epoch != self.observed_completion_epoch;
+        let progressed = !done.is_empty()
+            || completion_epoch != self.observed_completion_epoch
+            || self.relookup_at.is_some_and(|at| at <= now);
+        if progressed {
+            // The scheduler repeats the rank's waiting lookups.
+            self.relookup_at = None;
+        }
         self.observed_completion_epoch = completion_epoch;
         for completion in done {
             match completion.direction {
@@ -373,8 +404,8 @@ impl VllmG3OffloadAdapter {
 
     /// Replay asks every idle rank several times per timestamp, so the answer
     /// is kept until the tier is next locked for change. This rank's own
-    /// `observed_completion_epoch` moves only in [`Self::advance`], which
-    /// locks the tier.
+    /// `observed_completion_epoch` and `relookup_at` move only in
+    /// [`Self::stage`] and [`Self::advance`], which lock the tier.
     pub(super) fn next_deadline(&self) -> Option<f64> {
         let seen = self.deadline_epoch.load(Ordering::Acquire);
         if seen == self.registry.epoch() {
@@ -401,10 +432,14 @@ impl VllmG3OffloadAdapter {
     fn read_deadline(&self, registry: &G3Tier) -> Option<f64> {
         // A foreign worker may already have consumed the last completion.
         // Retain a dependency notification until this adapter observes it.
-        if registry.completion_epoch != self.observed_completion_epoch {
+        let tier = if registry.completion_epoch != self.observed_completion_epoch {
             Some(registry.current_time_ms())
         } else {
             registry.next_deadline_of(self.client)
+        };
+        match (tier, self.relookup_at) {
+            (Some(tier), Some(relookup)) => Some(tier.min(relookup)),
+            (tier, relookup) => tier.or(relookup),
         }
     }
 }
@@ -841,6 +876,43 @@ mod tests {
         assert!(g3.next_deadline().is_none() && !g3.has_work());
         assert!(g3.next_deadline().is_none());
         assert_eq!(registry.epoch(), epoch, "queries keep every kept deadline");
+    }
+
+    #[test]
+    fn a_second_evicting_promotion_keeps_the_first_repeat() {
+        // A block takes 10 s to read, so no completion comes first.
+        let (mut g3, mut tier, registry) = fixture_with_read_bandwidth(2, 1e-4);
+        let [x, y, a, b] = [8, 9, 1, 2].map(HostBlockKey::new);
+        seed(&mut tier, x);
+        seed(&mut tier, y);
+        let now = seed_secondary(&registry, &mut tier, &[a, b]);
+        g3.advance(&mut tier, now);
+        // Each promotion evicts the block in front of it in its own prefix.
+        assert!(g3.stage_new(&mut tier, Uuid::from_u128(1), &[x, a], now));
+        assert_eq!(tier.lookup(x), Lookup::Miss);
+        assert_eq!(g3.next_deadline(), Some(now + 1.0));
+        assert!(g3.stage_new(&mut tier, Uuid::from_u128(2), &[y, b], now + 0.5));
+        assert_eq!(tier.lookup(y), Lookup::Miss);
+        assert_eq!(g3.next_deadline(), Some(now + 1.0));
+        assert!(
+            g3.advance(&mut tier, now + 1.0),
+            "the waiting lookups repeat"
+        );
+        assert!(g3.next_deadline().is_some_and(|read| read > now + 1.0));
+    }
+
+    #[test]
+    fn a_promotion_that_evicts_another_prefix_repeats_no_lookup() {
+        let (mut g3, mut tier, registry) = fixture_with_read_bandwidth(2, 1e-4);
+        let [x, y, a] = [8, 9, 1].map(HostBlockKey::new);
+        seed(&mut tier, x);
+        seed(&mut tier, y);
+        let now = seed_secondary(&registry, &mut tier, &[a]);
+        g3.advance(&mut tier, now);
+        assert!(g3.stage_new(&mut tier, Uuid::from_u128(1), &[a], now));
+        assert_eq!(tier.lookup(x), Lookup::Miss);
+        // Only the read is left to wait for.
+        assert!(g3.next_deadline().is_some_and(|read| read > now + 1.0));
     }
 
     #[test]

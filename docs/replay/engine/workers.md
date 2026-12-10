@@ -682,7 +682,9 @@ The connector-specific copy timing is:
 - An engine that schedules nothing takes empty steps, each of which checks the
   connector. Replay prices them at zero, so such an engine sees a load when
   its copy ends. vLLM sleeps 1 ms after each empty step, so it schedules the
-  request a few milliseconds later.
+  request a few milliseconds later. The one empty step replay times is the
+  step after a [G3 restore](kv-cache.md#g3-offload) evicts G2 blocks of its
+  own request.
 
 Replay releases a load's CPU source-block pins when the copy finishes, but
 never before replay forms the issuing pass. A SimpleCPU copy can finish

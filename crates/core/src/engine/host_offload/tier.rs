@@ -178,6 +178,11 @@ impl ExternalPlan {
     pub(crate) fn victims(&self) -> &[HostBlockKey] {
         &self.victims
     }
+
+    /// Whether applying the plan evicts `key` without reserving it again.
+    pub(crate) fn evicts(&self, key: HostBlockKey) -> bool {
+        self.evicted.contains(&key) && !self.reserved.contains(&key)
+    }
 }
 
 /// The last block the searches of [`HostTier::oldest_evictable`] passed.
