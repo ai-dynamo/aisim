@@ -535,7 +535,7 @@ def _validate_clock(raw, gpus, *, drive_finished_s=None):
     # Rank 0 waits for rank 1's closing completion before the closing read, so
     # that wait is idle time inside the window. It shares the read budget. The
     # opening wait ends before the window starts and is not charged.
-    closing_wait = max(0.0, end["before_s"] - max(closing))
+    closing_wait = max(0.0, end["before_s"] - closing[0])
     budget = MAX_NVML_READ_FRACTION * duration
     details = {
         "boundary_displacement_s": displacement,

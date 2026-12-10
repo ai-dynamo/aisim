@@ -51,6 +51,7 @@ def test_frozen_trtllm_plan_binds_observer_and_points(tmp_path):
         (None, "shutdown", ()),
         (200.5, "short", ()),
         (200.5, "timeout", ()),
+        (200.5, "closing_wait", ()),
         (200.5, "shutdown", ("energy_start", "energy_end")),
         (200.5, "shutdown", ("energy_end",)),
     ],
@@ -76,6 +77,9 @@ def test_observed_campaign_publishes_both_points(tmp_path, monkeypatch, baseline
             options = {"count": 16}
             if mode == "short":
                 options = {"count": 6, "shutdown": False}
+            elif mode == "closing_wait":
+                # Rank 0 reaches the final boundary 60 ms before rank 1.
+                options["stamps"] = {(1, 13, "complete"): 3.81}
             elif mode == "timeout":
                 # Rank 1 never reports the closing completion; rank 0 gives up at the bound.
                 write_json = observer.write_json
@@ -88,7 +92,9 @@ def test_observed_campaign_publishes_both_points(tmp_path, monkeypatch, baseline
                 patch.setattr(observer, "write_json", drop)
                 patch.setattr(observer, "BOUNDARY_WAIT_S", 0.05)
                 options["advance"] = True
-            simulated.run(raw, patch, phase=cell.workload_kind, read_cost=0.005, **options)
+            fpm = simulated.run(raw, patch, phase=cell.workload_kind, read_cost=0.005, **options)
+            if mode == "closing_wait":
+                assert fpm["power"]["status"] == "measured"
             arms.append((cell, cell.cell_id, out, receipt | {"mean_w_per_gpu": baseline_power}, receipt))
             # The pod's pair is a pair of fixed relative links through the committed generation.
             for name in ("benchmark.json", "collector-provenance.json"):
@@ -110,6 +116,10 @@ def test_observed_campaign_publishes_both_points(tmp_path, monkeypatch, baseline
             if shifted_reads:
                 assert reason == "ambiguous_energy_boundaries"
                 assert clock["boundary_displacement_s"] == pytest.approx(30.005)
+            elif mode == "closing_wait":
+                assert reason == "ambiguous_energy_boundaries"
+                assert clock["closing_wait_s"] == pytest.approx(0.06)
+                assert clock["idle_budget_used"] == pytest.approx(0.07 / 0.04730)
             else:
                 assert reason is None
                 assert clock["boundary_displacement_s"] == pytest.approx(0.005)
@@ -126,7 +136,7 @@ def test_observed_campaign_publishes_both_points(tmp_path, monkeypatch, baseline
     measured = mode == "shutdown" and baseline_power is not None and not shifted_reads
     expected = pytest.approx(simulated.POWER_W) if measured else None
     reasons = {entry["power_unavailable_reason"] for entry in summary.values()}
-    if shifted_reads:
+    if shifted_reads or mode == "closing_wait":
         assert reasons == {"ambiguous_energy_boundaries"}
     elif mode == "short":
         # The observer's own reason reaches acceptance.json when the collector reports no power.
@@ -219,6 +229,35 @@ def test_closing_wait_shares_the_read_budget(tmp_path):
     assert details["closing_wait_s"] == pytest.approx(0.030) and details["closing_wait_s"] < budget
     assert details["idle_budget_used"] > 1
     assert reason == "ambiguous_energy_boundaries"
+
+
+@pytest.mark.parametrize(
+    ("leader_completion", "peer_completion", "expected_wait", "expected_reason"),
+    [
+        (3.18, 3.20, 0.03, None),
+        (3.14, 3.20, 0.07, "ambiguous_energy_boundaries"),
+        (3.20, 3.14, 0.01, None),
+    ],
+    ids=["leader_first_within_budget", "leader_first_over_budget", "peer_first"],
+)
+def test_asymmetric_closing_wait_uses_rank_zero_completion(
+    tmp_path, leader_completion, peer_completion, expected_wait, expected_reason
+):
+    # The closing read starts at 3.210 s; rank 0 is idle from its own completion,
+    # including any time spent waiting for rank 1's completion file.
+    completions = [1.0 + 0.22 * i for i in range(1, 10)]
+    root = _clock_files(
+        tmp_path,
+        leader=_rank(0, 1.0, [*completions, leader_completion], outside=0.002),
+        peer=_rank(1, 1.0, [*completions, peer_completion], outside=0.002),
+    )
+    reason, details = _validate_clock(root, {"GPU-0", "GPU-1"}, drive_finished_s=10.0)
+    # Two 1 ms reads share the 44.18 ms budget with rank 0's full closing wait.
+    assert details["nvml_read_s"] == pytest.approx(0.002)
+    assert details["closing_wait_s"] == pytest.approx(expected_wait)
+    assert details["common_energy_window_s"] == pytest.approx(2.209)
+    assert details["idle_budget_used"] == pytest.approx((0.002 + expected_wait) / 0.04418)
+    assert reason == expected_reason
 
 
 @pytest.mark.parametrize(
