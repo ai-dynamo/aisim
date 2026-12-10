@@ -6,6 +6,7 @@ import json
 import pytest
 from pydantic import ValidationError
 
+import aisim.recommend as recommend_module
 from aisim import EngineReplayRunnerFactory
 from aisim.config import CorePredictionConfig, CoreRecommendationConfig
 from aisim.config.engine import MtpDepthSearch, SchemeSpeculationConfig
@@ -196,6 +197,64 @@ def test_selected_hybrid_geometry_must_hold_role_context(role, context):
     assert pairs == {(depth, block_size) for depth in (0, 1) for block_size in (64, 128)}
 
 
+@pytest.mark.parametrize(
+    "context, blocks, prefix_caching, depth_one_fits",
+    [
+        (3000, 64, True, False),
+        (2561, 64, True, False),
+        (2560, 64, True, True),
+        (3000, 64, False, True),
+        (128, 18, True, True),
+    ],
+    ids=["checkpoint-overflow", "output-overflow", "exact-fit", "prefix-caching-disabled", "eagle-block-drop"],
+)
+def test_selected_hybrid_geometry_reserves_prefill_checkpoint(
+    context, blocks, prefix_caching, depth_one_fits, monkeypatch, supervised_child_budget
+):
+    monkeypatch.setenv("_AISIM_SUPERVISED_BUDGET", supervised_child_budget)
+    raw = _kimi_recommendation(context=context, blocks=blocks).model_dump(mode="json")
+    raw["engine"]["model"] = "Qwen/Qwen3-30B-A3B"
+    worker = raw["engine"]["workers"]["aggregated"]
+    worker["parallelism"]["preset"] = [
+        {"replicas": 1, "tensor": 1, "pipeline": 1, "attention_data": 1, "moe_tensor": 1, "moe_expert": 1}
+    ]
+    worker["kv_cache"].update(
+        bytes_per_token=8,
+        prefix_caching=prefix_caching,
+        prefix_match_unit=64,
+        state_cache={"bytes_per_request": 4096, "prefill_checkpoint": True},
+    )
+    raw["optimizer"]["max_trials"] = 2
+    if context == 2560:
+        worker["scheduler"]["max_batched_tokens"] = 4096
+        raw["traffic"]["source"].update(input_tokens=context - 1, output_tokens=1)
+        raw["traffic"]["stop"] = {"requests": 1}
+    factory = EngineReplayRunnerFactory(determinism="canonical_v1")
+    result = run_recommendation(
+        CoreRecommendationConfig.model_validate(raw),
+        stack="engine",
+        runner_factory=factory,
+        show_progress=False,
+    )
+    candidates = {candidate.config["mtp_depth"]: candidate for candidate in result.candidates}
+    assert set(candidates) == {0, 1}
+    assert candidates[0].status == CandidateStatus.FEASIBLE, candidates[0].reason
+    candidate = candidates[1]
+    if depth_one_fits:
+        assert candidate.status == CandidateStatus.FEASIBLE, candidate.reason
+        if context == 2560:
+            saved = CorePredictionConfig.model_validate(candidate.prediction_config)
+            direct = run_prediction(saved, stack="engine", runner_factory=factory)
+            assert candidate.metrics["total_output_tokens"] == direct.summary["total_output_tokens"] == 1
+    else:
+        # Of 64 blocks, working state, scratch and the checkpoint each take eight.
+        # The remaining 40 blocks hold 2560 tokens, including the first output token.
+        assert candidate.status == CandidateStatus.INFEASIBLE
+        assert "prefill checkpoint" in candidate.reason
+        assert "2560" in candidate.reason and f"context_length={context}" in candidate.reason
+        assert candidate.prediction_config is None
+
+
 @pytest.mark.parametrize("block_sizes", [[1, 64], [64], [1]], ids=["mixed", "valid", "invalid"])
 def test_explicit_state_block_size_search_skips_invalid_geometry(block_sizes):
     raw = _kimi_recommendation(context=256).model_dump(mode="json")
@@ -256,8 +315,19 @@ def test_fixed_mtp_prediction_validates_acceptance_curve(rates, error):
         SchemeSpeculationConfig(kind="mtp", params={"depth": 3}, acceptance_rates=rates, expected_accepted_tokens=1.0)
 
 
-@pytest.mark.parametrize("hybrid", [False, True], ids=["attention", "hybrid-offload"])
-def test_mtp_search_replays_each_saved_depth_and_topology(hybrid, tmp_path):
+@pytest.mark.parametrize("variant", ["attention", "attention-null-worker", "hybrid-offload"])
+def test_mtp_search_replays_each_saved_depth_and_topology(variant, tmp_path, monkeypatch, supervised_child_budget):
+    monkeypatch.setenv("_AISIM_SUPERVISED_BUDGET", supervised_child_budget)
+    hybrid = variant == "hybrid-offload"
+    if variant == "attention-null-worker":
+        original = recommend_module._candidate_prediction
+
+        def candidate_prediction(*args, **kwargs):
+            prediction = original(*args, **kwargs)
+            prediction["engine"]["workers"]["encoder"] = None
+            return prediction
+
+        monkeypatch.setattr(recommend_module, "_candidate_prediction", candidate_prediction)
     raw = {
         "engine": {
             "model": "Qwen/Qwen3-8B",
@@ -338,6 +408,8 @@ def test_mtp_search_replays_each_saved_depth_and_topology(hybrid, tmp_path):
     pairs = set()
     for candidate in result.candidates:
         assert candidate.status == CandidateStatus.FEASIBLE, candidate.reason
+        if variant == "attention-null-worker":
+            assert candidate.prediction_config["engine"]["workers"]["encoder"] is None
         saved = CorePredictionConfig.model_validate(candidate.prediction_config)
         depth = candidate.config["mtp_depth"]
         pairs.add((depth, saved.engine.workers.aggregated.parallelism.tensor))

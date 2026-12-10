@@ -767,8 +767,10 @@ def _materialize_one(
             and any(
                 worker.get("kv_cache", {}).get("state_cache") is not None
                 for worker in prediction_config["engine"]["workers"].values()
+                if worker is not None
             )
         ):
+            from .. import _runtime
             from ..compiler import prediction_to_replay_spec
             from ..config.cli import CorePredictionConfig
 
@@ -786,12 +788,32 @@ def _materialize_one(
                 # Reuse prediction's resolved rank-local sizing for this trial,
                 # reserving its working state and explicit scratch copies.
                 state_blocks = deployment.performance_model_metadata[role]["state_cache"]["state_blocks"]
-                reserved_blocks = state_blocks * (1 + state.get("num_speculative_states", 0))
-                capacity_tokens = max(0, args["num_gpu_blocks"] - reserved_blocks) * args["block_size"]
-                if capacity_tokens < args["max_model_len"]:
+                scratch = state.get("num_speculative_states", 0)
+                free_blocks = args["num_gpu_blocks"] - state_blocks * (1 + scratch)
+                block_size = args["block_size"]
+                context = args["max_model_len"]
+                capacity_tokens = max(0, free_blocks) * block_size
+                if capacity_tokens < context:
                     raise InfeasibleKVCapacity(
                         f"workers.{role} hybrid KV capacity {capacity_tokens} tokens per rank "
-                        f"cannot hold context_length={args['max_model_len']}"
+                        f"cannot hold context_length={context}"
+                    )
+                # vLLM requires one token of context beyond the prompt.
+                prompt_tokens = context - 1
+                checkpoint_capacity = max(0, free_blocks - state_blocks) * block_size
+                if (
+                    checkpoint_capacity < context
+                    and state.get("prefill_checkpoint")
+                    and args["enable_prefix_caching"]
+                    and _runtime._needs_state_cache_prefill_checkpoint(
+                        block_size,
+                        prompt_tokens,
+                        scratch > 0 and not args.get("speculation", {}).get("disable_eagle_block_drop", False),
+                    )
+                ):
+                    raise InfeasibleKVCapacity(
+                        f"workers.{role} hybrid KV capacity {checkpoint_capacity} tokens per rank "
+                        f"with a prefill checkpoint cannot hold context_length={context}"
                     )
             replay_spec = replace(replay_spec, backend_deployment=compiled.backend_deployment)
             runner_factory.capabilities().require_compatible(replay_spec)

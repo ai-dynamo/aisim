@@ -519,6 +519,7 @@ engine:
 
 Each worker uses default timing and an explicit fixed KV pool. The saved prediction includes the selected depth, its acceptance probabilities, and the expected accepted drafts.
 For a vLLM hybrid state cache, the prediction compiler sizes state at each selected depth and parallel shape. Explicit recurrent state sizes reserve the selected number of speculative copies.
+With prefix caching and `prefill_checkpoint: true`, the candidate must fit the longest cold prompt, its first output token, and any checkpoint it requires.
 Use the saved prediction YAML for recommendations with a hybrid state cache, including those with depth zero. Deployment generation cannot express their hybrid cache settings.
 Host offload uses the usual vLLM connector rules. Set `disable_eagle_block_drop: true` for recurrent state with CPU offload.
 The GPU and host block counts are fixed inputs. Choose pool sizes that fit each deployment.

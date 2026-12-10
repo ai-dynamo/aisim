@@ -3,6 +3,7 @@
 
 //! JSON-only PyO3 boundary for one materialized AISim replay execution.
 
+use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -5098,6 +5099,22 @@ fn run_replay_with_artifacts_json(py: Python<'_>, payload: &str) -> PyResult<Str
         .map_err(replay_python_error)
 }
 
+/// Whether a cold prompt needs a recurrent state checkpoint at admission.
+#[pyfunction]
+fn _needs_state_cache_prefill_checkpoint(
+    block_size: NonZeroUsize,
+    prompt_tokens: usize,
+    drop_eagle_block: bool,
+) -> bool {
+    crate::engine::StateAlignRules::state_cache_admission_checkpoint(
+        block_size.get(),
+        0,
+        prompt_tokens,
+        drop_eagle_block,
+    )
+    .is_some()
+}
+
 /// Check the cache group's rules before planning a prefix-cached pilot.
 #[pyfunction]
 fn validate_grouped_prefix_geometry(
@@ -5440,6 +5457,10 @@ fn _runtime(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module
     )?)?;
     module.add_function(wrap_pyfunction!(canonical_timing_config_json, module)?)?;
+    module.add_function(wrap_pyfunction!(
+        _needs_state_cache_prefill_checkpoint,
+        module
+    )?)?;
     module.add_function(wrap_pyfunction!(validate_grouped_prefix_geometry, module)?)?;
     module.add_function(wrap_pyfunction!(observed_model_dtype, module)?)?;
     module.add_class::<GroupedPdObservation>()?;

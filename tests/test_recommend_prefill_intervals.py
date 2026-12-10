@@ -15,7 +15,8 @@ pytestmark = [pytest.mark.unit, pytest.mark.pre_merge, pytest.mark.gpu_0]
 
 
 @pytest.fixture
-def config():
+def config(monkeypatch, supervised_child_budget):
+    monkeypatch.setenv("_AISIM_SUPERVISED_BUDGET", supervised_child_budget)
     return {
         "engine": {
             "model": "Qwen/Qwen3-30B-A3B",
@@ -94,7 +95,13 @@ def test_interval_candidates_replay_only_on_matching_aggregate_dp(config, algori
 def test_mtp_depth_and_interval_are_independent_on_dp2(config):
     engine = config["engine"]
     engine.update(backend="vllm", backend_version="0.32.0", database_mode="SOL", estimation_mode="op_level")
-    engine["speculation"] = {"kind": "mtp", "depth": {"choices": [0, 1]}, "acceptance_rates": [0.75]}
+    depths = (0, 3, 7)
+    intervals = (1, 4)
+    engine["speculation"] = {
+        "kind": "mtp",
+        "depth": {"choices": list(depths)},
+        "acceptance_rates": [0.75] * max(depths),
+    }
     worker = engine["workers"]["aggregated"]
     worker["parallelism"] = {
         "preset": [{"replicas": 1, "tensor": 1, "pipeline": 1, "attention_data": 2, "moe_tensor": 1, "moe_expert": 2}]
@@ -113,7 +120,7 @@ def test_mtp_depth_and_interval_are_independent_on_dp2(config):
         pairs.append((depth, saved.engine.workers.aggregated.scheduler.prefill_schedule_interval))
         direct = run_prediction(saved, stack="engine", runner_factory=factory)
         assert direct.summary["output_throughput_tok_s"] == candidate.metrics["output_throughput_tok_s"]
-    assert sorted(pairs) == [(0, 1), (0, 4), (1, 1), (1, 4)]
+    assert sorted(pairs) == [(depth, interval) for depth in depths for interval in intervals]
 
 
 def test_sglang_chunk_size_and_interval_survive_combined_search(config):
