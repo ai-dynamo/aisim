@@ -26,7 +26,14 @@
 //!
 //! `comm` is the conservative exception: validated framework-versioned
 //! storage backends use only channels 1 and 3, while NCCL, oneCCL, unknown
-//! comm backends, and ambiguous legacy namespaces use channel 1 only.
+//! comm backends, and ambiguous namespaces use channel 1 only.
+//!
+//! Operation tables live only under `<data_dir>/<family>/<backend>/<version>`.
+//! A backend-first `<data_dir>/<backend>/<version>` directory is the home of
+//! the FPM table and nothing else: operation data found there, and the two
+//! retired marker files (`INCOMPLETE.txt`, `SHARED_LAYER_REUSE.txt`), are
+//! errors rather than something to skip, because skipping them would change
+//! which rows a query reads.
 //!
 //! Deliberate divergences from the retired Python resolver (both documented
 //! at their sites): no `.parquet -> .txt` candidate fallback (the engine
@@ -47,12 +54,17 @@ use serde::Serialize;
 use crate::common::error::AicError;
 use crate::config::{PerfDbSources, PerfSource};
 
-use super::{KNOWN_BACKEND_DIRS, find_in_family_dirs, version_dir_is_unusable};
+use super::fpm_forward::FPM_FORWARD_BASENAME;
+use super::{KNOWN_BACKEND_DIRS, find_in_family_dirs};
 
 const REUSE_YAML_MARKER: &str = "reuse.yaml";
 const COLLECTION_META_MARKER: &str = "collection_meta.yaml";
-const INCOMPLETE_MARKER: &str = "INCOMPLETE.txt";
-const SHARED_LAYER_REUSE_MARKER: &str = "SHARED_LAYER_REUSE.txt";
+/// Marker files that are no longer read, each with the sidecar that records
+/// the same state now.
+const RETIRED_MARKERS: [(&str, &str); 2] = [
+    ("INCOMPLETE.txt", COLLECTION_META_MARKER),
+    ("SHARED_LAYER_REUSE.txt", REUSE_YAML_MARKER),
+];
 const COMM_FAMILY_DIR: &str = "comm";
 /// Communication directories whose version component is the serving-framework
 /// version. These namespaces may fill missing shapes from strictly earlier
@@ -76,9 +88,6 @@ fn perf_err(msg: String) -> AicError {
 // ---------------------------------------------------------------------------
 
 /// One structured warning event. `kind` selects the Python-side emitter:
-///   primary_veto          args = [primary_path, op_file_basename, version_dir]
-///   legacy_layout         args = [data_dir]
-///   legacy_marker         args = [scope, marker_name, replacement]
 ///   malformed_sidecar     args = [version_path, message]
 ///   malformed_reuse       args = [reuse_path, message]
 ///   duplicate_declared    args = [table, from_version, system_data_root]  (DEBUG)
@@ -276,13 +285,7 @@ fn version_dir_data_stems(version_path: &Path) -> std::io::Result<BTreeSet<Strin
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if name.starts_with('.')
-            || matches!(
-                name.as_ref(),
-                REUSE_YAML_MARKER
-                    | COLLECTION_META_MARKER
-                    | INCOMPLETE_MARKER
-                    | SHARED_LAYER_REUSE_MARKER
-            )
+            || matches!(name.as_ref(), REUSE_YAML_MARKER | COLLECTION_META_MARKER)
             || !entry.path().is_file()
         {
             continue;
@@ -296,7 +299,7 @@ fn version_dir_data_stems(version_path: &Path) -> std::io::Result<BTreeSet<Strin
 
 /// Enforce Collector V3 sidecar coverage at native admission time. Primary
 /// directories check every real data table; declared donors check the one
-/// table being admitted. Callers exclude legacy-layout directories.
+/// table being admitted. Callers exclude backend-first FPM directories.
 fn check_strict_provenance_coverage(
     version_path: &Path,
     strict: bool,
@@ -484,80 +487,66 @@ fn parse_reuse_yaml(path: &Path, docs: &YamlDocs) -> Result<Vec<ReuseEntry>, Aic
 }
 
 // ---------------------------------------------------------------------------
-// Version-dir marker state (the ADMISSION-layer strict predicate; the
-// resolver-side lenient existence check stays `version_dir_is_unusable`)
+// Version-dir checks (the ADMISSION layer)
 // ---------------------------------------------------------------------------
 
-/// Whole-directory exclusion state, yaml-first with legacy `.txt` fallback.
-/// Mirrors the Python `_version_dir_state` unusable branch INCLUDING its
-/// side effects: both sidecars are parsed when present (so malformed
-/// authored metadata surfaces loudly) and honoring a legacy marker records a
-/// deprecation warning. `status: partial` is NOT grounds for rejection.
-fn version_dir_state_unusable(
-    version_path: &Path,
-    warn_scope: &Path,
-    docs: &YamlDocs,
-    warnings: &mut Vec<ResolverWarning>,
-) -> Result<bool, AicError> {
+/// Reject a version directory that still carries a retired marker file.
+/// `INCOMPLETE.txt` used to veto the whole directory and
+/// `SHARED_LAYER_REUSE.txt` used to declare a version without data, so a
+/// directory that carries one cannot be read as if the file were absent.
+/// The error is invalid data, not a miss: no other root, version or
+/// estimator may answer in its place.
+pub(crate) fn reject_retired_markers(version_path: &Path) -> Result<(), AicError> {
+    for (marker, replacement) in RETIRED_MARKERS {
+        if version_path.join(marker).is_file() {
+            return Err(AicError::InvalidPerfData(format!(
+                "{}: {marker} is a retired marker file (AISim 0.15.0 is the last release that \
+                 reads it); record the same state in {replacement} and delete {marker}",
+                version_path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Parse both sidecars when present, so malformed authored metadata surfaces
+/// loudly. Mirrors the validation in the Python `_version_dir_state`.
+/// `status: partial` is NOT grounds for rejection.
+fn validate_version_dir_sidecars(version_path: &Path, docs: &YamlDocs) -> Result<(), AicError> {
     let reuse_yaml_path = version_path.join(REUSE_YAML_MARKER);
-    let legacy_reuse_path = version_path.join(SHARED_LAYER_REUSE_MARKER);
     if reuse_yaml_path.is_file() {
         parse_reuse_yaml(&reuse_yaml_path, docs)?;
-    } else if legacy_reuse_path.is_file() {
-        warnings.push(warn(
-            "legacy_marker",
-            vec![
-                warn_scope.display().to_string(),
-                SHARED_LAYER_REUSE_MARKER.to_string(),
-                REUSE_YAML_MARKER.to_string(),
-            ],
-        ));
     }
-
     let meta_yaml_path = version_path.join(COLLECTION_META_MARKER);
-    let legacy_incomplete_path = version_path.join(INCOMPLETE_MARKER);
     if meta_yaml_path.is_file() {
         // Parsed for fail-loud parity; partial tables are informational.
         docs.get(&meta_yaml_path)
             .mapping(&meta_yaml_path, "collection_meta.yaml")?;
-        Ok(false)
-    } else if legacy_incomplete_path.is_file() {
-        warnings.push(warn(
-            "legacy_marker",
-            vec![
-                warn_scope.display().to_string(),
-                INCOMPLETE_MARKER.to_string(),
-                COLLECTION_META_MARKER.to_string(),
-            ],
-        ));
-        Ok(true)
-    } else {
-        Ok(false)
     }
+    Ok(())
 }
 
-/// Whether a request must reject the whole version directory. A malformed
-/// sidecar raises in strict mode; non-strict mode records a warning and lets
-/// normal loading continue. Mirrors `_version_dir_unusable_for_request`.
-fn version_dir_unusable_for_request(
+/// Check one version directory that contributes a source to a request. A
+/// retired marker file is always an error. A malformed sidecar raises in
+/// strict mode; non-strict mode records a warning and lets normal loading
+/// continue. Mirrors `_check_version_dir_for_request`.
+fn check_version_dir_for_request(
     version_path: &Path,
-    data_dir: &Path,
     strict: bool,
     docs: &YamlDocs,
     warnings: &mut Vec<ResolverWarning>,
-) -> Result<bool, AicError> {
-    match version_dir_state_unusable(version_path, data_dir, docs, warnings) {
-        Ok(unusable) => Ok(unusable),
+) -> Result<(), AicError> {
+    reject_retired_markers(version_path)?;
+    match validate_version_dir_sidecars(version_path, docs) {
+        Err(e) if strict => Err(e),
         Err(e) => {
-            if strict {
-                return Err(e);
-            }
             warnings.push(warn(
                 "malformed_sidecar",
                 vec![version_path.display().to_string(), e.to_string()],
             ));
-            Ok(false)
+            Ok(())
         }
+        Ok(()) => Ok(()),
     }
 }
 
@@ -565,9 +554,13 @@ fn version_dir_unusable_for_request(
 // Directory walks (readdir order, mirroring os.listdir order dependence)
 // ---------------------------------------------------------------------------
 
-/// Resolve one op table under the family-first layout, legacy fallback.
-/// Rust twin of `operations/base.py::resolve_op_data_path`, minus the
-/// `.parquet -> .txt` candidate fallback (the engine reads parquet only).
+/// Resolve one op table under `<family>/<backend>/<version>`. Rust twin of
+/// `operations/base.py::resolve_op_data_path`, minus the `.parquet -> .txt`
+/// candidate fallback (the engine reads parquet only). When no family
+/// directory holds the table, the backend-first path
+/// `<backend>/<version>/<table>` is returned: the FPM table lives there, and
+/// for an operation table the path names a file that must not exist, so
+/// callers keep their missing-file semantics.
 pub(crate) fn resolve_op_data_path(
     system_data_root: &Path,
     backend: &str,
@@ -581,14 +574,11 @@ pub(crate) fn resolve_op_data_path(
             if name.starts_with('.') || KNOWN_BACKEND_DIRS.contains(&name.as_ref()) {
                 continue;
             }
-            let version_dir = system_data_root
+            let candidate = system_data_root
                 .join(name.as_ref())
                 .join(backend)
-                .join(version);
-            if !version_dir.is_dir() || version_dir_is_unusable(&version_dir) {
-                continue;
-            }
-            let candidate = version_dir.join(op_filename);
+                .join(version)
+                .join(op_filename);
             if candidate.exists() {
                 return candidate;
             }
@@ -600,20 +590,48 @@ pub(crate) fn resolve_op_data_path(
         .join(op_filename)
 }
 
-/// Yield `(version, version_path)` for a backend across BOTH tree layouts.
-/// Mirrors `_iter_backend_version_dirs`: family layout
+/// The error for operation data found in a backend-first directory. Invalid
+/// data, not a miss: no other root, version or estimator may answer in its
+/// place.
+fn retired_layout_error(version_path: &Path, data_dir: &Path, backend: &str) -> AicError {
+    AicError::InvalidPerfData(format!(
+        "{}: operation tables in a <backend>/<version> directory are no longer read (AISim \
+         0.15.0 is the last release that reads them). Move them to \
+         {}/<family>/{backend}/<version>/; only {FPM_FORWARD_BASENAME} is read from a \
+         <backend>/<version> directory",
+        version_path.display(),
+        data_dir.display()
+    ))
+}
+
+/// Reject operation data in the backend-first directories of one backend.
+/// Those directories used to be read as a fallback, so leaving them out
+/// silently would change which rows a query reads.
+pub(crate) fn reject_backend_first_op_data(data_dir: &Path, backend: &str) -> Result<(), AicError> {
+    let mut versions = Vec::new();
+    iter_version_subdirs(&data_dir.join(backend), &mut versions);
+    match versions
+        .iter()
+        .find(|(_, version_path)| backend_first_dir_holds_op_data(version_path))
+    {
+        Some((_, version_path)) => Err(retired_layout_error(version_path, data_dir, backend)),
+        None => Ok(()),
+    }
+}
+
+/// Yield `(version, version_path)` for a backend. Mirrors
+/// `_iter_backend_version_dirs`: the family layout
 /// `<data_dir>/<family>/<backend>/<version>` (any first-level dir that is
-/// not a known backend dir) plus the deprecated legacy layout
-/// `<data_dir>/<backend>/<version>` (warns for OP data, deduped Python-side).
-/// Backend-first directories containing only FPM tables are canonical.
+/// not a known backend dir) plus the backend-first directories
+/// `<data_dir>/<backend>/<version>`, which hold FPM tables. Operation data in
+/// a backend-first directory is an error.
 fn iter_backend_version_dirs(
     data_dir: &Path,
     backend: &str,
-    warnings: &mut Vec<ResolverWarning>,
-) -> Vec<(String, PathBuf)> {
+) -> Result<Vec<(String, PathBuf)>, AicError> {
     let mut out = Vec::new();
     let Ok(read_dir) = std::fs::read_dir(data_dir) else {
-        return out;
+        return Ok(out);
     };
     for entry in read_dir.flatten() {
         let name = entry.file_name();
@@ -623,14 +641,14 @@ fn iter_backend_version_dirs(
             continue;
         }
         if name == backend {
-            // Canonical FPM or legacy OP layout; inspect only this backend's versions.
+            // Backend-first: FPM tables only; inspect only this backend's versions.
             let start = out.len();
             iter_version_subdirs(&entry_path, &mut out);
-            if out[start..]
+            if let Some((_, version_path)) = out[start..]
                 .iter()
-                .any(|(_, version_path)| has_legacy_op_layout(version_path))
+                .find(|(_, version_path)| backend_first_dir_holds_op_data(version_path))
             {
-                warnings.push(warn("legacy_layout", vec![data_dir.display().to_string()]));
+                return Err(retired_layout_error(version_path, data_dir, backend));
             }
         } else if !KNOWN_BACKEND_DIRS.contains(&name.as_ref()) {
             // family dir
@@ -640,10 +658,15 @@ fn iter_backend_version_dirs(
             }
         }
     }
-    out
+    Ok(out)
 }
 
-fn has_legacy_op_layout(version_path: &Path) -> bool {
+/// Whether a backend-first version directory holds a file the retired layout
+/// read there: an operation table (`<table>_perf.parquet` or
+/// `<table>_perf.txt`), a sidecar file or a retired marker file. No other
+/// file was ever read from such a directory, so it may sit next to the FPM
+/// table.
+fn backend_first_dir_holds_op_data(version_path: &Path) -> bool {
     let Ok(entries) = std::fs::read_dir(version_path) else {
         return false;
     };
@@ -651,10 +674,11 @@ fn has_legacy_op_layout(version_path: &Path) -> bool {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         !name.starts_with('.')
-            && name != "fpm_forward_perf.parquet"
-            && (name.ends_with(".parquet")
-                || name.ends_with(".txt")
-                || matches!(name.as_ref(), REUSE_YAML_MARKER | COLLECTION_META_MARKER))
+            && name != FPM_FORWARD_BASENAME
+            && (name.ends_with("_perf.parquet")
+                || name.ends_with("_perf.txt")
+                || matches!(name.as_ref(), REUSE_YAML_MARKER | COLLECTION_META_MARKER)
+                || RETIRED_MARKERS.iter().any(|(marker, _)| name == *marker))
             && entry.path().is_file()
     })
 }
@@ -673,11 +697,11 @@ fn iter_version_subdirs(backend_path: &Path, out: &mut Vec<(String, PathBuf)>) {
     }
 }
 
-/// Physical location encoded by either a family-first
-/// `<family>/<backend>/<version>/<table>` path or a legacy
-/// `<backend>/<version>/<table>` path. Family inference is deliberately kept
-/// separate: a legacy override still carries an authoritative physical
-/// backend even though its operation family must be discovered elsewhere.
+/// Physical location encoded by either a family
+/// `<family>/<backend>/<version>/<table>` path or a backend-first
+/// `<backend>/<version>/<table>` path. The backend-first shape is where the
+/// FPM table lives and what a missing operation table resolves to; it names
+/// a backend but no family, so the family must be discovered elsewhere.
 #[derive(Clone, Debug)]
 struct OpFileLocation {
     family: Option<String>,
@@ -708,13 +732,13 @@ fn op_file_location_from_path(
     None
 }
 
-/// Infer operation-family metadata for a legacy-shaped or missing primary from
-/// family-first copies of the same table. This is namespace discovery, not an
+/// Infer operation-family metadata for a missing primary from family copies
+/// of the same table. This is namespace discovery, not an
 /// operation allowlist: a newly added table under
 /// `comm/<validated-backend>/...` automatically gets the comm policy.
 ///
 /// More than one result is deliberately preserved so the caller can fail
-/// closed when a legacy basename is ambiguous across families.
+/// closed when a basename is ambiguous across families.
 fn inferred_op_families(system_data_root: &Path, op_file_basename: &str) -> BTreeSet<String> {
     let mut families_with_table = BTreeSet::new();
     let Ok(families) = std::fs::read_dir(system_data_root) else {
@@ -774,9 +798,7 @@ fn requested_version_reuse_entries(
     warnings: &mut Vec<ResolverWarning>,
 ) -> Result<Vec<ReuseEntry>, AicError> {
     let mut matched = Vec::new();
-    for (candidate_version, version_path) in
-        iter_backend_version_dirs(system_data_root, backend, warnings)
-    {
+    for (candidate_version, version_path) in iter_backend_version_dirs(system_data_root, backend)? {
         if candidate_version != version {
             continue;
         }
@@ -1066,41 +1088,33 @@ fn resolve_one_with_docs(
         .map(Path::to_path_buf)
         .unwrap_or_default();
     let primary_is_file = primary_path.is_file();
-    let primary_unusable = primary_is_file
-        && version_dir_unusable_for_request(
-            &primary_version_dir,
-            &ctx.system_data_root,
-            ctx.strict,
-            docs,
-            &mut warnings,
-        )?;
-    if primary_is_file
-        && !primary_unusable
-        && primary_location
-            .as_ref()
-            .is_some_and(|location| location.family.is_some())
-    {
-        check_strict_provenance_coverage(
-            &primary_version_dir,
-            ctx.strict,
-            None,
-            docs,
-            &mut warnings,
-        )?;
+    let primary_in_family = primary_location
+        .as_ref()
+        .is_some_and(|location| location.family.is_some());
+    if primary_is_file {
+        if primary_location.is_some()
+            && !primary_in_family
+            && op_file_basename != FPM_FORWARD_BASENAME
+        {
+            // An operation table that exists at the backend-first path.
+            return Err(retired_layout_error(
+                &primary_version_dir,
+                &ctx.system_data_root,
+                &ctx.backend,
+            ));
+        }
+        check_version_dir_for_request(&primary_version_dir, ctx.strict, docs, &mut warnings)?;
+        if primary_in_family {
+            check_strict_provenance_coverage(
+                &primary_version_dir,
+                ctx.strict,
+                None,
+                docs,
+                &mut warnings,
+            )?;
+        }
     }
-    if primary_unusable {
-        // Only the unstructured legacy marker is a whole-directory veto.
-        warnings.push(warn(
-            "primary_veto",
-            vec![
-                primary_path.display().to_string(),
-                op_file_basename.to_string(),
-                primary_version_dir.display().to_string(),
-            ],
-        ));
-    } else {
-        records.push((ctx.version.clone(), primary_path.clone(), "primary", None));
-    }
+    records.push((ctx.version.clone(), primary_path.clone(), "primary", None));
 
     let finish = |records: Vec<(String, PathBuf, &'static str, Option<BTreeSet<String>>)>,
                   warnings: Vec<ResolverWarning>| {
@@ -1124,9 +1138,9 @@ fn resolve_one_with_docs(
     }
 
     // Communication reuse is derived from the storage namespace. A direct
-    // family-first path is authoritative; legacy/missing primaries may infer
-    // the family from existing copies of the same table. Ambiguous legacy
-    // basenames and unknown/mismatched storage backends fail closed.
+    // family path is authoritative; a missing primary may infer the family
+    // from existing copies of the same table. Ambiguous basenames and
+    // unknown/mismatched storage backends fail closed.
     let comm_implicit_same_backend = if let Some(storage_backend) = comm_storage_backend.as_deref()
     {
         if storage_backend != backend_lower
@@ -1178,15 +1192,7 @@ fn resolve_one_with_docs(
                 .parent()
                 .map(Path::to_path_buf)
                 .unwrap_or_default();
-            if version_dir_unusable_for_request(
-                &donor_dir,
-                &ctx.system_data_root,
-                ctx.strict,
-                docs,
-                &mut warnings,
-            )? {
-                continue;
-            }
+            check_version_dir_for_request(&donor_dir, ctx.strict, docs, &mut warnings)?;
             if op_file_location_from_path(&donor_path, &ctx.system_data_root)
                 .is_some_and(|location| location.family.is_some())
             {
@@ -1223,7 +1229,7 @@ fn resolve_one_with_docs(
                 );
                 versions.into_iter().map(|(version, _)| version).collect()
             }
-            None => iter_backend_version_dirs(&ctx.system_data_root, &backend_lower, &mut warnings)
+            None => iter_backend_version_dirs(&ctx.system_data_root, &backend_lower)?
                 .into_iter()
                 .map(|(version, _)| version)
                 .collect(),
@@ -1273,15 +1279,7 @@ fn resolve_one_with_docs(
                 .parent()
                 .map(Path::to_path_buf)
                 .unwrap_or_default();
-            if version_dir_unusable_for_request(
-                &sibling_dir,
-                &ctx.system_data_root,
-                ctx.strict,
-                docs,
-                &mut warnings,
-            )? {
-                continue;
-            }
+            check_version_dir_for_request(&sibling_dir, ctx.strict, docs, &mut warnings)?;
             records.push((sibling_version, sibling_path, "fallback", None));
         }
     }
@@ -1341,7 +1339,7 @@ fn resolve_one_with_docs(
             .cloned()
             .unwrap_or_default();
         let mut fw_versions: Vec<String> =
-            iter_backend_version_dirs(&ctx.system_data_root, &framework, &mut warnings)
+            iter_backend_version_dirs(&ctx.system_data_root, &framework)?
                 .into_iter()
                 .map(|(v, _)| v)
                 .collect::<BTreeSet<_>>()
@@ -1368,15 +1366,7 @@ fn resolve_one_with_docs(
                 .parent()
                 .map(Path::to_path_buf)
                 .unwrap_or_default();
-            if version_dir_unusable_for_request(
-                &sibling_dir,
-                &ctx.system_data_root,
-                ctx.strict,
-                docs,
-                &mut warnings,
-            )? {
-                continue;
-            }
+            check_version_dir_for_request(&sibling_dir, ctx.strict, docs, &mut warnings)?;
             if !fallback_only.is_disjoint(&ks_filter) {
                 // Low-fidelity framework-implicit rows; deduped per
                 // (op file, sibling source) per database on the Python side.
@@ -1442,9 +1432,16 @@ impl SourceResolver {
         }
     }
 
+    /// Whether sources are resolved live from the perf-data tree, where the
+    /// layout rules apply. A fixed map reads the paths a test hands it.
+    pub(crate) fn is_live(&self) -> bool {
+        matches!(self.kind, ResolverKind::Live(_))
+    }
+
     /// The ordered source list for one op-file basename. `data_root` is the
-    /// legacy `<data>/<backend>/<version>` dir used for the Fixed-map
-    /// default-primary fallback (identical to the retired
+    /// `<data>/<backend>/<version>` address of the load; the Fixed-map
+    /// default primary is a table written straight into that directory by a
+    /// test, or else the family copy (identical to the retired
     /// `resolve_op_sources`).
     pub fn sources_for(
         &self,
@@ -1476,11 +1473,11 @@ impl SourceResolver {
                     // silently undo the veto.
                     Some(_) => Vec::new(),
                     None => {
-                        let legacy = data_root.join(basename);
-                        let path = if legacy.is_file() {
-                            legacy
+                        let direct = data_root.join(basename);
+                        let path = if direct.is_file() {
+                            direct
                         } else {
-                            find_in_family_dirs(data_root, basename).unwrap_or(legacy)
+                            find_in_family_dirs(data_root, basename).unwrap_or(direct)
                         };
                         vec![PerfSource(path, None)]
                     }
@@ -1573,13 +1570,16 @@ mod tests {
     }
 
     #[test]
-    fn canonical_fpm_layout_keeps_sources_without_migration_warning() {
+    fn fpm_table_resolves_from_the_backend_first_directory() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let data = root.join("data");
         let fpm = data.join("vllm/0.29.0/fpm_forward_perf.parquet");
         write(&fpm, "stub");
         write(&fpm.with_extension("metadata.json"), "{}");
+        // Files the retired layout never read are not operation data.
+        write(&data.join("vllm/0.29.0/notes.txt"), "stub");
+        write(&data.join("vllm/0.29.0/summary.parquet"), "stub");
         write(&data.join("gemm/vllm/0.29.0/gemm_perf.parquet"), "stub");
         let report = resolve_one(
             &ctx(root, "vllm", "0.29.0"),
@@ -1589,19 +1589,24 @@ mod tests {
         .unwrap();
         assert_eq!(report.records[0].path, fpm.to_string_lossy());
         assert!(report.records[0].exists);
-        assert!(report.warnings.iter().all(|w| w.kind != "legacy_layout"));
+        assert!(report.warnings.is_empty());
+        let dirs = iter_backend_version_dirs(&data, "vllm").unwrap();
+        assert_eq!(dirs.len(), 2);
+        assert!(dirs.iter().all(|(version, _)| version == "0.29.0"));
+        reject_backend_first_op_data(&data, "vllm").unwrap();
     }
 
     #[test]
-    fn fpm_layout_does_not_hide_legacy_op_warning() {
+    fn operation_data_in_a_backend_first_directory_is_rejected() {
         for filename in [
             "gemm_perf.parquet",
             "gemm_perf.txt",
             REUSE_YAML_MARKER,
             COLLECTION_META_MARKER,
-            SHARED_LAYER_REUSE_MARKER,
+            "SHARED_LAYER_REUSE.txt",
+            "INCOMPLETE.txt",
         ] {
-            for legacy_version in ["0.29.0", "0.28.0"] {
+            for version in ["0.29.0", "0.28.0"] {
                 let tmp = tempfile::tempdir().unwrap();
                 let data = tmp.path();
                 write(&data.join("vllm/0.29.0/fpm_forward_perf.parquet"), "stub");
@@ -1609,23 +1614,77 @@ mod tests {
                     &data.join("vllm/0.29.0/fpm_forward_perf.metadata.json"),
                     "{}",
                 );
-                write(
-                    &data.join(format!("vllm/{legacy_version}/{filename}")),
-                    "stub",
-                );
-                let mut warnings = Vec::new();
-                let dirs = iter_backend_version_dirs(data, "vllm", &mut warnings);
-                assert!(dirs.iter().any(|(version, _)| version == "0.29.0"));
-                assert!(dirs.iter().any(|(version, _)| version == legacy_version));
-                assert_eq!(
-                    warnings
-                        .iter()
-                        .filter(|w| w.kind == "legacy_layout")
-                        .count(),
-                    1
+                write(&data.join(format!("vllm/{version}/{filename}")), "stub");
+                let rejected = data.join("vllm").join(version);
+                for error in [
+                    iter_backend_version_dirs(data, "vllm").unwrap_err(),
+                    reject_backend_first_op_data(data, "vllm").unwrap_err(),
+                ] {
+                    // Invalid data, not a miss: nothing may answer in its place.
+                    assert!(!error.is_missing_perf_data(), "{error:?}");
+                    let message = error.to_string();
+                    assert!(
+                        message.contains(&format!("{}:", rejected.display())),
+                        "{message}"
+                    );
+                    assert!(
+                        message.contains(&format!("{}/<family>/vllm/<version>/", data.display())),
+                        "{message}"
+                    );
+                }
+                // Another backend does not read this directory.
+                assert!(
+                    iter_backend_version_dirs(data, "sglang")
+                        .unwrap()
+                        .is_empty()
                 );
             }
         }
+    }
+
+    #[test]
+    fn backend_first_operation_table_is_never_a_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let data = root.join("data");
+        write(&data.join("trtllm/1.0.0/gemm_perf.parquet"), "stub");
+        write(&data.join("gemm/trtllm/0.9.0/gemm_perf.parquet"), "stub");
+        write(
+            &root.join("perf_data_reuse_manifest.yaml"),
+            "groups:\n  - op_file: gemm_perf.parquet\n    kernel_source: k\n    tier: shared\n    frameworks: [trtllm, vllm]\n",
+        );
+        let rejected = data.join("trtllm/1.0.0").display().to_string();
+        // As the primary of its own version, with and without the shared layer.
+        for enable_shared_layer in [true, false] {
+            let mut c = ctx(root, "trtllm", "1.0.0");
+            c.enable_shared_layer = enable_shared_layer;
+            let err = resolve_one(&c, "gemm_perf.parquet", None).unwrap_err();
+            assert!(err.to_string().contains(&rejected), "{err}");
+            assert!(
+                err.to_string().contains("<family>/trtllm/<version>/"),
+                "{err}"
+            );
+        }
+        // As an earlier sibling of a family primary.
+        write(&data.join("gemm/trtllm/1.1.0/gemm_perf.parquet"), "stub");
+        let err =
+            resolve_one(&ctx(root, "trtllm", "1.1.0"), "gemm_perf.parquet", None).unwrap_err();
+        assert!(err.to_string().contains(&rejected), "{err}");
+        // As a cross-backend source of another framework.
+        write(&data.join("gemm/vllm/0.5.0/gemm_perf.parquet"), "stub");
+        let err = resolve_one(&ctx(root, "vllm", "0.5.0"), "gemm_perf.parquet", None).unwrap_err();
+        assert!(err.to_string().contains(&rejected), "{err}");
+        // A primary path that a caller passes in is held to the same rule.
+        let passed = data.join("trtllm/1.0.0/gemm_perf.parquet");
+        let mut c = ctx(root, "vllm", "0.5.0");
+        c.enable_shared_layer = false;
+        let err = resolve_one(&c, "gemm_perf.parquet", Some(&passed)).unwrap_err();
+        assert!(err.to_string().contains(&rejected), "{err}");
+        // The same tree in the family layout resolves.
+        std::fs::remove_dir_all(data.join("trtllm")).unwrap();
+        write(&data.join("gemm/trtllm/1.0.0/gemm_perf.parquet"), "stub");
+        let report = resolve_one(&ctx(root, "trtllm", "1.0.0"), "gemm_perf.parquet", None).unwrap();
+        assert_eq!(channels(&report), ["primary", "fallback", "cross_backend"]);
     }
 
     #[test]
@@ -1677,50 +1736,69 @@ mod tests {
     }
 
     #[test]
-    fn legacy_incomplete_primary_vetoed_donors_still_fill() {
-        // Mirrors test_reuse_ordering.py::
-        // test_legacy_incomplete_primary_not_admitted_donors_still_fill —
-        // the vetoed primary sits in the LEGACY (backend-first) layout, so
-        // the family walk can't route around it.
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let data = root.join("data");
-        write(&data.join("trtllm/1.0.0/gemm_perf.parquet"), "stub");
-        write(
-            &data.join("trtllm/1.0.0/INCOMPLETE.txt"),
-            "partial collection\n",
-        );
-        write(&data.join("gemm/trtllm/0.9.0/gemm_perf.parquet"), "stub");
-        let report = resolve_one(&ctx(root, "trtllm", "1.0.0"), "gemm_perf.parquet", None).unwrap();
-        assert_eq!(channels(&report), ["fallback"]);
-        assert_eq!(versions(&report), ["0.9.0"]);
-        assert!(report.warnings.iter().any(|w| w.kind == "primary_veto"));
-        // structured sidecar supersedes the stale legacy marker
-        write(
-            &data.join("trtllm/1.0.0/collection_meta.yaml"),
-            "schema_version: 1\ntables:\n  gemm_perf: {status: partial}\n",
-        );
-        let report = resolve_one(&ctx(root, "trtllm", "1.0.0"), "gemm_perf.parquet", None).unwrap();
-        assert_eq!(channels(&report), ["primary", "fallback"]);
-    }
+    fn retired_marker_files_are_rejected_wherever_a_source_comes_from() {
+        for (marker, replacement) in RETIRED_MARKERS {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let data = root.join("data");
+            write(&data.join("gemm/trtllm/1.0.0/gemm_perf.parquet"), "stub");
+            write(&data.join("gemm/trtllm/0.9.0/gemm_perf.parquet"), "stub");
+            let resolve = |strict: bool, enable_shared_layer: bool| {
+                let mut c = ctx(root, "trtllm", "1.0.0");
+                c.strict = strict;
+                c.enable_shared_layer = enable_shared_layer;
+                resolve_one(&c, "gemm_perf.parquet", None)
+            };
+            assert_eq!(
+                channels(&resolve(false, true).unwrap()),
+                ["primary", "fallback"]
+            );
 
-    #[test]
-    fn incomplete_family_dir_is_skipped_by_the_resolver_walk() {
-        // Mirrors test_reuse_ordering.py::
-        // test_legacy_incomplete_family_dir_is_skipped_by_resolver — a vetoed
-        // FAMILY dir is routed around at path-resolution time, so the primary
-        // record falls to the (nonexistent) legacy path with exists=false.
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let data = root.join("data");
-        write(&data.join("gemm/trtllm/1.0.0/gemm_perf.parquet"), "stub");
-        write(&data.join("gemm/trtllm/1.0.0/INCOMPLETE.txt"), "");
-        write(&data.join("gemm/trtllm/0.9.0/gemm_perf.parquet"), "stub");
-        let report = resolve_one(&ctx(root, "trtllm", "1.0.0"), "gemm_perf.parquet", None).unwrap();
-        assert_eq!(channels(&report), ["primary", "fallback"]);
-        assert!(!report.records[0].exists);
-        assert!(!report.records[0].path.contains("gemm/trtllm/1.0.0"));
-        assert_eq!(versions(&report), ["1.0.0", "0.9.0"]);
+            // In the primary directory: an error in both modes, also when the
+            // sidecar that replaces the marker is present.
+            let primary_dir = data.join("gemm/trtllm/1.0.0");
+            write(&primary_dir.join(marker), "");
+            for sidecar in [false, true] {
+                if sidecar {
+                    write(
+                        &primary_dir.join("collection_meta.yaml"),
+                        "schema_version: 1\ntables:\n  gemm_perf: {status: partial}\n",
+                    );
+                    write(&primary_dir.join("reuse.yaml"), "reuse: []\n");
+                }
+                for strict in [false, true] {
+                    let error = resolve(strict, false).unwrap_err();
+                    // Invalid data, not a miss: nothing may answer in its place.
+                    assert!(!error.is_missing_perf_data(), "{error:?}");
+                    let message = error.to_string();
+                    assert!(
+                        message.contains(&primary_dir.display().to_string()),
+                        "{message}"
+                    );
+                    assert!(message.contains(marker), "{message}");
+                    assert!(message.contains(replacement), "{message}");
+                }
+            }
+            std::fs::remove_file(primary_dir.join(marker)).unwrap();
+            assert_eq!(
+                channels(&resolve(false, true).unwrap()),
+                ["primary", "fallback"]
+            );
+
+            // In an earlier sibling: an error when the sibling is a source,
+            // and not looked at when the shared layer is off.
+            let sibling_dir = data.join("gemm/trtllm/0.9.0");
+            write(&sibling_dir.join(marker), "");
+            let error = resolve(false, true).unwrap_err();
+            assert!(!error.is_missing_perf_data(), "{error:?}");
+            let message = error.to_string();
+            assert!(
+                message.contains(&sibling_dir.display().to_string()),
+                "{message}"
+            );
+            assert!(message.contains(marker), "{message}");
+            assert_eq!(channels(&resolve(false, false).unwrap()), ["primary"]);
+        }
     }
 
     #[test]
@@ -1921,14 +1999,10 @@ mod tests {
     }
 
     #[test]
-    fn legacy_comm_primary_blocks_declared_and_cross_backend_sources() {
+    fn missing_comm_primary_blocks_declared_and_cross_backend_sources() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let data = root.join("data");
-        write(
-            &data.join("trtllm/2.0.0/custom_allreduce_perf.parquet"),
-            "stub",
-        );
         write(
             &data.join("comm/trtllm/1.0.0/custom_allreduce_perf.parquet"),
             "stub",
@@ -1957,6 +2031,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(channels(&report), ["primary", "fallback"]);
+        assert!(!report.records[0].exists);
         assert_eq!(report.records[1].version, "1.0.0");
     }
 
@@ -1986,17 +2061,17 @@ mod tests {
     }
 
     #[test]
-    fn ambiguous_legacy_comm_basename_fails_closed() {
+    fn ambiguous_comm_basename_fails_closed() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let data = root.join("data");
-        write(&data.join("trtllm/2.0.0/shared_perf.parquet"), "stub");
         write(&data.join("comm/trtllm/1.0.0/shared_perf.parquet"), "stub");
         write(&data.join("gemm/trtllm/1.0.0/shared_perf.parquet"), "stub");
 
         let report =
             resolve_one(&ctx(root, "trtllm", "2.0.0"), "shared_perf.parquet", None).unwrap();
         assert_eq!(channels(&report), ["primary"]);
+        assert!(!report.records[0].exists);
     }
 
     #[test]
@@ -2021,12 +2096,11 @@ mod tests {
     }
 
     #[test]
-    fn legacy_comm_primary_preserves_mismatched_physical_backend() {
+    fn missing_comm_primary_preserves_mismatched_physical_backend() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let data = root.join("data");
         let primary = data.join("vllm/2.0.0/custom_allreduce_perf.parquet");
-        write(&primary, "stub");
         write(
             &data.join("comm/trtllm/1.0.0/custom_allreduce_perf.parquet"),
             "stub",
@@ -2042,12 +2116,11 @@ mod tests {
     }
 
     #[test]
-    fn legacy_comm_primary_preserves_unknown_physical_backend() {
+    fn missing_comm_primary_preserves_unknown_physical_backend() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let data = root.join("data");
         let primary = data.join("futurelib/2.0.0/custom_allreduce_perf.parquet");
-        write(&primary, "stub");
         write(
             &data.join("comm/trtllm/1.0.0/custom_allreduce_perf.parquet"),
             "stub",
@@ -2117,7 +2190,7 @@ mod tests {
                 .0,
             PathBuf::from("/x/explicit.parquet")
         );
-        // absent = default primary (legacy path when no family dir has it)
+        // absent = default primary (the path in data_root when no family dir has it)
         let sources = resolver.sources_for("absent.parquet", &data_root).unwrap();
         assert_eq!(sources[0].0, data_root.join("absent.parquet"));
     }

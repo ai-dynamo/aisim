@@ -782,10 +782,9 @@ def test_communication_versions_cannot_escape_snapshot(profile, kind, escape):
 
 
 @pytest.mark.parametrize("kind", ["nccl", "oneccl"])
-@pytest.mark.parametrize("layout", ["comm/", ""])
-def test_first_communication_query_uses_retained_snapshot(profile, kind, layout):
+def test_first_communication_query_uses_retained_snapshot(profile, kind):
     _, _, _, root, _ = profile
-    table = root / f"data/h200_sxm/{layout}{kind}/test/{kind}_perf.parquet"
+    table = root / f"data/h200_sxm/comm/{kind}/test/{kind}_perf.parquet"
     _communication_table(table, 1.0)
     config = _communication_profile(profile, kind, "test")
     model = RustForwardPassPerfModel.best_available(config)
@@ -794,6 +793,17 @@ def test_first_communication_query_uses_retained_snapshot(profile, kind, layout)
     assert model.predict_prefill_latency(1, 4, 0) == 7.0
     with pytest.raises(ValueError, match="retained input changed"):
         RustForwardPassPerfModel.best_available(config)
+
+
+@pytest.mark.parametrize("kind", ["nccl", "oneccl"])
+def test_communication_table_outside_the_comm_family_is_rejected(profile, kind):
+    """A table in the retired <library>/<version> directory is an error, not a miss."""
+    _, _, _, root, _ = profile
+    _communication_table(root / f"data/h200_sxm/{kind}/test/{kind}_perf.parquet", 1.0)
+    config = _communication_profile(profile, kind, "test")
+    with pytest.raises(ValueError, match=f"data/h200_sxm/{kind}/test: operation tables in a <backend>/<version>") as e:
+        RustForwardPassPerfModel.best_available(config)
+    assert not isinstance(e.value, PerfDataNotAvailableError)
 
 
 @pytest.mark.parametrize("kind", ["nccl", "oneccl"])

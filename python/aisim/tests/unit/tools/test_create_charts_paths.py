@@ -477,7 +477,7 @@ def test_chart_report_uses_one_root_for_plots_and_smoke(
 
     charts = create_charts_module
     staged, default = tmp_path / "staged", tmp_path / "default"
-    relative = "data/h200_sxm/sglang/0.5.14/gemm_perf.parquet"
+    relative = "data/h200_sxm/gemm/sglang/0.5.14/gemm_perf.parquet"
     staged.mkdir()
     if symlink_data:
         mounted = tmp_path / "mounted-tables"
@@ -500,7 +500,8 @@ def test_chart_report_uses_one_root_for_plots_and_smoke(
             "latency": latency,
         }
         for name in charts.CLI_SMOKE_REQUIRED_PERF_FILES[1:]:
-            pq.write_table(pa.Table.from_pylist([attention]), root / "data/h200_sxm/sglang/0.5.14" / name)
+            _touch(root, f"data/h200_sxm/attention/sglang/0.5.14/{name}")
+            pq.write_table(pa.Table.from_pylist([attention]), root / "data/h200_sxm/attention/sglang/0.5.14" / name)
     if environment_root:
         monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(staged))
     else:

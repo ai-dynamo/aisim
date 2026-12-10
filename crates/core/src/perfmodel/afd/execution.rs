@@ -296,9 +296,9 @@ mod tests {
         let data = write_energy_systems_root(tmp.path());
         // This fixture supplies measured compute and explicit communication
         // availability; its pipeline tests inject zero communication timings.
-        std::fs::create_dir_all(tmp.path().join("data/nccl/test")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("data/comm/nccl/test")).unwrap();
         write_parquet(
-            &tmp.path().join("data/nccl/test/nccl_perf.parquet"),
+            &tmp.path().join("data/comm/nccl/test/nccl_perf.parquet"),
             &[
                 Col::Str("nccl_dtype", vec!["half"; 2]),
                 Col::Str("op_name", vec!["all_gather", "reduce_scatter"]),

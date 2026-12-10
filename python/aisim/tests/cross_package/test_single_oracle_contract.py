@@ -110,9 +110,14 @@ OPERATIONS_DEF_INVENTORY = {
             "PythonOperation.__init__",
             "PythonOperation.get_weights",
             "_all_operation_subclasses",
+            # Layout checks, not estimation math: they reject operation data in
+            # a <backend>/<version> directory and the two retired marker files.
+            "_backend_first_dir_holds_op_data",
+            "_reject_backend_first_op_data",
+            "_reject_retired_markers",
             "_resolve_perf_data_path",
+            "_retired_layout_error",
             "_version_dir_is_partial",
-            "_version_dir_is_unusable",
             "clear_all_op_caches",
             "resolve_op_data_path",
             "warm_all_op_data",

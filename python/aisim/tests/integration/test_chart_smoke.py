@@ -105,12 +105,18 @@ def test_chart_smoke_rejects_missing_operations_even_with_fpm_data(charts, smoke
     data = root / "data" / system / backend / version
     data.mkdir(parents=True)
     shutil.copyfile(PACKAGED_SYSTEMS_DIR / f"{system}.yaml", root / f"{system}.yaml")
+    # Operation tables sit in their family directory, as in the source data; only the
+    # whole-forward table below belongs in <backend>/<version>.
     for name in charts.CLI_SMOKE_REQUIRED_PERF_FILES:
+        table = root / "data" / system / Path(source[name]).parents[2].name / backend / version / name
+        table.parent.mkdir(parents=True, exist_ok=True)
         if name == "gemm_perf.parquet":
-            pq.write_table(pq.read_table(source[name]).slice(0, 0), data / name)
+            pq.write_table(pq.read_table(source[name]).slice(0, 0), table)
+            table.with_name("collection_meta.yaml").write_text(
+                yaml.safe_dump({"tables": {"gemm_perf": {"status": "partial"}}})
+            )
         else:
-            shutil.copyfile(source[name], data / name)
-    (data / "collection_meta.yaml").write_text(yaml.safe_dump({"tables": {"gemm_perf": {"status": "partial"}}}))
+            shutil.copyfile(source[name], table)
 
     # Synthetic constant timings are a fallback-selection fixture, not measured
     # performance evidence. Cover each TP the smoke search can choose.

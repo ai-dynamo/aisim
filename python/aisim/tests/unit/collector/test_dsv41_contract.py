@@ -306,7 +306,7 @@ def test_joint_export_preserves_profiles_and_native_silicon_selection(tmp_path):
     databases = []
     for name in ("full", "joint"):
         root = tmp_path / name
-        data = root / "data/gb300/sglang/dev-test-joint-export"
+        data = root / "data/gb300/dsv41/sglang/dev-test-joint-export"
         data.mkdir(parents=True)
         package = Path(__file__).resolve().parents[3]
         shutil.copy(package / "src/aisim_core/systems/gb300.yaml", root / "gb300.yaml")
@@ -379,7 +379,7 @@ def test_writer_to_native_silicon_query_requires_exact_measured_identity(tmp_pat
 
     package = Path(__file__).resolve().parents[3]
     shutil.copy(package / "src/aisim_core/systems/gb300.yaml", tmp_path / "gb300.yaml")
-    data = tmp_path / "data/gb300/sglang/0.0.0.dev0"
+    data = tmp_path / "data/gb300/dsv41/sglang/0.0.0.dev0"
     data.mkdir(parents=True)
     point = row()
     measured = point | {"geometry": operation_geometry(json.loads(point["geometry"]) | measured_change)}
