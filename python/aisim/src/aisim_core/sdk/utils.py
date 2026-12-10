@@ -191,7 +191,6 @@ def enumerate_parallel_config(
     cp_list: list[int] = [1],
     is_moe: bool = False,
     backend: common.BackendName = common.BackendName.trtllm,
-    enable_wideep: bool = False,
     moe_backend: str | None = None,
     real_silicon_sweep: bool = False,
     min_num_gpus: int | None = None,
@@ -213,11 +212,6 @@ def enumerate_parallel_config(
         is_moe: whether to use moe
         backend: backend name enum. Important for moe parallel enumeration as different backends
             have different moe parallel support.
-        enable_wideep: DEPRECATED and ignored. Large-EP participation is decided per
-            parallel config from perf-data coverage (``PerfDatabase.moe_a2a_coverage`` /
-            ``moe_expert_compute_coverage``), not by a flag, so this no longer narrows the
-            enumeration. Still accepted so existing callers keep working; restrict the
-            search with ``moe_ep_list`` instead.
         real_silicon_sweep: when True, exclude PP (force pp_list=[1]) and filter by
             min_num_gpus/max_num_gpus bounds on total GPUs per config. For MoE models,
             only allows pure TEP, pure DEP, and (optionally) pure TP.
