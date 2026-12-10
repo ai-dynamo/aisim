@@ -29,7 +29,10 @@ composition. Construction validates the spec and composition. Running consumes
 the Replayer so ownership, virtual time and caches remain within one execution.
 `ReplayEngineFactory::default()` uses engine timing from the descriptor;
 `with_timing_model` or `with_optional_role_timing_models` supplies explicit
-`Arc<dyn TimingModel>` providers. Schedulers price each prefill batch with
+`Arc<dyn TimingModel>` providers. `with_scheduler` puts a caller's
+[`Scheduler`](../extending.md#scheduler-interface) behind every rank; it is
+reachable from Rust only, not from YAML or the CLI; such a scheduler decides
+how its passes are priced. The built-in schedulers price each prefill batch with
 `TimingModel::predict_prefill_totals_ms(batch_size, new_tokens, prefix_tokens)`:
 the tokens the batch computes and the cached or earlier-chunk KV its requests
 read. The default reduces these totals to the integer per-request means of
