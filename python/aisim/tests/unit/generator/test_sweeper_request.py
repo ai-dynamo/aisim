@@ -940,6 +940,60 @@ def test_custom_template_without_fixed_kv_capacity_is_rejected_on_a_capable_vers
     assert not output.exists() or not any(output.iterdir())
 
 
+_SLURM_OVERRIDES = {
+    "SlurmConfig": {
+        "account": "test-account",
+        "partition": "batch",
+        "container_image": "/images/dynamo.sqsh",
+        "benchmark_concurrency": [1, 4],
+    },
+}
+
+
+def _fixed_capacity_slurm_request(backend: str, backend_version: str, output_dir: Path):
+    return from_sweeper_candidate(
+        _agg_candidate(
+            backend=backend,
+            backend_version=backend_version,
+            agg_gpu_memory_utilization=None,
+            agg_num_gpu_blocks=256,
+        ),
+        workload={"isl": 4000, "osl": 1000},
+        deployment_target="slurm",
+        output_dir=str(output_dir),
+        generator_overrides=_SLURM_OVERRIDES,
+        model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+    )
+
+
+@pytest.mark.parametrize(("backend", "backend_version"), [("vllm", "0.20.0"), ("trtllm", "1.3.0rc11")])
+def test_slurm_fixed_kv_capacity_rejects_a_template_that_cannot_render_it(backend, backend_version, tmp_path):
+    # The Slurm bundle has no cli_args_<role> or extra_engine_args_<role>.yaml; the capacity is read from the worker
+    # argv in deployment.json and from <role>_config.yaml instead.
+    output = tmp_path / "out"
+
+    with pytest.raises(SweeperCandidateError, match=rf"agg_num_gpu_blocks requires a {backend} template"):
+        generate_from_request(_fixed_capacity_slurm_request(backend, backend_version, output))
+    assert not output.exists() or not any(output.iterdir())
+
+
+@pytest.mark.parametrize(("backend", "backend_version"), [("vllm", "0.20.1"), ("trtllm", "1.3.0rc14")])
+def test_slurm_fixed_kv_capacity_reaches_the_bundle(backend, backend_version, tmp_path):
+    import json
+
+    output = tmp_path / "out"
+    generate_from_request(_fixed_capacity_slurm_request(backend, backend_version, output))
+
+    if backend == "vllm":
+        workers = json.loads((output / "deployment.json").read_text())["workers"]
+        assert workers
+        for worker in workers:
+            assert _cli_flag_value(shlex.join(worker["argv"]), "--num-gpu-blocks-override") == "256"
+    else:
+        engine_args = yaml.safe_load((output / "agg_config.yaml").read_text())
+        assert engine_args["kv_cache_config"]["max_tokens"] == 16384
+
+
 @pytest.mark.parametrize(("backend", "backend_version"), _FIXED_CAPACITY_UNRENDERABLE_VERSIONS)
 def test_fractional_kv_capacity_still_lowers_on_older_templates(backend, backend_version):
     request = from_sweeper_candidate(

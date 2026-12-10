@@ -142,34 +142,55 @@ def _fixed_kv_capacity_template(
     return (selected.name if selected is not None else None), first
 
 
-def _rendered_fixed_kv_capacity(backend: str, artifacts: Mapping[str, str], role: str) -> tuple[str, Any] | None:
-    """Return the artifact a role's fixed KV capacity renders into and the value found there.
-
-    ``None`` means this deployment target does not produce that artifact, so there is nothing to check.
-    """
-    if backend == "trtllm":
-        name = f"extra_engine_args_{role}.yaml"
-        if name not in artifacts:
-            return None
-        import yaml
-
-        engine = yaml.safe_load(artifacts[name] or "") or {}
-        kv_cache = engine.get("kv_cache_config") if isinstance(engine, Mapping) else None
-        return name, (kv_cache or {}).get("max_tokens") if isinstance(kv_cache, Mapping) else None
-    name = f"cli_args_{role}"
-    if name not in artifacts:
-        return None
-    import shlex
-
-    flag = "--num-gpu-blocks-override" if backend == "vllm" else "--max-total-tokens"
-    args = shlex.split(artifacts[name] or "")
+def _flag_value(args: list[str], flag: str) -> Any:
     value = None
     for index, arg in enumerate(args):
         if arg == flag and index + 1 < len(args):
             value = args[index + 1]
         elif arg.startswith(f"{flag}="):
             value = arg.split("=", 1)[1]
-    return name, value
+    return value
+
+
+def _rendered_fixed_kv_capacity(backend: str, artifacts: Mapping[str, str], role: str) -> tuple[str, Any] | None:
+    """Return the artifact a role's fixed KV capacity renders into and the value found there.
+
+    A Slurm bundle replaces the role artifacts: the worker argv lands in ``deployment.json`` and the TRT-LLM engine
+    config in ``<role>_config.yaml``, so those are read instead. ``None`` means this deployment target does not
+    produce any of them, so there is nothing to check.
+    """
+    if backend == "trtllm":
+        name = next(
+            (key for key in (f"extra_engine_args_{role}.yaml", f"{role}_config.yaml") if key in artifacts), None
+        )
+        if name is None:
+            return None
+        import yaml
+
+        engine = yaml.safe_load(artifacts[name] or "") or {}
+        kv_cache = engine.get("kv_cache_config") if isinstance(engine, Mapping) else None
+        return name, (kv_cache or {}).get("max_tokens") if isinstance(kv_cache, Mapping) else None
+    flag = "--num-gpu-blocks-override" if backend == "vllm" else "--max-total-tokens"
+    name = f"cli_args_{role}"
+    if name in artifacts:
+        import shlex
+
+        return name, _flag_value(shlex.split(artifacts[name] or ""), flag)
+    if "deployment.json" in artifacts:
+        import json
+
+        spec = json.loads(artifacts["deployment.json"] or "{}")
+        workers = [
+            worker
+            for worker in (spec.get("workers") or [] if isinstance(spec, Mapping) else [])
+            if isinstance(worker, Mapping) and str(worker.get("name", "")).startswith(f"{role}-")
+        ]
+        if not workers:
+            return None
+        values = [_flag_value([str(arg) for arg in worker.get("argv") or []], flag) for worker in workers]
+        # Every worker of a role must carry the same capacity; a worker without it counts as a missing capacity.
+        return "deployment.json", values[0] if all(value == values[0] for value in values) else None
+    return None
 
 
 def require_rendered_fixed_kv_capacity(

@@ -161,7 +161,8 @@ than every versioned SGLang template, also renders `--max-total-tokens`; the
 unversioned vLLM and TRT-LLM templates do not. `generate_from_request` checks
 the rendered artifacts, from the bundled templates or a custom
 `templates_dir`, before writing anything: when the capacity is missing from the
-role's `cli_args` (or TRT-LLM `extra_engine_args`), it raises
+role's `cli_args` (or TRT-LLM `extra_engine_args`; for a Slurm bundle, the
+role's worker argv in `deployment.json` or TRT-LLM `<role>_config.yaml`), it raises
 `SweeperCandidateError` instead of deploying the backend's default memory
 sizing. A custom template that renders the capacity is accepted on any version.
 
