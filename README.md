@@ -80,7 +80,7 @@ aisim --help
 > [`ai-dynamo/aisim-data`](https://huggingface.co/datasets/ai-dynamo/aisim-data)
 > Hugging Face dataset at the commit pinned in the release, hash-verifies them, and
 > caches them for later runs. Code that read `aisim_core/systems/data` inside the
-> installed package must use `--systems-paths`, `AICONFIGURATOR_SYSTEMS_PATH` or a
+> installed package must use `--systems-paths`, `AISIM_SYSTEMS_PATH` or a
 > composed root instead.
 
 The first prediction downloads about 235 MB and needs network access; later runs
@@ -100,7 +100,7 @@ limits. Choose when the data arrives:
 For an offline or air-gapped host, prefetch once while connected, copy the cache
 directory, then run with `AISIM_DATA_OFFLINE=1 AISIM_DATA_CACHE=<copy>`. The cache holds
 the operation data and the Hugging Face model configs. Roots you
-supply with `--systems-paths` or `AICONFIGURATOR_SYSTEMS_PATH` never download
+supply with `--systems-paths` or `AISIM_SYSTEMS_PATH` never download
 anything. The [CLI reference](docs/reference/cli.md#default-operation-data) lists
 every setting, and [Choose how data arrives](docs/reference/cli.md#init-status-clear)
 covers `init`, `status` and `clear`.

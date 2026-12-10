@@ -33,7 +33,7 @@ def test_omitted_roots_preserve_configured_discovery(custom_systems, monkeypatch
     from aisim_core.sdk import perf_database
 
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", perf_database.get_systems_paths())
-    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.delenv("AISIM_SYSTEMS_PATH", raising=False)
     roots = [str(custom_systems)]
     if discovery == "ordered_sdk":
         empty = custom_systems / "empty"
@@ -43,7 +43,7 @@ def test_omitted_roots_preserve_configured_discovery(custom_systems, monkeypatch
         perf_database.set_systems_paths(roots)
     else:
         perf_database.set_systems_paths("default")
-        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(custom_systems))
+        monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(custom_systems))
     cfg = SmartSearchConfig(
         search_space={
             "model_name": "Qwen/Qwen3-32B",
@@ -302,7 +302,7 @@ def test_invalid_discovered_roots_are_configuration_errors(monkeypatch, tmp_path
 
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [default_systems_path()])
     root = str(tmp_path / invalid_root) if invalid_root else ""
-    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", root)
+    monkeypatch.setenv("AISIM_SYSTEMS_PATH", root)
     for policy in ["deny", "allow"]:
         with pytest.raises(ValueError, match="resolve systems paths"):
             aisim_core.RustForwardPassPerfModel.best_available(
@@ -785,7 +785,7 @@ def test_canonical_operation_diagnostics_include_native_sol_and_provenance():
 
 @pytest.mark.parametrize("typed", [True, False])
 def test_explicit_regression_does_not_require_discovered_systems_roots(monkeypatch, tmp_path, typed):
-    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path / "missing"))
+    monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(tmp_path / "missing"))
     config = dict(
         model="model", system="system", backend="vllm", worker_type="aggregated", estimation_mode="fpm_regression"
     )

@@ -24,7 +24,7 @@ import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 # Set (tests, experiments) to sample a specific ``<systems root>/data`` tree. By default the gate samples the
-# systems root the SDK itself reads: AICONFIGURATOR_SYSTEMS_PATH, else the root composed from the pinned dataset.
+# systems root the SDK itself reads: AISIM_SYSTEMS_PATH, else the root composed from the pinned dataset.
 DATA_ROOT: Path | None = None
 MODEL_CONFIG_DIR = REPO_ROOT / "src" / "aisim_core" / "model_configs"
 

@@ -216,8 +216,8 @@ def test_learned_construction_needs_no_operation_data_on_a_cold_offline_host(tmp
 
     monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
     monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "cold-cache"))
-    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", "unset")
-    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH")
+    monkeypatch.setenv("AISIM_SYSTEMS_PATH", "unset")
+    monkeypatch.delenv("AISIM_SYSTEMS_PATH")
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)  # no set_systems_paths() override either
     clear_default_systems_cache()
     with pytest.raises(MissingDataError):  # the precondition: composing the default root would fail here
@@ -226,7 +226,7 @@ def test_learned_construction_needs_no_operation_data_on_a_cold_offline_host(tmp
     model = RustForwardPassPerfModel.from_learned(_stump_artifact())
 
     assert model.estimate_forward_pass_time_ms([_decode_fpm(1, 50, 0.0)]) == pytest.approx(10.0)
-    assert "AICONFIGURATOR_SYSTEMS_PATH" not in os.environ
+    assert "AISIM_SYSTEMS_PATH" not in os.environ
 
 
 @pytest.mark.parametrize("enabled", [False, True, None], ids=["disabled", "enabled", "default_hybrid"])

@@ -14,6 +14,7 @@ import io
 import json
 import os
 import re
+import runpy
 import shlex
 import shutil
 import subprocess
@@ -6438,6 +6439,31 @@ def test_standalone_composition_steps_install_the_download_transport():
     for run in composing:
         before = run.split("compose_systems_root.py")[0]
         assert re.search(r"pip install[^\n]*\bhuggingface_hub\b", before), run
+
+
+def test_the_composed_root_is_exported_under_the_name_its_readers_know(tmp_path, monkeypatch):
+    """Rust tests and the data checks find the composed root in the job environment. An exporter and a reader
+    that disagree on the name leave the reader on a root without operation tables."""
+    pytest.importorskip("aisim_core.data.default_systems")
+    root = tmp_path / "composed systems"
+    monkeypatch.setattr("aisim_core.data.default_systems.default_systems_path", lambda: str(root))
+    job_environment = tmp_path / "github-env"
+    monkeypatch.setenv("GITHUB_ENV", str(job_environment))
+    monkeypatch.setattr(sys, "path", list(sys.path))  # the script puts the source tree first; undo that afterwards
+    compose = runpy.run_path(str(REPOSITORY_ROOT / "scripts/ci/compose_systems_root.py"))
+    assert compose["main"](["--github-env"]) == 0
+    assert job_environment.read_text() == f"AISIM_SYSTEMS_PATH={root}\n"
+
+    name, value = job_environment.read_text().rstrip("\n").split("=", 1)
+    monkeypatch.setenv(name, value)
+    from aisim_core.sdk.systems_env import systems_path_from_env
+
+    assert systems_path_from_env() == str(root)
+    native = REPOSITORY_ROOT / "crates/core/src"
+    assert f'SYSTEMS_PATH_ENV: &str = "{name}";' in (native / "perfmodel/common/systems_env.rs").read_text()
+    for reader in ("test_systems.rs", "perfmodel/py.rs"):
+        source = (native / reader).read_text()
+        assert "systems_env::systems_path_from_env()" in source and '_SYSTEMS_PATH")' not in source, reader
 
 
 def _normalized(name: str) -> str:

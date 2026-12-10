@@ -3532,7 +3532,7 @@ def test_selected_decoder_uses_only_the_fields_needed_by_the_estimate(tmp_path):
 def test_registered_gemma4_with_release_independent_heads_skips_the_catalog(monkeypatch):
     from aisim.capacity import estimate_kv_bytes_per_token
 
-    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.delenv("AISIM_SYSTEMS_PATH", raising=False)
     monkeypatch.setattr(memory.perf_database, "get_systems_paths", lambda: pytest.fail("unexpected catalog lookup"))
     for version in (None, "current"):
         assert (
@@ -4002,7 +4002,7 @@ def test_llava_transfer_width_uses_the_named_system_release(tmp_path, monkeypatc
     catalog = resources.files("aisim_core").joinpath("systems")
     for filename in (f"{system}.yaml", "query_versions.yaml"):
         (root / filename).write_bytes(catalog.joinpath(filename).read_bytes())
-    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(root))
+    monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(root))
 
     # LLaVA 1.5 7B's published config leaves Vicuna's head and layer counts at their Llama defaults.
     path = _write_config(

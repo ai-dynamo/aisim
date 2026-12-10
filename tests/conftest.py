@@ -38,6 +38,20 @@ if not _sweeper_available:
     collect_ignore.append(str(Path(__file__).parent / "sweeper"))
 
 
+@pytest.fixture(autouse=True)
+def _deprecated_systems_path_name_renamed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hand a data root that the shell still exports as ``AICONFIGURATOR_SYSTEMS_PATH`` to every test as
+    ``AISIM_SYSTEMS_PATH``.
+
+    Tests name their own roots through the current variable, and an inherited deprecated one would disagree with
+    them. Two exported names that already disagree are left for the reader to refuse. Tests of the old name set it.
+    """
+    deprecated = os.environ.get("AICONFIGURATOR_SYSTEMS_PATH")
+    if deprecated is not None and os.environ.get("AISIM_SYSTEMS_PATH", deprecated) == deprecated:
+        monkeypatch.setenv("AISIM_SYSTEMS_PATH", deprecated)
+        monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH")
+
+
 @pytest.fixture
 def raw_data_coordinates(monkeypatch: pytest.MonkeyPatch) -> None:
     """Admit perf-data versions outside the queryable slots.

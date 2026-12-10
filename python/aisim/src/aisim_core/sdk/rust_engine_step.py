@@ -31,6 +31,7 @@ from typing import Any
 from aisim_core.sdk.config import RuntimeConfig
 from aisim_core.sdk.performance_result import MoECommFallback, merge_moe_comm_fallbacks
 from aisim_core.sdk.step_estimate import StepEstimate
+from aisim_core.sdk.systems_env import systems_path_from_env
 
 logger = logging.getLogger(__name__)
 ENGINE_STEP_BACKEND_ENV = "AICONFIGURATOR_ENGINE_STEP_BACKEND"
@@ -1085,7 +1086,7 @@ def _ensure_dataset(config: ForwardPassPerfModelConfig | Mapping[str, Any], pin:
 
 def _names_systems_paths(config: ForwardPassPerfModelConfig | Mapping[str, Any]) -> bool:
     """Whether the roots of ``config`` were chosen by someone: its ``systems_paths``, ``set_systems_paths`` or the
-    ``AICONFIGURATOR_SYSTEMS_PATH`` environment variable.
+    ``AISIM_SYSTEMS_PATH`` environment variable.
 
     Callers such as the Sweeper expand an unset ``systems_paths`` before construction, so the roots they hand over
     may be that expansion rather than a choice. Only the default root is a default: any other roots, however
@@ -1096,7 +1097,7 @@ def _names_systems_paths(config: ForwardPassPerfModelConfig | Mapping[str, Any])
     if any(isinstance(entry, str) and entry.strip().lower() == "default" for entry in named or ()):
         return True
     # Default setup never writes this variable, so even an explicit default-root path is a caller choice.
-    if os.environ.get("AICONFIGURATOR_SYSTEMS_PATH") is not None:
+    if systems_path_from_env() is not None:
         return True
     # An unset value expands to ``set_systems_paths`` or the default root. Compare without composing the default
     # dataset: a saved source answers these runs, and offline hosts may have none cached.
@@ -1182,7 +1183,7 @@ def _is_default_systems_roots(roots: Iterable[str]) -> bool:
 def _resolve_forward_pass_systems_paths(
     entries: tuple[str, ...], *, require_directories: bool = True, resolve_default: bool = True
 ) -> list[str]:
-    env_root = os.environ.get("AICONFIGURATOR_SYSTEMS_PATH")
+    env_root = systems_path_from_env()
     if not entries:
         from aisim_core.sdk import perf_database
 
@@ -1943,7 +1944,7 @@ def _cached_engine_handle(model: Any, database: Any) -> Any:
     ``AicEngine`` loads its own perf DB; the system yaml is resolved from the
     ``database``'s own ``systems_root`` (the root the Python ``PerfDatabase``
     actually matched under multi-root ``--systems-paths``), falling back to
-    the caller's ``AICONFIGURATOR_SYSTEMS_PATH`` or the SDK roots for duck-typed
+    the caller's ``AISIM_SYSTEMS_PATH`` or the SDK roots for duck-typed
     databases without a ``systems_root``.
     """
     # The identity JSON is a hot-path cost: the engine-step helpers call this
@@ -1983,7 +1984,7 @@ def _cached_engine_handle(model: Any, database: Any) -> Any:
     # first existing root) crashes any system that lives in a later root. The
     # env remains the fallback for duck-typed databases under an explicit
     # ``"rust"`` request.
-    systems_path = getattr(database, "systems_root", None) or os.environ.get("AICONFIGURATOR_SYSTEMS_PATH")
+    systems_path = getattr(database, "systems_root", None) or systems_path_from_env()
     if systems_path is None:
         systems_root = _python_sdk_systems_root()
         systems_path = None if systems_root is None else str(systems_root)

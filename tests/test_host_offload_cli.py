@@ -440,7 +440,7 @@ def test_agentic_g2_public_config_preserves_role_scopes_through_native_payload(
 def test_prediction_host_offload_auto_geometry_uses_aggregated_shape(
     monkeypatch,
 ) -> None:
-    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.delenv("AISIM_SYSTEMS_PATH", raising=False)
 
     engine = _prediction_engine()
     engine["workers"]["aggregated"]["parallelism"]["tensor"] = 4
@@ -478,7 +478,7 @@ def test_prediction_host_offload_auto_geometry_uses_aggregated_shape(
 
 
 def test_fixed_timing_host_offload_compiles_without_an_op_dataset(monkeypatch):
-    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.delenv("AISIM_SYSTEMS_PATH", raising=False)
 
     def unexpected_catalog():
         pytest.fail("fixed timing and dense cache geometry do not use the performance catalog")
@@ -527,7 +527,7 @@ def test_fixed_timing_host_offload_compiles_without_an_op_dataset(monkeypatch):
 def test_linear_attention_hybrid_auto_geometry_counts_only_full_attention_layers(
     monkeypatch, model, tensor, moe_expert, bytes_per_token
 ) -> None:
-    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.delenv("AISIM_SYSTEMS_PATH", raising=False)
     engine = _prediction_engine()
     engine.update(model=model, backend_version="0.32.0")
     worker = engine["workers"]["aggregated"]
@@ -826,7 +826,7 @@ def test_recommendation_and_prediction_use_the_same_worker_roots_for_auto_kv(
     if root_source == "explicit":
         engine["systems_paths"] = [shared]
     else:
-        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", shared)
+        monkeypatch.setenv("AISIM_SYSTEMS_PATH", shared)
         if root_source == "default":
             engine["systems_paths"] = ["default"]
     for role, worker in engine["workers"].items():

@@ -149,6 +149,7 @@ CORE_SDK_LEAF_MODULES = [
     "speculation.ngram",
     "step_estimate",
     "system_spec",
+    "systems_env",
     "utils",
     "work_delta.field",
     "work_delta.planner",
