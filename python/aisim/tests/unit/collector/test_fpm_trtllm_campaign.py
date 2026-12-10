@@ -364,7 +364,7 @@ class _FakeProcess:
         return self.code
 
 
-def _fake_arm(tmp_path, monkeypatch, *, publishes):
+def _fake_arm(tmp_path, monkeypatch, *, publishes, diagnostic):
     """Run _run_arm with stub processes; return the receipt and the ordered events."""
     from contextlib import contextmanager
 
@@ -372,6 +372,9 @@ def _fake_arm(tmp_path, monkeypatch, *, publishes):
 
     events = []
     processes = []
+    executors = []
+    raw = tmp_path / "arm" / "raw" / "node-0"
+    publication = raw / ".aisim-published" / "current" / "publication.json"
 
     @contextmanager
     def process(command, log, environment):
@@ -381,6 +384,19 @@ def _fake_arm(tmp_path, monkeypatch, *, publishes):
             gpus = command[command.index("--gpus") + 1]
             with open(gpus, "w") as sink:
                 json.dump({"uuids": ["GPU-0", "GPU-1"]}, sink)
+            request = Path(command[command.index("--shutdown-request") + 1])
+
+            def poll():
+                if handle.code is None and request.is_file():
+                    events.append(("shutdown", trtllm_runner.time.monotonic()))
+                    if publishes:
+                        # Run the actual observer hooks after traffic has ended.
+                        for executor in reversed(executors):
+                            executor.shutdown()
+                    handle.code = 0
+                return handle.code
+
+            handle.poll = poll
         try:
             yield handle
         finally:
@@ -391,28 +407,29 @@ def _fake_arm(tmp_path, monkeypatch, *, publishes):
         yield lambda: {}
 
     def drive(url, model, phase):
+        simulated.run(raw, monkeypatch, count=6, shutdown=False, phase=phase, executors=executors)
+        assert (raw / "benchmark.json").is_file()
+        assert not publication.exists()
         events.append(("drive", trtllm_runner.time.monotonic()))
         return [{"submitted_s": 0.0, "last_s": 1.0, "frames": 10}]
 
-    def killpg(pid, sig):
-        (engine,) = (handle for handle in processes if handle.pid == pid)
-        events.append(("sigterm", trtllm_runner.time.monotonic()))
-        raw = tmp_path / "arm" / "raw" / "node-0"
-        # The observer's shutdown hook publishes before the engine exits.
-        if publishes:
-            (raw / "trtllm-scope").mkdir()
-            (raw / "trtllm-scope" / "published.json").write_text("{}")
-        for name in ("benchmark.json", "collector-provenance.json"):
-            (raw / name).write_text("{}")
-        engine.code = 0
+    from collector.fpm_forward.runtime.trtllm import observer
 
+    write_json = observer.write_json
+
+    def write(path, payload):
+        if path.name != "published.json" or diagnostic:
+            return write_json(path, payload)
+        raise OSError("diagnostic marker unavailable")
+
+    monkeypatch.setattr(observer, "write_json", write)
     monkeypatch.setenv("SLURM_JOB_ID", "646")
     monkeypatch.setattr(trtllm_runner, "_process", process)
     monkeypatch.setattr(trtllm_runner, "_wait", lambda *args, **kwargs: "model")
     monkeypatch.setattr(trtllm_runner, "_completion", lambda *args: None)
     monkeypatch.setattr(trtllm_runner, "_energy_counter", counter)
     monkeypatch.setattr(trtllm_runner, "_drive", drive)
-    monkeypatch.setattr(trtllm_runner.os, "killpg", killpg)
+    monkeypatch.setattr(trtllm_runner.os, "killpg", lambda *args: pytest.fail("signalled srun before engine exit"))
     plan = _plan()
     (tmp_path / "arm").mkdir()
     receipt = trtllm_runner._run_arm(
@@ -427,21 +444,113 @@ def _fake_arm(tmp_path, monkeypatch, *, publishes):
         sidecar_python=tmp_path / "python",
         enabled=True,
     )
+    assert publication.is_file() is publishes
+    for executor in executors:
+        assert ("shutdown" in executor.hooks) is publishes
+    power = json.loads((raw / "benchmark.json").read_text())["results"][0]["fpms"][0]["power"]
+    assert power["status"] == "unavailable"
+    assert power["unavailable_reason"] == "window_below_minimum"
     return receipt, events
 
 
-@pytest.mark.parametrize("publishes", [True, False])
-def test_arm_stops_the_engine_before_waiting_for_publication(tmp_path, monkeypatch, publishes):
-    receipt, events = _fake_arm(tmp_path, monkeypatch, publishes=publishes)
+@pytest.mark.parametrize(("publishes", "diagnostic"), [(True, True), (True, False), (False, False)])
+def test_arm_stops_the_engine_before_waiting_for_publication(tmp_path, monkeypatch, publishes, diagnostic):
+    receipt, events = _fake_arm(tmp_path, monkeypatch, publishes=publishes, diagnostic=diagnostic)
     names = [name for name, _ in events]
-    # The engine is signalled first, then the ExitStack tears down sidecar, frontend and engine.
-    assert names == ["drive", "sigterm", "teardown", "teardown", "teardown"]
-    drive_s, sigterm_s = events[0][1], events[1][1]
-    assert drive_s <= receipt["drive_finished_s"] <= sigterm_s
+    # Request engine shutdown before the ExitStack tears down any Slurm process.
+    assert names == ["drive", "shutdown", "teardown", "teardown", "teardown"]
+    drive_s, shutdown_s = events[0][1], events[1][1]
+    assert drive_s <= receipt["drive_finished_s"] <= shutdown_s
     assert receipt["observer_published"] is publishes
     saved = json.loads((tmp_path / "arm" / "raw" / "node-0" / "throughput-energy.json").read_text())
     assert saved["drive_finished_s"] == receipt["drive_finished_s"]
     assert "arm_finished_s" not in saved
+
+
+def test_container_launcher_delivers_graceful_shutdown_to_server_only(tmp_path):
+    """Exercise real process signals, with an engine and worker standing in for TRT-LLM/MPI."""
+    import sys
+
+    from collector.fpm_forward import trtllm_runner
+
+    server = tmp_path / "server.py"
+    server.write_text(
+        """import json, signal, subprocess, sys, time
+from pathlib import Path
+root = Path(sys.argv[1])
+worker = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+def shutdown(signum, frame):
+    # A group signal would also terminate the worker before executor shutdown.
+    time.sleep(0.1)
+    worker_alive = worker.poll() is None
+    worker.terminate()
+    worker.wait(timeout=5)
+    publication = root / '.aisim-published/current/publication.json'
+    publication.parent.mkdir(parents=True)
+    publication.write_text(json.dumps({'worker_alive_at_shutdown': worker_alive}))
+    time.sleep(0.75)  # Publication can precede completion of engine teardown.
+    (root / 'shutdown-hook-ran').touch()
+    raise SystemExit(0)
+signal.signal(signal.SIGTERM, shutdown)
+(root / 'latency-checkpoint').touch()
+while True:
+    signal.pause()
+"""
+    )
+    wrapper = """import sys
+from pathlib import Path
+from collector.fpm_forward.trtllm_serve import _serve
+root = Path(sys.argv[2])
+raise SystemExit(_serve([sys.executable, sys.argv[1], str(root)], root / 'shutdown-request'))
+"""
+    publication = tmp_path / ".aisim-published/current/publication.json"
+    with trtllm_runner._process(
+        [sys.executable, "-c", wrapper, str(server), str(tmp_path)], tmp_path / "engine.log", os.environ
+    ) as engine:
+        trtllm_runner._wait(lambda: (tmp_path / "latency-checkpoint").is_file(), (engine,), "test server", timeout=10)
+        assert not publication.exists()
+        assert trtllm_runner._stop_engine(engine, tmp_path / "shutdown-request", publication.is_file, timeout=10)
+        assert engine.poll() == 0
+    assert (tmp_path / "shutdown-hook-ran").is_file()
+    assert json.loads(publication.read_text()) == {"worker_alive_at_shutdown": True}
+
+
+def test_shutdown_timeout_retains_forced_slurm_cleanup(tmp_path, monkeypatch):
+    import signal
+    import subprocess
+    from types import SimpleNamespace
+
+    from collector.fpm_forward import trtllm_runner
+
+    events = []
+
+    class StuckEngine(_FakeProcess):
+        def wait(self, timeout=None):
+            if timeout is not None:
+                raise subprocess.TimeoutExpired(self.command, timeout)
+            self.code = -signal.SIGKILL
+            return self.code
+
+    engine = StuckEngine(["srun"], 123)
+    monkeypatch.setattr(trtllm_runner.subprocess, "Popen", lambda *args, **kwargs: engine)
+    monkeypatch.setattr(trtllm_runner.os, "killpg", lambda pid, sig: events.append((pid, sig)))
+    stamps = iter((0, 1))
+    monkeypatch.setattr(trtllm_runner, "time", SimpleNamespace(monotonic=lambda: next(stamps)))
+    request = tmp_path / "shutdown-request"
+    with trtllm_runner._process(["srun"], tmp_path / "engine.log", os.environ) as process:
+        assert not trtllm_runner._stop_engine(process, request, lambda: False, timeout=1)
+        assert request.is_file()
+        assert not events  # No Slurm signal until the graceful wait expires.
+    assert events == [(123, signal.SIGTERM), (123, signal.SIGKILL)]
+
+
+def test_container_launcher_preserves_server_exit_status(tmp_path):
+    import sys
+
+    from collector.fpm_forward.trtllm_serve import _serve
+
+    assert _serve([sys.executable, "-c", "raise SystemExit(7)"], tmp_path / "shutdown-request") == 7
+    assert not (tmp_path / "shutdown-request").exists()
 
 
 def _points_file(tmp_path, *, decode=None):
@@ -655,7 +764,19 @@ def test_bundled_observer_manifest_is_pinned(tmp_path):
 def test_serve_launcher_parses_the_engine_command():
     from collector.fpm_forward import trtllm_serve
 
-    argv = ["--engine", "--snapshot", "/snap", "--port", "9000", "--gpus", "/g.json", "--options", "/o.json"]
+    argv = [
+        "--engine",
+        "--snapshot",
+        "/snap",
+        "--port",
+        "9000",
+        "--gpus",
+        "/g.json",
+        "--options",
+        "/o.json",
+        "--shutdown-request",
+        "/stop",
+    ]
     args = trtllm_serve._parser().parse_args(argv)
     assert (args.engine, args.snapshot, args.port, args.gpus, args.options) == (
         True,
@@ -664,13 +785,46 @@ def test_serve_launcher_parses_the_engine_command():
         "/g.json",
         "/o.json",
     )
-    for missing in ("--engine", "--snapshot", "--port", "--gpus", "--options"):
+    assert args.shutdown_request == Path("/stop")
+    for missing in ("--engine", "--snapshot", "--port", "--gpus", "--options", "--shutdown-request"):
         index = argv.index(missing)
         reduced = argv[:index] + argv[index + (1 if missing == "--engine" else 2) :]
         with pytest.raises(SystemExit):
             trtllm_serve._parser().parse_args(reduced)
     with pytest.raises(SystemExit):
         trtllm_serve._parser().parse_args([*argv[:5], "nine", *argv[6:]])
+
+
+def test_serve_supervisor_starts_safe_path_child_without_loading_cuda(monkeypatch):
+    from collector.fpm_forward import trtllm_serve
+
+    def serve(command, request):
+        assert command[1:4] == ["-P", trtllm_serve.__file__, "--engine"]
+        child = trtllm_serve._parser().parse_args(command[3:])
+        assert (child.snapshot, child.port, child.gpus, child.options) == ("/snap", 9000, "/g.json", "/o.json")
+        assert child.shutdown_request == request == Path("/stop")
+        return 7
+
+    monkeypatch.setattr(trtllm_serve, "_serve", serve)
+    monkeypatch.setattr(trtllm_serve, "_engine", lambda *args: pytest.fail("supervisor loaded the CUDA engine"))
+    assert (
+        trtllm_serve._main(
+            [
+                "--supervise",
+                "--snapshot",
+                "/snap",
+                "--port",
+                "9000",
+                "--gpus",
+                "/g.json",
+                "--options",
+                "/o.json",
+                "--shutdown-request",
+                "/stop",
+            ]
+        )
+        == 7
+    )
 
 
 def _serve(tmp_path, monkeypatch, devices, version="1.3.0rc29"):
@@ -683,6 +837,7 @@ def _serve(tmp_path, monkeypatch, devices, version="1.3.0rc29"):
     monkeypatch.setitem(__import__("sys").modules, "torch", SimpleNamespace(cuda=cuda))
     monkeypatch.setattr(importlib.metadata, "version", lambda name: version)
     executed = []
+
     monkeypatch.setattr(trtllm_serve.os, "execv", lambda path, argv: executed.append(argv))
     args = trtllm_serve._parser().parse_args(
         [
@@ -695,6 +850,8 @@ def _serve(tmp_path, monkeypatch, devices, version="1.3.0rc29"):
             str(tmp_path / "gpus.json"),
             "--options",
             "/o.json",
+            "--shutdown-request",
+            str(tmp_path / "stop"),
         ]
     )
     trtllm_serve._engine(args)

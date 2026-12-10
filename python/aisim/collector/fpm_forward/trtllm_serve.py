@@ -6,10 +6,31 @@
 import argparse
 import json
 import os
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 TRTLLM_RUNTIME_VERSION = "1.3.0rc29"
+
+
+def _serve(command, shutdown_request):
+    """Keep signal delivery inside Pyxis, independent of srun's signal policy."""
+    with subprocess.Popen(command) as engine:
+        while engine.poll() is None:
+            if shutdown_request.is_file():
+                # rc29 grpc/openengine/server.py:launch_server handles SIGTERM
+                # by stopping gRPC and calling llm.shutdown(). Signal only that
+                # server, leaving its MPI workers alive for executor shutdown.
+                try:
+                    engine.terminate()
+                except ProcessLookupError:
+                    pass  # The server exited between poll and signal delivery.
+                break
+            time.sleep(0.1)
+        # The host's bounded wait retains forced Slurm termination for a stuck
+        # server; allow normal shutdown to join the MPI workers here.
+        return engine.wait()
 
 
 def _engine(args):
@@ -59,13 +80,43 @@ def _engine(args):
 
 def _parser():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--engine", required=True, action="store_true")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--engine", action="store_true")
+    mode.add_argument("--supervise", action="store_true")
     parser.add_argument("--snapshot", required=True)
     parser.add_argument("--port", required=True, type=int)
     parser.add_argument("--gpus", required=True)
     parser.add_argument("--options", required=True)
+    parser.add_argument("--shutdown-request", required=True, type=Path)
     return parser
 
 
+def _main(argv=None):
+    args = _parser().parse_args(argv)
+    if args.engine:
+        return _engine(args)
+    # Keep CUDA enumeration in the child that execs the server. The supervisor
+    # must not retain torch or a CUDA context while the serving arm is measured.
+    return _serve(
+        [
+            sys.executable,
+            "-P",
+            __file__,
+            "--engine",
+            "--snapshot",
+            args.snapshot,
+            "--port",
+            str(args.port),
+            "--gpus",
+            args.gpus,
+            "--options",
+            args.options,
+            "--shutdown-request",
+            str(args.shutdown_request),
+        ],
+        args.shutdown_request,
+    )
+
+
 if __name__ == "__main__":
-    _engine(_parser().parse_args())
+    raise SystemExit(_main())

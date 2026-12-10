@@ -167,12 +167,18 @@ def _process(command, log, environment):
                     process.wait()
 
 
-def _stop_engine(engine, published, timeout=60):
-    """Start graceful engine shutdown and wait, bounded, for the observer to publish."""
+def _stop_engine(engine, shutdown_request, published, timeout=60):
+    """Ask the container launcher to stop OpenEngine, then await its shutdown.
+
+    SIGTERM to the local srun process forces Slurm tasks down with SIGKILL.
+    The shared request file instead makes the container launcher send SIGTERM
+    directly to the server, whose signal handler shuts down the LLM executor.
+    _process retains forced Slurm teardown if the server exceeds this bound.
+    """
     if engine.poll() is None:
-        os.killpg(engine.pid, signal.SIGTERM)
+        shutdown_request.touch()
     deadline = time.monotonic() + timeout
-    while not published() and engine.poll() is None and time.monotonic() < deadline:
+    while engine.poll() is None and time.monotonic() < deadline:
         time.sleep(0.5)
     return published()
 
@@ -376,7 +382,7 @@ def _run_arm(plan, cell, attempt, root, *, bundle, snapshot, image, bindings, si
         # the script directory from shadowing Python's standard library.
         "-P",
         str(script),
-        "--engine",
+        "--supervise",
         "--snapshot",
         str(snapshot),
         "--port",
@@ -385,6 +391,8 @@ def _run_arm(plan, cell, attempt, root, *, bundle, snapshot, image, bindings, si
         str(raw / "gpus.json"),
         "--options",
         str(raw / "engine-options.json"),
+        "--shutdown-request",
+        str(raw / "shutdown-request"),
     ]
     _save(raw / "launch.json", {"command": launch, "observer_enabled": enabled})
     with ExitStack() as stack:
@@ -439,7 +447,11 @@ def _run_arm(plan, cell, attempt, root, *, bundle, snapshot, image, bindings, si
         if enabled:
             # Without a later pass the observer publishes from its shutdown
             # hook. A missing publication keeps the saved latency artifact.
-            receipt["observer_published"] = _stop_engine(engine, lambda: any(raw.glob("trtllm-*/published.json")))
+            receipt["observer_published"] = _stop_engine(
+                engine,
+                raw / "shutdown-request",
+                lambda: (raw / ".aisim-published" / "current" / "publication.json").is_file(),
+            )
     _save(raw / "throughput-energy.json", receipt)
     if enabled and not ((raw / "benchmark.json").is_file() and (raw / "collector-provenance.json").is_file()):
         raise RuntimeError("TRT-LLM observer finished without a latency artifact; see rank records and engine log")

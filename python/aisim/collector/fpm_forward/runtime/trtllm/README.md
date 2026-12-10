@@ -149,9 +149,17 @@ storage read speed sets the time. `allocation.json` records the time as
 
 Each phase serves identical seeded traffic with the observer off and on.
 After the serving drive returns, the collector records `drive_finished_s` and
-sends SIGTERM to the engine so the observer's shutdown hook can publish. It
-waits up to 60 seconds for `published.json` or engine exit before tearing down
-the frontend and sidecar.
+writes a shutdown request in the arm's shared raw directory. The container
+launcher sends SIGTERM directly to the OpenEngine server, whose rc29 signal
+handler stops gRPC and calls `llm.shutdown()`, including the observer's shutdown
+hook. Signaling the local `srun` process would instead force Slurm tasks down
+with SIGKILL. The collector waits up to 60 seconds for engine exit before
+tearing down the frontend and sidecar, retaining forced Slurm termination as
+the timeout fallback. `observer_published` reports whether the committed
+`.aisim-published/current/publication.json` exists; the earlier latency
+checkpoint and the diagnostic `published.json` marker do not establish that
+final publication committed. An unfinished publication retains saved latency
+with null power.
 
 Before publishing a measured power value, the collector checks the session's
 handshake files against both rank records. Both ranks must record the same
