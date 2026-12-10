@@ -114,17 +114,21 @@ from aisim_core.sdk.models.helpers import (
     resolve_trtllm_mla_compute,
 )
 from aisim_core.sdk.utils import (
+    _SNAPSHOT_CAPTURE,
     GEMMA4_DEFAULT_INTERMEDIATE_SIZE,
     _attach_inferred_quant_fields,
     _attach_llama4_processor_config,
+    _config_snapshot_commit,
+    _download_hf_companion_json,
     _download_hf_config,
-    _download_hf_json,
+    _get_model_config_path,
     _load_local_config,
     _load_local_quant_config,
     _load_model_config_from_model_path,
     _load_pre_downloaded_hf_config,
     _load_pre_downloaded_hf_quant_config,
     _parse_hf_config_json,
+    _SnapshotConfig,
     fp8_weight_block_shape,
     gemma4_cache_requires_release,
     gemma4_cache_shapes,
@@ -1788,12 +1792,14 @@ class NaiveKVCacheEstimator:
                 f"insufficient model metadata: no HF config for {model_path!r} (not a local "
                 "directory / not pre-cached, and HF download is disabled)"
             )
+        commit = _config_snapshot_commit(hf_config)
+        pinned = {"revision": commit} if commit else {}
         key = decoder_config_key(hf_config)
         decoder = hf_config.get(key, hf_config)
         names = hf_config.get("architectures")
         architecture = names[0] if isinstance(names, list) and names and isinstance(names[0], str) else None
         if architecture == "Llama4ForConditionalGeneration":
-            hf_config = _attach_llama4_processor_config(hf_config, model_path)
+            hf_config = _attach_llama4_processor_config(hf_config, model_path, **pinned)
         gemma4 = isinstance(decoder, dict) and (
             architecture == "Gemma4ForConditionalGeneration" or decoder.get("model_type") == "gemma4_text"
         )
@@ -1814,7 +1820,7 @@ class NaiveKVCacheEstimator:
                 elif model_path in DefaultHFModels:
                     sidecar = _load_pre_downloaded_hf_quant_config(model_path)
                 elif allow_hf_config_download:
-                    sidecar = _download_hf_json(model_path, "hf_quant_config.json", raise_on_404=False)
+                    sidecar = _download_hf_companion_json(model_path, "hf_quant_config.json", **pinned)
             if backend == "vllm" and sidecar is not None:
                 hf_config = {**hf_config, "quantization_config": sidecar}
         estimator = cls._from_resolved_hf_config(
@@ -2656,11 +2662,25 @@ class NaiveKVCacheEstimator:
         obtained without downloading; :meth:`from_model_path` raises in that case.
         """
         if os.path.isdir(model_path):
-            return _load_local_config(model_path)
+            source = Path(model_path).resolve()
+            return _SnapshotConfig(_load_local_config(str(source)), source=source)
         if model_path in DefaultHFModels:
-            return _load_pre_downloaded_hf_config(model_path)
+            root = _get_model_config_path()
+            if isinstance(root, Path):
+                root = root.resolve()
+            return _SnapshotConfig(
+                _load_pre_downloaded_hf_config(model_path, root=root), source="bundled", bundled_root=root
+            )
         if allow_hf_config_download:
-            return _download_hf_config(model_path)
+            # Keep the raw serving declaration and its source together, as the SDK loader does.
+            # A fallback after a config request fails must also pin later quantization/processor reads.
+            capture: dict[tuple[str, str], str] = {}
+            token = _SNAPSHOT_CAPTURE.set(capture)
+            try:
+                config = _download_hf_config(model_path)
+            finally:
+                _SNAPSHOT_CAPTURE.reset(token)
+            return _SnapshotConfig(config, capture.get((model_path, "config.json")))
         return None
 
     @staticmethod

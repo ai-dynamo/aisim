@@ -1003,12 +1003,15 @@ def test_llama4_processor_download_respects_the_offline_setting(monkeypatch):
     files = {"preprocessor_config.json": document.pop("image_processor_config"), "config.json": document}
     calls = []
 
-    def download(model, filename, **kwargs):
+    commit = "a" * 40
+
+    def download(model, filename, *, revision="main", **kwargs):
         assert model == name
         calls.append(filename)
-        return files[filename]
+        assert revision == ("main" if filename == "config.json" else commit)
+        return files[filename], commit
 
-    monkeypatch.setattr(utils, "_download_hf_json", download)
+    monkeypatch.setattr(utils, "_download_hf_json_at", download)
     options = dict(tp_size=1, pp_size=1, backend="vllm", backend_version="0.33.0")
     with pytest.raises(ValueError, match="HF download is disabled"):
         NaiveKVCacheEstimator.from_model_path(name, allow_hf_config_download=False, **options)
@@ -7563,3 +7566,107 @@ def test_breakdown_charges_a_colocated_encoder_and_reserved_bytes(monkeypatch):
     assert plain_estimate["total_kv_size_bytes"] - reserved_estimate["total_kv_size_bytes"] == 100 << 20
     assert plain_estimate["memory_breakdown"]["reserved_bytes"] == 0
     assert reserved_estimate["memory_breakdown"]["reserved_bytes"] == 100 << 20
+
+
+@pytest.mark.parametrize("offline", [False, True])
+@pytest.mark.parametrize("quant_cached", [False, True])
+def test_config_only_kv_sizing_pins_companions_to_the_cached_config_commit(
+    monkeypatch, tmp_path, offline, quant_cached
+):
+    import io
+    import urllib.error
+
+    from aisim.capacity import estimate_kv_bytes_per_token
+    from aisim_core.sdk import utils
+
+    model = "org/config-only-wrapped-checkpoint"
+    name = "nvidia/Llama-3.1-70B-Instruct-FP8"
+    config = {"text_config": utils._load_pre_downloaded_hf_config(name)}
+    quant = utils._load_pre_downloaded_hf_quant_config(name)
+    quant["quantization"]["kv_cache_quant_algo"] = None
+    commit, moved = "a" * 40, "b" * 40
+    repo = tmp_path / "models--org--config-only-wrapped-checkpoint"
+    # Both revisions are cached. Only refs/main selects the base, never a directory scan.
+    for sha in (commit, moved):
+        snapshot = repo / "snapshots" / sha
+        snapshot.mkdir(parents=True)
+        (snapshot / "config.json").write_text(json.dumps(config))
+        if quant_cached or sha == moved:
+            sidecar = json.loads(json.dumps(quant))
+            if sha == moved:
+                sidecar["quantization"]["kv_cache_quant_algo"] = "FP8"
+            (snapshot / "hf_quant_config.json").write_text(json.dumps(sidecar))
+    (repo / "refs").mkdir()
+    (repo / "refs" / "main").write_text(commit)
+    for name in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"):
+        monkeypatch.delenv(name, raising=False)
+    if offline:
+        monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path))
+    monkeypatch.setattr(utils, "_get_hf_auth_headers", lambda: {})
+    requests = []
+
+    def remote(request, *, timeout):
+        assert not offline, "offline sizing must not open a connection"
+        url = request.full_url
+        requests.append(url)
+        if url.endswith("/config.json"):
+            raise urllib.error.HTTPError(url, 503, "unavailable", {}, None)
+        assert url.endswith("/hf_quant_config.json")
+        sidecar = json.loads(json.dumps(quant))
+        response_commit = commit if f"/{commit}/" in url else moved
+        if response_commit == moved:
+            sidecar["quantization"]["kv_cache_quant_algo"] = "FP8"
+        response = io.BytesIO(json.dumps(sidecar).encode())
+        response.headers = {"X-Repo-Commit": response_commit}
+        return response
+
+    monkeypatch.setattr(utils.urllib.request, "urlopen", remote)
+    # TP8: one KV head/rank, 80 layers * K and V * 128 elements * two BF16 bytes.
+    assert estimate_kv_bytes_per_token(model, tp_size=8, pp_size=1, backend_version="0.33.0") == 80 * 2 * 128 * 2
+    assert requests == (
+        []
+        if offline
+        else [f"https://huggingface.co/{model}/raw/main/config.json"]
+        + ([] if quant_cached else [f"https://huggingface.co/{model}/raw/{commit}/hf_quant_config.json"])
+    )
+
+
+def test_config_only_llama4_processor_follows_the_cached_config_commit(monkeypatch, tmp_path):
+    import io
+    import urllib.error
+
+    from aisim.capacity import estimate_kv_bytes_per_token
+    from aisim_core.sdk import utils
+
+    model, commit = "org/config-only-llama4", "a" * 40
+    config = utils._load_pre_downloaded_hf_config("meta-llama/Llama-4-Scout-17B-16E-Instruct")
+    processor = config.pop("image_processor_config")
+    repo = tmp_path / "models--org--config-only-llama4"
+    snapshot = repo / "snapshots" / commit
+    snapshot.mkdir(parents=True)
+    (snapshot / "config.json").write_text(json.dumps(config))
+    (repo / "refs").mkdir()
+    (repo / "refs" / "main").write_text(commit)
+    for name in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path))
+    monkeypatch.setattr(utils, "_get_hf_auth_headers", lambda: {})
+    requests = []
+
+    def remote(request, *, timeout):
+        url = request.full_url
+        requests.append(url)
+        if url.endswith("/config.json"):
+            raise urllib.error.HTTPError(url, 503, "unavailable", {}, None)
+        assert url == f"https://huggingface.co/{model}/raw/{commit}/preprocessor_config.json"
+        response = io.BytesIO(json.dumps(processor).encode())
+        response.headers = {"X-Repo-Commit": commit}
+        return response
+
+    monkeypatch.setattr(utils.urllib.request, "urlopen", remote)
+    assert estimate_kv_bytes_per_token(model, tp_size=1, pp_size=1, backend_version="0.33.0") == 196_608
+    assert requests == [
+        f"https://huggingface.co/{model}/raw/main/config.json",
+        f"https://huggingface.co/{model}/raw/{commit}/preprocessor_config.json",
+    ]
