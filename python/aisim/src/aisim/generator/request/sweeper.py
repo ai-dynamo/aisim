@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import copy
 import math
+import re
 from collections.abc import Mapping
 from dataclasses import asdict, is_dataclass, replace
 from pathlib import Path
@@ -152,6 +153,17 @@ def _role_systems_paths(
 def _role_deployment_config(config: Mapping[str, Any], role: str, *, hardware_sku: str) -> tuple[dict[str, Any], str]:
     """Resolve precision and serving version from the evaluated role's deployment."""
     model_config = _role_model_config(config, role)
+    # Match Replay's native timing identity spellings before selecting a row.
+    for alias, canonical in (
+        ("model_path", "model"),
+        ("tp_size", "tp"),
+        ("pp_size", "pp"),
+        ("attention_dp_size", "attention_dp"),
+    ):
+        if alias in model_config:
+            if canonical in model_config:
+                raise SweeperCandidateError(f"{role}: specify only one of {canonical} and {alias}")
+            model_config[canonical] = model_config.pop(alias)
     # Native timing accepts both spellings for one field. Normalize before
     # profile override validation as well as runtime capability checks.
     if "kv_cache_dtype" in model_config:
@@ -175,6 +187,13 @@ def _role_deployment_config(config: Mapping[str, Any], role: str, *, hardware_sk
         from aisim_core.sdk.fpm_profile import load_fpm_profile
 
         prefix = "" if role == "agg" else f"{role}_"
+        target_dcp = _positive_int(config.get(f"{prefix}dcp", 1), path=f"candidate.config.{prefix}dcp")
+        timing_dcp = model_config.get("dcp")
+        if timing_dcp is not None and timing_dcp != target_dcp:
+            raise SweeperCandidateError(f"{role}: evaluated FPM dcp {timing_dcp} differs from target dcp {target_dcp}")
+        # FPM's deployment identity currently has no decode-CP coordinate.
+        if target_dcp > 1:
+            raise SweeperCandidateError(f"{role}: FPM profiles cannot represent deployment dcp > 1")
         try:
             target_identity = {
                 "model": config["model_name"],
@@ -287,7 +306,7 @@ def _has_available_checkpoint(model_path: str) -> bool:
 
 
 def _validate_trtllm_bf16_checkpoint(model_path: str, *, backend_version: str, role: str) -> None:
-    """Reject known quantized checkpoint defaults that ``auto`` would retain.
+    """Reject known non-BF16 checkpoint defaults that ``auto`` would retain.
 
     TRT-LLM cannot force unquantized KV with the literal BF16 spelling. Keep
     offline export with supplied facts available for serving-host-only paths,
@@ -330,10 +349,27 @@ def _validate_trtllm_bf16_checkpoint(model_path: str, *, backend_version: str, r
             f"{role}: TRT-LLM cannot preserve evaluated BF16 KV: dtype 'auto' retains "
             f"checkpoint KV-cache quantization {dtype!r}; use the saved prediction YAML"
         )
+    text = checkpoint.get("text_config") or {}
+    model_dtype = (
+        text.get("dtype") or text.get("torch_dtype") or checkpoint.get("dtype") or checkpoint.get("torch_dtype")
+    )
+    # TRT-LLM's unquantized auto cache follows the effective model dtype,
+    # defaulting to bfloat16 only when the checkpoint leaves it unspecified.
+    if model_dtype is not None and str(model_dtype).strip().lower() not in {"bf16", "bfloat16"}:
+        raise SweeperCandidateError(
+            f"{role}: TRT-LLM cannot preserve evaluated BF16 KV: dtype 'auto' retains "
+            f"checkpoint model dtype {model_dtype!r}; use the saved prediction YAML"
+        )
 
 
 def _role_sm_version(
-    config: Mapping[str, Any], model_config: Mapping[str, Any], role: str, hardware_sku: str, *, family: str
+    config: Mapping[str, Any],
+    model_config: Mapping[str, Any],
+    role: str,
+    hardware_sku: str,
+    *,
+    family: str,
+    dtype: str = "FP8",
 ) -> int:
     from aisim_core.sdk.perf_database import load_system_spec, resolve_deployment_systems_paths
 
@@ -341,7 +377,7 @@ def _role_sm_version(
     sm_version = load_system_spec(hardware_sku, systems_paths=roots).get("gpu", {}).get("sm_version")
     if type(sm_version) is not int or sm_version <= 0:
         raise SweeperCandidateError(
-            f"{role}: {family} FP8 KV-cache layout requires a known GPU SM version for "
+            f"{role}: {family} {dtype} KV-cache layout requires a known GPU SM version for "
             f"{hardware_sku!r}; make the evaluated systems specification available"
         )
     return sm_version
@@ -632,6 +668,10 @@ def from_sweeper_candidate(
         evaluated_kv_dtype = _runtime_kv_cache_dtype(
             model_config.get("kvcache_quant_mode"), backend=backend, backend_version=runtime_version, role=role
         )
+        if backend == "sglang" and evaluated_kv_dtype == "nvfp4":
+            sm_version = _role_sm_version(config, model_config, role, hardware_sku, family="SGLang", dtype="NVFP4")
+            if sm_version // 10 not in {10, 12}:
+                raise SweeperCandidateError(f"{role}: SGLang NVFP4 KV requires SM10x or SM12x; got SM{sm_version}")
         attention_backend = model_config.get("attention_backend")
         if backend == "sglang" and attention_backend == "fla":
             raise SweeperCandidateError(f"{role}: SGLang {backend_version} does not support attention_backend='fla'")
@@ -641,14 +681,23 @@ def from_sweeper_candidate(
             and (
                 evaluated_kv_dtype == "bf16"
                 or attention_backend not in {None, "auto", "default", "unknown"}
-                or (evaluated_kv_dtype in {"fp8", "fp8_e4m3"} and _has_available_checkpoint(model_path))
+                or (
+                    evaluated_kv_dtype in {"fp8", "fp8_e4m3"}
+                    and (
+                        _has_available_checkpoint(model_path)
+                        or _role_sm_version(config, model_config, role, hardware_sku, family="SGLang") == 90
+                    )
+                )
             )
         ):
             # Partial caller facts must not bypass native precision or DSA
-            # cache-layout checks when checkpoint metadata is available.
+            # cache-layout checks on Hopper. Unavailable metadata requires
+            # caller facts there; Blackwell's default FP8 layout stays offline.
             resolved_model_facts = replace(
                 resolved_model_facts, architecture=_resolve_model_facts(model_path, config).architecture
             )
+            if not resolved_model_facts.architecture:
+                raise SweeperCandidateError(f"{role}: SGLang KV-cache qualification requires model_facts.architecture")
         if (
             backend == "sglang"
             and resolved_model_facts.architecture == "Glm5NextForConditionalGeneration"
@@ -717,6 +766,13 @@ def from_sweeper_candidate(
             backend_version=runtime_version,
             architecture=resolved_model_facts.architecture,
         )
+        if (
+            backend == "trtllm"
+            and resolved_model_facts.architecture == "DeepseekV4ForCausalLM"
+            and kv_cache_dtype in {"fp8", "fp8_ds_mla"}
+            and sizing.extra.get("tokens_per_block") not in {None, 128, 256}
+        ):
+            raise SweeperCandidateError(f"{role}: TRT-LLM DeepSeek V4 FP8 requires a block size of 128 or 256")
         if kv_cache_dtype is not None:
             sizing.extra["kv_cache_dtype"] = kv_cache_dtype
         if backend == "sglang" and attention_backend not in {None, "auto", "default", "unknown"}:
@@ -792,6 +848,9 @@ def from_sweeper_candidate(
     raw["backend"] = backend
     raw["rule"] = "benchmark"
     raw["preserve_engine_limits"] = True
+    # Retain provenance through dataclass replacements that pin the image later.
+    # The renderer checks the final explicit image/release before emitting files.
+    raw["_sweeper_runtime_version"] = runtime_version
     raw["NodeConfig.system_name"] = hardware_sku
     if isl is not None:
         raw["SlaConfig.isl"] = isl
@@ -849,6 +908,43 @@ def from_sweeper_candidate(
     if errors:
         raise SweeperCandidateError("invalid generator request: " + "; ".join(errors))
     return request
+
+
+def _validate_sweeper_runtime_image(request: GeneratorRequest) -> None:
+    """Check explicit image pins after callers finish editing the request."""
+    from ..utils import resolve_backend_version_for_dynamo
+
+    raw = request.overrides.raw
+    evaluated = raw.get("_sweeper_runtime_version")
+    if evaluated is None:
+        return
+    images = [raw.get("K8sConfig.k8s_image")]
+    if request.emit.deployment_target == "slurm":
+        images = [raw.get("SlurmConfig.container_image")]
+    elif raw.get("SflowConfig.dynamo_image"):
+        # Dynamo artifacts include an sflow bundle with its own image override.
+        images.append(raw["SflowConfig.dynamo_image"])
+    for image in images:
+        release = request.backend.dynamo_version or raw.get("generator_dynamo_version")
+        if image:
+            image_backend = {"trtllm": "tensorrtllm"}.get(request.backend.name, request.backend.name)
+            match = re.fullmatch(rf"nvcr\.io/nvidia/ai-dynamo/{image_backend}-runtime:([^/@]+)", image)
+            if not match:
+                continue  # Custom images must carry the evaluated runtime; see docs.
+            release = match[1]
+        if not release:
+            continue
+        try:
+            image_version = resolve_backend_version_for_dynamo(release, request.backend.name)
+        except (TypeError, ValueError):
+            continue  # An opaque release tag provides no known backend identity.
+        template_version = request.backend.generated_config_version or image_version
+        if Version(image_version) != Version(evaluated) or Version(template_version) != Version(image_version):
+            raise SweeperCandidateError(
+                f"serving image for Dynamo {release} contains {request.backend.name} {image_version}, "
+                f"but the Sweeper candidate was evaluated with {evaluated} and templates request "
+                f"{template_version}; use a matching image and template version"
+            )
 
 
 __all__ = ["SweeperCandidateError", "from_sweeper_candidate"]

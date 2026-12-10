@@ -163,9 +163,12 @@ lookup when the caller supplies model facts. BF16 or explicit attention choices
 require architecture resolution when that fact is missing.
 GLM-5.3-Flash FP8 exports on SGLang/Hopper are rejected before writing files:
 they need both DSA selectors set to `tilelang`, which the templates cannot
-express. Blackwell exports retain their existing default layout. Available
-checkpoint metadata supplies the architecture when caller facts omit it.
+express. Blackwell exports retain their existing default layout. Hopper FP8
+requires an architecture from caller facts or checkpoint metadata; for an
+unavailable serving-host-only checkpoint, supply that fact explicitly.
 NVFP4 KV requires vLLM 0.20.0rc1 or newer, or SGLang 0.5.16 or newer.
+SGLang NVFP4 also requires a GPU with compute-capability major 10 or 12;
+Hopper (SM90) and unavailable GPU specifications are rejected.
 Both roles may leave precision unset or `unknown`, retaining the same runtime
 default choice. A mixed default/explicit pair is rejected before writing artifacts.
 For NVFP4 DSA checkpoints on vLLM, it applies the existing explicit
@@ -177,11 +180,17 @@ with FP8; matching FP8 and its `fp8_e4m3` alias keep the explicit `fp8` spelling
 TRT-LLM DeepSeek V4 workers on Hopper translate logical FP8 to the required
 `fp8_ds_mla` cache layout, resolving missing architecture even when the caller
 supplies partial model facts. TRT-LLM architecture lookup is required only for FP8.
+DeepSeek V4 FP8 requires an explicit block size of 128 or 256 when set; an
+unsupported evaluated size is rejected rather than resized. An unset size
+remains delegated to the runtime.
 Its BF16 spelling renders as `auto`, which retains checkpoint quantization.
 Export rejects a conflicting KV quantization declaration in bundled, local or
 cached checkpoint metadata, including ModelOpt sidecars. The sidecar replaces
 inline quantization metadata, following TRT-LLM's precedence; flat sidecars require
-the qualified reader in 1.3.0rc21 or newer. BF16 candidates
+the qualified reader in 1.3.0rc21 or newer. For an unquantized checkpoint, export
+also checks the effective model dtype: `text_config.dtype`, then
+`text_config.torch_dtype`, then top-level `dtype` or `torch_dtype`. A known
+non-BF16 dtype is rejected; a missing dtype uses TRT-LLM's BF16 default. BF16 candidates
 with supplied model facts and a serving-host-only checkpoint remain exportable;
 verify that checkpoint's effective KV precision on the serving host.
 GPU layout checks use the same explicit, process and environment
@@ -213,10 +222,15 @@ an unparseable label requires recorded runtime evidence or export fails with
 `SweeperCandidateError`. All roles must use the same serving version.
 Profile lookup uses the evaluated role's model, system, backend, version, topology
 and worker type when present, falling back to the deployment target's fields.
+Replay's `model_path`, `tp_size`, `pp_size`, and `attention_dp_size` aliases are
+normalized before selection; supplying both names of a field is rejected.
 The selected timing identity must describe that target; export rejects a mismatch
 instead of switching to another profile row. Precision comes from that deployment, so external
 timing configs need not repeat its quantization fields. Conflicting precision
 overrides are rejected.
+FPM profiles currently have no decode-CP identity coordinate, so exports require
+target DCP=1 and reject a different timing-config `dcp`. Operator-level candidates
+retain their existing decode-CP support.
 Environment overrides must not silently replace
 those choices. It rejects combinations it cannot lower, including analytical
 AFD/EPD and heterogeneous P/D hardware. AFD predictions instead produce their
@@ -306,6 +320,13 @@ before template selection. For example, `current` resolving to `0.5.18` emits
 `--cuda-graph-bs`, while a slot resolving to `0.5.21` emits
 `--cuda-graph-bs-decode`. Direct generator requests without a pinned version
 use the unversioned template.
+
+For Sweeper requests, rendering checks explicit Dynamo release pins and known
+official runtime image tags against the evaluated backend version, including
+pins added to the request after candidate conversion. A known mismatch fails
+before files are written. Opaque custom image tags cannot be checked: the caller
+must supply an image containing the evaluated runtime. An explicit custom image
+takes precedence over the Dynamo release's default image.
 
 | SGLang template version | `cuda_graph_batch_sizes` | `cuda_graph_max_batch_size` |
 |---|---|---|

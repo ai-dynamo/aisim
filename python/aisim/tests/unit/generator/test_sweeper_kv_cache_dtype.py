@@ -43,6 +43,7 @@ def test_selected_kv_dtype_reaches_every_worker(mode, backend, version, selected
         backend=backend,
         backend_version=version,
         kvcache_quant_mode=selected,
+        hardware_sku="gb200" if backend == "sglang" and selected == "nvfp4" else "h200_sxm",
         adapters={},
     )
     if version == "current":

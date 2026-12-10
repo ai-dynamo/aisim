@@ -815,6 +815,9 @@ def generate_from_request(
     ``backend.dynamo_version``; otherwise the renderer uses its default templates.
     """
     from .request import to_legacy_params
+    from .request.sweeper import _validate_sweeper_runtime_image
+
+    _validate_sweeper_runtime_image(req)
 
     if req.emit.deployment_target == "fpm":
         # Collection records Dynamo releases as provenance only. Remove both
