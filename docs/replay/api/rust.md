@@ -200,6 +200,18 @@ Adding `completion_feedback` is source-breaking for downstream
 `ReplayTelemetrySnapshot` struct literals: include `completion_feedback: None`
 when feedback is absent, or preserve the field when rebuilding an observer sample.
 
+`prefill_rank_intervals` and `decode_rank_intervals` contain
+`ReplayRankSchedulerInterval` rows. Each row reports preemptions and G1
+prefix-cache lookups for one worker and data-parallel rank. Serialization
+omits each array when it is empty. See the
+[telemetry contract](../../getting-started/understand-results.md#replay-telemetry)
+for when a rank gets a row.
+
+Adding these fields is source-breaking for downstream
+`ReplayTelemetrySnapshot` struct literals. Use `prefill_rank_intervals: Vec::new()`
+and `decode_rank_intervals: Vec::new()` when there are no rank rows. Preserve the
+fields when rebuilding an observer sample.
+
 `with_telemetry_capture(interval_ms)` retains native telemetry in
 `ReplayReport.telemetry`, including preparation and profiling requests, periodic
 samples, and agentic lifecycle events. It enables internal request capture while

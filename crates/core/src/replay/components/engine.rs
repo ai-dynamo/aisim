@@ -27,7 +27,9 @@ use super::{
 use crate::replay::TraceCollector;
 use crate::replay::engine::ReplayRoleFactory;
 use crate::replay::protocol::{DirectRequest, ForwardPassSnapshot, OutputSignal};
-use crate::replay::telemetry::{ReplaySchedulerIntervalMetrics, ReplaySchedulerMetricsSnapshot};
+use crate::replay::telemetry::{
+    ReplayRankSchedulerInterval, ReplaySchedulerIntervalMetrics, ReplaySchedulerMetricsSnapshot,
+};
 
 // SGLang admission may require hundreds of effect-free passes while its
 // output-reservation ratio converges. Keep this above the native default of
@@ -139,11 +141,25 @@ impl RankMetricsState {
     fn take_interval(&mut self) -> ReplaySchedulerIntervalMetrics {
         std::mem::take(&mut self.interval)
     }
+
+    fn rank_interval(&self, worker_id: usize) -> Option<ReplayRankSchedulerInterval> {
+        let metrics = self.interval;
+        let observed_lookup = metrics
+            .g1_prefix_cache_lookup
+            .is_some_and(|counts| counts.query_count != 0);
+        (metrics.preemptions != 0 || observed_lookup).then_some(ReplayRankSchedulerInterval {
+            worker_id,
+            dp_rank: self.latest.dp_rank,
+            preemptions: metrics.preemptions,
+            g1_prefix_cache_lookup: metrics.g1_prefix_cache_lookup,
+        })
+    }
 }
 
 #[derive(Debug)]
 struct EngineTelemetryState {
     retired_interval: ReplaySchedulerIntervalMetrics,
+    retired_rank_intervals: Vec<ReplayRankSchedulerInterval>,
 }
 
 /// Fleet/lifecycle adapter around the authoritative generalized mock engine.
@@ -270,6 +286,7 @@ where
         }
         self.telemetry = Some(EngineTelemetryState {
             retired_interval: ReplaySchedulerIntervalMetrics::default(),
+            retired_rank_intervals: Vec::new(),
         });
     }
 
@@ -496,6 +513,7 @@ where
                 .get(*scheduler_id)
                 .context("worker owned an out-of-range scheduler during removal")?;
         }
+        let mut retired_rank_intervals = Vec::new();
         if let Some(next_retired) = next_retired_interval.as_mut() {
             let ranks = worker
                 .telemetry
@@ -503,6 +521,7 @@ where
                 .context("telemetry-enabled worker did not retain live rank state")?;
             for rank in ranks {
                 next_retired.checked_add_assign(rank.interval)?;
+                retired_rank_intervals.extend(rank.rank_interval(worker_id));
             }
         }
 
@@ -531,6 +550,9 @@ where
             (self.telemetry.as_mut(), next_retired_interval)
         {
             telemetry.retired_interval = next_retired;
+            telemetry
+                .retired_rank_intervals
+                .extend(retired_rank_intervals);
         }
         for scheduler_id in scheduler_ids {
             *self
@@ -779,10 +801,15 @@ where
     ) -> Result<(
         Vec<ReplaySchedulerMetricsSnapshot>,
         ReplaySchedulerIntervalMetrics,
+        Vec<ReplayRankSchedulerInterval>,
     )> {
         let gauges = self.telemetry_gauges_snapshot();
         let Some(telemetry) = self.telemetry.as_mut() else {
-            return Ok((gauges, ReplaySchedulerIntervalMetrics::default()));
+            return Ok((
+                gauges,
+                ReplaySchedulerIntervalMetrics::default(),
+                Vec::new(),
+            ));
         };
         let mut interval = telemetry.retired_interval;
         for worker in self.workers.iter().filter_map(Option::as_ref) {
@@ -796,16 +823,22 @@ where
         }
 
         telemetry.retired_interval = ReplaySchedulerIntervalMetrics::default();
-        for worker in self.workers.iter_mut().filter_map(Option::as_mut) {
+        let mut rank_intervals = std::mem::take(&mut telemetry.retired_rank_intervals);
+        for (worker_id, worker) in self.workers.iter_mut().enumerate() {
+            let Some(worker) = worker else {
+                continue;
+            };
             let ranks = worker
                 .telemetry
                 .as_mut()
                 .expect("live worker must retain scheduler telemetry");
             for state in ranks {
+                rank_intervals.extend(state.rank_interval(worker_id));
                 state.take_interval();
             }
         }
-        Ok((gauges, interval))
+        rank_intervals.sort_unstable_by_key(|row| (row.worker_id, row.dp_rank));
+        Ok((gauges, interval, rank_intervals))
     }
 
     pub(crate) fn telemetry_has_interval_observations(&self) -> bool {
@@ -2264,7 +2297,7 @@ mod tests {
                 assert!(effects.is_empty());
                 assert!(!effects.progress.made_progress);
                 assert_eq!(component.in_flight(), 1);
-                let (_, interval) = component.take_telemetry_snapshot().unwrap();
+                let (_, interval, _) = component.take_telemetry_snapshot().unwrap();
                 assert_eq!(
                     interval.g1_prefix_cache_lookup,
                     capture.then_some(crate::engine::PrefixCacheLookupCounts {
@@ -2411,6 +2444,11 @@ mod tests {
     fn retired_rank_interval_counters_are_folded_without_retaining_gauges() {
         let mut component = decode_component(1);
         component.enable_telemetry();
+        let lookup = crate::engine::PrefixCacheLookupCounts {
+            query_count: 1,
+            queried_tokens: 8,
+            matched_tokens: 4,
+        };
         component
             .update_scheduler_metrics(
                 0,
@@ -2420,6 +2458,7 @@ mod tests {
                     sglang_cache_hit_tokens: 3,
                     sglang_cache_total_tokens: 5,
                     preemptions_total: 4,
+                    g1_destination_lookup: Some(lookup),
                     ..Metrics::default()
                 },
                 true,
@@ -2429,14 +2468,25 @@ mod tests {
         let (_, _, removed) = component.apply_target_count(0).unwrap();
         assert_eq!(removed, vec![0]);
 
-        let (gauges, interval) = component.take_telemetry_snapshot().unwrap();
+        let (gauges, interval, rows) = component.take_telemetry_snapshot().unwrap();
         assert!(gauges.is_empty());
+        assert_eq!(
+            rows,
+            vec![ReplayRankSchedulerInterval {
+                worker_id: 0,
+                dp_rank: 0,
+                preemptions: 4,
+                g1_prefix_cache_lookup: Some(lookup),
+            }]
+        );
         assert_eq!(interval.cache_hit_tokens, 3);
         assert_eq!(interval.cache_total_tokens, 5);
         assert_eq!(interval.preemptions, 4);
+        assert_eq!(interval.g1_prefix_cache_lookup, Some(lookup));
 
-        let (_, next_interval) = component.take_telemetry_snapshot().unwrap();
+        let (_, next_interval, rows) = component.take_telemetry_snapshot().unwrap();
         assert_eq!(next_interval, ReplaySchedulerIntervalMetrics::default());
+        assert!(rows.is_empty());
     }
 
     #[test]

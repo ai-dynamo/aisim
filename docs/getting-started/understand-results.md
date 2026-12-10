@@ -186,7 +186,11 @@ physical residency during transfers. `capacity_blocks` and `capacity_bytes`
 report the pool's configured capacity.
 
 G1 denotes the device cache. Its lookup counters are summed across workers and
-ranks within each role and sampling interval.
+ranks within each role and sampling interval. The optional
+`prefill_rank_intervals` and `decode_rank_intervals` arrays report preemptions and
+G1 prefix lookups by `worker_id` and `dp_rank`, including ranks that retired
+during the interval. Rows with no observations are omitted. Aggregated
+replay uses the decode array.
 SGLang's pass-local cache-hit/total counters and G1 prefix-cache lookup counters
 describe different populations. Router overlap and averages of per-request hit ratios
 are not substitutes for either. Missing metrics remain unavailable, and a zero

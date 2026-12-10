@@ -3368,27 +3368,33 @@ where
         let (
             prefill_scheduler_metrics,
             prefill_interval_metrics,
+            prefill_rank_intervals,
             decode_scheduler_metrics,
             decode_interval_metrics,
+            decode_rank_intervals,
             traffic,
         ) = match kind {
             ReplayTelemetrySampleKind::Baseline => (
                 self.prefill_engine.telemetry_gauges_snapshot(),
                 ReplaySchedulerIntervalMetrics::default(),
+                Vec::new(),
                 self.decode_engine.telemetry_gauges_snapshot(),
                 ReplaySchedulerIntervalMetrics::default(),
+                Vec::new(),
                 ReplayTrafficMetricsSnapshot::default(),
             ),
             ReplayTelemetrySampleKind::Periodic | ReplayTelemetrySampleKind::Final => {
-                let (prefill_gauges, prefill_interval) =
+                let (prefill_gauges, prefill_interval, prefill_rank_intervals) =
                     self.prefill_engine.take_telemetry_snapshot()?;
-                let (decode_gauges, decode_interval) =
+                let (decode_gauges, decode_interval, decode_rank_intervals) =
                     self.decode_engine.take_telemetry_snapshot()?;
                 (
                     prefill_gauges,
                     prefill_interval,
+                    prefill_rank_intervals,
                     decode_gauges,
                     decode_interval,
+                    decode_rank_intervals,
                     self.traffic.drain_telemetry(self.now_ms),
                 )
             }
@@ -3428,6 +3434,8 @@ where
             decode_scheduler_metrics,
             prefill_interval_metrics,
             decode_interval_metrics,
+            prefill_rank_intervals,
+            decode_rank_intervals,
             router_pending_prefill_requests: self.prefill_placement.pending_count(),
             router_pending_decode_requests: self.decode_placement.pending_count(),
             active_prefill_ids: self.prefill_engine.active_group_ids(),
