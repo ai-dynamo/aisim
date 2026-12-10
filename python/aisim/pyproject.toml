@@ -135,8 +135,6 @@ python-source = "src"
 python-packages = [
     "aisim",
     "aisim_core",
-    "aisimulate",
-    "aisimulate_core",
 ]
 abi3 = true
 features = ["extension-module", "jemalloc"]

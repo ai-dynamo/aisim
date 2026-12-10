@@ -140,8 +140,9 @@ rather than dropping the quantization metadata. See
 
 ### Migrate an existing AISim environment
 
-`aisim` and `aisimulate` are different distribution names but install the same
-Python packages and `aisimulate` command. Uninstall `aisimulate` **before**
+`aisimulate` is the former name of the `aisim` distribution. The two
+distributions own overlapping files, and AISim refuses to import while both
+are installed. Uninstall `aisimulate` **before**
 installing `aisim`; installing both and then removing the old one can delete
 files needed by the new one. Use the same ordering for upgrades:
 
@@ -155,7 +156,7 @@ If both are already installed, use a fresh environment or uninstall
 files. For an environment containing Dynamo, first select a Dynamo release
 whose declared dependency is `aisim`; a release that still requires
 `aisimulate` can reinstall the old distribution.
-Use `aisim` and `aisim_core` for new Python imports; `aisimulate` and `aisimulate_core` remain compatibility aliases.
+AISim 0.15.0 is the last release that ships the `aisimulate` and `aisimulate_core` import aliases; import `aisim` and `aisim_core`.
 
 ### With Dynamo
 
@@ -490,7 +491,7 @@ This repository produces exactly two release artifacts:
 
 It does **not** publish an `aiconfigurator` or `aiconfigurator-core` wheel, a Python core distribution, or an `aiconfigurator-core` crate. The `aisim` wheel owns the canonical `aisim` application and `aisim_core` estimator packages, including `aisim._runtime`. The wheel installs no `aiconfigurator` executable; see [Python source migration](docs/aic-backward-compatibility/migration.md#python-imports-and-resources) for removed imports.
 
-`aisim` is the canonical command. The `aisimulate` executable and Python imports remain compatibility aliases for `aisim` and `aisim_core`; both names share the same entrypoint, module objects, classes, caches, and resources. The former checkout path `python/aisimulate` is a symlink to `python/aisim`. Rust consumers use `aisim-core` and `aisim_core`; existing Rust source can retain `use aisimulate_core` by naming its Cargo dependency `aisimulate-core = { package = "aisim-core", version = "..." }`.
+`aisim` is the canonical command; the `aisimulate` executable remains a compatibility alias with the same entry point. AISim 0.15.0 is the last release that ships the `aisimulate` and `aisimulate_core` import aliases; import `aisim` and `aisim_core`. The former checkout path `python/aisimulate` is a symlink to `python/aisim`. Rust consumers use `aisim-core` and `aisim_core`; existing Rust source can retain `use aisimulate_core` by naming its Cargo dependency `aisimulate-core = { package = "aisim-core", version = "..." }`.
 
 The AISim wheel does not declare Dynamo as an installation dependency.
 Dynamo-owned Router, Planner, runtime, transport, and live-Mocker integrations

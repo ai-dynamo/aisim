@@ -79,8 +79,6 @@ def _verify_payload() -> None:
         "aisim",
         (
             "aisim/__init__.py",
-            "aisimulate/__init__.py",
-            "aisimulate_core/__init__.py",
             "aisim_core/__init__.py",
             "aisim/generator/api.py",
             "aisim_core/_native.py",
@@ -112,6 +110,9 @@ def _verify_payload() -> None:
             ".agents/",
             # AISim 0.15.0 is the last release that ships the aliases of the core SDK.
             "aisim/sdk/",
+            # AISim 0.15.0 is the last release that ships the `aisimulate` and `aisimulate_core` import aliases.
+            "aisimulate/",
+            "aisimulate_core/",
         ),
     )
 
@@ -139,7 +140,7 @@ def _verify_imports() -> None:
     importlib.import_module("collector.fpm_forward")
     if core.AicEngine is not runtime.AicEngine or compatibility_runtime.AicEngine is not runtime.AicEngine:
         raise RuntimeError("AicEngine identity differs across canonical native bindings")
-    for name in ("aiconfigurator", "aiconfigurator_core", "aisim.sdk"):
+    for name in ("aiconfigurator", "aiconfigurator_core", "aisim.sdk", "aisimulate", "aisimulate_core"):
         if importlib.util.find_spec(name) is not None:
             raise RuntimeError(f"removed legacy import namespace is still installed: {name}")
 

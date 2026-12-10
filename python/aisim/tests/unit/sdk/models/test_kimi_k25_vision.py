@@ -767,7 +767,7 @@ def test_kimi_rust_runtime_preserves_replicated_projector_work_and_weights(video
 def test_mixed_kimi_processor_layout_rejects_conflicting_patch_limits(
     tmp_path, monkeypatch, remote, inline, sidecar, nested
 ):
-    from aisimulate_core.sdk import utils as utils_module
+    from aisim_core.sdk import utils as utils_module
 
     raw = deepcopy(get_model_config_from_model_path("moonshotai/Kimi-K2.5")["raw_config"])
     inline_config = {"in_patch_limit": inline}

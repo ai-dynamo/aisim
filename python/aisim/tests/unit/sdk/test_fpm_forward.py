@@ -1249,7 +1249,7 @@ def test_canonical_k31_fpm_profile_roundtrip_preserves_explicit_attention(
     checkpoint.mkdir()
     (checkpoint / "config.json").write_text(json.dumps(raw))
     if model_location == "hub":
-        from aisimulate_core.sdk import fpm_profile, utils
+        from aisim_core.sdk import fpm_profile, utils
 
         checkpoint = "test/pinned-k31"
         fpm_profile._load_pinned_checkpoint_config.cache_clear()
@@ -1352,7 +1352,7 @@ def test_canonical_k31_fpm_profile_roundtrip_preserves_explicit_attention(
         ],
     }
     if provenance_kind.startswith("finalized"):
-        from aisimulate.support.finalization import _merge_resources
+        from aisim.support.finalization import _merge_resources
 
         # Exercise the real finalizer's output, including its source-reference
         # form, rather than constructing a lookalike provenance envelope.
@@ -1527,11 +1527,11 @@ def test_canonical_k31_fpm_profile_roundtrip_preserves_explicit_attention(
 def test_kda_recurrent_dtype_survives_native_pickle_and_spec_roundtrip(dtype):
     import pickle
 
-    import aisimulate_core
-    from aisimulate_core.sdk.operations import KDAKernel
+    import aisim_core
+    from aisim_core.sdk.operations import KDAKernel
 
     op = KDAKernel("kda", 1, "flashkda_fwd", "context", 4096, 16, 128, 16, 128, 4, recurrent_state_dtype=dtype)
-    for restored in (pickle.loads(pickle.dumps(op)), aisimulate_core.op_from_spec_json(op._spec_json())):
+    for restored in (pickle.loads(pickle.dumps(op)), aisim_core.op_from_spec_json(op._spec_json())):
         assert restored._recurrent_state_dtype == dtype
         assert json.loads(restored._spec_json())["Kda"]["recurrent_state_dtype"] == dtype
 

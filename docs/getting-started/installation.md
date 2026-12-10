@@ -81,7 +81,7 @@ python -m pip download --no-deps --only-binary=:all: \
 This checks only AISim's wheel, not all transitive dependencies. A missing
 wheel on an unlisted host does not establish source-build support there.
 
-Current `aisim` wheels provide both `aisim --version` and `aisimulate --version`; these report the installed distribution as `aisim VERSION`. The two launchers expose the same `predict`, `recommend`, and `onboard` commands and options. Help and parser errors retain the invoked command name, including `python -m aisim`, `python -m aisimulate`, and supervised workers.
+Current `aisim` wheels provide both `aisim --version` and `aisimulate --version`; these report the installed distribution as `aisim VERSION`. The two launchers expose the same `predict`, `recommend`, and `onboard` commands and options. Help and parser errors retain the invoked command name, including `python -m aisim` and supervised workers.
 
 ## Migrate to the renamed distribution
 
@@ -103,7 +103,7 @@ aisim --help && \
 aisimulate --help
 ```
 
-AISim checks distribution metadata during import and CLI startup. If both `aisim` and `aisimulate` are installed, it raises an `ImportError` with repair commands before loading the native runtime. This check does not prevent pip from installing or overwriting shared files. An old distribution installed last can overwrite the legacy entry points and bypass the check through those old paths.
+AISim checks distribution metadata during import and CLI startup. If both `aisim` and `aisimulate` are installed, it raises an `ImportError` with repair commands before loading the native runtime. This check does not prevent pip from installing or overwriting shared files, and code imported from the old distribution's own `aisimulate` package does not run it.
 
 Use that same ordering for upgrades. To repair an environment where both distributions were installed, remove the old distribution and reinstall the exact selected wheel. Preserve the existing dependency set during this repair and validate it afterward:
 
@@ -115,7 +115,19 @@ python -m pip check
 
 If pip or uv cannot uninstall the legacy distribution because its file records are missing, create a fresh environment and install the selected `aisim` wheel there. The in-place repair requires successful removal of the old distribution.
 
-Uninstalling the old distribution can remove files listed in both RECORDs. Both CLI names remain available after migration. Canonical Python imports are `aisim` and `aisim_core`; `aisimulate` and `aisimulate_core` remain forwarding aliases.
+Uninstalling the old distribution can remove files listed in both RECORDs. Both CLI names remain available after migration.
+
+### The `aisimulate` names
+
+AISim 0.15.0 is the last release that ships the `aisimulate` and `aisimulate_core` import aliases; import `aisim` and `aisim_core`. Module paths below the package are unchanged:
+
+| Former name | Use instead |
+|---|---|
+| `import aisimulate`, `from aisimulate.runner import ...` | `import aisim`, `from aisim.runner import ...` |
+| `import aisimulate_core`, `from aisimulate_core.sdk import ...` | `import aisim_core`, `from aisim_core.sdk import ...` |
+| `python -m aisimulate` | `python -m aisim` |
+
+A pickle that names a class under `aisimulate` or `aisimulate_core` no longer loads. Plugin entry points registered under the `aisimulate.*` groups are still discovered next to `aisim.*`, and saved files keep the `aisimulate` identifiers in their schema names.
 
 Dynamo and other consumers must declare the **distribution dependency**
 `aisim` before sharing the new environment. Use the matching Dynamo release

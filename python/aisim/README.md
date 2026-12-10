@@ -26,7 +26,8 @@ aisim --help
 ```
 
 The `aisim` wheel provides both `aisim` and `aisimulate`; both commands
-use the same entry point. Python imports remain `aisim` and `aisim_core`.
+use the same entry point. Import `aisim` and `aisim_core`: AISim 0.15.0 is the
+last release that ships the `aisimulate` and `aisimulate_core` import aliases.
 
 The built-in engine runs without Dynamo. See the
 [installation guide](https://github.com/ai-dynamo/aisim/blob/main/docs/getting-started/installation.md)
@@ -37,7 +38,8 @@ additional dependencies described in that guide.
 
 ## Migrate from the `aisimulate` distribution
 
-The distributions share their Python files and CLI, so uninstall `aisimulate`
+The distributions own overlapping files, and AISim refuses to import while both
+are installed, so uninstall `aisimulate`
 **before** installing or upgrading to `aisim`:
 
 ```bash

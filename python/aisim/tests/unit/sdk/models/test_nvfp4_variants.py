@@ -567,7 +567,7 @@ def _qwen35_gdn_ba_raw_config(shards):
     ids=["one_shard_listed", "two_precisions"],
 )
 def test_qwen35_gdn_ba_pair_with_mixed_shards_fails_loudly(shards, message):
-    from aisimulate_core.sdk.models.qwen35 import _qwen35_mixed_precision_gemm_modes
+    from aisim_core.sdk.models.qwen35 import _qwen35_mixed_precision_gemm_modes
 
     with pytest.raises(ValueError, match=message):
         _qwen35_mixed_precision_gemm_modes(
@@ -632,7 +632,7 @@ def test_qwen35_gdn_ba_shards_in_one_module_can_span_metadata_sources():
     ids=["both_shards_one_precision", "fused_module_listed"],
 )
 def test_qwen35_gdn_ba_pair_listed_at_one_precision_takes_that_lane(shards, expected):
-    from aisimulate_core.sdk.models.qwen35 import _qwen35_mixed_precision_gemm_modes
+    from aisim_core.sdk.models.qwen35 import _qwen35_mixed_precision_gemm_modes
 
     # An explicit entry is authoritative: the listed precision wins over the BF16 inference that an
     # export with other attention projections listed but not this pair would otherwise get.
@@ -654,7 +654,7 @@ def test_qwen35_gdn_ba_pair_listed_at_one_precision_takes_that_lane(shards, expe
 def test_qwen35_gdn_ba_pair_listed_precision_reaches_both_gemm_ops(shards, expected, monkeypatch):
     # The same two layouts, through model construction: the bundled Qwen3.6 export lists in_proj_qkv but not
     # the a/b pair, so adding the pair at NVFP4 must move both in_proj_ba GEMM ops off the BF16 inference.
-    import aisimulate_core.sdk.models as core_models
+    import aisim_core.sdk.models as core_models
 
     model_name = "nvidia/Qwen3.6-27B-NVFP4"
     with _offline_bundle(monkeypatch):
@@ -672,7 +672,7 @@ def test_qwen35_gdn_ba_pair_listed_precision_reaches_both_gemm_ops(shards, expec
 
 
 def test_qwen35_gdn_ba_pair_unlisted_under_a_base_lane_takes_the_base_lane():
-    from aisimulate_core.sdk.models.qwen35 import _qwen35_mixed_precision_gemm_modes
+    from aisim_core.sdk.models.qwen35 import _qwen35_mixed_precision_gemm_modes
 
     # An export that keeps a base lane (quant_method fp8 with a block size) is out of scope for the
     # targets-only rule: an unlisted module quantizes through that lane, so the pair follows the
@@ -695,7 +695,7 @@ def test_qwen35_gdn_ba_pair_unlisted_under_a_base_lane_takes_the_base_lane():
 
 
 def test_qwen35_gdn_ba_pair_unlisted_under_a_base_lane_reaches_both_gemm_ops(monkeypatch):
-    import aisimulate_core.sdk.models as core_models
+    import aisim_core.sdk.models as core_models
 
     # The same header through model construction: the bundled Qwen3.6 export lists in_proj_qkv but
     # not the a/b pair; with a base lane in the header the two in_proj_ba GEMM ops leave BF16 for
