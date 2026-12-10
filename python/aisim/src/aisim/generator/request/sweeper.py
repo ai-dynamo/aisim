@@ -14,6 +14,7 @@ import copy
 import math
 from collections.abc import Mapping
 from dataclasses import asdict, is_dataclass, replace
+from pathlib import Path
 from typing import Any
 
 from packaging.version import InvalidVersion, Version
@@ -157,6 +158,14 @@ def _role_deployment_config(config: Mapping[str, Any], role: str, *, hardware_sk
         if "kvcache_quant_mode" in model_config:
             raise SweeperCandidateError(f"{role}: specify only one of kv_cache_dtype and kvcache_quant_mode")
         model_config["kvcache_quant_mode"] = model_config.pop("kv_cache_dtype")
+    if "gemm_dtype" in model_config:
+        alias = model_config.pop("gemm_dtype")
+        canonical = model_config.get("gemm_quant_mode")
+        # Replay admits a null spelling or equal, case-insensitive aliases.
+        if alias is not None and canonical is not None and str(alias).lower() != str(canonical).lower():
+            raise SweeperCandidateError(f"{role}: conflicting timing aliases gemm_quant_mode and gemm_dtype")
+        if canonical is None:
+            model_config["gemm_quant_mode"] = alias
     version = model_config.get("backend_version") or config["backend_version"]
     profile_value = model_config.get("fpm_profile", config.get("fpm_profile"))
     if profile_value is None and version == "unknown":
@@ -246,14 +255,14 @@ def _runtime_kv_cache_dtype(dtype: str | None, *, backend: str, backend_version:
     # cannot render a request's engine YAML. rc4 emits kv_cache_config.dtype.
     if backend == "trtllm" and dtype not in {None, "auto"} and Version(backend_version) < Version("1.0.0rc4"):
         raise SweeperCandidateError(f"{role}: explicit KV-cache precision requires TRT-LLM templates >= 1.0.0rc4")
-    runtime = {"vllm": "vLLM", "sglang": "SGLang"}.get(backend)
+    runtime = {"vllm": "vLLM", "sglang": "SGLang", "trtllm": "TRT-LLM"}.get(backend)
     if runtime and dtype == "int8":
         raise SweeperCandidateError(f"{role}: {runtime} {backend_version} does not support KV-cache dtype 'int8'")
-    if runtime and dtype == "nvfp4" and backend_version != "current":
+    if backend in {"vllm", "sglang"} and dtype == "nvfp4" and backend_version != "current":
         minimum = "0.20.0rc1" if backend == "vllm" else "0.5.16"
         if Version(backend_version) < Version(minimum):
             raise SweeperCandidateError(f"{role}: NVFP4 KV-cache deployment requires {runtime} >= {minimum}")
-    if backend == "sglang" and dtype == "bfloat16":
+    if backend == "sglang" and dtype in {"bf16", "bfloat16"}:
         # SGLang's explicit alias bypasses the legacy bfloat16 -> auto mapping.
         # Auto may select FP8 for DSA on Blackwell, changing evaluated capacity.
         # server_args.py at v0.5.4.post3 is the first generator-supported
@@ -262,6 +271,30 @@ def _runtime_kv_cache_dtype(dtype: str | None, *, backend: str, backend_version:
             raise SweeperCandidateError(f"{role}: explicit BF16 KV-cache deployment requires SGLang >= 0.5.4.post3")
         return "bf16"
     return dtype
+
+
+def _validate_trtllm_bf16_checkpoint(model_path: str, *, role: str) -> None:
+    """Reject known quantized checkpoint defaults that ``auto`` would retain.
+
+    TRT-LLM cannot force unquantized KV with the literal BF16 spelling. Keep
+    offline export with supplied facts available for serving-host-only paths,
+    but do not ignore a conflict in bundled or locally available metadata.
+    """
+    from aisim_core.sdk.common import DefaultHFModels
+    from aisim_core.sdk.utils import _load_model_config_from_model_path
+
+    if model_path not in DefaultHFModels and not Path(model_path).exists():
+        return
+    try:
+        checkpoint = _load_model_config_from_model_path(model_path, include_processor=False)
+    except Exception as exc:
+        raise SweeperCandidateError(f"{role}: could not read TRT-LLM checkpoint KV-cache defaults: {exc}") from exc
+    dtype = checkpoint.get("kv_cache_quant_algo")
+    if dtype not in {None, "bfloat16", "none", "no_quant"}:
+        raise SweeperCandidateError(
+            f"{role}: TRT-LLM cannot preserve evaluated BF16 KV: dtype 'auto' retains "
+            f"checkpoint KV-cache quantization {dtype!r}; use the saved prediction YAML"
+        )
 
 
 def _role_sizing(
@@ -549,10 +582,13 @@ def from_sweeper_candidate(
         evaluated_kv_dtype = _runtime_kv_cache_dtype(
             model_config.get("kvcache_quant_mode"), backend=backend, backend_version=runtime_version, role=role
         )
+        attention_backend = model_config.get("attention_backend")
+        if backend == "sglang" and attention_backend == "fla":
+            raise SweeperCandidateError(f"{role}: SGLang {backend_version} does not support attention_backend='fla'")
         if (
             backend == "sglang"
             and not resolved_model_facts.architecture
-            and (evaluated_kv_dtype == "bf16" or mode == "disagg")
+            and (evaluated_kv_dtype == "bf16" or attention_backend not in {None, "auto", "default", "unknown"})
         ):
             # Partial caller facts must not bypass Kimi's native precision or
             # cross-worker cache-layout checks. Preserve all supplied facts.
@@ -584,6 +620,8 @@ def from_sweeper_candidate(
                 f"conflicts with the vLLM DSA prescription {dsa_kv_dtype!r}"
             )
         kv_cache_dtype = dsa_kv_dtype or evaluated_kv_dtype
+        if backend == "trtllm" and kv_cache_dtype in {"bf16", "bfloat16"}:
+            _validate_trtllm_bf16_checkpoint(model_path, role=role)
         if backend == "trtllm" and kv_cache_dtype == "fp8" and not resolved_model_facts.architecture:
             # Partial caller facts must not bypass architecture-specific FP8
             # cache rules. Other dtypes do not require checkpoint metadata.
@@ -625,10 +663,16 @@ def from_sweeper_candidate(
         )
         if kv_cache_dtype is not None:
             sizing.extra["kv_cache_dtype"] = kv_cache_dtype
-        attention_backend = model_config.get("attention_backend")
-        if backend == "sglang" and attention_backend == "fla":
-            raise SweeperCandidateError(f"{role}: SGLang {backend_version} does not support attention_backend='fla'")
         if backend == "sglang" and attention_backend not in {None, "auto", "default", "unknown"}:
+            if resolved_model_facts.architecture == "KimiK31ForConditionalGeneration":
+                # K3.1 must keep the global 'dsa' selection. The current
+                # templates cannot express its separate per-phase selectors;
+                # --attention-backend trtllm_mla would still use FlashMLA KV.
+                raise SweeperCandidateError(
+                    f"{role}: SGLang Kimi K3.1 explicit attention layouts require "
+                    "--dsa-prefill-backend and --dsa-decode-backend; "
+                    "generator templates cannot express these selectors"
+                )
             # Earlier versioned templates omit this flag. Reject rather than
             # silently deploy a different kernel from the evaluated candidate.
             if runtime_version != "current" and Version(runtime_version) < Version("0.5.11"):
@@ -655,15 +699,6 @@ def from_sweeper_candidate(
                 f"{runtime} disaggregated workers require matching KV-cache dtypes; "
                 f"got {kv_dtypes}. Use the saved prediction YAML for this candidate."
             )
-        if backend == "sglang" and resolved_model_facts.architecture == "KimiK31ForConditionalGeneration":
-            # Native K3.1 defaults to FlashMLA. Its FP8 latent entries occupy
-            # 656 bytes, whereas TRTLLM MLA uses 576: equal dtypes alone do not
-            # establish that NIXL can transfer the physical rows unchanged.
-            layouts = {role: sizing.extra.get("attention_backend", "flashmla") for role, sizing in roles.items()}
-            if len(set(layouts.values())) > 1:
-                raise SweeperCandidateError(
-                    f"SGLang Kimi K3.1 disaggregated workers require matching physical KV-cache layouts; got {layouts}"
-                )
 
     if backend == "sglang":
         # Keep the prefill ceiling separate from an explicitly evaluated chunk.

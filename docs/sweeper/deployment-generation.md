@@ -143,7 +143,7 @@ so export rejects those candidates. SGLang BF16 KV uses the explicit `bf16` spel
 (requires SGLang 0.5.4.post3 or newer), because `auto` can choose FP8 for DSA on
 Blackwell. Serving-version slots are resolved before selecting templates or
 checking these requirements.
-vLLM and SGLang candidates with INT8 KV are rejected before artifacts are written.
+vLLM, SGLang and TRT-LLM candidates with INT8 KV are rejected before artifacts are written.
 Disaggregated exports also reject different KV dtypes, including a runtime-default
 choice paired with an explicit choice whose compatibility cannot be established.
 SGLang accepts equivalent `fp8`/`fp8_e4m3` aliases; vLLM NIXL requires identical
@@ -154,22 +154,31 @@ Explicit KV precision on TRT-LLM requires templates for 1.0.0rc4 or newer;
 older templates omit the setting or cannot render request engine YAML, so export
 rejects those candidates.
 SGLang Kimi K3.1 exports reject analytical BF16 KV: the native runtime requires
-FP8. Disaggregated K3.1 workers must also use matching physical attention-cache
-layouts. `flashmla` (the runtime default) and `trtllm_mla` store different latent
-entry widths even when both use FP8, so a mixed pair is rejected before rendering.
+FP8. Explicit K3.1 attention layouts are also rejected: they require
+`--dsa-prefill-backend` and `--dsa-decode-backend`, which the current templates
+cannot express. Setting the global `--attention-backend` does not select the
+DSA cache layout and can deploy different latent-entry widths from the candidate.
+Matching default layouts on both roles remain exportable without checkpoint
+lookup when the caller supplies model facts. BF16 or explicit attention choices
+require architecture resolution when that fact is missing.
 NVFP4 KV requires vLLM 0.20.0rc1 or newer, or SGLang 0.5.16 or newer.
 Both roles may leave precision unset or `unknown`, retaining the same runtime
 default choice. A mixed default/explicit pair is rejected before writing artifacts.
 For NVFP4 DSA checkpoints on vLLM, it applies the existing explicit
 `fp8` dtype rule to avoid the sparse MLA backend's rejection of the checkpoint's
-automatic `fp8_e4m3` spelling.
+automatic `fp8_e4m3` spelling. Both native timing spellings, `gemm_dtype` and
+`gemm_quant_mode`, supply that evaluated GEMM precision.
 An evaluated BF16 or other conflicting KV mode is rejected rather than replaced
 with FP8; matching FP8 and its `fp8_e4m3` alias keep the explicit `fp8` spelling.
 TRT-LLM DeepSeek V4 workers on Hopper translate logical FP8 to the required
 `fp8_ds_mla` cache layout, resolving missing architecture even when the caller
-supplies partial model facts. Architecture lookup is required only for FP8;
-BF16 candidates with supplied model facts can be exported without a local
-checkpoint. GPU layout checks use the same explicit, process and environment
+supplies partial model facts. TRT-LLM architecture lookup is required only for FP8.
+Its BF16 spelling renders as `auto`, which retains checkpoint quantization.
+Export rejects a conflicting KV quantization declaration in bundled or locally
+available checkpoint metadata, including ModelOpt sidecars. BF16 candidates
+with supplied model facts and a serving-host-only checkpoint remain exportable;
+verify that checkpoint's effective KV precision on the serving host.
+GPU layout checks use the same explicit, process and environment
 systems-root resolution as the serving-version lookup.
 DeepSeek V4 and DSA (DeepSeek V3.2 and GLM DSA) FP8 exports on SM120 are rejected
 before writing artifacts: that runtime also requires a packed layout, but its

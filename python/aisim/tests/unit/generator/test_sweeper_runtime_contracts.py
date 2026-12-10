@@ -123,12 +123,13 @@ def test_non_fpm_runtime_version_reaches_artifacts(mode, source, slot, expected,
 
 @pytest.mark.parametrize("source", ["external", "estimator"])
 @pytest.mark.parametrize("slot", ["current", "previous"])
-def test_non_fpm_old_serving_version_rejects_bf16_before_artifacts(source, slot, tmp_path):
+@pytest.mark.parametrize("dtype", ["bf16", "bfloat16"])
+def test_non_fpm_old_serving_version_rejects_bf16_before_artifacts(source, slot, dtype, tmp_path):
     roots = _slot_systems(tmp_path, current="0.5.3.post2")
     candidate = _with_identity(
         _agg_candidate(model_name="Qwen/Qwen3-32B", backend="sglang", backend_version=slot),
         source,
-        {"backend_version": slot, "systems_paths": [roots], "kvcache_quant_mode": "bfloat16"},
+        {"backend_version": slot, "systems_paths": [roots], "kvcache_quant_mode": dtype},
     )
     with pytest.raises(SweeperCandidateError, match="explicit BF16 KV-cache deployment requires SGLang >= 0.5.4.post3"):
         generate_from_request(
@@ -424,19 +425,138 @@ def test_kimi_k31_disagg_requires_matching_physical_cache_layout(
         assert request.model_facts.prefix == 128
         return generate_from_request(request)
 
-    if (prefill or "flashmla") != decode:
-        with pytest.raises(SweeperCandidateError, match="Kimi K3.1.*matching.*cache layouts"):
-            export()
-        assert not (tmp_path / "generated").exists()
-    else:
-        artifacts = export()
-        for role, attention_backend in [("prefill", prefill), ("decode", decode)]:
-            cli = artifacts[f"cli_args_{role}"]
-            assert _cli_flag_value(cli, "--kv-cache-dtype") == "fp8_e4m3"
-            if attention_backend:
-                assert _cli_flag_value(cli, "--attention-backend") == attention_backend
-            assert _cli_flag_value(cli, "--disaggregation-transfer-backend") == "nixl"
-        subprocess.run(["bash", "-n", str(tmp_path / "generated/run_0.sh")], check=True)
+    # Even matching logical lanes are unsafe when rendered through the global
+    # selector: K3.1's DSA selectors, not --attention-backend, choose KV layout.
+    with pytest.raises(SweeperCandidateError, match="Kimi K3.1.*--dsa-prefill-backend.*--dsa-decode-backend"):
+        export()
+    assert not (tmp_path / "generated").exists()
+
+
+@pytest.mark.parametrize("architecture", [None, "KimiK31ForConditionalGeneration"])
+@pytest.mark.parametrize("attention", [None, "auto", "default", "unknown"])
+def test_sglang_disagg_identical_defaults_export_without_checkpoint(architecture, attention, monkeypatch, tmp_path):
+    def unexpected_lookup(*args, **kwargs):
+        pytest.fail("identical default layouts must not require checkpoint lookup")
+
+    monkeypatch.setattr("aisim.generator.request.sweeper._resolve_model_facts", unexpected_lookup)
+    checkpoint = tmp_path / "serving-host-only" / "checkpoint"
+    candidate = _disagg_candidate(
+        model_name=str(checkpoint),
+        backend="sglang",
+        backend_version="1.0.0",
+        hardware_sku="gb300",
+        kvcache_quant_mode="fp8",
+        attention_backend=attention,
+        adapters={},
+    )
+    facts = ModelFacts(is_moe=True, architecture=architecture, prefix=128)
+    request = from_sweeper_candidate(
+        candidate, workload={"isl": 1024, "osl": 128}, model_facts=facts, output_dir=str(tmp_path / "generated")
+    )
+    assert request.model_facts == facts
+    artifacts = generate_from_request(request)
+    for role in ("prefill", "decode"):
+        cli = artifacts[f"cli_args_{role}"]
+        assert _cli_flag_value(cli, "--kv-cache-dtype") == "fp8_e4m3"
+        assert _cli_flag_value(cli, "--disaggregation-transfer-backend") == "nixl"
+        assert "--attention-backend" not in cli
+        assert "--dsa-prefill-backend" not in cli
+        assert "--dsa-decode-backend" not in cli
+    assert not checkpoint.exists()
+    subprocess.run(["bash", "-n", str(tmp_path / "generated/run_0.sh")], check=True)
+
+
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+@pytest.mark.parametrize("source", ["external", "estimator"])
+@pytest.mark.parametrize("canonical", ["omitted", None, "NVFP4"])
+def test_nvfp4_dsa_gemm_aliases_produce_identical_worker_arguments(mode, source, canonical, tmp_path):
+    outputs = []
+    checkpoint = tmp_path / "serving-host-only" / "checkpoint"
+    for key in ("gemm_quant_mode", "gemm_dtype"):
+        identity = {key: "nvfp4"}
+        if key == "gemm_dtype" and canonical != "omitted":
+            identity["gemm_quant_mode"] = canonical
+        candidate = _with_identity(
+            (_agg_candidate if mode == "agg" else _disagg_candidate)(
+                model_name=str(checkpoint),
+                backend="vllm",
+                backend_version="0.29.0",
+                adapters={},
+            ),
+            source,
+            identity,
+        )
+        if mode == "agg":
+            candidate["config"].update(tp=8, moe_tp=8, replicas=1)
+        original = copy.deepcopy(candidate)
+        output_dir = tmp_path / key
+        request = from_sweeper_candidate(
+            candidate,
+            workload={"isl": 1024, "osl": 128},
+            model_facts=ModelFacts(is_moe=True, architecture="DeepseekV32ForCausalLM"),
+            output_dir=str(output_dir),
+        )
+        artifacts = generate_from_request(request)
+        workers = {role: artifacts[f"cli_args_{role}"] for role in request.topology.roles}
+        for cli in workers.values():
+            assert _cli_flag_value(cli, "--kv-cache-dtype") == "fp8"
+        outputs.append(workers)
+        assert candidate == original
+        subprocess.run(["bash", "-n", str(output_dir / "run_0.sh")], check=True)
+    assert outputs[0] == outputs[1]
+    assert not checkpoint.exists()
+
+
+@pytest.mark.parametrize("source", ["external", "estimator"])
+def test_conflicting_gemm_aliases_rejected_before_artifacts(source, tmp_path):
+    candidate = _with_identity(
+        _agg_candidate(backend="vllm", backend_version="0.29.0"),
+        source,
+        {"gemm_dtype": "nvfp4", "gemm_quant_mode": "bfloat16"},
+    )
+    with pytest.raises(SweeperCandidateError, match="conflicting timing aliases gemm_quant_mode and gemm_dtype"):
+        generate_from_request(
+            from_sweeper_candidate(
+                candidate,
+                workload={"isl": 1024, "osl": 128},
+                model_facts=ModelFacts(is_moe=True, architecture="DeepseekV32ForCausalLM"),
+                output_dir=str(tmp_path / "generated"),
+            )
+        )
+    assert not (tmp_path / "generated").exists()
+
+
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+@pytest.mark.parametrize("source", ["external", "estimator"])
+def test_trtllm_bf16_rejects_checkpoint_fp8_default(mode, source, tmp_path):
+    from aisim_core.sdk.utils import _load_model_config_documents
+    from scripts.e2e_accuracy.source.defaults.framework_defaults import _effective_auto_kv_dtype
+
+    model = "nvidia/Llama-3.1-70B-Instruct-FP8"
+    _, checkpoint = _load_model_config_documents(model, include_processor=False)
+    # Independent runtime-default resolver: the bundled ModelOpt sidecar wins
+    # over BF16 model compute precision when the engine YAML says 'auto'.
+    assert _effective_auto_kv_dtype({}, "trtllm", "1.3.0rc21", checkpoint) == "fp8"
+    candidate = _with_identity(
+        (_agg_candidate if mode == "agg" else _disagg_candidate)(
+            model_name=model,
+            backend="trtllm",
+            backend_version="1.3.0rc21",
+            adapters={},
+        ),
+        source,
+        {"kvcache_quant_mode": "bfloat16"},
+    )
+    with pytest.raises(SweeperCandidateError, match="cannot preserve evaluated BF16 KV.*checkpoint.*'fp8'"):
+        generate_from_request(
+            from_sweeper_candidate(
+                candidate,
+                workload={"isl": 1024, "osl": 128},
+                model_facts=ModelFacts(is_moe=False, architecture="LlamaForCausalLM"),
+                output_dir=str(tmp_path / "generated"),
+            )
+        )
+    assert not (tmp_path / "generated").exists()
 
 
 @pytest.mark.parametrize("mode", ["agg", "disagg"])

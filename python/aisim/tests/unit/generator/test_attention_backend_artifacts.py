@@ -25,7 +25,6 @@ pytestmark = pytest.mark.unit
         ("Qwen/Qwen3-32B-FP8", "Qwen3ForCausalLM", "0.5.11", "fa3"),
         ("Qwen/Qwen3-32B-FP8", "Qwen3ForCausalLM", "0.5.14", "fa3"),
         ("Qwen/Qwen3-32B-FP8", "Qwen3ForCausalLM", "current", "fa3"),
-        ("moonshotai/Kimi-K3.1", "KimiK31ForConditionalGeneration", "0.5.21", "trtllm_mla"),
     ],
 )
 @pytest.mark.parametrize("resolved", [False, True])
@@ -37,10 +36,6 @@ def test_sweeper_attention_backend_reaches_every_worker(
     )
     if version == "current":
         candidate["config"]["systems_paths"] = [_slot_systems(tmp_path, system=candidate["config"]["hardware_sku"])]
-    if architecture == "KimiK31ForConditionalGeneration":
-        candidate["config"]["hardware_sku"] = "gb300"
-        if mode == "agg":
-            candidate["config"]["moe_tp"] = candidate["config"]["tp"]
     roles = ("agg",) if mode == "agg" else ("prefill", "decode")
     if resolved:
         candidate["config"]["forward_pass_estimators"] = {
@@ -51,7 +46,7 @@ def test_sweeper_attention_backend_reaches_every_worker(
     request = from_sweeper_candidate(
         candidate,
         workload={"isl": 1024, "osl": 128},
-        model_facts=ModelFacts(is_moe=architecture == "KimiK31ForConditionalGeneration", architecture=architecture),
+        model_facts=ModelFacts(is_moe=False, architecture=architecture),
         output_dir=str(tmp_path),
         generator_overrides={"K8sConfig.k8s_image": "serving:test"},
     )
@@ -67,6 +62,40 @@ def test_sweeper_attention_backend_reaches_every_worker(
     assert [tokens[i + 1] for i, token in enumerate(tokens) if token == "--attention-backend"] == [selector] * len(
         roles
     )
+
+
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+@pytest.mark.parametrize("version", ["0.5.21", "1.0.0"])
+@pytest.mark.parametrize("resolved", [False, True])
+@pytest.mark.parametrize("selector", ["flashmla", "trtllm_mla"])
+def test_kimi_k31_explicit_layout_requires_dsa_selectors(mode, version, resolved, selector, tmp_path):
+    candidate = (_agg_candidate if mode == "agg" else _disagg_candidate)(
+        model_name="moonshotai/Kimi-K3.1",
+        backend="sglang",
+        backend_version=version,
+        hardware_sku="gb300",
+        kvcache_quant_mode="fp8",
+        adapters={},
+    )
+    if mode == "agg":
+        candidate["config"].update(tp=8, moe_tp=8, replicas=1)
+    roles = ("agg",) if mode == "agg" else ("prefill", "decode")
+    if resolved:
+        candidate["config"]["forward_pass_estimators"] = {
+            role: {"config": {"attention_backend": selector, "kvcache_quant_mode": "fp8"}} for role in roles
+        }
+    else:
+        candidate["config"]["attention_backend"] = selector
+    with pytest.raises(SweeperCandidateError, match="Kimi K3.1.*--dsa-prefill-backend.*--dsa-decode-backend"):
+        generate_from_request(
+            from_sweeper_candidate(
+                candidate,
+                workload={"isl": 1024, "osl": 128},
+                model_facts=ModelFacts(is_moe=True, architecture="KimiK31ForConditionalGeneration"),
+                output_dir=str(tmp_path / "generated"),
+            )
+        )
+    assert not (tmp_path / "generated").exists()
 
 
 @pytest.mark.parametrize("selector", [None, "auto", "default", "unknown"])

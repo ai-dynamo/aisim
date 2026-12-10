@@ -33,6 +33,7 @@ pytestmark = pytest.mark.unit
         ("sglang", "0.5.4.post3", "bfloat16", "bf16"),
         ("sglang", "current", "bfloat16", "bf16"),
         ("trtllm", "1.3.0rc14", "fp8", "fp8"),
+        ("trtllm", "1.4.0rc2", "fp8", "fp8"),
         ("trtllm", "1.3.0rc14", "bfloat16", "auto"),
     ],
 )
@@ -82,6 +83,7 @@ def test_selected_kv_dtype_reaches_every_worker(mode, backend, version, selected
         ("vllm", "0.27.0", "int8", "vLLM 0.27.0 does not support KV-cache dtype 'int8'"),
         ("sglang", "0.5.18", "int8", "SGLang 0.5.18 does not support KV-cache dtype 'int8'"),
         ("sglang", "current", "int8", "SGLang 0.5.18 does not support KV-cache dtype 'int8'"),
+        ("trtllm", "1.4.0rc2", "int8", "TRT-LLM 1.4.0rc2 does not support KV-cache dtype 'int8'"),
         ("sglang", "0.5.15.post1", "nvfp4", "NVFP4 KV-cache deployment requires SGLang >= 0.5.16"),
         ("sglang", "0.5.16rc1", "nvfp4", "NVFP4 KV-cache deployment requires SGLang >= 0.5.16"),
         ("vllm", "0.19.0", "nvfp4", "NVFP4 KV-cache deployment requires vLLM >= 0.20.0rc1"),
