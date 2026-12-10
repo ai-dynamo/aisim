@@ -306,8 +306,9 @@ running on a worker, or between a prefill and a decode worker.
   pass is preempted, and its output for that request is not client-visible.
 - `on_quiescent` follows once no engine accounts for the request: at the same
   instant, or at the completion boundary of the pass that had committed it.
-  On disaggregated topologies a busy prefill worker releases the request when
-  its pass ends.
+  On disaggregated topologies it also waits for the cancelled handoff's
+  cleanup: a prefill or decode worker that is inside a pass, whether or not
+  the pass runs the request, releases it when that pass ends.
 - With SGLang's `host_loop`, a forward is observed one pass after it is
   launched. Quiescence then waits for the completion boundary of the pass
   that observes the last forward which ran the request. That holds whether

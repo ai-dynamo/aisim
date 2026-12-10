@@ -2540,6 +2540,44 @@ impl ReplayComposition for WatchedComposition {
     }
 }
 
+/// On a disaggregated topology quiescence also waits for the cancelled
+/// handoff's cleanup on the decode worker. The handoff takes 0.5 ms. Request
+/// 2 decodes in 1 ms passes from 2.5. Request 1's prefill pass runs from 2 to
+/// 4 and its transfer ends at 4.5, where a decode pass of request 2 starts.
+/// Cancelled at 4.25, during the transfer, request 1 is quiescent when the
+/// transfer ends, at 4.5. Cancelled at 4.75, it has a place reserved on the
+/// decode worker, which is inside that pass until 5.5 and releases it then.
+#[test]
+fn a_disagg_cancellation_waits_for_a_busy_decode_worker_to_release_its_reservation() {
+    for (backend, _) in topologies().filter(|(_, disaggregated)| *disaggregated) {
+        for (cancelled_ms, quiescent_ms) in [(4.25, 4.5), (4.75, 5.5)] {
+            let label = format!("{backend:?} cancelled at {cancelled_ms}");
+            let mut spec = spec(backend, true);
+            let ReplayTopology::Disaggregated {
+                handoff_latency_ms, ..
+            } = &mut spec.topology
+            else {
+                unreachable!("a disaggregated topology");
+            };
+            *handoff_latency_ms = 0.5;
+            let source = Canceller::default()
+                .submit(0.0, direct_request(2, 8, None))
+                .submit(0.5, direct_request(1, 3, None))
+                .cancel(cancelled_ms, [1]);
+            let log = source.log();
+            run_external(spec, source).unwrap_or_else(|error| panic!("{label}: {error}"));
+            let log = log.borrow();
+            assert_eq!(
+                log.terminals[0],
+                (1, cancelled_ms, ReplayTerminalStatus::Canceled),
+                "{label}"
+            );
+            assert_eq!(log.quiescent[0], (1, quiescent_ms), "{label}");
+            assert!(log.tokens.iter().all(|(id, _)| *id == 2), "{label}");
+        }
+    }
+}
+
 /// A cancelled request leaves its router wherever the cancellation finds it:
 /// the router of the aggregated pool, or of the decode pool, lists no request
 /// once the run has ended. The instants are those of
