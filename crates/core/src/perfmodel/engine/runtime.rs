@@ -37,7 +37,7 @@ use crate::perfmodel::engine::spec::{EncoderImageShape, EngineSpec, VisionSpec};
 use crate::session::{
     ContextOpFilter, OpList, OpListPlan, OpMemo, QueryMemo, context_op_runtime,
     generation_op_runtime, get_mix_step_ops, query_context_op, query_generation_op,
-    run_context_ops, run_context_ops_planned, run_context_ops_with, run_generation_ops_step,
+    run_context_ops, run_context_ops_planned, run_generation_ops_step,
     run_generation_ops_step_beamed_with, run_generation_ops_step_planned,
 };
 use crate::{ForwardPassMetrics, ForwardPassWorkerType, validate_forward_pass_metrics};
@@ -1195,8 +1195,8 @@ pub(crate) enum MixedPass {
 /// How [`Engine::iteration_dispatch`] can price one attention-DP iteration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IterationDispatch {
-    /// No common forward-pass query: a v1 execution profile, or hybrid
-    /// whole-model FPM with operation-level draft tails.
+    /// No common forward-pass query: a v1 execution profile, or whole-model
+    /// FPM whose decode pass verifies a widened n-gram batch.
     Unsupported,
     /// Whole-model FPM at exact per-rank iteration totals, decode KV excluding
     /// each request's current token. A measured SD-round profile prices
@@ -1533,9 +1533,8 @@ impl Engine {
             .as_ref()
             .and_then(|s| s.nextn)
             .unwrap_or(0);
-        // Whole-model FPM phases lead with the target forward pass, followed
-        // only by draft operations whose work is absent from the collected
-        // autoregressive curves. Validate hand-built specs as well as Python's.
+        // A whole-model FPM phase is exactly one forward-pass operation.
+        // Validate hand-built specs as well as Python's.
         // The scan is RECURSIVE: an FpmForward nested inside Overlap/Fallback
         // (never produced by the Python rewrite, but expressible in a
         // hand-built spec) would evade a top-level check and ride the
@@ -1559,12 +1558,8 @@ impl Engine {
             || spec.engine.fpm_parquet_path.is_some()
             || spec.engine.forward_model.as_deref() == Some("fpm")
         {
-            // Hybrid speculative shape: the FIRST op of each phase is the
-            // whole-model FpmForward (target), optionally followed by
-            // op-level DRAFT ops (the Python rewrite keeps a scheme's
-            // `draft_` ops out of the whole-model fold — their cost is not
-            // in the AR-collected curves). The tails must not smuggle in
-            // another FpmForward (nested or top-level).
+            // The FIRST op of each phase is the whole-model FpmForward, and
+            // no later op may smuggle in another one (nested or top-level).
             let shape_ok = matches!(
                 spec.context_ops.first(),
                 Some(Op::FpmForward(p)) if p.phase == FpmPhase::Prefill
@@ -1580,8 +1575,19 @@ impl Engine {
             if !shape_ok {
                 return Err(AicError::InvalidEngineConfig(
                     "forward_model='fpm' spec must contain exactly one FpmForward op per phase \
-                     (leading prefill in context_ops, decode in generation_ops); only op-level \
-                     draft ops may follow it"
+                     (leading prefill in context_ops, decode in generation_ops)"
+                        .to_string(),
+                ));
+            }
+            // AISim 0.15.0 was the last release that priced a draft network
+            // with operations kept after the whole-model operation.
+            if spec.context_ops.len() > 1 || spec.generation_ops.len() > 1 {
+                return Err(AicError::InvalidEngineConfig(
+                    "Hybrid FPM/OP speculative decoding (operations after an FpmForward \
+                     operation) was removed after AISim 0.15.0. Use an ordinary non-SD/STP \
+                     FPM queried with draft_length, a measured SD-round FPM profile, or pure \
+                     OP-based SD (forward_model='op_level'). See \
+                     docs/perf-model/methods/whole-forward.md#hybrid-fpmop-removal-and-migration."
                         .to_string(),
                 ));
             }
@@ -1621,15 +1627,6 @@ impl Engine {
                     prefill.verify_width, decode.verify_width
                 )));
             }
-            if spec.context_ops[1..]
-                .iter()
-                .chain(&spec.generation_ops[1..])
-                .any(|op| !op.name().starts_with("draft_"))
-            {
-                return Err(AicError::InvalidEngineConfig(
-                    "forward_model='fpm' only supports draft_ operations after FpmForward".into(),
-                ));
-            }
         }
         Ok(execution)
     }
@@ -1667,12 +1664,8 @@ impl Engine {
         }
         let selector = binding.selector()?;
         let topology = [tp, 1, 1, moe_tp, moe_ep, 1].map(|value| value.to_string());
-        for (op, count) in [
-            (prefill, spec.context_ops.len()),
-            (decode, spec.generation_ops.len()),
-        ] {
-            if count != 1
-                || op.verify_width != 1
+        for op in [prefill, decode] {
+            if op.verify_width != 1
                 || op.interpolation != crate::operators::fpm_forward::FpmInterpolation::Direct
                 || !op.sol_ops.is_empty()
                 || op.dcp_size.is_some_and(|value| value != 1)
@@ -1686,7 +1679,7 @@ impl Engine {
                 || op.match_identity[18] != "text"
             {
                 return Err(AicError::InvalidEngineConfig(
-                    "full SD-round FPM requires exact bound direct phase selectors, verify_width=1, and no draft or SOL operations"
+                    "full SD-round FPM requires exact bound direct phase selectors, verify_width=1, and no SOL operations"
                         .into(),
                 ));
             }
@@ -1761,35 +1754,24 @@ impl Engine {
         Ok(strip_per_op_metadata(out.into_values()))
     }
 
-    /// FPM whole-model engine: each phase list LEADS with one `FpmForward`
-    /// (validated in [`Engine::build`]), optionally followed by op-level
-    /// draft ops (hybrid speculative shape). Returns
-    /// `(prefill_op, decode_op, ctx_draft_tail, gen_draft_tail)`; both tails
-    /// are empty for the plain (non-speculative) fpm engine.
-    fn fpm_split(&self) -> Option<(&FpmForwardOp, &FpmForwardOp, &[Op], &[Op])> {
+    /// FPM whole-model engine: each phase list is exactly one `FpmForward`
+    /// (validated in [`Engine::build`]). Returns `(prefill_op, decode_op)`.
+    fn fpm_ops(&self) -> Option<(&FpmForwardOp, &FpmForwardOp)> {
         match (self.context_ops.first(), self.generation_ops.first()) {
-            (Some(Op::FpmForward(p)), Some(Op::FpmForward(d))) => {
-                Some((p, d, &self.context_ops[1..], &self.generation_ops[1..]))
-            }
+            (Some(Op::FpmForward(p)), Some(Op::FpmForward(d))) => Some((p, d)),
             _ => None,
         }
-    }
-
-    /// Back-compat view of [`Self::fpm_split`] for the call sites that only
-    /// need the whole-model pair.
-    fn fpm_ops(&self) -> Option<(&FpmForwardOp, &FpmForwardOp)> {
-        self.fpm_split().map(|(p, d, _, _)| (p, d))
     }
 
     pub(crate) fn supports_fpm_power(&self) -> Result<bool, AicError> {
         if self.nextn != 0 || self.fpm_execution_profile.is_some() || self.profile_phase.is_some() {
             return Ok(false);
         }
-        match self.fpm_split() {
-            Some((prefill, decode, [], [])) => {
+        match self.fpm_ops() {
+            Some((prefill, decode)) => {
                 Ok(prefill.has_power_column(&self.db)? && decode.has_power_column(&self.db)?)
             }
-            _ => Ok(false),
+            None => Ok(false),
         }
     }
 
@@ -1806,13 +1788,10 @@ impl Engine {
             // v1 execution profiles reject every common forward-pass query.
             return IterationDispatch::Unsupported;
         }
-        match self.fpm_split() {
-            Some((_, _, ctx_tail, gen_tail)) => {
-                if !ctx_tail.is_empty()
-                    || !gen_tail.is_empty()
-                    || (self.nextn > 0 && self.fpm_execution_profile.is_none())
-                {
-                    // Hybrid draft tails have no packed-telemetry mapping.
+        match self.fpm_ops() {
+            Some(_) => {
+                if self.nextn > 0 && self.fpm_execution_profile.is_none() {
+                    // A widened n-gram verify has no packed-telemetry mapping.
                     IterationDispatch::Unsupported
                 } else {
                     IterationDispatch::WholeModel {
@@ -1837,7 +1816,7 @@ impl Engine {
     /// rank is not a mix step: whole-model FPM, DSv4.1 stages, or measured
     /// scopes without a mix-step composition.
     pub(crate) fn mix_step_passes(&self) -> Option<HashMap<String, MixedPass>> {
-        if self.fpm_split().is_some() || self.has_dsv41_stages() || !self.mixed_ops_supported {
+        if self.fpm_ops().is_some() || self.has_dsv41_stages() || !self.mixed_ops_supported {
             return None;
         }
         let context = self.context_ops.iter().map(|op| {
@@ -1866,14 +1845,9 @@ impl Engine {
     pub(crate) fn is_autoregressive_fpm(&self) -> bool {
         self.nextn == 0
             && self.fpm_execution_profile.is_none()
-            && self
-                .fpm_split()
-                .is_some_and(|(prefill, decode, ctx_tail, gen_tail)| {
-                    prefill.verify_width == 1
-                        && decode.verify_width == 1
-                        && ctx_tail.is_empty()
-                        && gen_tail.is_empty()
-                })
+            && self.fpm_ops().is_some_and(|(prefill, decode)| {
+                prefill.verify_width == 1 && decode.verify_width == 1
+            })
     }
 
     /// Convenience constructor: deserialize a bincode `EngineSpec` and load the
@@ -2155,15 +2129,12 @@ impl Engine {
         }
         let effective_isl = runtime.isl - runtime.prefix;
         if let Some(coverage) = coverage {
-            let Some((prefill, _, ctx_tail, gen_tail)) = self.fpm_split() else {
+            let Some((prefill, _)) = self.fpm_ops() else {
                 return Err(AicError::InvalidEngineConfig(
                     "query coverage requires a direct FPM engine".into(),
                 ));
             };
-            if !ctx_tail.is_empty()
-                || !gen_tail.is_empty()
-                || (self.nextn > 0 && self.fpm_execution_profile.is_none())
-            {
+            if self.nextn > 0 && self.fpm_execution_profile.is_none() {
                 return Err(AicError::InvalidEngineConfig(
                     "query coverage does not support speculative FPM".into(),
                 ));
@@ -2432,10 +2403,8 @@ impl Engine {
             )));
         }
         // The same single-query FPM shape that `run_context_phase_with` covers.
-        match self.fpm_split() {
-            Some((prefill, _, [], []))
-                if self.nextn == 0 || self.fpm_execution_profile.is_some() =>
-            {
+        match self.fpm_ops() {
+            Some((prefill, _)) if self.nextn == 0 || self.fpm_execution_profile.is_some() => {
                 let coords = [
                     f64::from(batch_size),
                     f64::from(total_prefill_tokens),
@@ -2714,18 +2683,16 @@ impl Engine {
         // Component mapping: FPM has no non-attention/attention split, so the
         // breakdown reports [total, prefill_component, 0, marginal_decode].
         // The component consumers (speculative agg scheduling) only read the
-        // split under speculation; the target and draft work stay composed here.
-        if let Some((prefill_op, decode_op, ctx_tail, _gen_tail)) = self.fpm_split() {
+        // split under speculation.
+        if let Some((prefill_op, decode_op)) = self.fpm_ops() {
             let (prefill_ms, marginal_decode_ms) = self.fpm_mixed_step_components(
                 prefill_op,
                 decode_op,
-                ctx_tail,
                 ctx_tokens,
                 gen_tokens,
                 isl.max(1),
                 osl.max(1),
                 prefix,
-                seq_imbalance_correction_scale,
                 gen_seq_imbalance_correction_scale,
                 |_, _, _| {},
             )?;
@@ -3104,21 +3071,18 @@ impl Engine {
         &self,
         prefill_op: &FpmForwardOp,
         decode_op: &FpmForwardOp,
-        ctx_tail: &[Op],
         ctx_tokens: u32,
         gen_tokens: u32,
         isl: u32,
         osl: u32,
         prefix: u32,
-        seq_imbalance_correction_scale: f64,
         gen_seq_imbalance_correction_scale: f64,
         mut on_op: impl FnMut(MixedPass, &Op, PerformanceResult),
     ) -> Result<(PerformanceResult, PerformanceResult), AicError> {
         let mut prefill_component = PerformanceResult::zero();
-        let price_target_energy =
-            self.nextn == 0 && ctx_tail.is_empty() && self.fpm_execution_profile.is_none();
+        let price_target_energy = self.nextn == 0 && self.fpm_execution_profile.is_none();
         let decode_query_tokens = gen_tokens.saturating_mul(self.nextn.saturating_add(1));
-        let mut price_prefill = |batch: u32, tokens: u32, prefix: u32, scheduled: u32| {
+        let mut price_prefill = |batch: u32, prefix: u32, scheduled: u32| {
             let mut result = prefill_op.query_totals(
                 &self.db,
                 &[
@@ -3135,22 +3099,6 @@ impl Engine {
                 &self.context_ops[0],
                 result.clone(),
             );
-            // Draft precompute is absent from the whole-model target curve.
-            // Keep energy, provenance and executed fallback metadata together
-            // with its latency for the native per-op reporting endpoint.
-            run_context_ops_with(
-                ctx_tail,
-                &self.db,
-                batch,
-                tokens,
-                prefix,
-                seq_imbalance_correction_scale,
-                ContextOpFilter::All,
-                |op, draft| {
-                    on_op(MixedPass::SharedNonAttention, op, draft.clone());
-                    result = std::mem::take(&mut result).plus(draft);
-                },
-            )?;
             Ok::<_, AicError>(result)
         };
         if ctx_tokens > 0 {
@@ -3161,12 +3109,8 @@ impl Engine {
                 )));
             }
             if ctx_tokens >= new_tokens {
-                prefill_component = price_prefill(
-                    ctx_tokens.div_ceil(new_tokens),
-                    new_tokens,
-                    prefix,
-                    ctx_tokens,
-                )?;
+                prefill_component =
+                    price_prefill(ctx_tokens.div_ceil(new_tokens), prefix, ctx_tokens)?;
             } else {
                 // Chunked prefill: per-chunk totals, per-iteration average.
                 let mut chunks = 0u32;
@@ -3174,7 +3118,7 @@ impl Engine {
                 while done < new_tokens {
                     let chunk = ctx_tokens.min(new_tokens - done);
                     prefill_component =
-                        prefill_component.plus(price_prefill(1, chunk, prefix + done, chunk)?);
+                        prefill_component.plus(price_prefill(1, prefix + done, chunk)?);
                     done += chunk;
                     chunks += 1;
                 }
@@ -3197,15 +3141,8 @@ impl Engine {
                 ..Default::default()
             };
             let mut target = PerformanceResult::zero();
-            let mut draft = PerformanceResult::zero();
-            self.run_generation_phase_with(&rt, DEFAULT_STATIC_STRIDE, |_, op, result| {
-                let component = if matches!(op, Op::FpmForward(_)) {
-                    &mut target
-                } else {
-                    on_op(MixedPass::DecodeAttention, op, result.clone());
-                    &mut draft
-                };
-                *component = std::mem::take(component).plus(result);
+            self.run_generation_phase_with(&rt, DEFAULT_STATIC_STRIDE, |_, _, result| {
+                target = std::mem::take(&mut target).plus(result);
             })?;
             if ctx_tokens > 0 {
                 // Use the equivalent-AR query's same batch and KV coordinates
@@ -3221,14 +3158,12 @@ impl Engine {
                     0.0
                 };
             }
-            // Draft work has no twin in the prefill pass and must survive
-            // even when the target's marginal cost clamps to zero.
             on_op(
                 MixedPass::DecodeAttention,
                 &self.generation_ops[0],
                 target.clone(),
             );
-            marginal_decode = target.plus(draft);
+            marginal_decode = target;
         }
         Ok((prefill_component, marginal_decode))
     }
@@ -3565,10 +3500,10 @@ impl Engine {
         gen_seq_imbalance_correction_scale: f64,
     ) -> Result<(MixedStepPerOpValuesWithMetadata, Option<f64>), AicError> {
         self.reject_full_round_surface("per-operation mixed steps")?;
-        // Preserve the FPM component contract while reporting the actual target
-        // and draft operations independently. The same execution path supplies
-        // scalar costs, energy, provenance, and fallback metadata.
-        if let Some((prefill_op, decode_op, ctx_tail, _gen_tail)) = self.fpm_split() {
+        // Preserve the FPM component contract: one row per whole-model
+        // operation. The same execution path supplies scalar costs, energy,
+        // provenance, and fallback metadata.
+        if let Some((prefill_op, decode_op)) = self.fpm_ops() {
             let mut shared = PerOpFold::new("context");
             let mut dec_attn = PerOpFold::new("generation");
             let new_tokens = isl.max(1).saturating_sub(prefix);
@@ -3577,13 +3512,11 @@ impl Engine {
             self.fpm_mixed_step_components(
                 prefill_op,
                 decode_op,
-                ctx_tail,
                 ctx_tokens,
                 gen_tokens,
                 isl.max(1),
                 osl.max(1),
                 prefix,
-                seq_imbalance_correction_scale,
                 gen_seq_imbalance_correction_scale,
                 |pass, op, result| match pass {
                     MixedPass::SharedNonAttention => {
@@ -4006,7 +3939,7 @@ impl Engine {
                     rank,
                     ..Default::default()
                 };
-                let rank_latency = if coverage.is_none() && self.fpm_split().is_none() {
+                let rank_latency = if coverage.is_none() && self.fpm_ops().is_none() {
                     // An operation graph reports only its operations, which
                     // the memo keeps.
                     let priced = self.rank_pricing(metrics, Some(RankDetail::Diagnostics), None)?;
@@ -4063,7 +3996,7 @@ impl Engine {
         mut coverage: Option<&mut FpmQueryCoverage>,
     ) -> Result<NativeIteration, AicError> {
         self.check_iteration(metrics_by_rank)?;
-        let lone = metrics_by_rank.len() == 1 && self.fpm_split().is_none();
+        let lone = metrics_by_rank.len() == 1 && self.fpm_ops().is_none();
         let mut latency_ms = 0.0_f64;
         let mut ranks = Vec::with_capacity(metrics_by_rank.len());
         for metrics in metrics_by_rank {
@@ -4113,7 +4046,7 @@ impl Engine {
         coverage: Option<&mut FpmQueryCoverage>,
     ) -> Result<Arc<RankPricing>, AicError> {
         if coverage.is_some()
-            || (detail == Some(RankDetail::Diagnostics) && self.fpm_split().is_some())
+            || (detail == Some(RankDetail::Diagnostics) && self.fpm_ops().is_some())
         {
             return self.price_rank(metrics, detail, coverage).map(Arc::new);
         }
@@ -4132,7 +4065,7 @@ impl Engine {
         detail: Option<RankDetail>,
         coverage: Option<&mut FpmQueryCoverage>,
     ) -> Result<RankPricing, AicError> {
-        let whole_model = self.fpm_split().is_some();
+        let whole_model = self.fpm_ops().is_some();
         let mut values = None;
         let mut evidence = crate::FpmRankEstimate::default();
         // Only an operation graph's diagnostics dispatch fills these.
@@ -4295,19 +4228,15 @@ impl Engine {
         // op consumes batch/s/prefix from the RuntimeContext naturally); a
         // mixed rank composes prefill + marginal decode, mirroring
         // `_get_fpm_mix_step_latency` at the telemetry counts (already packed,
-        // so no `(nextn + 1)` anywhere; hybrid speculative FPM is rejected
+        // so no `(nextn + 1)` anywhere; a widened n-gram verify is rejected
         // below). A measured SD-round profile has no pass baseline for a
         // marginal decode: its decode rows are complete target+draft rounds.
         // Its mixed rank is the prefill plus a full decode round, the same
         // total as pricing a separate prefill pass and decode pass.
-        if let Some((prefill_op, decode_op, ctx_tail, gen_tail)) = self.fpm_split() {
-            if !ctx_tail.is_empty()
-                || !gen_tail.is_empty()
-                || (self.nextn > 0 && self.fpm_execution_profile.is_none())
-            {
-                // The telemetry counts are packed AR semantics; the hybrid
-                // speculative shape (draft tails / widened verify) has no
-                // defined mapping here yet.
+        if let Some((prefill_op, decode_op)) = self.fpm_ops() {
+            if self.nextn > 0 && self.fpm_execution_profile.is_none() {
+                // The telemetry counts are packed AR semantics; a widened
+                // n-gram verify has no defined mapping here yet.
                 return Err(AicError::InvalidEngineConfig(
                     "forward_model='fpm' with speculative decoding does not support the \
                      ForwardPassMetrics rank dispatch"
@@ -4341,7 +4270,7 @@ impl Engine {
                 }
             }
             if has_decode {
-                // Hybrid speculative FPM was rejected above, so the packed
+                // A widened n-gram verify was rejected above, so the packed
                 // counts need no `(nextn + 1)` here.
                 total += self.fpm_decode_term_ms(
                     decode_op,
@@ -4630,7 +4559,7 @@ impl Engine {
         evidence: Option<&mut crate::FpmRankEstimate>,
         coverage: Option<&mut FpmQueryCoverage>,
     ) -> Result<Option<f64>, AicError> {
-        let Some((_, decode_op, [], [])) = self.fpm_split() else {
+        let Some((_, decode_op)) = self.fpm_ops() else {
             return Ok(None);
         };
         if self.nextn > 0 || self.fpm_execution_profile.is_some() || self.profile_phase.is_some() {
@@ -4665,6 +4594,7 @@ pub(crate) mod tests {
     };
     use crate::perfmodel::EngineConfig;
     use crate::perfmodel::engine::spec::EngineSpec;
+    use crate::session::run_context_ops_with;
     use crate::{BackendKind, ParallelMapping, QuantizationConfig};
 
     fn systems_root() -> PathBuf {
@@ -8269,10 +8199,14 @@ pub(crate) mod tests {
                 matches!(error, AicError::InvalidEngineConfig(_)),
                 "case {case}: {error}"
             );
-            assert!(
-                error.to_string().contains("full SD-round"),
-                "case {case}: {error}"
-            );
+            // An operation after the forward operation is the removed hybrid
+            // route for a measured round as well.
+            let expected = if case == 5 {
+                "removed after AISim 0.15.0"
+            } else {
+                "full SD-round"
+            };
+            assert!(error.to_string().contains(expected), "case {case}: {error}");
         }
     }
 
@@ -9464,7 +9398,7 @@ pub(crate) mod tests {
             "unexpected error: {err}"
         );
     }
-    // ---- Hybrid speculative FPM (verify-on-FPM) ----
+    // ---- Speculative FPM (verify-on-FPM) ----
 
     /// Oracle: the decode query with `verify_width = w` maps the WIDENED
     /// token batch onto the equivalent-AR point `(tokens, tokens/w * s)` —
@@ -9513,12 +9447,12 @@ pub(crate) mod tests {
         assert!((ar - want).abs() < 1e-12, "legacy coords: {ar} vs {want}");
     }
 
-    fn fpm_hybrid_spec(
+    /// One whole-model operation per phase over the default FPM fixture, the
+    /// decode operation at `verify_width`.
+    fn fpm_verify_spec(
         tmp: &std::path::Path,
         nextn: Option<u32>,
         verify_width: u32,
-        gen_tail: Vec<Op>,
-        ctx_tail: Vec<Op>,
     ) -> (EngineSpec, PerfDatabase) {
         use crate::perf_database::fpm_forward::tests::{
             default_identity, default_rows, write_pair,
@@ -9545,60 +9479,19 @@ pub(crate) mod tests {
                 sol_ops: vec![],
             })
         };
-        let mut ctx_tail = ctx_tail;
-        let mut gen_tail = gen_tail;
-        for op in ctx_tail.iter_mut().chain(&mut gen_tail) {
-            op.set_name(format!("draft_{}", op.name()));
-        }
-        let mut context_ops_list = vec![fpm_op(FpmPhase::Prefill, 1)];
-        context_ops_list.extend(ctx_tail);
-        let mut generation_ops_list = vec![fpm_op(FpmPhase::Decode, verify_width)];
-        generation_ops_list.extend(gen_tail);
         let spec = EngineSpec::new(
             fixture_engine_config(nextn),
-            context_ops_list,
-            generation_ops_list,
+            vec![fpm_op(FpmPhase::Prefill, 1)],
+            vec![fpm_op(FpmPhase::Decode, verify_width)],
         );
         (spec, db)
     }
 
-    #[test]
-    fn fpm_readiness_checks_granular_draft_tail() {
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(tmp.path().join("data/b200_sxm/vllm/0.24.0")).unwrap();
-        std::fs::copy(
-            systems_root().join("b200_sxm.yaml"),
-            tmp.path().join("b200_sxm.yaml"),
-        )
-        .unwrap();
-        for missing_gemm in [false, true] {
-            let tail = if missing_gemm {
-                Op::Gemm(GemmOp::new("draft_gemm", 16, 16, GemmQuantMode::Bfloat16))
-            } else {
-                generation_ops().remove(0)
-            };
-            let (spec, _) = fpm_hybrid_spec(tmp.path(), Some(7), 8, vec![tail], vec![]);
-            let mut db = PerfDatabase::load(tmp.path(), "b200_sxm", "vllm", "0.24.0").unwrap();
-            db.set_fpm_forward_for_test(crate::perf_database::FpmForwardTable::new(
-                tmp.path().to_path_buf(),
-                "b200_sxm",
-                "vllm",
-                "0.25.1",
-            ));
-            let engine = Engine::build(spec, Arc::new(db)).unwrap();
-            let result =
-                engine.validate_forward_pass_readiness(crate::ForwardPassWorkerType::Aggregated);
-            if missing_gemm {
-                assert!(
-                    result
-                        .unwrap_err()
-                        .to_string()
-                        .contains("gemm_perf.parquet")
-                );
-            } else {
-                result.unwrap();
-            }
-        }
+    /// `op` under the `draft_` name a speculation scheme gives its draft
+    /// operations.
+    fn draft_named(mut op: Op) -> Op {
+        op.set_name(format!("draft_{}", op.name()));
+        op
     }
 
     #[test]
@@ -9608,13 +9501,7 @@ pub(crate) mod tests {
         };
         for ar in [true, false] {
             let tmp = tempfile::tempdir().unwrap();
-            let (spec, db) = fpm_hybrid_spec(
-                tmp.path(),
-                Some(1),
-                2,
-                vec![generation_ops().remove(0)],
-                vec![],
-            );
+            let (spec, db) = fpm_verify_spec(tmp.path(), Some(1), 2);
             if ar {
                 let rows: Vec<_> = default_rows()
                     .into_iter()
@@ -9646,28 +9533,22 @@ pub(crate) mod tests {
         }
     }
 
-    /// Hybrid shape validation: draft tails are legal; a width/nextn
-    /// mismatch (plain MTP) stays rejected; FpmForward in a tail is illegal.
+    /// Shape validation: a widened n-gram verify builds; a width/nextn
+    /// mismatch (plain MTP) stays rejected; a second FpmForward is illegal.
     #[test]
-    fn fpm_hybrid_build_validation() {
+    fn fpm_verify_build_validation() {
         let tmp = tempfile::tempdir().unwrap();
-        // nextn=7 + decode verify_width=8 + granular draft tail: builds.
-        let (spec, db) = fpm_hybrid_spec(
-            tmp.path(),
-            Some(7),
-            8,
-            vec![generation_ops().remove(0)],
-            vec![],
-        );
-        Engine::build(spec, Arc::new(db)).expect("hybrid spec must build");
+        // nextn=7 + decode verify_width=8: builds.
+        let (spec, db) = fpm_verify_spec(tmp.path(), Some(7), 8);
+        Engine::build(spec, Arc::new(db)).expect("widened verify spec must build");
 
         // nextn=7 with verify_width=1 (plain MTP): rejected.
-        let (spec, db) = fpm_hybrid_spec(tmp.path(), Some(7), 1, vec![], vec![]);
+        let (spec, db) = fpm_verify_spec(tmp.path(), Some(7), 1);
         let err = Engine::build(spec, Arc::new(db)).unwrap_err();
         assert!(err.to_string().contains("verify_width"), "{err}");
 
-        // FpmForward hiding in the tail: rejected.
-        let (mut spec, db) = fpm_hybrid_spec(tmp.path(), None, 1, vec![], vec![]);
+        // A second FpmForward in the phase: rejected.
+        let (mut spec, db) = fpm_verify_spec(tmp.path(), None, 1);
         let dup = spec.generation_ops[0].clone();
         spec.generation_ops.push(dup);
         let err = Engine::build(spec, Arc::new(db)).unwrap_err();
@@ -9675,9 +9556,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn fpm_hybrid_rejects_fpm_hidden_in_draft_token_scale() {
+    fn fpm_build_rejects_fpm_hidden_in_token_scale() {
         let tmp = tempfile::tempdir().unwrap();
-        let (mut spec, db) = fpm_hybrid_spec(tmp.path(), None, 1, vec![], vec![]);
+        let (mut spec, db) = fpm_verify_spec(tmp.path(), None, 1);
         spec.generation_ops
             .push(Op::TokenScale(crate::operators::op::TokenScaleOp {
                 op: Box::new(spec.generation_ops[0].clone()),
@@ -9688,80 +9569,123 @@ pub(crate) mod tests {
         assert!(err.to_string().contains("exactly one FpmForward"), "{err}");
     }
 
-    /// Hybrid decode step = FpmForward at the equivalent-AR point + the
-    /// draft tail priced generically at the WIDENED batch. Exact arithmetic:
-    /// the tail contribution equals the same op run standalone.
+    /// AISim 0.15.0 was the last release whose engine priced operations kept
+    /// after the whole-model operation. Such a spec is rejected at build,
+    /// whatever the operation is named and whichever phase carries it.
     #[test]
-    fn fpm_hybrid_decode_step_adds_draft_tail_at_widened_batch() {
+    fn fpm_build_rejects_operations_after_fpm_forward() {
         let tmp = tempfile::tempdir().unwrap();
-        let draft_op = generation_ops().remove(0);
-        let (spec, db) = fpm_hybrid_spec(tmp.path(), Some(7), 8, vec![draft_op.clone()], vec![]);
-        let db = Arc::new(db);
-        let engine = Engine::build(spec, db.clone()).unwrap();
+        let rejects = |case: &str, nextn, width, ctx_tail: Vec<Op>, gen_tail: Vec<Op>| {
+            let (mut spec, db) = fpm_verify_spec(tmp.path(), nextn, width);
+            spec.context_ops.extend(ctx_tail);
+            spec.generation_ops.extend(gen_tail);
+            let error = Engine::build(spec, Arc::new(db)).unwrap_err();
+            assert!(
+                matches!(error, AicError::InvalidEngineConfig(_)),
+                "{case}: {error}"
+            );
+            let message = error.to_string();
+            for part in [
+                "removed after AISim 0.15.0",
+                "draft_length",
+                "measured SD-round FPM profile",
+                "forward_model='op_level'",
+                "whole-forward.md#hybrid-fpmop-removal-and-migration",
+            ] {
+                assert!(message.contains(part), "{case}, {part}: {message}");
+            }
+        };
+        let gen_op = || generation_ops().remove(0);
+        let ctx_op = || context_ops().remove(0);
+        // The former hybrid shape: widened verify plus a draft decode op.
+        rejects(
+            "draft decode",
+            Some(7),
+            8,
+            vec![],
+            vec![draft_named(gen_op())],
+        );
+        rejects(
+            "draft prefill",
+            Some(7),
+            8,
+            vec![draft_named(ctx_op())],
+            vec![],
+        );
+        rejects("not named draft", Some(7), 8, vec![], vec![gen_op()]);
+        rejects("no speculation", None, 1, vec![ctx_op()], vec![]);
+    }
+
+    /// Widened-verify decode step = FpmForward at the equivalent-AR point,
+    /// and nothing else.
+    #[test]
+    fn fpm_verify_decode_step_is_the_equivalent_ar_point() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (spec, db) = fpm_verify_spec(tmp.path(), Some(7), 8);
+        let engine = Engine::build(spec, Arc::new(db)).unwrap();
         // gen_tokens=1 request, isl=4095, osl=2 -> fpm branch routes through
         // run_generation_phase: one step, bs = 1*(7+1) = 8 tokens,
         // s = (4095 + 2/2) + 0 + 1 = 4097.
-        let hybrid = engine.decode_step_latency(1, 4095, 2, 1.0).unwrap();
+        let step = engine.decode_step_latency(1, 4095, 2, 1.0).unwrap();
         // FpmForward at (8, 8/8*4097 = 4097): in-curve lerp.
-        let fpm_expected = 7.0 + 2.0 * (4097.0 - 4096.0) / (65536.0 - 4096.0);
-        // Tail standalone at the same widened step.
-        let tail_ms =
-            run_generation_ops_step(std::slice::from_ref(&draft_op), &db, 8, 4097, 1.0, false)
-                .unwrap();
+        let expected = 7.0 + 2.0 * (4097.0 - 4096.0) / (65536.0 - 4096.0);
         assert!(
-            (hybrid - (fpm_expected + tail_ms)).abs() < 1e-9,
-            "hybrid {hybrid} vs fpm {fpm_expected} + tail {tail_ms}"
+            (step - expected).abs() < 1e-9,
+            "step {step} vs fpm {expected}"
         );
     }
 
-    /// Hybrid mixed step: the draft context tail is priced at the prefill
-    /// shape and added to the prefill component (decode side rides the
-    /// generic generation phase, covered above).
+    /// Widened-verify mixed step, exact arithmetic over the fixture rows: one
+    /// row per whole-model operation. The prefill row prices the step's
+    /// scheduled total (ctx + widened decode tokens) on the prefill curve;
+    /// the decode row is the equivalent-AR lerp minus the (8, 8) -> 6.0
+    /// baseline floor.
     #[test]
-    fn fpm_hybrid_mixed_step_adds_ctx_tail() {
+    fn fpm_verify_mixed_step_reports_one_row_per_phase() {
         let tmp = tempfile::tempdir().unwrap();
-        let ctx_op = context_ops().remove(0);
-        let (spec, db) = fpm_hybrid_spec(tmp.path(), Some(7), 8, vec![], vec![ctx_op.clone()]);
-        let db = Arc::new(db);
-        let engine = Engine::build(spec, db.clone()).unwrap();
-        let (base_spec, base_db) = fpm_hybrid_spec(tmp.path(), Some(7), 8, vec![], vec![]);
-        let base = Engine::build(base_spec, Arc::new(base_db)).unwrap();
-        // Whole-prefill iteration: ctx=2048, isl=2048 -> batch 1, prefix 0.
-        // gen_tokens=1 request widens to bs = 8 tokens (nextn=7), inside the
-        // fixture decode batch domain [8, 16].
-        let with_tail = engine
-            .mixed_step_latency(2048, 1, 2048, 0, 0, 1.0, 1.0)
+        let (spec, db) = fpm_verify_spec(tmp.path(), Some(7), 8);
+        let engine = Engine::build(spec, Arc::new(db)).unwrap();
+        // ctx: 2048 tokens / isl 2048 -> batch 1; gen: 1 request widens to
+        // 8 tokens (nextn=7), so the totals are (1, 2048+8, 0): in-curve lerp
+        // between (1,2048)->20.0 and (1,4096)->40.0.
+        let pre = 20.0 + (40.0 - 20.0) * (2056.0 - 2048.0) / (4096.0 - 2048.0);
+        // gen: isl' = 2048 + 2/2, one step at s = 2050 -> equivalent-AR point
+        // (8, 8/8*2050): lerp between (8,8)->6.0 and (8,4096)->7.0.
+        let marginal = (6.0 + (7.0 - 6.0) * (2050.0 - 8.0) / (4096.0 - 8.0)) - 6.0;
+        let (prefill, context_attention, decode) = engine
+            .mixed_step_breakdown_per_op(2048, 1, 2048, 2, 0, 1.0, 1.0)
             .unwrap();
-        let without = base
-            .mixed_step_latency(2048, 1, 2048, 0, 0, 1.0, 1.0)
+        assert!(context_attention.is_empty());
+        for (rows, name, expected) in [
+            (&prefill, "fpm_forward_prefill", pre),
+            (&decode, "fpm_forward_decode", marginal),
+        ] {
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert_eq!(rows[0].0, name);
+            assert!(
+                (rows[0].1 - expected).abs() < 1e-9,
+                "{name}: {} vs {expected}",
+                rows[0].1
+            );
+            assert_eq!(rows[0].3, "silicon");
+        }
+        let scalar = engine
+            .mixed_step_latency(2048, 1, 2048, 2, 0, 1.0, 1.0)
             .unwrap();
-        let tail_ms = run_context_ops(
-            std::slice::from_ref(&ctx_op),
-            &db,
-            1,
-            2048,
-            0,
-            1.0,
-            ContextOpFilter::All,
-        )
-        .unwrap();
-        assert!(
-            ((with_tail - without) - tail_ms).abs() < 1e-9,
-            "ctx tail delta {} vs {tail_ms}",
-            with_tail - without
-        );
+        assert!((scalar - (prefill[0].1 + decode[0].1)).abs() < 1e-12);
     }
+
     #[test]
-    fn fpm_hybrid_rejects_invalid_widths_and_unclassified_tails() {
+    fn fpm_verify_rejects_invalid_widths() {
         let tmp = tempfile::tempdir().unwrap();
         for (nextn, width) in [(None, 0), (None, 8), (Some(7), 7), (Some(u32::MAX), 1)] {
-            let (spec, db) = fpm_hybrid_spec(tmp.path(), nextn, width, vec![], vec![]);
+            let (spec, db) = fpm_verify_spec(tmp.path(), nextn, width);
             assert!(matches!(
                 Engine::build(spec, Arc::new(db)),
                 Err(AicError::InvalidEngineConfig(_))
             ));
         }
-        let (mut spec, db) = fpm_hybrid_spec(tmp.path(), Some(7), 8, vec![], vec![]);
+        let (mut spec, db) = fpm_verify_spec(tmp.path(), Some(7), 8);
         if let Op::FpmForward(prefill) = &mut spec.context_ops[0] {
             prefill.verify_width = 8;
         }
@@ -9771,21 +9695,12 @@ pub(crate) mod tests {
                 .to_string()
                 .contains("prefill verify_width=1")
         );
-
-        let (mut spec, db) = fpm_hybrid_spec(tmp.path(), Some(7), 8, vec![], vec![]);
-        spec.generation_ops.push(generation_ops().remove(0));
-        assert!(
-            Engine::build(spec, Arc::new(db))
-                .unwrap_err()
-                .to_string()
-                .contains("draft_ operations")
-        );
     }
 
     #[test]
-    fn fpm_hybrid_rejects_ar_telemetry_dispatch() {
+    fn fpm_verify_rejects_ar_telemetry_dispatch() {
         let tmp = tempfile::tempdir().unwrap();
-        let (spec, db) = fpm_hybrid_spec(tmp.path(), Some(7), 8, vec![], vec![]);
+        let (spec, db) = fpm_verify_spec(tmp.path(), Some(7), 8);
         let engine = Engine::build(spec, Arc::new(db)).unwrap();
         let error = engine.predict_decode_latency_total(8, 4096).unwrap_err();
         assert!(
@@ -9797,13 +9712,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn fpm_hybrid_mixed_preserves_draft_cost_when_target_marginal_is_zero() {
+    fn fpm_verify_mixed_clamps_target_marginal_at_zero() {
         use crate::perf_database::fpm_forward::tests::{default_rows, write_pair};
         let tmp = tempfile::tempdir().unwrap();
-        let draft_op = generation_ops().remove(0);
-        let (spec, db) = fpm_hybrid_spec(tmp.path(), Some(7), 8, vec![draft_op.clone()], vec![]);
+        let (spec, db) = fpm_verify_spec(tmp.path(), Some(7), 8);
         // Deliberately noisy synthetic curve: baseline is above the decode
-        // query. The clamp applies only to target work, never the draft tail.
+        // query.
         let mut rows = default_rows();
         for row in &mut rows {
             if row.workload_kind == "decode" && row.total_kv_read_tokens == 8 {
@@ -9811,25 +9725,17 @@ pub(crate) mod tests {
             }
         }
         write_pair(tmp.path(), &rows);
-        let db = Arc::new(db);
-        let engine = Engine::build(spec, db.clone()).unwrap();
-        let (_, _, decode) = engine
+        let engine = Engine::build(spec, Arc::new(db)).unwrap();
+        let (prefill, _, decode) = engine
             .mixed_step_breakdown_per_op(2048, 1, 2048, 2, 0, 1.0, 1.0)
             .unwrap();
-        let expected =
-            run_generation_ops_step(std::slice::from_ref(&draft_op), &db, 8, 2050, 1.0, false)
-                .unwrap();
-        let draft = decode
-            .iter()
-            .find(|row| row.0.starts_with("draft_"))
+        assert_eq!(decode.len(), 1, "{decode:?}");
+        assert_eq!(decode[0].0, "fpm_forward_decode");
+        assert_eq!(decode[0].1, 0.0);
+        let scalar = engine
+            .mixed_step_latency(2048, 1, 2048, 2, 0, 1.0, 1.0)
             .unwrap();
-        let target = decode
-            .iter()
-            .find(|row| row.0 == "fpm_forward_decode")
-            .unwrap();
-        assert!((draft.1 - expected).abs() < 1e-12);
-        assert_eq!(draft.3, "empirical");
-        assert_eq!(target.1, 0.0);
+        assert_eq!(scalar, prefill[0].1);
     }
 
     #[test]
@@ -9842,36 +9748,16 @@ pub(crate) mod tests {
         assert_eq!(fpm_marginal_energy(6.0, 0.0, 2400.0), 0.0);
     }
 
-    /// Speculative mixed FPM preserves diagnostic draft energy and excludes target power.
+    /// Speculative mixed FPM excludes target power: the table's power column
+    /// changes no reported value.
     #[test]
-    fn fpm_speculative_mixed_step_keeps_draft_energy() {
+    fn fpm_speculative_mixed_step_excludes_target_power() {
         use crate::perf_database::fpm_forward::tests::{
             PowerCell, RowSpec, default_rows, write_pair,
         };
         let run = |powered: bool| {
             let tmp = tempfile::tempdir().unwrap();
-            let (spec, _) = fpm_hybrid_spec(
-                tmp.path(),
-                Some(7),
-                8,
-                generation_ops()
-                    .into_iter()
-                    .filter(Op::is_generation_attention)
-                    .collect(),
-                context_ops()
-                    .into_iter()
-                    .filter(Op::is_context_attention)
-                    .collect(),
-            );
-            // The b200 vLLM 0.22.0 attention tables carry measured power, so
-            // the draft tails have nonzero op-level energy.
-            let mut db = PerfDatabase::load(&systems_root(), "b200_sxm", "vllm", "0.22.0").unwrap();
-            db.set_fpm_forward_for_test(crate::perf_database::FpmForwardTable::new(
-                tmp.path().to_path_buf(),
-                "b200_sxm",
-                "vllm",
-                "0.25.1",
-            ));
+            let (spec, db) = fpm_verify_spec(tmp.path(), Some(7), 8);
             if powered {
                 let rows: Vec<RowSpec> = default_rows()
                     .into_iter()
@@ -9920,20 +9806,10 @@ pub(crate) mod tests {
         assert_eq!(query.energy_wms, 500.0 * query.latency_ms);
         assert_eq!(values, legacy);
         let names: Vec<&str> = values.iter().map(|value| value.0.as_str()).collect();
-        for name in ["fpm_forward_prefill", "fpm_forward_decode"] {
-            let value = values.iter().find(|value| value.0 == name).unwrap();
-            assert_eq!(f64::from_bits(value.2), 0.0, "{name}: {names:?}");
+        assert_eq!(names, ["fpm_forward_prefill", "fpm_forward_decode"]);
+        for value in &values {
+            assert_eq!(f64::from_bits(value.2), 0.0, "{}: {names:?}", value.0);
         }
-        let drafts: Vec<f64> = values
-            .iter()
-            .filter(|value| value.0.starts_with("draft_"))
-            .map(|value| f64::from_bits(value.2))
-            .collect();
-        // Both draft tails keep their op-level (measured) energy.
-        assert!(
-            drafts.len() == 2 && drafts.iter().all(|&energy| energy > 0.0),
-            "{names:?} {drafts:?}"
-        );
     }
 
     /// AISIM-1973 PR 3b: static power coverage is decided per stride-step
@@ -9946,7 +9822,7 @@ pub(crate) mod tests {
             PowerCell, RowSpec, default_rows, write_pair,
         };
         let tmp = tempfile::tempdir().unwrap();
-        let (spec, db) = fpm_hybrid_spec(tmp.path(), None, 1, vec![], vec![]);
+        let (spec, db) = fpm_verify_spec(tmp.path(), None, 1);
         // Batch 8, isl 1024, osl 66, stride 32: steps at s = 1025 (repeat 32)
         // and s = 1057 (repeat 32) and s = 1089 (repeat 1), each an exact
         // decode row at kv = 8 * s.
@@ -10007,120 +9883,25 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn fpm_hybrid_draft_attention_retains_imbalance_scales() {
+    fn fpm_verify_mixed_step_ignores_imbalance_scales() {
         let tmp = tempfile::tempdir().unwrap();
-        let ctx_draft = context_ops()
-            .into_iter()
-            .find(Op::is_context_attention)
-            .unwrap();
-        let gen_draft = generation_ops()
-            .into_iter()
-            .find(Op::is_generation_attention)
-            .unwrap();
-        let (spec, db) = fpm_hybrid_spec(tmp.path(), Some(7), 8, vec![gen_draft], vec![ctx_draft]);
+        let (spec, db) = fpm_verify_spec(tmp.path(), Some(7), 8);
         let engine = Engine::build(spec, Arc::new(db)).unwrap();
         let baseline = engine
             .mixed_step_breakdown_per_op(2048, 1, 2048, 2, 0, 1.0, 1.0)
             .unwrap();
+        assert!(baseline.0[0].1 > 0.0 && baseline.2[0].1 > 0.0);
         for (context_scale, generation_scale) in [(1.5, 1.0), (1.0, 2.5), (1.5, 2.5)] {
-            let (prefill, _, decode) = engine
+            let scaled = engine
                 .mixed_step_breakdown_per_op(2048, 1, 2048, 2, 0, context_scale, generation_scale)
                 .unwrap();
-            let expected_context = query_context_op(
-                &engine.context_ops[1],
-                &engine.db,
-                1,
-                2048,
-                0,
-                context_scale,
-                None,
-            )
-            .unwrap();
-            let expected_generation = query_generation_op(
-                &engine.generation_ops[1],
-                &engine.db,
-                8,
-                1,
-                2050,
-                generation_scale,
-                0,
-                None,
-            )
-            .unwrap();
-            for (rows, original, expected) in [
-                (&prefill, &baseline.0, expected_context),
-                (&decode, &baseline.2, expected_generation),
-            ] {
-                let target = rows
-                    .iter()
-                    .find(|row| row.0.starts_with("fpm_forward_"))
-                    .unwrap();
-                let original_target = original
-                    .iter()
-                    .find(|row| row.0.starts_with("fpm_forward_"))
-                    .unwrap();
-                assert_eq!(
-                    target, original_target,
-                    "measured target FPM stays unscaled"
-                );
-                let draft = rows.iter().find(|row| row.0.starts_with("draft_")).unwrap();
-                assert!((draft.1 - expected.latency_ms).abs() < 1e-12);
-                assert!((draft.2 - expected.energy_wms).abs() < 1e-12);
-            }
+            assert_eq!(scaled, baseline, "measured target FPM stays unscaled");
             let scalar = engine
                 .mixed_step_latency(2048, 1, 2048, 2, 0, context_scale, generation_scale)
                 .unwrap();
-            let reported: f64 = prefill.iter().chain(&decode).map(|row| row.1).sum();
+            let reported: f64 = scaled.0.iter().chain(&scaled.2).map(|row| row.1).sum();
             assert!((scalar - reported).abs() < 1e-12);
         }
-    }
-
-    #[test]
-    fn fpm_hybrid_mixed_reports_draft_provenance() {
-        let tmp = tempfile::tempdir().unwrap();
-        let (spec, db) = fpm_hybrid_spec(
-            tmp.path(),
-            Some(7),
-            8,
-            vec![generation_ops().remove(0)],
-            vec![context_ops().remove(0)],
-        );
-        let engine = Engine::build(spec, Arc::new(db)).unwrap();
-        let (prefill, _, decode) = engine
-            .mixed_step_breakdown_per_op(2048, 1, 2048, 2, 0, 1.0, 1.0)
-            .unwrap();
-        let expected_context =
-            query_context_op(&engine.context_ops[1], &engine.db, 1, 2048, 0, 1.0, None).unwrap();
-        let expected_generation = query_generation_op(
-            &engine.generation_ops[1],
-            &engine.db,
-            8,
-            1,
-            2050,
-            1.0,
-            0,
-            None,
-        )
-        .unwrap();
-        for (rows, expected) in [(&prefill, expected_context), (&decode, expected_generation)] {
-            assert_eq!(rows.len(), 2);
-            let target = rows
-                .iter()
-                .find(|row| row.0.starts_with("fpm_forward_"))
-                .unwrap();
-            let draft = rows.iter().find(|row| row.0.starts_with("draft_")).unwrap();
-            assert_eq!(target.3, "silicon");
-            assert_eq!(draft.3, "empirical");
-            assert!(draft.1 > 0.0);
-            assert_eq!(draft.1, expected.latency_ms);
-            // This fixture can carry the existing unavailable-energy sentinel.
-            assert_eq!(draft.2, expected.energy_wms);
-        }
-        let scalar = engine
-            .mixed_step_latency(2048, 1, 2048, 2, 0, 1.0, 1.0)
-            .unwrap();
-        let reported: f64 = prefill.iter().chain(&decode).map(|row| row.1).sum();
-        assert!((scalar - reported).abs() < 1e-12);
     }
 
     #[test]

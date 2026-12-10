@@ -934,7 +934,7 @@ def fpm_session(tmp_path):
         _row("prefill", 1, isl + 2, 0, 23.0, model_path=model.model_path, identity=identity),
         _row("prefill", 1, 258, 0, 11.0, model_path=model.model_path, identity=identity),
         _row("prefill", 1, 258, 256, 13.0, model_path=model.model_path, identity=identity),
-        # Prefill-only chunk averages used by the hybrid attribution probe.
+        # Prefill-only chunk averages used by the n-gram attribution probe.
         _row("prefill", 1, 256, 0, 10.0, model_path=model.model_path, identity=identity),
         _row("prefill", 1, 256, 256, 12.0, model_path=model.model_path, identity=identity),
         # CUDA-graph cliff pair at capture=2048 plus the eager plateau: the
@@ -963,12 +963,10 @@ def fpm_session(tmp_path):
 class TestFPMStaticAndMixed:
     @pytest.mark.parametrize("ctx_tokens", [256, 512])
     @pytest.mark.parametrize("gen_requests", [0, 2])
-    def test_public_mixed_hybrid_keeps_native_component_sources(self, fpm_session, ctx_tokens, gen_requests):
+    def test_public_mixed_ngram_keeps_native_component_sources(self, fpm_session, ctx_tokens, gen_requests):
         from aisim_core.sdk.config import RuntimeConfig
-        from aisim_core.sdk.operations.elementwise import ElementWise
         from aisim_core.sdk.rust_engine_step import _cached_engine_handle
         from aisim_core.sdk.speculation import SpeculationConfig
-        from aisim_core.sdk.speculation.materialize import _fold_width
         from aisim_core.sdk.step_estimate import MixedStepInput
 
         baseline, database, backend, isl, osl = fpm_session
@@ -980,33 +978,22 @@ class TestFPMStaticAndMixed:
             ),
             BACKEND,
         )
-        # A synthetic materialized draft graph runs real native empirical ops
-        # alongside the fixture's silicon-tagged FPM table components.
-        model.context_ops.append(ElementWise("draft_context", 1.0, 4096, 4096, 0.8))
-        generation = ElementWise("draft_generation", 1.0, 4096, 4096, 0.8)
-        _fold_width(generation, 1, 4)
-        model.generation_ops.append(generation)
         handle = _cached_engine_handle(model, database)
         native, _ = handle._mixed_step_breakdown_per_op_with_metadata(ctx_tokens, gen_requests, isl, osl, 0)
         estimate = backend.run_mixed(
             model, database, RuntimeConfig(isl=isl, osl=osl), MixedStepInput(ctx_tokens, gen_requests)
         )
         shared, context, decode = native
-        assert {row[0] for row in shared} == {"fpm_forward_prefill", "draft_context"}
-        assert {row[0] for row in decode} == ({"fpm_forward_decode", "draft_generation"} if gen_requests else set())
+        # One row per whole-model operation: n-gram verification has no draft row.
+        assert [row[0] for row in shared] == ["fpm_forward_prefill"]
+        assert context == []
+        assert [row[0] for row in decode] == (["fpm_forward_decode"] if gen_requests else [])
         rows = {row[0]: row for group in native for row in group}
-        # Independent phase queries establish draft values, energy and source;
-        # the reporting path must not absorb these into target FPM rows.
-        expected_context = handle.evaluate_context_ops([1], batch_size=1, s=ctx_tokens)[0]
-        assert rows["draft_context"][1:3] == pytest.approx(expected_context[1:3])
-        assert rows["draft_context"][3] == expected_context[3] == "empirical"
-        if gen_requests:
-            expected_generation = handle.evaluate_generation_ops(
-                [1], batch_size=gen_requests * 4, s=isl + osl // 2 + 1
-            )[0]
-            assert rows["draft_generation"][1:3] == pytest.approx(expected_generation[1:3])
-            assert rows["draft_generation"][3] == expected_generation[3] == "empirical"
+        assert rows["fpm_forward_prefill"][1] > 0.0
         assert rows["fpm_forward_prefill"][3] == "silicon"
+        if gen_requests:
+            assert rows["fpm_forward_decode"][1] > 0.0
+            assert rows["fpm_forward_decode"][3] == "silicon"
         public_rows = {
             "generation_attention" if name == "fpm_forward_decode" else name: row for name, row in rows.items()
         }
@@ -1024,6 +1011,36 @@ class TestFPMStaticAndMixed:
         assert estimate.latency_ms == pytest.approx(handle.mixed_step_latency(ctx_tokens, gen_requests, isl, osl, 0))
         assert estimate.latency_ms == pytest.approx(sum(row[1] for row in rows.values()))
         assert estimate.energy_wms == pytest.approx(sum(row[2] for row in rows.values()))
+
+    @pytest.mark.parametrize("phase", ["context_ops", "generation_ops"])
+    def test_engine_rejects_operations_after_the_fpm_operation(self, fpm_session, phase):
+        """AISim 0.15.0 was the last release whose engine priced operations kept after the whole-model one."""
+        from aisim_core.sdk.operations.elementwise import ElementWise
+        from aisim_core.sdk.rust_engine_step import _cached_engine_handle
+        from aisim_core.sdk.speculation import SpeculationConfig
+
+        baseline, database, _, _, _ = fpm_session
+        model = models.get_model(
+            baseline.model_path,
+            _model_config(
+                forward_model="fpm",
+                speculation=SpeculationConfig(kind="ngram", params={"num_speculative_tokens": 3}),
+            ),
+            BACKEND,
+        )
+        # No model builder emits this shape any more; only a hand-edited list reaches the engine with it.
+        getattr(model, phase).append(ElementWise("draft_tail", 1.0, 4096, 4096, 0.8))
+        with pytest.raises(ValueError) as error:
+            _cached_engine_handle(model, database)
+        message = str(error.value)
+        for part in (
+            "removed after AISim 0.15.0",
+            "draft_length",
+            "measured SD-round FPM profile",
+            "forward_model='op_level'",
+            "whole-forward.md#hybrid-fpmop-removal-and-migration",
+        ):
+            assert part in message
 
     def test_ngram_verify_width_reaches_native_fpm_query(self, fpm_session):
         from aisim_core.sdk.config import RuntimeConfig
