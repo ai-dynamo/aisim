@@ -97,7 +97,8 @@ pub trait AdmissionSource {
 ///
 /// An instant whose only activity is an empty wakeup step leaves engine
 /// state untouched, so idle wakeups never change engine timing. A step that
-/// cancels a request is not empty.
+/// cancels a request is not empty, unless every request it cancels is already
+/// at its terminal.
 ///
 /// Progress rules: after every step at `t` the next wakeup is `None` or finite
 /// and strictly later than `t`; a source not drained, with nothing in flight
