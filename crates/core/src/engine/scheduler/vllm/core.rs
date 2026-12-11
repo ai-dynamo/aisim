@@ -17,6 +17,8 @@
 // Synchronous KV-connector scheduling additionally adapted from vLLM v0.31.0,
 // commit db9527a46873454610df6dbedf79a36d6bf1a7f6, the same two files; see
 // THIRD_PARTY_NOTICES.md.
+// TensorRT-LLM 7a44720abe0f72f78f45a9db4cf95d1d443aec77 MTP first-token and
+// whole-round rules adapted (Apache-2.0); see THIRD_PARTY_NOTICES.md.
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -294,7 +296,9 @@ enum ScheduleOutcome {
         admission: Option<AdmissionEvent>,
     },
     Blocked,
-    /// This request cannot use the remaining budget; later running requests may.
+    /// This request cannot use the remaining budget; later running requests
+    /// may (a grouped alignment split, or a TensorRT-LLM draft round that does
+    /// not fit whole).
     SkippedForAlignment,
     Rejected,
     /// The request preempted itself with this many computed tokens.
@@ -861,8 +865,8 @@ pub(crate) struct VllmCore {
     native_host_offload: Option<VllmHostOffloadAdapter>,
     /// A host transfer completed while destinations were deferred.
     destination_retry_ready: bool,
-    wave_step: u64,
-    attention_dp_size: u32,
+    /// Whether the next pass defers new prefills for attention-DP balancing.
+    pub(super) throttle_prefills: bool,
     prefill_capacity_bound: bool,
     passes_executed: u64,
     belady_oracle: Option<BeladyOracle>,
@@ -1105,6 +1109,10 @@ fn grouped_capacity_remedy(tokens: usize, chunked_prefill: bool) -> &'static str
 }
 
 impl VllmCore {
+    pub(crate) fn running_request_ids(&self) -> &FxHashSet<Uuid> {
+        &self.state.running_members
+    }
+
     pub(crate) fn per_rank_host_cache_metrics(&self) -> Option<crate::engine::HostCacheMetrics> {
         let mut metrics = self
             .native_host_offload
@@ -1409,8 +1417,7 @@ impl VllmCore {
             prefix_hash_memo,
             native_host_offload,
             destination_retry_ready: false,
-            wave_step: 0,
-            attention_dp_size: 1,
+            throttle_prefills: false,
             prefill_capacity_bound: false,
             passes_executed: 0,
             last_pass_end_ms: None,
@@ -1440,11 +1447,21 @@ impl VllmCore {
         })
     }
 
-    pub(crate) fn prepare_group_pass(&mut self, wave_step: u64, dp_size: u32) {
-        self.wave_step = wave_step;
-        self.attention_dp_size = dp_size;
-        // Idle siblings also participate in the shared completion boundary.
+    /// The rank's group is about to schedule a pass. Idle siblings also
+    /// participate in the shared completion boundary.
+    pub(crate) fn begin_group_pass(&mut self) {
         self.sampled_prompt_tokens = 0;
+    }
+
+    /// The rank's group is about to schedule step `wave_step` of its wave.
+    #[cfg(test)]
+    pub(crate) fn prepare_group_pass(&mut self, wave_step: u64, dp_size: u32) {
+        self.throttle_prefills = crate::engine::scheduler::interface::throttles_prefills(
+            wave_step,
+            dp_size,
+            self.args.prefill_schedule_interval,
+        );
+        self.begin_group_pass();
     }
 
     #[cfg(test)]
@@ -3456,9 +3473,12 @@ impl VllmCore {
             adapter.note_pass_start();
         }
         self.state.compact_running();
-        // With async scheduling vLLM forms this pass while the previous one
-        // runs, and processes the previous pass's outputs only afterwards,
-        // unless that pass ran nothing or ended before now.
+        // With async scheduling, vLLM and TensorRT-LLM form this pass while
+        // the previous one runs and process its outputs afterwards, unless
+        // that pass ran nothing or ended before now.
+        // TODO: Extract the shared batch queue and completion handling when
+        // vLLM and TensorRT-LLM implement a common scheduler interface. Keep
+        // framework-specific scheduling policy in each implementation.
         let previous_in_flight =
             self.args.max_concurrent_batches > 1 && self.last_pass_end_ms == Some(now_ms);
         // vLLM frees skipped blocks on the processed token count, so a block
@@ -3506,19 +3526,14 @@ impl VllmCore {
         let poll_index = self.passes_executed;
         self.release_due_activations(poll_index, now_ms);
         let mut token_budget = self.args.max_num_batched_tokens.unwrap_or(usize::MAX);
-        let cadence_step = self.wave_step.is_multiple_of(
-            u64::try_from(self.args.prefill_schedule_interval)
-                .expect("prefill schedule interval fits in u64"),
-        );
         let has_running_decode = self.state.running.iter().any(|uuid| {
             self.state
                 .requests
                 .get(uuid)
                 .is_some_and(VllmRequestState::prompt_is_prebuilt)
         });
-        let defer_prefills = self.attention_dp_size > 1
+        let defer_prefills = self.throttle_prefills
             && self.args.engine_type == EngineType::Vllm
-            && !cadence_step
             && !self.prefill_capacity_bound
             && has_running_decode;
         let waiting_capacity_hint = self
@@ -3539,6 +3554,7 @@ impl VllmCore {
         let mut batch_total_prefix = 0usize;
         let mut admissions = Vec::with_capacity(waiting_capacity_hint);
         let mut preempted_any = false;
+        let mut generation_stopped = false;
         let mut rejected_uuids: Vec<Uuid> = Vec::new();
 
         let mut req_index = 0usize;
@@ -3575,6 +3591,7 @@ impl VllmCore {
                 None,
                 0,
                 &mut token_budget,
+                &mut generation_stopped,
                 &mut scheduled,
                 &mut batch_count,
                 &mut batch_total_isl,
@@ -4216,6 +4233,7 @@ impl VllmCore {
                 Some(&prefill_cost),
                 external_tokens,
                 &mut token_budget,
+                &mut generation_stopped,
                 &mut scheduled,
                 &mut batch_count,
                 &mut batch_total_isl,
@@ -4919,6 +4937,7 @@ impl VllmCore {
         // they take fresh blocks like computed tokens, but no compute.
         external_tokens: usize,
         token_budget: &mut usize,
+        generation_stopped: &mut bool,
         scheduled: &mut FxHashMap<Uuid, ScheduledWork>,
         batch_count: &mut usize,
         batch_total_isl: &mut usize,
@@ -4934,6 +4953,9 @@ impl VllmCore {
             .get_mut(&uuid)
             .unwrap_or_else(|| panic!("schedule_request: {uuid} missing from state.requests"));
         request.debug_assert_invariants(uuid);
+        if *generation_stopped && request.prompt_is_prebuilt() {
+            return Ok(ScheduleOutcome::SkippedForAlignment);
+        }
         let cached_prefix_tokens = if request.num_computed_tokens == 0 {
             match prefill_cost {
                 Some(cost) => cost.cached_tokens,
@@ -5049,6 +5071,17 @@ impl VllmCore {
             },
             |work| (work.query_tokens, None),
         );
+        // TensorRT-LLM stops its generation phase at a round that does not
+        // fit whole and still schedules context chunks FCFS with the budget
+        // left. This also defers decode handoffs that have no drafts yet.
+        if mtp.is_none()
+            && draft_tokens > 0
+            && policy::verification_round_is_whole(self.args.scheduling_policy())
+            && desired_tokens.saturating_add(draft_tokens) > *token_budget
+        {
+            *generation_stopped = true;
+            return Ok(ScheduleOutcome::SkippedForAlignment);
+        }
         // Speculative positions consume scheduler budget but are not committed
         // sequence/KV state until verification accepts them.
         let scheduled_drafts = mtp.map_or_else(
@@ -5478,11 +5511,10 @@ impl VllmCore {
         self.args.worker_type == WorkerType::Prefill
             || self.args.worker_type == WorkerType::Decode
                 && work.is_some_and(|work| work.price_prefill)
+            // vLLM and TensorRT-LLM both sample the first token from the last
+            // prompt chunk, with or without speculation: TensorRT-LLM's
+            // one-model MTP heads draft in that same forward.
             || (self.args.worker_type == WorkerType::Aggregated
-                && policy::first_token_uses_prefill_forward(
-                    self.args.scheduling_policy(),
-                    self.speculative_sampler.is_some(),
-                )
                 && request.sequence.generated_tokens() == 0
                 && work.is_some_and(|work| work.prompt_tokens > 0))
     }
@@ -5659,10 +5691,17 @@ impl VllmCore {
             let work = scheduled.get(&uuid);
             let native = work.is_some_and(|work| work.native_mtp);
             let draft_tokens = work.map_or(0, |work| work.draft_tokens);
+            let first_token_from_prefill = self.is_first_token_from_prefill(request, work);
             let limit = if native {
                 draft_tokens + 1
             } else {
-                policy::speculative_burst_limit(scheduling_policy, worker_type, nextn, draft_tokens)
+                policy::speculative_burst_limit(
+                    scheduling_policy,
+                    worker_type,
+                    nextn,
+                    draft_tokens,
+                    first_token_from_prefill,
+                )
             };
             let remaining =
                 policy::remaining_generation_tokens(&request.sequence, self.args.max_model_len);
@@ -5693,8 +5732,7 @@ impl VllmCore {
                     && work.is_some_and(|work| {
                         work.prompt_tokens == 0 && !work.terminal_after_schedule
                     }),
-                decode_length: (!self.is_first_token_from_prefill(request, work))
-                    .then(|| request.sequence.len()),
+                decode_length: (!first_token_from_prefill).then(|| request.sequence.len()),
                 burst: 0,
             });
         }
@@ -7302,6 +7340,7 @@ mod state_cache_tests {
             None,
             0,
             &mut budget,
+            &mut false,
             &mut scheduled,
             &mut count,
             &mut isl,

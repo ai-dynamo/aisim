@@ -100,10 +100,10 @@ def test_native_cli_rejects_interleaved_dense_model_with_a_nonzero_exit():
 def test_dense_prefix_full_batch_activation_reaches_memory_fit_and_kv_budget(
     monkeypatch,
 ):
+    from aisim import afd_memory
     from aisim.compiler import prediction_to_replay_spec
     from aisim.config import CorePredictionConfig
     from aisim.runner import EngineReplayRunnerFactory
-    from aisim.sdk import afd_memory
 
     captured = {}
     for name in ("check_afd_memory_fit", "estimate_afd_kv_budget_bytes"):

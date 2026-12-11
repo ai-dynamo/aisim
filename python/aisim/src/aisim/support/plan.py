@@ -31,7 +31,7 @@ from aisim.config.engine import (
 
 from .config_profile import _cache_group_shapes, linear_block_size, linear_runtime_resources
 from .fpm import fpm_cli_args
-from .schema import SupportRequest
+from .schema import EXTERNAL_SYSTEM_COLLECTION, SupportRequest
 
 _LOCK_NAME = ".support.lock"
 # The collection plan of this architecture freezes a point list that the planner generates. Planning must not import
@@ -375,6 +375,9 @@ def _commands(
         commands["recommend"] = []
     from .runtime import runtime_collection_inputs, runtime_probe_manifest
 
+    if request.system_spec is not None:
+        commands.pop("fpm_run_local")
+        return commands
     if runtime_probe_manifest(request) is not None:
         _, deployment = runtime_collection_inputs(request, None)
         for name, value in deployment.model_dump(exclude_none=True).items():
@@ -405,16 +408,18 @@ def _plan_documents(
     planner: _PlannerVersion = _PlannerVersion.CURRENT,
     recorded_reason: str | None = None,
 ) -> tuple[dict[str, Any], dict[Path, bytes]]:
-    package_spec = find_spec("aisim_core")
-    if package_spec is None:
-        raise ValueError("aisim_core package resources are required for packaged system specifications")
-    # Consult the resource loader without executing the package's native imports.
-    source_spec = files(module_from_spec(package_spec)) / "systems" / f"{request.identity.gpu}.yaml"
-    if not source_spec.is_file():
-        raise ValueError(
-            f"GPU {request.identity.gpu!r} has no packaged system specification; "
-            "new GPU architectures require integration"
-        )
+    spec_name = f"{request.identity.gpu}.yaml"
+    if request.system_spec is None:
+        package_spec = find_spec("aisim_core")
+        if package_spec is None:
+            raise ValueError("aisim_core package resources are required for packaged system specifications")
+        # Consult the resource loader without executing the package's native imports.
+        source_spec = files(module_from_spec(package_spec)) / "systems" / spec_name
+        if not source_spec.is_file():
+            raise ValueError(
+                f"GPU {request.identity.gpu!r} has no packaged system specification; "
+                "provide --system-spec at init to use existing FPM data"
+            )
     legacy_cli = planner == _PlannerVersion.BEFORE_CLI_RENAME
     if request.identity.framework_version is None:
         return _pending_version_documents(request, root, legacy_cli=legacy_cli)
@@ -552,6 +557,9 @@ def _plan_documents(
                 moe_ep_size=deployment.moe_ep,
                 fpm_profile=request.fpm_profile,
                 context_length=request.search.context_length,
+                gpu_memory_capacity_bytes_override=(
+                    yaml.safe_load(request.system_spec)["gpu"]["mem_capacity"] if request.system_spec else None
+                ),
                 **({"worker_type": request.worker_type} if request.worker_type is not None else {}),
             )
             if deployment.resources.memory_ready
@@ -716,6 +724,17 @@ def _plan_documents(
                 "GLM-5.3-Flash producer measures the point list that the collection plan freezes. Initialization and "
                 "planning do not launch GPUs."
             )
+    if request.system_spec is not None:
+        plan["fpm"]["collection_execution"] = "external_launcher_required"
+        plan["fpm"]["launch"] = EXTERNAL_SYSTEM_COLLECTION
+        plan["fpm"]["sampling"] = "Use timings collected for the selected model, runtime, topology and serving role."
+        plan["prerequisites"][1]["detail"] = EXTERNAL_SYSTEM_COLLECTION
+        if request.fpm_profile is not None and not deployment.resources.memory_ready:
+            plan["search"]["baseline_rule"] = "The selected profile still needs resolved memory for Replay."
+            plan["prerequisites"][0]["detail"] = (
+                "Supply a matching FPM profile with resolved memory to use the generated prediction "
+                "and recommendation configurations."
+            )
     yaml_documents = {
         Path("request.yaml"): request.model_dump(mode="json", exclude_none=True),
         Path("worker.yaml" if role_only else "predict/pilot.yaml"): prediction,
@@ -731,7 +750,9 @@ def _plan_documents(
         manifest = finalization_manifest(request)
         if manifest is not None:
             documents[Path("finalization.json")] = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode()
-    documents[Path("systems") / source_spec.name] = source_spec.read_bytes()
+    documents[Path("systems") / spec_name] = (
+        request.system_spec.encode("utf-8") if request.system_spec is not None else source_spec.read_bytes()
+    )
     documents[Path("commands.json")] = (json.dumps(commands, indent=2, sort_keys=True) + "\n").encode()
     plan["generated_files_sha256"] = {
         path.as_posix(): hashlib.sha256(content).hexdigest() for path, content in documents.items()

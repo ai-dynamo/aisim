@@ -53,7 +53,7 @@ use super::state::{DisaggPhase, DisaggRequestState};
 use super::telemetry::{
     ReplaySchedulerIntervalMetrics, ReplayTelemetryCaptureSink, ReplayTelemetryHostCache,
     ReplayTelemetryObserver, ReplayTelemetryRuntime, ReplayTelemetrySampleKind,
-    ReplayTelemetrySnapshot, ReplayTrafficMetricsSnapshot,
+    ReplayTelemetrySnapshot, ReplayTrafficMetricsSnapshot, RunningSessions,
 };
 use crate::replay::handoff::{
     HandoffAction, HandoffActionOutcome, HandoffCompletion, HandoffFact, HandoffId, HandoffOrder,
@@ -1391,6 +1391,8 @@ where
     ) -> Self {
         sink.set_preparing(self.admission.is_agentic_preparing());
         let mut runtime = self.with_telemetry_runtime(interval_ms, Box::new(sink.clone()));
+        runtime.prefill_engine.enable_running_session_capture();
+        runtime.decode_engine.enable_running_session_capture();
         runtime.telemetry_capture = Some(sink);
         runtime.collector.set_capture_per_request(true);
         runtime
@@ -2486,7 +2488,12 @@ where
 
     /// Process one decode output signal, including decode router frees and request completion.
     /// The client receives the signal's output at `received_ms`.
-    fn process_decode_signal(&mut self, signal: OutputSignal, received_ms: f64) -> Result<()> {
+    fn process_decode_signal(
+        &mut self,
+        rank: Option<(usize, u32)>,
+        signal: OutputSignal,
+        received_ms: f64,
+    ) -> Result<()> {
         if !self.admission.is_agentic_preparing()
             && self.admission.knows_preparation_request(signal.uuid)
         {
@@ -2506,7 +2513,8 @@ where
                 self.collector.on_token(signal.uuid, received_ms);
             }
             if let Some(telemetry) = &mut self.telemetry {
-                telemetry.on_output_token(self.now_ms, received_ms);
+                let rank = rank.context("telemetry output has no producing rank")?;
+                telemetry.on_output_token(rank, self.now_ms, received_ms);
             }
         }
         if !signal.completed {
@@ -2578,9 +2586,13 @@ where
         self.traffic
             .on_accept_length_sample(accept_length_output_tokens, accept_length_decode_forwards);
         let receipt = self.receive_decode_pass(rank_id, &output_signals)?;
+        let rank = self
+            .telemetry
+            .as_ref()
+            .and_then(|_| self.decode_engine.rank_identity(rank_id));
         for signal in output_signals {
             let received_ms = receipt.received_ms(signal.uuid);
-            self.process_decode_signal(signal, received_ms)?;
+            self.process_decode_signal(rank, signal, received_ms)?;
         }
         self.process_lifecycle_events(lifecycle_events)?;
         Ok(())
@@ -2824,6 +2836,7 @@ where
             play_id,
             dispatched_at_ms,
             session_id,
+            synthetic_session_id,
             turn_index,
         } = ready;
         let session_metadata = session_id.clone().zip(turn_index);
@@ -2840,6 +2853,9 @@ where
             placement_session_id,
             registered,
         )?;
+        if synthetic_session_id {
+            self.collector.mark_synthetic_session(uuid);
+        }
         if let Some((session_id, turn_index)) = session_metadata {
             self.collector
                 .on_session_metadata(uuid, session_id, turn_index);
@@ -3358,27 +3374,33 @@ where
         let (
             prefill_scheduler_metrics,
             prefill_interval_metrics,
+            prefill_rank_intervals,
             decode_scheduler_metrics,
             decode_interval_metrics,
+            decode_rank_intervals,
             traffic,
         ) = match kind {
             ReplayTelemetrySampleKind::Baseline => (
                 self.prefill_engine.telemetry_gauges_snapshot(),
                 ReplaySchedulerIntervalMetrics::default(),
+                Vec::new(),
                 self.decode_engine.telemetry_gauges_snapshot(),
                 ReplaySchedulerIntervalMetrics::default(),
+                Vec::new(),
                 ReplayTrafficMetricsSnapshot::default(),
             ),
             ReplayTelemetrySampleKind::Periodic | ReplayTelemetrySampleKind::Final => {
-                let (prefill_gauges, prefill_interval) =
+                let (prefill_gauges, prefill_interval, prefill_rank_intervals) =
                     self.prefill_engine.take_telemetry_snapshot()?;
-                let (decode_gauges, decode_interval) =
+                let (decode_gauges, decode_interval, decode_rank_intervals) =
                     self.decode_engine.take_telemetry_snapshot()?;
                 (
                     prefill_gauges,
                     prefill_interval,
+                    prefill_rank_intervals,
                     decode_gauges,
                     decode_interval,
+                    decode_rank_intervals,
                     self.traffic.drain_telemetry(self.now_ms),
                 )
             }
@@ -3403,7 +3425,16 @@ where
                     metrics,
                 }),
         );
+        let running_sessions = self.telemetry_capture.as_ref().map(|_| {
+            let mut counts = RunningSessions::default();
+            self.prefill_engine
+                .collect_running_sessions("prefill", &self.collector, &mut counts);
+            self.decode_engine
+                .collect_running_sessions("decode", &self.collector, &mut counts);
+            counts.finish()
+        });
         let snapshot = ReplayTelemetrySnapshot {
+            running_sessions,
             // A baseline is gauge-only: pending latency pairs wait for the next sample.
             completion_feedback: self
                 .collector
@@ -3418,6 +3449,8 @@ where
             decode_scheduler_metrics,
             prefill_interval_metrics,
             decode_interval_metrics,
+            prefill_rank_intervals,
+            decode_rank_intervals,
             router_pending_prefill_requests: self.prefill_placement.pending_count(),
             router_pending_decode_requests: self.decode_placement.pending_count(),
             active_prefill_ids: self.prefill_engine.active_group_ids(),
