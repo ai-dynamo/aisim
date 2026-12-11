@@ -837,6 +837,62 @@ def test_entry_points_agree_on_per_layer_experts(monkeypatch, tmp_path, system, 
     assert all(latencies[prefill]["moe"] > 0 for prefill in (True, False))
 
 
+@pytest.mark.parametrize("role", ["agg", "prefill", "decode"])
+@pytest.mark.parametrize("custom_root", [False, True])
+@pytest.mark.parametrize("builder", [False, True], ids=["template", "builder"])
+def test_direct_sweep_resolves_checkpoint_precision_on_database_hardware(
+    monkeypatch, tmp_path, role, custom_root, builder
+):
+    from aisim.sdk import sweep
+    from aisim_core.sdk.config import RuntimeConfig
+    from aisim_core.sdk.perf_database import get_database_view
+
+    packaged = files("aisim_core") / "systems"
+    system, root = "h200_sxm", packaged
+    if custom_root:
+        # Deliberately shadow a packaged Blackwell name with Hopper hardware.
+        # Looking up just the name under the ambient root would select native FP4.
+        system, root = "gb200", tmp_path
+        (root / f"{system}.yaml").write_text((packaged / "h200_sxm.yaml").read_text())
+        (root / "data").symlink_to(packaged / "data", target_is_directory=True)
+    database = get_database_view(system, "vllm", "0.30.0", systems_paths=[str(root)], database_mode="SOL")
+    assert database is not None
+    model_path = "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4"
+    template = ModelConfig(moe_quant_mode=MOE.nvfp4_wo)
+    built = []
+
+    def record_model(**kwargs):
+        model = get_model(**kwargs)
+        built.append(model)
+        return model
+
+    monkeypatch.setattr(sweep, "get_model", record_model)
+    kwargs = dict(
+        model_path=model_path,
+        model_config=(lambda parallel: template) if builder else template,
+        database=database,
+        backend_name="vllm",
+        parallel_config_list=[(2, 1, 1, 2, 1, 1)],
+        runtime_config=RuntimeConfig(isl=128, osl=16, ttft=1e6, tpot=1e6),
+    )
+    if role == "agg":
+        results = sweep.sweep_agg(**kwargs, max_batch_size=1, ctx_stride=128)
+    else:
+        results = sweep._get_disagg_worker_candidates(**kwargs, role=role, b_list=[1], latency_correction=1.0)
+    # These are real native predictions: native FP4 on Hopper raises MissingSystemFlopsError.
+    assert not results.empty
+    assert (results["tokens/s"] > 0).all()
+    (model,) = built
+    assert model.config.system == database.system
+    assert model.config.systems_path == database.systems_root
+    for pipeline in (model.context_ops, model.generation_ops):
+        buckets = _buckets(pipeline)
+        # The published checkpoint stores all 40 shared-expert layers in NVFP4.
+        assert buckets["shared_up_gemm"] == buckets["shared_down_gemm"] == {NVFP4_WO: 40}
+    assert template.system is template.systems_path is template.gemm_quant_mode is None
+    assert template.moe_quant_mode == MOE.nvfp4_wo
+
+
 @pytest.mark.parametrize("system", ["h200_sxm", "gb200"])
 def test_task_and_legacy_estimation_price_the_mixed_experts(monkeypatch, tmp_path, system):
     from aisim.legacy_cli.api import cli_estimate

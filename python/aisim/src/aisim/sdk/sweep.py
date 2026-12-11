@@ -570,6 +570,9 @@ def sweep_agg(
         try:
             point_model_config = dataclasses.replace(
                 _point_model_config(model_config, parallel_config),
+                # Resolve checkpoint precision on the same hardware/root that will price the graph.
+                system=getattr(database, "system", None),
+                systems_path=getattr(database, "systems_root", None),
                 tp_size=tp_size,
                 pp_size=pp_size,
                 moe_tp_size=moe_tp_size,
@@ -753,6 +756,9 @@ def _get_disagg_worker_candidates(
         try:
             point_mc = dataclasses.replace(
                 _point_model_config(model_config, parallel_config),
+                # Prefill and decode may use different hardware and systems roots.
+                system=getattr(database, "system", None),
+                systems_path=getattr(database, "systems_root", None),
                 tp_size=tp_size,
                 pp_size=pp_size,
                 moe_tp_size=moe_tp_size,
