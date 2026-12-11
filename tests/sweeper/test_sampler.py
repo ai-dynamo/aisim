@@ -33,22 +33,14 @@ from aisim.sweeper.sampler import (
     canonical_json,
     make_branch_sampler,
 )
-from aisim.sweeper.search_space import (
-    BranchSpace,
-    ConditionalDimensionSpace,
-    _union_scheduler_ranges,
-)
+from aisim.sweeper.search_space import BranchSpace, ConditionalDimensionSpace, _union_scheduler_ranges
 
 pytestmark = [
     pytest.mark.timeout(300),
-    pytest.mark.filterwarnings(
-        r"ignore::DeprecationWarning:(jax|jaxlib|equinox|jaxopt)(\..*)?"
-    ),
+    pytest.mark.filterwarnings(r"ignore::DeprecationWarning:(jax|jaxlib|equinox|jaxopt)(\..*)?"),
     pytest.mark.filterwarnings("ignore:.*JAXopt is no longer maintained.*"),
     # google-vizier 0.1.21 still uses RandomState.random_integers internally.
-    pytest.mark.filterwarnings(
-        "ignore:This function is deprecated.*call randint.*:DeprecationWarning"
-    ),
+    pytest.mark.filterwarnings("ignore:This function is deprecated.*call randint.*:DeprecationWarning"),
 ]
 
 
@@ -96,10 +88,7 @@ def test_index_decoder_maps_index_back_to_entry():
 
 
 def _branch() -> BranchSpace:
-    configs = tuple(
-        ReplicaParallelConfig(ParallelShape(tp=4, dp=1, moe_tp=1, moe_ep=4), replicas=r)
-        for r in (1, 2, 4)
-    )
+    configs = tuple(ReplicaParallelConfig(ParallelShape(tp=4, dp=1, moe_tp=1, moe_ep=4), replicas=r) for r in (1, 2, 4))
     return BranchSpace(
         deployment_mode="agg",
         parallel_configs=configs,
@@ -123,20 +112,13 @@ def _branch() -> BranchSpace:
 
 @pytest.mark.parametrize(
     ("top", "measured", "exact"),
-    [
-        (65, 128, True),
-        (66, 65_536, True),
-        (128, 1024, False),
-        (100_000_000, 1_000_000_000, False),
-    ],
+    [(65, 128, True), (66, 65_536, True), (128, 1024, False), (100_000_000, 1_000_000_000, False)],
 )
 def test_sparse_log_scheduler_domains_preserve_budgets_and_scale(top, measured, exact):
     from vizier import pyvizier as vz
 
     name = "agg_max_num_batched_tokens"
-    bounds = _union_scheduler_ranges(
-        [range(64, top + 1), range(measured, measured + 1)]
-    )
+    bounds = _union_scheduler_ranges([range(64, top + 1), range(measured, measured + 1)])
     branch = replace(
         _branch(),
         knob_choices={"backend": ["trtllm"]},
@@ -157,9 +139,7 @@ def test_sparse_log_scheduler_domains_preserve_budgets_and_scale(top, measured, 
         assert parameter.type == vz.ParameterType.DISCRETE
         expected = [*range(64, top + 1), measured]
         assert parameter.feasible_values == expected
-        assert [
-            decoders[name](value) for value in parameter.feasible_values
-        ] == expected
+        assert [decoders[name](value) for value in parameter.feasible_values] == expected
         if top == 65:
             assert set(suggestions) == {64, 65, 128}
     else:
@@ -186,16 +166,12 @@ def test_sparse_log_scheduler_domains_preserve_budgets_and_scale(top, measured, 
         (128, 256, True),
     ],
 )
-def test_vizier_samples_disjoint_ranges_without_enumerating_gaps(
-    monkeypatch, algorithm, top, measured, single_group
-):
+def test_vizier_samples_disjoint_ranges_without_enumerating_gaps(monkeypatch, algorithm, top, measured, single_group):
     from vizier import pyvizier as vz
 
     name = "agg_max_num_batched_tokens"
     bounds = _union_scheduler_ranges(
-        [range(64, measured + 1)]
-        if single_group
-        else [range(64, top + 1), range(measured, measured + 1)]
+        [range(64, measured + 1)] if single_group else [range(64, top + 1), range(measured, measured + 1)]
     )
     branch = replace(
         _branch(),
@@ -207,22 +183,16 @@ def test_vizier_samples_disjoint_ranges_without_enumerating_gaps(
 
     def bounded_values(parameter):
         if parameter.name == name and parameter.type == vz.ParameterType.INTEGER:
-            raise AssertionError(
-                f"Vizier tried to enumerate the full scheduler range {parameter.bounds}"
-            )
+            raise AssertionError(f"Vizier tried to enumerate the full scheduler range {parameter.bounds}")
         return get_values(parameter)
 
     monkeypatch.setattr(vz.ParameterConfig, "feasible_values", property(bounded_values))
     monkeypatch.setenv("AISIM_SWEEPER_VIZIER_ALGO", "RANDOM_SEARCH")
-    sampler = make_branch_sampler(
-        branch, study_id=f"sparse_{uuid.uuid4().hex}", algorithm=algorithm, seed=42
-    )
+    sampler = make_branch_sampler(branch, study_id=f"sparse_{uuid.uuid4().hex}", algorithm=algorithm, seed=42)
     (suggestion,) = sampler.suggest(1)
     value = suggestion.selection[name]
     assert isinstance(value, int) and (
-        64 <= value <= measured
-        if single_group
-        else 64 <= value <= top or value == measured
+        64 <= value <= measured if single_group else 64 <= value <= top or value == measured
     )
 
 
@@ -235,9 +205,7 @@ def test_seeded_bayesian_uses_float64_from_an_fp32_runtime() -> None:
         jax.config.update("jax_enable_x64", False)
         sampler = SeededBayesianBranchSampler(_branch(), objectives=None, seed=13)
         suggestions = sampler.suggest(2)
-        features = sampler._designer._converter.to_features(
-            [suggestion.handle for suggestion in suggestions]
-        )
+        features = sampler._designer._converter.to_features([suggestion.handle for suggestion in suggestions])
         assert features.continuous.padded_array.dtype == np.dtype("float64")
         assert np.isfinite(features.continuous.padded_array).all()
     finally:
@@ -245,9 +213,7 @@ def test_seeded_bayesian_uses_float64_from_an_fp32_runtime() -> None:
 
 
 @pytest.mark.parametrize("multi_objective", [False, True])
-def test_seeded_bayesian_fits_and_suggests_after_observation(
-    multi_objective: bool,
-) -> None:
+def test_seeded_bayesian_fits_and_suggests_after_observation(multi_objective: bool) -> None:
     """Exercise GP fitting and scalarization beyond the initial seed proposal."""
     branch = _branch()
     branch = BranchSpace(
@@ -264,11 +230,7 @@ def test_seeded_bayesian_fits_and_suggests_after_observation(
         ratio = suggestion.selection["kv_load_ratio"]
         assert 0.0 <= ratio <= 1.0
         assert suggestion.parallel_config == branch.parallel_configs[0]
-        metrics = (
-            {"throughput": 1.0 + ratio, "latency": 1.0 + ratio**2}
-            if multi_objective
-            else {"objective": ratio}
-        )
+        metrics = {"throughput": 1.0 + ratio, "latency": 1.0 + ratio**2} if multi_objective else {"objective": ratio}
         sampler.observe(suggestion, metrics)
         assert not sampler._active
 
@@ -282,9 +244,7 @@ def test_seeded_bayesian_fits_and_suggests_after_observation(
         (USED_GPU_RATIO, float("inf")),
     ],
 )
-def test_seeded_bayesian_rejects_invalid_batch_before_registering_trials(
-    monkeypatch, parameter, value
-) -> None:
+def test_seeded_bayesian_rejects_invalid_batch_before_registering_trials(monkeypatch, parameter, value) -> None:
     from vizier import pyvizier as vz
 
     sampler = SeededBayesianBranchSampler(_branch(), objectives=None, seed=13)
@@ -328,33 +288,20 @@ def test_scoped_scheduler_arms_preserve_finite_trials_and_compact_bounds(top):
         assert space.parameters[0].type == vz.ParameterType.DOUBLE
         assert [decoders[name](n) for n in (0.0, 1.0)] == [64, top]
     else:
-        sampler = make_branch_sampler(
-            branch, study_id=f"pinned_{uuid.uuid4().hex}", algorithm="bayesian", seed=17
-        )
+        sampler = make_branch_sampler(branch, study_id=f"pinned_{uuid.uuid4().hex}", algorithm="bayesian", seed=17)
         first = sampler.suggest(4)
         pinned = [s for s in first if s.parallel_config == fixed]
         assert len(first) == 4 and len(pinned) == 1
         assert all(s.parallel_config == varying for s in sampler.suggest(2))
         sampler.observe(pinned[0], {"objective": 1.0})
-        assert (
-            pinned[0]
-            .handle.inner_suggestion.handle.final_measurement.metrics["objective"]
-            .value
-            == 1.0
-        )
+        assert pinned[0].handle.inner_suggestion.handle.final_measurement.metrics["objective"].value == 1.0
 
 
-def test_single_topology_scheduler_arm_survives_an_independent_projection_miss(
-    monkeypatch,
-):
+def test_single_topology_scheduler_arm_survives_an_independent_projection_miss(monkeypatch):
     from vizier import pyvizier as vz
 
-    prefill = ReplicaParallelConfig(
-        ParallelShape(tp=4, dp=1, moe_tp=4, moe_ep=1), replicas=1
-    )
-    decode = ReplicaParallelConfig(
-        ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1), replicas=1
-    )
+    prefill = ReplicaParallelConfig(ParallelShape(tp=4, dp=1, moe_tp=4, moe_ep=1), replicas=1)
+    decode = ReplicaParallelConfig(ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1), replicas=1)
     legal = DisaggParallelConfig(prefill=prefill, decode=decode)
     branch = BranchSpace(
         deployment_mode="disagg",
@@ -372,9 +319,7 @@ def test_single_topology_scheduler_arm_survives_an_independent_projection_miss(
         parallel_custom_choices={"decode": (decode,)},
         scheduler_domains=(((legal,), {}),),
     )
-    sampler = make_branch_sampler(
-        branch, study_id="projected-single-topology", algorithm="bayesian", seed=11
-    )
+    sampler = make_branch_sampler(branch, study_id="projected-single-topology", algorithm="bayesian", seed=11)
     designer = sampler._samplers[0]._designer
     template = designer.suggest(1)[0].parameters.as_dict()
     proposals = iter((2, 4))
@@ -382,8 +327,7 @@ def test_single_topology_scheduler_arm_survives_an_independent_projection_miss(
         designer,
         "suggest",
         lambda count: [
-            vz.TrialSuggestion(parameters={**template, "prefill_tp": next(proposals)})
-            for _ in range(count)
+            vz.TrialSuggestion(parameters={**template, "prefill_tp": next(proposals)}) for _ in range(count)
         ],
     )
     (miss,) = sampler.suggest(1)
@@ -396,25 +340,17 @@ def test_single_topology_scheduler_arm_survives_an_independent_projection_miss(
 
 
 @pytest.mark.parametrize("log_range", [False, True])
-def test_conditional_scheduler_arm_survives_independent_projection_rejection(
-    monkeypatch, log_range
-):
+def test_conditional_scheduler_arm_survives_independent_projection_rejection(monkeypatch, log_range):
     from vizier import pyvizier as vz
 
     from aisim.sweeper.sampler import ConditionalBranchSampler
     from aisim.sweeper.search_space import _parallel_leaf_values
 
-    prefill = ReplicaParallelConfig(
-        ParallelShape(tp=4, dp=1, moe_tp=1, moe_ep=1), replicas=1
-    )
-    decode = ReplicaParallelConfig(
-        ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1), replicas=1
-    )
+    prefill = ReplicaParallelConfig(ParallelShape(tp=4, dp=1, moe_tp=1, moe_ep=1), replicas=1)
+    decode = ReplicaParallelConfig(ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1), replicas=1)
     legal = DisaggParallelConfig(prefill=prefill, decode=decode)
     independent = {
-        name: (value,)
-        for name, value in _parallel_leaf_values(legal).items()
-        if name.startswith("prefill_")
+        name: (value,) for name, value in _parallel_leaf_values(legal).items() if name.startswith("prefill_")
     }
     independent["prefill_tp"] = (2, 4)
     branch = BranchSpace(
@@ -425,28 +361,18 @@ def test_conditional_scheduler_arm_survives_independent_projection_rejection(
         parallel_custom_choices={"decode": (decode,)},
         parallel_independent_choices=independent,
         parallel_independent_log_ranges={"prefill_tp": (2, 4)} if log_range else {},
-        scheduler_domains=(
-            ((legal,), {"prefill_max_num_batched_tokens": range(128, 129)}),
-        ),
+        scheduler_domains=(((legal,), {"prefill_max_num_batched_tokens": range(128, 129)}),),
     )
 
     def factory(arm, _study_id, seed):
         inner = SeededBayesianBranchSampler(arm, objectives=None, seed=seed)
         # Exercise the real hybrid projector with a rejected TP2 proposal, then
         # the arm's sole legal TP4 topology, independent of optimizer randomness.
-        proposals = iter(
-            [vz.TrialSuggestion(parameters={"prefill_tp": tp}) for tp in (2, 4)]
-        )
-        monkeypatch.setattr(
-            inner._designer,
-            "suggest",
-            lambda count: [next(proposals) for _ in range(count)],
-        )
+        proposals = iter([vz.TrialSuggestion(parameters={"prefill_tp": tp}) for tp in (2, 4)])
+        monkeypatch.setattr(inner._designer, "suggest", lambda count: [next(proposals) for _ in range(count)])
         return inner
 
-    sampler = ConditionalBranchSampler(
-        branch, sampler_factory=factory, study_id="scoped-independent", seed=17
-    )
+    sampler = ConditionalBranchSampler(branch, sampler_factory=factory, study_id="scoped-independent", seed=17)
     (miss,) = sampler.suggest(1)
     assert "infeasible" in miss.infeasible_reason
     sampler.observe_infeasible(miss, miss.infeasible_reason)
@@ -488,9 +414,7 @@ def _conditional_branch() -> BranchSpace:
 
 
 def _assert_conditional_suggestions(suggestions: list[Suggestion]) -> None:
-    modes = {
-        suggestion.selection["adapter::router::mode"] for suggestion in suggestions
-    }
+    modes = {suggestion.selection["adapter::router::mode"] for suggestion in suggestions}
     assert modes == {"round_robin", "kv_router"}
     for suggestion in suggestions:
         selection = suggestion.selection
@@ -518,12 +442,8 @@ def test_random_sampler_only_samples_active_conditional_children() -> None:
 
 
 def test_random_rejects_empty_legal_domain_before_sampling() -> None:
-    prefill = ReplicaParallelConfig(
-        ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1), replicas=1
-    )
-    decode = ReplicaParallelConfig(
-        ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1), replicas=1
-    )
+    prefill = ReplicaParallelConfig(ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1), replicas=1)
+    decode = ReplicaParallelConfig(ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1), replicas=1)
     legal = DisaggParallelConfig(prefill=prefill, decode=decode)
     branch = BranchSpace(
         deployment_mode="disagg",
@@ -542,9 +462,7 @@ def test_random_rejects_empty_legal_domain_before_sampling() -> None:
     )
 
     with pytest.raises(ValueError, match="no feasible configuration"):
-        make_branch_sampler(
-            branch, study_id="infeasible-independent", algorithm="random", seed=1
-        )
+        make_branch_sampler(branch, study_id="infeasible-independent", algorithm="random", seed=1)
 
 
 def test_vizier_sampler_only_decodes_active_conditional_children(monkeypatch) -> None:
@@ -580,10 +498,7 @@ def test_suggest_produces_valid_selections():
     for s in suggestions:
         assert isinstance(s, Suggestion)
         # constants injected; branch identity present
-        assert (
-            s.selection["deployment_mode"] == "agg"
-            and s.selection["backend"] == "trtllm"
-        )
+        assert s.selection["deployment_mode"] == "agg" and s.selection["backend"] == "trtllm"
         assert s.selection["adapter::example::mode"] == "static"
         assert s.selection["adapter::example::sensitivity"] == "default"
         # searched knobs land within their choice sets, native types preserved
@@ -604,9 +519,7 @@ def test_adapter_dict_choice_decodes_via_index():
         "throughput_adjustment_interval_seconds": 240,
         "load_adjustment_interval_seconds": 5,
     }
-    pc = ReplicaParallelConfig(
-        ParallelShape(tp=4, dp=1, moe_tp=1, moe_ep=4), replicas=1
-    )
+    pc = ReplicaParallelConfig(ParallelShape(tp=4, dp=1, moe_tp=1, moe_ep=4), replicas=1)
     branch = BranchSpace(
         deployment_mode="agg",
         parallel_configs=(pc,),
@@ -631,9 +544,7 @@ def test_adapter_dict_choice_decodes_via_index():
 def test_arbitrary_json_choices_decode_via_index(monkeypatch):
     monkeypatch.setenv("AISIMULATE_SWEEPER_VIZIER_ALGO", "RANDOM_SEARCH")
     choices = [True, None, ["nested"], {"mode": "structured"}, "literal", 1.5]
-    pc = ReplicaParallelConfig(
-        ParallelShape(tp=4, dp=1, moe_tp=1, moe_ep=4), replicas=1
-    )
+    pc = ReplicaParallelConfig(ParallelShape(tp=4, dp=1, moe_tp=1, moe_ep=4), replicas=1)
     branch = BranchSpace(
         deployment_mode="agg",
         parallel_configs=(pc,),
@@ -650,9 +561,7 @@ def test_arbitrary_json_choices_decode_via_index(monkeypatch):
     assert suggestions
     for suggestion in suggestions:
         selected = suggestion.selection["adapter::example::json_choice"]
-        assert any(
-            type(selected) is type(choice) and selected == choice for choice in choices
-        )
+        assert any(type(selected) is type(choice) and selected == choice for choice in choices)
 
 
 def test_parallel_suggestions_project_to_valid_configs(monkeypatch):
@@ -667,20 +576,13 @@ def test_parallel_suggestions_project_to_valid_configs(monkeypatch):
         assert USED_GPU_RATIO in suggestion.handle.parameters
         assert suggestion.projection is not None
         assert suggestion.parallel_config in branch.parallel_configs
-        assert (
-            suggestion.selection["backend"]
-            in branch.supported_backends[suggestion.parallel_config]
-        )
+        assert suggestion.selection["backend"] in branch.supported_backends[suggestion.parallel_config]
 
 
 def test_parallel_search_exposes_ordered_size_and_mode_dimensions(monkeypatch):
     monkeypatch.setenv("AISIMULATE_SWEEPER_VIZIER_ALGO", "RANDOM_SEARCH")
-    tep4 = ReplicaParallelConfig(
-        ParallelShape(tp=4, dp=1, moe_tp=1, moe_ep=4), replicas=4
-    )
-    dtp8 = ReplicaParallelConfig(
-        ParallelShape(tp=1, dp=8, moe_tp=8, moe_ep=1), replicas=2
-    )
+    tep4 = ReplicaParallelConfig(ParallelShape(tp=4, dp=1, moe_tp=1, moe_ep=4), replicas=4)
+    dtp8 = ReplicaParallelConfig(ParallelShape(tp=1, dp=8, moe_tp=8, moe_ep=1), replicas=2)
     configs = (tep4, dtp8)
     branch = BranchSpace(
         deployment_mode="agg",
@@ -704,9 +606,7 @@ def test_parallel_search_exposes_ordered_size_and_mode_dimensions(monkeypatch):
 
 def test_single_parallel_config_is_pinned(monkeypatch):
     monkeypatch.setenv("AISIMULATE_SWEEPER_VIZIER_ALGO", "RANDOM_SEARCH")
-    pinned = ReplicaParallelConfig(
-        ParallelShape(tp=4, dp=1, moe_tp=1, moe_ep=4), replicas=8
-    )
+    pinned = ReplicaParallelConfig(ParallelShape(tp=4, dp=1, moe_tp=1, moe_ep=4), replicas=8)
     branch = BranchSpace(
         deployment_mode="agg",
         parallel_configs=(pinned,),
@@ -721,16 +621,12 @@ def test_single_parallel_config_is_pinned(monkeypatch):
     assert suggestions
     assert all(suggestion.parallel_config == pinned for suggestion in suggestions)
     assert all(suggestion.projection is None for suggestion in suggestions)
-    assert all(
-        USED_GPU_RATIO not in suggestion.handle.parameters for suggestion in suggestions
-    )
+    assert all(USED_GPU_RATIO not in suggestion.handle.parameters for suggestion in suggestions)
 
 
 def test_fully_pinned_study_uses_only_internal_constant(monkeypatch):
     monkeypatch.setenv("AISIMULATE_SWEEPER_VIZIER_ALGO", "RANDOM_SEARCH")
-    pinned = ReplicaParallelConfig(
-        ParallelShape(tp=4, dp=1, moe_tp=1, moe_ep=4), replicas=8
-    )
+    pinned = ReplicaParallelConfig(ParallelShape(tp=4, dp=1, moe_tp=1, moe_ep=4), replicas=8)
     branch = BranchSpace(
         deployment_mode="agg",
         parallel_configs=(pinned,),
@@ -766,9 +662,7 @@ def test_suggest_observe_round_trips():
     # tracks the best observed score. (Convergence quality isn't asserted —
     # Vizier GP-bandit is slow, ~seconds per suggest, so keep trial counts low.)
     branch = _branch()
-    sampler = make_branch_sampler(
-        branch, study_id=f"test_round_trip_{uuid.uuid4().hex}"
-    )
+    sampler = make_branch_sampler(branch, study_id=f"test_round_trip_{uuid.uuid4().hex}")
     scores = []
     for _ in range(2):
         for s in sampler.suggest(count=2):
@@ -825,15 +719,9 @@ def test_bayesian_batch_exhausts_all_nine_points_once():
         _branch(),
         knob_choices={"backend": ["trtllm"], "agg_max_num_seqs": [32, 64, 128]},
     )
-    sampler = make_branch_sampler(
-        branch, study_id="small", algorithm="bayesian", first_batch_size=16
-    )
+    sampler = make_branch_sampler(branch, study_id="small", algorithm="bayesian", first_batch_size=16)
     suggestions = sampler.suggest(16)
-    assert (
-        len({(s.parallel_config, s.selection["agg_max_num_seqs"]) for s in suggestions})
-        == len(suggestions)
-        == 9
-    )
+    assert len({(s.parallel_config, s.selection["agg_max_num_seqs"]) for s in suggestions}) == len(suggestions) == 9
     assert sampler.exhausted
     assert sampler.suggest(16) == []
 
@@ -852,12 +740,7 @@ def test_bayesian_keeps_adaptive_search_for_larger_or_continuous_spaces(monkeypa
         (branch, 8),
         (replace(branch, float_ranges={"kv_load_ratio": (0.1, 0.9)}), 16),
     ]:
-        assert (
-            make_branch_sampler(
-                space, study_id="adaptive", algorithm="bayesian", first_batch_size=size
-            )
-            is marker
-        )
+        assert make_branch_sampler(space, study_id="adaptive", algorithm="bayesian", first_batch_size=size) is marker
 
 
 def test_random_covers_topologies_and_exhausts_complete_configurations():
@@ -868,10 +751,7 @@ def test_random_covers_topologies_and_exhausts_complete_configurations():
     first = sampler.suggest(len(branch.parallel_configs))
     assert {item.parallel_config for item in first} == set(branch.parallel_configs)
     all_suggestions = first + sampler.suggest(1000)
-    keys = {
-        (item.parallel_config, json.dumps(item.selection, sort_keys=True))
-        for item in all_suggestions
-    }
+    keys = {(item.parallel_config, json.dumps(item.selection, sort_keys=True)) for item in all_suggestions}
     assert len(keys) == len(all_suggestions) == 3 * 2 * 2 * 2 * 3 * 3
     assert sampler.exhausted
     assert sampler.suggest(1) == []
@@ -891,9 +771,7 @@ def test_random_large_log_domain_is_lazy_and_honors_gpu_budget():
     suggestions = sampler.suggest(32)
     assert len({item.selection["agg_max_num_seqs"] for item in suggestions}) == 32
     assert all(item.parallel_config.total_gpus == 4 for item in suggestions)
-    assert all(
-        1 <= item.selection["agg_max_num_seqs"] <= 10**12 for item in suggestions
-    )
+    assert all(1 <= item.selection["agg_max_num_seqs"] <= 10**12 for item in suggestions)
     assert not sampler.exhausted
 
 
@@ -912,9 +790,7 @@ def test_conditional_random_tries_other_scheduler_domains_before_returning_empty
             ((second,), {knob: range(33, 36)}),
         ),
     )
-    sampler = make_branch_sampler(
-        branch, study_id="bounded-614673", algorithm="random", seed=17
-    )
+    sampler = make_branch_sampler(branch, study_id="bounded-614673", algorithm="random", seed=17)
     suggestions = [sampler.suggest(1) for _ in range(6)]
     assert all(len(batch) == 1 for batch in suggestions)
     assert len({canonical_json(batch[0].selection) for batch in suggestions}) == 6
@@ -929,24 +805,17 @@ def test_conditional_random_skips_exhausted_arms():
             for condition in branch.conditional_dimensions
         ),
     )
-    sampler = make_branch_sampler(
-        branch, study_id="finite-conditional", algorithm="random", seed=7
-    )
+    sampler = make_branch_sampler(branch, study_id="finite-conditional", algorithm="random", seed=7)
     suggestions = [item for _ in range(4) for item in sampler.suggest(1)]
     assert len(suggestions) == 3
-    assert {item.selection["adapter::router::mode"] for item in suggestions} == {
-        "round_robin",
-        "kv_router",
-    }
+    assert {item.selection["adapter::router::mode"] for item in suggestions} == {"round_robin", "kv_router"}
     assert sampler.exhausted
 
 
 def test_continuous_random_batch_services_pending_retries_fifo():
     from aisim.sweeper.sampler import RandomBranchSampler
 
-    sampler = RandomBranchSampler(
-        replace(_branch(), float_ranges={"kv_load_ratio": (0.1, 0.9)}), seed=7
-    )
+    sampler = RandomBranchSampler(replace(_branch(), float_ranges={"kv_load_ratio": (0.1, 0.9)}), seed=7)
     failed = sampler.suggest(2)
     for suggestion in failed:
         sampler.retry(suggestion)
@@ -959,24 +828,14 @@ def test_continuous_random_batch_services_pending_retries_fifo():
         assert batch[0] == expected
         assert all(suggestion not in failed for suggestion in batch[1:])
         fresh.extend(batch[1:])
-    assert (
-        len(
-            {
-                (item.parallel_config, json.dumps(item.selection, sort_keys=True))
-                for item in fresh
-            }
-        )
-        == 4
-    )
+    assert len({(item.parallel_config, json.dumps(item.selection, sort_keys=True)) for item in fresh}) == 4
     assert not sampler.exhausted
 
 
 def test_single_slot_random_asks_allow_retries_and_new_configurations():
     from aisim.sweeper.sampler import RandomBranchSampler
 
-    sampler = RandomBranchSampler(
-        replace(_branch(), float_ranges={"kv_load_ratio": (0.1, 0.9)}), seed=7
-    )
+    sampler = RandomBranchSampler(replace(_branch(), float_ranges={"kv_load_ratio": (0.1, 0.9)}), seed=7)
     failed = sampler.suggest(1)[0]
     sampler.retry(failed)
     fresh = []
@@ -987,21 +846,12 @@ def test_single_slot_random_asks_allow_retries_and_new_configurations():
         batch = sampler.suggest(1)
         assert len(batch) == 1 and batch[0] != failed
         fresh.extend(batch)
-    assert (
-        len(
-            {
-                (item.parallel_config, json.dumps(item.selection, sort_keys=True))
-                for item in fresh
-            }
-        )
-        == 3
-    )
+    assert len({(item.parallel_config, json.dumps(item.selection, sort_keys=True)) for item in fresh}) == 3
 
 
 def _replica_branch(*replica_counts: int, prefer_smallest: bool = True) -> BranchSpace:
     configs = tuple(
-        ReplicaParallelConfig(ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1), replicas=r)
-        for r in replica_counts
+        ReplicaParallelConfig(ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1), replicas=r) for r in replica_counts
     )
     return BranchSpace(
         deployment_mode="agg",
@@ -1014,27 +864,20 @@ def _replica_branch(*replica_counts: int, prefer_smallest: bool = True) -> Branc
 
 @pytest.mark.parametrize("algorithm", [None, "bayesian", "random"])
 def test_min_gpus_branches_use_smallest_first_sampler(algorithm):
-    sampler = make_branch_sampler(
-        _replica_branch(8, 1, 4, 2), study_id="s", algorithm=algorithm, seed=3
-    )
+    sampler = make_branch_sampler(_replica_branch(8, 1, 4, 2), study_id="s", algorithm=algorithm, seed=3)
     assert isinstance(sampler, SmallestFirstBranchSampler)
 
 
 def test_non_min_gpus_branches_keep_requested_sampler():
     sampler = make_branch_sampler(
-        _replica_branch(8, 1, prefer_smallest=False),
-        study_id="s",
-        algorithm="bayesian",
-        seed=3,
+        _replica_branch(8, 1, prefer_smallest=False), study_id="s", algorithm="bayesian", seed=3
     )
     assert not isinstance(sampler, SmallestFirstBranchSampler)
 
 
 def test_smallest_first_visits_gpu_counts_in_ascending_order():
     sampler = SmallestFirstBranchSampler(_replica_branch(8, 1, 4, 2), seed=7)
-    first_pass = [
-        suggestion.parallel_config.total_gpus for suggestion in sampler.suggest(4)
-    ]
+    first_pass = [suggestion.parallel_config.total_gpus for suggestion in sampler.suggest(4)]
     assert first_pass == [1, 2, 4, 8]
 
 
@@ -1051,16 +894,9 @@ def test_min_gpus_visits_every_measured_domain_in_order_across_batches():
     sampler = make_branch_sampler(branch, study_id="ordered", seed=3)
     proposals = sampler.suggest(1) + sampler.suggest(2) + sampler.suggest(5)
     assert [row.parallel_config.total_gpus for row in proposals] == [1, 2, 3, 4] * 2
-    for gpus, allowed in [
-        (1, {64, 128}),
-        (2, {128, 256}),
-        (3, {64, 128}),
-        (4, {128, 256}),
-    ]:
+    for gpus, allowed in [(1, {64, 128}), (2, {128, 256}), (3, {64, 128}), (4, {128, 256})]:
         assert {
-            row.selection["agg_max_num_seqs"]
-            for row in proposals
-            if row.parallel_config.total_gpus == gpus
+            row.selection["agg_max_num_seqs"] for row in proposals if row.parallel_config.total_gpus == gpus
         } == allowed
     assert sampler.exhausted
     sampler.retry(proposals[0])
@@ -1112,22 +948,15 @@ def test_smallest_first_does_not_retry_shapes_above_the_bound():
     one, two, four = sampler.suggest(3)
     sampler.observe(one, {"objective": -1.0})
     sampler.retry(four)  # e.g. a timeout reported after the 1-GPU success
-    assert all(
-        suggestion.parallel_config.total_gpus <= 1 for suggestion in sampler.suggest(4)
-    )
+    assert all(suggestion.parallel_config.total_gpus <= 1 for suggestion in sampler.suggest(4))
 
 
 def test_conditional_min_gpus_timeout_leaves_second_trial_for_new_selector():
-    sampler = make_branch_sampler(
-        replace(_conditional_branch(), prefer_smallest=True), study_id="two-trials"
-    )
+    sampler = make_branch_sampler(replace(_conditional_branch(), prefer_smallest=True), study_id="two-trials")
     (first,) = sampler.suggest(1)
     sampler.retry(first)  # The evaluator timed out on the first of two trials.
     (second,) = sampler.suggest(1)
-    assert (
-        second.selection["adapter::router::mode"]
-        != first.selection["adapter::router::mode"]
-    )
+    assert second.selection["adapter::router::mode"] != first.selection["adapter::router::mode"]
     (retry,) = sampler.suggest(1)
     assert retry.selection == first.selection
 
@@ -1136,18 +965,12 @@ def test_conditional_min_gpus_timeout_leaves_second_trial_for_new_selector():
 def test_min_gpus_retries_preserve_json_selector_identities(values):
     branch = _conditional_branch()
     selector = branch.conditional_dimensions[0].selector
-    branch = replace(
-        branch,
-        knob_choices={**branch.knob_choices, selector: list(values)},
-        prefer_smallest=True,
-    )
+    branch = replace(branch, knob_choices={**branch.knob_choices, selector: list(values)}, prefer_smallest=True)
     sampler = make_branch_sampler(branch, study_id="structured-selector", seed=3)
     (first,) = sampler.suggest(1)
     sampler.retry(first)
     (second,) = sampler.suggest(1)
-    assert canonical_json(first.selection[selector]) != canonical_json(
-        second.selection[selector]
-    )
+    assert canonical_json(first.selection[selector]) != canonical_json(second.selection[selector])
     (retry,) = sampler.suggest(1)
     assert canonical_json(retry.selection) == canonical_json(first.selection)
 
@@ -1155,17 +978,10 @@ def test_min_gpus_retries_preserve_json_selector_identities(values):
 def test_scheduler_arms_only_propose_their_own_independent_topologies():
     from aisim.sweeper.search_space import _parallel_leaf_values
 
-    roles = [
-        ReplicaParallelConfig(
-            ParallelShape(tp=tp, dp=1, moe_tp=1, moe_ep=1), replicas=1
-        )
-        for tp in (1, 2)
-    ]
+    roles = [ReplicaParallelConfig(ParallelShape(tp=tp, dp=1, moe_tp=1, moe_ep=1), replicas=1) for tp in (1, 2)]
     pairs = tuple(DisaggParallelConfig(prefill=role, decode=role) for role in roles)
     independent = {
-        name: (value,)
-        for name, value in _parallel_leaf_values(pairs[0]).items()
-        if name.startswith("prefill_")
+        name: (value,) for name, value in _parallel_leaf_values(pairs[0]).items() if name.startswith("prefill_")
     }
     independent["prefill_tp"] = (1, 2)
     branch = BranchSpace(
@@ -1175,29 +991,18 @@ def test_scheduler_arms_only_propose_their_own_independent_topologies():
         knob_choices={"backend": ["vllm"]},
         parallel_independent_choices=independent,
         parallel_custom_choices={"decode": tuple(roles)},
-        scheduler_domains=tuple(
-            ((p,), {"prefill_max_num_batched_tokens": (128 * p.prefill.shape.tp,)})
-            for p in pairs
-        ),
+        scheduler_domains=tuple(((p,), {"prefill_max_num_batched_tokens": (128 * p.prefill.shape.tp,)}) for p in pairs),
     )
-    sampler = make_branch_sampler(
-        branch, study_id="two-envelopes", algorithm="bayesian"
-    )
+    sampler = make_branch_sampler(branch, study_id="two-envelopes", algorithm="bayesian")
     draws = [sampler.suggest(1)[0] for _ in range(2)]
     assert {draw.parallel_config for draw in draws} == set(pairs)
     for draw in draws:
         assert draw.infeasible_reason is None
-        assert (
-            draw.selection["prefill_max_num_batched_tokens"]
-            == 128 * draw.parallel_config.prefill.shape.tp
-        )
+        assert draw.selection["prefill_max_num_batched_tokens"] == 128 * draw.parallel_config.prefill.shape.tp
 
 
 def test_conditional_min_gpus_arms_share_the_qualifying_bound():
-    shapes = tuple(
-        ReplicaParallelConfig(ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1), replicas=r)
-        for r in (1, 2, 4)
-    )
+    shapes = tuple(ReplicaParallelConfig(ParallelShape(tp=1, dp=1, moe_tp=1, moe_ep=1), replicas=r) for r in (1, 2, 4))
     base = _conditional_branch()
     branch = BranchSpace(
         deployment_mode="agg",
@@ -1212,28 +1017,20 @@ def test_conditional_min_gpus_arms_share_the_qualifying_bound():
     # suggesting 2- and 4-GPU pools even though it never observed a success itself.
     first = sampler.suggest(2)
     winner = next(
-        s
-        for s in first
-        if s.selection["adapter::router::mode"] == "round_robin"
-        and s.parallel_config.total_gpus == 1
+        s for s in first if s.selection["adapter::router::mode"] == "round_robin" and s.parallel_config.total_gpus == 1
     )
     sampler.observe(winner, {"objective": -1.0})
     later = []
     for _ in range(6):
         later.extend(sampler.suggest(2))
-    assert any(
-        suggestion.selection["adapter::router::mode"] == "kv_router"
-        for suggestion in later
-    )
+    assert any(suggestion.selection["adapter::router::mode"] == "kv_router" for suggestion in later)
     assert all(suggestion.parallel_config.total_gpus == 1 for suggestion in later)
 
 
 def _interval_min_gpus_branch(*, continuous: bool = False) -> BranchSpace:
     # Deliberately put the interval-eligible topologies ahead of the DP1 preset.
     shapes = tuple(
-        ReplicaParallelConfig(
-            ParallelShape(tp=tp, dp=dp, moe_tp=1, moe_ep=tp * dp), replicas=1
-        )
+        ReplicaParallelConfig(ParallelShape(tp=tp, dp=dp, moe_tp=1, moe_ep=tp * dp), replicas=1)
         for tp, dp in ((4, 2), (2, 2), (1, 2), (1, 1))
     )
     return BranchSpace(
@@ -1250,14 +1047,9 @@ def _interval_min_gpus_branch(*, continuous: bool = False) -> BranchSpace:
 @pytest.mark.parametrize("algorithm", [None, "bayesian", "random"])
 @pytest.mark.parametrize("batch_size", [1, 2, 7])
 @pytest.mark.parametrize("continuous", [False, True])
-def test_min_gpus_orders_topology_coverage_across_interval_arms(
-    algorithm, batch_size, continuous
-):
+def test_min_gpus_orders_topology_coverage_across_interval_arms(algorithm, batch_size, continuous):
     sampler = make_branch_sampler(
-        _interval_min_gpus_branch(continuous=continuous),
-        study_id="s",
-        algorithm=algorithm,
-        seed=11,
+        _interval_min_gpus_branch(continuous=continuous), study_id="s", algorithm=algorithm, seed=11
     )
     for _ in range(2):
         suggestions = []
@@ -1265,21 +1057,9 @@ def test_min_gpus_orders_topology_coverage_across_interval_arms(
             batch = sampler.suggest(min(batch_size, 7 - len(suggestions)))
             assert batch
             suggestions.extend(batch)
-        assert [item.parallel_config.total_gpus for item in suggestions] == [
-            1,
-            2,
-            2,
-            4,
-            4,
-            8,
-            8,
-        ]
+        assert [item.parallel_config.total_gpus for item in suggestions] == [1, 2, 2, 4, 4, 8, 8]
         assert {
-            (
-                item.parallel_config.total_gpus,
-                item.selection.get("prefill_schedule_interval"),
-            )
-            for item in suggestions
+            (item.parallel_config.total_gpus, item.selection.get("prefill_schedule_interval")) for item in suggestions
         } == {(1, None), (2, 1), (2, 8), (4, 1), (4, 8), (8, 1), (8, 8)}
     if not continuous:
         assert sampler.exhausted
@@ -1287,12 +1067,8 @@ def test_min_gpus_orders_topology_coverage_across_interval_arms(
 
 
 @pytest.mark.parametrize("qualify", [False, True])
-def test_interval_min_gpus_orders_pending_retries_and_prunes_them_after_qualification(
-    qualify,
-):
-    sampler = make_branch_sampler(
-        _interval_min_gpus_branch(continuous=True), study_id="s", seed=11
-    )
+def test_interval_min_gpus_orders_pending_retries_and_prunes_them_after_qualification(qualify):
+    sampler = make_branch_sampler(_interval_min_gpus_branch(continuous=True), study_id="s", seed=11)
     first = sampler.suggest(7)
     for item in first:
         sampler.observe_infeasible(item, "sla")
