@@ -28,16 +28,31 @@ unchanged raw file. The raw files themselves are not published.
 | --- | --- | --- | --- |
 | Point | batch 4, 8,192 new tokens, 0 cached KV tokens | batch 4, 32,642 KV-read tokens | measured |
 | Published `power_w` (mean per GPU) | 699.88 W | 245.48 W | measured |
+| Per-GPU energy (`energy_wms`) | 1,731,693 W·ms, 1,792,257 W·ms | 501,944 W·ms, 517,332 W·ms | measured |
 | Per-GPU power in the window | 687.9 W, 711.9 W | 241.8 W, 249.2 W | derived from the per-GPU energy and the window time |
 | `power_unavailable_reason` | null | null | measured |
 | Published `latency_ms` | 345.89 | 41.65 | measured |
-| Common NVML energy window across ranks | 2.508 s | 2.064 s | measured |
+| Published power window (`window_s`) | 2.5175 s | 2.0761 s | measured |
 | Iterations in the window | 7 | 49 | measured |
 | NVML read time / closing wait | 32.5 ms / 9.5 ms | 20.1 ms / 10.5 ms | measured |
 | `idle_budget_used` (2% read and idle budget) | 0.836 | 0.739 | measured |
 | Counter-read displacement (`boundary_displacement_s`) | 32.8 ms | 19.6 ms | measured |
 | Completion skew between ranks, opening / closing boundary | 0.022 ms / 0.007 ms | 0.168 ms / 0.131 ms | derived from the paired rank times |
 | `observer_published` | true | true | measured |
+
+`window_s` in each phase's `on/observer/published.json` is
+`energy_end.before_s - energy_start.before_s` from its `on/observer/rank-0.json`:
+the start of rank 0's closing NVML counter read minus the start of its opening
+read. Rank 0 reads both GPUs. The full-precision intervals are
+2.5175212869944517 s for prefill and 2.0761013610026566 s for decode. Dividing
+each GPU's `energy_wms` by `1000 × window_s` reproduces the per-GPU watts above;
+their means reproduce the published `power_w`.
+
+The `common_energy_window_s` in [`acceptance.json`](receipts/acceptance.json)
+(2.5084 s prefill, 2.0638 s decode) is
+`energy_end.before_s - energy_start.after_s`. It excludes the opening read's
+duration and is used to validate the minimum window and read/idle budget,
+not as the denominator for published power.
 
 The published `latency_ms` is the wall time of the single sampled iteration
 before the window (`trtllm_observer_single_sample_power_window_v1`). The window
@@ -99,7 +114,7 @@ This table answers the
 | Other software | The collector ran from main `582e54b`. Its Rust extension was built locally from that commit as a `manylinux_2_28` abi3 wheel, not taken from CI. The OpenEngine bindings and the Dynamo sidecar interpreter came from an earlier local pilot environment; their revisions were not recorded. | declared; their revisions are null |
 | Workload | Synthetic token IDs from seed 18335. Prefill: 80 prompts of 2,048 tokens with 1 output token each, 20 at a time. Decode: 4 prompts of 8,000 tokens with 384 output tokens each, started together. Each arm sends one 128-token warmup request first. | declared (fixed in `trtllm_runner.py`) |
 | Warmup and cache | Every arm starts a new engine process. One warmup request is served before the drive. The observer anchors its window at an iteration with the planned shape: iteration 11 for prefill and 171 for decode. Earlier iterations, including warmup and admission, are excluded. KV block reuse is off, so no prefix cache carries over. | measured |
-| Measurement boundaries | Energy is per-GPU cumulative NVML energy, read by rank 0 at the opening and closing step boundaries. Rank 1 confirms each boundary. Power is the energy difference divided by the window time. Setup, model load, warmup and teardown are outside the window. | measured |
+| Measurement boundaries | Energy is per-GPU cumulative NVML energy, read by rank 0 at the opening and closing step boundaries. Rank 1 confirms each boundary. Power is the energy difference divided by `window_s`, the interval between the starts of rank 0's opening and closing counter reads, as defined above. Setup, model load, warmup and teardown are outside the window. | measured |
 | Rank handling | Both TP ranks were timed and had to agree on every iteration and shape. Rank 0 publishes one row per point. The decode stability gate is applied to each rank separately. | measured |
 | GPU time | 1,038 s of wall time on 2 GPUs, or 2,076 GPU-seconds, from the Slurm job record. Queue wait is excluded. The phase split is in the table below. | measured |
 | Provenance | Run IDs `slurm-7333135-2813f77fda76435793c0ba2f1ce59e9c` (prefill) and `slurm-7333135-5d803b1f799e40549a08da222d2dd991` (decode). Plan SHA-256 `5c1c2a3b75d9f9da058604e5e50eb871a0ece10c9873224a919b808b7e270940`. Grid digest `6f5a1037af3d5719967cffc376c3f61609759f5d956e679a88fcbde942890e20`. Parquet SHA-256 `f23026b3f43ebd76cea5003f0a6a5651c6a0813a6e2a57676a0ca0a8f407a22a`. All are in `receipts/database-metadata.json`. | measured |
@@ -116,7 +131,7 @@ teardown inside a step, so those are null.
 | Engine steps, total: prefill off 288 s, prefill on 224 s, decode off 237 s, decode on 241 s | 990 s | 1,980 | measured |
 | Within those steps: engine load and warmup | null | null | not captured |
 | Within those steps: serving drive (prefill 7.2 s and 7.4 s; decode 17.4 s and 17.8 s) | 49.8 s | 99.6 | measured (first to last drive NVML read) |
-| Within those steps: power windows (prefill 2.508 s, decode 2.064 s) | 4.6 s | 9.1 | measured |
+| Within those steps: published power windows (prefill 2.5175 s, decode 2.0761 s) | 4.5936 s | 9.1872 | derived (sum of recorded `window_s`; × 2 GPUs) |
 | Within those steps: teardown | null | null | not captured |
 | Gaps between steps and after the last step | 12 s | 24 | measured |
 
