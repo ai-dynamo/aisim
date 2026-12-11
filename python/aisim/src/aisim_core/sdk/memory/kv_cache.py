@@ -1713,13 +1713,14 @@ class _VllmExecutionDtype:
         raw: dict,
         parent: dict,
         backend: str,
-        release: Version | None,
+        backend_version: str | None,
         *,
         checkpoint_dir: Path | None = None,
         dtype_target: tuple[str | None, str | list[str] | None] = (None, None),
     ):
         self._checkpoint_dir = checkpoint_dir
         self._vllm_dtype_target = dtype_target
+        self._backend_version = backend_version
         # vLLM resolves model dtype from the parent, text, vision, then encoder config.
         self._vllm_model_dtype = next(
             (
@@ -1731,12 +1732,7 @@ class _VllmExecutionDtype:
         )
         # These model types are recast by vLLM's automatic dtype selection.
         model_type = parent.get("model_type") or raw.get("model_type")
-        self._vllm_check_model_dtype = (
-            backend == "vllm"
-            and release is not None
-            and release >= Version("0.32.1rc0")
-            and model_type not in _VLLM_NO_FP16_MODEL_TYPES
-        )
+        self._vllm_check_model_dtype = backend == "vllm" and model_type not in _VLLM_NO_FP16_MODEL_TYPES
 
     def _local_vllm_model_dtype(self) -> str:
         """Resolve the floating weight dtype from local safetensors headers when the config omits it."""
@@ -1810,7 +1806,18 @@ class _VllmExecutionDtype:
         return dtype
 
     def validate_bf16(self) -> None:
-        if self._vllm_check_model_dtype and self._vllm_execution_dtype() in ("float16", "fp16", "half"):
+        if not self._vllm_check_model_dtype:
+            return
+        # Registered dense geometry needs no timing catalog. Resolve a moving
+        # release only when this explicit-KV compatibility rule is requested.
+        system, systems_paths = self._vllm_dtype_target
+        version = _config_only_backend_version(system, "vllm", self._backend_version, systems_paths)
+        release = parse_support_matrix_version(version)
+        if (
+            release is not None
+            and release >= Version("0.32.1rc0")
+            and self._vllm_execution_dtype() in ("float16", "fp16", "half")
+        ):
             raise ValueError("explicit bfloat16 KV cache dtype disagrees with the vLLM float16 model dtype")
 
 
@@ -1917,8 +1924,8 @@ class NaiveKVCacheEstimator:
         if gemma_release or (fallback and (key is not None or backend == "vllm")):
             version = _config_only_backend_version(system, backend, backend_version, systems_paths)
         fallback = fallback and (key is not None or _uses_bare_decoder(hf_config, backend, version))
-        if backend == "vllm" or fallback or gemma_release:
-            backend_version = _config_only_backend_version(system, backend, version, systems_paths)
+        if fallback or gemma_release:
+            backend_version = version
         # vLLM installs an adjacent checkpoint declaration into an empty root before class or child dispatch.
         sidecar = None
         if fallback:
@@ -1994,7 +2001,7 @@ class NaiveKVCacheEstimator:
         )
         fallback = isinstance(decoder, dict) and architecture not in ARCHITECTURE_TO_MODEL_FAMILY
         gemma_release = backend in ("sglang", "vllm") and gemma4 and gemma4_cache_requires_release(decoder, backend)
-        if backend == "vllm" or gemma_release or (fallback and key is not None):
+        if gemma_release or (fallback and key is not None):
             backend_version = _config_only_backend_version(system, backend, backend_version, systems_paths)
         estimator = cls._from_resolved_hf_config(
             hf_config,
@@ -2332,7 +2339,7 @@ class NaiveKVCacheEstimator:
         # Flat, registered decoders need the same explicit-KV check as wrappers.
         estimator._checkpoint_dir = checkpoint_dir
         estimator._vllm_dtype_target = dtype_target
-        estimator._set_vllm_model_dtype(precision, backend, parse_support_matrix_version(backend_version), hf_config)
+        estimator._set_vllm_model_dtype(precision, backend, backend_version, hf_config)
         if architecture == "Llama4ForConditionalGeneration":
             estimator._wrapper_config = hf_config
         if effective.get("model_type") == "deepseek_v41_text" or (
@@ -2347,9 +2354,14 @@ class NaiveKVCacheEstimator:
             )
         return estimator
 
-    def _set_vllm_model_dtype(self, raw: dict, backend: str, release: Version | None, parent: dict) -> None:
+    def _set_vllm_model_dtype(self, raw: dict, backend: str, backend_version: str | None, parent: dict) -> None:
         self._vllm_dtype = _VllmExecutionDtype(
-            raw, parent, backend, release, checkpoint_dir=self._checkpoint_dir, dtype_target=self._vllm_dtype_target
+            raw,
+            parent,
+            backend,
+            backend_version,
+            checkpoint_dir=self._checkpoint_dir,
+            dtype_target=self._vllm_dtype_target,
         )
 
     def _set_checkpoint_cache_precision(
@@ -2367,7 +2379,7 @@ class NaiveKVCacheEstimator:
         self._cache_release = release
         parent = document or {}
         model_type = parent.get("model_type") or raw.get("model_type")
-        self._set_vllm_model_dtype(raw, backend, release, parent)
+        self._set_vllm_model_dtype(raw, backend, backend_version, parent)
         mode = _automatic_decoder_kv_mode(document or {}, raw, backend, backend_version)
         if self._nested_index_head_dim is not None:
             system_spec = _config_only_system_spec(*self._vllm_dtype_target)

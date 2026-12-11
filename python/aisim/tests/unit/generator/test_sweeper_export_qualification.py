@@ -528,6 +528,98 @@ def test_sglang_trtllm_attention_keeps_evaluated_page_size(
 
 
 @pytest.mark.parametrize("mode", ["agg", "disagg"])
+@pytest.mark.parametrize("problem", ["missing", "invalid-json", "directory"])
+def test_vllm_nvfp4_unreadable_checkpoint_is_a_candidate_rejection(mode, problem, tmp_path):
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    if problem == "invalid-json":
+        (checkpoint / "config.json").write_text("{")
+    elif problem == "directory":
+        (checkpoint / "config.json").mkdir()
+    candidate = (_agg_candidate if mode == "agg" else _disagg_candidate)(
+        model_name=str(checkpoint),
+        backend="vllm",
+        backend_version="0.25.1",
+        hardware_sku="b200_sxm",
+        kvcache_quant_mode="nvfp4",
+        adapters={},
+    )
+    role = "agg" if mode == "agg" else "prefill"
+    with pytest.raises(SweeperCandidateError, match=f"{role}: could not read vLLM NVFP4 checkpoint") as error:
+        from_sweeper_candidate(
+            candidate,
+            workload={"isl": 1024, "osl": 128},
+            model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+            output_dir=str(tmp_path / "generated"),
+        )
+    assert str(checkpoint) in str(error.value)
+    assert isinstance(error.value.__cause__, (OSError, TypeError, ValueError))
+    assert not (tmp_path / "generated").exists()
+
+
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+@pytest.mark.parametrize("metadata", ["sidecar", "config"])
+@pytest.mark.usefixtures("raw_data_coordinates")
+def test_op_level_export_refreshes_local_kv_precision(mode, metadata, tmp_path):
+    from aisim_core.sdk import RustForwardPassPerfModel
+    from aisim_core.sdk.utils import _load_pre_downloaded_hf_config
+
+    raw = _load_pre_downloaded_hf_config("Qwen/Qwen3-0.6B")
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    config_path = checkpoint / "config.json"
+    config_path.write_text(json.dumps(raw))
+    roles = ("agg",) if mode == "agg" else ("prefill", "decode")
+    for index, dtype in enumerate(("bfloat16", "fp8", "bfloat16")):
+        candidate = (_agg_candidate if mode == "agg" else _disagg_candidate)(
+            model_name=str(checkpoint), backend="vllm", backend_version="0.20.1", adapters={}
+        )
+        for role in roles:
+            config = dict(
+                model=str(checkpoint),
+                system="h200_sxm",
+                backend="vllm",
+                backend_version="0.20.1",
+                worker_type="aggregated" if role == "agg" else role,
+                tp=candidate["config"]["tp" if role == "agg" else f"{role}_tp"],
+                estimation_mode="op_level",
+                database_mode="SOL",
+            )
+            model = RustForwardPassPerfModel.best_available(config)
+            try:
+                diagnostics = model.diagnostics()
+                assert diagnostics["readiness"] == "ready"
+                assert diagnostics["provenance"]["selected_estimation_mode"] == "op_level"
+            finally:
+                model.close()
+            candidate["config"].setdefault("forward_pass_estimators", {})[role] = {
+                "config": config,
+                "diagnostics": diagnostics,
+            }
+        artifacts = generate_from_request(
+            from_sweeper_candidate(
+                candidate,
+                workload={"isl": 1024, "osl": 128},
+                generator_overrides={"K8sConfig.k8s_image": "serving:test"},
+                output_dir=str(tmp_path / f"generated-{index}"),
+            )
+        )
+        for role in roles:
+            assert _cli_flag_value(artifacts[f"cli_args_{role}"], "--kv-cache-dtype") == dtype
+        if index == 0:
+            quantization = {"quant_algo": "FP8", "kv_cache_quant_algo": "FP8"}
+            if metadata == "sidecar":
+                (checkpoint / "hf_quant_config.json").write_text(json.dumps({"quantization": quantization}))
+            else:
+                config_path.write_text(json.dumps({**raw, "quantization_config": quantization}))
+        elif index == 1:
+            if metadata == "sidecar":
+                (checkpoint / "hf_quant_config.json").unlink()
+            else:
+                config_path.write_text(json.dumps(raw))
+
+
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
 @pytest.mark.parametrize("release", ["0.32.0", "0.32.1rc0", "0.33.0"])
 @pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
 @pytest.mark.parametrize("source", ["directory", "cached-hub"])

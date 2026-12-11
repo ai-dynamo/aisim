@@ -367,12 +367,16 @@ def _inferred_kv_cache_dtype(model_path: str, *, backend: str, role: str) -> str
     """Reuse the checkpoint precision used by op models and FPM row identity."""
     from aisim_core.sdk.config import ModelConfig
     from aisim_core.sdk.models.helpers import _apply_model_quant_defaults
-    from aisim_core.sdk.utils import get_model_config_from_model_path
+    from aisim_core.sdk.utils import _load_model_config_documents, _parse_hf_config_json
 
     try:
-        info = get_model_config_from_model_path(model_path)
+        # The document loader refreshes mutable local configs and sidecars;
+        # the parsed-model cache can still describe an earlier export here.
+        # KV inference needs only language metadata, without vision processors.
+        normalized, _ = _load_model_config_documents(model_path, include_processor=False)
+        info = _parse_hf_config_json(normalized, include_vision=False)
         resolved = ModelConfig()
-        _apply_model_quant_defaults(resolved, info["raw_config"], info["architecture"], backend)
+        _apply_model_quant_defaults(resolved, normalized, info["architecture"], backend)
         return resolved.kvcache_quant_mode.name
     except Exception as exc:
         raise SweeperCandidateError(
@@ -462,7 +466,7 @@ def _validate_vllm_bf16_checkpoint(
             text,
             checkpoint,
             "vllm",
-            Version(backend_version),
+            backend_version,
             checkpoint_dir=Path(model_path) if Path(model_path).is_dir() else None,
             dtype_target=(system, systems_paths),
         ).validate_bf16()
@@ -625,7 +629,10 @@ def _validate_vllm_nvfp4_checkpoint(model_path: str, *, architecture: str | None
     }
     mla = architecture in mla_architectures
     if checkpoint_available:
-        _, checkpoint = _load_model_config_documents(model_path, include_processor=False)
+        try:
+            _, checkpoint = _load_model_config_documents(model_path, include_processor=False)
+        except (OSError, TypeError, ValueError) as exc:
+            raise SweeperCandidateError(f"{role}: could not read vLLM NVFP4 checkpoint {model_path!r}: {exc}") from exc
         text = checkpoint.get(decoder_config_key(checkpoint), checkpoint)
         architectures = checkpoint.get("architectures") or text.get("architectures") or []
         mla = mla or bool(text.get("kv_lora_rank")) or any(name in mla_architectures for name in architectures)
