@@ -91,6 +91,7 @@ def _load_collect_gemm(torch, monkeypatch):
         "vllm.model_executor.kernels",
         "vllm.model_executor.kernels.linear",
         "vllm.model_executor.kernels.linear.nvfp4",
+        "vllm.model_executor.kernels.linear.nvfp4.flashinfer",
         "vllm.model_executor.kernels.linear.nvfp4.marlin",
         "vllm.model_executor.kernels.linear.scaled_mm",
         "vllm.model_executor.kernels.linear.scaled_mm.flashinfer",
@@ -124,8 +125,12 @@ def _load_collect_gemm(torch, monkeypatch):
     class MarlinKernel:
         pass
 
+    class CuteDslKernel:
+        pass
+
     module.MarlinNvFp4LinearKernel = MarlinKernel
-    module.init_nvfp4_linear_kernel = lambda **kw: MarlinKernel() if module.get_sm_version() < 100 else object()
+    module.FlashInferCuteDslNvFp4W4A16LinearKernel = CuteDslKernel
+    module.init_nvfp4_linear_kernel = lambda **kw: MarlinKernel() if module.get_sm_version() < 100 else CuteDslKernel()
     module.MARLIN_MAX_BLOCKS_PER_SM = 4
     module.USE_FP32_REDUCE_DEFAULT = True
     padded_shapes = {
@@ -264,7 +269,9 @@ def test_marlin_physical_forward_capacity(capacity_gemm, monkeypatch, m, n, k, s
 def test_forward_budget_uses_selected_kernel(capacity_gemm, monkeypatch, sm, marlin):
     collect_gemm, torch = capacity_gemm, capacity_gemm.torch
     monkeypatch.setattr(collect_gemm, "get_sm_version", lambda: sm)
-    selected = collect_gemm.MarlinNvFp4LinearKernel() if marlin else object()
+    selected = (
+        collect_gemm.MarlinNvFp4LinearKernel() if marlin else collect_gemm.FlashInferCuteDslNvFp4W4A16LinearKernel()
+    )
     selector = MagicMock(return_value=selected)
     monkeypatch.setattr(collect_gemm, "init_nvfp4_linear_kernel", selector)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
@@ -275,16 +282,45 @@ def test_forward_budget_uses_selected_kernel(capacity_gemm, monkeypatch, sm, mar
 
 
 @pytest.mark.parametrize(
-    "m,n,k,available",
-    [(1, 65536, 51200, 8 * 2**30), (32768, 65536, 1024, 4200 * 2**20), (32768, 32, 1024, 75 * 2**20)],
+    "m,n,k,needed_bytes",
+    [
+        # BF16 input 64 MiB + N-padded output 4 MiB + logical copy 2 MiB,
+        # plus packed weight (64*1024/2) and swizzled FP8 scales (128*64).
+        (32768, 32, 1024, 70 * 2**20 + 40960),
+        # K=1040 pads to 1088: keep both the 65 MiB logical activation and
+        # the 68 MiB padded one, plus 4 MiB output, weight and scales.
+        (32768, 64, 1040, 137 * 2**20 + 43520),
+        # A contiguous aligned output needs no slice copy; scales still pad N to 128.
+        (32768, 64, 1024, 68 * 2**20 + 40960),
+    ],
 )
-def test_capacity_refusal_precedes_tensor_allocation(capacity_gemm, monkeypatch, m, n, k, available):
+def test_cutedsl_physical_forward_capacity(capacity_gemm, monkeypatch, m, n, k, needed_bytes):
+    collect_gemm, torch = capacity_gemm, capacity_gemm.torch
+    monkeypatch.setattr(collect_gemm, "get_sm_version", lambda: 100)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    for available in (67 * 2**20, needed_bytes - 1):
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (available, 80 * 2**30))
+        assert collect_gemm._w4a16_nvfp4_does_not_fit(m, n, k, "cuda:0").startswith("FIXME(kernel-limit): does not fit")
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (needed_bytes, 80 * 2**30))
+    assert collect_gemm._w4a16_nvfp4_does_not_fit(m, n, k, "cuda:0") is None
+
+
+@pytest.mark.parametrize(
+    "sm,m,n,k,available",
+    [
+        (80, 1, 65536, 51200, 8 * 2**30),
+        (80, 32768, 65536, 1024, 4200 * 2**20),
+        (80, 32768, 32, 1024, 75 * 2**20),
+        (100, 32768, 32, 1024, 67 * 2**20),
+    ],
+)
+def test_capacity_refusal_precedes_tensor_allocation(capacity_gemm, monkeypatch, sm, m, n, k, available):
     collect_gemm, torch = capacity_gemm, capacity_gemm.torch
     monkeypatch.setattr(collect_gemm.envs, "VLLM_BATCH_INVARIANT", False)
     monkeypatch.setattr(torch.cuda, "set_device", lambda *_a: None)
     monkeypatch.setattr(torch, "set_default_dtype", lambda *_a: None)
     monkeypatch.setattr(torch, "set_default_device", lambda *_a: None)
-    monkeypatch.setattr(collect_gemm, "get_sm_version", lambda: 80)
+    monkeypatch.setattr(collect_gemm, "get_sm_version", lambda: sm)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (available, 40 * 2**30))
     stack = MagicMock()

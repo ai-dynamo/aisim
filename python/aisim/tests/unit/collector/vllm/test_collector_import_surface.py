@@ -299,6 +299,7 @@ _GEMM_SURFACE = {
     "vllm.config": {"VllmConfig": _Dummy, "set_current_vllm_config": _null_context},
     "vllm.model_executor.kernels.linear": {"init_nvfp4_linear_kernel": _dummy},
     "vllm.model_executor.kernels.linear.nvfp4.marlin": {"MarlinNvFp4LinearKernel": _Dummy},
+    "vllm.model_executor.kernels.linear.nvfp4.flashinfer": {"FlashInferCuteDslNvFp4W4A16LinearKernel": _Dummy},
     "vllm.model_executor.kernels.linear.scaled_mm.flashinfer": {
         "FlashInferFp8DeepGEMMDynamicBlockScaledKernel": _Dummy
     },

@@ -141,6 +141,7 @@ from collector.vllm.utils import setup_distributed, with_exit_stack
 from vllm._custom_ops import scaled_fp4_quant as _scaled_fp4_quant
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.model_executor.kernels.linear import init_nvfp4_linear_kernel
+from vllm.model_executor.kernels.linear.nvfp4.flashinfer import FlashInferCuteDslNvFp4W4A16LinearKernel
 from vllm.model_executor.kernels.linear.nvfp4.marlin import MarlinNvFp4LinearKernel
 from vllm.model_executor.kernels.linear.scaled_mm.flashinfer import (
     FlashInferFp8DeepGEMMDynamicBlockScaledKernel,
@@ -260,7 +261,7 @@ def _w4a16_nvfp4_does_not_fit(m, n, k, device):
     (nvfp4_emulation_utils.py ref_nvfp4_quant/cast_to_fp4 @0.31.0). The chunked abs reduction
     fits that scratch too. The preparation tensors are freed after loading. The forward
     budget follows the selected kernel's physical weight, scales, activation and output,
-    including Marlin padding, reduction scratch and the contiguous output slice copy.
+    including Marlin/CuTeDSL padding, reduction scratch and the contiguous output slice copy.
     The logical BF16 activation (2 B per element) stays live in both phases.
     Unused cached segments are released before reading driver-free memory, so split remainders
     of used segments do not count as available.
@@ -274,7 +275,8 @@ def _w4a16_nvfp4_does_not_fit(m, n, k, device):
     forward = layer + 2 * m * n
     # Use serving's selector in the same config context as the layer (modelopt.py,
     # KNvfp4Static.select_linear_kernel @v0.31.0), including Marlin on Blackwell.
-    if isinstance(init_nvfp4_linear_kernel(use_a16=True), MarlinNvFp4LinearKernel):
+    kernel = init_nvfp4_linear_kernel(use_a16=True)
+    if isinstance(kernel, MarlinNvFp4LinearKernel):
         # vLLM v0.31.0 marlin_utils_fp4.py prepare_fp4_layer_for_marlin pads
         # weights/scales using this helper; nvfp4_marlin_process_scales returns FP8.
         padded_n, padded_k = marlin_padded_nk(n, k, group_size=16)
@@ -292,6 +294,18 @@ def _w4a16_nvfp4_does_not_fit(m, n, k, device):
         # scratch and locks are released before that copy, so budget the peak.
         slice_copy = 2 * m * n if padded_n != n and m > 1 else 0
         forward = physical_layer + padded_input + physical_output + max(reduction + locks, slice_copy)
+    elif isinstance(kernel, FlashInferCuteDslNvFp4W4A16LinearKernel):
+        # vLLM v0.31.0 flashinfer.py FlashInferCuteDslNvFp4W4A16LinearKernel
+        # pads weight N/K to 64; nvfp4_utils.py swizzle_blockscale pads FP8
+        # scales to (ceil(N/128)*128, ceil((K/16)/4)*4). apply_weights keeps
+        # a K-padded BF16 activation and the N-padded output alive during
+        # slice_nvfp4_output's contiguous logical copy.
+        padded_n, padded_k = (n + 63) // 64 * 64, (k + 63) // 64 * 64
+        physical_layer = padded_n * padded_k // 2 + (n + 127) // 128 * 128 * ((k + 63) // 64 * 4)
+        padded_input = 2 * m * padded_k if padded_k != k else 0
+        physical_output = 2 * m * padded_n
+        slice_copy = 2 * m * n if padded_n != n and m > 1 else 0
+        forward = physical_layer + padded_input + physical_output + slice_copy
     needed = int(max(preparation, forward)) + 2 * m * k
     torch.cuda.empty_cache()
     available = torch.cuda.mem_get_info(device)[0]

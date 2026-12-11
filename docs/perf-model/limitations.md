@@ -51,7 +51,10 @@ attention, dense MLP, shared experts, latent projections) and of the routed
 experts from the checkpoint's per-layer metadata (`quantized_layers`,
 `config_groups`, exclusions). Each precision is priced for its own count of
 layers, and the MoE dispatch ops follow the routed-expert split. Other model
-families keep one precision per op kind.
+families can also use different precisions within one op kind: GLM-5.3, for
+example, uses FP8-static dense GEMMs and BF16 shared-expert GEMMs on
+SGLang when only its dense layers and routed experts are listed in a
+ModelOpt export.
 
 - A projection that a targets-only ModelOpt MIXED_PRECISION export leaves
   out is BF16, the rule vLLM and SGLang apply. Other metadata, including a
@@ -76,11 +79,15 @@ Known limits:
   exclusion that matches the block itself makes the layer BF16.
 - An FP8 projection is dynamic FP8 only when the checkpoint's `quant_dynamic`
   setting is true, as for the global mode.
-- A checkpoint that lists `W4A16_NVFP4` layers, such as Nemotron 3.5
-  Lightning, keeps the global MoE mode for routed experts; GEMM projections
-  still use their listed precisions. No packaged table has `w4a16_nvfp4` MoE
-  rows yet. Only the vLLM 0.30.0 b200 and gb200 tables and the vLLM 0.31.0
-  b200 table have `w4a16_nvfp4` GEMM rows.
+- Routed experts resolve their listed algorithm per layer. A ModelOpt
+  mixed-precision checkpoint, such as Nemotron 3.5 Lightning, keeps
+  `W4A16_NVFP4` layers on `w4a16_nvfp4`, while a listed FP8 layer uses `fp8`.
+  For compressed-tensors Nemotron-H checkpoints, vLLM maps `W4A16_NVFP4`
+  experts to `nvfp4` on Blackwell and `nvfp4_wo` elsewhere; SGLang and TRT-LLM
+  retain `w4a16_nvfp4`. GEMM projections use their listed precisions.
+  No packaged table has `w4a16_nvfp4` MoE rows yet. Only the vLLM 0.30.0
+  b200 and gb200 tables and the vLLM 0.31.0 b200 table have `w4a16_nvfp4`
+  GEMM rows.
 
 ## Other scoped boundaries
 

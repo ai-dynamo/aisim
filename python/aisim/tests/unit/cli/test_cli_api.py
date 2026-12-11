@@ -1055,6 +1055,9 @@ class TestCLIRecommendUnit:
                 def _inferred_quant_mode_resets(self):
                     return {}
 
+                def _automatic_search_resets(self):
+                    return {}
+
             return {"agg": FakeTask()}
 
         def fake_execute(tasks, mode, **kwargs):
@@ -1095,6 +1098,9 @@ class TestCLIRecommendUnit:
                 def _inferred_quant_mode_resets(self):
                     return {}
 
+                def _automatic_search_resets(self):
+                    return {}
+
             return {"agg": FakeTask()}
 
         def fake_execute(tasks, mode, **kwargs):
@@ -1130,6 +1136,9 @@ class TestCLIRecommendUnit:
                 agg_num_gpu_candidates: list = field(default_factory=lambda: [1, 2, 4, 8])
 
                 def _inferred_quant_mode_resets(self):
+                    return {}
+
+                def _automatic_search_resets(self):
                     return {}
 
             return {"agg": FakeTask()}
@@ -1176,6 +1185,9 @@ class TestCLIRecommendUnit:
                 decode_num_gpu_candidates: list = field(default_factory=lambda: [1, 2, 4, 8])
 
                 def _inferred_quant_mode_resets(self):
+                    return {}
+
+                def _automatic_search_resets(self):
                     return {}
 
             return {"agg": FakeTask(), "disagg": FakeTask(serving_mode="disagg")}
@@ -1251,6 +1263,9 @@ class TestCLIRecommendUnit:
                 agg_num_gpu_candidates: list = field(default_factory=lambda: [1, 2, 4, 8])
 
                 def _inferred_quant_mode_resets(self):
+                    return {}
+
+                def _automatic_search_resets(self):
                     return {}
 
             return {"agg": FakeTask()}

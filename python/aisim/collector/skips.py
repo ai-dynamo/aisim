@@ -73,7 +73,15 @@ SKIPS: list[dict] = [
     # FP4 tensor cores, which NVFP4 and MXFP8 x MXFP4 need, start at Blackwell (SM100).
     {"dtype": ["nvfp4", "w4a8_mxfp4_mxfp8"], "sm": [80, 86, 89, 90]},
     # SGLang and TRT-LLM: no collector path for w4a16_nvfp4 (NVFP4 weights, BF16
-    # activations); only the vLLM GEMM and MoE collectors build that layer.
+    # activations). SGLang collect_gemm.run_gemm/collect_moe.run_moe_torch reject
+    # the dtype; TRT-LLM collect_gemm.run_gemm has no size/QuantConfig mapping,
+    # and collect_moe._run_moe_case would leave quant_algo=None and time BF16.
+    # Serving sources to re-check at pin upgrades: SGLang
+    # srt/layers/quantization/modelopt_quant.py ModelOptMixedPrecisionConfig.get_quant_method
+    # selects ModelOptNvFp4A16LinearMethod/ModelOptNvFp4FusedMoEMethod for W4A16_NVFP4;
+    # TRT-LLM _torch/modules/linear.py W4A16NVFP4LinearMethod needs
+    # QuantAlgo.W4A16_NVFP4, which neither collector requests. This is a collector
+    # coverage gap, not a claim that those frameworks cannot serve the format.
     {"backend": ["sglang", "trtllm"], "op": ["gemm", "moe"], "dtype": "w4a16_nvfp4"},
     # SGLang: the collector times fp8_block GEMMs through DeepGEMM, which has no
     # SM89 or SM120 kernel, so every case would fail. Serving runs them on

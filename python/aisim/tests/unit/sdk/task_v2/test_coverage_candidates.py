@@ -693,6 +693,69 @@ def test_live_moe_mode_preserves_caller_candidates_and_gpu_limits(synth_vllm_sys
     assert max(disagg.decode_num_gpu_candidates) <= 48
 
 
+@pytest.mark.parametrize("role", ["agg", "prefill", "decode"])
+@pytest.mark.parametrize("round_trip", [False, True])
+def test_recommend_rebuild_preserves_automatic_search(synth_vllm_systems, role, round_trip):
+    from aisim.legacy_cli.api import _build_recommend_tasks
+
+    mode_field = "moe_quant_mode" if role == "agg" else f"{role}_moe_quant_mode"
+    original = _vllm_mode_task(role, None, total_gpus=8)
+    rebuilt = _build_recommend_tasks({"task": original}, 64)["task"]
+    values = yaml.safe_load(rebuilt.to_yaml())
+    assert values[mode_field] is None
+    for dim in ("tp", "pp", "dp", "moe_tp", "moe_ep"):
+        assert values[f"{role}_{dim}_candidates"] is None
+    # Recommend's GPU-count override remains an intentional restriction.
+    assert values[f"{role}_num_gpu_candidates"] == [1, 2, 4, 8, 16, 32, 64]
+    if role != "agg":
+        assert values["max_gpu_per_replica"] is None
+        assert values["num_gpu_per_replica"] is None
+    if round_trip:
+        rebuilt = Task.from_yaml(values)
+
+    # FP8 lacks expert-compute coverage, BF16 covers EP32 in both phases.
+    setattr(rebuilt, mode_field, common.MoEQuantMode.fp8_block)
+    assert 32 not in getattr(rebuilt, f"{role}_moe_ep_candidates")
+    setattr(rebuilt, mode_field, common.MoEQuantMode.bfloat16)
+    assert 32 in getattr(rebuilt, f"{role}_moe_ep_candidates")
+    assert _tuple(dp=32, moe_ep=32) in [tuple(point) for point in rebuilt.iter_parallel(role)]
+    assert rebuilt.build_model_config(role=role, parallel=_tuple(dp=32, moe_ep=32)).moe_comm_backend
+    assert original.total_gpus == 8
+    assert max(getattr(original, f"{role}_num_gpu_candidates")) == 8
+
+
+@pytest.mark.parametrize("role", ["agg", "prefill", "decode"])
+@pytest.mark.parametrize("round_trip", [False, True])
+def test_recommend_rebuild_keeps_caller_search_restrictions(synth_vllm_systems, role, round_trip):
+    from aisim.legacy_cli.api import _build_recommend_tasks
+
+    mode_field = "moe_quant_mode" if role == "agg" else f"{role}_moe_quant_mode"
+    overrides = {f"{role}_moe_ep_candidates": [8]}
+    if role != "agg":
+        # Keep both roles fused so the generated replica budget is a list.
+        # A covered partner role instead defaults to an unrestricted None list.
+        partner = "decode" if role == "prefill" else "prefill"
+        overrides[f"{partner}_moe_quant_mode"] = common.MoEQuantMode.fp8_block
+    task = _vllm_mode_task(role, common.MoEQuantMode.fp8_block, **overrides)
+    # Pin an unchanged generated list by assignment; edit another in place.
+    dp = list(getattr(task, f"{role}_dp_candidates"))
+    setattr(task, f"{role}_dp_candidates", dp)
+    getattr(task, f"{role}_tp_candidates").remove(16)
+    if role != "agg":
+        task.max_gpu_per_replica = 24
+        task.num_gpu_per_replica[:] = [16, 24]
+    rebuilt = _build_recommend_tasks({"task": task}, 64)["task"]
+    if round_trip:
+        rebuilt = Task.from_yaml(yaml.safe_load(rebuilt.to_yaml()))
+    setattr(rebuilt, mode_field, common.MoEQuantMode.bfloat16)
+    assert getattr(rebuilt, f"{role}_moe_ep_candidates") == [8]
+    assert getattr(rebuilt, f"{role}_dp_candidates") == dp
+    assert getattr(rebuilt, f"{role}_tp_candidates") == [1, 2, 4, 8]
+    if role != "agg":
+        assert rebuilt.max_gpu_per_replica == 24
+        assert rebuilt.num_gpu_per_replica == [16, 24]
+
+
 def test_eplb_prunes_deepep_ll_before_model_build(synth_systems):
     """Stage 1 must not generate a candidate that the LL op will reject."""
     t = _synth_task(enable_eplb=True)

@@ -2546,6 +2546,12 @@ class Task:
             if not explicit
         }
 
+    def _automatic_search_resets(self) -> dict[str, None]:
+        """Keep unchanged generated candidates and replica budgets automatic on rebuild."""
+        return {
+            name: None for name, generated in self._auto_search_candidates.items() if getattr(self, name) == generated
+        }
+
     def to_yaml(self) -> str:
         """Serialize configuration, keeping inferred modes and automatic search defaults unset.
 
@@ -2557,9 +2563,7 @@ class Task:
         values = {**self.to_dict(), **self._inferred_quant_mode_resets()}
         # Keep generated candidates refreshable after reload, while preserving caller
         # assignments (removed from tracking) and in-place edits (different values).
-        values.update(
-            {name: None for name, generated in self._auto_search_candidates.items() if getattr(self, name) == generated}
-        )
+        values.update(self._automatic_search_resets())
         return yaml.safe_dump(values, sort_keys=False)
 
     # =====================================================================

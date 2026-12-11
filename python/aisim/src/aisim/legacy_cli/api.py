@@ -426,6 +426,7 @@ def _build_recommend_tasks(base_tasks: dict, total_gpus: int) -> dict:
         overrides = {
             # Keep inferred quant modes inferred: replace() reruns Task resolution on the fields.
             **task._inferred_quant_mode_resets(),
+            **task._automatic_search_resets(),
             "total_gpus": total_gpus,
             "agg_num_gpu_candidates": num_gpu_candidates,
         }
