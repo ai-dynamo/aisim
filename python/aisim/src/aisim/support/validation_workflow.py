@@ -278,7 +278,11 @@ def _collection_source(request: SupportRequest, root: Path) -> tuple[Any, Path, 
 
 def _holdout_evidence(plan: Any, campaign: Path, frozen: dict[str, Any]) -> list[dict[str, Any]]:
     """Reuse full canonical native records, not the bounded repeatability subset."""
-    from collector.fpm_forward.native_artifact import select_native_measurements, validate_native_collection
+    from collector.fpm_forward.native_artifact import (
+        plan_is_moe,
+        select_native_measurements,
+        validate_native_collection,
+    )
 
     evidence = []
     cells = {cell["cell_id"]: cell for cell in frozen["cells"]}
@@ -289,6 +293,8 @@ def _holdout_evidence(plan: Any, campaign: Path, frozen: dict[str, Any]) -> list
             campaign / "cells" / cell.cell_id / "raw",
             expected_plan_sha256=plan.sha256,
             expected_attempt_id=source["source_attempt_id"],
+            expected_backend=plan.backend,
+            expected_moe=plan_is_moe(plan),
         )
         evidence.append(
             {
@@ -602,12 +608,12 @@ def check_collection_report(
 
 def _check_replay(path: Path, original: SupportRequest, collection: dict[str, Any], source_plan: Any) -> dict[str, Any]:
     from .finalization import (
-        _finalized_resources,
         _verify_collection,
         finalization_manifest,
         verify_finalized_data,
         verify_finalized_quality,
     )
+    from .runtime import _matches_finalized_resources
     from .validation import _completion_issues, _fpm_artifacts, _prediction_config
 
     report = _json(path)
@@ -645,13 +651,7 @@ def _check_replay(path: Path, original: SupportRequest, collection: dict[str, An
         quality = verify_finalized_quality(manifest)
         if quality is not None:
             verified_manifest["collection_quality"] = quality
-        expected_resources, _ = _finalized_resources(
-            original,
-            observations,
-            verified_manifest,
-            source_references=manifest.get("observation_provenance") == "source_references",
-        )
-        if request.profile_deployment().resources.model_dump(mode="json") != expected_resources:
+        if not _matches_finalized_resources(request, original, observations, verified_manifest, manifest):
             raise ValueError("finalized replay resources differ from verified collection memory")
     request.profile_deployment().resources.require_memory()
     trace = _checked(report["trace"])

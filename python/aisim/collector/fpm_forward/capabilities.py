@@ -9,14 +9,14 @@ from dataclasses import dataclass
 from typing import Any
 
 from aisim.fpm_cache_layout import cache_layout_markers, check_marker_layout_declarations
-from aisim.sdk import common
-from aisim.sdk.models.helpers import _infer_quant_modes_from_raw_config
-from aisim.sdk.perf_database import (
+from aisim_core.sdk import common
+from aisim_core.sdk.models.helpers import _infer_quant_modes_from_raw_config
+from aisim_core.sdk.perf_database import (
     context_fmha_supported_modes,
     get_database,
     get_latest_database_version,
 )
-from aisim.sdk.utils import _attach_inferred_quant_fields
+from aisim_core.sdk.utils import _attach_inferred_quant_fields
 
 from .model_capability import ResolvedModelConfig, load_model_config, resolve_attention_source
 
@@ -480,7 +480,14 @@ def resolve_model_capability(
     # pure TP is a backend capability rather than an attention-family
     # capability. Enumerate it for every MoE checkpoint; the target runtime
     # remains authoritative for exact topology and quantization alignment.
-    allow_pure_tp = is_moe and backend == "vllm"
+    # SGLang has the layout as well: with its default expert-parallel size of 1
+    # every tensor-parallel rank holds a slice of every expert, so --tp-size N
+    # alone is pure TP (sglang_fpm_builder.py, ``_EXPERT_PARALLEL_SWITCH``).
+    # The DeepSeek-V4.1 profile above keeps the vLLM-only form: no SGLang plan
+    # is made for that model, which the planner refuses for its execution
+    # identity (planner.py, "does not support a model with an FPM execution
+    # identity").
+    allow_pure_tp = is_moe and backend in ("vllm", "sglang")
     return ModelCapabilityProfile(
         architecture=architecture,
         model_family=model_family,

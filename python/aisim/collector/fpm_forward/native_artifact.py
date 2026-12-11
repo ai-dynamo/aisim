@@ -57,7 +57,7 @@ PRODUCER_RECEIPT_FILENAME = "producer-receipt.json"
 
 
 class _InvalidGlmMeasurement(ValueError):
-    """The retained GLM measurement contradicts its raw evidence or the accepted deployment."""
+    """The retained measurement contradicts its raw evidence, frozen plan, or accepted deployment."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,6 +77,10 @@ class NativePointMeasurement:
 _KVWARM_UNSEEN = object()
 # The value of a rank whose serving configuration holds no checkpoint evidence, so that it differs from any record.
 _NO_CHECKPOINT_EVIDENCE = object()
+# What the SGLang launcher writes as ``producer.content.source`` when every prompt of the run was dataset text
+# (runtime/sglbench_content.py, CONTENT_TEXT_CHAINS). The runtime modules are staged into the pod and are not
+# imported here; a test holds the two values together.
+_SGLANG_TEXT_CONTENT_SOURCE = "dataset_text_chains"
 
 
 def _validate_seed_regime(row: dict[str, Any], path: Path) -> str | None:
@@ -95,8 +99,9 @@ def _validate_seed_regime(row: dict[str, Any], path: Path) -> str | None:
     }
     reasons = set(row["point"].get("sample_reasons") or [])
     observed_stamps = reasons.intersection(stamps.values())
+    mismatch = KvWarmProtocolError if row["point"]["point_type"] == "decode" else ValueError
     if regime in stamps and observed_stamps != {stamps[regime]}:
-        raise ValueError(f"native kv_seed_regime disagrees with point injection stamps: {path}")
+        raise mismatch(f"native kv_seed_regime disagrees with point injection stamps: {path}")
     if regime in {"real_prefix", "fake_prefix"} and row["point"]["point_type"] != "prefill":
         raise ValueError(f"native prefix seed regime requires prefill: {path}")
     # Real-seed staging stamps the path before checking whether any KV needs
@@ -105,8 +110,12 @@ def _validate_seed_regime(row: dict[str, Any], path: Path) -> str | None:
     if regime == "fake_prefix" and row["point"]["total_kv_read_tokens"] <= 0:
         raise ValueError(f"native fake prefix seed regime requires cached prefill: {path}")
     if regime not in stamps and observed_stamps:
-        raise ValueError(f"native kv_seed_regime disagrees with point injection stamps: {path}")
+        raise mismatch(f"native kv_seed_regime disagrees with point injection stamps: {path}")
     return regime
+
+
+class KvWarmProtocolError(ValueError):
+    """The native decode receipt contradicts its required warm-up protocol."""
 
 
 def _validate_kvwarm_contract(cell: FPMCell, kvwarm: object, path: Path) -> dict[str, Any] | None:
@@ -119,26 +128,26 @@ def _validate_kvwarm_contract(cell: FPMCell, kvwarm: object, path: Path) -> dict
     requires_warm = cell.parallel_strategy in KVWARM_STRATEGIES
     if kvwarm is None:
         if requires_warm:
-            raise ValueError(
+            raise KvWarmProtocolError(
                 f"native decode result lacks required KV warm-up metadata for strategy "
                 f"{cell.parallel_strategy!r}: {path}"
             )
         return None
     if not isinstance(kvwarm, dict):
-        raise TypeError(f"native kvwarm block is not a mapping: {path}")
+        raise KvWarmProtocolError(f"native kvwarm block is not a mapping: {path}")
     enabled = kvwarm.get("enabled")
     warm_eligible = kvwarm.get("warm_eligible")
     skip_reason = kvwarm.get("skip_reason")
     if not isinstance(enabled, bool):
-        raise TypeError(f"native kvwarm.enabled must be a boolean: {path}")
+        raise KvWarmProtocolError(f"native kvwarm.enabled must be a boolean: {path}")
     if not isinstance(warm_eligible, bool):
-        raise TypeError(f"native kvwarm.warm_eligible must be a boolean: {path}")
+        raise KvWarmProtocolError(f"native kvwarm.warm_eligible must be a boolean: {path}")
     if warm_eligible and skip_reason is not None:
-        raise ValueError(f"native warm-eligible result must not declare kvwarm.skip_reason: {path}")
+        raise KvWarmProtocolError(f"native warm-eligible result must not declare kvwarm.skip_reason: {path}")
     if not warm_eligible and (not isinstance(skip_reason, str) or not skip_reason):
-        raise ValueError(f"native warm-ineligible result must declare a non-empty kvwarm.skip_reason: {path}")
+        raise KvWarmProtocolError(f"native warm-ineligible result must declare a non-empty kvwarm.skip_reason: {path}")
     if requires_warm and (not enabled or not warm_eligible):
-        raise ValueError(
+        raise KvWarmProtocolError(
             f"native KV warm-up protocol mismatch for strategy {cell.parallel_strategy!r}: "
             f"enabled={enabled!r}, skip_reason={skip_reason!r}: {path}"
         )
@@ -157,6 +166,8 @@ class NativeCollection:
     # None only for artifacts predating the kvwarm-enabled runtime.
     kvwarm_meta: dict[str, Any] | None = None
     input_provenance: dict[str, Any] | None = None
+    # Retain every rank's strategy: the first envelope cannot attest its peers.
+    kvwarm_initialization_strategies: tuple[str | None, ...] = ()
     # Envelope schema shared by every rank artifact; 3 carries power blocks.
     artifact_schema_version: int = FPM_NATIVE_BENCHMARK_RESULT_SCHEMA_VERSION
     # The execution mode of the producer contract that the frozen cell selected: "eager" for DeepSeek V4.1,
@@ -425,7 +436,9 @@ def _glm_contract(cell: FPMCell) -> bool:
     return dict(zip(EXECUTION_COLUMNS, cell.execution_identity, strict=True))["engram_residency"] == "none"
 
 
-def write_producer_receipt(cell: FPMCell, cell_dir: Path, *, plan_sha256: str, attempt_id: str) -> Path | None:
+def write_producer_receipt(
+    cell: FPMCell, cell_dir: Path, *, plan_sha256: str, attempt_id: str, update=None
+) -> Path | None:
     """Write the producer receipt of a cell whose rank artifacts passed the strict comparison of this checkout.
 
     A new or recovered attempt without a receipt must match the running producer. Its digests must also match the
@@ -446,16 +459,24 @@ def write_producer_receipt(cell: FPMCell, cell_dir: Path, *, plan_sha256: str, a
         "schema_version": 1,
     }
     path = cell_dir / PRODUCER_RECEIPT_FILENAME
-    temporary = cell_dir / f".{path.name}.{secrets.token_hex(16)}"
+    content = (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode()
+    if update is not None:
+        update(path, content)
+        return path
+    _replace_producer_receipt(path, content, staging_dir=cell_dir)
+    return path
+
+
+def _replace_producer_receipt(path: Path, content: bytes, *, staging_dir: Path) -> None:
+    temporary = staging_dir / f".{path.name}.{secrets.token_hex(16)}"
     # Shared campaigns use the umask to grant read and group write access to these provenance identifiers and digests.
     descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666 & ~stat.S_IWOTH)
     try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            stream.write(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(content)
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
-    return path
 
 
 def _producer_receipt(cell: FPMCell, raw_root: Path, *, plan_sha256: str, attempt_id: str) -> dict[str, str] | None:
@@ -3511,11 +3532,112 @@ def _without_sidecar_names(evidence: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+TRTLLM_RUNTIME_VERSION = "1.3.0rc29"
+TRTLLM_TIMING_BOUNDARY = "trtllm_pyexecutor_completion_interval"
+# Native rank-artifact schemas admitted per backend. Dynamo's vLLM producer
+# writes schema 2 (latency) or 3 (power); the pinned TRT-LLM observer writes
+# schema 3 only. Any other backend has no native producer this reader trusts.
+_NATIVE_SCHEMAS_BY_BACKEND = {
+    "vllm": frozenset({FPM_NATIVE_BENCHMARK_RESULT_SCHEMA_VERSION, FPM_NATIVE_BENCHMARK_POWER_RESULT_SCHEMA_VERSION}),
+    "trtllm": frozenset({FPM_NATIVE_BENCHMARK_POWER_RESULT_SCHEMA_VERSION}),
+    # The SGLang producer writes latency-only rank artifacts (sglang_native_fpm.py, "schema_version": 2).
+    "sglang": frozenset({FPM_NATIVE_BENCHMARK_RESULT_SCHEMA_VERSION}),
+}
+_TRTLLM_SETTINGS = {
+    "enable_iter_perf_stats": True,
+    "disable_overlap_scheduler": True,
+    "cuda_graph_config": None,
+    "enable_block_reuse": False,
+    "enable_chunked_prefill": False,
+    "max_num_tokens": 8192,
+    "beam_width": 1,
+    "speculation_enabled": False,
+}
+
+
+def _validate_trtllm_producer(cell: FPMCell, payload: dict[str, Any], path: Path, bundle_sha256: str | None) -> None:
+    """Bind the observer's schema-3 artifact to the frozen collector attempt."""
+    topology = cell.topology
+    if (topology.tp, topology.dp, topology.pp, topology.cp, topology.total_gpus) != (2, 1, 1, 1, 2):
+        raise ValueError(f"TRT-LLM FPM requires TP2/DP1 on two GPUs: {path}")
+    if payload.get("timing_boundary") != TRTLLM_TIMING_BOUNDARY:
+        raise ValueError(f"TRT-LLM FPM timing boundary mismatch: {path}")
+    if not _is_hex(bundle_sha256, 64) or payload.get("producer") != {
+        "trtllm_package_version": TRTLLM_RUNTIME_VERSION,
+        "bundle_sha256": bundle_sha256,
+    }:
+        raise ValueError(f"TRT-LLM FPM producer does not match the frozen runtime bundle: {path}")
+    settings = payload.get("serving_config")
+    if not isinstance(settings, dict) or any(
+        key not in settings or not _same(settings[key], value) for key, value in _TRTLLM_SETTINGS.items()
+    ):
+        raise ValueError(f"TRT-LLM FPM pinned serving settings mismatch: {path}")
+    batch_size = settings.get("max_batch_size")
+    if type(batch_size) is not int or batch_size < 4:
+        raise ValueError(f"TRT-LLM FPM requires max_batch_size >= 4: {path}")
+
+
+def _validate_trtllm_attempt(
+    raw_root: Path,
+    rank_payloads: list[tuple[Path, dict[str, Any]]],
+    *,
+    container_sha256: str | None,
+    grid_digest: str | None,
+) -> None:
+    """Bind each TRT-LLM rank file to the attempt that its pod's Collector provenance records.
+
+    The observer copies ``run_id``, ``grid_digest`` and the image digest from the runner's frozen attempt context
+    into ``collector-provenance.json`` and records the SHA-256 of every rank file that it publishes beside it.
+    A rank file from another attempt of the same cell therefore fails here even when its observer bundle matches.
+    """
+    if not _is_hex(container_sha256, 64):
+        raise ValueError("TRT-LLM FPM aggregation requires the plan's pinned container SHA-256")
+    if not isinstance(grid_digest, str) or not grid_digest:
+        raise ValueError("TRT-LLM FPM aggregation requires the plan's frozen benchmark-point digest")
+    by_pod: dict[str, dict[str, dict[str, Any]]] = {}
+    for path, payload in rank_payloads:
+        relative = path.relative_to(raw_root)
+        by_pod.setdefault(relative.parts[0], {})["/".join(relative.parts[1:])] = payload
+    for pod_name, ranks in sorted(by_pod.items()):
+        pod_dir = raw_root / pod_name
+        provenance_path = pod_dir / COLLECTOR_PROVENANCE_FILENAME
+        provenance = json.loads(provenance_path.read_text())
+        if provenance["runtime"].get("image_digest") != f"sha256:{container_sha256}":
+            raise ValueError(
+                "TRT-LLM Collector provenance image digest differs from the plan's container pin: "
+                f"actual={provenance['runtime'].get('image_digest')!r} expected={'sha256:' + container_sha256!r}: "
+                f"{provenance_path}"
+            )
+        run_id, recorded_grid = provenance.get("run_id"), provenance.get("grid_digest")
+        if not isinstance(run_id, str) or not run_id or recorded_grid != grid_digest:
+            raise ValueError(
+                f"TRT-LLM Collector provenance does not record this attempt's run and grid: {provenance_path}"
+            )
+        recorded = provenance.get("rank_artifacts")
+        if not isinstance(recorded, dict) or set(recorded) != set(ranks):
+            raise ValueError(
+                f"TRT-LLM Collector provenance rank_artifacts must name exactly the published rank files: "
+                f"actual={sorted(recorded) if isinstance(recorded, dict) else recorded!r} "
+                f"expected={sorted(ranks)}: {provenance_path}"
+            )
+        for name, payload in sorted(ranks.items()):
+            path = pod_dir / name
+            if not _is_hex(recorded[name], 64) or hashlib.sha256(path.read_bytes()).hexdigest() != recorded[name]:
+                raise ValueError(f"TRT-LLM rank artifact is not the file its attempt recorded: {path}")
+            if (payload.get("run_id"), payload.get("grid_digest")) != (run_id, grid_digest):
+                raise ValueError(
+                    "TRT-LLM rank run identity differs from its attempt: "
+                    f"actual={(payload.get('run_id'), payload.get('grid_digest'))!r} "
+                    f"expected={(run_id, grid_digest)!r}: {path}"
+                )
+
+
 def _validate_collector_provenance(
     cell: FPMCell,
     raw_root: Path,
     rank_payloads: list[tuple[Path, dict[str, Any]]],
     *,
+    expected_backend: str,
     expected_plan_sha256: str | None,
     expected_attempt_id: str | None,
 ) -> tuple[str, str, str]:
@@ -3557,15 +3679,16 @@ def _validate_collector_provenance(
         runtime = payload.get("runtime")
         if (
             not isinstance(runtime, dict)
-            or runtime.get("backend") != "vllm"
+            or runtime.get("backend") != expected_backend
             or not isinstance(runtime.get("backend_version"), str)
             or not runtime["backend_version"]
         ):
             raise ValueError(f"Collector provenance has invalid runtime identity: {path}")
         # Dynamo package/release strings are provenance only. Backend identity
-        # and every attempt binding still have to agree across all ranks.
+        # and every attempt binding still have to agree across all ranks. The
+        # rank-file digests are per pod and are checked against each pod's files.
         comparable = {
-            **{key: value for key, value in payload.items() if key != "dynamo_version"},
+            **{key: value for key, value in payload.items() if key not in {"dynamo_version", "rank_artifacts"}},
             "runtime": {key: value for key, value in runtime.items() if key != "dynamo_version"},
         }
         if canonical is None:
@@ -3574,7 +3697,10 @@ def _validate_collector_provenance(
             raise ValueError(f"Collector provenance differs across pods: {path}")
 
     assert canonical is not None
-    return str(canonical["runtime"]["backend_version"]), str(canonical["attempt_id"]), str(canonical["plan_sha256"])
+    version = str(canonical["runtime"]["backend_version"])
+    if expected_backend == "trtllm" and version != TRTLLM_RUNTIME_VERSION:
+        raise ValueError(f"TRT-LLM FPM requires runtime version {TRTLLM_RUNTIME_VERSION}: found {version!r}")
+    return version, str(canonical["attempt_id"]), str(canonical["plan_sha256"])
 
 
 def _require_int(point: dict[str, Any], key: str) -> int:
@@ -3812,16 +3938,465 @@ def _rank_artifacts(raw_root: Path) -> list[tuple[Path, dict[str, Any]]]:
     return artifacts
 
 
+def plan_is_moe(plan: object) -> bool | None:
+    """Whether the model of ``plan`` has expert layers, for ``expected_moe`` of ``validate_native_collection``.
+
+    None for a plan that does not say: the capability record of a plan is optional for the callers that hand
+    over a stand-in.
+    """
+    is_moe = getattr(getattr(plan, "capability", None), "is_moe", None)
+    return is_moe if isinstance(is_moe, bool) else None
+
+
+@dataclass(frozen=True)
+class SglangPointsSource:
+    """The source identity and frozen coordinates an SGLang plan requires."""
+
+    source: str
+    sha256: str | None = None
+    manifest: dict[str, Any] | None = None
+
+
+def plan_points_source(plan: object) -> SglangPointsSource | None:
+    """Where the points of an SGLang cell of ``plan`` come from, for ``expected_points`` of the validator.
+
+    Includes the manifest and the digest of the file the runner stages (runner.py ``_stage_points_file``)
+    for a plan with a frozen points file, and names ``generated`` for a plan without one. This
+    holds for every cell of an SGLang plan and for a smoke of it: a plan with a points file runs no smoke
+    (runner.py ``_cell_points``), and the list a plan generates for itself belongs to a vLLM architecture.
+
+    None for a plan of another backend, whose rank files are not held against it, and for a plan that does
+    not say: the options of a plan are optional for the callers that hand over a stand-in.
+
+    A saved plan keeps the points and the frozen digest (runtime_memory.py ``saved_plan_identity``). For a
+    stand-in without a digest, it is made here as the freezer makes it (config.py ``_freeze_benchmark_points``):
+    of the canonical text of the points, which is the text the runner stages.
+    """
+    options = getattr(plan, "options", None)
+    if getattr(plan, "backend", None) != "sglang" or not hasattr(options, "benchmark_points_json"):
+        return None
+    points_json = options.benchmark_points_json
+    if points_json is None:
+        return SglangPointsSource("generated")
+    manifest = json.loads(points_json)
+    digest = getattr(options, "benchmark_points_sha256", None)
+    if not isinstance(digest, str) or not digest:
+        canonical = json.dumps(manifest, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+        digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return SglangPointsSource("manifest", digest, manifest)
+
+
+def _validate_sglang_points_source(
+    expected: SglangPointsSource, payload: dict, path: Path, *, phase: str, points: list[dict[str, Any]]
+) -> None:
+    """Refuse an SGLang rank artifact whose pod did not measure the points its plan names.
+
+    The points of a cell are those of its plan: the launcher's generated grid, or the points file the plan
+    froze. The cell says which in its command (sglang_fpm_builder.py ``_POINTS_SOURCE_FLAG``), and the
+    launcher then reads no points file from its environment. A launcher that was started without the flag
+    reads ``DYN_BENCHMARK_POINTS_FILE``, which a pod can inherit: with a valid one-point file in it, a cell
+    of a plan without a points file runs that one point, completes, and passes every other rule of this
+    module, which count the points a file says it expected. Its one row would be published as the cell.
+
+    The launcher records what it measured in every rank file: ``config.points_source``, ``generated`` or
+    ``manifest`` (runtime/sglbench_launcher.py ``_benchmark_config``), and ``producer.points_file``, None or
+    the name and the SHA256 of the file it read. Both are held against ``expected``, which is
+    ``plan_points_source`` of the plan. The name of the file is not compared: it is a place in the pod.
+
+    A matching digest alone does not prove which points were measured. For a manifest, also compare the
+    validated coordinates of this rank with the active phase of the frozen plan. Count coordinates rather
+    than comparing execution order: KV warm-up can reorder the work, but cannot drop or duplicate it.
+
+    Run in the unit tests only, on the files the launcher writes there with a FAKE in the place of SGLang.
+    """
+    source, digest = expected.source, expected.sha256
+    config = payload.get("config")
+    producer = payload.get("producer")
+    found_source = config.get("points_source") if isinstance(config, dict) else None
+    found_file = producer.get("points_file") if isinstance(producer, dict) else None
+    found_digest = found_file.get("sha256") if isinstance(found_file, dict) else None
+    if source == "generated":
+        wanted = "the generated grid (config.points_source 'generated', producer.points_file None)"
+        matches = found_source == "generated" and found_file is None
+    else:
+        wanted = (
+            f"the points file of the plan (config.points_source 'manifest', producer.points_file.sha256 {digest!r})"
+        )
+        matches = found_source == "manifest" and found_digest == digest
+    if not matches:
+        raise _InvalidGlmMeasurement(
+            f"native SGLang rank artifact did not measure the points of its plan: the plan names {wanted}, "
+            f"found config.points_source {found_source!r} and producer.points_file {found_file!r}: {path}"
+        )
+    if source == "manifest":
+        if expected.manifest is None:
+            raise ValueError("SGLang manifest validation requires the frozen points, not only their digest")
+
+        def coordinates(entries):
+            return Counter(
+                (point["batch_size"], point.get("total_prefill_tokens", 0), point["total_kv_read_tokens"])
+                for point in entries
+            )
+
+        wanted_points = coordinates(expected.manifest[phase])
+        found_points = coordinates(points)
+        if found_points != wanted_points:
+            raise _InvalidGlmMeasurement(
+                f"native SGLang rank artifact coordinates differ from the frozen manifest's {phase} phase "
+                f"(batch_size, total_prefill_tokens, total_kv_read_tokens): "
+                f"missing {dict(wanted_points - found_points)}, unexpected {dict(found_points - wanted_points)}: {path}"
+            )
+
+
+# The dtypes of the engine's KV pool that each KV-cache label of an SGLang cell stands for, as the pod records
+# them: the text of a torch dtype. ``_validate_sglang_kv_cache_dtype`` says why each is there and which label
+# has no entry.
+_SGLANG_STORED_KV_DTYPES = {
+    "bfloat16": ("torch.bfloat16",),
+    "fp8": ("torch.float8_e4m3fn",),
+    "nvfp4": ("torch.float4_e2m1fn_x2",),
+}
+# The argument SGLang must have resolved, for a label whose stored dtype does not say which KV cache it is.
+# SGLang stores its two FP4 recipes, ``nvfp4`` and ``fp4_mx_block16``, in one torch dtype, and the pool of a
+# model without MLA attention takes its recipe from the argument. ``fp8`` has no entry, although SGLang stores
+# its ``mxfp8`` pool in the dtype of ``fp8_e4m3`` as well: ``_validate_sglang_kv_cache_dtype`` says so.
+_SGLANG_KV_CACHE_ARGUMENTS = {"nvfp4": "nvfp4"}
+
+
+def _validate_sglang_kv_cache_dtype(cell: FPMCell, producer: object, path: Path) -> None:
+    """Refuse an SGLang rank artifact whose engine did not store the KV cache its cell is labelled with.
+
+    Every row of a cell carries the cell's ``kv_cache_dtype`` as its KV-cache mode, and AISim's reader matches
+    that label exactly. The cell builder writes the label ``bfloat16`` as ``--kv-cache-dtype auto`` and the
+    label ``fp8`` as ``fp8_e4m3`` (sglang_fpm_builder.py, ``_KV_CACHE_DTYPES``). SGLang makes its own choice
+    of ``auto``, at two moments (read in its source at v0.5.22 and v0.5.23, under ``python/sglang/srt``; the
+    collector README, "KV cache of a bfloat16 cell", names the rules):
+
+    - when it resolves its arguments, where its overrides turn ``auto`` into ``fp8_e4m3`` for some
+      architectures (``arg_groups/overrides.py``). The launcher records what resolution left as
+      ``producer.kv_cache_dtype`` (runtime/sglbench_launcher.py, ``_resolved_settings``);
+    - when the engine is built, in every scheduler process once it has loaded the model: with ``auto`` the
+      pool gets the dtype of the model, or an FP8 dtype when the quantization config of the model asks for an
+      FP8 KV cache (``mem_cache/kv_cache_dtype.py``, ``configure_kv_cache_dtype``). The recorder reads the
+      dtype the pool was built with, ``ModelRunner.kv_cache_dtype`` (``model_executor/model_runner.py``), in
+      every scheduler process, the driver requires all of them to report the same one, and writes its text
+      as ``producer.kv_cache_stored_dtype`` (runtime/sglbench_recorder.py, runtime/sglbench_driver.py).
+
+    A ``bfloat16`` cell of such a checkpoint completes and passes every other rule of this module, and its
+    times, measured with an FP8 KV cache, would be published under the label ``bfloat16``. This rule holds
+    the stored dtype against the label, for every rank file of every SGLang cell, whatever the plan says of
+    expert layers and also for a caller without a plan.
+
+    AISim has four KV-cache labels: the three that ``--fpm-kv-cache-dtypes`` can name (capabilities.py,
+    ``_normalize_kv_dtype``: ``bfloat16``, ``fp8`` and ``int8``), and ``nvfp4``, which it infers for a
+    checkpoint whose quantization config declares an NVFP4 KV cache. A plan made today carries one of the
+    first three. Planning refuses a checkpoint whose own KV cache is NVFP4, unless the option names another
+    dtype for its cells (capabilities.py, ``checkpoint_fmha_quant_mode``, with the text ``unsupported FPM
+    KV-cache dtype 'nvfp4'``). The rule of ``nvfp4`` is there for a caller that hands this function a cell
+    with that label, and for a plan once planning admits it. What each label stands for:
+
+    - ``bfloat16`` stands for ``torch.bfloat16`` only. A float16 pool is refused, although its values are
+      as wide: AISim has no KV-cache mode for float16, so its rows would carry ``bfloat16`` as their
+      KV-cache mode and as their attention mode, and a lookup for a bfloat16 engine would match a time
+      measured with a float16 pool. SGLang loads many checkpoints in float16: one whose config names
+      float16, and one whose config names float32 or no dtype unless the model is a Gemma
+      (``configs/model_config.py``, ``_get_and_verify_dtype``). A ``bfloat16`` cell of such a checkpoint
+      runs to the end in its pod and publishes no row, until the writer and the reader carry a mode of
+      their own for float16;
+    - ``fp8`` stands for ``torch.float8_e4m3fn`` only, the dtype SGLang stores for ``fp8_e4m3`` on an NVIDIA
+      GPU. Its other FP8 dtypes are the one of ``fp8_e5m2``, which no cell asks for, and the one of an AMD
+      GPU, which the launcher refuses. SGLang stores ``torch.float8_e4m3fn`` for its argument ``mxfp8`` as
+      well, which builds another pool. No cell asks for that argument and no override of SGLang read at
+      either tag gives it, and the argument of an ``fp8`` cell is not compared: the files of a pod that ran
+      ``mxfp8`` would pass for an ``fp8`` cell;
+    - ``nvfp4`` stands for ``torch.float4_e2m1fn_x2`` together with a resolved argument of ``nvfp4``. The
+      cell builder passes the label on to SGLang under the same name, and SGLang stores that dtype for it
+      (``mem_cache/kv_cache_dtype.py``). It stores the same dtype for its other FP4 recipe, the argument
+      ``fp4_mx_block16``. For a model without MLA attention the pool takes its recipe from the argument:
+      SGLang's resolver of the recipe takes the argument and refuses the dtype, which names no recipe
+      (``layers/quantization/fp4_kv_cache_quant_method.py``, ``resolve_kv_cache_quant``). So for this label
+      ``producer.kv_cache_dtype`` is compared as well, and a block without it is refused. For a model with
+      MLA attention SGLang builds no engine with ``nvfp4``: the argument makes ``trtllm_mha`` the decode
+      backend (``arg_groups/kv_cache_hook.py``), and that backend refuses such a model
+      (``layers/attention/attention_registry.py``);
+    - ``int8``, which only ``--fpm-kv-cache-dtypes`` gives, has no rule. The cell builder refuses such a cell
+      when it is rendered, so no pod writes a file for it.
+
+    A label without a rule is refused, whatever the file records, so that no row is published with a
+    KV-cache mode that nothing compared.
+
+    ``producer.kv_cache_stored_dtype`` must be there as a string: a file without the key, or with another
+    value, is refused. For the labels ``bfloat16`` and ``fp8``, ``producer.kv_cache_dtype`` is named in the
+    refusal and compared with nothing: the resolved argument is not the stored dtype, and a block without it
+    is not refused for that. The launcher writes its key before it builds the engine, and the driver writes
+    the stored dtype once every recorder header was accepted, so the result files of every run that
+    completed hold both. A launcher of an earlier revision wrote neither. Its result files belong to a plan
+    of that source revision, and the revision is part of the plan hash (planner.py, ``aic_revision``), so
+    under a plan made from this source such a file is refused for its plan before this rule
+    (``_validate_collector_provenance``). Where ``FPM_COLLECTOR_SOURCE_REVISION`` holds the revision at one
+    value, such a file reaches this rule and is refused by it for the missing key.
+
+    Not covered: a pool whose dtype is not the model runner's. The unified KV pool of DeepSeek V4, which
+    ``SGLANG_HACK_FLASHMLA_BACKEND=unified_kv_triton`` selects on an AMD GPU, does not follow
+    ``--kv-cache-dtype`` in either direction: it stores bfloat16, and FP8 under
+    ``SGLANG_DSV4_UNIFIED_KV_FP8`` (``model_executor/pool_configurator.py``, ``DSV4PoolConfigurator``), so
+    the recorded dtype would not be that pool's. The launcher refuses an AMD GPU, and the cells of DeepSeek
+    V4 are refused today, when they are rendered or in the pod. The README section named above says where
+    the two variables take effect. And at v0.5.23 the pool of a MiniMax-M3 checkpoint with NVFP4 packed
+    experts, on a Blackwell GPU, packs its keys and values as NVFP4 while the argument must be ``fp8_e4m3``
+    and the runner holds the FP8 dtype (``mem_cache/minimax_m3_nvfp4_pool.py``, ``MiniMaxM3Nvfp4KVPool``),
+    so an ``fp8`` cell of such a checkpoint would pass over an NVFP4 pool. The cells of MiniMax-M3 are
+    refused when they are rendered.
+
+    What ran: on 2026-11-25 this rule accepted the rank files of five smoke cells of a dense model
+    (``Qwen/Qwen3-0.6B``) that the launcher wrote on H200 GPUs, collected through AISim's collector. With
+    SGLang 0.5.23: a prefill cell on one GPU for each of the labels ``bfloat16`` and ``fp8``, and a
+    ``bfloat16`` prefill cell at a tensor-parallel size of 2. With SGLang 0.5.22: a decode cell on one GPU
+    for each of the two labels. The ``bfloat16`` cells recorded the stored dtype ``torch.bfloat16`` and the
+    resolved argument ``auto``, the ``fp8`` cells ``torch.float8_e4m3fn`` and ``fp8_e4m3``. The files of
+    each cell were then held against every other label, by a call of ``validate_native_collection`` with
+    the label of the cell replaced, and each was refused with a text of this rule (``nvfp4`` had no rule
+    then). The files of the runs are not kept in this repository.
+
+    Not run on an engine: a checkpoint for which SGLang makes an FP8 pool of ``auto``, which is the case
+    this rule is there for; a model that SGLang loads in float16; a cell of a MoE plan and a cell under DP
+    attention with the two keys; a refusal inside a collection; a cell labelled ``nvfp4``. These have run
+    in the tests only, on typed-in files and on the files the launcher writes there with a FAKE in the
+    place of SGLang, whose FAKE scheduler holds a FAKE dtype. The rule of ``nvfp4`` was read in SGLang's
+    source at v0.5.22 and v0.5.23: no model config packaged with AISim gives a cell that label, and SGLang
+    accepts the argument on a Blackwell GPU only (``arg_groups/kv_cache_hook.py``,
+    ``handle_kv4_compatibility``).
+    """
+    label = cell.kv_cache_dtype
+    block = producer if isinstance(producer, dict) else {}
+    resolved = block.get("kv_cache_dtype")
+    if "kv_cache_stored_dtype" in block:
+        stored = block["kv_cache_stored_dtype"]
+        found = repr(stored)
+    else:
+        stored = None
+        found = "no producer.kv_cache_stored_dtype"
+    allowed = _SGLANG_STORED_KV_DTYPES.get(label)
+    if allowed is None:
+        raise ValueError(
+            "native SGLang rank artifact cannot be held against the KV cache of its cell: no rule says which "
+            f"producer.kv_cache_stored_dtype the cell's kv_cache_dtype {label!r} stands for, found {found} "
+            f"(producer.kv_cache_dtype {resolved!r}): {path}"
+        )
+    stands_for = " or ".join(repr(name) for name in allowed)
+    argument = _SGLANG_KV_CACHE_ARGUMENTS.get(label)
+    if argument is not None:
+        stands_for += f" with producer.kv_cache_dtype {argument!r}"
+    if not isinstance(stored, str) or stored not in allowed or (argument is not None and resolved != argument):
+        raise _InvalidGlmMeasurement(
+            "native SGLang rank artifact did not store the KV cache of its cell: the cell's kv_cache_dtype "
+            f"{label!r} stands for producer.kv_cache_stored_dtype {stands_for}, "
+            f"found {found} (producer.kv_cache_dtype {resolved!r}): {path}"
+        )
+
+
+def _validate_sglang_moe_producer(cell: FPMCell, producer: object, path: Path) -> None:
+    """Refuse an SGLang rank artifact whose pod did not run a MoE cell the way its plan describes it.
+
+    The rows of a cell take their labels from the plan: the parallel strategy and the tensor-parallel,
+    data-parallel and expert-parallel sizes are the cell's. The pod decides two things by itself
+    (runtime/sglbench_launcher.py) and records them in the producer block: the sizes SGLang resolved
+    (``tp_size``, ``attn_dp_size`` and the ``moe`` block) are written by the launcher, ``content`` by
+    runtime/sglbench_driver.py, ``_own_producer_facts``:
+
+    - the content. Without a content word the launcher sends dataset text only when the model config it loaded
+      shows expert layers. A pod that finds none sends seeded token ids, whose routing to the experts is not
+      that of text;
+    - the layout. Without DP attention the launcher accepts two expert-parallel sizes at any tensor-parallel
+      size: 1, and the tensor-parallel size itself. The first is the layout of a pure TP cell, where every
+      rank holds a slice of every expert, and the second that of a TEP cell. The launcher is not told
+      which of the two its cell is, so a command whose ``--ep-size`` does not fit the cell (a TEP command that
+      reached the pod without the flag, a pure TP command with it) runs the other layout. (Under DP attention
+      the launcher requires ``ep_size == tp_size``.)
+
+    Each such run completes and passes every other rule of this module. This rule holds them against the cell:
+    the content source must be dataset text, and the three recorded sizes must be the ones SGLang resolves for
+    the cell. A pod that found no expert layers records no ``moe`` block and is refused here as well.
+
+    The mapping, for the cells planning admits for this backend (planner.py,
+    ``_require_sglang_launcher_cells``). SGLang's ``tp_size`` counts every rank of the engine, so it is the
+    cell's ``tp`` times its ``dp``; its ``ep_size`` is the cell's ``moe_ep``; its ``attn_dp_size`` is the
+    cell's ``dp``. For the one-GPU cell, a pure TP cell and a TEP cell that is ``tp``, ``moe_ep`` and 1: N, 1
+    and 1 for a pure TP cell of N GPUs and N, N and 1 for its TEP cell, so the second size alone tells the
+    two apart. For a DEP cell of D ranks it is D, D and D.
+
+    A pod that ran a DEP cell without ``--attn-dp-size``, or with the sizes of another GPU count, writes
+    another number of rank files and is refused before this rule, by the ``dp`` block rule of
+    ``validate_native_collection`` (``native DP metadata mismatch``). The third size is compared all the same,
+    so that the labels the launcher writes itself are not the only evidence: the ``dp`` block and the rank of
+    every forward-pass record are such labels, a pod that ran two tensor-parallel ranks under the labels of two
+    data-parallel ranks would pass every other rule, and ``attn_dp_size`` is what SGLang resolved.
+
+    Each of the three sizes must be there as an int, and a bool is not one. A producer block without
+    ``attn_dp_size`` is refused like a block without one of the other two sizes. The launcher writes the key
+    before it builds the engine, with 1 for a run without DP attention (runtime/sglbench_launcher.py,
+    ``_resolved_settings``), so the result files of every run that completed hold it. The launcher wrote no such
+    key before it ran DP attention. A result file of that time belongs to a plan of that source revision. The
+    revision is part of the plan hash (planner.py, ``aic_revision``), so under a plan made from this source such
+    a file is refused for its plan before this rule (``_validate_collector_provenance``). Where
+    ``FPM_COLLECTOR_SOURCE_REVISION`` holds the revision at one value, such a file gets past that rule. It
+    holds no ``kv_cache_stored_dtype`` either, so the KV-cache rule, which is made for every rank file before
+    this one, refuses it (``_validate_sglang_kv_cache_dtype``). A block that holds the KV-cache keys and no
+    ``attn_dp_size`` is refused by this rule.
+
+    What ran (the collector README, "DEP cells", has the whole account): the mapping was read in SGLang's
+    source at v0.5.22 and v0.5.23 (``python/sglang/srt/runtime_context.py``, ``derive_attn_tp_size`` and
+    ``num_dp_ranks_of``). On 2026-11-18 this rule accepted the rank files of the DEP cells of two ranks that
+    the launcher wrote on H200 GPUs, the cells of a smoke grid at each release and the cells of the default
+    grid at v0.5.23, with the recorded sizes 2, 2 and 2. On 2026-11-23 it accepted the rank files of the pure TP
+    cells of two GPUs with the recorded sizes 2, 1 and 1: the cells of a smoke grid at each release and the cells
+    of the default grid at v0.5.23. Inside a collection its refusals have run in the tests only, on typed-in
+    files. Called by hand on the rank files of one smoke campaign of the default preset at v0.5.23, it refused
+    each of the DEP, pure TP and TEP results for the cells of the other two layouts.
+    """
+    content = producer.get("content") if isinstance(producer, dict) else None
+    source = content.get("source") if isinstance(content, dict) else None
+    if source != _SGLANG_TEXT_CONTENT_SOURCE:
+        raise _InvalidGlmMeasurement(
+            "native SGLang rank artifact of a MoE plan did not send dataset text: "
+            f"expected producer.content.source {_SGLANG_TEXT_CONTENT_SOURCE!r}, found {source!r}: {path}"
+        )
+    moe = producer.get("moe")
+    found = (
+        producer.get("tp_size"),
+        moe.get("ep_size") if isinstance(moe, dict) else None,
+        producer.get("attn_dp_size"),
+    )
+    expected = (cell.topology.tp * cell.topology.dp, cell.topology.moe_ep, cell.topology.dp)
+    # ``type`` and not ``isinstance``: True equals 1, and a size is never a bool.
+    if any(type(size) is not int for size in found) or found != expected:
+        raise _InvalidGlmMeasurement(
+            "native SGLang rank artifact of a MoE plan did not run the layout of its cell: "
+            f"expected producer.tp_size {expected[0]}, producer.moe.ep_size {expected[1]} and "
+            f"producer.attn_dp_size {expected[2]}, found {found[0]!r}, {found[1]!r} and {found[2]!r}: {path}"
+        )
+
+
+def _validate_sglang_dense_producer(cell: FPMCell, producer: object, path: Path) -> None:
+    """Refuse an SGLang rank artifact whose pod did not run a cell of a dense plan in the layout of the cell.
+
+    The plan of a model without expert layers holds tensor-parallel cells only (planner.py,
+    ``_require_sglang_launcher_cells``): the one-GPU cell and a cell for each larger tensor-parallel size,
+    each with one data-parallel rank. The rows of a cell take the tensor-parallel size from the plan. The
+    launcher is not told it (runtime/sglbench_launcher.py): it records the ``tp_size`` SGLang resolved and
+    has the driver wait for that many scheduler processes (``_resolved_settings``). So a command that reached
+    the pod with another ``--tp-size``, or without one, runs, completes and passes every other rule of this
+    module, and its times would be published under the tensor-parallel size of the cell.
+
+    This rule holds three keys of the producer block against the cell:
+
+    - ``tp_size`` must be the cell's ``tp``;
+    - ``attn_dp_size`` must be 1, for the one data-parallel rank of the cell. The launcher admits DP attention
+      only for a model in which it finds expert layers (``_check_dp_attention``). Such a run writes a rank
+      file for each of its ranks and is refused before this rule for their number, by the ``dp`` block rule
+      of ``validate_native_collection`` (``native DP metadata mismatch``). The size is compared all the same,
+      for the reason ``_validate_sglang_moe_producer`` gives;
+    - ``moe`` must be null or a block whose ``ep_size`` is 1. The launcher's test for expert layers
+      (runtime/sglbench_compat.py, ``EXPERT_KEYS``: a truthy value of one of six config keys) is wider than
+      the plan's (capabilities.py, ``_is_moe``: a count above 1 in one of three of them), so a model the plan
+      takes for dense can be one the launcher takes for a MoE model. For such a model the launcher records a
+      ``moe`` block and accepts two expert-parallel sizes (``_check_expert_parallel``). With 1 every
+      tensor-parallel rank holds a slice of every expert, which is tensor parallelism alone and the layout
+      of the cell, so that block is accepted. With the tensor-parallel size every rank holds whole experts,
+      the TEP layout, which no cell of a dense plan describes, so that block is refused. For a model in
+      which the launcher finds no expert layers it records null and refuses every expert-parallel size but
+      1.
+
+    Each of the two sizes must be there as an int, and a bool is not one; so must the ``ep_size`` of a
+    ``moe`` block. A producer block without the ``moe`` key is refused like a block without one of the two
+    sizes: it is no record of a model without expert layers. The launcher writes all three keys before it
+    builds the engine (``_start_up_checks`` writes ``moe``, ``_resolved_settings`` the two sizes), so the
+    result files of every run that completed hold them. A launcher of an earlier revision wrote no
+    ``attn_dp_size``, and one before it no ``moe`` either. Its files are refused before this rule, for
+    their plan or for the dtype of the KV pool, which they do not hold (``_validate_sglang_moe_producer`` has
+    the account). A block that holds the KV-cache keys and lacks one of the three keys is refused by this
+    rule.
+
+    The content source is not compared. The rows of a dense cell say nothing of the content, and a pod of
+    such a cell sends seeded token ids or dataset text: text when it is asked for by name, and when the
+    launcher finds expert layers in the model (the collector README, "MoE cells").
+
+    What ran: on 2026-11-25 this rule accepted the rank files of five smoke cells of a dense model
+    (``Qwen/Qwen3-0.6B``) that the launcher wrote on H200 GPUs, collected through AISim's collector: with
+    SGLang 0.5.23 two prefill cells on one GPU and a prefill cell at a tensor-parallel size of 2, with SGLang
+    0.5.22 two decode cells on one GPU. Each recorded the ``tp_size`` of its cell, an ``attn_dp_size`` of 1
+    and a null ``moe``. Called by hand on those files, the rule refused the files of the one-GPU cell for
+    the cell of two GPUs and the reverse. The files of the runs are not kept in this repository.
+
+    Not run on an engine: a tensor-parallel size above 2, which no test runs either; a model in which the
+    launcher finds expert layers and the plan none, so a ``moe`` block under this rule; a refusal inside a
+    collection. The last two have run in the tests only, on typed-in files and on the files the launcher
+    writes there with a FAKE in the place of SGLang.
+    """
+    block = producer if isinstance(producer, dict) else {}
+    found = (block.get("tp_size"), block.get("attn_dp_size"))
+    expected = (cell.topology.tp, 1)
+    # ``type`` and not ``isinstance``: True equals 1, and a size is never a bool.
+    if any(type(size) is not int for size in found) or found != expected:
+        raise _InvalidGlmMeasurement(
+            "native SGLang rank artifact of a dense plan did not run the layout of its cell: "
+            f"expected producer.tp_size {expected[0]} and producer.attn_dp_size {expected[1]}, "
+            f"found {found[0]!r} and {found[1]!r}: {path}"
+        )
+    if "moe" not in block:
+        found_moe = "no producer.moe"
+    elif block["moe"] is None:
+        return
+    else:
+        moe = block["moe"]
+        ep_size = moe.get("ep_size") if isinstance(moe, dict) else None
+        if type(ep_size) is int and ep_size == 1:
+            return
+        found_moe = f"producer.moe.ep_size {ep_size!r}"
+    raise _InvalidGlmMeasurement(
+        "native SGLang rank artifact of a dense plan did not run the layout of its cell: "
+        f"expected producer.moe null or producer.moe.ep_size 1, found {found_moe}: {path}"
+    )
+
+
 def validate_native_collection(
     cell: FPMCell,
     raw_root: Path,
     *,
+    expected_backend: str = "vllm",
+    expected_bundle_sha256: str | None = None,
+    expected_container_sha256: str | None = None,
+    expected_grid_digest: str | None = None,
     expected_plan_sha256: str | None = None,
     expected_attempt_id: str | None = None,
+    expected_moe: bool | None = None,
+    expected_points: SglangPointsSource | None = None,
     deployment: FpmDeploymentProfile | None = None,
 ) -> NativeCollection:
-    """Validate a complete native rank set and return synchronized measurements."""
+    """Validate a complete native rank set and return synchronized measurements.
 
+    ``expected_backend`` is the backend of the plan the cell belongs to. A cell carries none, so a caller without
+    a plan validates a vLLM collection.
+
+    ``expected_moe`` says whether the model of that plan has expert layers (``plan_is_moe``). A cell does not
+    carry that either: the one-GPU cell of a plan has the strategy ``single`` for a dense and for a MoE model.
+    When the backend is ``sglang``, what the pod recorded is held against the cell: for True the content and the
+    layout (``_validate_sglang_moe_producer``), for False the layout (``_validate_sglang_dense_producer``). A
+    caller without a plan passes nothing, and neither comparison is then made.
+
+    ``expected_points`` says where the points of the cell come from under that plan (``plan_points_source``):
+    the launcher's generated grid, or the points file the plan froze. When the backend is ``sglang``, what
+    every rank file records about its points is held against it (``_validate_sglang_points_source``). A caller
+    without a plan passes nothing, and the comparison is then not made.
+
+    Two comparisons are made for every rank file of the backend ``sglang``, with or without a plan: the release
+    the launcher checked against the pod's provenance file, and the dtype of the engine's KV pool against the
+    KV-cache label of the cell (``_validate_sglang_kv_cache_dtype``).
+    """
+
+    admitted_schemas = _NATIVE_SCHEMAS_BY_BACKEND.get(expected_backend)
+    if admitted_schemas is None:
+        raise ValueError(f"no native FPM producer is admitted for backend {expected_backend!r}")
     rank_payloads = _rank_artifacts(raw_root)
     if not rank_payloads:
         raise ValueError(f"integrated runtime emitted no benchmark results for {cell.cell_id}")
@@ -3829,6 +4404,7 @@ def validate_native_collection(
         cell,
         raw_root,
         rank_payloads,
+        expected_backend=expected_backend,
         expected_plan_sha256=expected_plan_sha256,
         expected_attempt_id=expected_attempt_id,
     )
@@ -3840,6 +4416,13 @@ def validate_native_collection(
         )
         memory = deployment.resources.runtime_memory if deployment is not None else None
         expected_hash_block = memory.hash_block_size_tokens if memory is not None else None
+    if expected_backend == "trtllm":
+        _validate_trtllm_attempt(
+            raw_root,
+            rank_payloads,
+            container_sha256=expected_container_sha256,
+            grid_digest=expected_grid_digest,
+        )
     expected_ranks = list(range(cell.topology.dp))
     seen_ranks: set[int] = set()
     canonical_points: list[dict[str, Any]] | None = None
@@ -3847,6 +4430,7 @@ def validate_native_collection(
     run_identity: tuple[str, str] | None = None
     kvwarm_meta: dict[str, Any] | None = None
     kvwarm_seen: object = _KVWARM_UNSEEN
+    initialization_strategies = []
     checkpoint_evidence: list[object] = []
     input_provenance: dict[str, Any] | None = None
     execution_mode: str | None = None
@@ -3863,6 +4447,10 @@ def validate_native_collection(
             or payload.get("artifact_type") != "rank"
         ):
             raise ValueError(f"result is not a PR11509 native rank artifact: {path}")
+        if version not in admitted_schemas:
+            raise ValueError(
+                f"native schema-{version} artifacts are not admitted for backend {expected_backend!r}: {path}"
+            )
         if schema_version is None:
             schema_version = version
         elif version != schema_version:
@@ -3889,6 +4477,8 @@ def validate_native_collection(
             raise ValueError(f"native result is missing coverage/results/iteration_groups: {path}")
         if any(not isinstance(row, dict) or not isinstance(row.get("point"), dict) for row in rows):
             raise ValueError(f"native result has malformed result points: {path}")
+        if expected_backend == "trtllm":
+            _validate_trtllm_producer(cell, payload, path, expected_bundle_sha256)
         evidence = _validate_execution_provenance(
             cell, payload, path, producer_digests=producer_digests, expected_hash_block=expected_hash_block
         )
@@ -3902,6 +4492,23 @@ def validate_native_collection(
                 "native GLM-5.3-Flash producer.vllm_package_version differs from the Collector provenance runtime: "
                 f"expected {backend_version!r}, found {payload['producer']['vllm_package_version']!r}: {path}"
             )
+        if expected_backend == "sglang":
+            # The launcher writes the release it checked, sglang.__version__, into the producer block of every rank
+            # artifact (runtime/sglbench_launcher.py, _start_up_checks). The Collector provenance holds the version
+            # of the installed sglang distribution. A pod where the two differ did not run the release the plan
+            # names.
+            producer = payload.get("producer")
+            launcher_version = producer.get("sglang_version") if isinstance(producer, dict) else None
+            if not isinstance(launcher_version, str) or not launcher_version:
+                raise _InvalidGlmMeasurement(f"native SGLang rank artifact has no producer.sglang_version: {path}")
+            if launcher_version != backend_version:
+                raise _InvalidGlmMeasurement(
+                    "native SGLang producer.sglang_version differs from the Collector provenance runtime: "
+                    f"expected {backend_version!r}, found {launcher_version!r}: {path}"
+                )
+            # The rows of the cell carry its KV-cache label, and SGLang chooses the dtype of an ``auto`` pool
+            # itself. The pod records the dtype every scheduler process stored.
+            _validate_sglang_kv_cache_dtype(cell, producer, path)
         if input_provenance is None:
             input_provenance = evidence
         elif _without_sidecar_names(evidence) != _without_sidecar_names(input_provenance):
@@ -3949,6 +4556,7 @@ def validate_native_collection(
         # (warm_eligible/skip_reason) must agree across DP ranks -- they
         # describe one shared measurement protocol, not per-rank state.
         kvwarm = _validate_kvwarm_contract(cell, payload.get("kvwarm"), path)
+        initialization_strategies.append(kvwarm.get("initialization_strategy") if kvwarm else None)
         kvwarm_regime = (
             None if kvwarm is None else (kvwarm.get("enabled"), kvwarm.get("warm_eligible"), kvwarm.get("skip_reason"))
         )
@@ -4003,7 +4611,7 @@ def validate_native_collection(
                 and kvwarm is not None
                 and (not kvwarm["enabled"] or not kvwarm["warm_eligible"])
             ):
-                raise ValueError(f"native real KV seed regime disagrees with warm-up eligibility: {path}")
+                raise KvWarmProtocolError(f"native real KV seed regime disagrees with warm-up eligibility: {path}")
             if benchmark_id in seed_regimes and seed_regimes[benchmark_id] != seed_regime:
                 raise ValueError(f"native DP ranks disagree on per-point KV seed regime: {path}")
             seed_regimes[benchmark_id] = seed_regime
@@ -4017,6 +4625,8 @@ def validate_native_collection(
         if seen_ids != set(range(1, expected + 1)):
             raise ValueError(f"native benchmark IDs are not contiguous: {path}")
         points.sort(key=lambda item: int(item["benchmark_id"]))
+        if expected_backend == "sglang" and expected_points is not None:
+            _validate_sglang_points_source(expected_points, payload, path, phase=cell.workload_kind, points=points)
         if canonical_points is None:
             canonical_points = points
         elif points != canonical_points:
@@ -4095,6 +4705,14 @@ def validate_native_collection(
     for rank, _elapsed, measured in rank_timings:
         if not math.isclose(measured, measured_iteration_seconds, rel_tol=1e-9, abs_tol=1e-12):
             raise ValueError(f"native measured timing mismatch for rank={rank}")
+    if expected_backend == "sglang" and expected_moe is True:
+        # The last rule, so that a file set another rule refuses keeps the refusal it had.
+        for path, payload in rank_payloads:
+            _validate_sglang_moe_producer(cell, payload.get("producer"), path)
+    if expected_backend == "sglang" and expected_moe is False:
+        # In the place of the rule above, for the plan of a model without expert layers.
+        for path, payload in rank_payloads:
+            _validate_sglang_dense_producer(cell, payload.get("producer"), path)
     if power_statuses:
         skipped = {status: count for status, count in sorted(power_statuses.items()) if status != "measured"}
         logger.info(
@@ -4113,6 +4731,7 @@ def validate_native_collection(
         runtime_grid_digest=run_identity[1],
         kvwarm_meta=kvwarm_meta,
         input_provenance=input_provenance,
+        kvwarm_initialization_strategies=tuple(initialization_strategies),
         artifact_schema_version=schema_version,
         execution_mode=execution_mode,
     )

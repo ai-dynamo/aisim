@@ -83,6 +83,7 @@ CORE_SDK_LEAF_MODULES = [
     "fpm_learned",
     "fpm_model_metadata",
     "glm53flash",
+    "hf_model_files",
     "inference_summary",
     "memory.deepseek_v4",
     "memory.kimi_k3",
@@ -103,6 +104,8 @@ CORE_SDK_LEAF_MODULES = [
     "models.helpers",
     "models.hybrid_moe",
     "models.kimi_k3",
+    "models.kimi_k31_allreduce",
+    "models.kimi_k31_moe",
     "models.llama",
     "models.minimax_m3",
     "models.mistral3",
@@ -112,6 +115,7 @@ CORE_SDK_LEAF_MODULES = [
     "models.nemotron_nas",
     "models.qwen35",
     "models.qwen3vl",
+    "models.qwen4_exp",
     "models.step3p7",
     "models.vit_ops",
     "operations.attention",
@@ -130,6 +134,7 @@ CORE_SDK_LEAF_MODULES = [
     "operations.msa",
     "operations.overlap",
     "operations.util_empirical",
+    "parallel_lists",
     "perf_database",
     # perf_interp.* retired with the Python per-call query stack (#1357 PR-5):
     # per-op interpolation lives in the compiled engine.
