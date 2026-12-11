@@ -92,7 +92,7 @@ def test_lightning_nvfp4_loads_bundled_quant_config_offline(monkeypatch):
 
         assert model.model_family == "NEMOTRONH"
         assert model_config.gemm_quant_mode == common.GEMMQuantMode.fp8_static
-        assert model_config.moe_quant_mode == common.MoEQuantMode.nvfp4
+        assert model_config.moe_quant_mode == common.MoEQuantMode.w4a16_nvfp4
         assert model_config.kvcache_quant_mode == common.KVCacheQuantMode.fp8
     finally:
         sdk_utils.get_model_config_from_model_path.cache_clear()
@@ -278,12 +278,9 @@ def test_qwen36_preserves_explicit_global_gemm_override(hf_id, ffn_name, gemm_mo
 @pytest.mark.parametrize(
     ("hf_id", "backend", "moe_mode"),
     [
-        # vLLM has no weight-only NVFP4 MoE lane: the compressed-tensors
-        # dispatch quantizes activations at run time and serves the w4a4
-        # FP4-tensor-core kernels (collected kernel_source
-        # vllm_compressedtensorsw4a4nvfp4moe_*), so the W4A16_NVFP4 storage
-        # label resolves to the nvfp4 execution mode there (AIC-1748).
-        ("nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4", "vllm", common.MoEQuantMode.nvfp4),
+        # Lightning's ModelOpt mixed export uses use_a16 and Marlin, unlike
+        # the older compressed-tensors w4a4 dispatch (AIC-1748).
+        ("nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4", "vllm", common.MoEQuantMode.w4a16_nvfp4),
         # Qwen3.6 stays on the weight-only profile even on vLLM: it is served
         # through HYBRID's calibrated XPROFILE relation by design (the remap
         # is scoped to architectures with PROVEN w4a4 vLLM dispatch).
@@ -794,7 +791,8 @@ def test_dsv4_nvfp4_experts_preserve_fp8_block_nonexpert_lane(hf_id):
 
 @pytest.mark.parametrize("backend", ["vllm", "trtllm", "sglang"])
 @pytest.mark.parametrize("explicit", [False, True])
-def test_nemotron_super_omni_preserves_backend_and_explicit_moe_modes(backend, explicit):
+@pytest.mark.parametrize("quant_method", ["modelopt", "compressed-tensors"])
+def test_nemotron_super_omni_preserves_backend_and_explicit_moe_modes(backend, explicit, quant_method):
     from aisim_core.sdk.models.helpers import _apply_model_quant_defaults
     from aisim_core.sdk.utils import _infer_quantization_fields
 
@@ -805,6 +803,7 @@ def test_nemotron_super_omni_preserves_backend_and_explicit_moe_modes(backend, e
         "architectures": ["NemotronH_Omni_Reasoning_V3"],
         "llm_config": {
             "quantization_config": {
+                "quant_method": quant_method,
                 "quant_algo": "MIXED_PRECISION",
                 "quantized_layers": {"backbone.layers.1.mixer.experts.0.up_proj": {"quant_algo": "W4A16_NVFP4"}},
             }
@@ -812,7 +811,8 @@ def test_nemotron_super_omni_preserves_backend_and_explicit_moe_modes(backend, e
     }
     raw_config.update(_infer_quantization_fields(raw_config))
     _apply_model_quant_defaults(model_config, raw_config, "NemotronH_Omni_Reasoning_V3", backend)
-    expected = common.MoEQuantMode.nvfp4 if backend == "vllm" and not explicit else common.MoEQuantMode.w4a16_nvfp4
+    w4a4 = backend == "vllm" and not explicit and quant_method == "compressed-tensors"
+    expected = common.MoEQuantMode.nvfp4 if w4a4 else common.MoEQuantMode.w4a16_nvfp4
     assert model_config.moe_quant_mode == expected
 
 

@@ -428,9 +428,9 @@ def test_agg_estimate_resolves_lightning_nvfp4_for_hopper_before_model_construct
     real_get_model = models.get_model
 
     def get_model_with_resolved_moe(model_path, model_config, backend_name):
-        assert model_config.moe_quant_mode == common.MoEQuantMode.nvfp4_wo
+        assert model_config.moe_quant_mode == common.MoEQuantMode.w4a16_nvfp4
         model = real_get_model(model_path, model_config, backend_name)
-        assert model.config.moe_quant_mode == common.MoEQuantMode.nvfp4_wo
+        assert model.config.moe_quant_mode == common.MoEQuantMode.w4a16_nvfp4
         raise ModelConstructionObservedError
 
     monkeypatch.setattr(models, "get_model", get_model_with_resolved_moe)

@@ -1014,10 +1014,11 @@ def resolve_vllm_moe_execution_mode(
     moe_quant_mode: common.MoEQuantMode | None,
     backend_name: str | None,
     architecture: str | None,
+    raw_config: dict | None = None,
 ) -> common.MoEQuantMode | None:
     """Map an HF/label-derived MoE mode to the lane vLLM actually executes.
 
-    For NemotronH checkpoints, vLLM's compressed-tensors dispatch quantizes
+    For compressed-tensors NemotronH checkpoints, vLLM's dispatch quantizes
     activations at run time and serves the FP4-tensor-core (w4a4) kernels
     regardless of the ``W4A16_NVFP4`` ModelOpt storage label (the collected
     kernel_source proves it), so the mode remaps to ``nvfp4`` — the lane the
@@ -1026,12 +1027,15 @@ def resolve_vllm_moe_execution_mode(
     architectures keep it on vLLM too (Qwen3.6's profile is served via the
     HYBRID XPROFILE relation by design). Callers apply this to HF-DERIVED
     modes only — a truly explicit user mode must bypass it
-    (AIC-1748/AIC-1743).
+    (AIC-1748/AIC-1743). ModelOpt mixed-precision exports (including Lightning)
+    use ModelOptNvFp4FusedMoE with use_a16 for W4A16_NVFP4 experts, so they
+    retain the weight-only lane, as the collector does.
     """
     if (
         backend_name == "vllm"
         and architecture in _VLLM_W4A4_MOE_ARCHITECTURES
         and moe_quant_mode == common.MoEQuantMode.w4a16_nvfp4
+        and not (raw_config and _modelopt_targets_only_layer_maps(raw_config))
     ):
         return common.MoEQuantMode.nvfp4
     return moe_quant_mode
@@ -1101,7 +1105,7 @@ def _apply_model_quant_defaults(
     # explicit-is-the-user's-contract doctrine.
     if moe_was_unset:
         model_config.moe_quant_mode = resolve_vllm_moe_execution_mode(
-            model_config.moe_quant_mode, backend_name, architecture
+            model_config.moe_quant_mode, backend_name, architecture, raw_config
         )
 
     # The fills above are assignments; keep the modes this call inferred marked inferred.
@@ -1295,12 +1299,16 @@ def resolve_nvfp4_for_system(
         if gemm_q is None:
             gemm_q = inferred.get("gemm_quant_mode")
         if moe_q is None:
-            moe_q = resolve_vllm_moe_execution_mode(inferred.get("moe_quant_mode"), backend_name, architecture)
+            moe_q = resolve_vllm_moe_execution_mode(
+                inferred.get("moe_quant_mode"), backend_name, architecture, info.get("raw_config", {})
+            )
 
     if gemm_q == common.GEMMQuantMode.nvfp4:
         model_config.gemm_quant_mode = common.GEMMQuantMode.nvfp4_wo
     if moe_q == common.MoEQuantMode.nvfp4:
         model_config.moe_quant_mode = common.MoEQuantMode.nvfp4_wo
+    elif model_config.moe_quant_mode is None and moe_q is not None:
+        model_config.moe_quant_mode = moe_q
     record_inferred_quant_modes(model_config, inferred_kinds)
 
 

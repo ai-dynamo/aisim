@@ -46,6 +46,15 @@ model = RustForwardPassPerfModel.best_available(config)
 print(model.diagnostics()["provenance"])
 ```
 
+For legacy SDK graph construction with `ModelConfig` and `get_model`, omitted
+GEMM/MoE modes retain checkpoint per-layer precision; explicit modes apply uniformly.
+Use `config.replace(gemm_quant_mode=config.gemm_quant_mode)` (or the corresponding
+`moe_quant_mode`) to request a uniform override even when its value equals the
+inferred mode. `config.replace(tp_size=2)` preserves inference, and replacing a
+mode with `None` restores inference. Direct field assignment also records intent.
+Existing `dataclasses.replace` calls remain supported for topology-only copies,
+but cannot distinguish a same-value explicit mode from a copied inferred value.
+
 ### Per-iteration queries
 
 `estimate_forward_pass_time_ms(metrics_by_rank)` prices one iteration from its

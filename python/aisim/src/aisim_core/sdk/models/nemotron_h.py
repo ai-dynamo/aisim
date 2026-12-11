@@ -3,8 +3,6 @@
 
 from __future__ import annotations
 
-import warnings
-
 import aisim_core.sdk.operations as ops
 from aisim_core.sdk import common
 from aisim_core.sdk.errors import InvalidEngineConfigurationError
@@ -106,15 +104,6 @@ class NemotronHModel(BaseModel):
             raw = model_info.get("raw_config", {})
             pattern = model_info["extra_params"].hybrid_override_pattern
             checkpoint = checkpoint_precision(raw)
-            # No packaged table has w4a16_nvfp4 MoE rows. Keep that fallback confined
-            # to routed experts: GEMM has its own W4A16 lane and checkpoint precision.
-            per_layer = "w4a16_nvfp4" not in checkpoint.algos
-            if not per_layer:
-                warnings.warn(
-                    f"{model_info['model_path']}: the checkpoint lists W4A16_NVFP4 layers, which no packaged "
-                    "MoE table measures; routed experts are priced at the global MoE mode.",
-                    stacklevel=2,
-                )
             # The system resolves under the caller's systems root (canonical API systems_paths).
             system, systems_path = model_config.system, model_config.systems_path
             if not model_info["gemm_quant_mode_is_explicit"]:
@@ -128,7 +117,7 @@ class NemotronHModel(BaseModel):
                     systems_path=systems_path,
                     packed_modules=_PACKED_PROJECTIONS,
                 )
-            if per_layer and not model_info["moe_quant_mode_is_explicit"]:
+            if not model_info["moe_quant_mode_is_explicit"]:
                 model._moe_quant_modes = moe_modes(
                     checkpoint,
                     pattern,
@@ -136,7 +125,7 @@ class NemotronHModel(BaseModel):
                     _LAYER_PATHS,
                     model_config.moe_quant_mode,
                     system,
-                    lambda mode: resolve_vllm_moe_execution_mode(mode, backend_name, model_info["architecture"]),
+                    lambda mode: resolve_vllm_moe_execution_mode(mode, backend_name, model_info["architecture"], raw),
                     systems_path=systems_path,
                 )
         except InvalidEngineConfigurationError:

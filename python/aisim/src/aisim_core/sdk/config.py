@@ -3,7 +3,7 @@
 # Includes changes adapted from:
 # https://github.com/ai-dynamo/aiconfigurator/blob/6290c161a354da5250c391bd43372b2e9c6f4a51/aic-core/src/aiconfigurator_core/sdk/config.py
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import TypeVar, Union
 
@@ -191,6 +191,20 @@ class ModelConfig:
     # Exact table-label matching is not independent runtime-precision proof.
     fpm_fmha_quant_mode: common.FMHAQuantMode | None = field(default=None, kw_only=True)
 
+    def replace(self, **changes) -> "ModelConfig":
+        """Copy with overrides, preserving intent even for a same-value quantization override.
+
+        Omitted modes retain their provenance; a supplied mode is explicit unless it is
+        ``None``, which restores inference. Prefer this over ``dataclasses.replace`` when
+        overriding modes: the latter cannot distinguish copied values from supplied ones.
+        """
+        for kind in ("gemm", "moe"):
+            name = f"{kind}_quant_mode"
+            if name in changes:
+                changes[f"_{name}_is_explicit"] = changes[name] is not None
+                changes[f"_{name}_inferred"] = None
+        return replace(self, **changes)
+
     def __setattr__(self, name: str, value) -> None:
         object.__setattr__(self, name, value)
         if name in ("gemm_quant_mode", "moe_quant_mode"):
@@ -213,7 +227,8 @@ class ModelConfig:
             return mode is not None
         inferred = getattr(self, f"_{kind}_quant_mode_inferred")
         if inferred is not None:
-            # shortcut: a replace() setting the value already inferred reads as inferred; assign it instead.
+            # dataclasses.replace cannot distinguish copied and supplied equal values.
+            # ModelConfig.replace records intent for quantization overrides.
             return mode != inferred
         # Legacy rule: without provenance a set mode is explicit, unless a resolver flagged it inferred.
         return flag is not False

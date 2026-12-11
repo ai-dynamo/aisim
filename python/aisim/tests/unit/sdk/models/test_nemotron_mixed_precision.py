@@ -744,18 +744,52 @@ def test_models_without_usable_per_layer_metadata_keep_the_global_modes(model_pa
 
 
 @pytest.mark.parametrize("system", ["gb200", "h200_sxm"])
-def test_lightning_moe_fallback_preserves_checkpoint_projection_precision(system):
+def test_lightning_moe_lane_preserves_checkpoint_projection_precision(system):
     path = "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4"
-    with pytest.warns(UserWarning, match="routed experts are priced at the global MoE mode"):
-        model = get_model(path, ModelConfig(moe_tp_size=1, system=system), backend_name="vllm")
+    model = get_model(path, ModelConfig(moe_tp_size=1, system=system), backend_name="vllm")
     for pipeline, scale in ((model.context_ops, 1), (model.generation_ops, model._mtp_scale_factor)):
         buckets = _buckets(pipeline, scale=scale)
+        assert _buckets(pipeline, ("moe",), scale)["moe"] == {MOE.w4a16_nvfp4: 23}
         # The published Lightning listing declares all 23 shared-expert pairs W4A16_NVFP4.
         for name in ("shared_up_gemm", "shared_down_gemm"):
             assert buckets[name] == {common.GEMMQuantMode.w4a16_nvfp4: 23}
-    with pytest.warns(UserWarning, match="W4A16_NVFP4"):
-        override = get_model(path, ModelConfig(moe_tp_size=1, system=system, gemm_quant_mode=BF16), backend_name="vllm")
+    override = get_model(path, ModelConfig(moe_tp_size=1, system=system, gemm_quant_mode=BF16), backend_name="vllm")
     assert all(set(modes) == {BF16} for modes in _buckets(override.context_ops).values())
+
+
+def test_lightning_default_experts_use_the_collectable_modelopt_lane(monkeypatch):
+    from collector.op_plans import plan
+
+    from aisim_core.sdk.models.helpers import resolve_nvfp4_for_system
+
+    path = "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4"
+    monkeypatch.setenv("COLLECTOR_MODEL_PATH", path)
+    lanes = {case.moe_type for case in plan("moe", "vllm", 100).cases if case.model_name == path}
+    assert lanes == {"w4a16_nvfp4"}
+    config = ModelConfig(moe_tp_size=1, system="gb200")
+    legacy = ModelConfig(moe_tp_size=1)
+    resolve_nvfp4_for_system(legacy, "h200_sxm", path, backend_name="vllm")
+    for model in (get_model(path, config, "vllm"), get_model(path, legacy, "vllm"), _task_model(_task(path), path)):
+        assert {mode.name for mode in _experts(model)} == lanes
+    # An explicit override still selects the caller's uniform lane, even when the
+    # checkpoint's default collector recipe does not collect that precision.
+    explicit = get_model(path, config.replace(moe_quant_mode=MOE.fp8), "vllm")
+    assert _experts(explicit) == {MOE.fp8: 23}
+
+
+def test_dense_w4a16_projection_does_not_change_routed_expert_precision(tmp_path):
+    def edit(section, e_layers):
+        for name, entry in section["quantized_layers"].items():
+            if any(f".layers.{layer}.mixer.experts." in name for layer in e_layers[:10]):
+                entry["quant_algo"] = "FP8"
+        section["quantized_layers"]["backbone.layers.0.mixer.out_proj"] = {"quant_algo": "W4A16_NVFP4"}
+
+    path = _write_super(tmp_path, edit)
+    model = get_model(path, ModelConfig(moe_tp_size=1, system="gb200"), "vllm")
+    for pipeline, scale in ((model.context_ops, 1), (model.generation_ops, model._mtp_scale_factor)):
+        # Independent declaration counts: 10 expert layers FP8, the other 30 NVFP4.
+        assert _buckets(pipeline, ("moe",), scale)["moe"] == {MOE.fp8: 10, MOE.nvfp4: 30}
+        assert _buckets(pipeline, scale=scale)["mamba_out_proj_gemm"][common.GEMMQuantMode.w4a16_nvfp4] == 1
 
 
 def test_mixed_precision_latency_sums_the_per_precision_layers(monkeypatch, tmp_path):
@@ -1031,6 +1065,41 @@ def test_rebuilding_from_a_config_tracks_its_current_quant_modes(monkeypatch):
     assert set(
         _buckets(get_model(SUPER, dataclasses.replace(fresh, tp_size=1), "vllm").context_ops)["mamba_in_proj_gemm"]
     ) == {FP8}
+
+
+@pytest.mark.parametrize("kind", ["gemm", "moe"])
+@pytest.mark.parametrize("task_config", [False, True])
+def test_model_config_replace_preserves_quantization_intent(monkeypatch, tmp_path, kind, task_config):
+    import copy
+
+    monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "1")
+    path = _super_with_fp8_experts(tmp_path)
+    config = (
+        _task(path).build_model_config(role="agg", parallel=(1, 1, 1, 1, 1, 1))
+        if task_config
+        else ModelConfig(moe_tp_size=1, system="gb200")
+    )
+
+    def buckets(config):
+        model = get_model(path, config, "vllm")
+        return _buckets(model.context_ops, ("mamba_in_proj_gemm",) if kind == "gemm" else ("moe",))
+
+    inferred = buckets(config)
+    assert len(next(iter(inferred.values()))) == 2
+    field = f"{kind}_quant_mode"
+    filled = getattr(config, field)
+    same = config.replace(**{field: filled})
+    assert same._quant_mode_is_explicit(kind)
+    assert set(next(iter(buckets(same).values()))) == {filled}
+    # A topology replacement and an unchanged shallow copy retain the split.
+    assert buckets(config.replace(tp_size=2, moe_tp_size=2)) == buckets(copy.copy(config)) == inferred
+    changed = BF16 if kind == "gemm" else MOE.bfloat16
+    assert set(next(iter(buckets(config.replace(**{field: changed})).values()))) == {changed}
+    assert buckets(same.replace(**{field: None})) == inferred
+    assigned = copy.copy(config)
+    setattr(assigned, field, filled)
+    assert set(next(iter(buckets(assigned).values()))) == {filled}
+    assert buckets(config) == inferred  # replacement never changes the original's provenance
 
 
 def test_task_mode_overrides_survive_model_building_yaml_and_recommend(monkeypatch):

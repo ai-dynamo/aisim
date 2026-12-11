@@ -1071,6 +1071,7 @@ class Task:
             self._raw_config.get("architectures", [None])[0]
             if isinstance(self._raw_config.get("architectures"), list)
             else self._raw_config.get("architecture"),
+            self._raw_config,
         )
         return mode if mode is not None else _QUANT_FALLBACKS["moe_quant_mode"]
 

@@ -56,7 +56,9 @@ def _resolve_afd_execution_quantization(model_config, model_path, system_spec, *
         if gemm_q is None:
             gemm_q = inferred.get("gemm_quant_mode")
         if moe_q is None:
-            moe_q = resolve_vllm_moe_execution_mode(inferred.get("moe_quant_mode"), backend_name, architecture)
+            moe_q = resolve_vllm_moe_execution_mode(
+                inferred.get("moe_quant_mode"), backend_name, architecture, info.get("raw_config", {})
+            )
 
     resolved_gemm, resolved_moe = resolve_execution_quantization(
         json.dumps(system_spec), gemm_q.name if gemm_q is not None else None, moe_q.name if moe_q is not None else None
