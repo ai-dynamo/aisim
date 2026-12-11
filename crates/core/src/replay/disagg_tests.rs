@@ -4944,3 +4944,80 @@ fn prefill_placement_receives_replay_hashes_in_both_handoff_orders(
     .unwrap();
     assert_eq!(*seen.borrow(), expected);
 }
+
+/// `DisaggActionQueues::remove` skips its scans for a request with no queued
+/// action. That relies on `queued_by_uuid` counting an action in every queue
+/// it can sit in, also after it moves between them.
+#[test]
+fn removing_a_request_clears_its_actions_from_every_handoff_queue() {
+    fn action(ordinal: u64) -> IssuedHandoffAction {
+        IssuedHandoffAction {
+            id: serde_json::from_value(serde_json::json!(ordinal)).unwrap(),
+            action: HandoffAction::Complete {
+                handoff_id: Uuid::from_u128(u128::from(ordinal)).into(),
+            },
+        }
+    }
+    let [removed, kept, absent] = [1, 2, 3].map(Uuid::from_u128);
+    let mut queues = DisaggActionQueues::default();
+    // One action of each request in every queue: pending, waiting for a
+    // worker of each stage, and deferred behind a busy worker of each stage.
+    for uuid in [removed, kept] {
+        queues.enqueue_all(uuid, [action(1)]);
+        for stage in [
+            SimulationWorkerStage::Prefill,
+            SimulationWorkerStage::Decode,
+        ] {
+            queues.wait_for_worker(uuid, action(2), stage);
+            queues.defer(uuid, action(3), stage, 0);
+        }
+    }
+    let queued = |queues: &DisaggActionQueues, uuid: Uuid| {
+        let deferred = queues
+            .deferred_prefill
+            .values()
+            .chain(queues.deferred_decode.values())
+            .flatten();
+        queues
+            .pending
+            .iter()
+            .chain(&queues.waiting_prefill)
+            .chain(&queues.waiting_decode)
+            .chain(deferred)
+            .filter(|(queued, _)| *queued == uuid)
+            .count()
+    };
+    assert_eq!((queued(&queues, removed), queued(&queues, kept)), (5, 5));
+
+    // A request with nothing queued leaves every queue as it was.
+    queues.remove(absent);
+    assert_eq!((queued(&queues, removed), queued(&queues, kept)), (5, 5));
+
+    queues.remove(removed);
+    assert!(!queues.contains(removed));
+    assert_eq!((queued(&queues, removed), queued(&queues, kept)), (0, 5));
+
+    // A woken action is still queued, so the removal finds it in `pending`.
+    queues.wake_worker_waiters(SimulationWorkerStage::Decode);
+    queues.wake_deferred(SimulationWorkerStage::Prefill, 0);
+    assert_eq!(queued(&queues, kept), 5);
+    queues.remove(kept);
+    assert!(!queues.contains(kept));
+    assert!(queues.is_empty());
+
+    // A request's only action, popped and then parked again, is counted
+    // again: otherwise the removal would return early and leave it queued.
+    for defer in [false, true] {
+        let mut queues = DisaggActionQueues::default();
+        queues.enqueue_all(kept, [action(1)]);
+        let (uuid, popped) = queues.pop_pending().unwrap();
+        assert!(!queues.contains(uuid));
+        if defer {
+            queues.defer(uuid, popped, SimulationWorkerStage::Decode, 0);
+        } else {
+            queues.wait_for_worker(uuid, popped, SimulationWorkerStage::Decode);
+        }
+        queues.remove(kept);
+        assert!(queues.is_empty(), "defer={defer}");
+    }
+}
