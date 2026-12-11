@@ -300,6 +300,9 @@ struct DisaggFlowState {
     /// Shared links for bandwidth-priced transfers; `None` keeps fixed delays.
     links: Option<TransferLinks>,
     conformance_capture: Option<HandoffConformanceCapture>,
+    /// An external workload source drives the run. Its cancellation ends a
+    /// request at once, before the handoff has cleaned up.
+    external_source: bool,
 }
 
 enum PrefillSignalDisposition {
@@ -458,7 +461,21 @@ impl DisaggFlowState {
             stale_transfer_events: 0,
             links,
             conformance_capture: capture_conformance.then(HandoffConformanceCapture::default),
+            external_source: false,
         }
+    }
+
+    /// Whether an external source has cancelled `uuid`, whose handoff may
+    /// still be cleaning up. Its workers go on until they learn of it: a
+    /// worker inside a pass when the pass ends, and a handoff action issued
+    /// earlier when it is applied. What they report for the request from
+    /// then on is dropped: it reaches no router and no client, and stamps
+    /// nothing on the request's record.
+    fn cancelled_by_source(&self, uuid: Uuid) -> bool {
+        self.external_source
+            && self.requests.get(&uuid).is_some_and(|state| {
+                state.terminal_status() == Some(ReplayTerminalStatus::Canceled)
+            })
     }
 
     #[inline(never)]
@@ -694,6 +711,12 @@ impl DisaggFlowState {
         _stats: &mut DisaggRuntimeStats,
     ) -> Result<()> {
         for event in events {
+            let (LifecycleEvent::SourceHeld { request_id, .. }
+            | LifecycleEvent::DestinationReserved { request_id, .. }
+            | LifecycleEvent::TtftMilestone { request_id, .. }) = event;
+            if self.cancelled_by_source(request_id) {
+                continue;
+            }
             match event {
                 LifecycleEvent::SourceHeld {
                     handoff_id,
@@ -927,7 +950,9 @@ impl DisaggFlowState {
                 .push(NormalizedHandoffEvent::DestinationActivated);
         }
         self.state_mut(uuid)?.ready_decode();
-        collector.on_destination_activated(uuid, now_ms);
+        if !self.cancelled_by_source(uuid) {
+            collector.on_destination_activated(uuid, now_ms);
+        }
         #[cfg(test)]
         stats
             .transition_log
@@ -967,7 +992,9 @@ impl DisaggFlowState {
         collector: &mut TraceCollector,
         stats: &mut DisaggRuntimeStats,
     ) -> Result<()> {
-        collector.on_source_released(uuid, now_ms);
+        if !self.cancelled_by_source(uuid) {
+            collector.on_source_released(uuid, now_ms);
+        }
         self.acknowledge_action(uuid, action, outcome, now_ms, collector)?;
         self.process_lifecycle_events(lifecycle_events, now_ms, collector, stats)
     }
@@ -1278,6 +1305,13 @@ where
         // report can express GPU-hours from the mocker's own config.
         let mut collector = TraceCollector::default();
         collector.set_gpus_per_worker(prefill_gpus, decode_gpus);
+        let mut flow = DisaggFlowState::new(
+            handoff_order,
+            config.handoff_latency_ms(),
+            TransferLinks::new(prefill_bandwidth, decode_bandwidth),
+            capture_conformance,
+        );
+        flow.external_source = admission.is_external();
 
         Ok(Self {
             now_ms: 0.0,
@@ -1288,12 +1322,7 @@ where
             decode_engine,
             prefill_placement,
             decode_placement,
-            flow: DisaggFlowState::new(
-                handoff_order,
-                config.handoff_latency_ms(),
-                TransferLinks::new(prefill_bandwidth, decode_bandwidth),
-                capture_conformance,
-            ),
+            flow,
             collector,
             evidence: ReplayEvidenceCollector::default(),
             events: BinaryHeap::new(),
@@ -2599,34 +2628,17 @@ where
         Ok(())
     }
 
-    /// Drop from a finished pass what it produced for the requests an external
+    /// Drop from a finished pass the outputs of the requests an external
     /// source has cancelled. A worker inside a pass learns of a cancelled
     /// handoff when the pass ends: `CancelSource` and `CancelDestination` wait
-    /// for it. Until then the pass still carries those requests' outputs and
-    /// lifecycle events, which an aggregated rank drops at the cancellation.
-    /// The request's prefill is then not reported as completed, its decode
-    /// output is not client-visible and it does not complete; the cancelled
-    /// handoff frees its routes and retires it.
-    fn drop_source_cancelled(
-        &self,
-        output_signals: &mut Vec<OutputSignal>,
-        lifecycle_events: &mut Vec<LifecycleEvent>,
-    ) {
-        if !self.admission.is_external() {
-            return;
-        }
-        let cancelled = |uuid: &Uuid| {
-            self.flow.requests.get(uuid).is_some_and(|state| {
-                state.terminal_status() == Some(ReplayTerminalStatus::Canceled)
-            })
-        };
-        output_signals.retain(|signal| !cancelled(&signal.uuid));
-        lifecycle_events.retain(|event| {
-            let (LifecycleEvent::SourceHeld { request_id, .. }
-            | LifecycleEvent::DestinationReserved { request_id, .. }
-            | LifecycleEvent::TtftMilestone { request_id, .. }) = event;
-            !cancelled(request_id)
-        });
+    /// for it. Until then the pass still carries those requests' outputs,
+    /// which an aggregated rank drops at the cancellation. The request's
+    /// prefill is then not reported as completed, its decode output is not
+    /// client-visible and it does not complete; the cancelled handoff frees
+    /// its routes and retires it. The pass's lifecycle events for it are
+    /// dropped where they are processed.
+    fn drop_source_cancelled(&self, output_signals: &mut Vec<OutputSignal>) {
+        output_signals.retain(|signal| !self.flow.cancelled_by_source(signal.uuid));
     }
 
     /// Apply the side effects of a finished prefill pass.
@@ -2635,10 +2647,10 @@ where
         _worker_idx: usize,
         _completed_requests: usize,
         mut output_signals: Vec<OutputSignal>,
-        mut lifecycle_events: Vec<LifecycleEvent>,
+        lifecycle_events: Vec<LifecycleEvent>,
         engine_events: Observation::Batch,
     ) -> Result<()> {
-        self.drop_source_cancelled(&mut output_signals, &mut lifecycle_events);
+        self.drop_source_cancelled(&mut output_signals);
         self.apply_prefill_observations(engine_events, KvIngestBoundary::PassEnd)?;
         for signal in output_signals {
             self.process_prefill_signal(signal)?;
@@ -2652,12 +2664,12 @@ where
         &mut self,
         rank_id: usize,
         mut output_signals: Vec<OutputSignal>,
-        mut lifecycle_events: Vec<LifecycleEvent>,
+        lifecycle_events: Vec<LifecycleEvent>,
         engine_events: Observation::Batch,
         accept_length_output_tokens: usize,
         accept_length_decode_forwards: usize,
     ) -> Result<()> {
-        self.drop_source_cancelled(&mut output_signals, &mut lifecycle_events);
+        self.drop_source_cancelled(&mut output_signals);
         if let Some(capture) = self.flow.conformance_capture.as_mut() {
             capture.record_after_activation(&Observation::stored_hashes(&engine_events));
         }
@@ -3300,7 +3312,6 @@ where
                 continue;
             }
             changed |= self.drive_decode_workers()?;
-            changed |= self.settle_canceled_in_pass()?;
             // Settle current feedback before observers run, without moving native
             // tick boundaries for feedback that emerges in a later drain iteration.
             if self.admission.holds_passes() {
@@ -3633,8 +3644,8 @@ where
     }
 
     /// End a request whose handoff has completed, so that only its decode
-    /// worker holds it. A committed pass or deferred host-loop cleanup keeps
-    /// it until engine state is released.
+    /// worker holds it. A pass in flight that committed it keeps it until
+    /// that pass ends; a decode rank runs no host loop.
     fn cancel_on_decode_worker(&mut self, uuid: Uuid) -> Result<()> {
         let scheduler_id = self
             .state(uuid)?
@@ -3673,8 +3684,9 @@ where
         self.process_lifecycle_events(effects.lifecycle_events)
     }
 
-    /// Finish the requests cancelled inside a pass or overlap forward which
-    /// has now completed, telling the workload they hold no engine state.
+    /// Finish the requests cancelled inside a decode pass which has now
+    /// completed, and those a prefill worker's host-loop forward kept until
+    /// its observation, telling the workload they hold no engine state.
     /// Returns whether any did.
     fn settle_canceled_in_pass(&mut self) -> Result<bool> {
         if self.canceled_in_pass.is_empty() && self.deferred_prefill_quiescence.is_empty() {
