@@ -2004,8 +2004,9 @@ The following files come from the named Hugging Face configuration files at
 the immutable revisions shown. The FP8 files are unmodified. The NVFP4 files
 are modified: their routed-expert entries other than expert 0 are removed, as
 `src/aisim_core/model_configs/NEMOTRON3_PROVENANCE.md` describes.
+Source-tree paths in this section are relative to `python/aisim/`.
 
-| Packaged file | Upstream file and revision |
+| Source-tree file | Upstream file and revision |
 | --- | --- |
 | `src/aisim_core/model_configs/nvidia--NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4_config.json` | `config.json` from `nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4@ff433f5493e25d631c9f12b5d55c674229923d02` |
 | `src/aisim_core/model_configs/nvidia--NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4_hf_quant_config.json` | `hf_quant_config.json` from `nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4@ff433f5493e25d631c9f12b5d55c674229923d02` |
@@ -2026,12 +2027,14 @@ NVFP4 and Super FP8 use the NVIDIA Nemotron Open Model License,
 https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-nemotron-open-model-license/
 (terms v. December 15, 2025, retrieved 2026-10-28). Ultra uses the OpenMDW
 License Agreement, version 1.1, https://openmdw.ai/license/1-1/. The full
-texts of both are preserved in the adjacent distributed
-`src/aisim_core/model_configs/NEMOTRON3_PROVENANCE.md`.
+texts of both are preserved in the distributed provenance record:
+
+- Source-tree path: `src/aisim_core/model_configs/NEMOTRON3_PROVENANCE.md`.
+- Installed package path: `aisim_core/model_configs/NEMOTRON3_PROVENANCE.md`.
 
 The two license texts are also preserved here so the canonical wheel notice
 and the bundled-config inventory bind both sets of terms. The wording is
-unchanged from the adjacent provenance file above.
+unchanged from the provenance record above.
 
 ```text
 NVIDIA Nemotron Open Model License
