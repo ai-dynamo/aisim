@@ -715,6 +715,21 @@ def test_a_planner_regression_snapshot_times_its_role_in_its_explicit_shape(plan
     assert candidate.metrics["power_w"] is None
 
 
+def test_fitted_snapshot_export_preserves_explicit_hardware_root(planner_snapshots, tmp_path, monkeypatch):
+    system_dir = tmp_path / "systems"
+    system_dir.mkdir()
+    shutil.copy(Path(default_systems_path()) / f"{_SYSTEM}.yaml", system_dir)
+    raw = _planner_request(planner_snapshots["aggregated"], mode="aggregated")
+    raw["engine"]["workers"]["aggregated"]["timing"]["systems_paths"] = [str(system_dir)]
+    raw["engine"]["backend_version"] = "0.19.0"
+    [candidate] = _planner_run(raw).selected_candidates
+    timing = candidate.prediction_config["engine"]["workers"]["aggregated"]["timing"]
+    assert timing["systems_paths"] == [str(system_dir)]
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "empty"))
+    assert _replay(candidate.prediction_config).metrics["mean_ttft_ms"] == candidate.metrics["mean_ttft_ms"]
+
+
 def test_an_aggregated_planner_regression_prices_prefill_decode_and_mixed_passes(planner_snapshots, tmp_path):
     raw = _planner_request(planner_snapshots["aggregated"], mode="aggregated")
     result = _planner_run(raw)
