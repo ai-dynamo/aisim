@@ -205,10 +205,23 @@ selection through `auto`. Explicit `fp8` and `auto` remain unchanged.
 CLI acceptance alone does not establish attention-backend support: dense CUDA
 FlashAttention supports literal BF16 starting with vLLM 0.15.0. When lowering
 Sweeper candidates for older releases, the generator uses `auto` only if the
-checkpoint declares BF16 and has no quantized KV metadata. Otherwise it rejects
-the candidate because it cannot preserve the evaluated precision. The 0.10.2
+checkpoint declares BF16 and has no quantized KV metadata; otherwise it rejects
+the candidate because it cannot preserve the evaluated precision. Dtype resolution
+checks the root declaration before component configs. Inline
+`quantization_config` takes precedence over `hf_quant_config.json`; a KV
+prescription in the selected config, including a nested ModelOpt `quantization`
+block, prevents the BF16-to-`auto` fallback. The 0.10.2
 template also retains its BF16-to-`auto` compatibility mapping for direct calls.
 Verify the runtime's observed cache precision before collecting timings.
+
+NVFP4 deployment requires vLLM 0.21.0 or newer and an SM100-family GPU
+(B200/GB200 or B300/GB300) using FlashInfer MHA attention; MLA is unsupported.
+vLLM 0.20.x accepts the
+dtype flag but lacks the serving attention implementation, so these candidates
+are rejected. An explicitly evaluated incompatible attention backend or GPU
+is also rejected. With no attention backend prescribed, vLLM's CUDA selector
+chooses FlashInfer for NVFP4. This serving requirement is stricter than the SDK's
+NVFP4 memory-geometry version threshold.
 
 Resolved estimator precision takes precedence over the candidate's top-level
 selection. A fitted estimator's `unknown` precision leaves that selection or

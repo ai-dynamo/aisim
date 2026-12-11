@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import shlex
@@ -118,11 +119,15 @@ def _disagg_candidate(**overrides):
 
 @pytest.mark.parametrize(
     ("dtype", "version"),
-    [(None, "0.20.1"), ("bfloat16", "0.20.1"), ("fp8", "0.20.1"), ("nvfp4", "0.20.1"), ("nvfp4", "0.20.0rc1")],
+    [(None, "0.20.1"), ("bfloat16", "0.20.1"), ("fp8", "0.20.1"), ("nvfp4", "0.21.0")],
 )
 def test_vllm_candidate_cache_dtype_in_launch_artifacts(dtype, version):
     request = from_sweeper_candidate(
-        _agg_candidate(kvcache_quant_mode=dtype, backend_version=version),
+        _agg_candidate(
+            kvcache_quant_mode=dtype,
+            backend_version=version,
+            hardware_sku="b200_sxm" if dtype == "nvfp4" else "h200_sxm",
+        ),
         workload={"isl": 128, "osl": 16},
         model_facts=ModelFacts(is_moe=False),
         generator_overrides={"K8sConfig": {"k8s_image": f"example/vllm:{version}"}},
@@ -135,6 +140,79 @@ def test_vllm_candidate_cache_dtype_in_launch_artifacts(dtype, version):
             assert flag not in rendered
         else:
             assert re.search(rf"{flag}['\"]?\s+(?:-\s+)?['\"]?{dtype}\b", rendered)
+
+
+@pytest.mark.parametrize("target", ["dynamo-j2", "llm-d-kustomize"])
+@pytest.mark.parametrize("version", ["0.20.0rc1", "0.20.1", "0.21.0rc1"])
+@pytest.mark.parametrize("hardware", ["h200_sxm", "b200_sxm"])
+def test_vllm_nvfp4_rejects_releases_without_serving_support(target, version, hardware):
+    with pytest.raises(SweeperCandidateError, match="nvfp4 KV cache dtype requires vLLM >= 0.21.0"):
+        from_sweeper_candidate(
+            _agg_candidate(kvcache_quant_mode="nvfp4", backend_version=version, hardware_sku=hardware),
+            workload={"isl": 128, "osl": 16},
+            model_facts=ModelFacts(is_moe=False),
+            deployment_target=target,
+        )
+
+
+@pytest.mark.parametrize(
+    ("hardware", "attention"),
+    [("h200_sxm", None), ("rtx_pro_6000_server", "flashinfer"), ("b200_sxm", "flash_attn")],
+)
+@pytest.mark.parametrize("resolved", [False, True])
+def test_vllm_nvfp4_rejects_unsupported_gpu_or_attention(hardware, attention, resolved):
+    selections = {"kvcache_quant_mode": "nvfp4", "attention_backend": attention}
+    with pytest.raises(SweeperCandidateError, match="SM100-family GPU and FlashInfer"):
+        from_sweeper_candidate(
+            _agg_candidate(
+                backend_version="0.21.0",
+                hardware_sku=hardware,
+                **({"forward_pass_estimators": {"agg": {"config": selections}}} if resolved else selections),
+            ),
+            workload={"isl": 128, "osl": 16},
+            model_facts=ModelFacts(is_moe=False),
+        )
+
+
+def test_vllm_nvfp4_rejects_flashinfer_mla():
+    with pytest.raises(SweeperCandidateError, match="FlashInfer MHA; MLA is unsupported"):
+        from_sweeper_candidate(
+            _agg_candidate(
+                model_name="deepseek-ai/DeepSeek-V3",
+                backend_version="0.21.0",
+                hardware_sku="b200_sxm",
+                kvcache_quant_mode="nvfp4",
+                attention_backend="flashinfer",
+            ),
+            workload={"isl": 128, "osl": 16},
+            model_facts=ModelFacts(is_moe=True),
+        )
+
+
+@pytest.mark.parametrize("hardware", ["b200_sxm", "gb200"])
+def test_vllm_nvfp4_resolved_flashinfer_precision_reaches_both_workers(hardware):
+    request = from_sweeper_candidate(
+        _disagg_candidate(
+            backend="vllm",
+            backend_version="0.21.0",
+            model_name="Qwen/Qwen3-8B",
+            hardware_sku=hardware,
+            kvcache_quant_mode="bfloat16",
+            attention_backend="flash_attn",
+            forward_pass_estimators={
+                role: {"config": {"kvcache_quant_mode": "nvfp4", "attention_backend": "flashinfer"}}
+                for role in ("prefill", "decode")
+            },
+            adapters={},
+        ),
+        workload={"isl": 128, "osl": 16},
+        model_facts=ModelFacts(is_moe=False),
+        deployment_target="llm-d-kustomize",
+    )
+    artifacts = generate_from_request(request)
+    for role in ("prefill", "decode"):
+        container = yaml.safe_load(artifacts[f"patch-{role}.yaml"])["spec"]["template"]["spec"]["containers"][0]
+        assert container["args"][container["args"].index("--kv-cache-dtype") + 1] == "nvfp4"
 
 
 @pytest.mark.parametrize("top_level_dtype", [None, "bfloat16"])
@@ -227,19 +305,72 @@ def test_vllm_unknown_estimator_dtype_preserves_launch_selection(top_level_dtype
         {"torch_dtype": "float16"},
         {},
         {"torch_dtype": "bfloat16", "kv_cache_quant_algo": "fp8"},
-        {"text_config": {"dtype": "float16"}, "torch_dtype": "bfloat16"},
+        {"text_config": {"dtype": "bfloat16"}, "torch_dtype": "float16"},
     ],
 )
 def test_vllm_older_bf16_requires_lossless_auto(monkeypatch, raw_config):
     from aisim_core.sdk import utils
 
-    monkeypatch.setattr(utils, "_load_model_config_from_model_path", lambda *args, **kwargs: raw_config)
+    monkeypatch.setattr(utils, "_load_model_config_documents", lambda *args, **kwargs: ({}, raw_config))
     with pytest.raises(SweeperCandidateError, match="verified BF16 checkpoint"):
         from_sweeper_candidate(
             _agg_candidate(kvcache_quant_mode="bfloat16", backend_version="0.12.0"),
             workload={"isl": 128, "osl": 16},
             model_facts=ModelFacts(is_moe=False),
         )
+
+
+@pytest.mark.parametrize("version", ["0.10.2", "0.11.0", "0.12.0", "0.14.0"])
+@pytest.mark.parametrize(
+    ("root_dtype", "text_dtype", "preserved"),
+    [("bfloat16", "float16", True), ("float16", "bfloat16", False), (None, "bfloat16", True)],
+)
+def test_vllm_bf16_auto_uses_root_dtype_before_text_config(tmp_path, version, root_dtype, text_dtype, preserved):
+    checkpoint = {"text_config": {"dtype": text_dtype}, "torch_dtype": root_dtype}
+    (tmp_path / "config.json").write_text(json.dumps(checkpoint))
+    candidate = _agg_candidate(model_name=str(tmp_path), kvcache_quant_mode="bfloat16", backend_version=version)
+    if not preserved:
+        with pytest.raises(SweeperCandidateError, match="verified BF16 checkpoint"):
+            from_sweeper_candidate(candidate, workload={"isl": 128, "osl": 16}, model_facts=ModelFacts(is_moe=False))
+    else:
+        request = from_sweeper_candidate(
+            candidate, workload={"isl": 128, "osl": 16}, model_facts=ModelFacts(is_moe=False)
+        )
+        artifacts = generate_from_request(request)
+        for name in ("run_0.sh", "k8s_deploy.yaml"):
+            assert re.search(r"--kv-cache-dtype['\"]?\s+(?:-\s+)?['\"]?auto\b", artifacts[name])
+
+
+@pytest.mark.parametrize("layout", ["inline", "sidecar"])
+@pytest.mark.parametrize("kv_key", ["kv_cache_quant_algo", "kv_cache_scheme"])
+def test_vllm_bf16_auto_rejects_nested_modelopt_kv_quantization(tmp_path, layout, kv_key):
+    checkpoint = {"torch_dtype": "bfloat16"}
+    quantization = {
+        "quant_method": "modelopt",
+        "quantization": {"quant_algo": "FP8", kv_key: "FP8"},
+    }
+    if layout == "inline":
+        checkpoint["quantization_config"] = quantization
+    else:
+        (tmp_path / "hf_quant_config.json").write_text(json.dumps(quantization))
+    (tmp_path / "config.json").write_text(json.dumps(checkpoint))
+    with pytest.raises(SweeperCandidateError, match="verified BF16 checkpoint"):
+        from_sweeper_candidate(
+            _agg_candidate(model_name=str(tmp_path), kvcache_quant_mode="bfloat16", backend_version="0.14.0"),
+            workload={"isl": 128, "osl": 16},
+            model_facts=ModelFacts(is_moe=False),
+        )
+
+
+def test_vllm_bf16_auto_inline_quantization_takes_precedence_over_sidecar(tmp_path):
+    (tmp_path / "config.json").write_text(json.dumps({"torch_dtype": "bfloat16", "quantization_config": {}}))
+    (tmp_path / "hf_quant_config.json").write_text(json.dumps({"quantization": {"kv_cache_quant_algo": "FP8"}}))
+    request = from_sweeper_candidate(
+        _agg_candidate(model_name=str(tmp_path), kvcache_quant_mode="bfloat16", backend_version="0.14.0"),
+        workload={"isl": 128, "osl": 16},
+        model_facts=ModelFacts(is_moe=False),
+    )
+    assert request.topology.roles["agg"].extra["kv_cache_dtype"] == "auto"
 
 
 @pytest.mark.parametrize("version", ["0.10.2", "0.20.1"])

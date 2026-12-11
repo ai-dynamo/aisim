@@ -114,12 +114,82 @@ def _flatten_overrides(overrides: Mapping[str, Any] | None) -> dict[str, Any]:
     return raw
 
 
+def _vllm_auto_preserves_bf16(model_path: str) -> bool:
+    from aisim_core.sdk.utils import _load_model_config_documents
+
+    # Inspect the checkpoint declaration, not the SDK's inferred quantization
+    # fields: vLLM gives inline quantization_config precedence over the sidecar.
+    try:
+        _, checkpoint = _load_model_config_documents(model_path, include_processor=False)
+    except Exception as exc:
+        raise SweeperCandidateError("cannot verify that vLLM auto preserves BF16 KV cache precision") from exc
+    dtype_sources = [
+        checkpoint,
+        *(checkpoint.get(key) or {} for key in ("text_config", "vision_config", "encoder_config")),
+    ]
+    # vLLM checks the root dtype before falling back to component configs.
+    model_dtype = next(
+        (
+            section.get("dtype") or section.get("torch_dtype")
+            for section in dtype_sources
+            if section.get("dtype") or section.get("torch_dtype")
+        ),
+        None,
+    )
+    quantization = checkpoint.get("quantization_config")
+    if quantization is None:
+        quantization = checkpoint.get("hf_quant_config")
+    quantization = quantization or {}
+    # Approve only the absence of a KV prescription. In particular, ModelOpt
+    # can select FP8 from a nested quantization block even when the SDK leaves
+    # its inferred root kv_cache_quant_algo unset.
+    kv_keys = ("kv_cache_quant_algo", "kv_cache_scheme", "kv_cache_quant_method", "kv_cache_dtype")
+    has_kv_prescription = any(
+        section.get(key) is not None
+        for section in (checkpoint, quantization, quantization.get("quantization") or {})
+        for key in kv_keys
+    )
+    return model_dtype == "bfloat16" and not has_kv_prescription
+
+
+def _validate_vllm_nvfp4(config: Mapping[str, Any], role: str, resolved: Mapping[str, Any]) -> None:
+    from aisim_core.sdk.utils import _load_model_config_from_model_path
+
+    from ..facts.request_resolution import hardware_key_for_system
+
+    hardware = _role_hardware_sku(config, role, fallback=config["hardware_sku"])
+    attention = resolved.get("attention_backend")
+    if attention in (None, "unknown"):
+        attention = config.get("attention_backend")
+    if attention == "unknown":
+        attention = None
+    # vLLM 0.21 adds NVFP4 through FlashInfer's TRTLLM-gen kernels, which
+    # require SM100-family GPUs. The CUDA selector filters out FlashAttention
+    # for this dtype and selects FlashInfer when no backend is prescribed.
+    if hardware_key_for_system(hardware) not in {"b200", "gb200"} or (
+        attention is not None and str(attention).lower() != "flashinfer"
+    ):
+        raise SweeperCandidateError(
+            "NVFP4 KV cache deployment requires an SM100-family GPU and FlashInfer attention; "
+            f"got hardware={hardware!r}, attention_backend={attention!r}"
+        )
+    try:
+        model = _load_model_config_from_model_path(config["model_name"], include_processor=False)
+    except Exception as exc:
+        raise SweeperCandidateError("cannot verify FlashInfer MHA support for NVFP4 KV cache") from exc
+    text = model.get("text_config") or model
+    if text.get("kv_lora_rank") is not None:
+        # FlashInfer's MLA backend is separate and does not support NVFP4.
+        raise SweeperCandidateError("NVFP4 KV cache deployment requires FlashInfer MHA; MLA is unsupported")
+
+
 def _vllm_cache_dtype(config: Mapping[str, Any], role: str, backend_version: str) -> str | None:
     dtype = config.get("kvcache_quant_mode")
     # Fitted estimators use "unknown" as an identity sentinel, not a serving
     # choice. Only a known resolved precision supersedes the user's selection.
     estimator = (config.get("forward_pass_estimators") or {}).get(role) or {}
-    resolved_dtype = (estimator.get("config") or {}).get("kvcache_quant_mode")
+    resolved = estimator.get("config") or {}
+    resolved_dtype = resolved.get("kvcache_quant_mode")
     if resolved_dtype not in (None, "unknown"):
         dtype = resolved_dtype
     if dtype is None:
@@ -127,29 +197,22 @@ def _vllm_cache_dtype(config: Mapping[str, Any], role: str, backend_version: str
     dtype = "bfloat16" if dtype == "bf16" else dtype
     if dtype not in ("auto", "bfloat16", "fp8", "nvfp4"):
         raise SweeperCandidateError(f"vLLM cannot represent candidate.config.kvcache_quant_mode={dtype!r}")
-    minimum = {"bfloat16": "0.15.0", "nvfp4": "0.20.0rc1"}
-    if dtype not in minimum or backend_version == "current":
+    minimum = {"bfloat16": "0.15.0", "nvfp4": "0.21.0"}
+    if dtype not in minimum:
         return dtype
     try:
-        supported = Version(backend_version) >= Version(minimum[dtype])
+        supported = backend_version == "current" or Version(backend_version) >= Version(minimum[dtype])
     except InvalidVersion as exc:
         raise SweeperCandidateError(f"cannot verify KV cache dtype for vLLM {backend_version!r}") from exc
     if supported:
+        if dtype == "nvfp4":
+            _validate_vllm_nvfp4(config, role, resolved)
         return dtype
-    if dtype == "bfloat16":
-        # The older dense CUDA backends cannot execute literal BF16, even in
-        # releases whose CLI accepts it. Auto is lossless only for a BF16
-        # checkpoint without a quantized KV prescription.
-        from aisim_core.sdk.utils import _load_model_config_from_model_path
-
-        try:
-            raw = _load_model_config_from_model_path(config["model_name"], include_processor=False)
-        except Exception as exc:
-            raise SweeperCandidateError("cannot verify that vLLM auto preserves BF16 KV cache precision") from exc
-        text = raw.get("text_config") or raw
-        model_dtype = text.get("dtype") or text.get("torch_dtype") or raw.get("dtype") or raw.get("torch_dtype")
-        if model_dtype == "bfloat16" and raw.get("kv_cache_quant_algo") is None:
-            return "auto"
+    # The older dense CUDA backends cannot execute literal BF16, even in
+    # releases whose CLI accepts it. Auto is lossless only for a BF16
+    # checkpoint without a quantized KV prescription.
+    if dtype == "bfloat16" and _vllm_auto_preserves_bf16(config["model_name"]):
+        return "auto"
     raise SweeperCandidateError(
         f"explicit {dtype} KV cache dtype requires vLLM >= {minimum[dtype]}; "
         "older BF16 deployments require a verified BF16 checkpoint without quantized KV metadata"
