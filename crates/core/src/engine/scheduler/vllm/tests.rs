@@ -4337,6 +4337,7 @@ mod kv_connector {
         let attribution = |g1, host| CacheTierAttribution {
             g1_reused_input_tokens: g1,
             host_reused_input_tokens: host,
+            g3_reused_input_tokens: 0,
         };
         let admissions: Vec<_> = pass
             .admissions
@@ -4641,6 +4642,7 @@ mod kv_connector {
             Some(CacheTierAttribution {
                 g1_reused_input_tokens: 0,
                 host_reused_input_tokens: 20,
+                g3_reused_input_tokens: 0,
             })
         );
         connector.close().unwrap();

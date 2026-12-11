@@ -1382,6 +1382,7 @@ where
                 .collector
                 .completion_feedback_snapshot(kind != ReplayTelemetrySampleKind::Baseline),
             host_caches,
+            g3: self.collector.g3_in_window(self.engine.g3_stats()),
             sample_ordinal,
             kind,
             interval_start_ms,
