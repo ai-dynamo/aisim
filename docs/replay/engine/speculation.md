@@ -388,10 +388,11 @@ timing model are not necessarily supported by Replay; see
 ### Measured SD-round FPM
 
 Ordinary `predict` can consume an explicitly tagged EAGLE3 profile through
-`engine.fpm_profile`, including HBM-only AgentX traffic. Each deployment records
-the [SD execution identity](../../perf-model/methods/whole-forward.md#recorded-speculative-round-identity)
+`engine.ais_perf_model.fpm_profile`, including HBM-only AgentX traffic. Each
+deployment records the
+[SD execution identity](../../perf-model/methods/whole-forward.md#recorded-speculative-round-identity)
 and observed linear-cache `runtime_memory`. Select `fpm_interpolation`, direct
-interpolation and deny fallback in the worker's timing configuration; `nextn`
+interpolation and deny fallback in `engine.ais_perf_model`; `nextn`
 must match the recorded depth. For three drafts and mean total acceptance length
 2.78, use `nextn: 3` and `nextn_accepted: 1.78`. Leave `engine.speculation`
 unset: the registered-scheme configuration above models analytical draft work

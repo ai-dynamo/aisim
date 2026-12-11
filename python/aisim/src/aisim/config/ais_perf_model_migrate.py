@@ -6,6 +6,8 @@
 ``migrate_mapping`` takes a predict, recommend or search config as read from
 its file and returns the same config with every old estimator field replaced
 by ``engine.ais_perf_model`` or ``search_space.ais_perf_model``.
+``saved_mapping`` does the same for a config that AISim dumped, so that the
+file AISim saves states the key and not the fields.
 
 The conversion is all or nothing. When one old field cannot be moved, nothing
 is moved and ``CannotConvert`` lists every such field. Before a result is
@@ -45,7 +47,7 @@ from .ais_perf_model import (
     written_old_keys,
 )
 
-__all__ = ["CannotConvert", "MigrationCheckError", "migrate_mapping"]
+__all__ = ["CannotConvert", "MigrationCheckError", "migrate_mapping", "saved_mapping"]
 
 # What the legacy ``forward_model`` field of a worker selects.
 _MODE_BY_FORWARD_MODEL = {"op_level": "op_level", "fpm": "fpm_interpolation"}
@@ -503,7 +505,10 @@ def _rewritten(written: Any, anchored: Any, cwd: str, config_dirs: Sequence[str]
 def _for_config_file(path: str, cwd: str, config_dirs: Sequence[str], notes: list[str]) -> str:
     """Return a relative path of the old fields as the converted config writes it, and note the change."""
     rewritten_as = f"path {path!r} (relative to the working directory) rewritten as"
-    if len(config_dirs) > 1:
+    if not config_dirs:
+        rewritten = _real_path(path, cwd)
+        note = f"{rewritten_as} {rewritten!r} (an absolute path: the converted config is not written to one folder)"
+    elif len(config_dirs) > 1:
         # A relative path starts at the folder of the name the config is read by, so none is right for every name.
         rewritten = _real_path(path, cwd)
         folders = f"{', '.join(config_dirs[:-1])} and {config_dirs[-1]}"
@@ -670,6 +675,44 @@ def migrate_mapping(
     million values once its YAML aliases are written out, and
     ``MigrationCheckError`` when the converted config would not mean the same.
     """
+    # The config file's folder is read the way the config loaders read it: with symbolic links resolved.
+    config_dirs = list(dict.fromkeys(os.path.realpath(folder) for folder in (config_dir, *other_config_dirs)))
+    return _migrate(raw, kind, config_dirs=config_dirs, cwd=cwd)
+
+
+def saved_mapping(raw: Mapping[str, Any], kind: str, *, cwd: str | os.PathLike[str] | None = None) -> dict[str, Any]:
+    """Return a dumped config as AISim saves it: with ``ais_perf_model`` in place of the estimator fields.
+
+    ``raw`` is a whole config mapping that a config model dumped and ``kind``
+    is ``predict``, ``recommend`` or ``search``. The config models keep the
+    estimator settings in the old fields, so a dump states them, and a config
+    file that states them is refused. The result states the same settings
+    under the key and loads as a config file.
+
+    A dump is not tied to a folder, so every relative path becomes an
+    absolute path that starts at ``cwd``, the working directory by default.
+    A field that only holds its default stays where it is: it is not a
+    setting. A config the key cannot describe yet comes back as a copy; it
+    keeps its fields, and they are not old fields there. ``raw`` is never
+    changed.
+
+    Raises as ``migrate_mapping`` does. A dump of a config that was read from
+    a file can always be converted.
+    """
+    layout = _layout(kind)
+    if layout.uncovered_reason(_section_of(raw, layout)) is not None:
+        return _plain_copy(raw)
+    converted, _, _ = _migrate(raw, kind, config_dirs=(), cwd=os.getcwd() if cwd is None else cwd)
+    return converted
+
+
+def _migrate(
+    raw: Mapping[str, Any], kind: str, *, config_dirs: Sequence[str], cwd: str | os.PathLike[str]
+) -> tuple[dict[str, Any], list[str], list[str]]:
+    """Convert ``raw`` for a file that has a name in each of ``config_dirs``.
+
+    Without a folder, every relative path is written as an absolute path.
+    """
     layout = _layout(kind)
     # Every step below reads this copy. A config that contains itself, or that YAML aliases make too large
     # to write out, is refused here, before a step can loop on it.
@@ -706,15 +749,14 @@ def migrate_mapping(
             ]
         )
 
-    # The config file's folder is read the way the config loaders read it: with symbolic links resolved.
-    config_dirs = list(dict.fromkeys(os.path.realpath(folder) for folder in (config_dir, *other_config_dirs)))
     block = _rewrite_paths(block, name, cwd, config_dirs, report.notes)
     try:
         new_raw = _converted(raw, layout, old_keys, block)
         # The converted config is read from every folder it has a name in, and each reading is compared.
+        # A config without a folder states absolute paths only, so it reads the same from any folder.
         readings = [
             _settings_by_worker_type(layout, anchor_paths(new_raw, folder, kind)[layout.section], worker_types)
-            for folder in config_dirs
+            for folder in config_dirs or [cwd]
         ]
     except ValueError as exc:
         raise MigrationCheckError(f"the converted config is not valid: {exc}") from exc

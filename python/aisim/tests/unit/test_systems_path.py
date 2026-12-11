@@ -21,6 +21,7 @@ from pydantic import ValidationError
 
 from aisim.compiler import prediction_to_replay_spec
 from aisim.config import CorePredictionConfig, CoreRecommendationConfig
+from aisim.config.cli import prediction_mapping
 from aisim.output import write_recommendations
 from aisim.recommend import recommendation_to_sweeper, run_recommendation
 from aisim.runner import EngineReplayRunnerFactory
@@ -526,7 +527,11 @@ def test_recommendation_resolves_local_capacity_and_exports_replayable_profiles(
         assert result.candidates[0].provenance.performance_data
         for metadata in result.candidates[0].provenance.performance_data:
             assert metadata["config"]["systems_paths"] == [str(root)]
-        [saved] = write_recommendations(tmp_path / f"export-{root.name}", [candidate.prediction_config])
+        # A candidate holds the estimator settings in the estimator fields. It is saved as `aisim recommend`
+        # saves it, with the key, so that `aisim predict` reads the file.
+        concrete = prediction_mapping(CorePredictionConfig.model_validate(candidate.prediction_config))
+        assert concrete["engine"]["ais_perf_model"]
+        [saved] = write_recommendations(tmp_path / f"export-{root.name}", [concrete])
         rerun = subprocess.run(
             [
                 sys.executable,

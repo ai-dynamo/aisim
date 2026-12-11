@@ -22,7 +22,12 @@ The first half of this module holds the rules both config families share. The
 second half is the engine side: ``lower_engine`` for the ``engine`` block, the
 identity check the compiler runs, and the helpers that work on a whole config
 file or mapping (``reject_repeated_keys``, ``anchor_paths``,
-``written_old_keys``, ``warn_old_keys``).
+``written_old_keys``, ``reject_old_keys``).
+
+The existing estimator fields are where AISim keeps the settings, and the
+configs it validates and dumps hold them. A person no longer writes them:
+``reject_old_keys`` refuses a config file, or a ``--set`` override, that
+states one in a config the key can describe.
 
 When it is imported, this module imports the standard library and the loader,
 which itself imports only the standard library. The engine models import this
@@ -33,15 +38,17 @@ functions that need them.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import copy
 import hashlib
 import json
 import os
 import shlex
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Any, NamedTuple
 
-from aisim_core.ais_perf_model import ESTIMATOR_KEYS, AisPerfModelError, expand_template, load, warn_deprecated
+from aisim_core.ais_perf_model import ESTIMATOR_KEYS, AisPerfModelError, expand_template, load
 
 __all__ = [
     "ESTIMATOR_KEYS",
@@ -61,14 +68,15 @@ __all__ = [
     "lower_engine",
     "normalize_entries",
     "old_fields_conflict",
+    "own_config",
     "plan_estimator_keys",
+    "reject_old_keys",
     "reject_repeated_keys",
     "repeated_key_in",
     "require_stated_value",
     "same_setting",
     "uncovered_config",
     "uncovered_reason",
-    "warn_old_keys",
     "written_old_keys",
 ]
 
@@ -874,7 +882,7 @@ def _perf_model_defaults() -> dict[str, Any]:
     return defaults
 
 
-# --- Whole config files and mappings: repeated keys, paths and the deprecation warning -------
+# --- Whole config files and mappings: repeated keys, paths and old estimator fields ---------
 
 _YAML_MERGE_TAG = "tag:yaml.org,2002:merge"
 _YAML_TEXT_TAG = "tag:yaml.org,2002:str"
@@ -1175,88 +1183,164 @@ def _sets_key(raw: Any, kind: str) -> bool:
     return isinstance(section, Mapping) and section.get(KEY) is not None
 
 
+def _key_describes(raw: Any, kind: str) -> bool:
+    """Whether ``ais_perf_model`` can describe a config mapping; False for a mapping that cannot be read."""
+    section = raw.get(_section(kind)) if isinstance(raw, Mapping) else None
+    if not isinstance(section, Mapping):
+        return False
+    try:
+        if kind == "search":
+            from aisim.sweeper.ais_perf_model import uncovered_reason_search
+
+            return uncovered_reason_search(section) is None
+        return uncovered_reason(section, kind) is None
+    except AisPerfModelError:
+        return False
+
+
 # Where ``aisim onboard`` records a replay config it wrote: the report, as a path from the folder
 # of the config, and the keys that lead to the record in it.
 _ONBOARD_RECORDS = (
     ("validation.json", ("prediction_config",)),
     (os.path.join(os.pardir, "recipe.json"), ("matched_workload", "prediction_config")),
 )
+# The plan of ``aisim onboard plan``, as a path from the folder of a config the plan holds
+# (``predict/pilot.yaml``, ``recommend/<name>.yaml``), the key of its file hashes, and the keys of
+# ``outputs`` that list the full paths of those configs.
+_ONBOARD_PLAN = (
+    os.path.join(os.pardir, "support-plan.json"),
+    "generated_files_sha256",
+    ("prediction_configs", "recommendation_configs"),
+)
 
 
 def _written_by_onboard(source: str | os.PathLike[str]) -> bool:
-    """Whether ``source`` is a replay config that ``aisim onboard`` wrote and that is still as written.
+    """Whether ``source`` is a config that ``aisim onboard`` wrote and that is still as written.
 
-    The file itself carries no mark. Onboarding records the path, the size and
-    the SHA-256 of each replay config it writes in a report near the file, and
-    later rejects the file when it differs from that record. The same
+    The file itself carries no mark. Onboarding records each config it writes
+    near the file and later rejects the file when it differs from that
+    record: a replay config with its path, size and SHA-256 in a report, and
+    a config of a plan with its path and its SHA-256 in the plan. The same
     comparison is made here, so this holds exactly for a file that onboarding
-    accepts now and would reject once it is converted. A file or a report that
-    cannot be read gives False.
+    accepts now and would reject once it is converted. It also holds for the
+    matched config of a serving preparation whose prediction failed: the
+    incomplete recipe keeps the record, and onboarding does not read that
+    file again. A copy of a whole plan folder is not such a file: its plan
+    names the files of the folder it was written in, and onboarding rejects
+    the copy. A file or a record that cannot be read gives False.
     """
     try:
         path = os.path.realpath(source)
     except (OSError, ValueError):
         return False
+    folder = os.path.dirname(path)
+    # The file is opened only when a record names it. Any other source may be a terminal or a pipe.
     for report, keys in _ONBOARD_RECORDS:
         try:
-            with open(os.path.join(os.path.dirname(path), report), encoding="utf-8") as stream:
-                record = json.load(stream)
-            for key in keys:
-                record = record[key]
-            # The file is opened only when a report names it. Any other source may be a terminal or a pipe.
+            record = _json_at(os.path.join(folder, report), keys)
             if os.path.realpath(record["path"]) != path:
                 continue
-            with open(path, "rb") as stream:
-                content = stream.read()
+            content = _content(path)
             if record["sha256"] == hashlib.sha256(content).hexdigest() and record["size_bytes"] == len(content):
                 return True
         except (OSError, ValueError, LookupError, TypeError, RecursionError):
             continue
-    return False
+    plan, hashes_key, outputs = _ONBOARD_PLAN
+    try:
+        saved = _json_at(os.path.join(folder, plan), ())
+        if not any(os.path.realpath(listed) == path for name in outputs for listed in saved["outputs"][name]):
+            return False
+        # The hashes name the files by their path from the folder of the plan, with forward slashes.
+        recorded = saved[hashes_key][f"{os.path.basename(folder)}/{os.path.basename(path)}"]
+        return isinstance(recorded, str) and recorded == hashlib.sha256(_content(path)).hexdigest()
+    except (OSError, ValueError, LookupError, TypeError, RecursionError):
+        return False
 
 
-def warn_old_keys(
+# True while AISim runs a command on a config file it wrote itself.
+_OWN_CONFIG: contextvars.ContextVar[bool] = contextvars.ContextVar("aisim_own_config", default=False)
+
+
+@contextlib.contextmanager
+def own_config() -> Iterator[None]:
+    """Read the configs inside the block as files AISim wrote, not as files a person wrote.
+
+    AISim writes the estimator settings of such a file into the old fields,
+    and ``reject_old_keys`` does not refuse them inside the block. Use it
+    around a command that AISim itself starts on a file it has just written.
+    """
+    token = _OWN_CONFIG.set(True)
+    try:
+        yield
+    finally:
+        _OWN_CONFIG.reset(token)
+
+
+def _json_at(path: str, keys: Sequence[str]) -> Any:
+    """Read a JSON file and return the value its ``keys`` lead to."""
+    with open(path, encoding="utf-8") as stream:
+        value = json.load(stream)
+    for key in keys:
+        value = value[key]
+    return value
+
+
+def _content(path: str) -> bytes:
+    with open(path, "rb") as stream:
+        return stream.read()
+
+
+def reject_old_keys(
     raw: Any,
     kind: str,
     *,
     source: str | os.PathLike[str] | None = None,
     file_raw: Any = None,
-    stacklevel: int = 2,
 ) -> None:
-    """Warn once when a config mapping states old estimator fields.
+    """Refuse a config that a person wrote with old estimator fields.
 
     ``raw`` is the config mapping that was validated. ``source`` is the config
-    file, named in the hint. ``file_raw`` is the mapping as the file had it
+    file, named in the fix. ``file_raw`` is the mapping as the file had it
     when overrides were applied afterwards; it defaults to ``raw``. Old fields
     in the file are fixed by converting the file; old fields that only an
     override added are fixed by overriding the new key. Old fields next to a
     key that is already set, in the run or in the file, are fixed by removing
-    them. A replay config that ``aisim onboard`` wrote is left as it is:
-    onboarding rejects the converted file.
+    them. An old field of the file is refused also when an override sets it
+    back to its default: the file still states it. The error is an
+    ``AisPerfModelError`` that lists every old field and names the fix.
 
-    Call this outside validation, and only where a person wrote the input: a
-    model validator must never warn. ``stacklevel`` counts as it does for
-    ``warnings.warn`` called in place of this function, so the default points
-    at the caller of the function that calls ``warn_old_keys``.
+    A config that ``aisim onboard`` wrote is read as it is, also with an
+    override that names its fields: onboarding still writes these fields and
+    rejects the converted file. An override cannot add the key to such a
+    file. A config read inside ``own_config`` is read as it is too. A config
+    the key cannot describe yet has no old fields, and neither has the file
+    when an override turns it into such a config.
+
+    Call this after validation, and only where a person wrote the input. A
+    model validator must never call it: AISim keeps the estimator settings in
+    these fields, and the mappings it builds and dumps state them.
     """
-    old = written_old_keys(raw, kind)
-    if not old:
+    if _OWN_CONFIG.get():
         return
-    in_file = old if file_raw is None else written_old_keys(file_raw, kind)
+    old = written_old_keys(raw, kind)
+    in_file = old if file_raw is None or file_raw is raw else written_old_keys(file_raw, kind)
+    if not old and not (in_file and _key_describes(raw, kind)):
+        return
+    old = [*old, *(path for path in in_file if path not in old)]
     name = f"{_section(kind)}.{KEY}"
     if _sets_key(raw, kind):
         # Validation accepts old fields next to the key only when they repeat it, and migrate does not merge them.
-        hint = "it is already set, so remove the old fields"
+        fix = f"{name} is already set, so remove the old fields"
     elif in_file and _sets_key(file_raw, kind):
         # An override removed the key for this run only. migrate reads the file, and it does not convert a file
         # that sets the key.
-        hint = "the file already sets it, so remove the old fields from the file"
+        fix = f"The file already sets {name}, so remove the old fields from the file"
     elif in_file and source is not None and _written_by_onboard(source):
-        hint = "'aisim onboard' wrote this file and rejects it once it is changed, so leave it as it is"
+        return
     elif in_file:
         # Quoted for a shell, so that the command also works as written for a path with spaces.
         target = "<config file>" if source is None else shlex.quote(os.fspath(source))
-        hint = f"run 'aisim perf-model migrate {target}' to convert the file"
+        fix = f"Run 'aisim perf-model migrate {target}' to convert the file to {name}"
     else:
-        hint = f"set {name}.<key> with --set instead"
-    warn_deprecated(old, f"{name} ({hint})", stacklevel=stacklevel + 1)
+        fix = f"Set {name}.<key> with --set instead"
+    raise AisPerfModelError(f"old estimator fields are no longer accepted: {', '.join(old)}. {fix}.")

@@ -8,7 +8,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import warnings
 from pathlib import Path
 from typing import Any
 
@@ -131,14 +130,14 @@ def _predict_generated_config(command: list[str]) -> int:
 
     The same compiler, capacity checks, timing provider, source importer and
     host limits apply as for a prediction the user starts. Onboarding still
-    writes the old estimator fields, so their deprecation warning is silenced
-    here: the user did not write this file and has nothing to convert.
+    writes the estimator fields that a person's config may no longer state.
+    The file is read as onboarding's own, so the fields are not refused: the
+    user did not write this file and has nothing to convert.
     """
+    from aisim.config.ais_perf_model import own_config
     from aisim.supervision import main as predict
-    from aisim_core.ais_perf_model import AisPerfModelDeprecationWarning
 
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", AisPerfModelDeprecationWarning)
+    with own_config():
         return predict(command)
 
 

@@ -130,8 +130,7 @@ else:
 
 
 def _add_old_transfer_policy(engine: dict, case: str) -> str:
-    """Write the key and an old ``transfer_policy`` into an engine; return the error to expect, or no text."""
-    del engine["fpm_profile"]
+    """Write the key and an old ``transfer_policy`` into an engine; return the error to expect."""
     repeated = case.startswith("repeated")
     old = {"transfer_policy": ["xshape"] if repeated else ["xquant"]}
     if "worker" in case:
@@ -145,7 +144,13 @@ def _add_old_transfer_policy(engine: dict, case: str) -> str:
         engine.update(old)
         engine["ais_perf_model"] = {"transfer_policy": "xshape"}
         path = "engine.transfer_policy"
-    return "" if repeated else f"old estimator fields that say something else: {path}. Remove the old fields."
+    if repeated:
+        # The old field passes validation, and is then refused as an old field of a config file.
+        return (
+            f"old estimator fields are no longer accepted: {path}. "
+            "engine.ais_perf_model is already set, so remove the old fields."
+        )
+    return f"old estimator fields that say something else: {path}. Remove the old fields."
 
 
 @pytest.mark.parametrize("command", ["predict", "recommend"])
@@ -154,6 +159,7 @@ def _add_old_transfer_policy(engine: dict, case: str) -> str:
     [
         "no-profile",
         "profile",
+        "old-profile-field",
         "mixed-profile",
         "unknown-quant",
         "boolean-topology",
@@ -170,36 +176,44 @@ def test_supervised_profile_validation_is_runtime_free(command: str, case: str, 
     raw = _config()
     if command == "recommend":
         raw["optimization"] = {"constraints": {"max_candidate_gpus": 1}}
+    # A config file states the profile under the key. The estimator field itself is refused.
+    engine = raw["engine"]
+    profile = engine.pop("fpm_profile")
+    engine["ais_perf_model"] = {"fpm_profile": profile}
     error = ""
     if case == "no-profile":
-        del raw["engine"]["fpm_profile"]
+        del engine["ais_perf_model"]
+    elif case == "old-profile-field":
+        del engine["ais_perf_model"]
+        engine["fpm_profile"] = profile
+        error = "old estimator fields are no longer accepted: engine.fpm_profile. Run 'aisim perf-model migrate "
     elif case == "mixed-profile":
-        grouped = deepcopy(raw["engine"]["fpm_profile"]["deployments"][0])
+        grouped = deepcopy(profile["deployments"][0])
         grouped["tp"] = 2
         grouped["resources"]["cache_layout"] = "grouped"
         grouped["resources"].pop("kv_bytes_per_token")
         grouped["resources"]["cache_groups"] = [
             {"name": "full", "kind": "attention", "num_layers": 1, "block_size_tokens": 64, "page_size_bytes": 64}
         ]
-        raw["engine"]["fpm_profile"]["deployments"].append(grouped)
+        profile["deployments"].append(grouped)
     elif case == "unknown-quant":
-        raw["engine"]["fpm_profile"]["deployments"][0]["fmha_quant_mode"] = "unsupported"
+        profile["deployments"][0]["fmha_quant_mode"] = "unsupported"
         error = "unknown FPM fmha_quant_mode"
     elif case == "boolean-topology":
-        raw["engine"]["fpm_profile"]["deployments"][0]["tp"] = True
+        profile["deployments"][0]["tp"] = True
         error = "Input should be a valid integer"
     elif case == "wrong-model":
-        raw["engine"]["model"] = "test/different-decoder"
+        engine["model"] = "test/different-decoder"
         error = "engine.model must match engine.fpm_profile.model"
     elif case == "misspelled-perf-model-key":
         # Telling a perf model field from a misspelled key must not load the perf model itself.
-        raw["engine"]["ais_perf_model"] = {"fpm_profile": raw["engine"].pop("fpm_profile"), "estimaton_mode": "auto"}
+        engine["ais_perf_model"]["estimaton_mode"] = "auto"
         error = "estimaton_mode: not a perf model field"
         if command == "recommend":
             error = "estimaton_mode cannot be checked in a recommend config"
     elif case.endswith("transfer-policy"):
         # Comparing an old transfer_policy with the key must not load the perf model to read the policy.
-        error = _add_old_transfer_policy(raw["engine"], case)
+        error = _add_old_transfer_policy(engine, case)
     config = tmp_path / "config.json"
     config.write_text(json.dumps(raw))
     output = tmp_path / "output"

@@ -20,10 +20,6 @@ from aisim.main import main
 from aisim.recommend import recommendation_to_sweeper
 from aisim.runner import EngineReplayRunnerFactory, InvalidRunnerError
 from aisim.sweeper import SweepResult
-from aisim_core.ais_perf_model import AisPerfModelDeprecationWarning
-
-# AISim still writes the old estimator fields into the configs it saves, so reading one back warns.
-reads_saved_config = pytest.mark.filterwarnings("ignore::aisim_core.ais_perf_model.AisPerfModelDeprecationWarning")
 
 
 def _prediction():
@@ -380,8 +376,7 @@ def test_native_vl_recommend_yaml_predict_roundtrip(tmp_path, capsys):
     assert candidate.config["agg_frontend"]["stages"][0]["service_ms"] == 3.0
 
     saved = root / "recommendations" / "0001.yaml"
-    with pytest.warns(AisPerfModelDeprecationWarning):
-        concrete = CorePredictionConfig.from_yaml(saved)
+    concrete = CorePredictionConfig.from_yaml(saved)
     assert concrete.engine.workers.aggregated.host_loop is True
     assert concrete.engine.workers.aggregated.frontend.stages[0].service_ms == 3.0
     assert concrete.engine.workers.aggregated.vision.cache_mib == 100
@@ -418,7 +413,6 @@ def test_native_vl_recommend_yaml_predict_roundtrip(tmp_path, capsys):
 
 
 @pytest.mark.usefixtures("raw_data_coordinates")
-@reads_saved_config
 def test_profile_backed_recommendation_pins_the_resolved_stages(tmp_path, capsys):
     path = tmp_path / "table.json"
     path.write_text(json.dumps(_host_table()))
@@ -514,7 +508,6 @@ def test_rust_profiles_resolve_only_the_transports_the_tp_domain_uses(tmp_path):
 
 
 @pytest.mark.usefixtures("raw_data_coordinates")
-@reads_saved_config
 def test_text_only_host_tables_reach_predict_and_recommend_alike(tmp_path, capsys):
     raw = _prediction()
     del raw["traffic"]["source"]["images"]
@@ -655,7 +648,6 @@ def test_native_vl_schema_rejects_host_fields_on_the_decode_worker():
 
 
 @pytest.mark.usefixtures("raw_data_coordinates")
-@reads_saved_config
 def test_native_vl_disaggregated_recommend_keys_the_prefill_worker(tmp_path, capsys):
     raw = _disaggregated_prediction()
     for role in ("prefill", "decode"):

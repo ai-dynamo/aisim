@@ -1234,16 +1234,19 @@ engine:
       estimation_mode: op_level
 ```
 
-In this release, `engine.ais_perf_model` and `search_space.ais_perf_model` are
-another spelling of the existing estimator fields. Validation rewrites the
-entries into those fields. Saved configurations, candidate YAML and
-`model_dump()` output show the existing fields and leave `ais_perf_model` out.
+`engine.ais_perf_model` and `search_space.ais_perf_model` set the estimator in
+a configuration file. AISim keeps the settings in the estimator fields of the
+`engine` section and of the search space. Validation rewrites the entries into
+those fields, so `model_dump()` output shows the fields and leaves
+`ais_perf_model` out. A configuration file does not write the fields
+themselves; see [Old estimator fields](#old-estimator-fields). The candidate
+files that `recommend` writes state the key.
 
 An entry has two kinds of keys here:
 
 | Kind | Keys | What happens |
 |---|---|---|
-| Estimator keys | `estimation_mode`, `fallback_policy`, `estimator_config`, `systems_paths`, `database_mode`, `transfer_policy`, `fpm_profile` | They set the estimator. They are written into the existing fields. |
+| Estimator keys | `estimation_mode`, `fallback_policy`, `estimator_config`, `systems_paths`, `database_mode`, `transfer_policy`, `fpm_profile` | They set the estimator. Validation writes them into the estimator fields. |
 | Identity keys | Every other key, such as `model`, `system`, `backend`, `tp` or `kv_block_size` | They are only checked. The engine section, or the search space, still states them. A different value is an error. |
 
 #### Worker types
@@ -1367,16 +1370,16 @@ aisim predict -c prediction.yaml \
 
 ### Old and new fields together
 
-State a setting with the old field or with the new key, not with both. A
-written old estimator field next to `ais_perf_model` is an error:
+Validation compares an old estimator field with `ais_perf_model` when both
+are set. A written old field that says something else is an error:
 
 ```text
 engine.ais_perf_model cannot be combined with old estimator fields that say something else: engine.estimation_mode. Remove the old fields.
 ```
 
-One case is allowed. An old field may hold exactly the value that the entries
-produce at the same level. This keeps a saved configuration valid when you add
-the key back to it.
+One case passes validation. An old field may hold exactly the value that the
+entries produce at the same level. This keeps `model_dump()` output valid when
+Python code adds the key back to it.
 
 `transfer_policy` is compared by the transfer kinds it names, not by spelling.
 `engine.transfer_policy: [xshape]` next to an entry with
@@ -1390,8 +1393,8 @@ identically. The configuration keeps the spelling of the entry. A search space
 follows the same rule; see
 [Sweeper Python SDK](../sweeper/sdk.md#ais-perf-model).
 
-An old field that repeats the key still prints the deprecation warning. The
-warning then says to remove the old field; see
+In a configuration file, an old field that repeats the key is still an old
+field. The file is refused, and the error says to remove the field; see
 [Old estimator fields](#old-estimator-fields).
 
 ### Limits in this release
@@ -1408,27 +1411,42 @@ warning then says to remove the old field; see
   fields. A configuration with an AFD worker
   (`engine.workers.<role>.type: afd`), with `engine.workers.encoder`, or with
   `timing.type: fixed` or `polynomial` on an active worker rejects
-  `ais_perf_model`. Its old fields do not print the deprecation warning. The
-  same holds for a search with `afd_roles`, with `encoder`, or with a
-  `<role>_timing_model`.
+  `ais_perf_model`. Its file writes the estimator fields, and they are not
+  refused. The same holds for a search with `afd_roles`, with `encoder`, or
+  with a `<role>_timing_model`.
 - **Snapshot entries in `predict`.** The entry only re-spells the per-worker
   field. `predict` still needs every saved estimator control written out, and
   `engine.backend_version` equal to the saved one. `recommend` takes them from
   the snapshot.
 - **Identity keys in `recommend`.** Only the keys in the table above can be
   checked. Every other identity key is an error.
-- **Generated files.** Candidate files written by `recommend`
-  (`recommendations/NNNN.yaml`) and replay configurations written by
-  `aisim onboard` still use the old fields. Reading one back prints the
-  deprecation warning. Do not migrate a replay configuration written by
-  `aisim onboard`. For such a file the warning ends with
-  `('aisim onboard' wrote this file and rejects it once it is changed, so leave it as it is)`
-  in place of the `migrate` command. This holds for the `predict.yaml` that
-  `onboard` writes next to its `validation.json`, and for the
-  `matched/predict.yaml` that serving validation writes in the folder of its
-  `recipe.json`, while the file is unchanged and that report is in place. A
-  copy in another folder, or a file that was changed, gets the `migrate`
-  command.
+- **Candidate files.** A candidate file written by `recommend`
+  (`recommendations/NNNN.yaml`) states `engine.ais_perf_model`, and so does
+  the `prediction_config` of a selected candidate in `recommendation.json`
+  and `recommendation.csv`. A relative path is written as an absolute path,
+  so the file loads from any folder. An estimator field that only holds its
+  default stays listed next to the key; it is not an old field. A candidate of a
+  configuration the key cannot describe, such as one with an AFD worker,
+  keeps the estimator fields. So does the `prediction_config` of a candidate
+  that was not selected.
+- **Files written by `aisim onboard`.** The replay configurations and the
+  plan configurations that `aisim onboard` writes still use the estimator
+  fields. Such a file is read as it is while it is unchanged and the record
+  that `onboard` keeps of it is in place, also when `--set` changes other
+  settings or the estimator fields of the file. This holds for the
+  `predict.yaml` next to its `validation.json`, for the `matched/predict.yaml`
+  that serving validation writes in the folder of its `recipe.json`, and for
+  the `predict/pilot.yaml` and `recommend/<name>.yaml` of a plan next to its
+  `support-plan.json`. `--set` cannot add `engine.ais_perf_model` to such a
+  file: the file states its estimator fields for the worker, and validation
+  refuses the key next to them (see
+  [Old and new fields together](#old-and-new-fields-together)). Do not
+  migrate such a file: `onboard` rejects it once it is changed. To use the
+  key, migrate a copy in another folder and edit the copy. An unconverted
+  copy in another folder, or a file that was changed, is refused like any
+  other configuration file that writes an old field. So is a file in a copy
+  of a whole plan folder: the plan names its files by their full path, and
+  `onboard` rejects the copied plan.
 - **Simulated router.** The key sets the simulated engines. A `router`
   section is read only by the router adapter of a serving-stack integration;
   the `engine` stack rejects a configuration that has one. The adapter defines
@@ -1437,18 +1455,22 @@ warning then says to remove the old field; see
 
 ### Old estimator fields
 
-The estimator fields under `engine` and in the search space are deprecated.
-They work as before in this release. The next release removes them. Use
-`engine.ais_perf_model` or `search_space.ais_perf_model`.
+A configuration file no longer writes the estimator fields under `engine` or
+in the search space. AISim 0.15 deprecated them. Use `engine.ais_perf_model`
+or `search_space.ais_perf_model`.
 
-Loading a configuration file that writes an old field prints one warning that
-lists every old field:
+A configuration file that writes an old field is refused. The error lists
+every old field and names the fix:
 
 ```text
-ais-perf-model: engine.estimation_mode, engine.workers.decode.timing.systems_paths are deprecated and will be removed in the next release; use engine.ais_perf_model (run 'aisim perf-model migrate prediction.yaml' to convert the file)
+old estimator fields are no longer accepted: engine.estimation_mode, engine.workers.decode.timing.systems_paths. Run 'aisim perf-model migrate prediction.yaml' to convert the file to engine.ais_perf_model.
 ```
 
-The command in the warning shows the conversion and writes nothing. Preview
+`aisim predict` and `aisim recommend` print the error after the name of the
+configuration file and exit with code `2`. Nothing has run by then, and
+`--overwrite` has removed no output.
+
+The command in the error shows the conversion and writes nothing. Preview
 the conversion, then write it:
 
 ```bash
@@ -1462,8 +1484,8 @@ The preview ends with
 `Nothing was written. Pass --output FILE to write the converted config.` The
 second command ends with
 `Wrote prediction.yaml (comments and formatting of the original file are not kept).`
-The converted file loads without the warning. To keep the original file, name
-another file after `--output`. See
+The converted file loads. To keep the original file, name another file after
+`--output`. See
 [`perf-model migrate`](../reference/cli.md#perf-model-migrate).
 
 | Old field | In an entry |
@@ -1488,46 +1510,49 @@ writes `<role>_forward_model`, `<role>_fpm_parquet_path` or
 [Sweeper Python SDK](../sweeper/sdk.md#replacing-the-per-role-fpm-fields)
 shows the old and the new spelling of one search side by side.
 
-- With one old field the warning says `is deprecated`. A path with a space or
-  a character such as `&` is quoted for the shell, as in
-  `migrate 'my configs/prediction.yaml'`.
+- A path with a space or a character such as `&` is quoted for the shell, as
+  in `migrate 'my configs/prediction.yaml'`.
 - A field counts as written when it is present, not `null`, and differs from
-  its default. A saved configuration that only lists defaults does not warn.
+  its default. A configuration file that only lists defaults is accepted.
   `systems_path`, `forward_model` and `fpm_parquet_path` count whenever they
   are set.
 - One search field counts also when it is `null`:
   `role_estimator_controls.<role>.transfer_policy`. A `null` there replaces
   the top-level policy for that role with every transfer kind; see
   [Sweeper Python SDK](../sweeper/sdk.md#ais-perf-model).
-- `aisim predict` and `aisim recommend` print the warning. So do
+- `aisim predict` and `aisim recommend` refuse the file. So do
   `CorePredictionConfig.from_yaml`, `CoreRecommendationConfig.from_yaml` and
-  `SmartSearchConfig.from_yaml`. Validating Python data with `model_validate`
-  does not warn.
-- When every old field comes from `--set` and the file has none, the warning
-  ends with `(set engine.ais_perf_model.<key> with --set instead)` in place of
-  the `migrate` command. When the file also has an old field, the warning
-  names every old field and ends with the `migrate` command.
-- When the configuration also sets `ais_perf_model`, the warning ends with
-  `(it is already set, so remove the old fields)`. When the file holds the
-  key and old fields, and `--set engine.ais_perf_model=null` removes the key
-  for the run, the ending is
-  `(the file already sets it, so remove the old fields from the file)`.
+  `SmartSearchConfig.from_yaml`: they raise `AisPerfModelError`, a
+  `ValueError`. A file that is not valid gets its validation error first.
+- Validating Python data with `model_validate` accepts the fields. AISim
+  keeps the estimator settings in them, and `model_dump()` output states
+  them. Such output, saved as a file, is refused like any other file once a
+  field differs from its default; convert it with `migrate`.
+- An old field given with `--set` is refused too. When every old field comes
+  from `--set` and the file has none, the error ends with
+  `Set engine.ais_perf_model.<key> with --set instead.` in place of the
+  `migrate` command. When the file also has an old field, the error names
+  every old field and ends with the `migrate` command.
+- An old field of the file is refused also when `--set` gives it its default
+  value for the run, as in `--set engine.estimation_mode=auto` on a file with
+  `estimation_mode: op_level`. The file still writes the field.
+- When the configuration also sets `ais_perf_model`, the error ends with
+  `engine.ais_perf_model is already set, so remove the old fields.` When the
+  file holds the key and old fields, and `--set engine.ais_perf_model=null`
+  removes the key for the run, the ending is
+  `The file already sets engine.ais_perf_model, so remove the old fields from the file.`
   `migrate` does not merge old fields into a key that is already set.
   To set the key again in a run that has `--set engine.ais_perf_model=null`,
   write it as one mapping
   (`--set 'engine.ais_perf_model={transfer_policy: xshape}'`) or drop the
   null override. `--set engine.ais_perf_model.<key>` after the null override
-  is an error, also when the warning of that run ends with the `--set` hint
+  is an error, also when the error of that run ends with the `--set` hint
   above.
-- For a replay configuration that `aisim onboard` wrote and that is
-  unchanged, the warning ends with
-  `('aisim onboard' wrote this file and rejects it once it is changed, so leave it as it is)`;
-  see [Limits in this release](#limits-in-this-release).
-- The warning category is `AisPerfModelDeprecationWarning`, a `FutureWarning`
-  in `aisim_core.ais_perf_model`. With `PYTHONWARNINGS=error` the command
-  fails with exit code `1`.
-- `timing.type`, `timing.prefill_ms` and `timing.decode_ms` are not
-  deprecated.
+- A configuration that `aisim onboard` wrote and that is unchanged is read
+  as it is, and a configuration that the key cannot describe keeps the
+  fields; see [Limits in this release](#limits-in-this-release).
+- `timing.type`, `timing.prefill_ms` and `timing.decode_ms` are not old
+  estimator fields.
 
 ## Unified CLI timing fields
 
@@ -1537,23 +1562,24 @@ select the forward-pass timing provider. SDK constructor names differ (for
 example, `parallelism.tensor` becomes `tp`). A Default Range of `x` is
 concrete-only.
 
-The estimator fields in this table are deprecated, and their rows say so. They
-work as before in this release. The next release removes them.
-`engine.ais_perf_model` replaces them; see
-[Unified perf-model input](#unified-perf-model-input) and its
+A configuration file sets the estimator with `engine.ais_perf_model`; see
+[Unified perf-model input](#unified-perf-model-input). The estimator fields in
+this table hold those settings after validation, and `model_dump()` output
+shows them. A configuration file that writes one is refused, as their rows
+say, unless the key cannot describe the configuration; see the
 [list of old fields](#old-estimator-fields). `timing.type`,
-`timing.prefill_ms` and `timing.decode_ms` are not deprecated.
+`timing.prefill_ms` and `timing.decode_ms` are written as before.
 
 | Knob | Default | Default Range | Preset | Rules |
 |---|---:|---|---|---|
-| `engine.estimation_mode` | `auto` | `x` | `-` | Deprecated; use [`engine.ais_perf_model`](#unified-perf-model-input). `auto`, `op_level`, `fpm_interpolation`, `fpm_regression`, or `fpm_learned`. Regression and learned roles are priced per iteration (see [engine replay timing](#engine-replay-timing)). |
-| `engine.workers.<role>.timing.estimation_mode` | `null` | `x` | `-` | Deprecated; use [`engine.ais_perf_model`](#unified-perf-model-input). Optional role override using the same five modes; omission inherits the global selection. |
+| `engine.estimation_mode` | `auto` | `x` | `-` | Not accepted in a configuration file; use [`engine.ais_perf_model`](#unified-perf-model-input). `auto`, `op_level`, `fpm_interpolation`, `fpm_regression`, or `fpm_learned`. Regression and learned roles are priced per iteration (see [engine replay timing](#engine-replay-timing)). |
+| `engine.workers.<role>.timing.estimation_mode` | `null` | `x` | `-` | Not accepted in a configuration file; use [`engine.ais_perf_model`](#unified-perf-model-input). Optional role override using the same five modes; omission inherits the global selection. |
 | `engine.workers.<role>.timing.type` | `default` | `x` | `-` | `default`, `fixed`, or `polynomial`. |
 | `engine.workers.<role>.timing.prefill_ms` | `null` | `x` | `-` | Finite, nonnegative and required for `fixed` timing. |
 | `engine.workers.<role>.timing.decode_ms` | `null` | `x` | `-` | Finite, nonnegative and required for `fixed` timing. |
-| `engine.workers.<role>.timing.forward_model` | `op_level` | `x` | `-` | Deprecated; use [`engine.ais_perf_model`](#unified-perf-model-input). `op_level` or `fpm`; `default` timing only. `fpm` replays whole-forward (FPM) latency measured for the role's exact model, hardware, backend version, parallel shape and quantization, and fails closed when no such cell exists. |
-| `engine.workers.<role>.timing.fpm_parquet_path` | `null` | `x` | `-` | Deprecated; use [`engine.ais_perf_model`](#unified-perf-model-input). External FPM parquet for `forward_model: fpm`; the adjacent same-stem `.metadata.json` sidecar is required. Relative paths are anchored to the working directory when the engine is constructed. Preserved per role in recommendations, candidate YAML, and ordinary prefill/decode companions of AFD roles. |
-| `engine.workers.<role>.timing.estimator_config.state_snapshot` | `null` | `x` | `-` | Deprecated; use [`engine.ais_perf_model`](#unified-perf-model-input). `recommend`: `{path, sha256}` of a calibrated snapshot; the role takes its estimator and engine identity from it. See [snapshot roles](#recommending-with-a-calibrated-snapshot). `predict` requires the complete saved configuration, as for any `state_snapshot`. |
+| `engine.workers.<role>.timing.forward_model` | `op_level` | `x` | `-` | Not accepted in a configuration file; use [`engine.ais_perf_model`](#unified-perf-model-input). `op_level` or `fpm`; `default` timing only. `fpm` replays whole-forward (FPM) latency measured for the role's exact model, hardware, backend version, parallel shape and quantization, and fails closed when no such cell exists. |
+| `engine.workers.<role>.timing.fpm_parquet_path` | `null` | `x` | `-` | Not accepted in a configuration file; use [`engine.ais_perf_model`](#unified-perf-model-input). External FPM parquet for `forward_model: fpm`; the adjacent same-stem `.metadata.json` sidecar is required. Relative paths are anchored to the working directory when the engine is constructed. Preserved per role in recommendations, candidate YAML, and ordinary prefill/decode companions of AFD roles. |
+| `engine.workers.<role>.timing.estimator_config.state_snapshot` | `null` | `x` | `-` | Not accepted in a configuration file; use [`engine.ais_perf_model`](#unified-perf-model-input). `recommend`: `{path, sha256}` of a calibrated snapshot; the role takes its estimator and engine identity from it. See [snapshot roles](#recommending-with-a-calibrated-snapshot). `predict` requires the complete saved configuration, as for any `state_snapshot`. |
 
 Fixed timing accepts zero for either phase. Nonfinite values (infinity or NaN)
 are configuration errors, rejected before prediction output is prepared, including
@@ -1591,18 +1617,22 @@ engine:
   hardware: h200_sxm
   workers:
     prefill: {}
-    decode:
-      timing:
-        estimator_config:
-          state_snapshot:
-            path: /mnt/planner/decode-snapshot  # sha256 optional
+    decode: {}
+  ais_perf_model:
+    - worker_type: prefill
+    - worker_type: decode
+      from:
+        state_snapshot:
+          path: /mnt/planner/decode-snapshot  # sha256 optional
 ```
 
-This per-worker field is deprecated. The same role is written as a
-[snapshot entry](#state-snapshot-entries) of `engine.ais_perf_model`, and the
-rules below apply to it unchanged. They are about the `engine` section. A
-snapshot entry may also restate `backend_version`, `nextn` or an engine-wide
-control as an [identity key](#identity-keys), but only when `engine` sets it.
+The role is written as a [snapshot entry](#state-snapshot-entries) of
+`engine.ais_perf_model`. Validation writes the entry into
+`engine.workers.<role>.timing.estimator_config.state_snapshot`, the field
+that the rules and the error messages below name. The rules are about the
+`engine` section. A snapshot entry may also restate `backend_version`,
+`nextn` or an engine-wide control as an [identity key](#identity-keys), but
+only when `engine` sets it.
 
 A snapshot restores exactly one engine identity, so the role is pinned to it.
 Before the search starts, the backend and backend version, the role's tensor,
@@ -1621,7 +1651,7 @@ also apply to roles without a snapshot, and two snapshot roles must agree on
 them. A snapshot with `nextn > 0` needs `engine.nextn` set to the saved depth
 and `engine.nextn_accepted`, which a snapshot does not record.
 
-The role takes every estimator control from the snapshot, so `timing` may
+The role takes every estimator control from the snapshot, so its entry may
 name only the snapshot, plus `estimation_mode` equal to the saved mode,
 `fallback_policy: deny` and, for a snapshot saved without `include_perf_db`,
 `systems_paths` naming one root that holds the referenced data. A packed

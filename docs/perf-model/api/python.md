@@ -135,8 +135,6 @@ def resolve(
     workspace: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]: ...
 
-def warn_deprecated(old: str | Sequence[str], new: str, *, stacklevel: int = 2) -> None: ...
-
 @dataclass(frozen=True)
 class AisPerfModelDocument:
     entries: tuple[dict[str, Any], ...]
@@ -149,14 +147,12 @@ class AisPerfModelDocument:
     def to_data(self) -> dict[str, Any] | list[dict[str, Any]]: ...
 
 class AisPerfModelError(ValueError): ...
-class AisPerfModelDeprecationWarning(FutureWarning): ...
 
 WORKER_TYPES = ("prefill", "decode", "aggregated")
 ESTIMATOR_KEYS = (
     "estimation_mode", "fallback_policy", "estimator_config", "systems_paths",
     "database_mode", "transfer_policy", "fpm_profile",
 )
-DEPRECATION_PREFIX = "ais-perf-model: "
 ```
 
 | Name | Contract |
@@ -169,11 +165,8 @@ DEPRECATION_PREFIX = "ais-perf-model: "
 | `expand_template` | Merges the template file named by `from: <file>` into the entry. Keys of the entry win, `estimator_config` is merged mapping by mapping, and lists and scalars are replaced. The result has no `from`. An entry without `from`, or with a dataset or state snapshot `from`, is returned unchanged. |
 | `resolve` | Returns the mapping for `best_available`: no `from`, no `null` keys at the top level, and only absolute paths. Pass the entry as written, from `select`, not a mapping that is already resolved. `worker_type` is set when the entry leaves it out and must match when the entry writes it. `fill` holds values the caller knows: a missing key is added, and a written key must be equal. `defaults` only add what is still missing. A dataset or a state snapshot is fixed: the result is its saved `config.json`, written keys and `fill` are only compared, and `defaults` are ignored. A dataset entry needs `workspace`, the folder in which the dataset is prepared once and reused after that. |
 | `AisPerfModelError` | The value is wrong. The message says what to fix. `load`, `select`, `expand_template` and `resolve` raise it. |
-| `warn_deprecated` | Emits one `AisPerfModelDeprecationWarning` that names the old field, or every old field of a sequence, and the replacement `new`. No other code emits this category. `stacklevel` counts as it does for `warnings.warn` called in place of this function. |
-| `AisPerfModelDeprecationWarning` | The category of the warning for an old perf-model field. Callers can filter on it. |
 | `WORKER_TYPES` | The worker types an entry can name. |
 | `ESTIMATOR_KEYS` | The keys of an entry that set the estimator. |
-| `DEPRECATION_PREFIX` | The text that every deprecation warning starts with. |
 
 `fill` and `defaults` match keys by their exact spelling, so use the
 perf-model field names, such as `tp`. A `null` inside `estimator_config` is a

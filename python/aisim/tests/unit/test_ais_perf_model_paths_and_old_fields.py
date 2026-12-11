@@ -1,27 +1,26 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Relative paths, repeated keys and the deprecation warning where config files are read.
+"""Relative paths, repeated keys and old estimator fields where config files are read.
 
 Three places read a prediction or recommendation config file: the parent
 CLI, the supervised child it starts, and the ``from_yaml`` loaders. Each one
 starts the relative paths inside ``engine.ais_perf_model`` at the folder of
 the file, and rejects a file that writes the key, or a key inside it, twice.
-The parent CLI and the loaders warn once when the config states old
-estimator fields; the child and plain validation never warn. Serving
-validation reads a prediction config with the same check for repeated keys.
+The parent CLI and the loaders refuse a config that states old estimator
+fields; the child and plain validation read them, because AISim keeps the
+settings in those fields. Serving validation reads a prediction config with
+the same check for repeated keys.
 """
 
 from __future__ import annotations
 
-import contextlib
 import copy
 import os
 import shlex
 import shutil
 import subprocess
 import sys
-import warnings
 from pathlib import Path
 from typing import Any
 
@@ -31,11 +30,11 @@ from pydantic import ValidationError
 
 import aisim.main as cli
 from aisim import supervision
-from aisim.config.cli import CorePredictionConfig, CoreRecommendationConfig
+from aisim.config.cli import CorePredictionConfig, CoreRecommendationConfig, prediction_mapping
 from aisim.supervision import main as supervised_main
 from aisim.support import serving_validation as serving
 from aisim.sweeper.replay import RunnerCapabilities
-from aisim_core.ais_perf_model import AisPerfModelDeprecationWarning, AisPerfModelError
+from aisim_core.ais_perf_model import AisPerfModelError
 
 # Onboarding fixtures: a reviewed profile, the replay config onboarding writes from it, and serving preparation.
 from .test_support_serving_validation import (  # noqa: F401
@@ -69,6 +68,8 @@ LOADERS = {"predict": CorePredictionConfig, "recommend": CoreRecommendationConfi
 # The estimator settings every test uses: written as old engine fields, or kept in a template file.
 OLD_FIELDS = {"estimation_mode": "op_level", "fallback_policy": "allow"}
 OLD_PATHS = "engine.estimation_mode, engine.fallback_policy"
+# Overrides that set both fields back to their defaults.
+DEFAULT_OVERRIDES = ("engine.estimation_mode=auto", "engine.fallback_policy=deny")
 # One relative path to a template file and one relative path to a perf data folder.
 ENTRY = {"from": "templates/perf.yaml", "systems_paths": ["perf-data"]}
 FIXED_TIMING = {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0}
@@ -106,19 +107,14 @@ def _old_spelling(config_dir: Path) -> dict[str, Any]:
     return {**OLD_FIELDS, "systems_paths": [str(config_dir / "perf-data")]}
 
 
-def _migrate_hint(config: Path) -> str:
-    """Return the hint a warning gives for the file ``config``, which names the file as a shell reads it."""
-    return f"run 'aisim perf-model migrate {shlex.quote(str(config))}' to convert the file"
+def _migrate_fix(config: Path) -> str:
+    """Return the fix an error gives for the file ``config``, which names the file as a shell reads it."""
+    return f"Run 'aisim perf-model migrate {shlex.quote(str(config))}' to convert the file to engine.ais_perf_model"
 
 
-@contextlib.contextmanager
-def _deprecations():
-    """Yield a list that holds, after the block, the ``ais_perf_model`` deprecation warnings raised in it."""
-    found: list[warnings.WarningMessage] = []
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        yield found
-    found.extend(warning for warning in caught if issubclass(warning.category, AisPerfModelDeprecationWarning))
+def _refusal(fix: str, old: str = OLD_PATHS) -> str:
+    """Return the error for a config that states the old fields ``old``; ``fix`` says what to do."""
+    return f"old estimator fields are no longer accepted: {old}. {fix}."
 
 
 @pytest.fixture
@@ -150,6 +146,18 @@ class _Parent:
 
     def run(self, command: str, config: Path, *overrides: str) -> int:
         return supervision.main(_argv(command, config, self.output, overrides))
+
+    def refuse(self, capsys, command: str, config: Path, *overrides: str) -> str:
+        """Run the parent on a config it must refuse and return what it wrote to stderr.
+
+        The parent stops before it starts the child and before it prepares the output directory.
+        """
+        with pytest.raises(SystemExit) as stopped:
+            self.run(command, config, *overrides)
+        assert stopped.value.code == 2
+        assert self.child_commands == []
+        assert not self.output.exists()
+        return capsys.readouterr().err
 
     def prepared_output(self) -> bool:
         """Whether the parent created the output directory and saved its own report there."""
@@ -222,43 +230,44 @@ def _child_error(capsys, config: Path, *overrides: str, command: str = "predict"
 
 
 @pytest.mark.parametrize("command", ["predict", "recommend"])
-def test_parent_warns_once_about_old_fields_in_the_file(config_dir, parent, command):
+def test_parent_refuses_old_fields_in_the_file(config_dir, parent, capsys, command):
     path = _write(config_dir / "old.yaml", OLD_FIELDS, command)
-    parent.child_exit_code = 5
 
-    with _deprecations() as found:
-        exit_code = parent.run(command, path)
+    error = parent.refuse(capsys, command, path)
 
-    assert exit_code == 5, "the warning must not change the exit code, which is the child's"
-    (warning,) = found
-    assert f"{OLD_PATHS} are deprecated and will be removed in the next release" in str(warning.message)
-    assert f"use engine.ais_perf_model ({_migrate_hint(path)})" in str(warning.message)
-    assert warning.filename == __file__, "the warning points at the code that called the CLI"
-    (child_command,) = parent.child_commands
-    assert child_command == _supervised(_argv(command, path, parent.output, ()))
-    assert parent.prepared_output()
+    assert error.endswith(f"error: {path}: {_refusal(_migrate_fix(path))}\n")
 
 
-def test_parent_hint_is_set_when_only_an_override_states_old_fields(config_dir, parent):
+def test_parent_fix_is_set_when_only_an_override_states_old_fields(config_dir, parent, capsys):
     path = _write(config_dir / "plain.yaml", {})
 
-    with _deprecations() as found:
-        assert parent.run("predict", path, "engine.estimation_mode=op_level") == 0
+    error = parent.refuse(capsys, "predict", path, "engine.estimation_mode=op_level")
 
-    (warning,) = found
-    assert "engine.estimation_mode is deprecated" in str(warning.message)
-    assert "use engine.ais_perf_model (set engine.ais_perf_model.<key> with --set instead)" in str(warning.message)
+    fix = "Set engine.ais_perf_model.<key> with --set instead"
+    assert error.endswith(f"error: {path}: {_refusal(fix, 'engine.estimation_mode')}\n")
 
 
-def test_parent_hint_is_migrate_when_the_file_and_an_override_state_old_fields(config_dir, parent):
+def test_parent_fix_is_migrate_when_the_file_and_an_override_state_old_fields(config_dir, parent, capsys):
     path = _write(config_dir / "old.yaml", OLD_FIELDS)
 
-    with _deprecations() as found:
-        assert parent.run("predict", path, "engine.estimation_mode=fpm_interpolation") == 0
+    error = parent.refuse(capsys, "predict", path, "engine.estimation_mode=fpm_interpolation")
 
-    (warning,) = found
-    assert OLD_PATHS in str(warning.message)
-    assert _migrate_hint(path) in str(warning.message)
+    assert error.endswith(f"error: {path}: {_refusal(_migrate_fix(path))}\n")
+
+
+def test_parent_refuses_old_fields_of_the_file_that_overrides_set_back_to_their_defaults(config_dir, parent, capsys):
+    # The file still states the fields; the overrides only take them out of this run.
+    path = _write(config_dir / "old.yaml", OLD_FIELDS)
+
+    error = parent.refuse(capsys, "predict", path, *DEFAULT_OVERRIDES)
+
+    assert error.endswith(f"error: {path}: {_refusal(_migrate_fix(path))}\n")
+
+
+def test_parent_runs_a_file_of_default_values_with_overrides_that_repeat_them(config_dir, parent):
+    path = _write(config_dir / "defaults.yaml", {"estimation_mode": "auto", "fallback_policy": "deny"})
+
+    assert parent.run("predict", path, *DEFAULT_OVERRIDES) == 0
 
 
 @pytest.mark.parametrize(
@@ -266,68 +275,55 @@ def test_parent_hint_is_migrate_when_the_file_and_an_override_state_old_fields(c
     ["old config.yaml", "it's old.yaml", "old$(whoami);.yaml"],
     ids=["space", "quote", "shell syntax"],
 )
-def test_parent_hint_is_a_command_that_a_shell_reads_as_naming_the_config_file(config_dir, parent, file_name):
+def test_parent_fix_is_a_command_that_a_shell_reads_as_naming_the_config_file(config_dir, parent, capsys, file_name):
     path = _write(config_dir / file_name, OLD_FIELDS)
 
-    with _deprecations() as found:
-        assert parent.run("predict", path) == 0
+    error = parent.refuse(capsys, "predict", path)
 
-    (warning,) = found
-    command = str(warning.message).split("(run '", 1)[1].rsplit("' to convert the file)", 1)[0]
+    command = error.split("Run '", 1)[1].rsplit("' to convert the file", 1)[0]
     assert shlex.split(command) == ["aisim", "perf-model", "migrate", str(path)]
 
 
-def test_parent_does_not_warn_about_a_config_it_rejects(config_dir, parent, capsys):
+def test_parent_reports_what_validation_rejects_before_the_old_fields(config_dir, parent, capsys):
     path = _write(config_dir / "invalid.yaml", {**OLD_FIELDS, "no_such_field": 1})
 
-    with _deprecations() as found, pytest.raises(SystemExit) as stopped:
-        parent.run("predict", path)
+    error = parent.refuse(capsys, "predict", path)
 
-    assert stopped.value.code == 2
-    assert "no_such_field" in capsys.readouterr().err
-    assert found == []
-    assert not parent.output.exists()
+    assert "no_such_field" in error
+    assert "old estimator fields" not in error
 
 
-def test_child_does_not_warn_about_old_fields(config_dir, child):
+def test_child_reads_old_fields(config_dir, child):
+    # The child runs what the parent accepted. It does not judge who wrote the config.
     path = _write(config_dir / "old.yaml", OLD_FIELDS)
 
-    with _deprecations() as found:
-        compiled = child(path)
+    compiled = child(path)
 
-    assert found == []
     assert _estimator(compiled)["estimation_mode"] == "op_level"
     assert _estimator(compiled)["fallback_policy"] == "allow"
 
 
 @pytest.mark.parametrize("command", ["predict", "recommend"])
-def test_from_yaml_warns_about_old_fields_and_model_validate_does_not(config_dir, command):
+def test_from_yaml_refuses_old_fields_and_model_validate_reads_them(config_dir, command):
     path = _write(config_dir / "old.yaml", OLD_FIELDS, command)
 
-    with _deprecations() as from_file:
-        loaded = LOADERS[command].from_yaml(path)
-    with _deprecations() as from_data:
-        validated = LOADERS[command].model_validate(yaml.safe_load(path.read_text()))
+    with pytest.raises(AisPerfModelError) as refused:
+        LOADERS[command].from_yaml(path)
+    validated = LOADERS[command].model_validate(yaml.safe_load(path.read_text()))
 
-    (warning,) = from_file
-    assert OLD_PATHS in str(warning.message)
-    assert _migrate_hint(path) in str(warning.message)
-    assert warning.filename == __file__, "the warning points at the code that called from_yaml"
-    assert from_data == []
-    assert _dump(loaded) == _dump(validated)
+    assert str(refused.value) == _refusal(_migrate_fix(path))
+    assert {key: _dump(validated)["engine"][key] for key in OLD_FIELDS} == OLD_FIELDS
 
 
 @pytest.mark.parametrize("command", ["predict", "recommend"])
-def test_from_yaml_does_not_warn_about_a_file_it_rejects(config_dir, command):
+def test_from_yaml_reports_what_validation_rejects_before_the_old_fields(config_dir, command):
     path = _write(config_dir / "invalid.yaml", {**OLD_FIELDS, "no_such_field": 1}, command)
 
-    with _deprecations() as found, pytest.raises(ValidationError, match="no_such_field"):
+    with pytest.raises(ValidationError, match="no_such_field"):
         LOADERS[command].from_yaml(path)
 
-    assert found == []
 
-
-def test_default_values_written_out_do_not_warn(config_dir, parent):
+def test_default_values_written_out_are_not_old_fields(config_dir, parent):
     plain = CorePredictionConfig.model_validate(_mapping("predict", {}))
     saved = _dump(plain)
     assert saved["engine"]["estimation_mode"] == "auto"
@@ -335,24 +331,20 @@ def test_default_values_written_out_do_not_warn(config_dir, parent):
     path = config_dir / "saved.yaml"
     path.write_text(yaml.safe_dump(saved))
 
-    with _deprecations() as found:
-        loaded = CorePredictionConfig.from_yaml(path)
-        assert parent.run("predict", path) == 0
+    loaded = CorePredictionConfig.from_yaml(path)
+    assert parent.run("predict", path) == 0
 
-    assert found == []
     assert _dump(loaded) == saved
 
 
-def test_old_field_does_not_warn_in_a_config_the_new_key_cannot_describe(config_dir, parent):
-    # ais_perf_model does not cover fixed timing yet, so there is nothing to convert this file to.
+def test_estimator_field_is_read_in_a_config_the_new_key_cannot_describe(config_dir, parent):
+    # ais_perf_model does not cover fixed timing yet, so the field is the only way to state the setting.
     fields = {"systems_paths": [str(config_dir / "perf-data")], "workers": {"aggregated": {"timing": FIXED_TIMING}}}
     path = _write(config_dir / "fixed-timing.yaml", fields)
 
-    with _deprecations() as found:
-        loaded = CorePredictionConfig.from_yaml(path)
-        assert parent.run("predict", path) == 0
+    loaded = CorePredictionConfig.from_yaml(path)
+    assert parent.run("predict", path) == 0
 
-    assert found == []
     assert loaded.engine.systems_paths == [str(config_dir / "perf-data")]
 
 
@@ -378,15 +370,13 @@ def _afd_fields(command: str, place: str) -> dict[str, Any]:
 
 @pytest.mark.parametrize("place", ["engine", "decode", "prefill"], ids=["engine section", "AFD worker", "other worker"])
 @pytest.mark.parametrize("command", ["predict", "recommend"])
-def test_old_fields_do_not_warn_in_a_config_with_an_afd_worker(config_dir, parent, command, place):
-    # ais_perf_model does not cover AFD yet, so there is nothing to convert this file to.
+def test_estimator_fields_are_read_in_a_config_with_an_afd_worker(config_dir, parent, command, place):
+    # ais_perf_model does not cover AFD yet, so the fields are the only way to state the settings.
     path = _write(config_dir / "afd.yaml", _afd_fields(command, place), command)
 
-    with _deprecations() as found:
-        loaded = LOADERS[command].from_yaml(path)
-        assert parent.run(command, path) == 0
+    loaded = LOADERS[command].from_yaml(path)
+    assert parent.run(command, path) == 0
 
-    assert found == []
     stored = _dump(loaded)["engine"]
     assert (stored if place == "engine" else stored["workers"][place]["timing"])["fallback_policy"] == "allow"
     assert _dump(loaded) == _dump(LOADERS[command].model_validate(yaml.safe_load(path.read_text())))
@@ -400,10 +390,8 @@ def test_from_yaml_starts_relative_paths_at_the_folder_of_the_file(config_dir, c
     path = _write(config_dir / "new.yaml", {"ais_perf_model": ENTRY}, command)
     old = LOADERS[command].model_validate(_mapping(command, _old_spelling(config_dir)))
 
-    with _deprecations() as found:
-        loaded = LOADERS[command].from_yaml(path)
+    loaded = LOADERS[command].from_yaml(path)
 
-    assert found == []
     assert _dump(loaded) == _dump(old)
     assert loaded.engine.systems_paths == [str(config_dir / "perf-data")]
 
@@ -412,11 +400,9 @@ def test_from_yaml_starts_relative_paths_at_the_folder_of_the_file(config_dir, c
 def test_parent_starts_relative_paths_at_the_folder_of_the_file(config_dir, parent, command):
     path = _write(config_dir / "new.yaml", {"ais_perf_model": ENTRY}, command)
 
-    with _deprecations() as found:
-        # Read against the working directory, the template would be missing and the parent would stop with 2.
-        assert parent.run(command, path) == 0
+    # Read against the working directory, the template would be missing and the parent would stop with 2.
+    assert parent.run(command, path) == 0
 
-    assert found == []
     (child_command,) = parent.child_commands
     assert child_command == _supervised(_argv(command, path, parent.output, ()))
     assert parent.prepared_output()
@@ -426,10 +412,8 @@ def test_child_starts_relative_paths_at_the_folder_of_the_file(config_dir, child
     new = _write(config_dir / "new.yaml", {"ais_perf_model": ENTRY})
     old = _write(config_dir / "old.yaml", _old_spelling(config_dir))
 
-    with _deprecations() as found:
-        compiled = child(new)
+    compiled = child(new)
 
-    assert found == []
     assert _estimator(compiled) == _old_spelling(config_dir)
     assert compiled == child(old)
 
@@ -484,11 +468,9 @@ def test_path_in_the_value_that_goes_up_from_a_link_names_the_folder_the_system_
     old = _write(config_dir / "old.yaml", old_fields)
     expected = {**OLD_FIELDS, "systems_paths": [str(far / "perf-data")]}
 
-    with _deprecations() as found:
-        loaded = CorePredictionConfig.from_yaml(new)
-        compiled = child(new)
+    loaded = CorePredictionConfig.from_yaml(new)
+    compiled = child(new)
 
-    assert found == []
     assert {key: getattr(loaded.engine, key) for key in expected} == expected
     assert _estimator(compiled) == expected
     assert compiled == child(old)
@@ -568,20 +550,15 @@ def test_set_null_removes_the_entry(config_dir, child):
     assert child(new, "engine.ais_perf_model=null") == child(plain)
 
 
-def test_parent_hint_is_to_remove_the_old_fields_when_set_null_removes_the_key_of_the_file(config_dir, parent):
-    # The file states every setting twice. Without the key the run uses the old fields, and migrate
-    # does not convert a file that sets the key, so the hint must not send the author there.
+def test_parent_fix_is_to_remove_the_old_fields_when_set_null_removes_the_key_of_the_file(config_dir, parent, capsys):
+    # The file states every setting twice. Without the key the run would use the old fields, and migrate
+    # does not convert a file that sets the key, so the fix must not send the author there.
     path = _write(config_dir / "both.yaml", {**OLD_FIELDS, "ais_perf_model": OLD_FIELDS})
 
-    with _deprecations() as found:
-        assert parent.run("predict", path, "engine.ais_perf_model=null") == 0
+    error = parent.refuse(capsys, "predict", path, "engine.ais_perf_model=null")
 
-    (warning,) = found
-    assert str(warning.message).endswith(
-        f"{OLD_PATHS} are deprecated and will be removed in the next release; "
-        "use engine.ais_perf_model (the file already sets it, so remove the old fields from the file)"
-    )
-    assert len(parent.child_commands) == 1
+    fix = "The file already sets engine.ais_perf_model, so remove the old fields from the file"
+    assert error.endswith(f"error: {path}: {_refusal(fix)}\n")
 
 
 @pytest.mark.parametrize("given_with", ["file", "--set"])
@@ -722,11 +699,10 @@ def _write_repeated_key(path: Path, command: str = "predict") -> Path:
 def test_from_yaml_rejects_a_key_written_twice_inside_the_key(config_dir, command):
     path = _write_repeated_key(config_dir / "twice.yaml", command)
 
-    with _deprecations() as found, pytest.raises(AisPerfModelError) as failure:
+    with pytest.raises(AisPerfModelError) as failure:
         LOADERS[command].from_yaml(path)
 
     assert str(failure.value) == f"engine.ais_perf_model in {path}: {REPEATED_KEY}"
-    assert found == []
 
 
 @pytest.mark.parametrize("command", ["predict", "recommend"])
@@ -766,11 +742,9 @@ def test_key_repeated_outside_the_key_keeps_its_last_value(config_dir, parent, c
     path = _write_text(config_dir / "outside.yaml", command, *lines)
     assert path.read_text().count("  context_length: ") == 2
 
-    with _deprecations() as found:
-        loaded = LOADERS[command].from_yaml(path)
-        assert parent.run(command, path) == 0
+    loaded = LOADERS[command].from_yaml(path)
+    assert parent.run(command, path) == 0
 
-    assert found == []
     assert (loaded.engine.estimation_mode, loaded.engine.context_length) == ("op_level", 512)
     assert parent.prepared_output()
 
@@ -817,11 +791,10 @@ def test_from_yaml_rejects_the_key_or_its_section_written_twice(config_dir, comm
     # The YAML reader keeps the last one, which alone is a config, and the run would follow it without a word.
     assert LOADERS[command].model_validate(yaml.safe_load(path.read_text())).engine.estimation_mode == kept
 
-    with _deprecations() as found, pytest.raises(AisPerfModelError) as failure:
+    with pytest.raises(AisPerfModelError) as failure:
         LOADERS[command].from_yaml(path)
 
     assert str(failure.value) == f"engine.ais_perf_model in {path}: {problem}"
-    assert found == []
 
 
 @pytest.mark.parametrize("command", ["predict", "recommend"])
@@ -833,9 +806,7 @@ def test_key_or_its_section_written_twice_is_reported_by_the_child(
     path = _write_sections(config_dir / "twice.yaml", command, *sections)
 
     # As for a key written twice inside the key: the parent prepares nothing and lets the child report.
-    with _deprecations() as found:
-        assert parent.run(command, path) == 0
-    assert found == []
+    assert parent.run(command, path) == 0
     assert len(parent.child_commands) == 1
     assert not parent.output.exists()
     error = _child_error(capsys, path, command=command)
@@ -873,17 +844,15 @@ def test_command_line_reports_the_key_or_its_section_written_twice_and_keeps_the
 @pytest.mark.parametrize("command", ["predict", "recommend"])
 def test_engine_section_written_twice_without_the_key_keeps_its_last_value(config_dir, parent, child, command):
     # Neither section writes ais_perf_model, so the file reads as it did before the key existed:
-    # the first section is dropped, old field included, and no warning names it.
+    # the first section is dropped, old field included, and nothing refuses it.
     sections = (("estimation_mode: op_level",), ("context_length: 512",))
     path = _write_sections(config_dir / "sections.yaml", command, *sections)
     assert path.read_text().count("engine:\n") == 2
     last_alone = _write(config_dir / "last.yaml", {"context_length": 512}, command)
 
-    with _deprecations() as found:
-        loaded = LOADERS[command].from_yaml(path)
-        assert parent.run(command, path) == 0
+    loaded = LOADERS[command].from_yaml(path)
+    assert parent.run(command, path) == 0
 
-    assert found == []
     assert _dump(loaded) == _dump(LOADERS[command].from_yaml(last_alone))
     assert parent.prepared_output()
     if command == "predict":
@@ -966,17 +935,55 @@ def test_serving_validation_reads_an_engine_section_written_twice_without_the_ke
 # --- Configs that AISim writes itself ---------------------------------------------------
 
 
-def test_saved_dump_of_a_config_with_the_new_key_warns_when_read_back(config_dir):
-    # A dump holds the old fields the entry was lowered to, so reading it back counts as an old file.
+def test_saved_prediction_config_states_the_key_and_reads_back(config_dir):
+    path = _write(config_dir / "new.yaml", {"ais_perf_model": ENTRY})
+    config = CorePredictionConfig.from_yaml(path)
+    mapping = prediction_mapping(config)
+    saved = config_dir / "saved" / "prediction.yaml"
+    saved.parent.mkdir()
+    saved.write_text(yaml.safe_dump(mapping))
+
+    assert mapping["engine"]["ais_perf_model"] == _old_spelling(config_dir)
+    assert not set(_old_spelling(config_dir)) & set(mapping["engine"])
+    assert _dump(CorePredictionConfig.from_yaml(saved)) == _dump(config)
+
+
+def test_saved_prediction_config_writes_a_relative_path_of_a_field_as_an_absolute_path(config_dir):
+    # A dump is not tied to a folder: the path in the field starts at the working directory, and the file is
+    # saved in another folder, where a relative path would name another file.
+    profile = {"fpm_interpolation": {"fpm_parquet_path": "profiles/forward.parquet"}}
+    fields = {"estimation_mode": "fpm_interpolation", "estimator_config": profile}
+    config = CorePredictionConfig.model_validate(_mapping("predict", fields))
+    mapping = prediction_mapping(config)
+    saved = config_dir / "saved.yaml"
+    saved.write_text(yaml.safe_dump(mapping))
+
+    from_cwd = {"fpm_interpolation": {"fpm_parquet_path": str(Path.cwd() / "profiles" / "forward.parquet")}}
+    assert _dump(config)["engine"]["estimator_config"] == profile
+    assert mapping["engine"]["ais_perf_model"] == {"estimation_mode": "fpm_interpolation", "estimator_config": from_cwd}
+    assert _dump(CorePredictionConfig.from_yaml(saved))["engine"]["estimator_config"] == from_cwd
+
+
+def test_saved_prediction_config_keeps_the_fields_the_key_cannot_describe(config_dir):
+    fields = {"systems_paths": [str(config_dir / "perf-data")], "workers": {"aggregated": {"timing": FIXED_TIMING}}}
+    config = CorePredictionConfig.model_validate(_mapping("predict", fields))
+    saved = config_dir / "saved.yaml"
+    saved.write_text(yaml.safe_dump(prediction_mapping(config)))
+
+    assert prediction_mapping(config) == config.model_dump(mode="python", exclude_none=True)
+    assert _dump(CorePredictionConfig.from_yaml(saved)) == _dump(config)
+
+
+def test_plain_dump_of_a_config_is_refused_when_it_is_read_back_as_a_file(config_dir):
+    # A dump holds the fields the entry was lowered to. Saved as a file, it is a config with old fields.
     path = _write(config_dir / "new.yaml", {"ais_perf_model": ENTRY})
     saved = config_dir / "saved.yaml"
     saved.write_text(yaml.safe_dump(_dump(CorePredictionConfig.from_yaml(path))))
 
-    with _deprecations() as found:
+    with pytest.raises(AisPerfModelError) as refused:
         CorePredictionConfig.from_yaml(saved)
 
-    (warning,) = found
-    assert f"{OLD_PATHS}, engine.systems_paths" in str(warning.message)
+    assert str(refused.value) == _refusal(_migrate_fix(saved), f"{OLD_PATHS}, engine.systems_paths")
 
 
 def _child_in_process(command, *, policy, events_output, output_lock=None):
@@ -985,7 +992,7 @@ def _child_in_process(command, *, policy, events_output, output_lock=None):
     return {"status": "completed", "exit_code": cli.main(command[command.index("cli") + 1 :])}
 
 
-def test_onboarding_does_not_warn_about_the_replay_configs_it_writes(request, monkeypatch, tmp_path):
+def test_onboarding_reads_the_replay_configs_it_writes(request, monkeypatch, tmp_path, capsys):
     *_, validation_output = request.getfixturevalue("_replay_validation_case")
     predictions: list[str] = []
 
@@ -993,41 +1000,42 @@ def test_onboarding_does_not_warn_about_the_replay_configs_it_writes(request, mo
         predictions.append(argv[argv.index("--config") + 1])
         return supervised_main(argv)
 
-    # Onboarding predicts in process through the parent CLI, which is where the warning is raised.
+    # Onboarding predicts in process through the parent CLI, which is where a person's old fields are refused.
     monkeypatch.setattr(supervision, "main", parent_cli)
     monkeypatch.setattr(supervision, "run_process", _child_in_process)
 
-    with _deprecations() as from_onboarding:
-        # Replay validation, then serving preparation: each predicts from a config that onboarding wrote.
-        request.getfixturevalue("serving_case")
+    # Replay validation, then serving preparation: each predicts from a config that onboarding wrote.
+    request.getfixturevalue("serving_case")
 
     replay_config = validation_output / "predict.yaml"
     assert len(predictions) == 2
     assert predictions[0] == str(replay_config)
-    assert from_onboarding == []
-
-    # The same files still warn when a person gives one to the CLI or to from_yaml. The warning does not
-    # send that person to migrate: onboarding compares each file with its record and rejects a converted one.
     matched_config = Path(predictions[1])
     assert matched_config.parent.name == "matched"
-    with _deprecations() as from_person:
-        assert parent_cli(_argv("predict", replay_config, tmp_path / "by-hand", ())) == 0
-        CorePredictionConfig.from_yaml(replay_config)
-        CorePredictionConfig.from_yaml(matched_config)
-    assert len(from_person) == 3
-    for warning in from_person:
-        assert "engine.workers.aggregated.timing.estimation_mode" in str(warning.message)
-        assert "perf-model migrate" not in str(warning.message)
-        assert str(warning.message).endswith(
-            "use engine.ais_perf_model "
-            "('aisim onboard' wrote this file and rejects it once it is changed, so leave it as it is)"
-        )
+    for config in (replay_config, matched_config):
+        timing = yaml.safe_load(config.read_text())["engine"]["workers"]["aggregated"]["timing"]
+        assert timing["estimation_mode"] == "fpm_interpolation"
 
-    # A copy in a folder of the person's own is a file onboarding does not look at, so it can be converted.
+    # A person may give the same files to the CLI or to from_yaml. Onboarding compares each file with its
+    # record and rejects a converted one, so the files are read as written.
+    assert parent_cli(_argv("predict", replay_config, tmp_path / "by-hand", ())) == 0
+    CorePredictionConfig.from_yaml(replay_config)
+    CorePredictionConfig.from_yaml(matched_config)
+
+    # An override cannot add the key to such a file: its estimator fields are per worker, where validation
+    # refuses the key next to them. An override can name a field of the file.
+    key = ("engine.ais_perf_model.fallback_policy=deny",)
+    with pytest.raises(SystemExit) as refused_key:
+        parent_cli(_argv("predict", replay_config, tmp_path / "key", key))
+    assert refused_key.value.code == 2
+    assert "engine.ais_perf_model cannot be combined with old estimator fields" in capsys.readouterr().err
+    field = ("engine.workers.aggregated.timing.fallback_policy=deny",)
+    assert parent_cli(_argv("predict", replay_config, tmp_path / "field", field)) == 0
+
+    # A copy in a folder of the person's own is a file onboarding does not look at, so it has to be converted.
     own_copy = tmp_path / "own" / "predict.yaml"
     own_copy.parent.mkdir()
     shutil.copy(replay_config, own_copy)
-    with _deprecations() as from_copy:
+    with pytest.raises(AisPerfModelError) as refused:
         CorePredictionConfig.from_yaml(own_copy)
-    (warning,) = from_copy
-    assert str(warning.message).endswith(f"use engine.ais_perf_model ({_migrate_hint(own_copy)})")
+    assert str(refused.value).endswith(f"{_migrate_fix(own_copy)}.")

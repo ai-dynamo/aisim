@@ -528,7 +528,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 def _main(argv: Sequence[str] | None, cleanup: ExitStack) -> int:
     from .cli_args import _apply_overrides, _extract_output_configs, _load_mapping, build_parser
-    from .config.ais_perf_model import anchor_paths, warn_old_keys
+    from .config.ais_perf_model import anchor_paths, reject_old_keys
     from .config.cli import config_folder
     from .output import OutputDirectoryOwnership, prepare_output_directory
 
@@ -569,7 +569,7 @@ def _main(argv: Sequence[str] | None, cleanup: ExitStack) -> int:
         # A path written in the file starts at the file's folder. A path given
         # with --set starts at the working directory, so anchor before overrides.
         raw = anchor_paths(raw, config_folder(args.config), args.command)
-        # --set edits the mapping in place; the deprecation hint needs what the file itself said.
+        # --set edits the mapping in place; the fix for an old estimator field depends on what the file itself said.
         file_raw = copy.deepcopy(raw) if args.overrides else raw
         _apply_overrides(raw, args.overrides, command=args.command)
         policy = ResourceConfig.model_validate(raw.get("execution", {}).get("resources", {}))
@@ -595,6 +595,9 @@ def _main(argv: Sequence[str] | None, cleanup: ExitStack) -> int:
             core_raw, adapter_raw = split_config_sections(validation_raw, command=args.command)
             config_type = CorePredictionConfig if args.command == "predict" else CoreRecommendationConfig
             config = config_type.model_validate(core_raw)
+            # Old estimator fields in a config a person wrote are refused here, in the process the user
+            # started, before --overwrite removes outputs.
+            reject_old_keys(raw, args.command, source=args.config, file_raw=file_raw)
             if args.command == "predict" and (args.capture_telemetry or args.export_html):
                 if args.stack != "engine" or args.online:
                     raise ValueError("telemetry capture requires offline --stack engine")
@@ -624,11 +627,6 @@ def _main(argv: Sequence[str] | None, cleanup: ExitStack) -> int:
                     raise ValueError("encoder pools require --stack engine without adapters")
         except (ValueError, TypeError, AttributeError) as exc:
             parser.error(f"{args.config}: {exc}")
-    if raw is not None:
-        # Old estimator fields keep working and warn once, here in the process the
-        # user started. The call stays outside every try: when warnings are turned
-        # into errors, the warning must not be reported as a configuration error.
-        warn_old_keys(raw, args.command, source=args.config, file_raw=file_raw, stacklevel=3)
     # The output directory stays locked until the last report below is written.
     with OutputDirectoryOwnership() as ownership:
         event_output = None

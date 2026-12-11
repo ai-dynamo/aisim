@@ -53,15 +53,15 @@ search_space:
   backend_version:
     vllm: current
     sglang: current
-  database_mode: HYBRID
-  transfer_policy: balanced
-  estimation_mode: auto
-  fallback_policy: deny
-  estimator_config:
-    fpm_regression:
-      min_observations: 5
-  systems_paths: [default]
-  # The six estimator fields above are deprecated; ais_perf_model replaces them.
+  ais_perf_model:
+    database_mode: HYBRID
+    transfer_policy: balanced
+    estimation_mode: auto
+    fallback_policy: deny
+    estimator_config:
+      fpm_regression:
+        min_observations: 5
+    systems_paths: [default]
 
 workload:
   isl: 1024
@@ -100,14 +100,14 @@ spaces. Public config adapters and SDK providers are distinct contracts; see
 | `deployment_mode` | `[disagg, agg]` | deployment branches to search |
 | `backend` | `[vllm]` | engine backends to search |
 | `backend_version` | `None` | exact version for one backend, or a per-backend version mapping; omitted backends resolve once to latest |
-| `ais_perf_model` | `None` | one perf-model config, or a list with one config per worker type; sets the estimator of each role and replaces the deprecated estimator fields below. See [Perf model](#ais-perf-model) |
-| `database_mode` | `SILICON` | Deprecated; use [`ais_perf_model`](#ais-perf-model). Forward-pass estimator data-source policy; see [performance-model configuration](../perf-model/configuration.md) |
-| `transfer_policy` | `None` (all) | Deprecated; use [`ais_perf_model`](#ais-perf-model). Core-owned empirical-transfer preset or tier list; used only by `HYBRID` and `EMPIRICAL` |
-| `estimation_mode` | `auto` | Deprecated; use [`ais_perf_model`](#ais-perf-model). Search op-level, FPM interpolation, then regression; or select `op_level`, `fpm_interpolation`, `fpm_regression`, or `fpm_learned` explicitly. Regression and learned roles are priced per iteration; see [engine replay timing](../perf-model/configuration.md#engine-replay-timing). |
-| `fallback_policy` | `deny` | Deprecated; use [`ais_perf_model`](#ais-perf-model). Constrain explicit estimator selection; auto always searches the full priority order |
-| `estimator_config` | `{}` (Core defaults) | Deprecated; use [`ais_perf_model`](#ais-perf-model). Runtime tuning controls such as observation limits, regression buckets, correction bounds, and workload-axis capacity |
-| `systems_paths` | omitted | Deprecated; use [`ais_perf_model`](#ais-perf-model). Preserve configured SDK/environment discovery; an explicit list sets ordered request-scoped roots, with `default` selecting the packaged Core root |
-| `role_estimator_controls` | `{}` | Deprecated; use [`ais_perf_model`](#ais-perf-model). Per-role (`agg`, `prefill`, `decode`) `estimation_mode`, `fallback_policy`, `estimator_config`, `systems_paths`, `database_mode` and `transfer_policy` overrides. A role's `transfer_policy` may be `null`: it replaces the top-level `transfer_policy` for that role with every transfer kind. `{"estimator_config": {"state_snapshot": {"path": ...}}}` times the role with a calibrated snapshot and pins the role's engine identity to it; see [snapshot roles](../perf-model/configuration.md#recommending-with-a-calibrated-snapshot) |
+| `ais_perf_model` | `None` | one perf-model config, or a list with one config per worker type; sets the estimator of each role. Validation writes it into the estimator fields below. See [Perf model](#ais-perf-model) |
+| `database_mode` | `SILICON` | Not accepted in a search file; use [`ais_perf_model`](#ais-perf-model). Forward-pass estimator data-source policy; see [performance-model configuration](../perf-model/configuration.md) |
+| `transfer_policy` | `None` (all) | Not accepted in a search file; use [`ais_perf_model`](#ais-perf-model). Core-owned empirical-transfer preset or tier list; used only by `HYBRID` and `EMPIRICAL` |
+| `estimation_mode` | `auto` | Not accepted in a search file; use [`ais_perf_model`](#ais-perf-model). Search op-level, FPM interpolation, then regression; or select `op_level`, `fpm_interpolation`, `fpm_regression`, or `fpm_learned` explicitly. Regression and learned roles are priced per iteration; see [engine replay timing](../perf-model/configuration.md#engine-replay-timing). |
+| `fallback_policy` | `deny` | Not accepted in a search file; use [`ais_perf_model`](#ais-perf-model). Constrain explicit estimator selection; auto always searches the full priority order |
+| `estimator_config` | `{}` (Core defaults) | Not accepted in a search file; use [`ais_perf_model`](#ais-perf-model). Runtime tuning controls such as observation limits, regression buckets, correction bounds, and workload-axis capacity |
+| `systems_paths` | omitted | Not accepted in a search file; use [`ais_perf_model`](#ais-perf-model). Preserve configured SDK/environment discovery; an explicit list sets ordered request-scoped roots, with `default` selecting the packaged Core root |
+| `role_estimator_controls` | `{}` | Not accepted in a search file; use [`ais_perf_model`](#ais-perf-model). Per-role (`agg`, `prefill`, `decode`) `estimation_mode`, `fallback_policy`, `estimator_config`, `systems_paths`, `database_mode` and `transfer_policy` overrides. A role's `transfer_policy` may be `null`: it replaces the top-level `transfer_policy` for that role with every transfer kind. `{"estimator_config": {"state_snapshot": {"path": ...}}}` times the role with a calibrated snapshot and pins the role's engine identity to it; see [snapshot roles](../perf-model/configuration.md#recommending-with-a-calibrated-snapshot) |
 | `gpu_budget` | `32` | maximum GPUs per candidate |
 | `min_gpu_budget` | `None` | optional lower bound during enumeration |
 | `context_length` | `None` | optional KV-feasibility and runtime prompt-plus-output token limit |
@@ -181,15 +181,20 @@ search_space:
   the estimator fields. A dataset entry (`from: {dataset: ...}`) is rejected
   too.
 
-The deprecated fields are `database_mode`, `transfer_policy`,
+The old estimator fields are `database_mode`, `transfer_policy`,
 `estimation_mode`, `fallback_policy`, `estimator_config`, `systems_paths`,
 `systems_path`, `fpm_profile`, `role_estimator_controls`,
-`<role>_forward_model` and `<role>_fpm_parquet_path`. They work as before in
-this release. The next release removes them.
+`<role>_forward_model` and `<role>_fpm_parquet_path`. A search file no longer
+writes them. The search space keeps the settings of `ais_perf_model` in them.
 
-- `SmartSearchConfig.from_yaml` gives one deprecation warning that lists the
-  old fields the file writes. A field that only repeats its default does not
-  count. `model_validate` does not warn.
+- `SmartSearchConfig.from_yaml` refuses a file that writes one. It raises
+  `AisPerfModelError`, a `ValueError`, that lists the old fields and names
+  the fix:
+  `old estimator fields are no longer accepted: search_space.database_mode, search_space.transfer_policy. Run 'aisim perf-model migrate search.yaml' to convert the file to search_space.ais_perf_model.`
+  A field that only repeats its default does not count.
+- `model_validate` accepts the fields in Python data, and `model_dump()`
+  shows them. Such a dump, saved as a file, is refused like any other file
+  once a field differs from its default.
 - `role_estimator_controls.<role>.transfer_policy` counts whenever the key is
   written, also as `null`. A `null` there is a setting: it replaces the
   top-level `transfer_policy` for that role with every transfer kind.
@@ -198,8 +203,9 @@ this release. The next release removes them.
   comments and formatting of the file are not kept. See
   [perf-model tools](../reference/cli.md#perf-model).
 - An old field next to `ais_perf_model` is an error, unless it holds the value
-  the entries produce. Such a field still gets the warning, which then says to
-  remove it.
+  the entries produce. In a file, such a field is still refused. The error
+  then ends with
+  `search_space.ais_perf_model is already set, so remove the old fields.`
 - `transfer_policy`, at the top level and in `role_estimator_controls`, is
   compared by the transfer kinds it names, not by spelling. `[xshape]` next to
   an entry with `xshape` is the same value. So is a preset name next to the
@@ -226,7 +232,7 @@ role is the `aggregated` worker type.
 | `<role>_fpm_parquet_path: P` | `estimator_config.fpm_interpolation.fpm_parquet_path: P` |
 
 This search times prefill from an external FPM parquet and decode with the
-op-level model. With the old fields:
+op-level model. With the old fields, which a search file no longer writes:
 
 ```yaml
 search_space:
@@ -255,8 +261,8 @@ search_space:
       estimation_mode: op_level
 ```
 
-A search file whose `search_space` is the first form gets the deprecation
-warning from `SmartSearchConfig.from_yaml`; with the second form it does not.
+`SmartSearchConfig.from_yaml` refuses a search file whose `search_space` is
+the first form and loads one with the second form.
 `SearchSpace.model_validate` accepts the second `search_space` mapping, and
 the space then holds:
 
@@ -324,8 +330,9 @@ or `fpm` for whole-forward timing from a collected FPM cell). Set `<role>_fpm_pa
 external parquet for that role (`agg`, `prefill`, or `decode`); the adjacent same-stem
 `.metadata.json` sidecar is required. The path requires default timing with `forward_model: fpm`
 and is preserved in deployment metadata, runtime arguments, and candidate YAML.
-`<role>_forward_model` and `<role>_fpm_parquet_path` are deprecated; use
-[`ais_perf_model`](#ais-perf-model). In the entry for the role's worker type,
+A search file does not write `<role>_forward_model` and
+`<role>_fpm_parquet_path`; use [`ais_perf_model`](#ais-perf-model). In the
+entry for the role's worker type,
 `<role>_forward_model: fpm` is `estimation_mode: fpm_interpolation`,
 `op_level` is `estimation_mode: op_level`, and `<role>_fpm_parquet_path` is
 `estimator_config.fpm_interpolation.fpm_parquet_path`; see the

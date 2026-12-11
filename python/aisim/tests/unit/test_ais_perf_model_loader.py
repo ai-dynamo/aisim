@@ -11,7 +11,6 @@ field values on purpose.
 from __future__ import annotations
 
 import copy
-import inspect
 import json
 import os
 import re
@@ -20,7 +19,6 @@ import subprocess
 import sys
 import textwrap
 import types
-import warnings
 from pathlib import Path
 from typing import Any
 
@@ -55,7 +53,8 @@ def test_public_constants():
         "fpm_profile",
     )
     assert issubclass(AisPerfModelError, ValueError)
-    assert issubclass(apm.AisPerfModelDeprecationWarning, FutureWarning)
+    # The deprecation helpers went with the release that stopped accepting the old estimator fields.
+    assert not {"warn_deprecated", "AisPerfModelDeprecationWarning", "DEPRECATION_PREFIX"} & set(dir(apm))
 
 
 def test_inline_json_mapping_is_a_bare_document(tmp_path):
@@ -1952,65 +1951,6 @@ def test_missing_pyyaml_is_a_loader_error(tmp_path, monkeypatch):
     finally:
         # A failed import is not remembered. Make sure of it for the tests that follow.
         apm._yaml.cache_clear()
-
-
-# --- Deprecation warning ------------------------------------------------------------------------
-
-
-def test_warn_deprecated_message_category_and_location():
-    lines = {}
-
-    def old_api(stacklevel=None):
-        lines["inner"] = inspect.currentframe().f_lineno + 2
-        if stacklevel is None:
-            apm.warn_deprecated("engine.systems_paths", "engine.ais_perf_model")
-        else:
-            apm.warn_deprecated("engine.systems_paths", "engine.ais_perf_model", stacklevel=stacklevel)
-
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        outer = inspect.currentframe().f_lineno + 1
-        old_api()
-        old_api(stacklevel=1)
-    assert [type(item.message) for item in caught] == [apm.AisPerfModelDeprecationWarning] * 2
-    assert str(caught[0].message) == (
-        "ais-perf-model: engine.systems_paths is deprecated and will be removed in the next release; "
-        "use engine.ais_perf_model"
-    )
-    assert str(caught[0].message).startswith(apm.DEPRECATION_PREFIX)
-    # The default points at the caller of the function that warns.
-    assert (caught[0].filename, caught[0].lineno) == (__file__, outer)
-    assert (caught[1].filename, caught[1].lineno) == (__file__, lines["inner"] + 2)
-
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", apm.AisPerfModelDeprecationWarning)
-        with pytest.raises(FutureWarning, match="^ais-perf-model: old is deprecated"):
-            apm.warn_deprecated("old", "new")
-
-
-@pytest.mark.parametrize(
-    ("old", "subject"),
-    [
-        (["engine.systems_paths"], "engine.systems_paths is deprecated"),
-        (
-            ("engine.estimation_mode", "engine.workers.decode.timing.systems_paths"),
-            "engine.estimation_mode, engine.workers.decode.timing.systems_paths are deprecated",
-        ),
-    ],
-    ids=["a list of one name", "several names"],
-)
-def test_warn_deprecated_names_every_old_field_in_one_sentence(old, subject):
-    with pytest.warns(apm.AisPerfModelDeprecationWarning) as caught:
-        apm.warn_deprecated(old, "engine.ais_perf_model")
-
-    assert [str(item.message) for item in caught] == [
-        f"ais-perf-model: {subject} and will be removed in the next release; use engine.ais_perf_model"
-    ]
-
-
-def test_warn_deprecated_needs_an_old_field_to_name():
-    with pytest.raises(ValueError, match="^warn_deprecated needs at least one old field name$"):
-        apm.warn_deprecated([], "engine.ais_perf_model")
 
 
 # --- Import weight ------------------------------------------------------------------------------

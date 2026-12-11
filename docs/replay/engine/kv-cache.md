@@ -1088,10 +1088,11 @@ and scheduler steps for their working-state copies.
 
 ### State pool from recorded runtime memory
 
-An `engine.fpm_profile` whose deployment records `resources.runtime_memory`
-rejects fixed capacity, because the pool is the one the backend allocated when
-the profile was collected. With inferred state geometry (`state_cache` without
-`bytes_per_request`), leave `capacity` at `type: default`. Each rank's pool is
+An FPM profile (`engine.ais_perf_model.fpm_profile`) whose deployment records
+`resources.runtime_memory` rejects fixed capacity, because the pool is the one
+the backend allocated when the profile was collected. With inferred state
+geometry (`state_cache` without `bytes_per_request`), leave `capacity` at
+`type: default`. Each rank's pool is
 then the recorded `runtime_memory.kv_cache_bytes` in whole blocks of the
 resolved geometry: `kv_cache_bytes // (block_size * bytes_per_token)`.
 `capacity.memory_fraction` must equal the recorded `gpu_memory_utilization`,

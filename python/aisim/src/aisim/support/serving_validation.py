@@ -259,6 +259,8 @@ def _scope(prediction: dict[str, Any], trace: Path) -> dict[str, Any]:
 
 
 def _benchmark_arguments(recipe: dict[str, Any]) -> list[str]:
+    # A matched workload whose prediction failed holds only the record of its config, so the payloads decide.
+    payloads = recipe.get("matched_workload", {}).get("payloads")
     return [
         "-m",
         "aiperf",
@@ -274,9 +276,9 @@ def _benchmark_arguments(recipe: dict[str, Any]) -> list[str]:
         "--streaming",
         "--use-server-token-count",
         "--input-file",
-        recipe.get("matched_workload", {}).get("payloads", recipe["benchmark_trace"])["path"],
+        (payloads or recipe["benchmark_trace"])["path"],
         "--custom-dataset-type",
-        "mooncake_trace" if recipe.get("matched_workload") else "weka_trace",
+        "mooncake_trace" if payloads else "weka_trace",
         "--fixed-schedule" if recipe["timing_subset"] == "zero_idle_gaps" else "--no-fixed-schedule",
         "--concurrency",
         "1",
@@ -582,6 +584,11 @@ def prepare_serving_validation(
             )
         except (OSError, ValueError, RuntimeError) as error:
             issues.append(str(error))
+            matched_config = output / "matched/predict.yaml"
+            if matched_config.is_file():
+                # Only the record of the config: without it the file reads as a config a person wrote, and
+                # predicting from it again, to see what failed, is refused for its estimator fields.
+                recipe["matched_workload"] = {"prediction_config": _identity(matched_config)}
     recipe["status"] = "incomplete" if issues else "ready"
     recipe["command_arguments"] = _benchmark_arguments(recipe) if not issues else None
     path = output / "recipe.json"

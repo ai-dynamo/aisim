@@ -35,7 +35,7 @@ from aisim.sweeper.ais_perf_model import (
 )
 from aisim.sweeper.config import SearchSpace, SmartSearchConfig
 from aisim.sweeper.forward_pass_estimator import ForwardPassEstimatorResolver
-from aisim_core.ais_perf_model import DEPRECATION_PREFIX, AisPerfModelDeprecationWarning, AisPerfModelError
+from aisim_core.ais_perf_model import AisPerfModelError
 
 from .test_fpm_config_imports import _config as _profiled_config
 from .test_recommend_state_snapshot import _calibrate, _native
@@ -1148,81 +1148,75 @@ def test_from_yaml_starts_relative_paths_at_the_folder_of_the_file(tmp_path, mon
     assert _dump(absolute.search_space) == _dump(config.search_space)
 
 
-def test_from_yaml_warns_once_about_the_old_fields_of_the_file(tmp_path):
+def _refusal(path: Path, old: str, fix: str | None = None) -> str:
+    """The error for a search config file that states the old fields ``old``; the fix is to convert the file."""
+    if fix is None:
+        command = f"aisim perf-model migrate {shlex.quote(str(path))}"
+        fix = f"Run '{command}' to convert the file to search_space.ais_perf_model"
+    return f"old estimator fields are no longer accepted: {old}. {fix}."
+
+
+def test_from_yaml_refuses_the_old_fields_of_the_file(tmp_path):
     old_fields = {"estimation_mode": "op_level", "role_estimator_controls": {"agg": {"database_mode": "HYBRID"}}}
     path = _write_config(tmp_path, _space("agg", **old_fields))
 
-    with pytest.warns(AisPerfModelDeprecationWarning) as caught:
-        config = SmartSearchConfig.from_yaml(path)
+    with pytest.raises(AisPerfModelError) as refused:
+        SmartSearchConfig.from_yaml(path)
 
-    assert [str(warning.message) for warning in caught] == [
-        f"{DEPRECATION_PREFIX}search_space.estimation_mode, search_space.role_estimator_controls.agg.database_mode "
-        "are deprecated and will be removed in the next release; use search_space.ais_perf_model "
-        f"(run 'aisim perf-model migrate {shlex.quote(str(path))}' to convert the file)"
-    ]
-    # The warning points at the line that asked for the file.
-    assert caught[0].filename == __file__
-    assert _dump(config.search_space) == _dump(_validated(_space("agg", **old_fields)))
+    assert str(refused.value) == _refusal(
+        path, "search_space.estimation_mode, search_space.role_estimator_controls.agg.database_mode"
+    )
+    # Python data states the same fields: the search space keeps the settings in them.
+    assert _validated(_space("agg", **old_fields)).estimation_mode == "op_level"
 
 
-def test_from_yaml_warns_about_a_null_transfer_policy_of_a_role(tmp_path):
+def test_from_yaml_refuses_a_null_transfer_policy_of_a_role(tmp_path):
     path = _write_config(tmp_path, _space("disagg", **NULL_DECODE_POLICY))
 
-    with pytest.warns(AisPerfModelDeprecationWarning) as caught:
-        config = SmartSearchConfig.from_yaml(path)
+    with pytest.raises(AisPerfModelError) as refused:
+        SmartSearchConfig.from_yaml(path)
 
-    assert [str(warning.message) for warning in caught] == [
-        f"{DEPRECATION_PREFIX}search_space.role_estimator_controls.decode.transfer_policy is deprecated "
-        "and will be removed in the next release; use search_space.ais_perf_model "
-        f"(run 'aisim perf-model migrate {shlex.quote(str(path))}' to convert the file)"
-    ]
-    assert _dump(config.search_space) == _dump(_validated(_space("disagg", **NULL_DECODE_POLICY)))
+    assert str(refused.value) == _refusal(path, "search_space.role_estimator_controls.decode.transfer_policy")
 
 
 def test_from_yaml_says_to_remove_old_fields_that_repeat_the_key(tmp_path):
-    # migrate does not merge old fields into a key that is already set, so the hint must not send the author there.
+    # migrate does not merge old fields into a key that is already set, so the fix must not send the author there.
     key = {"transfer_policy": "xshape"}
     path = _write_config(tmp_path, _space("agg", ais_perf_model=key, transfer_policy=["xshape"]))
 
-    with pytest.warns(AisPerfModelDeprecationWarning) as caught:
-        config = SmartSearchConfig.from_yaml(path)
+    with pytest.raises(AisPerfModelError) as refused:
+        SmartSearchConfig.from_yaml(path)
 
-    assert [str(warning.message) for warning in caught] == [
-        f"{DEPRECATION_PREFIX}search_space.transfer_policy is deprecated and will be removed in the next release; "
-        "use search_space.ais_perf_model (it is already set, so remove the old fields)"
-    ]
-    assert _dump(config.search_space) == _dump(_validated(_space("agg", ais_perf_model=key)))
+    assert str(refused.value) == _refusal(
+        path, "search_space.transfer_policy", "search_space.ais_perf_model is already set, so remove the old fields"
+    )
 
 
 @pytest.mark.parametrize("mode", ["agg", "disagg", "both"])
-def test_from_yaml_of_a_saved_default_space_does_not_warn(tmp_path, mode):
+def test_from_yaml_reads_a_saved_default_space(tmp_path, mode):
     path = _write_config(tmp_path, _validated(_space(mode)).model_dump(mode="json"))
 
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        config = SmartSearchConfig.from_yaml(path)
+    config = SmartSearchConfig.from_yaml(path)
 
     assert _dump(config.search_space) == _dump(_validated(_space(mode)))
 
 
-def test_from_yaml_of_a_saved_space_reports_the_fields_the_key_was_written_into(tmp_path):
+def test_from_yaml_refuses_a_saved_space_for_the_fields_the_key_was_written_into(tmp_path):
     # A dump never holds the key, so a saved space reads like one written with the old fields.
     saved = _dump(_validated(_space("agg", ais_perf_model={"estimation_mode": "op_level"})))
     path = _write_config(tmp_path, saved)
 
-    with pytest.warns(AisPerfModelDeprecationWarning, match="search_space.estimation_mode is deprecated"):
-        config = SmartSearchConfig.from_yaml(path)
+    with pytest.raises(AisPerfModelError) as refused:
+        SmartSearchConfig.from_yaml(path)
 
-    assert _dump(config.search_space) == saved
+    assert str(refused.value) == _refusal(path, "search_space.estimation_mode")
 
 
-def test_from_yaml_of_a_file_that_does_not_validate_fails_without_a_warning(tmp_path):
+def test_from_yaml_reports_what_validation_rejects_before_the_old_fields(tmp_path):
     path = _write_config(tmp_path, _space("agg", estimation_mode="op_level", no_such_field=1))
 
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        with pytest.raises(ValidationError, match="no_such_field"):
-            SmartSearchConfig.from_yaml(path)
+    with pytest.raises(ValidationError, match="no_such_field"):
+        SmartSearchConfig.from_yaml(path)
 
 
 def test_from_yaml_reports_a_key_it_cannot_read(tmp_path):

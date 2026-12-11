@@ -16,9 +16,11 @@ engine:
       parallelism: {replicas: 1, tensor: 4, pipeline: 1, attention_data: 1, moe_tensor: 4, moe_expert: 1}
       scheduler: {max_batched_tokens: 8192, max_sequences: 256}
       kv_cache: {block_size: 64, prefix_caching: false, capacity: {type: default}}
-      timing:
-        type: default
-        forward_model: fpm
+  ais_perf_model:
+    estimation_mode: fpm_interpolation
+    fallback_policy: deny
+    estimator_config:
+      fpm_interpolation:
         fpm_parquet_path: /data/reviewed-fpm.parquet
 traffic:
   source: {type: synthetic, input_tokens: 1024, output_tokens: 32}

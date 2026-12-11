@@ -193,14 +193,15 @@ engine:
   backend: vllm
   backend_version: "0.29.0"
   context_length: 1048576
-  systems_paths: ["$FPM_RUN/systems"]
-  estimation_mode: fpm_interpolation
-  fallback_policy: deny
-  estimator_config:
-    fpm_interpolation:
-      text_only: true
-      unrecorded_quant_modes: [fmha, comm]
-    correction: {enabled: false}
+  ais_perf_model:
+    systems_paths: ["$FPM_RUN/systems"]
+    estimation_mode: fpm_interpolation
+    fallback_policy: deny
+    estimator_config:
+      fpm_interpolation:
+        text_only: true
+        unrecorded_quant_modes: [fmha, comm]
+      correction: {enabled: false}
   workers:
     aggregated:
       parallelism:

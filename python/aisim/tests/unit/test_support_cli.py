@@ -23,11 +23,7 @@ from aisim.config import CorePredictionConfig, CoreRecommendationConfig
 from aisim.support.fpm import _resolve_execution, fpm_cli_args
 from aisim.support.schema import SupportRequest
 
-pytestmark = [
-    pytest.mark.unit,
-    # Onboarding still writes the old estimator fields into its replay configs, so reading one back warns.
-    pytest.mark.filterwarnings("ignore::aisim_core.ais_perf_model.AisPerfModelDeprecationWarning"),
-]
+pytestmark = pytest.mark.unit
 
 _REQUIRED = {
     "model": "example/unintegrated-model",
