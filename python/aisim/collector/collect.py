@@ -6565,8 +6565,8 @@ def main():
         "--gpu",
         type=str,
         default=None,
-        help="GPU type whose SM collector/skips.py applies, for example b200_sxm. "
-        "The SM version is read from src/aisim_core/systems/<gpu>.yaml unless --sm is provided. "
+        help="Target GPU type, for example b200_sxm or b60, which selects the collector/skips.py entries. "
+        "On CUDA it gives the SM, read from src/aisim_core/systems/<gpu>.yaml unless --sm is provided. "
         "XPU collection requires it (for example --gpu b60): XPU has no SM, so the name selects its "
         "collector/skips.py system entries.",
     )

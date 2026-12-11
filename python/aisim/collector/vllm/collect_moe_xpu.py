@@ -211,7 +211,7 @@ def run_moe_torch(
     )
 
     # Performance testing for each token count
-    for num_tokens_idx, num_tokens in enumerate(num_tokens_lists):
+    for num_tokens in num_tokens_lists:
         print("num_tokens", num_tokens)
         print("topk", topk)
 
@@ -304,13 +304,8 @@ def run_moe_torch(
 
             return results["latency_ms"] / num_iter, results["power_stats"], results["used_cuda_graph"]
 
-        try:
-            latency, power_stats, used_graph = run_iterations()
-        except torch.OutOfMemoryError:
-            # If OOM, check if we had at least one successful run.
-            if num_tokens_idx > 0:
-                break
-            raise
+        # An OOM raises, so the worker records the case as failed (earlier token counts keep their rows).
+        latency, power_stats, used_graph = run_iterations()
 
         print(f"moe latency: {latency}")
 

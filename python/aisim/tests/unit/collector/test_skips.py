@@ -121,6 +121,8 @@ def test_model_entries_name_a_whole_model_or_one_op(monkeypatch):
         ([{"dtype": "fp8", "sm": ["89"]}], "SM versions"),
         ([{"backend": "trtllm", "model": "A", "dtype": "fp8"}], "may name only run selectors"),
         ([{"backend": "trtllm", "model": ["A", 1]}], "case-file architectures"),
+        # Model rows drop before cases merge, where the run's XPU system is unknown.
+        ([{"backend": "vllm", "model": "A", "system": "b60"}], "cannot name a system"),
     ],
 )
 def test_malformed_entries_are_rejected(entries, message):
