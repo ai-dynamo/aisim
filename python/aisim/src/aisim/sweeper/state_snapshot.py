@@ -676,6 +676,27 @@ def _agreed(snapshots: list[SnapshotRole], read) -> tuple[Any, SnapshotRole]:
     return read(first), first
 
 
+def resolve_snapshot_version(alias, saved, *, system, backend, roots, role):
+    """Validate a version alias against the concrete identity of one snapshot."""
+    from aisim_core.sdk.perf_database import get_version_slots
+
+    from .forward_pass_estimator import resolve_systems_paths
+
+    if alias not in {"current", "previous", "next"} or saved in {None, UNKNOWN}:
+        return alias
+    slots = get_version_slots(system, backend, list(resolve_systems_paths(roots)), snapshot_backed=True) or {}
+    if alias not in slots:
+        raise ValueError(
+            f"cannot resolve engine.backend_version={alias!r} for the {role} snapshot on {system}/{backend}"
+        )
+    if slots[alias] != saved:
+        raise ValueError(
+            f"engine.backend_version={alias!r} resolves to {slots[alias]!r} for {system}/{backend}, "
+            f"but the {role} snapshot records {saved!r}"
+        )
+    return saved
+
+
 def _pin_engine_identity(value: dict[str, Any], snapshots: list[SnapshotRole]) -> None:
     backend, owner = _agreed(snapshots, lambda snapshot: snapshot.identity["backend"])
     if "backend" in value:
@@ -691,6 +712,20 @@ def _pin_engine_identity(value: dict[str, Any], snapshots: list[SnapshotRole]) -
     if isinstance(current, dict):
         current = current.get(backend)
     if version != UNKNOWN:
+        if current in {"current", "previous", "next"}:
+            for snapshot in snapshots:
+                controls = value["role_estimator_controls"][snapshot.role]
+                resolve_snapshot_version(
+                    current,
+                    snapshot.identity["backend_version"],
+                    system=value.get(f"{snapshot.role}_hardware_sku") or value["hardware_sku"],
+                    backend=backend,
+                    roots=[snapshot.packed_root]
+                    if snapshot.packed_root
+                    else controls.get("systems_paths", value.get("systems_paths")),
+                    role=snapshot.role,
+                )
+            current = version
         if current is not None and str(current).strip() != version:
             raise _conflict(owner, "engine.backend_version", current, version)
         value["backend_version"] = version

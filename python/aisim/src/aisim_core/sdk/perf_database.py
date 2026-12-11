@@ -264,7 +264,9 @@ def _load_query_slots_doc(systems_paths: tuple[str, ...]) -> dict | None:
     return None
 
 
-def get_version_slots(system: str, backend: str, systems_paths: str | list[str] | None = None) -> dict[str, str] | None:
+def get_version_slots(
+    system: str, backend: str, systems_paths: str | list[str] | None = None, *, snapshot_backed: bool = False
+) -> dict[str, str] | None:
     """Resolved slots for (system, backend): {'current': v[, 'previous': v][, 'next': v]}.
 
     Defaults-governed systems always carry 'next': the fleet's highest
@@ -294,6 +296,11 @@ def get_version_slots(system: str, backend: str, systems_paths: str | list[str] 
         system_yaml_path = os.path.join(systems_root, f"{system}.yaml")
         if not os.path.isfile(system_yaml_path):
             continue
+        # A fitted snapshot supplies the timing data itself. The hardware
+        # definition and policy are sufficient to interpret its version.
+        if snapshot_backed:
+            has_any_version_dir = True
+            break
         try:
             with open(system_yaml_path) as f:
                 system_spec = yaml.load(f, Loader=_SLOT_YAML_LOADER) or {}

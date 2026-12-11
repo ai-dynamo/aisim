@@ -845,6 +845,20 @@ def test_planner_snapshots_without_the_role_stores_are_rejected(planner_snapshot
         _space(raw)
 
 
+def test_known_snapshot_resolves_version_alias_in_role_hardware_policy(tmp_path, planner_snapshots):
+    hardware = tmp_path / "hardware-only"
+    hardware.mkdir()
+    shutil.copy(Path(default_systems_path()) / f"{_SYSTEM}.yaml", hardware)
+    (hardware / "query_versions.yaml").write_text("defaults:\n  vllm: {current: 0.19.0, previous: 0.18.0}\n")
+    raw = _planner_request(planner_snapshots["known"])
+    raw["engine"]["workers"]["decode"]["timing"]["systems_paths"] = [str(hardware)]
+    raw["engine"]["backend_version"] = "current"
+    assert _space(raw).backend_version == "0.19.0"
+    raw["engine"]["backend_version"] = "previous"
+    with pytest.raises(ValueError, match="previous.*0.18.0.*decode.*0.19.0"):
+        _space(raw)
+
+
 def test_unknown_hardware_takes_the_engine_and_known_regression_identity_is_pinned(planner_snapshots):
     raw = _planner_request(planner_snapshots["decode"])
     raw["engine"]["hardware"] = "b200_sxm"

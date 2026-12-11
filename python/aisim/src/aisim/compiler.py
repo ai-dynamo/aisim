@@ -1160,7 +1160,13 @@ def _worker_engine_args(
         from aisim_core.sdk.rust_engine_step import _ensure_dataset
 
         from .sweeper.forward_pass_estimator import request_systems_paths, resolve_systems_paths
-        from .sweeper.state_snapshot import saved_snapshot_config, snapshot_pinned_controls, spell_as_saved
+        from .sweeper.state_snapshot import (
+            packed_systems_root,
+            resolve_snapshot_version,
+            saved_snapshot_config,
+            snapshot_pinned_controls,
+            spell_as_saved,
+        )
 
         timing = worker.timing
         sharded_moe = parallel.moe_tensor * parallel.moe_expert > 1
@@ -1222,6 +1228,20 @@ def _worker_engine_args(
         # that says something else would be ignored, so it is an error. Compare
         # the requested identity: dataset selection may resolve a version alias.
         check_entry_identity(engine.ais_perf_model, role, timing_config)
+        if (
+            saved
+            and engine.backend_version in {"current", "previous", "next"}
+            and saved.get("backend_version") not in (None, UNKNOWN_IDENTITY)
+        ):
+            packed = packed_systems_root(estimator_config)
+            timing_config["backend_version"] = resolve_snapshot_version(
+                engine.backend_version,
+                saved["backend_version"],
+                system=worker.hardware or engine.hardware,
+                backend=backend,
+                roots=[packed] if packed else timing.systems_paths or engine.systems_paths,
+                role=role,
+            )
 
         # A pin that yields (a saved `aisim init` source under named roots or an FPM mode) keeps the request roots,
         # so a literal `default` stays visible and native construction resolves unset roots to the default data. A
