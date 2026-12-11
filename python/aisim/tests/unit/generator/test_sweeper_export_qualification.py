@@ -1324,6 +1324,96 @@ def test_nvfp4_override_cannot_reuse_evaluated_architecture(source, packaged_sys
 
 
 @pytest.mark.parametrize("mode", ["agg", "disagg"])
+@pytest.mark.parametrize("config_error", ["missing", "invalid-json", "non-object", "directory"])
+@pytest.mark.parametrize("dtype", ["bfloat16", "fp8"])
+def test_vllm_serving_checkpoint_read_raises_candidate_error(mode, config_error, dtype, tmp_path):
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    if config_error == "directory":
+        (checkpoint / "config.json").mkdir()
+    elif config_error != "missing":
+        (checkpoint / "config.json").write_text("{" if config_error == "invalid-json" else "null")
+    request = from_sweeper_candidate(
+        (_agg_candidate if mode == "agg" else _disagg_candidate)(
+            model_name="Qwen/Qwen3-8B",
+            backend="vllm",
+            backend_version="0.29.0",
+            kvcache_quant_mode=dtype,
+            adapters={},
+        ),
+        workload={"isl": 1024, "osl": 128},
+        generator_overrides={"ServiceConfig.model_path": str(checkpoint), "K8sConfig.k8s_image": "serving:test"},
+        output_dir=str(tmp_path / "generated"),
+    )
+    with pytest.raises(SweeperCandidateError, match="serving checkpoint.*cannot be read") as exc_info:
+        generate_from_request(request)
+    assert str(checkpoint) in str(exc_info.value)
+    assert isinstance(exc_info.value.__cause__, (OSError, TypeError, ValueError))
+    assert not (tmp_path / "generated").exists()
+
+
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+@pytest.mark.parametrize("source", ["service", "nested-service", "pvc", "request-edit", "evaluated"])
+@pytest.mark.parametrize("dtype", ["bfloat16", "fp8"])
+def test_trtllm_unreadable_override_cannot_reuse_evaluated_architecture(
+    mode, source, dtype, packaged_systems_paths, tmp_path
+):
+    from dataclasses import replace
+
+    checkpoint = tmp_path / "serving-host-only-checkpoint"
+    assert checkpoint.is_absolute() and not checkpoint.exists()
+    overrides = {"K8sConfig.k8s_image": "serving:test"}
+    if source == "service":
+        overrides["ServiceConfig.model_path"] = str(checkpoint)
+    elif source == "nested-service":
+        overrides["ServiceConfig"] = {"model_path": str(checkpoint)}
+    elif source == "pvc":
+        overrides.update(
+            {
+                "K8sConfig.k8s_pvc_name": "models",
+                "K8sConfig.k8s_pvc_mount_path": str(tmp_path),
+                "K8sConfig.k8s_model_path_in_pvc": checkpoint.name,
+            }
+        )
+    request = from_sweeper_candidate(
+        (_agg_candidate if mode == "agg" else _disagg_candidate)(
+            model_name=str(checkpoint) if source == "evaluated" else "Qwen/Qwen3-8B",
+            backend="trtllm",
+            backend_version="1.4.0rc2",
+            hardware_sku="h200_sxm",
+            systems_paths=packaged_systems_paths,
+            kvcache_quant_mode=dtype,
+            adapters={},
+        ),
+        workload={"isl": 1024, "osl": 128},
+        model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
+        generator_overrides=overrides,
+        deployment_target="dynamo-python" if source == "pvc" else "dynamo-j2",
+        output_dir=str(tmp_path / "generated"),
+    )
+    if source == "request-edit":
+        request = replace(
+            request,
+            overrides=replace(
+                request.overrides, raw={**request.overrides.raw, "ServiceConfig.model_path": str(checkpoint)}
+            ),
+        )
+    assert request.model_facts.architecture == "Qwen3ForCausalLM"
+    if source == "evaluated":
+        # Explicit facts still qualify the original serving-host-only model.
+        artifacts = generate_from_request(request)
+        for role in request.topology.roles:
+            assert yaml.safe_load(artifacts[f"extra_engine_args_{role}.yaml"])["kv_cache_config"]["dtype"] == (
+                "auto" if dtype == "bfloat16" else "fp8"
+            )
+    else:
+        with pytest.raises(SweeperCandidateError, match="cannot qualify TRT-LLM KV-cache layout") as exc_info:
+            generate_from_request(request)
+        assert str(checkpoint) in str(exc_info.value)
+        assert not (tmp_path / "generated").exists()
+
+
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
 @pytest.mark.parametrize("source", ["service", "pvc", "request-edit"])
 @pytest.mark.parametrize("dtype", [None, "bfloat16", "fp8", "fp8_e4m3"])
 def test_vllm_dsa_qualifies_final_serving_checkpoint(mode, source, dtype, recording_dynamo_modifier, tmp_path):

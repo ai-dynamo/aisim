@@ -203,7 +203,12 @@ KV flag. Export rejects checkpoints that require different spellings; use
 separate exports for those checkpoints.
 TRT-LLM DeepSeek V4 workers on Hopper translate logical FP8 to the required
 `fp8_ds_mla` cache layout, resolving missing architecture even when the caller
-supplies partial model facts. TRT-LLM architecture lookup is required only for FP8.
+supplies partial model facts.
+For explicit FP8 or BF16 KV, a different `ServiceConfig.model_path` or
+`dynamo-python` PVC checkpoint must have readable metadata to qualify its
+architecture-specific layout. Evaluated model facts describe the original
+checkpoint and cannot qualify an unreadable override; export rejects it before
+writing files.
 DeepSeek V4 FP8 requires an explicit block size of 128 or 256 when set; an
 unsupported evaluated size is rejected rather than resized. An unset size
 remains delegated to the runtime.
@@ -215,7 +220,7 @@ the qualified reader in 1.3.0rc21 or newer. For an unquantized checkpoint, expor
 also checks the effective model dtype: `text_config.dtype`, then
 `text_config.torch_dtype`, then top-level `dtype` or `torch_dtype`. A known
 non-BF16 dtype is rejected; a missing dtype uses TRT-LLM's BF16 default. BF16 candidates
-with supplied model facts and a serving-host-only checkpoint remain exportable;
+with supplied model facts and the original serving-host-only checkpoint remain exportable;
 verify that checkpoint's effective KV precision on the serving host.
 GPU layout checks use the same explicit, process and environment
 systems-root resolution as the serving-version lookup.

@@ -1416,7 +1416,10 @@ def _validate_sweeper_deployment(
             from aisim_core.decoder_config import decoder_config_key
             from aisim_core.sdk.utils import _load_model_config_documents
 
-            _, checkpoint = _load_model_config_documents(model_path, include_processor=False)
+            try:
+                _, checkpoint = _load_model_config_documents(model_path, include_processor=False)
+            except (OSError, TypeError, ValueError) as exc:
+                raise SweeperCandidateError(f"serving checkpoint {model_path!r} cannot be read: {exc}") from exc
             text = checkpoint.get(decoder_config_key(checkpoint), checkpoint)
             architectures = checkpoint.get("architectures") or text.get("architectures")
             if isinstance(architectures, list) and architectures and isinstance(architectures[0], str):
@@ -1467,6 +1470,12 @@ def _validate_sweeper_deployment(
                 architecture = request.model_facts.architecture if request.model_facts else None
                 if _has_available_checkpoint(model_path):
                     architecture = _resolve_checkpoint_architecture(model_path)
+                elif model_path != request.model.model_path:
+                    raise SweeperCandidateError(
+                        f"{role}: cannot qualify TRT-LLM KV-cache layout for serving checkpoint {model_path!r}; "
+                        "provide readable checkpoint metadata for the override; "
+                        "evaluated model facts describe a different checkpoint"
+                    )
                 required = _trtllm_architecture_kv_dtype(
                     architecture,
                     dtype=dtype,
