@@ -1201,8 +1201,131 @@ def test_nvfp4_export_binds_manifest_to_evaluated_hardware(
 
 
 @pytest.mark.parametrize("mode", ["agg", "disagg"])
+@pytest.mark.parametrize("system", ["gb200", "gb300"])
+@pytest.mark.parametrize("product", ["NVIDIA-H200", "matching", "unrelated", None])
+def test_nvfp4_export_checks_worker_pod_gpu_selector(mode, system, product, packaged_systems_paths, tmp_path):
+    expected_product = f"NVIDIA-{system.upper()}"
+    if product == "matching":
+        product = expected_product
+    selector = {"pool": "inference"}
+    if product != "unrelated":
+        selector["nvidia.com/gpu.product"] = product
+    candidate = (_agg_candidate if mode == "agg" else _disagg_candidate)(
+        systems_paths=packaged_systems_paths,
+        model_name="Qwen/Qwen3-8B",
+        backend="vllm",
+        backend_version="0.29.0",
+        hardware_sku=system,
+        kvcache_quant_mode="nvfp4",
+        adapters={},
+    )
+    request = from_sweeper_candidate(
+        candidate,
+        workload={"isl": 1024, "osl": 128},
+        generator_overrides={
+            "K8sConfig.k8s_image": "serving:test",
+            "K8sConfig.worker_extra_pod_spec": {"nodeSelector": selector},
+        },
+        output_dir=str(tmp_path / "generated"),
+    )
+    if product in {"NVIDIA-H200", None}:
+        with pytest.raises(SweeperCandidateError, match="worker GPU selector.*evaluated"):
+            generate_from_request(request)
+        assert not (tmp_path / "generated").exists()
+    else:
+        artifacts = generate_from_request(request)
+        services = yaml.safe_load(artifacts["k8s_deploy.yaml"])["spec"]["services"]
+        workers = [service for service in services.values() if service.get("componentType") == "worker"]
+        assert workers
+        for worker in workers:
+            assert worker["extraPodSpec"]["nodeSelector"] == {
+                "kubernetes.io/arch": "arm64",
+                **selector,
+                "nvidia.com/gpu.product": expected_product,
+            }
+        assert _cli_flag_value(artifacts["run_0.sh"], "--kv-cache-dtype") == "nvfp4"
+
+
+@pytest.mark.parametrize("stage", ["lowering", "final"])
+@pytest.mark.parametrize("architecture", [None, "Qwen3ForCausalLM", "DeepseekV3ForCausalLM"])
+def test_nvfp4_serving_host_checkpoint_requires_layout_evidence(stage, architecture, packaged_systems_paths, tmp_path):
+    from dataclasses import replace
+
+    checkpoint = "/serving/models/custom-checkpoint"
+    candidate = _agg_candidate(
+        systems_paths=packaged_systems_paths,
+        model_name=checkpoint if stage == "lowering" else "Qwen/Qwen3-8B",
+        backend="vllm",
+        backend_version="0.29.0",
+        hardware_sku="gb200",
+        kvcache_quant_mode="nvfp4",
+        agg_num_gpu_blocks=1000,
+        agg_gpu_memory_utilization=None,
+        adapters={},
+    )
+
+    def export():
+        request = from_sweeper_candidate(
+            candidate,
+            workload={"isl": 1024, "osl": 128},
+            model_facts=ModelFacts(is_moe=False, architecture=architecture) if stage == "lowering" else None,
+            generator_overrides={"K8sConfig.k8s_image": "serving:test"},
+            output_dir=str(tmp_path / "generated"),
+        )
+        if stage == "final":
+            request = replace(
+                request,
+                model=replace(request.model, model_path=checkpoint),
+                model_facts=ModelFacts(is_moe=False, architecture=architecture),
+            )
+        return generate_from_request(request)
+
+    if architecture == "Qwen3ForCausalLM":
+        assert _cli_flag_value(export()["cli_args_agg"], "--kv-cache-dtype") == "nvfp4"
+    else:
+        message = "requires.*architecture|not MLA"
+        with pytest.raises(SweeperCandidateError, match=message):
+            export()
+        assert not (tmp_path / "generated").exists()
+
+
+@pytest.mark.parametrize("source", ["service", "pvc"])
+def test_nvfp4_override_cannot_reuse_evaluated_architecture(source, packaged_systems_paths, tmp_path):
+    overrides = {"K8sConfig.k8s_image": "serving:test"}
+    if source == "service":
+        overrides["ServiceConfig.model_path"] = "/serving/models/unknown-checkpoint"
+    else:
+        overrides.update(
+            {
+                "K8sConfig.k8s_pvc_name": "models",
+                "K8sConfig.k8s_pvc_mount_path": str(tmp_path),
+                "K8sConfig.k8s_model_path_in_pvc": "unknown-checkpoint",
+            }
+        )
+    request = from_sweeper_candidate(
+        _agg_candidate(
+            systems_paths=packaged_systems_paths,
+            model_name="Qwen/Qwen3-8B",
+            backend="vllm",
+            backend_version="0.29.0",
+            hardware_sku="gb200",
+            kvcache_quant_mode="nvfp4",
+            adapters={},
+        ),
+        workload={"isl": 1024, "osl": 128},
+        generator_overrides=overrides,
+        deployment_target="dynamo-python" if source == "pvc" else "dynamo-j2",
+        output_dir=str(tmp_path / "generated"),
+    )
+    assert request.model_facts.architecture == "Qwen3ForCausalLM"
+    with pytest.raises(SweeperCandidateError, match="requires model_facts.architecture or readable checkpoint"):
+        generate_from_request(request)
+    assert not (tmp_path / "generated").exists()
+
+
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
 @pytest.mark.parametrize("source", ["service", "pvc", "request-edit"])
-@pytest.mark.parametrize("dtype", [None, "bfloat16", "fp8_e4m3"])
+@pytest.mark.parametrize("dtype", [None, "bfloat16", "fp8", "fp8_e4m3"])
 def test_vllm_dsa_qualifies_final_serving_checkpoint(mode, source, dtype, recording_dynamo_modifier, tmp_path):
     from dataclasses import replace
 
@@ -1247,10 +1370,18 @@ def test_vllm_dsa_qualifies_final_serving_checkpoint(mode, source, dtype, record
         with pytest.raises(SweeperCandidateError, match="serving checkpoint.*DSA prescription"):
             generate_from_request(request)
         assert not (tmp_path / "generated").exists()
+    elif source == "pvc" and dtype != "fp8":
+        # run_0.sh loads the BF16 service checkpoint, while the DGD loads the
+        # NVFP4 PVC checkpoint. A shared role flag cannot encode both choices.
+        with pytest.raises(SweeperCandidateError, match="service and PVC checkpoints require different.*KV"):
+            generate_from_request(request)
+        assert not recording_dynamo_modifier
+        assert not (tmp_path / "generated").exists()
     else:
         artifacts = generate_from_request(request)
         for role in request.topology.roles:
             assert _cli_flag_value(artifacts[f"cli_args_{role}"], "--kv-cache-dtype") == "fp8"
+        assert _cli_flag_value(artifacts["run_0.sh"], "--kv-cache-dtype") == "fp8"
 
 
 @pytest.mark.parametrize("role", ["agg", "decode"])
@@ -1385,7 +1516,8 @@ def test_kimi_fixed_blocks_qualify_dtype_without_naive_geometry(release, package
 
 @pytest.mark.parametrize("model", ["deepseek-ai/DeepSeek-V3", "Qwen/Qwen3-8B"])
 @pytest.mark.parametrize("source", ["candidate", "override"])
-def test_nvfp4_fixed_blocks_reject_mla_serving_geometry(model, source, packaged_systems_paths, tmp_path):
+@pytest.mark.parametrize("partial_facts", [False, True])
+def test_nvfp4_fixed_blocks_reject_mla_serving_geometry(model, source, partial_facts, packaged_systems_paths, tmp_path):
     candidate = _agg_candidate(
         systems_paths=packaged_systems_paths,
         model_name=model if source == "candidate" else "Qwen/Qwen3-8B",
@@ -1403,6 +1535,7 @@ def test_nvfp4_fixed_blocks_reject_mla_serving_geometry(model, source, packaged_
             from_sweeper_candidate(
                 candidate,
                 workload={"isl": 1024, "osl": 128},
+                model_facts=ModelFacts(is_moe=model == "deepseek-ai/DeepSeek-V3") if partial_facts else None,
                 generator_overrides={"ServiceConfig.model_path": model, "K8sConfig.k8s_image": "serving:test"},
                 output_dir=str(tmp_path / "generated"),
             )

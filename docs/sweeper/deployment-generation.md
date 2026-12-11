@@ -182,6 +182,9 @@ unavailable serving-host-only checkpoint, supply that fact explicitly.
 NVFP4 KV requires vLLM 0.21.0 or newer on an SM10x GPU, or SGLang 0.5.16 or newer.
 vLLM 0.20.0rc1 and 0.20.1 accept the dtype flag but cannot initialize its
 FlashInfer kernel, so those versions are rejected even on Blackwell.
+vLLM NVFP4 also requires readable checkpoint metadata or an explicit
+`ModelFacts.architecture` for the serving checkpoint to qualify standard K/V
+attention; an unavailable checkpoint with no architecture is rejected.
 SGLang NVFP4 also requires a GPU with compute-capability major 10 or 12;
 Hopper (SM90) and unavailable GPU specifications are rejected.
 Both roles may leave precision unset or `unknown`, retaining the same runtime
@@ -195,6 +198,9 @@ with FP8; matching FP8 and its `fp8_e4m3` alias keep the explicit `fp8` spelling
 Checkpoint inference takes precedence over that prescription when bundled,
 local or cached metadata is available. Supplied model facts still allow offline
 export when the checkpoint exists only on the serving host.
+For `dynamo-python`, the service launch script and PVC worker share each role's
+KV flag. Export rejects checkpoints that require different spellings; use
+separate exports for those checkpoints.
 TRT-LLM DeepSeek V4 workers on Hopper translate logical FP8 to the required
 `fp8_ds_mla` cache layout, resolving missing architecture even when the caller
 supplies partial model facts. TRT-LLM architecture lookup is required only for FP8.
@@ -213,6 +219,8 @@ with supplied model facts and a serving-host-only checkpoint remain exportable;
 verify that checkpoint's effective KV precision on the serving host.
 GPU layout checks use the same explicit, process and environment
 systems-root resolution as the serving-version lookup.
+Typed Dynamo worker pod overlays must retain the evaluated GPU product selector;
+unrelated selector labels may be added.
 DeepSeek V4 and DSA (DeepSeek V3.2 and GLM DSA) FP8 exports on SM120 are rejected
 before writing artifacts: that runtime also requires a packed layout, but its
 block geometry is not qualified by this exporter. Expanded sflow SGLang workers use the shared

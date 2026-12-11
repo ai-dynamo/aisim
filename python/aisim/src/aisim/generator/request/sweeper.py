@@ -572,7 +572,13 @@ def _validate_vllm_nvfp4_checkpoint(model_path: str, *, architecture: str | None
     from aisim_core.decoder_config import decoder_config_key
     from aisim_core.sdk.utils import _load_model_config_documents
 
-    mla = architecture in {
+    checkpoint_available = _has_available_checkpoint(model_path)
+    if not architecture and not checkpoint_available:
+        raise SweeperCandidateError(
+            f"{role}: vLLM NVFP4 KV requires model_facts.architecture or readable checkpoint metadata "
+            "to establish standard K/V attention"
+        )
+    mla_architectures = {
         "DeepseekV2ForCausalLM",
         "DeepseekV3ForCausalLM",
         "DeepseekV32ForCausalLM",
@@ -582,10 +588,12 @@ def _validate_vllm_nvfp4_checkpoint(model_path: str, *, architecture: str | None
         "KimiK3ForConditionalGeneration",
         "KimiK31ForConditionalGeneration",
     }
-    if _has_available_checkpoint(model_path):
+    mla = architecture in mla_architectures
+    if checkpoint_available:
         _, checkpoint = _load_model_config_documents(model_path, include_processor=False)
         text = checkpoint.get(decoder_config_key(checkpoint), checkpoint)
-        mla = mla or bool(text.get("kv_lora_rank"))
+        architectures = checkpoint.get("architectures") or text.get("architectures") or []
+        mla = mla or bool(text.get("kv_lora_rank")) or any(name in mla_architectures for name in architectures)
     if mla:
         raise SweeperCandidateError(f"{role}: vLLM NVFP4 KV supports only standard K/V attention, not MLA")
 
@@ -1379,6 +1387,26 @@ def _validate_sweeper_deployment(
     expected_system = raw.get("_sweeper_hardware_sku", request.platform.hardware_profile)
     if system != expected_system:
         raise SweeperCandidateError(f"worker hardware {system!r} differs from evaluated hardware {expected_system!r}")
+    if target in {"dynamo-j2", "fpm"}:
+        # These targets deep-merge the worker pod overlay into the typed DGD.
+        # Check against the same product facts used by the builder, including
+        # system variants that share a hardware profile (e.g. GB300/GB200).
+        k8s = params.get("K8sConfig") or {}
+        overlay = k8s.get("worker_extra_pod_spec") or {}
+        if "nodeSelector" in overlay:
+            from ..facts.request_resolution import resolve_facts_for_request
+
+            facts = resolve_facts_for_request(
+                dict(params), request.backend.name, params.get("generator_dynamo_version")
+            )
+            product_key = "nvidia.com/gpu.product"
+            expected_product = (facts.hardware.get("node_selector") or {}).get(product_key) if facts else None
+            selector = overlay["nodeSelector"]
+            if not isinstance(selector, Mapping) or selector.get(product_key, expected_product) != expected_product:
+                raise SweeperCandidateError(
+                    f"worker GPU selector {selector!r} differs from evaluated GPU product {expected_product!r}"
+                )
+    vllm_dtypes: dict[str, str | None] = {}
     for model_path in model_paths:
         # Inspect the checkpoint the worker actually loads, including
         # ServiceConfig.model_path and later request edits, rather than the
@@ -1398,17 +1426,27 @@ def _validate_sweeper_deployment(
             dtype = sizing.extra.get("kv_cache_dtype")
             if request.backend.name == "vllm":
                 required = vllm_dsa_kv_cache_dtype("vllm", model_path, model_config=checkpoint_facts)
-                if required:
-                    if dtype not in {None, "auto", "fp8", "fp8_e4m3"}:
-                        raise SweeperCandidateError(
-                            f"{role}: serving checkpoint {model_path!r} "
-                            f"conflicts with the vLLM DSA prescription {required!r}"
-                        )
-                    params["params"][role]["kv_cache_dtype"] = required
-                if dtype == "nvfp4":
-                    _validate_vllm_nvfp4_checkpoint(
-                        model_path, architecture=checkpoint_facts.get("architecture"), role=role
+                if required and dtype not in {None, "auto", "fp8", "fp8_e4m3"}:
+                    raise SweeperCandidateError(
+                        f"{role}: serving checkpoint {model_path!r} "
+                        f"conflicts with the vLLM DSA prescription {required!r}"
                     )
+                effective_dtype = required or dtype
+                if role in vllm_dtypes and effective_dtype != vllm_dtypes[role]:
+                    raise SweeperCandidateError(
+                        f"{role}: service and PVC checkpoints require different vLLM KV-cache spellings "
+                        f"({vllm_dtypes[role]!r} and {effective_dtype!r}); use separate exports"
+                    )
+                vllm_dtypes[role] = effective_dtype
+                if dtype == "nvfp4":
+                    # Evaluated-model facts cannot establish the layout of a
+                    # different, unreadable serving checkpoint.
+                    architecture = (
+                        checkpoint_facts.get("architecture")
+                        if model_path == request.model.model_path or "raw_config" in checkpoint_facts
+                        else None
+                    )
+                    _validate_vllm_nvfp4_checkpoint(model_path, architecture=architecture, role=role)
             if request.backend.name in {"trtllm", "vllm"} and sizing.extra.get("kv_cache_dtype") in {
                 "bf16",
                 "bfloat16",
@@ -1478,6 +1516,9 @@ def _validate_sweeper_deployment(
                 _validate_sglang_page_geometry(
                     model_path, sizing=sizing, role=role, hardware_sku=system, systems_paths=systems_paths
                 )
+    for role, dtype in vllm_dtypes.items():
+        if dtype is not None:
+            params["params"][role]["kv_cache_dtype"] = dtype
     if template_version is None:
         template_version = request.backend.generated_config_version
     if template_version is not None and Version(template_version) != Version(evaluated):
