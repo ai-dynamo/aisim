@@ -854,9 +854,25 @@ def test_known_snapshot_resolves_version_alias_in_role_hardware_policy(tmp_path,
     raw["engine"]["workers"]["decode"]["timing"]["systems_paths"] = [str(hardware)]
     raw["engine"]["backend_version"] = "current"
     assert _space(raw).backend_version == "0.19.0"
+
+    prediction = {"engine": deepcopy(raw["engine"]), "traffic": raw["traffic"]}
+    prediction["engine"].update(backend_version="current", estimation_mode="fpm_regression", fallback_policy="deny")
+    for worker in prediction["engine"]["workers"].values():
+        worker["parallelism"].pop("preset")
+    # An unknown-version prefill snapshot must leave the known decode role
+    # to resolve the alias against its own hardware-only policy.
+    prediction["engine"]["workers"]["prefill"]["timing"] = {
+        "estimator_config": {"state_snapshot": {"path": str(planner_snapshots["prefill-unknown-kv"])}}
+    }
+    spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction))
+    assert spec.backend_deployment.decode_engine_args["timing_model"]["config"]["backend_version"] == "0.19.0"
+
     raw["engine"]["backend_version"] = "previous"
     with pytest.raises(ValueError, match="previous.*0.18.0.*decode.*0.19.0"):
         _space(raw)
+    prediction["engine"]["backend_version"] = "previous"
+    with pytest.raises(ValueError, match="previous.*0.18.0.*decode.*0.19.0"):
+        prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction))
 
 
 def test_unknown_hardware_takes_the_engine_and_known_regression_identity_is_pinned(planner_snapshots):
