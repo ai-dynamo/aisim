@@ -11,7 +11,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use aisim_core::engine::{
-    Backend, EncoderShape, EngineConfig, TimingModel, TimingModelConfig, VisionShape,
+    Backend, EncoderShape, EngineConfig, PassLaunchConfig, TimingModel, TimingModelConfig,
+    VisionShape,
 };
 use aisim_core::replay::loadgen::{
     AgenticSnapshotOptions, ReplayRequestPayload, WorkloadDriver, load_agentic_mooncake,
@@ -2254,6 +2255,12 @@ fn one_seat(backend: Backend, disaggregated: bool) -> ReplaySpec {
     spec_with(backend, disaggregated, 1, 2.0, |rank| rank.max_num_seqs = 1)
 }
 
+/// KV blocks for a rank that holds two requests at once. SGLang reserves 512
+/// KV tokens for the output of each request a decode worker has accepted, so
+/// with the 1,024 tokens of `spec` its decode worker accepts one request at a
+/// time and a second request does not start its prefill.
+const TWO_REQUEST_BLOCKS: usize = 1024;
+
 fn ended_ms(log: &CancelLog, request: u128) -> f64 {
     let (_, at_ms, _) = log
         .terminals
@@ -2317,8 +2324,14 @@ fn a_cancelled_request_gives_its_seat_to_a_waiting_one() {
 fn a_cancellation_reaches_a_request_queued_behind_another() {
     for (backend, disaggregated) in topologies() {
         let label = format!("{backend:?} disaggregated={disaggregated}");
+        let one_seat = || {
+            spec_with(backend, disaggregated, 1, 2.0, |rank| {
+                rank.max_num_seqs = 1;
+                rank.num_gpu_blocks = TWO_REQUEST_BLOCKS;
+            })
+        };
         let alone = run_external(
-            one_seat(backend, disaggregated),
+            one_seat(),
             Canceller::default().submit(0.0, direct_request(1, 6, None)),
         )
         .unwrap();
@@ -2327,8 +2340,8 @@ fn a_cancellation_reaches_a_request_queued_behind_another() {
             .submit(0.0, direct_request(2, 3, None))
             .cancel(0.5, [2]);
         let log = source.log();
-        let report = run_external(one_seat(backend, disaggregated), source)
-            .unwrap_or_else(|error| panic!("{label}: {error}"));
+        let report =
+            run_external(one_seat(), source).unwrap_or_else(|error| panic!("{label}: {error}"));
         assert_eq!(
             serde_json::to_value(record(&report, 1)).unwrap(),
             serde_json::to_value(record(&alone, 1)).unwrap(),
@@ -2342,15 +2355,9 @@ fn a_cancellation_reaches_a_request_queued_behind_another() {
         );
         assert!(log.tokens.iter().all(|(id, _)| *id == 1), "{label}");
         let (_, quiescent_ms) = log.quiescent.iter().find(|(id, _)| *id == 2).unwrap();
-        if disaggregated {
-            // A busy prefill worker releases a queued prefill when its pass ends.
-            assert!(
-                (0.5..=2.0).contains(quiescent_ms),
-                "{label}: {quiescent_ms}"
-            );
-        } else {
-            assert_eq!(*quiescent_ms, 0.5, "{label}");
-        }
+        // A busy prefill worker releases a queued prefill when its pass ends.
+        let expected_ms = if disaggregated { 2.0 } else { 0.5 };
+        assert_eq!(*quiescent_ms, expected_ms, "{label}");
         assert_eq!(record(&report, 2).first_admit_ms, None, "{label}");
         assert_eq!(record(&report, 2).output_length, 0, "{label}");
     }
@@ -2366,6 +2373,8 @@ struct Watched<P> {
     routed: Rc<RefCell<Vec<Uuid>>>,
     /// The instants at which the runtime advanced this router's clock.
     advanced: Rc<RefCell<Vec<f64>>>,
+    /// The requests this router was told have completed their prefill.
+    prefilled: Rc<RefCell<Vec<Uuid>>>,
 }
 
 impl<P> Watched<P> {
@@ -2381,6 +2390,7 @@ impl<P> Watched<P> {
             held: None,
             routed,
             advanced,
+            prefilled: Rc::default(),
         }
     }
 
@@ -2447,6 +2457,7 @@ where
         request_id: Uuid,
         now_ms: f64,
     ) -> anyhow::Result<Vec<Placement>> {
+        self.prefilled.borrow_mut().push(request_id);
         self.inner.prefill_completed(request_id, now_ms)
     }
 
@@ -2489,12 +2500,17 @@ where
 }
 
 /// Watches the router of the aggregated or the decode pool. With `holds` the
-/// aggregated or the prefill pool's router holds the first request.
+/// aggregated or the prefill pool's router holds the first request, and with
+/// `holds_decode` the decode pool's router does.
 #[derive(Default)]
 struct WatchedComposition {
     holds: bool,
+    /// The decode pool's router holds the first request.
+    holds_decode: bool,
     routed: Rc<RefCell<Vec<Uuid>>>,
     advanced: Rc<RefCell<Vec<f64>>>,
+    /// What the router of the aggregated or the prefill pool was told.
+    prefilled: Rc<RefCell<Vec<Uuid>>>,
 }
 
 impl ReplayComposition for WatchedComposition {
@@ -2508,12 +2524,15 @@ impl ReplayComposition for WatchedComposition {
         dp_size: u32,
         topology: Vec<WorkerTopology>,
     ) -> anyhow::Result<Self::AggregatedPlacement> {
-        Ok(Watched::new(
-            AggregatedRoundRobinPlacement::new(dp_size, topology),
-            self.holds,
-            self.routed.clone(),
-            self.advanced.clone(),
-        ))
+        Ok(Watched {
+            prefilled: self.prefilled.clone(),
+            ..Watched::new(
+                AggregatedRoundRobinPlacement::new(dp_size, topology),
+                self.holds,
+                self.routed.clone(),
+                self.advanced.clone(),
+            )
+        })
     }
 
     fn create_disaggregated_placements(
@@ -2524,15 +2543,18 @@ impl ReplayComposition for WatchedComposition {
         decode_topology: Vec<WorkerTopology>,
     ) -> anyhow::Result<(Self::DisaggregatedPlacement, Self::DisaggregatedPlacement)> {
         Ok((
-            Watched::new(
-                PoolRoundRobinPlacement::new(prefill_topology),
-                self.holds,
-                Rc::default(),
-                Rc::default(),
-            ),
+            Watched {
+                prefilled: self.prefilled.clone(),
+                ..Watched::new(
+                    PoolRoundRobinPlacement::new(prefill_topology),
+                    self.holds,
+                    Rc::default(),
+                    Rc::default(),
+                )
+            },
             Watched::new(
                 PoolRoundRobinPlacement::new(decode_topology),
-                false,
+                self.holds_decode,
                 self.routed.clone(),
                 self.advanced.clone(),
             ),
@@ -2542,17 +2564,34 @@ impl ReplayComposition for WatchedComposition {
 
 /// On a disaggregated topology quiescence also waits for the cancelled
 /// handoff's cleanup on the decode worker. The handoff takes 0.5 ms. Request
-/// 2 decodes in 1 ms passes from 2.5. Request 1's prefill pass runs from 2 to
-/// 4 and its transfer ends at 4.5, where a decode pass of request 2 starts.
-/// Cancelled at 4.25, during the transfer, request 1 is quiescent when the
-/// transfer ends, at 4.5. Cancelled at 4.75, it has a place reserved on the
-/// decode worker, which is inside that pass until 5.5 and releases it then.
+/// 2 decodes in 1 ms passes from 2.5, so its decode worker is inside a pass
+/// from 3.5 to 4.5 and from 4.5 to 5.5. Request 1's prefill pass runs from 2
+/// to 4.
+///
+/// SGLang reserves request 1's place on the decode worker when the request
+/// arrives, at 0.5. Cancelled at 4.25, during its transfer, the request is
+/// quiescent when the decode pass ends and the worker releases the place, at
+/// 4.5.
+///
+/// vLLM and TRT-LLM ask for the place once the prefill has ended, and the
+/// decode worker grants it when its pass ends, at 4.5. Cancelled at 4.25,
+/// the request has no place yet and is quiescent at 4.5, when the worker
+/// answers. Cancelled at 4.75, it holds the place, and the worker, inside its
+/// next pass, releases it at 5.5.
 #[test]
 fn a_disagg_cancellation_waits_for_a_busy_decode_worker_to_release_its_reservation() {
     for (backend, _) in topologies().filter(|(_, disaggregated)| *disaggregated) {
-        for (cancelled_ms, quiescent_ms) in [(4.25, 4.5), (4.75, 5.5)] {
+        // (cancelled at, quiescent at, place reserved at)
+        let cases: &[(f64, f64, Option<f64>)] = if backend == Backend::Sglang {
+            &[(4.25, 4.5, Some(0.5))]
+        } else {
+            &[(4.25, 4.5, None), (4.75, 5.5, Some(4.5))]
+        };
+        for &(cancelled_ms, quiescent_ms, reserved_ms) in cases {
             let label = format!("{backend:?} cancelled at {cancelled_ms}");
-            let mut spec = spec(backend, true);
+            let mut spec = spec_with(backend, true, 1, 2.0, |rank| {
+                rank.num_gpu_blocks = TWO_REQUEST_BLOCKS;
+            });
             let ReplayTopology::Disaggregated {
                 handoff_latency_ms, ..
             } = &mut spec.topology
@@ -2565,8 +2604,19 @@ fn a_disagg_cancellation_waits_for_a_busy_decode_worker_to_release_its_reservati
                 .submit(0.5, direct_request(1, 3, None))
                 .cancel(cancelled_ms, [1]);
             let log = source.log();
-            run_external(spec, source).unwrap_or_else(|error| panic!("{label}: {error}"));
+            let report =
+                run_external(spec, source).unwrap_or_else(|error| panic!("{label}: {error}"));
             let log = log.borrow();
+            // The state this case is about: request 2 decodes from 2.5,
+            // request 1 was prefilled from 2 to 4 and has reached no decode
+            // pass.
+            assert_eq!(record(&report, 2).decode_admit_ms, Some(2.5), "{label}");
+            let cancelled = record(&report, 1);
+            assert_eq!(cancelled.prefill_admit_ms, Some(2.0), "{label}");
+            assert_eq!(cancelled.source_held_ms, Some(4.0), "{label}");
+            assert_eq!(cancelled.destination_reserved_ms, reserved_ms, "{label}");
+            assert_eq!(cancelled.destination_activated_ms, None, "{label}");
+            assert_eq!(cancelled.decode_admit_ms, None, "{label}");
             assert_eq!(
                 log.terminals[0],
                 (1, cancelled_ms, ReplayTerminalStatus::Canceled),
@@ -2613,6 +2663,228 @@ fn a_cancelled_request_is_released_at_its_router() {
             );
             assert!(routed.borrow().is_empty(), "{label}: {:?}", routed.borrow());
         }
+    }
+}
+
+/// The stamps of `record` that a pass writes and that are later than `at_ms`.
+/// `source_released_ms` and `destination_activated_ms` are left out: a handoff
+/// action issued before a cancellation writes them when it is applied, which
+/// a worker inside a pass delays until that pass ends.
+fn stamped_by_a_pass_after(record: &PerRequestRecord, at_ms: f64) -> Vec<&'static str> {
+    [
+        ("tokenized_ms", record.tokenized_ms),
+        ("first_admit_ms", record.first_admit_ms),
+        ("first_token_ms", record.first_token_ms),
+        ("last_token_ms", record.last_token_ms),
+        ("prefill_admit_ms", record.prefill_admit_ms),
+        ("frontend_ready_ms", record.frontend_ready_ms),
+        ("scheduler_received_ms", record.scheduler_received_ms),
+        ("selected_ms", record.selected_ms),
+        ("prefill_complete_ms", record.prefill_complete_ms),
+        ("source_held_ms", record.source_held_ms),
+        ("destination_reserved_ms", record.destination_reserved_ms),
+        ("decode_admit_ms", record.decode_admit_ms),
+    ]
+    .into_iter()
+    .filter(|(_, stamp)| stamp.is_some_and(|stamp_ms| stamp_ms > at_ms))
+    .map(|(name, _)| name)
+    .collect()
+}
+
+/// A pass that had committed a request reports nothing for it once its
+/// source has cancelled it. The prefill pass runs from 0 to 2. Cancelled at
+/// 0.5, inside that pass, the request's router is not told that its prefill
+/// completed and the pass stamps nothing on its record, on a prefill worker,
+/// which learns of the cancellation when the pass ends, as on an aggregated
+/// one. Cancelled at 2.5, the router was told at 2.
+#[test]
+fn a_prefill_pass_committed_before_a_cancellation_reports_nothing_for_the_request() {
+    for (backend, disaggregated) in topologies() {
+        for (at_ms, told) in [(0.5, false), (2.5, true)] {
+            let label = format!("{backend:?} disaggregated={disaggregated} at {at_ms}");
+            let composition = WatchedComposition::default();
+            let prefilled = composition.prefilled.clone();
+            let source = Canceller::default()
+                .submit(0.0, direct_request(1, 6, None))
+                .cancel(at_ms, [1]);
+            let report = Replayer::with_composition(
+                spec(backend, disaggregated),
+                ReplayEngineFactory::new(),
+                composition,
+            )
+            .unwrap()
+            .run_with_source(Box::new(source))
+            .unwrap();
+            let told_of: &[Uuid] = if told { &[Uuid::from_u128(1)] } else { &[] };
+            assert_eq!(*prefilled.borrow(), told_of, "{label}");
+            let record = record(&report, 1);
+            assert_eq!(record.terminal_time_ms, at_ms, "{label}");
+            assert_eq!(stamped_by_a_pass_after(record, at_ms), [""; 0], "{label}");
+        }
+    }
+}
+
+/// The decode pool's router holds request 1 and never releases it, so the
+/// request never reaches a decode worker. vLLM and TRT-LLM ask that router
+/// once the prefill pass has ended, at 2; SGLang asks it first and starts no
+/// prefill while it waits. Cancelled at 3, the request leaves that router and
+/// is quiescent at once.
+#[test]
+fn a_cancellation_reaches_a_request_waiting_at_the_decode_router() {
+    for (backend, _) in topologies().filter(|(_, disaggregated)| *disaggregated) {
+        let label = format!("{backend:?}");
+        let composition = WatchedComposition {
+            holds_decode: true,
+            ..Default::default()
+        };
+        let routed = composition.routed.clone();
+        let source = Canceller::default()
+            .submit(0.0, direct_request(1, 6, None))
+            .cancel(3.0, [1]);
+        let log = source.log();
+        let report = Replayer::with_composition(
+            spec(backend, true),
+            ReplayEngineFactory::new(),
+            composition,
+        )
+        .unwrap()
+        .run_with_source(Box::new(source))
+        .unwrap();
+        let log = log.borrow();
+        assert_eq!(
+            log.terminals,
+            [(1, 3.0, ReplayTerminalStatus::Canceled)],
+            "{label}"
+        );
+        assert_eq!(log.quiescent, [(1, 3.0)], "{label}");
+        assert!(log.tokens.is_empty(), "{label}");
+        let record = record(&report, 1);
+        let prefilled_at = (backend != Backend::Sglang).then_some(2.0);
+        assert_eq!(record.source_held_ms, prefilled_at, "{label}");
+        assert_eq!(record.decode_admit_ms, None, "{label}");
+        assert!(routed.borrow().is_empty(), "{label}: {:?}", routed.borrow());
+    }
+}
+
+/// Two attention-DP ranks share one pass. Request 1 runs on rank 0: its
+/// prefill pass ends at 2 with the first token. Request 2 arrives at 2 on
+/// rank 1, so the group's next pass decodes request 1 for 1 ms on rank 0 and
+/// prefills request 2 for 2 ms on rank 1, and ends for both ranks at 4.
+/// Request 1 is quiescent then, whether it is cancelled at 2.5, while its own
+/// rank's forward runs, or at 3.5, after that forward has ended.
+#[test]
+fn a_cancellation_in_an_attention_dp_group_waits_for_the_groups_pass() {
+    for (backend, _) in topologies().filter(|(_, disaggregated)| !*disaggregated) {
+        for at_ms in [2.5, 3.5] {
+            let label = format!("{backend:?} at {at_ms}");
+            let mut spec = spec(backend, false);
+            spec.engine["dp_size"] = serde_json::json!(2);
+            let on_rank = |ordinal, outputs, rank| DirectRequest {
+                preferred_dp_rank: Some(rank),
+                ..direct_request(ordinal, outputs, None)
+            };
+            let source = Canceller::default()
+                .submit(0.0, on_rank(1, 6, 0))
+                .submit(2.0, on_rank(2, 2, 1))
+                .cancel(at_ms, [1]);
+            let log = source.log();
+            let report = run_external(spec, source).unwrap();
+            let log = log.borrow();
+            let ranks = [1, 2].map(|id| record(&report, id).routing_history[0].dp_rank);
+            assert_eq!(ranks, [Some(0), Some(1)], "{label}");
+            assert_eq!(log.tokens, [(1, 2.0), (2, 4.0), (2, 5.0)], "{label}");
+            assert_eq!(
+                log.terminals[0],
+                (1, at_ms, ReplayTerminalStatus::Canceled),
+                "{label}"
+            );
+            assert_eq!(log.quiescent[0], (1, 4.0), "{label}");
+        }
+    }
+}
+
+/// vLLM and TRT-LLM prefill four prompt tokens per pass here, so the 8-token
+/// request needs two prefill passes, from 0 to 2 and from 2 to 4. Cancelled
+/// inside either, it is quiescent when that pass ends, and the second pass
+/// does not run for a request cancelled inside the first.
+#[test]
+fn a_cancellation_inside_a_prefill_chunk_waits_for_that_chunk() {
+    for (backend, disaggregated) in topologies().filter(|(backend, _)| *backend != Backend::Sglang)
+    {
+        for (at_ms, quiescent_ms) in [(1.0, 2.0), (2.5, 4.0)] {
+            let label = format!("{backend:?} disaggregated={disaggregated} at {at_ms}");
+            let chunked = spec_with(backend, disaggregated, 1, 2.0, |rank| {
+                rank.max_num_batched_tokens = 4;
+            });
+            let source = Canceller::default()
+                .submit(0.0, direct_request(1, 3, None))
+                .cancel(at_ms, [1]);
+            let log = source.log();
+            run_external(chunked, source).unwrap();
+            let log = log.borrow();
+            assert!(log.tokens.is_empty(), "{label}");
+            assert_eq!(
+                log.terminals,
+                [(1, at_ms, ReplayTerminalStatus::Canceled)],
+                "{label}"
+            );
+            assert_eq!(log.quiescent, [(1, quiescent_ms)], "{label}");
+        }
+    }
+}
+
+/// With vLLM's `launch` the engine loop returns a pass's outputs only once
+/// it has launched the next pass. The passes end at 2, 3, 4 and 5. A request
+/// cancelled at the instant a pass ends loses that pass's output, which vLLM
+/// has not returned yet, and is quiescent at once. Cancelled inside a pass,
+/// it keeps the outputs of the earlier passes and is quiescent when that
+/// pass ends.
+#[test]
+fn a_cancellation_drops_the_outputs_vllm_has_not_returned() {
+    let launch = PassLaunchConfig {
+        decode_ms: 0.5,
+        piecewise_ms: 0.5,
+        eager_ms: 0.5,
+        max_cudagraph_capture_size: 512,
+        eager_queue_fraction: 0.0,
+    };
+    let spec = || {
+        spec_with(Backend::Vllm, false, 1, 2.0, |rank| {
+            rank.launch = Some(launch)
+        })
+    };
+    let alone = Canceller::default().submit(0.0, direct_request(1, 4, None));
+    let alone_log = alone.log();
+    run_external(spec(), alone).unwrap();
+    assert_eq!(
+        alone_log.borrow().tokens,
+        [(1, 2.0), (1, 3.0), (1, 4.0), (1, 5.0)]
+    );
+    for (at_ms, received, quiescent_ms) in [
+        (1.0, &[][..], 2.0),
+        (2.0, &[][..], 2.0),
+        (2.5, &[2.0][..], 3.0),
+        (3.0, &[2.0][..], 3.0),
+    ] {
+        let source = Canceller::default()
+            .submit(0.0, direct_request(1, 4, None))
+            .cancel(at_ms, [1]);
+        let log = source.log();
+        let report = run_external(spec(), source).unwrap();
+        let log = log.borrow();
+        let tokens: Vec<f64> = log.tokens.iter().map(|(_, at_ms)| *at_ms).collect();
+        assert_eq!(tokens, received, "at {at_ms}");
+        assert_eq!(
+            log.terminals,
+            [(1, at_ms, ReplayTerminalStatus::Canceled)],
+            "at {at_ms}"
+        );
+        assert_eq!(log.quiescent, [(1, quiescent_ms)], "at {at_ms}");
+        assert_eq!(
+            record(&report, 1).output_length,
+            received.len(),
+            "at {at_ms}"
+        );
     }
 }
 
@@ -3356,12 +3628,11 @@ fn a_host_loop_cancellation_settles_after_a_pass_that_completes_at_once() {
 /// output: that pass's token is not client-visible, and the report records
 /// no output and no completion for the request, also when that pass would
 /// have completed it. Only request 2, with eight input tokens and one
-/// output, is counted. On vLLM the request is quiescent at 4.5 ms, when the
-/// prefill pass ends and `CancelSource` reaches its worker. On SGLang it is
-/// quiescent at 4 ms, when the decode pass that had committed it ends.
+/// output, is counted. The request is quiescent at 4.5 ms, when the prefill
+/// pass ends and `CancelSource` reaches its worker.
 #[test]
 fn a_cancellation_with_an_open_handoff_reports_no_decode_output_or_completion() {
-    for backend in [Backend::Vllm, Backend::Sglang] {
+    for (backend, _) in topologies().filter(|(_, disaggregated)| *disaggregated) {
         for outputs in [6, 1] {
             let case = format!("{backend:?}, outputs={outputs}");
             let source = Canceller::default()
@@ -3369,9 +3640,16 @@ fn a_cancellation_with_an_open_handoff_reports_no_decode_output_or_completion() 
                 .submit(2.5, direct_request(2, 1, None))
                 .cancel(3.5, [1]);
             let log = source.log();
-            let report = run_external(spec(backend, true), source).unwrap();
+            let spec = spec_with(backend, true, 1, 2.0, |rank| {
+                rank.num_gpu_blocks = TWO_REQUEST_BLOCKS;
+            });
+            let report = run_external(spec, source).unwrap();
             let log = log.borrow();
 
+            // The state this test is about: request 1 decodes from 3 ms while
+            // request 2's prefill pass, from 2.5 ms, holds the prefill worker.
+            assert_eq!(record(&report, 1).decode_admit_ms, Some(3.0), "{case}");
+            assert_eq!(record(&report, 2).prefill_admit_ms, Some(2.5), "{case}");
             assert!(
                 !log.tokens.iter().any(|(id, _)| *id == 1),
                 "{case}: {:?}",
@@ -3389,8 +3667,7 @@ fn a_cancellation_with_an_open_handoff_reports_no_decode_output_or_completion() 
                 .filter(|(id, _)| *id == 1)
                 .map(|(_, at_ms)| *at_ms)
                 .collect();
-            let quiescent_ms = if backend == Backend::Vllm { 4.5 } else { 4.0 };
-            assert_eq!(settled, [quiescent_ms], "{case}");
+            assert_eq!(settled, [4.5], "{case}");
             let cancelled = record(&report, 1);
             assert_eq!(
                 cancelled.terminal_status,

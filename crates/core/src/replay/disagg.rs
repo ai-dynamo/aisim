@@ -2546,18 +2546,6 @@ where
         {
             return Ok(());
         }
-        // A request its external source cancelled while its handoff was still
-        // open keeps its place in the decode pass in flight: `CancelDestination`
-        // reaches the worker between passes. That pass's output is not
-        // client-visible and the request does not complete. The cancelled
-        // handoff frees the decode route and retires the request.
-        if self.admission.is_external()
-            && self.flow.requests.get(&signal.uuid).is_some_and(|state| {
-                state.terminal_status() == Some(ReplayTerminalStatus::Canceled)
-            })
-        {
-            return Ok(());
-        }
         if let Some(token_id) = signal.token_id {
             self.admission
                 .defer_output_token(signal.uuid, token_id, self.now_ms)?;
@@ -2611,15 +2599,46 @@ where
         Ok(())
     }
 
+    /// Drop from a finished pass what it produced for the requests an external
+    /// source has cancelled. A worker inside a pass learns of a cancelled
+    /// handoff when the pass ends: `CancelSource` and `CancelDestination` wait
+    /// for it. Until then the pass still carries those requests' outputs and
+    /// lifecycle events, which an aggregated rank drops at the cancellation.
+    /// The request's prefill is then not reported as completed, its decode
+    /// output is not client-visible and it does not complete; the cancelled
+    /// handoff frees its routes and retires it.
+    fn drop_source_cancelled(
+        &self,
+        output_signals: &mut Vec<OutputSignal>,
+        lifecycle_events: &mut Vec<LifecycleEvent>,
+    ) {
+        if !self.admission.is_external() {
+            return;
+        }
+        let cancelled = |uuid: &Uuid| {
+            self.flow.requests.get(uuid).is_some_and(|state| {
+                state.terminal_status() == Some(ReplayTerminalStatus::Canceled)
+            })
+        };
+        output_signals.retain(|signal| !cancelled(&signal.uuid));
+        lifecycle_events.retain(|event| {
+            let (LifecycleEvent::SourceHeld { request_id, .. }
+            | LifecycleEvent::DestinationReserved { request_id, .. }
+            | LifecycleEvent::TtftMilestone { request_id, .. }) = event;
+            !cancelled(request_id)
+        });
+    }
+
     /// Apply the side effects of a finished prefill pass.
     fn process_prefill_pass(
         &mut self,
         _worker_idx: usize,
         _completed_requests: usize,
-        output_signals: Vec<OutputSignal>,
-        lifecycle_events: Vec<LifecycleEvent>,
+        mut output_signals: Vec<OutputSignal>,
+        mut lifecycle_events: Vec<LifecycleEvent>,
         engine_events: Observation::Batch,
     ) -> Result<()> {
+        self.drop_source_cancelled(&mut output_signals, &mut lifecycle_events);
         self.apply_prefill_observations(engine_events, KvIngestBoundary::PassEnd)?;
         for signal in output_signals {
             self.process_prefill_signal(signal)?;
@@ -2632,12 +2651,13 @@ where
     fn process_decode_pass(
         &mut self,
         rank_id: usize,
-        output_signals: Vec<OutputSignal>,
-        lifecycle_events: Vec<LifecycleEvent>,
+        mut output_signals: Vec<OutputSignal>,
+        mut lifecycle_events: Vec<LifecycleEvent>,
         engine_events: Observation::Batch,
         accept_length_output_tokens: usize,
         accept_length_decode_forwards: usize,
     ) -> Result<()> {
+        self.drop_source_cancelled(&mut output_signals, &mut lifecycle_events);
         if let Some(capture) = self.flow.conformance_capture.as_mut() {
             capture.record_after_activation(&Observation::stored_hashes(&engine_events));
         }

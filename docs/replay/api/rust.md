@@ -308,7 +308,10 @@ running on a worker, or between a prefill and a decode worker.
   instant, or at the completion boundary of the pass that had committed it.
   On disaggregated topologies it also waits for the cancelled handoff's
   cleanup: a prefill or decode worker that is inside a pass, whether or not
-  the pass runs the request, releases it when that pass ends.
+  the pass runs the request, releases it when that pass ends. That pass
+  reports nothing for the request: its router is not told that the prefill
+  completed. A prefill forward that still crosses later pipeline stages
+  (`pipeline_fill_passes`) does not delay quiescence.
 - With SGLang's `host_loop`, a forward is observed one pass after it is
   launched. Quiescence then waits for the completion boundary of the pass
   that observes the last forward which ran the request. That holds whether
@@ -326,6 +329,9 @@ running on a worker, or between a prefill and a decode worker.
 Like the step's submissions, a step's cancellations take effect after the
 engine work due at that instant has settled. An output or a completion that
 the engine delivers at the instant of the cancellation therefore comes first.
+With vLLM's `launch`, the outputs of a pass leave when the next pass is
+launched, so a request cancelled at the instant its pass ends does not
+receive that pass's output.
 A request may be submitted and cancelled in one step. A run with an encoder
 pool supports no cancellation: the pool cannot release a request it is
 encoding, so the run fails with `WorkloadSource` at the first one, also when

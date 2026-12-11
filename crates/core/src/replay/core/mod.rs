@@ -153,13 +153,17 @@ pub trait ReplayWorkloadSource {
     /// still: at the completion boundary of the pass that observes the last
     /// forward which ran the request. On a disaggregated topology it also
     /// waits for the cancelled handoff's cleanup, which a prefill or decode
-    /// worker inside a pass delays until that pass ends.
+    /// worker inside a pass delays until that pass ends; that pass reports
+    /// nothing for the request. A prefill forward that still crosses later
+    /// pipeline stages does not delay it.
     ///
     /// Like the step's requests, its cancellations take effect after the
     /// engine events due at this instant, so an output or a terminal the
-    /// engine delivers at `now_ms` comes first. A request may be submitted
-    /// and cancelled in one step. A run with an encoder pool supports no
-    /// cancellation and fails at the first one, whatever the request's state.
+    /// engine delivers at `now_ms` comes first. With vLLM's `launch` the
+    /// outputs of a pass that ends at `now_ms` have not left yet and are
+    /// dropped. A request may be submitted and cancelled in one step. A run
+    /// with an encoder pool supports no cancellation and fails at the first
+    /// one, whatever the request's state.
     fn pop_cancellations(&mut self, _now_ms: f64) -> Result<Vec<Uuid>> {
         Ok(Vec::new())
     }
