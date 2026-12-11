@@ -3,8 +3,10 @@
 
 //! A scheduler written against the public interface runs a replay.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::num::NonZeroU32;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use aisim_core::engine::generalized::{EngineIdentity, GeneralizedMockerEngine, SchedulerCommand};
@@ -16,8 +18,9 @@ use aisim_core::engine::{
     TimingEvidenceSummary, TimingModel, TimingModelConfig,
 };
 use aisim_core::replay::{
-    ProviderSpec, ReplayAdapters, ReplayEngineConfig, ReplayEngineFactory, ReplayRequest,
-    ReplaySpec, ReplayTopology, Replayer, WorkerPoolSpec,
+    DirectRequest, ProviderSpec, ReplayAdapters, ReplayEngineConfig, ReplayEngineFactory,
+    ReplayRequest, ReplaySpec, ReplayTerminalStatus, ReplayTopology, ReplayWorkloadSource,
+    Replayer, WorkerPoolSpec,
 };
 use uuid::Uuid;
 
@@ -327,6 +330,109 @@ fn a_scheduler_outside_the_crate_runs_a_replay_with_telemetry(#[case] speedup_ra
     assert_eq!(
         finished,
         [(Some("a"), 6.0), (Some("b"), 16.0), (Some("c"), 20.0)]
+    );
+}
+
+/// Submits one request with three outputs and cancels it at `cancel_at_ms`.
+struct CancelAt {
+    submitted: bool,
+    cancel_at_ms: Option<f64>,
+    cancel: bool,
+    /// Each output token, the terminal and the quiescence, with its instant.
+    seen: Rc<RefCell<Vec<(&'static str, f64)>>>,
+}
+
+impl ReplayWorkloadSource for CancelAt {
+    fn next_wakeup_ms(&mut self) -> Option<f64> {
+        if self.submitted {
+            self.cancel_at_ms
+        } else {
+            Some(0.0)
+        }
+    }
+
+    fn pop_ready(&mut self, now_ms: f64, _in_flight: usize) -> anyhow::Result<Vec<DirectRequest>> {
+        if self.cancel_at_ms.is_some_and(|at_ms| at_ms <= now_ms) {
+            self.cancel_at_ms = None;
+            self.cancel = true;
+        }
+        if std::mem::replace(&mut self.submitted, true) {
+            return Ok(Vec::new());
+        }
+        Ok(vec![DirectRequest {
+            tokens: vec![1; 4],
+            max_output_tokens: 3,
+            uuid: Some(Uuid::from_u128(1)),
+            ..Default::default()
+        }])
+    }
+
+    fn pop_cancellations(&mut self, _now_ms: f64) -> anyhow::Result<Vec<Uuid>> {
+        Ok(if std::mem::take(&mut self.cancel) {
+            vec![Uuid::from_u128(1)]
+        } else {
+            Vec::new()
+        })
+    }
+
+    fn on_output_token(&mut self, _: Uuid, _: u32, now_ms: f64) -> anyhow::Result<()> {
+        self.seen.borrow_mut().push(("token", now_ms));
+        Ok(())
+    }
+
+    fn on_causal_terminal(
+        &mut self,
+        _: Uuid,
+        now_ms: f64,
+        _: ReplayTerminalStatus,
+    ) -> anyhow::Result<()> {
+        self.seen.borrow_mut().push(("terminal", now_ms));
+        Ok(())
+    }
+
+    fn on_quiescent(&mut self, _: Uuid, now_ms: f64) -> anyhow::Result<()> {
+        self.seen.borrow_mut().push(("quiescent", now_ms));
+        Ok(())
+    }
+
+    fn is_drained(&self) -> bool {
+        self.seen
+            .borrow()
+            .iter()
+            .any(|(event, _)| *event == "quiescent")
+    }
+}
+
+/// One request with three outputs and 2 ms passes that end at 2, 4 and 6.
+/// The scheduler lists the request in each pass's `committed_requests`, so a
+/// cancellation inside a pass is quiescent when that pass ends, and one
+/// between two passes at once.
+#[rstest::rstest]
+#[case::inside_the_second_pass(3.0, 4.0)]
+#[case::between_two_passes(2.0, 2.0)]
+fn a_cancelled_request_is_quiescent_when_the_pass_that_lists_it_ends(
+    #[case] cancel_at_ms: f64,
+    #[case] quiescent_ms: f64,
+) {
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let factory = ReplayEngineFactory::new()
+        .with_scheduler(|identity, timing| fifo(identity.dp_rank, timing, false));
+    Replayer::new(replay_spec(Vec::new()), factory)
+        .unwrap()
+        .run_with_source(Box::new(CancelAt {
+            submitted: false,
+            cancel_at_ms: Some(cancel_at_ms),
+            cancel: false,
+            seen: seen.clone(),
+        }))
+        .unwrap();
+    assert_eq!(
+        *seen.borrow(),
+        [
+            ("token", 2.0),
+            ("terminal", cancel_at_ms),
+            ("quiescent", quiescent_ms)
+        ]
     );
 }
 
