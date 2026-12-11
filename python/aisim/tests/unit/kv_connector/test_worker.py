@@ -633,6 +633,7 @@ def _prefix_script(engine):
     engine.request("a", prompt[:1100])
     assert engine.lookup("a", 0, 1100) == (0, 0)
     assert engine.start_load(step(new=[new("a", 0, 0, 600)]))[1] == {}
+    assert engine.step_transfers
     assert engine.wait_for_save()[1] == {"a": 512}
     # The prefill continues in the next pass and completes two more chunks.
     assert engine.start_load(step(running=[{"id": "a", "computed": 600, "scheduled": 500}]))[1] == {}
@@ -650,7 +651,15 @@ def _prefix_script(engine):
     assert engine.lookup("c", 0, 300) == engine.lookup("c", 0, 300) == (256, 256)
     resumed = [new("b", 0, 1280, 260), new("c", 0, 256, 44)]
     assert engine.start_load(step(resumed=resumed))[1] == {"b": 1280, "c": 256}
+    assert engine.step_transfers
     # The prompt of "b" ends below the chunk boundary at 1536, so no chunk of output tokens is saved.
+    assert engine.wait_for_save()[1] == {}
+
+    # A cold prompt shorter than a chunk is neither loaded nor saved: the step moves no KV data.
+    engine.request("d", list(range(5000, 5100)))
+    assert engine.lookup("d", 0, 100) == (0, 0)
+    assert engine.start_load(step(new=[new("d", 0, 0, 100)]))[1] == {}
+    assert not engine.step_transfers
     assert engine.wait_for_save()[1] == {}
 
 

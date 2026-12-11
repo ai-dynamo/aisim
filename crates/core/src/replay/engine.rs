@@ -962,6 +962,13 @@ impl ReplayEngineFactory {
                 "kv_connector requires online execution".into(),
             ));
         }
+        if role.rank.kv_connector.is_some() && role.prefill_context_parallel_size > 1 {
+            // Whether vLLM runs the connector in the engine process is taken
+            // from the tensor and attention-DP sizes alone.
+            return Err(ReplayError::InvalidSpec(
+                "kv_connector does not support context parallelism".into(),
+            ));
+        }
         let pipeline_size = pipeline_parallel_size(&role.rank.timing_model)?;
         if kvcr_config.is_some() && pipeline_size > 1 {
             return Err(ReplayError::InvalidSpec(

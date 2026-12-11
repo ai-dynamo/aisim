@@ -321,7 +321,7 @@ class _Rank:
             for entry in step[name]:
                 output.num_scheduled_tokens[entry["id"]] = entry["scheduled"]
         metadata = self._scheduler.build_connector_meta(output)
-        return pickle.dumps(metadata), bool(metadata.requests)
+        return pickle.dumps(metadata), any(map(_moves_kv, metadata.requests))
 
     # Worker role (every rank): what vLLM's model runner does around the forward.
 
@@ -452,6 +452,14 @@ class _Rank:
                 return objs
 
             nixl.mem_to_storage, nixl.storage_to_mem = mem_to_storage, storage_to_mem
+
+
+def _moves_kv(request) -> bool:
+    """Whether the worker loads or saves for a request of the step's metadata, as LMCache decides it."""
+    load, save = request.load_spec, request.save_spec
+    # The adapter skips a save whose tokens are all saved already, which an empty range is.
+    saves = save is not None and save.can_save and save.skip_leading_tokens < len(request.token_ids)
+    return (load is not None and load.can_load) or saves
 
 
 def _geometry(options, torch) -> tuple:
