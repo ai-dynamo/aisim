@@ -245,16 +245,20 @@ def _validate_preserved_trtllm_token_budgets(
     rendered_templates: dict[str, str],
     cli_args: Optional[dict[str, list[str]]] = None,
     expected_dtypes: Optional[dict[str, str]] = None,
+    expected_limits: Optional[dict[str, dict[str, Any]]] = None,
 ) -> None:
     """Check the deployed budget and KV geometry after engine overrides."""
     roles = {}
     for role in ("agg", "prefill", "decode", "encode"):
+        expected_dtype = (expected_dtypes or {}).get(role)
+        limits_expected = (expected_limits or {}).get(role) or {}
         engine = yaml.safe_load(rendered_templates.get(f"extra_engine_args_{role}.yaml") or "")
         if not isinstance(engine, dict):
+            if expected_dtype is not None or any(value is not None for value in limits_expected.values()):
+                raise ValueError(f"{role}: missing TRT-LLM engine settings for evaluated precision or limits")
             continue
         limits = engine.get("build_config", engine)
         kv_cache = engine.get("kv_cache_config")
-        expected_dtype = (expected_dtypes or {}).get(role)
         if expected_dtype is not None:
             actual_dtype = kv_cache.get("dtype") if isinstance(kv_cache, dict) else None
             if actual_dtype != expected_dtype:
@@ -270,6 +274,10 @@ def _validate_preserved_trtllm_token_budgets(
             "tokens_per_block": kv_cache.get("tokens_per_block") if isinstance(kv_cache, dict) else None,
         }
     _align_token_budgets({"preserve_engine_limits": True, "params": roles}, "trtllm")
+    for role, expected in (expected_limits or {}).items():
+        for key, value in expected.items():
+            if value is not None and roles.get(role, {}).get(key) != value:
+                raise ValueError(f"{role}: final TRT-LLM {key} differs from evaluated value {value!r}")
 
 
 def _warn_unaligned_trtllm_transfer_buffer(
@@ -796,6 +804,13 @@ def render_backend_templates(
                 deployed_cli_args,
                 expected_dtypes={
                     role: (param_values.get("params", {}).get(role) or {}).get("kv_cache_dtype") for role in worker_plan
+                },
+                expected_limits={
+                    role: {
+                        key: (param_values.get("params", {}).get(role) or {}).get(key)
+                        for key in ("max_num_tokens", "tokens_per_block")
+                    }
+                    for role in worker_plan
                 },
             )
         _warn_unaligned_trtllm_transfer_buffer(rendered_templates, deployed_cli_args)

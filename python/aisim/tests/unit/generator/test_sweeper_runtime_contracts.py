@@ -147,7 +147,12 @@ def test_op_level_kv_inference_rejects_different_evaluated_identity(mode, source
         source,
         {"estimation_mode": "op_level", **changed_identity},
     )
-    with pytest.raises(SweeperCandidateError, match="evaluated op-level .* differs from deployment target"):
+    expected = (
+        "evaluated timing backend 'vllm' differs from deployment target 'sglang'"
+        if "backend" in changed_identity
+        else "evaluated op-level model .* differs from deployment target"
+    )
+    with pytest.raises(SweeperCandidateError, match=expected):
         generate_from_request(
             from_sweeper_candidate(
                 candidate,

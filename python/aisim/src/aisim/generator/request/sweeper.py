@@ -153,6 +153,11 @@ def _role_systems_paths(
 def _role_deployment_config(config: Mapping[str, Any], role: str, *, hardware_sku: str) -> tuple[dict[str, Any], str]:
     """Resolve precision and serving version from the evaluated role's deployment."""
     model_config = _role_model_config(config, role)
+    if model_config.get("backend", config["backend"]) != config["backend"]:
+        raise SweeperCandidateError(
+            f"{role}: evaluated timing backend {model_config['backend']!r} "
+            f"differs from deployment target {config['backend']!r}"
+        )
     # Replay inherits the deployment pin before canonicalizing external timing.
     # Retain it for estimator selection too, not just serving-version checks.
     if model_config.get("backend_version") is None:
@@ -182,6 +187,37 @@ def _role_deployment_config(config: Mapping[str, Any], role: str, *, hardware_sk
             raise SweeperCandidateError(f"{role}: conflicting timing aliases gemm_quant_mode and gemm_dtype")
         if canonical is None:
             model_config["gemm_quant_mode"] = alias
+    if (model_config.get("estimator_config") or {}).get("state_snapshot") and model_config.get(
+        "fpm_profile", config.get("fpm_profile")
+    ) is None:
+        from aisim.runner import canonical_performance_config
+        from aisim_core.sdk import RustForwardPassPerfModel
+
+        try:
+            timing_input = {
+                "model": config["model_name"],
+                "system": hardware_sku,
+                "backend": config["backend"],
+                **model_config,
+            }
+            # Normalization validates before restoring owned fields. Retain
+            # the source pin for construction, when its profile is available.
+            checkpoint_source = timing_input.pop("fpm_checkpoint_source", None)
+            canonical = canonical_performance_config(
+                timing_input,
+                worker_type="aggregated" if role == "agg" else role,
+            )
+            if checkpoint_source is not None:
+                canonical["fpm_checkpoint_source"] = checkpoint_source
+            # Rust verifies the snapshot and restores its owned profile and
+            # precision. Reading the manifest alone would skip that contract.
+            model = RustForwardPassPerfModel.best_available(canonical)
+            try:
+                model_config = model.diagnostics()["provenance"]["config"]
+            finally:
+                model.close()
+        except (OSError, TypeError, ValueError, RuntimeError) as exc:
+            raise SweeperCandidateError(f"{role}: could not restore the evaluated timing snapshot: {exc}") from exc
     version = model_config.get("backend_version") or config["backend_version"]
     profile_value = model_config.get("fpm_profile", config.get("fpm_profile"))
     if profile_value is None and version == "unknown":
@@ -546,10 +582,8 @@ def _validate_sglang_architecture(
             "generator templates cannot express these selectors"
         )
     if architecture == "KimiK31ForConditionalGeneration":
-        if dtype in {"bf16", "bfloat16"}:
-            raise SweeperCandidateError(
-                f"{role}: Kimi K3.1 native SGLang deployment requires FP8 KV; BF16 is analytical only"
-            )
+        if dtype not in {None, "auto", "fp8", "fp8_e4m3"}:
+            raise SweeperCandidateError(f"{role}: Kimi K3.1 native SGLang deployment requires FP8 KV; got {dtype!r}")
         if attention_backend not in {None, "auto", "default", "unknown"}:
             raise SweeperCandidateError(
                 f"{role}: SGLang Kimi K3.1 explicit attention layouts require "
@@ -584,6 +618,7 @@ def _validate_vllm_nvfp4_checkpoint(model_path: str, *, architecture: str | None
         "DeepseekV32ForCausalLM",
         "DeepseekV4ForCausalLM",
         "DeepseekV41ForCausalLM",
+        "Glm5NextForConditionalGeneration",
         "GlmMoeDsaForCausalLM",
         "KimiK3ForConditionalGeneration",
         "KimiK31ForConditionalGeneration",
@@ -599,10 +634,18 @@ def _validate_vllm_nvfp4_checkpoint(model_path: str, *, architecture: str | None
 
 
 def _validate_sglang_page_geometry(
-    model_path: str, *, sizing: RoleSizing, role: str, hardware_sku: str, systems_paths: str | list[str] | None
+    model_path: str,
+    *,
+    sizing: RoleSizing,
+    role: str,
+    hardware_sku: str,
+    systems_paths: str | list[str] | None,
+    backend_version: str,
 ) -> None:
     if sizing.extra.get("attention_backend") != "trtllm_mha" or sizing.extra.get("tokens_per_block") != 128:
         return
+    if Version(backend_version) < Version("0.5.17"):
+        raise SweeperCandidateError(f"{role}: SGLang trtllm_mha page size 128 requires 0.5.17 or later")
     sm = _deployment_sm_version(hardware_sku, systems_paths, role=role, family="SGLang trtllm_mha")
     # SGLang 0.5.17's SM100 dynamic-page kernel needs GQA even after KV-head
     # replication. SM90/SM120 use XQA and do not impose this page-128 check.
@@ -1135,7 +1178,7 @@ def from_sweeper_candidate(
             backend == "sglang"
             and not resolved_model_facts.architecture
             and (
-                evaluated_kv_dtype == "bf16"
+                evaluated_kv_dtype in {"bf16", "nvfp4"}
                 or attention_backend not in {None, "auto", "default", "unknown"}
                 or (
                     evaluated_kv_dtype in {"fp8", "fp8_e4m3"}
@@ -1311,6 +1354,7 @@ def from_sweeper_candidate(
     # Retain provenance through dataclass replacements that pin the image later.
     # The renderer checks the final explicit image/release before emitting files.
     raw["_sweeper_runtime_version"] = runtime_version
+    raw["_sweeper_model_path"] = model_path
     raw["_sweeper_hardware_sku"] = hardware_sku
     if vllm_bf16_systems_paths:
         raw["_sweeper_vllm_bf16_systems_paths"] = vllm_bf16_systems_paths
@@ -1387,6 +1431,7 @@ def _validate_sweeper_deployment(
     evaluated = raw.get("_sweeper_runtime_version")
     if evaluated is None:
         return
+    evaluated_model = raw["_sweeper_model_path"]
     target = request.emit.deployment_target
     model_paths = [params["ServiceConfig"]["model_path"]]
     if target == "dynamo-python":
@@ -1458,7 +1503,7 @@ def _validate_sweeper_deployment(
                     # different, unreadable serving checkpoint.
                     architecture = (
                         checkpoint_facts.get("architecture")
-                        if model_path == request.model.model_path or "raw_config" in checkpoint_facts
+                        if model_path == evaluated_model or "raw_config" in checkpoint_facts
                         else None
                     )
                     _validate_vllm_nvfp4_checkpoint(model_path, architecture=architecture, role=role)
@@ -1482,7 +1527,7 @@ def _validate_sweeper_deployment(
                 architecture = request.model_facts.architecture if request.model_facts else None
                 if _has_available_checkpoint(model_path):
                     architecture = _resolve_checkpoint_architecture(model_path)
-                elif model_path != request.model.model_path:
+                elif model_path != evaluated_model:
                     raise SweeperCandidateError(
                         f"{role}: cannot qualify TRT-LLM KV-cache layout for serving checkpoint {model_path!r}; "
                         "provide readable checkpoint metadata for the override; "
@@ -1504,14 +1549,23 @@ def _validate_sweeper_deployment(
             if request.backend.name == "sglang":
                 systems_paths = (raw.get("_sweeper_sglang_systems_paths") or {}).get(role)
                 attention_backend = sizing.extra.get("attention_backend")
-                if _has_available_checkpoint(model_path) and (
-                    dtype in {"bf16", "bfloat16", "fp8", "fp8_e4m3"}
+                if (
+                    dtype in {"bf16", "bfloat16", "fp8", "fp8_e4m3", "nvfp4"}
                     or attention_backend not in {None, "auto", "default", "unknown"}
                     or sizing.extra.get("context_parallel_size", 1) > 1
                 ):
                     # Caller facts describe the evaluated model. An override's
                     # available metadata owns its architecture qualification.
-                    architecture = _resolve_checkpoint_architecture(model_path)
+                    if _has_available_checkpoint(model_path):
+                        architecture = _resolve_checkpoint_architecture(model_path)
+                    elif model_path == evaluated_model:
+                        architecture = request.model_facts.architecture if request.model_facts else None
+                    else:
+                        raise SweeperCandidateError(
+                            f"{role}: cannot qualify SGLang KV-cache layout for serving checkpoint {model_path!r}; "
+                            "provide readable checkpoint metadata for the override; "
+                            "evaluated model facts describe a different checkpoint"
+                        )
                     _validate_sglang_architecture(
                         architecture,
                         dtype=dtype,
@@ -1535,7 +1589,12 @@ def _validate_sweeper_deployment(
                     model_path, sizing=sizing, role=role, hardware_sku=system, systems_paths=systems_paths
                 )
                 _validate_sglang_page_geometry(
-                    model_path, sizing=sizing, role=role, hardware_sku=system, systems_paths=systems_paths
+                    model_path,
+                    sizing=sizing,
+                    role=role,
+                    hardware_sku=system,
+                    systems_paths=systems_paths,
+                    backend_version=evaluated,
                 )
     for role, dtype in vllm_dtypes.items():
         if dtype is not None:

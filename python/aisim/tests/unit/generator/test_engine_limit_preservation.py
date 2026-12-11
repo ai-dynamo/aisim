@@ -137,9 +137,9 @@ def test_preserved_trtllm_budget_respects_explicit_block_size(rule, budget, alig
     "budget, extra, invalid_yaml, invalid_cli",
     [
         (5056, {"kv_cache_config": {"tokens_per_block": 128}}, True, True),
-        (8192, {"max_num_tokens": 5056, "kv_cache_config": {"tokens_per_block": 128}}, True, False),
+        (8192, {"max_num_tokens": 5056, "kv_cache_config": {"tokens_per_block": 128}}, True, True),
         (8192, {"max_num_tokens": 5000}, True, False),
-        (5120, {"kv_cache_config": {"tokens_per_block": 128}}, False, False),
+        (5120, {"kv_cache_config": {"tokens_per_block": 128}}, True, True),
         (5056, {"kv_cache_config": {"free_gpu_memory_fraction": 0.8}}, False, False),
     ],
     ids=["block-override", "budget-and-block-override", "budget-override", "aligned", "override-drops-block"],
@@ -158,7 +158,10 @@ def test_preserved_trtllm_budget_checks_effective_engine_overrides(
     output_dir = tmp_path / "deployment"
     invalid = invalid_cli if target == "dynamo-python" else invalid_yaml
     if invalid:
-        with pytest.raises(ValueError, match=r"Cannot preserve evaluated prefill\.max_num_tokens"):
+        with pytest.raises(
+            ValueError,
+            match=r"Cannot preserve evaluated prefill\.max_num_tokens|final TRT-LLM .* differs from evaluated",
+        ):
             generate_backend_artifacts(
                 params, "trtllm", backend_version=version, deployment_target=target, output_dir=str(output_dir)
             )
@@ -181,6 +184,59 @@ def test_default_vllm_rules_still_resize_unpinned_requests():
     assert result["params"]["prefill"]["max_num_tokens"] == 1664  # 128 + 1500 = 1628, aligned up to 64
     assert result["params"]["decode"]["max_batch_size"] == 512
     assert result["params"]["decode"]["max_num_tokens"] == 512
+
+
+@pytest.mark.parametrize("document", ["", "- value", "broken: ["])
+def test_preserved_precision_rejects_missing_later_role_engine_yaml(document, tmp_path):
+    params = _params(preserve=True, rule="benchmark")
+    for role in ("prefill", "decode"):
+        params["params"][role]["kv_cache_dtype"] = "fp8"
+    # A real custom template renders the first role successfully, then omits
+    # decode or fails its nested merge. No partial bundle may reach disk.
+    templates = tmp_path / "templates"
+    templates.mkdir()
+    (templates / "extra_engine_args.yaml.j2").write_text(
+        "{% if max_batch_size == 128 %}\n"
+        "max_num_tokens: 32768\nkv_cache_config:\n  dtype: fp8\n  tokens_per_block: 64\n"
+        "{% else %}\n" + document + "\n{% endif %}"
+    )
+    if document:
+        params["params"]["decode"]["extra_engine_args"] = {"kv_cache_config": {"enable_block_reuse": False}}
+    with pytest.raises(ValueError, match="decode: missing TRT-LLM engine settings"):
+        generate_backend_artifacts(
+            params, "trtllm", templates_dir=str(templates), output_dir=str(tmp_path / "deployment")
+        )
+    assert not (tmp_path / "deployment").exists()
+
+
+def test_optional_engine_yaml_without_precision_or_limits_can_be_absent():
+    from aisim.generator.rendering.engine import _validate_preserved_trtllm_token_budgets
+
+    _validate_preserved_trtllm_token_budgets({"extra_engine_args_decode.yaml": ""})
+
+
+@pytest.mark.parametrize("target", ["dynamo-j2", "dynamo-python"])
+@pytest.mark.parametrize("block,budget", [(64, 32768), (256, 32768), (128, 16384), (128, 32768)])
+def test_preserved_trtllm_overrides_keep_exact_evaluated_limits(target, block, budget, tmp_path):
+    params = _params(preserve=True, rule="benchmark")
+    worker = params["params"]["prefill"]
+    worker.update(tokens_per_block=128, kv_cache_dtype="fp8")
+    worker["extra_engine_args"] = {"max_num_tokens": budget, "kv_cache_config": {"tokens_per_block": block}}
+    if block != 128 or (target != "dynamo-python" and budget != 32768):
+        with pytest.raises(ValueError, match="final TRT-LLM .* differs from evaluated"):
+            generate_backend_artifacts(
+                params, "trtllm", deployment_target=target, output_dir=str(tmp_path / "deployment")
+            )
+        assert not (tmp_path / "deployment").exists()
+    else:
+        artifacts = generate_backend_artifacts(params, "trtllm", deployment_target=target)
+        engine = yaml.safe_load(artifacts["extra_engine_args_prefill.yaml"])
+        assert engine["kv_cache_config"]["tokens_per_block"] == 128
+        if target == "dynamo-python":
+            tokens = shlex.split(artifacts["cli_args_prefill"])
+            assert tokens[tokens.index("--max-num-tokens") + 1] == "32768"
+        else:
+            assert engine["max_num_tokens"] == 32768
 
 
 @pytest.mark.parametrize("rule", [None, "benchmark"])
@@ -249,7 +305,7 @@ def test_trtllm_explicit_transfer_backend_is_rendered(rule):
             {},
             False,
             {"kv_cache_config": {"free_gpu_memory_fraction": 0.8, "tokens_per_block": None}},
-            "tokens_per_block is unset",
+            "reject preserved block change",
         ),
         (
             64,
@@ -290,6 +346,11 @@ def test_public_trtllm_generation_warns_on_runtime_sized_transfer_buffer(
             role_params.pop("tokens_per_block")
         if extra is not None:
             role_params["extra_engine_args"] = extra
+
+    if expected == "reject preserved block change":
+        with pytest.raises(ValueError, match="final TRT-LLM tokens_per_block differs from evaluated"):
+            generate_backend_artifacts(params, "trtllm")
+        return
 
     with caplog.at_level(logging.WARNING, logger="aisim.generator.rendering.engine"):
         generate_backend_artifacts(params, "trtllm")
