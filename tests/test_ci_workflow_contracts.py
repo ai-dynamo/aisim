@@ -32,7 +32,15 @@ from scripts.ci import check_python_licenses as python_licenses
 from scripts.ci import generate_license_evidence as license_evidence
 from scripts.ci import select_full_ci as full_ci_selector
 from scripts.ci.check_application_test_inventory import Inventory, assignment
-from scripts.ci.require_fast_ci import REQUIRED_JOBS, GateError, latest_run, require_fast_ci, verify_jobs
+from scripts.ci.require_fast_ci import (
+    REQUIRED_JOBS,
+    GateError,
+    TransientApiError,
+    github_api,
+    latest_run,
+    require_fast_ci,
+    verify_jobs,
+)
 from scripts.ci.select_full_ci import COMPONENTS, select_components
 from scripts.performance import select_forward_perf as forward_perf
 from scripts.release import build_manylinux_wheel as manylinux_builder
@@ -744,6 +752,129 @@ def test_fast_prerequisite_api_failure_never_becomes_success():
         _require_fast(api)
 
 
+@pytest.mark.parametrize("failed_read", [1, 2, 3], ids=["list-runs", "read-jobs", "recheck-run"])
+def test_fast_prerequisite_restarts_verification_after_a_transient_read(failed_read):
+    calls = []
+    sleeps = []
+
+    def api(endpoint):
+        kind = "jobs" if "/jobs?" in endpoint else "runs"
+        calls.append(kind)
+        if len(calls) == failed_read:
+            raise TransientApiError("HTTP 503")
+        return [{"jobs": _fast_jobs()}] if kind == "jobs" else [{"workflow_runs": [_fast_run()]}]
+
+    assert _require_fast(api, timeout=20, interval=5, clock=lambda: sum(sleeps), sleep=sleeps.append) == _fast_run()
+    probe = ["runs", "jobs", "runs"]
+    assert calls == probe[:failed_read] + probe
+    assert sleeps == [5]
+
+
+def test_fast_prerequisite_reports_the_last_transient_error_at_the_deadline():
+    sleeps = []
+
+    def api(_):
+        raise TransientApiError("HTTP 503")
+
+    with pytest.raises(GateError, match="HTTP 503") as error:
+        _require_fast(api, timeout=20, interval=15, clock=lambda: sum(sleeps), sleep=sleeps.append)
+    assert "20s" in str(error.value)
+    assert sum(sleeps) == 20
+
+
+def test_fast_prerequisite_rejects_failed_rerun_after_transient_final_recheck():
+    responses = iter(
+        [
+            [{"workflow_runs": [_fast_run()]}],
+            [{"jobs": _fast_jobs()}],
+            TransientApiError("HTTP 503"),
+            [{"workflow_runs": [_fast_run(run_attempt=2, conclusion="failure")]}],
+        ]
+    )
+
+    def api(_):
+        response = next(responses)
+        if isinstance(response, TransientApiError):
+            raise response
+        return response
+
+    with pytest.raises(GateError, match="Latest Fast CI run 10 finished with failure"):
+        _require_fast(api, sleep=lambda _: None)
+
+
+@pytest.mark.parametrize(
+    ("response", "transient"),
+    [
+        ("gh: Service Unavailable (HTTP 503)", True),
+        ("gh: Too Many Requests (HTTP 429)", True),
+        ("gh: API rate limit exceeded (HTTP 403)", True),
+        ("gh: unexpected EOF", True),
+        ("gh: read tcp: connection reset by peer", True),
+        (subprocess.TimeoutExpired("gh", 5), True),
+        ("gh: Resource not accessible by integration (HTTP 403)", False),
+        ("gh: Bad credentials (HTTP 401)", False),
+        ("gh: Not Found (HTTP 404)", False),
+        (
+            subprocess.CompletedProcess(
+                ["gh"], 0, stdout='HTTP/2.0 200 OK\nContent-Type: application/json\n\n{"jobs":'
+            ),
+            False,
+        ),
+        (FileNotFoundError("gh"), False),
+    ],
+)
+def test_fast_prerequisite_classifies_github_api_errors(response, transient):
+    def run(command, **kwargs):
+        assert kwargs["timeout"] == 5
+        if isinstance(response, str):
+            raise subprocess.CalledProcessError(1, command, stderr=response)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    with patch.object(subprocess, "run", run), pytest.raises(GateError) as error:
+        github_api("repos/ai-dynamo/aisim/actions/runs", timeout=5)
+    assert isinstance(error.value, TransientApiError) is transient
+
+
+def test_fast_prerequisite_reads_response_headers_and_json_for_each_page():
+    pages = [{"jobs": _fast_jobs()[:2]}, {"jobs": _fast_jobs()[2:]}]
+    output = "\n".join("HTTP/2.0 200 OK\nContent-Type: application/json\n\n" + json.dumps(page) for page in pages)
+    with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(["gh"], 0, stdout=output)) as run:
+        endpoint = "repos/ai-dynamo/aisim/actions/runs/10/jobs"
+        assert github_api(endpoint) == pages
+    assert run.call_args.args[0] == ["gh", "api", "--paginate", "--include", endpoint]
+
+
+@pytest.mark.parametrize(
+    ("status", "headers", "stderr"),
+    [
+        ("429 Too Many Requests", "Retry-After: 180", "gh: Too Many Requests (HTTP 429)"),
+        (
+            "403 Forbidden",
+            "X-RateLimit-Remaining: 0\nX-RateLimit-Reset: 1180",
+            "gh: API rate limit exceeded (HTTP 403)",
+        ),
+    ],
+)
+def test_fast_prerequisite_observes_final_page_rate_limit_even_when_it_outlasts_the_gate(status, headers, stderr):
+    output = (
+        'HTTP/2.0 200 OK\nX-RateLimit-Remaining: 15\nX-RateLimit-Reset: 1050\n\n{"workflow_runs": []}\n'
+        f'HTTP/2.0 {status}\n{headers}\n\n{{"message": "rate limited"}}'
+    )
+    failed = subprocess.CalledProcessError(1, ["gh"], output=output, stderr=stderr)
+    sleeps = []
+    with patch("time.time", return_value=1000), patch.object(subprocess, "run", side_effect=failed) as run:
+        with pytest.raises(TransientApiError) as error:
+            github_api("repos/ai-dynamo/aisim/actions/workflows/fast-ci.yml/runs")
+        assert error.value.minimum_wait == 180
+        run.reset_mock()
+        with pytest.raises(GateError):
+            _require_fast(None, timeout=20, interval=5, clock=lambda: sum(sleeps), sleep=sleeps.append)
+        assert run.call_count == 1
+    assert sum(sleeps) <= 20
+
+
 def _run_fast_prerequisite_cli(tmp_path, *, overrides=False, failure=None):
     run = _fast_run(head_branch="codex/manual", event="workflow_dispatch")
     jobs = _fast_jobs()
@@ -755,12 +886,13 @@ def _run_fast_prerequisite_cli(tmp_path, *, overrides=False, failure=None):
     gh.write_text(
         f"#!{sys.executable}\n"
         "import json, os, pathlib, sys\n"
-        "assert sys.argv[1:4] == ['api', '--paginate', '--slurp']\n"
+        "assert sys.argv[1:4] == ['api', '--paginate', '--include']\n"
         "if os.environ['TEST_API_FAILURE'] == 'true': sys.exit(1)\n"
         "data = json.loads(pathlib.Path(os.environ['TEST_API_FIXTURE']).read_text())\n"
         "with open(os.environ['TEST_API_CALLS'], 'a') as stream: stream.write(sys.argv[-1] + '\\n')\n"
-        "print(json.dumps([{'jobs': data['jobs']} if '/jobs?' in sys.argv[-1] "
-        "else {'workflow_runs': [data['run']]}]))\n"
+        "print('HTTP/2.0 200 OK\\nContent-Type: application/json\\n')\n"
+        "print(json.dumps({'jobs': data['jobs']} if '/jobs?' in sys.argv[-1] "
+        "else {'workflow_runs': [data['run']]}))\n"
     )
     gh.chmod(0o755)
     summary = tmp_path / "summary.md"
