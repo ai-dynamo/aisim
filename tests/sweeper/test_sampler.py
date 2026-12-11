@@ -726,6 +726,40 @@ def test_bayesian_batch_exhausts_all_nine_points_once():
     assert sampler.suggest(16) == []
 
 
+@pytest.mark.parametrize("first_batch_size", [12, 16])
+def test_finite_bayesian_batch_refills_skewed_conditional_arms(first_batch_size):
+    branch = replace(
+        _replica_branch(1, prefer_smallest=False),
+        knob_choices={"backend": ["vllm"], "mode": ["small", "large"]},
+        conditional_dimensions=(
+            ConditionalDimensionSpace(selector="mode", values=("small",), knob_choices={"small": [0, 1]}),
+            ConditionalDimensionSpace(selector="mode", values=("large",), knob_choices={"large": list(range(10))}),
+        ),
+    )
+    sampler = make_branch_sampler(
+        branch, study_id="skewed", algorithm="bayesian", first_batch_size=first_batch_size, seed=17
+    )
+    suggestions = sampler.suggest(first_batch_size)
+    expected = {
+        canonical_json({"deployment_mode": "agg", "backend": "vllm", "mode": mode, mode: value})
+        for mode, size in [("small", 2), ("large", 10)]
+        for value in range(size)
+    }
+    assert len(suggestions) == 12
+    assert {canonical_json(s.selection) for s in suggestions} == expected
+    assert sampler.exhausted
+    assert sampler.suggest(1) == []
+    # A retry reopens its producing arm and keeps the conditional handle valid.
+    failed = suggestions[-1]
+    sampler.observe_infeasible(failed, "temporary host pressure")
+    sampler.retry(failed)
+    assert not sampler.exhausted
+    (retried,) = sampler.suggest(2)
+    assert retried.selection == failed.selection
+    sampler.observe(retried, {"objective": 1.0})
+    assert sampler.exhausted
+
+
 @pytest.mark.parametrize("first_batch_size", [11, 12, 16])
 def test_bayesian_batch_counts_only_supported_backend_topology_pairs(monkeypatch, first_batch_size):
     branch = _branch()
@@ -833,6 +867,10 @@ def test_conditional_random_tries_other_scheduler_domains_before_returning_empty
     suggestions = [sampler.suggest(1) for _ in range(6)]
     assert all(len(batch) == 1 for batch in suggestions)
     assert len({canonical_json(batch[0].selection) for batch in suggestions}) == 6
+    remaining = sampler.suggest(100)
+    assert len(remaining) == 2
+    assert len({canonical_json(item.selection) for batch in suggestions + [remaining] for item in batch}) == 8
+    assert sampler.suggest(1) == []
 
 
 def test_conditional_random_skips_exhausted_arms():

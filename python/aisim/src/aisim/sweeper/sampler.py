@@ -456,9 +456,15 @@ class RandomBranchSampler:
                 continue
             # JSON identity preserves distinct bool/int/float and structured choices.
             values = list({canonical_json(value): value for value in choices}.values())
-            if name in branch.log_discrete_choices:
+            # Adapters can retain a log flag on pinned or categorical choices.
+            logarithmic = (
+                name in branch.log_discrete_choices
+                and len(values) > 1
+                and all(isinstance(value, (int, float)) and not isinstance(value, bool) for value in values)
+            )
+            if logarithmic:
                 values.sort(key=float)
-            self._domains.append((name, values, len(values), name in branch.log_discrete_choices))
+            self._domains.append((name, values, len(values), logarithmic))
         for name, bounds in branch.integer_ranges.items():
             values = bounds if isinstance(bounds, IntegerRangeUnion) else range(bounds[0], bounds[1] + 1)
             self._domains.append((name, values, len(values), name in branch.log_integer_ranges))
@@ -1046,39 +1052,40 @@ class ConditionalBranchSampler:
         if self.branch.prefer_smallest:
             return self._suggest_smallest_first(count)
         size = len(self._samplers)
-        active = deque(
-            index
-            for offset in range(size)
-            if (index := (self._cursor + offset) % size) not in self._used_fixed_arms
-            and not getattr(self._samplers[index], "exhausted", False)
-        )
-        arm_order = []
-        while active and len(arm_order) < count:
-            index = active.popleft()
-            arm_order.append(index)
-            if index not in self._fixed_arms:
-                active.append(index)
-        # If a random arm finds only duplicates, try each other eligible arm once
-        # before returning an empty batch to the search driver.
-        fallback_order = list(dict.fromkeys(index for index in active if index not in arm_order))
-        if arm_order:
-            self._cursor = (arm_order[-1] + 1) % size
-        counts = [arm_order.count(index) for index in range(len(self._samplers))]
-        batches = [
-            iter(sampler.suggest(counts[index]) if counts[index] else [])
-            for index, sampler in enumerate(self._samplers)
-        ]
         suggestions: list[Suggestion] = []
-        for position, arm_index in enumerate(arm_order + fallback_order):
-            if position >= len(arm_order):
-                if suggestions:
-                    break
-                self._cursor = (arm_index + 1) % size
-                batches[arm_index] = iter(self._samplers[arm_index].suggest(1))
-            inner = next(batches[arm_index], None)
-            if inner is None:
-                continue
-            suggestions.append(self._wrap(arm_index, inner))
+        stalled: set[int] = set()
+        while len(suggestions) < count:
+            active = deque(
+                index
+                for offset in range(size)
+                if (index := (self._cursor + offset) % size) not in self._used_fixed_arms
+                and index not in stalled
+                and not getattr(self._samplers[index], "exhausted", False)
+            )
+            arm_order = []
+            while active and len(arm_order) < count - len(suggestions):
+                index = active.popleft()
+                arm_order.append(index)
+                if index not in self._fixed_arms:
+                    active.append(index)
+            if not arm_order:
+                break
+            self._cursor = (arm_order[-1] + 1) % size
+            counts = [arm_order.count(index) for index in range(size)]
+            batches = {}
+            for index, requested in enumerate(counts):
+                if requested:
+                    batch = self._samplers[index].suggest(requested)
+                    if not batch:
+                        # Try other arms, but never spin on an empty continuous arm.
+                        stalled.add(index)
+                    batches[index] = iter(batch)
+            for arm_index in arm_order:
+                inner = next(batches[arm_index], None)
+                if inner is not None:
+                    suggestions.append(self._wrap(arm_index, inner))
+            # Reallocate unused slots after short or exhausted arms. This must
+            # happen before observations can enqueue retries into the next ask.
         return suggestions
 
     @property
