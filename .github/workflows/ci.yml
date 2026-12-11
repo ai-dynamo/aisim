@@ -296,7 +296,6 @@ jobs:
           python-version: "3.12"
       - name: Download the pinned op-latency dataset once for this run
         env:
-          _AISIM_USE_SHIPPED_OP_LATENCY_PIN: "1"
           # A token lifts the anonymous rate limit; the dataset is public, so any valid read token works.
           HF_TOKEN: ${{ secrets.HF_READ_AISIM_INFX_CACHE }}
         run: |
