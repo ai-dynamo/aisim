@@ -16,6 +16,7 @@ from copy import deepcopy
 from pathlib import Path
 
 import pytest
+import yaml
 from pydantic import ValidationError
 
 from aisim.compiler import prediction_to_replay_spec
@@ -24,7 +25,7 @@ from aisim.recommend import recommendation_from_payload, recommendation_to_sweep
 from aisim.runner import EngineReplayRunnerFactory
 from aisim.sweeper.config import SearchSpace
 from aisim.sweeper.forward_pass_estimator import ForwardPassEstimatorResolutionError, ForwardPassEstimatorResolver
-from aisim.sweeper.state_snapshot import SnapshotRole, _validate_fitted
+from aisim.sweeper.state_snapshot import SnapshotRole, _validate_fitted, saved_snapshot_config
 from aisim_core.data.default_systems import default_systems_path
 from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel
 from aisim_core.sdk.perf_database import resolve_query_version
@@ -852,6 +853,12 @@ def test_known_snapshot_resolves_version_alias_in_role_hardware_policy(tmp_path,
     (hardware / "query_versions.yaml").write_text("defaults:\n  vllm: {current: 0.19.0, previous: 0.18.0}\n")
     raw = _planner_request(planner_snapshots["known"])
     raw["engine"]["workers"]["decode"]["timing"]["systems_paths"] = [str(hardware)]
+    # Unknown-version fitted roles do not impose their hardware's policy on
+    # the role that knows its version.
+    raw["engine"]["workers"]["prefill"]["timing"] = {
+        "estimator_config": {"state_snapshot": {"path": str(planner_snapshots["prefill-unknown-kv"])}}
+    }
+    raw["engine"]["workers"]["prefill"]["parallelism"] = deepcopy(_DECODE_SHAPE)
     raw["engine"]["backend_version"] = "current"
     assert _space(raw).backend_version == "0.19.0"
 
@@ -859,11 +866,6 @@ def test_known_snapshot_resolves_version_alias_in_role_hardware_policy(tmp_path,
     prediction["engine"].update(backend_version="current", estimation_mode="fpm_regression", fallback_policy="deny")
     for worker in prediction["engine"]["workers"].values():
         worker["parallelism"].pop("preset")
-    # An unknown-version prefill snapshot must leave the known decode role
-    # to resolve the alias against its own hardware-only policy.
-    prediction["engine"]["workers"]["prefill"]["timing"] = {
-        "estimator_config": {"state_snapshot": {"path": str(planner_snapshots["prefill-unknown-kv"])}}
-    }
     spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction))
     assert spec.backend_deployment.decode_engine_args["timing_model"]["config"]["backend_version"] == "0.19.0"
 
@@ -873,6 +875,90 @@ def test_known_snapshot_resolves_version_alias_in_role_hardware_policy(tmp_path,
     prediction["engine"]["backend_version"] = "previous"
     with pytest.raises(ValueError, match="previous.*0.18.0.*decode.*0.19.0"):
         prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction))
+
+
+def _policy_root(path: Path, *, current: str, previous: str | None = None) -> Path:
+    path.mkdir()
+    shutil.copy(Path(default_systems_path()) / f"{_SYSTEM}.yaml", path)
+    slots = {"current": current, **({"previous": previous} if previous else {})}
+    (path / "query_versions.yaml").write_text(yaml.safe_dump({"defaults": {"vllm": slots}}))
+    return path
+
+
+def _compile_alias_request(raw: dict, command: str):
+    if command == "recommend":
+        return _space(raw)
+    prediction = {"engine": deepcopy(raw["engine"]), "traffic": raw["traffic"]}
+    for worker in prediction["engine"]["workers"].values():
+        worker.get("parallelism", {}).pop("preset", None)
+        timing = worker.get("timing", {})
+        saved = saved_snapshot_config(timing.get("estimator_config"))
+        if saved:
+            # Predict repeats the pinned controls, as an exported
+            # recommendation does, while preserving the requested policy roots.
+            worker.setdefault("kv_cache", {}).setdefault("block_size", saved["kv_block_size"])
+            for name in ("estimation_mode", "fallback_policy", "estimator_config", "database_mode", "transfer_policy"):
+                timing[name] = deepcopy(saved[name])
+    return prediction_to_replay_spec(CorePredictionConfig.model_validate(prediction)).backend_deployment
+
+
+@pytest.mark.parametrize("command", ["predict", "recommend"])
+@pytest.mark.parametrize("root_source", ["engine", "environment"])
+def test_packed_snapshot_alias_uses_the_configured_fleet_policy(snapshots, tmp_path, monkeypatch, command, root_source):
+    saved = RustForwardPassPerfModel.inspect_state_snapshot(snapshots["packed"])["identity"]["backend_version"]
+    major, minor, _ = saved.split(".")
+    newer = f"{major}.{int(minor) + 1}.0"
+    fleet = _policy_root(tmp_path / "fleet", current=saved)
+    # Synthetic presence evidence for the slot scanner, not measured timings:
+    # a development drop exists on B200 alone, outside the H200 packed root.
+    (fleet / "b200_sxm.yaml").write_text("data_dir: data/b200_sxm\n")
+    drop = fleet / "data" / "b200_sxm" / "gemm" / "vllm" / newer
+    drop.mkdir(parents=True)
+    (drop / "gemm_perf.parquet").touch()
+    raw = _request(snapshots["packed"])
+    raw["engine"].update(backend="vllm", backend_version="next")
+    if root_source == "engine":
+        raw["engine"]["systems_paths"] = [str(fleet)]
+    else:
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(fleet))
+    with pytest.raises(ValueError, match=rf"next.*{newer}.*snapshot records.*{saved}"):
+        _compile_alias_request(raw, command)
+    # A packed snapshot still restores its own timings under an explicit
+    # saved version, even though the policy root has no H200 measurements.
+    for version in (saved, "current"):
+        raw["engine"]["backend_version"] = version
+        assert _compile_alias_request(raw, command).backend_version == saved
+
+
+@pytest.mark.parametrize("command", ["predict", "recommend"])
+@pytest.mark.parametrize("ordinary_role", ["prefill", "decode"])
+def test_snapshot_alias_checks_the_ordinary_roles_policy(tmp_path, command, ordinary_role):
+    saved = "0.30.0"
+    current = resolve_query_version(_SYSTEM, "vllm", "current")
+    snapshot_role = "decode" if ordinary_role == "prefill" else "prefill"
+    snapshot = tmp_path / f"known-{snapshot_role}"
+    _planner(
+        snapshot_role, kinds=(snapshot_role,), system=_SYSTEM, backend_version=saved, tp=1, pp=1, attention_dp=1
+    ).save_state_snapshot(snapshot)
+    snapshot_policy = _policy_root(tmp_path / "snapshot-policy", current=saved)
+    ordinary_policy = _policy_root(tmp_path / "ordinary-policy", current=current, previous=saved)
+    # Use real operation tables for the ordinary role, with its own policy.
+    (ordinary_policy / "data").symlink_to(Path(default_systems_path()) / "data", target_is_directory=True)
+    raw = _planner_request(None)
+    raw["engine"]["workers"][snapshot_role]["timing"] = {
+        "systems_paths": [str(snapshot_policy)],
+        "estimator_config": {"state_snapshot": {"path": str(snapshot)}},
+    }
+    raw["engine"]["workers"][ordinary_role]["timing"] = {"systems_paths": [str(ordinary_policy)]}
+    raw["engine"]["backend_version"] = "current"
+    with pytest.raises(ValueError, match=rf"(different backend versions|{ordinary_role} role.*{saved})"):
+        _compile_alias_request(raw, command)
+    # A policy that agrees with the saved identity accepts the original alias.
+    # Keep a distinct path: policy documents and fleet discovery are cached.
+    matching = _policy_root(tmp_path / "matching-policy", current=saved)
+    (matching / "data").symlink_to(Path(default_systems_path()) / "data", target_is_directory=True)
+    raw["engine"]["workers"][ordinary_role]["timing"]["systems_paths"] = [str(matching)]
+    assert _compile_alias_request(raw, command).backend_version == saved
 
 
 def test_unknown_hardware_takes_the_engine_and_known_regression_identity_is_pinned(planner_snapshots):

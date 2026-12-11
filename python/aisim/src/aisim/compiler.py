@@ -1161,7 +1161,6 @@ def _worker_engine_args(
 
         from .sweeper.forward_pass_estimator import request_systems_paths, resolve_systems_paths
         from .sweeper.state_snapshot import (
-            packed_systems_root,
             resolve_snapshot_version,
             saved_snapshot_config,
             snapshot_pinned_controls,
@@ -1233,13 +1232,12 @@ def _worker_engine_args(
             and engine.backend_version in {"current", "previous", "next"}
             and saved.get("backend_version") not in (None, UNKNOWN_IDENTITY)
         ):
-            packed = packed_systems_root(estimator_config)
             timing_config["backend_version"] = resolve_snapshot_version(
                 engine.backend_version,
                 saved["backend_version"],
                 system=worker.hardware or engine.hardware,
                 backend=backend,
-                roots=[packed] if packed else timing.systems_paths or engine.systems_paths,
+                roots=timing.systems_paths or engine.systems_paths,
                 role=role,
             )
 

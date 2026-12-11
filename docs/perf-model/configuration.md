@@ -1621,6 +1621,16 @@ also apply to roles without a snapshot, and two snapshot roles must agree on
 them. A snapshot with `nextn > 0` needs `engine.nextn` set to the saved depth
 and `engine.nextn_accepted`, which a snapshot does not record.
 
+An explicit `backend_version` alias (`current`, `previous` or `next`) must
+resolve to the saved version under each known snapshot role's hardware and
+configured `systems_paths` policy, or the default fleet when roots are unset.
+Packed snapshot data does not define this policy: it covers only the saved
+system and cannot establish the fleet-wide `next` slot. Ordinary roles must
+resolve the original alias to the same version before the shared version is
+pinned. A disagreement or an unavailable slot is an error; use a literal
+saved version when the alias policy cannot be established. Fitted roles whose
+saved version is `"unknown"` do not constrain that shared version.
+
 The role takes every estimator control from the snapshot, so `timing` may
 name only the snapshot, plus `estimation_mode` equal to the saved mode,
 `fallback_policy: deny` and, for a snapshot saved without `include_perf_db`,
