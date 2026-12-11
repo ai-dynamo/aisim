@@ -132,8 +132,6 @@ from collector.case_generator import (
     get_mla_module_model_specs,
 )
 from collector.helper import (
-    EXIT_CODE_FATAL_PERSIST,
-    FatalCollectError,
     PerfLogError,
     PhaseClock,
     _resolve_local_model_path,
@@ -1275,14 +1273,8 @@ def _load_qsa_model_runner(
 # ═══════════════════════════════════════════════════════════════════════
 
 
-class PerfLogWriteError(FatalCollectError):
-    """Fail the op when a measured row was not durably persisted.
-
-    The broken resource is the perf-log file, shared by every remaining point
-    of the op, so this is fatal for the collection (not point-scoped). In the
-    subprocess it is reported as ``EXIT_CODE_FATAL_PERSIST`` because exception
-    classes do not cross the process boundary.
-    """
+class PerfLogWriteError(RuntimeError):
+    """Fail the subprocess when a measured row was not durably persisted."""
 
 
 def _forward_ctx(model_runner, forward_batch):
@@ -2301,22 +2293,6 @@ def _resolve_perf_path(output_path: str | None, filename: str) -> str:
     return os.path.join(collector_dir, filename)
 
 
-def run_msa_module_subprocess_entry(*args, **kwargs):
-    """Subprocess entrypoint: report a perf-log persistence failure as fatal.
-
-    ``_run_msa_subprocess`` starts a child because SGLang's ModelRunner/NCCL
-    state cannot be re-initialized in-process. Exception classes do not cross
-    that boundary, so the child converts ``PerfLogWriteError`` into the
-    dedicated exit code the parent maps back to ``FatalCollectError``; every
-    other failure keeps the generic non-zero path.
-    """
-    try:
-        run_msa_module(*args, **kwargs)
-    except PerfLogWriteError as exc:
-        print(f"[MSA] perf-log persistence failed: {exc}", file=sys.stderr, flush=True)
-        raise SystemExit(EXIT_CODE_FATAL_PERSIST) from exc
-
-
 def _run_msa_subprocess(
     num_heads: int,
     model_path: str,
@@ -2343,8 +2319,8 @@ def _run_msa_subprocess(
     attention_repr = "None" if attention_type is None else f'"{attention_type}"'
     code = (
         f'import sys; sys.path.insert(0, "{os.path.dirname(os.path.abspath(__file__))}")\n'
-        f"from collect_msa_module import run_msa_module_subprocess_entry\n"
-        f'run_msa_module_subprocess_entry({num_heads}, "{model_path}", "{kv_cache_dtype}", '
+        f"from collect_msa_module import run_msa_module\n"
+        f'run_msa_module({num_heads}, "{model_path}", "{kv_cache_dtype}", '
         f'"{compute_dtype}", "{gemm_type}", {is_prefill}, 0, {output_repr}, '
         f"{batch_repr}, {target_tp_size}, None, {inner_manifest!r}, {attention_repr})\n"
     )
@@ -2368,15 +2344,6 @@ def _run_msa_subprocess(
             f"MSA module {phase} subprocess timed out after {subprocess_timeout}s "
             f"(heads={num_heads}, model={model_path}, kv={kv_cache_dtype})"
         ) from exc
-
-    if returncode == EXIT_CODE_FATAL_PERSIST:
-        # The child persisted no row because the perf-log file itself is
-        # unusable: the op, not the point, is broken.
-        raise FatalCollectError(
-            f"MSA module {phase} could not durably persist its rows "
-            f"(heads={num_heads}, model={model_path}, kv={kv_cache_dtype}); "
-            "the perf log is unusable, so the op's remaining cases are dropped"
-        )
 
     if returncode != 0:
         tail = ""
