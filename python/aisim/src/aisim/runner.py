@@ -709,7 +709,8 @@ def _materialize_afd_engine_role(
     # SGLang reserves one request position and five admission positions, then
     # rejects prompts at the input limit. Decode reserves two positions beyond
     # prompt + output. Prefill hands off after its first output token, so only
-    # aggregated/decode roles need room for the full output. This also sizes KV.
+    # aggregated/decode roles need room for the full output. An explicit window
+    # also sizes KV; Rust derives an omitted scheduler limit independently.
     # Variable-length traffic uses runtime admission instead of this fixed bound.
     declared_window = int(context_length or 0)
     required_window = {"prefill": isl + 7, "decode": isl + osl + 2, "aggregated": max(isl + 7, isl + osl + 2)}[role]
@@ -765,8 +766,8 @@ def _materialize_afd_engine_role(
         "afd": afd_config,
         "max_num_seqs": max_num_seqs,
         "block_size": block_size,
-        # Preserve the declaration. Rust derives the scheduler's isl+osl cap
-        # separately so a reload retains phase-specific memory reservations.
+        # Preserve the declaration. Rust derives the role's scheduler headroom
+        # separately so a reload retains workload-sized memory reservations.
         "max_model_len": context_length,
         "sglang": {
             "chunked_prefill_size": prompt_window,

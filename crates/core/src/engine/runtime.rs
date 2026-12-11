@@ -209,20 +209,44 @@ mod tests {
     #[test]
     fn afd_runtime_limit_does_not_replace_the_serialized_declaration() {
         let timing = EngineConfig::default().built_in_timing_model().unwrap();
-        // Some(144) and None resolve to the same scheduler cap but retain
-        // different memory reservations, even after saving and reloading.
-        for window in [None, Some(144), Some(2048)] {
+        // Only an absent window derives scheduler headroom. Explicit limits
+        // and the serialized memory declaration survive saving and reloading.
+        for window in [None, Some(144), Some(146), Some(2048)] {
             let declaration = afd_declaration(window);
             let saved = serde_json::to_value(&declaration).unwrap();
             let factory =
                 EngineFactory::with_timing_model(declaration.clone(), Arc::clone(&timing)).unwrap();
-            assert_eq!(factory.config.max_model_len, Some(window.unwrap_or(144)));
+            assert_eq!(factory.config.max_model_len, Some(window.unwrap_or(146)));
             assert_eq!(serde_json::to_value(&declaration).unwrap(), saved);
             let restored: EngineConfig = serde_json::from_value(saved.clone()).unwrap();
             assert_eq!(restored.max_model_len, window);
             let factory = EngineFactory::with_timing_model(restored, Arc::clone(&timing)).unwrap();
-            assert_eq!(factory.config.max_model_len, Some(window.unwrap_or(144)));
+            assert_eq!(factory.config.max_model_len, Some(window.unwrap_or(146)));
             assert_eq!(serde_json::to_value(&declaration).unwrap(), saved);
+        }
+    }
+
+    #[test]
+    fn afd_derived_scheduler_window_includes_role_specific_reserved_positions() {
+        let timing = EngineConfig::default().built_in_timing_model().unwrap();
+        for (osl, worker_type, expected) in [
+            (4, crate::engine::WorkerType::Aggregated, 23),
+            (4, crate::engine::WorkerType::Prefill, 23),
+            (4, crate::engine::WorkerType::Decode, 22),
+            (128, crate::engine::WorkerType::Aggregated, 146),
+            (128, crate::engine::WorkerType::Prefill, 23),
+            (128, crate::engine::WorkerType::Decode, 146),
+        ] {
+            let mut declaration = afd_declaration(None);
+            declaration.worker_type = worker_type;
+            if let TimingModelConfig::External { config, .. } = &mut declaration.timing_model {
+                config["osl"] = serde_json::json!(osl);
+                // Legacy descriptors still encode isl+osl, without headroom.
+                assert_eq!(EngineConfig::afd_workload_window(config).unwrap(), 16 + osl);
+            }
+            let factory =
+                EngineFactory::with_timing_model(declaration, Arc::clone(&timing)).unwrap();
+            assert_eq!(factory.config.max_model_len, Some(expected));
         }
     }
 
@@ -239,7 +263,7 @@ mod tests {
                 "afd"
             );
             let factory = EngineFactory::with_timing_model(restored, Arc::clone(&timing)).unwrap();
-            assert_eq!(factory.config.max_model_len, Some(window.unwrap_or(144)));
+            assert_eq!(factory.config.max_model_len, Some(window.unwrap_or(146)));
         }
         // Process-local callers may still construct the legacy name directly.
         let mut config = afd_declaration(None);
@@ -251,7 +275,7 @@ mod tests {
                 .unwrap()
                 .config
                 .max_model_len,
-            Some(144)
+            Some(146)
         );
     }
 
