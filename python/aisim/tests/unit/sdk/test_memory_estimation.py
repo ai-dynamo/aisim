@@ -1377,13 +1377,18 @@ def test_llama4_processor_download_respects_the_offline_setting(monkeypatch):
     document = utils._load_pre_downloaded_hf_config("meta-llama/Llama-4-Scout-17B-16E-Instruct")
     files = {"preprocessor_config.json": document.pop("image_processor_config"), "config.json": document}
     calls = []
+    read_the_cache = utils._download_hf_json
 
     def download(model, filename, **kwargs):
         assert model == name
+        if kwargs["files"].offline:
+            # The estimator's session carries the caller's setting: offline, it reads the data cache and asks nobody.
+            return read_the_cache(model, filename, **kwargs)
         calls.append(filename)
         return files[filename]
 
     monkeypatch.setattr(utils, "_download_hf_json", download)
+    monkeypatch.delenv("AISIM_DATA_OFFLINE", raising=False)
     options = dict(tp_size=1, pp_size=1, backend="vllm", backend_version="0.33.0")
     with pytest.raises(ValueError, match="HF download is disabled"):
         NaiveKVCacheEstimator.from_model_path(name, allow_hf_config_download=False, **options)
