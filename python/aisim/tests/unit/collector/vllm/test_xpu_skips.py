@@ -37,6 +37,7 @@ def _install_xpu_stubs(monkeypatch):
         monkeypatch,
         "torch",
         Tensor=object,
+        device=lambda value: value,
         float8_e4m3fn="float8_e4m3fn",
         xpu=types.SimpleNamespace(is_available=lambda: False),
     )
@@ -122,10 +123,12 @@ def test_xpu_collection_needs_a_known_system(monkeypatch, value):
 def test_collect_exports_the_gpu_name_as_the_system(monkeypatch):
     from collector.collect import export_collector_system
 
-    monkeypatch.delenv("COLLECTOR_SYSTEM", raising=False)
-    export_collector_system(None)
+    # setenv first, so the test restores the variable whatever export_collector_system leaves behind.
+    monkeypatch.setenv("COLLECTOR_SYSTEM", "b60")
+    export_collector_system(None)  # a run without --gpu drops an inherited system
     assert "COLLECTOR_SYSTEM" not in os.environ
-    export_collector_system("b60")
+    export_collector_system(" b60 ")
+    assert os.environ["COLLECTOR_SYSTEM"] == "b60"
     assert skips.xpu_system() == "b60"
 
 
@@ -177,8 +180,8 @@ def test_xpu_rows_are_the_runner_arguments_in_list_form(xpu):
     assert str(MoeCase(moe_row[0], tuple(moe_row[1]), *moe_row[2:])) == str(moe_row)
 
 
-_KEPT = {(8, 8, 128, 0), (8, 2, 64, 128)}
-_LEFT_OUT = {(8, 8, 256, 0), (8, 8, 64, 1024), (64, 2, 128, 0), (8, 8, 128, 128)}
+_KEPT = {(8, 8, 128, 0), (8, 2, 64, 128), (8, 8, 256, 1024), (16, 2, 256, 0), (64, 2, 128, 0), (8, 8, 128, 128)}
+_LEFT_OUT = {(8, 8, 512, 0), (8, 8, 100, 0), (8, 8, 192, 0), (16, 1, 256, 0)}
 _SWEEPS = {
     "context": {
         "batch_sizes": [1, 2],
@@ -203,7 +206,7 @@ def _shape(case):
 
 
 @pytest.mark.parametrize("phase", ["context", "generation"])
-def test_b60_skips_leave_out_unsupported_attention_head_configs(xpu, monkeypatch, phase):
+def test_b60_skips_leave_out_head_sizes_flash_attention_cannot_run(xpu, monkeypatch, phase):
     heads = [
         types.SimpleNamespace(num_heads=n, num_kv_heads=kv, head_dim=hd, window_size=w, has_attention_sink=False)
         for n, kv, hd, w in [*_KEPT, *_LEFT_OUT]
@@ -217,15 +220,19 @@ def test_b60_skips_leave_out_unsupported_attention_head_configs(xpu, monkeypatch
     assert skips.filter_cases(cases, backend="vllm", op=f"attention_{phase}", sm_version=None)[0] == cases
 
 
-def test_b60_attention_plan_keeps_every_case(xpu):
-    # The B60 grid on main: 14294 context and 24532 generation cases.
+def _no_b60_kernel(case):
+    return case.head_dim == 192 or (case.head_dim == 256 and case.q_per_kv == 16)
+
+
+def test_b60_attention_plan_leaves_out_only_unsupported_head_sizes(xpu):
     for op, getter, count in (
-        ("attention_context", xpu.attn.get_context_attention_test_cases, 14294),
-        ("attention_generation", xpu.attn.get_generation_attention_test_cases, 24532),
+        ("attention_context", xpu.attn.get_context_attention_test_cases, 22726),
+        ("attention_generation", xpu.attn.get_generation_attention_test_cases, 38716),
     ):
-        cases = _b60(getter(), op)
+        planned = getter()
+        cases = _b60(planned, op)
         assert len(cases) == count
-        assert all(c.head_dim in (64, 128) and c.window_size in (0, 128) and c.q_per_kv <= 16 for c in cases)
+        assert cases == [c for c in planned if c.head_dim <= 256 and c.head_dim % 8 == 0 and not _no_b60_kernel(c)]
 
 
 def test_b60_moe_plan_leaves_out_tp_and_ep_together_and_keeps_balanced_routing(xpu):
@@ -236,3 +243,127 @@ def test_b60_moe_plan_leaves_out_tp_and_ep_together_and_keeps_balanced_routing(x
     # The previous 152 power-law cases plus 76 balanced ones, which reach run_moe_torch as distributed="balanced".
     assert len(kept) == 228
     assert sum(case.distribution == "balanced" for case in kept) == 76
+
+
+# --- run wiring: which system collect_vllm selects, and what collect_ops queues with it -----------------
+
+
+class _Stop(Exception):
+    pass
+
+
+def _queued_by_collect_ops(monkeypatch, system):
+    """The cases collect_ops hands to collect_module_safe for one attention entry on a run of ``system``."""
+    from collector import collect
+
+    module = types.ModuleType("_xpu_wiring_cases")
+    module.get_cases = lambda: [
+        types.SimpleNamespace(num_heads=8, num_kv_heads=8, head_dim=head_dim, window_size=0) for head_dim in (128, 512)
+    ]
+    module.run = _noop
+    monkeypatch.setitem(sys.modules, "_xpu_wiring_cases", module)
+    queued = {}
+
+    def collect_module_safe(_name, _op, get_func, _run_func, _num_processes, **_kwargs):
+        queued["cases"] = get_func()
+        return []
+
+    monkeypatch.setattr(collect, "collect_module_safe", collect_module_safe)
+    entry = {
+        "name": "vllm",
+        "type": "attention_context",
+        "module": "_xpu_wiring_cases",
+        "get_func": "get_cases",
+        "run_func": "run",
+        "perf_filename": "context_attention_perf.txt",
+    }
+    collect.collect_ops(1, [entry], None, backend="vllm", sm_version=None, system=system)
+    return [case.head_dim for case in queued["cases"]]
+
+
+def test_collect_ops_applies_the_system_entries_of_the_run(monkeypatch):
+    assert _queued_by_collect_ops(monkeypatch, "b60") == [128]
+    assert _queued_by_collect_ops(monkeypatch, None) == [128, 512]
+
+
+def _system_collect_vllm_selects(monkeypatch, *, xpu, sm_version, env):
+    from collector import collect, framework_manifest, version_resolver
+
+    monkeypatch.setattr(collect, "_cuda_available", lambda: not xpu)
+    monkeypatch.setattr(collect, "_xpu_available", lambda: xpu)
+    _stub_module(monkeypatch, "vllm")
+    _stub_module(monkeypatch, "vllm.version", __version__="0.28.0")
+    monkeypatch.setattr(framework_manifest, "require_collector_runtime", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(version_resolver, "build_collections", lambda *_args, **_kwargs: [])
+    if env is None:
+        monkeypatch.setenv("COLLECTOR_SYSTEM", "x")
+        monkeypatch.delenv("COLLECTOR_SYSTEM")
+    else:
+        monkeypatch.setenv("COLLECTOR_SYSTEM", env)
+    selected = {}
+
+    def collect_ops(*_args, **kwargs):
+        selected["system"] = kwargs.get("system")
+        raise _Stop
+
+    monkeypatch.setattr(collect, "collect_ops", collect_ops)
+    with pytest.raises(_Stop):
+        collect.collect_vllm(1, ops=["attention_context"], sm_version=sm_version)
+    return selected["system"]
+
+
+def test_an_xpu_run_selects_its_gpu_system(monkeypatch):
+    assert _system_collect_vllm_selects(monkeypatch, xpu=True, sm_version=None, env="b60") == "b60"
+
+
+def test_a_cuda_run_never_selects_a_system_even_when_inherited(monkeypatch):
+    assert _system_collect_vllm_selects(monkeypatch, xpu=False, sm_version=90, env="b60") is None
+
+
+@pytest.mark.parametrize(
+    ("sm_version", "env", "message"), [(90, "b60", "--sm"), (None, None, "--gpu"), (None, "b200_sxm", "--gpu")]
+)
+def test_an_xpu_run_fails_fast_without_its_system_or_with_an_sm(monkeypatch, sm_version, env, message):
+    with pytest.raises(RuntimeError, match=message):
+        _system_collect_vllm_selects(monkeypatch, xpu=True, sm_version=sm_version, env=env)
+
+
+# --- capacity: the worker refuses a case the device cannot hold, before allocating it -------------------
+
+_B60_MEMORY = int(23.91 * 2**30)
+
+
+@pytest.mark.parametrize(
+    ("case", "fits"),
+    [
+        # Outcomes on a 24 GB B60: this case ran out of memory, ...
+        ([64, 131071, 1, 1, 256, False, False], False),
+        # ... this one did with a bf16 KV cache and passed with fp8, ...
+        ([32, 4096, 32, 16, 256, False, True], False),
+        ([32, 4096, 32, 16, 256, True, True], True),
+        # ... and this one peaked at 9 GiB.
+        ([8, 16383, 16, 8, 256, False, False], True),
+    ],
+)
+def test_b60_case_footprint_against_device_memory(xpu, case, fits):
+    reason = xpu.attn._case_does_not_fit(*case, _B60_MEMORY)
+    assert (reason is None) == fits
+    if not fits:
+        assert reason.startswith("FIXME(kernel-limit): does not fit: the case needs")
+
+
+def test_b60_worker_refuses_before_allocating(xpu, monkeypatch):
+    device = types.SimpleNamespace(
+        set_device=_noop, get_device_properties=lambda _device: types.SimpleNamespace(total_memory=_B60_MEMORY)
+    )
+    monkeypatch.setattr(xpu.attn, "get_device_module", lambda: device)
+    # The stubbed torch allocates nothing, so reaching an allocation would raise another error.
+    with pytest.raises(RuntimeError, match="FIXME\\(kernel-limit\\): does not fit: the case needs"):
+        xpu.attn.run_attention_torch(None, 64, 131071, 1, 1, 256, False, False, perf_filename="unused")
+
+
+def test_the_kernel_peak_counts_the_output_buffer(xpu):
+    # Many query heads per KV head: the kernel (queries, concatenated query, output) peaks above prepopulation.
+    case = [1, 65536, 64, 1, 128, False, True]
+    assert xpu.attn._case_does_not_fit(*case, int(3.5 * 2**30)) is None
+    assert xpu.attn._case_does_not_fit(*case, 3 * 2**30) is not None
