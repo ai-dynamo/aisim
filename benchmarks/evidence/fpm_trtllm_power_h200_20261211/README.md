@@ -15,6 +15,14 @@ Slurm job 7333135 ran on 11 December 2026, from 14:46:21 to 15:03:39 UTC.
 It used two H200 SXM GPUs on one node. Both points published a measured `power_w`
 into a schema-8 `aic_fpm_forward_perf` database.
 
+The Rust performance model reads schema-8 databases, including `power_w`. The
+profile query in [`profile-query.json`](receipts/profile-query.json) used it.
+The Python loader for packaged FPM libraries,
+[`fpm_library.py`](../../../python/aisim/src/aisim_core/data/fpm_library.py),
+accepts only schema 6 and 7 at main `100b48c`, and it rejects schema 8 as a
+planned follow-up. So this database can be queried but not yet loaded as a
+packaged FPM library.
+
 Each value below is marked **measured** (read from a run record), **declared**
 (a requested or pinned setting) or **derived** (computed from records). The
 receipts are sanitized copies of the run records: node, user, account and path
