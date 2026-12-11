@@ -8,7 +8,8 @@ use std::fmt;
 
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{MapAccess, Visitor};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::ser::Error as _;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::error::{ReliabilityError, ReliabilityResult};
 
@@ -74,9 +75,12 @@ pub enum Arrivals<'a> {
 /// {tau_min_s: 3600}                 # horizon-free mean time to violation
 /// ```
 ///
-/// Any other combination is an error that names the offending fields.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(try_from = "ReliabilityTargetMap", into = "ReliabilityTargetFields")]
+/// Any other combination, or any other field, is an error that names the
+/// offending fields. A target that [`ReliabilityTarget::validate`] refuses
+/// is refused when read and fails serialization, so a written target can
+/// always be read back.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(try_from = "ReliabilityTargetMap")]
 pub enum ReliabilityTarget {
     /// Meet the SLA throughout a wall-clock window with probability at least
     /// `p_tol`. The window is converted to `⌈window_s / Δt⌉` ticks, where the
@@ -137,6 +141,13 @@ fn require_p_tol(p_tol: f64) -> ReliabilityResult<()> {
          every window of at least one tick has a positive probability of violation"
             .to_owned(),
     ))
+}
+
+impl Serialize for ReliabilityTarget {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.validate().map_err(S::Error::custom)?;
+        ReliabilityTargetFields::from(*self).serialize(serializer)
+    }
 }
 
 /// The flat serialized form of [`ReliabilityTarget`]. A field is either
@@ -322,9 +333,10 @@ impl fmt::Display for Comparison {
 
 /// One evaluated inequality of an admission procedure.
 ///
-/// Deserializing refuses a non-finite `limit` and a `passed` flag that
-/// contradicts the inequality.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// Deserializing refuses a non-finite `limit`, a `passed` flag that
+/// contradicts the inequality, and an unknown field. Serializing refuses
+/// the same check, so a written check can always be read back.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(try_from = "CheckFields")]
 pub struct Check {
     /// Stable snake_case identifier, such as `ttft_ceiling`.
@@ -339,7 +351,6 @@ pub struct Check {
     /// every bound an evaluation tests against is a finite input or derived
     /// from one, and JSON could not write an infinite or NaN bound back. A
     /// non-finite limit fails serialization and is refused when read.
-    #[serde(serialize_with = "finite_limit::serialize")]
     pub limit: f64,
     /// Whether `value <comparison> limit` holds.
     pub passed: bool,
@@ -366,9 +377,38 @@ impl Check {
     }
 }
 
+impl Serialize for Check {
+    /// Refuse, as reading does, a non-finite limit and a `passed` flag
+    /// that contradicts the inequality.
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        require_consistent(self.passed, self).map_err(S::Error::custom)?;
+        CheckRecord {
+            name: &self.name,
+            value: self.value,
+            comparison: self.comparison,
+            limit: self.limit,
+            passed: self.passed,
+        }
+        .serialize(serializer)
+    }
+}
+
+/// The serialized form of a [`Check`], written once the check is known to
+/// be consistent.
+#[derive(Serialize)]
+struct CheckRecord<'a> {
+    name: &'a str,
+    #[serde(with = "unbounded_f64")]
+    value: f64,
+    comparison: Comparison,
+    limit: f64,
+    passed: bool,
+}
+
 /// The serialized fields of a [`Check`], read before the check is
 /// accepted.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CheckFields {
     name: String,
     #[serde(with = "unbounded_f64")]
@@ -456,22 +496,12 @@ pub(super) mod unbounded_f64 {
     }
 }
 
-/// Serialize the limit of a [`Check`], which must be finite; see
-/// [`Check::limit`].
+/// The limit of a [`Check`], which must be finite; see [`Check::limit`].
 mod finite_limit {
-    use serde::Serializer;
-
     /// Why `limit` is not a valid bound, if it is not finite.
     pub(super) fn invalid(limit: f64) -> Option<String> {
         (!limit.is_finite())
             .then(|| format!("limit {limit} is not a valid bound; it must be finite"))
-    }
-
-    pub fn serialize<S: Serializer>(limit: &f64, serializer: S) -> Result<S::Ok, S::Error> {
-        match invalid(*limit) {
-            Some(reason) => Err(serde::ser::Error::custom(reason)),
-            None => serializer.serialize_f64(*limit),
-        }
     }
 }
 
@@ -813,5 +843,66 @@ mod tests {
         // The trait is the only decoder: `Check::deserialize` checks too.
         let mut deserializer = serde_json::Deserializer::from_str(&forged);
         assert!(Check::deserialize(&mut deserializer).is_err());
+    }
+
+    /// A check whose `passed` flag contradicts its inequality fails
+    /// serialization, as it fails when read, instead of writing a record
+    /// that cannot be read back. A valid failed check still round-trips, and
+    /// an unknown field is refused when read.
+    #[test]
+    fn a_contradictory_check_fails_to_serialize() {
+        let mut forged = Check::new("itl_ceiling", 2.0, Comparison::AtMost, 1.0);
+        let json = serde_json::to_string(&forged).unwrap();
+        assert_eq!(serde_json::from_str::<Check>(&json).unwrap(), forged);
+
+        forged.passed = true;
+        let error = serde_json::to_string(&forged).unwrap_err().to_string();
+        assert!(
+            error.contains("itl_ceiling: passed is true, but 2 <= 1 does not hold"),
+            "{error}"
+        );
+        assert!(serde_yaml::to_string(&forged).is_err());
+
+        let extra = json.replace(r#""passed":false"#, r#""passed":false,"note":"x""#);
+        assert_ne!(extra, json);
+        let error = serde_json::from_str::<Check>(&extra)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unknown field `note`"), "{error}");
+    }
+
+    /// A target that `validate` refuses fails serialization, as it fails
+    /// when read. A valid target keeps its flat mapping.
+    #[test]
+    fn an_invalid_target_fails_to_serialize() {
+        for target in [
+            ReliabilityTarget::WindowSeconds {
+                p_tol: 1.2,
+                window_s: 60.0,
+            },
+            ReliabilityTarget::WindowSeconds {
+                p_tol: 0.9,
+                window_s: f64::NAN,
+            },
+            ReliabilityTarget::WindowTicks {
+                p_tol: 0.9,
+                window_ticks: 0,
+            },
+            ReliabilityTarget::MeanTimeToViolation { tau_min_s: -1.0 },
+        ] {
+            let error = serde_json::to_string(&target).unwrap_err().to_string();
+            assert!(error.contains("reliability."), "{target:?}: {error}");
+            assert!(serde_yaml::to_string(&target).is_err(), "{target:?}");
+        }
+        let valid = ReliabilityTarget::WindowTicks {
+            p_tol: 0.9,
+            window_ticks: 4,
+        };
+        let json = serde_json::to_string(&valid).unwrap();
+        assert_eq!(json, r#"{"p_tol":0.9,"window_ticks":4}"#);
+        assert_eq!(
+            serde_json::from_str::<ReliabilityTarget>(&json).unwrap(),
+            valid
+        );
     }
 }

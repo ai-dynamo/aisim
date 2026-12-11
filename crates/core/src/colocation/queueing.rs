@@ -43,7 +43,8 @@
 //!   `θ_1` is within 1e-16 of one, which is the regime of a well-provisioned
 //!   worker.
 
-use serde::{Deserialize, Serialize};
+use serde::ser::Error as _;
+use serde::{Deserialize, Serialize, Serializer};
 
 use super::error::{ReliabilityError, ReliabilityResult};
 use super::types::{
@@ -53,8 +54,7 @@ use super::types::{
 /// The largest supported queue ceiling `l_max`.
 ///
 /// The chain holds dense `(l_max + 1)²` matrices and multiplies them, so its
-/// cost grows as `(l_max + 1)³`: very roughly 0.2 s per matrix squaring at
-/// this maximum in an optimized build, and an evaluation takes a few tens of
+/// cost grows as `(l_max + 1)³`, and an evaluation takes a few tens of
 /// squarings at most. Typical ceilings are of order tens to hundreds. A
 /// larger ceiling is refused rather than truncated.
 pub const MAX_QUEUE_CEILING: u32 = 1023;
@@ -361,8 +361,9 @@ impl SurvivalChain {
 
     /// The mean time to the first SLA violation, `τ̄ = Δt / (1 − θ_1)`,
     /// for a tick `Δt` of `tick_s` seconds: in seconds,
-    /// or in ticks for `tick_s = 1`. `tick_s` must be finite and positive;
-    /// otherwise this is a [`ReliabilityError::InvalidQueue`].
+    /// or in ticks for `tick_s = 1`. `tick_s` must be a finite, positive,
+    /// normal number (at least `f64::MIN_POSITIVE ≈ 2.2e-308`); otherwise
+    /// this is a [`ReliabilityError::InvalidQueue`].
     ///
     /// The mean assumes the queue starts in its quasi-stationary
     /// distribution, the left Perron vector of [`Self::escape_rate`]: from
@@ -513,13 +514,20 @@ fn require_chain_domain(utilization: f64, l_max: u32) -> ReliabilityResult<()> {
     Ok(())
 }
 
-/// Require the tick `Δt`, in seconds, to be finite and positive.
+/// Require the tick `Δt`, in seconds, to be a finite, positive, normal
+/// number.
+///
+/// A subnormal tick is refused because it has lost relative precision:
+/// `Δt / (1 − θ_1)` with a subnormal `Δt` rounds to a multiple of
+/// `2^-1074`, which can be off by a large fraction of itself and so decide
+/// `τ̄ ≥ τ_min` the wrong way. With a normal tick, and an escape rate of at
+/// most one, the mean is normal too and keeps its relative accuracy.
 fn require_tick(tick_s: f64) -> ReliabilityResult<()> {
-    if tick_s.is_finite() && tick_s > 0.0 {
+    if tick_s.is_finite() && tick_s >= f64::MIN_POSITIVE {
         Ok(())
     } else {
         Err(ReliabilityError::InvalidQueue(format!(
-            "tick_s must be finite and greater than 0, found {tick_s}"
+            "tick_s must be a finite normal number greater than 0, found {tick_s:e}"
         )))
     }
 }
@@ -589,14 +597,12 @@ fn matrix_product(left: &[f64], right: &[f64], size: usize) -> Vec<f64> {
 ///
 /// Deserializing refuses a measure outside its domain, read on its own or
 /// inside a [`ReliabilityEvaluation`]: probabilities outside `[0, 1]` or
-/// not summing to one, a mean time to violation that is not positive, and
-/// a target that [`ReliabilityTarget::validate`] refuses.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(
-    tag = "criterion",
-    rename_all = "snake_case",
-    try_from = "ReliabilityMeasureFields"
-)]
+/// not summing to one, a mean time to violation that is not positive, a
+/// target that [`ReliabilityTarget::validate`] refuses, and a field that
+/// does not belong to its `criterion`. Serializing refuses the same
+/// measure, so a written measure can always be read back.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(try_from = "ReliabilityMeasureFields")]
 pub enum ReliabilityMeasure {
     /// A windowed target: `P_SLA(N) ≥ P_tol`, decided as
     /// `1 − P_SLA(N) ≤ 1 − P_tol` when `P_tol ≥ 1/2`.
@@ -619,11 +625,17 @@ pub enum ReliabilityMeasure {
         /// quasi-stationary distribution of the queue, not from an empty
         /// queue as `p_sla` is; see
         /// [`SurvivalChain::mean_time_to_violation_s`].
-        #[serde(with = "unbounded_f64")]
         mean_time_to_violation_s: f64,
         /// The required mean time to first violation `τ_min`, in seconds.
         tau_min_s: f64,
     },
+}
+
+impl Serialize for ReliabilityMeasure {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.validate().map_err(S::Error::custom)?;
+        ReliabilityMeasureFields::from(*self).serialize(serializer)
+    }
 }
 
 impl ReliabilityMeasure {
@@ -709,10 +721,11 @@ impl ReliabilityMeasure {
     }
 }
 
-/// The serialized form of a [`ReliabilityMeasure`], read before the measure
-/// is accepted. The wire format is the measure's own.
-#[derive(Deserialize)]
-#[serde(tag = "criterion", rename_all = "snake_case")]
+/// The serialized form of a [`ReliabilityMeasure`]: read before the measure
+/// is accepted, and written once it is validated. Each criterion takes only
+/// its own fields.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "criterion", rename_all = "snake_case", deny_unknown_fields)]
 enum ReliabilityMeasureFields {
     Window {
         p_sla: f64,
@@ -725,6 +738,31 @@ enum ReliabilityMeasureFields {
         mean_time_to_violation_s: f64,
         tau_min_s: f64,
     },
+}
+
+impl From<ReliabilityMeasure> for ReliabilityMeasureFields {
+    fn from(measure: ReliabilityMeasure) -> Self {
+        match measure {
+            ReliabilityMeasure::Window {
+                p_sla,
+                p_violation,
+                p_tol,
+                window_ticks,
+            } => Self::Window {
+                p_sla,
+                p_violation,
+                p_tol,
+                window_ticks,
+            },
+            ReliabilityMeasure::MeanTimeToViolation {
+                mean_time_to_violation_s,
+                tau_min_s,
+            } => Self::MeanTimeToViolation {
+                mean_time_to_violation_s,
+                tau_min_s,
+            },
+        }
+    }
 }
 
 impl TryFrom<ReliabilityMeasureFields> for ReliabilityMeasure {
@@ -761,13 +799,14 @@ impl TryFrom<ReliabilityMeasureFields> for ReliabilityMeasure {
 /// Deserializing refuses inputs that [`evaluate_reliability`] refuses (see
 /// [`SurvivalChain::new`] and its `tick_s`), a measure outside its domain
 /// (see [`ReliabilityMeasure`] and [`ReliabilityTarget::validate`]), a mean
-/// time to violation shorter than one tick, and a `passed` flag that
-/// contradicts the measure.
+/// time to violation shorter than one tick, a `passed` flag that
+/// contradicts the measure, and an unknown field. Serializing refuses the
+/// same evaluation, so a written evaluation can always be read back.
 ///
 /// The fields are read through accessors, so an evaluation cannot be
 /// changed after it is made or read, and its `passed` always agrees with
 /// its measure.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
 #[serde(try_from = "ReliabilityEvaluationFields")]
 pub struct ReliabilityEvaluation {
     utilization: f64,
@@ -838,9 +877,49 @@ impl ReliabilityEvaluation {
     }
 }
 
-/// The serialized fields of a [`ReliabilityEvaluation`], read before the
-/// evaluation is accepted.
-#[derive(Deserialize)]
+impl ReliabilityEvaluation {
+    /// Require what [`evaluate_reliability`] guarantees: inputs in the chain
+    /// domain, a valid measure, a mean time to violation of at least one
+    /// tick, and a `passed` flag that agrees with the measure.
+    fn validate(&self) -> ReliabilityResult<()> {
+        require_chain_domain(self.utilization, self.l_max)?;
+        require_tick(self.tick_s)?;
+        self.measure.validate()?;
+        // At least one tick passes before the first violation.
+        if let ReliabilityMeasure::MeanTimeToViolation {
+            mean_time_to_violation_s,
+            ..
+        } = self.measure
+            && mean_time_to_violation_s < self.tick_s
+        {
+            return Err(ReliabilityError::InvalidInput(format!(
+                "reliability.mean_time_to_violation_s {mean_time_to_violation_s} is shorter \
+                 than one tick of {} s",
+                self.tick_s
+            )));
+        }
+        require_consistent(self.passed, &self.measure.check())
+    }
+}
+
+impl Serialize for ReliabilityEvaluation {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.validate().map_err(S::Error::custom)?;
+        ReliabilityEvaluationFields {
+            utilization: self.utilization,
+            l_max: self.l_max,
+            tick_s: self.tick_s,
+            measure: self.measure,
+            passed: self.passed,
+        }
+        .serialize(serializer)
+    }
+}
+
+/// The serialized fields of a [`ReliabilityEvaluation`]: read before the
+/// evaluation is accepted, and written once it is validated.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ReliabilityEvaluationFields {
     utilization: f64,
     l_max: u32,
@@ -853,30 +932,15 @@ impl TryFrom<ReliabilityEvaluationFields> for ReliabilityEvaluation {
     type Error = ReliabilityError;
 
     fn try_from(fields: ReliabilityEvaluationFields) -> ReliabilityResult<Self> {
-        require_chain_domain(fields.utilization, fields.l_max)?;
-        require_tick(fields.tick_s)?;
-        // The measure itself was validated when it was read. At least one
-        // tick passes before the first violation.
-        if let ReliabilityMeasure::MeanTimeToViolation {
-            mean_time_to_violation_s,
-            ..
-        } = fields.measure
-            && mean_time_to_violation_s < fields.tick_s
-        {
-            return Err(ReliabilityError::InvalidInput(format!(
-                "reliability.mean_time_to_violation_s {mean_time_to_violation_s} is shorter \
-                 than one tick of {} s",
-                fields.tick_s
-            )));
-        }
-        require_consistent(fields.passed, &fields.measure.check())?;
-        Ok(Self {
+        let evaluation = Self {
             utilization: fields.utilization,
             l_max: fields.l_max,
             tick_s: fields.tick_s,
             measure: fields.measure,
             passed: fields.passed,
-        })
+        };
+        evaluation.validate()?;
+        Ok(evaluation)
     }
 }
 
@@ -1903,11 +1967,12 @@ mod tests {
         }
 
         // The worker inputs are held to the domain the evaluator accepts.
-        let tick = "tick_s must be finite and greater than 0";
+        let tick = "tick_s must be a finite normal number greater than 0";
         let utilization = "0 < utilization < 1";
         for (field, value, expected) in [
             ("tick_s", serde_json::json!(0.0), tick),
             ("tick_s", serde_json::json!(-1.0), tick),
+            ("tick_s", serde_json::json!(f64::from_bits(1)), tick),
             ("utilization", serde_json::json!(1.0), utilization),
             ("utilization", serde_json::json!(0.0), utilization),
             (
@@ -1941,21 +2006,19 @@ mod tests {
     #[test]
     fn a_stored_probability_pair_that_does_not_sum_to_one_is_refused() {
         let stored = |p_sla: f64, p_violation: f64| {
-            let evaluation = ReliabilityEvaluation {
-                utilization: 0.7,
-                l_max: 6,
-                tick_s: 1.0,
-                measure: ReliabilityMeasure::Window {
-                    p_sla,
-                    p_violation,
-                    p_tol: 0.9,
-                    window_ticks: 1,
+            serde_json::from_value::<ReliabilityEvaluation>(serde_json::json!({
+                "utilization": 0.7,
+                "l_max": 6,
+                "tick_s": 1.0,
+                "measure": {
+                    "criterion": "window",
+                    "p_sla": p_sla,
+                    "p_violation": p_violation,
+                    "p_tol": 0.9,
+                    "window_ticks": 1,
                 },
-                passed: true,
-            };
-            serde_json::from_value::<ReliabilityEvaluation>(
-                serde_json::to_value(evaluation).unwrap(),
-            )
+                "passed": true,
+            }))
         };
         let error = stored(0.1, 0.01).unwrap_err().to_string();
         assert!(
@@ -2010,7 +2073,11 @@ mod tests {
             window_ticks: 4,
         };
         let single_state = chain(0.5, 0);
-        for tick_s in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        let subnormal = [f64::from_bits(1), f64::MIN_POSITIVE / 2.0];
+        for tick_s in [0.0, -1.0, f64::NAN, f64::INFINITY]
+            .into_iter()
+            .chain(subnormal)
+        {
             for error in [
                 evaluate_reliability(0.5, 6, tick_s, &target).unwrap_err(),
                 evaluate_reliability(0.5, 6, tick_s, &window).unwrap_err(),
@@ -2018,7 +2085,7 @@ mod tests {
             ] {
                 assert!(
                     matches!(&error, ReliabilityError::InvalidQueue(message)
-                        if message.contains("tick_s must be finite and greater than 0")),
+                        if message.contains("tick_s must be a finite normal number greater than 0")),
                     "{tick_s}: {error}"
                 );
             }
@@ -2215,5 +2282,193 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// A subnormal tick has lost relative precision. At utilization 0.51
+    /// and l_max 0 the mean time to violation is about 10.72 ticks, so with
+    /// a tick of `2^-1074` it rounds to 11 units of `2^-1074` and would meet
+    /// a target of 11 units that the exact mean misses. The tick is refused
+    /// instead. The same ratio with the smallest normal tick keeps its
+    /// relative accuracy and fails the target, as the exact mean does.
+    #[test]
+    fn a_subnormal_tick_is_refused_before_it_can_round_a_verdict() {
+        let tick_s = f64::from_bits(1);
+        let target = ReliabilityTarget::MeanTimeToViolation {
+            tau_min_s: f64::from_bits(11),
+        };
+        let mean_in_ticks = chain(0.51, 0).mean_time_to_violation_s(1.0).unwrap();
+        assert!(
+            mean_in_ticks > 10.5 && mean_in_ticks < 11.0,
+            "{mean_in_ticks}"
+        );
+
+        for error in [
+            evaluate_reliability(0.51, 0, tick_s, &target).unwrap_err(),
+            chain(0.51, 0).mean_time_to_violation_s(tick_s).unwrap_err(),
+        ] {
+            assert!(
+                matches!(&error, ReliabilityError::InvalidQueue(message)
+                if message.contains(
+                    "tick_s must be a finite normal number greater than 0, found 5e-324"
+                )),
+                "{error}"
+            );
+        }
+
+        let tick_s = f64::MIN_POSITIVE;
+        let target = ReliabilityTarget::MeanTimeToViolation {
+            tau_min_s: 11.0 * f64::MIN_POSITIVE,
+        };
+        let evaluation = evaluate_reliability(0.51, 0, tick_s, &target).unwrap();
+        let ReliabilityMeasure::MeanTimeToViolation {
+            mean_time_to_violation_s,
+            ..
+        } = evaluation.measure()
+        else {
+            panic!("{evaluation:?}");
+        };
+        assert_close(
+            mean_time_to_violation_s / f64::MIN_POSITIVE,
+            mean_in_ticks,
+            1e-15,
+        );
+        assert!(!evaluation.passed() && !evaluation.check().passed);
+    }
+
+    /// A measure that its reader would refuse fails serialization rather
+    /// than writing a record that cannot be read back. A valid one keeps
+    /// its wire format.
+    #[test]
+    fn an_invalid_measure_fails_to_serialize() {
+        let mismatched = ReliabilityMeasure::Window {
+            p_sla: 0.1,
+            p_violation: 0.01,
+            p_tol: 0.9,
+            window_ticks: 1,
+        };
+        let error = serde_json::to_string(&mismatched).unwrap_err().to_string();
+        assert!(
+            error.contains("reliability.p_sla 0.1 and reliability.p_violation 0.01 must sum to 1"),
+            "{error}"
+        );
+        let not_positive = ReliabilityMeasure::MeanTimeToViolation {
+            mean_time_to_violation_s: 0.0,
+            tau_min_s: 60.0,
+        };
+        assert!(serde_json::to_string(&not_positive).is_err());
+        let bad_target = ReliabilityMeasure::MeanTimeToViolation {
+            mean_time_to_violation_s: 60.0,
+            tau_min_s: -1.0,
+        };
+        assert!(serde_json::to_string(&bad_target).is_err());
+
+        let valid = ReliabilityMeasure::Window {
+            p_sla: 0.99,
+            p_violation: 0.01,
+            p_tol: 0.9,
+            window_ticks: 1,
+        };
+        let json = serde_json::to_string(&valid).unwrap();
+        assert_eq!(
+            json,
+            r#"{"criterion":"window","p_sla":0.99,"p_violation":0.01,"p_tol":0.9,"window_ticks":1}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<ReliabilityMeasure>(&json).unwrap(),
+            valid
+        );
+    }
+
+    /// A field that belongs to the other criterion, or to neither, is
+    /// refused rather than ignored, on its own and inside an evaluation.
+    #[test]
+    fn a_stored_measure_with_a_foreign_field_is_refused() {
+        let window = serde_json::json!({
+            "criterion": "window",
+            "p_sla": 0.99,
+            "p_violation": 0.01,
+            "p_tol": 0.9,
+            "window_ticks": 1,
+        });
+        let mean_time = serde_json::json!({
+            "criterion": "mean_time_to_violation",
+            "mean_time_to_violation_s": 120.0,
+            "tau_min_s": 60.0,
+        });
+        for (measure, field, value) in [
+            (&window, "tau_min_s", serde_json::json!(60.0)),
+            (&window, "horizon", serde_json::json!(1)),
+            (&mean_time, "window_ticks", serde_json::json!(1)),
+            (&mean_time, "p_sla", serde_json::json!(0.99)),
+        ] {
+            assert!(
+                serde_json::from_value::<ReliabilityMeasure>(measure.clone()).is_ok(),
+                "{measure}"
+            );
+            let mut mixed = measure.clone();
+            mixed[field] = value;
+            let error = serde_json::from_value::<ReliabilityMeasure>(mixed.clone())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&format!("unknown field `{field}`")),
+                "{field}: {error}"
+            );
+            let evaluation = serde_json::json!({
+                "utilization": 0.7,
+                "l_max": 6,
+                "tick_s": 1.0,
+                "measure": mixed,
+                "passed": true,
+            });
+            assert!(serde_json::from_value::<ReliabilityEvaluation>(evaluation).is_err());
+        }
+    }
+
+    /// An evaluation refuses an unknown field, and refuses to write a
+    /// record its reader would refuse.
+    #[test]
+    fn an_evaluation_refuses_unknown_fields_and_invalid_records() {
+        let target = ReliabilityTarget::MeanTimeToViolation { tau_min_s: 60.0 };
+        let evaluation = evaluate_reliability(0.7, 6, 1.0, &target).unwrap();
+        let json = serde_json::to_value(evaluation).unwrap();
+        assert_eq!(
+            serde_json::from_value::<ReliabilityEvaluation>(json.clone()).unwrap(),
+            evaluation
+        );
+        let mut extra = json.clone();
+        extra["verdict"] = serde_json::json!("pass");
+        let error = serde_json::from_value::<ReliabilityEvaluation>(extra)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unknown field `verdict`"), "{error}");
+
+        let contradicted = ReliabilityEvaluation {
+            passed: !evaluation.passed,
+            ..evaluation
+        };
+        let error = serde_json::to_string(&contradicted)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("mean_time_to_violation_s: passed is"),
+            "{error}"
+        );
+        let subnormal_tick = ReliabilityEvaluation {
+            tick_s: f64::from_bits(1),
+            ..evaluation
+        };
+        assert!(serde_json::to_string(&subnormal_tick).is_err());
+        let invalid_measure = ReliabilityEvaluation {
+            measure: ReliabilityMeasure::Window {
+                p_sla: 0.1,
+                p_violation: 0.01,
+                p_tol: 0.9,
+                window_ticks: 1,
+            },
+            passed: true,
+            ..evaluation
+        };
+        assert!(serde_json::to_string(&invalid_measure).is_err());
     }
 }
