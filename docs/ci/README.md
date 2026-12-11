@@ -415,6 +415,7 @@ how its values were produced. The current values come from:
 | #244 | the four MiniMax values, changed (see below) |
 | #261 | the four TRT-LLM and four SGLang Qwen3-32B cases, added (see below) |
 | #728 | the two TRT-LLM Qwen3-32B prefill values, changed |
+| #506 | the eight decode values, changed for decode Q/K-normalization accounting (see below) |
 
 Full CI runs this check (`engine-golden-regression`) on every push to `main`
 and `release/*` and on every manual dispatch, because those runs select all
@@ -469,6 +470,14 @@ use the same four dense-model query shapes and SILICON mode, without shared
 layer reuse. These operator-level queries complement the engine integration
 tests for context limits; they do not measure E2E gym MAPE or incorporate the
 separate TRT-LLM data collection in PR #264.
+
+The decode Q/K-normalization correction in PR #506 selectively updates the
+eight decode expectations; all eight prefill values, query inputs, and
+tolerances remain unchanged. The
+[Q/K evidence audit](../../benchmarks/evidence/accuracy/qk-norm/README.md#regression-checks)
+derives each delta from the repeated-intercept removal and batch-scaled traffic
+term. These proposed simulator references do not calibrate normalization kernel
+costs or establish measured-hardware accuracy.
 
 The broader [prediction comparison](../../python/aisim/tools/prediction_regression_gate/report.py)
 reports numerical drift, gains, and added/removed rows for review. It blocks
