@@ -785,8 +785,8 @@ class KimiK3Model(BaseModel):
                     # replicated hidden -> latent down projection (bf16, unsharded)
                     ops.GEMM(f"{prefix}_latent_down_gemm", num_moe, latent, h, common.GEMMQuantMode.bfloat16),
                     ops.ElementWise(f"{prefix}_latent_norm", num_moe, 2 * latent, 2 * latent, 0.8),
-                    # The attention-output AR is priced above (`*_kda_ar` / `*_mla_ar`),
-                    # so the pre-dispatch stand-in for it is not charged again.
+                    # K3 prices the attention-output all-reduce separately.
+                    # K3.1 keeps the pre-dispatch op used by its calibrated graph.
                     ops.MoEDispatch(
                         f"{prefix}_moe_pre_dispatch",
                         num_moe,
@@ -798,7 +798,7 @@ class KimiK3Model(BaseModel):
                         attn_dp,
                         True,
                         quant_mode=moe_q,
-                        attn_ar_modeled=True,
+                        attn_ar_modeled=self.architecture == "KimiK3ForConditionalGeneration",
                         backend=self._backend_name,
                     ),
                     # routed experts entirely in latent space (3584 / 3072)

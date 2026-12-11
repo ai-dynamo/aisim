@@ -300,7 +300,7 @@ def test_k31_parser_preserves_backbone_and_marks_sparse_layers(k31_config):
 
 @pytest.mark.parametrize("phase", ["context", "generation"])
 @pytest.mark.parametrize("backend", ["sglang", "vllm"])
-def test_k31_graph_replaces_only_attention_without_double_counting(tmp_path, k31_config, phase, backend):
+def test_k31_graph_preserves_calibrated_dispatch_and_replaces_attention(tmp_path, k31_config, phase, backend):
     model = get_model(_write_checkpoint(tmp_path, k31_config), _model_config(), backend)
     baseline = get_model("moonshotai/Kimi-K3", _model_config(), backend)
     specs = _specs(model, phase)
@@ -319,7 +319,20 @@ def test_k31_graph_replaces_only_attention_without_double_counting(tmp_path, k31
     # output gate=11,010,048. 49,709,056 BF16 params/layer * 24 layers.
     module = next(op for op in getattr(model, f"{phase}_ops") if op._name == f"{phase}_dsa_module")
     assert module.get_weights() == 2_386_034_688
-    unchanged = lambda op: not any(part in op._name for part in ("_mla_", "_dsa_", "_attention", "_bmm_"))
+    dispatch_name = f"{phase}_moe_pre_dispatch"
+
+    def pre_dispatch(variant):
+        op = next(op for op in getattr(variant, f"{phase}_ops") if op._name == dispatch_name)
+        return json.loads(op._spec_json())["MoeDispatch"]
+
+    k3_dispatch = pre_dispatch(baseline)
+    assert k3_dispatch["attn_ar_modeled"] is True
+    assert pre_dispatch(model) == {**k3_dispatch, "attn_ar_modeled": False}
+
+    def unchanged(op):
+        name = op._name
+        return name != dispatch_name and not any(part in name for part in ("_mla_", "_dsa_", "_attention", "_bmm_"))
+
     assert [op._spec_json() for op in getattr(model, f"{phase}_ops") if unchanged(op)] == [
         op._spec_json() for op in getattr(baseline, f"{phase}_ops") if unchanged(op)
     ]
