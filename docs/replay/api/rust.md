@@ -251,9 +251,10 @@ seam. They let a reactive workload owned by another crate drive Replay through
 the same admission queue as `WorkloadDriver`, on aggregated and disaggregated
 topologies. Replay owns the clock: the next instant is the earliest of the next
 engine event and the source's `next_wakeup_ms`, a request to be stepped then
-that may produce nothing, so empty steps are legal. A step is one `pop_ready`
-call followed by one `pop_cancellations` call, and Replay stamps each returned
-request's arrival as that instant. Each instant `t` runs four phases:
+that may produce nothing, so empty steps are legal. A step is one call each of
+`pop_ready`, `pop_cancellations` and `pop_cache_flush`, in that order, and
+Replay stamps each returned request's arrival as that instant. Each instant
+`t` runs four phases:
 
 1. **Wakeup step**, only if `t` is the source's wakeup or feedback awaits it:
    the source is stepped once, before engine work at `t` settles. Its
@@ -276,7 +277,7 @@ request's arrival as that instant. Each instant `t` runs four phases:
 An instant whose only activity is an empty wakeup step leaves engine state
 untouched, so idle wakeups never change engine timing. A step that cancels a
 request is not empty, unless every request it cancels is already at its
-terminal. Worker removal,
+terminal; a step that asks for a cache flush is never empty. Worker removal,
 telemetry and scaling never run at an instant while delivered feedback still
 awaits a step. Feedback that only emerges in a later drain pass at that instant
 (a prefill rejection, say) can still bring a reaction after a telemetry or
@@ -337,6 +338,22 @@ A request may be submitted and cancelled in one step. A run with an encoder
 pool supports no cancellation: the pool cannot release a request it is
 encoding, so the run fails with `WorkloadSource` at the first one, also when
 that request is already at its terminal.
+
+`pop_cache_flush` returning `true` asks every rank of every worker to
+[flush its KV cache](../engine/kv-cache.md#sglang-cache-flush) at that step,
+as a client calls SGLang's `/flush_cache` on each server; its default returns
+`false`. The flush applies after the step's requests are admitted and its
+cancellations applied, and takes no simulated time. `on_cache_flush` then
+reports, for each rank, its stage, worker, attention-DP rank and whether it
+flushed. A rank flushes only when idle, so a request that reached it in the
+same step, or a cancelled request inside a pass not yet completed, makes it
+refuse; the source can ask again once `on_quiescent` has reported the
+request. A request still being tokenized has not reached its rank and does
+not make it refuse. The report is feedback, so the source is stepped again at
+that instant. Placement policies observe the `Cleared` events like other KV
+events. The run fails with `Engine` on a backend other than SGLang and with
+HiCache or a Mamba cache. Belady eviction never gets that far: as listed
+above, `run_with_source` rejects it with `InvalidSpec`.
 
 In-tree workload import and snapshot
 APIs live under `replay::loadgen`; see [workloads](../workloads.md#agentic-load-controls) and

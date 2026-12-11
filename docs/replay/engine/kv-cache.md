@@ -110,6 +110,21 @@ requests by descending output length and then ascending prompt length, retracts
 from the end, and evicts unused cache toward a 20-token reserve per survivor.
 These contracts follow [SGLang v0.5.20](https://github.com/sgl-project/sglang/tree/94602c9c2b7cbdb8efd5c52802dac6a1c180089e).
 
+### SGLang cache flush
+
+`Command::FlushCache` models SGLang's `/flush_cache`, as of v0.5.22. A rank
+flushes only when it is fully idle: nothing waiting, running or held for a
+handoff, and no pass in flight. An armed `prefill_decode_interval` does not
+keep a rank busy, as SGLang's `is_fully_idle` does not look at it. The rank
+then drops every cached page, returns the
+page allocator to its initial state and publishes one `Cleared` KV event, with
+no per-block removals, as SGLang records `AllBlocksCleared`. A rank that is not
+idle changes nothing and answers `CommandResult::Noop`, as SGLang reports
+failure. The other backends refuse the command. So does an SGLang rank with
+HiCache, a Mamba cache or Belady eviction, whose own stores the flush does not
+reset. A workload reaches the command through
+[`ReplayWorkloadSource::pop_cache_flush`](../api/rust.md#errors-and-stability).
+
 ### SGLang simulator storage
 
 Waiting-queue admission reserves the request's host-side page-ID vector for its

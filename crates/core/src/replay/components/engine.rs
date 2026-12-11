@@ -1192,6 +1192,29 @@ where
             .is_some())
     }
 
+    /// SGLang's `/flush_cache` on every rank of every worker at `now_ms`: each
+    /// scheduler, whether it flushed, and the KV events of the flush. A rank
+    /// that is not idle changes nothing.
+    pub(crate) fn flush_caches(
+        &mut self,
+        now_ms: f64,
+    ) -> Result<Vec<(usize, bool, Observation::Batch)>> {
+        let scheduler_ids: Vec<usize> = self
+            .workers
+            .iter()
+            .flatten()
+            .flat_map(|worker| worker.scheduler_ids.iter().copied())
+            .collect();
+        scheduler_ids
+            .into_iter()
+            .map(|scheduler_id| {
+                let effects = self.apply_command(scheduler_id, Command::FlushCache, now_ms)?;
+                let flushed = effects.result == CommandResult::Applied;
+                Ok((scheduler_id, flushed, effects.engine_events))
+            })
+            .collect()
+    }
+
     pub(crate) fn request_has_committed_pass(
         &self,
         scheduler_id: usize,

@@ -164,6 +164,30 @@ included here as `LICENSE`. Modified for AISim's native request lifecycle,
 replay, and XXH3 page/sequence identities. No serving code is vendored;
 the hashes model namespace isolation rather than SGLang's SHA256 encoding.
 
+## SGLang v0.5.22 cache flush
+
+The idle-only cache flush and its `Cleared` KV event in repository-root
+`crates/core/src/engine/protocol.rs`,
+`crates/core/src/engine/cache/radix_cache.rs`,
+`crates/core/src/engine/kv_manager/sglang_backend.rs`,
+`crates/core/src/engine/scheduler/{rank.rs,source_holds.rs}`,
+`crates/core/src/engine/scheduler/sglang/{core.rs,tests.rs}`,
+`crates/core/src/replay/{agg.rs,disagg.rs}`,
+`crates/core/src/replay/components/{admission.rs,engine.rs}`,
+`crates/core/src/replay/core/mod.rs`,
+`crates/core/tests/replay_external_source.rs`, and the descriptions in
+`docs/replay/engine/kv-cache.md` and `docs/replay/api/rust.md`
+are a modified behavioral adaptation of SGLang v0.5.22 at commit
+`baa9befa381511cd4d56f83980951e5a45fffc6d`:
+https://github.com/sgl-project/sglang/tree/baa9befa381511cd4d56f83980951e5a45fffc6d
+
+Upstream paths: `python/sglang/srt/managers/scheduler.py` (`flush_cache` and
+`is_fully_idle`) and `python/sglang/srt/mem_cache/radix_cache.py` (`reset`).
+Copyright 2023-2024 SGLang Team. Licensed under Apache-2.0; the upstream
+license is at the pinned repository's `LICENSE`, and the full license is
+included here as `LICENSE`. Modified for AISim's native request lifecycle,
+replay and KV events. No serving code is vendored.
+
 ## SGLang v0.5.22 computed KV and finish boundaries
 
 The output/committed-KV bookkeeping and regression cases in repository-root

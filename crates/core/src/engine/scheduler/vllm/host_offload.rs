@@ -2853,6 +2853,7 @@ mod tests {
                     stored.blocks.iter().map(|block| block.block_hash).collect(),
                 ),
                 KvEventData::Removed { block_hashes } => ("removed", block_hashes.clone()),
+                KvEventData::Cleared => ("cleared", Vec::new()),
             })
             .collect()
     }
@@ -3055,6 +3056,7 @@ mod tests {
                     stored.blocks.iter().map(|block| block.block_hash).collect(),
                 ),
                 KvEventData::Removed { block_hashes } => ("removed", block_hashes.clone()),
+                KvEventData::Cleared => ("cleared", Vec::new()),
             })
             .collect::<Vec<(&str, Vec<u64>)>>();
         assert_eq!(
@@ -3103,6 +3105,7 @@ mod tests {
                         stored.blocks.iter().map(|block| block.block_hash).collect(),
                     ),
                     KvEventData::Removed { block_hashes } => ("removed", block_hashes.clone()),
+                    KvEventData::Cleared => ("cleared", Vec::new()),
                 })
                 .collect::<Vec<(&str, Vec<u64>)>>()
         };
@@ -3340,7 +3343,9 @@ mod tests {
                         .map(|block| block.block_hash)
                         .collect::<Vec<_>>()
                 }
-                KvEventData::Removed { .. } => panic!("promotion evicts nothing"),
+                KvEventData::Removed { .. } | KvEventData::Cleared => {
+                    panic!("promotion evicts nothing")
+                }
             })
             .collect::<Vec<_>>();
         assert_eq!(host_pinned, vec![vec![key.sequence_hash()]]);
@@ -3834,7 +3839,7 @@ mod tests {
             .filter(|event| event.tier == KvEventTier::HostPinned)
             .flat_map(|event| match event.data {
                 KvEventData::Stored(stored) => stored.blocks,
-                KvEventData::Removed { .. } => Vec::new(),
+                KvEventData::Removed { .. } | KvEventData::Cleared => Vec::new(),
             })
             .map(|block| block.block_hash)
             .collect()
@@ -4213,7 +4218,7 @@ mod tests {
                 .filter(|event| event.tier == KvEventTier::Device)
                 .flat_map(|event| match event.data {
                     KvEventData::Removed { block_hashes } => block_hashes,
-                    KvEventData::Stored(_) => Vec::new(),
+                    KvEventData::Stored(_) | KvEventData::Cleared => Vec::new(),
                 })
                 .collect::<Vec<_>>();
             assert_eq!(removed, [evicted.sequence_hash()], "{connector:?}");
@@ -4407,7 +4412,7 @@ mod tests {
                 .filter(|event| event.tier == KvEventTier::HostPinned)
                 .filter_map(|event| match &event.data {
                     KvEventData::Removed { block_hashes } => Some(block_hashes.clone()),
-                    KvEventData::Stored(_) => None,
+                    KvEventData::Stored(_) | KvEventData::Cleared => None,
                 })
                 .collect::<Vec<_>>();
             assert_eq!(removed, [vec![evicted]], "{connector:?}");

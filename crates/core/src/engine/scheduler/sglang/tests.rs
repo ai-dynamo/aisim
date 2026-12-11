@@ -42,7 +42,7 @@ fn stored_hashes(events: &[KvEvent]) -> Vec<u64> {
                 .iter()
                 .map(|block| block.block_hash)
                 .collect::<Vec<_>>(),
-            KvEventData::Removed { .. } => Vec::new(),
+            KvEventData::Removed { .. } | KvEventData::Cleared => Vec::new(),
         })
         .collect()
 }
@@ -4250,6 +4250,7 @@ mod core_behavior {
                 .map(|event| match &event.data {
                     KvEventData::Stored(stored) => ("stored", stored.blocks.len()),
                     KvEventData::Removed { block_hashes } => ("removed", block_hashes.len()),
+                    KvEventData::Cleared => ("cleared", 0),
                 })
                 .collect();
             shapes.push((pass_index, shape));
@@ -4358,7 +4359,9 @@ mod core_behavior {
             .iter()
             .map(|event| match &event.data {
                 KvEventData::Stored(stored) => stored.blocks.len(),
-                KvEventData::Removed { .. } => panic!("nothing is evicted"),
+                KvEventData::Removed { .. } | KvEventData::Cleared => {
+                    panic!("nothing is evicted")
+                }
             })
             .collect();
         assert_eq!(stored_blocks, vec![1, 2]);
@@ -8130,5 +8133,84 @@ mod token_usage_metric {
             core.mocker_metrics().sglang_token_usage,
             used as f64 / cache.total_tokens() as f64
         );
+    }
+}
+
+mod cache_flush {
+    use super::*;
+    use crate::engine::{KvEvent, SglangHiCacheConfig, SglangMambaCacheConfig};
+
+    /// A core with a 64-token pool of 4-token pages that records its KV events.
+    fn core(tune: impl FnOnce(&mut SglangArgs)) -> SglangCore {
+        let mut args = test_args(16, 4, 64);
+        args.kv_cache_bytes_per_token = Some(250_000);
+        tune(args.sglang.as_mut().unwrap());
+        SglangCore::new_with_kv_capture(args, 0)
+    }
+
+    fn flush(core: &mut SglangCore) -> SchedulerCommandResult {
+        core.apply_command(SchedulerCommand::FlushCache).unwrap()
+    }
+
+    /// SGLang flushes only a fully idle scheduler. While a request is queued or
+    /// running the flush fails and the cache stays as it is. Once the request
+    /// has completed, a flush frees its pages and records one `Cleared`, and
+    /// the same 16-token prompt is admitted again with nothing to reuse.
+    #[rstest::rstest]
+    fn a_flush_applies_only_to_an_idle_scheduler(#[values(false, true)] host_loop: bool) {
+        let mut core = core(|sglang| sglang.host_loop = host_loop);
+        let prompt: Vec<u32> = (0..16).collect();
+        core.receive(direct_request(prompt.clone(), 2));
+        assert_eq!(flush(&mut core), SchedulerCommandResult::Noop, "queued");
+        let mut now = core.execute_hidden_pass(0.0).end_ms;
+        assert_eq!(flush(&mut core), SchedulerCommandResult::Noop, "running");
+        while !core.is_drained() {
+            now = core.execute_hidden_pass(now).end_ms;
+        }
+        // The prompt's four pages stay cached; the 64-token pool has 48 free.
+        assert_eq!(core.kv_manager.cache().evictable_size, 16);
+        assert_eq!(core.kv_manager.cache().available_tokens(), 48);
+        core.drain_kv_events();
+
+        for _ in 0..2 {
+            assert_eq!(flush(&mut core), SchedulerCommandResult::Applied);
+            assert_eq!(core.kv_manager.cache().evictable_size, 0);
+            assert_eq!(core.kv_manager.cache().available_tokens(), 64);
+            let events = core.drain_kv_events();
+            assert!(
+                matches!(
+                    events.as_slice(),
+                    [KvEvent {
+                        data: KvEventData::Cleared,
+                        ..
+                    }]
+                ),
+                "{events:?}"
+            );
+        }
+
+        core.receive(direct_request(prompt, 2));
+        let pass = core.execute_hidden_pass(now);
+        assert_eq!(pass.admissions[0].reused_input_tokens, 0);
+    }
+
+    /// The host cache and the Mamba state pool keep their own stores, which a
+    /// flush does not model: the command is refused instead of leaving them.
+    #[test]
+    fn a_flush_is_refused_with_a_host_cache_or_a_mamba_cache() {
+        let with_host_cache = core(|sglang| sglang.hicache = Some(SglangHiCacheConfig::new(32)));
+        let with_mamba_cache = core(|sglang| {
+            sglang.mamba_cache = Some(SglangMambaCacheConfig {
+                prefill_checkpoint_interval: 256,
+                decode_checkpoint_interval: 256,
+                max_states: 4,
+            })
+        });
+        for mut core in [with_host_cache, with_mamba_cache] {
+            let error = core
+                .apply_command(SchedulerCommand::FlushCache)
+                .unwrap_err();
+            assert!(error.to_string().contains("not modeled"), "{error}");
+        }
     }
 }

@@ -1646,6 +1646,9 @@ impl VllmCore {
         command.ensure_handoff_role(self.args.worker_type)?;
         let mutation_now_ms = command_now_ms.filter(|_| allow_destination_admission);
         match command {
+            SchedulerCommand::FlushCache => {
+                anyhow::bail!("a cache flush is modeled only for backend=sglang")
+            }
             SchedulerCommand::Submit(mut request) => {
                 anyhow::ensure!(
                     self.kv_manager.grouped_transfer().is_none() || !request.tokens.is_empty(),

@@ -193,6 +193,8 @@ order, and a snapshot taken after a parent was evicted contains the children
 without it. Consumers must place blocks by `start_position`, not by arrival.
 Every rank of a shared pool retains its blocks' `tokens_hash`, so a block's
 Router identity does not depend on which rank stored it.
+An SGLang rank that [flushes its cache](../replay/engine/kv-cache.md#sglang-cache-flush)
+publishes one `Cleared` event: every device block it had published is gone.
 Events without `domain` describe the worker's own caches. A rank also
 publishes what KVCR owns, with `"domain": "cache_owner"`: the blocks of its
 [KVCR-owned memory](../replay/engine/kv-cache.md#kvcr-owned-memory)

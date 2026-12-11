@@ -587,6 +587,15 @@ fn a_supplied_scheduler_rejects_what_it_does_not_own() {
             .apply_command_effects(SchedulerCommand::new(0, handoff), 0.0)
             .is_err()
     );
+    // Only the built-in SGLang scheduler models a cache flush.
+    let error = engine
+        .apply_command_effects(SchedulerCommand::new(0, Command::FlushCache), 0.0)
+        .err()
+        .unwrap();
+    assert!(
+        format!("{error:#}").contains("a cache flush is modeled only for backend=sglang"),
+        "{error:#}"
+    );
 
     // Belady ranks victims in the built-in KV manager.
     let materialized = ReplayRequest {

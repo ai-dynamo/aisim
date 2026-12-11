@@ -273,6 +273,11 @@ pub(crate) fn apply_command<S: Scheduler + ?Sized>(
         SchedulerCommand::CancelDestination { handoff_id } => {
             HandoffCommand::CancelDestination { handoff_id }
         }
+        // The rank refuses a flush before it reaches a scheduler behind this
+        // interface; only SGLang's core has one.
+        SchedulerCommand::FlushCache => {
+            anyhow::bail!("a cache flush is modeled only for backend=sglang")
+        }
     };
     scheduler.apply_handoff_command(handoff, allow_immediate_admission, now_ms)
 }
