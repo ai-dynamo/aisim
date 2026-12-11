@@ -108,7 +108,7 @@ engine-only configuration engine-only.
 |---|---:|---|---|---|
 | `router.policy` | `round_robin` | `{choices: [round_robin, kv_router]}` | `-` | `round_robin` or `kv_router`. |
 | `router.prefill_load_model.type` | `none` | `{choices: [none, aic]}` | `-` | `aic` is the current legacy Router identifier and is KV-router-only. |
-| `router.policy_config` | unset | `-` | `-` | Path to the router policy YAML that the live router takes with `--router-policy-config`. KV-router-only; a relative path resolves from the working directory. |
+| `router.policy_config` | unset | `-` | `-` | Path to the router policy YAML that the live router takes with `--router-policy-config`. KV-router-only and `predict`-only; `recommend` and `retune` reject it. A relative path resolves from the working directory. |
 | `router.overlap_score_credit` | `1.0` | `{choices: [0.0, 0.5, 1.0]}` | `-` | Finite, nonnegative, and KV-router-only. |
 | `router.prefill_load_scale` | `1.0` | `{choices: [0.0, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0]}` | `-` | Finite, nonnegative, and KV-router-only. |
 | `router.temperature` | `0.0` | `{choices: [0.0, 0.2, 0.5, 1.0]}` | `-` | Finite, nonnegative, and KV-router-only. |
@@ -118,7 +118,8 @@ engine-only configuration engine-only.
 1 contract. Replacing the legacy `aic` load-model name with an implementation-neutral public name is
 deferred until the Router exposes that name.
 
-`optimization.target: min_gpus` accepts a `router` section. The Router adds no GPUs and keeps the
+`optimization.target: min_gpus` accepts a `router` section, but recommendations cannot set
+`router.policy_config`. The Router adds no GPUs and keeps the
 worker pool static, so recommendations still rank qualifying candidates by provisioned GPU count.
 Set `router.policy: kv_router` to size a KV-routed deployment; see
 [minimum GPUs](../sweeper/optimization-goals.md#minimum-gpus). KV routing trades prefix-cache hits
@@ -140,8 +141,9 @@ run may download model metadata from Hugging Face.
 Use Linux with Python 3.12 and a compatible AISim/Dynamo environment
 following the [installation guide](../getting-started/installation.md#optional-dynamo-integration).
 The Dynamo Python adapter **and native runtime** must be Dynamo 1.8.0 or later.
-From that release the router sends fetch hints only when its policy file selects
-a worker-selection policy that sends them, such as `kvcr`
+From that release the default worker-selection policy sends no fetch hints. Select
+a policy that sends them, such as `kvcr`, through a policy file or
+`DYN_ROUTER_WORKER_SELECTION_POLICY=kvcr`
 ([Dynamo replay reference](https://github.com/ai-dynamo/dynamo/blob/0a5d963b7a3269e06cce16e915635b9db7537472/docs/fern/pages/reference/components/dynosim-replay-cli-reference.mdx)).
 The older validated pair in the installation guide predates router fetch hints.
 Installing that pair is not enough for this example.
@@ -180,8 +182,9 @@ Each worker has private G2 (`host_offload.scope: dp_rank_local`). With
 `router.policy: kv_router` and positive `overlap_score_credit`, the Dynamo
 adapter can provide a fetch hint when another worker holds a reusable prefix.
 The router policy selects `kvcr` for the aggregated workers. That policy sends
-the hints and credits a worker for the blocks it could copy from a peer. Without
-`router.policy_config` the default policy sends no hints and KVCR pulls nothing.
+the hints and credits a worker for the blocks it could copy from a peer. With
+neither `router.policy_config` nor a worker-selection environment override, the
+default policy sends no hints and KVCR pulls nothing.
 `--stack dynamo` is required: the engine-only CLI does not generate these hints.
 The capacity and transfer settings are explicit modeling assumptions, not
 measured hardware parameters.
@@ -208,9 +211,15 @@ GPU-validated performance claim. Do not read the TTFT difference between the two
 runs as a KVCR speedup or slowdown: enabling KVCR changes both the pulls and the
 router's worker choice, and this pair of runs does not separate them.
 
-If all counters are zero, first check that `router.policy_config` names a policy
-file that selects `kvcr` (or lists the `kv_fetch` hint), that both Dynamo
-packages are 1.8.0 or later, and that the command selects `--stack dynamo`. Then check
+If all counters are zero, first check `DYN_ROUTER_WORKER_SELECTION_POLICY`: it
+takes precedence over this example's YAML policy selection. A value of `default`
+selects the built-in policy and suppresses fetch hints; unset the variable to use
+the example's policy file. Alternatively, `DYN_ROUTER_WORKER_SELECTION_POLICY=kvcr`
+selects `kvcr` without a policy file, using that policy's default parameters
+([Dynamo policy precedence](https://github.com/ai-dynamo/dynamo/blob/0a5d963b7a3269e06cce16e915635b9db7537472/docs/fern/pages/developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md#override-the-selection)).
+Check that `router.policy_config`, when used, names a policy file that selects
+`kvcr` (or lists the `kv_fetch` hint), that both Dynamo packages are 1.8.0 or
+later, and that the command selects `--stack dynamo`. Then check
 the trace and the YAML's worker count, private G2, and router settings. Repeated
 prefixes alone do not guarantee a peer pull: the router must select a destination
 that can reuse blocks held by another worker.

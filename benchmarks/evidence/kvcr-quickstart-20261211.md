@@ -17,8 +17,13 @@ example, which selects the `kvcr` router policy through `router.policy_config`.
   revision that Dynamo commit pins.
 - Native runtime: `maturin build --release --features ais-forward-pass`, Rust 1.96.1.
   `uv pip check` passed for all 135 installed packages.
-- Configuration: [dynamo-kvcr-predict.yaml](../../examples/cli/dynamo-kvcr-predict.yaml)
-  with [dynamo-kvcr-router.yaml](../../examples/cli/dynamo-kvcr-router.yaml), unmodified.
+- Configuration: the following unmodified files, pinned at AISim commit
+  `8b589e9f29662e921b782c63e62eb315ea84104a` so later example edits do not change
+  this record's inputs:
+  - [dynamo-kvcr-predict.yaml](https://github.com/ai-dynamo/aisim/blob/8b589e9f29662e921b782c63e62eb315ea84104a/examples/cli/dynamo-kvcr-predict.yaml),
+    Git blob `a9c0fd9eda21180630da32f0a13aae0eb1a28489`.
+  - [dynamo-kvcr-router.yaml](https://github.com/ai-dynamo/aisim/blob/8b589e9f29662e921b782c63e62eb315ea84104a/examples/cli/dynamo-kvcr-router.yaml),
+    Git blob `215e8731f57a35bcf185af7b1b80337c4489a9ea`.
 - Trace: unmodified [Dynamo 1,000-request fixture](https://github.com/ai-dynamo/dynamo/blob/280df2a1e4166917a293f3c50d28e54b3ab348ab/lib/bench/testdata/mooncake_trace_1000.jsonl),
   Git blob `ebf55fdabc577f3f486e499b12c6050ce1dbf9f0`, 187,043 bytes.
 
@@ -39,8 +44,11 @@ The no-policy row removes the `policy_config` line from the example and keeps KV
 
 ## Results
 
-All values are simulated and measured from `prediction.json`; each run has
-1,000 TTFT samples.
+All values are author-reported simulated results measured from `prediction.json`;
+each run has 1,000 TTFT samples. The original `prediction.json` outputs and their
+hashes are not available in this checkout or linked from this record, so the
+counters and TTFT values below have not been independently audited against raw
+outputs. Pinning the configuration inputs does not verify those results.
 
 | Case | Completed requests | Successful / partial pulls | Loaded blocks | Pulled bytes | Mean TTFT (ms) | Median TTFT (ms) | P90 TTFT (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|
