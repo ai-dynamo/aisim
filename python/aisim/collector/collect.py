@@ -2600,6 +2600,7 @@ def collect_ops(
     sm_version: int | None = None,
     case_filters: list[str] | None = None,
     replay: ReplaySpec | None = None,
+    system: str | None = None,
 ) -> list[dict]:
     """Run collection for a list of resolved collection entries.
 
@@ -2609,6 +2610,7 @@ def collect_ops(
     per-module __compat__ is validated and incompatible ops fail explicitly.
     If limit is provided, the number of test cases is limited to the limit.
     If shuffle is True, the test cases are shuffled with the given seed.
+    ``system`` names the XPU system whose collector/skips.py entries apply (None on runs with an SM).
     """
 
     class CompatibilityError(RuntimeError):
@@ -2696,7 +2698,7 @@ def collect_ops(
                     backend=backend,
                     op=op,
                     sm_version=sm_version,
-                    system=os.environ.get("COLLECTOR_SYSTEM") or None,
+                    system=system,
                 )
                 if case_filters:
                     before_count = len(cases)
@@ -2861,13 +2863,17 @@ def collect_vllm(
     from collector.version_resolver import build_collections
 
     is_xpu_backend = False
+    system = None
     if _cuda_available():
         from collector.vllm.registry import REGISTRY
     elif _xpu_available():
         from collector.skips import xpu_system
         from collector.vllm.registry import REGISTRY_XPU as REGISTRY
 
-        xpu_system()  # XPU has no SM: its collector/skips.py entries need the --gpu system
+        # XPU has no SM: the --gpu system selects its collector/skips.py entries, and an SM would select none.
+        system = xpu_system()
+        if sm_version is not None:
+            raise RuntimeError(f"XPU has no SM: drop --sm {sm_version}; --gpu {system} selects the XPU leave-outs")
         is_xpu_backend = True
     else:
         raise RuntimeError("No supported hardware detected. Neither CUDA nor XPU is available.")
@@ -2916,6 +2922,7 @@ def collect_vllm(
         sm_version=sm_version,
         case_filters=case_filters,
         replay=replay,
+        system=system,
     )
 
     generate_collection_summary(all_errors, "vllm", version)
@@ -6457,10 +6464,13 @@ def _finalize_collector_outputs_transaction_locked(
 
 
 def export_collector_system(gpu: str | None) -> None:
-    """Export the ``--gpu`` name as ``COLLECTOR_SYSTEM``: XPU has no SM, so collector/skips.py ``system``
-    entries select XPU leave-outs by this name."""
-    if gpu:
-        os.environ["COLLECTOR_SYSTEM"] = gpu
+    """Export the ``--gpu`` name as ``COLLECTOR_SYSTEM`` (XPU has no SM, so collector/skips.py ``system``
+    entries select XPU leave-outs by it); without ``--gpu``, drop an inherited one."""
+    name = (gpu or "").strip()
+    if name:
+        os.environ["COLLECTOR_SYSTEM"] = name
+    else:
+        os.environ.pop("COLLECTOR_SYSTEM", None)
 
 
 def main():

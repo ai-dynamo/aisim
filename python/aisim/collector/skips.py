@@ -512,20 +512,19 @@ SKIPS: list[dict] = [
     # SGLang times Qwen3.8-Flash-Next's QSA as its own module table, not as an
     # MSA module row; this collector has no SGLang QSA builder.
     {"backend": "sglang", "op": _MSA_MODULE_OPS, "model": "Qwen4ExpForConditionalGeneration"},
-    # B60: the vLLM XPU attention sweeps (cases/base_ops/attention_*.yaml, vllm_xpu) declare
-    # head_dim 64/128 and windows 0/128; model shapes outside them are not timed.
-    {"backend": "vllm", "op": _ATTENTION_OPS, "system": "b60", "head_dim": lambda head_dim: head_dim not in (64, 128)},
-    {"backend": "vllm", "op": _ATTENTION_OPS, "system": "b60", "window_size": lambda window: window not in (0, 128)},
-    # B60: XPU paged flash attention only supports GQA ratio <= 16.
-    {"backend": "vllm", "op": _ATTENTION_OPS, "system": "b60", "q_per_kv": lambda ratio: ratio > 16},
-    # B60: sliding-window attention with head_dim 128, kept from the previous XPU enumerator.
+    # B60: XPU serves attention on FLASH_ATTN (vllm/platforms/xpu.py XPUPlatform.get_attn_backend_cls),
+    # which has no FA4 kernel there, so FlashAttentionBackend.supports_head_size (v1/attention/backends/
+    # flash_attn.py) takes head sizes up to 256 in multiples of 8 only; a larger head fails as a whole block.
     {
         "backend": "vllm",
         "op": _ATTENTION_OPS,
         "system": "b60",
-        "head_dim": 128,
-        "window_size": lambda window: window > 0,
+        "head_dim": lambda head_dim: head_dim > 256 or head_dim % 8 != 0,
     },
+    # B60: vllm_xpu_kernels has no compiled kernel for these shapes and falls back to PyTorch attention
+    # (flash_attn_interface.py flash_attn_varlen_func; failing run on B60).
+    {"backend": "vllm", "op": _ATTENTION_OPS, "system": "b60", "head_dim": 192},
+    {"backend": "vllm", "op": _ATTENTION_OPS, "system": "b60", "head_dim": 256, "q_per_kv": 16},
     # B60: as the CUDA vLLM entry above, vLLM never splits routed experts by TP and EP together.
     {"backend": "vllm", "op": "moe", "system": "b60", "parallel": "tp_ep"},
 ]

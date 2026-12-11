@@ -127,8 +127,9 @@ def run_attention_torch(
 ):
     get_device_module().set_device(device)
     # The plan does not depend on the device: refuse a KV pool it cannot hold before allocating it.
-    reason = _kv_pool_does_not_fit(
-        num_kv_heads, head_dim, get_device_module().get_device_properties(device).total_memory
+    total_memory = get_device_module().get_device_properties(device).total_memory
+    reason = _kv_pool_does_not_fit(num_kv_heads, head_dim, total_memory) or _case_does_not_fit(
+        batch_size, input_len, num_heads, num_kv_heads, head_dim, use_fp8_kv_cache, is_context_phase, total_memory
     )
     if reason is not None:
         raise RuntimeError(reason)
@@ -507,6 +508,32 @@ def _kv_pool_does_not_fit(num_kv_heads, head_dim, total_memory) -> str | None:
     return (
         f"FIXME(kernel-limit): does not fit: the KV pool needs {pool / 2**30:.1f} GiB, "
         f"the device allows {allowed / 2**30:.1f} GiB ({_KV_POOL_MEM_FRACTION:g} of its memory)"
+    )
+
+
+def _case_does_not_fit(
+    batch_size, input_len, num_heads, num_kv_heads, head_dim, use_fp8_kv_cache, is_context_phase, total_memory
+) -> str | None:
+    """Why the case's tensors cannot fit the device, or None when they can (allocations of run_attention_torch)."""
+    kv_token = num_kv_heads * head_dim * 2
+    q_tokens = batch_size * (input_len if is_context_phase else 1)
+    used_blocks = 1 + batch_size * -(-input_len // _KV_BLOCK_SIZE)
+    blocks = max(_KV_POOL_BLOCKS, used_blocks)
+    # k_full/v_full and the context phase's concatenated K/V live throughout; so do the per-sequence
+    # queries and the concatenated query, joined by the output during the kernel.
+    kv_data = 2 * batch_size * input_len * kv_token + (2 * q_tokens * kv_token if is_context_phase else 0)
+    query = q_tokens * num_heads * head_dim * 2
+    # The paged pool; its block permutation adds a copy (fp8: a bf16 copy and the permuted slice).
+    pool = 2 * blocks * _KV_BLOCK_SIZE * kv_token
+    pool_live, pool_prepopulating = (
+        (pool / 2, pool * (1.5 + used_blocks / blocks)) if use_fp8_kv_cache else (pool, 2 * pool)
+    )
+    tensors = max(kv_data + 2 * query + pool_prepopulating, kv_data + 3 * query + pool_live)
+    if tensors <= total_memory:
+        return None
+    return (
+        f"FIXME(kernel-limit): does not fit: the case needs {tensors / 2**30:.1f} GiB, "
+        f"the device has {total_memory / 2**30:.1f} GiB"
     )
 
 
