@@ -35,13 +35,19 @@ unchanged raw file. The raw files themselves are not published.
 | Iterations in the window | 7 | 49 | measured |
 | NVML read time / closing wait | 32.5 ms / 9.5 ms | 20.1 ms / 10.5 ms | measured |
 | `idle_budget_used` (2% read and idle budget) | 0.836 | 0.739 | measured |
-| Boundary displacement between ranks | 32.8 ms | 19.6 ms | measured |
+| Counter-read displacement (`boundary_displacement_s`) | 32.8 ms | 19.6 ms | measured |
+| Completion skew between ranks, opening / closing boundary | 0.022 ms / 0.007 ms | 0.168 ms / 0.131 ms | derived from the paired rank times |
 | `observer_published` | true | true | measured |
 
 The published `latency_ms` is the wall time of the single sampled iteration
 before the window (`trtllm_observer_single_sample_power_window_v1`). The window
 steps are reported separately below. For prefill, the median step in the window
 is 359.2 ms, 3.8% above the sample.
+
+`boundary_displacement_s` is the largest gap between either rank's completion of
+a boundary iteration and the start or end time of the NVML read for that
+boundary. The completion skew between the two ranks at each boundary is
+below 0.2 ms.
 
 ### Observer overhead
 
@@ -55,18 +61,21 @@ the observer off and once with it on. The change is on minus off.
 
 ### Step wall times in the window
 
-`wall_s` is one TRT-LLM executor iteration on one rank. It is timed from the
-observer's `_prepare_and_schedule_batch` hook to its `_handle_responses` hook,
-using the host monotonic clock.
+`wall_s` is the interval between consecutive TRT-LLM executor iteration
+completions on one rank. It runs from the observer's previous
+`_handle_responses` hook to the current one, timed on the host monotonic clock
+(`trtllm_pyexecutor_completion_interval`). The `_prepare_and_schedule_batch`
+hook only marks where the time before scheduling (`outside_s`) ends.
 
 | Phase, rank | n | Mean | Median | P90 | Min | Max | Kind |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Prefill, rank 0 | 7 | 360.11 ms | 359.18 ms | 365.16 ms | 348.05 ms | 370.66 ms | measured |
-| Prefill, rank 1 | 7 | 360.11 ms | 359.18 ms | 365.16 ms | 348.03 ms | 370.68 ms | measured |
-| Decode, rank 0 | 49 | 42.31 ms | 41.63 ms | 42.42 ms | 40.98 ms | 66.70 ms | measured |
-| Decode, rank 1 | 49 | 42.30 ms | 41.62 ms | 42.42 ms | 41.09 ms | 66.40 ms | measured |
+| Prefill, rank 0 | 7 | 360.11 ms | 359.18 ms | 370.66 ms | 348.05 ms | 370.66 ms | measured |
+| Prefill, rank 1 | 7 | 360.11 ms | 359.18 ms | 370.68 ms | 348.03 ms | 370.68 ms | measured |
+| Decode, rank 0 | 49 | 42.31 ms | 41.63 ms | 42.50 ms | 40.98 ms | 66.70 ms | measured |
+| Decode, rank 1 | 49 | 42.30 ms | 41.62 ms | 42.76 ms | 41.09 ms | 66.40 ms | measured |
 
-P90 is the nearest-rank value of the sorted steps.
+P90 is the nearest-rank value, the ⌈0.9 n⌉-th sorted step. With 7 prefill
+steps, that is the largest step.
 
 Decode stability gate (at most 10% change between the medians of the first and
 last five steps; derived):
@@ -92,8 +101,24 @@ This table answers the
 | Warmup and cache | Every arm starts a new engine process. One warmup request is served before the drive. The observer anchors its window at an iteration with the planned shape: iteration 11 for prefill and 171 for decode. Earlier iterations, including warmup and admission, are excluded. KV block reuse is off, so no prefix cache carries over. | measured |
 | Measurement boundaries | Energy is per-GPU cumulative NVML energy, read by rank 0 at the opening and closing step boundaries. Rank 1 confirms each boundary. Power is the energy difference divided by the window time. Setup, model load, warmup and teardown are outside the window. | measured |
 | Rank handling | Both TP ranks were timed and had to agree on every iteration and shape. Rank 0 publishes one row per point. The decode stability gate is applied to each rank separately. | measured |
-| GPU time | 1,038 s of wall time on 2 GPUs, or 2,076 GPU-seconds, from the Slurm job record. Queue wait is excluded. Engine steps: prefill off 4:48, prefill on 3:44, decode off 3:57, decode on 4:01. The rest is the collector's setup and model hash. | measured |
-| Provenance | Run ID `slurm-7333135-<attempt>`. Plan `5c1c2a3b75d9f9da…`, grid digest `6f5a1037af3d…`, parquet SHA-256 `f23026b3f43e…`. The full values are in `receipts/fpm_forward_perf.metadata.json`. | measured |
+| GPU time | 1,038 s of wall time on 2 GPUs, or 2,076 GPU-seconds, from the Slurm job record. Queue wait is excluded. The phase split is in the table below. | measured |
+| Provenance | Run IDs `slurm-7333135-2813f77fda76435793c0ba2f1ce59e9c` (prefill) and `slurm-7333135-5d803b1f799e40549a08da222d2dd991` (decode). Plan SHA-256 `5c1c2a3b75d9f9da058604e5e50eb871a0ece10c9873224a919b808b7e270940`. Grid digest `6f5a1037af3d5719967cffc376c3f61609759f5d956e679a88fcbde942890e20`. Parquet SHA-256 `f23026b3f43ebd76cea5003f0a6a5651c6a0813a6e2a57676a0ca0a8f407a22a`. All are in `receipts/fpm_forward_perf.metadata.json`. | measured |
+
+### GPU time by phase
+
+Each engine arm ran as one Slurm step that loads the engine, serves the warmup
+and the drive, and shuts down. The job record does not split load, warmup and
+teardown inside a step, so those are null.
+
+| Phase | Wall time | GPU-seconds (× 2) | Kind |
+| --- | --- | --- | --- |
+| Collector setup before the first engine, including the 28.2 s model hash | 36 s | 72 | measured (job start to step 0) |
+| Engine steps, total: prefill off 288 s, prefill on 224 s, decode off 237 s, decode on 241 s | 990 s | 1,980 | measured |
+| Within those steps: engine load and warmup | null | null | not captured |
+| Within those steps: serving drive (prefill 7.2 s and 7.4 s; decode 17.4 s and 17.8 s) | 49.8 s | 99.6 | measured (first to last drive NVML read) |
+| Within those steps: power windows (prefill 2.508 s, decode 2.064 s) | 4.6 s | 9.1 | measured |
+| Within those steps: teardown | null | null | not captured |
+| Gaps between steps and after the last step | 12 s | 24 | measured |
 
 ## Exclusions and failures
 
