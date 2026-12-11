@@ -734,7 +734,8 @@
           "measurement_policy": {
             "enum": [
               "vllm_native_ar_model_step_cuda_v1",
-              "vllm_native_fpm_model_step_cuda_v1"
+              "vllm_native_fpm_model_step_cuda_v1",
+              "vllm_selfbench_ar_model_step_cuda_v1"
             ]
           }
         },
@@ -816,7 +817,8 @@
         "vllm_native_fpm_prefix_seed_median_v1",
         "sglang_native_fpm_radix_seed_median_v1",
         "vllm_native_fpm_model_step_cuda_v1",
-        "vllm_native_ar_model_step_cuda_v1"
+        "vllm_native_ar_model_step_cuda_v1",
+        "vllm_selfbench_ar_model_step_cuda_v1"
       ],
       "title": "Measurement Policy",
       "type": "string"

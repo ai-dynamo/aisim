@@ -27,6 +27,8 @@ pytestmark = [
     pytest.mark.unit,
     # Onboarding still writes the old estimator fields into its replay configs, so reading one back warns.
     pytest.mark.filterwarnings("ignore::aisim_core.ais_perf_model.AisPerfModelDeprecationWarning"),
+    # These tests exercise the cells of Dynamo's vLLM worker.
+    pytest.mark.usefixtures("dynamo_vllm_producer"),
 ]
 
 _REQUIRED = {
@@ -1320,7 +1322,8 @@ def test_collector_import_failures_keep_public_cli_exit_codes(tmp_path, monkeypa
 def test_malformed_resumed_checkpoint_fails_cleanly_without_launching_collection(tmp_path, capsys):
     from collector.fpm_forward.runner import CHECKPOINT_SCHEMA
 
-    command = _local_collection_command(tmp_path)
+    # The previewed collector command runs in a child process below, so the request names its producer.
+    command = _local_collection_command(tmp_path, vllm_producer="dynamo")
     capsys.readouterr()
     assert cli.main([argument for argument in command if argument != "--execute"]) == 0
     preview = shlex.split(capsys.readouterr().out)
@@ -1382,7 +1385,8 @@ def test_malformed_resumed_checkpoint_fails_cleanly_without_launching_collection
 def test_real_collector_artifact_symlink_rejected_before_first_write(tmp_path, monkeypatch, capsys):
     from collector.fpm_forward import runner
 
-    command = _local_collection_command(tmp_path)
+    # The previewed collector command runs in a child process below, so the request names its producer.
+    command = _local_collection_command(tmp_path, vllm_producer="dynamo")
     capsys.readouterr()
     assert cli.main([argument for argument in command if argument != "--execute"]) == 0
     preview = shlex.split(capsys.readouterr().out)

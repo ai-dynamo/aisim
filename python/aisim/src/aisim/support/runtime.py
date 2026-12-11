@@ -20,6 +20,7 @@ from typing import Any
 
 import yaml
 
+from aisim.fpm_contract import FPM_DYNAMO_PRODUCER_IMAGE
 from aisim.fpm_profile import FpmModelProfile
 
 from .config_profile import (
@@ -152,6 +153,16 @@ def checkpoint_launch(
         search_values.setdefault("context_length", min(profile.context_length, AGENTX_REFERENCE_CONTEXT))
     search = SearchProfile.model_validate(search_values)
     collection = CollectionSpec.model_validate(payload["collection"])
+    if collection.producer == "aisim":
+        # The probe launches Dynamo's vLLM worker with an instrumentation bundle whatever the draft names, and the
+        # collection of the imported profile is held against that probe. A draft of AISim's launcher is refused
+        # here, so that a probe, an import and the acceptance of an imported draft stop before they build on it.
+        raise ValueError(
+            "draft_request.collection.vllm_producer: aisim cannot be probed: the runtime probe runs Dynamo's vLLM "
+            "worker with an instrumentation bundle, which AISim's launcher does not start, and the collection of "
+            "the imported profile is held against that probe; set collection.vllm_producer: dynamo in the draft "
+            f"request, which needs {FPM_DYNAMO_PRODUCER_IMAGE}"
+        )
     topology = {
         "tp": search.tensor_parallel,
         "pp": 1,

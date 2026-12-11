@@ -290,7 +290,11 @@ def test_kv_connector_launch_uses_selected_profile_precision(profile, tmp_path, 
 
 @pytest.mark.parametrize(
     "policy",
-    ["vllm_native_ar_model_step_cuda_v1", "vllm_native_fpm_model_step_cuda_v1"],
+    [
+        "vllm_native_ar_model_step_cuda_v1",
+        "vllm_selfbench_ar_model_step_cuda_v1",
+        "vllm_native_fpm_model_step_cuda_v1",
+    ],
 )
 def test_ar_native_cuda_policy_keeps_ar_and_speculative_measurements_separate(profile, timing_systems, policy):
     import pyarrow as pa
@@ -309,6 +313,11 @@ def test_ar_native_cuda_policy_keeps_ar_and_speculative_measurements_separate(pr
             measurement_reduction="single_sample",
             source_sample_count=1,
         )
+        if policy == "vllm_selfbench_ar_model_step_cuda_v1":
+            # The self-benchmark's dense-model decode regime: fabricated KV, which the native AR policy refuses.
+            row["kv_seed_regime"] = (
+                "n/a" if row["workload_kind"] == "prefill" else "skip:dense_model_content_insensitive"
+            )
     pq.write_table(pa.Table.from_pylist(rows), path)
     metadata = json.loads(path.with_suffix(".metadata.json").read_text())
     metadata.update(
@@ -1582,11 +1591,15 @@ def test_generated_glm_collector_plan_preserves_backend_and_rank_local_bounds(
                 "context_length": 8192,
             },
             "workload": {"input_tokens": 1024, "output_tokens": 128, "concurrency": 8, "request_count": 8},
+            # The pinned MoE backend and vLLM 0.25.1 are collected by Dynamo's vLLM worker; the request names it,
+            # so the recorded collector command does too.
+            "collection": {"vllm_producer": "dynamo"},
             "fpm_profile": profile,
         }
     )
     plan = create_plan(request, tmp_path)
     command = json.loads((tmp_path / "commands.json").read_text())["fpm_plan_local"]
+    assert command[command.index("--fpm-vllm-producer") + 1] == "dynamo"
     monkeypatch.delenv("COLLECTOR_MODEL_PATH", raising=False)
     assert collector_cli.main(command[3:]) == 0
     collected = json.loads(capsys.readouterr().out)

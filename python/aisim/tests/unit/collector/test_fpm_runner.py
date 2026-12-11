@@ -47,7 +47,7 @@ from collector.fpm_forward.types import ParallelTopology
 
 from aisim.fpm_contract import FPM_CELL_LABEL
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("dynamo_vllm_producer")]
 
 
 def _runner(tmp_path) -> KubernetesCellRunner:

@@ -37,7 +37,7 @@ from .test_fpm_runtime_memory import (  # noqa: F401
     fake_runtime_offloader,
 )
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("dynamo_vllm_producer")]
 
 _AUDITED_FILES = (
     "vllm/compilation/decorators.py",

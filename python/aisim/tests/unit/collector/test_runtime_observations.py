@@ -24,7 +24,7 @@ from .test_fpm_profile_collection import no_models_or_timing_data  # noqa: F401
 from .test_fpm_runtime_memory import _probe_backed_glm_plan, _vllm_config
 from .test_runtime_instrumentation import _manifest
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("dynamo_vllm_producer")]
 
 
 @pytest.mark.parametrize(

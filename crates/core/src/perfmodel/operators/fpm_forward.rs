@@ -173,8 +173,8 @@ impl FpmForwardOp {
         self.query_with_coverage(db, ctx, None)
     }
 
-    /// Autoregressive native CUDA cells share the legacy identity but cannot
-    /// price a speculative verify step.
+    /// Autoregressive model-step CUDA cells (native and self-benchmark) share
+    /// the legacy identity but cannot price a speculative verify step.
     pub(crate) fn reject_speculative_on_ar_cell(
         &self,
         cell: &FpmForwardCell,
@@ -183,7 +183,7 @@ impl FpmForwardOp {
             return Err(data_err(format!(
                 "FPM verify_width={} cannot use {} timings for {:?}; collect speculative-round rows with {}",
                 self.verify_width,
-                crate::perf_database::fpm_forward::FPM_NATIVE_AR_CUDA_MEASUREMENT_POLICY,
+                cell.measurement_policy,
                 self.model_path,
                 crate::perf_database::fpm_forward::FPM_NATIVE_CUDA_MEASUREMENT_POLICY,
             )));
@@ -2727,16 +2727,26 @@ mod tests {
             s: 4096,
             ..Default::default()
         };
-        for ar in [true, false] {
+        // (policy, KV seed regime of every row); `None` is the single-sample table.
+        for ar in [
+            Some((
+                crate::perf_database::fpm_forward::FPM_NATIVE_AR_CUDA_MEASUREMENT_POLICY,
+                "real_kv",
+            )),
+            Some((
+                crate::perf_database::fpm_forward::FPM_SELFBENCH_AR_CUDA_MEASUREMENT_POLICY,
+                "skip:dense_model_content_insensitive",
+            )),
+            None,
+        ] {
             let tmp = tempfile::tempdir().unwrap();
             let mut rows = default_rows();
-            if ar {
+            if let Some((policy, regime)) = ar {
                 for row in &mut rows {
                     row.execution = Some(["", "full", "none", "text"]);
-                    row.kv_seed_regime = Some("real_kv");
+                    row.kv_seed_regime = Some(regime);
                     row.native_cuda = Some(NativeCudaSampleSpec {
-                        policy:
-                            crate::perf_database::fpm_forward::FPM_NATIVE_AR_CUDA_MEASUREMENT_POLICY,
+                        policy,
                         scope: "model_step_cuda",
                         reduction: "single_sample",
                         source_sample_count: 1,
@@ -2749,10 +2759,14 @@ mod tests {
             assert!(query.query(&db, &ctx).is_ok());
             query.verify_width = 2;
             let result = query.query(&db, &ctx);
-            // Only the AR native CUDA table refuses a speculative verify step.
-            assert_eq!(result.is_err(), ar, "ar={ar}: {result:?}");
-            if ar {
-                assert!(result.unwrap_err().to_string().contains("verify_width=2"));
+            // Only the AR model-step CUDA tables refuse a speculative verify step.
+            assert_eq!(result.is_err(), ar.is_some(), "ar={ar:?}: {result:?}");
+            if let Some((policy, _)) = ar {
+                let message = result.unwrap_err().to_string();
+                assert!(
+                    message.contains(&format!("verify_width=2 cannot use {policy} timings")),
+                    "{message}"
+                );
             }
         }
     }

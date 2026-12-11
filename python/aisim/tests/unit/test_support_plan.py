@@ -39,6 +39,8 @@ pytestmark = [
     pytest.mark.unit,
     # Onboarding still writes the old estimator fields into its replay configs, so reading one back warns.
     pytest.mark.filterwarnings("ignore::aisim_core.ais_perf_model.AisPerfModelDeprecationWarning"),
+    # These tests exercise the cells of Dynamo's vLLM worker.
+    pytest.mark.usefixtures("dynamo_vllm_producer"),
 ]
 
 
@@ -331,6 +333,75 @@ def test_patch_release_rule_mirrors_the_collector_observer():
         None,
     ):
         assert audited_memory_release(version) == audited_release(version, MEMORY_SUPPORTED_VERSIONS)
+
+
+def test_the_first_release_of_the_launcher_mirrors_the_collector():
+    # The collector refuses AISim's vLLM launcher for an observed release older than its first one. Planning says
+    # so without importing the collector, with its own copy of that release and of the reading of a version text.
+    from collector.fpm_forward.planner import AISIM_VLLM_MIN_VERSION
+    from collector.fpm_forward.runtime.vllmbench_timing import parse_version
+
+    from aisim.support.plan import LAUNCHER_MIN_VERSION, _launcher_unstarted_version, _release_numbers
+
+    assert LAUNCHER_MIN_VERSION == AISIM_VLLM_MIN_VERSION
+    older = set()
+    for version in (
+        "0.27.0",
+        "0.31.0",
+        "0.32.0",
+        "0.32.3",
+        "0.32.9.1",
+        "0.32",
+        "0",
+        "v0.32.0",
+        "V0.32.0",
+        " 0.32.0 ",
+        "0.32.0rc1",
+        "0.32.0RC1",
+        "0.32.0.dev7+g1a2b3c4",
+        "0.32.0+cu130",
+        "0.32.0.post1",
+        "0.32.0-rc.1",
+        "0.32.0a",
+        "0.32.0rc1.dev2",
+        "0.32.\u0661",
+        "0.33.0rc1",
+        "0.33.0.dev0",
+        "0.33.0",
+        "0.33",
+        "0.33.1",
+        "0.35.0",
+        "1.0",
+        # No version to the collector: it holds none of these against the first release of the launcher.
+        "0.32.0-custom",
+        "0.32.0-1",
+        "0.32.0+",
+        "0.32.0+cu 130",
+        "0.32.0 rc1",
+        "0.32.x",
+        "1!0.32.0",
+        "release-0.32.0",
+        ".32.0",
+        "",
+        None,
+        32,
+    ):
+        release = parse_version(version)
+        assert _release_numbers(version) == release, version
+        refused = release is not None and release < AISIM_VLLM_MIN_VERSION
+        if refused:
+            older.add(version)
+        # Planning holds a text against the first release exactly when the collector does, so a text that is no
+        # version to the collector is held against nothing. The label of the request alone first, then the
+        # observed version of its image; planning reads no other field of the request for this.
+        for identity in (
+            SimpleNamespace(framework_version=version, runtime_framework_version=None),
+            SimpleNamespace(framework_version=None, runtime_framework_version=version),
+        ):
+            unstarted = _launcher_unstarted_version(SimpleNamespace(identity=identity))
+            assert unstarted == (version if refused else None), version
+    assert {"0.27.0", "0.32.3", "0.32", "v0.32.0", "0.32.0rc1", "0.32.0+cu130", "0.32.\u0661"} <= older
+    assert not {"0.33.0rc1", "0.33.0", "0.33", "0.35.0", "0.32.0-custom", "0.32.x", None} & older
 
 
 @pytest.mark.parametrize("limit", [None, 512])

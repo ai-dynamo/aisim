@@ -19,7 +19,7 @@ import yaml
 from .config import resolve_archived_generator_overrides, semantic_generator_overrides, with_kv_warmup_defaults
 from .cpu_affinity import inspect_cpu_affinity
 from .native_artifact import NativeCollection, _rank_artifacts
-from .planner import FPMCell, FPMCollectionPlan, _canonical_hash
+from .planner import FPMCell, FPMCollectionPlan, _canonical_hash, aisim_vllm_plan
 from .runtime.fpm_memory_observer import EXECUTION_SUPPORTED_VERSIONS, audited_release
 from .runtime_memory import _dtype, _resolved_cache_dtype, _validate_graph, _validate_precision, _validate_revision
 
@@ -85,8 +85,18 @@ def _requested_scheduling(flags: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
+# The first tokens of the frozen engine command of a vLLM cell, by producer: Dynamo's vLLM worker, or AISim's vLLM
+# launcher started by path (vllm_fpm_builder.py LAUNCHER_COMMAND; a test compares the two).
+_DYNAMO_WORKER_COMMAND = ("python3", "-m", "dynamo.vllm")
+_AISIM_LAUNCHER_COMMAND = ("python3", "/tmp/fpm-bench/vllmbench_launcher.py")
+
+
 def _effective_launch(plan: FPMCollectionPlan, cell_dir: Path) -> dict[str, Any]:
-    """Read the generator's literal argv array; never evaluate archived shell."""
+    """Read the literal argv array of the cell's frozen launch; never evaluate archived shell.
+
+    The array is the command of the producer the plan names. Both producers hand the same vLLM flags to vLLM's
+    own parser, so the flags read the same way.
+    """
     try:
         for name in ("fpm_env.sh", "collector-runtime-env.sh"):
             (cell_dir / name).read_bytes()
@@ -122,7 +132,8 @@ def _effective_launch(plan: FPMCollectionPlan, cell_dir: Path) -> dict[str, Any]
     if len(commands) != 1:
         raise _MissingExecutionEvidence("frozen launch does not contain one literal generated engine_command array")
     argv = shlex.split(commands[0])
-    if argv[:3] != ["python3", "-m", "dynamo.vllm"]:
+    expected_command = _AISIM_LAUNCHER_COMMAND if aisim_vllm_plan(plan) else _DYNAMO_WORKER_COMMAND
+    if tuple(argv[: len(expected_command)]) != expected_command:
         raise _MissingExecutionEvidence("frozen launch uses an unsupported engine command")
     # The current generator emits one shell-quoted token per argument. Read
     # only these literal tokens, including argparse's --option=value form.
@@ -147,6 +158,42 @@ def _effective_launch(plan: FPMCollectionPlan, cell_dir: Path) -> dict[str, Any]
     return flags
 
 
+def _pinned_hub_snapshot_commit(expected: object, observed: object, revisions: set[Any]) -> str | None:
+    """Return the commit of ``observed`` when it is the Hub cache snapshot of ``expected`` at the source pins.
+
+    Offline vLLM replaces the Hub ID with its cached snapshot directory
+    (``.../models--<org>--<name>/snapshots/<commit>``). The directory must name
+    the full repository identity, and its immutable commit must equal every
+    source pin, of which there must be at least one. Anything else, an
+    arbitrary local alias included, gives ``None``. This is not a weight hash.
+    """
+    if not isinstance(expected, str) or not isinstance(observed, str):
+        return None
+    if (
+        re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._-]*/[A-Za-z0-9_][A-Za-z0-9._-]*", expected) is None
+        or "--" in expected
+        or ".." in expected
+        or any(part.endswith((".", "-", ".git")) for part in expected.split("/"))
+    ):
+        return None
+    path = PurePosixPath(observed)
+    if path.anchor != "/" or str(path) != observed or ".." in path.parts or "\\" in observed or "\x00" in observed:
+        return None
+    if len(path.parts) < 4 or path.parts[-3:-1] != (f"models--{expected.replace('/', '--')}", "snapshots"):
+        return None
+    commit = path.name
+    if re.fullmatch(r"[0-9a-fA-F]{40}", commit) is None or not revisions:
+        return None
+    if any(
+        not isinstance(revision, str)
+        or re.fullmatch(r"[0-9a-fA-F]{40}", revision) is None
+        or revision.lower() != commit.lower()
+        for revision in revisions
+    ):
+        return None
+    return commit
+
+
 def _matches_pinned_hub_snapshot(
     expected: str, model: dict[str, Any], revisions: set[Any], native_model: dict[str, Any] | None = None
 ) -> bool:
@@ -156,28 +203,8 @@ def _matches_pinned_hub_snapshot(
     Require its full repository identity and immutable commit to agree with
     both the source pins and the loaded config; this is not a weight hash.
     """
-    if (
-        re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._-]*/[A-Za-z0-9_][A-Za-z0-9._-]*", expected) is None
-        or "--" in expected
-        or ".." in expected
-        or any(part.endswith((".", "-", ".git")) for part in expected.split("/"))
-    ):
-        return False
-    observed = model["model"]
-    path = PurePosixPath(observed)
-    if path.anchor != "/" or str(path) != observed or ".." in path.parts or "\\" in observed or "\x00" in observed:
-        return False
-    if len(path.parts) < 4 or path.parts[-3:-1] != (f"models--{expected.replace('/', '--')}", "snapshots"):
-        return False
-    commit = path.name
-    if re.fullmatch(r"[0-9a-fA-F]{40}", commit) is None or not revisions:
-        return False
-    if any(
-        not isinstance(revision, str)
-        or re.fullmatch(r"[0-9a-fA-F]{40}", revision) is None
-        or revision.lower() != commit.lower()
-        for revision in revisions
-    ):
+    commit = _pinned_hub_snapshot_commit(expected, model["model"], revisions)
+    if commit is None:
         return False
     loaded = model.get("loaded_config_commit_hash")
     if loaded is not None:

@@ -22,7 +22,7 @@ import aisim.main as cli
 from aisim.support import checkpoint
 from aisim.support.schema import SupportRequest
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("dynamo_vllm_producer")]
 
 
 @pytest.fixture

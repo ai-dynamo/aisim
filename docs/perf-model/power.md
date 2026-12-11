@@ -420,20 +420,37 @@ These report no numeric FPM watts in V1. Latency is unaffected.
 | A multimodal model with `fpm_interpolation.text_only` | Watts withheld whenever the model has encoder operations, including runs without images and the decode worker of a disaggregated run. |
 | EPD (`enable_epd`) with FPM language-model workers (`language_only`) | Watts withheld in E+agg (aggregate rule) and E+P+D, single point and sweep, because the row would mix op-level encoder energy with FPM energy. Single-point rows keep the true coverage. |
 | Schema-6 and 7 tables, including every table published before schema 8 | `power_w: null`. |
-| GLM-5.3-Flash native-median, SGLang native-FPM and native-CUDA (`model_step_cuda`) tables | Latency-only. V1 covers the vLLM self-benchmark only. |
+| GLM-5.3-Flash native-median, SGLang native-FPM and native-CUDA (`model_step_cuda`) tables, including the CUDA-timed vLLM self-benchmark policy `vllm_selfbench_ar_model_step_cuda_v1` | Latency-only. V1 covers the vLLM self-benchmark's schema-8 power-window policy only. |
 | DeepSeek-V4.1 real-KV and GLM-5.3-Flash prefix-seed adapter cells | Collected without a power window. |
 | SGLang self-benchmark cells (`--backend sglang`) | Collected without a power window; the launcher has none. |
 | Decode points of hybrid, sliding-window and Mamba KV-warmup shadow layouts | Power unavailable per point. |
 
 ### Collection requirement
 
-The FPM collector measures power by default for vLLM plans
-(`--backend vllm`). A power-measuring plan needs a
-Dynamo image whose self-benchmark accepts `--benchmark-power-window-s`, and
-fails before model loading on an older image. Opt out with
+The FPM collector measures power for a vLLM plan (`--backend vllm`) that
+Dynamo's vLLM worker produces: `--fpm-vllm-producer dynamo`, or
+`collection.vllm_producer: dynamo` in guided onboarding
+(`onboard init --vllm-producer dynamo`). For that producer power is on by
+default. A power-measuring plan needs a Dynamo vLLM runtime image whose
+worker has `--benchmark-mode` and whose self-benchmark accepts
+`--benchmark-power-window-s`, and fails before model loading on an image
+without them. Opt out with
 `--no-fpm-measure-power`, or `collection.measure_power: false` in guided
 onboarding; see the
 [onboarding guide](fpm-self-service/implementation.md#how-the-collection-grid-is-determined).
+
+The default vLLM producer, AISim's own launcher in a stock vLLM image
+(`--fpm-vllm-producer aisim`), measures no power yet, because the launcher has
+no power window. The option is off by default for it,
+`--no-fpm-measure-power` changes nothing, and `--fpm-measure-power` is
+refused when the plan is made, with a message that names
+`--fpm-vllm-producer dynamo`, the producer that needs the Dynamo vLLM runtime
+image with `--benchmark-mode` described above. A guided request that sets
+`collection.measure_power: true` beside `collection.vllm_producer: aisim` is
+refused when it is read. The rows of this producer carry no `power_w`:
+a GPU-timed table (vLLM 0.35.0 and later) is latency-only by its measurement
+policy, and a host-clock table is a schema-7 pair. See
+[vLLM producers](fpm-self-service/implementation.md#vllm-producers).
 
 An SGLang plan (`--backend sglang`) measures no power, because its launcher
 has no power window. The option is off by default for this backend,
@@ -445,7 +462,8 @@ refused when the plan is made. The rows of an SGLang table carry no
 An archived latency-only campaign has power disabled, including when its
 saved plan predates the `measure_power` field. Guided readiness rejects it
 against a request with `collection.measure_power: true` (also the default
-when omitted). Set the request field explicitly to `false` to reuse that
+when omitted, unless the request names `collection.vllm_producer: aisim`).
+Set the request field explicitly to `false` to reuse that
 campaign. Guided readiness supports this reuse only for schema-v11 plans;
 it rejects other schema versions before checking `collection.measure_power`.
 To retain power collection, re-plan and collect in a new campaign

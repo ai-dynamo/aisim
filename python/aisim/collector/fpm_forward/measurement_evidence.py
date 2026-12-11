@@ -7,6 +7,12 @@ The consumer contract is Dynamo's measurement_protocol/benchmark_measurement
 schema 1 (ai-dynamo/dynamo, commit 92cf45e2e6707ac32b1fee275f949270fdd61200).
 Prompt hashes observe admission inputs, not generated tokens or cache tensors.
 Effective worker configuration is checked separately by execution validation.
+
+AISim's own vLLM producer (native_artifact.VLLMBENCH_PRODUCER_NAME) writes the
+same schema. Its records may also hold the GPU time of each step, which native
+validation checks; here it is held against the validated collection and
+reported beside the wall time. The protocol, the timing basis and the local
+interval of a sample describe ``wall_time``, the host clock, with or without it.
 """
 
 from __future__ import annotations
@@ -19,6 +25,7 @@ from typing import Any
 
 from .native_artifact import (
     NativeCollection,
+    _estimate_sample_indices,
     _expected_scheduled,
     _observed_forward,
     _rank_artifacts,
@@ -220,14 +227,8 @@ def _validate_estimate(measurement: dict[str, Any], fpm: dict[str, Any], rank: i
             or sample["wall_time"] <= 0
         ):
             raise ValueError("benchmark_measurement has invalid raw counter/rank/timing evidence")
-    method = estimate.get("method")
-    if method == "single_step" and len(raw) == 1:
-        indices = [0]
-    elif method == "last_step" and expected > 1 and len(raw) == expected:
-        indices = [len(raw) - 1]
-    elif method == "adjacent_upper_median" and expected > 2 and len(raw) > 1:
-        indices = list(range(1, len(raw)))
-    else:
+    indices = _estimate_sample_indices(estimate.get("method"), expected, len(raw))
+    if indices is None:
         raise ValueError("benchmark_measurement has inconsistent reduction method")
     if estimate.get("raw_sample_indices") != indices or any(
         type(index) is not int for index in estimate["raw_sample_indices"]
@@ -477,6 +478,13 @@ def extract_measurement_evidence(
     producer's protocol and evidence, and its producer always writes them.
     Raw adjacent steps are retained as evidence of one launch, never counted as
     independent observations. Duplicate consolidation uses publication's rule.
+
+    A collection of AISim's vLLM producer carries its ``gpu_timing`` block into
+    the result. When its GPU timing is complete, each point also reports
+    ``gpu_time_seconds``, the maximum over the ranks as for the wall time, and
+    ``gpu_execution_time`` is no longer listed as unobserved. A rank artifact
+    whose GPU timing state or GPU times differ from the validated collection is
+    rejected, as one whose wall times differ is.
     """
     if type(evidence_version) is not int or evidence_version not in {1, 2}:
         raise ValueError("unsupported measurement evidence version")
@@ -487,6 +495,7 @@ def extract_measurement_evidence(
     present = "measurement_protocol" in artifacts[0][1]
     # The frozen cell selects the producer contract (validate_native_collection), never the artifact's own record.
     glm = collection.execution_mode == "native_graph_policy"
+    gpu_status = collection.gpu_timing["status"] if collection.gpu_timing is not None else None
     if glm and not present:
         # Dynamo 1.7, the producer's scheduler base, writes the protocol into every rank artifact
         # (ai-dynamo/dynamo@9abd2ef0d9 instrumented_scheduler.py:7846).
@@ -506,6 +515,11 @@ def extract_measurement_evidence(
             "kv_seed_regime": item.kv_seed_regime,
             "regime": {key: item.point.get(key) for key in _GRAPH_FIELDS},
             "wall_time_seconds": max(wall for _, wall in item.rank_wall_times),
+            **(
+                {"gpu_time_seconds": max(gpu for _, gpu in item.rank_gpu_times)}
+                if item.rank_gpu_times is not None
+                else {}
+            ),
             "ranks": {},
             "reasons": _regime_gaps(item.point, item.kv_seed_regime),
         }
@@ -525,6 +539,8 @@ def extract_measurement_evidence(
         "reasons": [] if present else ["legacy artifact has no measurement protocol"],
         "unobserved": sorted(set(_UNOBSERVED + (protocol or {}).get("unobserved", []))),
     }
+    if collection.gpu_timing is not None:
+        result["gpu_timing"] = collection.gpu_timing
     if evidence_version == 2:
         result["scheduling"], scheduling_gaps = _scheduling_observations(raw_root, artifacts, collection)
         result["reasons"].extend(scheduling_gaps)
@@ -535,7 +551,8 @@ def extract_measurement_evidence(
                 + [
                     "complete_cuda_graph_descriptor",
                     "capture_versus_replay",
-                    "gpu_execution_time",
+                    # The iteration records of a complete GPU timing observe the model step on the GPU.
+                    *(() if collection.gpu_timed else ("gpu_execution_time",)),
                     "warmup_graph_kernel_and_cache_equivalence",
                     "decode_real_kv_chain_warmup_history",
                 ]
@@ -546,6 +563,9 @@ def extract_measurement_evidence(
     for path, payload in artifacts:
         if ("measurement_protocol" in payload) != present or payload.get("measurement_protocol") != protocol:
             raise ValueError("native ranks disagree on measurement_protocol (including mixed legacy/new evidence)")
+        found_timing = payload.get("gpu_timing")
+        if (found_timing.get("status") if isinstance(found_timing, dict) else found_timing) != gpu_status:
+            raise ValueError("measurement evidence differs from validated native GPU timing")
         rank = payload["dp"]["rank"]
         if not _integer(rank) or rank not in expected_ranks or rank in seen_ranks:
             raise ValueError("measurement evidence has inconsistent DP ranks")
@@ -591,6 +611,8 @@ def extract_measurement_evidence(
                 row["point"] != source.point
                 or row.get("kv_seed_regime") != source.kv_seed_regime
                 or row["fpms"][0]["wall_time"] != dict(source.rank_wall_times)[rank]
+                or row["fpms"][0].get("gpu_time")
+                != (dict(source.rank_gpu_times)[rank] if source.rank_gpu_times is not None else None)
             ):
                 raise ValueError("measurement evidence differs from validated native sample")
             measurement, reasons = _read_measurement(
@@ -692,6 +714,10 @@ def compare_measurements(
                 mismatches.append(f"rank {rank}: effective async_scheduling differs")
     if reference.get("runtime_run_id") and reference.get("runtime_run_id") == candidate.get("runtime_run_id"):
         mismatches.append("runtime_run_id is not an independent launch")
+    # The status says which clock the published time comes from and whether the engine timed its iterations at all.
+    timing_states = [(item.get("gpu_timing") or {}).get("status") for item in (reference, candidate)]
+    if timing_states[0] != timing_states[1]:
+        mismatches.append("gpu_timing status differs")
     left = reference.get("points", {}).get(point_key)
     right = candidate.get("points", {}).get(point_key)
     if left is None or right is None:

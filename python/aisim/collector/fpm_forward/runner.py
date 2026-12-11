@@ -1,7 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Generator-driven Kubernetes execution for an immutable FPM plan."""
+"""Generator-driven Kubernetes execution for an immutable FPM plan.
+
+A vLLM cell runs AISim's vLLM launcher in a stock vLLM image or Dynamo's vLLM worker in a Dynamo image, as the
+plan's ``vllm_producer`` says; an SGLang cell runs AISim's SGLang launcher. All three run under the same gate
+(runtime/fpm_exec.sh).
+"""
 
 from __future__ import annotations
 
@@ -51,6 +56,7 @@ from aisim.fpm_contract import (
 )
 
 from .config import (
+    VLLM_PRODUCER_OPTION,
     archive_generator_overrides,
     bind_generator_environment,
     resolve_archived_generator_overrides,
@@ -75,7 +81,7 @@ from .native_artifact import (
     validate_native_collection,
     write_producer_receipt,
 )
-from .planner import FPMCell, FPMCollectionPlan
+from .planner import FPMCell, FPMCollectionPlan, aisim_vllm_plan
 from .private_inputs import (
     RECEIPT,
     discard_diagnostics,
@@ -188,6 +194,9 @@ _ADAPTER_NAMES = {"dsv41": "V4.1", "glm53flash": "GLM-5.3-Flash"}
 # What an SGLang cell stages from runtime/ in the place of preflight.py: the flat modules of the launcher and its own
 # preflight. A pattern and not a list of names, so a module added to the launcher is staged with it.
 _SGLANG_RUNTIME_GLOB = "sglbench_*.py"
+# The same for a cell of AISim's vLLM producer: the flat modules of the vLLM launcher, its scheduler and worker
+# classes, and its own preflight (runtime/vllmbench_preflight.py imports every one of them by this pattern).
+_VLLMBENCH_RUNTIME_GLOB = "vllmbench_*.py"
 # The distribution whose installed version a pod records as its runtime, by plan backend.
 _PROVENANCE_DISTRIBUTIONS = {"vllm": "vllm", "sglang": "sglang"}
 
@@ -196,6 +205,12 @@ def _observe_runtime_memory(plan: FPMCollectionPlan, cell: FPMCell) -> bool:
     # Instrumentation exists for vLLM plans only: the planner refuses it for another backend.
     if getattr(plan, "runtime_instrumentation", None) is not None:
         return True
+    # The observers take the place of vLLM's worker and scheduler classes, which the launcher of AISim's vLLM
+    # producer sets itself, and the scheduler observers subclass Dynamo's vLLM scheduler (the worker observers
+    # subclass vLLM's own worker). The planner refuses instrumentation and memory observation for that producer
+    # by name.
+    if aisim_vllm_plan(plan):
+        return False
     # The observers are vLLM worker and scheduler classes. Without this guard only the version string keeps another
     # backend out: an SGLang release numbered like an audited vLLM release would switch them on.
     if getattr(plan, "backend", "vllm") != "vllm":
@@ -211,9 +226,23 @@ def _observe_runtime_memory(plan: FPMCollectionPlan, cell: FPMCell) -> bool:
 
 
 def _observe_runtime_execution(plan: FPMCollectionPlan, cell: FPMCell) -> bool:
+    # Deviation note (no execution observation under AISim's vLLM producer).
+    # What differs: on an audited vLLM release a Dynamo-producer cell stages the execution observers, which
+    # record the initialized attention backends and the resolved configuration of every worker. They take the
+    # place of vLLM's worker and scheduler classes, which the launcher sets itself, and the scheduler observer
+    # subclasses Dynamo's scheduler (the worker observer subclasses vLLM's own worker), so a cell of AISim's
+    # vLLM producer stages none, on every system. Nobody asks for this observation, so it is left out and not
+    # refused: the plan stays collectable.
+    # Direction of the error: none in a table. The execution evidence of such a cell stays incomplete
+    # (execution_evidence.py: the worker observations are missing), as it is for every producer on a release
+    # that is not audited.
+    # How to retire it: a scheduler observer that subclasses the launcher's scheduler, and a launcher that
+    # takes the worker observer, which already subclasses vLLM's own worker.
     if getattr(plan, "runtime_instrumentation", None) is not None:
         return False
     if getattr(plan, "backend", "vllm") != "vllm":
+        return False
+    if aisim_vllm_plan(plan):
         return False
     return (
         audited_release(getattr(plan, "runtime_backend_version", None), EXECUTION_SUPPORTED_VERSIONS) is not None
@@ -2102,7 +2131,38 @@ def _render_cell(
     resolve_environment: bool = True,
     worker_environment: dict[str, str] | None = None,
     check_worker_environment: bool = True,
+    launcher_rewrite: bool = True,
 ) -> dict[str, Any]:
+    if launcher_rewrite and aisim_vllm_plan(plan):
+        # The Generator's FPM target renders the cell of Dynamo's vLLM worker. The builder of AISim's vLLM
+        # producer asks this function for that render of the same cell and rewrites it for the launcher.
+        from . import vllm_fpm_builder
+
+        # Collect the delivered private values to check them against the rewritten launcher script.
+        delivered: dict[str, str] = {}
+        artifacts = vllm_fpm_builder.render_cell(
+            plan,
+            cell,
+            cell_dir,
+            generator_overrides,
+            smoke=smoke,
+            render_dynamo_cell=partial(
+                _render_cell,
+                resolve_environment=resolve_environment,
+                worker_environment=delivered,
+                check_worker_environment=False,
+                launcher_rewrite=False,
+            ),
+        )
+        if worker_environment is not None:
+            worker_environment.update(delivered)
+        archive = archive_generator_overrides(generator_overrides)
+        _reject_shadowed_worker_environment(
+            (cell_dir / FPM_RUN_SCRIPT_FILENAME).read_text(),
+            {item["name"] for item in archive["K8sConfig"]["extra_env"] if "value_from_env" in item},
+            {name for name, value in delivered.items() if value == ""},
+        )
+        return artifacts
     if getattr(plan, "backend", "vllm") == "sglang":
         # The Generator's FPM target renders Dynamo vLLM cells only. The SGLang builder asks this function for the
         # vLLM render of the same cell and translates it.
@@ -2276,8 +2336,11 @@ def _runtime_collection_summary(
         deployment=plan.deployment_profile(cell) if getattr(plan, "fpm_profile", None) is not None else None,
     )
     if plan is not None:
-        from .database import require_kda_real_kv
+        from .database import require_kda_real_kv, require_plan_clock
 
+        # A cell that was collected on another clock than its plan freezes fails here, when it is collected, and
+        # not only when the campaign is published.
+        require_plan_clock(plan, cell, collection)
         require_kda_real_kv(plan, cell, collection)
     if collection.execution_mode == "native_graph_policy":
         try:
@@ -2297,14 +2360,41 @@ def _runtime_collection_summary(
         summary["native_kvwarm"] = collection.kvwarm_meta
     if cell.workload_kind == "prefill":
         summary["measured_new_token_axis_count"] = len({int(point["total_prefill_tokens"]) for point in points})
+    # Only AISim's vLLM producer says whether the vLLM it ran on is one of the releases it was tested with. The
+    # summary of any other artifact keeps the keys it had.
+    if collection.producer_vllm_version_tested is not None:
+        summary["producer_vllm_version_tested"] = collection.producer_vllm_version_tested
+        if not collection.producer_vllm_version_tested:
+            logger.warning(
+                "FPM %s: vLLM %s is not a release AISim's vLLM launcher was tested with "
+                "(producer.vllm_version_tested is false in its rank files); the rows carry that release",
+                cell.cell_id,
+                collection.backend_version,
+            )
     return summary
+
+
+def _other_producer_hint(plan: FPMCollectionPlan) -> str:
+    """For the refusal of a checkpoint under a plan of AISim's vLLM producer: how to name the other producer.
+
+    A command that resumes without the option takes the producer of the archived plan, and the default, AISim's
+    launcher, when that plan cannot be read (config.py ``resolve_vllm_producer``). The checkpoint of a campaign
+    that Dynamo's worker collected then never matches. Empty for every other plan, whose refusal keeps the words
+    it had.
+    """
+    if not aisim_vllm_plan(plan):
+        return ""
+    return (
+        f": the plan was built for the vLLM producer {plan.options.vllm_producer!r}; when the campaign of the "
+        f"checkpoint was collected by the other producer, resume it with {VLLM_PRODUCER_OPTION}"
+    )
 
 
 def _load_checkpoint(path: Path, plan: FPMCollectionPlan, resume: bool) -> dict[str, Any]:
     if resume and path.exists():
         payload = json.loads(path.read_text())
         if payload.get("schema") != CHECKPOINT_SCHEMA or payload.get("plan_sha256") != plan.sha256:
-            raise ValueError("FPM checkpoint does not match the current frozen plan")
+            raise ValueError(f"FPM checkpoint does not match the current frozen plan{_other_producer_hint(plan)}")
         return payload
     return {"schema": CHECKPOINT_SCHEMA, "plan_sha256": plan.sha256, "cells": {}}
 
@@ -2320,6 +2410,9 @@ def _runtime_timing_summary(raw_root: Path) -> dict[str, int | float]:
     """Summarize validated rank timing without treating merged artifacts as ranks."""
 
     rank_timings = []
+    # The GPU time a rank of AISim's vLLM producer measured for the run, present only when its GPU timing is
+    # complete (native_artifact.py validates it against the iteration groups).
+    rank_gpu_timings = []
     for path in sorted(raw_root.glob(f"**/{FPM_BENCHMARK_RESULT_GLOB}")):
         payload = json.loads(path.read_text())
         if payload.get("artifact_type") == "merged" or path.stem.endswith("_merged"):
@@ -2334,13 +2427,19 @@ def _runtime_timing_summary(raw_root: Path) -> dict[str, int | float]:
         if not isinstance(measured_iterations, (int, float)) or measured_iterations < 0:
             continue
         rank_timings.append((float(benchmark_elapsed), float(measured_iterations)))
+        measured_gpu = timing.get("measured_gpu_iteration_seconds")
+        if isinstance(measured_gpu, (int, float)) and not isinstance(measured_gpu, bool) and measured_gpu >= 0:
+            rank_gpu_timings.append(float(measured_gpu))
     if not rank_timings:
         return {}
-    return {
+    summary: dict[str, int | float] = {
         "runtime_rank_count": len(rank_timings),
         "benchmark_elapsed_seconds": max(value[0] for value in rank_timings),
         "measured_iteration_seconds": max(value[1] for value in rank_timings),
     }
+    if len(rank_gpu_timings) == len(rank_timings):
+        summary["measured_gpu_iteration_seconds"] = max(rank_gpu_timings)
+    return summary
 
 
 def _cell_runner(plan: FPMCollectionPlan, cell: FPMCell, manifest: Path, cell_dir: Path):
@@ -2829,6 +2928,10 @@ def _run_collection_impl(
     # checks a Dynamo vLLM image and is not staged for it.
     sglang_plan = getattr(plan, "backend", "vllm") == "sglang"
     sglang_runtime = sorted(runtime_exec.parent.glob(_SGLANG_RUNTIME_GLOB)) if sglang_plan else []
+    # A cell of AISim's vLLM producer runs under the gate's mode without etcd too, with vllmbench_preflight.py.
+    # preflight.py imports Dynamo's scheduler and is not staged for it.
+    vllmbench_plan = aisim_vllm_plan(plan)
+    vllmbench_runtime = sorted(runtime_exec.parent.glob(_VLLMBENCH_RUNTIME_GLOB)) if vllmbench_plan else []
     adapter = _ADAPTER_DIRS.get(getattr(getattr(plan, "capability", None), "architecture", None))
     # A limit of 0 is no limit.
     if cell_limit:
@@ -2995,7 +3098,7 @@ def _run_collection_impl(
         try:
             metadata = {
                 "total_gpus": cell.topology.total_gpus,
-                "point_source": "dynamo_native_self_benchmark",
+                "point_source": cell.point_source,
                 "global_warmup_iterations": plan.options.warmup_iterations,
                 **_configured_sampling_metadata(plan, cell, smoke=smoke, bundle=instrumentation),
                 **_runtime_timing_summary(root / "cells" / cell.cell_id / "raw"),
@@ -3121,7 +3224,7 @@ def _run_collection_impl(
             "started_at": started_at,
             "attempt_id": attempt_id,
             "total_gpus": cell.topology.total_gpus,
-            "point_source": "dynamo_native_self_benchmark",
+            "point_source": cell.point_source,
             "global_warmup_iterations": plan.options.warmup_iterations,
         }
         checkpoint["cells"][cell.cell_id] = base_record
@@ -3212,7 +3315,7 @@ def _run_collection_impl(
                     env_script,
                     runtime_env,
                     runtime_exec,
-                    *([] if sglang_plan else [runtime_preflight]),
+                    *([] if sglang_plan or vllmbench_plan else [runtime_preflight]),
                     *[
                         runtime_exec.parent / filename
                         for filename in _MEMORY_OBSERVER_FILES
@@ -3236,6 +3339,7 @@ def _run_collection_impl(
                         else []
                     ),
                     *sglang_runtime,
+                    *vllmbench_runtime,
                 ],
             )
             profile_version = (

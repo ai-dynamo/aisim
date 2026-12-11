@@ -298,6 +298,93 @@ listed above. Decode and cached-prefill rows must carry
 including sampling. It cannot supply speculative-round timing. Keep these
 observations separate from Dynamo scheduler wall-time measurements.
 
+AISim's vLLM self-benchmark publishes its GPU-timed rows under a third schema-7
+policy, `vllm_selfbench_ar_model_step_cuda_v1`. Its `latency_ms` is one
+CUDA-event interval of one engine step, from the start of the worker's
+`execute_model` to the return of `sample_tokens`, as vLLM 0.35.0 and later
+report it in their iteration records. A prefill row is its one step. A decode
+row is the last steady step (`single_sample`, count 1) or the upper median of
+up to three steady steps (`actual_upper_median`, count at least 2). The steady
+steps of one point are adjacent steps of the same requests, each with one more
+KV token per request than the step before. An `actual_upper_median` row of this
+policy carries the workload coordinates of the first of them and the upper
+median of their times, so its time can be that of the second or the third step.
+
+The sidecar and row contract is the one of `vllm_native_ar_model_step_cuda_v1`,
+except for those coordinates of an upper median:
+backend `vllm`, schema 7, `timing_scope: model_step_cuda` on the sidecar and on
+every row, the sample fields listed above, the full text AR execution identity,
+and no speculative-round timing. Neither policy prices the verify step of a
+draft scheme (an FPM target with an operation-level draft); readiness and the
+query reject it. The two policies differ in KV provenance only. The
+self-benchmark times single steps on state that it seeds itself, not a
+continuous serving window, so this policy admits every `kv_seed_regime` that a
+`dynamo_native_single_sample_v1` row of a full text cell may carry:
+
+| `kv_seed_regime` | Decode state |
+|---|---|
+| `real_kv` | Reached through real forward passes |
+| `skip:<reason>` | A warm-up that the protocol leaves out on purpose, such as the fabricated KV of a dense model (`skip:dense_model_content_insensitive`) |
+| `fake_fallback` | Fabricated after the real warm-up was not reached |
+| `legacy`, null or no column | No recorded warm-up |
+
+The loader handles these rows as it handles single-sample rows. A
+`fake_fallback` decode row is replaced in memory by a linear extrapolation from
+the two `real_kv` rows below it at the same batch size, when they exist, and
+`method: direct` leaves it out. Every other row is stored as recorded. The
+policy is latency-only: schema 8, another backend, a config-bound cell
+(DeepSeek V4.1, GLM-5.3-Flash) and a speculative-round row are rejected. Rows
+that the self-benchmark times with the host clock stay under
+`dynamo_native_single_sample_v1`; one pair holds one policy, and renaming the
+clock of existing rows is not a valid conversion.
+
+The two clocks of the self-benchmark time different intervals of the same step:
+
+| Clock | Rows | Interval |
+|---|---|---|
+| Host clock | `dynamo_native_single_sample_v1` | `time.monotonic` in vLLM's EngineCore process. A prefill step runs from the return of `schedule()` to the arrival of its output. The steady step of a decode point is the interval between the arrival of the previous output and the arrival of its own. |
+| CUDA events | `vllm_selfbench_ar_model_step_cuda_v1` | The time between two CUDA events that vLLM records on the stream of the worker that returns the output: one on entry to `execute_model`, one after `sample_tokens` returns. It is the distance between the two events as the GPU reaches them on that stream, not a host interval between two calls. |
+
+The host clock therefore holds the hand-over of the step to the workers and of
+its output back to the engine. The CUDA-event time holds the forward pass and
+sampling with the gaps in which the host submits the step, and no scheduling,
+hand-over, waiting or detokenization.
+
+A decode interval of the host clock is the time between two outputs. It is the
+steady step only when the engine was still working on that step as it read the
+previous output:
+
+- **Which engines.** With vLLM's in-process executor (`UniProcExecutor`) the
+  engine thread submits a step itself, before it reads the output of the step
+  before. vLLM chooses that executor itself only for an engine of one worker
+  (TP, PP and DP of 1) that is started without `--distributed-executor-backend`;
+  a command can also name it (`uni`). With worker processes
+  (`--distributed-executor-backend mp`, tensor parallelism above 1, attention
+  DP) the submission is a message to the workers, and the interval is the
+  step.
+- **Which step.** With the in-process executor the last non-empty step of a
+  point, the one a `last_step` reduction retains, has nothing submitted after
+  it, so its interval holds no submission. The interval is the step when the
+  GPU sets the pace. When the host sets the pace it is short, by at most the
+  time the engine thread took to submit that step; a step without a CUDA graph
+  is executed while it is submitted, so its reading then says nothing about its
+  cost. Prefill steps, and steady steps with another step after them (the upper
+  median of three steady steps), are not affected.
+- **Both producers.** Dynamo's vLLM worker and AISim's launcher read the same on
+  the same engine flags: the protocol and the formula are Dynamo's.
+- **Collector cells.** Every vLLM cell that the collector renders, for either
+  producer, passes `--distributed-executor-backend mp`, so collector cells are
+  not affected. AISim's launcher started by hand uses the same backend unless
+  the command names one, and warns when the engine runs the in-process
+  executor.
+- **`gpu_time`** is not affected: it does not depend on when the engine reads an
+  output.
+
+The [evidence record](../../../benchmarks/evidence/fpm_vllmbench_gpu_timing_20261210/README.md)
+holds the runs behind these statements: both producers with the in-process
+executor and with worker processes, engines with TP 2 and with two attention-DP
+ranks, and collector cells. It also says what was not run.
+
 ### Consuming a measured round
 
 This is **Option 2**. Use the same canonical `ForwardPassPerfModel.best_available(config)` path as

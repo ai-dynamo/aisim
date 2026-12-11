@@ -36,7 +36,7 @@ either measurement source can train a **gradient-boosted decision tree
 
 | Route | Measurements and model | Execution path |
 | --- | --- | --- |
-| **Self-benchmarking → direct interpolation** | Controlled engine measurements form a timing table queried by interpolation. No regression training is needed. | The guided `onboard` commands plan, collect and validate supported Dynamo self-benchmarks. An SGLang self-benchmark runs the collector entry point that those commands wrap; see [Example E](examples.md#example-e-collect-an-sglang-profile-with-the-collector). |
+| **Self-benchmarking → direct interpolation** | Controlled engine measurements form a timing table queried by interpolation. No regression training is needed. | The guided `onboard` commands plan, collect and validate supported vLLM self-benchmarks. AISim's own launcher in a stock vLLM image produces them by default; Dynamo's vLLM worker is the other [producer](implementation.md#vllm-producers). An SGLang self-benchmark runs the collector entry point that those commands wrap; see [Example E](examples.md#example-e-collect-an-sglang-profile-with-the-collector). |
 | **End-to-end offline profiling → GBDT** | Native FPM capture records engine iterations while your own workload runs on your deployment. Train a GBDT from those observations. | Use the [collection and GBDT chapter](e2e-gbdt.md) with standalone validation/preparation helpers, the trainer and the performance-model SDK. |
 
 The GBDT route covers aggregated and separate prefill/decode capture for vLLM and
@@ -119,11 +119,11 @@ For online learning from per-iteration telemetry, continue with
 | Area | Current support and boundary |
 | --- | --- |
 | End-to-end offline profiling | [Manual collection and training](e2e-gbdt.md) using your deployment tools or completed native captures; see the [native collection examples](examples.md#example-c-collect-native-fpm-with-separate-prefill-and-decode-workers). Capture integrity, required-store coverage and measured accuracy are separate checks. |
-| Self-benchmark backend | vLLM configurations that pass model/runtime qualification, through the guided `onboard` commands. SGLang 0.5.22 and 0.5.23 through the collector entry point only ([Example E](examples.md#example-e-collect-an-sglang-profile-with-the-collector)): each cell runs on one node and measures no power, and the guided request, repeatability validation, runtime probe, memory finalization and Replay validation do not accept SGLang yet. TensorRT-LLM is not supported by this collection workflow yet. Neither statement describes the broader AISim modeling support of these backends. |
+| Self-benchmark backend | vLLM configurations that pass model/runtime qualification, through the guided `onboard` commands. The default vLLM producer is AISim's own launcher in a stock vLLM image (one node per cell; it starts on vLLM 0.33.0 or later, and the [collector's producer table](../../../python/aisim/collector/README.md#vllm-producers) names the releases it was run on): it measures the GPU time of the model step on vLLM 0.35.0 and later and the host-clock wall time below, and it does not yet measure power, observe runtime memory or run the DeepSeek-V4.1 and GLM-5.3-Flash adapters. `onboard init --vllm-producer dynamo` selects Dynamo's vLLM worker for those, which takes a Dynamo vLLM runtime image whose worker has `--benchmark-mode` ([vLLM producers](implementation.md#vllm-producers)). SGLang 0.5.22 and 0.5.23 through the collector entry point only ([Example E](examples.md#example-e-collect-an-sglang-profile-with-the-collector)): each cell runs on one node and measures no power, and the guided request, repeatability validation, runtime probe, memory finalization and Replay validation do not accept SGLang yet. TensorRT-LLM is not supported by this collection workflow yet. Neither statement describes the broader AISim modeling support of these backends. |
 | Model metadata | A local pinned `config.json` or an existing FPM profile. Direct interpolation can use a verified architecture without a registered analytical class. New architectures may need benchmark state preparation, measurement hooks or an audited resource-observation adapter. |
 | Parallelism | Whole-pass timing can capture intra-iteration computation and communication. Exact topology/resource identity and query coverage remain required; see [current guided CLI coverage](implementation.md#parallelism-support-and-guided-cli-coverage) for collection automation limits. |
 | Self-benchmark serving roles | Aggregated workers collect both prefill and decode. Prefill and decode can also be collected independently with separate accepted configurations. Their role exports must be composed separately for serving; `onboard validate-fpm` currently validates aggregated replay. |
-| Self-benchmark GPU execution | Kubernetes by default, or Slurm/Pyxis inside a caller-owned allocation. Both have multi-node launch paths; placement and GPU requirements come from the generated plan. The workflow does not provision the cluster or acquire a Slurm allocation. |
+| Self-benchmark GPU execution | Kubernetes by default, or Slurm/Pyxis inside a caller-owned allocation. Both have multi-node launch paths, which need the Dynamo producer because a cell of AISim's launcher runs on one node; placement and GPU requirements come from the generated plan. The workflow does not provision the cluster or acquire a Slurm allocation. |
 | KV cache | Supports standard per-token KV caches, as used by Llama, Qwen3 and MiniMax-M2. Models with linear-attention state, such as Kimi K3's KDA, use the [measured-profile path](examples.md#example-a-onboard-the-collected-kimi-k3-tp8dcp8-profile), with the KV cache and state-management limits described in that example. Some configs leave the cache geometry to the [runtime probe](implementation.md#cache-geometry-pending-the-runtime-probe): linear-attention and recurrent-state configs, and architectures that intake does not recognize. For them, `onboard init --model-config` stops with guidance to run the probe, which measures the geometry. A cache geometry override for these configs is a claim that `onboard import-observations` checks against that measurement. On vLLM 0.33.0 with the Dynamo scheduler file of the `release/1.7.0` branch that the bundle pins ([source notes](../../../python/aisim/collector/fpm_forward/runtime/instrumentation/vllm-0.33.0.md)), the probe imports recurrent-state and tail caches as `state` groups. Other KV cache types may also work, but may need changes to the self-benchmarker to initialize their state and measure the forward pass correctly. GLM-5.3-Flash collects through onboarding with its repository producer as the runtime adapter. |
 | Multimodality | For multimodal models, this workflow covers text generation only; image/audio processing time is excluded. |
 
@@ -318,7 +318,10 @@ allocation and placement before execution.
 For **self-benchmarking**, an explicit backend version string is a dataset identity
 label and may differ from the observed package version. Omit `--framework-version`
 to resolve it from the collection image when execution starts. The optional Dynamo
-version is provenance only. Fixed request lengths, latency targets and validation
+version is provenance of a Dynamo-producer collection only. Choose the
+[vLLM producer](implementation.md#vllm-producers) with the image: the default,
+AISim's own launcher, runs in a stock vLLM image, and Dynamo's vLLM worker in a
+Dynamo image. Fixed request lengths, latency targets and validation
 traces do not determine the self-benchmark sampling grid.
 
 For **end-to-end offline profiling**, also choose the workload, traffic levels,
@@ -358,7 +361,7 @@ and [GBDT identity and resource requirements](e2e-gbdt.md#before-you-start).
 **Self-benchmarking.** `onboard plan` saves the request, profile, collector commands
 and simulation inputs. Preview `onboard collect-fpm` and inspect the generated
 collector plan, executor requirements and node placement. AISim supplies the
-reviewed limits; Dynamo self-benchmark derives the exact feasible grid from the
+reviewed limits; the self-benchmark derives the exact feasible grid from the
 initialized engine. A plan does not establish target readiness or measured
 coverage.
 

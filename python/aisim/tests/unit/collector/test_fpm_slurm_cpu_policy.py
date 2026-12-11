@@ -13,7 +13,7 @@ from collector.fpm_forward.repeatability import load_repeatability_source
 
 from .test_fpm_profile_collection import _argv, _plan, _profile
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("dynamo_vllm_producer")]
 
 
 def _options(*extra):

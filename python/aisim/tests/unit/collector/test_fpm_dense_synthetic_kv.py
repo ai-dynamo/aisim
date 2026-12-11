@@ -36,7 +36,7 @@ from ..test_support_validation_workflow import quality_case  # noqa: F401
 from .test_fpm_forward import _synthetic_decode_cell
 from .test_fpm_measurement_evidence import _add_measurement_protocol
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("dynamo_vllm_producer")]
 
 _DENSE_SKIP = {"enabled": True, "warm_eligible": False, "skip_reason": "dense_model_content_insensitive"}
 _FULL = {

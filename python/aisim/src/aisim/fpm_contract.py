@@ -84,6 +84,20 @@ FPM_POWER_MAX_LATENCY_DRIFT_FRAC = 0.10
 FPM_POWER_LATENCY_GATE_EDGE_STEPS = 5
 FPM_POWER_LATENCY_GATE_MIN_STEPS = 10
 
+# Producer of a vLLM cell. Onboarding (src/aisim/support) and the collector must agree on the collector's command
+# line without onboarding importing the collector to preview a command: the flag, its two values, and the
+# producer a command without the flag gets. "aisim" starts AISim's own launcher in a stock vLLM image; "dynamo"
+# starts Dynamo's vLLM worker in a Dynamo image. Both sides read FPM_DEFAULT_VLLM_PRODUCER from this module at
+# call time, so the two never disagree on what a command that names no producer runs.
+FPM_VLLM_PRODUCER_OPTION = "--fpm-vllm-producer"
+FPM_VLLM_PRODUCER_AISIM = "aisim"
+FPM_VLLM_PRODUCER_DYNAMO = "dynamo"
+FPM_VLLM_PRODUCERS = (FPM_VLLM_PRODUCER_AISIM, FPM_VLLM_PRODUCER_DYNAMO)
+FPM_DEFAULT_VLLM_PRODUCER = FPM_VLLM_PRODUCER_AISIM
+# The image a collection of Dynamo's worker runs in. A text that sends a user to that producer names it, because a
+# Dynamo image without the self-benchmark is refused only in the pod.
+FPM_DYNAMO_PRODUCER_IMAGE = "a Dynamo vLLM runtime image whose worker has --benchmark-mode"
+
 # Artifact names the Generator FPM target emits and the collector stages into
 # every pod's working directory.
 FPM_MANIFEST_FILENAME = "k8s_deploy.yaml"

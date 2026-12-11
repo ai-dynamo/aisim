@@ -302,6 +302,100 @@ def test_database_probe_keeps_ad_hoc_ar_queries(fpm_database_probe, phase):
     assert result[0][1] == 2.0  # Synthetic AR row, not the 7/11 ms full K3 round.
 
 
+_SELFBENCH_CUDA_POLICY = "vllm_selfbench_ar_model_step_cuda_v1"
+_NATIVE_AR_CUDA_POLICY = "vllm_native_ar_model_step_cuda_v1"
+_DENSE_FAKE_KV = "skip:dense_model_content_insensitive"
+
+
+def _ar_cuda_decode_ms(tmp_path, policy, *, decode_seed, execution=None, row=None, sidecar=None):
+    """Publish one invented prefill and decode row under ``policy`` and query the 7 ms decode row as full text AR.
+
+    ``execution`` is the execution identity the rows record, ``row`` replaces columns of both rows, and ``sidecar``
+    replaces sidecar keys (``None`` removes one).
+    """
+    from aisim_core.sdk.engine import _fpm_spec_dict
+    from aisim_core.sdk.fpm_identity import EXECUTION_COLUMNS, LEGACY_EXECUTION_IDENTITY
+
+    shutil.copy(Path(_CORE_SYSTEMS) / f"{SYSTEM}.yaml", tmp_path / f"{SYSTEM}.yaml")
+    rows, ops = [], {}
+    for phase, tokens, kv, latency in [("prefill", 32, 0, 11.0), ("decode", 0, 128, 7.0)]:
+        op = FPMForwardOp(phase, _model_config(), MODEL_PATH, sol_ops=[], execution=LEGACY_EXECUTION_IDENTITY)
+        identity = dict(zip(_CELL_MATCH_COLUMNS, op._match_identity, strict=True))
+        rows.append(
+            _row(phase, 1, tokens, kv, latency, identity=identity)
+            | dict(zip(EXECUTION_COLUMNS, execution or LEGACY_EXECUTION_IDENTITY, strict=True))
+            | dict(
+                kv_seed_regime="n/a" if phase == "prefill" else decode_seed,
+                measurement_policy=policy,
+                timing_scope="model_step_cuda",
+                measurement_reduction="single_sample",
+                source_sample_count=1,
+            )
+            | (row or {})
+        )
+        ops[phase] = _fpm_spec_dict(op)
+        ops[phase]["FpmForward"]["interpolation"] = "direct"
+    overrides = {"schema_version": 7, "measurement_policy": policy, "timing_scope": "model_step_cuda"} | (sidecar or {})
+    data_dir = tmp_path / "data" / SYSTEM / BACKEND / VERSION
+    _write_pair(str(data_dir), rows, sidecar_overrides=overrides)
+    metadata_path = data_dir / "fpm_forward_perf.metadata.json"
+    metadata = json.loads(metadata_path.read_text())
+    metadata_path.write_text(json.dumps({key: value for key, value in metadata.items() if value is not None}))
+    database = PerfDatabase(SYSTEM, BACKEND, VERSION, systems_root=str(tmp_path))
+    handle = EngineHandle.for_database(database, systems_path=str(tmp_path))
+    return handle.evaluate_ops_json(json.dumps([ops["decode"]]), is_context=False, batch_size=1, s=128)[0][1]
+
+
+@pytest.mark.parametrize("decode_seed", [_DENSE_FAKE_KV, "legacy", "real_kv", None])
+def test_selfbench_cuda_policy_serves_fake_kv_decode_rows_refused_by_the_native_ar_policy(tmp_path, decode_seed):
+    (tmp_path / "selfbench").mkdir()
+    (tmp_path / "native").mkdir()
+    # The decode row declares 7 ms of model-step CUDA time; the consumer returns it as stored.
+    assert _ar_cuda_decode_ms(tmp_path / "selfbench", _SELFBENCH_CUDA_POLICY, decode_seed=decode_seed) == 7.0
+    if decode_seed == "real_kv":
+        assert _ar_cuda_decode_ms(tmp_path / "native", _NATIVE_AR_CUDA_POLICY, decode_seed=decode_seed) == 7.0
+    else:
+        with pytest.raises((ValueError, RuntimeError), match="requires real_kv provenance"):
+            _ar_cuda_decode_ms(tmp_path / "native", _NATIVE_AR_CUDA_POLICY, decode_seed=decode_seed)
+
+
+@pytest.mark.parametrize(
+    "case,changes,message",
+    [
+        ("sidecar-clock", {"sidecar": {"timing_scope": "scheduler_wall_time"}}, "timing_scope=model_step_cuda"),
+        ("no-sidecar-clock", {"sidecar": {"timing_scope": None}}, "timing_scope=model_step_cuda"),
+        ("row-clock", {"row": {"timing_scope": "scheduler_wall_time"}}, "timing/reduction/count contract mismatch"),
+        (
+            "power",
+            {"sidecar": {"schema_version": 8}, "row": {"power_w": 500.0}},
+            "unsupported FPM measurement_policy",
+        ),
+        ("schema-6", {"sidecar": {"schema_version": 6}}, "unsupported FPM measurement_policy"),
+        ("speculative", {"execution": "speculative"}, "requires full text autoregressive execution"),
+        (
+            "config-bound",
+            {"execution": ("e" * 64, "full", "none", "text")},
+            "requires full text autoregressive execution",
+        ),
+    ],
+)
+def test_selfbench_cuda_policy_rejects_other_clocks_power_and_speculative_rounds(tmp_path, case, changes, message):
+    from aisim_core.sdk.fpm_identity import speculative_execution_identity
+
+    if changes.get("execution") == "speculative":
+        descriptor = {
+            "kind": "speculative_round",
+            "method": "eagle3",
+            "num_draft_tokens": 3,
+            "draft_model": "test/draft",
+            "draft_revision": "2" * 40,
+            "timing_scope": "model_step_cuda",
+        }
+        changes = changes | {"execution": speculative_execution_identity("1" * 40, descriptor)}
+    with pytest.raises((ValueError, RuntimeError), match=message):
+        _ar_cuda_decode_ms(tmp_path, _SELFBENCH_CUDA_POLICY, decode_seed=_DENSE_FAKE_KV, **changes)
+
+
 _NATIVE_FPM_CONTRACTS = {
     "vllm": (
         "vllm_native_fpm_prefix_seed_median_v1",

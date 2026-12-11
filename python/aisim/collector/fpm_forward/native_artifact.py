@@ -41,6 +41,7 @@ from aisim_core.sdk.fpm_identity import EXECUTION_COLUMNS
 from collector import glm53flash_attention_tokens
 from collector.glm53flash_runtime_identity import BASELINE_VERSIONS
 
+from .config import POINT_SOURCE_AISIM_VLLM, POINT_SOURCE_DYNAMO
 from .glm53flash_points import CHUNK_ALIGN, CONTEXT_HEADROOM, MAX_BATCH, MAX_CONTEXT, MAX_NEW
 from .planner import FPMCell, GlmProducerDigests
 from .types import KVWARM_STRATEGIES
@@ -70,17 +71,55 @@ class NativePointMeasurement:
     # Mean power per GPU (W) over the point's power window; None when the
     # window is unavailable, gated, or absent (schema-2 artifacts).
     power_w: float | None = None
+    # Per rank, the GPU time (s) of the point's estimate, from vLLM's CUDA-event iteration records. None unless the
+    # GPU timing of the collection is complete (NativeCollection.gpu_timing). ``rank_wall_times`` holds the host
+    # clock of the same estimate either way.
+    rank_gpu_times: tuple[tuple[int, float], ...] | None = None
+    # Per rank, the number of recorded steps that GPU time was reduced from: 1 for one step, more for the upper
+    # median of that many steady steps. Set together with ``rank_gpu_times``.
+    rank_gpu_sample_counts: tuple[tuple[int, int], ...] | None = None
 
 
 # Distinguishes "no artifact seen yet" from a legitimately absent (legacy)
 # kvwarm block during cross-rank consistency checking.
 _KVWARM_UNSEEN = object()
+# The same for the producer name and for the GPU-timing state of a rank artifact, which are None for an artifact
+# of Dynamo's producer.
+_RANK_FACT_UNSEEN = object()
 # The value of a rank whose serving configuration holds no checkpoint evidence, so that it differs from any record.
 _NO_CHECKPOINT_EVIDENCE = object()
 # What the SGLang launcher writes as ``producer.content.source`` when every prompt of the run was dataset text
 # (runtime/sglbench_content.py, CONTENT_TEXT_CHAINS). The runtime modules are staged into the pod and are not
 # imported here; a test holds the two values together.
 _SGLANG_TEXT_CONTENT_SOURCE = "dataset_text_chains"
+# What AISim's vLLM self-benchmark writes as ``producer.name`` into every rank artifact
+# (runtime/vllmbench_types.py, ``PRODUCER_NAME``). The runtime modules are staged into the pod and are not imported
+# here.
+VLLMBENCH_PRODUCER_NAME = "aisim_vllmbench"
+# The ``gpu_timing`` block of a rank artifact of that producer says whether the run timed its steps with vLLM's
+# CUDA-event iteration records (runtime/vllmbench_timing.py, ``gpu_timing_block``). A block holds exactly the keys
+# below. ``status`` is ``complete`` when every recorded step of every measured point has a GPU time, ``unavailable``
+# when the run never timed on the GPU, and ``invalid`` when it started to and a record failed its pairing with a
+# step.
+GPU_TIMING_COMPLETE = "complete"
+_GPU_TIMING_STATUSES = frozenset({GPU_TIMING_COMPLETE, "unavailable", "invalid"})
+_GPU_TIMING_REQUESTS = frozenset({"auto", "cuda-event", "host"})
+# The four keys that name the source and the span of the GPU time, with the one value each may hold.
+GPU_TIMING_SCOPE = "model_step_cuda"
+_GPU_TIMING_IDENTITY = MappingProxyType(
+    {
+        "source": "vllm_iteration_record",
+        "timing_scope": GPU_TIMING_SCOPE,
+        "clock": "cuda_event",
+        "span": "execute_model_start_to_sample_tokens_return",
+    }
+)
+_GPU_TIMING_KEYS = frozenset({"requested", "status", "reason", *_GPU_TIMING_IDENTITY})
+_GPU_SAMPLE_KEYS = frozenset({"iteration_index", "elapsed_ms"})
+# How far the GPU time of a step may exceed a host interval that encloses the step (``_enclosing_host_interval``).
+# The two clocks are read in two places, the CUDA events on the worker's stream and the host clock in the
+# scheduler, so the bound is one of plausibility and not of precision.
+_GPU_OVER_HOST_SLACK_SECONDS = 1e-3
 
 
 def _validate_seed_regime(row: dict[str, Any], path: Path) -> str | None:
@@ -174,6 +213,19 @@ class NativeCollection:
     # "native_graph_policy" for GLM-5.3-Flash, None for a cell without an execution identity. Readers of the
     # measurement records apply the contract's rules by this value, never by the artifact's own fields.
     execution_mode: str | None = None
+    # The ``gpu_timing`` block of the rank artifacts, as the lowest DP rank wrote it: AISim's vLLM producer writes
+    # one, and every rank of a collection holds the same ``requested`` and ``status``. None for artifacts without
+    # the block (Dynamo's producer, SGLang, TRT-LLM).
+    gpu_timing: dict[str, Any] | None = None
+    # Whether AISim's vLLM producer ran on one of the vLLM releases it was tested with
+    # (``producer.vllm_version_tested`` of the rank artifacts; runtime/vllmbench_artifact.py TESTED_VERSIONS):
+    # False when a rank says it did not. None for artifacts that do not say (Dynamo's producer, SGLang, TRT-LLM).
+    producer_vllm_version_tested: bool | None = None
+
+    @property
+    def gpu_timed(self) -> bool:
+        """Whether every point holds the GPU time of its estimate (``rank_gpu_times``)."""
+        return self.gpu_timing is not None and self.gpu_timing["status"] == GPU_TIMING_COMPLETE
 
 
 def _zero_kv_prefill_sample(measurements: list[NativePointMeasurement]) -> NativePointMeasurement | None:
@@ -3921,6 +3973,335 @@ def _validate_fpm(
     return wall_time, _validate_power(point, fpm["power"])
 
 
+def _vllmbench_producer(payload: dict[str, Any], path: Path, *, backend_version: str) -> bool:
+    """Whether a vLLM rank artifact names AISim's own self-benchmark as its producer, held to what that means.
+
+    A vLLM rank artifact has one of two producers. Dynamo's ``InstrumentedScheduler`` writes no ``producer``
+    block, and the GLM-5.3-Flash adapter built on it writes one without a ``name``
+    (``_validate_glm_provenance`` reads it). Such an artifact is not AISim's and is read as before. AISim's
+    scheduler (runtime/vllmbench_scheduler.py) writes ``producer.name`` with ``VLLMBENCH_PRODUCER_NAME``, as the
+    SGLang launcher writes its own name. Its artifact keeps Dynamo's envelope and differs from it in four ways,
+    which are held here and in ``_gpu_timing_block``:
+
+    - the block names the vLLM the scheduler ran on, ``producer.vllm_version`` (runtime/vllmbench_types.py,
+      ``bench_producer_block``). The Collector provenance holds the version of the installed vllm distribution,
+      and a pod where the two differ did not run the release the plan names;
+    - it measures no power, so its envelope is the latency-only schema. ``_validate_fpm`` then refuses a
+      ``power`` block in any of its records;
+    - it runs without Dynamo, so ``engine.versions`` names no Dynamo package;
+    - it may carry the GPU-timing keys.
+
+    A ``producer.name`` of any other value is refused: no rule of this module says what such a producer measured.
+    """
+    producer = payload.get("producer")
+    if not isinstance(producer, dict) or "name" not in producer:
+        return False
+    name = producer["name"]
+    if name != VLLMBENCH_PRODUCER_NAME:
+        raise ValueError(
+            f"native vLLM rank artifact names a producer that no rule of this reader covers: expected no "
+            f"producer.name (Dynamo) or {VLLMBENCH_PRODUCER_NAME!r}, found {name!r}: {path}"
+        )
+    version = payload.get("schema_version")
+    if version != FPM_NATIVE_BENCHMARK_RESULT_SCHEMA_VERSION:
+        raise ValueError(
+            f"native rank artifact of producer {VLLMBENCH_PRODUCER_NAME!r} must use the latency-only schema "
+            f"{FPM_NATIVE_BENCHMARK_RESULT_SCHEMA_VERSION}, which the producer always writes: found schema "
+            f"{version!r}: {path}"
+        )
+    producer_version = producer.get("vllm_version")
+    if not isinstance(producer_version, str) or not producer_version:
+        raise ValueError(
+            f"native rank artifact of producer {VLLMBENCH_PRODUCER_NAME!r} has no producer.vllm_version: {path}"
+        )
+    if producer_version != backend_version:
+        raise ValueError(
+            f"native producer.vllm_version of producer {VLLMBENCH_PRODUCER_NAME!r} differs from the Collector "
+            f"provenance runtime: expected {backend_version!r}, found {producer_version!r}: {path}"
+        )
+    engine = payload.get("engine")
+    versions = engine.get("versions") if isinstance(engine, dict) else None
+    if isinstance(versions, dict) and versions.get("dynamo") is not None:
+        raise ValueError(
+            f"native rank artifact of producer {VLLMBENCH_PRODUCER_NAME!r} must not name a Dynamo package in "
+            f"engine.versions: found dynamo={versions['dynamo']!r}: {path}"
+        )
+    return True
+
+
+def _vllmbench_version_tested(payload: dict[str, Any], path: Path) -> bool | None:
+    """Whether a rank artifact of AISim's vLLM producer ran on a vLLM release the producer was tested with.
+
+    The producer writes ``producer.vllm_version_tested`` beside the version it ran on (runtime/vllmbench_types.py,
+    ``bench_producer_block``). The launcher goes on with a release outside its tested ones and says so in the
+    pod only, so the host reads the fact from here. None for a block without the key.
+    """
+    tested = payload["producer"].get("vllm_version_tested")
+    if tested is not None and type(tested) is not bool:
+        raise ValueError(
+            f"native rank artifact of producer {VLLMBENCH_PRODUCER_NAME!r} must give producer.vllm_version_tested "
+            f"as a boolean: found {tested!r}: {path}"
+        )
+    return tested
+
+
+def _vllmbench_failure(payload: dict[str, Any]) -> str:
+    """What a rank file of AISim's vLLM producer says about a run that did not complete, for a refusal.
+
+    The scheduler writes a failed or partial rank file with its ``error``. Where a failed run left no rank file,
+    the launcher writes one itself (runtime/vllmbench_artifact.py ``build_failed_rank_artifact``): the envelope
+    with ``status`` ``failed``, ``producer.written_by`` ``launcher``, the reason as ``error`` and no results. The
+    empty text for a file of any other producer, whose refusal stays as it was.
+    """
+    producer = payload.get("producer")
+    if not isinstance(producer, dict) or producer.get("name") != VLLMBENCH_PRODUCER_NAME:
+        return ""
+    writer = producer.get("written_by")
+    error = payload.get("error")
+    return (
+        f" (producer {VLLMBENCH_PRODUCER_NAME!r}"
+        + (f", written by the {writer}" if isinstance(writer, str) and writer else "")
+        + f", status {payload.get('status')!r}"
+        + (f": {error}" if isinstance(error, str) and error else "")
+        + ")"
+    )
+
+
+def _require_planned_producer(cell: FPMCell, vllmbench: bool, path: Path) -> None:
+    """Hold the producer of a vLLM rank file against the producer the cell was planned for.
+
+    The point source of a cell is part of its id (planner.py ``_cell_id``), so rows of one producer must not be
+    published under the cell id of the other.
+    """
+    planned = getattr(cell, "point_source", POINT_SOURCE_DYNAMO)
+    if vllmbench and planned != POINT_SOURCE_AISIM_VLLM:
+        raise ValueError(
+            f"native rank artifact was written by AISim's vLLM producer ({VLLMBENCH_PRODUCER_NAME!r}), and the "
+            f"cell was planned for Dynamo's vLLM worker (point_source {planned!r}): {path}"
+        )
+    if not vllmbench and planned == POINT_SOURCE_AISIM_VLLM:
+        raise ValueError(
+            "native rank artifact names no producer, as the artifact of Dynamo's vLLM worker, and the cell was "
+            f"planned for AISim's vLLM producer (point_source {planned!r}): {path}"
+        )
+
+
+def _positive_finite(value: object) -> float | None:
+    """A recorded duration as a float, or None when it is not a finite number above zero (a bool is not one)."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        # A JSON integer can exceed the range of a float.
+        return None
+    return number if math.isfinite(number) and number > 0 else None
+
+
+def _gpu_timing_block(payload: dict[str, Any], path: Path, *, vllmbench: bool) -> dict[str, Any] | None:
+    """The validated ``gpu_timing`` block of a rank artifact, or None for an artifact without one.
+
+    Only AISim's vLLM producer writes the block (``_vllmbench_producer``). In an artifact of any other producer
+    or backend it is refused, so that a GPU time no rule covers is never dropped unread.
+
+    The block holds exactly ``requested``, ``status``, ``reason`` and the four keys of ``_GPU_TIMING_IDENTITY``.
+    ``requested`` is the launcher's ``--benchmark-timing-source``. A ``complete`` block has no reason; an
+    ``unavailable`` or ``invalid`` one says in ``reason`` why the run was timed on the host clock. Two
+    combinations contradict the launcher: ``host`` asks for no GPU timing, so its status is ``unavailable``, and
+    ``cuda-event`` fails the run unless its status is ``complete``, so no complete artifact holds another.
+    """
+    if "gpu_timing" not in payload:
+        return None
+    if not vllmbench:
+        raise ValueError(
+            f"native rank artifact carries gpu_timing, which only producer {VLLMBENCH_PRODUCER_NAME!r} of "
+            f"backend vllm writes: {path}"
+        )
+    block = payload["gpu_timing"]
+    if not isinstance(block, dict) or set(block) != _GPU_TIMING_KEYS:
+        raise ValueError(f"native gpu_timing block must have exactly the keys {sorted(_GPU_TIMING_KEYS)}: {path}")
+    requested, status, reason = block["requested"], block["status"], block["reason"]
+    if (
+        not isinstance(requested, str)
+        or requested not in _GPU_TIMING_REQUESTS
+        or not isinstance(status, str)
+        or status not in _GPU_TIMING_STATUSES
+    ):
+        raise ValueError(
+            f"native gpu_timing block has an unknown request or status: expected requested in "
+            f"{sorted(_GPU_TIMING_REQUESTS)} and status in {sorted(_GPU_TIMING_STATUSES)}, found "
+            f"requested={requested!r}, status={status!r}: {path}"
+        )
+    mismatches = {key: block[key] for key, value in _GPU_TIMING_IDENTITY.items() if block[key] != value}
+    if mismatches:
+        raise ValueError(
+            f"native gpu_timing block names another timing source or span: expected {dict(_GPU_TIMING_IDENTITY)}, "
+            f"found {mismatches}: {path}"
+        )
+    if status == GPU_TIMING_COMPLETE:
+        if reason is not None:
+            raise ValueError(f"native gpu_timing block is complete and gives a reason: {reason!r}: {path}")
+    elif not isinstance(reason, str) or not reason.strip():
+        raise ValueError(f"native gpu_timing block with status {status!r} must give a reason string: {path}")
+    if (requested == "host" and status != "unavailable") or (
+        requested == "cuda-event" and status != GPU_TIMING_COMPLETE
+    ):
+        raise ValueError(
+            f"native gpu_timing block contradicts its request: requested={requested!r} with status={status!r}: {path}"
+        )
+    return block
+
+
+def _estimate_sample_indices(method: object, expected: int, raw_count: int) -> list[int] | None:
+    """The raw samples that a ``benchmark_measurement`` estimate of ``method`` is reduced from, or None.
+
+    Dynamo's ``_bench_save_current_point`` keeps the one step of a single-step point, the last step of a point
+    with an admission step before its steady step, and the upper median of the steady steps after the admission
+    step of a point that asks for more than two. None for a method, or a number of raw samples, outside these.
+    """
+    if method == "single_step" and raw_count == 1:
+        return [0]
+    if method == "last_step" and expected > 1 and raw_count == expected:
+        return [raw_count - 1]
+    if method == "adjacent_upper_median" and expected > 2 and raw_count > 1:
+        return list(range(1, raw_count))
+    return None
+
+
+def _recorded_samples(fpm: dict[str, Any]) -> list[dict[str, Any]]:
+    """The raw samples a retained FPM keeps under ``benchmark_measurement.raw_fpms``; none when it keeps none."""
+    measurement = fpm.get("benchmark_measurement")
+    raw = measurement.get("raw_fpms") if isinstance(measurement, dict) else None
+    return [sample for sample in raw if isinstance(sample, dict)] if isinstance(raw, list) else []
+
+
+def _refuse_gpu_times(fpm: dict[str, Any], *, status: str | None, where: str) -> None:
+    """Refuse a GPU time in the retained FPM of a point, or in its raw samples, of a run that has none.
+
+    ``status`` is that of the artifact's ``gpu_timing`` block, or None for an artifact without the block. A
+    sample holds ``gpu_time`` and its iteration record (``benchmark_sample.gpu_timing``) exactly in a
+    ``complete`` run: the producer drops both from the samples it holds when a later record fails its pairing
+    (runtime/vllmbench_timing.py, "Result file").
+    """
+    state = "an artifact without a gpu_timing block" if status is None else f"a run with gpu_timing.status {status!r}"
+    for label, sample in (
+        ("its retained FPM", fpm),
+        *((f"raw sample {index}", sample) for index, sample in enumerate(_recorded_samples(fpm))),
+    ):
+        if "gpu_time" in sample:
+            raise ValueError(f"native FPM carries gpu_time in {label} of {state}: {where}")
+        record = sample.get("benchmark_sample")
+        if isinstance(record, dict) and "gpu_timing" in record:
+            raise ValueError(f"native FPM carries benchmark_sample.gpu_timing in {label} of {state}: {where}")
+
+
+def _enclosing_host_interval(record: object) -> float | None:
+    """The host interval (s) of a recorded step that encloses its GPU span, or None when the sample has none.
+
+    A ``schedule_to_output`` sample is timed on the host from the return of ``schedule()`` to the arrival of the
+    step's output, and both CUDA events of the step (the span of ``_GPU_TIMING_IDENTITY``) are recorded between
+    the two. An ``inter_output`` sample is timed from one output to the next. That interval does not enclose the
+    submission of its own step, and under vLLM's in-process executor the last step of a point is shorter on the
+    host than on the GPU, so it bounds nothing. A sample without a recorded start bounds nothing either.
+    """
+    timing = record.get("timing") if isinstance(record, dict) else None
+    if not isinstance(timing, dict) or timing.get("basis") != "schedule_to_output":
+        return None
+    start, end = timing.get("start_monotonic"), timing.get("end_monotonic")
+    if type(start) not in (int, float) or type(end) not in (int, float):
+        return None
+    try:
+        interval = float(end) - float(start)
+    except OverflowError:
+        return None
+    return interval if math.isfinite(interval) and interval > 0 else None
+
+
+def _gpu_estimate(fpm: dict[str, Any], *, previous_index: int, where: str) -> tuple[float, int, int]:
+    """Validate the GPU timing of one point on one rank of a ``complete`` run.
+
+    Returns the GPU time (s) of the retained FPM, the number of recorded steps it was reduced from, and the
+    iteration index of the last recorded step.
+
+    Every raw sample of the point holds ``gpu_time`` in seconds and the iteration record it came from,
+    ``benchmark_sample.gpu_timing`` with exactly ``iteration_index`` and ``elapsed_ms``. The two must agree, and
+    the worker's iteration index must grow from one recorded step of the rank to the next, ``previous_index``
+    being that of the step before: the producer pairs the k-th record with the k-th step it issued. The retained
+    FPM holds the estimate: the reduction that selected its ``wall_time`` (``_estimate_sample_indices``), applied
+    to the GPU times of the same raw samples. The GPU time and the wall time of an upper median may therefore
+    come from two different steps.
+
+    The GPU time of a sample whose host interval encloses its step (``_enclosing_host_interval``) cannot exceed
+    that interval by more than ``_GPU_OVER_HOST_SLACK_SECONDS``: such a record belongs to another step or was
+    written in another unit.
+    """
+    measurement = fpm.get("benchmark_measurement")
+    raw = measurement.get("raw_fpms") if isinstance(measurement, dict) else None
+    estimate = measurement.get("estimate") if isinstance(measurement, dict) else None
+    expected = measurement.get("expected_internal_samples") if isinstance(measurement, dict) else None
+    if (
+        not isinstance(raw, list)
+        or not raw
+        or not all(isinstance(sample, dict) for sample in raw)
+        or not isinstance(estimate, dict)
+        or type(expected) is not int
+    ):
+        raise ValueError(
+            f"native GPU-timed FPM needs a benchmark_measurement with its raw samples and estimate: {where}"
+        )
+    indices = _estimate_sample_indices(estimate.get("method"), expected, len(raw))
+    recorded = estimate.get("raw_sample_indices")
+    if (
+        indices is None
+        or not isinstance(recorded, list)
+        or any(type(index) is not int for index in recorded)
+        or recorded != indices
+    ):
+        raise ValueError(f"native GPU-timed FPM has an inconsistent benchmark_measurement estimate: {where}")
+    times = []
+    for index, sample in enumerate(raw):
+        gpu_time = _positive_finite(sample.get("gpu_time"))
+        if gpu_time is None:
+            raise ValueError(f"native FPM raw sample {index} has invalid gpu_time={sample.get('gpu_time')!r}: {where}")
+        record = sample.get("benchmark_sample")
+        timing = record.get("gpu_timing") if isinstance(record, dict) else None
+        if not isinstance(timing, dict) or set(timing) != _GPU_SAMPLE_KEYS:
+            raise ValueError(
+                f"native FPM raw sample {index} must record benchmark_sample.gpu_timing with exactly the keys "
+                f"{sorted(_GPU_SAMPLE_KEYS)}: {where}"
+            )
+        iteration = timing["iteration_index"]
+        if type(iteration) is not int or iteration <= previous_index:
+            raise ValueError(
+                f"native FPM raw sample {index} has an iteration_index that does not follow the recorded step "
+                f"before it: expected an integer above {previous_index}, found {iteration!r}: {where}"
+            )
+        previous_index = iteration
+        elapsed_ms = _positive_finite(timing["elapsed_ms"])
+        if elapsed_ms is None or not math.isclose(elapsed_ms / 1000.0, gpu_time, rel_tol=1e-9, abs_tol=1e-12):
+            raise ValueError(
+                f"native FPM raw sample {index} gpu_time differs from its iteration record: "
+                f"gpu_time={gpu_time!r} s, elapsed_ms={timing['elapsed_ms']!r}: {where}"
+            )
+        enclosing = _enclosing_host_interval(record)
+        if enclosing is not None and gpu_time > enclosing + _GPU_OVER_HOST_SLACK_SECONDS:
+            raise ValueError(
+                f"native FPM raw sample {index} gpu_time exceeds the host interval that encloses its step: "
+                f"gpu_time={gpu_time!r} s, schedule_to_output interval={enclosing!r} s: {where}"
+            )
+        times.append(gpu_time)
+    selected = sorted(times[index] for index in indices)
+    retained = _positive_finite(fpm.get("gpu_time"))
+    if retained is None:
+        raise ValueError(f"native FPM has invalid gpu_time={fpm.get('gpu_time')!r}: {where}")
+    if not math.isclose(retained, selected[len(selected) // 2], rel_tol=1e-9, abs_tol=1e-12):
+        raise ValueError(
+            f"native FPM gpu_time is not the {estimate['method']} estimate of its raw samples: "
+            f"expected {selected[len(selected) // 2]!r}, found {retained!r}: {where}"
+        )
+    return retained, len(indices), previous_index
+
+
 def _rank_artifacts(raw_root: Path) -> list[tuple[Path, dict[str, Any]]]:
     artifacts = []
     for path in sorted(raw_root.glob(f"**/{FPM_BENCHMARK_RESULT_GLOB}")):
@@ -4392,6 +4773,14 @@ def validate_native_collection(
     Two comparisons are made for every rank file of the backend ``sglang``, with or without a plan: the release
     the launcher checked against the pod's provenance file, and the dtype of the engine's KV pool against the
     KV-cache label of the cell (``_validate_sglang_kv_cache_dtype``).
+
+    A rank file of the backend ``vllm`` is Dynamo's or, with ``producer.name``, that of AISim's own self-benchmark
+    (``_vllmbench_producer``). Only the second may carry a ``gpu_timing`` block (``_gpu_timing_block``). When
+    its status is ``complete``, every recorded step holds a GPU time beside its host ``wall_time``
+    (``_gpu_estimate``), every iteration group holds the maximum over the ranks as ``gpu_time``, and
+    ``timing.measured_gpu_iteration_seconds`` is the sum of the groups; the measurements then hold
+    ``rank_gpu_times``. In any other artifact each of these keys is refused, and ``wall_time`` is all there is.
+    The rules of ``wall_time`` are the same with and without a GPU time.
     """
 
     admitted_schemas = _NATIVE_SCHEMAS_BY_BACKEND.get(expected_backend)
@@ -4438,6 +4827,14 @@ def validate_native_collection(
     seed_regimes: dict[int, str | None] = {}
     rank_timings: list[tuple[int, float, float]] = []
     schema_version: int | None = None
+    # GPU timing of AISim's vLLM producer: the block of every rank, the estimate of every point on every rank
+    # (GPU time and source sample count) and the measured GPU time each rank reports for the run.
+    producer_seen: object = _RANK_FACT_UNSEEN
+    gpu_timing_seen: object = _RANK_FACT_UNSEEN
+    gpu_blocks: dict[int, dict[str, Any]] = {}
+    gpu_estimates: dict[tuple[int, int], tuple[float, int]] = {}
+    rank_gpu_measured: list[tuple[int, float, object]] = []
+    version_tested: bool | None = None
 
     for path, payload in rank_payloads:
         version = payload.get("schema_version")
@@ -4463,7 +4860,8 @@ def validate_native_collection(
             or payload.get("stop_reason") is not None
             or payload.get("error") is not None
         ):
-            raise ValueError(f"invalid native terminal result envelope: {path}")
+            failure = _vllmbench_failure(payload) if expected_backend == "vllm" else ""
+            raise ValueError(f"invalid native terminal result envelope{failure}: {path}")
         if payload.get("skipped_points") != [] or payload.get("missing_phases") != []:
             raise ValueError(f"native result skipped work: {path}")
 
@@ -4477,6 +4875,29 @@ def validate_native_collection(
             raise ValueError(f"native result is missing coverage/results/iteration_groups: {path}")
         if any(not isinstance(row, dict) or not isinstance(row.get("point"), dict) for row in rows):
             raise ValueError(f"native result has malformed result points: {path}")
+        # One launch has one producer and one timing source, so the ranks must agree on both.
+        vllmbench = expected_backend == "vllm" and _vllmbench_producer(payload, path, backend_version=backend_version)
+        if expected_backend == "vllm":
+            _require_planned_producer(cell, vllmbench, path)
+        if producer_seen is _RANK_FACT_UNSEEN:
+            producer_seen = vllmbench
+        elif vllmbench != producer_seen:
+            raise ValueError(f"native DP ranks disagree on their producer: {path}")
+        if vllmbench:
+            # One rank that ran on an untested release makes the collection one of an untested release.
+            tested = _vllmbench_version_tested(payload, path)
+            if tested is not None:
+                version_tested = tested if version_tested is None else version_tested and tested
+        gpu_block = _gpu_timing_block(payload, path, vllmbench=vllmbench)
+        gpu_status = gpu_block["status"] if gpu_block is not None else None
+        gpu_state = (gpu_block["requested"], gpu_status) if gpu_block is not None else None
+        if gpu_timing_seen is _RANK_FACT_UNSEEN:
+            gpu_timing_seen = gpu_state
+        elif gpu_state != gpu_timing_seen:
+            raise ValueError(
+                "native DP ranks disagree on GPU timing (gpu_timing.requested/status): "
+                f"expected {gpu_timing_seen!r}, found {gpu_state!r}: {path}"
+            )
         if expected_backend == "trtllm":
             _validate_trtllm_producer(cell, payload, path, expected_bundle_sha256)
         evidence = _validate_execution_provenance(
@@ -4579,9 +5000,20 @@ def validate_native_collection(
         ):
             raise ValueError(f"native result has invalid timing: {path}")
         rank_timings.append((rank, elapsed, measured))
+        if gpu_block is not None:
+            gpu_blocks[rank] = gpu_block
+        if gpu_status == GPU_TIMING_COMPLETE:
+            rank_gpu_measured.append((rank, elapsed, timing.get("measured_gpu_iteration_seconds")))
+        elif timing.get("measured_gpu_iteration_seconds") is not None:
+            raise ValueError(
+                "native result reports timing.measured_gpu_iteration_seconds without complete GPU timing: "
+                f"gpu_timing.status is {gpu_status!r}: {path}"
+            )
 
         points = []
         seen_ids = set()
+        # The engine writes results in execution order, which is the order of the worker's iteration records.
+        gpu_iteration_index = -1
         for row in rows:
             if not isinstance(row, dict) or not isinstance(row.get("point"), dict):
                 raise TypeError(f"native result entry is malformed: {path}")
@@ -4604,6 +5036,13 @@ def validate_native_collection(
             if not isinstance(fpms, list) or len(fpms) != 1:
                 raise ValueError(f"native point must contain exactly one local FPM: {path}")
             _validate_fpm(point, fpms[0], rank=rank, schema_version=version)
+            if gpu_status == GPU_TIMING_COMPLETE:
+                gpu_time, sample_count, gpu_iteration_index = _gpu_estimate(
+                    fpms[0], previous_index=gpu_iteration_index, where=f"benchmark_id={benchmark_id}: {path}"
+                )
+                gpu_estimates[(benchmark_id, rank)] = (gpu_time, sample_count)
+            else:
+                _refuse_gpu_times(fpms[0], status=gpu_status, where=f"benchmark_id={benchmark_id}: {path}")
             seed_regime = _validate_seed_regime(row, path)
             if (
                 seed_regime == "real_kv"
@@ -4640,9 +5079,13 @@ def validate_native_collection(
         raise ValueError(f"native DP rank set mismatch: actual={sorted(seen_ranks)} expected={expected_ranks}")
     assert canonical_points is not None and canonical_groups is not None and run_identity is not None
     assert schema_version is not None
+    # The ranks agree on the status, so the block of the lowest rank says it for the collection.
+    gpu_timing = gpu_blocks[min(gpu_blocks)] if gpu_blocks else None
+    gpu_complete = gpu_timing is not None and gpu_timing["status"] == GPU_TIMING_COMPLETE
 
     measurements = []
     measured_iteration_seconds = 0.0
+    measured_gpu_iteration_seconds = 0.0
     power_statuses: dict[str, int] = {}
     # iteration_groups are written in execution order too; canonicalize by
     # benchmark_id so the positional pairing with the ID-sorted points holds.
@@ -4691,12 +5134,34 @@ def validate_native_collection(
         ):
             raise ValueError(f"native iteration wall_time mismatch for benchmark_id={benchmark_id}")
         measured_iteration_seconds += group_wall_time
+        rank_gpu_times = rank_gpu_sample_counts = None
+        if gpu_complete:
+            # The group FPMs equal the local ones (above), whose GPU estimates the rank loop validated. The group
+            # carries their maximum beside ``wall_time``, the maximum of the host clock.
+            rank_gpu_times = tuple((rank, gpu_estimates[(benchmark_id, rank)][0]) for rank in expected_ranks)
+            rank_gpu_sample_counts = tuple((rank, gpu_estimates[(benchmark_id, rank)][1]) for rank in expected_ranks)
+            group_gpu_time = _positive_finite(group.get("gpu_time"))
+            expected_gpu_time = max(value for _, value in rank_gpu_times)
+            if group_gpu_time is None or not math.isclose(
+                group_gpu_time, expected_gpu_time, rel_tol=1e-9, abs_tol=1e-12
+            ):
+                raise ValueError(
+                    f"native iteration gpu_time mismatch for benchmark_id={benchmark_id}: expected the maximum "
+                    f"over the ranks {expected_gpu_time!r}, found {group.get('gpu_time')!r}"
+                )
+            measured_gpu_iteration_seconds += group_gpu_time
+        elif "gpu_time" in group:
+            raise ValueError(
+                f"native iteration group carries gpu_time without complete GPU timing for benchmark_id={benchmark_id}"
+            )
         measurements.append(
             NativePointMeasurement(
                 point=dict(point),
                 rank_wall_times=tuple(wall_times),
                 kv_seed_regime=seed_regimes[benchmark_id],
                 power_w=power_w,
+                rank_gpu_times=rank_gpu_times,
+                rank_gpu_sample_counts=rank_gpu_sample_counts,
             )
         )
 
@@ -4705,6 +5170,22 @@ def validate_native_collection(
     for rank, _elapsed, measured in rank_timings:
         if not math.isclose(measured, measured_iteration_seconds, rel_tol=1e-9, abs_tol=1e-12):
             raise ValueError(f"native measured timing mismatch for rank={rank}")
+    # The GPU counterpart of the rule above, for a run whose GPU timing is complete: the sum of the group GPU times,
+    # which like the measured wall time cannot exceed the time the benchmark took.
+    for rank, elapsed, reported in rank_gpu_measured:
+        measured_gpu = _positive_finite(reported)
+        if measured_gpu is None or not math.isclose(
+            measured_gpu, measured_gpu_iteration_seconds, rel_tol=1e-9, abs_tol=1e-12
+        ):
+            raise ValueError(
+                f"native measured GPU timing mismatch for rank={rank}: expected "
+                f"timing.measured_gpu_iteration_seconds {measured_gpu_iteration_seconds!r}, found {reported!r}"
+            )
+        if measured_gpu > elapsed + 1e-12:
+            raise ValueError(
+                f"native result has invalid GPU timing for rank={rank}: the measured GPU time {measured_gpu!r} s "
+                f"exceeds the elapsed {elapsed!r} s of the benchmark"
+            )
     if expected_backend == "sglang" and expected_moe is True:
         # The last rule, so that a file set another rule refuses keeps the refusal it had.
         for path, payload in rank_payloads:
@@ -4734,4 +5215,6 @@ def validate_native_collection(
         kvwarm_initialization_strategies=tuple(initialization_strategies),
         artifact_schema_version=schema_version,
         execution_mode=execution_mode,
+        gpu_timing=dict(gpu_timing) if gpu_timing is not None else None,
+        producer_vllm_version_tested=version_tested,
     )

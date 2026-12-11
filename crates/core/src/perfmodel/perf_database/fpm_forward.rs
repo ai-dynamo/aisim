@@ -67,6 +67,11 @@ pub const FPM_FORWARD_PARTITION_POLICY: &str = "balanced_v1";
 pub const FPM_FORWARD_MEASUREMENT_POLICY: &str = "dynamo_native_single_sample_v1";
 pub const FPM_NATIVE_CUDA_MEASUREMENT_POLICY: &str = "vllm_native_fpm_model_step_cuda_v1";
 pub const FPM_NATIVE_AR_CUDA_MEASUREMENT_POLICY: &str = "vllm_native_ar_model_step_cuda_v1";
+/// AISim's vLLM self-benchmark with vLLM's CUDA-event step time (schema 7,
+/// latency only): the same sidecar and row contract as
+/// [`FPM_NATIVE_AR_CUDA_MEASUREMENT_POLICY`], with the KV seed regimes of the
+/// self-benchmark's single-step protocol instead of `real_kv` only.
+pub const FPM_SELFBENCH_AR_CUDA_MEASUREMENT_POLICY: &str = "vllm_selfbench_ar_model_step_cuda_v1";
 /// Single-sample latency plus a separate >= 2 s power window (schema 8, vLLM).
 pub const FPM_FORWARD_POWER_MEASUREMENT_POLICY: &str =
     "dynamo_native_single_sample_power_window_v1";
@@ -91,6 +96,12 @@ enum MeasurementPolicy {
     /// Full text autoregressive execution: the complete native vLLM model
     /// step CUDA time, including sampling, with the same sample selection.
     NativeArCudaActualSample,
+    /// Full text autoregressive execution measured by AISim's vLLM
+    /// self-benchmark: one CUDA-event interval per engine step, from the start
+    /// of the worker's `execute_model` to the return of `sample_tokens`, taken
+    /// on single steps. Decode and cached-prefill rows keep the KV seed regimes
+    /// of that protocol.
+    SelfBenchArCudaSample,
     /// Schema 8: single-sample latency with a per-row `power_w` column.
     SingleSamplePowerWindow(&'static str),
 }
@@ -105,6 +116,7 @@ impl MeasurementPolicy {
             Self::SglangNativeFpmMedian => "sglang_native_fpm_radix_seed_median_v1",
             Self::NativeCudaActualSample => FPM_NATIVE_CUDA_MEASUREMENT_POLICY,
             Self::NativeArCudaActualSample => FPM_NATIVE_AR_CUDA_MEASUREMENT_POLICY,
+            Self::SelfBenchArCudaSample => FPM_SELFBENCH_AR_CUDA_MEASUREMENT_POLICY,
             Self::SingleSamplePowerWindow(name) => name,
         }
     }
@@ -118,6 +130,7 @@ impl MeasurementPolicy {
             | Self::SglangNativeFpmMedian
             | Self::NativeCudaActualSample
             | Self::NativeArCudaActualSample
+            | Self::SelfBenchArCudaSample
             | Self::SingleSamplePowerWindow(_) => None,
         }
     }
@@ -129,6 +142,7 @@ impl MeasurementPolicy {
             | Self::PerRowFullGrid
             | Self::NativeCudaActualSample
             | Self::NativeArCudaActualSample
+            | Self::SelfBenchArCudaSample
             | Self::SingleSamplePowerWindow(_) => None,
             Self::VllmNativeFpmMedian => Some("glm53flash_prefix_cache_real_seed_v1"),
             Self::SglangNativeFpmMedian => Some("glm53flash_sglang_radix_real_seed_v1"),
@@ -142,10 +156,32 @@ impl MeasurementPolicy {
             | Self::PerRowFullGrid
             | Self::NativeCudaActualSample
             | Self::NativeArCudaActualSample
+            | Self::SelfBenchArCudaSample
             | Self::SingleSamplePowerWindow(_) => None,
             Self::VllmNativeFpmMedian => Some("dynamo_vllm_instrumented_scheduler_fpm_wall_time"),
             Self::SglangNativeFpmMedian => Some("sglang_native_fpm_rank0_device_timer_wall_time"),
         }
+    }
+
+    /// The sidecar and every row declare `timing_scope: model_step_cuda`, and
+    /// every row carries its sample reduction and source sample count.
+    fn model_step_cuda(self) -> bool {
+        matches!(
+            self,
+            Self::NativeCudaActualSample
+                | Self::NativeArCudaActualSample
+                | Self::SelfBenchArCudaSample
+        )
+    }
+
+    /// Model-step CUDA time of full text autoregressive execution: the rows
+    /// carry the legacy execution identity, and the cells cannot price a
+    /// speculative verify step.
+    fn autoregressive_model_step_cuda(self) -> bool {
+        matches!(
+            self,
+            Self::NativeArCudaActualSample | Self::SelfBenchArCudaSample
+        )
     }
 }
 /// `kv_seed_regime` marker for rows whose KV state the collector could not
@@ -250,8 +286,10 @@ pub struct FpmForwardCell {
     /// do not inherit the fabricated rows' extrapolated KV ceilings.
     pub direct_decode: BTreeMap<u32, BTreeMap<u32, f64>>,
     pub direct_decode_rungs: Vec<u32>,
-    /// Loaded under the autoregressive native CUDA policy: no speculative timing.
+    /// Loaded under an autoregressive model-step CUDA policy: no speculative timing.
     pub native_ar_only: bool,
+    /// The sidecar `measurement_policy` of the pair this cell was loaded from.
+    pub measurement_policy: &'static str,
     pub(crate) has_power_column: bool,
     /// Diagnostic state only; no change to table identity, values, or schema.
     warned_fmha_model_modes: Mutex<BTreeSet<String>>,
@@ -656,7 +694,8 @@ fn validate_sidecar(
         (
             Some(
                 policy @ (FPM_NATIVE_CUDA_MEASUREMENT_POLICY
-                | FPM_NATIVE_AR_CUDA_MEASUREMENT_POLICY),
+                | FPM_NATIVE_AR_CUDA_MEASUREMENT_POLICY
+                | FPM_SELFBENCH_AR_CUDA_MEASUREMENT_POLICY),
             ),
             Some(7),
             "vllm",
@@ -666,10 +705,14 @@ fn validate_sidecar(
                     "native CUDA FPM sidecar requires timing_scope=model_step_cuda".into(),
                 ));
             }
-            if policy == FPM_NATIVE_AR_CUDA_MEASUREMENT_POLICY {
-                MeasurementPolicy::NativeArCudaActualSample
-            } else {
-                MeasurementPolicy::NativeCudaActualSample
+            match policy {
+                FPM_NATIVE_AR_CUDA_MEASUREMENT_POLICY => {
+                    MeasurementPolicy::NativeArCudaActualSample
+                }
+                FPM_SELFBENCH_AR_CUDA_MEASUREMENT_POLICY => {
+                    MeasurementPolicy::SelfBenchArCudaSample
+                }
+                _ => MeasurementPolicy::NativeCudaActualSample,
             }
         }
         _ => {
@@ -893,10 +936,7 @@ fn load_pair(
     } else {
         None
     };
-    let native_cuda_columns = if matches!(
-        measurement_policy,
-        MeasurementPolicy::NativeCudaActualSample | MeasurementPolicy::NativeArCudaActualSample
-    ) {
+    let native_cuda_columns = if measurement_policy.model_step_cuda() {
         Some([
             reader.col("timing_scope")?,
             reader.col("measurement_reduction")?,
@@ -1123,7 +1163,7 @@ fn load_pair(
             .iter()
             .map(String::as_str)
             .eq(LEGACY_EXECUTION_IDENTITY);
-        if measurement_policy == MeasurementPolicy::NativeArCudaActualSample && !legacy_execution {
+        if measurement_policy.autoregressive_model_step_cuda() && !legacy_execution {
             return Err(structural(format!(
                 "FPM row {index}: AR native CUDA policy requires full text autoregressive execution"
             )));
@@ -1233,6 +1273,9 @@ fn load_pair(
         // their latency value is healed by the replacement pass below, after
         // the duplicate/collision checks.
         let kv_seed_regime = row.str_optional(kv_seed_col)?.unwrap_or("");
+        // Self-benchmark CUDA rows are legacy-execution rows of the single-step
+        // protocol: like single-sample rows they keep every KV seed regime and
+        // the fake-fallback healing below, so that policy is not listed here.
         if (measurement_policy == MeasurementPolicy::NativeArCudaActualSample || !legacy_execution)
             && (workload_kind == "decode" || total_kv_read_tokens > 0)
             && kv_seed_regime != FPM_KV_SEED_REAL_KV
@@ -1426,7 +1469,8 @@ fn load_pair(
                 direct_prefill_by_tokens: OnceLock::new(),
                 direct_decode: BTreeMap::new(),
                 direct_decode_rungs: Vec::new(),
-                native_ar_only: measurement_policy == MeasurementPolicy::NativeArCudaActualSample,
+                native_ar_only: measurement_policy.autoregressive_model_step_cuda(),
+                measurement_policy: measurement_policy.name(),
                 has_power_column: power_col.is_some(),
                 warned_fmha_model_modes: Mutex::new(BTreeSet::new()),
             },
@@ -2373,6 +2417,300 @@ pub(crate) mod tests {
             } else {
                 assert!(table.cells().is_err(), "accepted {mutation}");
             }
+        }
+    }
+
+    /// The default fixture as an autoregressive model-step CUDA pair: legacy
+    /// execution identity, single-sample evidence under `policy`, and
+    /// `decode_regime` on every decode row. Prefill rows carry `real_kv`,
+    /// which both autoregressive CUDA policies admit, so the two policies
+    /// differ on the decode regime alone.
+    fn ar_cuda_rows(policy: &'static str, decode_regime: Option<&'static str>) -> Vec<RowSpec> {
+        default_rows()
+            .into_iter()
+            .map(|mut row| {
+                row.execution = Some(LEGACY_EXECUTION_IDENTITY);
+                row.kv_seed_regime = if row.workload_kind == "decode" {
+                    decode_regime
+                } else {
+                    Some(FPM_KV_SEED_REAL_KV)
+                };
+                row.native_cuda = Some(NativeCudaSampleSpec {
+                    policy,
+                    scope: "model_step_cuda",
+                    reduction: "single_sample",
+                    source_sample_count: 1,
+                });
+                row
+            })
+            .collect()
+    }
+
+    #[test]
+    fn selfbench_cuda_policy_admits_kv_regimes_the_native_ar_policy_refuses() {
+        for regime in [
+            Some(FPM_KV_SEED_REAL_KV),
+            Some(FPM_KV_SEED_FAKE_FALLBACK),
+            Some("skip:dense_model_content_insensitive"),
+            Some("skip:moe_tp_balanced_by_construction"),
+            Some("legacy"),
+            None,
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            write_pair(
+                tmp.path(),
+                &ar_cuda_rows(FPM_SELFBENCH_AR_CUDA_MEASUREMENT_POLICY, regime),
+            );
+            let table = loaded_table(tmp.path());
+            let cell = table
+                .select_cell(&default_identity(4), "org/model-a", None)
+                .unwrap_or_else(|err| panic!("{regime:?}: {err}"));
+            assert!(cell.native_ar_only);
+            assert_eq!(
+                cell.measurement_policy,
+                FPM_SELFBENCH_AR_CUDA_MEASUREMENT_POLICY
+            );
+            // The fixture records 7 ms at B8/KV4096.
+            assert_eq!(decode_curves(&cell.decode)[&8][&4096], 7.0);
+            if regime == Some(FPM_KV_SEED_FAKE_FALLBACK) {
+                // No real rung anchors the four fabricated ones: their values
+                // stay, and the measured-only curves omit them.
+                assert_eq!(table.kept_fake_fallback_rows().unwrap(), 4);
+                assert!(cell.direct_decode.is_empty());
+            } else {
+                assert_eq!(table.kept_fake_fallback_rows().unwrap(), 0);
+                assert_eq!(cell.direct_decode[&8][&4096], 7.0);
+            }
+
+            let tmp = tempfile::tempdir().unwrap();
+            write_pair(
+                tmp.path(),
+                &ar_cuda_rows(FPM_NATIVE_AR_CUDA_MEASUREMENT_POLICY, regime),
+            );
+            let native = loaded_table(tmp.path()).cells().map(|_| ());
+            if regime == Some(FPM_KV_SEED_REAL_KV) {
+                native.unwrap();
+            } else {
+                let err = native.unwrap_err().to_string();
+                assert!(
+                    err.contains("requires real_kv provenance"),
+                    "{regime:?}: {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn selfbench_cuda_policy_loads_a_pair_without_the_kv_seed_column_like_single_sample() {
+        let rows = |policy: Option<&'static str>| -> Vec<RowSpec> {
+            default_rows()
+                .into_iter()
+                .map(|mut row| {
+                    row.execution = Some(LEGACY_EXECUTION_IDENTITY);
+                    row.native_cuda = policy.map(|policy| NativeCudaSampleSpec {
+                        policy,
+                        scope: "model_step_cuda",
+                        reduction: "single_sample",
+                        source_sample_count: 1,
+                    });
+                    row
+                })
+                .collect()
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        write_pair(
+            tmp.path(),
+            &rows(Some(FPM_SELFBENCH_AR_CUDA_MEASUREMENT_POLICY)),
+        );
+        let selfbench = loaded_table(tmp.path());
+        let actual = &selfbench.cells().unwrap()[0];
+        let legacy_dir = tempfile::tempdir().unwrap();
+        write_pair(legacy_dir.path(), &rows(None));
+        let legacy = loaded_table(legacy_dir.path());
+        let expected = &legacy.cells().unwrap()[0];
+        assert_eq!(expected.measurement_policy, FPM_FORWARD_MEASUREMENT_POLICY);
+        assert!(!expected.native_ar_only);
+        // Same rows, same stored values and domains: the policy changes which
+        // clock the latency names, never the latency.
+        assert_eq!(
+            format!("{:?}", actual.prefill),
+            format!("{:?}", expected.prefill)
+        );
+        assert_eq!(
+            decode_curves(&actual.decode),
+            decode_curves(&expected.decode)
+        );
+        assert_eq!(actual.direct_prefill, expected.direct_prefill);
+        assert_eq!(actual.direct_decode, expected.direct_decode);
+        assert_eq!(actual.prefill_domain, expected.prefill_domain);
+        assert_eq!(actual.decode_domain, expected.decode_domain);
+        // The same pair under the native AR policy has no real_kv provenance.
+        let tmp = tempfile::tempdir().unwrap();
+        write_pair(
+            tmp.path(),
+            &rows(Some(FPM_NATIVE_AR_CUDA_MEASUREMENT_POLICY)),
+        );
+        let err = loaded_table(tmp.path()).cells().unwrap_err().to_string();
+        assert!(err.contains("requires real_kv provenance"), "{err}");
+    }
+
+    /// A fabricated-KV top rung under the self-benchmark CUDA policy is healed
+    /// from its station's real rungs, as under the single-sample policy.
+    #[test]
+    fn selfbench_cuda_policy_heals_a_fake_fallback_rung_from_real_rungs() {
+        let rows: Vec<RowSpec> = acceptance_ladder()
+            .into_iter()
+            .map(|mut row| {
+                row.execution = Some(LEGACY_EXECUTION_IDENTITY);
+                row.native_cuda = Some(NativeCudaSampleSpec {
+                    policy: FPM_SELFBENCH_AR_CUDA_MEASUREMENT_POLICY,
+                    scope: "model_step_cuda",
+                    reduction: "actual_upper_median",
+                    source_sample_count: 3,
+                });
+                row
+            })
+            .collect();
+        let tmp = tempfile::tempdir().unwrap();
+        write_pair(tmp.path(), &rows);
+        let table = loaded_table(tmp.path());
+        let cell = &table.cells().unwrap()[0];
+        let curves = decode_curves(&cell.decode);
+        assert_eq!(curves[&128][&258018], acceptance_healed_value());
+        // An upper median of three steps is one real step: stored as recorded.
+        assert_eq!(curves[&128][&131072], 41.511948);
+        assert_eq!(table.replaced_fake_fallback_rows().unwrap(), 1);
+        assert_eq!(table.kept_fake_fallback_rows().unwrap(), 0);
+        assert_eq!(
+            cell.direct_decode[&128].keys().copied().collect::<Vec<_>>(),
+            vec![32768, 65536, 131072]
+        );
+    }
+
+    #[test]
+    fn selfbench_cuda_policy_rejects_other_clocks_identities_and_reductions() {
+        let speculative_execution = speculative_rows()[0].execution.unwrap();
+        for (mutation, expected) in [
+            ("sidecar_clock", "requires timing_scope=model_step_cuda"),
+            (
+                "sidecar_clock_missing",
+                "requires timing_scope=model_step_cuda",
+            ),
+            ("schema_six", "unsupported FPM measurement_policy"),
+            ("row_clock", "timing/reduction/count contract mismatch"),
+            ("row_policy", "measurement_policy must match sidecar"),
+            ("speculation", "requires full text autoregressive execution"),
+            (
+                "config_bound",
+                "requires full text autoregressive execution",
+            ),
+            ("phase", "requires full text autoregressive execution"),
+            ("modality", "requires full text autoregressive execution"),
+            ("zero_count", "timing/reduction/count contract mismatch"),
+            ("median_of_one", "timing/reduction/count contract mismatch"),
+            (
+                "single_of_three",
+                "timing/reduction/count contract mismatch",
+            ),
+            ("bad_reduction", "timing/reduction/count contract mismatch"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut rows = ar_cuda_rows(
+                FPM_SELFBENCH_AR_CUDA_MEASUREMENT_POLICY,
+                Some("skip:dense_model_content_insensitive"),
+            );
+            for row in &mut rows {
+                let sample = row.native_cuda.as_mut().unwrap();
+                match mutation {
+                    "row_clock" => sample.scope = "scheduler_wall_time",
+                    "row_policy" => sample.policy = FPM_NATIVE_AR_CUDA_MEASUREMENT_POLICY,
+                    "speculation" => row.execution = Some(speculative_execution),
+                    "config_bound" => {
+                        row.execution.as_mut().unwrap()[0] =
+                            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+                    }
+                    "phase" => row.execution.as_mut().unwrap()[1] = "decoder_bounded",
+                    "modality" => row.execution.as_mut().unwrap()[3] = "image",
+                    "zero_count" => sample.source_sample_count = 0,
+                    "median_of_one" => sample.reduction = "actual_upper_median",
+                    "single_of_three" => sample.source_sample_count = 3,
+                    "bad_reduction" => sample.reduction = "mean",
+                    _ => {}
+                }
+            }
+            write_pair_with(tmp.path(), &rows, |metadata| {
+                match mutation {
+                    "sidecar_clock" => {
+                        metadata.insert("timing_scope".into(), "scheduler_wall_time".into());
+                    }
+                    "sidecar_clock_missing" => {
+                        metadata.remove("timing_scope");
+                    }
+                    "schema_six" => {
+                        metadata.insert("schema_version".into(), 6.into());
+                    }
+                    "row_policy" => {
+                        metadata.insert(
+                            "measurement_policy".into(),
+                            FPM_SELFBENCH_AR_CUDA_MEASUREMENT_POLICY.into(),
+                        );
+                    }
+                    _ => {}
+                };
+            });
+            let err = loaded_table(tmp.path()).cells().unwrap_err().to_string();
+            assert!(err.contains(expected), "{mutation}: {err}");
+        }
+        // The sidecar names the policy, but the rows lack its evidence columns.
+        let tmp = tempfile::tempdir().unwrap();
+        let rows: Vec<RowSpec> = default_rows()
+            .into_iter()
+            .map(|row| RowSpec {
+                execution: Some(LEGACY_EXECUTION_IDENTITY),
+                ..row
+            })
+            .collect();
+        write_pair_with(tmp.path(), &rows, |metadata| {
+            metadata.insert(
+                "measurement_policy".into(),
+                FPM_SELFBENCH_AR_CUDA_MEASUREMENT_POLICY.into(),
+            );
+            metadata.insert("timing_scope".into(), "model_step_cuda".into());
+        });
+        let err = loaded_table(tmp.path()).cells().unwrap_err().to_string();
+        assert!(
+            err.contains("parquet column \"timing_scope\" missing"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn selfbench_cuda_policy_is_bound_to_the_vllm_backend() {
+        for backend in ["sglang", "trtllm"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let rows: Vec<RowSpec> = ar_cuda_rows(
+                FPM_SELFBENCH_AR_CUDA_MEASUREMENT_POLICY,
+                Some(FPM_KV_SEED_REAL_KV),
+            )
+            .into_iter()
+            .map(|row| RowSpec { backend, ..row })
+            .collect();
+            write_pair_with(tmp.path(), &rows, |metadata| {
+                metadata.insert("backend".into(), backend.into());
+            });
+            let table = FpmForwardTable::new_with_replacement(
+                tmp.path().to_path_buf(),
+                "b200_sxm",
+                backend,
+                "0.25.1",
+                true,
+            );
+            let err = table.cells().unwrap_err().to_string();
+            assert!(
+                err.contains("unsupported FPM measurement_policy")
+                    && err.contains(FPM_SELFBENCH_AR_CUDA_MEASUREMENT_POLICY),
+                "{backend}: {err}"
+            );
         }
     }
 
@@ -4149,6 +4487,7 @@ pub(crate) mod tests {
             "sglang_native_fpm_radix_seed_median_v1",
             FPM_NATIVE_CUDA_MEASUREMENT_POLICY,
             FPM_NATIVE_AR_CUDA_MEASUREMENT_POLICY,
+            FPM_SELFBENCH_AR_CUDA_MEASUREMENT_POLICY,
         ];
         // (8, old policy).
         for policy in old_policies {

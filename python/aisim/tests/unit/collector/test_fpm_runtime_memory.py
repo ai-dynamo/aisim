@@ -28,7 +28,7 @@ from .test_fpm_forward import _MODEL_CONFIGS, _args, _mixed_attention_config
 from .test_fpm_profile_collection import _plan, _profile, no_models_or_timing_data  # noqa: F401
 from .test_fpm_runner import _cell, _native_payload, _write_provenance
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("dynamo_vllm_producer")]
 
 
 def _typed(module, name):

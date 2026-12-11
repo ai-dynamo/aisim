@@ -29,7 +29,7 @@ from .collector.test_fpm_repeatability import _write_campaign
 from .test_support_serving_validation import materialized_workload, write_server_tokenization  # noqa: F401
 from .test_support_validation import validation_case  # noqa: F401
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("dynamo_vllm_producer")]
 
 
 def _write(path, value):

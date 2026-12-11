@@ -24,7 +24,7 @@ from aisim.support import runtime
 
 from .test_onboard_runtime import _completed_runtime_collection
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("dynamo_vllm_producer")]
 
 
 def _write(path, value):

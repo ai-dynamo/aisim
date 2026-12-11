@@ -20,7 +20,7 @@ from aisim.support.config_profile import derive_profile, load_model_config
 from aisim.support.fpm import fpm_cli_args
 from aisim.support.schema import SupportRequest
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("dynamo_vllm_producer")]
 
 
 def _snapshot(tmp_path):

@@ -20,7 +20,7 @@ from types import SimpleNamespace
 import pytest
 from collector.fpm_forward.slurm import SlurmCellRunner
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("dynamo_vllm_producer")]
 
 
 @pytest.fixture

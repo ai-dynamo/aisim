@@ -16,7 +16,7 @@ from aisim.support.schema import SupportRequest
 from .collector.test_fpm_measurement_evidence import _remove_execution_protocol
 from .test_onboard_finalization_quality import assessed_collection  # noqa: F401
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("dynamo_vllm_producer")]
 
 
 def _legacy_execution(case):

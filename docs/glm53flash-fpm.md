@@ -425,6 +425,16 @@ refuses a collection deployment that differs from the accepted probe.
 
 The request must follow these rules:
 
+- `collection.vllm_producer` is `dynamo`. The producer above replaces Dynamo's
+  vLLM scheduler, so the cell runs Dynamo's vLLM worker. AISim's own vLLM
+  launcher, which a new request names by default, does not run the adapter, and
+  the planner refuses a GLM-5.3-Flash collection of that launcher with a
+  message that names `--fpm-vllm-producer dynamo`. The Dynamo producer needs
+  a Dynamo vLLM runtime image whose worker has `--benchmark-mode`.
+  `aisim onboard init --vllm-producer dynamo` sets the field. A request
+  without the field is collected by Dynamo's worker, and `onboard init` writes
+  `dynamo` by itself for a profile that holds an accepted runtime probe. See
+  [vLLM producers](perf-model/fpm-self-service/implementation.md#vllm-producers).
 - `collection.warmup_iterations` is 0. The producer runs its own warm-ups and
   refuses a global warm-up. `aisim onboard init --warmup-iterations 0` sets
   it. Set it before the runtime probe: a request whose count differs from the

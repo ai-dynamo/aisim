@@ -85,3 +85,18 @@ def raw_data_coordinates(monkeypatch: pytest.MonkeyPatch) -> None:
     compilation. Request it with ``pytest.mark.usefixtures``.
     """
     monkeypatch.setenv("AIC_ALLOW_UNLISTED_VERSIONS", "1")
+
+
+@pytest.fixture
+def dynamo_vllm_producer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Select Dynamo's vLLM worker as the producer of every vLLM plan a test builds without naming one.
+
+    A new FPM campaign of the vLLM backend takes AISim's own launcher (``--fpm-vllm-producer aisim``), and a new
+    onboarding request names it (``collection.vllm_producer``). The test modules that exercise the cells of
+    Dynamo's worker (its command, power window, runtime observers, model adapters and saved plans) name this
+    fixture in their ``pytestmark``. It has the effect of ``--fpm-vllm-producer dynamo`` on every collector
+    command line and argument namespace of the module, and it makes ``aisim onboard init`` write the request
+    form that names no producer, which Dynamo's worker collects, as it did before the option existed.
+    """
+    monkeypatch.setattr("aisim.fpm_contract.FPM_DEFAULT_VLLM_PRODUCER", "dynamo")
+    monkeypatch.setattr("aisim.support.cli.FRESH_REQUEST_VLLM_PRODUCER", None)

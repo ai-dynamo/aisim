@@ -16,7 +16,7 @@ import yaml
 
 from .test_fpm_profile_collection import no_models_or_timing_data  # noqa: F401
 
-pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("no_models_or_timing_data")]
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("no_models_or_timing_data", "dynamo_vllm_producer")]
 
 
 @pytest.fixture(autouse=True)

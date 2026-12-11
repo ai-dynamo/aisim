@@ -406,13 +406,31 @@ def test_the_vllm_engine_settings_of_a_plan_are_refused_by_name(tmp_path, option
         ({"backend": "sglang", "fpm_measure_power": None}, False),
         ({"backend": "sglang", "fpm_measure_power": False}, False),
         ({"backend": "sglang", "fpm_measure_power": True}, True),
-        ({"backend": "vllm"}, True),
-        ({"backend": "vllm", "fpm_measure_power": False}, False),
-        ({}, True),
+        # Dynamo's vLLM worker is the one producer with a power window, and the option is on for it by default.
+        ({"backend": "vllm", "fpm_vllm_producer": "dynamo"}, True),
+        ({"backend": "vllm", "fpm_vllm_producer": "dynamo", "fpm_measure_power": False}, False),
+        ({"fpm_vllm_producer": "dynamo"}, True),
+        # AISim's vLLM launcher has none, like the SGLang launcher, and it is the producer of a new vLLM plan.
+        ({"backend": "vllm"}, False),
+        ({}, False),
+        ({"backend": "vllm", "fpm_vllm_producer": "aisim", "fpm_measure_power": False}, False),
+        ({"backend": "vllm", "fpm_vllm_producer": "aisim", "fpm_measure_power": True}, True),
     ],
-    ids=["sglang", "sglang-unset", "sglang-off", "sglang-on", "vllm", "vllm-off", "no-backend"],
+    ids=[
+        "sglang",
+        "sglang-unset",
+        "sglang-off",
+        "sglang-on",
+        "vllm-dynamo",
+        "vllm-dynamo-off",
+        "no-backend-dynamo",
+        "vllm",
+        "no-backend",
+        "vllm-aisim-off",
+        "vllm-aisim-on",
+    ],
 )
-def test_the_power_option_is_off_by_default_for_sglang_alone(arguments, measured):
+def test_the_power_option_is_on_by_default_for_dynamos_vllm_worker_alone(arguments, measured):
     values = {"fpm_max_gpus": 2, "fpm_prefill_cudagraph_policy": "runtime", **arguments}
 
     assert FPMCollectionOptions.from_args(argparse.Namespace(**values)).measure_power is measured

@@ -19,10 +19,11 @@ each example; replace deployment placeholders with inspected runtime facts.
 | [D: Native aggregated capture](#example-d-collect-native-fpm-from-an-aggregated-worker) | Your aggregated deployment or completed native files | Shared capture requirements and a pinned SGLang worker recipe |
 | [E: SGLang self-benchmark](#example-e-collect-an-sglang-profile-with-the-collector) | A stock SGLang 0.5.22 or 0.5.23 image and a model the collector resolves | One-H200 collection with the collector entry point, pair check and SDK query; no guided `onboard` commands |
 | [F: Qwen3-32B-FP8 TP2 with power](#example-f-collect-a-qwen3-32b-fp8-tp2-profile-with-measured-power) | A pinned local checkpoint and the public Dynamo vLLM 0.34.0 image | Two-H200 aggregated collection on Slurm with measured power, then a watts prediction; no memory finalization |
+| [G: Qwen3-0.6B with the default producer](#example-g-collect-a-qwen3-06b-profile-with-the-default-vllm-producer) | A cached Hub snapshot, declared memory and a stock vLLM 0.35.0 image; no Dynamo image | One-GPU aggregated collection on Slurm with AISim's own launcher, GPU-timed rows, pair check and Replay; no memory finalization |
 
 For end-to-end offline profiling with your own workload, use the
 [E2E-to-GBDT walkthrough](e2e-gbdt.md). Examples C and D provide native capture
-settings for that route; Examples A, B, E and F use self-benchmark timing tables.
+settings for that route; Examples A, B, E, F and G use self-benchmark timing tables.
 For TRT-LLM, aggregated or P/D, the [TRT-LLM setup page](native-trtllm-setup.md)
 holds the launch commands and capture checks.
 
@@ -317,10 +318,23 @@ init_args=(
   --moe-tensor-parallel 4 --moe-expert-parallel 1
   --context-length 8192 --max-num-tokens 8192 --max-batch-size 256
   --gpu-memory-utilization 0.90 --prefill-cudagraph-policy runtime
+  --vllm-producer dynamo
   --input-tokens 1024 --output-tokens 32 --concurrency 4 --request-count 8
 )
 aisim onboard init "${init_args[@]}" --output "$FPM_RUN/draft-request.yaml"
 ```
+
+`--vllm-producer dynamo` selects Dynamo's vLLM worker for this campaign, which
+needs a Dynamo vLLM runtime image whose worker has `--benchmark-mode`. The
+profile's memory stays pending here, and
+[B5](#b5-finalize-memory-and-check-queries) resolves it from the memory
+observations of that worker. Without the flag, a new request collects with
+AISim's own launcher in a stock vLLM image, which times the GPU step on vLLM
+0.35.0 and later and runs no memory observer: use it for a profile whose memory
+is already resolved, pass a stock vLLM image as `--image`, and leave out the
+memory finalization of B5. See
+[vLLM producers](implementation.md#vllm-producers) and
+[Example G](#example-g-collect-a-qwen3-06b-profile-with-the-default-vllm-producer).
 
 `FPM_VLLM_VERSION` is the backend identity label for this campaign. Replace the
 illustrative custom label with your chosen version or build label; it need not
@@ -404,8 +418,9 @@ collect_args=(
 aisim onboard collect-fpm "${collect_args[@]}"
 ```
 
-If useful, add `--dynamo-version YOUR_DYNAMO_BUILD_LABEL` to record collection
-provenance. It does not select a template or validate the backend/runtime.
+If useful, add `--dynamo-version YOUR_DYNAMO_BUILD_LABEL` to record the
+provenance of this Dynamo-producer collection. It does not select a template or
+validate the backend/runtime.
 
 Set the final `--model-cache` component to the pinned checkpoint directory
 relative to the PVC root; use `.` when its weights and config are at that root.
@@ -433,7 +448,7 @@ profile, runtime and output arguments. The collector plan is authoritative for
 admitted cells: for this one-topology aggregated request, expect prefill and
 decode cells, or investigate omissions. The exact grid and point count remain
 runtime-determined. AISim bounds context and scheduled new tokens
-separately; Dynamo generates feasible points from those limits and the initialized
+separately; the self-benchmark generates feasible points from those limits and the initialized
 engine's capture configuration. Runtime graph policy does not force a prefill
 capture limit of 2,048 or assume prefill and decode execute the same graph.
 
@@ -1167,6 +1182,7 @@ init_args=(
   --tensor-parallel 2 --attention-data-parallel 1
   --context-length 40960 --max-num-tokens 8192 --max-batch-size 256
   --gpu-memory-utilization 0.90 --prefill-cudagraph-policy runtime
+  --vllm-producer dynamo
 )
 aisim onboard init "${init_args[@]}" --output "$FPM_RUN/draft-request.yaml"
 ```
@@ -1174,7 +1190,11 @@ aisim onboard init "${init_args[@]}" --output "$FPM_RUN/draft-request.yaml"
 Save the draft, review and accept the profile, then create `request.yaml` as
 in [B1](#b1-prepare-the-campaign), using configuration key `tp2` in place of
 `tp4` in the checkpoint commands. Keep this example's `init_args` for both
-draft and final requests. The request measures power by default; see the
+draft and final requests. Power is measured by Dynamo's vLLM worker only, so
+the request names `--vllm-producer dynamo`; such a request measures power by
+default and needs a Dynamo vLLM runtime image whose worker has
+`--benchmark-mode`, as the image of F2 is. The default producer, AISim's own
+launcher, measures no power. See the
 [collection requirement](../power.md#collection-requirement).
 
 ### F2. Plan and preview on Slurm
@@ -1276,3 +1296,198 @@ its `Qwen/Qwen3-32B-FP8` identity, follow the
 These watts are development data until they are
 compared with measured GPU power end to end; see
 [measured validation](../power.md#measured-validation).
+
+## Example G: collect a Qwen3-0.6B profile with the default vLLM producer
+
+This example collects a whole-forward table with the default vLLM producer:
+AISim's own launcher in a stock vLLM image, with no Dynamo image, no etcd and no
+`--vllm-producer` flag. `Qwen/Qwen3-0.6B` runs as one aggregated TP1 worker on
+one GPU, with vLLM 0.35.0 on Slurm, so the rows hold the GPU time of the model
+step. The stages are those of
+[Example B](#example-b-collect-a-minimax-m27-tp4-profile); this example gives
+the inputs and states what differs. Its values belong to this campaign and are
+not defaults for another model. The
+[evidence record](../../../benchmarks/evidence/fpm_vllmbench_gpu_timing_20261210/README.md#collector-cells-guided-onboarding-without-dynamo)
+holds a run of these inputs and says what stood in for the cluster and the
+image.
+
+### G1. Prepare the campaign
+
+Two things differ from Example B. The profile declares its memory, because the
+launcher runs no memory observer: with pending memory a plan that names its
+vLLM version carries a note, and `onboard finalize` cannot resolve the memory
+with this producer: on the collected campaign it stops with the same note, and
+the `commands.json` of such a plan holds no `finalize` command. The timings
+can still be collected on an image whose vLLM release the launcher starts on
+and the memory observers are not audited for, such as the 0.35.0 of this
+example. On an audited release that the launcher starts on (0.33.0 and its
+patch releases) the note names the collector's refusal instead, and no cell
+runs. On a release older than 0.33.0 no cell runs either: the note says that
+the launcher does not start there, and the one way out it names is the Dynamo
+producer on a release that its memory observers are audited for, which needs
+a Dynamo vLLM runtime image whose worker has `--benchmark-mode`. A request
+that names no version, as this one, gets the note with the first `--execute`,
+once the version of the image is read and before a cell starts. And the model
+is a Hub ID that the engine loads offline from a cache, so the request pins
+the 40-character commit of the cached snapshot
+([why](implementation.md#check-timing-readiness-before-full-collection)).
+
+```bash
+export FPM_RUN=/absolute/new/path/qwen3-06b-l40s-tp1
+export FPM_HUB=/absolute/path/to/huggingface/hub
+export FPM_MODEL_REVISION=c1899de289a04d12100db370d81485cdf75e47ca
+export FPM_SNAPSHOT="$FPM_HUB/models--Qwen--Qwen3-0.6B/snapshots/$FPM_MODEL_REVISION"
+mkdir -p "$(dirname "$FPM_RUN")"
+mkdir "$FPM_RUN"
+aisim onboard checkpoint --file "$FPM_RUN/onboarding-checkpoint.json"
+cat > "$FPM_RUN/resource-overrides.yaml" <<'YAML'
+fmha_quant_mode: bfloat16
+kv_cache_dtype: bfloat16
+weights_bytes: 1192099840
+activations_bytes: 73400320
+runtime_overhead_bytes: 3758096384
+comm_overhead_bytes: 0
+provenance: config.json of the pinned snapshot (torch_dtype bfloat16); the KV cache follows the model dtype; the four byte values are reviewed planning estimates, declared for this campaign
+YAML
+
+init_args=(
+  --model Qwen/Qwen3-0.6B
+  --model-config "$FPM_SNAPSHOT/config.json"
+  --model-revision "$FPM_MODEL_REVISION"
+  --resource-overrides "$FPM_RUN/resource-overrides.yaml"
+  --gpu l40s --interconnect pcie
+  --worker-type aggregated --tensor-parallel 1
+  --context-length 1024 --max-num-tokens 256 --max-batch-size 16
+  --gpu-memory-utilization 0.45 --prefill-cudagraph-policy runtime
+  --input-tokens 64 --output-tokens 16 --concurrency 2 --request-count 4
+)
+aisim onboard init "${init_args[@]}" --output "$FPM_RUN/draft-request.yaml"
+```
+
+Save the draft, review and accept the profile, then create `request.yaml` as
+in [B1](#b1-prepare-the-campaign), using configuration key `tp1` in place of
+`tp4` in the checkpoint commands. The four byte values are an input
+declaration: review them for your runtime, as for any
+[declared profile](implementation.md#start-from-a-local-model-config).
+
+**Expected:** the request holds `collection.vllm_producer: aisim` and no
+power key (this producer measures no power), and the memory source of its
+profile is `declared`.
+There is no `--framework-version`: the first execution reads the vLLM version
+of the image, and that version is the label of the dataset.
+
+### G2. Plan and preview on Slurm
+
+```bash
+export FPM_COLLECTION="$FPM_RUN/collection"
+aisim onboard plan \
+  --config "$FPM_RUN/request.yaml" --output-dir "$FPM_COLLECTION"
+
+deployment_args=(
+  --executor slurm
+  --cpus-per-task 16 --cpu-bind cores
+  --image /absolute/path/to/vllm-0.35.0.sqsh
+  --container-mount "$FPM_HUB:/models/hub:ro"
+  --container-mount /absolute/path/to/scratch/vllm-cache:/vllm-cache
+  --extra-env '[{"name":"HF_HUB_OFFLINE","value":"1"},{"name":"HF_HUB_CACHE","value":"/models/hub"},{"name":"VLLM_CACHE_ROOT","value":"/vllm-cache"}]'
+)
+collect_args=(
+  --config "$FPM_COLLECTION/request.yaml"
+  --output-dir "$FPM_COLLECTION"
+  "${deployment_args[@]}"
+)
+aisim onboard collect-fpm "${collect_args[@]}"
+```
+
+The image is a stock vLLM image of release 0.35.0, imported once into a
+SquashFS file with your cluster's container tool. It needs vLLM and nothing of
+Dynamo: the collector stages the launcher's files into every cell and starts
+them by path. A request of this producer must name an image, because the
+Generator's default image is a Dynamo image. Check the release of the image
+against the
+[releases the launcher was run on](../../../python/aisim/collector/README.md#vllm-producers).
+
+Run this preview and the commands of G3 inside an allocation with one node, one
+GPU and 16 CPUs; see the
+[executor requirements](implementation.md#choose-the-collection-executor) and
+the two notes on operation data and kernel caches in
+[F2](#f2-plan-and-preview-on-slurm).
+
+**Expected:** the plan reports `pending_runtime_version`, and the preview says
+to use `--execute --image` to detect the runtime version.
+
+### G3. Run smoke, then formal collection
+
+Run the commands of [B3](#b3-run-smoke-then-formal-collection): smoke, the
+readiness check on `collection/runtime-resolved`, then the formal run.
+
+**Expected from smoke:** the first execution reads vLLM 0.35.0 in the image,
+writes the `runtime-resolved/` child plan, and that plan collects on the clock
+`cuda-event` ([the clock of a plan](implementation.md#vllm-producers)). Both
+cells pass and readiness reports `status: ready`: the prefill points are
+direct-eligible, and the decode points of this dense model carry
+`skip:dense_model_content_insensitive`. Each cell lists the missing worker and
+scheduler CPU records as `warnings`: this producer runs no observer, so these
+records cannot exist and do not block. Without the pinned revision of G1 the
+decode points read `fake_fallback` and readiness is `blocked`.
+
+**Expected from the formal run:** both cells publish. With these inputs the
+prefill cell holds 271 points and the decode cell 83, and the pair under
+`systems/data/l40s/vllm/0.35.0/` holds 354 rows.
+
+### G4. Inspect the published pair
+
+Run the pair check of [B4](#b4-inspect-the-published-pair) with the detected
+label in the path, then check the policy of the rows:
+
+```bash
+export FPM_PARQUET="$FPM_COLLECTION/systems/data/l40s/vllm/0.35.0/fpm_forward_perf.parquet"
+python - "$FPM_PARQUET" <<'PY'
+import json
+import sys
+from pathlib import Path
+import pyarrow.parquet as pq
+
+parquet = Path(sys.argv[1])
+metadata = json.loads(parquet.with_suffix(".metadata.json").read_text())
+frame = pq.read_table(parquet).to_pandas()
+assert metadata["schema_version"] == 7
+assert metadata["measurement_policy"] == "vllm_selfbench_ar_model_step_cuda_v1"
+assert metadata["timing_scope"] == "model_step_cuda"
+assert set(frame["measurement_policy"]) == {metadata["measurement_policy"]}
+assert set(frame["timing_scope"]) == {metadata["timing_scope"]}
+print(frame.groupby(["workload_kind", "kv_seed_regime", "measurement_reduction"]).size())
+PY
+```
+
+**Expected:** the sidecar and every row carry
+`measurement_policy: vllm_selfbench_ar_model_step_cuda_v1` and
+`timing_scope: model_step_cuda`, with metadata schema 7 and no `power_w`. The
+prefill rows carry the regime `n/a` and the decode rows
+`skip:dense_model_content_insensitive`, all with
+`measurement_reduction: single_sample`. A campaign on a vLLM release before
+0.35.0, or with `--timing-source host`, publishes the host-clock wall time
+under `dynamo_native_single_sample_v1` instead; one data root holds one of the
+two ([contract](../methods/whole-forward.md#native-cuda-measured-rows)).
+
+`onboard validate-collection` works as in B4. Expect `execution` to stay
+`incomplete` and the repeatability points to stay `unestablished`: both need the
+runtime observers that this producer does not run
+([vLLM producers](implementation.md#vllm-producers)).
+
+### G5. Run Replay
+
+The memory is declared, so there is no finalization step, and the generated
+examples run on the collection directory itself:
+
+```bash
+aisim predict --config "$FPM_COLLECTION/predict/pilot.yaml" \
+  --output-dir "$FPM_RUN/prediction-fpm" --capture-per-request
+aisim recommend --config "$FPM_COLLECTION/recommend/pilot.yaml" \
+  --output-dir "$FPM_RUN/recommendation-fpm"
+```
+
+**Expected:** the prediction completes its four requests with the estimator
+`fpm_interpolation`. A draft scheme is refused over this table: its rows time
+an autoregressive step and hold no speculative-round timing. As in
+[B6](#b6-run-replay), a completed synthetic run does not establish accuracy.
