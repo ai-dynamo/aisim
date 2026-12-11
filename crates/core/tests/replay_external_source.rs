@@ -2676,10 +2676,13 @@ fn a_cancelled_request_is_released_at_its_router() {
     }
 }
 
-/// The stamps of `record` that are later than `at_ms`. A request's workers
-/// go on after its source has cancelled it: a pass that had committed it runs
-/// to its end, and a handoff action issued earlier is applied when a busy
-/// worker's pass ends. None of that may stamp the record after the terminal.
+/// The stamps of `record` that are dated later than `at_ms`. A request's
+/// workers go on after its source has cancelled it: a pass that had committed
+/// it runs to its end, and a handoff action issued earlier is applied when a
+/// busy worker's pass ends. None of that may stamp the record after the
+/// terminal. Under SGLang's `host_loop` a stamp written before the terminal
+/// can still be dated after it: the pass that launches a prefill forward
+/// dates the prefill's completion at the forward's end.
 fn stamped_after(record: &PerRequestRecord, at_ms: f64) -> Vec<&'static str> {
     [
         ("tokenized_ms", record.tokenized_ms),
@@ -3331,7 +3334,7 @@ fn a_host_loop_disagg_cancellation_waits_for_the_decode_worker_after_observation
 /// retires: here the pass runs from 0 to 2, the forward leaves the one later
 /// stage at 4, and with a 1 ms handoff the request decodes from 5. A request
 /// cancelled at 2.5 or 3.5, while its forward is in that stage, is quiescent
-/// at the cancellation; the stage stays busy for the forwards that follow.
+/// at the cancellation.
 #[test]
 fn a_cancellation_does_not_wait_for_later_pipeline_stages() {
     let piped = || {
@@ -3480,6 +3483,15 @@ fn a_host_loop_cancellation_waits_for_observation_before_quiescence() {
         assert_eq!(
             record(&report, 1).terminal_status,
             ReplayTerminalStatus::Canceled
+        );
+        // The pass that launched the prefill forward ended at 0 and dated
+        // the prefill's completion at 20, before the cancellation at 10.
+        // Nothing is stamped after the terminal.
+        assert_eq!(record(&report, 1).prefill_complete_ms, Some(20.0));
+        assert_eq!(
+            stamped_after(record(&report, 1), 10.0),
+            ["prefill_complete_ms"],
+            "workers={workers}"
         );
         if workers == 2 {
             assert_eq!(
