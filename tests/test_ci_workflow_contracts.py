@@ -1441,9 +1441,9 @@ def test_full_ci_aggregate_checks_every_declared_dependency() -> None:
 def test_fast_ci_owns_static_and_workflow_contract_checks() -> None:
     jobs = _workflow("fast-ci.yml")["jobs"]
 
-    policy_commands = _run_commands(jobs["policy"])
+    contract_step = next(s for s in jobs["policy"]["steps"] if s.get("name") == "Check active workflow contracts")
     static_commands = _run_commands(jobs["python-static"])
-    assert "tests/test_ci_workflow_contracts.py" in policy_commands
+    assert "tests/test_ci_workflow_contracts.py" in contract_step["env"]["WORKFLOW_CONTRACT_TESTS"].split()
     assert "python/aisim/src" in static_commands
     assert "ruff format --check" in static_commands
     assert "python -m compileall" in static_commands
