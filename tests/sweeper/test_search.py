@@ -1740,10 +1740,17 @@ def test_duplicate_failure_cache_preserves_transient_retries(monkeypatch, capsys
 
 
 def test_random_retries_transient_failure_before_exhausting_space(monkeypatch):
+    _assert_transient_retry(monkeypatch, algorithm="random", max_trials=3)
+
+
+def test_bayesian_retries_transient_failure_with_one_attempt_left(monkeypatch):
+    _assert_transient_retry(monkeypatch, algorithm="bayesian", max_trials=2)
+
+
+def _assert_transient_retry(monkeypatch, *, algorithm, max_trials):
     from dataclasses import replace
 
     from aisim.sweeper.result import ReasonCategory
-    from aisim.sweeper.sampler import make_branch_sampler
 
     branch = _branch(_pc())
     branch.knob_choices.update(agg_max_num_batched_tokens=[8192], agg_max_num_seqs=[256])
@@ -1765,10 +1772,10 @@ def test_random_retries_transient_failure_before_exhausting_space(monkeypatch):
         return result
 
     monkeypatch.setattr(search_mod, "_score_prepared", refuse_first)
-    result = Sweeper(
-        runner_factory=_FakeRunnerFactory(runner), sampler_factory=make_branch_sampler, show_progress=False
-    ).run(
-        _config(max_rounds=3, max_trials=3, candidates_per_round=1, max_eval_seconds=None, algorithm="random"),
+    result = Sweeper(runner_factory=_FakeRunnerFactory(runner), show_progress=False).run(
+        _config(
+            max_rounds=3, max_trials=max_trials, candidates_per_round=1, max_eval_seconds=None, algorithm=algorithm
+        ),
     )
     assert runner.calls == 2
     assert result.counts.resource_limited == result.counts.feasible == 1
