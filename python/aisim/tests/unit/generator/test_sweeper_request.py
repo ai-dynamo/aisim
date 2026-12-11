@@ -116,13 +116,16 @@ def _disagg_candidate(**overrides):
     }
 
 
-@pytest.mark.parametrize("dtype", [None, "bfloat16", "fp8", "nvfp4"])
-def test_vllm_candidate_cache_dtype_in_launch_artifacts(dtype):
+@pytest.mark.parametrize(
+    ("dtype", "version"),
+    [(None, "0.20.1"), ("bfloat16", "0.20.1"), ("fp8", "0.20.1"), ("nvfp4", "0.20.1"), ("nvfp4", "0.20.0rc1")],
+)
+def test_vllm_candidate_cache_dtype_in_launch_artifacts(dtype, version):
     request = from_sweeper_candidate(
-        _agg_candidate(kvcache_quant_mode=dtype),
+        _agg_candidate(kvcache_quant_mode=dtype, backend_version=version),
         workload={"isl": 128, "osl": 16},
         model_facts=ModelFacts(is_moe=False),
-        generator_overrides={"K8sConfig": {"k8s_image": "example/vllm:0.20.1"}},
+        generator_overrides={"K8sConfig": {"k8s_image": f"example/vllm:{version}"}},
     )
     artifacts = generate_from_request(request)
     flag = "--kv-cache-dtype"
@@ -132,6 +135,66 @@ def test_vllm_candidate_cache_dtype_in_launch_artifacts(dtype):
             assert flag not in rendered
         else:
             assert re.search(rf"{flag}['\"]?\s+(?:-\s+)?['\"]?{dtype}\b", rendered)
+
+
+@pytest.mark.parametrize("top_level_dtype", [None, "bfloat16"])
+def test_vllm_disagg_preserves_each_roles_resolved_cache_dtype(top_level_dtype):
+    request = from_sweeper_candidate(
+        _disagg_candidate(
+            backend="vllm",
+            backend_version="0.20.1",
+            model_name="Qwen/Qwen3-8B",
+            kvcache_quant_mode=top_level_dtype,
+            forward_pass_estimators={
+                "prefill": {"config": {"kvcache_quant_mode": "fp8"}},
+                "decode": {"config": {"kvcache_quant_mode": "bfloat16"}},
+            },
+            adapters={},
+        ),
+        workload={"isl": 128, "osl": 16},
+        model_facts=ModelFacts(is_moe=False),
+        deployment_target="llm-d-kustomize",
+    )
+    artifacts = generate_from_request(request)
+    for role, dtype in (("prefill", "fp8"), ("decode", "bfloat16")):
+        patch = yaml.safe_load(artifacts[f"patch-{role}.yaml"])
+        args = patch["spec"]["template"]["spec"]["containers"][0]["args"]
+        assert args[args.index("--kv-cache-dtype") + 1] == dtype
+
+
+@pytest.mark.parametrize("version", ["0.10.2", "0.20.1"])
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+def test_llmd_data_parallel_args_match_gpu_allocation(version, mode):
+    if mode == "agg":
+        candidate = _agg_candidate(tp=1, attention_dp=2, replicas=1, used_gpus=2, backend_version=version)
+        patch_names = ["patch-vllm.yaml"]
+    else:
+        candidate = _disagg_candidate(
+            backend="vllm",
+            backend_version=version,
+            model_name="Qwen/Qwen3-8B",
+            prefill_replicas=1,
+            prefill_attention_dp=2,
+            decode_tp=1,
+            decode_moe_tp=1,
+            decode_attention_dp=2,
+            used_gpus=4,
+            adapters={},
+        )
+        patch_names = ["patch-prefill.yaml", "patch-decode.yaml"]
+    request = from_sweeper_candidate(
+        candidate,
+        workload={"isl": 128, "osl": 16},
+        model_facts=ModelFacts(is_moe=False),
+        deployment_target="llm-d-kustomize",
+    )
+    artifacts = generate_from_request(request)
+    for name in patch_names:
+        container = yaml.safe_load(artifacts[name])["spec"]["template"]["spec"]["containers"][0]
+        assert container["resources"] == {"limits": {"nvidia.com/gpu": "2"}, "requests": {"nvidia.com/gpu": "2"}}
+        args = container["args"]
+        assert args[args.index("--data-parallel-size") + 1] == "2"
+        assert args[args.index("--tensor-parallel-size") + 1] == "1"
 
 
 @pytest.mark.parametrize(("dtype", "version"), [("bfloat16", "0.10.2"), ("nvfp4", "0.19.0"), ("int8", "0.34.0")])

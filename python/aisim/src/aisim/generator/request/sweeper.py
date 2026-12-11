@@ -182,8 +182,15 @@ def _role_sizing(
         **cp_params,
     }
     dtype = config.get("kvcache_quant_mode")
+    if backend == "vllm":
+        # FPM profiles can resolve a different cache precision for each role
+        # without setting the user's top-level quantization override.
+        estimator = (config.get("forward_pass_estimators") or {}).get(role) or {}
+        resolved_dtype = (estimator.get("config") or {}).get("kvcache_quant_mode")
+        if resolved_dtype is not None:
+            dtype = resolved_dtype
     if backend == "vllm" and dtype is not None:
-        minimum = {"bfloat16": "0.11.0", "nvfp4": "0.20.0"}
+        minimum = {"bfloat16": "0.11.0", "nvfp4": "0.20.0rc1"}
         dtype = "bfloat16" if dtype == "bf16" else dtype
         if dtype not in ("auto", "bfloat16", "fp8", "nvfp4"):
             raise SweeperCandidateError(f"vLLM cannot represent candidate.config.kvcache_quant_mode={dtype!r}")
