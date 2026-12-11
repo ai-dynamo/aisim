@@ -1209,6 +1209,25 @@ where
             }))
     }
 
+    /// Whether an engine still accounts for `request_id` after its
+    /// cancellation: the pass in flight committed it or, under the SGLang
+    /// host loop, the forward that ran it is not observed yet or the pass in
+    /// flight observes it.
+    pub(crate) fn request_holds_engine_state(
+        &self,
+        scheduler_id: usize,
+        request_id: Uuid,
+    ) -> Result<bool> {
+        if self.request_has_committed_pass(scheduler_id, request_id)? {
+            return Ok(true);
+        }
+        let owner = self.scheduler_owner(scheduler_id)?;
+        Ok(self
+            .required_worker(owner.worker_id)?
+            .engine
+            .holds_cancelled_request(owner.dp_rank, request_id))
+    }
+
     pub(crate) fn drive_ready(
         &mut self,
         now_ms: f64,

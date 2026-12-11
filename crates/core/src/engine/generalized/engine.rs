@@ -536,6 +536,21 @@ impl<C: RankEngine> GeneralizedMockerEngine<C> {
             && self.ranks.iter().all(RankEngine::is_drained)
     }
 
+    /// Whether `dp_rank` still accounts for a cancelled request; see
+    /// [`RankEngine::holds_cancelled_request`].
+    pub fn holds_cancelled_request(&self, dp_rank: u32, request_id: uuid::Uuid) -> bool {
+        let pending_pass = self.pending_pass.as_ref().and_then(|group| {
+            group
+                .by_rank
+                .iter()
+                .find(|pending| pending.dp_rank == dp_rank)
+                .map(|pending| &pending.pending)
+        });
+        self.ranks
+            .get(dp_rank as usize)
+            .is_some_and(|rank| rank.holds_cancelled_request(pending_pass, request_id))
+    }
+
     /// Price one group pass with a single timing query when every executing
     /// rank left its pass unpriced and every idle rank describes its share.
     /// The ranks' work moves out of `scheduled`; the ranks retain their

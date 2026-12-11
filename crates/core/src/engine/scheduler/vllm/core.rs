@@ -4498,6 +4498,7 @@ impl VllmCore {
         let result = EnginePassResult {
             forward_time: ForwardTime::default(),
             committed_requests,
+            observed_requests: Vec::new(),
             // The forward's end and the retry it implies are set when it is
             // priced; `now_ms` holds their place.
             end_ms: now_ms,

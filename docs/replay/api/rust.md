@@ -252,8 +252,8 @@ the same admission queue as `WorkloadDriver`, on aggregated and disaggregated
 topologies. Replay owns the clock: the next instant is the earliest of the next
 engine event and the source's `next_wakeup_ms`, a request to be stepped then
 that may produce nothing, so empty steps are legal. A step is one `pop_ready`
-call, and Replay stamps each returned request's arrival as that instant. Each
-instant `t` runs four phases:
+call followed by one `pop_cancellations` call, and Replay stamps each returned
+request's arrival as that instant. Each instant `t` runs four phases:
 
 1. **Wakeup step**, only if `t` is the source's wakeup or feedback awaits it:
    the source is stepped once, before engine work at `t` settles. Its
@@ -274,7 +274,9 @@ instant `t` runs four phases:
    disaggregated topologies prefill workers start before decode workers.
 
 An instant whose only activity is an empty wakeup step leaves engine state
-untouched, so idle wakeups never change engine timing. Worker removal,
+untouched, so idle wakeups never change engine timing. A step that cancels a
+request is not empty, unless every request it cancels is already at its
+terminal. Worker removal,
 telemetry and scaling never run at an instant while delivered feedback still
 awaits a step. Feedback that only emerges in a later drain pass at that instant
 (a prefill rejection, say) can still bring a reaction after a telemetry or
@@ -285,8 +287,9 @@ Progress rules: after every step at `t` the next wakeup is `None` or finite and
 strictly later than `t` (before the first step it must be finite and no earlier
 than the first instant); a source not drained, with nothing in flight and no
 wakeup, has stalled. Both fail the run with `WorkloadSource`, as do an error the
-source returns, a reused request `uuid` and a rank out of range (ranks are
-validated like spec ranks when the source submits the request). Steps at one
+source returns, a reused request `uuid`, a rank out of range (ranks are
+validated like spec ranks when the source submits the request) and the
+cancellation of a request the source never submitted. Steps at one
 instant are bounded by `Replayer::with_max_source_steps_per_instant` (default
 1,000,000); exceeding it, which only a reaction loop such as a rejected request
 resubmitted at once can, fails with `ResourceLimited` naming the budget and the
@@ -295,7 +298,45 @@ source owns its concurrency and duration, so `run_with_source` refuses
 spec-authored requests or a second runtime input, `max_in_flight`,
 `max_sim_time_ms`, Belady eviction, detokenization latency and
 `ReplayDeterminism::CanonicalV1` with `InvalidSpec`.
-Cancelling requests from the source is not part of this seam.
+
+`pop_cancellations` returns the requests whose client leaves at that step; its
+default returns none. A request already at its client-visible terminal is
+ignored, because a client's abort can race a completion. Any other request
+ends at that instant, wherever it is: at a router, in tokenization, queued or
+running on a worker, or between a prefill and a decode worker.
+
+- The source receives `on_causal_terminal` with `Canceled`, and the report
+  records the request with that terminal status and the output it had
+  received.
+- The source receives no further `on_output_token` for it. A pass that had
+  already committed the request still runs to its completion boundary, as no
+  pass is preempted, and its output for that request is not client-visible.
+- `on_quiescent` follows once no engine accounts for the request: at the same
+  instant, or at the completion boundary of the pass that had committed it.
+  On disaggregated topologies it also waits for the cancelled handoff's
+  cleanup: a prefill or decode worker that is inside a pass, whether or not
+  the pass runs the request, releases it when that pass ends.
+- With SGLang's `host_loop`, a forward is observed one pass after it is
+  launched. Quiescence then waits for the completion boundary of the pass
+  that observes the last forward which ran the request. That holds whether
+  the forward still keeps the request's KV (a decode or a final prefill
+  chunk) or not (an intermediate prefill chunk, whose KV SGLang frees at
+  once), and also when the cancellation arrives during that observing pass.
+  With speculative decoding, the forward after a request's last one still
+  carries it as a finished row, and counts as well. A request that ran no
+  forward, such as one rejected for its length, is quiescent at its
+  cancellation.
+- The cancellation is feedback, so the source is stepped again at that
+  instant. `cluster_in_flight` stops counting the request no later than its
+  quiescence.
+
+Like the step's submissions, a step's cancellations take effect after the
+engine work due at that instant has settled. An output or a completion that
+the engine delivers at the instant of the cancellation therefore comes first.
+A request may be submitted and cancelled in one step. A run with an encoder
+pool supports no cancellation: the pool cannot release a request it is
+encoding, so the run fails with `WorkloadSource` at the first one, also when
+that request is already at its terminal.
 
 In-tree workload import and snapshot
 APIs live under `replay::loadgen`; see [workloads](../workloads.md#agentic-load-controls) and

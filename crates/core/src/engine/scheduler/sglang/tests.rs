@@ -6933,6 +6933,106 @@ mod host_loop_passes {
         assert!(second.output_signals[0].completed);
         assert_eq!(second.output_signals[0].uuid, uuid);
     }
+
+    #[test]
+    fn a_finished_row_is_a_member_of_the_speculative_forward_that_still_carries_it() {
+        // With speculative decoding SGLang does not filter a row that finished in
+        // forward k out of batch k+1, which it builds before it processes k's result.
+        // The row emits nothing there, but the forward runs it.
+        let mut args = test_args(64, 4, 16);
+        args.sglang.as_mut().unwrap().host_loop = true;
+        args.aic_nextn = Some(1);
+        args.aic_nextn_accept_rates = Some("1".into());
+        args.perf_model = crate::engine::common::perf_model::PerfModel::External {
+            timing: Arc::new(FixedTiming {
+                prefill_ms: 20.0,
+                decode_ms: 10.0,
+            }),
+        }
+        .into();
+        let mut core = SglangCore::new(args);
+        let first = core.receive(direct_request((0..8).collect(), 1));
+
+        // Iteration 0 launches the prefill (GPU 0..20). Iteration 1 observes it at 20,
+        // which completes the request, and launches a decode forward (GPU 20..30)
+        // whose only row is that request.
+        assert_eq!(core.execute_hidden_pass(0.0).end_ms, 0.0);
+        let completing = core.execute_hidden_pass(0.0);
+        assert_eq!(completing.end_ms, 20.0);
+        assert!(
+            completing
+                .output_signals
+                .iter()
+                .any(|s| s.uuid == first && s.completed)
+        );
+        assert_eq!(completing.observed_requests, vec![first]);
+        assert!(core.has_deferred_cancellation(first));
+        assert!(!core.is_drained());
+
+        // Iteration 2 observes that forward at 30 and launches nothing.
+        let observing = core.execute_hidden_pass(completing.end_ms);
+        assert_eq!(observing.end_ms, 30.0);
+        assert_eq!(observing.observed_requests, vec![first]);
+        assert!(!core.has_deferred_cancellation(first));
+        assert!(core.is_drained());
+    }
+
+    #[test]
+    fn cancelled_chunked_prefill_frees_kv_at_once_and_is_observed_later() {
+        // SGLang `process_pending_chunked_abort`: an abort that reaches a request between
+        // its prefill chunks releases its KV at the top of the next scheduling step, before
+        // the next batch is formed, and the chunk already launched is drained when its
+        // result is resolved. 12 blocks of 4 tokens; the 40-token prompt runs in 16-token
+        // chunks and locks 32 tokens once chunk 1 is launched, which leaves no room for a
+        // 16-token newcomer (16 + 1 + 4 = 21 > 16).
+        let mut args = test_args(12, 4, 16);
+        args.sglang.as_mut().unwrap().host_loop = true;
+        args.perf_model = crate::engine::common::perf_model::PerfModel::External {
+            timing: Arc::new(FixedTiming {
+                prefill_ms: 20.0,
+                decode_ms: 4.0,
+            }),
+        }
+        .into();
+        let mut core = SglangCore::new(args);
+        let first = core.receive(direct_request((0..40).collect(), 1));
+
+        // Iteration 0 launches chunk 0 (GPU 0..20); iteration 1 launches chunk 1
+        // (GPU 20..40) and observes chunk 0 at 20.
+        assert_eq!(core.execute_hidden_pass(0.0).end_ms, 0.0);
+        assert_eq!(core.execute_hidden_pass(0.0).end_ms, 20.0);
+        assert_eq!(core.kv_manager.cache().protected_size, 32);
+
+        core.apply_command_effects_at(
+            SchedulerCommand::CancelRequest { request_id: first },
+            true,
+            Some(21.0),
+        )
+        .unwrap();
+        // The pages are free at once; the forward that runs chunk 1 is still owed
+        // its observation, so the rank is not drained.
+        assert_eq!(core.kv_manager.cache().protected_size, 0);
+        assert!(core.has_deferred_cancellation(first));
+        assert!(!core.is_drained());
+
+        // The next iteration admits a newcomer into the freed pages and observes chunk 1.
+        let newcomer = core.receive(direct_request((100..116).collect(), 1));
+        let observing = core.execute_hidden_pass(21.0);
+        assert_eq!(observing.end_ms, 40.0);
+        assert_eq!(observing.admissions.len(), 1);
+        assert_eq!(observing.admissions[0].uuid, newcomer);
+        assert_eq!(observing.observed_requests, vec![first]);
+        assert!(!core.has_deferred_cancellation(first));
+
+        let done = core.execute_hidden_pass(observing.end_ms);
+        assert!(
+            done.output_signals
+                .iter()
+                .any(|s| s.uuid == newcomer && s.completed)
+        );
+        assert_eq!(done.observed_requests, vec![newcomer]);
+        assert!(core.is_drained());
+    }
 }
 
 mod vision_batches {
