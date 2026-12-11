@@ -2547,14 +2547,20 @@ class Task:
         }
 
     def to_yaml(self) -> str:
-        """Serialize public configuration, keeping inferred GEMM, MoE and FMHA modes unset.
+        """Serialize configuration, keeping inferred modes and automatic search defaults unset.
 
         The result is round-trippable through :func:`from_yaml` (modulo
         None fields which are accepted by the constructor as defaults).
         """
         import yaml
 
-        return yaml.safe_dump({**self.to_dict(), **self._inferred_quant_mode_resets()}, sort_keys=False)
+        values = {**self.to_dict(), **self._inferred_quant_mode_resets()}
+        # Keep generated candidates refreshable after reload, while preserving caller
+        # assignments (removed from tracking) and in-place edits (different values).
+        values.update(
+            {name: None for name, generated in self._auto_search_candidates.items() if getattr(self, name) == generated}
+        )
+        return yaml.safe_dump(values, sort_keys=False)
 
     # =====================================================================
     # sweep.py kwargs builders

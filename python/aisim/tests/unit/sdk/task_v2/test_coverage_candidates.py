@@ -614,9 +614,12 @@ def _vllm_mode_task(role, mode, **overrides):
 
 
 @pytest.mark.parametrize("role", ["agg", "prefill", "decode"])
-def test_live_moe_mode_refreshes_automatic_candidates(synth_vllm_systems, role):
+@pytest.mark.parametrize("round_trip", [False, True])
+def test_live_moe_mode_refreshes_automatic_candidates(synth_vllm_systems, role, round_trip):
     mode_field = "moe_quant_mode" if role == "agg" else f"{role}_moe_quant_mode"
     task = _vllm_mode_task(role, common.MoEQuantMode.fp8_block)
+    if round_trip:
+        task = Task.from_yaml(yaml.safe_load(task.to_yaml()))
     assert 32 not in getattr(task, f"{role}_moe_ep_candidates")
     partner = "decode" if role == "prefill" else "prefill"
     partner_before = list(task.iter_parallel(partner)) if role != "agg" else None
@@ -668,10 +671,13 @@ def test_clearing_moe_mode_restores_inferred_coverage_and_candidates(synth_vllm_
     assert task._compute_large_ep_coverage(role) == fresh._large_ep_coverage(role)
 
 
-def test_live_moe_mode_preserves_caller_candidates_and_gpu_limits(synth_vllm_systems):
+@pytest.mark.parametrize("round_trip", [False, True])
+def test_live_moe_mode_preserves_caller_candidates_and_gpu_limits(synth_vllm_systems, round_trip):
     task = _vllm_mode_task("agg", common.MoEQuantMode.fp8_block, agg_moe_ep_candidates=[8], total_gpus=16)
     task.agg_dp_candidates = list(task.agg_dp_candidates)  # Explicitly pin even the current defaults.
     task.agg_tp_candidates.remove(16)  # In-place restrictions count too.
+    if round_trip:
+        task = Task.from_yaml(yaml.safe_load(task.to_yaml()))
     task.moe_quant_mode = common.MoEQuantMode.bfloat16
     assert task.agg_moe_ep_candidates == [8]
     assert task.agg_dp_candidates == [1, 2, 4, 8, 16]
@@ -680,6 +686,8 @@ def test_live_moe_mode_preserves_caller_candidates_and_gpu_limits(synth_vllm_sys
     assert all(point[4] == 8 for point in task.iter_parallel("agg"))
 
     disagg = _vllm_mode_task("decode", common.MoEQuantMode.fp8_block, max_gpu_per_replica=24, total_gpus=48)
+    if round_trip:
+        disagg = Task.from_yaml(yaml.safe_load(disagg.to_yaml()))
     disagg.decode_moe_quant_mode = common.MoEQuantMode.bfloat16
     assert disagg.max_gpu_per_replica == 24
     assert max(disagg.decode_num_gpu_candidates) <= 48
