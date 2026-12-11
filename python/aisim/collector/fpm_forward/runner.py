@@ -170,6 +170,9 @@ _FPM_VLLM_PREFILL_ARGS = ("--no-async-scheduling",)
 #     KV through prefix caching in every strategy, and readiness and
 #     finalization compare each phase's prefix-caching evidence with the
 #     accepted probe.
+#   * Dense Qwen3.5 on vLLM 0.33.0 keeps prefix caching ON for aggregated
+#     workers so both phases share the native Mamba cache layout. Standalone
+#     roles retain the strategy policy of their accepted single-phase probe.
 _FPM_VLLM_DECODE_FAKE_KV_ARGS = ("--no-enable-prefix-caching",)
 # Must stay in sync with the engine's _kvwarm_warm_eligible strategy set.
 # pure_tp added the "moe_tp balanced by construction" immunity
@@ -1903,8 +1906,10 @@ def _require_k31_execution_inputs(plan: FPMCollectionPlan) -> None:
 
 def _qwen_native_cache_layout(plan: FPMCollectionPlan) -> bool:
     architecture = getattr(getattr(plan, "capability", None), "architecture", None)
-    return architecture in {"Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM"} and (
-        getattr(plan, "runtime_backend_version", None) == "0.33.0"
+    return (
+        architecture in {"Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM"}
+        and getattr(plan, "runtime_backend_version", None) == "0.33.0"
+        and getattr(plan.options, "worker_type", None) in (None, "aggregated")
     )
 
 
@@ -1914,9 +1919,10 @@ def _decode_prefix_caching_mode(
     """Return the rendering/checkpoint policy for one decode cell of a probe or collection plan.
 
     A GLM-5.3-Flash plan keeps prefix caching in every strategy, because its producer seeds real KV through it.
-    Dense Qwen3.5 on the audited vLLM 0.33 runtime uses native exact-context
-    warm-up for its recurrent layers. The same prefix policy in both phases
-    keeps the Mamba mode and physical cache layout compatible.
+    Aggregated dense Qwen3.5 on the audited vLLM 0.33 runtime uses native
+    exact-context warm-up for its recurrent layers. The same prefix policy in
+    both phases keeps the Mamba mode and physical cache layout compatible.
+    Standalone roles retain their single-phase strategy policy.
     """
 
     if native_state is None:

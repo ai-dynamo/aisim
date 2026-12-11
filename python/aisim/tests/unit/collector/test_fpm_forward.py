@@ -3844,17 +3844,33 @@ def _args_plan():
     "architecture,disabled",
     [("Qwen3_5ForConditionalGeneration", False), ("Qwen3_5ForCausalLM", False), ("LlamaForCausalLM", True)],
 )
-def test_v033_dense_decode_cache_layout(architecture, disabled):
+@pytest.mark.parametrize("worker_type", [None, "aggregated", "prefill", "decode"])
+def test_v033_dense_decode_cache_layout(architecture, disabled, worker_type):
     from dataclasses import replace
 
-    from collector.fpm_forward.runner import _cell_generator_overrides
+    from collector.fpm_forward.config import collection_phases
+    from collector.fpm_forward.runner import _cell_generator_overrides, _configured_sampling_metadata
 
     plan = _args_plan()
     plan.capability = SimpleNamespace(architecture=architecture)
     plan.runtime_backend_version = "0.33.0"
-    for phase in ("prefill", "decode"):
-        args = _cell_generator_overrides(plan, _args_cell(phase, "tp"), {})["params"]["agg"]["extra_cli_args"]
+    plan.options.worker_type = worker_type
+    disabled = disabled or worker_type in ("prefill", "decode")
+    for phase in collection_phases(worker_type):
+        cell = _args_cell(phase, "tp")
+        args = _cell_generator_overrides(plan, cell, {})["params"]["agg"]["extra_cli_args"]
         assert ("--no-enable-prefix-caching" in args) == (phase == "decode" and disabled)
+        if phase == "decode":
+            assert _configured_sampling_metadata(plan, cell, smoke=False)["decode_prefix_caching"] == (
+                "disabled" if disabled else "enabled"
+            )
+            if worker_type == "decode":
+                policy = {"params": {"agg": {"extra_cli_args": ["--no-enable-prefix-caching"]}}}
+                explicit = replace(cell, backend_policy=BackendPolicy("explicit", policy, {}))
+                assert (
+                    "--no-enable-prefix-caching"
+                    in _cell_generator_overrides(plan, explicit, {})["params"]["agg"]["extra_cli_args"]
+                )
         if not disabled:
             policy = {"params": {"agg": {"extra_cli_args": ["--no-enable-prefix-caching"]}}}
             cell = replace(_args_cell(phase, "tp"), backend_policy=BackendPolicy("explicit", policy, {}))
