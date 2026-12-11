@@ -955,9 +955,7 @@ def _load(
 
                 sources.extend(hardware_systems_paths())
             roots = tuple(
-                str(p)
-                for p in _stageable_roots(sources, output_dir, include_active=False)
-                if not _is_generated_root(p)
+                str(p) for p in _stageable_roots(sources, output_dir, include_active=False) if not _is_generated_root(p)
             )
             # The key covers the ordered roots and the copies and links the build would make, so a definition edited in
             # place, or a table that now resolves to another root, gets its own directory rather than replacing the
