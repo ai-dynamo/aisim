@@ -18,7 +18,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub(crate) use super::common::hashing::SequenceHash;
-use super::common::hashing::{block_hashes, compute_next_sequence_hash};
+use super::common::hashing::{
+    BlockHash, bigram_block_hashes_with_salt, block_hashes, compute_next_sequence_hash,
+};
 
 /// Native eviction ranking for offline replay. LRU requires no forecast.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,8 +35,24 @@ pub enum KvEvictionPolicy {
 /// Hash exactly the complete input pages the native cache can identify.
 pub(crate) fn input_sequence_hashes(tokens: &[u32], block_size: usize) -> Vec<SequenceHash> {
     assert!(block_size > 0, "Belady block size must be positive");
+    chain_sequence_hashes(block_hashes(tokens, block_size))
+}
+
+/// [`input_sequence_hashes`] for SGLang EAGLE, whose radix cache keys pages by bigrams.
+pub(crate) fn bigram_input_sequence_hashes(
+    tokens: &[u32],
+    block_size: usize,
+    cache_salt: Option<&str>,
+) -> Vec<SequenceHash> {
+    assert!(block_size > 0, "Belady block size must be positive");
+    chain_sequence_hashes(bigram_block_hashes_with_salt(
+        tokens, block_size, cache_salt,
+    ))
+}
+
+fn chain_sequence_hashes(local_hashes: impl Iterator<Item = BlockHash>) -> Vec<SequenceHash> {
     let mut parent = None;
-    block_hashes(tokens, block_size)
+    local_hashes
         .map(|local| {
             let hash = parent.map_or(local, |parent| compute_next_sequence_hash(parent, local));
             parent = Some(hash);

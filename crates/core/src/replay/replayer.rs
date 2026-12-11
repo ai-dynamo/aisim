@@ -15,10 +15,10 @@ use std::time::Instant;
 use anyhow::Result as AnyResult;
 use uuid::Uuid;
 
-use crate::engine::KvEvictionPolicy;
-use crate::engine::belady::BeladyOracle;
 #[cfg(test)]
 use crate::engine::belady::input_sequence_hashes;
+use crate::engine::belady::{BeladyOracle, bigram_input_sequence_hashes};
+use crate::engine::{Backend, KvEvictionPolicy};
 use crate::replay::OfflineDisaggReplayConfig;
 use crate::replay::agg::AggRuntimeImpl;
 use crate::replay::artifact::{
@@ -685,6 +685,11 @@ impl<C: ReplayComposition> Replayer<C> {
             Some(prepare_belady_oracle(
                 &mut runtime_input,
                 engine_config.rank.block_size,
+                engine_config.rank.backend == Backend::Sglang
+                    && crate::engine::speculation::sglang_bigram_cache_keys(
+                        engine_config.rank.aic_nextn,
+                        engine_config.rank.speculation_kind.as_deref(),
+                    ),
             )?)
         } else {
             None
@@ -916,6 +921,7 @@ impl<C: ReplayComposition> Replayer<C> {
 fn prepare_belady_oracle(
     input: &mut ReplayRuntimeInput,
     engine_block_size: usize,
+    bigram: bool,
 ) -> ReplayResult<BeladyOracle> {
     let block_size = u32::try_from(engine_block_size)
         .ok()
@@ -951,21 +957,27 @@ fn prepare_belady_oracle(
                 let request_id = *request.uuid.get_or_insert_with(Uuid::new_v4);
                 forecast.push((
                     request_id,
-                    crate::replay::loadgen::ReplayRequestHashes::from_tokens_with_cache_salt(
-                        &request.tokens,
-                        block_size,
-                        request.cache_salt.as_deref(),
-                    )
-                    .sequence_hashes,
+                    if bigram {
+                        bigram_input_sequence_hashes(
+                            &request.tokens,
+                            block_size as usize,
+                            request.cache_salt.as_deref(),
+                        )
+                    } else {
+                        crate::replay::loadgen::ReplayRequestHashes::from_tokens_with_cache_salt(
+                            &request.tokens,
+                            block_size,
+                            request.cache_salt.as_deref(),
+                        )
+                        .sequence_hashes
+                    },
                 ));
             }
             forecast
         }
-        ReplayRuntimeInput::Workload(driver) => {
-            driver
-                .prepare_belady_requests(engine_block_size)
-                .map_err(|error| ReplayError::InvalidSpec(format!("{error:#}")))?
-        }
+        ReplayRuntimeInput::Workload(driver) => driver
+            .prepare_belady_requests(engine_block_size, bigram)
+            .map_err(|error| ReplayError::InvalidSpec(format!("{error:#}")))?,
         ReplayRuntimeInput::GeneratedRequests(_) => {
             return Err(ReplayError::InvalidSpec(
                 "belady requires a complete open-loop input trace; generated requests are unsupported"
@@ -1176,7 +1188,7 @@ mod tests {
                 })
                 .collect(),
         );
-        let oracle = prepare_belady_oracle(&mut input, 2).unwrap();
+        let oracle = prepare_belady_oracle(&mut input, 2, false).unwrap();
         for (index, salt) in salts.into_iter().enumerate() {
             let hashes = crate::replay::loadgen::ReplayRequestHashes::from_tokens_with_cache_salt(
                 &[1, 2, 3, 4],
@@ -1209,7 +1221,7 @@ mod tests {
                 ..Default::default()
             },
         ]));
-        let oracle = prepare_belady_oracle(&mut input, 2).unwrap();
+        let oracle = prepare_belady_oracle(&mut input, 2, false).unwrap();
         let ReplayRuntimeInput::Requests(requests) = &mut input else {
             unreachable!()
         };
@@ -1225,7 +1237,7 @@ mod tests {
         assert_eq!(oracle.next_use(shared_hash), usize::MAX);
 
         requests[1].arrival_timestamp_ms = Some(0.0);
-        assert!(prepare_belady_oracle(&mut input, 2).is_err());
+        assert!(prepare_belady_oracle(&mut input, 2, false).is_err());
         let ReplayRuntimeInput::Requests(requests) = &input else {
             unreachable!()
         };
@@ -1241,7 +1253,7 @@ mod tests {
                 arrival_timestamp_ms: arrival,
                 ..Default::default()
             }]));
-            assert!(prepare_belady_oracle(&mut input, 2).is_err());
+            assert!(prepare_belady_oracle(&mut input, 2, false).is_err());
         }
         let request = DirectRequest {
             tokens: vec![1, 2],
@@ -1250,7 +1262,7 @@ mod tests {
             ..Default::default()
         };
         let mut input = ReplayRuntimeInput::Requests(VecDeque::from([request.clone(), request]));
-        assert!(prepare_belady_oracle(&mut input, 2).is_err());
+        assert!(prepare_belady_oracle(&mut input, 2, false).is_err());
     }
 
     #[test]

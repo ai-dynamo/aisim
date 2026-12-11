@@ -14,7 +14,8 @@
 use crate::engine::belady::BeladyOracle;
 use crate::engine::cache::radix_cache::{KvPageId, NodeId, PrefixMatchHint, RadixCache};
 use crate::engine::common::hashing::{
-    LocalBlockHash, SequenceHash, block_hashes_with_salt, compute_next_seq_hash,
+    LocalBlockHash, SequenceHash, bigram_block_hashes_with_salt, block_hashes_with_salt,
+    compute_next_seq_hash,
 };
 use crate::engine::common::kv_cache_trace;
 use crate::engine::common::protocols::KvEventPublishers;
@@ -50,6 +51,7 @@ pub(crate) struct RadixRequestLease {
     /// `cached_tokens`, this never grows with the request's own chunks or outputs.
     admission_reused_tokens: usize,
     page_hashes: Vec<LocalBlockHash>,
+    bigram_keys: bool,
     /// Resume point of this request's last admission match. A KV-blocked queue head repeats the
     /// same whole-prompt match on every pass.
     admission_match_hint: Option<PrefixMatchHint>,
@@ -83,6 +85,25 @@ impl RadixRequestLease {
             cache_salt: cache_salt.filter(|salt| !salt.is_empty()),
             ..Self::default()
         }
+    }
+
+    /// Key pages by SGLang's EAGLE bigrams (adjacent token pairs) instead of raw tokens.
+    pub(crate) fn with_bigram_keys(mut self, bigram_keys: bool) -> Self {
+        self.bigram_keys = bigram_keys;
+        self
+    }
+
+    pub(crate) fn bigram_keys(&self) -> bool {
+        self.bigram_keys
+    }
+
+    pub(crate) fn cache_salt(&self) -> Option<&str> {
+        self.cache_salt.as_deref()
+    }
+
+    /// Raw tokens whose cache keys are complete: a bigram key needs one lookahead token.
+    pub(crate) fn cacheable_len(&self, raw_tokens: usize) -> usize {
+        raw_tokens.saturating_sub(usize::from(self.bigram_keys))
     }
 
     #[cfg(test)]
@@ -138,28 +159,41 @@ impl RadixRequestLease {
     }
 
     pub(crate) fn ensure_page_hashes(&mut self, token_ids: &[u32], page_size: usize) {
-        let complete_pages = token_ids.len() / page_size;
+        let complete_pages = self.cacheable_len(token_ids.len()) / page_size;
         if self.skip_page_hashes || self.page_hashes.len() >= complete_pages {
             return;
         }
         let first_new_token = self.page_hashes.len() * page_size;
-        self.page_hashes.extend(
-            block_hashes_with_salt(
-                &token_ids[first_new_token..complete_pages * page_size],
-                page_size,
-                self.cache_salt.as_deref(),
-            )
-            .map(LocalBlockHash),
-        );
+        let end = complete_pages * page_size;
+        if self.bigram_keys {
+            self.page_hashes.extend(
+                bigram_block_hashes_with_salt(
+                    &token_ids[first_new_token..=end],
+                    page_size,
+                    self.cache_salt.as_deref(),
+                )
+                .map(LocalBlockHash),
+            );
+        } else {
+            self.page_hashes.extend(
+                block_hashes_with_salt(
+                    &token_ids[first_new_token..end],
+                    page_size,
+                    self.cache_salt.as_deref(),
+                )
+                .map(LocalBlockHash),
+            );
+        }
     }
 
     /// Forget the hashes of pages past `complete_pages` after the sequence shrank.
-    pub(crate) fn truncate_page_hashes(&mut self, complete_pages: usize) {
-        self.page_hashes.truncate(complete_pages);
+    pub(crate) fn truncate_page_hashes(&mut self, raw_tokens: usize, page_size: usize) {
+        self.page_hashes
+            .truncate(self.cacheable_len(raw_tokens) / page_size);
     }
 
     fn page_hashes_through(&self, token_count: usize, page_size: usize) -> &[LocalBlockHash] {
-        &self.page_hashes[..token_count / page_size]
+        &self.page_hashes[..self.cacheable_len(token_count) / page_size]
     }
 
     pub(crate) fn is_active(&self) -> bool {
@@ -189,6 +223,7 @@ impl RadixRequestLease {
             host_inserted_tokens: 0,
             admission_reused_tokens: cached_tokens,
             page_hashes: Vec::new(),
+            bigram_keys: false,
             admission_match_hint: None,
             swa_fork_pages: None,
             prompt_tokens: None,
@@ -668,6 +703,7 @@ impl SglangKvManager {
             token_ids,
             lease.session_id.as_deref(),
             lease.cache_salt.as_deref(),
+            lease.bigram_keys,
         );
         self.cache.dec_lock_ref(anchor);
         Some(loaded)
@@ -772,7 +808,10 @@ impl SglangKvManager {
         let matchable_hashes = if self.enable_prefix_caching {
             lease.ensure_page_hashes(token_ids, page_size);
             let materialized_hashes = lease.page_hashes_through(token_ids.len(), page_size);
-            &materialized_hashes[..(max_prefix_tokens.min(token_ids.len()) / page_size)]
+            // `max_prefix_tokens` is a raw-token cap; the bigram lookahead applies only to
+            // the materialized sequence, not twice to this cap.
+            &materialized_hashes[..(max_prefix_tokens.min(token_ids.len()) / page_size)
+                .min(materialized_hashes.len())]
         } else {
             // Nothing matches without a radix cache, and the lease may hold no hashes.
             &[]
@@ -897,7 +936,8 @@ impl SglangKvManager {
             return;
         }
         lease.ensure_page_hashes(token_ids, self.cache.page_size());
-        let complete_len = token_ids.len() / self.cache.page_size() * self.cache.page_size();
+        let complete_len =
+            lease.cacheable_len(token_ids.len()) / self.cache.page_size() * self.cache.page_size();
         if complete_len <= lease.cached_tokens {
             return;
         }
@@ -930,6 +970,7 @@ impl SglangKvManager {
             token_ids,
             lease.session_id.as_deref(),
             lease.cache_salt.as_deref(),
+            lease.bigram_keys,
         );
         lease.last_node = Some(new_last_node);
         lease.cached_tokens = complete_len;
@@ -1030,7 +1071,11 @@ impl SglangKvManager {
         } else {
             token_ids.len()
         };
-        let complete_len = cacheable_tokens.min(token_ids.len()).min(lease.len())
+        if lease.bigram_keys {
+            // The last page's bigram key needs one materialized lookahead token.
+            lease.ensure_page_hashes(&token_ids[..end_tokens], self.cache.page_size());
+        }
+        let complete_len = cacheable_tokens.min(lease.cacheable_len(end_tokens))
             / self.cache.page_size()
             * self.cache.page_size();
         if self.mamba_cache.is_some() {
@@ -1061,6 +1106,7 @@ impl SglangKvManager {
             lease.request_id,
             lease.host_inserted_tokens,
             lease.cache_salt.as_deref(),
+            lease.bigram_keys,
         );
         // The finished sequence keeps its last SWA page, at its tail. Replay's synthetic
         // outputs differ from the next prompt in the trace, so a continuation stops where this
@@ -1107,6 +1153,7 @@ impl SglangKvManager {
         inserted_tokens: usize,
 
         cache_salt: Option<&str>,
+        bigram_keys: bool,
     ) -> NodeId {
         let complete_len = page_hashes.len() * self.cache.page_size();
         let new_last_node =
@@ -1124,6 +1171,7 @@ impl SglangKvManager {
             token_ids,
             session_id,
             cache_salt,
+            bigram_keys,
         );
         self.free_pages(&duplicate_pages);
         self.backup_prefix(
@@ -1154,6 +1202,7 @@ impl SglangKvManager {
         token_ids: &[u32],
         session_id: Option<&str>,
         cache_salt: Option<&str>,
+        bigram_keys: bool,
     ) -> NodeId {
         let block_size = self.cache.page_size();
         let complete_len = page_hashes.len() * block_size;
@@ -1186,6 +1235,7 @@ impl SglangKvManager {
             token_ids,
             session_id,
             cache_salt,
+            bigram_keys,
         );
         self.free_pages(&duplicate_pages);
         if new_last_node != last_node {
@@ -1513,6 +1563,7 @@ impl SglangKvManager {
         token_ids: &[u32],
         session_id: Option<&str>,
         cache_salt: Option<&str>,
+        bigram_keys: bool,
     ) -> usize {
         if self.kv_event_publishers.is_empty() {
             return 0;
@@ -1530,7 +1581,7 @@ impl SglangKvManager {
             pages.len()
         );
         assert!(
-            !self.emit_token_ids || token_ids.len() >= complete_len,
+            !(self.emit_token_ids || bigram_keys) || token_ids.len() >= complete_len,
             "not enough token IDs for Stored event: need {complete_len}, got {}",
             token_ids.len()
         );
@@ -1544,7 +1595,20 @@ impl SglangKvManager {
 
         // Callers canonicalize first, so a prefix the tree already held sits on its
         // published pages, and every unpublished page from here on is new to the router.
-        let local_hashes = &page_hashes[first_unpublished_page..complete_pages];
+        // EAGLE radix keys are bigram hashes; router events keep raw-token block hashes.
+        let wire_hashes: Vec<LocalBlockHash>;
+        let local_hashes = if bigram_keys {
+            wire_hashes = block_hashes_with_salt(
+                &token_ids[first_unpublished_page * block_size..complete_len],
+                block_size,
+                cache_salt,
+            )
+            .map(LocalBlockHash)
+            .collect();
+            &wire_hashes[..]
+        } else {
+            &page_hashes[first_unpublished_page..complete_pages]
+        };
         let parent_hash = first_unpublished_page
             .checked_sub(1)
             .and_then(|page_idx| self.page_hash(pages[page_idx].index()));
@@ -1667,6 +1731,134 @@ mod tests {
         let mut lease = RadixRequestLease::default();
         lease.ensure_page_hashes(tokens, page_size);
         lease
+    }
+
+    #[test]
+    fn eagle_reuses_only_complete_bigram_pages_and_checks_lookahead() {
+        let mut mgr = SglangKvManager::new(32, 4, KvEventPublishers::default(), 0);
+        let tokens: Vec<u32> = (0..8).collect();
+        let mut warm = RadixRequestLease::default().with_bigram_keys(true);
+        assert_eq!(mgr.allocate_for_request_lease(&tokens, &mut warm), Some(0));
+        mgr.extend_cached_prefix(&tokens, &mut warm);
+        assert_eq!(warm.cached_tokens(), 4);
+        mgr.finish(&tokens, warm);
+        assert_eq!(mgr.cache.available_tokens(), 28);
+
+        // The shared first raw page is insufficient when the following token differs.
+        let mut different = tokens.clone();
+        different[4] = 99;
+        let mut miss = RadixRequestLease::default().with_bigram_keys(true);
+        assert_eq!(
+            mgr.allocate_for_request_lease(&different, &mut miss),
+            Some(0)
+        );
+        mgr.abort(miss);
+        let mut hit = RadixRequestLease::default().with_bigram_keys(true);
+        // A cap supplied by admission is already a logical token count.
+        assert_eq!(
+            mgr.allocate_for_request_lease_capped(&tokens, &mut hit, 4),
+            Some(4)
+        );
+        assert_eq!(hit.admission_reused_tokens(), 4);
+        mgr.abort(hit);
+        mgr.evict(32);
+        assert_eq!(mgr.cache.available_tokens(), 32);
+    }
+
+    #[test]
+    fn eagle_hash_rollback_replaces_changed_lookahead() {
+        let mut lease = RadixRequestLease::default().with_bigram_keys(true);
+        lease.ensure_page_hashes(&[1, 2, 3, 4, 5], 4);
+        let old = lease.page_hashes()[0];
+        lease.truncate_page_hashes(4, 4);
+        assert!(lease.page_hashes().is_empty());
+        lease.ensure_page_hashes(&[1, 2, 3, 4, 99], 4);
+        assert_ne!(lease.page_hashes()[0], old);
+        assert_eq!(
+            lease.page_hashes(),
+            crate::engine::common::hashing::bigram_block_hashes_with_salt(
+                &[1, 2, 3, 4, 99],
+                4,
+                None
+            )
+            .map(LocalBlockHash)
+            .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn eagle_finish_needs_materialized_lookahead_not_final_sample() {
+        for (materialized, expected) in [(4, 0), (5, 4), (8, 4), (9, 8)] {
+            let mut mgr = SglangKvManager::new(16, 4, KvEventPublishers::default(), 0);
+            let tokens: Vec<u32> = (0..materialized as u32).collect();
+            let mut lease = RadixRequestLease::default().with_bigram_keys(true);
+            mgr.allocate_for_request_lease(&tokens, &mut lease).unwrap();
+            let mut sampled = tokens.clone();
+            sampled.push(100);
+            mgr.finish(&sampled, lease);
+            assert_eq!(mgr.cache.available_tokens(), 16 - expected);
+            mgr.evict(16);
+            assert_eq!(mgr.cache.available_tokens(), 16);
+        }
+    }
+
+    #[test]
+    fn eagle_events_keep_raw_hashes_and_belady_tracks_bigram_identity() {
+        let tokens: Vec<u32> = (0..9).collect();
+        let sink = Arc::new(MockSink::new());
+        let mut mgr = SglangKvManager::new_with_prefix_caching(
+            16,
+            4,
+            KvEventPublishers::new(Some(sink.clone())),
+            0,
+            true,
+            true,
+        );
+        let hashes = crate::engine::belady::bigram_input_sequence_hashes(&tokens, 4, None);
+        let oracle = BeladyOracle::new(vec![(uuid::Uuid::from_u128(1), hashes)]).unwrap();
+        mgr.set_belady_oracle(oracle);
+        let mut lease = RadixRequestLease::default().with_bigram_keys(true);
+        mgr.allocate_for_request_lease(&tokens, &mut lease).unwrap();
+        mgr.finish(&tokens, lease);
+        mgr.flush_events();
+        let events = sink.clone_events();
+        let wire = compute_block_hash_for_seq(&tokens, 4);
+        let blocks: Vec<_> = events
+            .iter()
+            .flat_map(|event| match &event.data {
+                KvEventData::Stored(stored) => stored.blocks.iter().collect::<Vec<_>>(),
+                _ => Vec::new(),
+            })
+            .collect();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].tokens_hash, wire[0].0);
+        assert_eq!(blocks[1].tokens_hash, wire[1].0);
+        assert_eq!(blocks[0].token_ids.as_deref(), Some(&tokens[..4]));
+        mgr.evict(16);
+        assert_eq!(mgr.cache.available_tokens(), 16);
+        assert_eq!(mgr.page_hash_present.count_ones(..), 0);
+    }
+
+    #[test]
+    fn eagle_matches_measured_64_token_boundary_without_pressure() {
+        for bigram in [false, true] {
+            let mut mgr = SglangKvManager::new(400_000, 64, KvEventPublishers::default(), 0);
+            let tokens: Vec<u32> = (0..287_424).collect();
+            let mut lease = RadixRequestLease::default().with_bigram_keys(bigram);
+            mgr.allocate_for_request_lease(&tokens, &mut lease).unwrap();
+            mgr.finish(&tokens, lease);
+            let mut longer = tokens.clone();
+            longer.resize(361_344, 999_999);
+            let mut next = RadixRequestLease::default().with_bigram_keys(bigram);
+            let expected = if bigram { 287_360 } else { 287_424 };
+            assert_eq!(
+                mgr.allocate_for_request_lease(&longer, &mut next),
+                Some(expected)
+            );
+            mgr.abort(next);
+            mgr.evict(400_000);
+            assert_eq!(mgr.cache.available_tokens(), 400_000);
+        }
     }
 
     struct MockSink {
@@ -2819,7 +3011,7 @@ mod tests {
         let tokens = [1, 2, 3, 4];
         let hashes = compute_block_hash_for_seq(&tokens, 4);
         let pages = mgr.cache_mut().page_pool.allocate_pages(1).unwrap();
-        mgr.publish_stored_hashes(&hashes, &pages, 0, &tokens[..3], None, None);
+        mgr.publish_stored_hashes(&hashes, &pages, 0, &tokens[..3], None, None, false);
     }
 
     #[rstest::rstest]
@@ -2957,17 +3149,20 @@ mod tests {
         let first = mgr.allocate_for_request(&tokens).unwrap();
         let hashes = compute_block_hash_for_seq(&tokens, 2);
         assert_eq!(
-            mgr.publish_stored_hashes(&hashes, first.lease.pages(), 0, &tokens, None, None),
+            mgr.publish_stored_hashes(&hashes, first.lease.pages(), 0, &tokens, None, None, false),
             1
         );
         mgr.flush_events();
-        assert_eq!(mgr.publish_stored_hashes(&[], &[], 0, &[], None, None), 0);
         assert_eq!(
-            mgr.publish_stored_hashes(&hashes, first.lease.pages(), 0, &tokens, None, None),
+            mgr.publish_stored_hashes(&[], &[], 0, &[], None, None, false),
             0
         );
         assert_eq!(
-            mgr.publish_stored_hashes(&hashes, first.lease.pages(), 2, &tokens, None, None),
+            mgr.publish_stored_hashes(&hashes, first.lease.pages(), 0, &tokens, None, None, false),
+            0
+        );
+        assert_eq!(
+            mgr.publish_stored_hashes(&hashes, first.lease.pages(), 2, &tokens, None, None, false),
             0
         );
         mgr.publish_removed_pages(&[]);
@@ -3016,6 +3211,7 @@ mod tests {
                 &tokens,
                 None,
                 None,
+                false,
             ),
             1
         );
@@ -3027,7 +3223,8 @@ mod tests {
                 0,
                 &tokens,
                 None,
-                None
+                None,
+                false,
             ),
             1
         );
@@ -3038,7 +3235,8 @@ mod tests {
                 0,
                 &tokens,
                 None,
-                None
+                None,
+                false,
             ),
             0
         );
@@ -3335,6 +3533,7 @@ mod tests {
                 &tokens,
                 None,
                 None,
+                false,
             )
         }));
 
@@ -3362,6 +3561,7 @@ mod tests {
                 &tokens,
                 None,
                 None,
+                false,
             )
         }));
 

@@ -176,8 +176,12 @@ pub(super) fn commit_materialized_prefix(
             if let Some(checkpoint) = uncached_aligned_prefix(req, config, req.materialized_tokens)
             {
                 // A later chunk may replace the lease's selected checkpoint before
-                // this forward is observed. Preserve this forward's exact endpoint.
-                deferred.push((req.uuid, checkpoint));
+                // this forward is observed. Preserve this forward's exact endpoint,
+                // with the lookahead token an EAGLE bigram key consumes.
+                deferred.push((
+                    req.uuid,
+                    checkpoint + usize::from(req.kv_lease.bigram_keys()),
+                ));
             }
         } else if uncached_aligned_prefix(req, config, req.materialized_tokens).is_some()
             || kv_manager.needs_host_insert(&req.kv_lease, req.materialized_tokens)
@@ -270,10 +274,11 @@ fn cache_prefix_through_ready(
         );
     }
 
-    // Mamba publishes only the selected recurrent-state endpoint. SWA needs
-    // the unaligned forward end to determine which sliding-window pages remain.
+    // Mamba publishes only the selected recurrent-state endpoint, plus the
+    // lookahead token an EAGLE bigram key consumes. SWA needs the unaligned
+    // forward end to determine which sliding-window pages remain.
     let forward_end = if config.mamba_cache.is_some() {
-        aligned_tokens
+        aligned_tokens + usize::from(req.kv_lease.bigram_keys())
     } else {
         tokens.min(req.materialized_tokens)
     };
@@ -285,7 +290,9 @@ fn cache_prefix_through_ready(
 }
 
 /// The page-aligned length through `tokens` to cache, when it extends the
-/// request's cached prefix.
+/// request's cached prefix. EAGLE bigram keys need one materialized token of
+/// lookahead; callers still pass the KV manager the raw extent, which applies
+/// that lookahead once.
 fn uncached_aligned_prefix(
     req: &SglangRequest,
     config: &SglangConfig,
@@ -294,12 +301,15 @@ fn uncached_aligned_prefix(
     if !config.enable_prefix_caching {
         return None;
     }
+    let tokens = req
+        .kv_lease
+        .cacheable_len(tokens.min(req.materialized_tokens));
     let tokens = if config.mamba_cache.is_some() {
         req.kv_lease.prefill_checkpoint()?.min(tokens)
     } else {
         tokens
     };
-    let aligned_tokens = floor_to_block(tokens.min(req.materialized_tokens), config.block_size);
+    let aligned_tokens = floor_to_block(tokens, config.block_size);
     (aligned_tokens > req.cached_tokens()).then_some(aligned_tokens)
 }
 
@@ -521,7 +531,13 @@ pub(super) fn cleanup_completed_request(
 ) {
     // `release_kv_cache` caches the committed KV, page aligned: everything the request
     // materialized, a ghost decode row's slot included. Only the unaligned tail is freed.
-    let tokens_to_cache = floor_to_block(request.materialized_tokens, block_size);
+    // EAGLE bigram keys consume one materialized lookahead token past the last cached
+    // page, so they pass the whole committed extent and the KV manager aligns it once.
+    let tokens_to_cache = if request.kv_lease.bigram_keys() {
+        request.materialized_tokens
+    } else {
+        floor_to_block(request.materialized_tokens, block_size)
+    };
     if !request.kv_lease.is_active() {
         return;
     }

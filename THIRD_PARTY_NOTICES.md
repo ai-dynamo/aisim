@@ -3505,3 +3505,25 @@ https://github.com/ai-dynamo/aiconfigurator/blob/bff1492d4f668232b9dd411f9b28d84
 
 Modified for AISim's current layout and contracts; source links are
 preserved beside the adapted content.
+
+## SGLang EAGLE bigram cache keys
+
+The modified cache-key behavior and synthetic tests in
+`crates/core/src/engine/common/hashing.rs`,
+`crates/core/src/engine/kv_manager/sglang_backend.rs`, and
+`crates/core/src/engine/scheduler/sglang/{request,core,prefill,decode,policy,tests}.rs`
+adapt `RadixKey`, `page_aligned`, and finished/unfinished cache insertion from
+`python/sglang/srt/mem_cache/radix_cache.py`, and the raw-token waiting-queue
+prefix comparison (`waiting_queue_radix_tree`) from
+`python/sglang/srt/managers/schedule_policy.py`. The EAGLE-family selection in
+`crates/core/src/engine/speculation.rs` follows `SpeculativeAlgorithm.is_eagle()`
+in `python/sglang/srt/speculative/spec_info.py`. All sources are at immutable
+SGLang v0.5.20 commit
+`94602c9c2b7cbdb8efd5c52802dac6a1c180089e`.
+Source: https://github.com/sgl-project/sglang/tree/94602c9c2b7cbdb8efd5c52802dac6a1c180089e .
+Copyright 2023-2024 SGLang Team and contributors. Apache-2.0; the license is
+included as `LICENSE`. Modified for hashed lookup keys, request leases, physical
+page ownership, and unchanged raw-token router events. Belady forecasting in
+`crates/core/src/engine/belady.rs`, `crates/core/src/replay/replayer.rs`, and
+`crates/core/src/replay/loadgen/driver.rs` uses these adapted lookup identities.
+No upstream runtime dependency or private benchmark input is included.

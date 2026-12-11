@@ -60,6 +60,8 @@ pub(super) struct SglangConfig {
     pub(super) kv_transfer_bandwidth: Option<f64>,
     pub(super) kv_transfer_timing_mode: KvTransferTimingMode,
     pub(super) speculative_max_tokens: Option<usize>,
+    /// EAGLE-family speculation keys the radix cache by token bigrams.
+    pub(super) bigram_cache_keys: bool,
     /// Vision embedding cache capacity in bytes.
     pub(super) vlm_cache_bytes: u64,
     /// Whether a pass is one iteration of the overlap scheduler loop.
@@ -175,6 +177,10 @@ impl SglangConfig {
             kv_transfer_bandwidth: args.kv_transfer_bandwidth,
             kv_transfer_timing_mode: args.kv_transfer_timing_mode,
             speculative_max_tokens: args.aic_nextn.map(|nextn| nextn + 1),
+            bigram_cache_keys: crate::engine::speculation::sglang_bigram_cache_keys(
+                args.aic_nextn,
+                args.speculation_kind.as_deref(),
+            ),
             vlm_cache_bytes: sglang
                 .and_then(|s| s.vlm_cache_bytes)
                 .unwrap_or(DEFAULT_VLM_CACHE_BYTES),
