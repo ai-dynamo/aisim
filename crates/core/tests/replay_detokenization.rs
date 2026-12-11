@@ -6,7 +6,8 @@ use std::collections::VecDeque;
 use aisim_core::engine::{Backend, EngineConfig, SglangConfig, TimingModelConfig};
 use aisim_core::replay::loadgen::{
     AGENTIC_MOONCAKE_SCHEMA, AGENTIC_MOONCAKE_VERSION, AgenticHashIdScope, AgenticMooncakeHeader,
-    AgenticMooncakeRow, AgenticSourceProvenance, ValidatedAgenticGraph, WorkloadDriver,
+    AgenticMooncakeRow, AgenticSourceProvenance, MooncakeRow, Trace, ValidatedAgenticGraph,
+    WorkloadDriver,
 };
 use aisim_core::replay::{
     CURRENT_REPLAY_SPEC_VERSION, DirectRequest, PerRequestRecord, ReplayEngineConfig,
@@ -202,6 +203,72 @@ fn outputs_of_one_pass_reach_the_client_together() {
                 &context,
             );
         }
+    }
+}
+
+#[test]
+fn mooncake_detokenizer_uses_the_authored_id_across_runs() {
+    // Two rows reuse an authored ID. Each must get its own runtime identity
+    // while sharing its detokenizer with the other row.
+    let rows: Vec<_> = ["r1", "r4", "r3", "r1"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, id)| MooncakeRow {
+            request_id: Some(id.into()),
+            session_id: Some(format!("s{i}")),
+            timestamp: Some(0.0),
+            input_length: Some(4),
+            output_length: Some(2),
+            hash_ids: Some(vec![i as u64]),
+            ..Default::default()
+        })
+        .collect();
+    for disagg in [false, true] {
+        let replay = |rows, workers| {
+            let trace = Trace::from_mooncake_rows(rows, 4).unwrap();
+            let driver = trace.into_trace_driver().unwrap();
+            let report = Replayer::new(
+                spec(Backend::Vllm, disagg, None),
+                ReplayEngineFactory::new(),
+            )
+            .unwrap()
+            .with_runtime_input(ReplayRuntimeInput::Workload(driver))
+            .with_detokenization(workers, 100.0, 20.0)
+            .unwrap()
+            .run()
+            .unwrap();
+            assert_eq!(report.request_counts.completed_requests, 4);
+            assert_eq!(
+                report
+                    .per_request
+                    .iter()
+                    .map(|r| &r.uuid)
+                    .collect::<std::collections::HashSet<_>>()
+                    .len(),
+                4
+            );
+            let mut records = report.per_request;
+            records.sort_by(|left, right| left.session_id.cmp(&right.session_id));
+            records
+                .into_iter()
+                .map(|r| {
+                    (
+                        r.request_id.unwrap(),
+                        r.ttft_ms.unwrap(),
+                        r.terminal_time_ms,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let two = replay(rows.clone(), 2);
+        assert_eq!(two[0], two[3]);
+        assert!(
+            two.iter().any(|r| r.1 != two[0].1),
+            "expected an uneven split between servers"
+        );
+        assert_ne!(two, replay(rows.clone(), 1));
+        assert_eq!(two, replay(rows.clone(), 2));
+        assert_eq!(two, replay(rows.iter().cloned().rev().collect(), 2));
     }
 }
 

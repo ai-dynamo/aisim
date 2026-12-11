@@ -11,6 +11,17 @@ use crate::replay::handoff::{
 use crate::replay::loadgen::{ReplayRequestHashes, ReplayRequestPayload};
 use crate::replay::protocol::DirectRequest;
 
+/// Hash the authored ID once, before the engine takes the request payload.
+fn authored_detokenizer_hash(request: &ReplayRequestPayload) -> Option<u64> {
+    let id = request
+        .metadata()
+        .replay_context
+        .as_ref()?
+        .authored_id
+        .trim();
+    (!id.is_empty()).then(|| xxhash_rust::xxh3::xxh3_64(id.as_bytes()))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AggRequestPhase {
     QueuedAtRouter,
@@ -18,6 +29,7 @@ pub(crate) enum AggRequestPhase {
 }
 
 pub(crate) struct AggRequestState {
+    pub(crate) authored_detokenizer_hash: Option<u64>,
     request: Option<ReplayRequestPayload>,
     pub(crate) phase: AggRequestPhase,
     scheduler_id: Option<usize>,
@@ -32,6 +44,7 @@ impl AggRequestState {
         let input_tokens = request.input_length();
         let output_tokens = request.metadata().effective_max_output_tokens();
         Self {
+            authored_detokenizer_hash: authored_detokenizer_hash(&request),
             request: Some(request),
             phase: AggRequestPhase::QueuedAtRouter,
             scheduler_id: None,
@@ -42,12 +55,11 @@ impl AggRequestState {
         }
     }
 
-    pub(crate) fn new_running(
-        input_tokens: usize,
-        output_tokens: usize,
-        scheduler_id: usize,
-    ) -> Self {
+    pub(crate) fn new_running(request: &ReplayRequestPayload, scheduler_id: usize) -> Self {
+        let input_tokens = request.input_length();
+        let output_tokens = request.metadata().effective_max_output_tokens();
         Self {
+            authored_detokenizer_hash: authored_detokenizer_hash(request),
             request: None,
             phase: AggRequestPhase::Running,
             scheduler_id: Some(scheduler_id),
@@ -93,6 +105,7 @@ pub(crate) enum DisaggPhase {
 }
 
 pub(crate) struct DisaggRequestState {
+    pub(crate) authored_detokenizer_hash: Option<u64>,
     original: Option<ReplayRequestPayload>,
     order: HandoffOrder,
     pub(crate) input_tokens: usize,
@@ -147,6 +160,7 @@ impl DisaggRequestState {
         let input_tokens = request.input_length();
         let output_tokens = request.metadata().effective_max_output_tokens();
         Self {
+            authored_detokenizer_hash: authored_detokenizer_hash(&request),
             original: Some(request),
             order,
             input_tokens,

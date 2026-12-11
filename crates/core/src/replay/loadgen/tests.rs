@@ -895,6 +895,7 @@ fn test_from_applied_compute_agentic_can_share_initial_prefix_blocks_across_sess
 #[test]
 fn test_turn_to_direct_request_repeats_hash_ids_by_block_size() {
     let turn = TurnTrace {
+        request_id: Some("first".into()),
         input_length: 6,
         max_output_tokens: 3,
         output_token_ids: None,
@@ -912,6 +913,10 @@ fn test_turn_to_direct_request_repeats_hash_ids_by_block_size() {
         .to_direct_request(4, Uuid::from_u128(1), Some(5.0))
         .unwrap();
     assert_eq!(request.tokens, vec![1, 1, 1, 1, 2, 2]);
+    assert_eq!(
+        request.replay_context.as_ref().unwrap().authored_id,
+        "first"
+    );
     assert_eq!(request.arrival_timestamp_ms, Some(5.0));
     assert_eq!(request.priority, -2);
     assert_eq!(request.strict_priority, 8);

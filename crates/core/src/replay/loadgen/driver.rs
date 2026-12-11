@@ -2749,7 +2749,7 @@ impl WorkloadDriver {
                             next_output_offset += turn.max_output_tokens as u64;
                         }
                         Ok(TurnRuntime {
-                            request_id: None,
+                            request_id: turn.request_id,
                             play_id: None,
                             prompt_tokens,
                             replay_key: turn.replay_key,
@@ -3080,12 +3080,14 @@ impl WorkloadDriver {
                     agentic: agentic_identity,
                 })
                 .or_else(|| {
-                    // Legacy traces have a session but no authored request/play IDs.
-                    // Normalize that identity at ingress without exposing synthetic row IDs.
-                    (!turn.synthetic_session_id).then(|| ReplayRequestContext {
-                        session_id: Some(session.session_id.clone()),
-                        turn_index: Some(turn_index),
-                        ..Default::default()
+                    (turn.request_id.is_some() || !turn.synthetic_session_id).then(|| {
+                        ReplayRequestContext {
+                            authored_id: turn.request_id.clone().unwrap_or_default(),
+                            session_id: (!turn.synthetic_session_id)
+                                .then(|| session.session_id.clone()),
+                            turn_index: (!turn.synthetic_session_id).then_some(turn_index),
+                            ..Default::default()
+                        }
                     })
                 });
             let arrival_timestamp_ms = self.policy.arrival_timestamp_ms(scheduled_ready_at_ms);
@@ -4653,6 +4655,7 @@ mod tests {
                 turns: vec![TurnTrace {
                     input_length: 6,
                     max_output_tokens: 1,
+                    request_id: None,
                     output_token_ids: None,
                     replay_key: None,
                     hash_ids: vec![10, 11],
@@ -4691,6 +4694,7 @@ mod tests {
                     TurnTrace {
                         input_length: 6,
                         max_output_tokens: 2,
+                        request_id: None,
                         output_token_ids: Some(vec![20, 21]),
                         replay_key: None,
                         hash_ids: vec![10, 11],
@@ -4704,6 +4708,7 @@ mod tests {
                     TurnTrace {
                         input_length: 3,
                         max_output_tokens: 1,
+                        request_id: None,
                         output_token_ids: None,
                         replay_key: None,
                         hash_ids: vec![12],
