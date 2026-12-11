@@ -3,8 +3,8 @@
 
 """Hugging Face model metadata files (``config.json`` and friends) behind an on-disk cache.
 
-AISim bundles the configs of a fixed set of models. Every other model falls back to the small JSON files in its
-Hugging Face repository. This module is that fallback, and it guarantees four things:
+AISim distributes no model config. A model's metadata is the small JSON files in its Hugging Face repository.
+This module reads them, and it guarantees four things:
 
 * **A branch is resolved to one commit.** ``main`` (or any branch or tag) is resolved to a full commit SHA once; the
   SHA is recorded in the cache and every later run of that model reads the same commit until the pin is refreshed.
@@ -573,7 +573,7 @@ def load_manifest(path: Path | None = None) -> tuple[str, ...]:
 class PrefetchEntry:
     """What prefetching one model did.
 
-    ``status``: ``bundled`` (AISim ships its config, nothing to fetch), ``cached`` (already complete), ``fetched``
+    ``status``: ``bundled`` (a file for it is in the model_configs directory, nothing to fetch), ``cached``, ``fetched``
     (downloaded now), ``skipped`` (gated, denied or not found: a warning, not a failure), ``failed`` (rate limit,
     network/server error, invalid metadata or missing required processor) or ``missing`` (offline and not cached).
     """

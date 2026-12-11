@@ -56,6 +56,7 @@ try:
         benchmark_with_power,
         get_sm_version,
         log_perf,
+        model_config_path,
         render_phase_totals,
         run_measurement_subprocess,
     )
@@ -66,6 +67,7 @@ except ModuleNotFoundError:
         benchmark_with_power,
         get_sm_version,
         log_perf,
+        model_config_path,
         render_phase_totals,
         run_measurement_subprocess,
     )
@@ -130,7 +132,8 @@ SGLANG_KV_DTYPE: dict[str, str] = {
 }
 SGLANG_DSA_PAGE_SIZE = 64
 
-# AIC's cached HuggingFace model configs — avoids HF downloads in CI.
+# AIC's cached HuggingFace model configs — avoids HF downloads in CI. Read through helper.model_config_path,
+# which finds the copy `aisim data fetch` downloaded for a model AISim does not distribute.
 _MODEL_CONFIG_DIR = os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
     "src",
@@ -412,7 +415,7 @@ def _resolve_local_model_path(model_id: str) -> str:
 
     Falls back to the original HF model ID if local config is not found.
     """
-    config_file = os.path.join(_MODEL_CONFIG_DIR, f"{model_id.replace('/', '--')}_config.json")
+    config_file = model_config_path(model_id, directory=_MODEL_CONFIG_DIR)
     if not os.path.exists(config_file):
         return model_id
 
@@ -443,10 +446,7 @@ def _resolve_local_model_path(model_id: str) -> str:
     with open(os.path.join(tmp_dir, "config.json"), "w") as f:
         json.dump(config, f)
 
-    quant_config_file = os.path.join(
-        _MODEL_CONFIG_DIR,
-        f"{model_id.replace('/', '--')}_hf_quant_config.json",
-    )
+    quant_config_file = model_config_path(model_id, "hf_quant_config", directory=_MODEL_CONFIG_DIR)
     if os.path.exists(quant_config_file):
         shutil.copyfile(quant_config_file, os.path.join(tmp_dir, "hf_quant_config.json"))
 
@@ -598,7 +598,7 @@ def _model_max_position_embeddings(model_id: str) -> int | None:
     no HuggingFace network access is needed.  Returns ``None`` if unavailable
     (caller then applies no context cap).
     """
-    config_file = os.path.join(_MODEL_CONFIG_DIR, f"{model_id.replace('/', '--')}_config.json")
+    config_file = model_config_path(model_id, directory=_MODEL_CONFIG_DIR)
     if not os.path.exists(config_file):
         return None
     try:
@@ -616,7 +616,7 @@ def _model_dsa_index_topk_freq(model_id: str) -> int:
     GLM-5.2 sets ``index_topk_freq=4`` -> 1 layer computes the indexer, 3 reuse
     it. GLM-5 / DSV3.2 omit it (==1, every layer computes its own index).
     """
-    config_file = os.path.join(_MODEL_CONFIG_DIR, f"{model_id.replace('/', '--')}_config.json")
+    config_file = model_config_path(model_id, directory=_MODEL_CONFIG_DIR)
     if not os.path.exists(config_file):
         return 1
     try:
@@ -668,9 +668,8 @@ def _model_native_gemm_quant(model_id: str) -> str | None:
     A ``quantization_config``, ``compression_config`` or ``quantization`` section that is not an object
     raises, and a parse error of an existing file propagates.
     """
-    base = os.path.join(_MODEL_CONFIG_DIR, model_id.replace("/", "--"))
-    config_file = f"{base}_config.json"
-    quant_file = f"{base}_hf_quant_config.json"
+    config_file = model_config_path(model_id, directory=_MODEL_CONFIG_DIR)
+    quant_file = model_config_path(model_id, "hf_quant_config", directory=_MODEL_CONFIG_DIR)
     # SGLang resolves one quantization section per checkpoint (configs/model_config.py,
     # ModelConfig._parse_quant_hf_config): ``quantization_config`` in config.json, then
     # ``compression_config``, then the ``hf_quant_config.json`` sidecar, which it reads only when both

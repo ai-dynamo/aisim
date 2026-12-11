@@ -13,6 +13,21 @@ distributed with those packages.
 Unless otherwise stated, AISim file paths in this document are relative
 to `python/aisim/` in the repository source tree.
 
+AISim no longer distributes model-configuration files. Every file that earlier releases
+shipped under `src/aisim_core/model_configs/`, including the provenance notes next to
+them, was removed from the source tree and the wheel; AISim retrieves a model's
+configuration from that model's own Hugging Face repository instead. The two
+Qwen3.8-Flash-Next files were on the `main` branch only and in no release. Two notes,
+`GLM53FLASH_PROVENANCE.md` and `QWEN38_FLASH_NEXT_PROVENANCE.md`, moved to
+`src/aisim_core/sdk/models/`: the first holds the license text for the GLM-5.3-Flash
+analytical model, which is still distributed, and the second records what the
+Qwen3.8-Flash-Next model was built against. The notices for
+those files are retained conservatively for historical attribution. Where a notice
+refers to a file in that directory, it describes those earlier releases. A retained
+notice does not mean that a configuration is still packaged: the repository-root
+`scripts/ci/bundled_configs.json` inventory, which CI checks the source tree and the
+wheel against, lists none.
+
 ## NVIDIA Agent Skills CI request workflow
 
 The repository-root `.github/workflows/request-nvskills-ci.yml` is a modified
@@ -2542,7 +2557,7 @@ For any questions regarding this license, please contact glmlicense@z.ai.
 
 ## GLM-5.3-Flash configurations and analytical model
 
-Unmodified configurations are included at
+Earlier releases included unmodified configurations at
 `src/aisim_core/model_configs/zai-org--GLM-5.3-Flash_config.json`,
 `nvidia--GLM-5.3-Flash-NVFP4_config.json`, and
 `nvidia--GLM-5.3-Flash-NVFP4_hf_quant_config.json` in the same directory.
@@ -2551,7 +2566,7 @@ https://huggingface.co/zai-org/GLM-5.3-Flash/tree/eb9eb208eb0d988989d07a6a12d0fd
 and NVIDIA's `config.json` / `hf_quant_config.json` at
 https://huggingface.co/nvidia/GLM-5.3-Flash-NVFP4/tree/09b04e5e74bca08ca8549fc736d4cdd8624bfde3.
 Copyright (c) 2026 Z.AI Co., Ltd. MIT license; the full license is preserved
-in the adjacent distributed `GLM53FLASH_PROVENANCE.md`.
+in the distributed `src/aisim_core/sdk/models/GLM53FLASH_PROVENANCE.md`.
 
 The geometry in `src/aisim_core/sdk/glm53flash.py`,
 `src/aisim_core/sdk/models/glm53flash.py`, repository-root

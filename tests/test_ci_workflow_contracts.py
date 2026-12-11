@@ -1176,6 +1176,24 @@ def test_public_network_jobs_run_on_github_hosted_runners(workflow_name: str, jo
         assert targets == {"amd64": "x86_64-unknown-linux-musl", "arm64": "aarch64-unknown-linux-musl"}
 
 
+def test_rust_feature_modes_downloads_the_configurations_its_tests_read() -> None:
+    # AISim distributes no model configuration and a hosted job receives no secret. The KV-cache
+    # round trip opens no connection, so without this download it has no configuration to read.
+    steps = _workflow("ci.yml")["jobs"]["rust-feature-modes"]["steps"]
+    names = [step.get("name") for step in steps]
+    fetch = names.index("Download the public model configurations the embedded tests read")
+    assert fetch < names.index("Test with Python embedding enabled")
+    command = steps[fetch]["run"].split()
+    assert command[:5] == ["aisim", "data", "fetch", "--category", "model-config"]
+    assert set(command[command.index("--model") + 1].split(",")) == {
+        "MiniMaxAI/MiniMax-M2.5",  # the engine round trips in py.rs and embedded_round_trip.rs
+        "Qwen/Qwen3-0.6B",  # the replay and op-level iteration tests in python.rs
+        "Qwen/Qwen3-32B",  # the KV-cache round trip
+        "Qwen/Qwen3.8-2.4T-A95B-FP8",  # the phase-evidence bridge in python.rs
+        "openai/gpt-oss-20b",  # the decoder that the nested-wrapper KV-cache case wraps
+    }
+
+
 def test_full_ci_owns_migrated_expensive_suites() -> None:
     jobs = _workflow("ci.yml")["jobs"]
 
@@ -1568,7 +1586,9 @@ def test_platform_wheel_build_and_verifiers_cover_collector_payload() -> None:
 
     assert "COPY python/aisim/collector/ /workspace/python/aisim/collector/" in dockerfile
     assert "ln -s ../src" not in dockerfile
-    assert "test -d /workspace/python/aisim/src/aisim_core/model_configs" in dockerfile
+    assert "model_configs" not in dockerfile  # AISim distributes no model configuration
+    assert '"/model_configs/"' in installed_verifier
+    assert "model configuration files must not be packaged" in release_verifier
     assert "test -d /workspace/python/aisim/src/aisim_core/systems" in dockerfile
     assert '"cases/**/*.yaml"' in release_verifier
     assert '"fpm_forward/**/*.py"' in release_verifier
@@ -4423,11 +4443,8 @@ def test_nightly_license_baseline_accepts_identical_duplicates(tmp_path):
     assert _nightly_license_report(tmp_path, crates, prior * 2)[1] == []
 
 
-@pytest.mark.parametrize(
-    "bundled",
-    [[], [{"dependency_type": "python", "name": "example", "version": "1.0", "spdx_license": "Apache-2.0"}]],
-)
-def test_nightly_license_inventory_rejects_empty_or_wrong_type_bundled_rows(tmp_path, bundled):
+def test_nightly_license_inventory_rejects_wrong_type_bundled_rows(tmp_path):
+    bundled = [{"dependency_type": "python", "name": "example", "version": "1.0", "spdx_license": "Apache-2.0"}]
     with pytest.raises(SystemExit, match="invalid bundled configuration inventory"):
         _nightly_license_report(tmp_path, [], bundled=bundled)
     assert not (tmp_path / "deps-diff.csv").exists()
@@ -4672,9 +4689,10 @@ def test_nightly_osrb_reports_require_both_architecture_inventories(tmp_path, ar
         _nightly_license_report(tmp_path, [], bundled_arches=arches)
 
 
-def test_nightly_osrb_reports_reject_empty_bundled_inventory(tmp_path):
-    with pytest.raises(SystemExit, match="invalid bundled configuration inventory"):
-        _nightly_license_report(tmp_path, [], bundled=[])
+def test_nightly_osrb_reports_accept_a_wheel_without_bundled_configs(tmp_path):
+    # AISim distributes no model configuration: each architecture's report exists and has no row.
+    inventory, _ = _nightly_license_report(tmp_path, [], bundled=[])
+    assert not [row for row in inventory if row["dependency_type"] == "bundled_model_config"]
 
 
 @pytest.mark.parametrize("package", ["aisim", "aisimulate"])

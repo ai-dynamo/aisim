@@ -14,8 +14,9 @@ from typing import Any
 
 from aisim_core._native import validate_afd_attention_tp, validate_afd_routing_location
 from aisim_core.sdk.common import DefaultHFModels
+from aisim_core.sdk.hf_model_files import HuggingFaceDownloadError
 from aisim_core.sdk.rust_engine_step import UNKNOWN_IDENTITY
-from aisim_core.sdk.utils import _load_local_config, _load_pre_downloaded_hf_config
+from aisim_core.sdk.utils import _download_hf_config, _load_available_hf_config, _load_local_config
 
 from .capacity import (
     estimate_kv_bytes_per_token,
@@ -1359,8 +1360,8 @@ _SWA_PREFIX_ARCHITECTURES = frozenset({"DeepseekV4ForCausalLM", "DeepseekV41ForC
 
 def _swa_prefix_tails(engine: EnginePredictionConfig, worker: WorkerPredictionConfig, role: str) -> int | None:
     """SGLang keeps a DeepSeek-V4 sequence's sliding-window KV only at its tail, so a prefix hit ends
-    where a whole window is still cached. `auto` turns this on for a DeepSeek-V4 checkpoint whose
-    config is available offline, with SGLang's default of four tails per running request."""
+    where a whole window is still cached. `auto` turns this on for a DeepSeek-V4 checkpoint that is
+    a supported model or a local directory, with SGLang's default of four tails per running request."""
     configured = worker.kv_cache.swa_prefix_tails
     if configured is None:
         return None
@@ -1372,19 +1373,21 @@ def _swa_prefix_tails(engine: EnginePredictionConfig, worker: WorkerPredictionCo
         return None
     if configured != "auto":
         return configured
-    # Bundled or local configs only: resolving any other model path would download it. Only the
+    # Supported or local models only: resolving any other model path would download it. Only the
     # raw architecture is read, so a model without a performance model keeps SWA reuse off.
     try:
         if os.path.isdir(engine.model):
             raw = _load_local_config(engine.model)
         elif engine.model in DefaultHFModels:
-            raw = _load_pre_downloaded_hf_config(engine.model)
+            # AISim distributes no model config. The run of a supported model downloads this one anyway;
+            # without it here, a model's first run would replay without SWA reuse and every later run with it.
+            raw = _load_available_hf_config(engine.model) or _download_hf_config(engine.model)
         else:
             return None
     except json.JSONDecodeError as error:
         # A config that is present but corrupt is invalid input, not a model without SWA reuse.
         raise ValueError(f"{engine.model} config is not valid JSON: {error}") from error
-    except (OSError, ValueError):
+    except (OSError, ValueError, HuggingFaceDownloadError):
         # A missing or unreadable config is not a DeepSeek-V4 checkpoint `auto` can recognize.
         return None
     if not isinstance(raw, dict):
