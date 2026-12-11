@@ -331,8 +331,12 @@ so editing the root cannot change the cache); it never mixes in packaged tables.
 
 Hardware-only lookup for the naive generator and profile-based collection admission uses SDK overrides from
 `set_systems_paths()`, otherwise `AICONFIGURATOR_SYSTEMS_PATH`, followed by the packaged hardware definitions.
-Missing YAML files fall through to the packaged definition; malformed selected YAML fails rather than using another
-GPU's defaults. This lookup never composes the operation dataset, even after an earlier `get_systems_paths()` call.
+Missing YAML files fall through to the packaged definition; malformed selected YAML or a missing/invalid
+`gpu.mem_capacity` fails rather than using generic GPU memory defaults. This lookup never composes the operation
+dataset, even after an earlier `get_systems_paths()` call. Profile-based collection freezes its selected hardware in
+the plan for admission and rendering. The low-level collector accepts `--fpm-system-spec PATH` to select that YAML
+explicitly; guided onboarding supplies its saved campaign spec, keeping later SDK/environment overrides from
+changing its memory budget or node layout.
 
 An FPM-only dataset pin also avoids composing the default operation dataset, online or offline. Staging overlays
 explicit `systems_paths`, then SDK or environment roots, and finally packaged hardware and lookup policies. Operation

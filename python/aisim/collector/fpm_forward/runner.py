@@ -2191,6 +2191,7 @@ def _render_cell(
         # plan.model_path — which may identify a checkpoint reachable only
         # inside the cluster (--fpm-model-config campaigns).
         model_config=plan.capability.model_config.parsed_payload(),
+        system_spec=getattr(plan, "system_spec", None),
     )
     request = from_legacy_params(params, plan.backend)
     request = replace(

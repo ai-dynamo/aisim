@@ -63,6 +63,47 @@ def _pre_rename_plan(root: Path, case: str) -> SupportRequest:
     return SupportRequest.from_yaml(root / "request.yaml")
 
 
+def test_legacy_sdk_hardware_plan_round_trip_offline(tmp_path, monkeypatch):
+    from aisim_core.sdk import perf_database
+
+    fixture = Path(__file__).parents[1] / "fixtures/legacy_onboarding/hardware-override-plan.json"
+    frozen = json.loads(fixture.read_text())
+    override = tmp_path / "hardware"
+    override.mkdir()
+    (override / "b200_sxm.yaml").write_text("gpu: {mem_capacity: 200000000000}\n")
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(override)])
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("legacy verification composed operation data")
+
+    monkeypatch.setattr(perf_database, "_default_systems_path", forbidden)
+    root = tmp_path / "campaign"
+    root.mkdir()
+    for relative, content in frozen["documents"].items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content.replace(frozen["root_placeholder"], str(root)))
+    manifest = root / "support-plan.json"
+    plan = json.loads(manifest.read_text())
+    assert plan["resources"]["total_gpu_capacity_bytes"] == frozen["sdk_capacity_bytes"]
+    # Relocate only paths and their byte hashes; all numerical outputs come from
+    # the pre-PR planner fixture, independently of the current implementation.
+    plan["generated_files_sha256"] = {
+        relative: hashlib.sha256((root / relative).read_bytes()).hexdigest()
+        for relative in plan["generated_files_sha256"]
+    }
+    manifest.write_text(json.dumps(plan, indent=2, sort_keys=True) + "\n")
+    before = {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    request = SupportRequest.from_yaml(root / "request.yaml")
+    check_plan(request, root)
+    assert before == {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    # The compatibility rendering must still reject edited saved evidence.
+    plan["resources"]["total_gpu_capacity_bytes"] += 1
+    manifest.write_text(json.dumps(plan))
+    with pytest.raises(ValueError, match="modified"):
+        check_plan(request, root)
+
+
 @pytest.mark.parametrize("case", ["aggregated", "prefill", "decode", "pending"])
 def test_pre_rename_plan_is_verified_and_previewed_without_rewriting(tmp_path, capsys, monkeypatch, case):
     from aisim import main as cli

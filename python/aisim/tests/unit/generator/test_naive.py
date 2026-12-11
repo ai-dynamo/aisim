@@ -75,6 +75,24 @@ def test_system_config_rejects_corrupt_environment_yaml(tmp_path, monkeypatch):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("gpu", [None, {}, {"mem_capacity": 0}, {"mem_capacity": -1}, {"mem_capacity": True}])
+def test_generator_rejects_selected_hardware_without_valid_memory(tmp_path, monkeypatch, gpu):
+    import yaml
+
+    from aisim_core.sdk import perf_database
+
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
+    spec = {"node": {"num_gpus_per_node": 8}}
+    if gpu is not None:
+        spec["gpu"] = gpu
+    (tmp_path / "h100_sxm.yaml").write_text(yaml.safe_dump(spec))
+    # An incomplete H100 override must never inherit the generic 141 GiB capacity.
+    with pytest.raises(ValueError, match="gpu.mem_capacity"):
+        build_naive_generator_params("synthetic/large", 8, "h100_sxm", "vllm")
+
+
+@pytest.mark.unit
 class TestSanitizeRfc1123:
     """Verify _sanitize_rfc1123 produces valid RFC 1123 subdomain labels."""
 

@@ -23,3 +23,12 @@ hardware YAML files. The fixed plan-root placeholder makes these outputs
 portable; tests substitute a temporary absolute root and recompute only the
 generated-file hashes affected by that substitution. They never regenerate
 the expected plan with the current writer.
+
+`hardware-override-plan.json` was emitted by the plan and command writers at
+pre-PR commit `582e54b5f85f628c25a6406e76ed1d139f8b76b5`. It uses the synthetic
+aggregated request above retargeted to B200, with an SDK hardware root declaring
+200,000,000,000 bytes of GPU memory. The historical writer saves the packaged
+B200 YAML but prices memory with the SDK capacity. The test relocates paths and
+their file hashes only, verifies the unchanged saved plan without operation
+data, and rejects edited capacity evidence. These are synthetic declarations,
+not measured hardware or serving results.

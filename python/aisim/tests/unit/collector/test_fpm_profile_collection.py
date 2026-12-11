@@ -92,6 +92,108 @@ def _plan(profile, **overrides):
     return planner.build_collection_plan(**kwargs)
 
 
+def test_profile_plan_freezes_hardware_for_render_and_reload(tmp_path, monkeypatch, no_models_or_timing_data):
+    from collector.fpm_forward.repeatability import load_repeatability_source
+    from collector.fpm_forward.runtime_memory import validate_saved_plan
+
+    profile = _profile()
+    packaged = _plan(profile)
+    spec = packaged.system_spec
+    assert spec["node"]["num_gpus_per_node"] == 8
+    override = tmp_path / "override"
+    override.mkdir()
+    spec["node"]["num_gpus_per_node"] = 4
+    (override / "b200_sxm.yaml").write_text(yaml.safe_dump(spec))
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(override))
+    four_gpu_nodes = _plan(profile)
+    assert four_gpu_nodes.sha256 != packaged.sha256
+    assert four_gpu_nodes.system_spec["node"]["num_gpus_per_node"] == 4
+    saved = four_gpu_nodes.to_dict()
+    validate_saved_plan(saved)
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    (archive / "collection-plan.json").write_text(json.dumps(saved))
+    reloaded = load_repeatability_source(archive)
+    assert reloaded.to_dict() == saved
+    tampered = copy.deepcopy(saved)
+    tampered["system_spec"]["node"]["num_gpus_per_node"] = 8
+    with pytest.raises(ValueError, match="SHA-256"):
+        validate_saved_plan(tampered)
+
+    # Render both frozen plans with an unusable current hardware root. The plan,
+    # including its archived/reloaded form, owns the Pod versus multi-node layout.
+    (override / "b200_sxm.yaml").write_text("gpu: [")
+    for name, plan, kind in (("eight", packaged, "Pod"), ("four", reloaded, "LeaderWorkerSet")):
+        cell_dir = tmp_path / name
+        cell_dir.mkdir()
+        runner._render_cell(plan, plan.cells[0], cell_dir, {})
+        rendered = list(yaml.safe_load_all((cell_dir / "k8s_deploy.yaml").read_text()))
+        assert kind in {item["kind"] for item in rendered if item}
+
+
+def test_explicit_hardware_requires_profile(no_models_or_timing_data):
+    with pytest.raises(ValueError, match="--fpm-system-spec requires --fpm-model-profile"):
+        _plan(_profile(), fpm_profile=None, system_spec={"gpu": {"mem_capacity": 180 << 30}})
+
+
+def test_onboard_collection_uses_saved_hardware_despite_environment(
+    tmp_path, monkeypatch, no_models_or_timing_data, capsys
+):
+    from aisim.support.fpm import _resolve_execution, fpm_cli_args, run_fpm
+    from aisim.support.plan import create_plan
+    from aisim.support.schema import SupportRequest
+
+    profile = _profile()
+    for deployment in profile["deployments"]:
+        deployment["resources"]["weights_bytes"] = 165_000_000_000
+    request = SupportRequest.model_validate(
+        {
+            "identity": {
+                "model": profile["model"],
+                "model_revision": profile["model_revision"],
+                "model_kind": "moe",
+                "framework_version": "0.25.1",
+                "gpu": "b200_sxm",
+                "interconnect": "NVLink",
+            },
+            "search": {
+                "tensor_parallel": 8,
+                "attention_data_parallel": 1,
+                "moe_tensor_parallel": 1,
+                "moe_expert_parallel": 8,
+                "context_length": 8192,
+            },
+            "collection": {"gpu_memory_utilization": 0.9},
+            "fpm_profile": profile,
+        }
+    )
+    override = tmp_path / "override"
+    override.mkdir()
+    (override / "b200_sxm.yaml").write_text("gpu: {mem_capacity: 180000000000}\nnode: {num_gpus_per_node: 4}\n")
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(override))
+    campaign = tmp_path / "campaign"
+    plan = create_plan(request, campaign)
+    # Independent capacity/budget oracle: packaged B200 is 180 GiB; 168 GB of
+    # declared non-KV bytes fit at 90%, but would exceed 90% of the 180 GB override.
+    capacity = 180 << 30
+    assert plan["resources"]["total_gpu_capacity_bytes"] == capacity
+    command = fpm_cli_args(request, output_dir=campaign, plan_only=True)
+    frozen, _ = _resolve_execution(command)[1]
+    assert frozen.system_spec["gpu"]["mem_capacity"] == capacity
+    assert frozen.system_spec["node"]["num_gpus_per_node"] == 8
+    estimate = frozen.topology_memory_admission[0].estimates[0]
+    assert estimate.gpu_capacity_bytes == capacity
+    assert estimate.gpu_memory_budget_bytes == int(capacity * 0.9)
+    assert estimate.estimated_non_kv_bytes == 168_000_000_000
+    assert estimate.disposition == "admitted"
+    assert run_fpm(request, output_dir=campaign) == 0
+    assert "--plan-only" in capsys.readouterr().out
+    cell_dir = tmp_path / "rendered"
+    cell_dir.mkdir()
+    runner._render_cell(frozen, frozen.cells[0], cell_dir, {})
+    assert "kind: Pod" in (cell_dir / "k8s_deploy.yaml").read_text()
+
+
 @pytest.fixture
 def no_models_or_timing_data(monkeypatch):
     def forbidden(*_args, **_kwargs):
@@ -609,10 +711,11 @@ def test_onboard_collect_fpm_preview_offline(tmp_path, monkeypatch, capsys, no_m
     assert not cache.exists()  # collection preview uses hardware, not performance data
 
 
-def test_profile_admission_honors_explicit_total_memory_fraction(monkeypatch, no_models_or_timing_data):
+def test_profile_admission_honors_explicit_total_memory_fraction(tmp_path, monkeypatch, no_models_or_timing_data):
     profile = _profile()
     profile["deployments"][1]["resources"]["weights_bytes"] = 80_000_000_000
-    monkeypatch.setattr(memory_admission, "load_system_spec", lambda system, paths: {"gpu": {"mem_capacity": 200e9}})
+    (tmp_path / "b200_sxm.yaml").write_text("gpu: {mem_capacity: 200000000000}\n")
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
     options = FPMCollectionOptions.from_args(
         cli._parser().parse_args([*_argv(profile), "--fpm-gpu-memory-utilization", "0.5"])
     )
@@ -1197,11 +1300,12 @@ def test_profile_version_label_is_independent_of_observed_runtime(
     }
 
 
-def test_profile_input_is_not_valid_for_op_collection():
+@pytest.mark.parametrize("name", ["fpm_model_profile", "fpm_system_spec"])
+def test_profile_input_is_not_valid_for_op_collection(name):
     from argparse import Namespace
 
-    with pytest.raises(ValueError, match="--fpm-model-profile"):
-        reject_fpm_arguments_without_fpm(Namespace(ops=["gemm"], fpm_model_profile="profile.json"))
+    with pytest.raises(ValueError, match="--" + name.replace("_", "-")):
+        reject_fpm_arguments_without_fpm(Namespace(ops=["gemm"], **{name: "profile.yaml"}))
 
 
 def test_multiple_profile_runtime_versions_fail_explicitly(no_models_or_timing_data):

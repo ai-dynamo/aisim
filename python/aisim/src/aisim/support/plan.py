@@ -53,6 +53,8 @@ class _PlannerVersion(IntEnum):
     BEFORE_CONVOLUTION_PREFIX_CACHING = auto()
     BEFORE_COLD_REASON = auto()
     BEFORE_NATIVE_GEOMETRY_CHECK = auto()
+    BEFORE_OFFLINE_HARDWARE = auto()
+    BEFORE_CAMPAIGN_HARDWARE = auto()
     CURRENT = auto()
 
 
@@ -329,11 +331,16 @@ def prefix_caching_note(request: SupportRequest) -> str | None:
 
 
 def _commands(
-    request: SupportRequest, root: Path, recommendation_names: list[str], *, legacy_cli: bool = False
+    request: SupportRequest,
+    root: Path,
+    recommendation_names: list[str],
+    *,
+    legacy_cli: bool = False,
+    bind_hardware: bool = True,
 ) -> dict[str, Any]:
     command_name = "aisimulate" if legacy_cli else "aisim"
     commands = {
-        "fpm_plan_local": fpm_cli_args(request, output_dir=root, plan_only=True),
+        "fpm_plan_local": fpm_cli_args(request, output_dir=root, plan_only=True, bind_hardware=bind_hardware),
         "fpm_run_local": [
             command_name,
             "onboard",
@@ -438,7 +445,13 @@ def _plan_documents(
         grouped_cold=grouped_cold,
         restore_unchecked_geometry=planner <= _PlannerVersion.BEFORE_NATIVE_GEOMETRY_CHECK,
     )
-    commands = _commands(request, root, list(recommendations), legacy_cli=legacy_cli)
+    commands = _commands(
+        request,
+        root,
+        list(recommendations),
+        legacy_cli=legacy_cli,
+        bind_hardware=planner > _PlannerVersion.BEFORE_CAMPAIGN_HARDWARE,
+    )
     runtime_prerequisite = (
         "Prepare and verify the declared model/tokenizer snapshots, visible GPUs, model access and compatible "
         "Dynamo self-benchmark runtime. At collection, choose Kubernetes with the packaged Generator and "
@@ -540,6 +553,19 @@ def _plan_documents(
 
         deployment = request.profile_deployment()
         scheduler = request.scheduler_limits()
+        capacity = None
+        if deployment.resources.memory_ready:
+            if request.system_spec is None and planner <= _PlannerVersion.BEFORE_OFFLINE_HARDWARE:
+                from aisim_core.sdk.perf_database import hardware_systems_paths, load_system_spec
+
+                # Older v2 plans priced active SDK hardware but saved the packaged YAML.
+                # Reproduce that presentation without initializing operation data.
+                spec = load_system_spec(request.identity.gpu, hardware_systems_paths())
+            else:
+                spec = yaml.safe_load(
+                    request.system_spec if request.system_spec is not None else source_spec.read_text()
+                )
+            capacity = spec["gpu"]["mem_capacity"]
         estimate = (
             estimate_kv_cache(
                 request.identity.model,
@@ -559,11 +585,7 @@ def _plan_documents(
                 context_length=request.search.context_length,
                 # Price memory against the exact hardware definition this plan saves. No operation-data lookup is
                 # needed when creating or verifying an FPM-only plan on an offline host.
-                gpu_memory_capacity_bytes_override=(
-                    yaml.safe_load(request.system_spec if request.system_spec is not None else source_spec.read_text())[
-                        "gpu"
-                    ]["mem_capacity"]
-                ),
+                gpu_memory_capacity_bytes_override=capacity,
                 **({"worker_type": request.worker_type} if request.worker_type is not None else {}),
             )
             if deployment.resources.memory_ready

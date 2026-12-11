@@ -26,6 +26,7 @@ def fpm_cli_args(
     resume: bool = False,
     checkpoint_dir: str | Path | None = None,
     deployment: FPMDeployment | None = None,
+    bind_hardware: bool = True,
 ) -> list[str]:
     if limit is not None and (not smoke or type(limit) is not int or limit < 1):
         raise ValueError("limit must be a positive cell count and requires smoke=True")
@@ -88,6 +89,8 @@ def fpm_cli_args(
         str(root / "systems/data"),
     ]
     command.extend(runtime_arguments)
+    if bind_hardware and request.fpm_profile is not None and request.system_spec is None:
+        command.extend(("--fpm-system-spec", str(root / "systems" / f"{request.identity.gpu}.yaml")))
     if request.identity.framework_version is not None:
         command.extend(("--fpm-backend-version", request.identity.framework_version))
     if request.identity.runtime_framework_version is not None:

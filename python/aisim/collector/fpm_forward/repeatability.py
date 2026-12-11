@@ -209,6 +209,7 @@ def load_repeatability_source(source_campaign_dir: str | Path, *, saved_plan: di
         _runtime_observation_json=json.dumps(saved["runtime_observation"]) if "runtime_observation" in saved else None,
         runtime_backend_version=saved.get("runtime_backend_version"),
         backend_version=saved.get("backend_version"),
+        _system_spec_json=json.dumps(saved["system_spec"]) if "system_spec" in saved else None,
         _legacy_runtime_memory_policy_json=(
             json.dumps(saved["runtime_memory_policy"])
             if "runtime_backend_version" not in saved and "runtime_memory_policy" in saved
@@ -493,6 +494,7 @@ def _subset_plan(
     serialized = plan.to_dict()
     for key in (
         "fpm_profile",
+        "system_spec",
         "runtime_memory_policy",
         "runtime_observation",
         "runtime_backend_version",

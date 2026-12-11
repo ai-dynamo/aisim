@@ -99,6 +99,7 @@ def _estimate_dtype(
     max_batch_size: int | None = None,
     gpu_memory_utilization: float | None = None,
     worker_type: str | None = None,
+    system_spec: dict | None = None,
 ) -> DTypeMemoryEstimate:
     # Planner-owned capability data fails closed: resolve_model_capability
     # guarantees an fmha mapping for every resolved KV dtype, so a missing
@@ -129,8 +130,8 @@ def _estimate_dtype(
             max_num_tokens=max_new_tokens,
             max_batch_size=max_batch_size or resources.max_batch_size,
         )
-        paths = hardware_systems_paths()
-        spec = load_system_spec(system, paths)
+        paths = hardware_systems_paths() if system_spec is None else []
+        spec = load_system_spec(system, paths) if system_spec is None else system_spec
         if not isinstance(spec, dict) or not isinstance(spec.get("gpu"), dict) or "mem_capacity" not in spec["gpu"]:
             raise ValueError(f"missing gpu.mem_capacity for system {system!r} in hardware roots: {paths}")
         capacity = math.floor(float(spec["gpu"]["mem_capacity"]))
@@ -269,6 +270,7 @@ def filter_memory_infeasible_topologies(
     max_batch_size: int | None = None,
     gpu_memory_utilization: float | None = None,
     worker_type: str | None = None,
+    system_spec: dict | None = None,
 ) -> tuple[tuple[ParallelTopology, ...], tuple[TopologyMemoryDecision, ...]]:
     """Drop topologies that cannot fit the configured max-new-token envelope.
 
@@ -317,6 +319,7 @@ def filter_memory_infeasible_topologies(
                 max_batch_size=max_batch_size,
                 gpu_memory_utilization=gpu_memory_utilization,
                 worker_type=worker_type,
+                system_spec=system_spec,
             )
             for kv_cache_dtype in capability.dtype.kv_cache_dtypes
         )

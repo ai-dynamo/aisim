@@ -206,6 +206,11 @@ def resolve_inputs(args: argparse.Namespace, case_plan) -> ResolvedFPMInputs:
             "runtime_launch": read_json(Path(runtime_paths[1]).expanduser()),
             "runtime_configuration": runtime_paths[2],
         }
+    system_spec = None
+    if getattr(args, "fpm_system_spec", None) is not None:
+        system_spec = yaml.safe_load(Path(args.fpm_system_spec).expanduser().read_text(encoding="utf-8"))
+        if not isinstance(system_spec, dict):
+            raise ValueError("--fpm-system-spec must contain a hardware YAML mapping")
     plan = build_collection_plan(
         backend=args.backend,
         model_path=case_plan.model_path,
@@ -225,6 +230,7 @@ def resolve_inputs(args: argparse.Namespace, case_plan) -> ResolvedFPMInputs:
             ),
         },
         generator_overrides=generator_overrides,
+        system_spec=system_spec,
         **runtime_inputs,
     )
     return plan, generator_overrides

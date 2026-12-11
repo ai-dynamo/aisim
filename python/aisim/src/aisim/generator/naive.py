@@ -154,7 +154,7 @@ def _drop_empty_worker_roles(params: dict[str, Any]) -> None:
         params["params"] = {role: values for role, values in worker_params.items() if values}
 
 
-def _get_system_config(system_name: str) -> dict[str, Any]:
+def _get_system_config(system_name: str, *, system_spec: dict[str, Any] | None = None) -> dict[str, Any]:
     """
     Read system configuration from YAML config file.
 
@@ -169,15 +169,26 @@ def _get_system_config(system_name: str) -> dict[str, Any]:
         "vram_per_gpu": _DEFAULT_VRAM_BYTES,
     }
 
-    for systems_root in perf_database.hardware_systems_paths():
-        system_yaml_path = os.path.join(systems_root, f"{system_name}.yaml")
-        if not os.path.isfile(system_yaml_path):
-            continue
-        with open(system_yaml_path) as f:
-            system_spec = yaml.safe_load(f)
-        result["gpus_per_node"] = int(system_spec.get("node", {}).get("num_gpus_per_node", _DEFAULT_GPUS_PER_NODE))
-        result["vram_per_gpu"] = int(system_spec.get("gpu", {}).get("mem_capacity", _DEFAULT_VRAM_BYTES))
-        break
+    if system_spec is None:
+        for systems_root in perf_database.hardware_systems_paths():
+            system_yaml_path = os.path.join(systems_root, f"{system_name}.yaml")
+            if not os.path.isfile(system_yaml_path):
+                continue
+            with open(system_yaml_path) as f:
+                system_spec = yaml.safe_load(f)
+            # A selected file must be valid; only an absent file permits fallback.
+            if not isinstance(system_spec, dict):
+                raise ValueError(f"invalid hardware specification for system {system_name!r}")
+            break
+    if system_spec is not None:
+        gpu = system_spec.get("gpu")
+        if not isinstance(gpu, dict) or type(gpu.get("mem_capacity")) is not int or gpu["mem_capacity"] <= 0:
+            raise ValueError(f"missing or invalid gpu.mem_capacity for system {system_name!r}")
+        node = system_spec.get("node", {})
+        count = node.get("num_gpus_per_node", _DEFAULT_GPUS_PER_NODE) if isinstance(node, dict) else None
+        if type(count) is not int or count <= 0:
+            raise ValueError(f"invalid node.num_gpus_per_node for system {system_name!r}")
+        result.update(gpus_per_node=count, vram_per_gpu=gpu["mem_capacity"])
 
     return result
 
@@ -424,6 +435,7 @@ def build_naive_generator_params(
     preserve_engine_limits: bool = False,
     model_config: dict[str, Any] | None = None,
     backend_version: str | None = None,
+    system_spec: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     Build generator parameters for naive configuration generation.
@@ -462,6 +474,8 @@ def build_naive_generator_params(
             from this payload verbatim and no filesystem or network model
             resolution happens -- render stays a pure function of the frozen
             plan even for checkpoints only reachable inside the cluster.
+        system_spec: Optional frozen hardware specification. Collection renders
+            use the plan's hardware instead of consulting process-local roots.
 
     Returns:
         Dictionary containing generator parameters.  When ``mode="agg"``,
@@ -470,7 +484,11 @@ def build_naive_generator_params(
         identical parallelization.
     """
     # Get system config (GPUs per node and VRAM)
-    system_config = _get_system_config(system_name)
+    system_config = (
+        _get_system_config(system_name)
+        if system_spec is None
+        else _get_system_config(system_name, system_spec=system_spec)
+    )
     gpus_per_node = system_config["gpus_per_node"]
     vram_per_gpu = system_config["vram_per_gpu"]
 

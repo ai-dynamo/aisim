@@ -640,6 +640,11 @@ class FPMCollectionPlan(CollectionEvidence):
     runtime_backend_version: str | None = None
     backend_version: str | None = None
     _legacy_runtime_memory_policy_json: str | None = field(default=None, repr=False)
+    _system_spec_json: str | None = field(default=None, repr=False)
+
+    @property
+    def system_spec(self) -> dict[str, Any] | None:
+        return json.loads(self._system_spec_json) if self._system_spec_json is not None else None
 
     def to_dict(self) -> dict[str, object]:
         prefill_sampling = self.options.prefill_sampling.to_dict()
@@ -735,6 +740,9 @@ class FPMCollectionPlan(CollectionEvidence):
             payload["runtime_backend_version"] = self.runtime_backend_version
         if self.backend_version is not None:
             payload["backend_version"] = self.backend_version
+        system_spec = self.system_spec
+        if system_spec is not None:
+            payload["system_spec"] = system_spec
         return payload
 
 
@@ -1336,6 +1344,7 @@ def build_collection_plan(
     runtime_instrumentation=None,
     runtime_launch: dict[str, Any] | None = None,
     runtime_configuration: str = "collection",
+    system_spec: dict[str, Any] | None = None,
 ) -> FPMCollectionPlan:
     if backend not in ("vllm", "sglang"):
         raise ValueError(f"FPM collection supports only backend=vllm and backend=sglang, got {backend!r}")
@@ -1359,6 +1368,8 @@ def build_collection_plan(
     ):
         raise ValueError("runtime_backend_version must be a nonempty observed package version")
     profile = load_fpm_profile(fpm_profile) if fpm_profile is not None else None
+    if system_spec is not None and profile is None:
+        raise ValueError("--fpm-system-spec requires --fpm-model-profile")
     if profile is not None:
         if profile.model != model_path:
             raise ValueError(
@@ -1571,6 +1582,27 @@ def build_collection_plan(
             raise ValueError(
                 f"GLM-5.3-Flash collection requires a model revision of 40 lowercase hex characters, got {revision!r}"
             )
+    system_spec_json = None
+    if profile is not None:
+        from aisim_core.sdk.perf_database import hardware_systems_paths, load_system_spec
+
+        if system_spec is None:
+            system_spec = load_system_spec(system, hardware_systems_paths())
+        if not isinstance(system_spec, dict):
+            raise ValueError(f"invalid hardware specification for system {system!r}")
+        gpu = system_spec.get("gpu")
+        if not isinstance(gpu, dict) or "mem_capacity" not in gpu:
+            raise ValueError(f"missing gpu.mem_capacity for system {system!r} in hardware roots")
+        if type(gpu["mem_capacity"]) is not int or gpu["mem_capacity"] <= 0:
+            raise ValueError(f"invalid gpu.mem_capacity for system {system!r}")
+        # Freeze an owned copy once, before admission and rendering can see different roots.
+        system_spec = json.loads(json.dumps(system_spec))
+        node = system_spec.setdefault("node", {})
+        count = node.get("num_gpus_per_node", 8) if isinstance(node, dict) else None
+        if type(count) is not int or count <= 0:
+            raise ValueError(f"invalid node.num_gpus_per_node for system {system!r}")
+        node["num_gpus_per_node"] = count
+        system_spec_json = json.dumps(system_spec, sort_keys=True, separators=(",", ":"))
     topologies, topology_memory_admission = filter_memory_infeasible_topologies(
         backend=backend,
         model_path=model_path,
@@ -1582,6 +1614,7 @@ def build_collection_plan(
         max_batch_size=options.prefill_sampling.max_batch_size,
         gpu_memory_utilization=options.gpu_memory_utilization,
         worker_type=options.worker_type,
+        system_spec=system_spec,
     )
     weight_quantization = capability.dtype.gemm_quant_mode
     runnable_dtype_pairs = {
@@ -1682,6 +1715,8 @@ def build_collection_plan(
         "cells": [cell.to_dict() for cell in cells],
     }
     profile_json = None
+    if system_spec is not None:
+        canonical["system_spec"] = system_spec
     if profile is not None:
         canonical["fpm_profile"] = profile.model_dump(mode="json")
         profile_json = json.dumps(canonical["fpm_profile"], sort_keys=True, separators=(",", ":"))
@@ -1751,6 +1786,7 @@ def build_collection_plan(
         _runtime_observation_json=runtime_observation_json,
         runtime_backend_version=runtime_backend_version,
         backend_version=backend_version,
+        _system_spec_json=system_spec_json,
     )
 
 
