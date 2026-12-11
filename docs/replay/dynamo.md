@@ -143,18 +143,13 @@ The Dynamo Python adapter **and native runtime** must include
 router fetch hints. The older validated pair in the installation guide predates
 this change. Installing that pair is not enough for this example.
 
-Validation used Dynamo source commit
-`147b78a8aa6ffc8d11baa06c1f589bbfa46b7523` with its pinned
-`aisim==0.13.0.dev202610290000000087`. Use matching artifacts containing
-the change, or build Dynamo's Python package and runtime from that revision
-using its [source-build guide](https://github.com/ai-dynamo/dynamo/blob/147b78a8aa6ffc8d11baa06c1f589bbfa46b7523/docs/fern/pages/developer-guide/advanced-customizations/building-from-source.md).
+Release QA verified the explicit `kv_fetch` policy with AISim 0.15.0 RC2 and
+matching Dynamo 1.8.0 RC4 Python and runtime wheels. To build those Dynamo
+components, use the [source-build guide](https://github.com/ai-dynamo/dynamo/blob/0a5d963b7a3269e06cce16e915635b9db7537472/docs/fern/pages/developer-guide/advanced-customizations/building-from-source.md).
 Include the `ais-forward-pass` feature when building the native Python bindings
 (for example, `maturin develop --uv --features ais-forward-pass` from
 `lib/bindings/python` after preparing the build dependencies).
-Keep this environment separate from a current AISim source installation, and
-run `python -m pip check` before continuing. The tested November 3 public
-nightly completed requests but produced no peer pulls; a successful exit alone
-does not verify KVCR.
+Run `python -m pip check` before continuing.
 
 ### Download the trace and run
 
@@ -174,14 +169,15 @@ aisim predict --stack dynamo \
   --set engine.workers.aggregated.kv_cache.kvcr=null
 ```
 
-Keep this working directory: the trace path in the
-[complete YAML](../../examples/cli/dynamo-kvcr-predict.yaml) is relative to it.
+Run both commands from the repository root. The [example](../../examples/cli/dynamo-kvcr-predict.yaml)
+resolves the trace and its [router policy](../../examples/cli/dynamo-kvcr-router.yaml) from there.
 For reruns, choose new output directories or pass `--overwrite`.
 The off run retains G2 and the same routing settings; it disables only KVCR.
 
 Each worker has private G2 (`host_offload.scope: dp_rank_local`). With
 `router.policy: kv_router` and positive `overlap_score_credit`, the Dynamo
 adapter can provide a fetch hint when another worker holds a reusable prefix.
+The policy enables the `kv_fetch` hint on the aggregated worker-selection cost function.
 `--stack dynamo` is required: the engine-only CLI does not generate these hints.
 The capacity and transfer settings are explicit modeling assumptions, not
 measured hardware parameters.
