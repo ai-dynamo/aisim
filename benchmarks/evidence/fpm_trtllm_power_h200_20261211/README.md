@@ -102,7 +102,7 @@ This table answers the
 | Measurement boundaries | Energy is per-GPU cumulative NVML energy, read by rank 0 at the opening and closing step boundaries. Rank 1 confirms each boundary. Power is the energy difference divided by the window time. Setup, model load, warmup and teardown are outside the window. | measured |
 | Rank handling | Both TP ranks were timed and had to agree on every iteration and shape. Rank 0 publishes one row per point. The decode stability gate is applied to each rank separately. | measured |
 | GPU time | 1,038 s of wall time on 2 GPUs, or 2,076 GPU-seconds, from the Slurm job record. Queue wait is excluded. The phase split is in the table below. | measured |
-| Provenance | Run IDs `slurm-7333135-2813f77fda76435793c0ba2f1ce59e9c` (prefill) and `slurm-7333135-5d803b1f799e40549a08da222d2dd991` (decode). Plan SHA-256 `5c1c2a3b75d9f9da058604e5e50eb871a0ece10c9873224a919b808b7e270940`. Grid digest `6f5a1037af3d5719967cffc376c3f61609759f5d956e679a88fcbde942890e20`. Parquet SHA-256 `f23026b3f43ebd76cea5003f0a6a5651c6a0813a6e2a57676a0ca0a8f407a22a`. All are in `receipts/fpm_forward_perf.metadata.json`. | measured |
+| Provenance | Run IDs `slurm-7333135-2813f77fda76435793c0ba2f1ce59e9c` (prefill) and `slurm-7333135-5d803b1f799e40549a08da222d2dd991` (decode). Plan SHA-256 `5c1c2a3b75d9f9da058604e5e50eb871a0ece10c9873224a919b808b7e270940`. Grid digest `6f5a1037af3d5719967cffc376c3f61609759f5d956e679a88fcbde942890e20`. Parquet SHA-256 `f23026b3f43ebd76cea5003f0a6a5651c6a0813a6e2a57676a0ca0a8f407a22a`. All are in `receipts/database-metadata.json`. | measured |
 
 ### GPU time by phase
 
@@ -139,7 +139,7 @@ teardown inside a step, so those are null.
 | --- | --- |
 | `receipts/acceptance.json` | The collector's acceptance output: both published rows and the database path |
 | `receipts/profile-query.json` | Profile query through the collector, returning `power_w` for both points |
-| `receipts/fpm_forward_perf.metadata.json` | Schema-8 database metadata, including the parquet SHA-256 |
+| `receipts/database-metadata.json` | Schema-8 database metadata, including the parquet SHA-256. This is the raw `fpm_forward_perf.metadata.json`, renamed because the repository ignores that file name |
 | `receipts/plan.json`, `receipts/allocation.json` | Collection plan, and the model check and hash time |
 | `receipts/bundle/` | Observer bundle manifest and pinned runtime-source hash |
 | `receipts/<phase>/on/observer/` | Per-rank step records, NVML boundary readings, boundary handshakes and device settings |
