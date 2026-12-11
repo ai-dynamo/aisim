@@ -61,9 +61,13 @@ ModelOpt export.
   MIXED_PRECISION export that declares a base lane such as block FP8, leaves it
   on the global mode.
 - An excluded module, or a module inside an excluded parent, is BF16.
+- Without an explicit `quantized_layers` listing, the first matching name or
+  pattern in `config_groups` selects the module's precision; `Linear` is a
+  fallback. An explicit listing replaces group targets.
 - On non-Blackwell systems, NVFP4 runs weight-only (`nvfp4_wo`).
 - An explicit `gemm_quant_mode` or `moe_quant_mode` prices every projection
-  or routed expert with that one mode.
+  or routed expert with that one mode. Clearing a Task override restores the
+  role's inferred mode and hardware fallback while retaining per-layer precision.
 - Loading fails when a module has conflicting or unsupported algorithms, or
   when the modules of one fused op, such as Q, K and V, resolve to different
   modes. An explicitly declared packed `qkv_proj` takes precedence over the

@@ -2624,3 +2624,23 @@ https://github.com/vllm-project/vllm/blob/43b4aaea3e40e20ef53ce2bfecfa1b72060bf2
 
 These are modified Rust simulation adaptations; no upstream source file is
 vendored.
+
+## vLLM compressed-tensors target precedence
+
+The group-target selection in repository-root
+`python/aisim/src/aisim_core/sdk/models/checkpoint_precision.py` and its
+synthetic regressions in
+`python/aisim/tests/unit/sdk/models/test_nemotron_mixed_precision.py`
+independently express a modified adaptation of `find_matched_target` and
+`_find_first_match` in vLLM v0.31.0 at immutable commit
+`db9527a46873454610df6dbedf79a36d6bf1a7f6`:
+
+https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/model_executor/layers/quantization/compressed_tensors/utils.py
+
+Copyright contributors to the vLLM project. Licensed under Apache-2.0:
+https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/LICENSE
+The license text is included in the repository and Python distribution as
+`LICENSE`; that revision has no root NOTICE file. Modifications resolve
+candidate checkpoint paths with AISim's prepared matchers and preserve its
+explicit listings and exclusions. No upstream source or test fixture is
+vendored.

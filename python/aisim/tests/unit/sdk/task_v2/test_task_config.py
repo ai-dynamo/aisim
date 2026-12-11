@@ -22,6 +22,51 @@ from aisim.sdk.task_v2 import Task
 pytestmark = pytest.mark.unit
 
 
+@pytest.mark.parametrize("role", ["agg", "prefill", "decode"])
+@pytest.mark.parametrize("system", ["h100_sxm", "b200_sxm"])
+@pytest.mark.parametrize(
+    "model_path",
+    ["nvidia/Qwen3-235B-A22B-NVFP4", "nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4"],
+)
+def test_cleared_gemm_mode_restores_constructor_hardware_default(role, system, model_path):
+    identity = dict(model_path=model_path, system_name=system, backend_name="trtllm")
+    roles = ["agg"] if role == "agg" else ["prefill", "decode"]
+    kwargs = {"serving_mode": "agg" if role == "agg" else "disagg"}
+    for active in roles:
+        prefix = "" if active == "agg" else f"{active}_"
+        kwargs.update({f"{prefix}{key}": value for key, value in identity.items()})
+    field = "gemm_quant_mode" if role == "agg" else f"{role}_gemm_quant_mode"
+    fresh = Task(**kwargs)
+    task = Task(**kwargs, **{field: common.GEMMQuantMode.bfloat16})
+    partner = next((active for active in roles if active != role), None)
+    partner_before = task.build_model_config(role=partner) if partner else None
+
+    def gemm_modes(model, pipeline):
+        return [(op._name, op._quant_mode, op._scale_factor) for op in getattr(model, pipeline) if "gemm" in op._name]
+
+    for _ in range(2):
+        setattr(task, field, None)
+        built = task.build_model_config(role=role)
+        expected = fresh.build_model_config(role=role)
+        assert built.gemm_quant_mode == expected.gemm_quant_mode
+        assert not built._quant_mode_is_explicit("gemm")
+        model = get_model(model_path, built, "trtllm")
+        reference = get_model(model_path, expected, "trtllm")
+        for pipeline in ("context_ops", "generation_ops"):
+            assert gemm_modes(model, pipeline) == gemm_modes(reference, pipeline)
+            if "Super" in model_path:
+                # Super's 40 Mamba layers include 28 listed FP8 and 12 unlisted BF16 inputs.
+                assert {
+                    op._quant_mode: op._scale_factor
+                    for op in getattr(model, pipeline)
+                    if op._name.endswith("_mamba_in_proj_gemm")
+                } == {common.GEMMQuantMode.fp8_static: 28, common.GEMMQuantMode.bfloat16: 12}
+        if partner:
+            assert task.build_model_config(role=partner) == partner_before
+    restored = Task.from_yaml(yaml.safe_load(task.to_yaml()))
+    assert restored.build_model_config(role=role).gemm_quant_mode == expected.gemm_quant_mode
+
+
 @pytest.mark.parametrize(
     "model_path,system,backend",
     [

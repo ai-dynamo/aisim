@@ -1,5 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # SPDX-License-Identifier: Apache-2.0
+# Group-target precedence tests independently adapt the serving contract cited in THIRD_PARTY_NOTICES.md.
 
 import dataclasses
 import json
@@ -257,6 +259,34 @@ def test_projection_modes(raw, pattern, expected):
     buckets = _projection_modes(raw, pattern, FP8)
     got = {key: buckets[key] if isinstance(want, dict) else set(buckets[key]) for key, want in expected.items()}
     assert got == {key: want if isinstance(want, dict) else {want} for key, want in expected.items()}
+
+
+@pytest.mark.parametrize("linear_first", [False, True])
+@pytest.mark.parametrize("target", [r"re:.*experts.*", "*.experts.*"])
+def test_group_name_targets_precede_linear_in_the_built_model(tmp_path, target, linear_first):
+    def edit(section, _e_layers):
+        groups = _groups(dense=(8, ["Linear"]), experts=(4, [target]))
+        section.clear()
+        section["config_groups"] = groups if linear_first else dict(reversed(groups.items()))
+
+    path = _write_super(tmp_path, edit)
+    model = get_model(path, ModelConfig(moe_tp_size=1, system="gb200"), "vllm")
+    for pipeline in (model.context_ops, model.generation_ops):
+        projections = _buckets(pipeline)
+        for key in ("mamba_in_proj_gemm", "mamba_out_proj_gemm", "qkv_gemm", "proj_gemm"):
+            assert set(projections[key]) == {FP8}
+    assert _experts(model) == {MOE.nvfp4: 40}
+
+
+@pytest.mark.parametrize("first,later", [(SHARED_UP, r"re:.*shared_experts.*"), (r"re:.*shared_experts.*", SHARED_UP)])
+def test_group_name_targets_use_the_first_match(first, later):
+    # Name and regex targets have equal priority; their declaration order wins.
+    raw = {
+        "quantization_config": {
+            "config_groups": _groups(fallback=(8, ["Linear"]), first=(4, [first]), later=(8, [later]))
+        }
+    }
+    assert _projection_modes(raw, "E", FP8)["shared_up_gemm"] == {NVFP4: 1}
 
 
 @pytest.mark.parametrize("dynamic,fp8", [(True, common.GEMMQuantMode.fp8), (None, FP8)])

@@ -1867,6 +1867,9 @@ class Task:
         is_explicit = value is not None
         if resolved_role and key == "moe_quant_mode" and value is None:
             value = self._infer_role_moe_quant_mode(role)
+        if resolved_role and key == "gemm_quant_mode" and value is None:
+            base = _infer_quant_modes_from_raw_config(self._raw_config)
+            value = base.get(key, _QUANT_FALLBACKS[key])
         if resolved_role and key in ("gemm_quant_mode", "moe_quant_mode"):
             value = self._normalize_nvfp4_mode(role, key, value)
         object.__setattr__(self, name, value)

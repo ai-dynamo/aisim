@@ -1,5 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # SPDX-License-Identifier: Apache-2.0
+# Group-target precedence independently adapts the serving contract cited in THIRD_PARTY_NOTICES.md.
 
 """Per-layer checkpoint precision for model families with mixed-precision metadata.
 
@@ -89,15 +91,24 @@ class CheckpointPrecision:
         # A layer listing is authoritative: group targets only apply without one.
         # One algorithm string per listed path keeps the cached form small; a path
         # listed with two algorithms is rejected only if a modeled module uses it.
-        self.exact, self.conflicts, patterns = {}, {}, []
-        for target, algo in listed_entries if self.listed else group_targets:
+        self.exact, self.conflicts, self.patterns = {}, {}, []
+        self.group_exact, self.group_patterns, self.group_fallback = {}, [], None
+        for order, (target, algo) in enumerate(listed_entries if self.listed else group_targets):
             if algo is None:
                 continue
-            if _is_pattern(target):
-                patterns.append((target, algo))
+            regex = _target_regex([target]) if _is_pattern(target) else None
+            if not self.listed:
+                if target == "Linear":
+                    if self.group_fallback is None:
+                        self.group_fallback = algo
+                elif regex is not None:
+                    self.group_patterns.append((order, regex, algo))
+                else:
+                    self.group_exact.setdefault(target, (order, algo))
+            if regex is not None:
+                self.patterns.append((regex, algo, target == "Linear"))
             elif self.exact.setdefault(target, algo) != algo:
                 self.conflicts.setdefault(target, {self.exact[target]}).add(algo)
-        self.patterns = [(_target_regex([target]), algo, target == "Linear") for target, algo in patterns]
         # ModelOpt also resolves a module from a listed descendant, such as ``<module>.weight``
         # or ``<experts>.0.up_proj`` (ModelOptMixedPrecisionConfig._resolve_quant_algo, prefix
         # lookup, vLLM v0.31.0). Index every ancestor of a literal listed key once so a module
@@ -122,6 +133,18 @@ class CheckpointPrecision:
         """``(excluded, algos)`` of one module given its candidate checkpoint paths."""
         if any(self._excluded(path) for path in paths):
             return True, set()
+        if not self.listed:
+            # Serving chooses the first matching name/regex target, then falls back
+            # to the Linear class target. A broad class target is not a conflict.
+            # Literal targets stay indexed even for exports with many named modules.
+            match = min((self.group_exact[path] for path in paths if path in self.group_exact), default=None)
+            for order, regex, algo in self.group_patterns:
+                if match is not None and order > match[0]:
+                    break
+                if any(regex.fullmatch(path) for path in paths):
+                    return False, {algo}
+            algo = match[1] if match is not None else self.group_fallback
+            return False, {algo} if algo is not None else set()
         algos = {self.exact[path] for path in paths if path in self.exact}
         algos.update(algo for path in paths for algo in self.conflicts.get(path, ()))
         if not algos:

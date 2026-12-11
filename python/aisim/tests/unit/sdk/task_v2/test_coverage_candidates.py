@@ -572,12 +572,10 @@ def test_coverage_probes_the_weight_only_nvfp4_lane_off_blackwell(synth_systems,
     """Off Blackwell the Task runs native NVFP4 experts weight-only, so coverage probes that lane."""
     import aisim.sdk.task_v2 as task_v2
 
-    t = _synth_task()
     probed = []
     monkeypatch.setattr(task_v2, "is_blackwell_system", lambda _system: False)
     monkeypatch.setattr(task_v2, "moe_compute_coverage", lambda *_a, quant_mode, **_k: probed.append(quant_mode) or {})
-    t.moe_quant_mode = common.MoEQuantMode.nvfp4
-    t._large_ep_coverage("agg")
+    _synth_task(moe_quant_mode=common.MoEQuantMode.nvfp4)
     assert probed and set(probed) == {common.MoEQuantMode.nvfp4_wo}
 
 
