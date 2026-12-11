@@ -469,7 +469,8 @@ impl<Metadata: ReplayAdmissionMetadata> AdmissionQueue<Metadata> {
     }
 
     /// Run before engine settlement. Returns whether an external source stepped
-    /// without submitting work; native inputs return `false`.
+    /// and neither submitted a request nor kept a cancellation; native inputs
+    /// return `false`.
     pub(crate) fn wakeup_step(&mut self, now_ms: f64, cluster_in_flight: usize) -> Result<bool> {
         match &mut self.source {
             AdmissionSource::External(external) => external.wakeup_step(now_ms, cluster_in_flight),

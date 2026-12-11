@@ -151,11 +151,13 @@ pub trait ReplayWorkloadSource {
     /// committed it; `on_quiescent` follows at once, or at that pass's
     /// completion boundary. Under SGLang's `host_loop` it can come later
     /// still: at the completion boundary of the pass that observes the last
-    /// forward which ran the request. On a disaggregated topology it also
-    /// waits for the cancelled handoff's cleanup, which a prefill or decode
-    /// worker inside a pass delays until that pass ends; that pass reports
-    /// nothing for the request. A prefill forward that still crosses later
-    /// pipeline stages does not delay it.
+    /// forward which ran the request or, for a request cancelled while it
+    /// runs, the forward in flight at the cancellation, which keeps the
+    /// request's KV. On a disaggregated topology it also waits for the
+    /// cancelled handoff's cleanup, which a prefill or decode worker inside
+    /// a pass delays until that pass ends; that pass reports nothing for the
+    /// request. A prefill forward that still crosses later pipeline stages
+    /// does not delay it.
     ///
     /// Like the step's requests, its cancellations take effect after the
     /// engine events due at this instant, so an output or a terminal the

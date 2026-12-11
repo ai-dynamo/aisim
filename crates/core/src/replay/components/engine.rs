@@ -1047,8 +1047,8 @@ where
 
     /// Whether an engine still accounts for `request_id` after its
     /// cancellation: the pass in flight committed it or, under the SGLang
-    /// host loop, the forward that ran it is not observed yet or the pass in
-    /// flight observes it.
+    /// host loop, the forward that ran it or keeps its KV is not observed
+    /// yet or the pass in flight observes it.
     pub(crate) fn request_holds_engine_state(
         &self,
         scheduler_id: usize,
