@@ -54,7 +54,9 @@ KVCR-off run. A policy file that keeps `dynamo-default-cost-fn` and lists the
 `kv_fetch` hint gave 0 / 2 pulls and 672 loaded blocks in the same environment.
 
 These results establish that the example exercises peer reuse through the
-Dynamo adapter. They do not establish GPU fidelity or a speedup: the two
-workers are overloaded (mean TTFT near 90 s), and four pulls do not move TTFT
-beyond what the routing change does. The capacity, bytes per token, and
-transfer settings are user-specified assumptions.
+Dynamo adapter. They do not establish GPU fidelity or a speedup. The KVCR-off
+run uses the same policy file and matches the no-policy run, so the on/off TTFT
+difference comes from enabling KVCR. That changes both the four pulls and the
+`kvcr` policy's credit for blocks a worker could copy, and no run here separates
+the two. The two workers are overloaded (mean TTFT near 90 s). The capacity,
+bytes per token, and transfer settings are user-specified assumptions.

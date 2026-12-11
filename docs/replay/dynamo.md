@@ -204,8 +204,9 @@ peer pulls and loaded blocks; the disabled run may omit `kvcr` entirely.
 Exact counts can change with routing or engine versions. See the
 [validation record](../../benchmarks/evidence/kvcr-quickstart-20261211.md)
 for the tested versions and results. This is a functional example, not a
-GPU-validated performance claim: with a handful of pulls in 1,000 requests, the
-TTFT difference between the two runs comes from routing, not from peer reuse.
+GPU-validated performance claim. Do not read the TTFT difference between the two
+runs as a KVCR speedup or slowdown: enabling KVCR changes both the pulls and the
+router's worker choice, and this pair of runs does not separate them.
 
 If all counters are zero, first check that `router.policy_config` names a policy
 file that selects `kvcr` (or lists the `kv_fetch` hint), that both Dynamo
