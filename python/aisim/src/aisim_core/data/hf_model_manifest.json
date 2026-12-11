@@ -84,6 +84,8 @@
     "Qwen/Qwen3.5-397B-A17B",
     "Qwen/Qwen3.8-2.4T-A95B",
     "Qwen/Qwen3.8-2.4T-A95B-FP8",
+    "Qwen/Qwen3.8-Flash-Next",
+    "Qwen/Qwen3.8-Flash-Next-FP8",
     "sgl-project/DeepSeek-V4-Flash-FP8",
     "sgl-project/DeepSeek-V4-Pro-FP8",
     "stepfun-ai/Step-3.7-Flash",

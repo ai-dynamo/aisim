@@ -3261,10 +3261,11 @@ fn fitted_architecture_requires_state_cache(architecture: &str) -> Result<bool> 
             .get_item(architecture)?
             .map(|value| value.extract())
             .transpose()?;
-        Ok(
-            family.is_none()
-                || matches!(family.as_deref(), Some("NEMOTRONH" | "QWEN35" | "KIMIK3")),
-        )
+        Ok(family.is_none()
+            || matches!(
+                family.as_deref(),
+                Some("NEMOTRONH" | "QWEN35" | "QWEN4EXP" | "KIMIK3")
+            ))
     })
     .context("cannot resolve the checkpoint architecture in the SDK model registry")
 }
@@ -9166,6 +9167,14 @@ mod tests {
             (
                 "registered-delta-state",
                 serde_json::json!({"architectures": ["Qwen3_5MoeForCausalLM"]}),
+                Some(true),
+            ),
+            (
+                // Qwen4-Exp is a GDN + QSA hybrid: its config can omit the
+                // layer-type/recurrent declarations the marker branch reads,
+                // so the family list has to carry it like Qwen3.5.
+                "registered-qwen4exp-delta-state",
+                serde_json::json!({"architectures": ["Qwen4ExpForConditionalGeneration"]}),
                 Some(true),
             ),
             (
