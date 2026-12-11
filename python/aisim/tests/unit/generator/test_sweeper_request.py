@@ -222,6 +222,115 @@ def test_vllm_nvfp4_rejects_decode_context_parallelism(target, role, resolved):
         )
 
 
+def _vllm_precision_candidate(role, **overrides):
+    selections = {
+        "model_name": "Qwen/Qwen3-8B",
+        "backend": "vllm",
+        "backend_version": "0.21.0",
+        "hardware_sku": "b200_sxm",
+        **overrides,
+    }
+    if role == "agg":
+        return _agg_candidate(**selections)
+    return _disagg_candidate(**selections, adapters={})
+
+
+@pytest.mark.parametrize("target", ["dynamo-j2", "llm-d-kustomize"])
+@pytest.mark.parametrize("role", ["agg", "prefill", "decode"])
+@pytest.mark.parametrize("resolved", [False, True])
+def test_vllm_nvfp4_rejects_incompatible_cache_blocks(target, role, resolved):
+    roles = ("agg",) if role == "agg" else ("prefill", "decode")
+    candidate = _vllm_precision_candidate(
+        role,
+        kvcache_quant_mode="bfloat16" if resolved else "nvfp4",
+        **{f"{role}_block_size": 8},
+    )
+    if resolved:
+        candidate["config"]["forward_pass_estimators"] = {
+            worker_role: {"config": {"kvcache_quant_mode": "nvfp4"}} for worker_role in roles
+        }
+    with pytest.raises(SweeperCandidateError, match=rf"NVFP4.*candidate.config.{role}_block_size=8"):
+        from_sweeper_candidate(
+            candidate,
+            workload={"isl": 128, "osl": 16},
+            model_facts=ModelFacts(is_moe=False),
+            deployment_target=target,
+        )
+
+
+@pytest.mark.parametrize("target", ["dynamo-j2", "llm-d-kustomize"])
+@pytest.mark.parametrize("role", ["agg", "prefill", "decode"])
+@pytest.mark.parametrize("block_size", [None, 16, 32, 64, 128])
+def test_vllm_nvfp4_preserves_supported_cache_blocks(target, role, block_size):
+    request = from_sweeper_candidate(
+        _vllm_precision_candidate(role, kvcache_quant_mode="nvfp4", **{f"{role}_block_size": block_size}),
+        workload={"isl": 128, "osl": 16},
+        model_facts=ModelFacts(is_moe=False),
+        deployment_target=target,
+    )
+    artifacts = generate_from_request(request)
+    if target == "llm-d-kustomize":
+        name = "patch-vllm.yaml" if role == "agg" else f"patch-{role}.yaml"
+        args = yaml.safe_load(artifacts[name])["spec"]["template"]["spec"]["containers"][0]["args"]
+        assert args[args.index("--kv-cache-dtype") + 1] == "nvfp4"
+        if block_size is None:
+            assert "--block-size" not in args
+        else:
+            assert args[args.index("--block-size") + 1] == str(block_size)
+    else:
+        for name in ("run_0.sh", "k8s_deploy.yaml"):
+            if block_size is None and role == "agg":
+                assert "--block-size" not in artifacts[name]
+            elif block_size is not None:
+                assert re.search(rf"--block-size['\"]?\s+(?:-\s+)?['\"]?{block_size}\b", artifacts[name])
+        if block_size is None:
+            assert "--block-size" not in shlex.split(artifacts[f"cli_args_{role}"])
+        else:
+            assert _cli_flag_value(artifacts[f"cli_args_{role}"], "--block-size") == str(block_size)
+
+
+@pytest.mark.parametrize("target", ["dynamo-j2", "llm-d-kustomize"])
+@pytest.mark.parametrize("role", ["agg", "prefill", "decode"])
+@pytest.mark.parametrize("resolved", [False, True])
+def test_vllm_explicit_bf16_rejects_float16_checkpoint(tmp_path, target, role, resolved):
+    (tmp_path / "config.json").write_text(json.dumps({"torch_dtype": "float16"}))
+    roles = ("agg",) if role == "agg" else ("prefill", "decode")
+    candidate = _vllm_precision_candidate(role, model_name=str(tmp_path), kvcache_quant_mode="bfloat16")
+    if resolved:
+        candidate["config"]["kvcache_quant_mode"] = "fp8"
+        candidate["config"]["forward_pass_estimators"] = {
+            worker_role: {"config": {"kvcache_quant_mode": "bf16"}} for worker_role in roles
+        }
+    with pytest.raises(SweeperCandidateError, match="BF16 KV cache.*checkpoint.*float16"):
+        from_sweeper_candidate(
+            candidate,
+            workload={"isl": 128, "osl": 16},
+            model_facts=ModelFacts(is_moe=False),
+            deployment_target=target,
+        )
+
+
+@pytest.mark.parametrize("target", ["dynamo-j2", "llm-d-kustomize"])
+@pytest.mark.parametrize("cache_dtype", ["auto", "fp8"])
+def test_vllm_float16_checkpoint_keeps_compatible_launch_flags(tmp_path, target, cache_dtype):
+    (tmp_path / "config.json").write_text(json.dumps({"torch_dtype": "float16"}))
+    request = from_sweeper_candidate(
+        _vllm_precision_candidate("agg", model_name=str(tmp_path), kvcache_quant_mode=cache_dtype),
+        workload={"isl": 128, "osl": 16},
+        model_facts=ModelFacts(is_moe=False),
+        deployment_target=target,
+    )
+    artifacts = generate_from_request(request)
+    if target == "llm-d-kustomize":
+        args = yaml.safe_load(artifacts["patch-vllm.yaml"])["spec"]["template"]["spec"]["containers"][0]["args"]
+        assert args[args.index("--kv-cache-dtype") + 1] == cache_dtype
+        assert "--dtype" not in args
+    else:
+        for name in ("run_0.sh", "k8s_deploy.yaml"):
+            assert re.search(rf"--kv-cache-dtype['\"]?\s+(?:-\s+)?['\"]?{cache_dtype}\b", artifacts[name])
+            assert "--dtype" not in artifacts[name]
+
+
 @pytest.mark.parametrize("hardware", ["b200_sxm", "gb200"])
 def test_vllm_nvfp4_resolved_flashinfer_precision_reaches_both_workers(hardware):
     request = from_sweeper_candidate(

@@ -212,6 +212,10 @@ checks the root declaration before component configs. Inline
 prescription in the selected config, including a nested ModelOpt `quantization`
 block, prevents the BF16-to-`auto` fallback. The 0.10.2
 template also retains its BF16-to-`auto` compatibility mapping for direct calls.
+For newer releases, a float16 checkpoint with explicit BF16 KV cache is
+rejected: the generated command leaves model dtype selection to vLLM, and
+FlashInfer requires matching model and non-quantized cache dtypes. The generator
+does not silently change the checkpoint's model dtype to make it compatible.
 Verify the runtime's observed cache precision before collecting timings.
 
 NVFP4 deployment requires vLLM 0.21.0 or newer and an SM100-family GPU
@@ -219,6 +223,9 @@ NVFP4 deployment requires vLLM 0.21.0 or newer and an SM100-family GPU
 Each role must also use decode context-parallel size 1. Sweeper candidates
 with `dcp`, `prefill_dcp`, or `decode_dcp` greater than 1 are rejected because
 the FlashInfer DCP prefill path does not pass the block scales required by NVFP4.
+An explicit role block size must be a multiple of 16. FlashInfer uses kernel
+blocks of 16, 32, or 64 tokens; vLLM can split larger cache blocks (including
+128) into those kernel blocks. An unset block size delegates selection to vLLM.
 vLLM 0.20.x accepts the
 dtype flag but lacks the serving attention implementation, so these candidates
 are rejected. An explicitly evaluated incompatible attention backend or GPU

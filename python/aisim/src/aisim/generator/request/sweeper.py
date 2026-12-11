@@ -114,7 +114,7 @@ def _flatten_overrides(overrides: Mapping[str, Any] | None) -> dict[str, Any]:
     return raw
 
 
-def _vllm_auto_preserves_bf16(model_path: str) -> bool:
+def _vllm_checkpoint_precision(model_path: str) -> tuple[str | None, bool]:
     from aisim_core.sdk.utils import _load_model_config_documents
 
     # Inspect the checkpoint declaration, not the SDK's inferred quantization
@@ -122,7 +122,7 @@ def _vllm_auto_preserves_bf16(model_path: str) -> bool:
     try:
         _, checkpoint = _load_model_config_documents(model_path, include_processor=False)
     except Exception as exc:
-        raise SweeperCandidateError("cannot verify that vLLM auto preserves BF16 KV cache precision") from exc
+        raise SweeperCandidateError("cannot verify vLLM checkpoint precision") from exc
     dtype_sources = [
         checkpoint,
         *(checkpoint.get(key) or {} for key in ("text_config", "vision_config", "encoder_config")),
@@ -149,7 +149,7 @@ def _vllm_auto_preserves_bf16(model_path: str) -> bool:
         for section in (checkpoint, quantization, quantization.get("quantization") or {})
         for key in kv_keys
     )
-    return model_dtype == "bfloat16" and not has_kv_prescription
+    return model_dtype, has_kv_prescription
 
 
 def _validate_vllm_nvfp4(config: Mapping[str, Any], role: str, resolved: Mapping[str, Any]) -> None:
@@ -180,6 +180,14 @@ def _validate_vllm_nvfp4(config: Mapping[str, Any], role: str, resolved: Mapping
         raise SweeperCandidateError(
             "NVFP4 KV cache deployment requires an SM100-family GPU and FlashInfer attention; "
             f"got hardware={hardware!r}, attention_backend={attention!r}"
+        )
+    block_size = config.get(f"{role}_block_size")
+    # vLLM can split cache blocks into FlashInfer's 16/32/64-token kernel
+    # blocks, so larger multiples (including 128) are also supported.
+    if block_size is not None and block_size % 16:
+        raise SweeperCandidateError(
+            "NVFP4 KV cache deployment requires a block size divisible by 16; "
+            f"candidate.config.{role}_block_size={block_size} is unsupported"
         )
     try:
         model = _load_model_config_from_model_path(config["model_name"], include_processor=False)
@@ -215,12 +223,24 @@ def _vllm_cache_dtype(config: Mapping[str, Any], role: str, backend_version: str
     if supported:
         if dtype == "nvfp4":
             _validate_vllm_nvfp4(config, role, resolved)
+        elif dtype == "bfloat16":
+            model_dtype, _ = _vllm_checkpoint_precision(config["model_name"])
+            # No --dtype is emitted: vLLM preserves FP16 checkpoints, while
+            # FlashInfer requires the non-quantized KV dtype to match Q.
+            if model_dtype in ("float16", "half"):
+                raise SweeperCandidateError(
+                    "BF16 KV cache deployment is incompatible with a float16 checkpoint; "
+                    f"candidate.config.model_name={config['model_name']!r} declares {model_dtype!r}. "
+                    "Re-evaluate the candidate with compatible model/cache precision."
+                )
         return dtype
     # The older dense CUDA backends cannot execute literal BF16, even in
     # releases whose CLI accepts it. Auto is lossless only for a BF16
     # checkpoint without a quantized KV prescription.
-    if dtype == "bfloat16" and _vllm_auto_preserves_bf16(config["model_name"]):
-        return "auto"
+    if dtype == "bfloat16":
+        model_dtype, has_kv_prescription = _vllm_checkpoint_precision(config["model_name"])
+        if model_dtype == "bfloat16" and not has_kv_prescription:
+            return "auto"
     raise SweeperCandidateError(
         f"explicit {dtype} KV cache dtype requires vLLM >= {minimum[dtype]}; "
         "older BF16 deployments require a verified BF16 checkpoint without quantized KV metadata"
