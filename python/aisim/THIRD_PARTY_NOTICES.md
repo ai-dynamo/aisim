@@ -303,13 +303,18 @@ statistics, and leave out the fixture's MoE, sparse-attention and KV dtype
 settings. The two evidence files are kept byte for byte as the workers loaded
 them, so their source is recorded here and in the adjacent `README.md`.
 
-## TensorRT-LLM PyExecutor overlap scheduling, MTP draft budget and attention-DP routing
+## TensorRT-LLM PyExecutor overlap scheduling, MTP draft budget, forced acceptance and attention-DP routing
 
 The paths in this entry are relative to the repository root. The TensorRT-LLM
 overlap-scheduler batch depth in `crates/core/src/engine/config.rs`, the
 one-model MTP first-token, draft-budget and whole-round rules in
 `crates/core/src/engine/scheduler/vllm/{policy.rs,core.rs}` and their tests in
-`crates/core/src/engine/scheduler/vllm/tests.rs`, the `trtllm_adp` placement in
+`crates/core/src/engine/scheduler/vllm/tests.rs`, the forced speculative
+acceptance (`nextn_acceptance_sampling: trtllm_forced`) in
+`crates/core/src/engine/common/speculative.rs`,
+`crates/core/src/engine/scheduler/vllm/{policy.rs,core.rs}` and
+`crates/core/src/engine/config.rs` and its tests in
+`crates/core/src/engine/runtime.rs`, the `trtllm_adp` placement in
 `crates/core/src/replay/core/round_robin.rs` and
 `crates/core/src/replay/replayer.rs`, and the descriptions in
 `docs/replay/engine/{workers.md,speculation.md}` and
@@ -322,12 +327,15 @@ Original paths: `tensorrt_llm/_torch/pyexecutor/py_executor.py`
 (`_executor_loop_overlap`, `_prepare_and_schedule_batch`),
 `tensorrt_llm/_torch/pyexecutor/scheduler/{scheduler_v2.py,adp_router.py}`,
 `tensorrt_llm/_torch/pyexecutor/_util.py` (`should_enable_overlap_headroom`)
-and `tensorrt_llm/_torch/speculative/{mtp.py,interface.py}`.
+and `tensorrt_llm/_torch/speculative/{mtp.py,interface.py,fused_accept.py}`
+(`_ensure_force_accept_rng_state`, `_apply_force_accepted_tokens`, the
+strict-accept kernel).
 Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 Licensed under Apache-2.0; the full license is reproduced in `LICENSE`.
 Upstream license: https://github.com/NVIDIA/TensorRT-LLM/blob/7a44720abe0f72f78f45a9db4cf95d1d443aec77/LICENSE
 Modified for the shared replay scheduler core and per-arrival placement in
-virtual time. No TensorRT-LLM code is vendored.
+virtual time; the forced-acceptance pool values come from SplitMix64, not
+`torch.rand`. No TensorRT-LLM code is vendored.
 
 ## AIPerf AgentX snapshot oracle
 
@@ -644,6 +652,8 @@ The selected decoder adapts vLLM's [per-tensor validation in v0.14.0](https://gi
 The native expert models and config-only reader in `src/aisim_core/sdk/models/`, `src/aisim_core/sdk/memory/kv_cache.py` and `src/aisim_core/sdk/utils.py` adapt vLLM’s [0.28.0 FP8 alignment checks](https://github.com/vllm-project/vllm/blob/2cf0a6915ce544dc493a0990f2ea38d81601128a/vllm/model_executor/layers/quantization/fp8.py), [0.33.0 Triton expert selection](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/model_executor/layers/fused_moe/experts/triton_moe.py) and [CUDA FP8 capability](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/platforms/cuda.py). The Gemma 4 model follows the [per-rank attention constructor](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/model_executor/models/gemma4.py) and [initialized text window](https://github.com/huggingface/transformers/blob/eeee11099135592f1d03c2871fbd3d8132e5a4d7/src/transformers/models/gemma4/configuration_gemma4.py). The SGLang cache reader follows its [0.5.23 text execution dtype](https://github.com/sgl-project/sglang/blob/297e54fd105e974cdf401e5b4d20253a22c16f90/python/sglang/srt/configs/model_config.py). Modified for AISim. Copyright contributors to the vLLM project, the Hugging Face team and the SGLang team. Licensed under Apache-2.0.
 
 The scheduler-capacity bound in `src/aisim_core/sdk/memory/kv_cache.py` adapts and modifies the uniform-page grouping in vLLM’s `_get_kv_cache_groups_uniform_page_size`. AISim uses the physical row width and number of padded groups to bound independent cold requests, including one reserved row. The source functions are in [v0.14.0 `vllm/v1/core/kv_cache_utils.py`](https://github.com/vllm-project/vllm/blob/b17039bccc17b94a2ea107272ad7bc93508708df/vllm/v1/core/kv_cache_utils.py), [v0.31.0 `kv_cache_utils.py`](https://github.com/vllm-project/vllm/blob/db9527a46873454610df6dbedf79a36d6bf1a7f6/vllm/v1/core/kv_cache_utils.py), [v0.32.0 `kv_cache_utils.py`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/kv_cache_utils.py) and [v0.33.0 `vllm/v1/core/kv_cache_planning.py`](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/core/kv_cache_planning.py). Copyright contributors to the vLLM project. Licensed under the [Apache License, Version 2.0](https://github.com/vllm-project/vllm/blob/4ba787ec9959e566d3b587a796dff07673324da5/LICENSE).
+
+The repository-root file `crates/core/src/engine/scheduler/interface.rs` adapts and modifies, from vLLM [v0.34.0 `vllm/v1/core/sched/interface.py`](https://github.com/vllm-project/vllm/blob/62d4bc3c7e33b1b6c906e233e6af2d3506c482ca/vllm/v1/core/sched/interface.py), the names and call order of `add_request`, `finish_requests`, `has_requests`, `schedule`, `update_from_output` and `make_stats`, and from [`vllm/v1/engine/core.py`](https://github.com/vllm-project/vllm/blob/62d4bc3c7e33b1b6c906e233e6af2d3506c482ca/vllm/v1/engine/core.py) the prefill cadence that the engine passes to `schedule`. The signatures, arguments and results are AISim's own. Copyright contributors to the vLLM project. Licensed under the [Apache License, Version 2.0](https://github.com/vllm-project/vllm/blob/62d4bc3c7e33b1b6c906e233e6af2d3506c482ca/LICENSE).
 
 Selected synchronous MTP scheduling, uniform full-attention KV allocation,
 host-offload behaviors, and the async engine's CPU-tier load polling in the
@@ -1791,6 +1801,14 @@ adaptations of, the named DeepSeek model repositories:
 | `src/aisim_core/model_configs/deepseek-ai--DeepSeek-V4.1-Flash_config.json` | `deepseek-ai/DeepSeek-V4.1-Flash@fb2764a5cf321eaa5070ca8f9e892818f477c16d` |
 | `src/aisim_core/model_configs/deepseek-ai--DeepSeek-V4-Pro_config.json` | `deepseek-ai/DeepSeek-V4-Pro@b5968e9190ef611bbf34a7229255be88a0e937c1` |
 
+The test fixture
+`python/aisim/tests/fixtures/support_matrix/RedHatAI--DeepSeek-V4-Flash-NVFP4-FP8/config.json`
+is an unmodified copy of `config.json` from the Red Hat AI quantization of
+DeepSeek-V4-Flash at revision `2fbcdd3edcf3eab328afdca42fa8a4ece34dfbb4`.
+Red Hat AI publishes the checkpoint under the MIT license. The base
+configuration carries the DeepSeek copyright and MIT terms below.
+Source: https://huggingface.co/RedHatAI/DeepSeek-V4-Flash-NVFP4-FP8/blob/2fbcdd3edcf3eab328afdca42fa8a4ece34dfbb4/config.json
+
 The V4.1 descriptor and performance formulas in `src/aisim_core/sdk/deepseek_v41.py`,
 `src/aisim_core/sdk/models/deepseek_v41.py`, and repository-root
 `crates/core/src/perfmodel/operators/dsv41.rs` are AISim performance-model
@@ -1934,6 +1952,43 @@ that AISim reads, moved to the top level, with these changes:
 - The `layer_types` entries of the MTP layers are dropped.
 - In the FP8 file, `quantization_config` keeps `quant_method`,
   `weight_block_size` and `activation_scheme`.
+
+## Qwen3.8-Flash-Next model configuration files
+
+The following model configuration files are copied byte-for-byte from the
+named Qwen model repositories at the immutable revisions shown:
+
+| Packaged file | Upstream revision |
+| --- | --- |
+| `src/aisim_core/model_configs/Qwen--Qwen3.8-Flash-Next_config.json` | `Qwen/Qwen3.8-Flash-Next@de4b8e4d43b917e7706784d8bb445c9af86a3540` |
+| `src/aisim_core/model_configs/Qwen--Qwen3.8-Flash-Next-FP8_config.json` | `Qwen/Qwen3.8-Flash-Next-FP8@236dfdf285828023ca3bcd3f37366c58a3469b13` |
+
+Upstream repositories:
+https://huggingface.co/Qwen/Qwen3.8-Flash-Next and
+https://huggingface.co/Qwen/Qwen3.8-Flash-Next-FP8
+
+Copyright owner: Qwen. The copied files are unmodified. The FP8 repository is a
+quantized derivative of the BF16 repository. Both upstream revisions apply the
+same Qwen Community License 1.0, reproduced in full below:
+
+```text
+Qwen Community License 1.0
+
+Copyright (c) 2026 Qwen
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software, including the model weights, parameters, configuration files, inference code and associated documentation files (collectively, the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, sell, deploy, host, fine-tune, and create derivative works from (collectively, "Use" or "Using") copies of the Software; and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+1. The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software. If the Software (or any derivative works thereof) is Used for any of the licensee's commercial products or services that have more than 100,000,000 monthly active users or US$ 20,000,000 (or equivalent in other currencies) monthly revenue, respective model name must be prominently displayed on the user interface of such product or service; and,
+
+2. If the licensee or any of its affiliates conducts a Model as a Service or AI Work Assistant business, the licensee shall obtain a separate license from Qwen before Using the Software or its derivative works for any commercial purpose. The foregoing requirement shall not apply to the licensee's internal Use of the Software, provided that such Use does not make the Software, its outputs, or its underlying model capabilities available to any third party.
+
+"Model as a Service" means giving a third party access to language model inference or fine-tuning (e.g., via API or a hosted endpoint) in a manner that allows such third parties to exercise meaningful control over the inputs, parameters, or training data. This does not include the mere relaying of requests to models hosted by other third parties.
+“AI Work Assistant” means an independent AI-powered product primarily designed for AI-assisted coding or office productivity (e.g., Qoder and QwenWork). It does not include: (a) a single-purpose AI tool (such as an AI translation tool); (b) an AI assistant primarily designed for a domain other than coding or office productivity (such as Taobao AI Shopping Assistant or AMap AI Chat); or (c) an AI assistant that is a feature of a product whose primary purpose is not AI-assisted coding or office productivity.
+
+THE SOFTWARE AND ANY OUTPUT AND RESULTS THEREFROM ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL QWEN, ITS AFFILIATES OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. THE USE OF THE SOFTWARE MUST COMPLY WITH APPLICABLE LAWS AND REGULATIONS, AND MUST NOT INFRINGE THE INTELLECTUAL PROPERTY RIGHTS OF ANY THIRD PARTY.
+
+For any questions regarding this license, please contact model-business@notice.qwencloud.com.
+```
 
 ## Meta Llama 4
 

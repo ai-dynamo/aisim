@@ -76,6 +76,9 @@ def prediction_to_replay_spec(
         raise ValueError("ngram speculation requires the offline engine stack without adapters")
     if config.engine.speculation is not None and execution_mode != "offline":
         raise ValueError("speculation requires offline execution")
+    warmup_policy = config.traffic.load.agentic_warmup_policy
+    if warmup_policy != "repeated_prefixes" and execution_mode != "offline":
+        raise ValueError(f"{warmup_policy} requires offline execution")
     if has_afd(config.engine.workers) and (adapter_specs or execution_mode != "offline"):
         raise ValueError("AFD roles require the offline engine stack without adapters")
     for role in ("aggregated", "prefill", "decode"):
@@ -279,15 +282,20 @@ def _extra_cpu_overhead(engine: EnginePredictionConfig) -> dict[str, JSONValue] 
     extra = getattr(engine, "extra_cpu_overhead", None)
     if extra is None or not extra.active:
         return None
-    return {"base_ms": extra.base_ms, "per_input_token_ms": extra.per_input_token_us / 1000.0}
+    payload: dict[str, JSONValue] = {"base_ms": extra.base_ms, "per_input_token_ms": extra.per_input_token_us / 1000.0}
+    if extra.jitter_ms:
+        payload["jitter_ms"] = extra.jitter_ms
+    return payload
 
 
 def _apply_measured_cpu_overhead(
     deployment: BackendDeploymentSpec, engine: EnginePredictionConfig, endpoint: str, host_cpu: str
 ) -> BackendDeploymentSpec:
-    """Fill the CPU-overhead stages the config leaves unset from the measured data of this exact deployment."""
-    if engine.tokenization is not None and engine.extra_cpu_overhead is not None:
-        return deployment  # the caller set both; caller-set fields always win
+    """Fill unset CPU-overhead stages and keep jitter on top of measured coefficients."""
+    configured_extra = engine.extra_cpu_overhead
+    fill_extra = configured_extra is None or configured_extra.jitter_only
+    if engine.tokenization is not None and not fill_extra:
+        return deployment
     if has_afd(engine.workers) or engine.workers.encoder is not None:
         return deployment
     worker = engine.workers.aggregated if engine.mode == "aggregated" else engine.workers.prefill
@@ -337,12 +345,15 @@ def _apply_measured_cpu_overhead(
             "base_ms": tokenization["base_ms"],
             "per_input_token_ms": tokenization["per_input_token_us"] / 1000.0,
         }
-    if engine.extra_cpu_overhead is None and measured.extra_cpu_overhead is not None:
+    if fill_extra and measured.extra_cpu_overhead is not None:
         extra = measured.extra_cpu_overhead
-        updates["extra_cpu_overhead"] = {
+        overhead = {
             "base_ms": extra["base_ms"],
             "per_input_token_ms": extra["per_input_token_us"] / 1000.0,
         }
+        if configured_extra is not None and configured_extra.jitter_ms:
+            overhead["jitter_ms"] = configured_extra.jitter_ms
+        updates["extra_cpu_overhead"] = overhead
     return replace(deployment, **updates) if updates else deployment
 
 
@@ -1253,6 +1264,8 @@ def _worker_engine_args(
     if engine.nextn:
         payload["aic_nextn"] = engine.nextn
         payload["aic_nextn_accepted"] = engine.nextn_accepted
+        if engine.nextn_acceptance_sampling != "independent":
+            payload["nextn_acceptance_sampling"] = engine.nextn_acceptance_sampling
     host_offload = cache.host_offload
     if host_offload is not None or cache.hicache is not None:
         payload["kv_cache_bytes_per_token"] = _resolve_kv_bytes_per_token(
