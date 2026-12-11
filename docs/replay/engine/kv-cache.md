@@ -58,8 +58,8 @@ All paths below are under `engine.workers.<role>.kv_cache`.
 | `hicache` | Unset (off) | Rejected | SGLang host KV cache for aggregated prediction; see [SGLang HiCache](#sglang-hicache). |
 | `g3_offload` | Unset (off) | Rejected | G3 block; see [G3 offload](#g3-offload). |
 | `kvcr` | Unset (off) | Rejected | KVCR block; see [KVCR peer fetch](#kvcr-peer-fetch). |
-| `state_cache` | Unset (off) | Rejected | Recurrent-state block; see [state cache](#state-cache). |
-| `prefix_match_unit` | Unset | Rejected | Prefix-matching granularity with `state_cache`. For a grouped FPM cache with prefix caching, it is the profile's `hash_block_size_tokens`: unset uses it, and a set value must equal it. See [grouped caches](#other-cache-modes). |
+| `state_cache` | Unset (off) | MTP depth search | Recurrent-state block; see [state cache](#state-cache). |
+| `prefix_match_unit` | Unset | Fixed with an MTP depth search and state cache | Prefix-matching granularity with `state_cache`. For a grouped FPM cache with prefix caching, it is the profile's `hash_block_size_tokens`: unset uses it, and a set value must equal it. See [grouped caches](#other-cache-modes). |
 
 The block-size defaults above are simulation defaults. When a Sweeper candidate's
 role block size is absent or `null`, the deployment generator omits `--block-size`
@@ -942,6 +942,15 @@ This gives eight 1024-byte blocks. Each request's state takes two blocks
 
 `state_cache: {}` infers Kimi K3 geometry from the model. `block_size` is then
 a requested page size (default 64) that is enlarged to fit one state per layer.
+An MTP depth recommendation resolves this geometry separately for each topology
+before excluding shapes for insufficient capacity. With a fixed block count,
+the token capacity is the remaining block count after reserving one request's
+state and any explicit speculative scratch copies, multiplied by the resolved
+page size. A topology remains
+eligible when at least one searched depth and page size holds the requested
+context length; Replay still checks each selected candidate's exact geometry.
+Inferred logarithmic page-size domains defer capacity pruning to that candidate
+check, because resolving just the endpoints could exclude a valid interior size.
 For example, TP8 with FP8 KV and `block_size: 128` resolves to 1536-token blocks
 of 13824 bytes per token. The same estimate is available in the SDK:
 
@@ -1206,7 +1215,9 @@ EAGLE block drop.
 This explicit mode models full-state scratch storage, not ReplaySSM or
 RecoverSSM rings or temporary records.
 
-Rejected: `recommend`, G3 offload, G2 for a recurrent state except as a
+For an [MTP depth search](../../sweeper/search-space.md#mtp-draft-depth), `recommend` uses fixed block counts and absolute traffic load. The selected depth supplies the scratch count for an explicit recurrent state.
+
+Rejected: other recommendation searches, G3 offload, G2 for a recurrent state except as a
 [hybrid G2](#hybrid-g2), G2 for a sliding-window state with `kvcr` or a
 `host_offload.connector` other than `offloading_v0_24`, and speculative
 sub-block matching without an explicit full-state scratch count.

@@ -15,7 +15,7 @@ import copy
 
 import pytest
 
-from aisim.sdk import config, models
+from aisim_core.sdk import config, models
 
 pytestmark = pytest.mark.integration
 

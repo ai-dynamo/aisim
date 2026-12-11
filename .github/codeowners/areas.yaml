@@ -227,10 +227,6 @@ shared:
     owners: [forward-pass-engine, maintainers]
   - glob: .claude/skills/aisim-dev-replay-parity
     owners: [forward-pass-engine, maintainers]
-  - glob: .agents/skills/aisim-dev-adapt-server-config/
-    owners: [forward-pass-engine, maintainers]
-  - glob: .claude/skills/aisim-dev-adapt-server-config
-    owners: [forward-pass-engine, maintainers]
   # Publication was a stage of the former aisim-benchmark skill.
   - glob: .agents/skills/aisim-dev-publish-aisim-data/
     owners: [forward-pass-engine, infra, maintainers]
@@ -327,6 +323,10 @@ shared:
   - glob: examples/sweeper/
     owners: [sweeper, maintainers]
   - glob: tests/sweeper/
+    owners: [sweeper, maintainers]
+  - glob: tests/test_recommend_mtp.py
+    owners: [sweeper, maintainers]
+  - glob: tests/test_recommend_prefill_intervals.py
     owners: [sweeper, maintainers]
   - glob: crates/core/src/replay/
     owners: [replay, maintainers]

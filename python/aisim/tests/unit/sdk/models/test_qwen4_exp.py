@@ -21,10 +21,10 @@ import types
 
 import pytest
 
-from aisim.sdk import common, config, models
-from aisim.sdk.models.qwen4_exp import Qwen4ExpModel
-from aisim.sdk.operations.embedding import Embedding
-from aisim.sdk.operations.msa import ContextMSAModule, GenerationMSAModule
+from aisim_core.sdk import common, config, models
+from aisim_core.sdk.models.qwen4_exp import Qwen4ExpModel
+from aisim_core.sdk.operations.embedding import Embedding
+from aisim_core.sdk.operations.msa import ContextMSAModule, GenerationMSAModule
 
 pytestmark = pytest.mark.unit
 
