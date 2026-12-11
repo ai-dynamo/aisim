@@ -14,6 +14,7 @@ from aisim.generator.naive import (
     _ENGINE_LIMIT_KEYS,
     _calculate_min_tp,
     _estimate_model_weight_bytes,
+    _get_system_config,
     _sanitize_rfc1123,
     build_naive_generator_params,
 )
@@ -33,6 +34,44 @@ _UNSUPPORTED_MOE_CONFIG = {
     "architectures": ["UnsupportedMoeForCausalLM"],
     "num_local_experts": 8,
 }
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("root_source", ["sdk", "env", "packaged"])
+@pytest.mark.parametrize("has_yaml", [True, False])
+def test_system_config_reads_hardware_without_operation_data(tmp_path, monkeypatch, root_source, has_yaml):
+    from aisim_core.sdk import perf_database
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("hardware lookup opened the operation dataset")
+
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.setattr(perf_database, "_default_systems_path", forbidden)
+    monkeypatch.setattr(perf_database, "get_database", forbidden)
+    if root_source == "sdk":
+        perf_database.set_systems_paths([str(tmp_path)])
+    elif root_source == "env":
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
+    if has_yaml:
+        (tmp_path / "h100_sxm.yaml").write_text("node: {num_gpus_per_node: 4}\ngpu: {mem_capacity: 123456789}\n")
+    expected = {"gpus_per_node": 4, "vram_per_gpu": 123456789}
+    if root_source == "packaged" or not has_yaml:
+        expected = {"gpus_per_node": 8, "vram_per_gpu": 80 << 30}
+    assert _get_system_config("h100_sxm") == expected
+
+
+@pytest.mark.unit
+def test_system_config_rejects_corrupt_environment_yaml(tmp_path, monkeypatch):
+    import yaml
+
+    from aisim_core.sdk import perf_database
+
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
+    (tmp_path / "h100_sxm.yaml").write_text("gpu: [")
+    with pytest.raises(yaml.YAMLError):
+        _get_system_config("h100_sxm")
 
 
 @pytest.mark.unit

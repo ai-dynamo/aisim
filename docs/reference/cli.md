@@ -329,6 +329,18 @@ so editing the root cannot change the cache); it never mixes in packaged tables.
 | Rust tests | `export AICONFIGURATOR_SYSTEMS_PATH="$(python scripts/ci/compose_systems_root.py)"` before `cargo test`; tests locate data through `crate::test_systems::path`. |
 | Air-gapped hosts | Prefetch once, copy the cache, run with `AISIM_DATA_OFFLINE=1`. |
 
+Hardware-only lookup for the naive generator and profile-based collection admission uses SDK overrides from
+`set_systems_paths()`, otherwise `AICONFIGURATOR_SYSTEMS_PATH`, followed by the packaged hardware definitions.
+Missing YAML files fall through to the packaged definition; malformed selected YAML fails rather than using another
+GPU's defaults. This lookup never composes the operation dataset, even after an earlier `get_systems_paths()` call.
+
+An FPM-only dataset pin also avoids composing the default operation dataset, online or offline. Staging overlays
+explicit `systems_paths`, then SDK or environment roots, and finally packaged hardware and lookup policies. Operation
+tables and dataset-derived policies are retained only when those roots supply them. To preserve op-level selection
+or fallback, include `op-latency` in the pin or explicitly name an operation-data root (`systems_paths: [default]`
+requests the default dataset). Without operation tables, `auto` can select FPM instead; an explicit FPM mode with
+fallback denied needs no operation tables. Joint FPM/op-latency pins keep the pinned operation root isolated.
+
 <a id="common-options"></a>
 
 ## Common Options

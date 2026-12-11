@@ -24,7 +24,7 @@ from aisim_core.sdk.system_spec import SystemSpec
 databases_cache = defaultdict(lambda: defaultdict(lambda: defaultdict()))
 logger = logging.getLogger(__name__)
 
-# ``None`` means "the default root", composed lazily from the pinned op-latency dataset on first use.
+# Explicit SDK overrides only. The default root is cached by data.default_systems, not here.
 _SYSTEMS_PATHS: list[str] | None = None
 
 # Ad-hoc probe shapes must fit the op-list FFI's u32 token count; comm shims
@@ -146,7 +146,7 @@ def _drop_systems_caches() -> None:
 
 
 def explicit_systems_paths() -> list[str] | None:
-    """The roots this process holds now (an override or an earlier lookup), or ``None``; never composes the default."""
+    """The roots set by ``set_systems_paths()``, or ``None``; never composes the default."""
     return None if _SYSTEMS_PATHS is None else list(_SYSTEMS_PATHS)
 
 
@@ -173,19 +173,23 @@ def resolve_deployment_systems_paths(systems_path: str | list[str] | None) -> li
 
 
 def get_systems_paths() -> list[str]:
-    global _SYSTEMS_PATHS
-    if _SYSTEMS_PATHS is None:
-        _SYSTEMS_PATHS = [_default_systems_path()]
-    return list(_SYSTEMS_PATHS)
+    # Resolving the default must not turn it into an override for later hardware-only lookups or staging.
+    return [_default_systems_path()] if _SYSTEMS_PATHS is None else list(_SYSTEMS_PATHS)
 
 
 def hardware_systems_paths() -> list[str]:
-    """Find active hardware definitions without initializing the operation dataset."""
+    """SDK or environment hardware roots, then packaged definitions; never initializes the operation dataset."""
     from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
-    from aisim_core.sdk.rust_engine_step import _resolve_forward_pass_systems_paths
 
-    active = _resolve_forward_pass_systems_paths((), require_directories=False, resolve_default=False)
-    return active or [os.fspath(PACKAGED_SYSTEMS_DIR)]
+    active = explicit_systems_paths()
+    if active is None:
+        env_root = os.environ.get("AICONFIGURATOR_SYSTEMS_PATH")
+        active = [] if env_root is None else [env_root]
+    if any(not isinstance(p, str) or not p.strip() for p in active):
+        raise ValueError("systems_paths entries must be nonempty strings")
+    return list(
+        dict.fromkeys(os.path.abspath(os.path.expanduser(p)) for p in [*active, os.fspath(PACKAGED_SYSTEMS_DIR)])
+    )
 
 
 def _version_sort_tuple(version_str: str) -> tuple:

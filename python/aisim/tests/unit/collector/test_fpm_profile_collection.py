@@ -552,6 +552,63 @@ def test_runtime_graph_plan_defers_capture_axis_and_grid_counts(no_models_or_tim
     assert payload["counts"]["points"] == "runtime-determined"
 
 
+@pytest.mark.parametrize("root_source", ["sdk", "env", "packaged"])
+@pytest.mark.parametrize("has_yaml", [True, False])
+def test_profile_admission_reads_real_hardware_yaml(
+    tmp_path, monkeypatch, no_models_or_timing_data, root_source, has_yaml
+):
+    from aisim_core.sdk import perf_database
+
+    if root_source == "sdk":
+        perf_database.set_systems_paths([str(tmp_path)])
+    elif root_source == "env":
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
+    if has_yaml:
+        (tmp_path / "b200_sxm.yaml").write_text("gpu: {mem_capacity: 200000000000}\n")
+    expected = 200_000_000_000 if has_yaml and root_source != "packaged" else 180 << 30
+    plan = _plan(_profile())
+    assert {e.gpu_capacity_bytes for d in plan.topology_memory_admission for e in d.estimates} == {expected}
+
+
+def test_profile_admission_reports_a_missing_gpu_section(tmp_path, monkeypatch, no_models_or_timing_data):
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
+    (tmp_path / "b200_sxm.yaml").write_text("node: {num_gpus_per_node: 8}\n")
+    with pytest.raises(ValueError, match=r"missing gpu.mem_capacity.*b200_sxm.*hardware roots"):
+        _plan(_profile())
+
+
+def test_onboard_collect_fpm_preview_offline(tmp_path, monkeypatch, capsys, no_models_or_timing_data):
+    from aisim.main import main
+
+    profile = _profile()
+    profile["deployments"] = [profile["deployments"][1]]
+    request = {
+        "identity": {
+            "model": profile["model"],
+            "model_revision": profile["model_revision"],
+            "model_kind": "moe",
+            "framework_version": "0.25.1",
+            "runtime_framework_version": "0.25.1",
+            "gpu": "b200_sxm",
+            "interconnect": "NVLink",
+        },
+        "search": {"tensor_parallel": 8, "moe_tensor_parallel": 1, "moe_expert_parallel": 8, "context_length": 8192},
+        "fpm_profile": profile,
+    }
+    config = tmp_path / "request.json"
+    config.write_text(json.dumps(request))
+    cache = tmp_path / "empty-cache"
+    monkeypatch.setenv("AISIM_DATA_LOCAL", str(tmp_path / "fpm-only-dataset"))
+    monkeypatch.setenv("AISIM_DATA_CATEGORIES", "fpm")
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(cache))
+    assert main(["onboard", "plan", "-c", str(config), "--output-dir", str(tmp_path / "preview")]) == 0
+    capsys.readouterr()
+    assert main(["onboard", "collect-fpm", "-c", str(config), "--output-dir", str(tmp_path / "preview")]) == 0
+    assert "--plan-only" in capsys.readouterr().out
+    assert not cache.exists()  # collection preview uses hardware, not performance data
+
+
 def test_profile_admission_honors_explicit_total_memory_fraction(monkeypatch, no_models_or_timing_data):
     profile = _profile()
     profile["deployments"][1]["resources"]["weights_bytes"] = 80_000_000_000

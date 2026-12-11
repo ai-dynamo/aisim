@@ -129,7 +129,11 @@ def _estimate_dtype(
             max_num_tokens=max_new_tokens,
             max_batch_size=max_batch_size or resources.max_batch_size,
         )
-        capacity = math.floor(float(load_system_spec(system, hardware_systems_paths())["gpu"]["mem_capacity"]))
+        paths = hardware_systems_paths()
+        spec = load_system_spec(system, paths)
+        if not isinstance(spec, dict) or not isinstance(spec.get("gpu"), dict) or "mem_capacity" not in spec["gpu"]:
+            raise ValueError(f"missing gpu.mem_capacity for system {system!r} in hardware roots: {paths}")
+        capacity = math.floor(float(spec["gpu"]["mem_capacity"]))
         if capacity <= 0:
             raise ValueError(f"invalid GPU memory capacity for {system!r}: {capacity}")
         budget = math.floor(

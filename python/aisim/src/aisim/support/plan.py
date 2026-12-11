@@ -557,8 +557,12 @@ def _plan_documents(
                 moe_ep_size=deployment.moe_ep,
                 fpm_profile=request.fpm_profile,
                 context_length=request.search.context_length,
+                # Price memory against the exact hardware definition this plan saves. No operation-data lookup is
+                # needed when creating or verifying an FPM-only plan on an offline host.
                 gpu_memory_capacity_bytes_override=(
-                    yaml.safe_load(request.system_spec)["gpu"]["mem_capacity"] if request.system_spec else None
+                    yaml.safe_load(request.system_spec if request.system_spec is not None else source_spec.read_text())[
+                        "gpu"
+                    ]["mem_capacity"]
                 ),
                 **({"worker_type": request.worker_type} if request.worker_type is not None else {}),
             )

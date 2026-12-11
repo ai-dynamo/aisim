@@ -169,18 +169,15 @@ def _get_system_config(system_name: str) -> dict[str, Any]:
         "vram_per_gpu": _DEFAULT_VRAM_BYTES,
     }
 
-    try:
-        for systems_root in perf_database.hardware_systems_paths():
-            system_yaml_path = os.path.join(systems_root, f"{system_name}.yaml")
-            if not os.path.isfile(system_yaml_path):
-                continue
-            with open(system_yaml_path) as f:
-                system_spec = yaml.safe_load(f)
-            result["gpus_per_node"] = int(system_spec.get("node", {}).get("num_gpus_per_node", _DEFAULT_GPUS_PER_NODE))
-            result["vram_per_gpu"] = int(system_spec.get("gpu", {}).get("mem_capacity", _DEFAULT_VRAM_BYTES))
-            break
-    except Exception as e:
-        logger.warning(f"Could not read system config for {system_name}: {e}")
+    for systems_root in perf_database.hardware_systems_paths():
+        system_yaml_path = os.path.join(systems_root, f"{system_name}.yaml")
+        if not os.path.isfile(system_yaml_path):
+            continue
+        with open(system_yaml_path) as f:
+            system_spec = yaml.safe_load(f)
+        result["gpus_per_node"] = int(system_spec.get("node", {}).get("num_gpus_per_node", _DEFAULT_GPUS_PER_NODE))
+        result["vram_per_gpu"] = int(system_spec.get("gpu", {}).get("mem_capacity", _DEFAULT_VRAM_BYTES))
+        break
 
     return result
 
