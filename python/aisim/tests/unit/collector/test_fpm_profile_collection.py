@@ -105,6 +105,9 @@ def no_models_or_timing_data(monkeypatch):
     for module in (models, memory, engine):
         monkeypatch.setattr(module, "get_model", forbidden)
     monkeypatch.setattr(memory_admission.KVCacheEstimator, "from_request", forbidden)
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.setattr(perf_database, "_default_systems_path", forbidden)
     for module in (capabilities, perf_database):
         monkeypatch.setattr(module, "get_database", forbidden)
         monkeypatch.setattr(module, "get_latest_database_version", forbidden)
@@ -552,7 +555,7 @@ def test_runtime_graph_plan_defers_capture_axis_and_grid_counts(no_models_or_tim
 def test_profile_admission_honors_explicit_total_memory_fraction(monkeypatch, no_models_or_timing_data):
     profile = _profile()
     profile["deployments"][1]["resources"]["weights_bytes"] = 80_000_000_000
-    monkeypatch.setattr(memory_admission, "load_system_spec", lambda _system: {"gpu": {"mem_capacity": 200e9}})
+    monkeypatch.setattr(memory_admission, "load_system_spec", lambda system, paths: {"gpu": {"mem_capacity": 200e9}})
     options = FPMCollectionOptions.from_args(
         cli._parser().parse_args([*_argv(profile), "--fpm-gpu-memory-utilization", "0.5"])
     )

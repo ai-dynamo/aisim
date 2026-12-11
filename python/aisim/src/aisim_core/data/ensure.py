@@ -949,9 +949,14 @@ def _load(
             # the same inputs, not a different user root, so it must not key this materialization or shadow it.
             # With an op-latency pin the pinned root is the only source: no active root may fill a missing family.
             config = _drop_generated_roots(_drop_generated_library_path(config))
+            sources = list(config.get("systems_paths") or ())
+            if not isolate_roots:
+                from aisim_core.sdk.perf_database import hardware_systems_paths
+
+                sources.extend(hardware_systems_paths())
             roots = tuple(
                 str(p)
-                for p in _stageable_roots(config.get("systems_paths"), output_dir, include_active=not isolate_roots)
+                for p in _stageable_roots(sources, output_dir, include_active=False)
                 if not _is_generated_root(p)
             )
             # The key covers the ordered roots and the copies and links the build would make, so a definition edited in

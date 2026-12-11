@@ -179,6 +179,15 @@ def get_systems_paths() -> list[str]:
     return list(_SYSTEMS_PATHS)
 
 
+def hardware_systems_paths() -> list[str]:
+    """Find active hardware definitions without initializing the operation dataset."""
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from aisim_core.sdk.rust_engine_step import _resolve_forward_pass_systems_paths
+
+    active = _resolve_forward_pass_systems_paths((), require_directories=False, resolve_default=False)
+    return active or [os.fspath(PACKAGED_SYSTEMS_DIR)]
+
+
 def _version_sort_tuple(version_str: str) -> tuple:
     """Comparable tuple for version strings like '1.3.0rc10' / '0.5.6.post2' / 'v0.20_fix'."""
     import re

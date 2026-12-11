@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from aisim_core.sdk.errors import PerfDataNotAvailableError
 from aisim_core.sdk.fpm_profile import FpmModelProfile
 from aisim_core.sdk.memory import KVCacheEstimator, kv_cache_budget_bytes
-from aisim_core.sdk.perf_database import load_system_spec
+from aisim_core.sdk.perf_database import hardware_systems_paths, load_system_spec
 
 from .capabilities import ModelCapabilityProfile
 from .types import ParallelTopology
@@ -129,7 +129,7 @@ def _estimate_dtype(
             max_num_tokens=max_new_tokens,
             max_batch_size=max_batch_size or resources.max_batch_size,
         )
-        capacity = math.floor(float(load_system_spec(system)["gpu"]["mem_capacity"]))
+        capacity = math.floor(float(load_system_spec(system, hardware_systems_paths())["gpu"]["mem_capacity"]))
         if capacity <= 0:
             raise ValueError(f"invalid GPU memory capacity for {system!r}: {capacity}")
         budget = math.floor(
