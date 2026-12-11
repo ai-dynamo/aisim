@@ -1199,6 +1199,30 @@ def test_deepseek_v4_offline_capacity_refuses_unknown_or_corrupt_sidecar(
 
 
 @pytest.mark.parametrize(("backend", "release"), [("vllm", "0.33.0"), ("sglang", "0.5.23")])
+@pytest.mark.parametrize("source", ["local", "pre-downloaded"])
+@pytest.mark.parametrize("section", ["quantization", "producer"])
+@pytest.mark.parametrize("value", ["fp8", []], ids=["string", "array"])
+def test_deepseek_v4_capacity_rejects_malformed_sidecar_sections_from_every_source(
+    cached_deepseek_v4_config, tmp_path, monkeypatch, backend, release, source, section, value
+):
+    model, sha, cache = cached_deepseek_v4_config
+    document = cache.read(model, sha, "config.json")[1]
+    if source == "local":
+        model = _write_config(tmp_path, document)
+        sidecar_path = tmp_path / "hf_quant_config.json"
+    else:
+        monkeypatch.setenv("AICONFIGURATOR_MODEL_CONFIGS_PATH", str(tmp_path))
+        stem = model.replace("/", "--")
+        (tmp_path / f"{stem}_config.json").write_text(json.dumps(document))
+        sidecar_path = tmp_path / f"{stem}_hf_quant_config.json"
+    sidecar_path.write_text(json.dumps({section: value}))
+    with pytest.raises(ValueError, match=f"'{section}' must be an object"):
+        NaiveKVCacheEstimator.from_model_path(
+            model, tp_size=1, pp_size=1, backend=backend, backend_version=release, allow_hf_config_download=False
+        )
+
+
+@pytest.mark.parametrize(("backend", "release"), [("vllm", "0.33.0"), ("sglang", "0.5.23")])
 @pytest.mark.parametrize("source", ["local", "pre-downloaded", "cache"])
 @pytest.mark.parametrize("precision", [None, "FP8", "NVFP4"], ids=["confirmed-absent", "cached-fp8", "cached-nvfp4"])
 def test_deepseek_v4_capacity_uses_stored_sidecar(

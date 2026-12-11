@@ -1853,11 +1853,11 @@ class NaiveKVCacheEstimator:
             # Keep precision on the config's commit and honor the caller's download permission.
             if files is not None:
                 sidecar = _download_hf_json(model_path, "hf_quant_config.json", raise_on_404=False, files=files)
-                _check_quant_sidecar(sidecar)
             elif os.path.isdir(model_path):
                 sidecar = _load_local_quant_config(model_path)
             else:
                 sidecar = _load_pre_downloaded_hf_quant_config(model_path)
+            _check_quant_sidecar(sidecar)
             normalized = _attach_inferred_quant_fields(_attach_hf_quant_config(dict(hf_config), sidecar))
             estimator._set_checkpoint_cache_precision(normalized, backend, backend_version)
         return estimator

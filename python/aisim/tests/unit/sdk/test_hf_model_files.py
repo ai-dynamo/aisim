@@ -1212,6 +1212,22 @@ def test_a_gated_model_error_explains_how_to_get_access():
     assert "accept its terms" in str(caught.value) and "`hf auth login`" in str(caught.value)
 
 
+@pytest.mark.parametrize(
+    "model", ["Qwen/Qwen3-32B-FP8-Static-PerTensor", "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-FP8"]
+)
+@pytest.mark.parametrize("status", [401, 403, 404])
+def test_an_unavailable_model_error_names_the_local_checkpoint_option(model, status, monkeypatch, cache):
+    network = FakeNetwork(http_error(status))
+    monkeypatch.setattr(hf, "make_transport", lambda: http(network))
+    with pytest.raises(hf.HuggingFaceHTTPError) as caught:
+        hf.load_model_json(model, "config.json", cache=cache)
+    message = str(caught.value)
+    assert caught.value.status == status
+    assert model in message and "local directory" in message
+    assert "config.json" in message and "hf_quant_config.json" in message
+    assert len(network.requests) == 1
+
+
 def test_a_missing_file_is_none_but_a_missing_repository_is_an_error():
     network = FakeNetwork(http_error(404, error_code="EntryNotFound"), http_error(404))
     transport = http(network)
@@ -1221,10 +1237,20 @@ def test_a_missing_file_is_none_but_a_missing_repository_is_an_error():
     assert caught.value.status == 404 and len(network.requests) == 2
 
 
-def test_a_connection_failure_is_a_download_error_without_retry():
+@pytest.mark.parametrize("revision", ["main", "release/v1", SHA_A])
+@pytest.mark.parametrize("stage", ["resolve", "file"])
+def test_a_connection_failure_is_a_download_error_without_retry(cache, revision, stage):
     network = FakeNetwork(urllib.error.URLError("no route to host"), b"{}")
-    with pytest.raises(hf.HuggingFaceDownloadError, match="no route to host"):
-        http(network).read_file(MODEL, SHA_A, "config.json")
+    if stage == "file":
+        cache.pin(MODEL, revision, SHA_A)
+    with pytest.raises(hf.HuggingFaceDownloadError, match="no route to host") as caught:
+        hf.load_model_json(MODEL, "config.json", revision=revision, transport=http(network), cache=cache)
+    message = str(caught.value)
+    assert f"aisim data fetch --category model-config --model {MODEL}" in message
+    selected_revision = SHA_A if stage == "file" or revision == SHA_A else revision
+    if selected_revision != "main":
+        assert f"--revision {selected_revision}" in message
+    assert "AISIM_DATA_OFFLINE=1" in message
     assert len(network.requests) == 1
 
 

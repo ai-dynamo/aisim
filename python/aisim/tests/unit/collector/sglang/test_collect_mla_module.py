@@ -327,6 +327,35 @@ class TestDsaSkipIndexer:
 
 @pytest.mark.unit
 class TestBuildModuleTestCases:
+    def test_refreshed_config_removes_the_previous_revisions_sidecar(self, monkeypatch, tmp_path):
+        from aisim_core.sdk.hf_model_files import ModelFileCache
+
+        mod = _import_module()
+        monkeypatch.setattr(mod, "_MODEL_CONFIG_DIR", str(tmp_path / "empty-checkout"))
+        monkeypatch.setattr(mod.tempfile, "gettempdir", lambda: str(tmp_path))
+        monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "cache"))
+        model = "example/Refreshed-MLA"
+        cache = ModelFileCache()
+        sha_a, sha_b = "a" * 40, "b" * 40
+        first_config = {"architectures": ["DeepseekV3ForCausalLM"], "hidden_size": 128}
+        sidecar = {"quantization": {"quant_algo": "NVFP4"}}
+        cache.write(model, sha_a, "config.json", json.dumps(first_config).encode())
+        cache.write(model, sha_a, "hf_quant_config.json", json.dumps(sidecar).encode())
+        cache.pin(model, "main", sha_a)
+
+        local_path = Path(mod._resolve_local_model_path(model))
+        assert json.loads((local_path / "hf_quant_config.json").read_text()) == sidecar
+
+        second_config = {**first_config, "hidden_size": 256}
+        cache.write(model, sha_b, "config.json", json.dumps(second_config).encode())
+        cache.mark_absent(model, sha_b, "hf_quant_config.json")
+        cache.pin(model, "main", sha_b, replace=True)
+        assert Path(mod._resolve_local_model_path(model)) == local_path
+        assert json.loads((local_path / "config.json").read_text()) == second_config
+        assert not (local_path / "hf_quant_config.json").exists()
+        # Repeated loads with confirmed absence remain valid.
+        assert Path(mod._resolve_local_model_path(model)) == local_path
+
     def test_glm52_local_config_uses_transformers_v5_layer_type(self):
         require_model_config("nvidia/GLM-5.2-NVFP4")  # the collector reads it
         mod = _import_module()

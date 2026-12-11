@@ -447,8 +447,16 @@ def _resolve_local_model_path(model_id: str) -> str:
         json.dump(config, f)
 
     quant_config_file = model_config_path(model_id, "hf_quant_config", directory=_MODEL_CONFIG_DIR)
+    local_quant_config = os.path.join(tmp_dir, "hf_quant_config.json")
     if os.path.exists(quant_config_file):
-        shutil.copyfile(quant_config_file, os.path.join(tmp_dir, "hf_quant_config.json"))
+        shutil.copyfile(quant_config_file, local_quant_config)
+    else:
+        # The same worker reuses this directory after a metadata-cache refresh.
+        # Confirmed absence at the new revision must not retain an older sidecar.
+        try:
+            os.remove(local_quant_config)
+        except FileNotFoundError:
+            pass
 
     return tmp_dir
 

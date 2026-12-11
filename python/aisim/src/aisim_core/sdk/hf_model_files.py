@@ -130,6 +130,13 @@ def _auth_hint() -> str:
     )
 
 
+def _prefetch_command(repo: str, revision: str = DEFAULT_REVISION) -> str:
+    command = f"aisim data fetch --category model-config --model {repo}"
+    if revision != DEFAULT_REVISION:
+        command += f" --revision {revision}"
+    return command
+
+
 # --------------------------------------------------------------------------- transport
 
 
@@ -192,7 +199,7 @@ class UrllibTransport:
 
     def resolve_revision(self, repo: str, revision: str) -> str:
         url = f"{self._endpoint}/api/models/{repo}/revision/{quote(revision, safe='')}"
-        body = self._get(url, f"{repo}@{revision}")
+        body = self._get(url, f"{repo}@{revision}", repo=repo, revision=revision)
         try:
             sha = json.loads(body).get("sha")
         except (ValueError, AttributeError) as exc:
@@ -204,7 +211,7 @@ class UrllibTransport:
     def read_file(self, repo: str, sha: str, filename: str) -> bytes | None:
         url = f"{self._endpoint}/{repo}/raw/{quote(sha, safe='')}/{filename}"
         try:
-            return self._get(url, f"{repo}'s {filename}")
+            return self._get(url, f"{repo}'s {filename}", repo=repo, revision=sha)
         except HuggingFaceHTTPError as exc:
             # Only the Hub's missing-entry answer means "the commit has no such file". Any other 404 (an unknown
             # repository, or one from an intermediary without the Hub's header) must not be recorded as absent.
@@ -212,7 +219,7 @@ class UrllibTransport:
                 return None
             raise
 
-    def _get(self, url: str, what: str) -> bytes:
+    def _get(self, url: str, what: str, *, repo: str, revision: str) -> bytes:
         for attempt in range(1, self.retry.attempts + 1):
             try:
                 request = urllib.request.Request(url, headers=self._headers())
@@ -235,7 +242,10 @@ class UrllibTransport:
                 )
                 self._sleep(delay)
             except Exception as exc:
-                raise HuggingFaceDownloadError(f"Failed to download {what} from HuggingFace: {exc}") from exc
+                raise HuggingFaceDownloadError(
+                    f"Failed to download {what} from HuggingFace: {exc}. "
+                    f"While online, run `{_prefetch_command(repo, revision)}`, then retry with {OFFLINE_ENV}=1."
+                ) from exc
         raise AssertionError("unreachable: the last try raises")  # pragma: no cover
 
     def _delay(self, exc: urllib.error.HTTPError, attempt: int) -> float | None:
@@ -257,6 +267,11 @@ class UrllibTransport:
             message += f" Hugging Face is rate limiting this client.{wait} To raise the limit, {_auth_hint()}."
         elif exc.code in (401, 403):
             message += f" If this is a gated or private model, accept its terms on huggingface.co and {_auth_hint()}."
+        if exc.code in (401, 403, 404):
+            message += (
+                " Alternatively, set the model path to a local directory containing the checkpoint's config.json "
+                "and hf_quant_config.json (when the checkpoint supplies that file)."
+            )
         error_code = exc.headers.get("X-Error-Code") if exc.headers is not None else None
         return HuggingFaceHTTPError(message, exc.code, error_code)
 
@@ -458,9 +473,7 @@ class ModelFiles:
         return self._transport
 
     def _missing(self, filename: str, why: str) -> ModelFileMissingError:
-        fetch = f"aisim data fetch --category model-config --model {self.repo}"
-        if self.revision != DEFAULT_REVISION:
-            fetch += f" --revision {self.revision}"
+        fetch = _prefetch_command(self.repo, self.revision)
         return ModelFileMissingError(
             f"offline ({OFFLINE_ENV}=1): {self.repo}'s {filename} at revision {self.revision!r} {why} in the AISim "
             f"data cache ({self.cache.root}). While online, run `{fetch}`, or unset {OFFLINE_ENV}."
