@@ -111,6 +111,11 @@ where
     profile_unsettled_requests: usize,
 }
 
+/// The detokenizer server an active request was assigned when it arrived.
+fn detokenizer_of(requests: &FxHashMap<Uuid, AggRequestState>, uuid: Uuid) -> u32 {
+    requests.get(&uuid).map_or(0, |state| state.detokenizer)
+}
+
 impl<PlacementPolicyImpl, Observation, Metadata>
     AggRuntimeImpl<PlacementPolicyImpl, Observation, Metadata>
 where
@@ -748,7 +753,7 @@ where
             .as_ref()
             .and_then(|_| self.engine.rank_identity(rank_id));
         for signal in output_signals {
-            let received_ms = receipt.received_ms(signal.uuid);
+            let received_ms = receipt.received_ms(|| detokenizer_of(&self.requests, signal.uuid));
             self.process_output_signal(rank, signal, received_ms)?;
         }
         Ok(())
@@ -778,7 +783,10 @@ where
             .chunk_by(|left, right| left.uuid == right.uuid)
             .filter(|output| !output.iter().any(|signal| signal.rejected))
             .map(|output| output[0].uuid);
-        detokenization.receive_pass(worker_id, self.now_ms, outputs)
+        let requests = &self.requests;
+        detokenization.receive_pass(worker_id, self.now_ms, outputs, |uuid| {
+            detokenizer_of(requests, uuid)
+        })
     }
 
     /// Record every response the client has received by now and hand its
@@ -1006,6 +1014,14 @@ where
             placement_session_id,
             registered,
         )?;
+        if let Some(server) = self
+            .detokenization
+            .as_mut()
+            .and_then(|detokenization| detokenization.assign_server(authored_request_id.as_deref()))
+            && let Some(state) = self.requests.get_mut(&uuid)
+        {
+            state.detokenizer = server;
+        }
         if synthetic_session_id {
             self.collector.mark_synthetic_session(uuid);
         }
