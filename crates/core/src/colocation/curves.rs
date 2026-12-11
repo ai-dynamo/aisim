@@ -723,6 +723,29 @@ shares:
     }
 
     #[test]
+    fn batch_lookup_gives_an_exact_tie_to_the_earliest_batch() {
+        let mut file = example_file();
+        file.shares[0].batch = vec![1, 4, 16];
+        file.shares[0].mixed_s = None;
+        file.shares[0].decode_gpu_s = None;
+        file.shares[0].decode_real_s = Some(vec![0.020, 0.020, 0.020]);
+        let curves = ShareCurves::try_from(file).unwrap();
+        let curve = curves.get(share(0.20)).unwrap();
+
+        for (batch, measured_batch) in [(1, 1), (4, 4), (5, 16), (16, 16)] {
+            assert_eq!(
+                curve.series_at(BatchSeries::DecodeReal, batch),
+                Ok(BatchLookup {
+                    value_s: 0.020,
+                    measured_batch,
+                    envelope_batch: 1,
+                }),
+                "batch {batch}"
+            );
+        }
+    }
+
+    #[test]
     fn batch_lookup_refuses_to_extrapolate_or_guess() {
         let curves = example();
         let curve = curves.get(share(0.20)).unwrap();
