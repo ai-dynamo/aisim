@@ -45,7 +45,9 @@ the collector's case label; the weights are MXFP8. The `none` in `kernel_source`
 collector's fallback when it finds no backend attribute; the experts class names the lane, and
 the collector log shows `wrapper=MarlinExperts`.
 
-moe_tp 8, power-law 1.01, µs (BF16 Triton = the published `h100_sxm/vllm/0.32.0` row):
+moe_tp 8, power-law 1.01, µs (BF16 Triton = the published `h100_sxm/vllm/0.32.0` row; both use
+the collector's `run_moe_torch` harness with no explicit L2 flush between CUDA-graph replays, so
+initial cache state before warmup is unrecorded in both and ratios are indicative context):
 
 | Tokens | BF16 Triton | MXFP8 Marlin | MXFP8 Humming |
 |---|---|---|---|
@@ -87,20 +89,24 @@ No row gains a score. Context runs, not changes in this branch (commands under R
 
 ## Reproduce
 
+Run all commands below from the repository root (`E=benchmarks/evidence/vllm-mxfp8-20261202`):
+
 ```bash
-python m3_probe.py 2>&1 | grep -E "MXFP8 GEMM|MxFp8 MoE backend"
-AISIM_PY=python/aisim QUANT=mxfp8 MOE_BACKEND=marlin OUT=moe.csv \
-  CASES='[["fp8_block",6144,3072,4,128,8,1,"MiniMaxAI/MiniMax-M3","power_law",1.01]]' python collect_lane.py
-python rescore.py --summary summary.json --model MiniMaxAI/MiniMax-M3-MXFP8 --gpu h100 --gpu h200 \
+E=benchmarks/evidence/vllm-mxfp8-20261202
+python "$E/m3_probe.py" 2>&1 | grep -E "MXFP8 GEMM|MxFp8 MoE backend"
+AISIM_PY="$PWD/python/aisim" QUANT=mxfp8 MOE_BACKEND=marlin OUT=moe.csv \
+  CASES='[["fp8_block",6144,3072,4,128,8,1,"MiniMaxAI/MiniMax-M3","power_law",1.01]]' python "$E/collect_lane.py"
+python "$E/rescore.py" --summary summary.json --model MiniMaxAI/MiniMax-M3-MXFP8 --gpu h100 --gpu h200 \
   --gpu b200 --gpu b300 --out rows.jsonl
-python rescore.py --score rows.jsonl
-# Context runs. Blackwell: the rows command with only --gpu b200 --gpu b300, plus --database-mode HYBRID.
-# H100: a merge of this branch with #1094, with _reject_unmodeled_mxfp8 returning early and the
-# resolver's vLLM Hopper refusal replaced by moe_kernel_source = $CTX_PIN (unset: fp8_block).
-python rescore.py --summary summary.json --model MiniMaxAI/MiniMax-M3-MXFP8 --gpu h100 \
+python "$E/rescore.py" --score rows.jsonl
+# Context runs (NOT part of this branch).
+# Blackwell: the rows command with only --gpu b200 --gpu b300, plus --database-mode HYBRID.
+# H100 (requires merging #1094 and modifying code locally: _reject_unmodeled_mxfp8 returning early
+# and replacing the resolver's vLLM Hopper refusal with moe_kernel_source = $CTX_PIN, unset: fp8_block):
+python "$E/rescore.py" --summary summary.json --model MiniMaxAI/MiniMax-M3-MXFP8 --gpu h100 \
   --database-mode HYBRID --out h100_fp8_block.jsonl
 # OVERLAY: the dataset with moe_mxfp8_marlin_h100.csv appended to h100_sxm/moe/vllm/0.32.0
-CTX_PIN=vllm_modeloptmxfp8fusedmoe_none_marlinexperts python rescore.py --summary summary.json \
+CTX_PIN=vllm_modeloptmxfp8fusedmoe_none_marlinexperts python "$E/rescore.py" --summary summary.json \
   --model MiniMaxAI/MiniMax-M3-MXFP8 --gpu h100 --database-mode HYBRID --systems-root "$OVERLAY" \
   --out h100_marlin.jsonl
 ```
@@ -111,8 +117,9 @@ CTX_PIN=vllm_modeloptmxfp8fusedmoe_none_marlinexperts python rescore.py --summar
   FlashInfer 0.7.0.post1; collector from AISim 96f2dec9 (this branch does not change it).
   Timing is the collector's: CUDA-graph replay, 3 warmups and 6 runs for balanced routing,
   1 and 1 for power-law; single physical rank (`world_size=1, rank=0`) with TP8/EP8 as
-  logical sharding (no inter-rank communication timed); cache policy follows collector
-  defaults with no explicit L2 flush (cache state at measurement start unknown).
+  logical sharding (no inter-rank communication timed); cache policy matches the published
+  `h100_sxm/vllm/0.32.0` collector harness with no explicit L2 flush between replays (initial
+  cache state before the first warmup is unrecorded in both).
 - The CSVs are the collector's output with CRLF line endings converted to LF; raw sha256:
   Marlin `9e6d752baec46be61eaefae2be7ec793cbc67f9d0f9d09823e58d853d2e5d3d7`,
   Humming `c17ccd3fb9079a2c69e2522469b5eb03686371e415fa9aabceb4f7388cc13b7c`.

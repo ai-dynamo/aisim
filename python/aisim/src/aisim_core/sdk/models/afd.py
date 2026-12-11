@@ -256,9 +256,17 @@ def build_afd_model(model_path, config, backend, role, backend_version=None, dat
         moe_comm_backend=None,
     )
     model = get_model(model_path, reference_cfg, backend, backend_version)
-    # The reference model is built without a database; apply the MXFP8 GPU check with the pool's.
+    # The reference model is built without a database; apply the MXFP8 GPU check
+    # for the precision used by this AFD pool (role "a" runs unrouted GEMMs only;
+    # role "f" runs routed MoE only).
     _reject_unmodeled_mxfp8(
-        info.get("raw_config", {}), model.config, backend, database, is_moe=True, system_spec=system_spec
+        info.get("raw_config", {}),
+        model.config,
+        backend,
+        database,
+        check_gemm=role == "a",
+        is_moe=role == "f",
+        system_spec=system_spec,
     )
     if role == "a" and hasattr(model, "_resolve_dims"):
         dimensions = model._resolve_dims(reference_tp)

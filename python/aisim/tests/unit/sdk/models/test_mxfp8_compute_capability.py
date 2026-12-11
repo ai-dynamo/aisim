@@ -245,3 +245,115 @@ def test_compile_engine_rejects_h100_mxfp8_when_strict_provenance_drops_db(tmp_p
                 moe_tp_size=8,
                 systems_path=str(sys_dir),
             )
+
+
+def test_afd_pool_mxfp8_check_matches_pool_role(tmp_path):
+    """Each AFD pool validates only the precision used by the operations that pool executes."""
+    import json
+
+    from aisim_core.sdk.engine import compile_engine
+    from aisim_core.sdk.utils import _load_pre_downloaded_hf_config
+
+    moe_cfg = _load_pre_downloaded_hf_config("Qwen/Qwen3-30B-A3B")
+    moe_cfg["quantization_config"] = {"quant_method": "mxfp8", "weight_block_size": [1, 32]}
+    model_dir = tmp_path / "qwen3_30b_afd"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(json.dumps(moe_cfg))
+
+    # Heterogeneous H100 A (explicit BF16 GEMM, inferred fp8_block MoE) + B200 F succeeds.
+    assert compile_engine(
+        str(model_dir),
+        "h100_sxm",
+        "sglang",
+        None,
+        afd_pool_role="a",
+        tp_size=2,
+        moe_ep_size=2,
+        gemm_quant_mode="bfloat16",
+    )
+    assert compile_engine(
+        str(model_dir),
+        "b200_sxm",
+        "sglang",
+        None,
+        afd_pool_role="f",
+        tp_size=2,
+        moe_ep_size=2,
+    )
+    # H100 A with inferred fp8_block GEMM is still rejected.
+    with pytest.raises(InvalidEngineConfigurationError, match="only on SM100-family GPUs; on SM90"):
+        compile_engine(str(model_dir), "h100_sxm", "sglang", None, afd_pool_role="a", tp_size=2, moe_ep_size=2)
+    # H100 F with explicit BF16 GEMM and inferred fp8_block MoE is still rejected.
+    with pytest.raises(InvalidEngineConfigurationError, match="only on SM100-family GPUs; on SM90"):
+        compile_engine(
+            str(model_dir),
+            "h100_sxm",
+            "sglang",
+            None,
+            afd_pool_role="f",
+            tp_size=2,
+            moe_ep_size=2,
+            gemm_quant_mode="bfloat16",
+        )
+    # H100 F with explicit BF16 MoE (unused inferred fp8_block GEMM) succeeds.
+    assert compile_engine(
+        str(model_dir),
+        "h100_sxm",
+        "sglang",
+        None,
+        afd_pool_role="f",
+        tp_size=2,
+        moe_ep_size=2,
+        moe_quant_mode="bfloat16",
+    )
+
+
+def test_quant_exclude_patterns_untouched_and_gemma4_vision_ignored_layers_keep_decoder_precision(tmp_path):
+    """ignored_layers stays scoped to MXFP8 validation and never leaks vision exclusions into Gemma 4 decoder ops."""
+    import json
+
+    from aisim_core.sdk.models import get_model
+    from aisim_core.sdk.models.helpers import quant_exclude_patterns
+    from aisim_core.sdk.operations import GEMM
+    from aisim_core.sdk.perf_database import get_database
+    from aisim_core.sdk.utils import _load_pre_downloaded_hf_config
+
+    assert quant_exclude_patterns({"quantization_config": {"ignored_layers": ["vision_tower.self_attn.q_proj"]}}) == []
+
+    db100 = get_database("b200_sxm", "vllm", "0.32.0")
+    gemma = _load_pre_downloaded_hf_config("google/gemma-4-26B-A4B")
+    gemma_vision = {
+        **gemma,
+        "quantization_config": {
+            "quant_method": "mxfp8",
+            "activation_scheme": "dynamic",
+            "weight_block_size": [1, 32],
+            "ignored_layers": ["vision_tower.self_attn.q_proj"],
+        },
+    }
+    vis_dir = tmp_path / "gemma4_vision_excl"
+    vis_dir.mkdir()
+    (vis_dir / "config.json").write_text(json.dumps(gemma_vision))
+    built = get_model(str(vis_dir), ModelConfig(tp_size=2, moe_tp_size=2), "vllm", "0.32.0", database=db100)
+    proj_gemms = [
+        op
+        for op in (*built.context_ops, *built.generation_ops)
+        if isinstance(op, GEMM) and ("qkv" in op._name or "proj" in op._name)
+    ]
+    assert proj_gemms
+    assert all(op._quant_mode == common.GEMMQuantMode.fp8_block for op in proj_gemms)
+
+    gemma_decoder = {
+        **gemma,
+        "quantization_config": {
+            "quant_method": "mxfp8",
+            "activation_scheme": "dynamic",
+            "weight_block_size": [1, 32],
+            "ignored_layers": ["model.layers.0.self_attn.q_proj"],
+        },
+    }
+    dec_dir = tmp_path / "gemma4_decoder_excl"
+    dec_dir.mkdir()
+    (dec_dir / "config.json").write_text(json.dumps(gemma_decoder))
+    with pytest.raises(ValueError, match="Unsupported MXFP8 exclusion"):
+        get_model(str(dec_dir), ModelConfig(tp_size=2, moe_tp_size=2), "vllm", "0.32.0", database=db100)

@@ -232,7 +232,12 @@ def rescore(args):
 
 def score(path):
     records = [json.loads(line) for line in Path(path).read_text().splitlines()]
-    print(path, dict(Counter(r["local"]["status"] for r in records)))
+    qualities = Counter(r.get("configuration_quality") or "unknown" for r in records)
+    print(
+        path,
+        dict(Counter(r["local"]["status"] for r in records)),
+        f"configuration_quality={dict(qualities)}",
+    )
     for name in ("published", "local"):
         rows = [
             r
@@ -242,14 +247,22 @@ def score(path):
         if not rows:
             print(f"  {name}: no successful rows")
             continue
-        out = [f"  {name}: n={len(rows)}"]
-        for metric in ("ttft_ms", "tpot_ms"):
-            ratios = [r[name][metric] / r["measured"][metric] for r in rows]
-            mape = statistics.mean(abs(x - 1) for x in ratios) * 100
-            out.append(
-                f"{metric[:4].upper()} MAPE {mape:.1f}% median pred/meas {statistics.median(ratios):.3f}"
-            )
-        print(", ".join(out))
+        by_quality = {}
+        for r in rows:
+            q = r.get("configuration_quality") or "unknown"
+            by_quality.setdefault(q, []).append(r)
+        groups = [(f"quality={q}", by_quality[q]) for q in sorted(by_quality)]
+        if len(by_quality) > 1:
+            groups.append(("combined (all qualities)", rows))
+        for label, group in groups:
+            out = [f"  {name} [{label}]: n={len(group)}"]
+            for metric in ("ttft_ms", "tpot_ms"):
+                ratios = [r[name][metric] / r["measured"][metric] for r in group]
+                mape = statistics.mean(abs(x - 1) for x in ratios) * 100
+                out.append(
+                    f"{metric[:4].upper()} MAPE {mape:.1f}% median pred/meas {statistics.median(ratios):.3f}"
+                )
+            print(", ".join(out))
 
 
 def main():

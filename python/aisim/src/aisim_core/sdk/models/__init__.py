@@ -175,6 +175,7 @@ def _reject_unmodeled_mxfp8(
     backend_name: str,
     database,
     *,
+    check_gemm: bool = True,
     is_moe: bool = True,
     system_spec: dict | None = None,
 ) -> None:
@@ -187,11 +188,11 @@ def _reject_unmodeled_mxfp8(
     (vllm/vllm-openai:minimax-m3) and Humming (0.32.0). Other backends have no
     verified MXFP8 mapping off SM100. A system without an SM version (b60) is
     refused too; without a database or system spec the GPU is unknown and
-    nothing is checked. For dense models (``is_moe=False``), an inferred
-    unused ``moe_quant_mode`` does not trigger the refusal when the GEMM mode
-    was explicitly overridden away from ``fp8_block``.
+    nothing is checked. For dense models (``is_moe=False``) or AFD pools
+    executing only one half of the model (``check_gemm=False`` or
+    ``is_moe=False``), an unused inferred mode does not trigger the refusal.
     """
-    fp8_block = model_config.gemm_quant_mode == common.GEMMQuantMode.fp8_block or (
+    fp8_block = (check_gemm and model_config.gemm_quant_mode == common.GEMMQuantMode.fp8_block) or (
         is_moe and model_config.moe_quant_mode == common.MoEQuantMode.fp8_block
     )
     spec = database.system_spec if database is not None else system_spec

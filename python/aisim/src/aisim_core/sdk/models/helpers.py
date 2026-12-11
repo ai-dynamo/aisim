@@ -71,11 +71,9 @@ def quant_exclude_patterns(raw_config: dict) -> list:
     hf_quant = hf_quant if isinstance(hf_quant, dict) else {}
 
     return [
-        *list(quant_config.get("ignored_layers") or []),
         *list(quant_config.get("modules_to_not_convert") or []),
         *list(quant_config.get("exclude_modules") or []),
         *list(quant_config.get("ignore") or []),
-        *list(hf_quant.get("ignored_layers") or []),
         *list(hf_quant.get("exclude_modules") or []),
         *list(hf_quant.get("ignore") or []),
     ]
