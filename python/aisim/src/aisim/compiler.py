@@ -378,7 +378,7 @@ def _deployment(
     if mode == "disagg":
         from aisim_core.sdk.perf_database import load_system_spec
 
-        from .sweeper.forward_pass_estimator import resolve_systems_paths
+        from .sweeper.forward_pass_estimator import request_systems_paths, resolve_systems_paths
 
         workers = (engine.workers.prefill, engine.workers.decode)
         resolve_role_versions = engine.backend_version is None and any(
@@ -390,8 +390,8 @@ def _deployment(
             paths = engine.systems_paths
             if worker is not None and worker.timing.systems_paths is not None:
                 paths = worker.timing.systems_paths
-            # Expanding an unset root can fetch operation tables. A fixed or polynomial
-            # role with no path or hardware override has nothing to validate here.
+            # Expanding an unset root can fetch operation tables. Fixed and polynomial
+            # roles without overrides only need directory validation of explicit roots.
             if (
                 worker is not None
                 and worker.timing.type != "default"
@@ -399,6 +399,7 @@ def _deployment(
                 and paths is None
                 and not resolve_role_versions
             ):
+                request_systems_paths(None)
                 continue
             # Only AIC timing reads operation tables; fixed and polynomial roles keep directory-only resolution.
             dataset_config = None
