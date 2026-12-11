@@ -157,6 +157,14 @@ def _validate_vllm_nvfp4(config: Mapping[str, Any], role: str, resolved: Mapping
 
     from ..facts.request_resolution import hardware_key_for_system
 
+    prefix = "" if role == "agg" else f"{role}_"
+    dcp = config.get(f"{prefix}dcp", 1)
+    # FlashInfer's DCP prefill wrapper does not pass NVFP4 block scales.
+    if dcp > 1:
+        raise SweeperCandidateError(
+            "NVFP4 KV cache deployment requires decode context-parallel size 1; "
+            f"candidate.config.{prefix}dcp={dcp} is unsupported"
+        )
     hardware = _role_hardware_sku(config, role, fallback=config["hardware_sku"])
     attention = resolved.get("attention_backend")
     if attention in (None, "unknown"):

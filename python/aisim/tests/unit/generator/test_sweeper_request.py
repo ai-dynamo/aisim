@@ -127,6 +127,7 @@ def test_vllm_candidate_cache_dtype_in_launch_artifacts(dtype, version):
             kvcache_quant_mode=dtype,
             backend_version=version,
             hardware_sku="b200_sxm" if dtype == "nvfp4" else "h200_sxm",
+            dcp=1,
         ),
         workload={"isl": 128, "osl": 16},
         model_facts=ModelFacts(is_moe=False),
@@ -189,6 +190,38 @@ def test_vllm_nvfp4_rejects_flashinfer_mla():
         )
 
 
+@pytest.mark.parametrize("target", ["dynamo-j2", "llm-d-kustomize"])
+@pytest.mark.parametrize("role", ["agg", "prefill", "decode"])
+@pytest.mark.parametrize("resolved", [False, True])
+def test_vllm_nvfp4_rejects_decode_context_parallelism(target, role, resolved):
+    roles = ("agg",) if role == "agg" else ("prefill", "decode")
+    prefix = "" if role == "agg" else f"{role}_"
+    selections = {
+        "model_name": "Qwen/Qwen3-8B",
+        "backend_version": "0.21.0",
+        "hardware_sku": "b200_sxm",
+        "kvcache_quant_mode": "bfloat16" if resolved else "nvfp4",
+        f"{prefix}dcp": 2,
+    }
+    if resolved:
+        selections["forward_pass_estimators"] = {
+            worker_role: {"config": {"kvcache_quant_mode": "nvfp4"}} for worker_role in roles
+        }
+    if role == "agg":
+        candidate = _agg_candidate(**selections, replicas=1, used_gpus=2)
+    else:
+        candidate = _disagg_candidate(
+            **selections, backend="vllm", prefill_tp=2, prefill_replicas=1, used_gpus=6, adapters={}
+        )
+    with pytest.raises(SweeperCandidateError, match=rf"NVFP4.*candidate.config.{prefix}dcp=2"):
+        from_sweeper_candidate(
+            candidate,
+            workload={"isl": 128, "osl": 16},
+            model_facts=ModelFacts(is_moe=False),
+            deployment_target=target,
+        )
+
+
 @pytest.mark.parametrize("hardware", ["b200_sxm", "gb200"])
 def test_vllm_nvfp4_resolved_flashinfer_precision_reaches_both_workers(hardware):
     request = from_sweeper_candidate(
@@ -199,6 +232,8 @@ def test_vllm_nvfp4_resolved_flashinfer_precision_reaches_both_workers(hardware)
             hardware_sku=hardware,
             kvcache_quant_mode="bfloat16",
             attention_backend="flash_attn",
+            prefill_dcp=1,
+            decode_dcp=1,
             forward_pass_estimators={
                 role: {"config": {"kvcache_quant_mode": "nvfp4", "attention_backend": "flashinfer"}}
                 for role in ("prefill", "decode")
@@ -433,7 +468,8 @@ def test_llmd_aggregate_requests_all_candidate_gpus(dp, cp):
 
 
 @pytest.mark.parametrize(("cp", "dcp"), [(1, 2), (2, 1), (2, 2)])
-def test_llmd_disagg_decode_counts_pcp_gpus_without_counting_dcp(cp, dcp):
+@pytest.mark.parametrize("dtype", ["bfloat16", "fp8"])
+def test_llmd_disagg_decode_counts_pcp_gpus_without_counting_dcp(cp, dcp, dtype):
     request = from_sweeper_candidate(
         _disagg_candidate(
             backend="vllm",
@@ -444,6 +480,7 @@ def test_llmd_disagg_decode_counts_pcp_gpus_without_counting_dcp(cp, dcp):
             decode_moe_tp=2,
             decode_cp=cp,
             decode_dcp=dcp,
+            kvcache_quant_mode=dtype,
             used_gpus=1 + 2 * cp,
             adapters={},
         ),
@@ -460,6 +497,7 @@ def test_llmd_disagg_decode_counts_pcp_gpus_without_counting_dcp(cp, dcp):
         "requests": {"nvidia.com/gpu": str(2 * cp)},
     }
     args = decode["args"]
+    assert args[args.index("--kv-cache-dtype") + 1] == dtype
     if cp > 1:
         assert args[args.index("--prefill-context-parallel-size") + 1] == str(cp)
     if dcp > 1:
