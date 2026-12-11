@@ -191,14 +191,9 @@ framework_specific_op_cases:
   # QSA dispatches inside the existing MSA module op: the MSA tables are
   # shape-only (no head_dim/block_size columns) and Qwen4-Exp geometry is
   # baked into the collected kernel, so no separate op/perf file exists.
-  # TRT-LLM is deliberately absent: neither pinned TRT-LLM nor the model has
-  # a QSA attention path, so there is nothing silicon-true to collect there.
+  # vLLM only: SGLang prices this model's QSA from its own module table, and
+  # TRT-LLM has no QSA attention path (collector/skips.py).
   vllm:
-    msa_context_module:
-      cases: all
-    msa_generation_module:
-      cases: all
-  sglang:
     msa_context_module:
       cases: all
     msa_generation_module:

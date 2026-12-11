@@ -428,18 +428,7 @@ def test_msa_rows_carry_their_points():
     for op, batches in (("msa_context_module", {1, 2, 4, 8, 16, 32, 64, 128, 256}), ("msa_generation_module", {0})):
         sglang = plan(op, "sglang", 100)
         assert {row[1] for row in sglang.rows} == batches
-        assert {(row[2], row[7]) for row in sglang.rows} == {
-            (64, 1),
-            (32, 2),
-            (16, 4),
-            (8, 8),
-            (4, 16),
-            # Qwen3.8-Flash-Next's QSA rows ride the same op and worker.
-            (24, 1),
-            (12, 2),
-            (6, 4),
-            (3, 8),
-        }
+        assert {(row[2], row[7]) for row in sglang.rows} == {(64, 1), (32, 2), (16, 4), (8, 8), (4, 16)}
         points = [tuple(point) for row in sglang.rows for point in row[8]]
         assert sorted(points) == sorted((c.batch_size, c.seq_len, c.prefix_len) for c in sglang.cases)
         for row in sglang.rows:

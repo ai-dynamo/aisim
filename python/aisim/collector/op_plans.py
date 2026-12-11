@@ -1710,8 +1710,7 @@ def _sglang_msa_rows(phase: str) -> Callable[[list, int | None], list[tuple[list
         """
         native_heads = {
             spec.model_path: spec.native_num_heads
-            for kind in ("msa", "qsa")
-            for spec in get_mla_module_model_specs(attention_type=kind, apply_model_filter=False)
+            for spec in get_mla_module_model_specs(attention_type="msa", apply_model_filter=False)
         }
         tasks: dict[tuple, list[ModuleCase]] = {}
         for case in cases:
