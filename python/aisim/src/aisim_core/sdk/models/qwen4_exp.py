@@ -59,19 +59,15 @@ Modeling caveats that gate accuracy qualification (see
   Qwen4-Exp shapes the op would otherwise fall back to a DSA cross-op transfer,
   which the MiniMax-M3 work measured 15-28x below silicon. The module op now
   enforces that: a non-M3 ``architecture`` with no rows raises the terminal
-  empirical miss instead of borrowing (``operators/msa.rs``). The Qwen-geometry
-  rows are staged in ``benchmarks/evidence/collector/qwen38-c3.5`` and reach
-  SILICON only once the ``ai-dynamo/aisim-data`` revision that carries them is
-  published, the pin is raised, and the collected version is queryable (SGLang
-  0.5.21 is; vLLM 0.31.0 needs a slot promotion or
-  ``AIC_ALLOW_UNLISTED_VERSIONS=1``). Until then SILICON and HYBRID raise, and
-  SOL answers analytically. Serving accuracy (8-GPU serve vs replay) is not
-  yet qualified.
+  empirical miss instead of borrowing (``operators/msa.rs``). No
+  Qwen-geometry rows are published in ``ai-dynamo/aisim-data`` yet, so
+  SILICON and HYBRID raise and SOL answers analytically. Serving accuracy
+  (8-GPU serve vs replay) is not yet qualified.
 * The n-gram table is priced as TP-sharded HBM residency, which is the
   ``EngramConfig.cpu_offload=False`` case. vLLM 0.31 defaults that flag to
   ``True``, keeping the table in pinned host memory and looking it up through
   UVA; leaving the default would make this inventory over-report GPU memory by
-  the table's share. HBM residency is the only model AISimulate implements for
+  the table's share. HBM residency is the only model AISim implements for
   n-gram tables, and the DeepSeek-V4.1 FPM identity pins the same flag
   explicitly (``sdk/fpm_identity.py`` raises unless it is ``False``), so the
   launch must pin it here too: ``--engram-config '{"cpu_offload": false}'`` on

@@ -23,7 +23,7 @@ The FP8 checkpoint is a quantized derivative of the BF16 checkpoint
 exists upstream as a `MIXED_PRECISION` (modelopt) derivative, but it requires
 Blackwell (`sm100`+) hardware. No Blackwell system is qualified for this model,
 so the checkpoint is deliberately absent from `DefaultHFModels` and has no
-bundled configuration. Registering it would advertise an option AISimulate
+bundled configuration. Registering it would advertise an option AISim
 cannot currently serve or validate.
 
 ## License
@@ -69,7 +69,7 @@ not. Its offloaded table is `Qwen4ExpPinnedHostEmbedding`, a
 `VocabParallelEmbedding` subclass, and `--ple-offload-dir` selects an
 `mmap`-backed backend for unified-memory parts.
 
-AISimulate prices the table as **HBM residency sharded over TP**, i.e. the
+AISim prices the table as **HBM residency sharded over TP**, i.e. the
 `cpu_offload=False` case, because that is the only residency model it
 implements for n-gram tables. The DeepSeek-V4.1 FPM identity does the same thing
 more strictly: `sdk/fpm_identity.py` raises unless `engram_cpu_offload is False`

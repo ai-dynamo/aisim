@@ -29,7 +29,7 @@ are priced explicitly rather than folded into the Qwen3.5 template:
 
 - **QSA replaces GQA on full-attention layers.** Qwen Sparse Attention is a
   block-sparse GQA: an indexer scores KV blocks and full attention runs over the
-  top blocks. AISimulate models it through the MSA module op with
+  top blocks. AISim models it through the MSA module op with
   `index_topk = block_topk * block_size`; it is not modeled as dense attention
   with a shortened context. Geometry is 24 query / 2 KV heads at 256 dims with
   a doubled `q_proj` (sigmoid output gate) and a 4-query / 1-KV indexer at 128
@@ -79,50 +79,46 @@ triple (`compute`, `kv_cache`, `gemm` = BF16) and serve both artifacts.
 QSA dispatches inside the existing MSA module op, so its rows live in
 `msa_context_module_perf` / `msa_generation_module_perf` next to MiniMax-M3's.
 The persisted `architecture` column keys them apart, and the Rust `MsaModuleOp`
-selects the row by that field rather than assuming M3.
+selects the row by that field rather than assuming M3. Only the vLLM collector
+plans QSA module rows: SGLang prices this model's QSA from its own module
+table, and [`collector/skips.py`](../../../python/aisim/collector/skips.py)
+keeps the SGLang MSA plans free of it.
 
-A module row is one phase and head shard for one checkpoint, with every
-`(batch, seq_len, prefix_len)` point swept inside it:
+A module case is one phase, head shard and `(batch, seq_len, prefix_len)` point
+for one checkpoint:
 
 - **Head axis.** The module is collected at one TP rank's shard — 24, 12, 6 and
   3 query heads at TP 1/2/4/8, from the row's declared
   `tensor_parallel_sizes`. The shared MSA/DSA head grid carries 24 and 12 but
   not 6 or 3, so the declared shard axis supplies the counts the grid lacks;
   the shared grid keeps its own order for the rest.
-- **Compressed blocks.** The checkpoint declares `indexer_compress_ratio: 4`:
-  every context prefix must be a multiple of the compressed-block width, because
-  the extend write plan asserts `prefix % ratio == 0` on the device and a
-  violation poisons the CUDA context for the rest of the sweep. The op plan
-  raises each declared anchor to a group boundary (deduping collisions such as
+- **Compressed blocks.** The checkpoint declares `indexer_compress_ratio: 4`,
+  and a compressed route addresses a prefix only in whole groups. The op plan
+  raises each declared prefix to a group boundary (deduping collisions such as
   prefix 1 → 4) and drops a raised point that would cross the rotary-table
-  bound rather than moving it. The plan never depends on the device.
-- **Serving geometry.** QSA pins a 64-token page
-  (`arg_groups/model_overrides/qwen4_exp.py@v0.5.21`), not M3's 128.
-- **Capacity.** The prefixed extend path keeps the case's KV pool resident and
-  allocates a per-shape gather workspace on top of it. Bounding the pool alone
-  admits shapes that OOM mid-sweep on H200, so the worker refuses a point whose
-  pool plus workspace cannot fit, before allocating it, with a
-  `FIXME(kernel-limit): does not fit` reason. The remaining shapes still
-  measure; the refusal is recorded, not silently dropped.
+  bound rather than moving it.
+- **Capacity.** The worker refuses a point whose KV cache cannot fit before
+  allocating it, with a `FIXME(kernel-limit): does not fit` reason. The
+  remaining shapes still measure; the refusal is recorded, not silently
+  dropped.
 
 Inspect the retained plan before a GPU run:
 
 ```bash
-python3 collector/collect.py --backend sglang \
+python3 collector/collect.py --backend vllm \
   --model-path Qwen/Qwen3.8-Flash-Next \
   --ops msa_context_module msa_generation_module --sm 90 --plan-only
 ```
 
-On H200 that reports 2192 context cases in 36 rows (one per batch × head
-shard) and 736 generation cases in 4 rows (one per head shard, batch 0), all
-BF16. `--sm` is what makes the op plans print; without it the command only
-resolves the case plan.
+On H200 that reports 4744 context cases in 36 groups and 736 generation cases
+in 44 groups, all BF16. `--sm` is what makes the op plans print; without it the
+command only resolves the case plan.
 
 ## Memory and residency
 
 The n-gram table is priced as **HBM residency sharded over TP**
 (`num_embeddings / tp` rows per rank), which is the only residency model
-AISimulate implements for n-gram tables. Both runtimes default differently, so a
+AISim implements for n-gram tables. Both runtimes default differently, so a
 collection or serving run must pin the flag:
 
 | Runtime | Flag |
@@ -152,28 +148,17 @@ fit. Only the resident inventory is stage-independent without PLE.
 
 ## Result provenance
 
-The campaign measured `h200_sxm` QSA-module, GEMM, MoE and GDN rows for BF16
-and FP8 on both backends. They are staged under
-[`benchmarks/evidence/collector/qwen38-c3.5/`](../../../benchmarks/evidence/collector/qwen38-c3.5/README.md)
-and are not in this tree: operation data lives in the pinned
-`ai-dynamo/aisim-data` dataset. Paths differ by backend because the rows are
-keyed by the version they were collected on:
-
-- SGLang 0.5.21 is a queryable version (`previous`), so once a dataset revision
-  carries the rows and
-  [`op_latency_pin.json`](../../../python/aisim/src/aisim_core/data/op_latency_pin.json)
-  is raised to it, SILICON resolves for BF16 and FP8 and HYBRID combines those
-  measurements with SOL contributions.
-- vLLM 0.31.0 is outside the dataset's slots (`current` 0.32.0, `previous`
-  0.30.0), so publishing the rows is not enough: a query at 0.31.0 still
-  raises `UnlistedQueryVersionError` unless the caller sets
-  `AIC_ALLOW_UNLISTED_VERSIONS=1`, until 0.31.0 is promoted into a slot or the
-  lane is recollected on 0.32.0.
-
-Until those conditions hold SILICON and HYBRID raise the typed data miss, and
+No Qwen3.8-Flash-Next operation rows are in `ai-dynamo/aisim-data` yet, so
+SILICON and HYBRID raise the typed data miss for QSA on both backends.
 EMPIRICAL fails closed for the same reason: there is no measured QSA utility,
 and the M3-calibrated DSA transfer must not be borrowed for another
-architecture (`operators/msa.rs` enforces it).
+architecture (`operators/msa.rs` enforces it). SOL answers analytically.
+
+An earlier H200 campaign collected BF16 QSA module, GEMM, MoE and GDN rows on
+vLLM 0.31.0 and SGLang 0.5.21. They were not published: vLLM 0.31.0 is not a
+queryable dataset version, so the vLLM lane needs a collection on the family's
+current vLLM release before its rows can be published. SGLang prices QSA from
+its own module table instead of these rows.
 
 The QSA module prices the checkpoint's fused halves itself: the MSA op's
 projection formula (Q, K+V, O, indexer-Q) carries two extra widths
@@ -185,36 +170,10 @@ analytical indexer path still assumes an FP8 indexer; this checkpoint keeps it
 in BF16, so the analytical graph alone under-predicts index time and the module
 rows are the measured anchor.
 
-The C3.5 evidence bundle
-([`benchmarks/evidence/collector/qwen38-c3.5/`](../../../benchmarks/evidence/collector/qwen38-c3.5/README.md))
-records the staged tables, the disjoint merge check, the architecture-keyed
-consumer queries at TP8/EP8 on one 8192-token request (per-backend prefill and
-decode latencies are tabulated there) and a default `aisimulate predict`
-smoke. Those are plumbing checks, not accuracy results. The tables reach a
-default install only through an `ai-dynamo/aisim-data` revision and the pin bump
-above.
-
-## Collection boundary
-
-Collection covered the SGLang 0.5.21 and vLLM 0.31.0 QSA module, GEMM, MoE and
-GDN rows on H200/sm90 in BF16 — which is also the FP8 checkpoint's attention and
-KV dtype — and merged them into a staged table set without re-measuring any
-existing cell. The merge is a candidate bundle, not an in-tree edit: after
-`#857` the shipped operation tables come from the pinned dataset. Keep the
-checkpoint/config hash, image digests, resolved runtime settings (including the
-residency flags above) and the accepted sidecars with the data.
-
-Three things remain separate from that coverage:
-
-- **Serving accuracy** is not established. The first FPM cell and the 8-GPU
-  serve-versus-replay comparison are separate stages; loading the checkpoint,
-  merging rows, or passing a consumer lookup does not qualify timing.
-- **FP8 routed-expert precision** shares the BF16 QSA rows by construction; no
-  FP8 attention row exists or is expected.
-- **Power** is unavailable for this campaign (insufficient energy coverage), so
-  no power claim is made.
-
-The [self-service guide](../fpm-self-service/implementation.md) owns campaign,
+Serving accuracy is not established, the FP8 routed-expert precision shares
+the BF16 QSA rows by construction (no FP8 attention row exists or is
+expected), and no power claim is made. The
+[self-service guide](../fpm-self-service/implementation.md) owns campaign,
 transport, validation and publication steps.
 
 ## Known limits
@@ -253,4 +212,4 @@ to the vLLM port.
   launches about 2000 kernels per forward at about 25 µs host cost per launch
   on H200, a CPU floor the op sum does not model. Adding it took #1073's
   held-out prefill error from 14.2 % to 6.2 % (mean of 8 cells) and is
-  consistent with the TTFT gap in the C5 serving capture.
+  consistent with the TTFT gap in a single-stream serving capture.
