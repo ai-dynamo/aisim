@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! SM shares of fractional GPUs, the measured curves at each share, and the
-//! SLA survival chain of a queueing worker.
+//! SM shares of fractional GPUs, the measured curves at each share, the SLA
+//! survival chain of a queueing worker, and aggregated-engine admission.
 //!
 //! The curves are user measurements, never derived from an AISim performance
 //! model.
@@ -12,11 +12,20 @@
 //!   them up.
 //! - `queueing` holds the SLA survival chain of a queueing worker under
 //!   Poisson arrivals and tests a reliability target against it.
-//! - `types` holds the arrival and reliability-target inputs and the check
-//!   an evaluation reports; `error` holds the errors every module shares.
+//! - `aggregated` evaluates an aggregated engine at every measured share,
+//!   for deterministic or Poisson arrivals, solving its decode batch with
+//!   `fixed_point`.
+//! - `types` holds the SLA, arrival, reliability-target and policy inputs
+//!   and the checks, verdict and per-share report an evaluation produces;
+//!   `error` holds the errors every module shares.
 
+// The sizing layer, the first caller of the evaluators outside the tests,
+// follows in a later change.
+#[allow(dead_code)]
+mod aggregated;
 mod curves;
 mod error;
+mod fixed_point;
 mod queueing;
 mod share;
 #[cfg(test)]
@@ -28,11 +37,14 @@ pub use curves::{
     ShareCurves, ShareCurvesFile, Workload,
 };
 pub use error::{
-    ColocationError, ColocationResult, CurveLookupError, ReliabilityError, ReliabilityResult,
+    AdmissionError, AdmissionResult, ColocationError, ColocationResult, CurveLookupError,
+    ReliabilityError, ReliabilityResult,
 };
 pub use queueing::{
     MAX_QUEUE_CEILING, ReliabilityEvaluation, ReliabilityMeasure, SurvivalChain,
     evaluate_reliability,
 };
 pub use share::Share;
-pub use types::{ArrivalProcess, Arrivals, Check, Comparison, ReliabilityTarget};
+pub use types::{
+    ArrivalProcess, Arrivals, Check, Comparison, ItlPolicy, ReliabilityTarget, Sizing, Sla, Verdict,
+};

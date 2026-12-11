@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::fmt;
+
 use thiserror::Error;
 
 pub type ColocationResult<T> = Result<T, ColocationError>;
@@ -43,6 +45,58 @@ pub enum ReliabilityError {
     /// A numerical procedure that did not produce a trustworthy value.
     #[error("co-location numerical failure: {0}")]
     Numerical(String),
+}
+
+pub type AdmissionResult<T> = Result<T, AdmissionError>;
+
+/// A rejected admission input, a numerical failure of an admission
+/// evaluation, or an error of the curves or the reliability model it reads.
+///
+/// These are errors of the request, not admission outcomes: a share that
+/// fails an SLA check is reported through `Verdict`, and a share whose curve
+/// lacks a needed measurement through `CurveLookupError`.
+#[derive(Clone, Debug, Error, PartialEq)]
+pub enum AdmissionError {
+    /// An SLA or verdict input that fails validation. The message names the
+    /// field.
+    #[error("invalid co-location input: {0}")]
+    InvalidInput(String),
+
+    /// A derived quantity that could not be computed.
+    #[error("co-location numerical failure: {0}")]
+    Numerical(String),
+
+    /// A share or share-curve error, with its own message.
+    #[error(transparent)]
+    Curves(#[from] ColocationError),
+
+    /// A reliability-model error, with its own message.
+    #[error(transparent)]
+    Reliability(#[from] ReliabilityError),
+}
+
+impl AdmissionError {
+    /// Prefix the message with `scope`, such as `share 0.200` or
+    /// `model "chat"`, to say where the error arose. A share or curve
+    /// error already names what it is about and is returned unchanged.
+    pub(super) fn scoped(self, scope: impl fmt::Display) -> Self {
+        match self {
+            Self::InvalidInput(message) => Self::InvalidInput(format!("{scope}: {message}")),
+            Self::Numerical(message) => Self::Numerical(format!("{scope}: {message}")),
+            Self::Reliability(error) => Self::Reliability(match error {
+                ReliabilityError::InvalidInput(message) => {
+                    ReliabilityError::InvalidInput(format!("{scope}: {message}"))
+                }
+                ReliabilityError::InvalidQueue(message) => {
+                    ReliabilityError::InvalidQueue(format!("{scope}: {message}"))
+                }
+                ReliabilityError::Numerical(message) => {
+                    ReliabilityError::Numerical(format!("{scope}: {message}"))
+                }
+            }),
+            curves @ Self::Curves(_) => curves,
+        }
+    }
 }
 
 /// Why a measured share cannot answer a timing lookup.

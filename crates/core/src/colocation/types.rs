@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Arrival and reliability-target inputs, and the check every evaluation
-//! reports.
+//! SLA and policy inputs, and the result shape every per-share evaluation
+//! shares.
 
 use std::fmt;
 
@@ -11,7 +11,86 @@ use serde::de::{MapAccess, Visitor};
 use serde::ser::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::error::{ReliabilityError, ReliabilityResult};
+use super::curves::BatchLookup;
+use super::error::{AdmissionError, AdmissionResult, ReliabilityError, ReliabilityResult};
+use super::queueing::ReliabilityEvaluation;
+use super::share::Share;
+
+/// The service-level agreement of one model.
+///
+/// The workload shape (ISL, OSL, chunk size) is not part of the SLA here: it
+/// comes from the curve file, because the curves were measured for it.
+///
+/// A ceiling is required by the workers that read it and optional for the
+/// others: an aggregated engine reads both, a prefill worker reads only
+/// `ttft_max_s` and a decode worker reads only `itl_max_s`. A ceiling a
+/// worker does not read may be left out; when it is given it must still be
+/// finite and positive, and it is otherwise ignored. A ceiling a worker
+/// reads and does not find is an error that names the field.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Sla {
+    /// Offered load `R`, in requests per second. Always required.
+    pub rate_rps: f64,
+    /// Ceiling `TTFT_max` on time to first token, in seconds. Required for
+    /// an aggregated engine and a prefill worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttft_max_s: Option<f64>,
+    /// Ceiling `ITL_max` on inter-token latency, in seconds. Required for
+    /// an aggregated engine and a decode worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub itl_max_s: Option<f64>,
+}
+
+impl Sla {
+    /// Require the rate, and every ceiling that is given, to be finite and
+    /// positive. Whether a ceiling must be given depends on the worker:
+    /// see [`Sla::required_ttft_max_s`] and [`Sla::required_itl_max_s`].
+    pub fn validate(&self) -> AdmissionResult<()> {
+        require_positive_sla("rate_rps", self.rate_rps)?;
+        for (field, value) in [
+            ("ttft_max_s", self.ttft_max_s),
+            ("itl_max_s", self.itl_max_s),
+        ] {
+            if let Some(value) = value {
+                require_positive_sla(field, value)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `TTFT_max`, for a worker that reads it. `reader` names that worker
+    /// in the error, such as `a prefill worker`.
+    pub fn required_ttft_max_s(&self, reader: &str) -> AdmissionResult<f64> {
+        required_ceiling("ttft_max_s", self.ttft_max_s, reader)
+    }
+
+    /// `ITL_max`, for a worker that reads it. `reader` names that worker in
+    /// the error, such as `a decode worker`.
+    pub fn required_itl_max_s(&self, reader: &str) -> AdmissionResult<f64> {
+        required_ceiling("itl_max_s", self.itl_max_s, reader)
+    }
+}
+
+/// A ceiling its reader needs: present, finite and positive.
+fn required_ceiling(field: &str, value: Option<f64>, reader: &str) -> AdmissionResult<f64> {
+    let value = value.ok_or_else(|| {
+        AdmissionError::InvalidInput(format!("sla.{field} is required for {reader}"))
+    })?;
+    require_positive_sla(field, value)?;
+    Ok(value)
+}
+
+/// An SLA quantity that must be finite and positive.
+fn require_positive_sla(field: &str, value: f64) -> AdmissionResult<()> {
+    if value.is_finite() && value > 0.0 {
+        Ok(())
+    } else {
+        Err(AdmissionError::InvalidInput(format!(
+            "sla.{field} must be finite and greater than 0, found {value}"
+        )))
+    }
+}
 
 /// How requests arrive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -297,6 +376,33 @@ impl From<ReliabilityTarget> for ReliabilityTargetFields {
     }
 }
 
+/// How an aggregated engine's decode batch is sized for memory under Poisson
+/// arrivals. It affects memory only: `T_eff` and `ρ_agg` always
+/// use `n_c`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Sizing {
+    /// `b_d = ⌈n_c⌉` at the mean arrival interval. Appropriate when the
+    /// arrival rate is known and stable.
+    #[default]
+    Nominal,
+    /// `b_d = ⌈OSL · F_mixed · R⌉`, the upper limit of the residency bracket.
+    /// Keeps the model resident across the whole bracket.
+    Conservative,
+}
+
+/// Which decode passes the inter-token latency ceiling applies to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItlPolicy {
+    /// `F_d^real ≤ ITL_max`: the mean gap between tokens.
+    #[default]
+    Mean,
+    /// Additionally `F_mixed ≤ ITL_max` for an aggregated engine, so the gap
+    /// across a mixed pass also meets the ceiling.
+    EveryGap,
+}
+
 /// The inequality a [`Check`] tests, read as `value <comparison> limit`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -461,6 +567,337 @@ pub(super) fn require_consistent(passed: bool, check: &Check) -> ReliabilityResu
     )))
 }
 
+/// The admission outcome of one worker at one share: every check that was
+/// evaluated, and the first reason the share is blocked, if any.
+///
+/// Evaluators embed this next to their computed quantities. They evaluate
+/// every measured share, so a caller sees the whole curve; "the chosen share"
+/// is the smallest admissible one.
+///
+/// Deserializing refuses a verdict whose `admissible` flag contradicts its
+/// contents: a verdict is admissible exactly when it names no block, and a
+/// failed check always blocks. A block with no failed check, such as a
+/// missing measurement, is valid.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "VerdictFields")]
+pub struct Verdict {
+    /// Every inequality evaluated, in procedure order.
+    pub checks: Vec<Check>,
+    /// Whether nothing blocks this share.
+    pub admissible: bool,
+    /// The stable name of what first blocks the share, present exactly when
+    /// the share is not admissible: the [`Check::name`] of the first failed
+    /// inequality, or the name given to [`Verdict::block`] for a block that
+    /// is not an inequality.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocking_check: Option<String>,
+    /// The first blocking reason, when the share is not admissible: the
+    /// sentence that goes with `blocking_check`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocking_reason: Option<String>,
+}
+
+/// The serialized fields of a [`Verdict`], read before the verdict is
+/// accepted.
+#[derive(Deserialize)]
+struct VerdictFields {
+    checks: Vec<Check>,
+    admissible: bool,
+    #[serde(default)]
+    blocking_check: Option<String>,
+    #[serde(default)]
+    blocking_reason: Option<String>,
+}
+
+impl TryFrom<VerdictFields> for Verdict {
+    type Error = AdmissionError;
+
+    fn try_from(fields: VerdictFields) -> AdmissionResult<Self> {
+        let blocked = fields.blocking_check.is_some();
+        if fields.blocking_reason.is_some() != blocked {
+            return Err(AdmissionError::InvalidInput(
+                "verdict: blocking_check and blocking_reason must be given together".to_owned(),
+            ));
+        }
+        if fields.admissible == blocked {
+            return Err(AdmissionError::InvalidInput(format!(
+                "verdict: admissible is {}, but blocking_check is {}",
+                fields.admissible,
+                if blocked { "given" } else { "absent" }
+            )));
+        }
+        if let Some(failed) = fields.checks.iter().find(|check| !check.passed)
+            && fields.admissible
+        {
+            return Err(AdmissionError::InvalidInput(format!(
+                "verdict: admissible is true, but check {} failed",
+                failed.name
+            )));
+        }
+        Ok(Self {
+            checks: fields.checks,
+            admissible: fields.admissible,
+            blocking_check: fields.blocking_check,
+            blocking_reason: fields.blocking_reason,
+        })
+    }
+}
+
+impl Default for Verdict {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Verdict {
+    /// An admissible verdict with no checks yet.
+    pub fn new() -> Self {
+        Self {
+            checks: Vec::new(),
+            admissible: true,
+            blocking_check: None,
+            blocking_reason: None,
+        }
+    }
+
+    /// Record a check. A failed check blocks the share under its own name;
+    /// the first block is kept. Returns whether the check passed.
+    pub fn record(&mut self, check: Check) -> bool {
+        let passed = check.passed;
+        if !passed {
+            self.block(check.name.clone(), check.failure_reason());
+        }
+        self.checks.push(check);
+        passed
+    }
+
+    /// Block the share under the stable name `name` for `reason`. This is
+    /// how a block that is not a numeric inequality is recorded, such as a
+    /// [`super::CurveLookupError`] with its
+    /// [`name`](super::CurveLookupError::name) (`missing_measurement`,
+    /// `missing mixed_s`). The first block is kept, name and reason
+    /// together.
+    pub fn block(&mut self, name: impl Into<String>, reason: impl Into<String>) {
+        self.admissible = false;
+        if self.blocking_reason.is_none() {
+            self.blocking_check = Some(name.into());
+            self.blocking_reason = Some(reason.into());
+        }
+    }
+}
+
+/// One worker at one measured share: what its procedure computed there, and
+/// whether the worker meets its SLA.
+///
+/// The procedures fill it (`AggregatedEngine`, `PrefillWorker` and
+/// `DecodeWorker`), one per measured share. A field means the same for every
+/// worker kind; it is absent when the kind does not define it or the share
+/// cannot compute it, and `verdict` then says why.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ShareReport {
+    /// The measured share ϕ.
+    pub share: Share,
+    /// Every check evaluated, and whether the worker meets its SLA here. The
+    /// per-GPU tests are not part of it.
+    pub verdict: Verdict,
+    /// The SM count the share corresponds to, `⌈ϕ Φ⌉`, when
+    /// the request gave the GPU's SM count `Φ` and `memory` is present. For
+    /// reporting: the per-GPU compute test sums shares, not these ceilings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sm_count: Option<u32>,
+    /// The memory to reserve: `K_agg`, `K_p` or `K_d`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<WorkerMemory>,
+    /// Requests in prefill at once, `b_p`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill_batch: Option<u32>,
+    /// Requests generating at once, `b_d`, as sized for memory. For an
+    /// aggregated engine under [`Sizing::Conservative`] this is
+    /// `max(⌈OSL · F_mixed · R⌉, cycle.decode_batch)`, which can exceed the
+    /// batch the cycle was solved at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_batch: Option<u32>,
+    /// Whether the decode batch iteration entered a cycle instead of
+    /// settling, so the worker was evaluated at the largest batch of that
+    /// cycle. A validated curve cannot cause this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub oscillated: bool,
+    /// The time one request occupies the worker, in seconds: `T_eff`
+    /// or `T_p = n_F F_p`. A decode worker has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occupancy_time_s: Option<f64>,
+    /// `ρ_agg = R T_eff` or `ρ = R T_p`. A decode worker has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub utilization: Option<f64>,
+    /// How long a request generates, in seconds: `T_d,max = n_c / R`
+    /// or `T_d = OSL · F_d^real`. A prefill
+    /// worker has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_residency_s: Option<f64>,
+    /// The queue under Poisson arrivals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue: Option<QueueReport>,
+    /// The measured times the share was evaluated with.
+    #[serde(default, skip_serializing_if = "MeasuredTimes::is_empty")]
+    pub measured: MeasuredTimes,
+    /// The solved cycle of an aggregated engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cycle: Option<AggregatedCycle>,
+    /// Diagnostics that do not decide admission: a residency outside its
+    /// bracket, a decode batch that did not settle, a queue ceiling that was
+    /// capped, and why a cycle was not solved.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+impl ShareReport {
+    /// The report of `share` before anything is computed at it: admissible,
+    /// with no checks.
+    pub(super) fn unevaluated(share: Share) -> Self {
+        Self {
+            share,
+            verdict: Verdict::new(),
+            sm_count: None,
+            memory: None,
+            prefill_batch: None,
+            decode_batch: None,
+            oscillated: false,
+            occupancy_time_s: None,
+            utilization: None,
+            decode_residency_s: None,
+            queue: None,
+            measured: MeasuredTimes::default(),
+            cycle: None,
+            notes: Vec::new(),
+        }
+    }
+}
+
+/// The memory a worker reserves at one share,
+/// `fixed_overhead_bytes + kv_cache_bytes`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WorkerMemory {
+    /// `K_oh`: the measured fixed overhead at this share, in bytes.
+    pub fixed_overhead_bytes: f64,
+    /// The KV cache for every request the worker holds at its peak
+    /// footprint, in bytes: `b_agg γ (ISL + OSL)`, `b_p γ ISL`
+    /// or `b_d γ (ISL + OSL)`.
+    pub kv_cache_bytes: f64,
+    /// The sum, in bytes: the figure the per-GPU memory test sums.
+    pub total_bytes: f64,
+}
+
+impl WorkerMemory {
+    pub(super) fn new(fixed_overhead_bytes: f64, kv_cache_bytes: f64) -> Self {
+        Self {
+            fixed_overhead_bytes,
+            kv_cache_bytes,
+            total_bytes: fixed_overhead_bytes + kv_cache_bytes,
+        }
+    }
+}
+
+/// The queue of a worker under Poisson arrivals.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QueueReport {
+    /// The queue ceiling `l_max` as computed: `⌊(TTFT_max − T_p,max) /
+    /// T_eff⌋` or `⌊TTFT_max / T_p⌋ − 1`. Negative when
+    /// one prefill alone exceeds the ceiling.
+    pub ceiling: i64,
+    /// Whether `ceiling` exceeds the largest supported ceiling, so the
+    /// survival chain was built for that maximum, `reliability.l_max`,
+    /// instead. A target missed there is a conservative refusal.
+    pub capped: bool,
+    /// The reliability target evaluated on the survival chain. Absent when
+    /// the queue is unstable or the ceiling is negative, because there is
+    /// then no chain to evaluate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reliability: Option<ReliabilityEvaluation>,
+}
+
+/// The measured times a share was evaluated with, each with the measured
+/// batch it was read from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MeasuredTimes {
+    /// `F_p(ϕ)`: one prefill chunk alone, in seconds. A prefill worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill_chunk_s: Option<f64>,
+    /// `F_mixed(ϕ, b_d)`: a pass carrying a prompt chunk and a decode step.
+    /// An aggregated engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mixed: Option<BatchLookup>,
+    /// `F_d^GPU(ϕ, b_d)`: device time of a decode step, which is engine
+    /// occupancy. An aggregated engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_gpu: Option<BatchLookup>,
+    /// `F_d^real(ϕ, b_d)`: client-observed time per token, which is request
+    /// residency. An aggregated engine and a decode worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_real: Option<BatchLookup>,
+}
+
+impl MeasuredTimes {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// The cycle of an aggregated engine at the decode batch it was solved at
+/// Everything here is derived from the measurements and
+/// the SLA; the quantities every worker kind has are on [`ShareReport`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AggregatedCycle {
+    /// The decode batch `b_d` the cycle was solved at. It equals
+    /// `⌈n_c⌉` unless the report says the iteration `oscillated`, and it is
+    /// the nominal batch: [`ShareReport::decode_batch`] is the batch as
+    /// sized for memory.
+    pub decode_batch: u32,
+    /// How many times the batch map `b_d → ⌈n_c⌉` was applied.
+    pub fixed_point_iterations: u32,
+    /// `T_p,max = n_F F_mixed`: the time to prefill one prompt, which is
+    /// also the TTFT of a request that does not wait.
+    pub prefill_time_s: f64,
+    /// `T_decode = 1/R − T_p,max`: the part of the arrival interval left for
+    /// decode-only passes.
+    pub decode_window_s: f64,
+    /// `ν = T_decode / F_d^real + n_F`: tokens a generating request receives
+    /// per cycle.
+    pub tokens_per_cycle: f64,
+    /// `n_c = OSL / ν`: cycles a request stays resident, which is also the
+    /// mean number of generating requests.
+    pub cycles_per_request: f64,
+    /// The two-sided bound on the decode residency.
+    pub residency_bracket: ResidencyBracket,
+    /// `u_p = R T_p,max`: the fraction of the cycle spent in mixed passes.
+    pub prefill_duty: f64,
+    /// `u_d = R · OSL · F_d^GPU / max(1, n_c)`: the fraction of the cycle
+    /// spent in decode-only passes.
+    pub decode_duty: f64,
+}
+
+/// The two-sided bound on decode residency,
+/// `OSL · F_d^real ≤ T_d,max ≤ OSL · F_mixed`.
+///
+/// The lower limit is the residency of a dedicated decode worker on the same
+/// share, and the upper limit that of an engine whose every token waits for
+/// a mixed pass. The bracket holds exactly when a decode-only pass is no
+/// slower than a mixed pass, `F_d^real ≤ F_mixed`, so a residency outside it
+/// means the two measured series disagree. It is a diagnostic: it never
+/// decides admission.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ResidencyBracket {
+    /// `OSL · F_d^real`, in seconds.
+    pub lower_s: f64,
+    /// `OSL · F_mixed`, in seconds.
+    pub upper_s: f64,
+    /// Whether the residency lies within the bracket.
+    pub contains_residency: bool,
+    /// Whether the residency is strictly above the lower limit: an
+    /// aggregated engine cannot generate faster than a dedicated decode
+    /// worker on the same share.
+    pub above_lower_limit: bool,
+}
+
 /// Serialize a quantity that may legitimately be `+∞`.
 ///
 /// JSON has no infinity, so `+∞` is written as `null` and `null` is read
@@ -528,6 +965,96 @@ pub(super) fn require_probability(scope: &str, field: &str, value: f64) -> Relia
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sla_requires_positive_finite_quantities() {
+        let sla = Sla {
+            rate_rps: 0.25,
+            ttft_max_s: Some(10.0),
+            itl_max_s: Some(0.05),
+        };
+        sla.validate().unwrap();
+
+        for (field, broken) in [
+            (
+                "rate_rps",
+                Sla {
+                    rate_rps: 0.0,
+                    ..sla.clone()
+                },
+            ),
+            (
+                "ttft_max_s",
+                Sla {
+                    ttft_max_s: Some(f64::INFINITY),
+                    ..sla.clone()
+                },
+            ),
+            (
+                "itl_max_s",
+                Sla {
+                    itl_max_s: Some(f64::NAN),
+                    ..sla.clone()
+                },
+            ),
+        ] {
+            let error = broken.validate().unwrap_err().to_string();
+            assert!(error.contains(&format!("sla.{field}")), "{error}");
+        }
+
+        let unknown = r#"{"rate_rps": 1, "ttft_max_s": 1, "itl_max_s": 1, "isl": 2048}"#;
+        assert!(serde_json::from_str::<Sla>(unknown).is_err());
+    }
+
+    /// A ceiling may be left out of the document. The worker that reads it
+    /// then refuses, naming the field; a ceiling that is given is checked
+    /// whether or not anything reads it; and the rate is always required.
+    #[test]
+    fn sla_ceilings_are_optional_until_a_worker_reads_them() {
+        let rate_only: Sla = serde_json::from_str(r#"{"rate_rps": 2}"#).unwrap();
+        assert_eq!(
+            rate_only,
+            Sla {
+                rate_rps: 2.0,
+                ttft_max_s: None,
+                itl_max_s: None,
+            }
+        );
+        rate_only.validate().unwrap();
+        assert_eq!(
+            serde_json::to_string(&rate_only).unwrap(),
+            r#"{"rate_rps":2.0}"#
+        );
+        assert_eq!(
+            rate_only
+                .required_ttft_max_s("a prefill worker")
+                .unwrap_err()
+                .to_string(),
+            "invalid co-location input: sla.ttft_max_s is required for a prefill worker"
+        );
+        assert_eq!(
+            rate_only
+                .required_itl_max_s("a decode worker")
+                .unwrap_err()
+                .to_string(),
+            "invalid co-location input: sla.itl_max_s is required for a decode worker"
+        );
+
+        let prefill: Sla = serde_json::from_str(r#"{"rate_rps": 2, "ttft_max_s": 1.5}"#).unwrap();
+        assert_eq!(
+            prefill.required_ttft_max_s("a prefill worker").unwrap(),
+            1.5
+        );
+        assert!(prefill.required_itl_max_s("a decode worker").is_err());
+
+        // An unread ceiling must still be a valid number.
+        let unread: Sla =
+            serde_json::from_str(r#"{"rate_rps": 2, "ttft_max_s": 1.5, "itl_max_s": -1}"#).unwrap();
+        let error = unread.validate().unwrap_err().to_string();
+        assert!(error.contains("sla.itl_max_s"), "{error}");
+
+        assert!(serde_json::from_str::<Sla>(r#"{"ttft_max_s": 1, "itl_max_s": 1}"#).is_err());
+    }
 
     #[test]
     fn reliability_target_reads_each_documented_form() {
@@ -689,7 +1216,7 @@ mod tests {
     }
 
     #[test]
-    fn arrival_process_uses_snake_case_names() {
+    fn policy_enums_use_snake_case_names_and_documented_defaults() {
         assert_eq!(
             serde_json::to_string(&ArrivalProcess::Deterministic).unwrap(),
             r#""deterministic""#
@@ -698,6 +1225,17 @@ mod tests {
             serde_json::from_str::<ArrivalProcess>(r#""poisson""#).unwrap(),
             ArrivalProcess::Poisson
         );
+        assert_eq!(
+            serde_json::from_str::<Sizing>(r#""conservative""#).unwrap(),
+            Sizing::Conservative
+        );
+        assert_eq!(
+            serde_json::from_str::<ItlPolicy>(r#""every_gap""#).unwrap(),
+            ItlPolicy::EveryGap
+        );
+        assert_eq!(Sizing::default(), Sizing::Nominal);
+        assert_eq!(ItlPolicy::default(), ItlPolicy::Mean);
+        assert!(serde_json::from_str::<ItlPolicy>(r#""p99""#).is_err());
     }
 
     #[test]
@@ -822,7 +1360,8 @@ mod tests {
     }
 
     /// A stored `passed` flag must agree with its own inequality. `2 <= 1`
-    /// does not hold, so a check that claims it passed is refused when read.
+    /// does not hold, so a check that claims it passed is refused when read,
+    /// alone or inside a verdict, and cannot leave a verdict admissible.
     #[test]
     fn a_stored_passed_flag_that_contradicts_its_inequality_is_refused() {
         let built = Check::new("itl_ceiling", 2.0, Comparison::AtMost, 1.0);
@@ -839,6 +1378,8 @@ mod tests {
             error.contains("itl_ceiling: passed is true, but 2 <= 1 does not hold"),
             "{error}"
         );
+        let verdict = format!(r#"{{"checks": [{forged}], "admissible": true}}"#);
+        assert!(serde_json::from_str::<Verdict>(&verdict).is_err());
 
         // The trait is the only decoder: `Check::deserialize` checks too.
         let mut deserializer = serde_json::Deserializer::from_str(&forged);
@@ -904,5 +1445,90 @@ mod tests {
             serde_json::from_str::<ReliabilityTarget>(&json).unwrap(),
             valid
         );
+    }
+
+    /// A verdict is admissible exactly when it names no block, and a failed
+    /// check always blocks. A failed check that agrees with its own
+    /// inequality still cannot sit in an admissible verdict.
+    #[test]
+    fn a_stored_admissible_flag_that_contradicts_the_verdict_is_refused() {
+        let failed = Check::new("itl_ceiling", 2.0, Comparison::AtMost, 1.0);
+        let mut blocked = Verdict::new();
+        blocked.record(failed.clone());
+        let json = serde_json::to_string(&blocked).unwrap();
+        assert_eq!(serde_json::from_str::<Verdict>(&json).unwrap(), blocked);
+
+        let failed = serde_json::to_string(&failed).unwrap();
+        let passed =
+            serde_json::to_string(&Check::new("ttft_ceiling", 0.5, Comparison::AtMost, 1.0))
+                .unwrap();
+        for (verdict, expected) in [
+            (
+                format!(r#"{{"checks": [{passed}, {failed}], "admissible": true}}"#),
+                "admissible is true, but check itl_ceiling failed",
+            ),
+            (
+                format!(r#"{{"checks": [{passed}], "admissible": false}}"#),
+                "admissible is false, but blocking_check is absent",
+            ),
+            (
+                format!(
+                    r#"{{"checks": [{passed}], "admissible": true,
+                        "blocking_check": "x", "blocking_reason": "y"}}"#
+                ),
+                "admissible is true, but blocking_check is given",
+            ),
+            (
+                format!(
+                    r#"{{"checks": [{failed}], "admissible": false,
+                        "blocking_check": "itl_ceiling"}}"#
+                ),
+                "blocking_check and blocking_reason must be given together",
+            ),
+        ] {
+            let error = serde_json::from_str::<Verdict>(&verdict)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(expected), "{verdict}: {error}");
+        }
+
+        // An explicit block with no failed inequality stays valid.
+        let mut missing = Verdict::new();
+        missing.record(Check::new("ttft_ceiling", 0.5, Comparison::AtMost, 1.0));
+        missing.block("missing_measurement", "missing mixed_s");
+        let json = serde_json::to_string(&missing).unwrap();
+        assert_eq!(serde_json::from_str::<Verdict>(&json).unwrap(), missing);
+    }
+
+    #[test]
+    fn verdict_keeps_every_check_and_the_first_blocking_reason() {
+        let mut verdict = Verdict::new();
+        assert!(verdict.admissible);
+        assert!(verdict.record(Check::new("ttft_ceiling", 0.5, Comparison::AtMost, 1.0)));
+        assert!(verdict.admissible && verdict.blocking_reason.is_none());
+
+        assert!(!verdict.record(Check::new("itl_ceiling", 0.08, Comparison::AtMost, 0.05)));
+        verdict.block("missing_measurement", "missing decode_gpu_s");
+        assert!(!verdict.record(Check::new("stability", 1.2, Comparison::LessThan, 1.0)));
+
+        assert!(!verdict.admissible);
+        assert_eq!(verdict.checks.len(), 3);
+        assert_eq!(verdict.blocking_check.as_deref(), Some("itl_ceiling"));
+        assert_eq!(
+            verdict.blocking_reason.as_deref(),
+            Some("itl_ceiling failed: 0.08 <= 0.05 does not hold")
+        );
+
+        let json = serde_json::to_string(&verdict).unwrap();
+        assert_eq!(serde_json::from_str::<Verdict>(&json).unwrap(), verdict);
+
+        let mut blocked = Verdict::new();
+        blocked.block("missing_measurement", "missing mixed_s");
+        assert!(!blocked.admissible && blocked.checks.is_empty());
+        assert_eq!(
+            blocked.blocking_check.as_deref(),
+            Some("missing_measurement")
+        );
+        assert_eq!(blocked.blocking_reason.as_deref(), Some("missing mixed_s"));
     }
 }
