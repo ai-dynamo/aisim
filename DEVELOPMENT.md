@@ -47,8 +47,8 @@ source python/aisim/.venv/bin/activate
 
 ### Operation data for Rust tests
 
-Operation tables are not in the repository. Python tests fetch the pinned Hugging Face dataset on first use. Rust
-tests read a systems directory instead; compose it once and export it before `cargo test`
+Operation tables are not in the repository. CI stages one snapshot of the current Hugging Face dataset.
+To use the same local operation data across Python and Rust tests, compose it once and export its systems directory
 (about 180 MB downloaded to the data cache on the first run):
 
 ```bash

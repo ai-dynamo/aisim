@@ -188,8 +188,16 @@ def run_fetch(args: argparse.Namespace) -> int:
         return run_fetch_model_configs(args)
     if args.refresh:
         raise UsageError(f"--refresh only applies to --category {MODEL_CONFIG_CATEGORY}")
+    if args.category == "op-latency":
+        args.offline = args.offline or hf_model_files.offline_requested()
     saved = load_config(config_path(cache_dir=args.cache_dir))
-    repo, revision = resolve_source(args.repo, args.revision, config=saved)
+    repo, revision = resolve_source(
+        args.repo,
+        args.revision,
+        config=saved,
+        category=args.category,
+        offline=args.offline,
+    )
     selection = build_selection(args)
     payload = _download(selection, args, repo, revision)
     _emit(payload)
@@ -222,7 +230,9 @@ def run_init(args: argparse.Namespace) -> int:
     config = InitConfig(mode=mode, hardware=args.hardware, repo=repo, revision=revision)
     payload: dict[str, Any] = {"mode": mode, "config": str(path)}
     if mode != "on-demand":
-        repo, revision = resolve_source(args.repo, args.revision, config=saved)
+        repo, revision = resolve_source(
+            args.repo, args.revision, config=saved, category="op-latency", offline=args.offline
+        )
         selection = Selection(
             category="op-latency", hardware=args.hardware, purpose="operation-tables", select_all=mode == "all"
         )
@@ -437,7 +447,9 @@ def run_status(args: argparse.Namespace) -> int:
     cache = Cache(Path(args.cache_dir) if args.cache_dir else None)
     path = config_path(cache_dir=args.cache_dir)
     saved = load_config(path)
-    repo, revision = resolve_source(args.repo, args.revision, config=saved)
+    repo, revision = resolve_source(
+        args.repo, args.revision, config=saved, category="op-latency", offline=hf_model_files.offline_requested()
+    )
     shipped_repo, shipped_revision = shipped_pin()
     revisions = []
     selection = Selection(category="op-latency", purpose="operation-tables", select_all=True)

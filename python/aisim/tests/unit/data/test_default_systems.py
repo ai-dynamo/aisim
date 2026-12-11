@@ -4,6 +4,7 @@
 """The default systems root is composed from the pinned dataset, never from packaged tables."""
 
 import importlib.util
+import json
 import re
 import shutil
 import tomllib
@@ -29,9 +30,12 @@ class DirTransport:
 
     def __init__(self, root: Path):
         self.root, self.opened = root, []
+        self.revision = SHA
+        self.resolved = []
 
     def resolve_revision(self, repo, revision):
-        return SHA
+        self.resolved.append((repo, revision))
+        return self.revision
 
     def open_file(self, repo, sha, path):
         self.opened.append(path)
@@ -47,8 +51,9 @@ def published(tree, tmp_path):
 
 @pytest.fixture(autouse=True)
 def _isolated(monkeypatch, tmp_path):
-    for name in (ds.DATASET_ENV, ds.LOCAL_ENV, "AISIM_DATA_OFFLINE", "AISIM_DATA_MAX_BYTES"):
+    for name in (ds.LOCAL_ENV, "AISIM_DATA_CATEGORIES", "AISIM_DATA_OFFLINE", "AISIM_DATA_MAX_BYTES"):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(ds.DATASET_ENV, f"o/n@{SHA}")
     monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "cache"))
     monkeypatch.setattr(ds, "op_latency_pin", lambda: ("o/n", SHA))
     ds.clear_default_systems_cache()
@@ -71,6 +76,7 @@ def test_composes_root_from_the_pinned_revision_and_reuses_it(published, monkeyp
     assert (first / "query_versions.yaml").is_file() and (first / "perf_data_reuse_manifest.yaml").is_file()
     assert (first / "h200_sxm.yaml").is_file()  # packaged specs travel with the data
     assert transport.opened
+    assert transport.resolved == []
 
     shutil.rmtree(first)  # only the root is gone: the downloaded dataset rebuilds it
     ds.clear_default_systems_cache()
@@ -79,8 +85,42 @@ def test_composes_root_from_the_pinned_revision_and_reuses_it(published, monkeyp
     assert again.opened == []  # warm cache: no network
 
     ds.clear_default_systems_cache()  # as in a new process
+    monkeypatch.delenv(ds.DATASET_ENV)
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
     monkeypatch.setattr(ds, "_ensure_tree", lambda *args: pytest.fail("planned and re-hashed the cached dataset"))
     assert ds.default_systems_path() == str(first)
+
+
+def revision_at(root):
+    return json.loads((Path(root) / ds.MARKER).read_text())["revision"]
+
+
+def test_online_default_resolves_main_once_and_tracks_it_in_a_new_run(published, monkeypatch):
+    monkeypatch.delenv(ds.DATASET_ENV)
+    transport = DirTransport(published)
+    first = ds.default_systems_path(transport=transport)
+    assert transport.resolved == [(ds.DEFAULT_REPO, "main")]
+    assert revision_at(first) == SHA
+
+    second_sha = "c" * 40
+    transport.revision = second_sha
+    assert ds.default_systems_path(transport=transport) == first
+    assert len(transport.resolved) == 1
+
+    ds.clear_default_systems_cache()  # a fresh process
+    second = ds.default_systems_path(transport=transport)
+    assert second != first and revision_at(second) == second_sha
+    assert transport.resolved == [(ds.DEFAULT_REPO, "main")] * 2
+
+    ds.clear_default_systems_cache()
+    monkeypatch.setattr(ds, "_ensure_tree", lambda *args: pytest.fail("replanned a composed revision"))
+    assert ds.default_systems_path(transport=transport) == second
+    assert transport.resolved == [(ds.DEFAULT_REPO, "main")] * 3
+
+
+def test_non_operation_dataset_does_not_replace_the_operation_default():
+    env = {"AISIM_DATASET": f"other/fpm@{'c' * 40}", "AISIM_DATA_CATEGORIES": "fpm"}
+    assert ds._settings(env)[:2] == (ds.DEFAULT_REPO, "main")
 
 
 def test_data_clear_removes_the_composed_root(published, monkeypatch, capsys):

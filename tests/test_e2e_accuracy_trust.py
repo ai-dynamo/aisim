@@ -25,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github/workflows"
 NAMES = ("e2e-accuracy.yml", "e2e-accuracy-branch.yml")
 TRUSTED_PYTHON = '"${RUNNER_TEMP}/trusted-venv/bin/python" trusted/'
+TRUSTED_DATASET_FETCH = '"${RUNNER_TEMP}/trusted-venv/bin/python" -I - trusted/python/aisim/src "${revision}" <<\'PY\''
 PIN = re.compile(r"[^@]+@[0-9a-f]{40}( #.*)?$")
 ENVIRONMENT = "${{ inputs.preview && 'e2e-accuracy-preview' || 'e2e-accuracy-private' }}"
 # Jobs that also download the wheel keep the storage environment that holds its Artifactory credential.
@@ -112,6 +113,13 @@ def test_token_steps_run_only_main_code_in_the_trusted_environment(name):
         launches = [ln for ln in lines if re.search(r"\bpython(?!/)", ln)]
         assert launches, f"{name}:{job_id}: token step {step.get('name')!r} runs nothing"
         for line in launches:
+            if (name, job_id, step.get("name"), line) == (
+                "e2e-accuracy-branch.yml",
+                "measurements",
+                "Download the evaluated revision's op-latency data once",
+                TRUSTED_DATASET_FETCH,
+            ):
+                continue
             assert line.startswith(TRUSTED_PYTHON), f"{name}:{job_id}: {line}"
         assert "${{" not in step["run"], "expressions must go through env, never into the shell text"
         assert not step["env"].keys() - {"HF_TOKEN", "HF_HOME", "AISIM_DATA_CACHE", "GITHUB_TOKEN"}
@@ -160,7 +168,11 @@ def test_op_latency_download_uses_the_evaluated_pin_as_data(tmp_path, repo, revi
 
     trusted_python = tmp_path / "trusted-venv/bin/python"
     trusted_python.parent.mkdir(parents=True)
-    trusted_python.write_text('#!/bin/sh\nprintf "%s\\n" "$AISIM_OP_LATENCY_DATASET" "$@"\n')
+    trusted_python.write_text(
+        '#!/bin/sh\nif [ "$1" = "-I" ]; then\n'
+        '  [ "$3" = "trusted/python/aisim/src" ] || exit 1\n'
+        '  printf "%s\\n" "$4"\nelse\n  printf "%s\\n" "$@"\nfi\n'
+    )
     trusted_python.chmod(0o755)
     run = next(step["run"] for step in job_steps if "op_latency_handoff.py pack" in step.get("run", ""))
     result = subprocess.run(
@@ -176,9 +188,10 @@ def test_op_latency_download_uses_the_evaluated_pin_as_data(tmp_path, repo, revi
     elif repo == "ai-dynamo/aisim-data" and len(revision) == 40:
         assert result.returncode == 0
         assert result.stdout.splitlines() == [
-            f"{repo}@{revision}",
+            revision,
             "trusted/scripts/ci/op_latency_handoff.py",
             "pack",
+            "--no-download",
             "--output",
             str(tmp_path / "accuracy-measurements/op-latency-data.tar"),
         ]

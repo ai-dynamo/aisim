@@ -166,7 +166,7 @@ def build_unchecked(root, category, *, catalog_hardware=None):
 @pytest.fixture
 def env(monkeypatch, tmp_path):
     cache = tmp_path / "cache"
-    for name in ("AISIM_DATASET", "AISIM_DATA_MAX_BYTES", "XDG_CACHE_HOME"):
+    for name in ("AISIM_DATASET", "AISIM_DATA_MAX_BYTES", "AISIM_DATA_OFFLINE", "XDG_CACHE_HOME"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("AISIM_DATA_CACHE", str(cache))
     monkeypatch.setattr("aisim_core.data.config.PIN_FILE", tmp_path / "absent-pin.json")
@@ -396,7 +396,7 @@ def test_init_all_downloads_everything_then_saves(run):
 
 
 def test_init_download_saves_the_source_it_used(run):
-    status, _, _ = run("init", "--all")  # no flag, no saved source: the shipped default (a branch here) is downloaded
+    status, _, _ = run("init", "--all")
     assert status == 0
     # The branch resolved to a commit; the saved source names that commit, not the moving branch.
     assert load_config() == InitConfig(mode="all", repo=shipped_pin()[0], revision=SHA)
@@ -404,9 +404,13 @@ def test_init_download_saves_the_source_it_used(run):
     assert (pin.repo, pin.revision) == (shipped_pin()[0], SHA)  # the downloaded data is what predictors select
 
 
-def test_init_from_a_branch_saves_its_commit_and_fetches_offline(run, monkeypatch):
-    status, _, _ = run("init", "--all", "--revision", "main")
-    assert status == 0 and load_config().revision == SHA
+def test_init_defaults_to_main_then_reuses_the_downloaded_commit_offline(run, monkeypatch, tmp_path):
+    pin_file = tmp_path / "pin.json"
+    pin_file.write_text(json.dumps({"repo_id": "ai-dynamo/aisim-data", "revision": "c" * 40}))
+    monkeypatch.setattr("aisim_core.data.config.PIN_FILE", pin_file)
+    status, out, _ = run("init", "--all")
+    assert status == 0 and json.loads(out)["fetch"]["plan"]["requested_revision"] == "main"
+    assert load_config().revision == SHA
     run.transport.refs["main"] = "b" * 40  # the branch moves; the saved source must not follow it
     monkeypatch.setattr(data_cli, "make_transport", lambda: NoNetwork())
     status, out, _ = run("fetch", "--offline")  # no flag: the saved commit is cached and needs no lookup
