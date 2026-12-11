@@ -200,6 +200,64 @@ def close_pool(pool) -> None:
         terminate_pool(pool, workers=workers)
 
 
+class _TerminationSignal:
+    """Record SIGTERM and SIGHUP so the supervisor cancels the run and closes its owned process tree.
+
+    The execution process runs in its own session, so the default action of
+    either signal (exit without unwinding) would leave it running. systemd,
+    Slurm, ``timeout`` and a plain ``kill`` send SIGTERM; closing the SSH session
+    or terminal that runs the supervisor in the foreground sends SIGHUP, which
+    the worker in its own session never receives. A signal the supervisor
+    inherited as ignored (SIGHUP under ``nohup``) stays ignored, and so does a
+    handler installed outside Python, which ``signal.getsignal`` reports as
+    ``None`` and ``signal.signal`` could not put back. A Python callback that an
+    embedding application registered before the run still gets each received
+    signal once, after the owned tree is closed and the callback is restored.
+    """
+
+    SIGNALS = tuple(getattr(signal, name) for name in ("SIGTERM", "SIGHUP") if hasattr(signal, name))
+
+    def __init__(self) -> None:
+        self.received = False
+        self.signals: set[int] = set()
+        self._previous: dict[int, Any] = {}
+        self._restored: dict[int, Any] = {}
+
+    def __enter__(self) -> _TerminationSignal:
+        # Only the main thread may install handlers; SDK callers in other threads keep their own.
+        if threading.current_thread() is threading.main_thread():
+            for signum in self.SIGNALS:
+                # Keep an inherited SIG_IGN: a run started under nohup must survive the hangup.
+                # Keep a handler installed outside Python (getsignal returns None) as well:
+                # signal.signal cannot restore None, so replacing it would leave ours behind.
+                current = signal.getsignal(signum)
+                if current is signal.SIG_IGN or current is None:
+                    continue
+                self._previous[signum] = signal.signal(signum, self._handle)
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        for signum, previous in self._previous.items():
+            signal.signal(signum, previous)
+        self._restored = dict(self._previous)
+        self._previous.clear()
+
+    def deliver_to_previous_handlers(self) -> None:
+        # Call this after the context exits: the owned tree is closed and the previous
+        # handlers are back, so a callback that exits or raises cannot strand the worker.
+        # SIG_DFL is not replayed; the run already stopped, which is what the request asked for.
+        restored, self._restored = self._restored, {}
+        for signum in sorted(self.signals):
+            handler = restored.get(signum)
+            if callable(handler):
+                handler(signum, None)
+
+    def _handle(self, signum: int, frame: Any) -> None:
+        # The polling loop acts on the flag; raising here could interrupt OwnedTree.close().
+        self.received = True
+        self.signals.add(signum)
+
+
 class OwnedTree:
     def __init__(self, process: subprocess.Popen):
         self.process = process
@@ -269,15 +327,38 @@ def run_process(
     events_output: str | None = None,
     output_lock: int | None = None,
 ) -> dict[str, Any]:
-    with tempfile.TemporaryDirectory(prefix="aisim-monitor-") as directory:
-        return _run_process(
+    # The handler is installed first so it stays in place while the monitor directory is removed;
+    # a stop request during that removal is recorded instead of reaching the previous handler.
+    with _TerminationSignal() as termination, tempfile.TemporaryDirectory(prefix="aisim-monitor-") as directory:
+        report = _run_process(
             command,
             policy=policy,
             timeout=timeout,
             events_output=events_output,
             directory=Path(directory),
             output_lock=output_lock,
+            termination=termination,
         )
+    # The handler stays installed until the context exits, so a SIGTERM that lands after the
+    # poll loop (tree.close(), the event copy, building the report) is only recorded. Act on it
+    # here, once the previous handler is back and nothing else can record one; a signal from this
+    # point on takes the previous handler's action, after the owned tree is closed. The worker exit
+    # was already classified, so a timeout, resource refusal or ordinary failure is kept.
+    if termination.received and _stopped_by_the_same_request(report, termination.signals):
+        report["status"], report["reason"] = "cancelled", "execution cancelled"
+    termination.deliver_to_previous_handlers()
+    return report
+
+
+def _stopped_by_the_same_request(report: dict[str, Any], signals: set[int]) -> bool:
+    if report["status"] == "completed":
+        return True
+    # systemd and Slurm signal the whole unit, in no fixed order. A worker that died from the
+    # signal the supervisor received was stopped by the same request even when the supervisor's
+    # copy arrived only after the poll loop saw the exit, so the run was stopped, not failed. A
+    # worker killed by another signal (a SIGSEGV crash, an OOM SIGKILL) keeps its failure.
+    code = report.get("exit_code")
+    return report["status"] == "failed" and code is not None and code < 0 and -code in signals
 
 
 def _run_process(
@@ -288,12 +369,14 @@ def _run_process(
     events_output: str | None,
     directory: Path,
     output_lock: int | None = None,
+    termination: _TerminationSignal | None = None,
 ) -> dict[str, Any]:
     """Run an owned process tree under one fixed budget and live host headroom.
 
     RSS polling is best effort on macOS. Preallocation guards remain mandatory.
     stdout/stderr are inherited rather than accumulated in parent memory.
     """
+    termination = termination or _TerminationSignal()
     host = budget = None
     try:
         host = discover_host()
@@ -382,6 +465,13 @@ def _run_process(
         if launch_cancelled:
             raise KeyboardInterrupt
         while True:
+            if termination.received:
+                # A worker that already exited keeps its own exit classification, so a crash or
+                # an OOM kill that happened before the stop request is not reported as cancelled.
+                # run_process reclassifies the exit only when the received signal killed it.
+                if process.poll() is None:
+                    reason, status = "execution cancelled", "cancelled"
+                break
             # Check after launch ownership is established too: a cancellation
             # during Popen must close the new worker rather than orphan it.
             if cancellation_path is not None and cancellation_path.exists():
@@ -393,26 +483,38 @@ def _run_process(
             current = discover_host()
             rss = current.process_memory_bytes + tree.sample()
             peak = max(peak, rss)
+            # A stop request recorded during this poll wins over a limit or timeout selected
+            # after it: go back to the loop-top check, which classifies it.
             if rss > budget["memory_limit_bytes"]:
+                if termination.received:
+                    continue
                 reason, status = "owned process tree exceeded the memory budget", "resource_limited"
                 break
             if current.available_memory_bytes < budget["reserved_host_memory_bytes"]:
+                if termination.received:
+                    continue
                 reason, status = "available host memory fell below reserved headroom", "resource_limited"
                 break
             if download_path.exists():
                 # A first-use dataset download is a transfer, not a hung start: the deadline restarts when it ends.
                 init_started = time.monotonic()
             if not ready_path.exists() and time.monotonic() - init_started > policy.initialization_timeout_seconds:
+                if termination.received:
+                    continue
                 reason, status = "execution initialization timed out", "timed_out"
                 break
             if ready_path.exists() and ready_path.read_text() == "shutdown":
                 shutdown_started = shutdown_started or time.monotonic()
                 if time.monotonic() - shutdown_started > policy.shutdown_timeout_seconds:
+                    if termination.received:
+                        continue
                     reason, status = "execution shutdown timed out", "timed_out"
                     break
             else:
                 shutdown_started = None
             if timeout is not None and time.monotonic() - started > timeout:
+                if termination.received:
+                    continue
                 reason, status = "execution initialization or runtime timed out", "timed_out"
                 break
             if process.poll() is not None:
@@ -773,6 +875,9 @@ def supervised_recommendation(config, kwargs):
         result = root / "result.json"
         error_path = root / "error.json"
         if report["status"] != "completed":
+            # A stop request can leave a half-written error.json behind; cancellation needs no diagnostics.
+            if report["status"] == "cancelled":
+                raise KeyboardInterrupt
             message = report["reason"]
             if error_path.exists() and error_path.stat().st_size < 1024 * 1024:
                 error = json.loads(error_path.read_text())
@@ -803,8 +908,6 @@ def supervised_recommendation(config, kwargs):
                                 break
                             report["partial_events"].append(json.loads(line))
                 raise ResourceLimitError(message, plan=report)
-            if report["status"] == "cancelled":
-                raise KeyboardInterrupt
             raise RuntimeError(message)
         # Bound parent-side JSON expansion before loading any result bytes.
         if result.stat().st_size > _parent_transfer_budget(report["budget"]):

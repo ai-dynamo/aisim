@@ -570,7 +570,7 @@ advertise leave existing artifacts intact, including a failed run's diagnostics,
 `--overwrite`. So does a resource refusal, timeout or
 interrupt while AISim asks an installed stack whether it supports a non-default warmup policy; such
 a run writes no resource reports. A signal-terminated support probe exits `130`, as does cancellation
-with Ctrl-C. Errors raised while importing an installed plugin or inside an
+with Ctrl-C, SIGTERM or SIGHUP. Errors raised while importing an installed plugin or inside an
 adapter occur after the known outputs are removed.
 If the effective configuration changes during the warmup support check, including scalar types or
 adapter section order, the command exits `2` before cleanup;
@@ -962,7 +962,7 @@ Pass --allow-unqualified to fetch the profile anyway.
 | `2` | CLI syntax, YAML parsing, schema, domain, override, or unsupported-combination error. |
 | `3` | Resource refusal, including a partial recommendation containing resource-limited candidates. |
 | `124` | Supervisor initialization or shutdown timeout. |
-| `130` | Interrupted by the user. |
+| `130` | Interrupted by the user (Ctrl-C), or SIGTERM or SIGHUP cancelled the run. A signal AISim inherited as ignored, such as SIGHUP under `nohup`, stays ignored, and a handler installed outside Python is left in place. A Python signal handler that an embedding application registered before the run still receives the signal once, after the owned process tree is closed and that handler is restored. When the same signal also kills the execution process (systemd or Slurm signalling the whole job), the run is still reported as cancelled rather than failed, whichever process receives it first, as long as the supervisor receives it while `run_process` still has its handlers installed. An execution process killed by a different signal (a crash or an out-of-memory kill) is still reported as failed, and so is one that handles the signal itself and exits with a status such as `143` before the supervisor receives its copy. A timeout, resource-limit or ordinary failure result the supervisor already selected is kept, so a SIGTERM or SIGHUP that arrives while `run_process` cleans up does not change it; a signal recorded while the monitor directory is removed still counts, because the handlers are restored after that. Once the handlers are restored (the last steps of `run_process`, or while reports are written), a signal takes the disposition AISim had before: the default action ends the process by signal without returning the selected code, and a signal inherited as ignored stays ignored. The owned process tree is already closed by then. |
 
 `perf-model` uses only `0`, `1`, `2` and `130`, with the meanings listed under
 [perf-model tools](#perf-model).
