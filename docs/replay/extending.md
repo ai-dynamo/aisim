@@ -94,7 +94,8 @@ Every result must also list in `committed_requests` each request the pass's
 forward runs, with or without an output. A request cancelled while the pass is
 in flight stays accounted to the engine until the pass ends only if it is
 listed: an external workload source is then told that the request is quiescent
-when the pass ends, and at the cancellation otherwise.
+when the pass ends, and at the cancellation otherwise. A supplied scheduler
+cannot hold a cancelled request for longer than its pass.
 
 In `resolve_pass`, call `EnginePassResult::set_forward_pass_metrics` with the
 public `ForwardPassMetrics` to report the selected prefill/decode work and the

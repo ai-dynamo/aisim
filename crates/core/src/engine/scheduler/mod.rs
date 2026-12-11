@@ -290,10 +290,10 @@ pub struct AdmissionEvent {
 #[non_exhaustive]
 pub struct EnginePassResult {
     pub(crate) forward_time: ForwardTime,
-    /// Requests the pass committed work for: every request its forward runs,
-    /// with or without an output. A request cancelled while the pass is in
-    /// flight stays accounted to the engine until the pass ends only if it is
-    /// listed here.
+    /// Requests the pass committed work for. A request cancelled while the
+    /// pass is in flight stays accounted to the engine until the pass ends
+    /// only if it is listed here, so a supplied scheduler lists every request
+    /// its forward runs, with or without an output.
     pub committed_requests: Vec<Uuid>,
     /// Requests that the forward this pass observes ran or kept KV for
     /// (SGLang host loop); empty otherwise.
