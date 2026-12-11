@@ -1423,7 +1423,7 @@ where
         self.profile_cancel_started = true;
         let requests = self.admission.agentic_profile_pending_request_ids();
         for uuid in requests {
-            if self.cancel_request(uuid)?.is_some() {
+            if self.cancel_request(uuid, false)?.is_some() {
                 self.profile_unsettled_requests += 1;
             }
             self.profile_canceled_requests += 1;
@@ -1433,8 +1433,16 @@ where
 
     /// End one live request for its client at the current instant. Returns
     /// the scheduler that still holds engine state for it; without one the
-    /// request is quiescent and the workload has been told.
-    fn cancel_request(&mut self, uuid: Uuid) -> anyhow::Result<Option<usize>> {
+    /// request is quiescent and the workload has been told. A pass in flight
+    /// that committed the request holds it. With `waits_for_observation`, the
+    /// rule for an external source's request, so does a forward the SGLang
+    /// host loop has not observed yet; the timed profile counts the committed
+    /// pass alone.
+    fn cancel_request(
+        &mut self,
+        uuid: Uuid,
+        waits_for_observation: bool,
+    ) -> anyhow::Result<Option<usize>> {
         let state = self
             .requests
             .get(&uuid)
@@ -1460,9 +1468,12 @@ where
                 effects.engine_events,
                 KvIngestBoundary::SchedulerCommand,
             )?;
-            self.engine
-                .request_holds_engine_state(scheduler_id, uuid)?
-                .then_some(scheduler_id)
+            let held = if waits_for_observation {
+                self.engine.request_holds_engine_state(scheduler_id, uuid)?
+            } else {
+                self.engine.request_has_committed_pass(scheduler_id, uuid)?
+            };
+            held.then_some(scheduler_id)
         } else if !self.placement.cancel_pending(uuid) {
             bail!("queued request {uuid} was absent from its router");
         } else {
@@ -1502,7 +1513,7 @@ where
             if !self.requests.contains_key(&uuid) {
                 continue;
             }
-            if let Some(scheduler_id) = self.cancel_request(uuid)? {
+            if let Some(scheduler_id) = self.cancel_request(uuid, true)? {
                 self.canceled_in_pass.push((scheduler_id, uuid));
             }
             changed = true;
