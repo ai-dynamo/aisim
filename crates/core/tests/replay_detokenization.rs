@@ -364,31 +364,71 @@ fn attention_dp_ranks_of_a_worker_share_its_detokenizer_servers() {
     }
 }
 
+/// Eight single-request plays that start together. Each request carries the
+/// id the trace authored for it.
+fn agentic_driver() -> WorkloadDriver {
+    let rows = (0..8)
+        .map(|row| AgenticMooncakeRow {
+            request_id: format!("r{row}"),
+            play_id: format!("p{row}"),
+            session_id: format!("s{row}"),
+            model: "synthetic-model".into(),
+            input_length: Some(8),
+            output_length: Some(2),
+            hash_ids: Some(vec![row, row + 100]),
+            not_before_ms: 0.0,
+            ..Default::default()
+        })
+        .collect();
+    let graph = ValidatedAgenticGraph::from_agentic_mooncake_rows(
+        AgenticMooncakeHeader {
+            schema: AGENTIC_MOONCAKE_SCHEMA.into(),
+            version: AGENTIC_MOONCAKE_VERSION,
+            block_size: 4,
+            hash_id_scope: AgenticHashIdScope::Local,
+            source: AgenticSourceProvenance {
+                format: "self-authored".into(),
+                digest: "detokenization-repeated-runs".into(),
+            },
+        },
+        rows,
+    )
+    .unwrap();
+    WorkloadDriver::new_agentic_trace_with_lanes(graph, 4, 8).unwrap()
+}
+
+/// Eight requests that arrive together. A Mooncake trace carries no request
+/// id to the engine.
+fn mooncake_driver() -> WorkloadDriver {
+    let rows = (0..8)
+        .map(|row| MooncakeRow {
+            session_id: Some(format!("s{row}")),
+            timestamp: Some(0.0),
+            input_length: Some(8),
+            output_length: Some(2),
+            hash_ids: Some(vec![row, row + 100]),
+            ..Default::default()
+        })
+        .collect();
+    WorkloadDriver::new_trace(Trace::from_mooncake_rows(rows, 4).unwrap(), 4).unwrap()
+}
+
 #[test]
 fn repeated_trace_runs_give_each_request_the_same_client_times() {
-    // Rows with and without an authored request id, on both topologies.
-    for (authored_ids, disagg) in [(true, false), (false, false), (true, true)] {
+    // Requests with and without an authored id, on both topologies.
+    let cases: [(&str, fn() -> WorkloadDriver, bool); 3] = [
+        ("agentic", agentic_driver, false),
+        ("mooncake", mooncake_driver, false),
+        ("agentic", agentic_driver, true),
+    ];
+    for (trace, driver, disagg) in cases {
         let client_times = || {
-            let rows = (0..8)
-                .map(|row| MooncakeRow {
-                    request_id: authored_ids.then(|| format!("r{row}")),
-                    session_id: Some(format!("s{row}")),
-                    timestamp: Some(0.0),
-                    input_length: Some(8),
-                    output_length: Some(2),
-                    hash_ids: Some(vec![row, row + 100]),
-                    ..Default::default()
-                })
-                .collect();
-            let trace = Trace::from_mooncake_rows(rows, 4).unwrap();
             let report = Replayer::new(
                 spec(Backend::Vllm, disagg, None),
                 ReplayEngineFactory::new(),
             )
             .unwrap()
-            .with_runtime_input(ReplayRuntimeInput::Workload(
-                WorkloadDriver::new_trace(trace, 4).unwrap(),
-            ))
+            .with_runtime_input(ReplayRuntimeInput::Workload(driver()))
             .with_detokenization(2, 1.0, 1.0)
             .unwrap()
             .run()
@@ -410,11 +450,7 @@ fn repeated_trace_runs_give_each_request_the_same_client_times() {
         let first = client_times();
         assert_eq!(first.len(), 8);
         for _ in 0..7 {
-            assert_eq!(
-                client_times(),
-                first,
-                "authored_ids={authored_ids} disagg={disagg}"
-            );
+            assert_eq!(client_times(), first, "trace={trace} disagg={disagg}");
         }
     }
 }
