@@ -2,6 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 worker_selection:
   aggregated:
-    type: dynamo-default-cost-fn
-    hints:
-      - type: kv_fetch
+    type: kvcr
+    parameters:
+      shared_cache_multiplier: 0.5
