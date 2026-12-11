@@ -2574,6 +2574,9 @@ impl Engine {
         // `decode_query_tokens`). Acceptance does not reduce this
         // current-iteration work.
         let decode_query_tokens = gen_tokens.saturating_mul(self.nextn.saturating_add(1));
+        // The synthetic transformer batch is one, but its shared logits head
+        // projects every prefill request and every target verification token.
+        let logits_rows = ctx_tokens.div_ceil(isl).saturating_add(decode_query_tokens);
         let combined = ctx_tokens + decode_query_tokens;
         let prefix1 = prefix * (ctx_tokens / isl); // prefix * floor(ctx/isl)
         if prefix1 >= combined {
@@ -2596,7 +2599,7 @@ impl Engine {
                 combined - prefix1,
                 prefix1,
                 seq_imbalance_correction_scale,
-                None,
+                op.is_logits_gemm().then_some(logits_rows),
             )?;
             shared_non_attention += result.latency_ms;
             on_op(MixedPass::SharedNonAttention, op, result);

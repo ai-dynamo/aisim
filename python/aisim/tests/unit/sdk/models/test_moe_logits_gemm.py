@@ -219,21 +219,25 @@ def test_moe_logits_latency_uses_one_token_per_request(afd_database, afd_pool, i
 @pytest.mark.usefixtures("raw_data_coordinates")
 @pytest.mark.parametrize("model_path", ["Qwen/Qwen3-30B-A3B", "Qwen/Qwen3-8B", "deepseek-ai/DeepSeek-R1"])
 @pytest.mark.parametrize("prefill,decode", [(1, 0), (3, 5), (128, 256), (0, 5)])
-def test_scheduled_iteration_logits_project_each_request_once(model_path, prefill, decode):
+@pytest.mark.parametrize("prefix", [0, 512])
+def test_scheduled_iteration_logits_project_each_request_once(model_path, prefill, decode, prefix):
+    from aisim_core.sdk.engine import EngineHandle, compile_engine
+
     # Exercise the public telemetry consumer of get_mix_step_ops, including
     # existing dense/DeepSeek heads. Formula-only SOL keeps the oracle's shape
     # independent of measurement-grid coverage. The large batch crosses the
     # LM-head memory/compute boundary and distinguishes request counts from 1.
     database = get_database_view("h200_sxm", "sglang", "0.5.14", database_mode="SOL")
     graph = get_model(model_path, config.ModelConfig(moe_tp_size=1, moe_ep_size=1, **_BF16), "sglang")
+    # At OSL=2 the static decode query uses KV length ISL+2.
     metrics = [
         {
             "scheduled_requests": {
                 "num_prefill_requests": prefill,
                 "sum_prefill_tokens": prefill * 32,
-                "sum_prefill_kv_tokens": prefill * 512,
+                "sum_prefill_kv_tokens": prefill * prefix,
                 "num_decode_requests": decode,
-                "sum_decode_kv_tokens": decode * 4096,
+                "sum_decode_kv_tokens": decode * (prefix + 34),
             }
         }
     ]
@@ -268,8 +272,35 @@ def test_scheduled_iteration_logits_project_each_request_once(model_path, prefil
         assert sum(op["latency_ms"] for op in operations) == pytest.approx(detail["latency_ms"], rel=1e-12)
         if prefill and decode and prefill + decode > 100:
             assert expected > float(logits._engine_query(database, x=1))
+        if prefill:
+            # The static surface packs complete prefills including their
+            # prefix. It must project the same request rows as telemetry,
+            # rather than its synthetic shared-transformer batch of one.
+            handle = EngineHandle(
+                compile_engine(
+                    model_path,
+                    "h200_sxm",
+                    "sglang",
+                    "0.5.14",
+                    database_mode="SOL",
+                    moe_tp_size=1,
+                    moe_ep_size=1,
+                    **{key: value.name for key, value in _BF16.items()},
+                )
+            )
+            shared, context, generation = handle.mixed_step_breakdown_per_op(
+                prefill * (prefix + 32), decode, prefix + 32, 2, prefix
+            )
+            static_heads = [row for row in shared + context + generation if row[0].endswith("logits_gemm")]
+            assert len(static_heads) == 1
+            assert static_heads[0][0] == heads[0]["name"]
+            assert static_heads[0][1] == pytest.approx(heads[0]["latency_ms"], rel=1e-12)
+            # The scalar scheduling cost consumes the same corrected walk.
+            assert sum(row[1] for row in shared + context + generation) == pytest.approx(
+                handle.mixed_step_latency(prefill * (prefix + 32), decode, prefix + 32, 2, prefix), rel=1e-12
+            )
         if not prefill:
-            static = model.static_phase_diagnostics(batch_size=decode, context_length=4095, prefill=False)
+            static = model.static_phase_diagnostics(batch_size=decode, context_length=prefix + 33, prefill=False)
             assert operations == static
     finally:
         model.close()
