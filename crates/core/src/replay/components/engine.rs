@@ -677,18 +677,19 @@ where
         }
         self.ready_workers.remove(&worker_id);
         self.deferred_ready_workers.remove(&worker_id);
-        let worker = self
-            .workers
+        // A drained worker's connector sessions end as they do after a run,
+        // while the worker is still there for a failed run to tell.
+        if self.connector_io.is_some() {
+            let connectors = self.required_worker(worker_id)?.engine.kv_connectors();
+            connectors
+                .iter()
+                .try_for_each(|connector| connector.close())?;
+        }
+        self.workers
             .get_mut(worker_id)
             .context("worker disappeared during removal")?
             .take()
             .context("worker disappeared during removal")?;
-        // A drained worker's connector sessions end as they do after a run.
-        if self.connector_io.is_some() {
-            for connector in worker.engine.kv_connectors() {
-                connector.close()?;
-            }
-        }
         self.total_in_flight = next_total_in_flight;
         self.live_worker_count = next_live_worker_count;
         if let (Some(telemetry), Some(next_retired)) =
