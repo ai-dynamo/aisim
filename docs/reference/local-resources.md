@@ -105,7 +105,9 @@ An error in the fresh pool propagates. Persistent pressure produces an explicit
 A sudden jump past the supervisor limit stops the entire execution tree.
 A run that is not ready within `initialization_timeout_seconds` is stopped with
 exit status 124; that deadline restarts after a first-use download of the
-default operation data.
+default operation data or of a pinned dataset (`AISIM_DATASET`, or a source
+saved by `aisim init`), including the online lookup that resolves a branch or
+tag pin to a commit.
 
 `resource-runtime.json` records observed peak RSS, effective budgets and the
 termination outcome. Fields that could not be observed because resource discovery

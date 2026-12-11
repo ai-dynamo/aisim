@@ -47,8 +47,8 @@ import re
 import shlex
 import shutil
 import tempfile
-from collections.abc import Callable, Mapping
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -92,6 +92,8 @@ from aisim_core.data.op_tree import (
 from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR, packaged_system_specs
 
 DEFAULT_MAX_BYTES = 256 * 1024 * 1024
+# A supervising process names a file here; it exists for as long as a first-use download runs.
+DOWNLOAD_MARKER_ENV = "_AISIM_DOWNLOAD_MARKER"
 _FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 _ensuring: contextvars.ContextVar[bool] = contextvars.ContextVar("aisim_ensuring_data", default=False)
 
@@ -247,6 +249,28 @@ def ensuring() -> bool:
     return _ensuring.get()
 
 
+@contextmanager
+def download_marker() -> Iterator[None]:
+    """Hold the supervisor's marker file, when one is named, while a fetch from the Hub runs.
+
+    The supervisor restarts its initialization deadline when the marker goes away, so a first-use download is not
+    mistaken for a hung start. A nested hold leaves the marker to the outer one.
+    """
+    marker = os.environ.get(DOWNLOAD_MARKER_ENV)
+    owned = False
+    if marker:
+        with suppress(OSError):  # a signal to the supervisor only: the download never depends on it
+            path = Path(marker)
+            owned = not path.exists()
+            path.touch()
+    try:
+        yield
+    finally:
+        if owned:
+            with suppress(OSError):
+                Path(marker).unlink()
+
+
 # --------------------------------------------------------------------------- catalog lookup
 
 
@@ -303,6 +327,18 @@ def _command(pin: DataPin, selection: Selection) -> str:
 # --------------------------------------------------------------------------- ensure
 
 
+def _resolve_pinned_revision(transport: Transport | None, pin: DataPin) -> str:
+    """Resolve the pin to one commit, holding the supervisor's marker while a branch or tag lookup runs online.
+
+    The lookup is a Hub round trip made before any marked transfer, so a slow metadata response on first use must
+    not count toward the initialization deadline either. A full SHA or an offline pin needs no network and no marker.
+    """
+    if pin.offline or transport is None or _FULL_SHA.fullmatch(pin.revision):
+        return resolve_revision(transport, pin.repo, pin.revision, offline=pin.offline)
+    with download_marker():
+        return resolve_revision(transport, pin.repo, pin.revision, offline=pin.offline)
+
+
 def ensure_data(
     config: Mapping[str, Any],
     pin: DataPin | None,
@@ -328,7 +364,7 @@ def ensure_data(
         # One commit for the whole call: policy, primary and dependency fetches must read the same revision even if
         # a branch moves meanwhile. A full SHA needs no network.
         try:
-            pin = replace(pin, revision=resolve_revision(transport, pin.repo, pin.revision, offline=pin.offline))
+            pin = replace(pin, revision=_resolve_pinned_revision(transport, pin))
         except RevisionError as exc:
             raise MissingDataError(f"cannot resolve {pin.repo}@{pin.revision} to a commit: {exc}") from exc
     with _guard():
@@ -453,15 +489,16 @@ def _fetch_preselection(fetcher, category, pin, transport, out):
     spent = out.downloaded_bytes if out is not None else 0
     accounting = FetchPlan(repo=pin.repo, revision=pin.revision, requested_revision=pin.revision, offline=False)
     try:
-        return fetcher(
-            category,
-            repo=pin.repo,
-            revision=pin.revision,
-            transport=transport,
-            cache=Cache(pin.cache_dir),
-            max_bytes=max(pin.max_bytes - spent, 0),
-            _accounting=accounting,
-        )
+        with download_marker():
+            return fetcher(
+                category,
+                repo=pin.repo,
+                revision=pin.revision,
+                transport=transport,
+                cache=Cache(pin.cache_dir),
+                max_bytes=max(pin.max_bytes - spent, 0),
+                _accounting=accounting,
+            )
     except BudgetExceededError as exc:
         selection = Selection(
             category=category,
@@ -833,7 +870,8 @@ def _fetch_pinned(
     try:
         # The auto-download allowance belongs to the whole pin: a donor fetched after the primary selection gets only
         # what the earlier fetches left.
-        result = fetch(selection, transport=transport, max_bytes=max(pin.max_bytes - spent, 0), **common)
+        with download_marker():
+            result = fetch(selection, transport=transport, max_bytes=max(pin.max_bytes - spent, 0), **common)
         if out is not None:
             out.downloaded_bytes += result.downloaded_bytes + result.plan.metadata_bytes
         return result
