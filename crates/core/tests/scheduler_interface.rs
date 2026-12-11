@@ -292,18 +292,33 @@ fn replay_spec(requests: Vec<ReplayRequest>) -> ReplaySpec {
 #[rstest::rstest]
 #[case::default(1.0)]
 #[case::zero_is_unscaled(0.0)]
-fn a_scheduler_outside_the_crate_runs_a_replay(#[case] speedup_ratio: f64) {
+fn a_scheduler_outside_the_crate_runs_a_replay_with_telemetry(#[case] speedup_ratio: f64) {
     let mut spec = replay_spec(vec![request("a", 3), request("b", 5), request("c", 2)]);
+    for request in &mut spec.requests {
+        request.session_id = Some(request.id.clone());
+    }
     spec.engine["rank"]["speedup_ratio"] = speedup_ratio.into();
     // The scheduler prices each pass with the timing provider it is built
     // with: the configuration's fixed model, 2 ms per decode pass.
     let factory = ReplayEngineFactory::new()
         .with_scheduler(|identity, timing| fifo(identity.dp_rank, timing, false));
 
-    let report = Replayer::new(spec, factory).unwrap().run().unwrap();
+    let report = Replayer::new(spec, factory)
+        .unwrap()
+        .with_telemetry_capture(1.0)
+        .unwrap()
+        .run()
+        .unwrap();
 
     assert_eq!(report.request_counts.completed_requests, 3);
     assert_eq!(report.request_counts.total_output_tokens, 10);
+    let capture = report.telemetry.as_ref().unwrap();
+    assert!(!capture.samples.is_empty());
+    for row in &capture.samples {
+        let counts = row.sample.running_sessions.as_ref().unwrap();
+        assert_eq!(counts.fleet_running_sessions, None);
+        assert_eq!(counts.workers[0].running_sessions, None);
+    }
     let finished: Vec<(Option<&str>, f64)> = report
         .per_request
         .iter()

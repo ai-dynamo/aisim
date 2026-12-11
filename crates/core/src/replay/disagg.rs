@@ -53,7 +53,7 @@ use super::state::{DisaggPhase, DisaggRequestState};
 use super::telemetry::{
     ReplaySchedulerIntervalMetrics, ReplayTelemetryCaptureSink, ReplayTelemetryHostCache,
     ReplayTelemetryObserver, ReplayTelemetryRuntime, ReplayTelemetrySampleKind,
-    ReplayTelemetrySnapshot, ReplayTrafficMetricsSnapshot,
+    ReplayTelemetrySnapshot, ReplayTrafficMetricsSnapshot, RunningSessions,
 };
 use crate::replay::handoff::{
     HandoffAction, HandoffActionOutcome, HandoffCompletion, HandoffFact, HandoffId, HandoffOrder,
@@ -1400,6 +1400,8 @@ where
     ) -> Self {
         sink.set_preparing(self.admission.is_agentic_preparing());
         let mut runtime = self.with_telemetry_runtime(interval_ms, Box::new(sink.clone()));
+        runtime.prefill_engine.enable_running_session_capture();
+        runtime.decode_engine.enable_running_session_capture();
         runtime.telemetry_capture = Some(sink);
         runtime.collector.set_capture_per_request(true);
         runtime
@@ -2843,6 +2845,7 @@ where
             play_id,
             dispatched_at_ms,
             session_id,
+            synthetic_session_id,
             turn_index,
         } = ready;
         let session_metadata = session_id.clone().zip(turn_index);
@@ -2859,6 +2862,9 @@ where
             placement_session_id,
             registered,
         )?;
+        if synthetic_session_id {
+            self.collector.mark_synthetic_session(uuid);
+        }
         if let Some((session_id, turn_index)) = session_metadata {
             self.collector
                 .on_session_metadata(uuid, session_id, turn_index);
@@ -3428,7 +3434,16 @@ where
                     metrics,
                 }),
         );
+        let running_sessions = self.telemetry_capture.as_ref().map(|_| {
+            let mut counts = RunningSessions::default();
+            self.prefill_engine
+                .collect_running_sessions("prefill", &self.collector, &mut counts);
+            self.decode_engine
+                .collect_running_sessions("decode", &self.collector, &mut counts);
+            counts.finish()
+        });
         let snapshot = ReplayTelemetrySnapshot {
+            running_sessions,
             // A baseline is gauge-only: pending latency pairs wait for the next sample.
             completion_feedback: self
                 .collector

@@ -31,6 +31,7 @@ use crate::replay::engine::ReplayRoleFactory;
 use crate::replay::protocol::{DirectRequest, ForwardPassSnapshot, OutputSignal};
 use crate::replay::telemetry::{
     ReplayRankSchedulerInterval, ReplaySchedulerIntervalMetrics, ReplaySchedulerMetricsSnapshot,
+    RunningSessions,
 };
 
 // SGLang admission may require hundreds of effect-free passes while its
@@ -186,6 +187,8 @@ struct LogicalWorker {
     /// the next pass and running its connector step.
     holds_completions: bool,
     held_completions: Vec<HeldCompletion>,
+    // SGLang's host loop observes this forward in the next pass.
+    previous_forward_requests: Vec<Uuid>,
     consecutive_same_timestamp_retries: usize,
     same_timestamp_countdown: Option<usize>,
     #[cfg(test)]
@@ -332,6 +335,7 @@ where
     held_prefill_tokens: u64,
     startup_time_ms: Option<f64>,
     capture_artifact_kv_events: bool,
+    capture_sglang_overlap: bool,
     observation: PhantomData<Observation>,
 }
 
@@ -381,6 +385,7 @@ where
             held_prefill_tokens: 0,
             startup_time_ms,
             capture_artifact_kv_events: false,
+            capture_sglang_overlap: false,
             observation: PhantomData,
         };
         for _ in 0..num_workers {
@@ -394,6 +399,10 @@ where
     /// Normal engine and Router runs leave this disabled and avoid the clone.
     pub(crate) fn set_artifact_kv_capture(&mut self, capture: bool) {
         self.capture_artifact_kv_events = capture;
+    }
+
+    pub(crate) fn enable_running_session_capture(&mut self) {
+        self.capture_sglang_overlap = self.factory.uses_sglang_host_loop();
     }
 
     /// Enable rank-level replay telemetry before execution starts.
@@ -615,6 +624,7 @@ where
             pending_pass: None,
             holds_completions,
             held_completions: Vec::new(),
+            previous_forward_requests: Vec::new(),
             consecutive_same_timestamp_retries: 0,
             same_timestamp_countdown: None,
             #[cfg(test)]
@@ -913,6 +923,49 @@ where
             .get_mut(owner.dp_rank as usize)
             .context("offline replay scheduler telemetry referenced an out-of-range DP rank")?
             .update(metrics, accumulate_cache)
+    }
+
+    pub(crate) fn collect_running_sessions<'a>(
+        &self,
+        role: &'static str,
+        collector: &'a TraceCollector,
+        counts: &mut RunningSessions<'a>,
+    ) {
+        for (worker_id, worker) in self.workers.iter().enumerate() {
+            let Some(worker) = worker else {
+                continue;
+            };
+            let sessions = worker.engine.ranks().try_fold(
+                rustc_hash::FxHashSet::default(),
+                |mut sessions, rank| {
+                    rank.try_for_each_running_request(|uuid| {
+                        sessions.insert(collector.running_session_key(uuid)?);
+                        Some(())
+                    })?;
+                    Some(sessions)
+                },
+            );
+            // Keep committed requests visible until Replay observes the
+            // forward, even if the eager scheduler has already removed them.
+            let sessions = sessions.and_then(|mut sessions| {
+                let committed = worker
+                    .pending_pass
+                    .iter()
+                    .flat_map(|pass| &pass.committed_requests)
+                    .chain(&worker.previous_forward_requests);
+                for uuid in committed {
+                    if worker
+                        .in_flight_by_rank
+                        .iter()
+                        .any(|ids| ids.contains(uuid))
+                    {
+                        sessions.insert(collector.running_session_key(uuid)?);
+                    }
+                }
+                Some(sessions)
+            });
+            counts.record_worker(role, worker_id, sessions);
+        }
     }
 
     /// Return point-in-time gauge rows for every live worker/rank without
@@ -1634,22 +1687,23 @@ where
                 completion.stage
             );
         }
-        let pending = self
-            .required_worker_mut(completion.worker_id)?
+        let capture_sglang_overlap = self.capture_sglang_overlap;
+        let worker = self.required_worker_mut(completion.worker_id)?;
+        let pending = worker
             .pending_pass
             .take()
             .context("offline replay completed a worker with no pass in flight")?;
         if pending.pass_id != completion.pass_id {
             bail!("offline replay generalized-engine pass ID mismatch");
         }
-        let completed = self
-            .required_worker_mut(completion.worker_id)?
+        let completed = worker
             .engine
             .complete_pass(completion.pass_id, now_ms)
             .map_err(crate::replay::error::engine_boundary)?;
-        let holds_completions = self
-            .required_worker(completion.worker_id)?
-            .holds_completions;
+        let holds_completions = worker.holds_completions;
+        if capture_sglang_overlap {
+            worker.previous_forward_requests = pending.committed_requests;
+        }
         let mut payloads = Vec::with_capacity(completed.effects.by_rank.len());
         let mut held = Vec::new();
         for rank in completed.effects.into_by_rank() {
@@ -3346,6 +3400,54 @@ mod tests {
             None,
         )
         .unwrap()
+    }
+
+    #[rstest::rstest]
+    #[case::missing(None, None)]
+    #[case::blank(Some(" \t"), None)]
+    #[case::shared(Some(" shared "), Some(1))]
+    #[case::distinct(Some("other"), Some(2))]
+    fn running_sessions_deduplicate_ranks_and_propagate_missing_ids(
+        #[case] last_session: Option<&str>,
+        #[case] expected: Option<usize>,
+    ) {
+        let mut component = attention_dp_component(2, 2, None);
+        let mut collector = TraceCollector::default();
+        collector.set_capture_per_request(true);
+        let sessions = [Some("shared"), Some("shared"), Some("shared"), last_session];
+        for (scheduler_id, session) in sessions.into_iter().enumerate() {
+            let uuid = Uuid::from_u128(scheduler_id as u128 + 1);
+            collector.on_arrival(uuid, 0.0, 8, 2);
+            if let Some(session) = session {
+                collector.on_session_metadata(uuid, session.into(), scheduler_id);
+            }
+            component
+                .dispatch(
+                    scheduler_id,
+                    DirectRequest {
+                        tokens: vec![scheduler_id as u32; 8],
+                        max_output_tokens: 2,
+                        uuid: Some(uuid),
+                        ..Default::default()
+                    },
+                    None,
+                    0.0,
+                )
+                .unwrap();
+        }
+        for _ in 0..2 {
+            assert_eq!(
+                component.drive_ready(0.0, None).unwrap().admissions.len(),
+                2
+            );
+        }
+
+        let mut counts = RunningSessions::default();
+        component.collect_running_sessions("agg", &collector, &mut counts);
+        let counts = counts.finish();
+        assert_eq!(counts.workers[0].running_sessions, Some(1));
+        assert_eq!(counts.workers[1].running_sessions, expected);
+        assert_eq!(counts.fleet_running_sessions, expected);
     }
 
     #[test]

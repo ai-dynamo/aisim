@@ -23,7 +23,7 @@ use super::scaling::{LatestFpmBuffer, ReplayScalingPolicy, ReplayScalingSnapshot
 use super::telemetry::{
     ReplaySchedulerIntervalMetrics, ReplayTelemetryCaptureSink, ReplayTelemetryHostCache,
     ReplayTelemetryObserver, ReplayTelemetryRuntime, ReplayTelemetrySampleKind,
-    ReplayTelemetrySnapshot, ReplayTrafficMetricsSnapshot,
+    ReplayTelemetrySnapshot, ReplayTrafficMetricsSnapshot, RunningSessions,
 };
 use super::{
     components::{
@@ -277,6 +277,7 @@ where
     ) -> Self {
         sink.set_preparing(self.admission.is_agentic_preparing());
         let mut runtime = self.with_telemetry_runtime(interval_ms, Box::new(sink.clone()));
+        runtime.engine.enable_running_session_capture();
         runtime.telemetry_capture = Some(sink);
         runtime.collector.set_capture_per_request(true);
         runtime
@@ -986,6 +987,7 @@ where
             metadata,
             replay_hashes,
             session_id,
+            synthetic_session_id,
             turn_index,
         } = ready;
         let input_length = request.input_length();
@@ -1004,6 +1006,9 @@ where
             placement_session_id,
             registered,
         )?;
+        if synthetic_session_id {
+            self.collector.mark_synthetic_session(uuid);
+        }
         if let (Some(request_id), Some(play_id)) = (authored_request_id, play_id) {
             self.collector
                 .on_agentic_metadata(uuid, request_id, play_id, dispatched_at_ms);
@@ -1364,7 +1369,14 @@ where
                 metrics,
             })
             .collect();
+        let running_sessions = self.telemetry_capture.as_ref().map(|_| {
+            let mut counts = RunningSessions::default();
+            self.engine
+                .collect_running_sessions("agg", &self.collector, &mut counts);
+            counts.finish()
+        });
         let snapshot = ReplayTelemetrySnapshot {
+            running_sessions,
             // A baseline is gauge-only: pending latency pairs wait for the next sample.
             completion_feedback: self
                 .collector
@@ -3124,6 +3136,16 @@ mod agentic_warmup_tests {
                     report.per_request[0].first_token_ms.map(|t| t + origin)
                 );
                 assert!(capture.samples.iter().any(|s| s.phase == "preparation"));
+                if interval == 7.0 {
+                    assert!(capture.samples.iter().any(|row| {
+                        row.phase == "profile"
+                            && row
+                                .sample
+                                .running_sessions
+                                .as_ref()
+                                .is_some_and(|counts| counts.fleet_running_sessions == Some(1))
+                    }));
+                }
                 assert!(
                     capture
                         .samples
