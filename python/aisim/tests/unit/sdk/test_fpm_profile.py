@@ -3121,6 +3121,7 @@ def test_nemotron_mamba_graph_uses_direct_interpolation_and_rejects_sol(
         "Qwen3_5ForConditionalGeneration",
         "Qwen3_5MoeForCausalLM",
         "NemotronHForCausalLM",
+        "Qwen4ExpForConditionalGeneration",
         "KimiK25ForConditionalGeneration",
         "KimiK3ForConditionalGeneration",
     ],
