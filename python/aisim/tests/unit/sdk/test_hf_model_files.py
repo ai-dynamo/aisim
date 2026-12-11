@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import argparse
 import copy
 import email.utils
 import errno
@@ -12,6 +13,7 @@ import functools
 import io
 import json
 import os
+import shlex
 import urllib.error
 from email.message import Message
 from pathlib import Path
@@ -1247,11 +1249,41 @@ def test_a_connection_failure_is_a_download_error_without_retry(cache, revision,
         hf.load_model_json(MODEL, "config.json", revision=revision, transport=http(network), cache=cache)
     message = str(caught.value)
     assert f"aisim data fetch --category model-config --model {MODEL}" in message
-    selected_revision = SHA_A if stage == "file" or revision == SHA_A else revision
-    if selected_revision != "main":
-        assert f"--revision {selected_revision}" in message
+    if revision != "main":
+        assert f"--revision {revision}" in message
+    else:
+        assert "--revision" not in message
     assert "AISIM_DATA_OFFLINE=1" in message
     assert len(network.requests) == 1
+
+
+@pytest.mark.parametrize("revision", ["main", "release/v1", SHA_A])
+def test_a_cold_file_failure_recovery_command_makes_the_requested_revision_available_offline(
+    tmp_path, monkeypatch, revision
+):
+    from aisim import data_cli
+    from aisim.data_parser import add_data_parser
+
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path))
+    cache = hf.ModelFileCache(tmp_path / "model-configs")
+    resolve = [] if revision == SHA_A else [blob({"sha": SHA_A})]
+    network = FakeNetwork(*resolve, urllib.error.URLError("connection dropped"))
+    with pytest.raises(hf.HuggingFaceDownloadError, match="connection dropped") as caught:
+        hf.load_model_json(MODEL, "config.json", revision=revision, transport=http(network), cache=cache)
+    assert cache.pinned(MODEL, revision) is None
+
+    command = str(caught.value).split("While online, run `", 1)[1].split("`", 1)[0]
+    # Follow the actual printed command through the CLI parser and fetch handler, including pin publication.
+    online = FakeTransport(refs={(MODEL, revision): SHA_A})
+    monkeypatch.setattr(hf, "make_transport", lambda: online)
+    parser = argparse.ArgumentParser()
+    add_data_parser(parser.add_subparsers(dest="command", required=True))
+    assert data_cli.run_data_command(parser.parse_args(shlex.split(command)[1:])) == 0
+
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    requests = len(online.calls)
+    assert hf.load_model_json(MODEL, "config.json", revision=revision, cache=cache) == CONFIG
+    assert len(online.calls) == requests
 
 
 def test_urls_revisions_and_the_token_header():

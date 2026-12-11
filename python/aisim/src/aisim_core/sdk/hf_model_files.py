@@ -199,7 +199,7 @@ class UrllibTransport:
 
     def resolve_revision(self, repo: str, revision: str) -> str:
         url = f"{self._endpoint}/api/models/{repo}/revision/{quote(revision, safe='')}"
-        body = self._get(url, f"{repo}@{revision}", repo=repo, revision=revision)
+        body = self._get(url, f"{repo}@{revision}")
         try:
             sha = json.loads(body).get("sha")
         except (ValueError, AttributeError) as exc:
@@ -211,7 +211,7 @@ class UrllibTransport:
     def read_file(self, repo: str, sha: str, filename: str) -> bytes | None:
         url = f"{self._endpoint}/{repo}/raw/{quote(sha, safe='')}/{filename}"
         try:
-            return self._get(url, f"{repo}'s {filename}", repo=repo, revision=sha)
+            return self._get(url, f"{repo}'s {filename}")
         except HuggingFaceHTTPError as exc:
             # Only the Hub's missing-entry answer means "the commit has no such file". Any other 404 (an unknown
             # repository, or one from an intermediary without the Hub's header) must not be recorded as absent.
@@ -219,7 +219,7 @@ class UrllibTransport:
                 return None
             raise
 
-    def _get(self, url: str, what: str, *, repo: str, revision: str) -> bytes:
+    def _get(self, url: str, what: str) -> bytes:
         for attempt in range(1, self.retry.attempts + 1):
             try:
                 request = urllib.request.Request(url, headers=self._headers())
@@ -242,10 +242,7 @@ class UrllibTransport:
                 )
                 self._sleep(delay)
             except Exception as exc:
-                raise HuggingFaceDownloadError(
-                    f"Failed to download {what} from HuggingFace: {exc}. "
-                    f"While online, run `{_prefetch_command(repo, revision)}`, then retry with {OFFLINE_ENV}=1."
-                ) from exc
+                raise HuggingFaceDownloadError(f"Failed to download {what} from HuggingFace: {exc}") from exc
         raise AssertionError("unreachable: the last try raises")  # pragma: no cover
 
     def _delay(self, exc: urllib.error.HTTPError, attempt: int) -> float | None:
@@ -472,6 +469,19 @@ class ModelFiles:
             self._transport = make_transport()
         return self._transport
 
+    @contextmanager
+    def _download_errors(self) -> Iterator[None]:
+        """Build recovery hints here: the transport's file reads know only the commit, not the requested ref."""
+        try:
+            yield
+        except HuggingFaceHTTPError:
+            raise  # preserve HTTP status, error code and the transport's authentication/retry guidance
+        except HuggingFaceDownloadError as exc:
+            raise HuggingFaceDownloadError(
+                f"{exc}. While online, run `{_prefetch_command(self.repo, self.revision)}`, "
+                f"then retry with {OFFLINE_ENV}=1."
+            ) from exc
+
     def _missing(self, filename: str, why: str) -> ModelFileMissingError:
         fetch = _prefetch_command(self.repo, self.revision)
         return ModelFileMissingError(
@@ -489,7 +499,8 @@ class ModelFiles:
                 if self.offline:
                     raise self._missing("config.json", "has no pinned commit")
                 self.downloaded = True
-                self._sha = self._network().resolve_revision(self.repo, self.revision)
+                with self._download_errors():
+                    self._sha = self._network().resolve_revision(self.repo, self.revision)
                 self._unrecorded = True  # recorded with the first file the commit yields, never for an unreadable repo
         return self._sha
 
@@ -521,7 +532,8 @@ class ModelFiles:
             if self.offline:
                 raise self._missing(filename, "is not cached")
             self.downloaded = True
-            raw = self._network().read_file(self.repo, sha, filename)
+            with self._download_errors():
+                raw = self._network().read_file(self.repo, sha, filename)
             if raw is not None:
                 try:
                     data = json.loads(raw)
