@@ -27,7 +27,9 @@ pub use curves::{
     BatchLookup, BatchSeries, CurveIdentity, SHARE_CURVES_SCHEMA, ShareCurve, ShareCurveEntry,
     ShareCurves, ShareCurvesFile, Workload,
 };
-pub use error::{ColocationError, ColocationResult, CurveLookupError};
+pub use error::{
+    ColocationError, ColocationResult, CurveLookupError, ReliabilityError, ReliabilityResult,
+};
 pub use queueing::{
     MAX_QUEUE_CEILING, ReliabilityEvaluation, ReliabilityMeasure, SurvivalChain,
     evaluate_reliability,

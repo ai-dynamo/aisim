@@ -54,8 +54,10 @@ pub struct CurveIdentity {
 #[serde(deny_unknown_fields)]
 pub struct Workload {
     /// Input sequence length `ISL`, in tokens.
+    #[serde(deserialize_with = "positive_isl")]
     pub isl: u32,
     /// Output sequence length `OSL`, in tokens.
+    #[serde(deserialize_with = "positive_osl")]
     pub osl: u32,
     /// Prefill chunk size `c_p`, in tokens.
     #[serde(deserialize_with = "nonzero_chunk_tokens")]
@@ -77,6 +79,25 @@ fn nonzero_chunk_tokens<'de, D: Deserializer<'de>>(
 ) -> Result<NonZeroU32, D::Error> {
     NonZeroU32::new(u32::deserialize(deserializer)?)
         .ok_or_else(|| serde::de::Error::custom("workload.chunk_tokens must be at least 1"))
+}
+
+/// Read `isl`, refusing 0 with a message that names the field.
+fn positive_isl<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+    at_least_one(deserializer, "workload.isl")
+}
+
+/// Read `osl`, refusing 0 with a message that names the field.
+fn positive_osl<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+    at_least_one(deserializer, "workload.osl")
+}
+
+fn at_least_one<'de, D: Deserializer<'de>>(deserializer: D, field: &str) -> Result<u32, D::Error> {
+    match u32::deserialize(deserializer)? {
+        0 => Err(serde::de::Error::custom(format!(
+            "{field} must be at least 1"
+        ))),
+        value => Ok(value),
+    }
 }
 
 /// A share-curve file as written (`schema: aisim-share-curves/v1`).
@@ -587,6 +608,39 @@ shares:
                 "{error}"
             );
         }
+    }
+
+    /// A zero ISL or OSL is refused when a workload is read on its own, with
+    /// a message that names the field, as `chunk_tokens` is. One token of
+    /// each is accepted.
+    #[test]
+    fn a_zero_sequence_length_is_refused_when_a_workload_is_read() {
+        for (json, expected) in [
+            (
+                r#"{"isl": 0, "osl": 1, "chunk_tokens": 64}"#,
+                "workload.isl must be at least 1",
+            ),
+            (
+                r#"{"isl": 64, "osl": 0, "chunk_tokens": 64}"#,
+                "workload.osl must be at least 1",
+            ),
+        ] {
+            let error = serde_json::from_str::<Workload>(json)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(expected), "{json}: {error}");
+        }
+        let zero = EXAMPLE_YAML.replace("isl: 2048", "isl: 0");
+        assert_ne!(zero, EXAMPLE_YAML);
+        let error = serde_yaml::from_str::<ShareCurves>(&zero)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("workload.isl must be at least 1"), "{error}");
+
+        assert_eq!(
+            serde_json::from_str::<Workload>(r#"{"isl": 1, "osl": 1, "chunk_tokens": 1}"#).unwrap(),
+            workload(1, 1, 1)
+        );
     }
 
     /// Measured prefill times for Qwen3-8B at six shares, iso-power: the

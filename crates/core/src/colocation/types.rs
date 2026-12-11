@@ -6,9 +6,11 @@
 
 use std::fmt;
 
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use super::error::{ColocationError, ColocationResult};
+use super::error::{ReliabilityError, ReliabilityResult};
 
 /// How requests arrive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -29,17 +31,20 @@ impl ArrivalProcess {
     /// ignored: under zero queueing there is no survival chain to test it
     /// against, so accepting it would report a guarantee that was not
     /// evaluated.
-    pub fn with_target(self, target: Option<&ReliabilityTarget>) -> ColocationResult<Arrivals<'_>> {
+    pub fn with_target(
+        self,
+        target: Option<&ReliabilityTarget>,
+    ) -> ReliabilityResult<Arrivals<'_>> {
         match (self, target) {
             (Self::Poisson, Some(target)) => {
                 target.validate()?;
                 Ok(Arrivals::Poisson(target))
             }
-            (Self::Poisson, None) => Err(ColocationError::InvalidInput(
+            (Self::Poisson, None) => Err(ReliabilityError::InvalidInput(
                 "poisson arrivals require a reliability target".to_owned(),
             )),
             (Self::Deterministic, None) => Ok(Arrivals::Deterministic),
-            (Self::Deterministic, Some(_)) => Err(ColocationError::InvalidInput(
+            (Self::Deterministic, Some(_)) => Err(ReliabilityError::InvalidInput(
                 "a reliability target applies only to poisson arrivals".to_owned(),
             )),
         }
@@ -71,7 +76,7 @@ pub enum Arrivals<'a> {
 ///
 /// Any other combination is an error that names the offending fields.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(try_from = "ReliabilityTargetFields", into = "ReliabilityTargetFields")]
+#[serde(try_from = "ReliabilityTargetMap", into = "ReliabilityTargetFields")]
 pub enum ReliabilityTarget {
     /// Meet the SLA throughout a wall-clock window with probability at least
     /// `p_tol`. The window is converted to `⌈window_s / Δt⌉` ticks, where the
@@ -82,6 +87,10 @@ pub enum ReliabilityTarget {
     WindowTicks { p_tol: f64, window_ticks: u64 },
     /// Require the mean time to the first SLA violation to be at least
     /// `tau_min_s`.
+    ///
+    /// The mean is from the quasi-stationary distribution of the queue, not
+    /// from an empty queue as the windowed targets are; see
+    /// [`SurvivalChain::mean_time_to_violation_s`](super::SurvivalChain::mean_time_to_violation_s).
     MeanTimeToViolation { tau_min_s: f64 },
 }
 
@@ -92,7 +101,7 @@ impl ReliabilityTarget {
     /// positive utilization, with a finite queue ceiling and a window of at
     /// least one tick, more than `l_max + 1` arrivals in the first tick has
     /// positive probability, so a violation always does.
-    pub fn validate(&self) -> ColocationResult<()> {
+    pub fn validate(&self) -> ReliabilityResult<()> {
         match *self {
             Self::WindowSeconds { p_tol, window_s } => {
                 require_p_tol(p_tol)?;
@@ -104,7 +113,7 @@ impl ReliabilityTarget {
             } => {
                 require_p_tol(p_tol)?;
                 if window_ticks == 0 {
-                    return Err(ColocationError::InvalidInput(
+                    return Err(ReliabilityError::InvalidInput(
                         "reliability.window_ticks must be at least 1".to_owned(),
                     ));
                 }
@@ -118,12 +127,12 @@ impl ReliabilityTarget {
 }
 
 /// `reliability.p_tol` in `[0, 1)`; see [`ReliabilityTarget::validate`].
-fn require_p_tol(p_tol: f64) -> ColocationResult<()> {
+fn require_p_tol(p_tol: f64) -> ReliabilityResult<()> {
     require_probability("reliability", "p_tol", p_tol)?;
     if p_tol < 1.0 {
         return Ok(());
     }
-    Err(ColocationError::InvalidInput(
+    Err(ReliabilityError::InvalidInput(
         "reliability.p_tol must be below 1: no Poisson load meets a target of 1, because \
          every window of at least one tick has a positive probability of violation"
             .to_owned(),
@@ -162,6 +171,41 @@ struct ReliabilityTargetFields {
     tau_min_s: Option<f64>,
 }
 
+/// [`ReliabilityTargetFields`] read from a mapping only. The derived
+/// decoder of a struct also accepts a sequence of its fields in order, so
+/// `[0.9, 60]` would read as `{p_tol: 0.9, window_s: 60}`; a target names
+/// its fields.
+struct ReliabilityTargetMap(ReliabilityTargetFields);
+
+impl<'de> Deserialize<'de> for ReliabilityTargetMap {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct MappingOnly;
+
+        impl<'de> Visitor<'de> for MappingOnly {
+            type Value = ReliabilityTargetMap;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a reliability target mapping")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                ReliabilityTargetFields::deserialize(MapAccessDeserializer::new(map))
+                    .map(ReliabilityTargetMap)
+            }
+        }
+
+        deserializer.deserialize_map(MappingOnly)
+    }
+}
+
+impl TryFrom<ReliabilityTargetMap> for ReliabilityTarget {
+    type Error = ReliabilityError;
+
+    fn try_from(map: ReliabilityTargetMap) -> ReliabilityResult<Self> {
+        Self::try_from(map.0)
+    }
+}
+
 /// Read a field that is present as a value, never as `null`. Combined with
 /// `#[serde(default)]`, a field left out is still `None`.
 fn not_null<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
@@ -171,9 +215,9 @@ fn not_null<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
 }
 
 impl TryFrom<ReliabilityTargetFields> for ReliabilityTarget {
-    type Error = ColocationError;
+    type Error = ReliabilityError;
 
-    fn try_from(fields: ReliabilityTargetFields) -> ColocationResult<Self> {
+    fn try_from(fields: ReliabilityTargetFields) -> ReliabilityResult<Self> {
         let target = match fields {
             ReliabilityTargetFields {
                 p_tol: Some(p_tol),
@@ -206,7 +250,7 @@ impl TryFrom<ReliabilityTargetFields> for ReliabilityTarget {
                 .into_iter()
                 .filter_map(|(field, present)| present.then_some(field))
                 .collect();
-                return Err(ColocationError::InvalidInput(format!(
+                return Err(ReliabilityError::InvalidInput(format!(
                     "reliability must be {{p_tol, window_s}}, {{p_tol, window_ticks}} or \
                      {{tau_min_s}}; found {{{}}}",
                     given.join(", ")
@@ -278,7 +322,8 @@ impl fmt::Display for Comparison {
 
 /// One evaluated inequality of an admission procedure.
 ///
-/// Deserializing refuses a `passed` flag that contradicts the inequality.
+/// Deserializing refuses a non-finite `limit` and a `passed` flag that
+/// contradicts the inequality.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "CheckFields")]
 pub struct Check {
@@ -290,7 +335,11 @@ pub struct Check {
     pub value: f64,
     /// How `value` is compared with `limit`.
     pub comparison: Comparison,
-    /// The bound the quantity is tested against.
+    /// The bound the quantity is tested against. It is always finite:
+    /// every bound an evaluation tests against is a finite input or derived
+    /// from one, and JSON could not write an infinite or NaN bound back. A
+    /// non-finite limit fails serialization and is refused when read.
+    #[serde(serialize_with = "finite_limit::serialize")]
     pub limit: f64,
     /// Whether `value <comparison> limit` holds.
     pub passed: bool,
@@ -330,9 +379,9 @@ struct CheckFields {
 }
 
 impl TryFrom<CheckFields> for Check {
-    type Error = ColocationError;
+    type Error = ReliabilityError;
 
-    fn try_from(fields: CheckFields) -> ColocationResult<Self> {
+    fn try_from(fields: CheckFields) -> ReliabilityResult<Self> {
         let check = Self {
             name: fields.name,
             value: fields.value,
@@ -348,12 +397,21 @@ impl TryFrom<CheckFields> for Check {
 /// Refuse a stored `passed` flag that disagrees with `check`'s inequality.
 /// Read back from a document, a flag that contradicts its own operands is
 /// corrupt, and trusting either side would hide that.
-pub(super) fn require_consistent(passed: bool, check: &Check) -> ColocationResult<()> {
+///
+/// A non-finite limit is refused first: a NaN bound never holds, so a
+/// stored `passed: false` would otherwise agree with it.
+pub(super) fn require_consistent(passed: bool, check: &Check) -> ReliabilityResult<()> {
+    if let Some(reason) = finite_limit::invalid(check.limit) {
+        return Err(ReliabilityError::InvalidInput(format!(
+            "{}: {reason}",
+            check.name
+        )));
+    }
     let holds = check.comparison.holds(check.value, check.limit);
     if passed == holds {
         return Ok(());
     }
-    Err(ColocationError::InvalidInput(format!(
+    Err(ReliabilityError::InvalidInput(format!(
         "{}: passed is {passed}, but {} {} {} {}",
         check.name,
         check.value,
@@ -398,21 +456,40 @@ pub(super) mod unbounded_f64 {
     }
 }
 
-fn require_positive(scope: &str, field: &str, value: f64) -> ColocationResult<()> {
+/// Serialize the limit of a [`Check`], which must be finite; see
+/// [`Check::limit`].
+mod finite_limit {
+    use serde::Serializer;
+
+    /// Why `limit` is not a valid bound, if it is not finite.
+    pub(super) fn invalid(limit: f64) -> Option<String> {
+        (!limit.is_finite())
+            .then(|| format!("limit {limit} is not a valid bound; it must be finite"))
+    }
+
+    pub fn serialize<S: Serializer>(limit: &f64, serializer: S) -> Result<S::Ok, S::Error> {
+        match invalid(*limit) {
+            Some(reason) => Err(serde::ser::Error::custom(reason)),
+            None => serializer.serialize_f64(*limit),
+        }
+    }
+}
+
+fn require_positive(scope: &str, field: &str, value: f64) -> ReliabilityResult<()> {
     if value.is_finite() && value > 0.0 {
         Ok(())
     } else {
-        Err(ColocationError::InvalidInput(format!(
+        Err(ReliabilityError::InvalidInput(format!(
             "{scope}.{field} must be finite and greater than 0, found {value}"
         )))
     }
 }
 
-pub(super) fn require_probability(scope: &str, field: &str, value: f64) -> ColocationResult<()> {
+pub(super) fn require_probability(scope: &str, field: &str, value: f64) -> ReliabilityResult<()> {
     if (0.0..=1.0).contains(&value) {
         Ok(())
     } else {
-        Err(ColocationError::InvalidInput(format!(
+        Err(ReliabilityError::InvalidInput(format!(
             "{scope}.{field} must be in [0, 1], found {value}"
         )))
     }
@@ -514,6 +591,30 @@ mod tests {
             window_ticks: 10,
         };
         assert!(nan.validate().is_err());
+    }
+
+    /// A target is a mapping that names its fields. A sequence is refused,
+    /// although a derived struct decoder would read `[0.9, 60]` as
+    /// `{p_tol: 0.9, window_s: 60}`.
+    #[test]
+    fn reliability_target_refuses_a_sequence() {
+        for json in ["[0.9, 60]", "[0.9, null, 40]", "[]"] {
+            let error = serde_json::from_str::<ReliabilityTarget>(json)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("invalid type: sequence, expected a reliability target mapping"),
+                "{json}: {error}"
+            );
+        }
+        assert!(serde_yaml::from_str::<ReliabilityTarget>("[0.9, 60]").is_err());
+        assert_eq!(
+            serde_json::from_str::<ReliabilityTarget>(r#"{"p_tol": 0.9, "window_s": 60}"#).unwrap(),
+            ReliabilityTarget::WindowSeconds {
+                p_tol: 0.9,
+                window_s: 60.0
+            }
+        );
     }
 
     /// A field is either left out or given a value. An explicit `null`
@@ -641,6 +742,53 @@ mod tests {
                 "{value}: {error}"
             );
         }
+    }
+
+    /// A limit is always finite. A finite one round-trips. An infinite or
+    /// NaN one fails serialization, where JSON would write `null` that
+    /// cannot be read back, and is refused when read from YAML, which can
+    /// spell it. The limit is refused before the stored `passed` is
+    /// compared: every case below has a `passed` flag that agrees with its
+    /// inequality, and a NaN bound never holds, so `passed: false` would
+    /// otherwise be accepted.
+    #[test]
+    fn a_check_limit_must_be_finite() {
+        let finite = Check::new("ttft_ceiling", 0.5, Comparison::AtMost, 0.705);
+        let json = serde_json::to_string(&finite).unwrap();
+        assert!(json.contains(r#""limit":0.705"#), "{json}");
+        assert_eq!(serde_json::from_str::<Check>(&json).unwrap(), finite);
+        let yaml = serde_yaml::to_string(&finite).unwrap();
+        assert_eq!(serde_yaml::from_str::<Check>(&yaml).unwrap(), finite);
+
+        for limit in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            let check = Check::new("ttft_ceiling", 0.5, Comparison::AtMost, limit);
+            let error = serde_json::to_string(&check).unwrap_err().to_string();
+            assert!(error.contains("is not a valid bound"), "{limit}: {error}");
+            assert!(serde_yaml::to_string(&check).is_err(), "{limit}");
+        }
+
+        for (limit, passed) in [(".inf", true), ("-.inf", false), (".nan", false)] {
+            let yaml = format!(
+                "{{name: ttft_ceiling, value: 0.5, comparison: at_most, \
+                 limit: {limit}, passed: {passed}}}"
+            );
+            let error = serde_yaml::from_str::<Check>(&yaml)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("ttft_ceiling: limit") && error.contains("is not a valid bound"),
+                "{limit}: {error}"
+            );
+        }
+        // JSON has no spelling for a non-finite limit; `null` is not a number.
+        let null = json.replace(r#""limit":0.705"#, r#""limit":null"#);
+        assert!(serde_json::from_str::<Check>(&null).is_err());
+
+        // A valid failed inequality still reads back.
+        let failed = Check::new("ttft_ceiling", 0.9, Comparison::AtMost, 0.705);
+        assert!(!failed.passed);
+        let json = serde_json::to_string(&failed).unwrap();
+        assert_eq!(serde_json::from_str::<Check>(&json).unwrap(), failed);
     }
 
     /// A stored `passed` flag must agree with its own inequality. `2 <= 1`
