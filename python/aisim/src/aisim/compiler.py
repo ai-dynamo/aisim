@@ -532,7 +532,7 @@ def _state_metadata(
     return metadata
 
 
-def _afd_role(engine, worker, role):
+def _afd_role(engine, worker, role, workload):
     from .afd_config import afd_worker_runtime, afd_worker_timing
 
     afd = worker.afd
@@ -570,6 +570,13 @@ def _afd_role(engine, worker, role):
         and worker.parallelism.attention_data != topology.a_replica_count
     ):
         raise ValueError("parallelism.attention_data conflicts with the AFD A-replica count")
+    context_length = worker.context_length or engine.context_length
+    if context_length == "max":
+        fixed_workload = workload.get("source_type") == "synthetic" and workload.get("random_range_ratio", 1) == 1
+        if fixed_workload and "context_length" not in engine.model_fields_set:
+            context_length = None
+        else:
+            context_length = resolve_model_context_length(engine.model)
     performance_metadata: dict[str, dict[str, JSONValue]] = {
         role: {
             "provider": "afd",
@@ -580,14 +587,9 @@ def _afd_role(engine, worker, role):
             # the frozen measurement provenance.
             "model": engine.model,
             "hardware": engine.hardware,
-            # KV window for the native memory gate: the qualification reserves
-            # KV for the full context window per request — "max" resolves to
-            # the model's max context length.
-            "context_length": (
-                worker.context_length or engine.context_length
-                if isinstance(worker.context_length or engine.context_length, int)
-                else resolve_model_context_length(engine.model)
-            ),
+            # An omitted fixed-workload window lets the native memory gate
+            # reserve the measured request length separately from scheduler headroom.
+            "context_length": context_length,
             # Estimator policy passthrough for the afd provider: the
             # native path honors these verbatim.
             "estimator": {
@@ -718,7 +720,7 @@ def _roles_with_afd_deployment(engine, *, workload):
     for role in roles:
         worker = getattr(engine.workers, role)
         if is_afd_worker(worker):
-            raw, meta, topology = _afd_role(engine, worker, role)
+            raw, meta, topology = _afd_role(engine, worker, role, workload)
             metadata[role] = meta
             parallel[role] = {"type": "afd", **topology.provenance()}
             counts[role] = 1
