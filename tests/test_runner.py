@@ -182,7 +182,7 @@ def test_factory_is_pickleable_and_advertises_engine_only_capabilities():
     assert capabilities.supports_backend_topology("sglang", "disagg")
     assert capabilities.supports_backend_topology("trtllm", "disagg")
     assert capabilities.supports_disaggregated_attention_dp
-    assert capabilities.supported_execution_modes == ("offline",)
+    assert capabilities.supported_execution_modes == ("offline", "online")
     assert capabilities.supported_hooks == ()
     assert capabilities.supports_trace_format("weka")
     assert capabilities.supports_trace_format("agentic_mooncake")
@@ -1192,8 +1192,7 @@ def test_prediction_compiler_carries_weka_agentic_lanes() -> None:
 
 
 @pytest.mark.parametrize("backend", ["vllm", "sglang"])
-def test_engine_capability_rejects_online_disaggregated_weka_before_runtime(backend: str) -> None:
-    runtime = RecordingRuntime()
+def test_engine_capability_accepts_online_disaggregated_weka(backend: str) -> None:
     spec = ReplaySpec(
         backend_deployment=BackendDeploymentSpec(
             deployment_mode="disagg",
@@ -1207,9 +1206,12 @@ def test_engine_capability_rejects_online_disaggregated_weka_before_runtime(back
         goal={},
     )
 
+    capabilities = EngineReplayRunnerFactory(runtime=RecordingRuntime()).capabilities()
+    # An online run is the offline replay paced by the wall clock, so the
+    # engine stack takes what it takes offline.
+    capabilities.require_compatible(spec)
     with pytest.raises(ValueError, match="does not support execution mode 'online'"):
-        EngineReplayRunnerFactory(runtime=runtime).create(0).run(spec)
-    assert runtime.execution_spec is None
+        replace(capabilities, supported_execution_modes=("offline",)).require_compatible(spec)
 
 
 @pytest.mark.parametrize("trace_format", ["weka", "agentic_mooncake", "dynamo"])
@@ -2168,6 +2170,16 @@ def test_engine_runner_requires_requested_telemetry_in_native_response():
         EngineReplayRunnerFactory(runtime=RecordingRuntime()).create(0).run(
             _spec(), output_requirements=ReplayOutputRequirements(capture_telemetry=True)
         )
+
+
+def test_engine_runner_paces_an_online_run_by_the_wall_clock():
+    runtime = RecordingRuntime()
+    runner = EngineReplayRunnerFactory(runtime=runtime).create(0)
+
+    runner.run(_spec())
+    assert "wall_clock" not in runtime.execution_spec
+    runner.run(replace(_spec(), execution_mode="online"))
+    assert runtime.execution_spec["wall_clock"] is True
 
 
 @pytest.mark.parametrize("unsupported", ["trtllm", "afd", "online"])
@@ -4027,12 +4039,9 @@ def test_kv_connector_reaches_the_rank_and_requires_an_online_capable_runner() -
         "endpoint": "/run/kv-{worker}-{dp_rank}.sock",
         "timeout_ms": 30_000,
     }
-    engine = EngineReplayRunnerFactory(runtime=RecordingRuntime()).capabilities()
-    assert not engine.supports_kv_connector
-    online = replace(engine, supported_execution_modes=("offline", "online"))
+    online = EngineReplayRunnerFactory(runtime=RecordingRuntime()).capabilities()
     with pytest.raises(ValueError, match="does not support engine.kv_connector"):
-        online.require_compatible(spec)
-    online = replace(online, supports_kv_connector=True)
+        replace(online, supports_kv_connector=False).require_compatible(spec)
     online.require_compatible(spec)
     with pytest.raises(ValueError, match="engine.kv_connector requires online execution"):
         online.require_compatible(replace(spec, execution_mode="offline"))

@@ -113,7 +113,7 @@ Field tables on these pages use the following columns:
 | `engine.tokenization` | Unset (off) | predict only | Optional `workers` (positive integer, default `1`), `base_ms` and `per_input_token_us` (finite and non-negative, default `0`). Tokenizes each request on its worker before the engine; see [Request tokenization](#tokenization). A caller that opts in to [measured CPU overhead](#measured-cpu-overhead) fills it when unset. Aggregated and disaggregated token replay on `--stack engine` only; online replay, worker scaling, AFD, encoder pools and SGLang frontend stages (which already price the tokenizer) are rejected. |
 | `engine.extra_cpu_overhead` | Unset (off) | predict only | Optional `base_ms`, `per_input_token_us` and `jitter_ms` (finite and non-negative, default `0`). Delays every request before the engine by `base_ms + per_input_token_us × input tokens`, plus a uniform per-request draw in `[0, jitter_ms)`, without queueing; see [Extra CPU overhead](#extra-cpu-overhead). Filled like `engine.tokenization` by [measured CPU overhead](#measured-cpu-overhead). Same replay support and rejections as `engine.tokenization`. |
 | `engine.detokenization` | Unset (off) | predict only | Optional `workers` (positive integer, default `1`), `base_ms` and `per_output_us` (finite and non-negative, default `0`). Detokenizes each pass's outputs on the worker that emits tokens before the client receives them; see [Response detokenization](#detokenization). Aggregated and disaggregated token replay on `--stack engine` only; online replay, worker scaling, AFD, encoder pools and `traffic.load.agentic_profile` are rejected. |
-| `engine.kv_connector` | Unset (off) | predict only | Exactly one of `launch` (AISim starts the connector workers; `out_dir` required) and `endpoint` (Unix socket path of workers you start; may contain `{worker}` and `{dp_rank}`; expanded paths must be unique), and `timeout_ms` (positive integer, default `30000`, for each complete reply). Replies are limited to 64 KiB, including the newline. Lets an external KV cache manager supply prompt tokens to the simulated engine; see [External KV manager](#kv-connector). One aggregated vLLM worker role with prefix caching, in online execution on a runner that declares the capability; `--stack engine`, `host_offload`, `g3_offload`, `kvcr`, `state_cache`, `scheduler.launch`, pipeline or context parallelism and speculative decoding are rejected. |
+| `engine.kv_connector` | Unset (off) | predict only | Exactly one of `launch` (AISim starts the connector workers; `out_dir` required) and `endpoint` (Unix socket path of workers you start; may contain `{worker}` and `{dp_rank}`; expanded paths must be unique), and `timeout_ms` (positive integer, default `30000`, for each complete reply). Replies are limited to 64 KiB, including the newline. Lets an external KV cache manager supply prompt tokens to the simulated engine; see [External KV manager](#kv-connector). One aggregated vLLM worker role with prefix caching, in online execution (`predict --online`); offline execution, `host_offload`, `g3_offload`, `kvcr`, `state_cache`, `scheduler.launch`, pipeline or context parallelism and speculative decoding are rejected. |
 
 <a id="tokenization"></a>
 
@@ -377,9 +377,25 @@ engine:
   connector work: saves of generated tokens (LMCache `save_decode_cache`) are
   not modeled.
 
-Because loads and saves take real time, the block requires online execution
-on a runner that declares support for it; `--stack engine` and offline
-execution reject it.
+Because loads and saves take real time, the block requires online execution:
+run `aisim predict --online`. Offline execution rejects it. An online run is
+the same replay paced by the wall clock, so a prediction takes as long as the
+workload it replays.
+
+- A pass with connector work takes its real loads, then its modeled forward,
+  then its real saves. Other passes keep their modeled time.
+- Workers and attention-DP ranks load and save at the same time. Lookups
+  run one worker after another, so a slow lookup delays the other workers'
+  passes that start at that moment.
+- vLLM runs the connector inside the engine process on a worker with one GPU
+  and async scheduling. It then issues the next pass before it processes a
+  pass's outputs, so those outputs wait for the next pass's loads, forward and
+  saves when that pass has connector work. A pass whose connector work loads
+  and saves nothing, such as a prefill continued short of the next LMCache
+  chunk, keeps them only until the worker has answered it.
+- If the host cannot keep up with the wall clock, connector work starts late
+  and the times after it include the delay. AISim logs a warning with the
+  largest delay it saw when that is more than 5 ms.
 
 Every attention-DP rank of every replica has its own connector worker. With
 `launch`, `predict` starts them before the run and stops them after it:

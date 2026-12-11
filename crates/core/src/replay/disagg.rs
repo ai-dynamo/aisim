@@ -40,11 +40,11 @@ use super::evidence::{
 };
 use super::progress::ReplayProgress;
 use super::runtime_utils::{
-    ReplayStepOutcome, dispatch_failure, next_non_telemetry_event_ms,
+    ReplayStepOutcome, WallClock, dispatch_failure, next_non_telemetry_event_ms,
     next_timestamp as choose_next_timestamp, pop_ready_scaling_tick, pop_ready_telemetry_tick,
     pop_ready_transfer_complete, pop_ready_worker_completions, pop_ready_worker_ready,
     push_scaling_tick, push_telemetry_tick, push_transfer_complete, push_worker_completions,
-    push_worker_ready, settle_internal_work,
+    push_worker_ready, settle_internal_work, warn_of_wall_clock_lag,
 };
 use super::scaling::{LatestFpmBuffer, ReplayScalingPolicy, ReplayScalingSnapshot};
 #[cfg(test)]
@@ -1125,6 +1125,8 @@ where
     /// gracefully once the next scheduled timestamp exceeds this cap, leaving
     /// any in-flight requests as incomplete in the report.
     max_sim_time_ms: Option<f64>,
+    /// Paces the run when set; unset in virtual time.
+    wall_clock: Option<WallClock>,
     /// Optional per-worker tokenization between prefill placement and the prefill engine.
     tokenization: Option<TokenizationStage<TokenizingPrefill>>,
     /// Optional detokenization after the decode engine.
@@ -1286,6 +1288,7 @@ where
             decode_fpm_buffer: LatestFpmBuffer::default(),
             traffic: TrafficAccumulators::new(),
             max_sim_time_ms: None,
+            wall_clock: None,
             tokenization: None,
             detokenization: None,
             awaiting_receipt: HashMap::new(),
@@ -1349,6 +1352,12 @@ where
     /// it for the calibration use case this exists to serve.
     pub(crate) fn with_max_sim_time_ms(mut self, ms: Option<f64>) -> Self {
         self.max_sim_time_ms = ms;
+        self
+    }
+
+    /// Pace the run by the wall clock.
+    pub(crate) fn with_wall_clock(mut self, paced: bool) -> Self {
+        self.wall_clock = paced.then(WallClock::default);
         self
     }
 
@@ -3788,6 +3797,9 @@ where
     /// + draining workers, so this captures the startup ramp and the
     /// scale-down drain tail.
     fn advance_now_ms(&mut self, new_now_ms: f64) {
+        if let Some(clock) = &mut self.wall_clock {
+            clock.wait_until(new_now_ms);
+        }
         let dt_ms = (new_now_ms - self.now_ms).max(0.0);
         if dt_ms > 0.0 {
             let prefill_worker_seconds = self.prefill_engine.worker_count() as f64 * dt_ms / 1000.0;
@@ -4182,6 +4194,9 @@ where
         if self.drive_started {
             return Ok(false);
         }
+        if let Some(clock) = &mut self.wall_clock {
+            clock.start();
+        }
         if self.max_sim_time_ms.is_some() && self.admission.agentic_profile_report().is_some() {
             bail!("agentic_profile cannot be combined with max_sim_time_ms");
         }
@@ -4312,6 +4327,9 @@ where
             self.collector.begin_batch_reporting();
         }
         self.run_to_completion()?;
+        if let Some(clock) = &self.wall_clock {
+            warn_of_wall_clock_lag(clock);
+        }
 
         self.progress.finish();
         self.finish_test_stats();
