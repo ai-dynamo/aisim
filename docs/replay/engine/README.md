@@ -307,6 +307,10 @@ output of the job when it ends.
   including when the trace specifies only output lengths. Repeated IDs share a
   server and each row still runs as a separate request. Without an explicit ID,
   replay selects the server using the runtime request UUID.
+- Agentic replay uses its deterministic runtime request UUID. Snapshot lanes
+  can replay the same source request concurrently; their shared authored ID
+  remains source correlation, while their distinct runtime UUIDs preserve
+  independent detokenizer assignments.
 - A job's outputs reach the client together. vLLM hands a pass's outputs to
   the connections in chunks of `VLLM_V1_OUTPUT_PROC_CHUNK_SIZE` (128 by
   default), so with more than 128 outputs per server in one pass, replay

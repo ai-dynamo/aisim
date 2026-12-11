@@ -13,12 +13,13 @@ use crate::replay::protocol::DirectRequest;
 
 /// Hash the authored ID once, before the engine takes the request payload.
 fn authored_detokenizer_hash(request: &ReplayRequestPayload) -> Option<u64> {
-    let id = request
-        .metadata()
-        .replay_context
-        .as_ref()?
-        .authored_id
-        .trim();
+    let context = request.metadata().replay_context.as_ref()?;
+    // Agentic replay already assigns deterministic runtime UUIDs. Snapshot
+    // lanes may share an authored source ID, so keep their instance placement.
+    if context.agentic.is_some() {
+        return None;
+    }
+    let id = context.authored_id.trim();
     (!id.is_empty()).then(|| xxhash_rust::xxh3::xxh3_64(id.as_bytes()))
 }
 

@@ -873,6 +873,16 @@ Forward `transferable_prompt_tokens` unchanged from `LifecycleEvent::Destination
 
 `aisim_core::engine::Metrics` gained `g1_destination_lookup: Option<PrefixCacheLookupCounts>`. Rust struct literals can set it to `None` or use `..Default::default()`. A grouped destination prefix lookup sets it to `Some` with the query and match counts.
 
+### Rust Mooncake turn literals
+
+`aisim_core::replay::loadgen::TurnTrace` now includes
+`request_id: Option<String>` to preserve explicit Mooncake source IDs through
+detokenizer placement and reporting. Exhaustive Rust struct literals must add
+`request_id: None` when no source ID is available, or use
+`..Default::default()` for unspecified fields. Use `Some(source_id)` to retain
+an authored ID; it is separate from the replay-local request UUID. This is a
+Rust source API change; Mooncake input rows still accept an omitted ID.
+
 ### Rust AgentX snapshot options
 
 The snapshot-import extension changes the public Rust
