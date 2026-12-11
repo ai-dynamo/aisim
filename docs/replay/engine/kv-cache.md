@@ -1178,10 +1178,10 @@ boundary and the checkpoint, which becomes the request's state there, as the
 state a prefill worker hands to a decode worker does. G1 also caches the window
 at that boundary when it has room, so a later request resumes there from G1.
 
-vLLM has sliding-window groups from v0.32.0 on, so a rank-local pool that
-offloads a sliding-window state follows the `offloading_v0_32`
-[profile](#connector-profiles), whether `connector` names it or keeps its
-default. `simple_cpu_v0_32` is rejected: vLLM's `SimpleCPUOffloadConnector`
+vLLM has sliding-window groups from v0.32.0 on. For rank-local sliding-window
+G2, both `offloading_v0_24` (the default) and `offloading_v0_32` follow the
+[v0.32 offloading rules](#g2-connector-profiles).
+`simple_cpu_v0_32` is rejected: vLLM's `SimpleCPUOffloadConnector`
 keeps sliding-window groups too, but replay does not model how it stores them
 block by block. Blocks and checkpoints are ranked when their store starts. A finishing request offers a cohort it could not store
 earlier and re-ranks what it stored, offered or loaded, each checkpoint just
@@ -1218,9 +1218,9 @@ RecoverSSM rings or temporary records.
 For an [MTP depth search](../../sweeper/search-space.md#mtp-draft-depth), `recommend` uses fixed block counts and absolute traffic load. The selected depth supplies the scratch count for an explicit recurrent state.
 
 Rejected: other recommendation searches, G3 offload, G2 for a recurrent state except as a
-[hybrid G2](#hybrid-g2), G2 for a sliding-window state with `kvcr` or a
-`host_offload.connector` other than `offloading_v0_24`, and speculative
-sub-block matching without an explicit full-state scratch count.
+[hybrid G2](#hybrid-g2), G2 for a sliding-window state with `kvcr` or
+`simple_cpu_v0_32`, and speculative sub-block matching without an explicit
+full-state scratch count.
 
 ## Other cache modes
 
