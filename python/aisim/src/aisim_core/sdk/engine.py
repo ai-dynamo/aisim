@@ -810,6 +810,12 @@ def compile_engine(
         transfer_policy,
         strict_provenance,
     )
+    system_spec = None
+    if database is None:
+        try:
+            system_spec = load_system_spec(system, systems_path)
+        except Exception:
+            system_spec = None
     if afd_pool_role is None:
         model = get_model(
             model_path,
@@ -817,12 +823,21 @@ def compile_engine(
             backend,
             literal_version,
             database=database,
+            system_spec=system_spec,
             **({"model_revision": profile.model_revision} if profile is not None else {}),
         )
     else:
         from aisim_core.sdk.models.afd import build_afd_model
 
-        model = build_afd_model(model_path, model_config, backend, afd_pool_role, literal_version, database=database)
+        model = build_afd_model(
+            model_path,
+            model_config,
+            backend,
+            afd_pool_role,
+            literal_version,
+            database=database,
+            system_spec=system_spec,
+        )
     if deployment is not None and forward_model == "fpm":
         from aisim_core.sdk.fpm_identity import LEGACY_EXECUTION_IDENTITY
 

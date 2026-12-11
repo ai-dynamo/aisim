@@ -100,7 +100,7 @@ python rescore.py --score rows.jsonl
 python rescore.py --summary summary.json --model MiniMaxAI/MiniMax-M3-MXFP8 --gpu h100 \
   --database-mode HYBRID --out h100_fp8_block.jsonl
 # OVERLAY: the dataset with moe_mxfp8_marlin_h100.csv appended to h100_sxm/moe/vllm/0.32.0
-CTX_PIN=vllm_modeloptmxfp8fusedmoe_marlin_marlinexperts python rescore.py --summary summary.json \
+CTX_PIN=vllm_modeloptmxfp8fusedmoe_none_marlinexperts python rescore.py --summary summary.json \
   --model MiniMaxAI/MiniMax-M3-MXFP8 --gpu h100 --database-mode HYBRID --systems-root "$OVERLAY" \
   --out h100_marlin.jsonl
 ```
@@ -110,7 +110,9 @@ CTX_PIN=vllm_modeloptmxfp8fusedmoe_marlin_marlinexperts python rescore.py --summ
 - Lanes: one H100 80GB HBM3, driver 610.43.02, vLLM 0.32.0, torch 2.13.0, Triton 3.7.1,
   FlashInfer 0.7.0.post1; collector from AISim 96f2dec9 (this branch does not change it).
   Timing is the collector's: CUDA-graph replay, 3 warmups and 6 runs for balanced routing,
-  1 and 1 for power-law.
+  1 and 1 for power-law; single physical rank (`world_size=1, rank=0`) with TP8/EP8 as
+  logical sharding (no inter-rank communication timed); cache policy follows collector
+  defaults with no explicit L2 flush (cache state at measurement start unknown).
 - The CSVs are the collector's output with CRLF line endings converted to LF; raw sha256:
   Marlin `9e6d752baec46be61eaefae2be7ec793cbc67f9d0f9d09823e58d853d2e5d3d7`,
   Humming `c17ccd3fb9079a2c69e2522469b5eb03686371e415fa9aabceb4f7388cc13b7c`.

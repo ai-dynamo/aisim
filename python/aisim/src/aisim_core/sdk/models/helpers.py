@@ -71,12 +71,79 @@ def quant_exclude_patterns(raw_config: dict) -> list:
     hf_quant = hf_quant if isinstance(hf_quant, dict) else {}
 
     return [
+        *list(quant_config.get("ignored_layers") or []),
         *list(quant_config.get("modules_to_not_convert") or []),
         *list(quant_config.get("exclude_modules") or []),
         *list(quant_config.get("ignore") or []),
+        *list(hf_quant.get("ignored_layers") or []),
         *list(hf_quant.get("exclude_modules") or []),
         *list(hf_quant.get("ignore") or []),
     ]
+
+
+_MXFP8_UNQUANTIZED_MODULES = frozenset({"lm_head", "embed_tokens", "embed_positions"})
+_MXFP8_NON_DECODER_NAMESPACES = frozenset(
+    {"vision_tower", "vision_model", "multi_modal_projector", "patch_merge_mlp", "connector"}
+)
+_MXFP8_MOE_ROUTER_SUFFIXES = (
+    ".block_sparse_moe.gate",
+    ".mlp.gate",
+    ".moe.gate",
+    ".router",
+)
+
+
+def _mxfp8_exclusion_outside_modeled_weights(pattern: object) -> bool:
+    """True only when a plain-MXFP8 exclusion stays outside modeled quantized weights.
+
+    Plain MXFP8 maps every modeled decoder projection to ``gemm=fp8_block`` and
+    every routed expert to ``moe=fp8_block``. Embeddings, ``lm_head``,
+    vision/multimodal prefixes, and MoE router gates are already modeled outside
+    those quantized tiers (router GEMMs stay BF16). Any other exclusion (for
+    example ``*.mlp.down_proj`` or ``model.layers.0.self_attn.o_proj``) leaves a
+    decoder projection or expert unquantized and cannot be represented by the
+    global ``fp8_block`` mapping.
+    """
+    if not isinstance(pattern, str) or not pattern or pattern.startswith("re:"):
+        return False
+    stripped = pattern.strip("*")
+    if not stripped:
+        return False
+    if not pattern.endswith("*") and pattern.endswith(_MXFP8_MOE_ROUTER_SUFFIXES):
+        return True
+    if "*" not in stripped:
+        clean = stripped.lstrip(".")
+        module = clean.rsplit(".", 1)[-1]
+        if module in _MXFP8_UNQUANTIZED_MODULES:
+            return True
+        namespace = clean.removeprefix("language_model.").removeprefix("model.").partition(".")[0]
+        if namespace in _MXFP8_NON_DECODER_NAMESPACES:
+            return True
+    return False
+
+
+def _validate_plain_mxfp8_exclusions(raw_config: dict) -> None:
+    """Reject plain-MXFP8 checkpoints whose exclusions cover modeled decoder or expert weights."""
+    quant_config = _get_language_quantization_config(raw_config)
+    quant_config = quant_config if isinstance(quant_config, dict) else {}
+    hf_quant_config = raw_config.get("hf_quant_config")
+    hf_quant_config = hf_quant_config if isinstance(hf_quant_config, dict) else {}
+    hf_quant = hf_quant_config.get("quantization")
+    hf_quant = hf_quant if isinstance(hf_quant, dict) else {}
+
+    for section in (quant_config, hf_quant):
+        for key in ("ignored_layers", "modules_to_not_convert", "exclude_modules", "ignore"):
+            entries = section.get(key)
+            if entries is None:
+                continue
+            if not isinstance(entries, (list, tuple)):
+                raise ValueError(f"Unsupported MXFP8 {key!r} exclusion list: expected a sequence of module names")
+            for pattern in entries:
+                if not _mxfp8_exclusion_outside_modeled_weights(pattern):
+                    raise ValueError(
+                        f"Unsupported MXFP8 exclusion {pattern!r}: plain MXFP8 fp8_block mapping "
+                        "assumes all modeled decoder projection and expert weights are quantized"
+                    )
 
 
 # Attention projection groups an exclusion pattern can cover. Exclusion
@@ -958,9 +1025,12 @@ def _infer_quant_modes_from_raw_config(raw_config: dict, architecture: str | Non
         # A plain `quant_method: mxfp8` checkpoint (E4M3 weights, one E8M0
         # scale per 32 elements) takes the same fp8_block approximation as
         # the MXFP8 layers of a mixed-precision checkpoint (owner decision
-        # 2026-08-09, _infer_mixed_precision_quant_modes). Like that path, it
-        # leaves KV cache and FMHA at their declared or default precision: the
-        # FP8 KV/FMHA rule below keys on fp8, fp8_block and nvfp4 weights only.
+        # 2026-08-09, _infer_mixed_precision_quant_modes). Reject exclusions
+        # covering modeled decoder projections or experts before applying the
+        # global fp8_block modes. Like the mixed-precision path, it leaves KV
+        # cache and FMHA at their declared or default precision: the FP8
+        # KV/FMHA rule below keys on fp8, fp8_block and nvfp4 weights only.
+        _validate_plain_mxfp8_exclusions(raw_config)
         overrides["gemm_quant_mode"] = common.GEMMQuantMode.fp8_block
         overrides["moe_quant_mode"] = common.MoEQuantMode.fp8_block
     elif quant_algo == "nvfp4":

@@ -2388,3 +2388,49 @@ def test_grouped_sizing_requires_declared_kv_dtype_and_dynamic_scale_bounds(tmp_
     unknown_scales = derive_profile(dynamic, _request(), _runtime(cache_block_sizes={"sliding_attention": 16}))
     assert "cache_groups" in unknown_scales.missing
     assert "nonstandard KV" in unknown_scales.missing["cache_groups"]
+
+
+def test_plain_mxfp8_records_fp8_block_weight_identity_and_rejects_decoder_exclusions(tmp_path):
+    config = _config(
+        tmp_path,
+        quantization_config={
+            "quant_method": "mxfp8",
+            "activation_scheme": "dynamic",
+            "weight_block_size": [1, 32],
+            "ignored_layers": ["lm_head", "model.embed_tokens"],
+        },
+    )
+    draft = derive_profile(config, _request(), _runtime(weights_bytes=1024))
+    assert draft.resolved["gemm_quant_mode"] == "fp8_block"
+    assert draft.resolved["moe_quant_mode"] == "fp8_block"
+    assert "checkpoint/FPM" in draft.sources["gemm_quant_mode"]
+
+    # Also cover the source_files / processed quant_algo branch in _precision_facts.
+    proc_dir = tmp_path / "proc"
+    proc_dir.mkdir()
+    processed = _config(proc_dir, quantization_config={"quant_method": "mxfp8", "weight_block_size": [1, 32]})
+    from dataclasses import replace
+
+    with_sources = replace(
+        processed,
+        raw={**processed.raw, "quant_algo": "mxfp8"},
+        source_files={"config.json": processed.sha256},
+    )
+    draft_src = derive_profile(with_sources, _request(), _runtime(weights_bytes=1024))
+    assert draft_src.resolved["gemm_quant_mode"] == "fp8_block"
+    assert draft_src.resolved["moe_quant_mode"] == "fp8_block"
+    assert "checkpoint/FPM" in draft_src.sources["gemm_quant_mode"]
+
+    excl_dir = tmp_path / "excl"
+    excl_dir.mkdir()
+    excluded = _config(
+        excl_dir,
+        quantization_config={
+            "quant_method": "mxfp8",
+            "activation_scheme": "dynamic",
+            "weight_block_size": [1, 32],
+            "ignored_layers": ["*.mlp.down_proj"],
+        },
+    )
+    with pytest.raises(ValueError, match="Unsupported MXFP8 exclusion"):
+        derive_profile(excluded, _request(), _runtime(weights_bytes=1024))

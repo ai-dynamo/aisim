@@ -233,7 +233,7 @@ def _shared_copy(op, inter, hidden, count):
     return type(op)(*args, **kwargs)
 
 
-def build_afd_model(model_path, config, backend, role, backend_version=None, database=None):
+def build_afd_model(model_path, config, backend, role, backend_version=None, database=None, system_spec=None):
     from aisim_core.sdk.models import _reject_unmodeled_mxfp8, get_model
 
     if role not in ("a", "f") or backend != "sglang":
@@ -257,7 +257,9 @@ def build_afd_model(model_path, config, backend, role, backend_version=None, dat
     )
     model = get_model(model_path, reference_cfg, backend, backend_version)
     # The reference model is built without a database; apply the MXFP8 GPU check with the pool's.
-    _reject_unmodeled_mxfp8(info.get("raw_config", {}), model.config, backend, database)
+    _reject_unmodeled_mxfp8(
+        info.get("raw_config", {}), model.config, backend, database, is_moe=True, system_spec=system_spec
+    )
     if role == "a" and hasattr(model, "_resolve_dims"):
         dimensions = model._resolve_dims(reference_tp)
         for key, value in dimensions.items():

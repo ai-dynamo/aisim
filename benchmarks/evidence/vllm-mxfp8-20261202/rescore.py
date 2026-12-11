@@ -27,14 +27,18 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
-PREFIX = {"MiniMaxAI/MiniMax-M3-MXFP8": "minimaxm3"}  # Hugging Face ID -> InferenceX model prefix
+PREFIX = {
+    "MiniMaxAI/MiniMax-M3-MXFP8": "minimaxm3"
+}  # Hugging Face ID -> InferenceX model prefix
 
 
 def run_meta(run_id, cache):
     path = cache / f"run_{run_id}.json"
     if not path.exists():
         path.write_bytes(
-            subprocess.check_output(["gh", "api", f"repos/SemiAnalysisAI/InferenceX/actions/runs/{run_id}"])
+            subprocess.check_output(
+                ["gh", "api", f"repos/SemiAnalysisAI/InferenceX/actions/runs/{run_id}"]
+            )
         )
     return json.loads(path.read_text())
 
@@ -87,9 +91,12 @@ def silicon_row(row, cache):
         **shape,
     )
     config = dict(model=PREFIX[row["model"]], offload_mode="off", **common)
-    key = json.dumps([row["topology"]["id"], row["isl"], row["osl"], point["concurrency"]])
+    key = json.dumps(
+        [row["topology"]["id"], row["isl"], row["osl"], point["concurrency"]]
+    )
     return SiliconRow(
-        config_id="pub:" + hashlib.sha1(json.dumps(config, sort_keys=True).encode()).hexdigest()[:12],
+        config_id="pub:"
+        + hashlib.sha1(json.dumps(config, sort_keys=True).encode()).hexdigest()[:12],
         bench_id="pub:" + hashlib.sha1(key.encode()).hexdigest()[:12],
         isl=row["isl"],
         osl=row["osl"],
@@ -104,7 +111,10 @@ def silicon_row(row, cache):
         head_sha=meta["head_sha"],
         head_branch=meta.get("head_branch"),
         workflow_url=meta.get("html_url"),
-        metrics={"mean_ttft": point["measured"]["ttft_ms"] / 1000, "mean_tpot": point["measured"]["tpot_ms"] / 1000},
+        metrics={
+            "mean_ttft": point["measured"]["ttft_ms"] / 1000,
+            "mean_tpot": point["measured"]["tpot_ms"] / 1000,
+        },
         infx_config=config,
         **common,
     )
@@ -117,7 +127,10 @@ def predict(job):
         import scripts.e2e_accuracy.source.replay as replay_source
 
         projected = replay_source.engine_args
-        replay_source.engine_args = lambda *a: {**projected(*a), "aic_database_mode": database_mode}
+        replay_source.engine_args = lambda *a: {
+            **projected(*a),
+            "aic_database_mode": database_mode,
+        }
     if systems_root:
         from aisim_core.sdk import perf_database
 
@@ -129,8 +142,12 @@ def predict(job):
 
     started = time.time()
     try:
-        version = get_latest_database_version(system=deployment["system"], backend=deployment["backend"])
-        spec = replay_spec(deployment, version, replay.BackendDeploymentSpec, replay.ReplaySpec)
+        version = get_latest_database_version(
+            system=deployment["system"], backend=deployment["backend"]
+        )
+        spec = replay_spec(
+            deployment, version, replay.BackendDeploymentSpec, replay.ReplaySpec
+        )
         runner = EngineReplayRunnerFactory().create(0)
         try:
             metrics = runner.run(spec).metrics
@@ -146,7 +163,9 @@ def predict(job):
             seconds=round(time.time() - started, 1),
         )
     except Exception as error:
-        return dict(status="failed", error=f"{type(error).__name__}: {str(error)[:600]}")
+        return dict(
+            status="failed", error=f"{type(error).__name__}: {str(error)[:600]}"
+        )
 
 
 def rescore(args):
@@ -175,7 +194,8 @@ def rescore(args):
             infx_run_id=point["infx_run_id"],
             measured={k: point["measured"][k] for k in ("ttft_ms", "tpot_ms")},
             published=dict(
-                status=point["status"], **{k: (point["aisim"] or {}).get(k) for k in ("ttft_ms", "tpot_ms")}
+                status=point["status"],
+                **{k: (point["aisim"] or {}).get(k) for k in ("ttft_ms", "tpot_ms")},
             ),
         )
         try:
@@ -183,25 +203,42 @@ def rescore(args):
                 silicon_row(row, args.cache), source, allow_estimated_defaults=True
             )
             if issues:
-                record["local"] = dict(status="unsupported", error=json.dumps(issues)[:600])
+                record["local"] = dict(
+                    status="unsupported", error=json.dumps(issues)[:600]
+                )
             else:
+                record["configuration_quality"] = deployment.get(
+                    "configuration_quality"
+                )
+                record["estimated_defaults"] = deployment.get("estimated_defaults", [])
                 jobs.append((len(records), deployment))
         except Exception as error:
-            record["local"] = dict(status="unresolved", error=f"{type(error).__name__}: {str(error)[:600]}")
+            record["local"] = dict(
+                status="unresolved", error=f"{type(error).__name__}: {str(error)[:600]}"
+            )
         records.append(record)
     with ProcessPoolExecutor(max_workers=args.workers) as pool:
-        results = pool.map(predict, [(d, args.systems_root, args.database_mode) for _, d in jobs])
+        results = pool.map(
+            predict, [(d, args.systems_root, args.database_mode) for _, d in jobs]
+        )
         for (index, _), result in zip(jobs, results, strict=True):
             records[index]["local"] = result
     args.out.write_text("".join(json.dumps(r) + "\n" for r in records))
-    print(Counter(r["local"]["status"] for r in records), f"multinode rows skipped: {skipped}")
+    print(
+        Counter(r["local"]["status"] for r in records),
+        f"multinode rows skipped: {skipped}",
+    )
 
 
 def score(path):
     records = [json.loads(line) for line in Path(path).read_text().splitlines()]
     print(path, dict(Counter(r["local"]["status"] for r in records)))
     for name in ("published", "local"):
-        rows = [r for r in records if r[name].get("status") == "success" and r[name].get("ttft_ms")]
+        rows = [
+            r
+            for r in records
+            if r[name].get("status") == "success" and r[name].get("ttft_ms")
+        ]
         if not rows:
             print(f"  {name}: no successful rows")
             continue
@@ -209,20 +246,33 @@ def score(path):
         for metric in ("ttft_ms", "tpot_ms"):
             ratios = [r[name][metric] / r["measured"][metric] for r in rows]
             mape = statistics.mean(abs(x - 1) for x in ratios) * 100
-            out.append(f"{metric[:4].upper()} MAPE {mape:.1f}% median pred/meas {statistics.median(ratios):.3f}")
+            out.append(
+                f"{metric[:4].upper()} MAPE {mape:.1f}% median pred/meas {statistics.median(ratios):.3f}"
+            )
         print(", ".join(out))
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--score", nargs="+", help="score existing output files and exit")
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument(
+        "--score", nargs="+", help="score existing output files and exit"
+    )
     parser.add_argument("--summary", type=Path)
     parser.add_argument("--model")
     parser.add_argument("--gpu", action="append")
     parser.add_argument("--framework", action="append", help="default: vllm")
-    parser.add_argument("--systems-root", help="performance-database root, for an overlay with added rows")
-    parser.add_argument("--database-mode", help="override the campaign's SILICON mode, e.g. HYBRID")
-    parser.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) // 2))
+    parser.add_argument(
+        "--systems-root",
+        help="performance-database root, for an overlay with added rows",
+    )
+    parser.add_argument(
+        "--database-mode", help="override the campaign's SILICON mode, e.g. HYBRID"
+    )
+    parser.add_argument(
+        "--workers", type=int, default=max(1, (os.cpu_count() or 2) // 2)
+    )
     parser.add_argument("--cache", type=Path, default=Path(".rescore-cache"))
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
