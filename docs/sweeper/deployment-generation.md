@@ -202,9 +202,20 @@ Pin the generated configuration version to the serving runtime. With vLLM
 0.11.0 and newer templates (including unversioned/`current`), an explicit `kv_cache_dtype: bfloat16` renders
 `--kv-cache-dtype bfloat16`, so checkpoint FP8 KV metadata cannot replace that
 selection through `auto`. Explicit `fp8` and `auto` remain unchanged.
-The 0.10.2 template retains the BF16-to-`auto` compatibility mapping because
-that runtime does not accept literal `bfloat16`. Verify the runtime's observed
-cache precision before collecting timings.
+CLI acceptance alone does not establish attention-backend support: dense CUDA
+FlashAttention supports literal BF16 starting with vLLM 0.15.0. When lowering
+Sweeper candidates for older releases, the generator uses `auto` only if the
+checkpoint declares BF16 and has no quantized KV metadata. Otherwise it rejects
+the candidate because it cannot preserve the evaluated precision. The 0.10.2
+template also retains its BF16-to-`auto` compatibility mapping for direct calls.
+Verify the runtime's observed cache precision before collecting timings.
+
+Resolved estimator precision takes precedence over the candidate's top-level
+selection. A fitted estimator's `unknown` precision leaves that selection or
+the runtime default in place. Disaggregated vLLM candidates must lower to
+matching prefill and decode cache dtype strings, including `auto`, because
+NIXL checks those strings during its compatibility handshake. Re-evaluate a
+candidate with matching dtypes if deployment generation rejects a mismatch.
 See the [FPM precision contract](../perf-model/fpm-self-service/implementation.md#plan-preview-and-explicitly-execute).
 
 ### SGLang CUDA graph versions

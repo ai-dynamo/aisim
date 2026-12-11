@@ -138,7 +138,7 @@ def test_vllm_candidate_cache_dtype_in_launch_artifacts(dtype, version):
 
 
 @pytest.mark.parametrize("top_level_dtype", [None, "bfloat16"])
-def test_vllm_disagg_preserves_each_roles_resolved_cache_dtype(top_level_dtype):
+def test_vllm_disagg_preserves_matched_resolved_cache_dtypes(top_level_dtype):
     request = from_sweeper_candidate(
         _disagg_candidate(
             backend="vllm",
@@ -147,7 +147,7 @@ def test_vllm_disagg_preserves_each_roles_resolved_cache_dtype(top_level_dtype):
             kvcache_quant_mode=top_level_dtype,
             forward_pass_estimators={
                 "prefill": {"config": {"kvcache_quant_mode": "fp8"}},
-                "decode": {"config": {"kvcache_quant_mode": "bfloat16"}},
+                "decode": {"config": {"kvcache_quant_mode": "fp8"}},
             },
             adapters={},
         ),
@@ -156,10 +156,90 @@ def test_vllm_disagg_preserves_each_roles_resolved_cache_dtype(top_level_dtype):
         deployment_target="llm-d-kustomize",
     )
     artifacts = generate_from_request(request)
-    for role, dtype in (("prefill", "fp8"), ("decode", "bfloat16")):
+    for role in ("prefill", "decode"):
         patch = yaml.safe_load(artifacts[f"patch-{role}.yaml"])
         args = patch["spec"]["template"]["spec"]["containers"][0]["args"]
-        assert args[args.index("--kv-cache-dtype") + 1] == dtype
+        assert args[args.index("--kv-cache-dtype") + 1] == "fp8"
+
+
+@pytest.mark.parametrize("target", ["dynamo-j2", "dynamo-python", "llm-d-kustomize", "slurm"])
+@pytest.mark.parametrize(
+    ("prefill_dtype", "decode_dtype"),
+    [("fp8", "bfloat16"), ("fp8", None), (None, "fp8"), ("auto", "bfloat16")],
+)
+def test_vllm_disagg_rejects_incompatible_nixl_cache_dtypes(target, prefill_dtype, decode_dtype):
+    candidate = _disagg_candidate(
+        backend="vllm",
+        backend_version="0.20.1",
+        model_name="Qwen/Qwen3-8B",
+        forward_pass_estimators={
+            "prefill": {"config": {"kvcache_quant_mode": prefill_dtype}},
+            "decode": {"config": {"kvcache_quant_mode": decode_dtype}},
+        },
+        adapters={},
+    )
+    with pytest.raises(SweeperCandidateError, match="NixlConnector requires matching prefill/decode KV cache dtype"):
+        from_sweeper_candidate(
+            candidate,
+            workload={"isl": 128, "osl": 16},
+            model_facts=ModelFacts(is_moe=False),
+            deployment_target=target,
+        )
+
+
+@pytest.mark.parametrize("version", ["0.10.2", "0.11.0", "0.12.0", "0.14.0", "0.15.0"])
+@pytest.mark.parametrize("dtype", ["bf16", "bfloat16"])
+def test_vllm_bf16_checkpoint_uses_supported_cache_dtype(version, dtype):
+    request = from_sweeper_candidate(
+        _agg_candidate(model_name="Qwen/Qwen3-8B", kvcache_quant_mode=dtype, backend_version=version),
+        workload={"isl": 128, "osl": 16},
+        model_facts=ModelFacts(is_moe=False),
+        generator_overrides={"K8sConfig": {"k8s_image": f"example/vllm:{version}"}},
+    )
+    artifacts = generate_from_request(request)
+    expected = "bfloat16" if version == "0.15.0" else "auto"
+    for name in ("run_0.sh", "k8s_deploy.yaml"):
+        assert re.search(rf"--kv-cache-dtype['\"]?\s+(?:-\s+)?['\"]?{expected}\b", artifacts[name])
+
+
+@pytest.mark.parametrize("top_level_dtype", [None, "auto", "fp8", "bfloat16"])
+def test_vllm_unknown_estimator_dtype_preserves_launch_selection(top_level_dtype):
+    request = from_sweeper_candidate(
+        _agg_candidate(
+            kvcache_quant_mode=top_level_dtype,
+            forward_pass_estimators={"agg": {"config": {"kvcache_quant_mode": "unknown"}}},
+        ),
+        workload={"isl": 128, "osl": 16},
+        model_facts=ModelFacts(is_moe=False),
+    )
+    assert request.topology.roles["agg"].extra.get("kv_cache_dtype") == top_level_dtype
+    artifacts = generate_from_request(request)
+    assert "unknown" not in artifacts["run_0.sh"]
+    if top_level_dtype is None:
+        assert "--kv-cache-dtype" not in artifacts["run_0.sh"]
+    else:
+        assert re.search(rf"--kv-cache-dtype ['\"]?{top_level_dtype}\b", artifacts["run_0.sh"])
+
+
+@pytest.mark.parametrize(
+    "raw_config",
+    [
+        {"torch_dtype": "float16"},
+        {},
+        {"torch_dtype": "bfloat16", "kv_cache_quant_algo": "fp8"},
+        {"text_config": {"dtype": "float16"}, "torch_dtype": "bfloat16"},
+    ],
+)
+def test_vllm_older_bf16_requires_lossless_auto(monkeypatch, raw_config):
+    from aisim_core.sdk import utils
+
+    monkeypatch.setattr(utils, "_load_model_config_from_model_path", lambda *args, **kwargs: raw_config)
+    with pytest.raises(SweeperCandidateError, match="verified BF16 checkpoint"):
+        from_sweeper_candidate(
+            _agg_candidate(kvcache_quant_mode="bfloat16", backend_version="0.12.0"),
+            workload={"isl": 128, "osl": 16},
+            model_facts=ModelFacts(is_moe=False),
+        )
 
 
 @pytest.mark.parametrize("version", ["0.10.2", "0.20.1"])
@@ -197,7 +277,7 @@ def test_llmd_data_parallel_args_match_gpu_allocation(version, mode):
         assert args[args.index("--tensor-parallel-size") + 1] == "1"
 
 
-@pytest.mark.parametrize(("dtype", "version"), [("bfloat16", "0.10.2"), ("nvfp4", "0.19.0"), ("int8", "0.34.0")])
+@pytest.mark.parametrize(("dtype", "version"), [("nvfp4", "0.19.0"), ("int8", "0.34.0")])
 def test_vllm_candidate_refuses_unrepresentable_dtype(dtype, version):
     with pytest.raises(SweeperCandidateError, match="KV cache dtype|kvcache_quant_mode"):
         from_sweeper_candidate(

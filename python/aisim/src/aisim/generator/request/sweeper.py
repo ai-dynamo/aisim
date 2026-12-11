@@ -114,6 +114,48 @@ def _flatten_overrides(overrides: Mapping[str, Any] | None) -> dict[str, Any]:
     return raw
 
 
+def _vllm_cache_dtype(config: Mapping[str, Any], role: str, backend_version: str) -> str | None:
+    dtype = config.get("kvcache_quant_mode")
+    # Fitted estimators use "unknown" as an identity sentinel, not a serving
+    # choice. Only a known resolved precision supersedes the user's selection.
+    estimator = (config.get("forward_pass_estimators") or {}).get(role) or {}
+    resolved_dtype = (estimator.get("config") or {}).get("kvcache_quant_mode")
+    if resolved_dtype not in (None, "unknown"):
+        dtype = resolved_dtype
+    if dtype is None:
+        return None
+    dtype = "bfloat16" if dtype == "bf16" else dtype
+    if dtype not in ("auto", "bfloat16", "fp8", "nvfp4"):
+        raise SweeperCandidateError(f"vLLM cannot represent candidate.config.kvcache_quant_mode={dtype!r}")
+    minimum = {"bfloat16": "0.15.0", "nvfp4": "0.20.0rc1"}
+    if dtype not in minimum or backend_version == "current":
+        return dtype
+    try:
+        supported = Version(backend_version) >= Version(minimum[dtype])
+    except InvalidVersion as exc:
+        raise SweeperCandidateError(f"cannot verify KV cache dtype for vLLM {backend_version!r}") from exc
+    if supported:
+        return dtype
+    if dtype == "bfloat16":
+        # The older dense CUDA backends cannot execute literal BF16, even in
+        # releases whose CLI accepts it. Auto is lossless only for a BF16
+        # checkpoint without a quantized KV prescription.
+        from aisim_core.sdk.utils import _load_model_config_from_model_path
+
+        try:
+            raw = _load_model_config_from_model_path(config["model_name"], include_processor=False)
+        except Exception as exc:
+            raise SweeperCandidateError("cannot verify that vLLM auto preserves BF16 KV cache precision") from exc
+        text = raw.get("text_config") or raw
+        model_dtype = text.get("dtype") or text.get("torch_dtype") or raw.get("dtype") or raw.get("torch_dtype")
+        if model_dtype == "bfloat16" and raw.get("kv_cache_quant_algo") is None:
+            return "auto"
+    raise SweeperCandidateError(
+        f"explicit {dtype} KV cache dtype requires vLLM >= {minimum[dtype]}; "
+        "older BF16 deployments require a verified BF16 checkpoint without quantized KV metadata"
+    )
+
+
 def _role_sizing(
     config: Mapping[str, Any],
     role: str,
@@ -181,27 +223,10 @@ def _role_sizing(
         "disable_prefix_cache": not bool(config.get(f"{role}_enable_prefix_caching")),
         **cp_params,
     }
-    dtype = config.get("kvcache_quant_mode")
     if backend == "vllm":
-        # FPM profiles can resolve a different cache precision for each role
-        # without setting the user's top-level quantization override.
-        estimator = (config.get("forward_pass_estimators") or {}).get(role) or {}
-        resolved_dtype = (estimator.get("config") or {}).get("kvcache_quant_mode")
-        if resolved_dtype is not None:
-            dtype = resolved_dtype
-    if backend == "vllm" and dtype is not None:
-        minimum = {"bfloat16": "0.11.0", "nvfp4": "0.20.0rc1"}
-        dtype = "bfloat16" if dtype == "bf16" else dtype
-        if dtype not in ("auto", "bfloat16", "fp8", "nvfp4"):
-            raise SweeperCandidateError(f"vLLM cannot represent candidate.config.kvcache_quant_mode={dtype!r}")
-        if dtype in minimum and backend_version != "current":
-            try:
-                supported = Version(backend_version) >= Version(minimum[dtype])
-            except InvalidVersion as exc:
-                raise SweeperCandidateError(f"cannot verify KV cache dtype for vLLM {backend_version!r}") from exc
-            if not supported:
-                raise SweeperCandidateError(f"explicit {dtype} KV cache dtype requires vLLM >= {minimum[dtype]}")
-        extra["kv_cache_dtype"] = dtype
+        dtype = _vllm_cache_dtype(config, role, backend_version)
+        if dtype is not None:
+            extra["kv_cache_dtype"] = dtype
     # An unset block size delegates selection to the backend at startup.
     if tokens_per_block is not None:
         extra["tokens_per_block"] = tokens_per_block
@@ -421,6 +446,16 @@ def from_sweeper_candidate(
         roles[role] = sizing
         workers[role] = count
         expected_gpus += count * int(sizing.extra["gpus_per_worker"])
+
+    if backend == "vllm" and mode == "disagg":
+        # All vLLM P/D targets use NixlConnector, which hashes the configured
+        # dtype string. Even auto and explicit BF16 can fail the handshake.
+        cache_dtypes = {role: sizing.extra.get("kv_cache_dtype", "auto") for role, sizing in roles.items()}
+        if cache_dtypes["prefill"] != cache_dtypes["decode"]:
+            raise SweeperCandidateError(
+                "NixlConnector requires matching prefill/decode KV cache dtype settings; "
+                f"got {cache_dtypes}. Re-evaluate the candidate with matching cache dtypes."
+            )
 
     if backend == "sglang":
         # Keep the prefill ceiling separate from an explicitly evaluated chunk.
