@@ -1544,6 +1544,25 @@ fn resumed_checkpoint_prices_each_allocation_phase() {
                 let (mut seed, mut seed_lease) = request(parent, 65, 64, true, 0);
                 allocated(manager.allocate_lease(parent, &mut seed_lease, 64, 0));
                 manager.finalize_lease_computed_prefix(parent, &mut seed, &mut seed_lease, 0, 64);
+                manager.begin_step();
+                if capacity >= 12 {
+                    let active_cost = manager.get_lease_prefill_cost(&sequence, &lease);
+                    assert_eq!(active_cost.cached_tokens, 64);
+                    assert_eq!(active_cost.active_cached_tokens, 64);
+                    // First: 3 token + working + checkpoint, less one active
+                    // token page = 8 new blocks. Later: 4 token + two working
+                    // states, less that same page = 9, after the checkpoint.
+                    assert_eq!(
+                        manager.admission_requirement(
+                            &lease,
+                            &sequence,
+                            &active_cost,
+                            0,
+                            128.into()
+                        ),
+                        AllocationRequirement::Blocks(9)
+                    );
+                }
                 manager.finish_lease(parent, seed_lease);
                 manager.begin_step();
             }

@@ -1258,7 +1258,14 @@ impl VllmKvManager {
             let later = if first_end < known_tokens {
                 // The source copies have gone. Later rotation holds the
                 // request's own working state alongside its next destination.
-                token_peak
+                // A first-pass checkpoint is also gone before rotation;
+                // it cannot coexist with the later token footprint.
+                let later_tokens = if checkpoint.is_some() {
+                    token_blocks
+                } else {
+                    token_peak
+                };
+                later_tokens
                     .saturating_sub(discount)
                     .saturating_add(manager.blocks_per_state)
                     .saturating_add(manager.admission_overhead(

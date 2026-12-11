@@ -2272,7 +2272,10 @@ impl VllmCore {
         // because that path can emit the lifecycle signal.
         let output_capacity_hint = self.output_capacity_hint(prompt_len, max_output_tokens);
         let reuse_block_hashes = self.args.enable_prefix_caching
-            && self.args.prefix_match_unit == Some(self.args.block_size);
+            && self.args.prefix_match_unit == Some(self.args.block_size)
+            // Grouped caches extend their hashes through generated output.
+            // Only prompt-scoped hashes can borrow the original identities.
+            && self.kv_manager.grouped_prefix_rules().is_none();
         let prefix_tokens = self
             .args
             .prefix_match_unit
