@@ -1739,6 +1739,18 @@ def test_duplicate_failure_cache_preserves_transient_retries(monkeypatch, capsys
     assert "Search coverage: 4/4 suggestions" in captured.out
 
 
+def test_budgeted_bayesian_search_finishes_a_nine_point_space_in_one_round(monkeypatch):
+    branch = _branch(_pc())
+    branch.knob_choices.update(agg_max_num_batched_tokens=[2048, 4096, 8192], agg_max_num_seqs=[32, 64, 128])
+    _stub(monkeypatch, branch)
+    runner = _FakeRunner()
+    result = Sweeper(runner_factory=_FakeRunnerFactory(runner), show_progress=False).run(
+        _config(max_trials=320, candidates_per_round=16, max_eval_seconds=None, algorithm="bayesian"),
+    )
+    assert runner.calls == result.counts.feasible == 9
+    assert result.counts.cache_hits == 0
+
+
 def test_random_retries_transient_failure_before_exhausting_space(monkeypatch):
     from dataclasses import replace
 

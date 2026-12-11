@@ -30,7 +30,7 @@ import os
 import random
 from bisect import bisect_left
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from itertools import product
@@ -980,13 +980,14 @@ class ConditionalBranchSampler:
         sampler_factory: Callable[[BranchSpace, str, int], BranchSampler],
         study_id: str,
         seed: int,
+        arms: list[tuple[str, BranchSpace]] | None = None,
     ) -> None:
         self.branch = branch
         self._cursor = 0
         self._samplers: list[BranchSampler] = []
         self._fixed_arms: set[int] = set()
         self._used_fixed_arms: set[int] = set()
-        for arm_id, arm in _expand_conditional_arms(branch):
+        for arm_id, arm in arms if arms is not None else _expand_conditional_arms(branch):
             if (
                 arm.parallel_pinned
                 and all(len(values) == 1 for values in arm.knob_choices.values())
@@ -1110,6 +1111,21 @@ class ConditionalBranchSampler:
             retry(handle.inner_suggestion)
 
 
+def _fits_in_batch(arms: Iterable[BranchSpace], batch_size: int) -> bool:
+    """A conservative upper bound. Correlated or repeated choices can only reduce it."""
+    remaining = batch_size
+    for arm in arms:
+        if any(lo != hi for lo, hi in arm.float_ranges.values()):
+            return False
+        points = len(arm.parallel_configs) * math.prod(len(values) for values in arm.knob_choices.values())
+        for bounds in arm.integer_ranges.values():
+            points *= len(bounds) if isinstance(bounds, IntegerRangeUnion) else bounds[1] - bounds[0] + 1
+        remaining -= points
+        if remaining < 0:
+            return False
+    return True
+
+
 def make_branch_sampler(
     branch: BranchSpace,
     *,
@@ -1117,6 +1133,7 @@ def make_branch_sampler(
     objectives: list[tuple[str, bool]] | None = None,
     algorithm: str | None = None,
     seed: int = 42,
+    first_batch_size: int | None = None,
 ) -> BranchSampler:
     """Construct the default (Vizier) sampler for a branch. ``objectives`` (name, maximize)
     pairs default to a single maximized ``"objective"``; pass >=2 for a Pareto study."""
@@ -1125,6 +1142,16 @@ def make_branch_sampler(
         return SmallestFirstBranchSampler(branch, seed=seed)
 
     bound = _QualifyingBound() if branch.prefer_smallest else None
+    conditional = branch.conditional_dimensions or branch.scheduler_domains or branch.prefill_interval_choices
+    arms = _expand_conditional_arms(branch) if conditional else None
+    # With every legal point in the first ask, no observation can guide a
+    # later choice. The finite sampler visits each point once and signals exhaustion.
+    if (
+        algorithm == "bayesian"
+        and first_batch_size is not None
+        and _fits_in_batch((arm for _, arm in arms) if arms is not None else (branch,), first_batch_size)
+    ):
+        algorithm = "random"
 
     def construct(flat_branch: BranchSpace, flat_study_id: str, flat_seed: int) -> BranchSampler:
         if flat_branch.prefer_smallest:
@@ -1153,10 +1180,11 @@ def make_branch_sampler(
             seed=flat_seed,
         )
 
-    if branch.conditional_dimensions or branch.scheduler_domains or branch.prefill_interval_choices:
+    if arms is not None:
         return ConditionalBranchSampler(
             branch,
             sampler_factory=construct,
+            arms=arms,
             study_id=study_id,
             seed=seed,
         )
