@@ -303,13 +303,18 @@ statistics, and leave out the fixture's MoE, sparse-attention and KV dtype
 settings. The two evidence files are kept byte for byte as the workers loaded
 them, so their source is recorded here and in the adjacent `README.md`.
 
-## TensorRT-LLM PyExecutor overlap scheduling, MTP draft budget and attention-DP routing
+## TensorRT-LLM PyExecutor overlap scheduling, MTP draft budget, forced acceptance and attention-DP routing
 
 The paths in this entry are relative to the repository root. The TensorRT-LLM
 overlap-scheduler batch depth in `crates/core/src/engine/config.rs`, the
 one-model MTP first-token, draft-budget and whole-round rules in
 `crates/core/src/engine/scheduler/vllm/{policy.rs,core.rs}` and their tests in
-`crates/core/src/engine/scheduler/vllm/tests.rs`, the `trtllm_adp` placement in
+`crates/core/src/engine/scheduler/vllm/tests.rs`, the forced speculative
+acceptance (`nextn_acceptance_sampling: trtllm_forced`) in
+`crates/core/src/engine/common/speculative.rs`,
+`crates/core/src/engine/scheduler/vllm/{policy.rs,core.rs}` and
+`crates/core/src/engine/config.rs` and its tests in
+`crates/core/src/engine/runtime.rs`, the `trtllm_adp` placement in
 `crates/core/src/replay/core/round_robin.rs` and
 `crates/core/src/replay/replayer.rs`, and the descriptions in
 `docs/replay/engine/{workers.md,speculation.md}` and
@@ -322,12 +327,15 @@ Original paths: `tensorrt_llm/_torch/pyexecutor/py_executor.py`
 (`_executor_loop_overlap`, `_prepare_and_schedule_batch`),
 `tensorrt_llm/_torch/pyexecutor/scheduler/{scheduler_v2.py,adp_router.py}`,
 `tensorrt_llm/_torch/pyexecutor/_util.py` (`should_enable_overlap_headroom`)
-and `tensorrt_llm/_torch/speculative/{mtp.py,interface.py}`.
+and `tensorrt_llm/_torch/speculative/{mtp.py,interface.py,fused_accept.py}`
+(`_ensure_force_accept_rng_state`, `_apply_force_accepted_tokens`, the
+strict-accept kernel).
 Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 Licensed under Apache-2.0; the full license is reproduced in `LICENSE`.
 Upstream license: https://github.com/NVIDIA/TensorRT-LLM/blob/7a44720abe0f72f78f45a9db4cf95d1d443aec77/LICENSE
 Modified for the shared replay scheduler core and per-arrival placement in
-virtual time. No TensorRT-LLM code is vendored.
+virtual time; the forced-acceptance pool values come from SplitMix64, not
+`torch.rand`. No TensorRT-LLM code is vendored.
 
 ## AIPerf AgentX snapshot oracle
 

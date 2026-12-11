@@ -14,6 +14,7 @@ import itertools
 import json
 import math
 import operator
+import warnings
 from collections.abc import Mapping
 from functools import partial
 from typing import Annotated, Any, Literal
@@ -57,6 +58,7 @@ NonNegativeFloat = Annotated[float, Field(strict=True, ge=0, allow_inf_nan=False
 Fraction = Annotated[float, Field(strict=True, gt=0, le=1, allow_inf_nan=False)]
 EngineMode = Literal["aggregated", "disaggregated"]
 Backend = Literal["vllm", "sglang", "trtllm"]
+NextnAcceptanceSampling = Literal["independent", "trtllm_forced"]
 KvBytesPerToken = PositiveInt | Literal["auto"]
 AFDExpertParallel = PositiveInt | Literal["n_f_nodes", "f_gpu_count"]
 
@@ -1126,14 +1128,32 @@ class TokenizationConfig(StrictModel):
 
 
 class ExtraCpuOverheadConfig(StrictModel):
-    """Unqueued serving-path CPU time before the engine: HTTP receive and first-chunk work."""
+    """Unqueued serving-path CPU time before the engine: HTTP receive and first-chunk work.
+
+    ``jitter_ms`` adds a uniform per-request spread in ``[0, jitter_ms)`` on top.
+    """
 
     base_ms: NonNegativeFloat = 0.0
     per_input_token_us: NonNegativeFloat = 0.0
+    jitter_ms: NonNegativeFloat = 0.0
 
     @property
     def active(self) -> bool:
-        return bool(self.base_ms or self.per_input_token_us)
+        return bool(self.base_ms or self.per_input_token_us or self.jitter_ms)
+
+    @property
+    def jitter_only(self) -> bool:
+        return self.model_fields_set == {"jitter_ms"}
+
+    @model_serializer(mode="wrap")
+    def _serialize_overhead(self, handler: Any):
+        payload = handler(self)
+        if self.jitter_only:
+            payload.pop("base_ms", None)
+            payload.pop("per_input_token_us", None)
+        elif self.jitter_ms == 0:
+            payload.pop("jitter_ms", None)
+        return payload
 
 
 class DetokenizationConfig(StrictModel):
@@ -1206,6 +1226,9 @@ class EstimatorPolicyConfig(StrictModel):
         # False across saved configuration round trips.
         if "enable_eplb" not in self.model_fields_set:
             payload.pop("enable_eplb", None)
+        # The default keeps saved configurations byte-identical.
+        if payload.get("nextn_acceptance_sampling") == "independent":
+            payload.pop("nextn_acceptance_sampling")
         return payload
 
     @model_validator(mode="after")
@@ -1360,6 +1383,9 @@ class EnginePredictionConfig(EstimatorPolicyConfig):
     strict_provenance: StrictBool | None = None
     context_length: PositiveInt | Literal["max"] = "max"
     speculation: SpeculationConfig | None = None
+    # How MTP rounds draw accepted drafts: per-rank streams, or TensorRT-LLM's
+    # forced acceptance shared by every attention-DP rank.
+    nextn_acceptance_sampling: NextnAcceptanceSampling = "independent"
     workers: WorkersPredictionConfig = Field(default_factory=WorkersPredictionConfig)
     kv_transfer: KvTransferConfig | None = None
     tokenization: TokenizationConfig | None = None
@@ -1415,6 +1441,8 @@ class EnginePredictionConfig(EstimatorPolicyConfig):
                 "engine.tokenization, engine.extra_cpu_overhead and SGLang frontend stages all price "
                 "request-path CPU time; use one"
             )
+        if self.nextn_acceptance_sampling == "trtllm_forced" and has_afd(self.workers):
+            raise ValueError("nextn_acceptance_sampling=trtllm_forced is unsupported for AFD")
         _validate_afd_workers(self)
         _validate_worker_roles(modes={self.mode}, workers=self.workers, has_transfer=self.kv_transfer is not None)
         _validate_decode_radix_cache(
@@ -1431,6 +1459,7 @@ class EnginePredictionConfig(EstimatorPolicyConfig):
         _validate_prediction_launch(self)
         _validate_prediction_host(self)
         _validate_speculation(self, modes={self.mode}, backends={self.backend})
+        _validate_nextn_acceptance_sampling(self)
         return self
 
 
@@ -2246,6 +2275,27 @@ def _validate_speculation(engine, *, modes: set[str], backends: set[str]) -> Non
             raise ValueError(f"{kind} speculation requires explicit fixed KV capacity on workers.{role}")
         if kind != "ngram" and worker.timing.type != "default":
             raise ValueError(f"{kind} speculation requires default timing to preserve draft costs")
+
+
+def _validate_nextn_acceptance_sampling(engine: EnginePredictionConfig) -> None:
+    """TensorRT-LLM forced acceptance replays TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS = nextn_accepted."""
+    if engine.nextn_acceptance_sampling == "independent":
+        return
+    if engine.backend != "trtllm":
+        raise ValueError("nextn_acceptance_sampling=trtllm_forced requires backend=trtllm")
+    if engine.speculation is not None:
+        raise ValueError("nextn_acceptance_sampling=trtllm_forced requires nextn and nextn_accepted, not speculation")
+    if not engine.nextn or engine.nextn_accepted is None:
+        raise ValueError("nextn_acceptance_sampling=trtllm_forced requires nextn > 0 and nextn_accepted")
+    if (engine.extra_cpu_overhead is None or engine.extra_cpu_overhead.jitter_ms == 0) and any(
+        worker is not None and not is_afd_worker(worker) and worker.parallelism.attention_data > 1
+        for worker in (engine.workers.aggregated, engine.workers.decode)
+    ):
+        warnings.warn(
+            "TensorRT-LLM forced acceptance with attention DP and zero request-path jitter can keep ranks "
+            "in lockstep. Set engine.extra_cpu_overhead.jitter_ms to the serving path's measured spread.",
+            stacklevel=3,
+        )
 
 
 def _validate_worker_hardware(*, modes: set[str], workers) -> None:

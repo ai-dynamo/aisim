@@ -17,8 +17,9 @@
 // Synchronous KV-connector scheduling additionally adapted from vLLM v0.31.0,
 // commit db9527a46873454610df6dbedf79a36d6bf1a7f6, the same two files; see
 // THIRD_PARTY_NOTICES.md.
-// TensorRT-LLM 7a44720abe0f72f78f45a9db4cf95d1d443aec77 MTP first-token and
-// whole-round rules adapted (Apache-2.0); see THIRD_PARTY_NOTICES.md.
+// TensorRT-LLM 7a44720abe0f72f78f45a9db4cf95d1d443aec77 MTP first-token
+// and whole-round rules and generation row order adapted (Apache-2.0); see
+// THIRD_PARTY_NOTICES.md.
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -31,9 +32,6 @@ use crate::engine::belady::BeladyOracle;
 use crate::engine::common::protocols::{
     DirectRequest, EngineType, KvEventPublishers, MockEngineArgs, OutputSignal, PreemptionMode,
     PrefillCost, WorkerType,
-};
-use crate::engine::common::speculative::{
-    SpeculativeDecodeSampler, normalize_conditional_accept_rates,
 };
 use crate::engine::common::utils::{
     compute_prefill_handoff_delay_ms, prefill_handoff_transfer_timing,
@@ -53,7 +51,9 @@ use crate::engine::scheduler::vllm::host_offload::{
     CompletedLoad, HostLookup, HostLookupHit, HostTransferProgress, LoadTiming, StartLoad,
     StateKind, VllmHostOffloadAdapter, VllmHostRequestState,
 };
-use crate::engine::scheduler::vllm::policy::{self, AdmissionDecision, PolicySequence};
+use crate::engine::scheduler::vllm::policy::{
+    self, AcceptanceSampler, AdmissionDecision, PolicySequence,
+};
 use crate::engine::scheduler::vllm::request::RequestKvState;
 use crate::engine::scheduler::{
     ActiveHandoffRequests, AdmissionEvent, AdmissionInvariant, AdmissionStage,
@@ -816,7 +816,8 @@ pub(crate) struct VllmCore {
     dp_rank: u32,
     pub(super) state: SchedulerState,
     pub(super) kv_manager: G1Manager,
-    speculative_sampler: Option<SpeculativeDecodeSampler>,
+    speculative_sampler: Option<AcceptanceSampler>,
+    forward_in_pass: bool,
     /// Native MTP lookahead depth, fixed by the worker configuration.
     native_mtp_depth: Option<usize>,
     /// Whether a G2 restore under MTP resumes at the loaded prefix. vLLM
@@ -1268,12 +1269,7 @@ impl VllmCore {
             .filter(|_| args.enable_prefix_caching)
             .and_then(|unit| PrefixHashMemo::new(unit, args.block_size));
         let eagle_block_drop = args.aic_nextn.is_some() && !args.disable_eagle_block_drop;
-        let speculative_sampler = args.aic_nextn.map(|nextn| {
-            let rates =
-                normalize_conditional_accept_rates(nextn, args.aic_nextn_accept_rates.as_deref())
-                    .expect("normalized MTP acceptance rates");
-            SpeculativeDecodeSampler::new(rates, args.aic_mtp_seed.wrapping_add(seed_offset))
-        });
+        let speculative_sampler = AcceptanceSampler::from_args(&args, seed_offset);
         let mut native_host_offload = args
             .native_host_offload
             .as_ref()
@@ -1391,6 +1387,7 @@ impl VllmCore {
             dp_rank,
             state: SchedulerState::default(),
             speculative_sampler,
+            forward_in_pass: false,
             native_mtp_depth,
             mtp_restore_keeps_loaded_prefix,
             kv_event_buffer,
@@ -1451,6 +1448,19 @@ impl VllmCore {
     /// participate in the shared completion boundary.
     pub(crate) fn begin_group_pass(&mut self) {
         self.sampled_prompt_tokens = 0;
+        self.forward_in_pass = false;
+    }
+
+    /// Whether this rank's prepared pass runs a forward.
+    pub(crate) fn model_work_in_pass(&self) -> bool {
+        self.forward_in_pass
+    }
+
+    /// Idle ranks count their peers' forwards too.
+    pub(crate) fn finish_group_pass(&mut self, any_rank_ran_model: bool) {
+        if let Some(sampler) = &mut self.speculative_sampler {
+            sampler.finish_group_pass(any_rank_ran_model);
+        }
     }
 
     /// The rank's group is about to schedule step `wave_step` of its wave.
@@ -4515,6 +4525,7 @@ impl VllmCore {
             // Set when the pass is priced, with `launch`.
             previous_returned_ms: None,
         };
+        self.forward_in_pass = work.prefill.is_some() || work.decode.is_some();
         self.unpriced = Some(UnpricedPass {
             now_ms,
             compute_start_ms,
@@ -5831,13 +5842,17 @@ impl VllmCore {
             .speculative_sampler
             .as_mut()
             .expect("speculative sampler checked above");
+        // Generation rows take slots in batch order. Context rows take none.
+        let mut generation_slot = 0;
         for burst in &mut bursts {
+            let slot = generation_slot;
+            generation_slot += usize::from(burst.decode_length.is_some());
             let accepted = if burst.limit == 1 {
                 burst.remaining.min(1)
             } else if burst.remaining == 0 {
                 0
             } else {
-                sampler.sample_accepted_tokens_up_to(burst.limit)
+                sampler.sample_accepted_tokens_up_to(slot, burst.limit)
             };
             if accepted > 0 && burst.records_acceptance {
                 decode_acceptance.accepted_tokens += accepted;

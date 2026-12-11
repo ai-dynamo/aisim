@@ -3871,6 +3871,7 @@ def test_prediction_compiler_carries_tokenization(tokenization, expected) -> Non
         ({"base_ms": 0, "per_input_token_us": 0}, None),
         ({"base_ms": 30, "per_input_token_us": 0.25}, {"base_ms": 30.0, "per_input_token_ms": 0.00025}),
         ({"per_input_token_us": 2}, {"base_ms": 0.0, "per_input_token_ms": 0.002}),
+        ({"jitter_ms": 2.0}, {"base_ms": 0.0, "per_input_token_ms": 0.0, "jitter_ms": 2.0}),
     ],
 )
 def test_prediction_compiler_carries_extra_cpu_overhead(extra, expected) -> None:
@@ -3884,6 +3885,9 @@ def test_prediction_compiler_carries_extra_cpu_overhead(extra, expected) -> None
 
     assert deployment.extra_cpu_overhead == (pytest.approx(expected) if expected else None)
     assert deployment.tokenization is None
+    if extra is not None:
+        saved = prediction.model_dump(mode="json")["engine"]["extra_cpu_overhead"]
+        assert saved.get("jitter_ms") == extra.get("jitter_ms")
 
 
 @pytest.mark.parametrize("mode", ["aggregated", "disaggregated"])
@@ -4290,12 +4294,19 @@ def test_extra_cpu_overhead_requires_capability_and_offline_replay() -> None:
         )
 
 
-def test_native_replay_delays_requests_by_the_extra_cpu_overhead_without_queueing() -> None:
+@pytest.mark.parametrize("jitter_ms", [0.0, 2.0])
+def test_native_replay_delays_requests_by_the_extra_cpu_overhead_without_queueing(
+    jitter_ms,
+) -> None:
     report = (
         EngineReplayRunnerFactory()
         .create(0)
         .run(
-            _spec(deployment=_extra_overhead_deployment({"base_ms": 3.0, "per_input_token_ms": 0.5})),
+            _spec(
+                deployment=_extra_overhead_deployment(
+                    {"base_ms": 3.0, "per_input_token_ms": 0.5, "jitter_ms": jitter_ms}
+                )
+            ),
             output_requirements=ReplayOutputRequirements(include_raw_report=True, capture_per_request=True),
         )
     )
@@ -4303,9 +4314,12 @@ def test_native_replay_delays_requests_by_the_extra_cpu_overhead_without_queuein
     (record,) = report.metadata["native_report"]["per_request"]
     # 3 ms + 0.5 ms x 8 input tokens, counted from arrival.
     assert record["arrival_time_ms"] == 0.0
-    assert record["tokenized_ms"] == 7.0
-    assert record["first_admit_ms"] == 7.0
-    assert record["ttft_ms"] > 7.0
+    if jitter_ms == 0.0:
+        assert record["tokenized_ms"] == 7.0
+    else:
+        assert 7.0 < record["tokenized_ms"] < 7.0 + jitter_ms
+    assert record["first_admit_ms"] == record["tokenized_ms"]
+    assert record["ttft_ms"] > record["tokenized_ms"]
 
 
 def _detokenization_prediction(detokenization: dict | None = None) -> CorePredictionConfig:
