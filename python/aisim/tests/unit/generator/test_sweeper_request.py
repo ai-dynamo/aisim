@@ -377,6 +377,7 @@ def test_candidate_default_prefill_intervals_still_generate_artifacts(backend, b
             prefill_decode_interval=0,
         ),
         workload={"isl": 4000, "osl": 1000},
+        generator_overrides={"K8sConfig": {"k8s_image": f"example/{backend}:{backend_version}"}},
         model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
     )
     artifacts = generate_from_request(request)
