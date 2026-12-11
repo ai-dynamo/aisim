@@ -54,7 +54,11 @@ impl WallClock {
         let elapsed_ms = || origin.elapsed().as_secs_f64() * 1_000.0;
         let early_ms = at_ms - elapsed_ms();
         if early_ms > 0.0 {
-            std::thread::sleep(std::time::Duration::from_secs_f64(early_ms / 1_000.0));
+            // A wait too long for a `Duration` is as long as one can be.
+            std::thread::sleep(
+                std::time::Duration::try_from_secs_f64(early_ms / 1_000.0)
+                    .unwrap_or(std::time::Duration::MAX),
+            );
         }
         // A sleep can end late too, so the lag is read after it.
         self.max_lag_ms = self.max_lag_ms.max(elapsed_ms() - at_ms);

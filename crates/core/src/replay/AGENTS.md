@@ -56,8 +56,9 @@ at the boundary. Visibility is split:
   pass's outputs past that boundary until its engine loop would return them;
   the driver releases them through `take_due_emissions`, outside any pass.
   With a KV connector that vLLM runs in the engine process, the worker holds
-  them until the next pass is issued and its connector step has run. That
-  release time is the end of real I/O, which only the driver sees, so
+  them until the next pass is issued and its connector step has run, or
+  until that step's loads have ended when the worker reports that the step
+  moves no KV data. That release time is the end of real I/O, which only the driver sees, so
   `EngineComponent` holds them (`held_completions`), not the engine.
 - All ranks in an attention-DP group, including ranks with no work in the
   current epoch, share the slowest-rank completion boundary.

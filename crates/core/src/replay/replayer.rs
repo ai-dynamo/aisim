@@ -2167,9 +2167,9 @@ mod wall_clock_tests {
     // while the worker holds the first pass's outputs. Each load that the
     // limit cuts is long, so that a busy host does not move the limit past it.
     // A request that arrives during the cut load is never written to the
-    // worker; one that arrives during a load that completes is. It arrives
-    // well after the load has started, so that it is not written before it.
-    #[case::during_the_first_pass(&[0.0, 100.0], |_| 800, 200.0, false, 1)]
+    // worker, even before the load's thread has sent anything; one that
+    // arrives during a load that completes is.
+    #[case::during_the_first_pass(&[0.0, 1.0], |_| 800, 200.0, false, 1)]
     #[case::while_outputs_are_held(&[0.0, 10.0], |index| [LOAD_MS, 1_200][index], 600.0, true, 2)]
     fn a_time_limit_ends_a_run_during_a_connector_step_and_counts_completed_passes(
         #[case] arrivals_ms: &[f64],

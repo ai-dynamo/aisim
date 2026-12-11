@@ -389,8 +389,8 @@ workload it replays.
   and saves nothing, such as a prefill continued short of the next LMCache
   chunk, keeps them only until the worker has answered it.
 - If the host cannot keep up with the wall clock, connector work starts late
-  and the times after it include the delay. AISim then logs a warning with
-  the largest delay.
+  and the times after it include the delay. AISim logs a warning with the
+  largest delay it saw when that is more than 5 ms.
 
 Every attention-DP rank of every replica has its own connector worker. With
 `launch`, `predict` starts them before the run and stops them after it:

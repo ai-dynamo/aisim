@@ -147,7 +147,9 @@ impl ConnectorIo {
                 None => self.receiver.recv().ok(),
                 Some(until_ms) => {
                     let now_ms = self.origin.elapsed().as_secs_f64() * 1_000.0;
-                    let wait = Duration::from_secs_f64((until_ms - now_ms).max(0.0) / 1_000.0);
+                    // A wait too long for a `Duration` is as long as one can be.
+                    let wait = Duration::try_from_secs_f64((until_ms - now_ms).max(0.0) / 1_000.0)
+                        .unwrap_or(Duration::MAX);
                     self.receiver.recv_timeout(wait).ok()
                 }
             }?;
@@ -675,11 +677,18 @@ where
         }
         self.ready_workers.remove(&worker_id);
         self.deferred_ready_workers.remove(&worker_id);
-        self.workers
+        let worker = self
+            .workers
             .get_mut(worker_id)
             .context("worker disappeared during removal")?
             .take()
             .context("worker disappeared during removal")?;
+        // A drained worker's connector sessions end as they do after a run.
+        if self.connector_io.is_some() {
+            for connector in worker.engine.kv_connectors() {
+                connector.close()?;
+            }
+        }
         self.total_in_flight = next_total_in_flight;
         self.live_worker_count = next_live_worker_count;
         if let (Some(telemetry), Some(next_retired)) =
@@ -1229,6 +1238,9 @@ where
                 self.release_held_completions(worker_id)?
             };
             if let Some(io) = self.connector_io.as_mut().filter(|_| loading) {
+                // From here on the step is in flight for the run, whenever
+                // its thread starts.
+                stepping.iter().for_each(|connector| connector.defer());
                 io.start(worker_id, stepping.clone(), |connector| {
                     connector.start_load_deferring()?;
                     Ok(connector.step_transfers())
@@ -1504,6 +1516,7 @@ where
             return Ok(None);
         }
         if let Some(io) = &mut self.connector_io {
+            stepping.iter().for_each(|connector| connector.defer());
             io.start(worker_id, stepping, |connector| {
                 connector.wait_for_save_deferring().map(|()| true)
             });

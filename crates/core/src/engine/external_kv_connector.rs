@@ -372,6 +372,13 @@ impl KvConnector {
             .map_err(|error| connection.fail(format!("send failed: {error}")))
     }
 
+    /// Hold back the requests registered from now on, until
+    /// [`Self::flush_deferred`]. A driver calls this when it hands a load or
+    /// save to another thread: for the driver the call is in flight at once.
+    pub(crate) fn defer(&self) {
+        self.connection().deferring = true;
+    }
+
     /// Whether the step [`Self::start_load`] last started moves KV data. A
     /// step that moves none blocks its worker for neither loads nor saves.
     pub fn step_transfers(&self) -> bool {
