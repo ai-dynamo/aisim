@@ -72,7 +72,7 @@ domains instead of the single values above; see
 | `engine.workers.<role>.{hardware, startup_seconds, parallelism, scheduler}`, `engine.enable_chunked_prefill` | [Workers](workers.md) |
 | `engine.workers.<role>.kv_cache` | [KV cache](kv-cache.md) |
 | `engine.kv_transfer` | [P/D KV transfer](kv-transfer.md) |
-| `engine.speculation`, `engine.nextn`, `engine.nextn_accepted` | [Speculative decoding](speculation.md) |
+| `engine.speculation`, `engine.nextn`, `engine.nextn_accepted`, `engine.nextn_acceptance_sampling` | [Speculative decoding](speculation.md) |
 | `engine.workers.<role>.afd`, `engine.workers.encoder` | [Analytical AFD and EPD](analytical.md) |
 | `engine.workers.{aggregated,prefill}.{host_loop, frontend, host_profile, vision}` | [Workers](workers.md#sglang-host-loop-frontend-and-vision); design on [SGLang VL host loop](sglang-vl-host-loop.md) |
 | `engine.ais_perf_model` | [This page](#ais-perf-model); the value format is on [Performance-model configuration](../../perf-model/configuration.md#unified-perf-model-input) |
@@ -111,7 +111,7 @@ Field tables on these pages use the following columns:
 | `engine.workers` | Required | Per mode | Role mappings; see [Worker roles](#worker-roles). A role may be `{}` to use all defaults. |
 | `engine.ais_perf_model` | Unset | fixed | One perf-model config, or a list with one config per worker type. Sets the estimator of each worker and replaces the deprecated estimator fields; see [Perf model](#ais-perf-model). Rejected with AFD, an encoder pool, and `fixed` or `polynomial` timing. |
 | `engine.tokenization` | Unset (off) | predict only | Optional `workers` (positive integer, default `1`), `base_ms` and `per_input_token_us` (finite and non-negative, default `0`). Tokenizes each request on its worker before the engine; see [Request tokenization](#tokenization). A caller that opts in to [measured CPU overhead](#measured-cpu-overhead) fills it when unset. Aggregated and disaggregated token replay on `--stack engine` only; online replay, worker scaling, AFD, encoder pools and SGLang frontend stages (which already price the tokenizer) are rejected. |
-| `engine.extra_cpu_overhead` | Unset (off) | predict only | Optional `base_ms` and `per_input_token_us` (finite and non-negative, default `0`). Delays every request before the engine by `base_ms + per_input_token_us × input tokens` without queueing; see [Extra CPU overhead](#extra-cpu-overhead). Filled like `engine.tokenization` by [measured CPU overhead](#measured-cpu-overhead). Same replay support and rejections as `engine.tokenization`. |
+| `engine.extra_cpu_overhead` | Unset (off) | predict only | Optional `base_ms`, `per_input_token_us` and `jitter_ms` (finite and non-negative, default `0`). Delays every request before the engine by `base_ms + per_input_token_us × input tokens`, plus a uniform per-request draw in `[0, jitter_ms)`, without queueing; see [Extra CPU overhead](#extra-cpu-overhead). Filled like `engine.tokenization` by [measured CPU overhead](#measured-cpu-overhead). Same replay support and rejections as `engine.tokenization`. |
 | `engine.detokenization` | Unset (off) | predict only | Optional `workers` (positive integer, default `1`), `base_ms` and `per_output_us` (finite and non-negative, default `0`). Detokenizes each pass's outputs on the worker that emits tokens before the client receives them; see [Response detokenization](#detokenization). Aggregated and disaggregated token replay on `--stack engine` only; online replay, worker scaling, AFD, encoder pools and `traffic.load.agentic_profile` are rejected. |
 | `engine.kv_connector` | Unset (off) | predict only | Exactly one of `launch` (AISim starts the connector workers; `out_dir` required) and `endpoint` (Unix socket path of workers you start; may contain `{worker}` and `{dp_rank}`; expanded paths must be unique), and `timeout_ms` (positive integer, default `30000`, for each complete reply). Replies are limited to 64 KiB, including the newline. Lets an external KV cache manager supply prompt tokens to the simulated engine; see [External KV manager](#kv-connector). One aggregated vLLM worker role with prefix caching, in online execution on a runner that declares the capability; `--stack engine`, `host_offload`, `g3_offload`, `kvcr`, `state_cache`, `scheduler.launch`, pipeline or context parallelism and speculative decoding are rejected. |
 
@@ -200,13 +200,16 @@ engine:
     per_input_token_us: 0.25
 ```
 
-- A request is released `base_ms + per_input_token_us × input tokens` after
-  its tokenizer finishes (or after it arrives, without `engine.tokenization`).
-- The delay never queues: it does not occupy a tokenizer server, so every
-  request pays the same amount whatever the load. Put queued per-token work in
-  `engine.tokenization` and the rest here.
+- Replay adds `base_ms + per_input_token_us × input tokens / 1000` after
+  tokenization, or after arrival when tokenization is disabled. This delay
+  occupies no tokenizer capacity.
 - Latency metrics still start at arrival, a request holds its concurrency slot
-  while delayed, and both costs `0` is the same as omitting the block.
+  while delayed, and all values `0` is the same as omitting the block.
+- `jitter_ms` adds a uniform draw in `[0, jitter_ms)` to each request's delay.
+  It lets requests the client sends together reach the scheduler in different
+  passes. Draws use a fixed seed and stage entry order. The spread contributes
+  to TTFT and can break rank lockstep under
+  [TensorRT-LLM forced acceptance with attention DP](speculation.md#trtllm-forced-acceptance).
 - Like tokenization, it is a replay stage in front of the engine, not part of
   the forward-pass estimator: it does not change `estimate_forward_pass_time_ms`.
 
@@ -230,12 +233,14 @@ version, endpoint, host CPU and tokenizer:
   terms are the measured totals less the tokenizer's, so the two stages
   reproduce the measured total. A measured total smaller than its paired
   tokenizer stage cannot be split this way and is refused with an error.
-- A stage the config sets always wins as a whole; only a stage the config
-  leaves out is filled. A coefficient omitted inside a stage you set keeps its
-  default of `0` and is not taken from the measurement, so
-  `extra_cpu_overhead: {base_ms: 0}` turns the unqueued stage off and
-  `extra_cpu_overhead: {base_ms: 1}` has no per-token cost. To change one
-  coefficient and keep the other as measured, set both.
+- A configured stage overrides the measurement as a whole. A block containing
+  only `jitter_ms` adds the spread to the measured unqueued coefficients when a
+  measurement is available and uses jitter alone otherwise. Setting either
+  coefficient explicitly keeps whole-stage precedence, with omitted coefficients
+  defaulting to `0`. For example, `extra_cpu_overhead: {base_ms: 0}` turns off
+  the unqueued stage and `extra_cpu_overhead: {base_ms: 1}` has zero per-token
+  cost. To change one coefficient and keep the measured value of the other,
+  set both.
 - An uncollected backend version reuses the closest collected one (at or
   below it, else the nearest above). An omitted `engine.backend_version` is
   the `current` default and resolves the way replay resolves it for the

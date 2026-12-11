@@ -217,7 +217,8 @@ fn default_tokenization_workers() -> usize {
     1
 }
 
-/// Unqueued CPU overhead before the engine: fixed plus per input token.
+/// Unqueued CPU overhead before the engine: fixed plus per input token, plus
+/// a uniform per-request spread.
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ExtraCpuOverheadPayload {
@@ -225,6 +226,8 @@ struct ExtraCpuOverheadPayload {
     base_ms: f64,
     #[serde(default)]
     per_input_token_ms: f64,
+    #[serde(default)]
+    jitter_ms: f64,
 }
 
 /// Detokenization on every token-emitting worker before the client.
@@ -3918,7 +3921,11 @@ fn run_with_input(
         )?;
     }
     if let Some(extra) = serving_path.extra_cpu_overhead {
-        replayer = replayer.with_extra_cpu_overhead(extra.base_ms, extra.per_input_token_ms)?;
+        replayer = replayer.with_extra_cpu_overhead_jitter(
+            extra.base_ms,
+            extra.per_input_token_ms,
+            extra.jitter_ms,
+        )?;
     }
     if let Some(detokenization) = serving_path.detokenization {
         replayer = replayer.with_detokenization(

@@ -50,9 +50,10 @@ pub use config::{AfdAPoolConfig, AfdEngineConfig, AfdFPoolConfig};
 pub use config::{
     Backend, EngineConfig, FrontendConfig, FrontendStage, G2Connector, G2Scope, G3OffloadConfig,
     G3Scope, KvcrConfig, KvcrG3Config, KvcrLocalG2Config, KvcrLocalG2Policy,
-    NativeHostOffloadConfig, PassLaunchConfig, PreemptionMode, SglangConfig, SglangHiCacheConfig,
-    SglangHiCacheWritePolicy, SglangMambaCacheConfig, SglangSchedulePolicy,
-    SlidingWindowStateConfig, StateCacheConfig, TrtllmCapacityPolicy, TrtllmConfig, WorkerType,
+    NativeHostOffloadConfig, NextnAcceptanceSampling, PassLaunchConfig, PreemptionMode,
+    SglangConfig, SglangHiCacheConfig, SglangHiCacheWritePolicy, SglangMambaCacheConfig,
+    SglangSchedulePolicy, SlidingWindowStateConfig, StateCacheConfig, TrtllmCapacityPolicy,
+    TrtllmConfig, WorkerType,
 };
 pub(crate) use config::{MAX_PIPELINE_FILL_PASSES, afd_total_gpus};
 pub use external_kv_connector::{KvConnector, KvConnectorConfig};
