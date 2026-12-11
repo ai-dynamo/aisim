@@ -1440,8 +1440,16 @@ def _glm_campaign(tmp_path, monkeypatch):
     return _fake_campaign(tmp_path, monkeypatch, version="0.33.0", runner_version=2, layout="glm_tp4")
 
 
-def test_v033_glm_worker_record_is_complete(tmp_path, monkeypatch):
+@pytest.mark.parametrize("hopper", [False, True])
+def test_v033_glm_worker_record_is_complete(tmp_path, monkeypatch, hopper):
     campaign = _glm_campaign(tmp_path, monkeypatch)
+    if hopper:
+        groups = campaign.adapter.ObservedWorker().model_runner.attn_groups
+        backend = next(
+            g.backend for group in groups for g in group if g.backend.__module__.endswith("flashinfer_mla_sparse")
+        )
+        backend.__module__ = "vllm.v1.attention.backends.mla.flashinfer_mla_sparse_sm90"
+        backend.__qualname__ = "FlashInferMLASparseSM90Backend"
     for phase in ("prefill", "decode"):
         records = campaign.run(phase)
         assert len(records) == 2
