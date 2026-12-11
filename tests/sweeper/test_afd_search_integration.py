@@ -21,6 +21,7 @@ from aisim.sweeper.sample import unroll_sample
 from aisim.sweeper.sampler import RandomBranchSampler
 from aisim.sweeper.search_space import RunnerIncompatibleError, enumerate_branches
 from aisim_core.data.default_systems import default_systems_path
+from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
 
 COMBINATIONS = [
     ("aggregated", ("aggregated",)),
@@ -758,14 +759,70 @@ def test_native_afd_topology_drives_both_timing_and_gpu_accounting():
 
 
 @pytest.mark.parametrize("window,expected", [(None, None), ("max", 40960), (1154, 1154)])
-def test_predict_afd_distinguishes_omitted_and_explicit_windows(window, expected, monkeypatch):
-    raw = prediction("aggregated", ("aggregated",))
+@pytest.mark.parametrize("mode,roles", COMBINATIONS)
+@pytest.mark.parametrize("serialization", [None, "python", "json"])
+def test_predict_afd_distinguishes_omitted_and_explicit_windows(
+    window, expected, mode, roles, serialization, monkeypatch
+):
+    raw = prediction(mode, roles)
+    raw["engine"]["systems_paths"] = [str(PACKAGED_SYSTEMS_DIR)]
     raw["engine"].pop("context_length")
     if window is not None:
         raw["engine"]["context_length"] = window
     monkeypatch.setattr("aisim.compiler.resolve_model_context_length", lambda model: 40960)
+    config = CorePredictionConfig.model_validate(raw)
+    if serialization == "python":
+        config = CorePredictionConfig.model_validate(config.model_dump())
+    elif serialization == "json":
+        config = CorePredictionConfig.model_validate_json(config.model_dump_json())
+    assert ("context_length" in config.engine.model_fields_set) == (window is not None)
+    spec = prediction_to_replay_spec(config)
+    for role in roles:
+        assert spec.backend_deployment.performance_model_metadata[role]["context_length"] == expected
+
+
+@pytest.mark.usefixtures("raw_data_coordinates")
+@pytest.mark.parametrize("mode,roles", [COMBINATIONS[0], COMBINATIONS[-1]])
+@pytest.mark.parametrize("input_tokens,output_tokens", [(16, 1), (16, 4), (1024, 128)])
+def test_native_afd_omitted_window_completes_full_outputs(mode, roles, input_tokens, output_tokens):
+    raw = prediction(mode, roles)
+    raw["engine"].pop("context_length")
+    raw["engine"]["database_mode"] = "SOL"
+    raw["engine"]["systems_paths"] = [str(PACKAGED_SYSTEMS_DIR)]
+    raw["traffic"]["source"].update(input_tokens=input_tokens, output_tokens=output_tokens)
+    if input_tokens == 1024:
+        # The public AFD guide's topology and workload, using analytical SOL
+        # timing rather than measured tables. This is lifecycle evidence.
+        raw["traffic"]["load"]["concurrency"] = 16
+        raw["traffic"]["stop"]["requests"] = 32
+        for role in roles:
+            raw["engine"]["workers"][role]["afd"].update(n_a_nodes=2, n_f_nodes=4, a_batch_size=64)
     spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(raw))
-    assert spec.backend_deployment.performance_model_metadata["aggregated"]["context_length"] == expected
+    for role in roles:
+        assert spec.backend_deployment.performance_model_metadata[role]["context_length"] is None
+    runner = EngineReplayRunnerFactory(determinism="canonical_v1").create(0)
+    try:
+        report = runner.run(
+            spec, output_requirements=ReplayOutputRequirements(capture_per_request=True, include_raw_report=True)
+        )
+    finally:
+        runner.close()
+    requests = raw["traffic"]["stop"]["requests"]
+    assert report.metrics["completed_requests"] == requests
+    assert report.metrics["total_output_tokens"] == requests * output_tokens
+    native = report.metadata["native_report"]
+    assert len(native["per_request"]) == requests
+    assert all(record["terminal_status"] == "completed" for record in native["per_request"])
+    assert all(record["output_length"] == output_tokens for record in native["per_request"])
+    # The scheduler's reserved positions must not inflate KV reservations.
+    # Qwen3-30B-A3B: 48 layers * K/V * 4 KV heads * 128 head width * fp16.
+    kv_bytes_per_token = 48 * 2 * 4 * 128 * 2
+    for role in roles:
+        batch_size = raw["engine"]["workers"][role]["afd"]["a_batch_size"]
+        expected_gib = batch_size * (input_tokens + output_tokens) * kv_bytes_per_token / (1 << 30)
+        pools = native["afd_memory"][role]["pools"]
+        for phase in ("prefill", "decode") if role == "aggregated" else (role,):
+            assert pools[phase]["attention"]["components_gib_per_gpu"]["kvcache"] == expected_gib
 
 
 def test_native_afd_backend_is_validated_before_model_loading():

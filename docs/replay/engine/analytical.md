@@ -140,8 +140,10 @@ Both preserve `engine.database_mode`: `SOL` can load hardware specifications
 without measured performance tables, while measured modes retain their data
 availability checks. The same pool memory limits apply in every mode.
 
-For synthetic traffic without an explicit context window, preflight reserves
-`isl + osl` for both prefill and decode. An explicit `context_length`, or the model window resolved for
+For fixed synthetic prediction traffic without an explicit context window, preflight reserves
+`isl + osl` for both prefill and decode. Saved prediction configurations preserve
+this omission across Python and JSON round trips. An explicit `context_length: max`
+reserves the model window; an explicit numeric `context_length`, or the model window resolved for
 trace/agentic traffic, remains a full KV reservation. Aggregated AFD checks both
 phases. See [worker context limits](workers.md#context-limits) for inheritance.
 For fixed-length synthetic traffic, an explicit AFD window must include
@@ -149,7 +151,8 @@ SGLang's reserved positions: at least `isl + 7` for prefill, `isl + osl + 2`
 for decode, and `max(isl + 7, isl + osl + 2)` for aggregated workers.
 Prefill hands off after its first output token and need not reserve the full
 decode output. Smaller windows are rejected before replay instead of allowing
-the scheduler to truncate the requested output.
+the scheduler to truncate the requested output. An omitted window derives these
+same role-specific scheduler limits without adding headroom to the KV reservation.
 
 Transient prefill activations and staging buffers share one pool-wide new-token
 budget per scheduler pass. Known input lengths times the admitted sequence cap
