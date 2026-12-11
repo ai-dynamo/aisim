@@ -143,7 +143,7 @@ Pipeline parallelism above one is rejected while the checkpoint carries PLE
 layers. The backend divides the whole resident inventory by `pp_size`, but the
 table is sharded by TP only and lives on the stage(s) whose layer range owns
 those branches, so dividing it across stages under-reports that stage by the
-table's share (51.2 GB at TP1 in BF16) and can accept a placement that cannot
+table's share (102.4 GB at TP1 in BF16) and can accept a placement that cannot
 fit. Only the resident inventory is stage-independent without PLE.
 
 ## Result provenance

@@ -1126,8 +1126,6 @@ def test_mla_bmm_cases_expand_from_base_op_yaml():
 
 def test_mla_module_metadata_and_micro_sweeps_are_yaml_backed():
     from collector.case_generator import (
-        get_mla_module_model_aliases,
-        get_mla_module_model_head_counts,
         get_mla_module_model_specs,
         get_mla_module_precision_specs,
         get_mla_module_sweep_spec,
@@ -1272,11 +1270,6 @@ def test_mla_module_metadata_and_micro_sweeps_are_yaml_backed():
             (1, 2, 4, 8),
         )
     ]
-    # The QSA row declares its -FP8 sibling as an alias (never a second spec);
-    # a targeted run on either path resolves to the canonical row.
-    assert get_mla_module_model_aliases("Qwen/Qwen3.8-Flash-Next") == ("Qwen/Qwen3.8-Flash-Next-FP8",)
-    # Per-rank query heads at TP 1/2/4/8 (ascending, as the helper returns).
-    assert get_mla_module_model_head_counts(qsa_specs[0], extra_tp_sizes=(1, 2, 4, 8)) == [3, 6, 12, 24]
 
 
 def test_mla_module_targeted_artifacts_keep_requested_checkpoint(monkeypatch):

@@ -861,41 +861,6 @@ def get_mla_module_model_specs(
     return specs
 
 
-def get_mla_module_model_aliases(model_path: str, *, backend: str | None = None) -> tuple[str, ...]:
-    """Declared artifact aliases of one mla_module model row.
-
-    Aliases (base/FP8/NVFP4 spellings of the same physical case) never produce
-    their own spec, so callers that receive a checkpoint path — a targeted
-    collector run, a CLI ``--model`` — need this to resolve back to the
-    representative row.
-    """
-    values = _model_case_values("mla_module", apply_model_filter=False)
-    if backend is not None:
-        values.extend(_framework_specific_model_case_values("mla_module", backend, apply_model_filter=False))
-    for value in values:
-        if str(value.get("model_path")) == model_path:
-            return tuple(str(alias) for alias in (value.get("model_aliases") or ()))
-    return ()
-
-
-def get_mla_module_model_head_counts(
-    model_spec: MLAModuleModelSpec,
-    *,
-    extra_tp_sizes: tuple[int, ...] | list[int] = (),
-) -> list[int]:
-    """Per-rank query-head counts this model declares as exact serving shapes.
-
-    A module row is collected at one TP rank's shard (the collector bakes the
-    sharded head count into the module), so the model's own ``native_num_heads
-    // tp`` is the only shape that reproduces serving. Those ranks come from
-    the model row's ``tensor_parallel_sizes`` plus any extra TP axis the caller
-    already sweeps; a rank that does not divide the head count is skipped.
-    """
-    native = int(model_spec.native_num_heads)
-    tp_sizes = sorted({int(tp) for tp in (*(model_spec.tensor_parallel_sizes or ()), *extra_tp_sizes)})
-    return sorted({native // tp for tp in tp_sizes if tp > 0 and native % tp == 0})
-
-
 def _required_mapping(value: object, *, field_name: str) -> dict[str, object]:
     if not isinstance(value, dict):
         raise TypeError(f"{field_name} must be a mapping")
