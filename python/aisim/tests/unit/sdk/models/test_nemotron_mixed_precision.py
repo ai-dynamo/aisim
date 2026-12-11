@@ -893,6 +893,91 @@ def test_direct_sweep_resolves_checkpoint_precision_on_database_hardware(
     assert template.moe_quant_mode == MOE.nvfp4_wo
 
 
+@pytest.mark.parametrize("entrypoint", ["run_disagg", "prefill_candidates", "decode_candidates"])
+@pytest.mark.parametrize("systems", [("h200_sxm", "h200_sxm"), ("h200_sxm", "gb200"), ("gb200", "h200_sxm")])
+@pytest.mark.parametrize("custom_root", [False, True])
+def test_direct_disagg_session_resolves_checkpoint_precision_on_role_hardware(
+    monkeypatch, tmp_path, entrypoint, systems, custom_root
+):
+    from aisim.sdk import inference_session
+    from aisim.sdk.backends.factory import get_backend
+    from aisim_core.sdk.config import RuntimeConfig
+    from aisim_core.sdk.perf_database import get_database_view
+
+    packaged = files("aisim_core") / "systems"
+    databases = []
+    for role, hardware in zip(("prefill", "decode"), systems, strict=True):
+        system, root = hardware, packaged
+        if custom_root:
+            # The same system name resolves to each role's hardware in its own root.
+            system, root = "gb200", tmp_path / role
+            root.mkdir()
+            (root / f"{system}.yaml").write_text((packaged / f"{hardware}.yaml").read_text())
+            (root / "data").symlink_to(packaged / "data", target_is_directory=True)
+        database = get_database_view(system, "vllm", "0.30.0", systems_paths=[str(root)], database_mode="SOL")
+        assert database is not None
+        databases.append(database)
+
+    session = inference_session.DisaggInferenceSession(
+        prefill_database=databases[0],
+        prefill_backend=get_backend("vllm"),
+        decode_database=databases[1],
+        decode_backend=get_backend("vllm"),
+    )
+    model_path = "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4"
+    # Keep GEMMs inferred while routed experts use the supported weight-only lane.
+    template = ModelConfig(tp_size=2, moe_tp_size=2, moe_quant_mode=MOE.nvfp4_wo)
+    original = dataclasses.asdict(template)
+    built = []
+    real_get_model = inference_session.models.get_model
+
+    def record_model(*args, **kwargs):
+        model = real_get_model(*args, **kwargs)
+        built.append(model)
+        return model
+
+    monkeypatch.setattr(inference_session.models, "get_model", record_model)
+    runtime = RuntimeConfig(isl=128, osl=16, ttft=1e6, tpot=1e6)
+    if entrypoint == "run_disagg":
+        results = session.run_disagg(
+            model_path=model_path,
+            runtime_config=runtime,
+            prefill_model_config=template,
+            prefill_batch_size=1,
+            prefill_num_worker=1,
+            decode_model_config=template,
+            decode_batch_size=1,
+            decode_num_worker=1,
+        ).get_summary_df()
+        assert (results[["ttft", "tpot", "tokens/s"]] > 0).all().all()
+        roles = [0, 1]
+    else:
+        role = 0 if entrypoint == "prefill_candidates" else 1
+        results = session.get_worker_candidates(
+            model_path=model_path,
+            model_config=template,
+            parallel_config_list=[(2, 1, 1, 2, 1, 1)],
+            b_list=[1],
+            runtime_config=runtime,
+            mode="static_ctx" if role == 0 else "static_gen",
+            latency_correction_scale=1.0,
+        )
+        assert (results["tokens/s"] > 0).all()
+        roles = [role]
+    # Real native predictions fail with MissingSystemFlopsError if Hopper gets native FP4.
+    assert not results.empty
+    assert len(built) == len(roles)
+    for model, role in zip(built, roles, strict=True):
+        assert model.config.system == databases[role].system
+        assert model.config.systems_path == databases[role].systems_root
+        expected = NVFP4_WO if systems[role] == "h200_sxm" else NVFP4
+        for pipeline in (model.context_ops, model.generation_ops):
+            buckets = _buckets(pipeline)
+            # All 40 shared-expert layers are NVFP4 in the published Super VL checkpoint.
+            assert buckets["shared_up_gemm"] == buckets["shared_down_gemm"] == {expected: 40}
+    assert dataclasses.asdict(template) == original
+
+
 @pytest.mark.parametrize("system", ["h200_sxm", "gb200"])
 def test_task_and_legacy_estimation_price_the_mixed_experts(monkeypatch, tmp_path, system):
     from aisim.legacy_cli.api import cli_estimate

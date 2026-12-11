@@ -335,6 +335,12 @@ class DisaggInferenceSession:
             InferenceSummary: the summary of the inference result
         """
         prefill_model_config = copy.deepcopy(prefill_model_config)
+        decode_model_config = copy.deepcopy(decode_model_config)
+        # Resolve checkpoint precision under each worker's hardware and data root.
+        prefill_model_config.system = getattr(self._prefill_database, "system", None)
+        prefill_model_config.systems_path = getattr(self._prefill_database, "systems_root", None)
+        decode_model_config.system = getattr(self._decode_database, "system", None)
+        decode_model_config.systems_path = getattr(self._decode_database, "systems_root", None)
         resolve_sglang_mla_compute(
             prefill_model_config,
             model_path,
@@ -498,6 +504,7 @@ class DisaggInferenceSession:
         summary_df = pd.DataFrame(columns=common.ColumnsStatic)
         exceptions: list[Exception] = []
         all_configs_oom = True
+        database = self._prefill_database if mode == "static_ctx" else self._decode_database
 
         for parallel_config in parallel_config_list:
             # 6-tuple (tp, pp, dp, moe_tp, moe_ep, cp); tolerate legacy 5-tuples.
@@ -514,6 +521,8 @@ class DisaggInferenceSession:
 
             try:
                 overwritten_model_config = copy.deepcopy(model_config)
+                overwritten_model_config.system = getattr(database, "system", None)
+                overwritten_model_config.systems_path = getattr(database, "systems_root", None)
                 overwritten_model_config.pp_size = pp_size
                 overwritten_model_config.tp_size = tp_size
                 overwritten_model_config.moe_tp_size = moe_tp_size
