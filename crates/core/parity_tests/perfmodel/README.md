@@ -471,3 +471,32 @@ in `power_upstream/*.parquet.source`. Focused tests in
 SHA-256, every imported schema, identity and measurement, and the paired-zero
 sentinel on local-only identities. These evidence files are excluded from
 `*.parquet` runtime-table discovery.
+
+### Static mixed-step logits rows (#509)
+
+The shared static transformer pass uses a synthetic batch of one, but its
+logits projection must process `ceil(ctx_tokens / isl) + gen_tokens * (nextn + 1)`
+rows: one per scheduled prefill request and per target decode/verification
+token. For 128 complete 32-token prefills and 256 decodes, the Qwen3-30B-A3B
+BF16 head on H200/SGLang in SOL mode changes from 0.12971621333333333 ms to
+0.24163262356319515 ms. The latter follows independently from
+`2 * 384 * 151936 * 2048 / 989e12 * 1000` at H200's checked-in BF16 peak.
+The native oracle and public diagnostic comparison cover both uncached and
+cached-prefix workloads.
+
+Matched release builds of `0a0db6cecdcc57f710f06c7681a2fa79d3324d69` and
+`308cb5178` isolated 138 changed records among 151 mixed/aggregate reference
+records, with a maximum absolute metric change of 0.01209514471008788 ms.
+Those 125 engine-step and 13 compile-engine records were selectively refreshed
+with `pin_goldens.py --refresh`; their `post_freeze_pins` identify the full
+source revision. Static, disaggregated, per-op static, error, and unchanged
+mixed/aggregate records retain their prior references and tolerances.
+
+The fixture diff also includes pre-existing, within-tolerance offsets in 64
+of the refreshed records: their old references differed from a rebuilt
+starting revision before this correction. For example, DeepSeek-V3.2/SGLang's
+aggregate request reference already differed by 1.4186505157348392 ms; this
+correction changes its rebuilt value only from 289.23277472207303 ms to
+289.22812810969026 ms. The matched-build deltas above distinguish this
+correction from those older reference offsets. These are model estimates,
+not GPU measurements or new serving-accuracy evidence.
