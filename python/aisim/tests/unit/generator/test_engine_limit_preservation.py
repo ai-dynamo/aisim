@@ -241,9 +241,16 @@ def test_trtllm_explicit_transfer_backend_is_rendered(rule):
         (64, None, {}, False, None, "max_seq_len is unset"),
         (64, 10000, {"isl": 128, "osl": 16}, False, None, None),
         (None, 10000, {}, True, None, None),
-        # extra_engine_args is appended to the engine YAML, so its keys win.
+        # extra_engine_args merges nested mappings into the engine YAML.
         (64, 8192, {}, False, {"max_seq_len": 10000}, "max_seq_len 10000 is not a multiple of tokens_per_block 64"),
-        (64, 8192, {}, False, {"kv_cache_config": {"free_gpu_memory_fraction": 0.8}}, "tokens_per_block is unset"),
+        (
+            64,
+            8192,
+            {},
+            False,
+            {"kv_cache_config": {"free_gpu_memory_fraction": 0.8, "tokens_per_block": None}},
+            "tokens_per_block is unset",
+        ),
         (
             64,
             10000,

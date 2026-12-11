@@ -1705,6 +1705,115 @@ class NaiveKVCacheMode(enum.Enum):
     HYBRID = "hybrid"  # SWA layers cap at the window; global layers keep growing
 
 
+class _VllmExecutionDtype:
+    """Execution precision checks shared by capacity and export, independent of cache geometry."""
+
+    def __init__(
+        self,
+        raw: dict,
+        parent: dict,
+        backend: str,
+        release: Version | None,
+        *,
+        checkpoint_dir: Path | None = None,
+        dtype_target: tuple[str | None, str | list[str] | None] = (None, None),
+    ):
+        self._checkpoint_dir = checkpoint_dir
+        self._vllm_dtype_target = dtype_target
+        # vLLM resolves model dtype from the parent, text, vision, then encoder config.
+        self._vllm_model_dtype = next(
+            (
+                value
+                for config in (parent, raw, parent.get("vision_config"), parent.get("encoder_config"))
+                if isinstance(config, dict) and (value := config.get("dtype") or config.get("torch_dtype"))
+            ),
+            None,
+        )
+        # These model types are recast by vLLM's automatic dtype selection.
+        model_type = parent.get("model_type") or raw.get("model_type")
+        self._vllm_check_model_dtype = (
+            backend == "vllm"
+            and release is not None
+            and release >= Version("0.32.1rc0")
+            and model_type not in _VLLM_NO_FP16_MODEL_TYPES
+        )
+
+    def _local_vllm_model_dtype(self) -> str:
+        """Resolve the floating weight dtype from local safetensors headers when the config omits it."""
+        problem = "a resolved vLLM model dtype requires config or checkpoint headers"
+        if self._checkpoint_dir is None:
+            raise ValueError(problem)
+        dtypes = set()
+        for path in self._checkpoint_dir.glob("*.safetensors"):
+            try:
+                with path.open("rb") as weights:
+                    size = int.from_bytes(weights.read(8), "little")
+                    if not 0 < size <= 100_000_000:  # Safetensors' maximum header size.
+                        raise ValueError("invalid safetensors header length")
+                    header = json.loads(weights.read(size))
+                for name, info in header.items():
+                    if name != "__metadata__":
+                        dtype = info["dtype"]
+                        if not isinstance(dtype, str):
+                            raise ValueError("invalid safetensors dtype")
+                        dtypes.add(dtype)
+            except (OSError, ValueError, AttributeError, KeyError, TypeError) as exc:
+                raise ValueError(f"{problem}: {path.name}") from exc
+        # The serving reader ignores types absent from safetensors.torch's dtype map, including E8M0 scales.
+        dtypes &= _VLLM_FP8_WEIGHT_DTYPES.keys() | {
+            "F16",
+            "BF16",
+            "F32",
+            "F64",
+            "C64",
+            "BOOL",
+            "U8",
+            "U16",
+            "U32",
+            "U64",
+            "I8",
+            "I16",
+            "I32",
+            "I64",
+        }
+        if not dtypes:
+            return "float32"  # vLLM's default when no weights report a dtype.
+        floating = {dtype for dtype in dtypes if dtype.startswith(("F", "BF", "C"))} - _VLLM_FP8_WEIGHT_DTYPES.keys()
+        if not floating:
+            for header, dtype in _VLLM_FP8_WEIGHT_DTYPES.items():
+                if header in dtypes:
+                    return dtype  # All FP8 formats resolve to the same preferred execution dtype.
+        if "F64" in floating and floating <= {"F16", "BF16", "F32", "F64"}:
+            return "float64"
+        if "F32" in floating and floating <= {"F16", "BF16", "F32"}:
+            return "float32"
+        if floating == {"BF16"}:
+            return "bfloat16"
+        if floating == {"F16"}:
+            return "float16"
+        raise ValueError(problem)
+
+    def _vllm_execution_dtype(self, *, needs_preferred: bool = False, allow_fp16: bool = True) -> str:
+        dtype = self._vllm_model_dtype or self._local_vllm_model_dtype()
+        fp8 = dtype in _VLLM_FP8_WEIGHT_DTYPES.values()
+        if dtype in ("float16", "fp16", "half") and allow_fp16:
+            return dtype
+        if fp8 or dtype in ("float32", "fp32", "float", "float64", "double", "bfloat16", "bf16") or not allow_fp16:
+            spec = _config_only_system_spec(*self._vllm_dtype_target)
+            sm = spec.get("gpu", {}).get("sm_version")
+            if sm is not None:
+                return "bfloat16" if sm >= 80 else "float16"
+            if spec.get("gpu") and perf_database.is_xpu_system_spec(spec):
+                return "bfloat16"
+            if fp8 or dtype in ("float64", "double") or (needs_preferred and dtype not in ("bfloat16", "bf16")):
+                raise ValueError("resolving the preferred vLLM model dtype requires a deployment target")
+        return dtype
+
+    def validate_bf16(self) -> None:
+        if self._vllm_check_model_dtype and self._vllm_execution_dtype() in ("float16", "fp16", "half"):
+            raise ValueError("explicit bfloat16 KV cache dtype disagrees with the vLLM float16 model dtype")
+
+
 class NaiveKVCacheEstimator:
     """Config-only KV-cache estimator for models AIC cannot build natively.
 
@@ -1758,8 +1867,7 @@ class NaiveKVCacheEstimator:
         self._cache_release: Version | None = None
         self._vllm_native_decoder = False
         self._transformers_wrapper = False
-        self._vllm_check_model_dtype = False
-        self._vllm_model_dtype: str | None = None
+        self._vllm_dtype: _VllmExecutionDtype | None = None
         self._vllm_dtype_target: tuple[str | None, str | list[str] | None] = (None, None)
         self._checkpoint_dir: Path | None = None
         self._vllm_sparse_auto_precision: tuple[float, bool] | None = None
@@ -1809,8 +1917,8 @@ class NaiveKVCacheEstimator:
         if gemma_release or (fallback and (key is not None or backend == "vllm")):
             version = _config_only_backend_version(system, backend, backend_version, systems_paths)
         fallback = fallback and (key is not None or _uses_bare_decoder(hf_config, backend, version))
-        if fallback or gemma_release:
-            backend_version = version
+        if backend == "vllm" or fallback or gemma_release:
+            backend_version = _config_only_backend_version(system, backend, version, systems_paths)
         # vLLM installs an adjacent checkpoint declaration into an empty root before class or child dispatch.
         sidecar = None
         if fallback:
@@ -1886,7 +1994,7 @@ class NaiveKVCacheEstimator:
         )
         fallback = isinstance(decoder, dict) and architecture not in ARCHITECTURE_TO_MODEL_FAMILY
         gemma_release = backend in ("sglang", "vllm") and gemma4 and gemma4_cache_requires_release(decoder, backend)
-        if gemma_release or (fallback and (key is not None or backend == "vllm")):
+        if backend == "vllm" or gemma_release or (fallback and key is not None):
             backend_version = _config_only_backend_version(system, backend, backend_version, systems_paths)
         estimator = cls._from_resolved_hf_config(
             hf_config,
@@ -2240,23 +2348,8 @@ class NaiveKVCacheEstimator:
         return estimator
 
     def _set_vllm_model_dtype(self, raw: dict, backend: str, release: Version | None, parent: dict) -> None:
-        """Initialize execution-dtype validation without changing cache geometry or precision."""
-        # vLLM resolves model dtype from the parent, text, vision, then encoder config.
-        self._vllm_model_dtype = next(
-            (
-                value
-                for config in (parent, raw, parent.get("vision_config"), parent.get("encoder_config"))
-                if isinstance(config, dict) and (value := config.get("dtype") or config.get("torch_dtype"))
-            ),
-            None,
-        )
-        # These model types are recast by vLLM's automatic dtype selection.
-        model_type = parent.get("model_type") or raw.get("model_type")
-        self._vllm_check_model_dtype = (
-            backend == "vllm"
-            and release is not None
-            and release >= Version("0.32.1rc0")
-            and model_type not in _VLLM_NO_FP16_MODEL_TYPES
+        self._vllm_dtype = _VllmExecutionDtype(
+            raw, parent, backend, release, checkpoint_dir=self._checkpoint_dir, dtype_target=self._vllm_dtype_target
         )
 
     def _set_checkpoint_cache_precision(
@@ -3151,76 +3244,8 @@ class NaiveKVCacheEstimator:
             self.geometry["num_global_layers"] // stages
         )
 
-    def _local_vllm_model_dtype(self) -> str:
-        """Resolve the floating weight dtype from local safetensors headers when the config omits it."""
-        problem = "a resolved vLLM model dtype requires config or checkpoint headers"
-        if self._checkpoint_dir is None:
-            raise ValueError(problem)
-        dtypes = set()
-        for path in self._checkpoint_dir.glob("*.safetensors"):
-            try:
-                with path.open("rb") as weights:
-                    size = int.from_bytes(weights.read(8), "little")
-                    if not 0 < size <= 100_000_000:  # Safetensors' maximum header size.
-                        raise ValueError("invalid safetensors header length")
-                    header = json.loads(weights.read(size))
-                for name, info in header.items():
-                    if name != "__metadata__":
-                        dtype = info["dtype"]
-                        if not isinstance(dtype, str):
-                            raise ValueError("invalid safetensors dtype")
-                        dtypes.add(dtype)
-            except (OSError, ValueError, AttributeError, KeyError, TypeError) as exc:
-                raise ValueError(f"{problem}: {path.name}") from exc
-        # The serving reader ignores types absent from safetensors.torch's dtype map, including E8M0 scales.
-        dtypes &= _VLLM_FP8_WEIGHT_DTYPES.keys() | {
-            "F16",
-            "BF16",
-            "F32",
-            "F64",
-            "C64",
-            "BOOL",
-            "U8",
-            "U16",
-            "U32",
-            "U64",
-            "I8",
-            "I16",
-            "I32",
-            "I64",
-        }
-        if not dtypes:
-            return "float32"  # vLLM's default when no weights report a dtype.
-        floating = {dtype for dtype in dtypes if dtype.startswith(("F", "BF", "C"))} - _VLLM_FP8_WEIGHT_DTYPES.keys()
-        if not floating:
-            for header, dtype in _VLLM_FP8_WEIGHT_DTYPES.items():
-                if header in dtypes:
-                    return dtype  # All FP8 formats resolve to the same preferred execution dtype.
-        if "F64" in floating and floating <= {"F16", "BF16", "F32", "F64"}:
-            return "float64"
-        if "F32" in floating and floating <= {"F16", "BF16", "F32"}:
-            return "float32"
-        if floating == {"BF16"}:
-            return "bfloat16"
-        if floating == {"F16"}:
-            return "float16"
-        raise ValueError(problem)
-
     def _vllm_execution_dtype(self, *, needs_preferred: bool = False, allow_fp16: bool = True) -> str:
-        dtype = self._vllm_model_dtype or self._local_vllm_model_dtype()
-        fp8 = dtype in _VLLM_FP8_WEIGHT_DTYPES.values()
-        if dtype in ("float16", "fp16", "half") and allow_fp16:
-            return dtype
-        if fp8 or dtype in ("float32", "fp32", "float", "float64", "double", "bfloat16", "bf16") or not allow_fp16:
-            spec = _config_only_system_spec(*self._vllm_dtype_target)
-            sm = spec.get("gpu", {}).get("sm_version")
-            if sm is not None:
-                return "bfloat16" if sm >= 80 else "float16"
-            if spec.get("gpu") and perf_database.is_xpu_system_spec(spec):
-                return "bfloat16"
-            if fp8 or dtype in ("float64", "double") or (needs_preferred and dtype not in ("bfloat16", "bf16")):
-                raise ValueError("resolving the preferred vLLM model dtype requires a deployment target")
-        return dtype
+        return self._vllm_dtype._vllm_execution_dtype(needs_preferred=needs_preferred, allow_fp16=allow_fp16)
 
     def set_kvcache_quant_mode(self, mode: str) -> None:
         """Apply an explicit KV precision independently of the checkpoint's weight width."""
@@ -3228,10 +3253,8 @@ class NaiveKVCacheEstimator:
             # vLLM rewrites DeepSeek V3.2 BF16 to auto before the backend selects its physical cache.
             self.dtype_bytes, self._sparse_cache_needs_target = self._vllm_sparse_auto_precision
             return
-        if mode == "bfloat16" and self._vllm_check_model_dtype:
-            dtype = self._vllm_execution_dtype()
-            if dtype in ("float16", "fp16", "half"):
-                raise ValueError("explicit bfloat16 KV cache dtype disagrees with the vLLM float16 model dtype")
+        if mode == "bfloat16" and self._vllm_dtype is not None:
+            self._vllm_dtype.validate_bf16()
         if mode == "bfloat16" and self._vllm_packed_sparse:
             raise ValueError("the vLLM SM120 sparse backend requires the packed FP8 MLA cache")
         if mode == "int8" and self._cache_backend in ("vllm", "sglang"):

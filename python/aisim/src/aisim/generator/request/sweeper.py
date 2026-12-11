@@ -406,7 +406,6 @@ def _validate_vllm_bf16_checkpoint(
     *,
     backend_version: str,
     role: str,
-    sizing: RoleSizing,
     system: str | None,
     systems_paths: str | list[str] | None,
 ) -> None:
@@ -416,32 +415,21 @@ def _validate_vllm_bf16_checkpoint(
         return
     if Version(backend_version) < Version("0.32.1rc0") or not _has_available_checkpoint(model_path):
         return
-    from aisim_core.sdk.common import DefaultHFModels
-    from aisim_core.sdk.memory.kv_cache import NaiveKVCacheEstimator
+    from aisim_core.decoder_config import decoder_config_key
+    from aisim_core.sdk.memory.kv_cache import _VllmExecutionDtype
     from aisim_core.sdk.utils import _load_model_config_documents
 
     try:
-        # Fixed-block candidates bypass capacity estimation. Apply its
-        # release-aware execution-dtype validation before export too.
-        options = dict(
-            tp_size=sizing.tensor_parallel_size,
-            pp_size=sizing.pipeline_parallel_size,
-            moe_tp_size=sizing.moe_tensor_parallel_size,
-            moe_ep_size=sizing.moe_expert_parallel_size,
-            backend="vllm",
-            backend_version=backend_version,
-            system=system,
-            systems_paths=systems_paths,
-        )
-        if Path(model_path).is_dir() or model_path in DefaultHFModels:
-            # Preserve local checkpoint rereads and bundled loaders.
-            cache = NaiveKVCacheEstimator.from_model_path(model_path, allow_hf_config_download=False, **options)
-        else:
-            # The shared loader keeps cached Hub config and sidecar on
-            # the same pin. The naive path loader cannot read that pin.
-            _, checkpoint = _load_model_config_documents(model_path, include_processor=False)
-            cache = NaiveKVCacheEstimator.from_hf_config(checkpoint, **options)
-        cache.set_kvcache_quant_mode("bfloat16")
+        _, checkpoint = _load_model_config_documents(model_path, include_processor=False)
+        text = checkpoint.get(decoder_config_key(checkpoint), checkpoint)
+        _VllmExecutionDtype(
+            text,
+            checkpoint,
+            "vllm",
+            Version(backend_version),
+            checkpoint_dir=Path(model_path) if Path(model_path).is_dir() else None,
+            dtype_target=(system, systems_paths),
+        ).validate_bf16()
     except (TypeError, ValueError) as exc:
         raise SweeperCandidateError(f"{role}: cannot preserve evaluated vLLM BF16 KV: {exc}") from exc
 
@@ -542,6 +530,7 @@ def _validate_sglang_architecture(
     *,
     dtype: str | None,
     attention_backend: str | None,
+    backend_version: str,
     role: str,
     hardware_sku: str,
     systems_paths: str | list[str] | None,
@@ -567,6 +556,38 @@ def _validate_sglang_architecture(
                 "--dsa-prefill-backend and --dsa-decode-backend; "
                 "generator templates cannot express these selectors"
             )
+    if attention_backend == "trtllm_mha" and Version(backend_version) < Version("0.5.19"):
+        sm = _deployment_sm_version(hardware_sku, systems_paths, role=role, family="SGLang trtllm_mha")
+        # Our global --attention-backend also selects prefill at startup, even
+        # for a decode-only worker. Through 0.5.18 SGLang requires SM100 for
+        # that path; 0.5.19 adds the SM90/SM120 FMHAv2 prefill implementation.
+        if sm // 10 != 10:
+            raise SweeperCandidateError(
+                f"{role}: SGLang global trtllm_mha selects prefill, which requires SM10x; got SM{sm}"
+            )
+
+
+def _validate_vllm_nvfp4_checkpoint(model_path: str, *, architecture: str | None, role: str) -> None:
+    """Generic NVFP4 is standard K/V, not vLLM's separate packed MLA layout."""
+    from aisim_core.decoder_config import decoder_config_key
+    from aisim_core.sdk.utils import _load_model_config_documents
+
+    mla = architecture in {
+        "DeepseekV2ForCausalLM",
+        "DeepseekV3ForCausalLM",
+        "DeepseekV32ForCausalLM",
+        "DeepseekV4ForCausalLM",
+        "DeepseekV41ForCausalLM",
+        "GlmMoeDsaForCausalLM",
+        "KimiK3ForConditionalGeneration",
+        "KimiK31ForConditionalGeneration",
+    }
+    if _has_available_checkpoint(model_path):
+        _, checkpoint = _load_model_config_documents(model_path, include_processor=False)
+        text = checkpoint.get(decoder_config_key(checkpoint), checkpoint)
+        mla = mla or bool(text.get("kv_lora_rank"))
+    if mla:
+        raise SweeperCandidateError(f"{role}: vLLM NVFP4 KV supports only standard K/V attention, not MLA")
 
 
 def _validate_sglang_page_geometry(
@@ -1119,6 +1140,7 @@ def from_sweeper_candidate(
                 resolved_model_facts.architecture,
                 dtype=evaluated_kv_dtype,
                 attention_backend=attention_backend,
+                backend_version=runtime_version,
                 role=role,
                 hardware_sku=hardware_sku,
                 systems_paths=sglang_systems_paths[role],
@@ -1146,6 +1168,7 @@ def from_sweeper_candidate(
             sm_version = _role_sm_version(config, model_config, role, hardware_sku, family="vLLM", dtype="NVFP4")
             if sm_version // 10 != 10:
                 raise SweeperCandidateError(f"{role}: vLLM NVFP4 KV requires SM10x; got SM{sm_version}")
+            _validate_vllm_nvfp4_checkpoint(model_path, architecture=resolved_model_facts.architecture, role=role)
         if (
             backend == "trtllm"
             and not resolved_model_facts.architecture
@@ -1268,6 +1291,7 @@ def from_sweeper_candidate(
     # Retain provenance through dataclass replacements that pin the image later.
     # The renderer checks the final explicit image/release before emitting files.
     raw["_sweeper_runtime_version"] = runtime_version
+    raw["_sweeper_hardware_sku"] = hardware_sku
     if vllm_bf16_systems_paths:
         raw["_sweeper_vllm_bf16_systems_paths"] = vllm_bf16_systems_paths
     if sglang_systems_paths:
@@ -1336,7 +1360,7 @@ def from_sweeper_candidate(
 def _validate_sweeper_deployment(
     request: GeneratorRequest, params: Mapping[str, Any], *, template_version: str | None = None
 ) -> None:
-    """Check effective checkpoints and images after request lowering applies overrides."""
+    """Qualify effective deployment inputs and normalize lossless runtime spellings."""
     from ..utils import dynamo_pvc_kwargs, resolve_backend_version_for_dynamo
 
     raw = request.overrides.raw
@@ -1349,13 +1373,42 @@ def _validate_sweeper_deployment(
         pvc_model = dynamo_pvc_kwargs(params.get("K8sConfig") or {}).get("model_path")
         if pvc_model and pvc_model not in model_paths:
             model_paths.append(pvc_model)
-    system = (params.get("NodeConfig") or {}).get("system_name") or request.platform.hardware_profile
+    from ..facts.request_resolution import _system_name
+
+    system = _system_name(dict(params)) or request.platform.hardware_profile
+    expected_system = raw.get("_sweeper_hardware_sku", request.platform.hardware_profile)
+    if system != expected_system:
+        raise SweeperCandidateError(f"worker hardware {system!r} differs from evaluated hardware {expected_system!r}")
     for model_path in model_paths:
         # Inspect the checkpoint the worker actually loads, including
         # ServiceConfig.model_path and later request edits, rather than the
         # model identity used to price the candidate.
+        checkpoint_facts = {"architecture": request.model_facts.architecture if request.model_facts else None}
+        if request.backend.name == "vllm" and _has_available_checkpoint(model_path):
+            from aisim_core.decoder_config import decoder_config_key
+            from aisim_core.sdk.utils import _load_model_config_documents
+
+            _, checkpoint = _load_model_config_documents(model_path, include_processor=False)
+            text = checkpoint.get(decoder_config_key(checkpoint), checkpoint)
+            architectures = checkpoint.get("architectures") or text.get("architectures")
+            if isinstance(architectures, list) and architectures and isinstance(architectures[0], str):
+                checkpoint_facts["architecture"] = architectures[0]
+            checkpoint_facts["raw_config"] = checkpoint
         for role, sizing in request.topology.roles.items():
             dtype = sizing.extra.get("kv_cache_dtype")
+            if request.backend.name == "vllm":
+                required = vllm_dsa_kv_cache_dtype("vllm", model_path, model_config=checkpoint_facts)
+                if required:
+                    if dtype not in {None, "auto", "fp8", "fp8_e4m3"}:
+                        raise SweeperCandidateError(
+                            f"{role}: serving checkpoint {model_path!r} "
+                            f"conflicts with the vLLM DSA prescription {required!r}"
+                        )
+                    params["params"][role]["kv_cache_dtype"] = required
+                if dtype == "nvfp4":
+                    _validate_vllm_nvfp4_checkpoint(
+                        model_path, architecture=checkpoint_facts.get("architecture"), role=role
+                    )
             if request.backend.name in {"trtllm", "vllm"} and sizing.extra.get("kv_cache_dtype") in {
                 "bf16",
                 "bfloat16",
@@ -1367,7 +1420,6 @@ def _validate_sweeper_deployment(
                         model_path,
                         backend_version=evaluated,
                         role=role,
-                        sizing=sizing,
                         system=system,
                         systems_paths=(raw.get("_sweeper_vllm_bf16_systems_paths") or {}).get(role),
                     )
@@ -1405,6 +1457,7 @@ def _validate_sweeper_deployment(
                         architecture,
                         dtype=dtype,
                         attention_backend=attention_backend,
+                        backend_version=evaluated,
                         role=role,
                         hardware_sku=system,
                         systems_paths=systems_paths,

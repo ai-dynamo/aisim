@@ -242,7 +242,9 @@ def _last_int_flag(tokens: list[str], flag: str) -> Optional[int]:
 
 
 def _validate_preserved_trtllm_token_budgets(
-    rendered_templates: dict[str, str], cli_args: Optional[dict[str, list[str]]] = None
+    rendered_templates: dict[str, str],
+    cli_args: Optional[dict[str, list[str]]] = None,
+    expected_dtypes: Optional[dict[str, str]] = None,
 ) -> None:
     """Check the deployed budget and KV geometry after engine overrides."""
     roles = {}
@@ -252,6 +254,14 @@ def _validate_preserved_trtllm_token_budgets(
             continue
         limits = engine.get("build_config", engine)
         kv_cache = engine.get("kv_cache_config")
+        expected_dtype = (expected_dtypes or {}).get(role)
+        if expected_dtype is not None:
+            actual_dtype = kv_cache.get("dtype") if isinstance(kv_cache, dict) else None
+            if actual_dtype != expected_dtype:
+                raise ValueError(
+                    f"{role}: final TRT-LLM KV-cache dtype {actual_dtype!r} "
+                    f"differs from evaluated dtype {expected_dtype!r}"
+                )
         budget = limits.get("max_num_tokens") if isinstance(limits, dict) else None
         if cli_args is not None:
             budget = _last_int_flag(cli_args.get(role) or [], "--max-num-tokens")
@@ -632,14 +642,15 @@ def render_backend_templates(
                 wc = build_engine_worker_context(worker)
                 rendered = eng_tmpl.render(**wc)
                 # Optional per-role passthrough of arbitrary engine-config keys
-                # the template doesn't model. Presence-guarded (absent ->
-                # output unchanged). Appended as YAML so a duplicate key lets the
-                # user override a template-emitted value (engine parser: last wins).
+                # the template doesn't model. Merge nested mappings so changing
+                # one cache option retains the evaluated precision and geometry.
                 extra_engine = (param_values.get("params", {}).get(worker) or {}).get("extra_engine_args")
                 if isinstance(extra_engine, dict) and extra_engine:
-                    import yaml as _yaml
+                    from ..builders.k8s_builder import _deep_merge
 
-                    rendered = rendered.rstrip("\n") + "\n" + _yaml.safe_dump(extra_engine, sort_keys=False)
+                    rendered = yaml.safe_dump(
+                        _deep_merge(yaml.safe_load(rendered) or {}, extra_engine), sort_keys=False
+                    )
                 if worker == "agg":
                     out_name = "extra_engine_args_agg.yaml"
                 elif worker == "prefill":
@@ -780,7 +791,13 @@ def render_backend_templates(
         if param_values.get("preserve_engine_limits") or (param_values.get("params") or {}).get(
             "preserve_engine_limits"
         ):
-            _validate_preserved_trtllm_token_budgets(rendered_templates, deployed_cli_args)
+            _validate_preserved_trtllm_token_budgets(
+                rendered_templates,
+                deployed_cli_args,
+                expected_dtypes={
+                    role: (param_values.get("params", {}).get(role) or {}).get("kv_cache_dtype") for role in worker_plan
+                },
+            )
         _warn_unaligned_trtllm_transfer_buffer(rendered_templates, deployed_cli_args)
 
     # Compute GPU counts per worker using rule outputs, falling back to WorkerConfig.
