@@ -1793,6 +1793,14 @@ adaptations of, the named DeepSeek model repositories:
 | `src/aisim_core/model_configs/deepseek-ai--DeepSeek-V4.1-Flash_config.json` | `deepseek-ai/DeepSeek-V4.1-Flash@fb2764a5cf321eaa5070ca8f9e892818f477c16d` |
 | `src/aisim_core/model_configs/deepseek-ai--DeepSeek-V4-Pro_config.json` | `deepseek-ai/DeepSeek-V4-Pro@b5968e9190ef611bbf34a7229255be88a0e937c1` |
 
+The test fixture
+`python/aisim/tests/fixtures/support_matrix/RedHatAI--DeepSeek-V4-Flash-NVFP4-FP8/config.json`
+is an unmodified copy of `config.json` from the Red Hat AI quantization of
+DeepSeek-V4-Flash at revision `2fbcdd3edcf3eab328afdca42fa8a4ece34dfbb4`.
+Red Hat AI publishes the checkpoint under the MIT license. The base
+configuration carries the DeepSeek copyright and MIT terms below.
+Source: https://huggingface.co/RedHatAI/DeepSeek-V4-Flash-NVFP4-FP8/blob/2fbcdd3edcf3eab328afdca42fa8a4ece34dfbb4/config.json
+
 The V4.1 descriptor and performance formulas in `src/aisim_core/sdk/deepseek_v41.py`,
 `src/aisim_core/sdk/models/deepseek_v41.py`, and repository-root
 `crates/core/src/perfmodel/operators/dsv41.rs` are AISim performance-model
