@@ -1,10 +1,13 @@
 # GLM-5.3-Flash configuration provenance
 
-The adjacent `zai-org--GLM-5.3-Flash_config.json` is an unmodified copy of
+The GLM-5.3-Flash model in the adjacent `glm53flash.py` is an analytical
+adaptation of two configurations. AISim does not distribute a copy of either;
+earlier releases shipped unmodified copies under `src/aisim_core/model_configs/`.
+
+The Z.AI configuration is
 https://huggingface.co/zai-org/GLM-5.3-Flash/blob/eb9eb208eb0d988989d07a6a12d0fdeb5f52574a/config.json
 
-`nvidia--GLM-5.3-Flash-NVFP4_config.json` and its `_hf_quant_config.json`
-are unmodified copies of `config.json` and `hf_quant_config.json` at
+The NVIDIA configuration is `config.json` and `hf_quant_config.json` at
 https://huggingface.co/nvidia/GLM-5.3-Flash-NVFP4/tree/09b04e5e74bca08ca8549fc736d4cdd8624bfde3
 The NVIDIA derivative identifies MIT as its license and Z.AI as its upstream author.
 The configs describe the full checkpoint; AISim's initial graph covers text AR only.

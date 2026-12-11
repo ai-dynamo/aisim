@@ -23,6 +23,7 @@ from pathlib import Path
 import pytest
 
 from aisim.legacy_cli.api import cli_estimate
+from tests.private_configs import require_model_config
 
 pytestmark = pytest.mark.unit
 
@@ -139,6 +140,7 @@ def hybrid_warning_systems(tmp_path):
 
 @pytest.mark.parametrize("mode", ["static_gen", "agg"])
 def test_hybrid_warning_survives_cli_import_with_default_filters(hybrid_warning_systems, mode):
+    require_model_config("Qwen/Qwen3-8B")  # a child process loads it
     # A subprocess avoids pytest's warning filters and already-imported session
     # module. cli_estimate imports InferenceSession before constructing the model.
     script = """

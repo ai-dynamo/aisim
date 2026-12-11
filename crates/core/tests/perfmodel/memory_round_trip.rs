@@ -25,7 +25,10 @@
 //! Same as `embedded_round_trip.rs`: an embedded Python interpreter that can
 //! import `aisim.sdk.memory` (which imports the maturin-built
 //! `aisim_core`), plus the perf DB (LFS) for the native SystemSpec
-//! capacity. Run after
+//! capacity. AISim distributes no model configuration, so cache the two this
+//! file reads first:
+//! `aisim data fetch --category model-config --model Qwen/Qwen3-32B,openai/gpt-oss-20b`.
+//! Run after
 //! `uv run maturin develop -m crates/core/Cargo.toml --release --features extension-module`:
 //! ```text
 //! AIC_REQUIRE_EMBEDDED_ROUND_TRIP=1 \
@@ -54,6 +57,8 @@ use aisim_core::perfmodel::{
 use pyo3::prelude::*;
 
 const TEST_MODEL: &str = "Qwen/Qwen3-32B";
+/// The decoder that the nested-wrapper case wraps.
+const FIXTURE_DECODER: &str = "openai/gpt-oss-20b";
 const TOLERANCE: f64 = 0.05;
 
 /// Soft-skip guard: true only when the embedded interpreter can import
@@ -205,9 +210,16 @@ fn nested_scalar_capacity_forwards_optional_dcp_and_block_size() {
 
     let model_dir = tempfile::tempdir().unwrap();
     let config = Python::attach(|py| -> PyResult<String> {
+        // AISim distributes no model configuration: this reads a restored copy or the
+        // download that `aisim data fetch --category model-config` cached, never the network.
         let decoder = py
             .import("aisim_core.sdk.utils")?
-            .call_method1("_load_pre_downloaded_hf_config", ("openai/gpt-oss-20b",))?;
+            .call_method1("_load_available_hf_config", (FIXTURE_DECODER,))?;
+        assert!(
+            !decoder.is_none(),
+            "memory_round_trip: no configuration for {FIXTURE_DECODER}; run \
+             `aisim data fetch --category model-config --model {FIXTURE_DECODER}` first"
+        );
         let wrapper = pyo3::types::PyDict::new(py);
         wrapper.set_item("architectures", ["UnknownWrapperForConditionalGeneration"])?;
         wrapper.set_item("text_config", decoder)?;
