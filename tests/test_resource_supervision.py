@@ -513,6 +513,68 @@ def test_the_initialization_wall_cap_stops_a_worker_that_never_finishes(tmp_path
     assert "last checkpoint: trace_load" in result["reason"]
 
 
+def test_the_wall_cap_waits_for_an_active_dataset_download(tmp_path, monkeypatch):
+    from aisim import supervision
+
+    monkeypatch.setattr(supervision, "_INITIALIZATION_WALL_CAP_MULTIPLE", 2.0)
+    result = _run_script(
+        tmp_path,
+        f"""
+import os, time
+from pathlib import Path
+marker = Path(os.environ[{supervision._DOWNLOAD_MARKER!r}])
+marker.touch()
+time.sleep(1.5)
+marker.unlink()
+while True:
+    pass
+""",
+        policy=_policy(initialization_timeout_seconds=0.5),
+    )
+    assert result["status"] == "timed_out"
+    # The cap is 1.0 s here, so reaching 2.4 s of wall time means the download
+    # was never stopped by it; the cap then fires ~1.0 s after the download ends.
+    assert "absolute wall cap" in result["reason"]
+    assert result["wall_seconds"] > 2.4
+
+
+def test_a_torn_final_checkpoint_record_keeps_the_last_complete_one(tmp_path):
+    result = _run_script(
+        tmp_path,
+        "from aisim.supervision import checkpoint, runtime_budget\n"
+        "from pathlib import Path\n"
+        "checkpoint('trace_load', {'requests': 10})\n"
+        "with Path(runtime_budget()['events_path']).open('a') as events:\n"
+        '    events.write(\'{"event": "trace_lo\')\n'
+        "import time; time.sleep(30)\n",
+        policy=_policy(initialization_timeout_seconds=0.5),
+    )
+    assert result["status"] == "timed_out"
+    assert "last checkpoint: trace_load" in result["reason"]
+
+
+def test_timeout_messages_without_a_complete_checkpoint_still_name_the_setting(tmp_path):
+    partial_only = _run_script(
+        tmp_path,
+        "from aisim.supervision import runtime_budget\n"
+        "from pathlib import Path\n"
+        "with Path(runtime_budget()['events_path']).open('a') as events:\n"
+        '    events.write(\'{"event": "trace_lo\')\n'
+        "import time; time.sleep(30)\n",
+        policy=_policy(initialization_timeout_seconds=0.5),
+    )
+    assert partial_only["status"] == "timed_out"
+    assert "last checkpoint" not in partial_only["reason"]
+    assert "raise execution.resources.initialization_timeout_seconds" in partial_only["reason"]
+
+    no_checkpoint = _run_script(
+        tmp_path, "import time; time.sleep(30)", policy=_policy(initialization_timeout_seconds=0.5)
+    )
+    assert no_checkpoint["status"] == "timed_out"
+    assert "last checkpoint" not in no_checkpoint["reason"]
+    assert "raise execution.resources.initialization_timeout_seconds" in no_checkpoint["reason"]
+
+
 def test_initialization_timeout_names_the_last_checkpoint_and_the_setting(tmp_path):
     result = _run_script(
         tmp_path,

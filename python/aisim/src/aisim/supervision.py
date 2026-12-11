@@ -101,17 +101,20 @@ def mark_shutdown() -> None:
 
 
 def _last_checkpoint_event(events_path: Path) -> str | None:
-    """Name the last worker checkpoint event, for an initialization timeout message."""
+    """Name the last complete worker checkpoint event, for a timeout message."""
     try:
         with events_path.open("rb") as target:
             last = None
             for line in target:
-                if line.strip():
-                    last = line
-            if last is None:
-                return None
-            return str(json.loads(last).get("event", "?"))
-    except (OSError, ValueError):
+                if not line.strip():
+                    continue
+                try:
+                    last = str(json.loads(line).get("event", "?"))
+                except ValueError:
+                    # A torn final record must not discard the last complete one.
+                    continue
+            return last
+    except OSError:
         # A partial final write must not mask the timeout it explains.
         return None
 
