@@ -392,6 +392,7 @@ struct PoolState {
     in_flight: u64,
     peak_in_flight: u64,
     generating: u64,
+    active_prefill_tokens: u64,
     kv_active_blocks: u64,
     kv_total_blocks: u64,
     pending_arrivals: Vec<Arrival>,
@@ -999,6 +1000,7 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             in_flight: 0,
             peak_in_flight: 0,
             generating: 0,
+            active_prefill_tokens: 0,
             kv_active_blocks: 0,
             kv_total_blocks,
             pending_arrivals: Vec::new(),
@@ -1525,6 +1527,12 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
     /// request counts) observed up to `now_ms`.
     pub fn router_stats_by_region(&self) -> BTreeMap<String, RegionStats> {
         self.router.stats_by_region()
+    }
+
+    /// Borrow the underlying pluggable [`FleetRouter`] for router-specific
+    /// telemetry inspection (e.g., adaptive prefix-hasher split tables).
+    pub fn router(&self) -> &R {
+        &self.router
     }
 
     /// Install or clear a causal streaming observer invoked once for every
@@ -2178,6 +2186,9 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
                         && pool.generation == req.pool_generation
                     {
                         pool.generating += 1;
+                        pool.active_prefill_tokens = pool
+                            .active_prefill_tokens
+                            .saturating_sub(req.input_tokens as u64);
                     }
                     self.push_lifecycle_event(
                         event.at_ms,
@@ -2210,6 +2221,10 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
                     pool.in_flight = pool.in_flight.saturating_sub(1);
                     if req.first_token_at_ms.is_some() {
                         pool.generating = pool.generating.saturating_sub(1);
+                    } else {
+                        pool.active_prefill_tokens = pool
+                            .active_prefill_tokens
+                            .saturating_sub(req.input_tokens as u64);
                     }
                 }
                 req.pool_finished_at_ms = Some(event.at_ms);
@@ -2450,6 +2465,7 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             credential_id: credential_id.as_deref(),
             tenant_id: &tenant_id,
             input_tokens,
+            prefix_hashes,
         };
 
         let decision = self
@@ -2598,6 +2614,7 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
 
         let pool = self.pools.get_mut(&pool_id).unwrap();
         pool.in_flight += 1;
+        pool.active_prefill_tokens += input_tokens as u64;
         pool.peak_in_flight = pool.peak_in_flight.max(pool.in_flight);
         if let Some(rec) = self
             .pool_records
@@ -2860,6 +2877,7 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
                 in_flight: p.in_flight,
                 generating: p.generating,
                 max_concurrency: p.max_concurrency(),
+                active_prefill_tokens: Some(p.active_prefill_tokens),
                 window_ms,
                 kv_active_blocks: p.kv_active_blocks,
                 kv_total_blocks: p.kv_total_blocks,
@@ -3437,6 +3455,7 @@ impl<R: FleetRouter, P: FleetRoutingPolicy> FleetReplayer<R, P> {
             p.generation = new_gen;
             p.in_flight = 0;
             p.generating = 0;
+            p.active_prefill_tokens = 0;
             p.kv_active_blocks = 0;
             p.kv_total_blocks = resolved.engine.total_kv_blocks();
             p.engine = resolved.engine;

@@ -35,6 +35,7 @@ pub struct FleetPoolLoad {
     pub in_flight: u64,
     pub generating: u64,
     pub max_concurrency: u64,
+    pub active_prefill_tokens: Option<u64>,
     pub window_ms: u64,
     pub kv_active_blocks: u64,
     pub kv_total_blocks: u64,
@@ -60,6 +61,7 @@ pub struct FleetRoutingRequest<'a> {
     pub credential_id: Option<&'a str>,
     pub tenant_id: &'a str,
     pub input_tokens: usize,
+    pub prefix_hashes: &'a [u64],
 }
 
 /// Routing outcome returned by [`FleetRouter::select_pool`].
