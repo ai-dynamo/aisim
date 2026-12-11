@@ -17,7 +17,7 @@ An entry in ``SKIPS`` skips a case when every key matches:
 A list matches any of its values; a callable is a predicate on the value. An
 entry without either SM selector applies on every SM. A ``model`` entry drops that file's
 rows before cases are merged, so a shape another model also needs is still
-collected; besides ``model`` it may name only run selectors.
+collected; besides ``model`` it may name only run selectors other than ``system``.
 
 Add an entry only when the cases would be mismeasured, would hang, would fail
 as a whole block, or come from a model the backend cannot serve. Write the
@@ -553,6 +553,9 @@ def _check(skips: list[dict]) -> None:
             extra = sorted(set(entry) - _RUN_KEYS - {"model"})
             if extra:
                 raise ValueError(f"{where}: a model entry may name only run selectors besides model, not {extra}")
+            # Model rows are dropped before cases are merged, where the run's XPU system is not known.
+            if "system" in entry:
+                raise ValueError(f"{where}: a model entry cannot name a system")
             if not all(isinstance(model, str) for model in _values(entry["model"])):
                 raise ValueError(f"{where}.model must name case-file architectures")
         for key in ("sm", "sm_except"):
