@@ -197,6 +197,20 @@ def _validate_vllm_nvfp4(config: Mapping[str, Any], role: str, resolved: Mapping
     if text.get("kv_lora_rank") is not None:
         # FlashInfer's MLA backend is separate and does not support NVFP4.
         raise SweeperCandidateError("NVFP4 KV cache deployment requires FlashInfer MHA; MLA is unsupported")
+    # FlashInfer also restricts MHA head sizes. Prefer the checkpoint's
+    # explicit width over the standard hidden-size/attention-heads geometry.
+    head_size = text.get("head_dim")
+    if head_size is None:
+        head_size = text.get("hidden_size_per_head")
+    if head_size is None:
+        hidden_size = _positive_int(text.get("hidden_size"), path="checkpoint.hidden_size")
+        attention_heads = _positive_int(text.get("num_attention_heads"), path="checkpoint.num_attention_heads")
+        head_size = hidden_size // attention_heads
+    if head_size not in (64, 128, 256):
+        raise SweeperCandidateError(
+            "NVFP4 KV cache deployment requires a FlashInfer MHA head size of 64, 128, or 256; "
+            f"checkpoint head size {head_size!r} is unsupported"
+        )
 
 
 def _vllm_cache_dtype(config: Mapping[str, Any], role: str, backend_version: str) -> str | None:

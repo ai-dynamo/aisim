@@ -220,6 +220,8 @@ Verify the runtime's observed cache precision before collecting timings.
 
 NVFP4 deployment requires vLLM 0.21.0 or newer and an SM100-family GPU
 (B200/GB200 or B300/GB300) using FlashInfer MHA attention; MLA is unsupported.
+The checkpoint's attention head size must be 64, 128, or 256, as required
+by FlashInfer MHA.
 Each role must also use decode context-parallel size 1. Sweeper candidates
 with `dcp`, `prefill_dcp`, or `decode_dcp` greater than 1 are rejected because
 the FlashInfer DCP prefill path does not pass the block scales required by NVFP4.

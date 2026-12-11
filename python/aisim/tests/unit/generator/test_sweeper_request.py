@@ -235,6 +235,84 @@ def _vllm_precision_candidate(role, **overrides):
     return _disagg_candidate(**selections, adapters={})
 
 
+def _vllm_head_size_checkpoint(tmp_path, geometry, *, nested=False):
+    text = {
+        "torch_dtype": "bfloat16",
+        "hidden_size": 3072,
+        "num_attention_heads": 32,
+        **geometry,
+    }
+    # Conflicting root geometry verifies that the text component wins.
+    checkpoint = {"head_dim": 128, "text_config": text} if nested else text
+    (tmp_path / "config.json").write_text(json.dumps(checkpoint))
+    return str(tmp_path)
+
+
+@pytest.mark.parametrize("target", ["dynamo-j2", "llm-d-kustomize"])
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+@pytest.mark.parametrize("resolved", [False, True])
+@pytest.mark.parametrize("layout", ["explicit", "derived", "nested", "per_head"])
+def test_vllm_nvfp4_rejects_unsupported_checkpoint_head_size(tmp_path, target, mode, resolved, layout):
+    geometry = (
+        {"hidden_size_per_head": 96} if layout == "per_head" else {"head_dim": None if layout == "derived" else 96}
+    )
+    model_path = _vllm_head_size_checkpoint(tmp_path, geometry, nested=layout == "nested")
+    candidate = _vllm_precision_candidate(
+        "agg" if mode == "agg" else "prefill",
+        model_name=model_path,
+        kvcache_quant_mode="bfloat16" if resolved else "nvfp4",
+    )
+    if resolved:
+        roles = ("agg",) if mode == "agg" else ("prefill", "decode")
+        candidate["config"]["forward_pass_estimators"] = {
+            role: {"config": {"kvcache_quant_mode": "nvfp4"}} for role in roles
+        }
+    with pytest.raises(SweeperCandidateError, match=r"NVFP4.*head size.*96"):
+        from_sweeper_candidate(
+            candidate,
+            workload={"isl": 128, "osl": 16},
+            model_facts=ModelFacts(is_moe=False),
+            deployment_target=target,
+        )
+
+
+@pytest.mark.parametrize("target", ["dynamo-j2", "llm-d-kustomize"])
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+@pytest.mark.parametrize(
+    ("geometry", "nested"),
+    [
+        ({"head_dim": 64}, False),
+        ({"head_dim": 128}, False),
+        ({"head_dim": 256}, False),
+        ({"head_dim": None, "hidden_size": 4096}, False),
+        ({"head_dim": 64}, True),
+        ({"head_dim": None, "hidden_size_per_head": 128}, False),
+    ],
+)
+def test_vllm_nvfp4_supported_checkpoint_head_size_reaches_artifacts(tmp_path, target, mode, geometry, nested):
+    model_path = _vllm_head_size_checkpoint(tmp_path, geometry, nested=nested)
+    request = from_sweeper_candidate(
+        _vllm_precision_candidate(
+            "agg" if mode == "agg" else "prefill", model_name=model_path, kvcache_quant_mode="nvfp4"
+        ),
+        workload={"isl": 128, "osl": 16},
+        model_facts=ModelFacts(is_moe=False),
+        deployment_target=target,
+    )
+    artifacts = generate_from_request(request)
+    roles = ("agg",) if mode == "agg" else ("prefill", "decode")
+    if target == "llm-d-kustomize":
+        names = ("patch-vllm.yaml",) if mode == "agg" else ("patch-prefill.yaml", "patch-decode.yaml")
+        for name in names:
+            args = yaml.safe_load(artifacts[name])["spec"]["template"]["spec"]["containers"][0]["args"]
+            assert args[args.index("--kv-cache-dtype") + 1] == "nvfp4"
+    else:
+        for name in ("run_0.sh", "k8s_deploy.yaml"):
+            assert re.search(r"--kv-cache-dtype['\"]?\s+(?:-\s+)?['\"]?nvfp4\b", artifacts[name])
+        for role in roles:
+            assert _cli_flag_value(artifacts[f"cli_args_{role}"], "--kv-cache-dtype") == "nvfp4"
+
+
 @pytest.mark.parametrize("target", ["dynamo-j2", "llm-d-kustomize"])
 @pytest.mark.parametrize("role", ["agg", "prefill", "decode"])
 @pytest.mark.parametrize("resolved", [False, True])
