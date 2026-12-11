@@ -183,6 +183,59 @@ pub struct ReplayTelemetryHostCache {
     pub metrics: crate::engine::HostCacheMetrics,
 }
 
+/// Number of distinct sessions with at least one scheduler-running request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReplayRunningSessions {
+    pub fleet_running_sessions: Option<usize>,
+    pub workers: Vec<ReplayWorkerRunningSessions>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReplayWorkerRunningSessions {
+    pub role: &'static str,
+    pub worker_id: usize,
+    /// Unknown when any running request lacks session evidence.
+    pub running_sessions: Option<usize>,
+}
+
+pub(crate) type RunningSessionKey<'a> = (Option<&'a str>, Option<&'a str>, &'a str);
+
+#[derive(Default)]
+pub(crate) struct RunningSessions<'a> {
+    workers: Vec<ReplayWorkerRunningSessions>,
+    fleet: FxHashSet<RunningSessionKey<'a>>,
+}
+
+impl<'a> RunningSessions<'a> {
+    pub(crate) fn record_worker(
+        &mut self,
+        role: &'static str,
+        worker_id: usize,
+        sessions: Option<FxHashSet<RunningSessionKey<'a>>>,
+    ) {
+        let running_sessions = sessions.as_ref().map(FxHashSet::len);
+        if let Some(sessions) = sessions {
+            self.fleet.extend(sessions);
+        }
+        self.workers.push(ReplayWorkerRunningSessions {
+            role,
+            worker_id,
+            running_sessions,
+        });
+    }
+
+    pub(crate) fn finish(self) -> ReplayRunningSessions {
+        ReplayRunningSessions {
+            fleet_running_sessions: self
+                .workers
+                .iter()
+                .all(|row| row.running_sessions.is_some())
+                .then_some(self.fleet.len()),
+            workers: self.workers,
+        }
+    }
+}
+
 /// Policy-neutral replay state sampled after a virtual timestamp has settled.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ReplayTelemetrySnapshot {
@@ -190,6 +243,9 @@ pub struct ReplayTelemetrySnapshot {
     /// Present for observers; absent from telemetry capture exports.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub completion_feedback: Option<crate::replay::CompletionFeedbackSnapshot>,
+    /// Point-in-time session counts, populated by offline telemetry capture.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub running_sessions: Option<ReplayRunningSessions>,
     pub host_caches: Vec<ReplayTelemetryHostCache>,
     pub sample_ordinal: u64,
     pub kind: ReplayTelemetrySampleKind,
@@ -852,6 +908,7 @@ mod tests {
     ) -> ReplayTelemetrySnapshot {
         ReplayTelemetrySnapshot {
             completion_feedback: None,
+            running_sessions: None,
             host_caches: Vec::new(),
             sample_ordinal,
             kind,
@@ -910,6 +967,23 @@ mod tests {
                 }]
             );
         }
+    }
+
+    #[test]
+    fn running_session_counts_deduplicate_across_pools_and_distinguish_plays() {
+        let first = (Some("lane"), Some("play-1"), "conversation");
+        let second = (Some("lane"), Some("play-2"), "conversation");
+        let mut sessions = RunningSessions::default();
+        sessions.record_worker("prefill", 0, Some([first].into_iter().collect()));
+        sessions.record_worker("decode", 0, Some([first, second].into_iter().collect()));
+        let counts = sessions.finish();
+        assert_eq!(counts.workers[0].running_sessions, Some(1));
+        assert_eq!(counts.workers[1].running_sessions, Some(2));
+        assert_eq!(counts.fleet_running_sessions, Some(2));
+
+        let mut incomplete = RunningSessions::default();
+        incomplete.record_worker("agg", 0, None);
+        assert_eq!(incomplete.finish().fleet_running_sessions, None);
     }
 
     #[test]
@@ -974,6 +1048,33 @@ mod tests {
             assert_eq!(runtime.next_periodic_at_ms().unwrap(), 20.0);
             assert_eq!(runtime.next_sample_ordinal(), 4);
         }
+    }
+
+    #[test]
+    fn capture_distinguishes_absent_and_unknown_running_sessions() {
+        let mut row = ReplayTelemetrySample {
+            phase: "profile",
+            sample: sample(0, ReplayTelemetrySampleKind::Baseline, 0.0, 0.0),
+        };
+        let absent = serde_json::to_value(&row).unwrap();
+        assert!(absent.get("running_sessions").is_none());
+
+        let mut sessions = RunningSessions::default();
+        sessions.record_worker("prefill", 0, None);
+        sessions.record_worker("decode", 1, Some(FxHashSet::default()));
+        row.sample.running_sessions = Some(sessions.finish());
+
+        let encoded = serde_json::to_value(&row).unwrap();
+        assert_eq!(
+            encoded["running_sessions"],
+            serde_json::json!({
+                "fleet_running_sessions": null,
+                "workers": [
+                    {"role": "prefill", "worker_id": 0, "running_sessions": null},
+                    {"role": "decode", "worker_id": 1, "running_sessions": 0}
+                ]
+            })
+        );
     }
 
     #[test]

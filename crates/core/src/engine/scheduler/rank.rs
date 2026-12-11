@@ -174,6 +174,17 @@ impl SchedulerRank {
         }
     }
 
+    pub(crate) fn try_for_each_running_request(
+        &self,
+        visit: impl FnMut(&Uuid) -> Option<()>,
+    ) -> Option<()> {
+        match &self.core {
+            EngineCore::Vllm(core) => core.running_request_ids().iter().try_for_each(visit),
+            EngineCore::Sglang(core) => core.running_request_ids().try_for_each(visit),
+            EngineCore::Custom(_) => None,
+        }
+    }
+
     pub(crate) fn sampled_prompt_tokens(&self) -> u64 {
         match &self.core {
             EngineCore::Vllm(core) => core.sampled_prompt_tokens,

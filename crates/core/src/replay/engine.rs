@@ -682,6 +682,10 @@ impl ReplayRoleFactory {
         self.factory.can_hold_outputs()
     }
 
+    pub(crate) fn uses_sglang_host_loop(&self) -> bool {
+        self.factory.uses_sglang_host_loop()
+    }
+
     pub(crate) fn reset_timing_evidence(&self) -> anyhow::Result<()> {
         self.factory.reset_timing_evidence()
     }
