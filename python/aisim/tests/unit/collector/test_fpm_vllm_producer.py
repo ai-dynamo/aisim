@@ -167,14 +167,18 @@ def _render(plan, cell, cell_dir: Path, overrides=None) -> dict:
 @pytest.mark.parametrize(
     ("arguments", "producer"),
     [
-        ({}, "aisim"),
+        # Options that name no vLLM backend and no producer keep the field default, as before the option.
+        ({}, "dynamo"),
+        ({"backend": "trtllm"}, "dynamo"),
         ({"backend": "vllm"}, "aisim"),
         ({"backend": "vllm", "fpm_vllm_producer": "aisim"}, "aisim"),
         ({"backend": "vllm", "fpm_vllm_producer": "dynamo"}, "dynamo"),
+        # A producer that is asked for is taken, also by options that are built without a backend.
+        ({"fpm_vllm_producer": "aisim"}, "aisim"),
         # The option does not apply to an SGLang plan, which keeps the field default.
         ({"backend": "sglang", "fpm_prefill_cudagraph_policy": "runtime"}, "dynamo"),
     ],
-    ids=["no-backend", "vllm", "vllm-aisim", "vllm-dynamo", "sglang"],
+    ids=["no-backend", "trtllm", "vllm", "vllm-aisim", "vllm-dynamo", "no-backend-aisim", "sglang"],
 )
 def test_a_new_vllm_plan_takes_aisims_launcher_unless_it_names_dynamos_worker(arguments, producer):
     options = FPMCollectionOptions.from_args(argparse.Namespace(fpm_max_gpus=2, **arguments))
@@ -182,6 +186,27 @@ def test_a_new_vllm_plan_takes_aisims_launcher_unless_it_names_dynamos_worker(ar
     assert options.vllm_producer == producer
     assert options.aisim_vllm_producer is (producer == "aisim")
     assert options.point_source == (POINT_SOURCE_AISIM_VLLM if producer == "aisim" else POINT_SOURCE_DYNAMO)
+
+
+@pytest.mark.parametrize("arguments", [{}, {"backend": "trtllm"}], ids=["no-backend", "trtllm"])
+def test_options_of_another_backend_keep_their_power_default_and_their_saved_form(arguments):
+    # The TRT-LLM pilot requires power and compares its options with options that are built without a backend
+    # (trtllm_plan.build_plan). Neither is a vLLM plan, so neither takes the launcher's defaults.
+    options = FPMCollectionOptions.from_args(argparse.Namespace(fpm_max_gpus=2, **arguments))
+
+    assert options.measure_power is True
+    saved = options.to_dict()
+    assert saved["measure_power"] is True
+    assert "vllm_producer" not in saved and "timing_source" not in saved
+    assert options == FPMCollectionOptions.from_args(argparse.Namespace(fpm_max_gpus=2))
+
+    # Switched off by name, power stays off, as before.
+    off = FPMCollectionOptions.from_args(argparse.Namespace(fpm_max_gpus=2, fpm_measure_power=False, **arguments))
+    assert off.measure_power is False and "measure_power" not in off.to_dict()
+
+    # The vLLM backend is the one whose new plans take the launcher, which measures no power.
+    vllm = FPMCollectionOptions.from_args(argparse.Namespace(fpm_max_gpus=2, backend="vllm"))
+    assert vllm.vllm_producer == "aisim" and vllm.measure_power is False
 
 
 def test_options_that_are_built_without_the_command_line_keep_dynamos_worker():

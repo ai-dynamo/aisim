@@ -971,12 +971,18 @@ class FPMCollectionOptions:
         measure_power = getattr(args, "fpm_measure_power", None)
         requested_producer = getattr(args, "fpm_vllm_producer", None)
         timing_source = getattr(args, "fpm_timing_source", None)
-        if getattr(args, "backend", None) == "sglang":
+        backend = getattr(args, "backend", None)
+        if backend == "sglang":
             # The two options belong to the vLLM backend. An SGLang plan keeps the field defaults, so its saved
             # form does not change.
             for option, given in ((VLLM_PRODUCER_OPTION, requested_producer), (TIMING_SOURCE_OPTION, timing_source)):
                 if given is not None:
                     raise ValueError(f"{option} is an option of the vLLM backend and is not supported with sglang")
+            vllm_producer = VLLM_PRODUCER_DYNAMO
+        elif backend != "vllm" and requested_producer is None:
+            # Only a vLLM plan takes the default producer. Options of another backend (the TRT-LLM pilot), and
+            # options that are built without a backend, name no producer and keep the field defaults: their
+            # saved form and their power default do not change.
             vllm_producer = VLLM_PRODUCER_DYNAMO
         else:
             vllm_producer = resolve_vllm_producer(

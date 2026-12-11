@@ -412,7 +412,8 @@ def test_the_vllm_engine_settings_of_a_plan_are_refused_by_name(tmp_path, option
         ({"fpm_vllm_producer": "dynamo"}, True),
         # AISim's vLLM launcher has none, like the SGLang launcher, and it is the producer of a new vLLM plan.
         ({"backend": "vllm"}, False),
-        ({}, False),
+        # Options that are built without a backend are not a vLLM plan and keep the default they had.
+        ({}, True),
         ({"backend": "vllm", "fpm_vllm_producer": "aisim", "fpm_measure_power": False}, False),
         ({"backend": "vllm", "fpm_vllm_producer": "aisim", "fpm_measure_power": True}, True),
     ],
