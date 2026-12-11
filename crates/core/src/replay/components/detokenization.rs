@@ -63,18 +63,44 @@ pub(crate) enum PassReceipt {
     /// Every output of the pass arrives at once.
     Together(f64),
     /// Each request's output arrives when its server finishes the pass's job.
-    PerServer(Vec<f64>),
+    PerServer {
+        /// When each server finishes its job of the pass.
+        received_ms: Vec<f64>,
+        /// The server of each request of the pass, in pass order.
+        servers: Vec<u32>,
+    },
 }
 
 impl PassReceipt {
-    /// The time the client receives the pass's output of a request that
-    /// belongs to detokenizer server `server()`. `server` runs only when the
-    /// pass was split over servers.
-    pub(crate) fn received_ms(&self, server: impl FnOnce() -> u32) -> f64 {
+    /// The time the client receives the output of the pass's `request`th
+    /// request, counted from 0 in pass order.
+    pub(crate) fn received_ms(&self, request: usize) -> f64 {
         match self {
             Self::Together(received_ms) => *received_ms,
-            Self::PerServer(received_ms) => received_ms[server() as usize],
+            Self::PerServer {
+                received_ms,
+                servers,
+            } => received_ms[servers[request] as usize],
         }
+    }
+}
+
+/// Position of a signal's request among the requests of its pass, where a
+/// request's consecutive signals share one position.
+#[derive(Default)]
+pub(crate) struct PassPosition {
+    next: usize,
+    request_id: Option<Uuid>,
+}
+
+impl PassPosition {
+    /// The position of `request_id`, the request of the pass's next signal.
+    pub(crate) fn of(&mut self, request_id: Uuid) -> usize {
+        if self.request_id != Some(request_id) {
+            self.next += usize::from(self.request_id.is_some());
+            self.request_id = Some(request_id);
+        }
+        self.next
     }
 }
 
@@ -127,21 +153,22 @@ impl DetokenizationStage {
     }
 
     /// Hand the outputs of a pass that ended at `pass_end_ms` on `worker` to
-    /// its detokenizer servers, one output per request in `outputs`, and return
-    /// when the client receives them. `server_of` gives the server
-    /// [`Self::assign_server`] returned for a request. Call once per pass, in
-    /// pass order. A time that is not finite is rejected before any state
-    /// changes.
+    /// its detokenizer servers and return when the client receives them.
+    /// `requests` lists the pass's requests in pass order, each with whether it
+    /// has an output: a rejection has none and takes no server time.
+    /// `server_of` gives the server [`Self::assign_server`] returned for a
+    /// request. Call once per pass, in pass order. A time that is not finite
+    /// is rejected before any state changes.
     pub(crate) fn receive_pass(
         &mut self,
         worker: usize,
         pass_end_ms: f64,
-        outputs: impl Iterator<Item = Uuid>,
+        requests: impl Iterator<Item = (Uuid, bool)>,
         server_of: impl Fn(Uuid) -> u32,
     ) -> Result<PassReceipt> {
         let latency = self.detokenization;
         if latency.workers == 1 {
-            let outputs = outputs.count();
+            let outputs = requests.filter(|&(_, has_output)| has_output).count();
             if outputs == 0 {
                 return Ok(PassReceipt::Together(pass_end_ms));
             }
@@ -150,9 +177,13 @@ impl DetokenizationStage {
             return Ok(PassReceipt::Together(finished_ms));
         }
         let mut counts = vec![0usize; latency.workers];
-        for request_id in outputs {
-            counts[server_of(request_id) as usize] += 1;
-        }
+        let servers: Vec<u32> = requests
+            .map(|(request_id, has_output)| {
+                let server = server_of(request_id);
+                counts[server as usize] += usize::from(has_output);
+                server
+            })
+            .collect();
         let mut received_ms = vec![pass_end_ms; latency.workers];
         for (server, &outputs) in counts.iter().enumerate() {
             if outputs > 0 {
@@ -165,7 +196,10 @@ impl DetokenizationStage {
                     .insert((worker, server), received_ms[server]);
             }
         }
-        Ok(PassReceipt::PerServer(received_ms))
+        Ok(PassReceipt::PerServer {
+            received_ms,
+            servers,
+        })
     }
 
     fn job_end_ms(
@@ -269,8 +303,8 @@ mod tests {
         )
     }
 
-    fn ids(range: std::ops::Range<u128>) -> impl Iterator<Item = Uuid> {
-        range.map(Uuid::from_u128)
+    fn ids(range: std::ops::Range<u128>) -> impl Iterator<Item = (Uuid, bool)> {
+        range.map(|id| (Uuid::from_u128(id), true))
     }
 
     #[test]
@@ -298,27 +332,27 @@ mod tests {
         assert_eq!(
             path.receive_pass(0, 0.0, ids(0..1), |_| 0)
                 .unwrap()
-                .received_ms(|| 0),
+                .received_ms(0),
             4.0
         );
         // The next pass ends while the server is still busy and queues behind it.
         assert_eq!(
             path.receive_pass(0, 1.0, ids(0..1), |_| 0)
                 .unwrap()
-                .received_ms(|| 0),
+                .received_ms(0),
             8.0
         );
         assert_eq!(
             path.receive_pass(1, 1.0, ids(0..1), |_| 0)
                 .unwrap()
-                .received_ms(|| 0),
+                .received_ms(0),
             5.0
         );
         // An idle server starts at the pass end.
         assert_eq!(
             path.receive_pass(0, 20.0, ids(0..1), |_| 0)
                 .unwrap()
-                .received_ms(|| 0),
+                .received_ms(0),
             24.0
         );
     }
@@ -363,16 +397,27 @@ mod tests {
             .receive_pass(
                 0,
                 0.0,
-                [0, 2, 4, 1].map(Uuid::from_u128).into_iter(),
+                // The rejection of request 3 is no output.
+                [(0, true), (2, true), (4, true), (3, false), (1, true)]
+                    .map(|(id, has_output)| (Uuid::from_u128(id), has_output))
+                    .into_iter(),
                 parity,
             )
             .unwrap();
-        assert_eq!(first.received_ms(|| 0), 4.0);
-        assert_eq!(first.received_ms(|| 1), 2.0);
+        assert_eq!(
+            [0, 1, 2, 3, 4].map(|request| first.received_ms(request)),
+            [4.0, 4.0, 4.0, 2.0, 2.0]
+        );
         // Server 1 is free again at 2 ms, server 0 only at 4 ms.
         let second = path.receive_pass(0, 3.0, ids(0..2), parity).unwrap();
-        assert_eq!(second.received_ms(|| 0), 6.0);
-        assert_eq!(second.received_ms(|| 1), 5.0);
+        assert_eq!(second.received_ms(0), 6.0);
+        assert_eq!(second.received_ms(1), 5.0);
+        // A request's consecutive signals share its position in the pass.
+        let mut position = PassPosition::default();
+        assert_eq!(
+            [7, 7, 8, 7].map(|id| position.of(Uuid::from_u128(id))),
+            [0, 0, 1, 2]
+        );
     }
 
     #[test]
@@ -406,8 +451,13 @@ mod tests {
         let mut path = path(2, 0.0, f64::MAX);
         // Server 1 can take one output, but two on server 0 overflow: nothing changes.
         assert!(
-            path.receive_pass(0, 0.0, [1, 0, 2].map(Uuid::from_u128).into_iter(), parity)
-                .is_err()
+            path.receive_pass(
+                0,
+                0.0,
+                [1, 0, 2].map(|id| (Uuid::from_u128(id), true)).into_iter(),
+                parity
+            )
+            .is_err()
         );
         assert!(path.server_free_at_ms.is_empty());
     }

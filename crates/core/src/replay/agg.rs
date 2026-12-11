@@ -28,8 +28,9 @@ use super::telemetry::{
 use super::{
     components::{
         AdmissionEvent, AdmissionQueue, DetokenizationStage, EngineComponent, EngineEffects,
-        EnginePassMode, PassReceipt, ReplayAdmissionMetadata, ReplayEngineObservation,
-        ReplayReadyArrival, TokenizationLatency, TokenizationStage, TrafficAccumulators,
+        EnginePassMode, PassPosition, PassReceipt, ReplayAdmissionMetadata,
+        ReplayEngineObservation, ReplayReadyArrival, TokenizationLatency, TokenizationStage,
+        TrafficAccumulators,
     },
     state::AggRequestState,
 };
@@ -752,8 +753,9 @@ where
             .telemetry
             .as_ref()
             .and_then(|_| self.engine.rank_identity(rank_id));
+        let mut position = PassPosition::default();
         for signal in output_signals {
-            let received_ms = receipt.received_ms(|| detokenizer_of(&self.requests, signal.uuid));
+            let received_ms = receipt.received_ms(position.of(signal.uuid));
             self.process_output_signal(rank, signal, received_ms)?;
         }
         Ok(())
@@ -781,8 +783,7 @@ where
         // A request's consecutive signals in one pass are one output.
         let outputs = signals
             .chunk_by(|left, right| left.uuid == right.uuid)
-            .filter(|output| !output.iter().any(|signal| signal.rejected))
-            .map(|output| output[0].uuid);
+            .map(|output| (output[0].uuid, !output.iter().any(|signal| signal.rejected)));
         let requests = &self.requests;
         detokenization.receive_pass(worker_id, self.now_ms, outputs, |uuid| {
             detokenizer_of(requests, uuid)
