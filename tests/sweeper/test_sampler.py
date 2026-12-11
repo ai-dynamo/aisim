@@ -726,6 +726,45 @@ def test_bayesian_batch_exhausts_all_nine_points_once():
     assert sampler.suggest(16) == []
 
 
+@pytest.mark.parametrize("first_batch_size", [11, 12, 16])
+def test_bayesian_batch_counts_only_supported_backend_topology_pairs(monkeypatch, first_batch_size):
+    branch = _branch()
+    first, second, third = branch.parallel_configs
+    branch = replace(
+        branch,
+        supported_backends={
+            first: frozenset({"vllm"}),
+            second: frozenset({"vllm"}),
+            third: frozenset({"vllm", "trtllm"}),
+        },
+        knob_choices={"backend": ["vllm", "trtllm"], "agg_max_num_seqs": [32, 64, 128]},
+    )
+    marker = object()
+    monkeypatch.setattr("aisim.sweeper.sampler.SeededBayesianBranchSampler", lambda *args, **kwargs: marker)
+    sampler = make_branch_sampler(
+        branch, study_id="mixed_backends", algorithm="bayesian", first_batch_size=first_batch_size
+    )
+    if first_batch_size < 12:
+        assert sampler is marker
+        return
+
+    assert sampler is not marker
+    suggestions = sampler.suggest(first_batch_size)
+    # Four legal pairs times three sequence limits: the full 2 x 3 product
+    # would incorrectly count 18 points instead of 12.
+    expected = {
+        (backend, config, seqs)
+        for backend, config in [("vllm", first), ("vllm", second), ("vllm", third), ("trtllm", third)]
+        for seqs in (32, 64, 128)
+    }
+    assert {
+        (s.selection["backend"], s.parallel_config, s.selection["agg_max_num_seqs"]) for s in suggestions
+    } == expected
+    assert len(suggestions) == 12
+    assert sampler.exhausted
+    assert sampler.suggest(first_batch_size) == []
+
+
 def test_bayesian_keeps_adaptive_search_for_larger_or_continuous_spaces(monkeypatch):
     marker = object()
     monkeypatch.setattr(

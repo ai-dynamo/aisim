@@ -1117,7 +1117,14 @@ def _fits_in_batch(arms: Iterable[BranchSpace], batch_size: int) -> bool:
     for arm in arms:
         if any(lo != hi for lo, hi in arm.float_ranges.values()):
             return False
-        points = len(arm.parallel_configs) * math.prod(len(values) for values in arm.knob_choices.values())
+        # Backend support is correlated with topology, so their full Cartesian
+        # product can overcount an otherwise exhaustive first batch.
+        pair_count = sum(
+            backend in arm.supported_backends.get(config, ())
+            for config in arm.parallel_configs
+            for backend in arm.knob_choices["backend"]
+        )
+        points = pair_count * math.prod(len(values) for knob, values in arm.knob_choices.items() if knob != "backend")
         for bounds in arm.integer_ranges.values():
             points *= len(bounds) if isinstance(bounds, IntegerRangeUnion) else bounds[1] - bounds[0] + 1
         remaining -= points
