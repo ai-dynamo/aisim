@@ -5436,12 +5436,17 @@ impl VllmCore {
                     (first_admission && self.kv_connector.is_some())
                         .then_some((cached_prefix_tokens, external_tokens))
                 });
+            let g3_tokens = request
+                .host_offload
+                .as_deref_mut()
+                .map_or(0, |host| host.take_g3_loaded_tokens(self.args.block_size));
             Some(AdmissionEvent {
                 uuid,
                 reused_input_tokens,
                 cache_tier_attribution: attribution.map(|(g1, host)| CacheTierAttribution {
                     g1_reused_input_tokens: g1,
                     host_reused_input_tokens: host,
+                    g3_reused_input_tokens: g3_tokens.min(host),
                 }),
             })
         } else {
@@ -7861,6 +7866,7 @@ mod shared_g2_hold_tests {
         let g1 = CacheTierAttribution {
             g1_reused_input_tokens: 4,
             host_reused_input_tokens: 0,
+            g3_reused_input_tokens: 0,
         };
         assert_eq!(admissions(&run(&mut core, 0.0)), [(request, 4, Some(g1))]);
     }
@@ -7915,6 +7921,7 @@ mod shared_g2_hold_tests {
         let g2 = CacheTierAttribution {
             g1_reused_input_tokens: 0,
             host_reused_input_tokens: 8,
+            g3_reused_input_tokens: 0,
         };
         assert_eq!(admissions(&admitted), [(waiting, 8, Some(g2))]);
     }

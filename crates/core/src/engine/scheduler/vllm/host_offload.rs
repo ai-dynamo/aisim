@@ -212,6 +212,8 @@ pub(super) struct VllmHostRequestState {
     /// Set when a store offer found no room. Until the request is readmitted
     /// its cohort only grows, so it finds no room again before the pool's
     /// room changes, or ever if it is larger than the pool.
+    /// Blocks G3 staged that this request has loaded, consumed at admission.
+    g3_loaded_blocks: usize,
     cohort_wait: Option<CohortWait>,
 }
 
@@ -284,8 +286,14 @@ impl VllmHostRequestState {
             hit_walk: HitWalk::default(),
             accessed_states: BTreeSet::new(),
             unstored_states: Vec::new(),
+            g3_loaded_blocks: 0,
             cohort_wait: None,
         }
+    }
+
+    /// Prompt tokens loaded from blocks G3 staged since the last call.
+    pub(super) fn take_g3_loaded_tokens(&mut self, block_size: usize) -> usize {
+        std::mem::take(&mut self.g3_loaded_blocks) * block_size
     }
 
     /// Append the keys (and router identities) of blocks the lease completed
@@ -932,6 +940,9 @@ impl VllmHostOffloadAdapter {
         }
         if let Some(kvcr) = &self.kvcr {
             kvcr.note_loaded(tier.take_kvcr_origin(&hit.keys));
+        }
+        if self.g3.is_some() {
+            request.g3_loaded_blocks += tier.take_g3_origin(&hit.keys);
         }
         drop(tier);
 

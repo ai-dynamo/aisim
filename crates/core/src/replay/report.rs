@@ -884,6 +884,8 @@ pub struct PerRequestAdmissionRecord {
     pub g1_reused_input_tokens: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_reused_input_tokens: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub g3_reused_input_tokens: Option<usize>,
     pub is_readmission: bool,
 }
 
@@ -954,6 +956,8 @@ pub struct PerRequestRecord {
     pub first_admission_g1_reused_input_tokens: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub first_admission_host_reused_input_tokens: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_admission_g3_reused_input_tokens: Option<usize>,
     pub prefill_worker_idx: Option<usize>,
     pub decode_worker_idx: Option<usize>,
     pub prefill_admit_ms: Option<f64>,
@@ -1528,6 +1532,15 @@ impl TraceCollector {
         self.g3_profile_baseline = baseline;
     }
 
+    /// G3 counters over the measured window, on the same basis as the report's
+    /// `g3_offload`; residency and pending blocks stay gauges.
+    pub(crate) fn g3_in_window(
+        &self,
+        stats: Option<crate::engine::G3Stats>,
+    ) -> Option<crate::engine::G3Stats> {
+        stats.map(|stats| g3_since(stats, self.g3_profile_baseline.as_ref()))
+    }
+
     pub fn set_agentic_lifecycle(&mut self, transcript: AgenticLifecycleTranscript) {
         self.agentic_lifecycle = Some(transcript);
     }
@@ -1854,6 +1867,7 @@ impl TraceCollector {
             reused_input_tokens,
             g1_reused_input_tokens: attribution.map(|value| value.g1_reused_input_tokens),
             host_reused_input_tokens: attribution.map(|value| value.host_reused_input_tokens),
+            g3_reused_input_tokens: attribution.map(|value| value.g3_reused_input_tokens),
             is_readmission: pool_admission_ordinal > 0,
         });
     }
@@ -2333,6 +2347,9 @@ impl TraceCollector {
                 first_admission_host_reused_input_tokens: detail
                     .first_admission_cache_tier_attribution
                     .map(|value| value.host_reused_input_tokens),
+                first_admission_g3_reused_input_tokens: detail
+                    .first_admission_cache_tier_attribution
+                    .map(|value| value.g3_reused_input_tokens),
                 prefill_worker_idx: stats.prefill_worker_idx,
                 decode_worker_idx: stats.decode_worker_idx,
                 prefill_admit_ms: detail.prefill_admit_ms,
@@ -3301,6 +3318,7 @@ mod tests {
             Some(CacheTierAttribution {
                 g1_reused_input_tokens: 12,
                 host_reused_input_tokens: 8,
+                g3_reused_input_tokens: 0,
             }),
         );
         collector.on_decode_assigned(uuid, 0);
