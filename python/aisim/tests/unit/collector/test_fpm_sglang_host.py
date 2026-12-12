@@ -905,8 +905,9 @@ def test_the_sglang_provenance_program_reads_a_source_tree_without_distribution_
         [sys.executable, *command[1:]], env={"PYTHONPATH": str(tmp_path / "src")}, check=True, capture_output=True
     )
 
-    written = json.loads((results / "collector-provenance.json").read_text())
-    assert written["runtime"] == {"backend": "sglang", "backend_version": "0.5.23"}
+    runtime = json.loads((results / "collector-provenance.json").read_text())["runtime"]
+    # An installed ai-dynamo adds its own dynamo_version; the fallback is about the SGLang fields.
+    assert (runtime["backend"], runtime["backend_version"]) == ("sglang", "0.5.23")
 
 
 @pytest.mark.parametrize("backend", ["trtllm", "sglang'); import os; ('", ""])
