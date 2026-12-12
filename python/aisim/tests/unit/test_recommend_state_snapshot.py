@@ -1229,3 +1229,73 @@ def test_a_switch_the_saved_configuration_omits_restores_as_false_not_null():
         linear_attention_replayssm_spec=None,
     )
     assert "linear_attention_replayssm_spec" not in config.to_dict(resolve_systems_paths=False)
+
+
+def test_recommended_fitted_candidate_with_unknown_kv_dtype_generates_deployment(tmp_path):
+    from aisim.generator.api import generate_from_request
+    from aisim.generator.request import from_sweeper_candidate
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+
+    paths = {}
+    for worker in ("prefill", "decode"):
+        dtype = {"kvcache_quant_mode": "unknown"} if worker == "prefill" else {}
+        model = RustForwardPassPerfModel.best_available(
+            ForwardPassPerfModelConfig(
+                model=_MODEL,
+                system="unknown",
+                backend="vllm",
+                backend_version="unknown",
+                worker_type=worker,
+                tp="unknown",
+                pp="unknown",
+                attention_dp="unknown",
+                kv_block_size=_BLOCK,
+                estimation_mode="fpm_regression",
+                deployment_limits=_LIMITS,
+                systems_paths=[str(PACKAGED_SYSTEMS_DIR)],
+                **dtype,
+            )
+        )
+        try:
+            # Synthetic timing observations exercise fitted identity persistence,
+            # recommendation and deployment lowering without operation tables.
+            iterations = []
+            for index in range(48):
+                rank = (
+                    _rank(128 * (1 + index % 8), 0, 0)
+                    if worker == "prefill"
+                    else _rank(0, 1 + index % 8, 256 * (1 + index % 11))
+                )
+                scheduled = rank["scheduled_requests"]
+                rank["wall_time"] = (
+                    0.001
+                    + 0.000002 * scheduled["sum_prefill_tokens"]
+                    + 0.0001 * scheduled["num_decode_requests"]
+                    + 0.0000001 * scheduled["sum_decode_kv_tokens"]
+                )
+                iterations.append([rank])
+            model.tune_with_fpms(iterations)
+            assert model.diagnostics()["readiness"] == "ready"
+            paths[worker] = tmp_path / worker
+            model.save_state_snapshot(paths[worker], include_perf_db=False)
+        finally:
+            model.close()
+
+    raw = _planner_request(paths["decode"])
+    raw["engine"].update(backend_version="0.32.0", systems_paths=[str(PACKAGED_SYSTEMS_DIR)])
+    raw["engine"]["workers"]["prefill"].update(
+        parallelism=deepcopy(_DECODE_SHAPE),
+        timing={"estimator_config": {"state_snapshot": {"path": str(paths["prefill"])}}},
+    )
+    result = _planner_run(raw)
+    assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+    [candidate] = result.selected_candidates
+    assert candidate.config["kvcache_quant_mode"] is None
+    assert candidate.config["forward_pass_estimators"]["prefill"]["config"]["kvcache_quant_mode"] == "unknown"
+    # Exercise both the returned Candidate and its saved JSON representation.
+    for payload in (candidate, json.loads(candidate.model_dump_json())):
+        request = from_sweeper_candidate(payload, workload={"isl": 128, "osl": 16}, deployment_target="llm-d-kustomize")
+        artifacts = generate_from_request(request)
+        for role in ("prefill", "decode"):
+            assert "kv_cache_dtype" not in request.topology.roles[role].extra
+            assert "--kv-cache-dtype" not in artifacts[f"patch-{role}.yaml"]
