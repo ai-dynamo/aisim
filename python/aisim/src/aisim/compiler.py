@@ -605,10 +605,15 @@ def _with_default_state_cache(engine: EnginePredictionConfig) -> tuple[EnginePre
     # This excluded field retains the normalized identities checked during compilation.
     if engine.ais_perf_model is not None:
         raw["ais_perf_model"] = engine.ais_perf_model
-    # Keep an excluded legacy choice without turning an unauthored default into an explicit op-level selection.
+    # op_level/fpm_interpolation reconstruct forward_model during validation and mark it as set.
+    # Restore the excluded legacy field only when estimation_mode cannot reconstruct its choice.
     for role in ("aggregated", "prefill", "decode"):
         worker = getattr(engine.workers, role)
-        if worker is not None and "forward_model" in worker.timing.model_fields_set:
+        if (
+            worker is not None
+            and "forward_model" in worker.timing.model_fields_set
+            and worker.timing.estimation_mode not in {"op_level", "fpm_interpolation"}
+        ):
             raw.setdefault("workers", {}).setdefault(role, {}).setdefault("timing", {})["forward_model"] = (
                 worker.timing.forward_model
             )
@@ -648,8 +653,9 @@ def _resolve_state_cache(
     if default_estimate:
         warning = (
             f"{engine.model} keeps a recurrent state for every request, and the {role} worker sets no "
-            f"kv_cache.state_cache. This prediction reserves an estimated {size['bytes_per_request']} bytes "
-            f"per request per rank ({size['state_blocks']} cache blocks). No measurement of this deployment "
+            f"kv_cache.state_cache. This prediction estimates state at {size['bytes_per_request']} bytes "
+            f"per request per rank and reserves {size['state_blocks']} cache blocks "
+            f"({size['allocated_bytes_per_request']} bytes per request per rank). No measurement of this deployment "
             "confirms the estimate, so treat results that depend on cache capacity as unverified. To replace "
             "it, set kv_cache.state_cache.bytes_per_request to the state the engine allocates, together with "
             "numeric kv_cache.block_size and kv_cache.bytes_per_token for that rank."

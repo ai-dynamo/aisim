@@ -1113,6 +1113,11 @@ capacity. The prediction then:
   `source: default_estimate` and the warning text. An authored `state_cache: {}`
   reports `source: inferred`, and authored bytes report `source: overridden`.
 
+For a fixed `capacity.bytes` pool with automatic token geometry, explicitly set
+`state_cache: {}`. Without it, initial configuration validation requires numeric
+`block_size` and `bytes_per_token` before the compiler can add the default state
+estimate.
+
 The estimate comes from the checkpoint and vLLM's allocation rules, not from a
 measurement of the deployment. A timing profile, including a published FPM
 profile, does not record the state an engine allocated. Treat results that
