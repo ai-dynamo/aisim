@@ -484,8 +484,6 @@ shared:
   # Imported AIC repository metadata is inactive in this monorepo, but changes
   # still need Infra visibility. The active policy remains at the repository
   # root and is owned by AISim Infra plus maintainers below.
-  - glob: python/aisim/.github/
-    owners: [infra, maintainers]
   - glob: python/aisim/docker/
     owners: [infra, maintainers]
   - glob: python/aisim/.coderabbit.yaml
@@ -510,10 +508,6 @@ shared:
     owners: [forward-pass-engine, infra, maintainers]
   # Ownership policy changes are reviewed within AISim. DevOps is not a
   # code owner and is never required to approve a pull request.
-  - glob: python/aisim/.github/codeowners/
-    owners: [infra, maintainers]
-  - glob: python/aisim/.github/workflows/codeowners.yml
-    owners: [infra, maintainers]
   - glob: .github/codeowners/
     owners: [infra, maintainers]
   - glob: .github/workflows/fast-ci.yml

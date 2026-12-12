@@ -2539,7 +2539,8 @@ def test_numerics_jobs_keep_single_run_artifact_contracts() -> None:
         assert "runner-cpu.txt" not in json.dumps(job)
 
 
-def test_active_workflows_do_not_call_nested_inert_github_assets() -> None:
+def test_package_tree_has_no_nested_github_assets() -> None:
+    assert not (REPOSITORY_ROOT / "python/aisim/.github").exists()
     for path in WORKFLOW_ROOT.glob("*.yml"):
         assert "./python/aisim/.github/" not in path.read_text(encoding="utf-8")
 

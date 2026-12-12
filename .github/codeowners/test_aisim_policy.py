@@ -149,10 +149,6 @@ def test_representative_routing_contract() -> None:
     assert _owners(".gitattributes") == {INFRA, MAINTAINERS}
     assert _owners("scripts/release/build_release_artifacts.py") == {INFRA, MAINTAINERS}
     assert _owners("tests/test_source_compliance.py") == {INFRA}
-    assert _owners("python/aisim/.github/workflows/build-test.yml") == {
-        INFRA,
-        MAINTAINERS,
-    }
     assert _owners("python/aisim/pyproject.toml") == {
         FPE,
         SWEEPER,
@@ -162,10 +158,6 @@ def test_representative_routing_contract() -> None:
         MAINTAINERS,
     }
     assert _owners(".github/codeowners/areas.yaml") == {INFRA, MAINTAINERS}
-    assert _owners("python/aisim/.github/codeowners/areas.yaml") == {
-        INFRA,
-        MAINTAINERS,
-    }
     assert _owners("crates/core/deny.toml") == {
         FPE,
         MOCKER,
