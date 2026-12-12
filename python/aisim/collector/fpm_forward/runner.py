@@ -2301,6 +2301,38 @@ def _runtime_collection_summary(
     return summary
 
 
+def _validated_terminal_database(plan: FPMCollectionPlan, checkpoint: dict[str, Any]) -> bool:
+    """A validated publication can outlive all raw cell artifacts."""
+    database_entry = checkpoint.get("database")
+    if (
+        isinstance(database_entry, dict)
+        and database_entry.get("status") == "passed"
+        and database_entry.get("plan_cells") == len(plan.cells)
+        and database_entry.get("missing_cells") == []
+    ):
+        try:
+            from .database import validate_formal_database_commit
+
+            validate_formal_database_commit(
+                Path(str(database_entry.get("parquet", ""))).expanduser(),
+                Path(str(database_entry.get("metadata", ""))).expanduser(),
+                plan,
+                expected_attempt_ids={
+                    cell.cell_id: _required_attempt_id(checkpoint["cells"].get(cell.cell_id, {}), cell.cell_id)
+                    for cell in plan.cells
+                },
+                reused_cell_ids=tuple(database_entry.get("skipped_first_publisher_wins", ())),
+                expected_cell_rows=database_entry.get("cell_rows"),
+            )
+        except (OSError, RuntimeError, TypeError, ValueError, json.JSONDecodeError) as error:
+            logger.warning("Completed FPM database checkpoint failed validation; rebuilding: %s", error)
+        else:
+            logger.info("Validated completed FPM database; resume has no publication work")
+            return True
+
+    return False
+
+
 def resume_legacy_profile_plan(
     plan: FPMCollectionPlan,
     checkpoint_path: Path,
@@ -2308,6 +2340,7 @@ def resume_legacy_profile_plan(
     *,
     smoke: bool,
     generator_overrides: dict[str, Any],
+    publish_database: bool = False,
 ) -> FPMCollectionPlan:
     """Keep historical identity while binding the newly verified hardware and probe evidence."""
     if checkpoint_path.is_file():
@@ -2353,6 +2386,10 @@ def resume_legacy_profile_plan(
                     if candidate == saved:
                         from .runtime_probe import _node_layout, _rendered_node_layout
 
+                        if publish_database and not smoke and _validated_terminal_database(historical, previous):
+                            # The committed database binds identity and attempts;
+                            # pruning cell manifests does not reopen collection.
+                            return replace(historical, _execution_system_spec_json=json.dumps(plan.system_spec))
                         # The legacy hash did not bind hardware. Retained cells
                         # may have run with a different node count even when
                         # memory admission and every other plan input match.
@@ -2828,7 +2865,12 @@ def _run_collection_impl(
     checkpoint_path = Path(checkpoint_dir).expanduser().resolve() / checkpoint_name
     if resume:
         plan = resume_legacy_profile_plan(
-            plan, checkpoint_path, artifact_root, smoke=smoke, generator_overrides=generator_overrides
+            plan,
+            checkpoint_path,
+            artifact_root,
+            smoke=smoke,
+            generator_overrides=generator_overrides,
+            publish_database=publish_database,
         )
         root = Path(artifact_root).expanduser().resolve() / plan.sha256[:16]
         if smoke:
@@ -2984,36 +3026,9 @@ def _run_collection_impl(
                 observation_archive_failed.add(cell.cell_id)
                 _atomic_json(checkpoint_path, checkpoint)
 
-    formal_database_terminal = False
-    database_entry = checkpoint.get("database")
-    if (
-        publish_database
-        and resume
-        and not smoke
-        and isinstance(database_entry, dict)
-        and database_entry.get("status") == "passed"
-        and database_entry.get("plan_cells") == len(plan.cells)
-        and database_entry.get("missing_cells") == []
-    ):
-        try:
-            from .database import validate_formal_database_commit
-
-            validate_formal_database_commit(
-                Path(str(database_entry.get("parquet", ""))).expanduser(),
-                Path(str(database_entry.get("metadata", ""))).expanduser(),
-                plan,
-                expected_attempt_ids={
-                    cell.cell_id: _required_attempt_id(checkpoint["cells"].get(cell.cell_id, {}), cell.cell_id)
-                    for cell in plan.cells
-                },
-                reused_cell_ids=tuple(database_entry.get("skipped_first_publisher_wins", ())),
-                expected_cell_rows=database_entry.get("cell_rows"),
-            )
-        except (OSError, RuntimeError, TypeError, ValueError, json.JSONDecodeError) as error:
-            logger.warning("Completed FPM database checkpoint failed validation; rebuilding: %s", error)
-        else:
-            formal_database_terminal = True
-            logger.info("Validated completed FPM database; resume has no publication work")
+    formal_database_terminal = (
+        publish_database and resume and not smoke and _validated_terminal_database(plan, checkpoint)
+    )
 
     checkpoint_changed = False
     # Recovery starts no workload, so it runs on every resume: it acknowledges

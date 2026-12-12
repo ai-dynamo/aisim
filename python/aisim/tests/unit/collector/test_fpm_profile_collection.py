@@ -1692,8 +1692,83 @@ def test_legacy_equal_capacity_hardware_uses_verified_probe_placement(
         "probe_node_layout",
         lambda proof, path, total: {"nodes": observed_nodes, "gpus_per_node": 8 // observed_nodes},
     )
+    # Read-only archive consumers need no accepted probe to validate intact inputs.
+    assert plan.check_plan(request, root) is None
     if observed_nodes is None:
         with pytest.raises(ValueError, match="node layout is ambiguous"):
-            plan.check_plan(request, root)
+            plan.check_plan(request, root, for_collection=True)
     else:
-        assert plan.check_plan(request, root) == (hardware if observed_nodes == 2 else root / "systems/b200_sxm.yaml")
+        assert plan.check_plan(request, root, for_collection=True) == (
+            hardware if observed_nodes == 2 else root / "systems/b200_sxm.yaml"
+        )
+
+
+@pytest.mark.parametrize("valid_database", [False, True])
+def test_legacy_terminal_publication_survives_pruned_cell_manifests(
+    tmp_path, monkeypatch, no_models_or_timing_data, valid_database
+):
+    from types import SimpleNamespace
+
+    from collector.fpm_forward import database, entry
+    from collector.fpm_forward.runtime_memory import saved_plan_sha256
+
+    current = _plan(_profile())
+    saved = current.to_dict()
+    saved.pop("system_spec")
+    saved["sha256"] = saved_plan_sha256(saved)
+    artifacts = tmp_path / "artifacts"
+    campaign = artifacts / saved["sha256"][:16]
+    campaign.mkdir(parents=True)
+    (campaign / "collection-plan.json").write_text(json.dumps(saved))
+    checkpoints = tmp_path / "checkpoints"
+    checkpoints.mkdir()
+    entries = {cell.cell_id: {"status": "passed", "attempt_id": "historical"} for cell in current.cells}
+    parquet, metadata = tmp_path / "committed.parquet", tmp_path / "committed.metadata.json"
+    checkpoint = {
+        "schema": runner.CHECKPOINT_SCHEMA,
+        "plan_sha256": saved["sha256"],
+        "cells": entries,
+        "database": {
+            "status": "passed",
+            "parquet": str(parquet),
+            "metadata": str(metadata),
+            "plan_cells": len(current.cells),
+            "missing_cells": [],
+        },
+    }
+    (checkpoints / "fpm_forward.json").write_text(json.dumps(checkpoint))
+    validated = []
+
+    def validate(parquet_path, metadata_path, plan, **kwargs):
+        assert (parquet_path, metadata_path) == (parquet, metadata)
+        assert plan.to_dict() == saved
+        assert kwargs["expected_attempt_ids"] == dict.fromkeys(entries, "historical")
+        validated.append(plan.sha256)
+        if not valid_database:
+            raise ValueError("synthetic invalid publication")
+
+    monkeypatch.setattr(database, "validate_formal_database_commit", validate)
+    monkeypatch.setattr(runner, "_render_cell", lambda *a, **kw: pytest.fail("terminal resume rendered workers"))
+    monkeypatch.setattr(runner, "_cell_runner", lambda *a: pytest.fail("terminal resume started workers"))
+    kwargs = dict(
+        generator_overrides={},
+        checkpoint_dir=str(checkpoints),
+        artifact_root=str(artifacts),
+        resume=True,
+        retry_failed=False,
+    )
+    monkeypatch.setattr(entry, "resolve_inputs", lambda *a: (current, {}))
+    args = SimpleNamespace(
+        limit=None, smoke=False, resume=True, checkpoint_dir=str(checkpoints), fpm_artifact_root=str(artifacts)
+    )
+    if valid_database:
+        resolved, _ = entry.resolve_run_inputs(args, None)
+        assert runner.run_collection(resolved, **kwargs) == []
+        assert len(validated) == 2
+        assert json.loads((checkpoints / "fpm_forward.json").read_text())["cells"] == entries
+        assert json.loads((campaign / "run-manifest.json").read_text())["attempts"] == []
+    else:
+        with pytest.raises(ValueError, match="retained.*node layout cannot be verified"):
+            entry.resolve_run_inputs(args, None)
+        assert len(validated) == 1
+    assert not (campaign / "cells").exists()

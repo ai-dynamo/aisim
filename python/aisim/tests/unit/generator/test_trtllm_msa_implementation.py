@@ -163,6 +163,39 @@ def test_naive_m3_explicit_version_renders_with_cold_offline_cache(tmp_path, mon
     assert not (tmp_path / "empty-cache").exists()
 
 
+@pytest.mark.parametrize("source", ["sdk", "env", "frozen"])
+@pytest.mark.parametrize("sm_version", [None, 100])
+def test_m3_sizing_override_requires_sm_for_kernel_selection(tmp_path, monkeypatch, source, sm_version):
+    from aisim.generator.naive import build_naive_generator_params
+    from aisim_core.sdk import perf_database
+
+    spec = {"gpu": {"mem_capacity": 192 << 30}, "node": {"num_gpus_per_node": 8}}
+    if sm_version is not None:
+        spec["gpu"]["sm_version"] = sm_version
+    (tmp_path / "b200_sxm.yaml").write_text(yaml.safe_dump(spec))
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(tmp_path)] if source == "sdk" else None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    if source == "env":
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
+
+    def build():
+        return build_naive_generator_params(
+            "MiniMaxAI/MiniMax-M3",
+            8,
+            "b200_sxm",
+            "trtllm",
+            backend_version=_BACKEND_VERSION,
+            **({"system_spec": spec} if source == "frozen" else {}),
+        )
+
+    if sm_version is None:
+        with pytest.raises(ValueError, match="requires gpu.sm_version"):
+            build()
+    else:
+        artifacts = generate_backend_artifacts(backend="trtllm", backend_version=_BACKEND_VERSION, params=build())
+        assert _engine_yaml(artifacts)["sparse_attention_config"] == {"implementation": "msa"}
+
+
 # --- rc29: sparse_attention_config.algorithm (required on every SM) ---------------------
 _RC29 = "1.3.0rc29"
 

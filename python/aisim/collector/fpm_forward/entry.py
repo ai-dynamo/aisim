@@ -277,6 +277,7 @@ def resolve_run_inputs(args: argparse.Namespace, case_plan) -> ResolvedFPMInputs
             args.fpm_artifact_root or "fpm_forward_artifacts",
             smoke=args.smoke,
             generator_overrides=overrides,
+            publish_database=True,
         )
     return plan, overrides
 

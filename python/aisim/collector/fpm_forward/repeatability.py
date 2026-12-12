@@ -58,6 +58,7 @@ from .runner import (
     _file_manifest,
     _file_metadata,
     _recover_completed_attempt,
+    _render_cell,
     _sweep_slurm_delivery,
     _validate_points_receipts,
     run_collection,
@@ -1466,6 +1467,22 @@ def run_repeatability(
                     "is unqualified for this campaign. Use the matching revision or collect a new source campaign. "
                     "Existing samples remain available for offline assessment."
                 )
+            if source_plan.system_spec is None:
+                # Legacy hashes did not freeze hardware. Check the actual sample
+                # render against the retained source before any worker is launched;
+                # equal memory admission alone cannot prove equal node placement.
+                from .runtime_probe import _rendered_node_layout
+
+                source_manifest = source / "cells" / selected["cell_id"] / FPM_MANIFEST_FILENAME
+                source_layout = _rendered_node_layout(plan.cells[0].topology.total_gpus, source_manifest)
+                with tempfile.TemporaryDirectory(prefix="aisim-repeatability-placement-") as preview:
+                    preview_dir = Path(preview)
+                    _render_cell(plan, plan.cells[0], preview_dir, generator_overrides, resolve_environment=False)
+                    sample_layout = _rendered_node_layout(
+                        plan.cells[0].topology.total_gpus, preview_dir / FPM_MANIFEST_FILENAME
+                    )
+                if sample_layout != source_layout:
+                    raise ValueError("repeatability sample node layout differs from the retained source render")
             # Check delivery credentials before allocating an attempt. The collector
             # verifies the frozen identity and resolves references during rendering.
             resolve_archived_generator_overrides(generator_overrides)

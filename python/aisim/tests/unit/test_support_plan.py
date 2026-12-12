@@ -241,7 +241,7 @@ def test_legacy_profile_plan_overwrite_repairs_missing_hardware(tmp_path, monkey
     create_plan(request, tmp_path, overwrite=True)
     assert hardware.read_bytes() == expected_hardware
     assert {path: path.read_bytes() for path in retained} == retained
-    assert check_plan(request, tmp_path) == hardware
+    assert check_plan(request, tmp_path, for_collection=True) == hardware
 
 
 @pytest.mark.parametrize("target", ["commands.json", "predict/pilot.yaml", "systems/h200_sxm.yaml", "plan"])

@@ -329,7 +329,7 @@ def run_fpm(
         return 0 if report["ready_for_full_collection"] else 1
     hardware_path = None
     if execute or resume or (root.exists() and any(root.iterdir())):
-        hardware_path = check_plan(request, root)
+        hardware_path = check_plan(request, root, for_collection=True)
     command = fpm_cli_args(
         request,
         output_dir=root,
@@ -377,7 +377,7 @@ def run_fpm(
 
     verify_runtime_acceptance(request)
     with plan_lock(root):
-        hardware_path = check_plan(request, root)
+        hardware_path = check_plan(request, root, for_collection=True)
         command = fpm_cli_args(
             request,
             output_dir=root,

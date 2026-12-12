@@ -172,7 +172,10 @@ def msa_sparse_implementation(
     if architecture not in ("MiniMaxM3ForCausalLM", "MiniMaxM3SparseForConditionalGeneration"):
         return None
     spec = load_system_spec(system_name) if system_spec is None else system_spec
-    if int(spec.get("gpu", {}).get("sm_version", -1)) in (100, 103):
+    sm_version = spec.get("gpu", {}).get("sm_version")
+    if sm_version is None:
+        raise ValueError("MiniMax-M3 TRT-LLM generation requires gpu.sm_version in the selected hardware specification")
+    if int(sm_version) in (100, 103):
         return "msa"
     return None
 

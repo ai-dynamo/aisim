@@ -3906,3 +3906,51 @@ def test_formal_context_validates_captured_cohort_and_placement(tmp_path, mutati
     else:
         with pytest.raises(ValueError, match="evidence|SHA-256"):
             load_collection_probe_context(context_path, "tp2")
+
+
+@pytest.mark.parametrize("old_partial_context", [False, True])
+@pytest.mark.parametrize("pending_cleanup", [False, True])
+def test_probe_retries_prelaunch_resource_receipt_failure(tmp_path, monkeypatch, old_partial_context, pending_cleanup):
+    from collector.fpm_forward import runner, runtime_probe
+
+    launch, manifest, _ = _inputs(tmp_path)
+    executions = []
+    monkeypatch.setattr(runner, "_cell_runner", lambda p, c, m, d: _SyntheticExecutor(p, c, d, executions))
+
+    def fail_receipt(*args):
+        raise OSError("synthetic pre-launch receipt failure")
+
+    output = tmp_path / "probe"
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime_probe, "_resource_manifest_reference", fail_receipt)
+        result = runtime_probe.probe_runtime({"tp4": launch}, instrumentation=manifest, output_dir=output, execute=True)
+    assert result["status"] == "failed"
+    assert executions == []
+    index_path = output / "observations.json"
+    index = json.loads(index_path.read_text())
+    attempt = index["configurations"]["tp4"]["attempts"][0]
+    for kind, phase in attempt["phases"].items():
+        assert "resource_manifest" not in phase
+        if old_partial_context or pending_cleanup:
+            context = (
+                output / "attempts" / runtime_probe._probe_configuration_slug("tp4") / attempt["attempt_id"] / kind
+            )
+            phase["launch_manifest"] = {
+                "path": str((context / runtime_probe.CONTEXT_FILENAME).relative_to(output)),
+                **runner._file_metadata(context / runtime_probe.CONTEXT_FILENAME),
+            }
+        if pending_cleanup:
+            phase["status"] = "cleanup_failed"
+    index_path.write_text(json.dumps(index))
+    resumed = runtime_probe.probe_runtime(
+        {"tp4": launch}, instrumentation=manifest, output_dir=output, execute=True, resume=True
+    )
+    if pending_cleanup:
+        assert resumed["status"] == "failed"
+        assert "no saved resource manifest" in str(resumed)
+        assert executions == []
+    else:
+        assert resumed["status"] == "completed", resumed
+        assert len(executions) == 2
+        updated = json.loads(index_path.read_text())
+        assert len(updated["configurations"]["tp4"]["attempts"]) == 2

@@ -3098,3 +3098,38 @@ def test_archived_environment_resolves_for_replay_and_detects_drift(campaign, tm
     monkeypatch.setenv("CUSTOM_AUTH", token)
     with pytest.raises(ValueError, match="differ from the source plan"):
         repeatability.load_repeatability_deployment(source)
+
+
+@pytest.mark.parametrize("ambient_gpus_per_node", [4, 8])
+def test_legacy_repeatability_checks_source_placement_before_launch(
+    campaign, tmp_path, monkeypatch, ambient_gpus_per_node
+):
+    import yaml
+    from collector.fpm_forward.runtime_memory import saved_plan_sha256
+
+    plan, source, checkpoint = campaign
+    saved = plan.to_dict()
+    saved.pop("system_spec")
+    saved["sha256"] = saved_plan_sha256(saved)
+    legacy = repeatability.load_repeatability_source(source, saved_plan=saved)
+    assert legacy.system_spec is None
+    # Render the historical source on one eight-GPU node, under its original hash.
+    _write_campaign(source, checkpoint, legacy)
+    override = tmp_path / "override"
+    override.mkdir()
+    spec = plan.system_spec
+    spec["node"]["num_gpus_per_node"] = ambient_gpus_per_node
+    (override / "b200_sxm.yaml").write_text(yaml.safe_dump(spec))
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(override))
+    monkeypatch.setattr(repeatability.planner, "_git_revision", lambda: legacy.aic_revision)
+    calls = _fake_collector(monkeypatch)
+    kwargs = {**_args((legacy, source, checkpoint), tmp_path), "samples": 2}
+    if ambient_gpus_per_node == 4:
+        with pytest.raises(ValueError, match="sample node layout differs from the retained source"):
+            repeatability.run_repeatability(**kwargs)
+        assert calls == []
+        assert not list((tmp_path / "validation").glob("samples/**/attempt-*"))
+    else:
+        report = repeatability.run_repeatability(**kwargs)
+        assert len(calls) == 2
+        assert report["source_qualification"]["status"] == "qualified"

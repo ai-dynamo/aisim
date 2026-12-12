@@ -1285,7 +1285,16 @@ def _cleanup_previous_attempt(root: Path, plan, attempt: dict[str, Any], *, pers
             if context_path != phase_dir / CONTEXT_FILENAME:
                 raise ValueError("saved runtime launch path does not belong to this attempt/phase")
             saved = _read_probe_artifact(root, reference)
-            manifest = _verified_artifact(root, phase["resource_manifest"])
+            resource_reference = phase.get("resource_manifest")
+            if resource_reference is None and phase.get("status") == "failed":
+                # Older attempts could save the launch context before the resource
+                # receipt failed, before allocating any worker. A failed phase has
+                # no pending teardown; verify its retained render against the bound
+                # launch context. Pending cleanup still requires the saved receipt.
+                resource_reference = _resource_manifest_reference(root, previous_plan, cell, phase_dir)
+            if not isinstance(resource_reference, dict):
+                raise ValueError("runtime probe has no saved resource manifest")
+            manifest = _verified_artifact(root, resource_reference)
             expected = launch_context(
                 previous_plan,
                 cell,
@@ -1712,11 +1721,14 @@ def probe_runtime(
                         resource_manifest=phase_dir / runner.FPM_MANIFEST_FILENAME,
                     )
                     stage_runtime_instrumentation(frozen, phase_dir, context)
-                    phase["launch_manifest"] = {
-                        "path": str((phase_dir / CONTEXT_FILENAME).relative_to(root)),
-                        **runner._file_metadata(phase_dir / CONTEXT_FILENAME),
-                    }
-                    phase["resource_manifest"] = _resource_manifest_reference(root, plan, cell, phase_dir)
+                    resource_reference = _resource_manifest_reference(root, plan, cell, phase_dir)
+                    phase.update(
+                        launch_manifest={
+                            "path": str((phase_dir / CONTEXT_FILENAME).relative_to(root)),
+                            **runner._file_metadata(phase_dir / CONTEXT_FILENAME),
+                        },
+                        resource_manifest=resource_reference,
+                    )
                     phase["generator_request"] = str(phase_dir / "generator-request.json")
                     if execute:
                         runner._atomic_json(index_path, index)
