@@ -21,11 +21,11 @@ about the benchmark itself:
 | Second intermediate state | 16 | The workstation GPU, with the runtime state `second-intermediate-tree`: 10 launcher runs by hand and 6 collector cells | [Matrix on the second intermediate state](#matrix-on-the-second-intermediate-state) |
 | Two GPUs, second allocation | 54 | Two GPUs of the same kind of node, with the runtime state `second-intermediate-tree` | [Two GPUs on the later states](#two-gpus-on-the-later-states) |
 | Final tree | 18 | The workstation GPU, with the runtime state `final-tree`: 12 launcher runs by hand and 6 collector cells | [Final-tree matrix](#final-tree-matrix) |
-| Two GPUs, third allocation | 60 | Two GPUs of the same kind of node, with the runtime state `final-tree` | [Two GPUs on the later states](#two-gpus-on-the-later-states) |
+| Two GPUs, third allocation | 74 | Two GPUs of another node of the same kind, with the runtime state `final-tree` | [Two GPUs on the later states](#two-gpus-on-the-later-states) |
 
 It is evidence for the mechanism, not a performance table: the models are small,
 the grids are small, the workstation ran other CPU work during most of its
-runs, and the node of the two later allocations was shared. The first four
+runs, and the nodes of the two later allocations were shared. The first four
 groups loaded earlier states of the runtime files and the next two the state
 `second-intermediate-tree`; the last two loaded `final-tree`, the files of this
 change as they stand at its end.
@@ -105,40 +105,43 @@ or is inferred. The first nine items below are about the 16 launcher runs by han
   launcher runs and 6 collector cells on the state `final-tree`
   ([Final-tree matrix](#final-tree-matrix)), the launcher starts the worker in a
   process of its own unless the command names an executor, and the host clock of
-  a decode step then agrees with `gpu_time` within 0.04 ms at the median of a
+  a decode step then agrees with `gpu_time` within 0.06 ms at the median of a
   run, also without a CUDA graph; with `uni` named the launcher warns and the
-  host clock reads 0.45 to 0.77 ms for steps of about 13 ms. A flush step takes
-  no forward index, so two runs of one grid number their samples alike on either
-  clock and on vLLM 0.34.0. A stop of the launcher alone ends the sweep at once
-  with a failed rank file. Guided onboarding goes from an empty directory to a
-  published table of 354 rows that the perf model prices at every measured point
-  and Replay uses. On the morning of these runs the steps that the host drives
-  read long now and then on both clocks, so single points spread more between
-  two runs than in the same matrix of the evening before
-  ([second intermediate state](#matrix-on-the-second-intermediate-state)).
-- **The final state ran with two ranks.** In 60 launcher runs on two L40S
-  ([Two GPUs on the later states](#two-gpus-on-the-later-states)) the base matrix
-  and the runs with expert parallelism finish; in all 15 complete GPU-timed
-  two-rank runs every rank took one flush step per point, the ranks issued the
-  same steps and every group holds the larger rank value; a rank leaves a wait
-  in its second scheduler pass; a stop writes failed rank files 0.01 to 0.02 s
-  after the signal. A group whose ranks differ in GPU timing from the start,
-  made with a scratch subclass, ran every point on the host clock under `auto`,
-  and the one launcher that owned both ranks then refused to merge their rank
-  files; under `cuda-event` the rank without GPU timing left its own failed rank
-  file and the launcher named it. Tensor parallelism 2 ran with vLLM's custom
-  all-reduce switched off; with vLLM's default backends the engine stalled on
-  that node.
+  host clock reads 0.31 to 0.78 ms for steps of about 12.5 ms. A flush step
+  takes no forward index, so two runs of one grid number their samples alike on
+  either clock and on vLLM 0.34.0. A stop of the launcher alone ends the sweep
+  at once with a failed rank file. Guided onboarding goes from an empty
+  directory to a published table of 354 rows that the perf model prices at
+  every measured point and Replay uses. During these runs the steps that the
+  host drives read long now and then on both clocks, so single points spread
+  much more between two runs than the two clocks differ in one; in three
+  control runs a long step went with a low clock frequency of the core that the
+  worker's thread ran on
+  ([The host during these runs](#the-host-during-these-runs)).
+- **The final state ran with two ranks.** In 74 launcher runs on two L40S of
+  another node ([Two GPUs on the later states](#two-gpus-on-the-later-states))
+  the base matrix and the runs with expert parallelism finish; in all 19
+  complete GPU-timed two-rank runs every rank took one flush step per point, the
+  ranks issued the same steps and every group holds the larger rank value; a
+  rank leaves a wait in its second scheduler pass; a stop of the launcher
+  writes failed rank files 0.02 to 0.03 s after the signal. A group whose ranks
+  differ in GPU timing from the start, made with a scratch subclass, ran every
+  point on the host clock under `auto`: both rank files say
+  `gpu_timing.status: unavailable`, the launcher merged them and ended with
+  exit code 0, and the collector's reader published them on the host clock.
+  Under `cuda-event` the rank without GPU timing left its own failed rank file
+  and the launcher named it. Tensor parallelism 2 ran with vLLM's default
+  all-reduce backends on this node; on the node of the second allocation the
+  engine had stalled with them.
 - **Not covered here:** attention DP with more than two ranks, on several nodes, or
   together with tensor parallelism above 1; a DP cell as the collector renders it
   (the DP runs are launcher runs by hand with vLLM's default scheduling, so no DP
   prefill run had `--no-async-scheduling`); a DP decode step without a CUDA graph;
-  tensor parallelism 2 with vLLM's default all-reduce backends on the state
-  `final-tree`; a stock vLLM container image (every run used the vLLM package in
-  a virtual environment); the Kubernetes executor and a real Slurm allocation
-  for a collector cell; vLLM releases other than 0.34.0 and 0.35.0, and 0.34.0
-  with more than one worker; the comparison with Dynamo's worker on a state
-  later than `intermediate-tree`
+  a stock vLLM container image (every run used the vLLM package in a virtual
+  environment); the Kubernetes executor and a real Slurm allocation for a
+  collector cell; vLLM releases other than 0.34.0 and 0.35.0, and 0.34.0 with
+  more than one worker; the comparison with Dynamo's worker on a state later
+  than `intermediate-tree`
   ([limits of the final-tree runs](#limits-of-the-final-tree-runs),
   [limits of the later two-GPU runs](#limits-of-the-later-two-gpu-runs)).
 
@@ -161,7 +164,7 @@ or is inferred. The first nine items below are about the 16 launcher runs by han
 | Executor | vLLM's in-process executor (`UniProcExecutor`): the engine thread itself submits the model step. It is vLLM's default for one worker when no `--distributed-executor-backend` is given, and no command of these runs gives one. Read from vLLM's source (`ParallelConfig` selects `uni` for a world size of one); the files of these runs do not record the executor, and their logs hold no line of the multi-process executor. A collector cell passes `--distributed-executor-backend mp` |
 
 The engine flags are those of Dynamo's GPU test of the self-benchmark
-(`tests/vllm_self_benchmark/test_self_benchmark_gpu.py`); [`runs.json`](runs.json)
+(`tests/vllm_self_benchmark/test_self_benchmark_gpu.py`); [`runs.json.gz`](runs.json.gz)
 has every command line.
 
 ## Workload and measurement
@@ -503,7 +506,7 @@ Dynamo package: `import dynamo` fails there and no etcd is started.
 All 14 gate steps ended with exit code 0, a complete and valid rank file, the merged
 file and the worker-probe sidecar. The three slowest steps include the build of the
 FlashInfer kernels (about 95 s), which later steps reused. The staged runtime
-files were byte-identical in all 14 cells; [`runs.json`](runs.json) holds their
+files were byte-identical in all 14 cells; [`runs.json.gz`](runs.json.gz) holds their
 sha256 under `staged_runtime_sha256`. The 271 prefill points are 45 without KV
 history and 226 whose prefix was seeded by real forward passes (`real_prefix`); the
 83 decode points carry `skip:dense_model_content_insensitive`.
@@ -639,15 +642,15 @@ busy workstation and single samples of a small model.
 
 The 43 runs of this section start the launcher by hand, as the first 16 do, on one
 cluster node with two GPUs: attention DP with two ranks, tensor parallelism 2, and
-one-GPU runs for comparison. They are the records `cl-*` of [`runs.json`](runs.json).
+one-GPU runs for comparison. They are the records `cl-*` of [`runs.json.gz`](runs.json.gz).
 
 | | |
 | --- | --- |
-| Cluster, job | ComputeLab, Slurm job 7292780: one node, 2 GPUs and 32 CPUs allocated, 10 December 2026 17:23:53 to 18:45:12 PST (1 h 21 min), cancelled at the end |
+| Cluster, job | Slurm job 7292780: one node, 2 GPUs and 32 CPUs allocated, 10 December 2026 17:23:53 to 18:45:12 PST (1 h 21 min), cancelled at the end |
 | Hardware | 2 x NVIDIA L40S (46,068 MiB each), driver 620.70.10. One-minute load average 0.7 at the start |
 | Host | Ubuntu 24.04.5, Linux 6.17.0-35 |
 | Runtime | vLLM 0.35.0 (`__commit_id__` `g4cc0dd4cb`), torch 2.14.0+cu130, CUDA 13.0, Python 3.12.3, in a new virtual environment on the node-local disk. `import dynamo` and `import aisim` fail there. No container image was used |
-| Benchmark code | The `vllmbench_*.py` files of the working tree, copied at 2026-12-11T01:19:25Z and checked on the node by sha256 (runtime state `intermediate-tree` in `runs.json`) |
+| Benchmark code | The `vllmbench_*.py` files of the working tree, copied at 2026-12-11T01:19:25Z and checked on the node by sha256 (runtime state `intermediate-tree` in `runs.json.gz`) |
 | Models | `ibm-granite/granite-3.1-1b-a400m-instruct` at `0da7a48b0276d500ce5922fd2b33944091fc6c09` (MoE, 32 experts) and `Qwen/Qwen3-0.6B` at `c1899de289a04d12100db370d81485cdf75e47ca`, both bfloat16, downloaded on the node and used with `HF_HUB_OFFLINE=1` |
 | Engine flags | Those of the launcher runs above. MoE: 16 sequences, 2,048 batched tokens, 2,048 tokens of context, capture sizes 1, 2, 4, 8, `--gpu-memory-utilization 0.45`, and three KV depths and three batch sizes in the decode grid (the `full-*` runs leave these two caps out). Dense: 16 sequences, 128 batched tokens, 512 tokens of context. Plus `--data-parallel-size 2`, `--tensor-parallel-size 2` or `--enable-expert-parallel`, as the run name says. No run passes `--distributed-executor-backend` or `--no-async-scheduling` |
 | Executor | With two ranks or TP 2 vLLM starts one worker process per GPU: the engine logs of these runs name `multiproc_executor`. With TP 1 and one rank the logs hold no such line: by vLLM's source these flags give the in-process executor |
@@ -812,7 +815,7 @@ files and added a stop with `cuda-event`
 The 42 runs of this section answer two questions on the workstation GPU: whether
 the launcher on the host clock is the benchmark of Dynamo's vLLM worker, and why
 the host clock of a decode point was short in the launcher runs above. They are the
-records `par-*` of [`runs.json`](runs.json).
+records `par-*` of [`runs.json.gz`](runs.json.gz).
 
 | | |
 | --- | --- |
@@ -962,19 +965,21 @@ the run-to-run spread.
 
 The runs above loaded the runtime files of earlier hours of 10 December. The 16
 runs of this section loaded the files as they stood at the end of that day
-(runtime state `second-intermediate-tree` in [`runs.json`](runs.json), which
+(runtime state `second-intermediate-tree` in [`runs.json.gz`](runs.json.gz), which
 lists the sha256 of each): 10 launcher runs by hand (`it2-*`) and 6 collector
 cells (`c-it2-*`). The files were not committed; the tree is AISim main
 `7ad9c9ec94499022d580bae41881aa78419f8b63` with the change of that hour on top.
 Against the state `intermediate-tree`, six of the eleven files differ
 (`vllmbench_artifact.py`, `vllmbench_launcher.py`, `vllmbench_preflight.py`,
-`vllmbench_scheduler.py`, `vllmbench_timing.py`, `vllmbench_types.py`). Six files
-changed again afterwards, and the [final-tree matrix](#final-tree-matrix)
+`vllmbench_scheduler.py`, `vllmbench_timing.py`, `vllmbench_types.py`). Seven
+files changed again afterwards, and the [final-tree matrix](#final-tree-matrix)
 repeats this matrix on the files as they stand at the end of this change. This
 section stays in the record for two reasons: its manifest cells wrote the frozen
-test fixture, and its launcher runs are the same matrix on an evening when the
-steps that the host drives did not read long
-([The host on the morning of these runs](#the-host-on-the-morning-of-these-runs)).
+test fixture, and its launcher runs are the same matrix on another evening, on
+which no decode step without a CUDA graph of the two decode `auto` runs read
+long, so that their repeat shows what two runs without such steps differ by.
+Prefill steps read long on that evening as well
+([The host during these runs](#the-host-during-these-runs)).
 
 | | |
 | --- | --- |
@@ -1200,23 +1205,24 @@ record.
 
 The runs above loaded earlier states of the runtime files. The 18 runs of this
 section loaded the files of this change as they stand at its end (runtime state
-`final-tree` in [`runs.json`](runs.json), which lists the sha256 of each): 12
+`final-tree` in [`runs.json.gz`](runs.json.gz), which lists the sha256 of each): 12
 launcher runs by hand (`ft-*`) and 6 collector cells (`c-ft-*`). The files were
 not committed; the tree is AISim main
-`f7c59bd3f34f9cf42a679dd2eb556d4807f0afa8` with this change on top. Against the
-state `second-intermediate-tree`, six of the eleven files differ
+`8e9c22ee665c7a46319c99c962d6535b3629d8bb` with this change on top. Against the
+state `second-intermediate-tree`, seven of the eleven files differ
 (`vllmbench_artifact.py`, `vllmbench_launcher.py`, `vllmbench_preflight.py`,
-`vllmbench_scheduler.py`, `vllmbench_sync.py`, `vllmbench_types.py`); against
-`intermediate-tree`, these and `vllmbench_timing.py`. The matrix is the one of
-the [second intermediate state](#matrix-on-the-second-intermediate-state), with a
+`vllmbench_scheduler.py`, `vllmbench_sync.py`, `vllmbench_timing.py`,
+`vllmbench_types.py`); against `intermediate-tree`, the same seven. The matrix
+is the one of the
+[second intermediate state](#matrix-on-the-second-intermediate-state), with a
 second prefill run and a run on vLLM 0.34.0 added. The two-GPU runs on the same
 files are in [Two GPUs on the later states](#two-gpus-on-the-later-states).
 
 | | |
 | --- | --- |
-| Hardware, runtime, model | The workstation GPU, vLLM 0.35.0 and `Qwen/Qwen3-0.6B` of the [launcher runs by hand](#setup); one launcher run on vLLM 0.34.0. 11 December 2026, 07:29 to 08:04 PST |
+| Hardware, runtime, model | The workstation GPU, vLLM 0.35.0 and `Qwen/Qwen3-0.6B` of the [launcher runs by hand](#setup); one launcher run on vLLM 0.34.0. 11 December 2026, 17:18 to 18:19 PST |
 | Launcher runs | The command and the engine flags of the 16 launcher runs by hand (capture sizes 1, 2, 4, 8, so decode batches of 9 to 16 run without a CUDA graph). No command names an executor except `ft-decode-host-uni`. Every run recorded the sha256 of the runtime files before it started, and they were the same after it ended and after the last run of this section |
-| Host | One-minute load average 1.0 to 2.5 before a launcher run, recorded for every run. The GPU held no process when a run started. On this morning the steps that the host drives (no CUDA graph) read long now and then on both clocks; see [The host on the morning of these runs](#the-host-on-the-morning-of-these-runs) |
+| Host | One-minute load average 1.1 to 2.9 before a launcher run, recorded for every run. The GPU held no process when a run started. The steps that the host drives (prefill, and decode without a CUDA graph) read long now and then on both clocks; see [The host during these runs](#the-host-during-these-runs) |
 | Collector cells | The stand-ins of the [collector cells above](#collector-cells-guided-onboarding-without-dynamo): the collector's Slurm executor with stand-in `srun`, `scontrol`, `squeue` and `scancel`, each step in a container made from a local `ubuntu:24.04` image with the host's userland and the vLLM 0.35.0 virtual environment mounted read-only. This stands for a stock vLLM image; no image was pulled. System name `l40s`. The steps did not wait for the GPU |
 | Statistics | Launcher runs: median, 10th and 90th percentile by linear interpolation over the points of a class. Collector cells: the rule of the collector cells above. Values are `measured` |
 
@@ -1224,18 +1230,18 @@ files are in [Two GPUs on the later states](#two-gpus-on-the-later-states).
 
 | Run | vLLM | Mode | Timing source | Executor backend | Exit | Points | `gpu_timing` | elapsed s | wall s |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| ft-decode-auto | 0.35.0 | decode | auto | `mp`, the launcher's default | 0 | 75 | complete | 2.19 | 85 |
-| ft-prefill-auto | 0.35.0 | prefill | auto | `mp`, default | 0 | 151 | complete | 2.63 | 78 |
-| ft-agg-auto | 0.35.0 | agg | auto | `mp`, default | 0 | 226 | complete | 4.53 | 81 |
-| ft-decode-host | 0.35.0 | decode | host | `mp`, default | 0 | 75 | unavailable (`disabled_by_flag`) | 1.38 | 77 |
-| ft-prefill-host | 0.35.0 | prefill | host | `mp`, default | 0 | 151 | unavailable (`disabled_by_flag`) | 2.25 | 78 |
-| ft-decode-host-uni | 0.35.0 | decode | host | `uni`, named | 0 | 75 | unavailable (`disabled_by_flag`) | 1.26 | 68 |
+| ft-decode-auto | 0.35.0 | decode | auto | `mp`, the launcher's default | 0 | 75 | complete | 1.79 | 78 |
+| ft-prefill-auto | 0.35.0 | prefill | auto | `mp`, default | 0 | 151 | complete | 2.46 | 78 |
+| ft-agg-auto | 0.35.0 | agg | auto | `mp`, default | 0 | 226 | complete | 4.31 | 80 |
+| ft-decode-host | 0.35.0 | decode | host | `mp`, default | 0 | 75 | unavailable (`disabled_by_flag`) | 1.47 | 77 |
+| ft-prefill-host | 0.35.0 | prefill | host | `mp`, default | 0 | 151 | unavailable (`disabled_by_flag`) | 2.55 | 78 |
+| ft-decode-host-uni | 0.35.0 | decode | host | `uni`, named | 0 | 75 | unavailable (`disabled_by_flag`) | 1.47 | 68 |
 | ft-decode-auto-r2 | 0.35.0 | decode | auto | `mp`, default | 0 | 75 | complete | 2.28 | 78 |
-| ft-prefill-auto-r2 | 0.35.0 | prefill | auto | `mp`, default | 0 | 151 | complete | 2.43 | 79 |
-| ft-inv-decode-auto-details-off | 0.35.0 | decode | auto | `mp`, default | 0 | 75 | invalid (`step_without_iteration_details:ordinal=7`) | 1.37 | 78 |
-| ft-inv-decode-cuda-details-off | 0.35.0 | decode | cuda-event | `mp`, default | 65 | 0 of 75 | invalid, run failed | | 71 |
-| ft-sigterm-agg-auto-launcher | 0.35.0 | agg | auto | `mp`, default | 65 | 38 of 226 | run stopped | | 76 |
-| ft-v034-agg-auto | 0.34.0 | agg | auto | `mp`, default | 0 | 226 | unavailable (`vllm_version_below_0.35.0`) | 3.37 | 130 |
+| ft-prefill-auto-r2 | 0.35.0 | prefill | auto | `mp`, default | 0 | 151 | complete | 2.28 | 77 |
+| ft-inv-decode-auto-details-off | 0.35.0 | decode | auto | `mp`, default | 0 | 75 | invalid (`step_without_iteration_details:ordinal=7`) | 1.52 | 77 |
+| ft-inv-decode-cuda-details-off | 0.35.0 | decode | cuda-event | `mp`, default | 65 | 0 of 75 | invalid, run failed | | 70 |
+| ft-sigterm-agg-auto-launcher | 0.35.0 | agg | auto | `mp`, default | 65 | 39 of 226 | run stopped | | 76 |
+| ft-v034-agg-auto | 0.34.0 | agg | auto | `mp`, default | 0 | 226 | unavailable (`vllm_version_below_0.35.0`) | 3.47 | 97 |
 
 - The ten runs with exit code 0 left a rank file with `status: complete`,
   `valid: true` and no skipped point, a merged file and the worker-probe
@@ -1265,17 +1271,19 @@ in [Record delivery and flush steps](#record-delivery-and-flush-steps):
 
 | Run | Steps | Lag 0 | Lag 1 | Lag 2 | Points that waited | Flush steps | Wait s |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| ft-decode-auto | 213 | 100 | 77 | 36 | 56 of 75 | 56 | 0.74 |
-| ft-decode-auto-r2 | 213 | 100 | 85 | 28 | 56 of 75 | 56 | 0.75 |
-| ft-prefill-auto | 176 | 158 | 18 | 0 | 17 of 151 | 17 | 0.22 |
-| ft-prefill-auto-r2 | 176 | 158 | 18 | 0 | 17 of 151 | 17 | 0.20 |
-| ft-agg-auto | 386 | 256 | 97 | 33 | 73 of 226 | 73 | 0.83 |
+| ft-decode-auto | 213 | 100 | 59 | 54 | 56 of 75 | 56 | 0.53 |
+| ft-decode-auto-r2 | 213 | 100 | 81 | 32 | 56 of 75 | 56 | 0.69 |
+| ft-prefill-auto | 176 | 158 | 18 | 0 | 17 of 151 | 17 | 0.20 |
+| ft-prefill-auto-r2 | 176 | 158 | 18 | 0 | 17 of 151 | 17 | 0.16 |
+| ft-agg-auto | 386 | 256 | 76 | 54 | 73 of 226 | 73 | 0.70 |
 
 Every step was paired, no record was more than two steps late, and a waiting
-point took exactly one flush step (219 of 219). A wait took 11.4 to 13.4 ms per
+point took exactly one flush step (219 of 219). A wait took 9.5 to 12.2 ms per
 waiting point, averaged over a run (the last column over the points that
-waited). The decode sweep took 2.19 and 2.28 s with GPU timing against 1.38 s on
-the host clock; the prefill sweep 2.63 and 2.43 s against 2.25 s.
+waited). The decode sweep took 1.79 and 2.28 s with GPU timing against 1.47 s on
+the host clock; the prefill sweep 2.46 and 2.28 s against 2.55 s (18 of the 151
+prefill samples of `ft-prefill-host` read over 16 ms, 4 and 2 in the two
+GPU-timed runs; see [The host during these runs](#the-host-during-these-runs)).
 
 ### Forward indices and repeats
 
@@ -1301,61 +1309,102 @@ the difference of the two retained values over their mean:
 
 | Clock | Points | n | p10 / p50 / p90 / max | Points within 2% | within 10% |
 | --- | --- | --- | --- | --- | --- |
-| `gpu_time` | decode, CUDA graph, batch 1 to 8 | 56 | 0.05% / 0.58% / 38% / 53% | 37 | 37 |
-| `wall_time` | decode, CUDA graph, batch 1 to 8 | 56 | 0.65% / 3.2% / 83% / 131% | 18 | 34 |
-| `gpu_time` | decode, no CUDA graph, batch 9 to 16 | 19 | 1.6% / 6.5% / 84% / 86% | 3 | 11 |
-| `wall_time` | decode, no CUDA graph, batch 9 to 16 | 19 | 1.6% / 6.5% / 84% / 86% | 3 | 11 |
-| `gpu_time` | prefill | 151 | 1.7% / 9.4% / 67% / 97% | 19 | 81 |
-| `wall_time` | prefill | 151 | 2.3% / 9.9% / 66% / 94% | 13 | 77 |
+| `gpu_time` | decode, CUDA graph, batch 1 to 8 | 56 | 0.04% / 0.16% / 38% / 48% | 47 | 47 |
+| `wall_time` | decode, CUDA graph, batch 1 to 8 | 56 | 0.27% / 2.3% / 41% / 49% | 25 | 45 |
+| `gpu_time` | decode, no CUDA graph, batch 9 to 16 | 19 | 0.53% / 15% / 44% / 92% | 6 | 9 |
+| `wall_time` | decode, no CUDA graph, batch 9 to 16 | 19 | 0.55% / 14% / 44% / 92% | 6 | 9 |
+| `gpu_time` | prefill | 151 | 0.59% / 4.0% / 18% / 88% | 40 | 111 |
+| `wall_time` | prefill | 151 | 0.46% / 3.4% / 17% / 86% | 52 | 112 |
 
-A point holds one retained sample, so one long step moves it. 19 of the 56
+A point holds one retained sample, so one long step moves it. 9 of the 56
 CUDA-graph points differ by more than 10% on `gpu_time` between the two decode
 runs, as single points did in the [repeats above](#run-to-run-spread). The
 points without a CUDA graph spread more than on the
-[second intermediate state](#forward-indices-and-repeats-on-the-second-intermediate-state);
-the next section says why.
+[second intermediate state](#forward-indices-and-repeats-on-the-second-intermediate-state):
+the decode samples of `ft-decode-auto` met none of the long steps of the next
+section, those of `ft-decode-auto-r2` met 16.
 
-### The host on the morning of these runs
+### The host during these runs
 
 A step without a CUDA graph (decode batches of 9 to 16, about 12.7 ms) and a
 prefill step are driven by the host: the worker's Python thread submits the
-kernels. On the morning of these runs such steps read long now and then, on
-both clocks alike (`gpu_time / wall_time` stays within 0.976 to 1.010 on every
-such decode point of the three GPU-timed runs of this section). Counted over
-the 38 recorded step samples without a CUDA graph of a run, with `gpu_time`
-over 16 ms:
+kernels. Such steps read long now and then on this workstation, on both clocks
+alike (`gpu_time / wall_time` stays within 0.988 to 1.007 on every such decode
+point of the three GPU-timed runs of this section).
 
-| Runs | When, PST | Runtime files | Samples over 16 ms, of 38 | Median ms | Largest ms |
-| --- | --- | --- | --- | --- | --- |
-| ft-decode-auto, ft-decode-auto-r2, ft-agg-auto | 07:29 to 07:40 | this state | 6, 12, 16 | 13.0, 13.8, 14.3 | 34.5, 35.2, 35.6 |
-| control, decode `auto`, twice | 07:46 to 07:52 | a copy of the files of the state `second-intermediate-tree` | 21, 8 | 16.6, 13.7 | 33.8, 32.6 |
-| control, decode `auto`, twice | 07:46 to 07:52 | this state | 3, 4 | 12.8, 13.2 | 28.0, 29.6 |
-| probe, decode `auto` | 08:21 | this state | 0 | 12.7 | 13.6 |
-| second pass: decode `auto`, its repeat, agg `auto` | 08:22 to 08:33 | this state | 10, 0, 7 | 14.5, 12.9, 13.4 | 33.9, 13.7, 28.9 |
-| it2-decode-auto, it2-decode-auto-r2, it2-agg-auto | 10 December, 21:28 to 21:52 | the state `second-intermediate-tree` | 0, 0, 2 | 13.1, 12.9, 12.9 | 15.7, 14.3, 32.5 |
+- **Prefill steps** read long in every run of this section: of the 151 prefill
+  samples of a run, 4, 12, 18, 2 and 4 read over 16 ms (`ft-prefill-auto`,
+  `ft-agg-auto`, `ft-prefill-host`, `ft-prefill-auto-r2`, `ft-v034-agg-auto`;
+  in the run with the fewest, nine in ten prefill samples take 11.4 ms or
+  less; the longest sample of a run is 25 to 34 ms), at other points in each
+  run. The runs of the state `second-intermediate-tree` met them as well (12,
+  14 and 49 of 151 in `it2-prefill-auto`, `it2-agg-auto` and
+  `it2-prefill-host`).
+- **Decode steps without a CUDA graph** are the last 38 recorded samples of a
+  decode sweep. The first and the third launcher run and a probe run before
+  them met no long one; from the fourth run on they came and went.
 
-- **Control.** Four runs right after the launcher runs, with the command of
-  `ft-decode-auto`, alternating between a copy of the runtime files of the
-  state `second-intermediate-tree` and the files of this state. The long steps come with either
-  set of files, so they belong to the host on that morning and not to the
-  files.
-- **Second pass.** After one quiet probe the eight timing runs were made again.
-  Two of its three GPU-timed runs with such steps met the long steps again, so
-  the first pass stays the record. Every count of the second pass equals the
-  first (points, flush steps, forward and iteration indices); its clocks: decode
-  with a CUDA graph, `wall_time - gpu_time` from the 10th to the 90th percentile
-  -0.08 to 0.08 ms, -0.07 to 0.09 ms and -0.04 to 0.16 ms; without a CUDA graph
-  -0.12 to 0.20 ms, -0.06 to 0.08 ms and -0.05 to 0.08 ms; prefill ratio at the
-  median 0.928, 0.925 and 0.935.
-- **Cause.** Not found. The long steps come and go between runs. A thread that
-  spins on the clock for 10 s saw no gap over 0.5 ms, no other process held the
-  GPU, and memory was not short. Other work on the host started short-lived
-  processes all the time during these hours, and the host's security agent
-  used 6 to 17% of a core.
-- The control, probe and second-pass runs are no records of this section. The
-  `forward_index` of every sample of their decode runs equals that of
-  `ft-decode-auto` (9 runs), and likewise for the prefill and aggregated runs
-  of the second pass.
+Counted over the 38 recorded decode step samples without a CUDA graph of a run,
+with `gpu_time` (in a host-clock run `wall_time`) over 16 ms:
+
+| Runs | When, PST | Samples over 16 ms, of 38 | Median ms | Largest ms |
+| --- | --- | --- | --- | --- |
+| probe, decode `auto` | 17:17 | 0 | 12.6 | 13.0 |
+| ft-decode-auto, ft-agg-auto | 17:18, 17:21 | 0, 0 | 12.7, 12.9 | 13.3, 14.2 |
+| ft-decode-host, ft-decode-auto-r2, ft-inv-decode-auto-details-off, ft-v034-agg-auto | 17:22 to 17:35 | 16, 16, 15, 1 | 15.7, 14.6, 15.3, 13.6 | 33.4, 34.1, 36.2, 26.7 |
+| control, decode `auto`, twice, beside a sampler of the worker's core | 17:35 to 17:38 | 3, 12 | 13.1, 13.7 | 30.2, 30.7 |
+| control, decode `auto`, the launcher held on four CPUs, beside the sampler | 17:39 | 10 | 14.9 | 31.9 |
+| probe, decode `auto`, after a wait | 18:00 | 6 | 13.8 | 30.0 |
+| second pass: decode `auto`, agg `auto`, decode `host`, the repeat of decode `auto`, the invalid `auto` run, agg on vLLM 0.34.0 | 18:02 to 18:13 | 6, 2, 16, 0, 1, 19 | 13.9, 13.7, 13.7, 12.4, 13.8, 15.7 | 32.3, 28.3, 35.6, 12.7, 16.0, 33.2 |
+| it2-decode-auto, it2-decode-auto-r2, it2-agg-auto | 10 December, 21:28 to 21:52 | 0, 0, 2 | 13.1, 12.9, 12.9 | 15.7, 14.3, 32.5 |
+
+All runs of the table loaded the files of this state, except the last row
+(the state `second-intermediate-tree`).
+
+- **What a long step goes with.** The time of such a step follows the clock
+  frequency of the core that the worker's main thread runs on. Three control
+  runs with the command of `ft-decode-auto` ran beside a sampler that read,
+  every 4 ms, the CPU that the main thread of the worker process last ran on
+  and that CPU's `scaling_cur_freq`; the sampler changes nothing on the host.
+  A step sample over 16 ms (16 to 32 ms) ran on a core at 1.3 to 3.7 GHz
+  (median of a run 1.5, 1.9 and 2.5 GHz); a sample of 12.3 to 16.0 ms ran on a
+  core at 2.9 to 4.8 GHz (median 4.3, 4.5 and 4.3 GHz). Over the 38 samples of
+  a run the step time and the reciprocal of the frequency correlate with a
+  coefficient of 0.99, 0.98 and 0.98. The host's frequency driver is
+  `intel_pstate` with the governor `powersave`, under which an idle core falls
+  to 1.2 GHz, and the worker's main thread changed its core 156, 242 and 314
+  times while the sampler ran. With the launcher and its processes held on
+  four CPUs (`taskset`, third control) the long steps stayed (10 of 38).
+- **What was not found.** Why the thread meets slow cores in one run and not
+  in the next. A thread that spins on the clock for 10 s saw no gap over
+  0.5 ms before the runs, no other process held the GPU, and memory was not
+  short. Other work on the host started short-lived processes all the time
+  during these hours, and the host's security agent used 3 to 10% of a core.
+  The governor was not changed for these runs.
+- **Second pass.** 43 minutes after the first pass, after one more probe that
+  met the long steps, the twelve runs were made again. Five of its six runs
+  with such steps met them again, so the first pass stays the record.
+  Every exit code and every count of the second pass equals the first (points,
+  flush steps, forward and iteration indices of every sample), except that the
+  stopped run kept 40 points and not 39. Its clocks: decode with a CUDA graph,
+  `wall_time - gpu_time` from the 10th to the 90th percentile -0.06 to
+  0.16 ms, -0.07 to 0.02 ms and -0.09 to 0.08 ms; without a CUDA graph -0.05
+  to 0.10 ms, 0.03 to 0.08 ms and -0.09 to 0.11 ms; prefill ratio at the
+  median 0.925, 0.939 and 0.937.
+- **The second pass did not compile the model.** Each of its runs wrote to the
+  path of the first-pass run of its name, whose directory had been moved
+  aside. vLLM keys its compile cache by the engine configuration, which holds
+  the benchmark block with the output path, so every engine of the second
+  pass loaded the compiled model that the first-pass run of its name had left
+  in the cache (0.4 to 1.0 s where every run of the first pass compiled for
+  15 to 18 s). A launcher run of the second pass took 42 to 69 s, and its rank
+  file records `limits.num_gpu_blocks: 2920` where the files of the first pass
+  record 2888. A launcher run with an output path of its own compiles the
+  model, as every run of the first pass, the probes and the controls did.
+- The probe, control and second-pass runs are no records of this section. The
+  `forward_index` and the `iteration_index` of every sample of their decode
+  `auto` runs equal those of `ft-decode-auto` (7 runs), and likewise for the
+  other runs of the second pass against the first-pass run of their name.
 
 ### The two clocks with the launcher's default executor
 
@@ -1364,57 +1413,58 @@ gpu_time`:
 
 | Run | Points | n | Ratio p10 / p50 / p90 | Difference ms, p10 / p50 / p90 | `wall_time` ms p50 | `gpu_time` ms p50 |
 | --- | --- | --- | --- | --- | --- | --- |
-| ft-prefill-auto | prefill | 151 | 0.903 / 0.931 / 0.960 | 0.50 / 0.62 / 0.93 | 11.44 | 10.79 |
-| ft-prefill-auto-r2 | prefill | 151 | 0.891 / 0.932 / 0.952 | 0.52 / 0.67 / 0.83 | 12.31 | 11.73 |
-| ft-agg-auto | prefill | 151 | 0.896 / 0.928 / 0.954 | 0.48 / 0.58 / 0.83 | 9.63 | 8.88 |
-| ft-decode-auto | decode, CUDA graph | 56 | 0.972 / 1.006 / 1.024 | -0.07 / -0.02 / 0.07 | 2.48 | 2.49 |
-| ft-decode-auto-r2 | decode, CUDA graph | 56 | 0.763 / 0.999 / 1.024 | -0.06 / 0.00 / 1.34 | 2.52 | 2.52 |
-| ft-agg-auto | decode, CUDA graph | 56 | 0.963 / 1.006 / 1.035 | -0.08 / -0.02 / 0.11 | 2.46 | 2.48 |
-| ft-decode-auto | decode, no CUDA graph | 19 | 0.989 / 0.997 / 1.001 | -0.02 / 0.04 / 0.14 | 12.86 | 12.79 |
-| ft-decode-auto-r2 | decode, no CUDA graph | 19 | 0.989 / 0.998 / 1.004 | -0.06 / 0.02 / 0.26 | 13.58 | 13.57 |
-| ft-agg-auto | decode, no CUDA graph | 19 | 0.991 / 0.997 / 1.008 | -0.13 / 0.04 / 0.14 | 14.04 | 14.04 |
+| ft-prefill-auto | prefill | 151 | 0.889 / 0.926 / 0.957 | 0.49 / 0.56 / 0.84 | 11.32 | 10.80 |
+| ft-prefill-auto-r2 | prefill | 151 | 0.871 / 0.925 / 0.952 | 0.50 / 0.62 / 0.86 | 8.99 | 8.13 |
+| ft-agg-auto | prefill | 151 | 0.888 / 0.925 / 0.956 | 0.51 / 0.67 / 1.01 | 11.52 | 10.91 |
+| ft-decode-auto | decode, CUDA graph | 56 | 0.990 / 1.003 / 1.018 | -0.04 / -0.01 / 0.03 | 2.47 | 2.48 |
+| ft-decode-auto-r2 | decode, CUDA graph | 56 | 0.973 / 1.002 / 1.026 | -0.06 / 0.00 / 0.06 | 2.49 | 2.48 |
+| ft-agg-auto | decode, CUDA graph | 56 | 0.992 / 1.007 / 1.018 | -0.04 / -0.02 / 0.02 | 2.47 | 2.48 |
+| ft-decode-auto | decode, no CUDA graph | 19 | 0.993 / 0.996 / 1.004 | -0.05 / 0.06 / 0.09 | 12.52 | 12.48 |
+| ft-decode-auto-r2 | decode, no CUDA graph | 19 | 0.991 / 0.998 / 1.006 | -0.10 / 0.05 / 0.11 | 14.31 | 14.28 |
+| ft-agg-auto | decode, no CUDA graph | 19 | 0.994 / 0.996 / 1.001 | -0.01 / 0.05 / 0.08 | 12.79 | 12.75 |
 
 Host `wall_time` of a host-clock run against the `gpu_time` of the same point in
 `ft-decode-auto` or `ft-prefill-auto`:
 
 | Host-clock run | Points | n | `wall_time` ms p10 / p50 / p90 | Ratio to the other run's `gpu_time`, p10 / p50 / p90 |
 | --- | --- | --- | --- | --- |
-| ft-decode-host (`mp`) | decode, CUDA graph | 56 | 2.35 / 2.56 / 3.92 | 0.929 / 0.999 / 1.628 |
-| ft-decode-host (`mp`) | decode, no CUDA graph | 19 | 12.14 / 12.26 / 14.69 | 0.625 / 0.962 / 1.163 |
-| ft-decode-host-uni (`uni`) | decode, CUDA graph | 56 | 1.18 / 2.39 / 2.55 | 0.514 / 0.954 / 0.995 |
-| ft-decode-host-uni (`uni`) | decode, no CUDA graph | 19 | 0.48 / 0.54 / 0.66 | 0.023 / 0.040 / 0.049 |
-| ft-prefill-host (`mp`) | prefill | 151 | 5.68 / 11.35 / 13.01 | 0.547 / 1.046 / 1.704 |
+| ft-decode-host (`mp`) | decode, CUDA graph | 56 | 2.19 / 2.41 / 3.72 | 0.934 / 0.973 / 1.484 |
+| ft-decode-host (`mp`) | decode, no CUDA graph | 19 | 13.65 / 14.38 / 16.01 | 1.093 / 1.145 / 1.304 |
+| ft-decode-host-uni (`uni`) | decode, CUDA graph | 56 | 0.90 / 2.18 / 2.53 | 0.378 / 0.884 / 1.001 |
+| ft-decode-host-uni (`uni`) | decode, no CUDA graph | 19 | 0.32 / 0.43 / 0.63 | 0.026 / 0.034 / 0.050 |
+| ft-prefill-host (`mp`) | prefill | 151 | 4.83 / 11.85 / 16.48 | 0.969 / 1.120 / 1.761 |
 
 - With the launcher's default executor the host clock of a decode point is the
-  step: at the median the two clocks of one run differ by 0.04 ms or less, with
-  and without a CUDA graph. From the 10th to the 90th percentile they agree
-  within 0.15 ms in `ft-decode-auto` and `ft-agg-auto` and, without a CUDA
-  graph, within 0.27 ms in `ft-decode-auto-r2`. With a CUDA graph the host
-  clock of `ft-decode-auto-r2` reads 1.3 ms long at the 90th percentile: 6 of
-  its 56 points read more than 1 ms over their `gpu_time` (2 and 4 points in the
-  other two runs, up to 7.7 ms), and 48 to 51 of the 56 points of a run lie
-  within 0.15 ms. The host clock is never short by more than 0.23 ms.
-- A host-clock run with the default executor reads 12.1 to 14.7 ms for the
+  step: at the median the two clocks of one run differ by 0.06 ms or less, with
+  and without a CUDA graph, and from the 10th to the 90th percentile they
+  agree within 0.11 ms in all three runs. 74, 71 and 73 of the 75 decode
+  points of a run lie within 0.15 ms (56, 53 and 54 of the 56 with a CUDA
+  graph). One point of `ft-decode-auto-r2` reads more than 1 ms over its
+  `gpu_time` (1.5 ms), none in the other two runs. The host clock is never
+  short by more than 0.14 ms.
+- A host-clock run with the default executor reads 13.7 to 16.0 ms for the
   steps without a CUDA graph, the size of their `gpu_time` in the GPU-timed
-  runs (12.5 to 21.7 ms and 12.8 to 21.1 ms; all 10th to 90th percentile, the
-  upper ends with the long steps of that morning).
-- With `uni` named the same steps read 0.45 to 0.77 ms, 1.4 to 6.3% of their
+  runs (12.3 to 12.7 ms, 12.4 to 19.5 ms and 12.6 to 13.0 ms; all 10th to 90th
+  percentile). The decode samples of `ft-decode-host` and of
+  `ft-decode-auto-r2` met the long steps of the host, those of the other two
+  runs did not.
+- With `uni` named the same steps read 0.31 to 0.78 ms, 2.5 to 6.2% of their
   `gpu_time` in `ft-decode-auto` (smallest and largest of the 19 points), and
   steps with a CUDA graph read short at the 10th percentile. This is the short
   reading of the launcher runs by hand, now only for a command that names the
   in-process executor, and announced by the launcher's `WARNING`.
 - Prefill: `gpu_time` is 7% below `wall_time` at the median (0.6 to 0.7 ms), as
   before. Between two prefill runs single points differ much more than the
-  clocks do (last row; against `ft-prefill-auto-r2` the ratio is 0.926, 1.021,
-  1.519).
+  clocks do (last row; against `ft-prefill-auto-r2` the ratio is 1.075, 1.158,
+  1.852).
 
 ### Forced invalid timing and a stop on the final tree
 
 | Run | What was done | Outcome |
 | --- | --- | --- |
-| ft-inv-decode-auto-details-off | The scratch subclass of [Forced invalid timing](#forced-invalid-timing) that leaves the iteration details off the fifth hand-built step, with `auto` | Exit code 0. All 75 points finish on the host clock, `gpu_timing.status: invalid` (`step_without_iteration_details:ordinal=7`), no `gpu_time` in the file, no flush step, merged file and sidecar written. 7 of the 157 steps had been paired when the fault came. The host clock of its steps without a CUDA graph reads 12.4 to 13.5 ms |
+| ft-inv-decode-auto-details-off | The scratch subclass of [Forced invalid timing](#forced-invalid-timing) that leaves the iteration details off the fifth hand-built step, with `auto` | Exit code 0. All 75 points finish on the host clock, `gpu_timing.status: invalid` (`step_without_iteration_details:ordinal=7`), no `gpu_time` in the file, no flush step, merged file and sidecar written. 7 of the 157 steps had been paired when the fault came. The host clock of its steps without a CUDA graph reads 13.2 to 27.9 ms, with the long steps of the host |
 | ft-inv-decode-cuda-details-off | The same fault with `cuda-event` | Exit code 65. The scheduler's failed rank file (`gpu_timing_invalid:step_without_iteration_details:ordinal=7`, no point) is the only file of the result directory; no merged file. The launcher names the file as kept |
-| ft-sigterm-agg-auto-launcher | SIGTERM to the launcher process alone, no child and not the process group, once the log showed 40 started points of the aggregated sweep. The GPU held the worker process (22,064 MiB) at the signal | Exit code 65 (`stopped: signal SIGTERM`) 12.9 s after the signal. The scheduler wrote its failed rank file 0.04 s after the signal (`engine_shutdown: the engine finished every request during the benchmark`), with the 38 points that were complete, each with its `gpu_time`. It is the only file of the result directory. No process of the launcher's session and no process on the GPU two seconds after the exit, no `force killing` line |
+| ft-sigterm-agg-auto-launcher | SIGTERM to the launcher process alone, no child and not the process group, once the log showed 40 started points of the aggregated sweep. The GPU held the worker process (22,064 MiB) at the signal | Exit code 65 (`stopped: signal SIGTERM`) 12.9 s after the signal. The scheduler wrote its failed rank file 0.02 s after the signal (`engine_shutdown: the engine finished every request during the benchmark`), with the 39 points that were complete, each with its `gpu_time`. It is the only file of the result directory. No process of the launcher's session and no process on the GPU two seconds after the exit, no `force killing` line |
 
 In the runs of the state `intermediate-tree` the same stop let the sweep run on
 ([Stop during a point](#stop-during-a-point)); here the sweep ends with the
@@ -1435,9 +1485,9 @@ three prefill and three decode points (`--fpm-benchmark-points-file`).
 
 | Campaign | Clock | Cells | Points per cell (prefill, decode) | `gpu_timing` | Gate step, seconds | Result |
 | --- | --- | --- | --- | --- | --- | --- |
-| Smoke | `cuda-event` | 2 | 4, 4 | complete | 156.9, 79.2 | Readiness `ready`; no publication, by design |
-| Formal | `cuda-event` | 2 | 271, 83 | complete | 85.3, 81.3 | 354 rows under `vllm_selfbench_ar_model_step_cuda_v1`, schema 7 |
-| Points manifest | `cuda-event` | 2 | 3, 3 | complete | 81.1, 79.3 | 6 rows under the same policy |
+| Smoke | `cuda-event` | 2 | 4, 4 | complete | 156.9, 79.1 | Readiness `ready`; no publication, by design |
+| Formal | `cuda-event` | 2 | 271, 83 | complete | 87.5, 81.3 | 354 rows under `vllm_selfbench_ar_model_step_cuda_v1`, schema 7 |
+| Points manifest | `cuda-event` | 2 | 3, 3 | complete | 79.1, 79.0 | 6 rows under the same policy |
 
 - All six gate steps ended with exit code 0, a complete and valid rank file, the
   merged file and the sidecar. The first step includes the build of the
@@ -1446,27 +1496,27 @@ three prefill and three decode points (`--fpm-benchmark-points-file`).
   the staged `fpm_exec.sh` is the file of this change
   (`81c0857912db625a5749e2f352e1d2444d45838323e79058d6b6c01f586e1d0f`). The
   preflight of a cell found 126 names on vLLM 0.35.0.
-- **Commands.** The smoke command took 241 s, the formal collection 171 s, the
-  readiness check 1.2 s. `collect-fpm --resume --execute` on the finished
-  campaign took 2.2 s and started no step. The manifest campaign took 167 s.
+- **Commands.** The smoke command took 241 s, the formal collection 173 s, the
+  readiness check 1.1 s. `collect-fpm --resume --execute` on the finished
+  campaign took 2.2 s and started no step. The manifest campaign took 164 s.
 - **Clock and executor.** The first `--execute` read vLLM 0.35.0 in the
   container and the plan derived `cuda-event`. Every cell passes
   `--distributed-executor-backend mp`, and its rank file records `mp` with
   `distributed_executor_backend_defaulted: false`.
-- **The two clocks.** `gpu_time / wall_time` of the formal cells: 0.939, 0.951,
-  0.973 (10th, 50th, 90th percentile) over the 271 prefill points and 1.002,
-  1.008, 1.019 over the 83 decode points.
+- **The two clocks.** `gpu_time / wall_time` of the formal cells: 0.934, 0.950,
+  0.972 (10th, 50th, 90th percentile) over the 271 prefill points and 0.998,
+  1.009, 1.019 over the 83 decode points.
 - **Flush steps.** The decode cells took one flush step for every point (83 of
-  83, 0.82 s in the formal cell), the formal prefill cell for 21 of 271 points
-  (0.16 s).
+  83, 0.83 s in the formal cell), the formal prefill cell for 21 of 271 points
+  (0.17 s).
 - **Perf model.** `RustForwardPassPerfModel.best_available` (direct FPM
   interpolation, fallback denied), built from this tree, loads the pair and
   returns for each of the 354 measured points the row's `latency_ms`, which is
   the `gpu_time` of the point in the rank file times 1,000 (largest relative
   difference 0). No row equals the host-clock time of its point.
 - **Replay.** `aisim predict` with the plan's `predict/pilot.yaml` completed 4 of
-  4 requests with estimator `fpm_interpolation`: TTFT 11.055 ms, the table row
-  of the prefill batch (2 requests, 128 new tokens), ITL 2.491 ms and 660.8
+  4 requests with estimator `fpm_interpolation`: TTFT 11.184 ms, the table row
+  of the prefill batch (2 requests, 128 new tokens), ITL 2.505 ms and 656.2
   output tokens per second. `aisim recommend` gives the same throughput.
 - **Fixture.** The frozen files under
   `python/aisim/tests/unit/collector/fixtures/vllmbench_qwen3_06b_vllm_0350`
@@ -1483,13 +1533,13 @@ three prefill and three decode points (`--fpm-benchmark-points-file`).
 
 ### What changed since the second intermediate state
 
-The six files that differ from the state `second-intermediate-tree` changed
+The seven files that differ from the state `second-intermediate-tree` changed
 these behaviours. A row says which run of this record shows the behaviour on a
 real engine, or that none does.
 
 | Behaviour of the files of `final-tree` | Shown by |
 | --- | --- |
-| Under `auto`, an attention-DP group whose ranks differ in GPU timing in the capacity exchange runs on the host clock. `capacity.common` of a rank file names the lowest rank without GPU timing in `gpu_timing_off_rank` | `cl3-gate-dp2-*-auto-*` ([two GPUs](#a-group-whose-ranks-differ-in-gpu-timing)); the key is in every rank file that a scheduler of this state wrote |
+| Under `auto`, an attention-DP group whose ranks differ in GPU timing in the capacity exchange runs on the host clock. The rank that gives its GPU timing up ends like a rank that never had it, `gpu_timing.status: unavailable` with a reason that names the peer rank, so the rank files of the group agree and the launcher merges them. `capacity.common` of a rank file names the lowest rank without GPU timing in `gpu_timing_off_rank` | `cl3-gate-dp2-*-auto-*` ([two GPUs](#a-group-whose-ranks-differ-in-gpu-timing)); the key is in every rank file that a scheduler of this state wrote |
 | Under `cuda-event`, a rank whose scheduler finds no GPU timing writes its failed rank file before it fails, and the launcher's line names the file | `cl3-gate-dp2-decode-cuda-*` |
 | A positive `--shutdown-timeout` no longer puts the engine into vLLM's drain mode: the launcher builds EngineCore to abort at a shutdown and keeps the value as the time the engine processes get to exit | `cl3-sdt-sigterm-dp2-agg-auto-launcher` ([stop](#stop-during-a-point-on-the-later-states)) |
 | The launcher warns about the host clock for every executor that runs the worker inside EngineCore, also one named by its import path | `cl3-unicls-tp1-decode-auto` |
@@ -1502,8 +1552,8 @@ real engine, or that none does.
 
 One dense model with a step of about 2.5 ms, one GPU, TP 1, DP 1, vLLM 0.35.0
 (one launcher run on 0.34.0), single samples, on a host whose host-driven steps
-read long now and then on that morning. Attention DP, tensor parallelism 2 and
-an MoE model ran on these files on two other GPUs
+read long now and then. Attention DP, tensor parallelism 2 and an MoE model ran
+on these files on two other GPUs
 ([Two GPUs on the later states](#two-gpus-on-the-later-states), with
 [limits of their own](#limits-of-the-later-two-gpu-runs)), by hand and not in
 a collector cell. Dynamo's worker was not run again: the 22 pairs of the
@@ -1512,7 +1562,7 @@ Not run on these files either: the pending-memory request,
 `validate-collection`, the host-clock campaign and the mixed-clock refusal of
 the collector cells above; a stock vLLM container image; the Kubernetes
 executor and a real Slurm allocation. The opt-in GPU test passed on these files
-with vLLM 0.35.0 (five cases, 350 s) and with vLLM 0.34.0 (five cases, 402 s,
+with vLLM 0.35.0 (five cases, 346 s) and with vLLM 0.34.0 (five cases, 299 s,
 on the host clock); it is no measurement of this record.
 
 ## Two GPUs on the later states
@@ -1520,77 +1570,84 @@ on the host clock); it is no measurement of this record.
 Two more allocations of the cluster repeated the two-GPU matrix on the two later
 states of the runtime files and added cases for what had changed for two ranks:
 54 runs on the state `second-intermediate-tree` (records `cl2-*` of
-[`runs.json`](runs.json)) and 60 runs on the state `final-tree` (records
+[`runs.json.gz`](runs.json.gz)) and 74 runs on the state `final-tree` (records
 `cl3-*`). They start the launcher by hand, as the 43 runs of the
-[first allocation](#two-gpus-attention-dp-and-tensor-parallelism) do.
+[first allocation](#two-gpus-attention-dp-and-tensor-parallelism) do. The
+second and the third allocation are those of this record, in this order.
 
 | | Second allocation (`cl2-*`) | Third allocation (`cl3-*`) |
 | --- | --- | --- |
-| Cluster, job | ComputeLab, Slurm job 7309123: one node, 2 GPUs and 32 CPUs, 10 December 2026 22:50:39 to 11 December 01:02:03 PST (2 h 11 min), cancelled at the end | Slurm job 7327357: the same resources, 11 December 2026 05:05:31 to 07:17:44 PST (2 h 12 min), cancelled at the end |
-| Benchmark code | The `vllmbench_*.py` files of the working tree, copied at 2026-12-11T06:45:30Z: the state `second-intermediate-tree` | The files copied at 2026-12-11T13:04:50Z: the state `final-tree` |
-| Code identity | The 11 sha256 values were checked on the node at the start and at the end of each allocation, and against the working tree after it | The same |
-| Hardware, runtime, models | Those of the first allocation: 2 x NVIDIA L40S (46,068 MiB each), driver 620.70.10; vLLM 0.35.0 (`__commit_id__` `g4cc0dd4cb`), torch 2.14.0+cu130, Python 3.12.3 in a new virtual environment on the node-local disk, where `import dynamo` and `import aisim` fail; no container image; the MoE model and the dense model of the first allocation at the same revisions | The same |
-| Engine flags | Those of the first allocation. No run passes `--no-async-scheduling`; a run passes `--distributed-executor-backend` only where its name says `uni` | The same, and the four `tp2n-*` runs add `--disable-custom-all-reduce` |
-| NCCL | Every run has `NCCL_P2P_DISABLE=1` in its environment. Without it the first two-rank start of the allocation hung in vLLM's worker start-up, in `PyNcclCommunicator._init_comm`, before a scheduler existed | The same |
-| Host | A node shared with other jobs: one-minute load average 2.5 to 70 at the start of a run (median 11.8) | 2.1 to 167 (median 5.1; 12 to 28 for the first seven runs, 36 to 167 for the last nine) |
+| Cluster, job | Slurm job 7309123: one node, 2 GPUs and 32 CPUs, 10 December 2026 22:50:39 to 11 December 01:02:03 PST (2 h 11 min), cancelled at the end | Slurm job 7357070: 2 GPUs and 32 CPUs of another node, 11 December 2026 15:01:38 to 17:05:47 PST (2 h 4 min), cancelled at the end |
+| Benchmark code | The `vllmbench_*.py` files of the working tree, copied at 2026-12-11T06:45:30Z: the state `second-intermediate-tree` | The files copied at 2026-12-11T22:58:27Z: the state `final-tree` |
+| Code identity | The 11 sha256 values were checked on the node at the start and at the end of the allocation, and against the working tree after it | The same |
+| Hardware, runtime, models | Those of the first allocation: 2 x NVIDIA L40S (46,068 MiB each), driver 620.70.10; vLLM 0.35.0 (`__commit_id__` `g4cc0dd4cb`), torch 2.14.0+cu130, Python 3.12.3 in a new virtual environment on the node-local disk, where `import dynamo` and `import aisim` fail; no container image; the MoE model and the dense model of the first allocation at the same revisions | The same kind of GPU, the same driver and the same software, on another node. Its two GPUs sit on different NUMA nodes of the host, and the 32 CPUs are eight cores with their sibling threads beside each GPU |
+| Engine flags | Those of the first allocation. No run passes `--no-async-scheduling`; a run passes `--distributed-executor-backend` only where its name says `uni` | The same, and the two `tp2n-*` runs add `--disable-custom-all-reduce` |
+| NCCL | Every run has `NCCL_P2P_DISABLE=1` in its environment. Without it the first two-rank start of the allocation hung in vLLM's worker start-up, in `PyNcclCommunicator._init_comm`, before a scheduler existed | No run sets the variable. The first two-rank run of the allocation was started without it and finished, and so did every later run |
+| Python bytecode | The run scripts switch the bytecode cache off (`PYTHONDONTWRITEBYTECODE=1`), so every process of a run compiles its imports | The same for the first six starts, which took 143 to 168 s on this node. From the seventh start on the launcher and its engine processes use a bytecode cache on the node-local disk (`PYTHONPYCACHEPREFIX`). This changes the seconds of a start and nothing that is measured |
+| Host | A node shared with other jobs: one-minute load average 2.5 to 70 at the start of a run (median 11.8) | A shared node as well: 81 to 159 at the start of the first ten runs, 14 to 81 for the next twelve, 1.1 to 7.1 for the other 52 (median 1.9) |
 | Faults | Scratch subclasses of the scheduler, named with `--scheduler-cls`, close the timing decision of one rank, drop a sample, hold a flush output back or count the passes of a wait. They are not files of the repository; the archives hold them | The same, and one more subclass (`gatemix-*`) |
 | Statistics | Median, 10th and 90th percentile by linear interpolation over the points of a group. Values are `measured` | The same |
 
-The first allocation had neither the variable nor the load: its numbers on the
-host clock are not comparable one to one with these. Counts, index sequences and
-the GPU clock are.
+The three allocations differ in more than the runtime files: the first ran on
+a quiet node without the variable, the second on a loaded node with it, and the
+third on another node without it, where a step of the same model takes longer
+and single points spread more between two runs. Their seconds are not
+comparable one to one. Counts, index sequences and the
+relation of the two clocks within one run are. Because the base matrix of the
+third allocation ran while the node was loaded, seven more runs repeat runs of
+it on the quiet node (`dp2-{decode,prefill}-{auto,host}-r2`,
+`full-dp2-decode-auto-r3`, `-r4` and `full-dp2-decode-host-r2`).
 
 ### Runs of the two later allocations
 
 | Runs | On `second-intermediate-tree` | On `final-tree` |
 | --- | --- | --- |
-| DP 2, base matrix: `dp2-{decode,prefill,agg}-{auto,cuda,host}` | 9 runs with exit code 0: both rank files `complete` and valid, merged file and sidecar; 4, 293 and 297 points per rank | The same |
-| DP 2, larger decode grid: `full-dp2-decode-{auto,auto-r2,host}` | Exit code 0, 62 real-KV decode points per rank | The same |
+| DP 2, base matrix: `dp2-{decode,prefill,agg}-{auto,cuda,host}`; in the third allocation also `dp2-{decode,prefill}-{auto,host}-r2` | 9 runs with exit code 0: both rank files `complete` and valid, merged file and sidecar; 4, 293 and 297 points per rank | The same, and the four repeats |
+| DP 2, larger decode grid: `full-dp2-decode-{auto,auto-r2,host}`; in the third allocation also `-auto-r3`, `-auto-r4`, `-host-r2` | Exit code 0, 62 real-KV decode points per rank | The same |
 | DP 2 with expert parallelism: `ep-dp2-{decode,agg}-auto` | Exit code 0, `complete` | The same |
 | Counting subclass: `probe3c-dp2-agg-auto`, `probe3c-full-dp2-decode-auto` | Exit code 0, `complete`; the subclass records in which scheduler pass a rank left each wait and the index of every dummy record | The same |
-| One rank without GPU timing from the start, `auto`: `gate-dp2-decode-auto-r{0,1}`, and `gate-dp2-agg-auto-r1` in the third allocation | Exit code 65 after 99 s: the group is refused in the capacity exchange | Exit code 65 after 111 s (decode) and 119 s (aggregated): the group runs every point on the host clock, and the launcher then refuses to merge the two rank files. See [below](#a-group-whose-ranks-differ-in-gpu-timing) |
-| The same with `cuda-event`: `gate-dp2-decode-cuda-r{0,1}` | Exit code 65 after 107 s; both rank files are the launcher's (`engine_failed`) | Exit code 65 after 107 s; the rank without GPU timing leaves the scheduler's failed rank file, and the launcher's line names it |
-| The refusal by name under `cuda-event`: `gatemix-dp2-decode-cuda-r{0,1}` | Not run | Exit code 65 after 99 s |
+| One rank without GPU timing from the start, `auto`: `gate-dp2-decode-auto-r{0,1}`, and `gate-dp2-agg-auto-r1`, `gate-dp2-prefill-auto-r1` in the third allocation | Exit code 65 after 99 s: the group is refused in the capacity exchange | Exit code 0: the group runs every point on the host clock, its rank files agree and the launcher merges them. See [below](#a-group-whose-ranks-differ-in-gpu-timing) |
+| The same with `cuda-event`: `gate-dp2-decode-cuda-r{0,1}` | Exit code 65 after 107 s; both rank files are the launcher's (`engine_failed`) | Exit code 65; the rank without GPU timing leaves the scheduler's failed rank file, and the launcher's line names it |
+| The refusal by name under `cuda-event`: `gatemix-dp2-decode-cuda-r{0,1}` | Not run | Exit code 65 |
 | One rank made invalid during the run, `auto`: `inv-dp2-decode-auto-r1-details-off`, `-r0-details-off`, `-r1-issue-lost`, `inv-dp2-agg-auto-r1-details-off-late` | Exit code 0: both ranks `invalid`, the rank without the fault names the other one, every point on the host clock, merged file written | The same |
-| The same four faults with `cuda-event` | Exit code 65, no merged file. In three runs the launcher's line ends with `Failed rank files: <file>: gpu_timing_invalid:...`, in the fourth it reads `attention-DP benchmark rank 1 aborted: gpu_timing_invalid:output_without_issued_step` | The same |
+| The same four faults with `cuda-event` | Exit code 65, no merged file. In three runs the launcher's line ends with `Failed rank files: <file>: gpu_timing_invalid:...`; in the fourth both ranks leave the scheduler's failed file, and the launcher's line carries the text of rank 0's, `attention-DP benchmark rank 1 aborted: gpu_timing_invalid:output_without_issued_step` | The same |
 | A rank that records no sample of one point: `nosample-dp2-prefill-{auto-r1,auto-r0,cuda-r1}`, `nosample-dp2-decode-auto-r1` | Exit code 65. See [below](#a-rank-without-a-sample-and-a-late-flush-output) | The same |
 | A flush output that arrives late: ten runs named `late-*` and `late2-*` in the second allocation, eight in the third | Exit code 0 when every rank is late by the same passes (65 under `cuda-event` when the records are held back as well), 65 when one rank alone is late | The same; the case with `cuda-event` and held records was not repeated |
-| Stop during a point: `sigterm-*`, and `sdt-sigterm-dp2-agg-auto-launcher` in the third allocation | 5 runs, exit code 65 | 5 runs, exit code 65. See [below](#stop-during-a-point-on-the-later-states) |
-| Batch queue of three: `depth3-dp2-decode-{auto,cuda}`; dense model with DP 2: `dense-dp2-refused` | `auto`: exit code 0 on the host clock, both ranks `invalid` (`iteration_index_gap:expected=7,got=8`). `cuda-event` and the dense model: exit code 64 after 21 s | The same |
-| TP 2, dense | `tp2-decode-auto`: exit code 0, 75 points. `tp2-decode-host`: exit code 66 after 426 s, a partial file with 28 of 75 points, after vLLM's engine start had stalled | `tp2-decode-auto` and `tp2r-decode-auto` stalled and were stopped by the run script (exit code 65). `tp2n-{decode,prefill}-{auto,host}`, with `--disable-custom-all-reduce`: exit code 0, 75 and 151 points |
+| Stop during a point: `sigterm-*`, and `sdt-sigterm-dp2-agg-auto-launcher` in the third allocation | 5 runs, exit code 65 | 11 runs, exit code 65. See [below](#stop-during-a-point-on-the-later-states) |
+| Batch queue of three: `depth3-dp2-decode-{auto,cuda}`; dense model with DP 2: `dense-dp2-refused` | `auto`: exit code 0 on the host clock, both ranks `invalid` (`iteration_index_gap:expected=7,got=8`). `cuda-event` and the dense model: exit code 64 after 21 s | The same, with exit code 64 after 14 s |
+| TP 2, dense | `tp2-decode-auto`: exit code 0, 75 points. `tp2-decode-host`: exit code 66 after 426 s, a partial file with 28 of 75 points, after vLLM's engine start had stalled | `tp2-{decode,prefill}-{auto,host}`, with vLLM's default all-reduce backends: exit code 0, 75 and 151 points. `tp2n-{decode,prefill}-auto`, with `--disable-custom-all-reduce`: exit code 0 |
 | One worker, dense: `tp1-decode-auto`, `uni-tp1-decode-auto`, and `unicls-tp1-decode-auto` in the third allocation | Exit code 0 | Exit code 0 |
 
 Of the 54 runs of the second allocation 29 ended with exit code 0, two with 64, 22
-with 65 and one with 66; of the 60 runs of the third, 32 with 0, two with 64 and
-26 with 65. No run left a process of its session (3 s and 18 s after the exit) or
-a process on a GPU. The launchers ran 6,178 s and 7,041 s; a complete two-rank run
-takes 111 to 122 s in both allocations.
+with 65 and one with 66; of the 74 runs of the third, 45 with 0, two with 64 and
+27 with 65. No run left a process of its session (3 s and 18 s after the exit) or
+a process on a GPU. The launchers ran 6,178 s and 7,050 s. A complete two-rank
+run takes 111 to 122 s in the second allocation; in the third 150 to 168 s for
+the four that started without the bytecode cache and 89 to 120 s for the others.
 
-Some starts are no records. The first two-rank start of each allocation,
-without `NCCL_P2P_DISABLE`, hung in vLLM's worker start-up: in the second
-allocation the run script stopped it at its limit of 480 s, in the third it was
-stopped by hand after 3 min 44 s; both launchers ended with exit code 65
-(`stopped: signal SIGTERM`), and by the notes kept with the runs a plain NCCL
-`all_reduce` between the two GPUs of the second allocation hung without the
-variable as well. Four starts of the second allocation were cancelled (one
-two-rank start after the hang, three TP 2 prefill starts that stalled), and two
-of the third, which by the same notes a mistake in the queue of the runs had
-started.
+Some starts of the second allocation are no records. Its first two-rank start,
+without `NCCL_P2P_DISABLE`, hung in vLLM's worker start-up; the run script
+stopped it at its limit of 480 s and the launcher ended with exit code 65
+(`stopped: signal SIGTERM`). By the notes kept with the runs a plain NCCL
+`all_reduce` between the two GPUs of that node hung without the variable as
+well. Four more starts were cancelled (one two-rank start after the hang, three
+TP 2 prefill starts that stalled). In the third allocation every start is a
+record: none hung and none was cancelled, and the plain NCCL `all_reduce`
+between its two GPUs passed without the variable.
 
 **The stall of TP 2.** With vLLM's default all-reduce backends for the TP group
 (`['CUSTOM', 'PYNCCL']` in the engine log) the first TP 2 run of the second
-allocation was normal, and every later TP 2 start of both allocations stalled
+allocation was normal, and every later TP 2 start of that allocation stalled
 inside vLLM, with vLLM's line `No available shared memory broadcast block found
 in 60 seconds`: in `cl2-tp2-decode-host` the engine start took 117 s instead of
-24 s, and a forward pass then took seconds. In the third allocation
-`tp2-decode-auto` wrote no rank file before the run script stopped it at its
-limit of 480 s, and `tp2r-decode-auto` had measured 3 of its 75 decode points
-when the script stopped it after 303 s. With
-`--disable-custom-all-reduce` (`['PYNCCL']` alone) the four TP 2 runs of the third
-allocation were normal (96 to 97 s). The stall begins before the benchmark's
-scheduler runs a point. Its cause was not established; that the custom
-all-reduce reads the memory of the other GPU directly, on a pair of GPUs whose
-NCCL peer-to-peer path hangs, is an inference from these runs.
+24 s, and a forward pass then took seconds. The stall begins before the
+benchmark's scheduler runs a point. On the node of the third allocation the
+four TP 2 runs with the default backends were normal (73 to 82 s, no such
+line), and so were the two with `--disable-custom-all-reduce` (`['PYNCCL']`
+alone; 78 and 79 s). The cause of the stall was not established, and this
+record holds no later run on the node of the second allocation: that the
+custom all-reduce reads the memory of the other GPU directly, on a pair of GPUs
+whose NCCL peer-to-peer path hangs, is an inference from the runs of that node.
 
 ### Attention DP on the later states
 
@@ -1599,24 +1656,26 @@ Where two values are given the ranks differ.
 
 | Run | Non-empty steps | Records seen | Of them dummy | Paired steps | Lag 0 / 1 / 2 | Points with a flush step | Flush steps | Wait s |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| cl3-dp2-decode-auto | 28 | 45 | 17 | 28 | 11 / 8 / 9 and 12 / 8 / 8 | 4 of 4 | 4 | 0.03 |
-| cl3-full-dp2-decode-auto | 325 | 522 | 197 | 325 | 132 / 66 / 127 and 131 / 67 / 127 | 62 of 62 | 62 | 0.51 |
-| cl3-dp2-prefill-auto | 597 | 1,473 | 876 | 597 | 596 / 1 / 0 and 597 / 0 / 0 | 293 of 293 | 293 | 2.45 |
-| cl3-dp2-agg-auto | 623 | 1,516 | 893 | 623 | 606 / 9 / 8 and 607 / 8 / 8 | 297 of 297 | 297 | 2.35 |
-| cl3-ep-dp2-agg-auto | 623 | 1,516 | 893 | 623 | 607 / 8 / 8 and 606 / 9 / 8 | 297 of 297 | 297 | 2.36 |
+| cl3-dp2-decode-auto | 28 | 45 | 17 | 28 | 12 / 13 / 3 and 12 / 12 / 4 | 4 of 4 | 4 | 0.05 |
+| cl3-full-dp2-decode-auto | 325 | 522 | 197 | 325 | 132 / 76 / 117 and 133 / 76 / 116 | 62 of 62 | 62 | 0.74 |
+| cl3-dp2-prefill-auto | 597 | 1,473 | 876 | 597 | 596 / 1 / 0 and 597 / 0 / 0 | 293 of 293 | 293 | 3.51 |
+| cl3-dp2-agg-auto | 623 | 1,516 | 893 | 623 | 607 / 11 / 5 and 606 / 11 / 6 | 297 of 297 | 297 | 3.54 |
+| cl3-ep-dp2-agg-auto | 623 | 1,516 | 893 | 623 | 606 / 9 / 8 and 607 / 8 / 8 | 297 of 297 | 297 | 3.25 and 3.24 |
 
 The runs of the same names of the second allocation have the same numbers of
-steps, records, dummy records and flush steps; their lags differ by one or two
+steps, records, dummy records and flush steps; their lags differ by up to 12
 records.
 
-- **One flush step per point on every rank, and the ranks in step.** Each
-  allocation has 15 complete GPU-timed two-rank runs (the six of the base matrix,
-  two of the larger decode grid, two with the counting subclass, two with expert
-  parallelism and three with a late flush output on every rank). In all of them
-  each rank reports `flush.steps_per_point == {"1": <completed points>}`, the
-  `forward_index` and the `iteration_index` of every recorded sample are the same
-  on both ranks, every group holds the larger rank value on both clocks, and no
-  record is more than two steps late.
+- **One flush step per point on every rank, and the ranks in step.** The second
+  allocation has 15 complete GPU-timed two-rank runs and the third 19 (the six
+  of the base matrix, two of the larger decode grid, two with the counting
+  subclass, two with expert parallelism and three with a late flush output on
+  every rank; in the third also two more of the larger decode grid and the
+  repeats of the decode and of the prefill run of the base matrix). In all of
+  them each rank reports `flush.steps_per_point == {"1": <completed points>}`,
+  the `forward_index` and the `iteration_index` of every recorded sample are
+  the same on both ranks, every group holds the larger rank value on both
+  clocks, and no record is more than two steps late.
 - **A rank leaves a wait by scheduler passes, not by time.** With the counting
   subclass both ranks left every wait in their second pass: 297 of 297 waits per
   rank in the aggregated run and 62 of 62 in the 62-point decode run, in both
@@ -1629,16 +1688,31 @@ records.
   `iteration_index - forward_index` of a sample equals the dummy records with a
   lower index plus the points before it: for 309 of 309 samples per rank in the
   aggregated run and 248 of 248 in the decode run, in both allocations.
-- **Cost.** A flush step takes 7.9 to 8.8 ms per point. In the third allocation
-  the GPU-timed sweep takes 11.2 s and 11.0 s against 8.5 s on the host clock
-  (prefill), 15.6 s against 13.1 s (aggregated) and 8.1 s against 7.5 s (62
-  decode points); the second allocation gives the same seconds within 0.1 s.
-- **Repeat.** Between the two `auto` runs of the 62-point decode grid the group's
-  `gpu_time` differs by 0.09% at the median and 0.53% at most in the third
-  allocation (0.07% and 0.35% in the second), its `wall_time` by 0.26% and 1.19%
-  (0.23% and 1.27%). The host-clock run divided by the `gpu_time` of the same
-  point in the `auto` run is 0.982, 0.998, 1.017 (10th, 50th, 90th percentile;
-  0.984, 1.001, 1.017 in the second allocation).
+- **Cost.** In the runs without an injected fault a flush step takes 8.0 to
+  8.6 ms per point in the second allocation and 10.7 to 12.7 ms in the third.
+  In the second allocation the GPU-timed sweep takes 11.2 s and 11.0 s against
+  8.5 s on the host clock (prefill), 15.6 s against 13.1 s (aggregated) and
+  8.1 s against 7.6 s (62 decode points). On the quiet node of the third
+  allocation it takes 15.4 s against 11.4 s (prefill, `-r2`) and 9.7 s and
+  9.5 s against 8.8 s (62 decode points, `-r3`, `-r4` and `-host-r2`); under
+  the load of its base matrix 15.7 s and 15.8 s against 12.0 s (prefill) and
+  21.9 s and 21.6 s against 18.0 s (aggregated).
+- **Repeat.** Between the two `auto` runs of the 62-point decode grid of the
+  second allocation the group's `gpu_time` differs by 0.07% at the median and
+  0.35% at most, its `wall_time` by 0.23% and 1.27%; the host-clock run divided
+  by the `gpu_time` of the same point in the `auto` run is 0.984, 1.001, 1.017
+  (10th, 50th, 90th percentile). On the node of the third allocation single
+  points spread more between two runs, also when the node is quiet: between
+  `cl3-full-dp2-decode-auto-r3` and `-r4` (load average 1.3 and 2.4) the
+  group's `gpu_time` differs by 0.21% at the median, 3.2% at the 90th
+  percentile and 13.9% at most, its `wall_time` by 0.70%, 3.0% and 14.1%, and
+  `cl3-full-dp2-decode-host-r2` divided by the `gpu_time` of `-r3` is 0.988,
+  1.002, 1.021. Between the first two `auto` runs, at a load average of 79 and
+  52, the median difference of `gpu_time` is 0.25% and the largest 35%. The
+  step time of a point differs from run to run there, on both clocks alike:
+  within each of the five GPU-timed 62-point runs `gpu_time / wall_time` is
+  0.990 to 0.993, 0.996 to 0.998 and 1.001 to 1.003 at the 10th, 50th and 90th
+  percentile. Why the spread is larger on this node was not examined.
 - **Expert parallelism** changes none of the counts.
 
 ### A group whose ranks differ in GPU timing
@@ -1651,17 +1725,43 @@ A scratch subclass made the decision of one rank `unavailable`
 | --- | --- | --- | --- |
 | cl2-gate-dp2-decode-auto-r1, -r0 | `second-intermediate-tree` | `auto` | The capacity exchange refuses the group by name 4.2 s into the benchmark: `attention-DP benchmark ranks disagree on the timing source: GPU iteration timing is enabled on 1 of 2 ranks and unavailable on 1; ...`. Both rank files are the scheduler's, `failed`; exit code 65 after 99 s |
 | cl2-gate-dp2-decode-cuda-r1, -r0 | `second-intermediate-tree` | `cuda-event` | The rank without GPU timing fails when its scheduler is built and leaves no file. The launcher's line says `engine_failed: ... Engine core initialization failed` and no cause; both rank files are the launcher's; exit code 65 after 107 s |
-| cl3-gate-dp2-decode-auto-r1, -r0, cl3-gate-dp2-agg-auto-r1 | `final-tree` | `auto` | The group runs every point on the host clock: 4 and 297 points on each rank, no flush step, no `gpu_time` in a file, and the `forward_index` of every sample as in the plain host-clock run (16 and 309 samples). Both rank files are `complete` and valid; `capacity.common` says `gpu_timing_enabled: false` and names the rank in `gpu_timing_off_rank`; the rank that had GPU timing ends `invalid` (`rank <N>: gpu_timing_unavailable`, with the number of the other rank), the other `unavailable` (`gate:collect_stats`). The launcher then refuses to merge the two files, because their statuses differ: `benchmark_failed: Self-benchmark GPU timing status mismatch ... expected=invalid actual=unavailable`, exit code 65 after 111 s and 119 s, no merged file. The collector's reader refuses the pair as well |
-| cl3-gate-dp2-decode-cuda-r1, -r0 | `final-tree` | `cuda-event` | The rank without GPU timing writes its failed rank file (`gpu_timing_unavailable:gate:collect_stats`, written by the scheduler) 85 s after the start and then fails; the launcher ends 22 s later with exit code 65 and `engine_failed: ... Failed rank files: benchmark_dp1.json: gpu_timing_unavailable:gate:collect_stats`. The other rank gets the launcher's failed file |
-| cl3-gatemix-dp2-decode-cuda-r1, -r0 | `final-tree` | `cuda-event`, with the faulty rank deciding as under `auto` | Faulty rank 1: rank 0 refuses the group by name in the capacity exchange, 4.3 s into the benchmark; both ranks write failed files; exit code 65 after 99 s. Faulty rank 0: no refusal in the exchange; rank 1 gives its GPU timing up and fails with `gpu_timing_invalid:rank 0: gpu_timing_unavailable`; exit code 65 after 99 s |
+| cl3-gate-dp2-decode-auto-r1, -r0, cl3-gate-dp2-agg-auto-r1, cl3-gate-dp2-prefill-auto-r1 | `final-tree` | `auto` | Exit code 0. The group runs every point on the host clock: 4, 297 and 293 points on each rank, no flush step, and the `forward_index` of every sample as in the plain host-clock run of the mode (16, 309 and 293 samples per rank). Both rank files are `complete` and valid and say `gpu_timing.status: unavailable`: the rank that had GPU timing with the reason `rank <N>: gpu_timing_unavailable` (the number of the other rank), the other with its own reason (`gate:collect_stats`). `capacity.common` says `gpu_timing_enabled: false` and names the rank in `gpu_timing_off_rank`. No file holds a `gpu_time`, a `measured_gpu_iteration_seconds` or diagnostics of GPU timing: the two rank files and the merged file of a run have the key paths of the plain host-clock run of the mode (12 of 12 files). The launcher merges the two rank files and writes the merged file and the sidecar; the `gpu_timing` block of the merged file is that of rank 0 |
+| cl3-gate-dp2-decode-cuda-r1, -r0 | `final-tree` | `cuda-event` | The rank without GPU timing writes its failed rank file (`gpu_timing_unavailable:gate:collect_stats`, written by the scheduler) and then fails; the launcher ends 23 s later with exit code 65 and `engine_failed: ... Failed rank files: benchmark_dp1.json: gpu_timing_unavailable:gate:collect_stats` (`benchmark.json` when rank 0 is the rank). The other rank gets the launcher's failed file |
+| cl3-gatemix-dp2-decode-cuda-r1, -r0 | `final-tree` | `cuda-event`, with the faulty rank deciding as under `auto` | Faulty rank 1: rank 0 refuses the group by name in the capacity exchange, 6.0 s into the benchmark; both ranks write failed files; exit code 65. Faulty rank 0: no refusal in the exchange; rank 1 would have to give its GPU timing up, which a rank that requires it does not do: it fails with `gpu_timing_unavailable:rank 0: gpu_timing_unavailable`, and its failed rank file says `gpu_timing.status: unavailable` with that reason; exit code 65 |
+| cl3-sigterm-gate-full-dp2-decode-auto-r1-launcher, -r0-launcher | `final-tree` | `auto`, 62-point decode, stopped in the sweep | The group is on the host clock when the launcher gets SIGTERM. Both ranks leave the scheduler's failed rank file with the 27 points that were complete, `gpu_timing.status: unavailable` with the same two reasons, and no GPU field; exit code 65, no merged file ([stop](#stop-during-a-point-on-the-later-states)) |
 
 So on `final-tree` a group whose ranks differ runs on the host clock under
-`auto` and fails under `cuda-event`, with the cause in a rank file and in the
-launcher's line. What these runs also show: when one launcher owns both kinds of
-rank, its merge refuses the pair after the whole sweep. Ranks of one launcher
-differ only through such an injection; ranks of launchers started by hand on
-several nodes can differ, and each launcher then merges its own ranks. That case
-was not run.
+`auto`, and its files are those of a host-clock run: the rank files agree, the
+launcher merges them, and the collector's reader publishes them on the host
+clock ([below](#host-reader-on-the-files-of-the-later-states)). Under
+`cuda-event` the group fails, with the cause in a rank file and in the
+launcher's line.
+
+- **Where the clock of such a run is to be read.** In `gpu_timing` of the rank
+  files and of the merged file. The launcher's own lines do not say it: its
+  second line names GPU timing (`timing source: vLLM's GPU iteration timing
+  (CUDA events); ...`), which is what the launcher asked the engine for before
+  it was built, and its last lines report the merged file without a clock. The
+  `launcher` entry of the files of the four merged runs keeps that decision as
+  `timing` (`requested: auto`, `enabled: true`) beside `gpu_timing.status:
+  unavailable`. The engine
+  log of the rank that gave its GPU timing up holds one `WARNING`, `GPU
+  iteration timing is given up for this run (rank <N>:
+  gpu_timing_unavailable); the benchmark runs on the host clock` (once in each
+  of the six runs).
+- **The host clock of such a group** is that of a host-clock run. The group's
+  `wall_time` of the two decode runs differs from `cl3-dp2-decode-host` by 0.77%
+  and 0.45% at the median of the four points (1.4% at most). Single prefill
+  points differ more between any two runs of that node:
+  `cl3-gate-dp2-prefill-auto-r1` differs from the host-clock run
+  `cl3-dp2-prefill-host-r2`, both on the quiet node, by 4.2% at the median, and
+  the `wall_time` of that host-clock run from the one of
+  `cl3-dp2-prefill-auto-r2` by 6.5%.
+- **What was not run.** Ranks of one launcher differ only through such an
+  injection. Ranks of launchers started by hand on several nodes can differ,
+  and each launcher then merges its own ranks. That case was not run, and the
+  subclass changes the scheduler's decision only: a rank whose timing gate the
+  engine itself closes was not run either.
 
 ### A rank without a sample, and a late flush output
 
@@ -1679,8 +1779,8 @@ passes. The outcomes are the same in both allocations.
 - **No sample of a decode point** (rank 1, `auto`). The rank waits for its own
   point deadline while the other rank goes on to the result exchange; rank 0
   ends with `timed out waiting for attention-DP ranks for benchmark_id=2`, exit
-  code 65 after 125 s. This is the per-rank deadline of a point, which the
-  scheduler has from Dynamo's.
+  code 65 after 125 s in the second allocation and 104 s in the third. This is
+  the per-rank deadline of a point, which the scheduler has from Dynamo's.
 - **Flush output late on every rank, records on time** (`late2-*-rall-*`). Three
   passes late: both ranks leave the wait in pass 5. More than 64 passes late:
   both leave in pass 65 with the flush request still alive. The runs end with
@@ -1693,7 +1793,8 @@ passes. The outcomes are the same in both allocations.
 - **Flush output late on one rank only** (3 or 80 passes, `auto` and
   `cuda-event`). The other rank leaves in its second pass and waits in the result
   exchange; rank 0 ends with the same synchronization timeout, exit code 65
-  after 125 s, with no process left. Read in vLLM 0.35.0
+  after 124 to 125 s in the second allocation and 102 to 104 s in the third,
+  with no process left. Read in vLLM 0.35.0
   (`EngineCore.step_with_batch_queue`, `DPEngineCoreProc.run_busy_loop`): the
   pass in which an output is taken depends on the batch queue and on what was
   scheduled, not on time, so two ranks do not differ in it by timing alone. The
@@ -1709,21 +1810,39 @@ passes. The outcomes are the same in both allocations.
 | cl2-sigterm-dp2-agg-auto-group | the launcher's process group | 10.4 | 17.2 | The launcher's (`stopped: signal SIGTERM`) |
 | cl2-sigterm-tp1-agg-auto-launcher | the launcher alone (dense, one rank) | 0.016 | 12.0 | The scheduler's, 38 of 226 points |
 | cl2-sigterm-tp1-agg-auto-group | the process group (dense, one rank) | 4.9 | 11.8 | The launcher's |
-| cl3-sigterm-dp2-agg-auto-launcher | the launcher alone | 0.020, 0.020 | 17.6 | The scheduler's, 41 points each |
-| cl3-sigterm-dp2-agg-auto-group | the process group | 0.018, 0.017 | 17.4 | The scheduler's, 42 points each |
-| cl3-sigterm-tp1-agg-auto-launcher | the launcher alone (dense, one rank) | 0.012 | 12.0 | The scheduler's, 39 points |
-| cl3-sigterm-tp1-agg-auto-group | the process group (dense, one rank) | 0.010 | 11.8 | The scheduler's, 38 points |
-| cl3-sdt-sigterm-dp2-agg-auto-launcher | the launcher alone, command with `--shutdown-timeout 30` | 0.024, 0.024 | 17.8 | The scheduler's, 42 points each |
+| cl3-sigterm-dp2-agg-auto-launcher | the launcher alone | 0.026, 0.025 | 17.4 | The scheduler's, 41 points each |
+| cl3-sdt-sigterm-dp2-agg-auto-launcher | the launcher alone, command with `--shutdown-timeout 30` | 0.030, 0.030 | 17.4 | The scheduler's, 41 points each |
+| cl3-sigterm-tp1-agg-auto-launcher, -r2 | the launcher alone (dense, one rank), twice | 0.021 and 0.021 | 11.4 and 11.4 | The scheduler's, 37 of 226 points |
+| cl3-sigterm-gate-full-dp2-decode-auto-r1-launcher, -r0-launcher | the launcher alone, a group on the host clock ([above](#a-group-whose-ranks-differ-in-gpu-timing)) | 0.032, 0.030 and 0.033, 0.032 | 17.6 and 17.4 | The scheduler's, 27 of 62 points each, `gpu_timing.status: unavailable` |
+| cl3-sigterm-dp2-agg-auto-group | the process group | 0.024, 0.023 | 17.4 | The scheduler's, 41 points each |
+| cl3-sigterm-dp2-agg-auto-group-r2 | the process group | 15.0, 15.0 | 21.8 | The launcher's |
+| cl3-sigterm-tp1-agg-auto-group, -r2 | the process group (dense, one rank), twice | 4.3 and 4.4 | 11.2 and 11.2 | The launcher's |
+| cl3-sigterm-tp1-agg-auto-group-r3 | the process group (dense, one rank) | 0.013 | 11.2 | The scheduler's, 37 points |
 
-All ten runs end with exit code 65 (`stopped: signal SIGTERM`), leave failed rank
+All 16 runs end with exit code 65 (`stopped: signal SIGTERM`), leave failed rank
 files only and no merged file, no process and no memory on a GPU. On both states
-a stop of the launcher alone ends the sweep at once; in the first allocation it
-let the sweep run on. With `--shutdown-timeout 30` the launcher of `final-tree`
+a stop of the launcher alone ends the sweep at once: the scheduler's failed rank
+files are there 0.02 to 0.03 s after the signal. In the first allocation it let
+the sweep run on. With `--shutdown-timeout 30` the launcher of `final-tree`
 says that EngineCore is told to abort and keeps the 30 s as the time its
-processes get to exit; the engine log shows `mode=abort timeout=0s`. With the
-signal to the process group the failed files are the launcher's on
-`second-intermediate-tree` and the scheduler's on `final-tree`; the runs do not
-show which change, or which order of the signals, makes that difference.
+processes get to exit; the engine log shows `mode=abort timeout=0s`.
+
+A signal to the process group reaches the worker processes as well, and then
+either the scheduler or the launcher writes the failed files: on `final-tree`
+the scheduler in two of the five runs and the launcher in three, with the same
+files and commands. In all five the engine log shows the signal in EngineCore
+and the death of the worker process (`RuntimeError: cancelled` for the step in
+flight). Where the scheduler wrote the files, every EngineCore also logged
+vLLM's abort mode (`start mode=abort`); where the launcher wrote them, none
+did. In `cl3-sigterm-dp2-agg-auto-group-r2` vLLM's process manager then
+force-killed an EngineCore, and the launcher wrote its files 15.0 s and exited
+21.8 s after the signal. The two runs of the second allocation with the
+launcher's files show the same lines, without the abort mode. So which of the
+two writes the files is not a matter of the state of the runtime files; that
+it follows the order in which the processes take the signal is an inference
+from these lines. The gate of a collector cell stops its launcher with a
+signal to the process group and kills what is left 30 s later (read in
+`fpm_exec.sh`; the gate was not run here).
 
 ### The executor and tensor parallelism 2 on the later states
 
@@ -1733,127 +1852,140 @@ maximum of each clock:
 | Run | Executor | Steps | n | Ratio p10 / p50 / p90 | `wall_time` ms p50 | `gpu_time` ms p50 |
 | --- | --- | --- | --- | --- | --- | --- |
 | cl2-full-dp2-decode-auto | one worker process per rank | CUDA graph, real KV | 62 | 0.993 / 0.998 / 1.002 | 3.37 | 3.36 |
-| cl3-full-dp2-decode-auto | one worker process per rank | CUDA graph, real KV | 62 | 0.992 / 1.000 / 1.005 | 3.37 | 3.36 |
+| cl3-full-dp2-decode-auto | one worker process per rank | CUDA graph, real KV | 62 | 0.992 / 0.998 / 1.003 | 3.72 | 3.72 |
 | cl2-tp2-decode-auto, TP 2 | worker processes | CUDA graph | 56 | 0.996 / 1.002 / 1.012 | 2.19 | 2.20 |
 | cl2-tp2-decode-auto, TP 2 | worker processes | no CUDA graph | 19 | 0.992 / 0.998 / 1.002 | 10.67 | 10.65 |
-| cl3-tp2n-decode-auto, TP 2 without the custom all-reduce | worker processes | CUDA graph | 56 | 0.997 / 1.002 / 1.010 | 2.48 | 2.49 |
-| cl3-tp2n-decode-auto, TP 2 without the custom all-reduce | worker processes | no CUDA graph | 19 | 0.995 / 0.997 / 1.000 | 11.46 | 11.42 |
+| cl3-tp2-decode-auto, TP 2 | worker processes | CUDA graph | 56 | 0.993 / 1.000 / 1.011 | 2.79 | 2.81 |
+| cl3-tp2-decode-auto, TP 2 | worker processes | no CUDA graph | 19 | 0.999 / 1.001 / 1.005 | 15.43 | 15.46 |
+| cl3-tp2n-decode-auto, TP 2 without the custom all-reduce | worker processes | CUDA graph | 56 | 0.993 / 1.003 / 1.014 | 3.10 | 3.12 |
+| cl3-tp2n-decode-auto, TP 2 without the custom all-reduce | worker processes | no CUDA graph | 19 | 0.998 / 1.003 / 1.009 | 16.20 | 16.31 |
 | cl2-tp1-decode-auto, one worker | `mp`, the launcher's default | no CUDA graph | 19 | 1.000 / 1.002 / 1.006 | 8.76 | 8.78 |
-| cl3-tp1-decode-auto, one worker | `mp`, the launcher's default | no CUDA graph | 19 | 0.997 / 0.999 / 1.005 | 8.58 | 8.59 |
+| cl3-tp1-decode-auto, one worker | `mp`, the launcher's default | no CUDA graph | 19 | 0.991 / 0.995 / 0.999 | 11.96 | 11.90 |
 | cl2-uni-tp1-decode-auto, one worker | `uni`, named | no CUDA graph | 19 | 20.3 / 24.6 / 27.8 | 0.35 | 8.61 |
-| cl3-uni-tp1-decode-auto, one worker | `uni`, named | no CUDA graph | 19 | 20.4 / 24.6 / 27.2 | 0.36 | 8.54 |
+| cl3-uni-tp1-decode-auto, one worker | `uni`, named | no CUDA graph | 19 | 26.4 / 35.0 / 38.1 | 0.34 | 12.02 |
 
 - **The executor is recorded.** Every rank file of a run with a merged file holds
   the `launcher` entry with `engine.distributed_executor_backend` (56 files of
-  the second allocation, 57 of the third): `mp` with
+  the second allocation, 81 of the third): `mp` with
   `distributed_executor_backend_defaulted: true`, and the named backend with
   `false` in the `uni` runs. No rank file of a run without a merged file holds
   the entry.
 - **The launcher's default.** With one worker and no flag the host clock of a
-  decode step without a CUDA graph is the step (8.58 ms against 8.59 ms). With
-  `uni` named the launcher prints its `WARNING` and the same steps read 0.36 ms
-  against 8.54 ms.
+  decode step without a CUDA graph is the step (11.96 ms against 11.90 ms in
+  the third allocation). With `uni` named the launcher prints its `WARNING` and
+  the same steps read 0.34 ms against 12.02 ms.
 - **An executor named by its import path** (`cl3-unicls-tp1-decode-auto`,
   `--distributed-executor-backend vllm.v1.executor.uniproc_executor.UniProcExecutor`).
   The launcher of `final-tree` prints the same `WARNING`. vLLM times no step for
   such a backend, so the `auto` run is on the host clock
   (`gate:distributed_executor_backend`), where the steps without a CUDA graph
-  read 0.32 ms at the median. The rank file records the path with
+  read 0.36 ms at the median. The rank file records the path with
   `distributed_executor_backend_defaulted: false`.
 - **TP 2.** With worker processes the two clocks of a decode step agree with and
-  without a CUDA graph. The host-clock run `cl3-tp2n-decode-host` divided by the
-  `gpu_time` of the same point in the `auto` run is 0.991, 0.999, 1.008; for
-  prefill the ratio is 1.034, 1.050, 1.085.
-- **Prefill.** In the two-rank and TP 2 runs of both allocations `wall_time` is
-  longer than `gpu_time` by 0.28 to 0.56 ms at the median of a class of points
-  (ratio 0.91 to 0.98), the hand-over of the step and of its output.
+  without a CUDA graph, with vLLM's default all-reduce backends and without the
+  custom one. The host-clock run `cl3-tp2-decode-host` divided by the `gpu_time`
+  of the same point in `cl3-tp2-decode-auto` is 0.990, 1.003, 1.021; for prefill
+  the ratio is 1.027, 1.063, 1.142.
+- **Prefill.** In the two-rank and TP 2 runs `wall_time` is longer than
+  `gpu_time` by 0.29 to 0.55 ms at the median of a class of points in the second
+  allocation (ratio 0.90 to 0.98) and by 0.31 to 0.67 ms in the third (0.91 to
+  0.98), the hand-over of the step and of its output.
 
 ### Host reader on the files of the later states
 
 The collector's reader and publication were run on the workstation (CPU) over
-rank files of these runs, each time with the working tree of that hour: of the
-second allocation 15 files were accepted and 8 refused, of the third 20 and 16.
-Accepted and GPU-timed, under `vllm_selfbench_ar_model_step_cuda_v1`: two-rank
-decode and prefill runs of the base matrix, the 62-point decode runs, the decode
-run with expert parallelism, runs with a late flush output on every rank, and the
-TP 2 runs with `auto`. Accepted on the host clock, under
-`dynamo_native_single_sample_v1`: the `host` runs, the runs that turned `invalid`
-and the run with a batch queue of three. In every accepted run the row's
-`latency_ms` is the larger rank value of the published clock (compared as sorted
-lists and on the first point). Refused: aggregated files for a cell of one phase
-(by design), the files with a skipped point, failed and partial files, and on
-`final-tree` the two rank files of a group whose ranks differ
-(`native DP ranks disagree on GPU timing`).
+rank files of these runs, each time with the working tree of that hour and for
+a cell of one phase (an aggregated run was read for a prefill cell and for a
+decode cell): of the second allocation 15 readings were accepted and 8 refused,
+of the third 25 and 18. Accepted and GPU-timed, under
+`vllm_selfbench_ar_model_step_cuda_v1`: two-rank decode and prefill runs of the
+base matrix, the 62-point decode runs, the decode run with expert parallelism,
+runs with a late flush output on every rank, and the TP 2 runs with `auto`.
+Accepted on the host clock, under `dynamo_native_single_sample_v1`: the `host`
+runs, the runs that turned `invalid`, the run with a batch queue of three, and
+of the third allocation the three pairs of a group whose ranks differ in GPU
+timing that were read (`cl3-gate-dp2-decode-auto-r1`, `-r0`,
+`cl3-gate-dp2-prefill-auto-r1`: 4, 4 and 293 rows). In every accepted run the
+row's `latency_ms` is the larger rank value of the published clock (compared as
+sorted lists and on the first point; 25 of 25 in the third allocation). Refused:
+aggregated files for a cell of one phase (by design, also those of
+`cl3-gate-dp2-agg-auto-r1`), the files with a skipped point, failed files, the
+partial file of the second allocation, and of the second allocation the failed
+files of the group whose ranks differ, which that state refused.
 
 ### Limits of the later two-GPU runs
 
-Two ranks on one node, one MoE model, vLLM 0.35.0, one GPU type, a shared node,
-and `NCCL_P2P_DISABLE=1` in every run. Not run on either state: more than two
-ranks; attention DP together with TP above 1; ranks on several nodes, so that a
-group whose ranks differ in GPU timing was seen only with both ranks in one
-launcher; a rank whose timing gate is closed by the engine itself (the subclass
-changes the scheduler's decision only); a DP cell as the collector renders it
+Two ranks on one node, one MoE model, vLLM 0.35.0, one GPU type, shared nodes;
+`NCCL_P2P_DISABLE=1` in every run of the second allocation and in none of the
+third. Not run on either state: more than two ranks; attention DP together with
+TP above 1; ranks on several nodes, so that a group whose ranks differ in GPU
+timing was seen only with both ranks in one launcher; a rank whose timing gate
+is closed by the engine itself (the subclass changes the scheduler's decision
+only); a DP cell as the collector renders it
 (`--distributed-executor-backend mp`, prefill with `--no-async-scheduling`);
 vLLM 0.34.0 with two ranks; a DP decode step without a CUDA graph; a rank killed
-with SIGKILL; the soft time limit of a two-rank run and the time limit of a wait.
-TP 2 with vLLM's default all-reduce backends has one run on
-`second-intermediate-tree` and none on `final-tree`: its four TP 2 runs pass
-`--disable-custom-all-reduce`. TP 2 prefill has no run on
+with SIGKILL; the soft time limit of a two-rank run, and with it a partial
+result of a group on the host clock; the time limit of a wait. TP 2 with vLLM's
+default all-reduce backends has one run on `second-intermediate-tree`, before
+the stall on that node, and four on `final-tree`, on the other node; this
+record holds no later run on the node where it stalled. TP 2 prefill has no
+run on
 `second-intermediate-tree`. A launcher run by hand has no limit on the engine
-build: both starts that hung in vLLM's start-up stayed there until they were
-stopped (`--benchmark-timeout` counts from the built engine; a collector cell is
-bounded by its gate, which was read in `fpm_exec.sh` and not run here).
+build: the start of the second allocation that hung in vLLM's start-up stayed
+there until it was stopped (`--benchmark-timeout` counts from the built engine;
+a collector cell is bounded by its gate, which was read in `fpm_exec.sh` and not
+run here).
 
 ## Code identity, raw runs and GPU time
 
 None of the runs of this record ran a commit: the runtime files were not committed
-when the runs were made. [`runs.json`](runs.json) names for every run the state of
+when the runs were made. [`runs.json.gz`](runs.json.gz) names for every run the state of
 the runtime files it loaded (`runtime_state`, described under `runtime_states`):
 
 | Runs | Runtime files | Recorded in |
 | --- | --- | --- |
 | 16 launcher runs by hand | The working tree of 10 December 2026 on AISim `09d0f807d2fabe1ef323c3003000f4251a57d031`, between 15:57 and 16:20 PST. **Not retained**: no copy and no sha256 of the files was kept. `vllmbench_artifact.py` was saved at 16:09:14, between the runs; the merged files of the six GPU-timed runs that started before it hold the per-rank diagnostics under `gpu_timing_diagnostics`, the three later ones under `rank_gpu_timing_diagnostics`. `vllmbench_launcher.py` and `vllmbench_scheduler.py` were saved at 16:31, after the last of these runs. The author of the runs reports the edits as that key and one docstring sentence; the record cannot show it. The analysis reads the rank files only | Nothing |
-| 14 collector cells, 37 runs on two GPUs, 15 parity runs of the launcher | State `intermediate-tree`: the 11 `vllmbench_*.py` files as they stood from 16:31 PST until the end of these runs. The three groups recorded the same 11 sha256 values independently | `staged_runtime_sha256` of `runs.json` (the files staged into each cell); `kit/runtime.sha256` of the two-GPU archive, checked on the node; `aisim-runtime-snapshot/SHA256SUMS` of the parity archive |
+| 14 collector cells, 37 runs on two GPUs, 15 parity runs of the launcher | State `intermediate-tree`: the 11 `vllmbench_*.py` files as they stood from 16:31 PST until the end of these runs. The three groups recorded the same 11 sha256 values independently | `staged_runtime_sha256` of `runs.json.gz` (the files staged into each cell); `kit/runtime.sha256` of the two-GPU archive, checked on the node; `aisim-runtime-snapshot/SHA256SUMS` of the parity archive |
 | 8 more parity runs of the launcher | `intermediate-tree` with six lines appended to `vllmbench_scheduler.py` that install the tracer | `instr-patches/` of the parity archive |
 | 6 runs on two GPUs (`*-fixed`) | `intermediate-tree` with two files changed in a scratch copy | `kit/runtime-fix.sha256` and `patches/` of the two-GPU archive |
 | 19 parity runs of Dynamo's worker | Dynamo `77723136624bbcb3270725443f9026dcd6f45d27` with an extension built at `b71c73469d`; seven of them with the tracer lines | `instr-patches/` of the parity archive |
-| 10 launcher runs and 6 collector cells of the second intermediate state, 54 runs of the second two-GPU allocation | State `second-intermediate-tree`: the 11 `vllmbench_*.py` files as they stood for these runs (10 December, 21:28 PST, to 11 December, 01:02 PST), uncommitted, on AISim main `7ad9c9ec94499022d580bae41881aa78419f8b63`. Each launcher run of the matrix recorded the 11 sha256 values before it started and found them unchanged after it ended; the cells staged the same files; the two-GPU allocation checked its copy on the node at its start and at its end | `runtime_states["second-intermediate-tree"]` of `runs.json`; `command.txt` and `result.json` of each run directory, `logs/slurm-runtime` of each cell and `runtime-final/SHA256SUMS` of the archive of the matrix; `kit/runtime.sha256` of the archive of the allocation |
-| 12 final-tree launcher runs, 6 final-tree collector cells, 60 runs of the third two-GPU allocation | State `final-tree`: the 11 `vllmbench_*.py` files of this change as they stand at its end, uncommitted, on AISim main `f7c59bd3f34f9cf42a679dd2eb556d4807f0afa8`. Recorded as for the state before: by every launcher run before and after it (11 December, 07:29 to 07:46 PST), by the files the cells staged, and by the two-GPU allocation on the node | `runtime_states["final-tree"]` of `runs.json`; `command.txt` and `result.json` of each run directory, `logs/slurm-runtime` of each cell and `runtime-final/SHA256SUMS` of the final-tree archive; `kit/runtime.sha256` of the archive of the allocation |
+| 10 launcher runs and 6 collector cells of the second intermediate state, 54 runs of the second two-GPU allocation | State `second-intermediate-tree`: the 11 `vllmbench_*.py` files as they stood for these runs (10 December, 21:28 PST, to 11 December, 01:02 PST), uncommitted, on AISim main `7ad9c9ec94499022d580bae41881aa78419f8b63`. Each launcher run of the matrix recorded the 11 sha256 values before it started and found them unchanged after it ended; the cells staged the same files; the two-GPU allocation checked its copy on the node at its start and at its end | `runtime_states["second-intermediate-tree"]` of `runs.json.gz`; `command.txt` and `result.json` of each run directory, `logs/slurm-runtime` of each cell and `runtime-final/SHA256SUMS` of the archive of the matrix; `kit/runtime.sha256` of the archive of the allocation |
+| 12 final-tree launcher runs, 6 final-tree collector cells, 74 runs of the third two-GPU allocation | State `final-tree`: the 11 `vllmbench_*.py` files of this change as they stand at its end, uncommitted, on AISim main `8e9c22ee665c7a46319c99c962d6535b3629d8bb`. Recorded as for the state before: by every launcher run before and after it (11 December, 17:18 to 17:35 PST), by the files the cells staged (17:53 to 18:19 PST), and by the two-GPU allocation, which copied the files at 14:58 PST and checked its copy on the node at its start and at its end | `runtime_states["final-tree"]` of `runs.json.gz`; `command.txt` and `result.json` of each run directory, `logs/slurm-runtime` of each cell and `runtime-final/SHA256SUMS` of the final-tree archive; `kit/runtime.sha256` of the archive of the allocation |
 
 The state `final-tree` is the last state of the runtime files that this record
 ran, and the state of the files of this change. It differs from the state
-`second-intermediate-tree` in six files and from `intermediate-tree` in seven;
-the [final-tree matrix](#final-tree-matrix) and the third allocation of
-[Two GPUs on the later states](#two-gpus-on-the-later-states) are the parts of
-this record that ran on it. The sha256 values are the identity of that code. A
-runtime file whose sha256 is not the one that `runs.json` lists for
-`final-tree` was changed after these runs: that is another state, which this
-record does not cover. The same holds for the gate that the cells staged,
-`fpm_exec.sh`, which `runs.json` lists under `staged_in_collector_cells`: the
+`second-intermediate-tree` in seven files and from `intermediate-tree` in the
+same seven; the [final-tree matrix](#final-tree-matrix) and the third
+allocation of [Two GPUs on the later states](#two-gpus-on-the-later-states) are
+the parts of this record that ran on it. The sha256 values are the identity of
+that code. A runtime file whose sha256 is not the one that `runs.json.gz` lists
+for `final-tree` was changed after these runs: that is another state, which
+this record does not cover. The same holds for the gate that the cells staged,
+`fpm_exec.sh`, which `runs.json.gz` lists under `staged_in_collector_cells`: the
 cells of `final-tree` staged the file of this change, the earlier cells its
 predecessor, which printed one diagnostic field less in the line that rejects
 a rank file.
 
 **Raw runs.** The run directories (rank files, merged files, sidecars, logs,
 command lines) are not part of this folder and are not published. They are kept in
-a private working copy as eight archives; `runs.json` lists them under
-`raw_archives` with their folder, size and sha256, and every `rank_file_sha256`
-of `runs.json` is the sha256 of a file in the archive of its group. Two archives
-carry the same file name and lie in different folders:
+a private working copy as eight archives; `runs.json.gz` lists them under
+`raw_archives` with their size and sha256, and every `rank_file_sha256` of
+`runs.json.gz` is the sha256 of a file in the archive of its group. The file names
+are those of this record; the sha256 says which file is meant:
 
-| Archive | Folder | Bytes | sha256 | Holds |
-| --- | --- | --- | --- | --- |
-| `gpu-owner-e2e-20261210.tar.gz` | `round2` | 4,957,985 | `66e467c6ada5cf2e553b5d5e084e5a50cde46b63a9c7e950a5fc252c03f38ad2` | The 16 launcher runs, seven bring-up runs before them, the stop case, the preflight logs, two test-session logs. No runtime source |
-| `acceptance-runs.tar.gz` | `round3` | 9,930,189 | `4a05cf039289d6d30301b4df30f2f8fc6b98cd6974acdff2d1506ac045c8a75d` | The campaigns of the 14 collector cells with their staged runtime files, and the four cells that failed in the engine build |
-| `computelab-dp-evidence.tar.gz` | `round3` | 13,798,821 | `4fd5958097982c63e06b70119890b1bd345b3297cfc4df96391b4963f0596776` | The 43 runs on two GPUs, the scripts that ran on the node, the runtime copy and the patched copy with their sha256 lists, the job accounting |
-| `parity-evidence.tar.gz` | `round3` | 10,479,286 | `74bcb62e1f752192c195a16bfe052476a3256cf94520c7cb994f0bf66c7b8c94` | The 42 parity runs, the study's scripts and analysis output, the runtime snapshot, the tracer diffs |
-| `final-evidence-runs.tar.gz` | `round3b` | 4,730,886 | `4fa9845f566983e67ddcffaea7c8243bdad8f26393bdf028b6c6d750690a5e45` | The 10 launcher runs of the second intermediate state (their directories are named `ft-*`), the campaigns of its 6 collector cells with their staged runtime files, the smoke campaign of the pending-memory request, a copy of the runtime files with their sha256 list, the scripts and their analysis output, the logs of the test sessions |
-| `computelab-early-evidence.tar.gz` | `round3c` | 15,580,977 | `712216ae2748531abf144c26f1cb64b6c0f03942ffeb8cf3aa11bb674511b5d3` | The 54 runs of the second two-GPU allocation, the hung first start and the stalled TP 2 starts with their stacks, the scripts that ran on the node, the scratch subclasses, the runtime copy with its sha256 list, the host-reader log, the job accounting |
-| `final-evidence-runs.tar.gz` | `round3c` | 7,779,528 | `90882aea1437ece9d39092a0ba02374a8aff7e2438f48c23985afdd59753508e` | The 12 final-tree launcher runs, the campaigns of the 6 final-tree collector cells with their staged runtime files, the second pass, the control and probe runs, a copy of the runtime files with their sha256 list, the scripts and their analysis output, the logs of the test sessions |
-| `computelab-final-evidence.tar.gz` | `round3c` | 15,953,065 | `1f05038810e317dcf8a518bcca773cd562697683a757b44d90ef5d2f009aa7f0` | The 60 runs of the third two-GPU allocation, the hung first start and the two cancelled starts, the scripts that ran on the node, the scratch subclasses, the runtime copy with its sha256 list, the host-reader log, the job accounting |
+| Archive | Bytes | sha256 | Holds |
+| --- | --- | --- | --- |
+| `launcher-runs-by-hand.tar.gz` | 4,957,985 | `66e467c6ada5cf2e553b5d5e084e5a50cde46b63a9c7e950a5fc252c03f38ad2` | The 16 launcher runs, seven bring-up runs before them, the stop case, the preflight logs, two test-session logs. No runtime source |
+| `collector-cells.tar.gz` | 9,930,189 | `4a05cf039289d6d30301b4df30f2f8fc6b98cd6974acdff2d1506ac045c8a75d` | The campaigns of the 14 collector cells with their staged runtime files, and the four cells that failed in the engine build |
+| `two-gpu-intermediate-tree-runs.tar.gz` | 13,798,821 | `4fd5958097982c63e06b70119890b1bd345b3297cfc4df96391b4963f0596776` | The 43 runs on two GPUs of the first allocation, the scripts that ran on the node, the runtime copy and the patched copy with their sha256 lists, the job accounting |
+| `parity-runs.tar.gz` | 10,479,286 | `74bcb62e1f752192c195a16bfe052476a3256cf94520c7cb994f0bf66c7b8c94` | The 42 parity runs, the study's scripts and analysis output, the runtime snapshot, the tracer diffs |
+| `second-intermediate-tree-runs.tar.gz` | 4,730,886 | `4fa9845f566983e67ddcffaea7c8243bdad8f26393bdf028b6c6d750690a5e45` | The 10 launcher runs of the second intermediate state (their directories are named `ft-*`), the campaigns of its 6 collector cells with their staged runtime files, the smoke campaign of the pending-memory request, a copy of the runtime files with their sha256 list, the scripts and their analysis output, the logs of the test sessions |
+| `two-gpu-second-intermediate-tree-runs.tar.gz` | 15,580,977 | `712216ae2748531abf144c26f1cb64b6c0f03942ffeb8cf3aa11bb674511b5d3` | The 54 runs of the second two-GPU allocation, the hung first start and the stalled TP 2 starts with their stacks, the scripts that ran on the node, the scratch subclasses, the runtime copy with its sha256 list, the host-reader log, the job accounting |
+| `final-tree-runs.tar.gz` | 8,644,039 | `3f7a4eb8ed98a8704375d26c4577157892ffd0fe4698e1b4dc24e909c8699e6c` | The 12 final-tree launcher runs, the campaigns of the 6 final-tree collector cells with their staged runtime files, the second pass, the control and probe runs with the samples of the core frequency, a copy of the runtime files with their sha256 list, the scripts and their analysis output, the logs of the test sessions |
+| `two-gpu-final-tree-runs.tar.gz` | 21,053,545 | `462840230ccda0456a53f00e37e092997f7a2dd5b4b63566a3981d3c5423c2b4` | The 74 runs of the third two-GPU allocation, the scripts that ran on the node, the scratch subclasses, the runtime copy with its sha256 list, the tables over the runs, the host-reader log, the job accounting |
 
 **GPU time.** GPU-seconds are wall seconds times allocated GPUs, measured, without
-queue or lock waits (`gpu_seconds` in `runs.json`):
+queue or lock waits (`gpu_seconds` in `runs.json.gz`):
 
 | Runs | GPUs | GPU-seconds | Basis |
 | --- | --- | --- | --- |
@@ -1867,20 +1999,25 @@ queue or lock waits (`gpu_seconds` in `runs.json`):
 | 10 launcher runs of the second intermediate state | 1 | 775 | Launcher process from start to exit. The two runs with exit code 65 are in it (151 s) |
 | 6 collector cells of the second intermediate state | 1 | 568 | Gate step from start to end. No step waited for the GPU lock |
 | 54 runs of the second two-GPU allocation | 2 | 15,768 | Slurm accounting of job 7309123: 7,884 s elapsed with two GPUs allocated, with the environment setup, the model downloads and the starts that are no records. The launchers of the 54 runs ran 6,178 s of it, 2,948 s in the 25 runs with an exit code other than 0 |
-| 12 final-tree launcher runs | 1 | 979 | Launcher process from start to exit. The two runs with exit code 65 are in it (147 s) |
+| 12 final-tree launcher runs | 1 | 934 | Launcher process from start to exit. The two runs with exit code 65 are in it (145 s) |
 | 6 final-tree collector cells | 1 | 563 | Gate step from start to end. No step waited for the GPU lock |
-| 60 runs of the third two-GPU allocation | 2 | 15,866 | Slurm accounting of job 7327357: 7,933 s elapsed with two GPUs allocated, with the setup, the downloads and the starts that are no records. The launchers of the 60 runs ran 7,041 s of it, 3,551 s in the 28 runs with an exit code other than 0 |
+| 74 runs of the third two-GPU allocation | 2 | 14,898 | Slurm accounting of job 7357070: 7,449 s elapsed with two GPUs allocated, with the environment setup and the model downloads. The launchers of the 74 runs ran 7,050 s of it, 2,610 s in the 29 runs with an exit code other than 0 |
 
-That is 52,099 GPU-seconds (14.5 GPU-hours). Not in it, and no measurements of
+That is 51,085 GPU-seconds (14.2 GPU-hours). Not in it, and no measurements of
 this record: the opt-in GPU test (two logged sessions of 254 s and 252 s, a rerun
 of two of its tests, later sessions without a log, two sessions on the state
-`second-intermediate-tree` of 751 s together and two on `final-tree` of 752 s);
+`second-intermediate-tree` of 751 s together and two on `final-tree` of 645 s);
 the two-cell smoke of the pending-memory request (130 s); the second pass of the
-eight timing runs of the final tree (617 s) and its control and probe runs
-(406 s); and the engine runs that were made on the workstation GPU while the
-last changes of the files were written and checked, of which no record was
-kept. The phase split of a launcher run is in [Runs](#runs): the sweep takes
-seconds, the engine start and shutdown the rest.
+twelve launcher runs of the final tree (624 s) and its control and probe runs
+(407 s); the engine runs that were made on the workstation GPU while the
+changes of the files were written and checked, of which no record was kept;
+and one earlier pass of the last two groups, on a state of the runtime files
+between `second-intermediate-tree` and `final-tree` that this record does not
+describe (four of the eleven files changed after it, and the runs were made
+again on the files as they stand): the workstation matrix with its test
+sessions and control runs, 3,317 s, and a two-GPU allocation of 7,933 s,
+together 19,183 GPU-seconds. The phase split of a launcher run is in
+[Runs](#runs): the sweep takes seconds, the engine start and shutdown the rest.
 
 ## Reproduce
 
@@ -1914,16 +2051,16 @@ point's last step. As it stands, the command is the run `ft-decode-auto` of the
 clock, `ft-decode-host-uni`.
 
 The two-GPU and parity runs are repeated from their archives: `kit/cases.sh` and
-`kit/run_case.py` of a two-GPU archive hold every command line (`kit/cases.v4.sh`
-in the archive of the third allocation, whose `kit/faulty/` holds the scratch
-subclasses), and
+`kit/run_case.py` of a two-GPU archive hold every command line (`kit/cases.v5.sh`
+and, from the seventh start on, `kit/cases.v6.sh` in the archive of the third
+allocation, whose `kit/faulty/` holds the scratch subclasses), and
 `scripts/run_one.sh` with the queue scripts those of the parity archive, whose
 `scripts/make_all_analysis.sh` rebuilds its tables from the run directories on a
 CPU.
 
 ## Files
 
-[`runs.json`](runs.json) has one record per run: its group, the state of the
+[`runs.json.gz`](runs.json.gz) has one record per run: its group, the state of the
 runtime files it loaded, environment, command line, exit code, launcher wall time,
 the sha256 of the rank file, its status, coverage and `gpu_timing` block, the two
 measured sums and the rank's diagnostics (step counters, delivery lags, flush
@@ -1949,9 +2086,11 @@ directory in the archive, where the launcher runs are called `ft-*`. The records
 form of the `cl-*` records; they add the load average before the run, the
 number of the launcher's `WARNING` lines, the executor backend of each accepted
 rank file, `capacity.common` where it speaks of GPU timing, the times of a
-stop, a mark on the two runs that the run script stopped at its time limit and,
-where a counting subclass ran, the passes in which the ranks left their waits. `two_gpu_later_comparisons` holds
-the comparisons between two of their runs. `runtime_states`, `raw_archives`,
+stop and, where a counting subclass ran, the passes in which the ranks left
+their waits. `two_gpu_later_comparisons` holds the comparisons between two of
+their runs. `runtime_states`, `raw_archives`,
 `gpu_seconds` and `percentile_rules` are described under
 [Code identity, raw runs and GPU time](#code-identity-raw-runs-and-gpu-time). The
 run directories with the logs and the result files are not part of this folder.
+The file is the gzip of the JSON text, byte for byte: `gzip -dc runs.json.gz`
+prints it.

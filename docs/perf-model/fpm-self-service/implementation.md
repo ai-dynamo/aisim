@@ -1517,9 +1517,11 @@ it. A plan whose observed runtime version is a release below 0.35.0 refuses
 `cuda-event` when the plan is made. With `cuda-event` a cell fails when the
 engine provides no GPU time; with
 `auto` it falls back to the host clock and records the reason. The ranks of an
-attention-DP cell share one clock: when the GPU timing of one rank becomes
-invalid during the run, every rank finishes on the host clock under `auto`,
-and the run fails under `cuda-event`. The collector
+attention-DP cell share one clock: when one rank has no GPU timing from the
+start, or the GPU timing of one rank becomes invalid during the run, every
+rank finishes on the host clock under `auto` and the rank files agree in their
+`gpu_timing.status` (`unavailable` in the first case, `invalid` in the second);
+under `cuda-event` the run fails. The collector
 holds every rank file against the clock of its plan: a cell whose launcher ran
 with another clock than the plan freezes fails when it is collected and is not
 published. One published

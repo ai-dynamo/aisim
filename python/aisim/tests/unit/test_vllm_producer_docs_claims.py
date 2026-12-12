@@ -12,6 +12,7 @@ itself and its README, never against the runtime files of the tree, which may ch
 from __future__ import annotations
 
 import ast
+import gzip
 import json
 import re
 from pathlib import Path
@@ -45,6 +46,10 @@ RECORD_LINK_PAGES = (
 )
 PRODUCER_ROW_LINK = "collector/README.md#vllm-producers"
 SHA256 = re.compile(r"[0-9a-f]{64}")
+# How the evidence record names an archive of run directories.
+ARCHIVE_NAME = re.compile(r"[\w.-]+\.tar\.gz")
+# The reason of a rank that gave its GPU timing up because another rank of its group had none.
+PEER_WITHOUT_GPU_TIMING = re.compile(r"rank \d+: gpu_timing_unavailable")
 EXECUTOR_FLAG = "--distributed-executor-backend"
 # The backend words of vLLM's in-process executors: a launcher run with one prints the warning about the host clock.
 IN_PROCESS_BACKEND_WORDS = ("uni", "external_launcher")
@@ -113,8 +118,13 @@ def _anchors(markdown: str) -> set[str]:
     return anchors
 
 
+def _runs_text() -> str:
+    """The JSON text of the record's runs, which the repository holds as a gzip file."""
+    return gzip.decompress((REPO / EVIDENCE / "runs.json.gz").read_bytes()).decode("utf-8")
+
+
 def _evidence() -> dict:
-    return json.loads(_text(f"{EVIDENCE}/runs.json"))
+    return json.loads(_runs_text())
 
 
 def _executor_mismatches(run: dict) -> list[str]:
@@ -157,7 +167,7 @@ def _numbers(text: str) -> list[float]:
 
 
 def _launcher_run(options: str, backend: str, defaulted: bool, warnings: int) -> dict:
-    """The fields of a launcher run that say which executor it used, as ``runs.json`` holds them."""
+    """The fields of a launcher run that say which executor it used, as ``runs.json.gz`` holds them."""
     return {
         "command": f"python vllmbench_launcher.py --benchmark-mode decode {options} --benchmark-output-path out.json",
         "executor": {"distributed_executor_backend": backend, "distributed_executor_backend_defaulted": defaulted},
@@ -302,15 +312,18 @@ def test_the_evidence_record_names_its_raw_archives_and_counts_its_gpu_time():
     for archive in archives:
         assert SHA256.fullmatch(archive["sha256"]) and archive["bytes"] > 0 and archive["location"].strip()
         assert f"`{archive['file']}`" in readme and archive["sha256"] in readme, archive["file"]
-    # Two archives may carry one file name; the folder and the sha256 tell them apart, and the README's row of an
-    # archive gives its folder and its size.
-    assert len({(archive.get("folder"), archive["file"]) for archive in archives}) == len(archives)
+    # Every archive has a file name and a sha256 of its own, and the README's row of an archive gives its size.
+    assert len({archive["file"] for archive in archives}) == len(archives)
     assert len({archive["sha256"] for archive in archives}) == len(archives)
     for archive in archives:
         (row,) = [line for line in readme.splitlines() if line.startswith("|") and archive["sha256"] in line]
         assert f"`{archive['file']}`" in row and archive["bytes"] in _numbers(row), archive["file"]
-        if "folder" in archive:
-            assert f"`{archive['folder']}`" in row, archive["file"]
+    # An archive that a text of the record or of its README names is one of the listed ones, and the record says
+    # where it lists them that the run directories are not published.
+    named = set(ARCHIVE_NAME.findall(json.dumps(record) + readme))
+    assert named == {archive["file"] for archive in archives}, sorted(named ^ {a["file"] for a in archives})
+    assert all("not published" in archive["location"] for archive in archives)
+    assert "not published" in _section(readme, "Code identity, raw runs and GPU time")
     seconds = record["gpu_seconds"]
     for name, entry in seconds.items():
         assert entry["kind"] in ("measured", "declared", None), name
@@ -352,6 +365,48 @@ def test_the_evidence_record_names_its_raw_archives_and_counts_its_gpu_time():
     counted = sum(entry["gpu_seconds"] for entry in seconds.values() if entry.get("in_the_total_of_the_readme"))
     (total,) = re.findall(r"That is ([\d,]+) GPU-seconds", readme)
     assert float(total.replace(",", "")) == pytest.approx(counted, abs=0.5)
+
+
+def test_the_rank_files_that_a_launcher_of_the_evidence_record_merged_agree_on_gpu_timing():
+    record = _evidence()
+    merged = [run for run in record["runs"] if run.get("merged_file") and len(run.get("ranks", ())) > 1]
+    assert merged
+    # The launcher merges the rank files of a group that asked for one timing source and ended with one status.
+    for run in merged:
+        blocks = [rank["gpu_timing"] for rank in run["ranks"]]
+        assert all(isinstance(block, dict) for block in blocks), run["run"]
+        assert len({(block["requested"], block["status"]) for block in blocks}) == 1, run["run"]
+    # A rank file that does not say `complete` gives the reason, and holds no sum of GPU times.
+    for run in record["runs"]:
+        for rank in run.get("ranks", (run,)):
+            block = rank.get("gpu_timing")
+            if isinstance(block, dict):
+                assert (block["status"] == "complete") == (block["reason"] is None), run["run"]
+                if block["status"] != "complete":
+                    assert rank.get("measured_gpu_iteration_seconds") is None, run["run"]
+    # A page that says the files of a group are merged when one rank had no GPU timing from the start, and gives
+    # the reason of a rank that gave its own up, has a run of the record behind it: every rank `unavailable`, the
+    # reasons differ, and one of them names the other rank.
+    (row,) = [line for line in _text(COLLECTOR_README).splitlines() if line.startswith("| Attention DP |")]
+    if "`rank N: gpu_timing_unavailable`" in row and "merges" in row:
+        shown = []
+        for run in merged:
+            reasons = [rank["gpu_timing"]["reason"] for rank in run["ranks"]]
+            given_up = [reason for reason in reasons if PEER_WITHOUT_GPU_TIMING.fullmatch(reason or "")]
+            if {rank["gpu_timing"]["status"] for rank in run["ranks"]} == {"unavailable"} and given_up:
+                shown.append(run)
+        assert shown, "no merged run of ranks of which one gave its GPU timing up"
+        for run in shown:
+            reasons = [rank["gpu_timing"]["reason"] for rank in run["ranks"]]
+            assert len(set(reasons)) == len(reasons), run["run"]
+            # The capacity that the ranks agreed on names the rank without GPU timing, and that rank gives a
+            # reason of its own.
+            for rank in run["ranks"]:
+                common = rank["capacity_common"]
+                assert common["gpu_timing_enabled"] is False, run["run"]
+                assert f"rank {common['gpu_timing_off_rank']}: gpu_timing_unavailable" in reasons, run["run"]
+            own = [reason for reason in reasons if not PEER_WITHOUT_GPU_TIMING.fullmatch(reason)]
+            assert len(own) == 1, run["run"]
 
 
 def test_the_evidence_record_says_which_executor_its_runs_used():
@@ -491,6 +546,5 @@ def test_the_anchors_of_a_page_are_those_of_its_headings_and_the_ones_set_by_han
 
 
 def test_the_evidence_record_names_no_home_directory_and_no_user():
-    for name in ("README.md", "runs.json"):
-        text = _text(f"{EVIDENCE}/{name}")
+    for name, text in (("README.md", _text(f"{EVIDENCE}/README.md")), ("runs.json.gz", _runs_text())):
         assert not re.search(r"/home/|/Users/|@nvidia\.com", text), name
