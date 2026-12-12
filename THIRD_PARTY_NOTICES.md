@@ -2923,6 +2923,23 @@ https://github.com/LPhgh/aisimulate/blob/af56328c4ba7ffa1b8c42c8375244568c2e7bb8
   `benchmarks/evidence/aiperf-metrics/aiperf_expected.py`.
   No AIPerf runtime dependency or source files are bundled.
 
+## vLLM SM90 sparse MLA runtime test fixture
+
+`python/aisim/tests/unit/collector/test_runtime_adapter.py` contains a modified,
+synthetic CPU fixture informed by the backend identity, supported cache shape,
+block size and row-alignment contracts in these upstream files:
+
+- `vllm/v1/attention/backends/mla/flashinfer_mla_sparse_sm90.py`
+- `vllm/v1/attention/backends/mla/sparse_utils.py`
+
+Source repository: https://github.com/vllm-project/vllm
+Immutable revision: `4ba787ec9959e566d3b587a796dff07673324da5`.
+Source URL: https://github.com/vllm-project/vllm/tree/4ba787ec9959e566d3b587a796dff07673324da5/vllm/v1/attention/backends/mla
+Copyright contributors to the vLLM project. Licensed under Apache-2.0, included
+in the repository root `LICENSE` and Python distribution. No upstream kernel
+implementation is copied. The fixture uses synthetic hardware capacity and
+does not constitute a measured H200 probe.
+
 ## vLLM Kimi K3.1 FPM runtime evidence mapping
 
 Paths to AISim collector files in this entry are relative to `python/aisim/`.
