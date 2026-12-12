@@ -90,6 +90,24 @@ def test_system_config_rejects_corrupt_environment_yaml(tmp_path, monkeypatch):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("source", ["sdk", "env"])
+def test_topology_enumeration_rejects_duplicate_node_counts(tmp_path, monkeypatch, source):
+    from aisim.generator import enumerate as enumeration
+    from aisim_core.sdk import perf_database
+
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(tmp_path)] if source == "sdk" else None)
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
+    (tmp_path / "h100_sxm.yaml").write_text(
+        "gpu: {mem_capacity: 80000000000}\nnode:\n  num_gpus_per_node: 4\n  num_gpus_per_node: 8\n"
+    )
+    monkeypatch.setattr(enumeration, "check_is_moe", lambda *a: pytest.fail("corrupt hardware reached model lookup"))
+    with pytest.raises(ValueError, match="duplicate YAML key.*num_gpus_per_node"):
+        enumeration.enumerate_profiling_configs(
+            model_path="synthetic/model", system="h100_sxm", backend="vllm", total_gpus=8
+        )
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("spec", [[1], 1, "invalid", True])
 @pytest.mark.parametrize("source", ["env", "frozen"])
 def test_generator_rejects_non_mapping_hardware(tmp_path, monkeypatch, spec, source):

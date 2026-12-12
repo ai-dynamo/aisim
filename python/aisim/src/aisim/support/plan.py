@@ -971,10 +971,7 @@ def _retained_collector_hardware_matches(
             raise ValueError("retained collector admission has no verifiable GPU capacity")
         if capacities != {spec["gpu"]["mem_capacity"]}:
             return False
-        if checkpoint.name == "fpm_forward.json" and _validated_terminal_database(plan, saved):
-            # A verified formal publication is terminal even after raw placement
-            # evidence is reclaimed. Nonterminal attempts still need manifests.
-            return True
+        terminal = checkpoint.name == "fpm_forward.json" and _validated_terminal_database(plan, saved)
         if checkpoint.name == "fpm_forward.json":
             formal_cell_ids = set(saved.get("cells", {}))
         for cell in plan.cells:
@@ -984,12 +981,18 @@ def _retained_collector_hardware_matches(
             if entry is None:
                 continue
             manifest = campaign / "cells" / cell.cell_id / FPM_MANIFEST_FILENAME
+            if terminal and not manifest.exists():
+                continue  # Published campaigns can reclaim their cell manifests.
             if entry.get("status") != "passed" and not manifest.exists():
                 continue  # The attempt was checkpointed before rendering.
             if _rendered_node_layout(cell.topology.total_gpus, manifest) != _node_layout(
                 cell.topology.total_gpus, spec
             ):
                 return False
+        if terminal:
+            # Use retained formal placement when available, but do not reopen
+            # smoke or require reclaimed evidence after verified publication.
+            return True
         verified = True
     return True if verified else None
 

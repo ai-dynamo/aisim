@@ -1204,6 +1204,7 @@ def verify_collection_runtime(
 ) -> dict[str, Any]:
     """Validate new raw observations before asserting conservative compatibility."""
     from collector.fpm_forward.runtime_observations import validate_observations
+    from collector.fpm_forward.runtime_probe import probe_node_layout
 
     source = verify_runtime_profile(request)
     if source is None:
@@ -1213,6 +1214,11 @@ def verify_collection_runtime(
     result = validate_observations(observations, {name: source["provenance"]["launch"]})[name]
     if result["status"] != "complete":
         raise ValueError("formal runtime observations are incomplete: " + "; ".join(result["diagnostics"]))
+    source_root = Path(source["provenance"]["observations_index"]["path"]).parent
+    if probe_node_layout(result["provenance"], observations.parent, request.worker_gpus) != probe_node_layout(
+        source["provenance"], source_root, request.worker_gpus
+    ):
+        raise ValueError("formal collection hardware node layout differs from the accepted runtime probe")
     if collection_checkpoint is not None:
         from collector.fpm_forward.runtime_instrumentation import contained_file, read_json
 

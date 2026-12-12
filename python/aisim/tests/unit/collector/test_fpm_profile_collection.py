@@ -2033,9 +2033,10 @@ def test_legacy_equal_capacity_hardware_uses_verified_probe_placement(
         )
 
 
-@pytest.mark.parametrize("valid_database", [False, True])
-def test_legacy_terminal_publication_survives_pruned_cell_manifests(
-    tmp_path, monkeypatch, no_models_or_timing_data, hardware_profile, valid_database
+@pytest.mark.parametrize("valid_database", [False, True, "lost-on-reread"])
+@pytest.mark.parametrize("retained_placement", ["pruned", "matching", "mismatched"])
+def test_legacy_terminal_publication_rechecks_placement_before_rebuild(
+    tmp_path, monkeypatch, no_models_or_timing_data, hardware_profile, valid_database, retained_placement
 ):
     from types import SimpleNamespace
 
@@ -2073,6 +2074,15 @@ def test_legacy_terminal_publication_survives_pruned_cell_manifests(
     (checkpoints / "fpm_forward_smoke.json").write_text(
         json.dumps({key: value for key, value in checkpoint.items() if key != "database"})
     )
+    if retained_placement != "pruned":
+        spec = current.system_spec
+        spec["node"]["num_gpus_per_node"] = 4
+        mismatched = replace(current, _system_spec_json=json.dumps(spec))
+        for cell in current.cells:
+            directory = campaign / "cells" / cell.cell_id
+            directory.mkdir(parents=True)
+            differs = retained_placement == "mismatched" and cell == current.cells[-1]
+            runner._render_cell(mismatched if differs else current, cell, directory, {})
     validated = []
 
     def validate(parquet_path, metadata_path, plan, **kwargs):
@@ -2082,8 +2092,20 @@ def test_legacy_terminal_publication_survives_pruned_cell_manifests(
         validated.append(plan.sha256)
         if not valid_database:
             raise ValueError("synthetic invalid publication")
+        if valid_database == "lost-on-reread" and len(validated) > 1:
+            raise OSError("synthetic database read failure after preflight")
 
     monkeypatch.setattr(database, "validate_formal_database_commit", validate)
+    aggregated = []
+
+    def aggregate(plan, cell, *args, **kwargs):
+        aggregated.append(cell.cell_id)
+        return []
+
+    monkeypatch.setattr(database, "aggregate_cell", aggregate)
+    monkeypatch.setattr(
+        database, "write_formal_database", lambda *a, **k: (_ for _ in ()).throw(ValueError("synthetic write stop"))
+    )
     monkeypatch.setattr(runner, "_render_cell", lambda *a, **kw: pytest.fail("terminal resume rendered workers"))
     monkeypatch.setattr(runner, "_cell_runner", lambda *a: pytest.fail("terminal resume started workers"))
     kwargs = dict(
@@ -2099,34 +2121,56 @@ def test_legacy_terminal_publication_survives_pruned_cell_manifests(
     )
     if valid_database:
         resolved, _ = entry.resolve_run_inputs(args, None)
-        assert runner.run_collection(resolved, **kwargs) == []
+        errors = runner.run_collection(resolved, **kwargs)
+        if valid_database == "lost-on-reread":
+            assert len(errors) == 1
+            assert errors[0]["classification"] == "formal_database_failed"
+            if retained_placement == "matching":
+                assert errors[0]["error_message"] == "synthetic write stop"
+                assert aggregated == [cell.cell_id for cell in current.cells]
+            else:
+                assert "legacy retained cell" in errors[0]["error_message"]
+                assert "node layout" in errors[0]["error_message"]
+                assert aggregated == []
+        else:
+            assert errors == []
+            assert aggregated == []
         assert len(validated) == 2
         assert json.loads((checkpoints / "fpm_forward.json").read_text())["cells"] == entries
         assert json.loads((campaign / "run-manifest.json").read_text())["attempts"] == []
-    else:
-        with pytest.raises(ValueError, match="retained.*node layout cannot be verified"):
+    elif retained_placement != "matching":
+        with pytest.raises(ValueError, match="retained.*node layout"):
             entry.resolve_run_inputs(args, None)
         assert len(validated) == 1
-    assert not (campaign / "cells").exists()
-    if valid_database:
+    else:
+        resolved, _ = entry.resolve_run_inputs(args, None)
+        assert resolved.sha256 == saved["sha256"]
+        assert len(validated) == 1
+    if retained_placement == "pruned":
+        assert not (campaign / "cells").exists()
+    if valid_database is True:
         from aisim.support.plan import _retained_collector_hardware_matches
 
         hardware = tmp_path / "b200_sxm.yaml"
         hardware.write_text(yaml.safe_dump(current.system_spec))
         # Guided collection selects hardware before reaching the runner. Smoke
         # and formal placement may both be pruned after the verified commit.
-        assert _retained_collector_hardware_matches(tmp_path, hardware, checkpoints, system=current.system) is True
+        assert _retained_collector_hardware_matches(tmp_path, hardware, checkpoints, system=current.system) is (
+            retained_placement != "mismatched"
+        )
 
 
 @pytest.mark.parametrize("change", [None, "capacity", "placement", "bandwidth"])
 @pytest.mark.parametrize("memory_ready", [False, True])
 @pytest.mark.parametrize(
-    "checkpoint_name,checkpoint_subdir",
+    "checkpoint_name,checkpoint_subdir,published",
     [
-        ("fpm_forward.json", ""),
-        ("fpm_forward_smoke.json", ""),
-        ("fpm_forward.json", "selected/formal"),
-        ("fpm_forward_smoke.json", "selected/smoke"),
+        ("fpm_forward.json", "", False),
+        ("fpm_forward_smoke.json", "", False),
+        ("fpm_forward.json", "selected/formal", False),
+        ("fpm_forward_smoke.json", "selected/smoke", False),
+        ("fpm_forward.json", "", True),
+        ("fpm_forward.json", "selected/formal", True),
     ],
 )
 @pytest.mark.parametrize("spec_bound", [False, True])
@@ -2139,8 +2183,10 @@ def test_legacy_campaign_selects_retained_collector_hardware(
     memory_ready,
     checkpoint_name,
     checkpoint_subdir,
+    published,
     spec_bound,
 ):
+    from collector.fpm_forward import database
     from collector.fpm_forward.repeatability import load_repeatability_source
     from collector.fpm_forward.runtime_memory import saved_plan_sha256
 
@@ -2219,10 +2265,19 @@ def test_legacy_campaign_selects_retained_collector_hardware(
             {
                 "schema": runner.CHECKPOINT_SCHEMA,
                 "plan_sha256": archived.sha256,
-                "cells": {cell.cell_id: {"status": "passed", "attempt_id": "retained"}},
+                "cells": {
+                    value.cell_id: {"status": "passed", "attempt_id": "retained"}
+                    for value in (archived.cells if published else (cell,))
+                },
+                **(
+                    {"database": {"status": "passed", "plan_cells": len(archived.cells), "missing_cells": []}}
+                    if published
+                    else {}
+                ),
             }
         )
     )
+    monkeypatch.setattr(database, "validate_formal_database_commit", lambda *a, **k: None)
     retained = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
     if change is None:
         refresh = request.model_copy(update={"search": request.search.model_copy(update={"seed": 42})})
@@ -2248,6 +2303,7 @@ def test_legacy_campaign_selects_retained_collector_hardware(
             root / "fpm-artifacts",
             smoke=checkpoint_name == "fpm_forward_smoke.json",
             generator_overrides=overrides,
+            publish_database=published,
         )
         assert recovered.sha256 == archived.sha256
         assert recovered.system_spec == current.system_spec

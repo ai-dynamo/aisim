@@ -3036,6 +3036,60 @@ def test_formal_finalize_validates_new_observations_and_preserves_verified_timin
     assert report(state, checkpoint)["configurations"]["tp2"]["profile_accepted"]
 
 
+@pytest.mark.parametrize("recorded_layout", [False, True])
+@pytest.mark.parametrize("placement", ["matching", "different", "tampered"])
+def test_finalize_checks_sha_bound_formal_placement_before_export(tmp_path, capsys, recorded_layout, placement):
+    _, _, files, root = _completed_runtime_collection(tmp_path, capsys)
+    checkpoint = json.loads((root / "fpm-checkpoint/fpm_forward.json").read_text())
+    index = Path(checkpoint["runtime_observations"])
+    document = json.loads(index.read_text())
+    attempt = document["configurations"]["tp2"]["attempts"][0]
+    layout = {"nodes": 1, "gpus_per_node": 2} if placement == "matching" else {"nodes": 2, "gpus_per_node": 1}
+    for phase in attempt["phases"].values():
+        ref = phase["launch_manifest"]
+        path = index.parent / ref["path"]
+        context = json.loads(path.read_text())
+        context.pop("node_layout", None)
+        if recorded_layout:
+            context["node_layout"] = layout
+        _write(path, context)
+        ref["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        manifest = path.with_name("k8s_deploy.yaml")
+        _write(manifest, {"kind": "Pod", "metadata": {"name": "formal-cell"}})
+        ref = {
+            "kind": "runtime-artifact",
+            "path": str(manifest.relative_to(index.parent)),
+            "sha256": hashlib.sha256(manifest.read_bytes()).hexdigest(),
+        }
+        phase["artifacts"].append(ref)
+        if placement != "matching":
+            _write(manifest, {"kind": "LeaderWorkerSet", "spec": {"replicas": 1, "leaderWorkerTemplate": {"size": 2}}})
+            if placement != "tampered":
+                ref["sha256"] = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    _write(index, document)
+    target = tmp_path / "finalized"
+    command = [
+        "onboard",
+        "finalize",
+        "--config",
+        files["request"],
+        "--output-dir",
+        str(root),
+        "--resolved-output-dir",
+        str(target),
+    ]
+    if placement == "matching":
+        assert cli.main(command) == 0
+        assert list((target / "systems/data").rglob("fpm_forward_perf.parquet"))
+    else:
+        with pytest.raises(SystemExit) as failure:
+            cli.main(command)
+        assert failure.value.code == 2
+        error = capsys.readouterr().err
+        assert "node layout differs" in error if placement == "different" else "incomplete" in error
+        assert not target.exists()
+
+
 def test_formal_collection_and_finalization_keep_the_request_warmup_iterations(tmp_path, capsys):
     from aisim.support.finalization import finalize
 

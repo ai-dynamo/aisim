@@ -2376,6 +2376,22 @@ def _validated_terminal_database(plan: FPMCollectionPlan, checkpoint: dict[str, 
     return False
 
 
+def _validate_legacy_cell_placement(cell: FPMCell, manifest: Path, system_spec: dict[str, Any]) -> None:
+    from .runtime_probe import _node_layout, _rendered_node_layout
+
+    try:
+        layout = _rendered_node_layout(cell.topology.total_gpus, manifest)
+    except (OSError, TypeError, ValueError, yaml.YAMLError) as error:
+        raise ValueError(
+            f"legacy retained cell {cell.cell_id!r} node layout cannot be verified; use a fresh collection directory"
+        ) from error
+    if layout != _node_layout(cell.topology.total_gpus, system_spec):
+        raise ValueError(
+            f"legacy retained cell {cell.cell_id!r} node layout differs from selected hardware;"
+            " use a fresh collection directory"
+        )
+
+
 def resume_legacy_profile_plan(
     plan: FPMCollectionPlan,
     checkpoint_path: Path,
@@ -2429,8 +2445,6 @@ def resume_legacy_profile_plan(
                         )
                     candidate["sha256"] = digest
                     if candidate == saved:
-                        from .runtime_probe import _node_layout, _rendered_node_layout
-
                         if publish_database and not smoke and _validated_terminal_database(historical, previous):
                             # The committed database binds identity and attempts;
                             # pruning cell manifests does not reopen collection.
@@ -2463,18 +2477,7 @@ def resume_legacy_profile_plan(
                                 # unrendered attempt can retry; recovery below
                                 # still requires placement proof to reuse data.
                                 continue
-                            try:
-                                layout = _rendered_node_layout(cell.topology.total_gpus, manifest)
-                            except (OSError, TypeError, ValueError, yaml.YAMLError) as error:
-                                raise ValueError(
-                                    f"legacy retained cell {cell.cell_id!r} node layout cannot be verified; "
-                                    "use a fresh collection directory"
-                                ) from error
-                            if layout != _node_layout(cell.topology.total_gpus, plan.system_spec):
-                                raise ValueError(
-                                    f"legacy retained cell {cell.cell_id!r} node layout differs from selected hardware;"
-                                    " use a fresh collection directory"
-                                )
+                            _validate_legacy_cell_placement(cell, manifest, plan.system_spec)
                         return replace(
                             historical,
                             _execution_system_spec_json=json.dumps(plan.system_spec),
@@ -3665,6 +3668,14 @@ def _run_collection_impl(
         try:
             if partial and not publish_partial:
                 raise ValueError("internal: partial publication reached without --fpm-publish-partial")
+            if getattr(plan, "_execution_system_spec_json", None) is not None:
+                # Entry-point validation may have accepted a terminal database
+                # that failed the runner's second read. Its legacy hash never
+                # bound placement: check every reused cell before rebuilding.
+                for cell in publishable_cells:
+                    _validate_legacy_cell_placement(
+                        cell, root / "cells" / cell.cell_id / FPM_MANIFEST_FILENAME, plan.system_spec
+                    )
             formal_rows = []
             for cell in publishable_cells:
                 entry = checkpoint["cells"].get(cell.cell_id)

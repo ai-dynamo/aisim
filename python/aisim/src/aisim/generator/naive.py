@@ -21,9 +21,8 @@ import os
 import re
 from typing import Any
 
-import yaml
-
 from aisim_core.sdk import perf_database
+from aisim_core.sdk.system_spec import parse_system_spec_yaml
 from aisim_core.sdk.utils import (
     _load_model_config_documents,
     _load_model_config_from_model_path,
@@ -175,7 +174,7 @@ def _get_system_config(system_name: str, *, system_spec: dict[str, Any] | None =
             if not os.path.isfile(system_yaml_path):
                 continue
             with open(system_yaml_path) as f:
-                system_spec = yaml.safe_load(f)
+                system_spec = parse_system_spec_yaml(f.read())
             # A selected file must be valid; only an absent file permits fallback.
             if not isinstance(system_spec, dict):
                 raise ValueError(f"invalid hardware specification for system {system_name!r}")
