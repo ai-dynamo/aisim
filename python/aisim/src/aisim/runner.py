@@ -858,7 +858,7 @@ def _materialize_afd_engine_role(
     return {"rank": engine}
 
 
-def _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics):
+def _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics, resolved_backend_versions):
     if role in deployment.afd_roles:
         if "rank" in raw:
             raise InvalidRunnerError(f"AFD {role} requires flat role arguments, not a nested rank descriptor")
@@ -870,6 +870,7 @@ def _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics
         raw,
         role,
         memory_diagnostics=memory_diagnostics,
+        resolved_backend_versions=resolved_backend_versions,
     )
 
 
@@ -888,11 +889,14 @@ def _materialize_engine_execution_spec(
 
     deployment = spec.backend_deployment
     deployment_mode = deployment.deployment_mode
+    resolved_backend_versions = {}
     execution_model: str | None = None
     if deployment_mode == "agg":
         raw_engine_args = _required_engine_args(deployment.agg_engine_args, "aggregated")
         execution_model = _execution_target_model(deployment, "aggregated", raw_engine_args)
-        engine = _materialize_deployment_role(deployment, spec, raw_engine_args, "aggregated", memory_diagnostics)
+        engine = _materialize_deployment_role(
+            deployment, spec, raw_engine_args, "aggregated", memory_diagnostics, resolved_backend_versions
+        )
         _require_parallel_match(
             deployment.parallel_config,
             "replicas",
@@ -913,8 +917,12 @@ def _materialize_engine_execution_spec(
         for raw, role in ((raw_prefill, "prefill"), (raw_decode, "decode")):
             if role not in deployment.afd_roles:
                 _reject_role_pipeline_parallelism(deployment.parallel_config, raw, role, deployment.backend)
-        prefill = _materialize_deployment_role(deployment, spec, raw_prefill, "prefill", memory_diagnostics)
-        decode = _materialize_deployment_role(deployment, spec, raw_decode, "decode", memory_diagnostics)
+        prefill = _materialize_deployment_role(
+            deployment, spec, raw_prefill, "prefill", memory_diagnostics, resolved_backend_versions
+        )
+        decode = _materialize_deployment_role(
+            deployment, spec, raw_decode, "decode", memory_diagnostics, resolved_backend_versions
+        )
         _require_parallel_match(
             deployment.parallel_config,
             "prefill_replicas",
@@ -1439,6 +1447,7 @@ def _materialize_engine_role(
     role: str,
     *,
     memory_diagnostics: dict[str, Any] | None = None,
+    resolved_backend_versions: dict[str, str] | None = None,
 ) -> dict[str, JSONValue]:
     """Materialize one single-rank or attention-DP generalized engine."""
 
@@ -1804,6 +1813,11 @@ def _materialize_engine_role(
             timing_config = timing_model.get("config") if isinstance(timing_model, dict) else None
             timing_backend_version = timing_config.get("backend_version") if isinstance(timing_config, dict) else None
             timing_backend_version = resolved_version(timing_backend_version)
+            if resolved_backend_versions is not None and timing_backend_version != UNKNOWN_IDENTITY:
+                from .sweeper.forward_pass_estimator import require_agreed_backend_versions
+
+                resolved_backend_versions[role] = deployment_backend_version
+                require_agreed_backend_versions(resolved_backend_versions)
             if timing_backend_version is not None and not preserve_timing_alias:
                 timing_model = {**timing_model, "config": {**timing_config, "backend_version": timing_backend_version}}
                 rank["timing_model"] = timing_model

@@ -167,7 +167,8 @@ class DataTooLargeError(DataFetchError):
 
     def __init__(self, uncached_bytes: int, max_bytes: int, command: str, already_downloaded: int = 0):
         done = (
-            f"{already_downloaded} bytes of this pin were already downloaded and cached; this selection is the rest. "
+            f"{already_downloaded} bytes of this pin were already charged to the download allowance, "
+            "including any interrupted transfers. "
             if already_downloaded
             else "Nothing was downloaded. "
         )
@@ -361,7 +362,9 @@ def ensure_data(
 
     ``op_latency_only`` prepares hardware/version/capacity preflight without
     selecting FPM data before the candidate topology is known. Normal model
-    construction must still load and validate the complete pin.
+    construction must still load and validate the complete pin. For a
+    multi-category pin, preflight applies a configuration ID only if the
+    operation index lists it; other IDs are validated during construction.
     """
     out = EnsuredData(config=copy.deepcopy(dict(config)))
     if pin is None or (op_latency_only and "op-latency" not in pin.categories):
@@ -389,7 +392,19 @@ def ensure_data(
     with _pin_download_budget(out, pin), _guard():
         if "op-latency" in pin.categories:
             _resolve_backend_version(out, pin, transport)
-        owner = _configuration_owner(pin, transport, out)
+        if op_latency_only:
+            # Do not consult an FPM index before topology is known, including
+            # for ID ownership. A non-operation ID may belong to FPM or be
+            # invalid; full construction will distinguish those cases.
+            if (
+                pin.configuration_id is not None
+                and len(pin.categories) > 1
+                and pin.configuration_id not in _category_configuration_ids(pin, transport, "op-latency", out)
+            ):
+                pin = replace(pin, configuration_id=None)
+            owner = None
+        else:
+            owner = _configuration_owner(pin, transport, out)
         # Operation data first: an FPM library staged after it must take operation tables from the pinned root alone.
         categories = ("op-latency",) if op_latency_only else pin.categories
         for category in sorted(categories, key=lambda name: name != "op-latency"):

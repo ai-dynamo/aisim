@@ -135,8 +135,11 @@ def test_failed_fetches_keep_the_request_download_allowance(tmp_path, files, fai
             ensure_data(first, limited, transport=transport)
         consumed = transport.received
         assert consumed > 0
-        with pytest.raises(DataTooLargeError):
+        with pytest.raises(DataTooLargeError) as error:
             ensure_data(CONFIG, limited, transport=transport)
+        assert f"{transport.received} bytes of this pin were already charged" in str(error.value)
+        assert "downloaded and cached" not in str(error.value)
+        assert "selection is the rest" not in str(error.value)
         assert transport.received <= cap
     # A new independent request gets its own allowance and reuses valid files.
     ensure_data(CONFIG, limited, transport=transport)
@@ -486,7 +489,7 @@ def test_the_size_allowance_covers_the_whole_pin(tmp_path, files, monkeypatch):
     ensure_mod._fetch_pinned(Selection(category="fpm", model="m1", hardware="h200"), p, transport, out)
     assert out.downloaded_bytes > 0
     spent = out.downloaded_bytes
-    with pytest.raises(DataTooLargeError, match=f"{spent} bytes of this pin were already downloaded") as err:
+    with pytest.raises(DataTooLargeError, match=f"{spent} bytes of this pin were already charged") as err:
         ensure_mod._fetch_pinned(
             Selection(category="fpm", model="m2", hardware="h200"), pin(tmp_path, max_bytes=spent + 1), transport, out
         )
@@ -628,6 +631,7 @@ def test_a_configuration_id_constrains_only_the_category_that_lists_it(
     seen = {}
 
     def fake_ids(pin_, transport, category, out=None):
+        assert not op_latency_only or category == "op-latency"
         return {"cfg-fpm": {"cfg-a", "cfg-b"}, "cfg-op": {"cfg-x"}}.get(
             {"fpm": "cfg-fpm", "op-latency": "cfg-op"}[category], set()
         )
@@ -650,12 +654,20 @@ def test_a_configuration_id_constrains_only_the_category_that_lists_it(
         op_latency_only=op_latency_only,
     )
     assert seen == ({"op-latency": "cfg-x"} if op_latency_only else {"fpm": None, "op-latency": "cfg-x"})
-    with pytest.raises(MissingDataError, match=r"cfg-nope is not in any category of the pin"):
+    if op_latency_only:
+        seen.clear()
         ensure_data(
             CONFIG,
             DataPin(local_root=tmp_path, categories=categories, configuration_id="cfg-nope"),
             op_latency_only=op_latency_only,
         )
+        assert seen == {"op-latency": None}  # ownership validation waits for full construction
+    else:
+        with pytest.raises(MissingDataError, match=r"cfg-nope is not in any category of the pin"):
+            ensure_data(
+                CONFIG,
+                DataPin(local_root=tmp_path, categories=categories, configuration_id="cfg-nope"),
+            )
 
 
 def test_a_single_category_pin_keeps_its_plain_configuration_id_behavior(tmp_path, monkeypatch):

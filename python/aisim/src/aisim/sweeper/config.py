@@ -24,7 +24,16 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_serializer, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    TypeAdapter,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from aisim.config.traffic import AgenticProfileOptions, AgenticSnapshotOptions, WekaChatTemplate
 
@@ -757,10 +766,12 @@ class SearchSpace(BaseModel):
             return value
         value = dict(value)
         if value.get("systems_path") is not None:
-            paths = [value["systems_path"]]
+            path = TypeAdapter(SystemsPath).validate_python(value["systems_path"])
+            paths = [path]
             configured = value.get("systems_paths")
-            if configured is not None and (not isinstance(configured, (list, tuple)) or list(configured) != paths):
+            if configured is not None and TypeAdapter(list[SystemsRoot]).validate_python(configured) != paths:
                 raise ValueError("systems_path conflicts with systems_paths")
+            value["systems_path"] = path
             value["systems_paths"] = paths
         raw_controls = value.get("role_estimator_controls", {})
         if not isinstance(raw_controls, dict) or any(

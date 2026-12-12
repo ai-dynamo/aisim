@@ -1630,6 +1630,8 @@ artifacts likewise retain their authored version in compiled configurations
 and provenance. Replay checks the resolved deployment version separately from
 that immutable timing identity. Policy resolution before artifact validation applies to
 companions of snapshots that record a literal version.
+Roles that retain an alias in a fitted identity must still agree on its concrete
+deployment release; matching alias strings alone do not establish agreement.
 Packed snapshot data does not define this policy: it covers only the saved
 system and cannot establish the fleet-wide `next` slot. Ordinary roles must
 resolve the original alias to the same version through their actual estimator
@@ -1639,10 +1641,15 @@ estimator. A hardware-only learned companion uses its hardware policy without
 requiring operation tables. Dataset pins use the pinned catalog's policy even
 when the pin names additional categories such as FPM. Preflight loads only the
 operation category; model construction still validates every pinned category.
+For a multi-category pin, preflight applies a configuration ID only when the
+operation index lists it. Other IDs are deferred to full construction, which
+checks their ownership across the pinned categories.
 Both stages share one resolved dataset commit and one
 `AISIM_DATA_MAX_BYTES` download allowance per request;
 bytes already cached before the request do not count. AFD
 companions check both attention and FFN hardware under their worker's roots.
+An explicit composed-default root remains that root during both AFD validation
+and replay, even when `AICONFIGURATOR_SYSTEMS_PATH` names another directory.
 The original alias and emitted literal must select the same root for each AFD
 pool; narrow `systems_paths` to the intended root if earlier roots change that
 selection.

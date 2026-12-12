@@ -207,8 +207,12 @@ def _pin_estimator_version_aliases(
     updates = {}
     metadata = dict(deployment.performance_model_metadata)
     versions = set()
+    role_configs = {}
     unversioned = []
-    from .sweeper.forward_pass_estimator import prepare_snapshot_companion
+    from .sweeper.forward_pass_estimator import (
+        prepare_snapshot_companion,
+        require_agreed_estimator_versions,
+    )
     from .sweeper.state_snapshot import saved_snapshot_config
 
     snapshot_deployment = any(
@@ -257,6 +261,7 @@ def _pin_estimator_version_aliases(
         # neither resolves the alias nor conflicts with a role that does.
         if resolved["backend_version"] != UNKNOWN_IDENTITY:
             versions.add(resolved["backend_version"])
+            role_configs[role] = resolved
         else:
             unversioned.append(role)
         updates[field] = {**args, "timing_model": {**timing, "config": {**resolved, **memory}}}
@@ -278,6 +283,7 @@ def _pin_estimator_version_aliases(
                     systems_paths=list(resolve_systems_paths(worker.timing.systems_paths or engine.systems_paths)),
                 )
             )
+    require_agreed_estimator_versions(role_configs)
     if len(versions) > 1:
         raise ValueError(
             f"estimator version alias resolves to different backend versions across roles: {sorted(versions)}"

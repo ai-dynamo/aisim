@@ -1674,19 +1674,8 @@ def test_compares_concrete_learned_companion_versions(tmp_path, current, identit
 
 def _snapshot_with_afd_companion(tmp_path, *, known_version=True):
     version = resolve_query_version(_SYSTEM, "sglang", "current")
-    snapshot = tmp_path / "prefill"
-    model = "Qwen/Qwen3-30B-A3B"
-    _planner(
-        "prefill",
-        kinds=("prefill",),
-        model=model,
-        backend="sglang",
-        system=_SYSTEM,
-        backend_version=version if known_version else "unknown",
-        tp=1,
-        pp=1,
-        attention_dp=1,
-    ).save_state_snapshot(snapshot)
+    model = _synthetic_alias_model(tmp_path, moe=True)
+    snapshot = _synthetic_alias_snapshot(tmp_path, model, "prefill", version if known_version else "unknown")
     policy = _policy_root(tmp_path / "hardware-only", current=version)
     (policy / "query_versions.yaml").write_text(f"defaults: {{sglang: {{current: '{version}'}}}}\n")
     raw = _planner_request(snapshot)
@@ -1729,7 +1718,7 @@ def test_snapshot_alias_checks_afd_worker_roots_and_pool_hardware(tmp_path, comm
         yaml.safe_dump(
             {
                 "defaults": {"sglang": {"current": version}},
-                "overrides": {"b200_sxm": {"sglang": {"current": "0.5.13", "previous": version}}},
+                "overrides": {"b200_sxm": {"sglang": {"current": "0.5.21", "previous": version}}},
             }
         )
     )
@@ -1937,6 +1926,122 @@ def test_sdk_snapshot_alias_accepts_singular_systems_path(tmp_path, monkeypatch)
     assert SearchSpace(**request, systems_path=str(policy), systems_paths=(str(policy),)).backend_version == "0.19.0"
     with pytest.raises(ValueError, match="systems_path conflicts"):
         SearchSpace(**request, systems_path=str(policy), systems_paths=[str(ambient)])
+
+
+@pytest.mark.parametrize("with_snapshot", [False, True])
+def test_sdk_normalizes_both_systems_path_spellings_before_comparing(tmp_path, monkeypatch, with_snapshot):
+    model = _synthetic_alias_model(tmp_path)
+    policy = _policy_root(tmp_path / "policy", current="0.19.0")
+    request = dict(model_name=model, hardware_sku=_SYSTEM, backend=["vllm"], backend_version="current")
+    if with_snapshot:
+        snapshot = _synthetic_alias_snapshot(tmp_path, model, "decode", "0.19.0", backend="vllm")
+        request.update(
+            deployment_mode=["disagg"],
+            prefill_timing_model={"type": "fixed", "prefill_ms": 1.0, "decode_ms": 1.0},
+            role_estimator_controls={"decode": {"estimator_config": {"state_snapshot": {"path": str(snapshot)}}}},
+        )
+    monkeypatch.chdir(tmp_path)
+    space = SearchSpace(**request, systems_path="./policy", systems_paths=[str(policy)])
+    assert space.systems_path == str(policy)
+    assert space.systems_paths == [str(policy)]
+
+
+@pytest.mark.parametrize("command", ["predict", "recommend", "runner"])
+@pytest.mark.parametrize("fitted", ["snapshot", "artifact"])
+@pytest.mark.parametrize("matching", [False, True])
+def test_fitted_roles_compare_concrete_releases_without_rewriting_aliases(tmp_path, command, fitted, matching):
+    model = _synthetic_alias_model(tmp_path)
+    raw = _planner_request(None)
+    raw["engine"].update(model=model, backend="sglang", backend_version="current")
+    policies = {}
+    for role in ("prefill", "decode"):
+        version = "0.5.23" if role == "decode" and not matching else "0.5.21"
+        policy = _policy_root(tmp_path / f"{role}-policy", current="unused")
+        (policy / "query_versions.yaml").write_text(f"defaults: {{sglang: {{current: '{version}'}}}}\n")
+        policies[role] = str(policy)
+        if fitted == "snapshot":
+            path = _synthetic_alias_snapshot(tmp_path, model, role, "current")
+            timing = {"estimator_config": {"state_snapshot": {"path": str(path)}}}
+        else:
+            path = _frozen_forest(tmp_path / f"{role}-forest.json", role)
+            timing = {
+                "estimation_mode": "fpm_learned",
+                "estimator_config": {"fpm_learned": {"artifact_path": str(path), "adaptation": "frozen"}},
+            }
+        raw["engine"]["workers"][role].update(
+            parallelism=deepcopy(_DECODE_SHAPE),
+            timing={**timing, "systems_paths": [str(policy)]},
+            kv_cache={"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 1024}},
+        )
+
+    def run():
+        if command != "runner":
+            return _compile_alias_request(raw, command)
+        # Exercise the public Runner boundary independently of compiler checks.
+        same = deepcopy(raw)
+        same["engine"]["workers"]["decode"]["timing"]["systems_paths"] = [policies["prefill"]]
+        spec = prediction_to_replay_spec(_alias_prediction(same))
+        deployment = spec.backend_deployment
+        decode = deepcopy(deployment.decode_engine_args)
+        decode["timing_model"]["config"]["systems_paths"] = [policies["decode"]]
+        spec = replace(spec, backend_deployment=replace(deployment, decode_engine_args=decode))
+        runner = EngineReplayRunnerFactory().create(0)
+        try:
+            result = runner.run(spec)
+            assert result.metrics["completed_requests"] == 8
+        finally:
+            runner.close()
+
+    if not matching:
+        with pytest.raises(ValueError, match=r"backend versions.*prefill.*0\.5\.21.*decode.*0\.5\.23"):
+            run()
+    else:
+        compiled = run()
+        if command == "predict":
+            for args in (compiled.prefill_engine_args, compiled.decode_engine_args):
+                assert args["timing_model"]["config"]["backend_version"] == "current"
+
+
+@pytest.mark.parametrize("command", ["predict", "recommend"])
+def test_afd_snapshot_alias_uses_explicit_default_root_despite_environment(tmp_path, monkeypatch, command):
+    model = _synthetic_alias_model(tmp_path, moe=True)
+    saved = "0.5.21"
+    snapshot = _synthetic_alias_snapshot(tmp_path, model, "prefill", saved, block_size=1)
+    composed = default_systems_path()
+    assert resolve_query_version(_SYSTEM, "sglang", "current", systems_paths=[composed]) == "0.5.23"
+    policy = _policy_root(tmp_path / "policy", current="unused")
+    (policy / "query_versions.yaml").write_text(f"defaults: {{sglang: {{current: '{saved}'}}}}\n")
+    (policy / "data").symlink_to(Path(composed) / "data", target_is_directory=True)
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(policy))
+    raw = _planner_request(None)
+    raw["engine"].update(model=model, backend="sglang", backend_version="current")
+    raw["engine"]["workers"]["prefill"].update(
+        parallelism=deepcopy(_DECODE_SHAPE),
+        kv_cache={"block_size": 1},
+        timing={"systems_paths": [str(policy)], "estimator_config": {"state_snapshot": {"path": str(snapshot)}}},
+    )
+    raw["engine"]["workers"]["decode"] = {
+        "type": "afd",
+        "afd": {"tp_a": 1, "a_batch_size": 12, "num_microbatches": 3},
+        "timing": {"systems_paths": [composed]},
+    }
+    raw["optimization"]["constraints"]["max_candidate_gpus"] = 32
+    if command == "predict":
+        raw["engine"]["workers"]["decode"]["afd"].update(n_a_nodes=1, n_f_nodes=1)
+    with pytest.raises(ValueError, match="backend versions.*AFD/snapshot"):
+        _compile_alias_request(raw, command)
+    # The matching explicit root still constructs and replays natively.
+    raw["engine"]["workers"]["decode"]["timing"]["systems_paths"] = [str(policy)]
+    _compile_alias_request(raw, command)
+    # Unset roots still follow normal native discovery (the environment here).
+    del raw["engine"]["workers"]["decode"]["timing"]["systems_paths"]
+    _compile_alias_request(raw, command)
+    if command == "predict":
+        runner = EngineReplayRunnerFactory().create(0)
+        try:
+            assert runner.run(prediction_to_replay_spec(_alias_prediction(raw))).metrics["completed_requests"] == 8
+        finally:
+            runner.close()
 
 
 @pytest.mark.parametrize("command", ["predict", "recommend"])

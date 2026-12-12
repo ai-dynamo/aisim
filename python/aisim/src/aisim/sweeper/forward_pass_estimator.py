@@ -122,7 +122,6 @@ def resolve_afd_pool_version(model, backend, requested, hardware, topology, meta
     widths: the first catalog root need not be a constructible pool root.
     """
     import aisim_core
-    from aisim_core.sdk.rust_engine_step import _forward_pass_config_json
 
     def pool_diagnostics(payload):
         # Native AFD pools use their supplied roots directly, without the
@@ -155,11 +154,17 @@ def resolve_afd_pool_version(model, backend, requested, hardware, topology, meta
             **metadata.get("estimator", {}),
             **{name: metadata[name] for name in ("attention_backend", "moe_kernel_source") if metadata.get(name)},
         }
+        # Match the native replay wire contract, including string transfer
+        # policies. The SDK JSON helper may substitute an environment root
+        # for an explicit composed-default path; AFD replay uses these roots
+        # verbatim, so both probes must do the same.
+        if isinstance(config.get("transfer_policy"), str):
+            config["transfer_policy"] = [config["transfer_policy"]]
         key = json.dumps(config, sort_keys=True)
         if cache is not None and key in cache:
             versions.add(cache[key])
             continue
-        payload = _forward_pass_config_json(config)
+        payload = key
         diagnostics = pool_diagnostics(payload)
         version = diagnostics["provenance"]["config"]["backend_version"]
         # Replay receives the literal version and the original ordered roots.
@@ -168,7 +173,7 @@ def resolve_afd_pool_version(model, backend, requested, hardware, topology, meta
         replay_config = json.loads(payload)
         # A single effective root cannot switch; avoid reconstructing those
         # pools. Multi-root checks run once per cached pool configuration.
-        if requested != version and len(replay_config["systems_paths"]) > 1:
+        if requested != version and len(replay_config.get("systems_paths") or ()) > 1:
             literal = pool_diagnostics(json.dumps({**replay_config, "backend_version": version}))
             selected_root = diagnostics["provenance"]["selected_systems_root"]
             replay_root = literal["provenance"]["selected_systems_root"]
@@ -202,6 +207,27 @@ def resolve_estimator_policy_alias(config: dict[str, Any], role: str) -> None:
     if alias not in slots:
         raise ValueError(f"cannot resolve engine.backend_version={alias!r} for the {role} role on {system}")
     config["backend_version"] = slots[alias]
+
+
+def require_agreed_backend_versions(versions: dict[str, str]) -> None:
+    """Check concrete versions across roles, ignoring an unknown fitted identity."""
+    known = {role: version for role, version in versions.items() if version != UNKNOWN_IDENTITY}
+    if len(set(known.values())) > 1:
+        raise ForwardPassEstimatorResolutionError(f"inconsistent backend versions across roles: {known}")
+
+
+def require_agreed_estimator_versions(configs: dict[str, dict[str, Any]]) -> None:
+    """Compare deployment releases without changing immutable fitted identities."""
+    known = {role: config for role, config in configs.items() if config["backend_version"] != UNKNOWN_IDENTITY}
+    if len(known) < 2:
+        return  # standalone fitted estimators need no additional data or policy
+    versions = {}
+    for role, config in known.items():
+        config = dict(config)
+        if config.get("estimation_mode") in {"fpm_learned", "fpm_regression"}:
+            resolve_estimator_policy_alias(config, role)
+        versions[role] = config["backend_version"]
+    require_agreed_backend_versions(versions)
 
 
 def prepare_snapshot_companion(config: dict[str, Any], role: str) -> dict[str, Any]:
@@ -260,7 +286,8 @@ class ForwardPassEstimatorResolver:
                     afd_worker_timing(settings, quant=sample.get("quant", {}), estimator=sample.get("estimator", {}))
                 )
                 # The sampler carries effective global estimator settings.
-                metadata["estimator"].setdefault("systems_paths", space.systems_paths)
+                if space.systems_paths is not None:
+                    metadata["estimator"].setdefault("systems_paths", space.systems_paths)
                 versions.add(
                     resolve_afd_pool_version(
                         space.model_name,
@@ -503,13 +530,12 @@ class ForwardPassEstimatorResolver:
             if sample.get(f"{role}_timing_model") is None
         }
         # A regression or learned role may not know its version; the others agree.
-        versions = {spec.backend_version for spec in resolved.values()} - {UNKNOWN_IDENTITY}
+        configs = {role: spec.config for role, spec in resolved.items()}
         if self._search_space.snapshot_version_alias is not None:
             # A snapshot in another searched deployment mode still pins the
             # shared engine identity used by enumeration and memory sizing.
-            versions.add(self._search_space.requested_backend_version(str(sample["backend"])))
-        if len(versions) > 1:
-            raise ForwardPassEstimatorResolutionError(
-                f"Core resolved inconsistent backend versions across candidate roles: {sorted(versions)}"
-            )
+            configs["snapshot"] = {
+                "backend_version": self._search_space.requested_backend_version(str(sample["backend"]))
+            }
+        require_agreed_estimator_versions(configs)
         return resolved

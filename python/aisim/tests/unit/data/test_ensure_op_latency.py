@@ -1264,6 +1264,34 @@ def test_multi_category_preflight_loads_only_operations(two_families, tmp_path, 
         res._ensure_dataset(CONFIG, None)
 
 
+@pytest.mark.parametrize("categories", [("op-latency", "fpm"), ("fpm", "op-latency")])
+@pytest.mark.parametrize("id_owner", ["op-latency", "fpm", "absent"])
+def test_offline_preflight_defers_non_operation_id_validation(two_families, tmp_path, categories, id_owner):
+    from dataclasses import replace
+
+    from .test_fetch import REPO, SHA, FakeTransport, NoNetwork, build_repo
+
+    files = _tree_files(two_families)
+    fpm = build_repo(tmp_path / "fpm")
+    dataset = json.loads(files["catalog/dataset.json"])
+    dataset["categories"].update(json.loads(fpm.pop("catalog/dataset.json"))["categories"])
+    files.update(fpm)
+    files["catalog/dataset.json"] = json.dumps(dataset).encode()
+    ids = {
+        category: json.loads(files[f"catalog/{category}.json"])["entries"][0]["configuration_id"]
+        for category in ("op-latency", "fpm")
+    }
+    pin = DataPin(repo=REPO, revision=SHA, categories=("op-latency",), cache_dir=tmp_path / "cache")
+    ensure_data(CONFIG, pin, transport=FakeTransport(files))  # cache only operation inputs
+    offline = replace(pin, categories=categories, configuration_id=ids.get(id_owner, "absent"), offline=True)
+    out = ensure_data(CONFIG, offline, transport=NoNetwork(), op_latency_only=True)
+    assert set(out.datasets) == {"op-latency"}
+    assert out.downloaded_bytes == 0
+    assert (Path(out.config["systems_paths"][0]) / "h200_sxm.yaml").is_file()
+    with pytest.raises(MissingDataError, match="fpm.*catalog"):
+        ensure_data(CONFIG, offline, transport=NoNetwork())
+
+
 def test_preflight_and_construction_share_one_download_allowance(two_families, tmp_path, monkeypatch):
     from aisim.compiler import prediction_to_replay_spec
     from aisim.config import CorePredictionConfig
