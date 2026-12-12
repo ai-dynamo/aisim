@@ -56,7 +56,10 @@ aisim onboard init --help
 ```
 
 Source installation needs `uv`, Cargo/Rust, and a C/C++ compiler/linker. A missing
-guided command is a build/version mismatch for that workflow. Existing-profile
+guided command is a build/version mismatch for that workflow. CPU-only means no GPU,
+not no build: every `aisim` command, even `--help` and `--version`, and
+`python -m collector.fpm_forward` import AISim's compiled extension. Check an install
+with `python -c 'import aisim._runtime'`. Existing-profile
 consumers such as Example A can skip the `onboard` checks; they use the canonical
 SDK and ordinary prediction in a compatible consumer build. Inspect each later
 subcommand's help before using it. Keep the same activated Bash or Zsh session for the examples. No serving
