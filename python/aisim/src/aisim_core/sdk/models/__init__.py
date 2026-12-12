@@ -30,7 +30,6 @@ import copy
 import importlib
 import json
 import pkgutil
-import warnings
 
 from aisim_core.sdk import common, config
 from aisim_core.sdk.errors import InvalidEngineConfigurationError
@@ -107,13 +106,22 @@ def _apply_forward_model_fpm(model: BaseModel, backend_name: str = "vllm") -> Ba
     if getattr(model, "_nextn", 0) and not has_draft_scheme:
         # MTP's draft cost lives INSIDE the target layers (nextn-scaled op
         # counts) which the AR-collected whole-model curves do not carry, so
-        # fpm would silently price it as plain decode. Draft SCHEMES are
-        # supported below via the hybrid shape: the target folds into the
-        # FpmForward op (verify width mapped to the equivalent-AR point) and
-        # the materialized op-level draft ops ride alongside.
+        # fpm would silently price it as plain decode.
         raise NotImplementedError(
             f"forward_model='fpm' does not support MTP speculative decoding "
             f"(nextn={model._nextn}). Use forward_model='op_level'."
+        )
+    if any(op._name.startswith("draft_") for op in (*model.context_ops, *model.generation_ops)):
+        # A draft network's cost is not in the AR-collected curves either.
+        # AISim 0.15.0 was the last release that priced it by keeping the
+        # scheme's op-level ``draft_`` ops after the whole-model op.
+        raise InvalidEngineConfigurationError(
+            "Hybrid FPM/OP speculative decoding (forward_model='fpm' with OP-based draft operations) "
+            "was removed after AISim 0.15.0. Use Option 1: an ordinary non-SD/STP FPM queried with "
+            "draft_length, or Option 2: a measured SD-round FPM profile matching the execution identity. "
+            "Both options price the complete decode iteration; do not add OP draft cost. "
+            "Pure OP-based SD (forward_model='op_level') remains supported. "
+            "See docs/perf-model/methods/whole-forward.md#hybrid-fpmop-removal-and-migration."
         )
     ple_layers = getattr(getattr(model, "extra_params", None), "ple_layer_ids", ())
     if ple_layers and getattr(model, "_ple_placement", None) == "pinned":
@@ -124,15 +132,9 @@ def _apply_forward_model_fpm(model: BaseModel, backend_name: str = "vllm") -> Ba
         )
     # The ORIGINAL op-level lists stay alive inside the FPM ops as the
     # whole-model roofline (queried in DatabaseMode.SOL at interpolation
-    # time) and as the weight-bytes inventory for memory estimation. For a
-    # draft scheme (hybrid shape) only the TARGET ops fold into the
-    # whole-model op: the scheme's draft cost is not in the AR-collected
-    # curves, so its materialized ``draft_`` ops stay op-level after the
-    # FpmForward lead op (the engine validates and prices this shape).
-    context_ops = [op for op in model.context_ops if not op._name.startswith("draft_")]
-    generation_ops = [op for op in model.generation_ops if not op._name.startswith("draft_")]
-    draft_context_ops = [op for op in model.context_ops if op._name.startswith("draft_")]
-    draft_generation_ops = [op for op in model.generation_ops if op._name.startswith("draft_")]
+    # time) and as the weight-bytes inventory for memory estimation.
+    context_ops = model.context_ops
+    generation_ops = model.generation_ops
     weight_bytes = model.get_resident_weights_bytes()
     from aisim_core.sdk.fpm_identity import execution_identity
 
@@ -157,21 +159,11 @@ def _apply_forward_model_fpm(model: BaseModel, backend_name: str = "vllm") -> Ba
     prefill_op._resident_weight_bytes = resident_weights
     decode_op._resident_weight_bytes = resident_weights
     if has_draft_scheme:
+        # A scheme without a draft network (n-gram) only widens verification:
+        # the decode query maps the verify width to the equivalent-AR point.
         decode_op._verify_width = int(model.verify_width)
-    if draft_context_ops or draft_generation_ops:
-        warnings.warn(
-            "Hybrid FPM/OP speculative decoding (FPM target verification plus OP-based draft estimation) "
-            "is deprecated. Migrate to Option 1: an ordinary non-SD/STP FPM queried with draft_length, "
-            "or Option 2: a measured SD-round FPM profile matching the execution identity. "
-            "Both options price the complete decode iteration; do not add OP draft cost. "
-            "Pure OP-based SD remains supported. The hybrid path remains available until replacements "
-            "cover its callers; no removal release is set. See docs/perf-model/methods/whole-forward.md"
-            "#hybrid-fpmop-deprecation-and-migration.",
-            FutureWarning,
-            stacklevel=3,
-        )
-    model.context_ops = [prefill_op, *draft_context_ops]
-    model.generation_ops = [decode_op, *draft_generation_ops]
+    model.context_ops = [prefill_op]
+    model.generation_ops = [decode_op]
     model.forward_model = "fpm"
     return model
 

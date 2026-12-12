@@ -408,7 +408,7 @@ These report no numeric FPM watts in V1. Latency is unaffected.
 | --- | --- |
 | `estimate_forward_pass_time_ms()` iteration queries | Latency only; the query has no power output. |
 | `fpm_regression` and `fpm_learned` (telemetry-trained), including roles restored from a state snapshot | Latency-only. |
-| Draft-scheme FPM (FPM target with operation-level draft, such as EAGLE-3) | Watts withheld pending qualification. |
+| Draft-scheme FPM (n-gram verification on an FPM target) | Watts withheld pending qualification. |
 | Speculative Option 1 (`draft_length`) and Option 2 (measured SD-round tables) | Latency-only. |
 | A multimodal model with `fpm_interpolation.text_only` | Watts withheld whenever the model has encoder operations, including runs without images and the decode worker of a disaggregated run. |
 | EPD with FPM language-model workers (`language_only`) | Watts withheld, because the deployment would mix op-level encoder energy with FPM energy. |
