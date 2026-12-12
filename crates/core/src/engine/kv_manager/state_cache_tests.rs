@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright contributors to the vLLM project.
 // Tests of a modified Rust simulation of the vLLM v0.29.0
-// (98dff2a81d747d1dba01a47f939f48c3526d4206) align-mode state cache.
+// (98dff2a81d747d1dba01a47f939f48c3526d4206) align-mode state cache and
+// 43b4aaea3e40e20ef53ce2bfecfa1b72060bf2b5 internal prefill checkpoints.
 // Immutable sources and license: THIRD_PARTY_NOTICES.md.
 
 //! Acceptance cases for the manual G1 token/state capacity model.
@@ -1041,7 +1042,7 @@ fn active_state_source_is_not_charged_twice_during_restore_admission() {
     let cost = manager.get_lease_prefill_cost(&query, &reader);
     assert_eq!(cost.cached_tokens, 8);
     assert_eq!(
-        manager.admission_requirement(&reader, 12, &cost, 0),
+        manager.admission_requirement(&reader, &query, &cost, 0, usize::MAX.into()),
         AllocationRequirement::Blocks(3)
     );
     allocated(manager.allocate_lease(reader.owner(), &mut reader, 12, 2));
@@ -1348,6 +1349,297 @@ fn kda_exact_full_prompt_requires_an_actually_executed_replay_boundary() {
 }
 
 #[test]
+fn checkpoint_admission_matches_stepped_chunks_at_prefill_and_resume_boundaries() {
+    let mut manager = manager(64, 4, 1, true);
+    manager.configure_prefix_match_unit(Some(4));
+    manager.state_cache.as_mut().unwrap().prefill_checkpoint = true;
+    // Compare the constant-time admission projection with the actual sequence
+    // of scheduled chunks, including a smaller first-pass budget and junctions.
+    for drop in [false, true] {
+        manager.state_cache.as_mut().unwrap().speculative_blocks = usize::from(drop);
+        manager.state_cache.as_mut().unwrap().mtp_enabled = drop;
+        for prompt in [1, 4, 5, 8, 9, 12, 13] {
+            for known in [prompt, prompt + 1, prompt + 4, prompt + 8] {
+                for start in (0..known).step_by(4) {
+                    for junction in [None, Some(4), Some(8), Some(12)] {
+                        for total in [1, 3, 4, 5, 7, 8, 12] {
+                            for remaining in [1, total / 2 + 1, total] {
+                                let plan = StatePrefillConfig {
+                                    block_size: 4,
+                                    unit: 4,
+                                    token_budget: total,
+                                    prefill_checkpoint: true,
+                                    speculative_drop: drop,
+                                };
+                                let mut position = start;
+                                let mut budget = remaining;
+                                let mut checkpoint_end = None;
+                                while position < known {
+                                    let (tokens, exported) = plan.plan(
+                                        position,
+                                        prompt,
+                                        known,
+                                        (known - position).min(budget),
+                                        junction,
+                                    );
+                                    if exported.is_some() {
+                                        checkpoint_end = Some(position + tokens);
+                                    }
+                                    assert!(tokens > 0 || budget < total);
+                                    position += tokens;
+                                    budget = total;
+                                }
+                                assert_eq!(
+                                    manager.admission_checkpoint_end(
+                                        start,
+                                        prompt,
+                                        known,
+                                        junction,
+                                        PrefillBudget { total, remaining },
+                                    ),
+                                    checkpoint_end,
+                                    "prompt={prompt} known={known} start={start} junction={junction:?} total={total} remaining={remaining} drop={drop}",
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn resumed_block_aligned_prompt_does_not_retain_its_prompt_end() {
+    let mut manager = manager(7, 64, 2, true);
+    manager.configure_prefix_match_unit(Some(64));
+    let owner = Uuid::from_u128(940);
+    let (mut sequence, mut lease) = request(owner, 64, 64, true, 130);
+    while sequence.len() < 193 {
+        let (_, opened_partial) = sequence.generate_token();
+        if opened_partial {
+            lease.append_partial();
+        }
+    }
+    let cost = manager.get_lease_prefill_cost(&sequence, &lease);
+    assert_eq!(cost.cached_tokens, 0);
+    // No stop lies inside this resumed prefill: four token blocks and one
+    // two-block working state suffice, without a retained rotation source.
+    assert_eq!(
+        manager.admission_requirement(&lease, &sequence, &cost, 0, 256.into()),
+        AllocationRequirement::Blocks(6),
+    );
+    allocated(manager.allocate_lease(owner, &mut lease, 193, 0));
+    assert_eq!(manager.num_active_blocks(), 6);
+    manager.finalize_lease_computed_prefix(owner, &mut sequence, &mut lease, 0, 193);
+    manager.finish_lease(owner, lease);
+    clear_reclaimable_and_assert_empty(&mut manager);
+}
+
+#[test]
+fn resumed_admission_reserves_the_first_prefill_checkpoint() {
+    for capacity in [8, 9, 10] {
+        let mut manager = manager(capacity, 64, 2, true);
+        manager.configure_prefix_match_unit(Some(64));
+        manager.state_cache.as_mut().unwrap().prefill_checkpoint = true;
+        let owner = Uuid::from_u128(920);
+        let (mut sequence, mut lease) = request(owner, 65, 64, true, 129);
+        let mut computed = 0;
+        // Build a real decode history, then preempt it at 193 known tokens.
+        for end in [64, 65] {
+            allocated(manager.allocate_lease(owner, &mut lease, end, 0));
+            manager.finalize_lease_computed_prefix(owner, &mut sequence, &mut lease, computed, end);
+            manager.begin_step();
+            computed = end;
+        }
+        while sequence.len() < 193 {
+            let end = sequence.len();
+            allocated(manager.allocate_lease(owner, &mut lease, end, 0));
+            manager.finalize_lease_computed_prefix(owner, &mut sequence, &mut lease, computed, end);
+            manager.begin_step();
+            computed = end;
+            let (_, opened_partial) = sequence.generate_token();
+            if opened_partial {
+                lease.append_partial();
+            }
+        }
+        manager.preempt_lease(owner, &mut lease);
+        clear_reclaimable_and_assert_empty(&mut manager);
+
+        // Model intervening cache pressure followed by a sibling that leaves
+        // only the first 64 tokens and their state reusable.
+        let parent = Uuid::from_u128(921);
+        let (mut seed, mut seed_lease) = request(parent, 65, 64, true, 0);
+        allocated(manager.allocate_lease(parent, &mut seed_lease, 64, 0));
+        manager.finalize_lease_computed_prefix(parent, &mut seed, &mut seed_lease, 0, 64);
+        manager.finish_lease(parent, seed_lease);
+        manager.begin_step();
+        let cost = manager.get_lease_prefill_cost(&sequence, &lease);
+        assert_eq!(cost.cached_tokens, 64);
+        // [64,192) reaches max(prompt,known-1) and exports checkpoint 128.
+        let requirement = manager.admission_requirement(&lease, &sequence, &cost, 0, 128.into());
+        if capacity == 8 {
+            assert_eq!(requirement, AllocationRequirement::Impossible);
+            assert_eq!(lease.allocated_tokens(), 0);
+        } else {
+            assert_eq!(requirement, AllocationRequirement::Blocks(9));
+            lease.set_prefill_checkpoint(Some(128));
+            allocated(manager.allocate_lease(owner, &mut lease, 192, 1));
+            assert_eq!(manager.num_active_blocks(), 9);
+            manager.finalize_lease_computed_prefix(owner, &mut sequence, &mut lease, 64, 192);
+            manager.begin_step();
+            lease.set_prefill_checkpoint(None);
+            allocated(manager.allocate_lease(owner, &mut lease, 193, 0));
+            manager.finalize_lease_computed_prefix(owner, &mut sequence, &mut lease, 192, 193);
+        }
+        manager.finish_lease(owner, lease);
+        clear_reclaimable_and_assert_empty(&mut manager);
+    }
+}
+
+#[test]
+fn resumed_checkpoint_prices_each_allocation_phase() {
+    for warm in [false, true] {
+        for capacity in [9, 10, 11, 12] {
+            let mut manager = manager(capacity, 64, 3, true);
+            manager.configure_prefix_match_unit(Some(64));
+            manager.state_cache.as_mut().unwrap().prefill_checkpoint = true;
+            let owner = Uuid::from_u128(930);
+            let (mut sequence, mut lease) = request(owner, 65, 64, true, 129);
+            let mut computed = 0;
+            for end in [64, 65] {
+                allocated(manager.allocate_lease(owner, &mut lease, end, 0));
+                manager.finalize_lease_computed_prefix(
+                    owner,
+                    &mut sequence,
+                    &mut lease,
+                    computed,
+                    end,
+                );
+                manager.begin_step();
+                computed = end;
+            }
+            while sequence.len() < 193 {
+                let end = sequence.len();
+                allocated(manager.allocate_lease(owner, &mut lease, end, 0));
+                manager.finalize_lease_computed_prefix(
+                    owner,
+                    &mut sequence,
+                    &mut lease,
+                    computed,
+                    end,
+                );
+                manager.begin_step();
+                computed = end;
+                let (_, opened_partial) = sequence.generate_token();
+                if opened_partial {
+                    lease.append_partial();
+                }
+            }
+            manager.preempt_lease(owner, &mut lease);
+            clear_reclaimable_and_assert_empty(&mut manager);
+
+            if warm {
+                let parent = Uuid::from_u128(931);
+                let (mut seed, mut seed_lease) = request(parent, 65, 64, true, 0);
+                allocated(manager.allocate_lease(parent, &mut seed_lease, 64, 0));
+                manager.finalize_lease_computed_prefix(parent, &mut seed, &mut seed_lease, 0, 64);
+                manager.begin_step();
+                if capacity >= 12 {
+                    let active_cost = manager.get_lease_prefill_cost(&sequence, &lease);
+                    assert_eq!(active_cost.cached_tokens, 64);
+                    assert_eq!(active_cost.active_cached_tokens, 64);
+                    // First: 3 token + working + checkpoint, less one active
+                    // token page = 8 new blocks. Later: 4 token + two working
+                    // states, less that same page = 9, after the checkpoint.
+                    assert_eq!(
+                        manager.admission_requirement(
+                            &lease,
+                            &sequence,
+                            &active_cost,
+                            0,
+                            128.into()
+                        ),
+                        AllocationRequirement::Blocks(9)
+                    );
+                }
+                manager.finish_lease(parent, seed_lease);
+                manager.begin_step();
+            }
+            let cost = manager.get_lease_prefill_cost(&sequence, &lease);
+            let start = if warm { 64 } else { 0 };
+            assert_eq!(cost.cached_tokens, start);
+            // Both plans stop at 192, exporting checkpoint 128. Only the
+            // warm first pass also holds a restored state source (3 blocks).
+            let budget = if warm { 128 } else { 192 };
+            let first_peak = if warm { 12 } else { 9 };
+            let peak = first_peak.max(10); // final token page + two states
+            let requirement =
+                manager.admission_requirement(&lease, &sequence, &cost, 0, budget.into());
+            if capacity < peak {
+                assert_eq!(requirement, AllocationRequirement::Impossible);
+                assert_eq!(lease.allocated_tokens(), 0);
+            } else {
+                assert_eq!(requirement, AllocationRequirement::Blocks(first_peak));
+                lease.set_prefill_checkpoint(Some(128));
+                allocated(manager.allocate_lease(owner, &mut lease, 192, start / 64));
+                assert_eq!(manager.num_active_blocks(), first_peak);
+                manager.finalize_lease_computed_prefix(
+                    owner,
+                    &mut sequence,
+                    &mut lease,
+                    start,
+                    192,
+                );
+                manager.begin_step();
+                lease.set_prefill_checkpoint(None);
+                allocated(manager.allocate_lease(owner, &mut lease, 193, 0));
+                assert_eq!(manager.num_active_blocks(), 10);
+                manager.finalize_lease_computed_prefix(owner, &mut sequence, &mut lease, 192, 193);
+            }
+            manager.finish_lease(owner, lease);
+            clear_reclaimable_and_assert_empty(&mut manager);
+        }
+    }
+}
+
+#[test]
+fn kda_partial_restore_releases_source_before_later_prefill_peak() {
+    let mut manager = manager(7, 6, 1, true);
+    manager.configure_prefix_match_unit(Some(2));
+    let seed = Uuid::from_u128(640);
+    let (mut sequence, mut lease) = fine_request(seed, 17, 6, 2, 0);
+    let mut start = 0;
+    for end in [6, 12, 16, 17] {
+        allocated(manager.allocate_lease(seed, &mut lease, end, 0));
+        manager.finalize_lease_computed_prefix(seed, &mut sequence, &mut lease, start, end);
+        manager.begin_step();
+        start = end;
+    }
+    manager.finish_lease(seed, lease);
+    let owner = Uuid::from_u128(641);
+    let (mut query, mut reader) = fine_request(owner, 29, 6, 2, 0);
+    let cost = manager.get_lease_prefill_cost(&query, &reader);
+    assert_eq!(cost.cached_tokens, 16);
+    // Restore: 3 token pages + source tail + source state + destination = 6.
+    // Later: 5 token pages + two working states = 7, after releasing the tail.
+    assert_eq!(
+        manager.admission_requirement(&reader, &query, &cost, 0, 8.into()),
+        AllocationRequirement::Blocks(7)
+    );
+    let mut start = 16;
+    for (end, expected_active) in [(18, 6), (24, 6), (28, 7), (29, 7)] {
+        allocated(manager.allocate_lease(owner, &mut reader, end, if start == 16 { 8 } else { 0 }));
+        assert_eq!(manager.num_active_blocks(), expected_active);
+        manager.finalize_lease_computed_prefix(owner, &mut query, &mut reader, start, end);
+        manager.begin_step();
+        start = end;
+    }
+    manager.finish_lease(owner, reader);
+    clear_reclaimable_and_assert_empty(&mut manager);
+}
+
+#[test]
 fn kda_partial_restore_accounts_for_source_page_and_private_copy_atomically() {
     let mut manager = manager(5, 6, 1, true);
     manager.configure_prefix_match_unit(Some(2));
@@ -1366,7 +1658,7 @@ fn kda_partial_restore_accounts_for_source_page_and_private_copy_atomically() {
     let cost = manager.get_lease_prefill_cost(&query, &reader);
     assert_eq!(cost.cached_tokens, 16);
     assert_eq!(
-        manager.admission_requirement(&reader, 17, &cost, 0),
+        manager.admission_requirement(&reader, &query, &cost, 0, usize::MAX.into()),
         AllocationRequirement::Impossible
     );
     let before = (manager.num_active_blocks(), manager.num_inactive_blocks());
@@ -1745,7 +2037,7 @@ fn whole_prompt_state_admission_and_chunk_allocation_charge_physical_width() {
         let cost = manager.get_lease_prefill_cost(&request, &lease);
         assert_eq!(cost.cached_tokens, 4);
         assert_eq!(
-            manager.admission_requirement(&lease, 13, &cost, 0),
+            manager.admission_requirement(&lease, &request, &cost, 0, usize::MAX.into()),
             AllocationRequirement::Blocks(12)
         );
         assert_eq!(manager.num_active_blocks(), 0);
