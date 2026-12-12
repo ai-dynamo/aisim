@@ -1638,8 +1638,11 @@ artifact validation applies to learned companions of snapshots that record eithe
 a literal version or an alias.
 Roles that retain an alias in a fitted identity must still agree on its concrete
 deployment release; matching alias strings alone do not establish agreement.
-Once standalone learned artifacts are validated, one shared authored alias
-with no policy roots needs no further operation-data lookup for agreement or replay.
+Once standalone learned artifacts on the same hardware system are validated,
+one shared authored alias with no policy roots needs no further operation-data
+lookup for agreement or replay. Rootless learned roles on different systems
+resolve that alias under each system's policy and reject different releases;
+this policy lookup does not require operation tables.
 Packed snapshot data does not define this policy: it covers only the saved
 system and cannot establish the fleet-wide `next` slot. Ordinary roles must
 resolve the original alias to the same version through their actual estimator

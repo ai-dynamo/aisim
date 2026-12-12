@@ -233,15 +233,26 @@ def require_agreed_estimator_versions(
         return next((config["backend_version"] for config in known.values()), None)
     from aisim_core.sdk.rust_engine_step import _carries_state_snapshot, _names_systems_paths
 
-    if len({config["backend_version"] for config in known.values()}) == 1 and all(
-        config.get("estimation_mode") == "fpm_learned"
-        and not config.get("systems_paths")
-        and not _names_systems_paths(config)
-        and not _carries_state_snapshot(config.get("estimator_config"))
-        for config in configs.values()
+    systems = {
+        hardware_by_role.get(role, UNKNOWN_IDENTITY)
+        if config.get("system", UNKNOWN_IDENTITY) == UNKNOWN_IDENTITY and hardware_by_role is not None
+        else config.get("system", UNKNOWN_IDENTITY)
+        for role, config in known.items()
+    }
+    if (
+        len(systems) == 1
+        and UNKNOWN_IDENTITY not in systems
+        and len({config["backend_version"] for config in known.values()}) == 1
+        and all(
+            config.get("estimation_mode") == "fpm_learned"
+            and not config.get("systems_paths")
+            and not _names_systems_paths(config)
+            and not _carries_state_snapshot(config.get("estimator_config"))
+            for config in configs.values()
+        )
     ):
-        # Standalone artifacts already validated this shared authored identity.
-        # No operation dataset is needed just to compare identical spellings.
+        # The same rootless system has one policy, so its shared authored alias
+        # needs no lookup. Different systems must compare concrete releases.
         return next(iter(known.values()))["backend_version"]
     versions = {}
     for role, config in known.items():

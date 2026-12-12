@@ -887,8 +887,10 @@ def _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics
     authored_version = (
         bool(identities)
         and not deployment.afd_roles
+        and len({identity.get("system") for identity in identities}) == 1
         and all(
             identity.get("estimation_mode") == "fpm_learned"
+            and identity.get("system") not in {None, UNKNOWN_IDENTITY}
             and not identity.get("systems_paths")
             and not _names_systems_paths(identity)
             and not identity.get("estimator_config", {}).get("state_snapshot")

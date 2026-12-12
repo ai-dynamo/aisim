@@ -802,7 +802,7 @@ def _slot_version(
     overrides = (document.get("overrides") or {}).get(system, {}).get(backend)
     entry = overrides if overrides is not None else (document.get("defaults") or {}).get(backend)
     if not entry or not entry.get("current"):
-        if requested is None:  # no authored policy: the latest version the dataset holds
+        if requested is None and held:  # no authored policy: the latest version the dataset holds
             return max(held, key=_version_sort_tuple)
         raise MissingDataError(
             f"no queryable versions are defined for {backend} on {system}; cannot resolve {requested!r}"

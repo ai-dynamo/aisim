@@ -2401,12 +2401,20 @@ def test_original_alias_is_checked_on_every_snapshot_and_companion(tmp_path, com
     _compile_alias_request(raw, command)
 
 
-def test_two_standalone_learned_roles_need_no_default_operation_dataset(tmp_path, monkeypatch):
+@pytest.mark.parametrize("consumer", ["agreement", "compiler", "replay"])
+@pytest.mark.parametrize(
+    "decode_system,decode_version", [("h200_sxm", "1.0"), ("b200_sxm", "1.0"), ("b200_sxm", "2.0")]
+)
+def test_rootless_learned_roles_compare_hardware_policies_without_operation_tables(
+    tmp_path, monkeypatch, consumer, decode_system, decode_version
+):
     from aisim.compiler import _pin_estimator_version_aliases
+    from aisim.sweeper.forward_pass_estimator import require_agreed_estimator_versions
 
     model = _synthetic_alias_model(tmp_path)
     raw = _planner_request(None)
     raw["engine"].update(model=model, backend="sglang", backend_version="current")
+    raw["engine"]["workers"]["decode"]["hardware"] = decode_system
     for role, worker in raw["engine"]["workers"].items():
         artifact = _frozen_forest(tmp_path / f"{role}.json", role)
         worker.update(
@@ -2418,11 +2426,8 @@ def test_two_standalone_learned_roles_need_no_default_operation_dataset(tmp_path
             kv_cache={"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 1024}},
         )
 
-    def no_default():
-        pytest.fail("standalone frozen artifacts must not load the default operation dataset")
-
     # Hardware preflight has already run when the compiler compares the
-    # validated artifacts. The agreement step must not expand default roots.
+    # validated artifacts. Exercise the supported rootless Core configuration.
     prediction = _alias_prediction(raw)
     spec = prediction_to_replay_spec(prediction)
     deployment = spec.backend_deployment
@@ -2442,10 +2447,52 @@ def test_two_standalone_learned_roles_need_no_default_operation_dataset(tmp_path
         updates[field] = args
         metadata[role] = {**metadata[role], "config": config, "selection": diagnostics}
     spec = replace(spec, backend_deployment=replace(deployment, **updates, performance_model_metadata=metadata))
-    monkeypatch.setattr("aisim_core.sdk.rust_engine_step._default_systems_root", no_default)
-    monkeypatch.setattr("aisim_core.data.default_systems.default_systems_path", no_default)
+    if decode_system == "h200_sxm":
+
+        def default_root():
+            pytest.fail("same-system frozen artifacts must not load the default operation dataset")
+    else:
+        # A real policy with hardware-specific overrides, and no operation
+        # tables. Identical authored aliases need not mean the same release.
+        policy = _policy_root(tmp_path / "policy", current="1.0")
+        shutil.copy(Path(default_systems_path()) / f"{decode_system}.yaml", policy)
+        (policy / "query_versions.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "defaults": {"sglang": {"current": "1.0"}},
+                    "overrides": {decode_system: {"sglang": {"current": decode_version}}},
+                }
+            )
+        )
+
+        def default_root():
+            return str(policy)
+
+    monkeypatch.setattr("aisim_core.sdk.rust_engine_step._default_systems_root", default_root)
+    monkeypatch.setattr("aisim_core.data.default_systems.default_systems_path", default_root)
     monkeypatch.setattr("aisim_core.sdk.perf_database._SYSTEMS_PATHS", None)
-    spec = replace(spec, backend_deployment=_pin_estimator_version_aliases(spec.backend_deployment, prediction.engine))
+    configs = spec.backend_deployment.performance_model_metadata
+    if decode_version == "2.0":
+        with pytest.raises(ValueError, match="inconsistent backend versions.*prefill.*1.0.*decode.*2.0"):
+            if consumer == "agreement":
+                require_agreed_estimator_versions({role: value["config"] for role, value in configs.items()})
+            elif consumer == "compiler":
+                _pin_estimator_version_aliases(spec.backend_deployment, prediction.engine)
+            else:
+                runner = EngineReplayRunnerFactory().create(0)
+                try:
+                    runner.run(spec)
+                finally:
+                    runner.close()
+        return
+    if consumer == "agreement":
+        assert require_agreed_estimator_versions({role: value["config"] for role, value in configs.items()}) == (
+            "current" if decode_system == "h200_sxm" else "1.0"
+        )
+    elif consumer == "compiler":
+        spec = replace(
+            spec, backend_deployment=_pin_estimator_version_aliases(spec.backend_deployment, prediction.engine)
+        )
     assert spec.backend_deployment.backend_version == "current"
     for args in (spec.backend_deployment.prefill_engine_args, spec.backend_deployment.decode_engine_args):
         assert args["timing_model"]["config"]["backend_version"] == "current"

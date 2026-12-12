@@ -1131,6 +1131,33 @@ def test_a_valid_policy_without_an_applicable_entry_keeps_the_latest_held_versio
     )
 
 
+@pytest.mark.parametrize("current", [None, "1.0"])
+def test_omitted_learned_version_without_operation_rows_needs_a_policy_candidate(native_dataset, tmp_path, current):
+    _, systems, native_config = native_dataset
+    (systems / "query_versions.yaml").write_text(
+        "schema_version: 1\noverrides: {}\n"
+        + ("defaults: {}\n" if current is None else f"defaults: {{vllm: {{current: '{current}', previous: null}}}}\n")
+    )
+    published = tmp_path / "policy-published"
+    _build(systems, published)
+    config = {
+        "model": native_config.model,
+        "system": "b200_sxm",
+        "backend": "vllm",
+        "estimation_mode": "fpm_learned",
+        "fallback_policy": "deny",
+    }
+    if current is None:
+        with pytest.raises(MissingDataError, match="no queryable versions.*vllm.*b200_sxm") as caught:
+            ensure_data(config, _pin(published, tmp_path))
+        assert caught.value.code == "missing-data"
+    else:
+        resolved = ensure_data(config, _pin(published, tmp_path))
+        assert resolved.config["backend_version"] == current
+        assert resolved.datasets["op-latency"]["usage"] == "version-policy"
+        assert "op-latency" not in resolved.roots
+
+
 @pytest.mark.parametrize(
     "command,categories",
     [
