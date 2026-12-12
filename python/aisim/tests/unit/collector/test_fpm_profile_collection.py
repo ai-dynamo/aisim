@@ -1790,6 +1790,71 @@ def test_legacy_resume_renders_pending_cells_with_verified_hardware(
     validate_saved_plan(json.loads(plan_path.read_text()))
 
 
+@pytest.mark.parametrize("entry_point", ["cli", "runner", "guided_all"])
+@pytest.mark.parametrize("missing_cell", ["selected", "unselected"])
+def test_legacy_smoke_resume_checks_only_selected_cell_placement(
+    tmp_path, monkeypatch, hardware_profile, no_models_or_timing_data, entry_point, missing_cell
+):
+    from types import SimpleNamespace
+
+    from collector.fpm_forward import entry
+    from collector.fpm_forward.runtime_memory import saved_plan_sha256
+
+    current = _plan(hardware_profile)
+    saved = current.to_dict()
+    saved.pop("system_spec")
+    saved["sha256"] = saved_plan_sha256(saved)
+    artifacts = tmp_path / "artifacts"
+    campaign = artifacts / saved["sha256"][:16] / "smoke"
+    campaign.mkdir(parents=True)
+    (campaign / "collection-plan.json").write_text(json.dumps(saved))
+    checkpoint_dir = tmp_path / "checkpoints"
+    checkpoint_dir.mkdir()
+    entries = {cell.cell_id: {"status": "passed", "attempt_id": "retained"} for cell in current.cells[:2]}
+    checkpoint = {"schema": runner.CHECKPOINT_SCHEMA, "plan_sha256": saved["sha256"], "cells": entries}
+    path = checkpoint_dir / "fpm_forward_smoke.json"
+    path.write_text(json.dumps(checkpoint))
+    retained = current.cells[1] if missing_cell == "selected" else current.cells[0]
+    directory = campaign / "cells" / retained.cell_id
+    directory.mkdir(parents=True)
+    runner._render_cell(current, retained, directory, {})
+    monkeypatch.setattr(runner, "_cell_runner", lambda *a: pytest.fail("resume must not launch workers"))
+    monkeypatch.setattr(entry, "resolve_inputs", lambda *_: (current, {}))
+    args = SimpleNamespace(
+        limit=None if entry_point == "guided_all" else 1,
+        smoke=True,
+        resume=True,
+        checkpoint_dir=str(checkpoint_dir),
+        fpm_artifact_root=str(artifacts),
+    )
+
+    def resume():
+        if entry_point in {"cli", "guided_all"}:
+            plan, _ = entry.resolve_run_inputs(args, None, smoke_all_cells=entry_point == "guided_all")
+            assert plan.sha256 == saved["sha256"]
+        else:
+            assert (
+                runner.run_collection(
+                    current,
+                    generator_overrides={},
+                    checkpoint_dir=str(checkpoint_dir),
+                    artifact_root=str(artifacts),
+                    resume=True,
+                    retry_failed=False,
+                    smoke=True,
+                    cell_limit=1,
+                )
+                == []
+            )
+
+    if missing_cell == "selected" or entry_point == "guided_all":
+        with pytest.raises(ValueError, match="node layout cannot be verified"):
+            resume()
+    else:
+        resume()
+        assert json.loads(path.read_text())["cells"] == entries
+
+
 @pytest.mark.parametrize("observed_nodes", [None, 1, 2])
 def test_legacy_equal_capacity_hardware_uses_verified_probe_placement(
     tmp_path, monkeypatch, no_models_or_timing_data, observed_nodes

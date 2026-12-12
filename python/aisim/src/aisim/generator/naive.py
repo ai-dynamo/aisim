@@ -208,6 +208,7 @@ def _estimate_model_weight_bytes(
     backend_version: str | None = None,
     system: str | None = None,
     systems_paths: str | list[str] | None = None,
+    system_spec: dict[str, Any] | None = None,
     model_metadata: dict[str, Any] | None = None,
 ) -> int:
     """
@@ -227,6 +228,7 @@ def _estimate_model_weight_bytes(
         backend_version: Serving backend release for config-only sizing.
         system: Deployment target for checkpoint execution dtype.
         systems_paths: Directories containing the target's system specification.
+        system_spec: Selected hardware, taking precedence over ambient system roots.
         model_metadata: Optional dictionary populated with the detected
             ``architecture`` and ``is_moe`` values from the same config used
             for sizing.
@@ -277,6 +279,7 @@ def _estimate_model_weight_bytes(
                 pp_size=1,
                 system=system,
                 systems_paths=systems_paths,
+                system_spec=system_spec,
             )
             if backend == "vllm" and os.path.isdir(model_path):
                 # Local checkpoint metadata can change between generator requests.
@@ -513,6 +516,7 @@ def build_naive_generator_params(
             backend=backend_name,
             backend_version=backend_version,
             system=system_name,
+            system_spec=hardware_spec,
             model_metadata=model_metadata,
         )
 

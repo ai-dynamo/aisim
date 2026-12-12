@@ -834,6 +834,16 @@ def validate_probe_node_layout(provenance, root: Path, system_spec, total_gpus: 
         raise ValueError("formal collection hardware node layout differs from the accepted runtime probe")
 
 
+def _canonical_probe_context(root: Path, references, launch) -> dict[str, Any]:
+    """Retain one real phase context for a verified multi-phase attempt."""
+    canonical_phase = collection_phases(launch.get("worker_type"))[0]
+    for reference in references:
+        context = read_json(_verified_artifact(root, reference))
+        if context.get("phase") == canonical_phase:
+            return context
+    raise ValueError("accepted runtime probe evidence is missing its canonical phase context")
+
+
 def load_collection_probe_context(path: Path, configuration: str) -> dict[str, Any]:
     """Read a probe context, or recover an older import's SHA-bound rendered placement."""
     document = read_json(path)
@@ -920,7 +930,10 @@ def load_collection_probe_context(path: Path, configuration: str) -> dict[str, A
             root,
             ParallelTopology(**launch["topology"]).total_gpus,
         )
-        return {**document, "node_layout": layout}
+        # Both phase contexts qualify the same attempt. Always retain its first
+        # serving phase so choosing the decode file cannot change the plan hash.
+        context = _canonical_probe_context(root, contexts, launch)
+        return {**context, "node_layout": layout}
     from .runtime_observations import validate_observations
 
     index = path.parent / "observations.json"
@@ -932,7 +945,7 @@ def load_collection_probe_context(path: Path, configuration: str) -> dict[str, A
     proof = result["provenance"]
     topology = ParallelTopology(**document["topology"])
     layout = probe_node_layout(proof, index.parent, topology.total_gpus)
-    context = read_json(_verified_artifact(index.parent, proof["launch_artifacts"][0]))
+    context = _canonical_probe_context(index.parent, proof["launch_artifacts"], document)
     return {**context, "node_layout": layout}
 
 

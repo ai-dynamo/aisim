@@ -643,6 +643,8 @@ class FPMCollectionPlan(CollectionEvidence):
     _system_spec_json: str | None = field(default=None, repr=False)
     # A verified resume can bind hardware without rewriting a historical plan's identity.
     _execution_system_spec_json: str | None = field(default=None, repr=False)
+    # Readiness compares against current admission even when execution keeps a legacy hash.
+    _resume_comparison_plan: FPMCollectionPlan | None = field(default=None, repr=False, compare=False)
 
     @property
     def system_spec(self) -> dict[str, Any] | None:

@@ -262,7 +262,7 @@ def _resolve_inputs(
     return plan, generator_overrides
 
 
-def resolve_run_inputs(args: argparse.Namespace, case_plan) -> ResolvedFPMInputs:
+def resolve_run_inputs(args: argparse.Namespace, case_plan, *, smoke_all_cells: bool = False) -> ResolvedFPMInputs:
     """Validate execution-only arguments and resolve an immutable FPM plan."""
 
     if args.limit is not None and not args.smoke:
@@ -270,8 +270,10 @@ def resolve_run_inputs(args: argparse.Namespace, case_plan) -> ResolvedFPMInputs
     if args.limit is not None and args.limit < 1:
         raise ValueError("fpm_forward --limit must be a positive cell count")
     plan, overrides = resolve_inputs(args, case_plan)
+    if smoke_all_cells and args.smoke and args.limit is None:
+        args.limit = len(plan.cells)
     if args.resume:
-        from .runner import resume_legacy_profile_plan
+        from .runner import _target_cells, resume_legacy_profile_plan
 
         filename = "fpm_forward_smoke.json" if args.smoke else "fpm_forward.json"
         plan = resume_legacy_profile_plan(
@@ -281,6 +283,7 @@ def resolve_run_inputs(args: argparse.Namespace, case_plan) -> ResolvedFPMInputs
             smoke=args.smoke,
             generator_overrides=overrides,
             publish_database=True,
+            placement_cell_ids={cell.cell_id for cell in _target_cells(plan, smoke=args.smoke, cell_limit=args.limit)},
         )
     return plan, overrides
 

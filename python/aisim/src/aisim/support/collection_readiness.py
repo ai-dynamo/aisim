@@ -304,6 +304,8 @@ def assess_readiness(
     selected_runtime_errors = {}
     blockers = []
     requires_runtime = runtime_probe_manifest(request) is not None
+    if expected_plan is not None:
+        expected_plan = expected_plan._resume_comparison_plan or expected_plan
     for smoke in (True, False):
         checkpoint_path = checkpoint_root / ("fpm_forward_smoke.json" if smoke else "fpm_forward.json")
         if not checkpoint_path.exists():
@@ -388,11 +390,9 @@ def assess_readiness(
             report["errors"].append(str(error))
             blockers.append(f"{report['kind']}: {error}")
     if expected_plan is None and len({item["plan_sha256"] for item in selected.values()}) > 1:
-        # A read-only check can use the verified current formal archive as the
+        # A read-only check can use a verified hardware-bound archive as the
         # comparison source, without resolving models or creating a new plan.
-        expected_plan = next(
-            (plan for plan, _, _, smoke in sources if not smoke and plan.system_spec is not None), None
-        )
+        expected_plan = next((plan for plan, _, _, _ in reversed(sources) if plan.system_spec is not None), None)
         if expected_plan is None:
             blockers.append("selected phase evidence belongs to different frozen runtime/launch plans")
     if expected_plan is not None:

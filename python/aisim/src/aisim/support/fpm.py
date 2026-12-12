@@ -225,7 +225,7 @@ def _resolve_execution(command: list[str], *, preview_request: SupportRequest | 
             model_cases_path=args.model_cases,
         )
         if preview_request is None:
-            resolved = resolve_run_inputs(args, case_plan)
+            resolved = resolve_run_inputs(args, case_plan, smoke_all_cells=True)
         else:
             import yaml
             from collector.fpm_forward.entry import resolve_preview_inputs

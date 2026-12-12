@@ -938,6 +938,7 @@ def _retained_collector_hardware_matches(
 
     spec = _collection_hardware_spec(hardware, system, system_spec=system_spec)
     verified = False
+    formal_cell_ids = set()
     # A committed formal publication closes the campaign, including smoke.
     # Check it before asking for placement files that may already be pruned.
     for name in ("fpm_forward.json", "fpm_forward_smoke.json"):
@@ -973,7 +974,11 @@ def _retained_collector_hardware_matches(
             # A verified formal publication is terminal even after raw placement
             # evidence is reclaimed. Nonterminal attempts still need manifests.
             return True
+        if checkpoint.name == "fpm_forward.json":
+            formal_cell_ids = set(saved.get("cells", {}))
         for cell in plan.cells:
+            if checkpoint.name == "fpm_forward_smoke.json" and cell.cell_id in formal_cell_ids:
+                continue  # Formal attempts supersede smoke placement, including failed attempts.
             entry = saved.get("cells", {}).get(cell.cell_id)
             if entry is None:
                 continue

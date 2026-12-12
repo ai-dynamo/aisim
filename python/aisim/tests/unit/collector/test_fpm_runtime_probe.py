@@ -741,6 +741,32 @@ def _completed_cli_probe(tmp_path, launch, manifest):
     return output / phase["launch_manifest"]["path"]
 
 
+def test_collection_plan_is_independent_of_selected_probe_phase(tmp_path):
+    from collector.fpm_forward import cli, entry, runner, runtime_probe
+    from collector.model_cases import build_collection_case_plan
+
+    argv, extra, _ = _formal_cli_inputs(tmp_path)
+    prefill_path = Path(extra[extra.index("--fpm-runtime-launch") + 1])
+    root = next(parent for parent in prefill_path.parents if (parent / "observations.json").is_file())
+    index = json.loads((root / "observations.json").read_text())
+    attempt = index["configurations"]["tp4"]["attempts"][0]
+    contexts, plans = [], []
+    for phase in ("prefill", "decode"):
+        path = root / attempt["phases"][phase]["launch_manifest"]["path"]
+        contexts.append(runtime_probe.load_collection_probe_context(path, "tp4"))
+        extra[extra.index("--fpm-runtime-launch") + 1] = str(path)
+        args = cli._parser().parse_args([*argv, *extra])
+        cases = build_collection_case_plan(backend="vllm", model_path=args.model_path, gpu_type=args.gpu)
+        plans.append(entry.resolve_inputs(args, cases)[0])
+    assert contexts[0] == contexts[1]
+    assert contexts[0]["phase"] == "prefill"
+    assert plans[0].to_dict() == plans[1].to_dict()
+    checkpoint = tmp_path / "resume.json"
+    payload = {"schema": runner.CHECKPOINT_SCHEMA, "plan_sha256": plans[0].sha256, "cells": {}}
+    checkpoint.write_text(json.dumps(payload))
+    assert runner._load_checkpoint(checkpoint, plans[1], True) == payload
+
+
 @pytest.mark.parametrize("override_source", ["env", "sdk"])
 def test_explicit_probe_hardware_qualifies_custom_collection_layout(tmp_path, monkeypatch, override_source):
     from collector.fpm_forward import cli, entry, runner, runtime_probe

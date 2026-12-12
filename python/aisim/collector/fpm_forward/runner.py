@@ -2433,7 +2433,11 @@ def resume_legacy_profile_plan(
                         if publish_database and not smoke and _validated_terminal_database(historical, previous):
                             # The committed database binds identity and attempts;
                             # pruning cell manifests does not reopen collection.
-                            return replace(historical, _execution_system_spec_json=json.dumps(plan.system_spec))
+                            return replace(
+                                historical,
+                                _execution_system_spec_json=json.dumps(plan.system_spec),
+                                _resume_comparison_plan=plan,
+                            )
                         # The legacy hash did not bind hardware. Retained cells
                         # may have run with a different node count even when
                         # memory admission and every other plan input match.
@@ -2460,7 +2464,11 @@ def resume_legacy_profile_plan(
                                     f"legacy retained cell {cell.cell_id!r} node layout differs from selected hardware;"
                                     " use a fresh collection directory"
                                 )
-                        return replace(historical, _execution_system_spec_json=json.dumps(plan.system_spec))
+                        return replace(
+                            historical,
+                            _execution_system_spec_json=json.dumps(plan.system_spec),
+                            _resume_comparison_plan=plan,
+                        )
     return plan
 
 
@@ -2873,6 +2881,18 @@ def run_collection(
         )
 
 
+def _target_cells(plan: FPMCollectionPlan, *, smoke: bool, cell_limit: int | None) -> tuple[FPMCell, ...]:
+    """Select the same execution and retained-placement scope at every entry point."""
+    if cell_limit:
+        return plan.cells[:cell_limit]
+    if smoke:
+        first_cells: dict[str, FPMCell] = {}
+        for cell in plan.cells:
+            first_cells.setdefault(cell.workload_kind, cell)
+        return tuple(first_cells.values())
+    return plan.cells
+
+
 def _run_collection_impl(
     plan: FPMCollectionPlan,
     *,
@@ -2917,6 +2937,7 @@ def _run_collection_impl(
             smoke=smoke,
             generator_overrides=generator_overrides,
             publish_database=publish_database,
+            placement_cell_ids={cell.cell_id for cell in _target_cells(plan, smoke=smoke, cell_limit=cell_limit)},
         )
         root = Path(artifact_root).expanduser().resolve() / plan.sha256[:16]
         if smoke:
@@ -3013,17 +3034,7 @@ def _run_collection_impl(
     sglang_plan = getattr(plan, "backend", "vllm") == "sglang"
     sglang_runtime = sorted(runtime_exec.parent.glob(_SGLANG_RUNTIME_GLOB)) if sglang_plan else []
     adapter = _ADAPTER_DIRS.get(getattr(getattr(plan, "capability", None), "architecture", None))
-    # A limit of 0 is no limit.
-    if cell_limit:
-        target_cells = plan.cells[:cell_limit]
-    elif smoke:
-        # The first cell of each phase that the plan collects.
-        first_cells: dict[str, FPMCell] = {}
-        for cell in plan.cells:
-            first_cells.setdefault(cell.workload_kind, cell)
-        target_cells = tuple(first_cells.values())
-    else:
-        target_cells = plan.cells
+    target_cells = _target_cells(plan, smoke=smoke, cell_limit=cell_limit)
 
     def all_target_cells_passed() -> bool:
         return all(checkpoint["cells"].get(cell.cell_id, {}).get("status") == "passed" for cell in target_cells)
