@@ -5,12 +5,15 @@
 
 from __future__ import annotations
 
+import argparse
 import copy
 import email.utils
 import errno
+import functools
 import io
 import json
 import os
+import shlex
 import urllib.error
 from email.message import Message
 from pathlib import Path
@@ -21,6 +24,7 @@ from aisim_core.sdk import hf_model_files as hf
 from aisim_core.sdk import utils
 from aisim_core.sdk.common import DefaultHFModels
 from aisim_core.sdk.hf_model_files import default_cache_root as real_default_cache_root
+from tests.private_configs import PRIVATE_CONFIG_NAMES
 
 pytestmark = pytest.mark.unit
 
@@ -45,11 +49,31 @@ def _bundled_config(name):
     return json.loads((_get_model_config_path() / f"{name}_config.json").read_text())
 
 
-# Real checkpoint metadata, so validation runs the model parser on what a run would read.
-LLAMA4 = _bundled_config("meta-llama--Llama-4-Scout-17B-16E-Instruct")
-PROCESSOR = LLAMA4.pop("image_processor_config")  # served as the separate preprocessor_config.json
-QWEN_VL = _bundled_config("Qwen--Qwen3-VL-2B-Instruct")
-KIMI = _bundled_config("moonshotai--Kimi-K2.5")
+# AISim does not distribute these configurations, so they may be absent. They are read on first use:
+# only the tests that need one are then skipped (tests/private_configs.py).
+@functools.cache
+def qwen_vl_config():
+    return _bundled_config("Qwen--Qwen3-VL-2B-Instruct")
+
+
+@functools.cache
+def _llama4_documents():
+    config = _bundled_config("meta-llama--Llama-4-Scout-17B-16E-Instruct")
+    processor = config.pop("image_processor_config")  # served as the separate preprocessor_config.json
+    return config, processor
+
+
+def llama4_config():
+    return _llama4_documents()[0]
+
+
+def llama4_processor():
+    return _llama4_documents()[1]
+
+
+@functools.cache
+def kimi_config():
+    return _bundled_config("moonshotai--Kimi-K2.5")
 
 
 def blob(data) -> bytes:
@@ -404,7 +428,7 @@ def test_a_load_does_not_pin_a_commit_without_the_required_llama4_processor(
     transport, monkeypatch, tmp_path, include_processor
 ):
     monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path))
-    llama4 = {**LLAMA4, "model_type": "llama4"}
+    llama4 = {**llama4_config(), "model_type": "llama4"}
     transport.files[(MODEL, SHA_A, "config.json")] = blob(llama4)  # main at A lacks the processor
     try:
         utils._load_model_config_documents(MODEL, include_processor=include_processor)
@@ -416,7 +440,7 @@ def test_a_load_does_not_pin_a_commit_without_the_required_llama4_processor(
     utils._load_model_config_from_model_path.cache_clear()
     transport.refs[(MODEL, "main")] = SHA_B
     transport.files[(MODEL, SHA_B, "config.json")] = blob(llama4)
-    transport.files[(MODEL, SHA_B, "preprocessor_config.json")] = blob(PROCESSOR)
+    transport.files[(MODEL, SHA_B, "preprocessor_config.json")] = blob(llama4_processor())
     config, _ = utils._load_model_config_documents(MODEL)
     assert config["image_processor_config"]["max_patches"] == 16
     assert hf.ModelFileCache().pinned(MODEL, "main") == SHA_B
@@ -433,7 +457,7 @@ def test_a_text_only_load_pins_only_valid_inline_llama4_processor_metadata(
     transport, monkeypatch, tmp_path, max_patches, pinned
 ):
     monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path))
-    inline = {**LLAMA4, "image_processor_config": {**PROCESSOR, "max_patches": max_patches}}
+    inline = {**llama4_config(), "image_processor_config": {**llama4_processor(), "max_patches": max_patches}}
     transport.files[(MODEL, SHA_A, "config.json")] = blob(inline)
     utils._load_model_config_documents(MODEL, include_processor=False)  # text geometry loads either way
     assert hf.ModelFileCache().pinned(MODEL, "main") == (SHA_A if pinned else None)
@@ -452,7 +476,7 @@ def test_a_load_pins_an_architecture_read_only_by_raw_config_consumers(transport
 
 def test_a_reused_session_follows_the_current_offline_setting(transport, monkeypatch, tmp_path):
     monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path))
-    transport.files[(MODEL, SHA_A, "config.json")] = blob(QWEN_VL)
+    transport.files[(MODEL, SHA_A, "config.json")] = blob(qwen_vl_config())
     utils._load_model_config_documents(MODEL, include_processor=False)  # online, reads no processor file
     transport.calls.clear()
     monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
@@ -463,14 +487,14 @@ def test_a_reused_session_follows_the_current_offline_setting(transport, monkeyp
 
 def test_a_rejected_unpublished_commit_is_resolved_again_on_the_next_load(transport, monkeypatch, tmp_path):
     monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path))
-    transport.files[(MODEL, SHA_A, "config.json")] = blob(QWEN_VL)
+    transport.files[(MODEL, SHA_A, "config.json")] = blob(qwen_vl_config())
     transport.files[(MODEL, SHA_A, "preprocessor_config.json")] = blob({"size": []})
     with pytest.raises(ValueError):
         utils.get_model_config_from_model_path(MODEL)
     assert hf.ModelFileCache().pinned(MODEL, "main") is None
     # main moves to a corrected commit; no cache is cleared.
     transport.refs[(MODEL, "main")] = SHA_B
-    transport.files[(MODEL, SHA_B, "config.json")] = blob(QWEN_VL)
+    transport.files[(MODEL, SHA_B, "config.json")] = blob(qwen_vl_config())
     transport.files[(MODEL, SHA_B, "preprocessor_config.json")] = blob({"min_pixels": 3136, "max_pixels": 12845056})
     parsed = utils.get_model_config_from_model_path(MODEL)
     assert parsed["raw_config"]["preprocessor_config"]["max_pixels"] == 12845056
@@ -479,13 +503,13 @@ def test_a_rejected_unpublished_commit_is_resolved_again_on_the_next_load(transp
 
 def test_a_commit_whose_processor_attachment_fails_is_resolved_again(transport, monkeypatch, tmp_path):
     monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path))
-    transport.files[(MODEL, SHA_A, "config.json")] = blob({**QWEN_VL, "preprocessor_config": []})
+    transport.files[(MODEL, SHA_A, "config.json")] = blob({**qwen_vl_config(), "preprocessor_config": []})
     with pytest.raises(ValueError, match="preprocessor_config must be an object"):
         utils.get_model_config_from_model_path(MODEL)
     # main moves to a corrected commit; no cache is cleared.
     transport.refs[(MODEL, "main")] = SHA_B
-    transport.files[(MODEL, SHA_B, "config.json")] = blob(QWEN_VL)
-    assert utils.get_model_config_from_model_path(MODEL)["architecture"] == QWEN_VL["architectures"][0]
+    transport.files[(MODEL, SHA_B, "config.json")] = blob(qwen_vl_config())
+    assert utils.get_model_config_from_model_path(MODEL)["architecture"] == qwen_vl_config()["architectures"][0]
     assert hf.ModelFileCache().pinned(MODEL, "main") == SHA_B
 
 
@@ -494,14 +518,14 @@ def test_a_commit_whose_quantization_assembly_fails_is_resolved_again(
     transport, monkeypatch, tmp_path, include_processor
 ):
     monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path))
-    transport.files[(MODEL, SHA_A, "config.json")] = blob(QWEN_VL)
+    transport.files[(MODEL, SHA_A, "config.json")] = blob(qwen_vl_config())
     transport.files[(MODEL, SHA_A, "hf_quant_config.json")] = blob(
         {"quantization": {"quant_algo": "FP8", "exclude_modules": ["visual*"]}}  # no producer.name=modelopt
     )
     with pytest.raises(ValueError, match="producer.name=modelopt"):
         utils._load_model_config_documents(MODEL, include_processor=include_processor)
     transport.refs[(MODEL, "main")] = SHA_B
-    transport.files[(MODEL, SHA_B, "config.json")] = blob(QWEN_VL)
+    transport.files[(MODEL, SHA_B, "config.json")] = blob(qwen_vl_config())
     config, _ = utils._load_model_config_documents(MODEL, include_processor=include_processor)
     assert "quantization_config" not in config
     assert ("read", MODEL, SHA_B, "hf_quant_config.json") in transport.calls
@@ -511,7 +535,7 @@ def test_naive_sizing_does_not_depend_on_kimi_or_qwen_vl_processor_files(transpo
     from aisim.generator.naive import _estimate_model_weight_bytes
 
     monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path))
-    transport.files[(MODEL, SHA_A, "config.json")] = blob(QWEN_VL)
+    transport.files[(MODEL, SHA_A, "config.json")] = blob(qwen_vl_config())
     transport.errors[(MODEL, "preprocessor_config.json")] = hf.HuggingFaceHTTPError("HTTP 503", 503)
     sized = _estimate_model_weight_bytes(MODEL)
     assert "preprocessor_config.json" not in transport.reads
@@ -519,13 +543,13 @@ def test_naive_sizing_does_not_depend_on_kimi_or_qwen_vl_processor_files(transpo
     utils._load_model_config_from_model_path.cache_clear()
     transport.errors.clear()
     transport.files[(MODEL, SHA_A, "preprocessor_config.json")] = blob({"min_pixels": 3136, "max_pixels": 12845056})
-    assert utils.get_model_config_from_model_path(MODEL)["architecture"] == QWEN_VL["architectures"][0]
+    assert utils.get_model_config_from_model_path(MODEL)["architecture"] == qwen_vl_config()["architectures"][0]
     utils._load_model_config_from_model_path.cache_clear()
     assert sized > 0 and _estimate_model_weight_bytes(MODEL) == sized  # the processor never changes the size
     # The same metadata as a local checkpoint, a path this cache does not change, gives the same size.
     local = tmp_path / "checkpoint"
     local.mkdir()
-    (local / "config.json").write_text(json.dumps(QWEN_VL))
+    (local / "config.json").write_text(json.dumps(qwen_vl_config()))
     assert _estimate_model_weight_bytes(str(local)) == sized
 
 
@@ -566,9 +590,11 @@ def test_an_explicit_revision_prefetch_caches_and_checks_the_llama4_processor_fi
     transport, monkeypatch, tmp_path, inline_patches, file_patches, status
 ):
     monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path))
-    inline = {**PROCESSOR, "max_patches": inline_patches}
-    transport.files[(MODEL, SHA_B, "config.json")] = blob({**LLAMA4, "image_processor_config": inline})
-    transport.files[(MODEL, SHA_B, "preprocessor_config.json")] = blob({**PROCESSOR, "max_patches": file_patches})
+    inline = {**llama4_processor(), "max_patches": inline_patches}
+    transport.files[(MODEL, SHA_B, "config.json")] = blob({**llama4_config(), "image_processor_config": inline})
+    transport.files[(MODEL, SHA_B, "preprocessor_config.json")] = blob(
+        {**llama4_processor(), "max_patches": file_patches}
+    )
     options = {"extra_files": utils.model_files_to_cache, "check_model": utils.validate_model_files}
     entry = hf.prefetch_model(MODEL, revision=SHA_B, **options)
     assert entry.status == status  # a pinned-revision load reads the separate file ahead of the inline metadata
@@ -582,10 +608,10 @@ def test_an_explicit_revision_prefetch_caches_and_checks_the_llama4_processor_fi
 
 def test_config_only_loads_never_request_kimi_or_qwen_vl_processor_files(transport, monkeypatch, tmp_path):
     monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path))
-    transport.files[(MODEL, SHA_A, "config.json")] = blob(QWEN_VL)
+    transport.files[(MODEL, SHA_A, "config.json")] = blob(qwen_vl_config())
     transport.errors[(MODEL, "preprocessor_config.json")] = hf.HuggingFaceHTTPError("HTTP 503", 503)
     raw = utils._load_model_config_from_model_path(MODEL)  # config-only sizing, as the naive generator does
-    assert raw["architectures"] == QWEN_VL["architectures"]
+    assert raw["architectures"] == qwen_vl_config()["architectures"]
     assert "preprocessor_config.json" not in transport.reads
     with pytest.raises(utils.HuggingFaceDownloadError, match="503"):
         utils.get_model_config_from_model_path(MODEL)  # a full model load still reports the download failure
@@ -780,14 +806,14 @@ def test_prefetch_reports_a_missing_required_llama4_processor_as_incomplete(cach
 
 def test_a_failed_cold_prefetch_does_not_pin_the_commit_it_could_not_complete(cache):
     # main is at A, which lacks Llama 4's required processor; the repository then fixes it at B.
-    first = FakeTransport(files={(MODEL, SHA_A, "config.json"): blob(LLAMA4)})
+    first = FakeTransport(files={(MODEL, SHA_A, "config.json"): blob(llama4_config())})
     options = {"extra_files": utils.model_files_to_cache, "check_model": utils.validate_model_files, "cache": cache}
     assert hf.prefetch_model(MODEL, transport=first, **options).status == "failed"
     assert cache.pinned(MODEL, "main") is None
     fixed = FakeTransport(
         files={
-            (MODEL, SHA_B, "config.json"): blob(LLAMA4),
-            (MODEL, SHA_B, "preprocessor_config.json"): blob(PROCESSOR),
+            (MODEL, SHA_B, "config.json"): blob(llama4_config()),
+            (MODEL, SHA_B, "preprocessor_config.json"): blob(llama4_processor()),
         },
         refs={(MODEL, "main"): SHA_B},
     )
@@ -812,9 +838,9 @@ def test_an_access_error_after_config_json_is_a_failed_fetch(cache, status):
 )
 def test_a_refresh_keeps_the_pin_unless_the_qwen_vl_processor_parses(cache, processor, accepted):
     options = {"extra_files": utils.model_files_to_cache, "check_model": utils.validate_model_files, "cache": cache}
-    first = FakeTransport(files={(MODEL, SHA_A, "config.json"): blob(QWEN_VL)})
+    first = FakeTransport(files={(MODEL, SHA_A, "config.json"): blob(qwen_vl_config())})
     assert hf.prefetch_model(MODEL, transport=first, **options).status == "fetched"
-    files = {(MODEL, SHA_B, "config.json"): blob(QWEN_VL)}
+    files = {(MODEL, SHA_B, "config.json"): blob(qwen_vl_config())}
     if processor is not None:
         files[(MODEL, SHA_B, "preprocessor_config.json")] = blob(processor)
     moved = FakeTransport(files=files, refs={(MODEL, "main"): SHA_B})
@@ -850,14 +876,17 @@ def test_prefetch_reports_an_unconfirmed_404_on_metadata_as_failed(cache):
 @pytest.mark.parametrize("max_patches", [0, 16])
 def test_a_refresh_moves_the_pin_only_to_a_separate_llama4_processor_the_loader_accepts(cache, max_patches):
     first = FakeTransport(
-        files={(MODEL, SHA_A, "config.json"): blob(LLAMA4), (MODEL, SHA_A, "preprocessor_config.json"): blob(PROCESSOR)}
+        files={
+            (MODEL, SHA_A, "config.json"): blob(llama4_config()),
+            (MODEL, SHA_A, "preprocessor_config.json"): blob(llama4_processor()),
+        }
     )
     options = {"extra_files": utils.model_files_to_cache, "check_model": utils.validate_model_files, "cache": cache}
     assert hf.prefetch_model(MODEL, transport=first, **options).status == "fetched"
     moved = FakeTransport(
         files={
-            (MODEL, SHA_B, "config.json"): blob(LLAMA4),
-            (MODEL, SHA_B, "preprocessor_config.json"): blob({**PROCESSOR, "max_patches": max_patches}),
+            (MODEL, SHA_B, "config.json"): blob(llama4_config()),
+            (MODEL, SHA_B, "preprocessor_config.json"): blob({**llama4_processor(), "max_patches": max_patches}),
         },
         refs={(MODEL, "main"): SHA_B},
     )
@@ -891,10 +920,10 @@ def test_surrounding_whitespace_is_dropped_from_the_token(monkeypatch):
 )
 def test_a_refresh_keeps_the_pin_unless_the_kimi_processors_parse_together(cache, video_side, accepted):
     options = {"extra_files": utils.model_files_to_cache, "check_model": utils.validate_model_files, "cache": cache}
-    first = FakeTransport(files={(MODEL, SHA_A, "config.json"): blob(KIMI)})
+    first = FakeTransport(files={(MODEL, SHA_A, "config.json"): blob(kimi_config())})
     assert hf.prefetch_model(MODEL, transport=first, **options).status == "fetched"
     files = {
-        (MODEL, SHA_B, "config.json"): blob(KIMI),
+        (MODEL, SHA_B, "config.json"): blob(kimi_config()),
         (MODEL, SHA_B, "preprocessor_config.json"): blob({"size": {"max_height": 512, "max_width": 512}}),
     }
     if video_side is not None:
@@ -931,9 +960,9 @@ def test_only_a_confirmed_config_json_404_is_a_skipped_model(cache, error_code, 
 @pytest.mark.parametrize(("processor", "accepted"), [({"size": []}, False), (None, True)], ids=["bad size", "absent"])
 def test_a_refresh_keeps_the_pin_when_the_qwen_vl_processor_size_is_not_an_object(cache, processor, accepted):
     options = {"extra_files": utils.model_files_to_cache, "check_model": utils.validate_model_files, "cache": cache}
-    first = FakeTransport(files={(MODEL, SHA_A, "config.json"): blob(QWEN_VL)})
+    first = FakeTransport(files={(MODEL, SHA_A, "config.json"): blob(qwen_vl_config())})
     assert hf.prefetch_model(MODEL, transport=first, **options).status == "fetched"
-    files = {(MODEL, SHA_B, "config.json"): blob(QWEN_VL)}
+    files = {(MODEL, SHA_B, "config.json"): blob(qwen_vl_config())}
     if processor is not None:
         files[(MODEL, SHA_B, "preprocessor_config.json")] = blob(processor)
     moved = FakeTransport(files=files, refs={(MODEL, "main"): SHA_B})
@@ -958,15 +987,14 @@ def test_only_a_confirmed_revision_lookup_404_is_a_skipped_model(cache, error_co
 @pytest.mark.parametrize(("max_patches", "status"), [(16, "fetched"), (0, "failed")])
 def test_an_explicit_revision_validates_the_bundled_models_own_processor(cache, max_patches, status):
     bundled = "meta-llama/Llama-4-Scout-17B-16E-Instruct"
-    assert bundled in DefaultHFModels
     fake = FakeTransport(
         files={
-            (bundled, SHA_B, "config.json"): blob(LLAMA4),
-            (bundled, SHA_B, "preprocessor_config.json"): blob({**PROCESSOR, "max_patches": max_patches}),
+            (bundled, SHA_B, "config.json"): blob(llama4_config()),
+            (bundled, SHA_B, "preprocessor_config.json"): blob({**llama4_processor(), "max_patches": max_patches}),
         }
     )
     options = {"extra_files": utils.model_files_to_cache, "check_model": utils.validate_model_files, "cache": cache}
-    entry = hf.prefetch_model(bundled, revision=SHA_B, bundled=DefaultHFModels, transport=fake, **options)
+    entry = hf.prefetch_model(bundled, revision=SHA_B, bundled={bundled}, transport=fake, **options)
     assert entry.status == status  # the commit's processor is checked, not the bundled one
 
 
@@ -1026,17 +1054,49 @@ def test_the_shipped_manifest_lists_only_model_ids():
     models = hf.load_manifest()
     assert len(models) == len(set(models)) and list(models) == sorted(models, key=str.lower)
     assert all("/" in m and not m.endswith(".json") for m in models)
-    assert set(DefaultHFModels) <= set(models)  # every model AISim bundles is in the manifest
 
 
-def test_the_manifest_covers_every_bundled_config_file():
+# Supported models that Hugging Face does not serve: there is nothing to prefetch for them.
+NOT_ON_HUGGING_FACE = {"Qwen/Qwen3-32B-FP8-Static-PerTensor", "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-FP8"}
+
+
+def test_the_manifest_covers_every_supported_model_that_hugging_face_serves():
+    # `aisim init --all` is how an offline run gets a configuration: AISim distributes none.
+    models = set(hf.load_manifest())
+    assert set(DefaultHFModels) - models == NOT_ON_HUGGING_FACE
+    assert not NOT_ON_HUGGING_FACE & models
+
+
+def test_the_model_configuration_directory_holds_only_restored_files():
+    # A file found here is one that scripts/ci/private_test_configs.py restored for the tests; Git ignores it.
     configs = Path(utils.__file__).resolve().parents[1] / "model_configs"
-    bundled = {
-        p.name[: -len("_config.json")].replace("--", "/", 1)
-        for p in configs.glob("*_config.json")
-        if not p.name.endswith(("_hf_quant_config.json", "_preprocessor_config.json"))
-    }
-    assert bundled <= set(hf.load_manifest())
+    present = {path.name for path in configs.glob("*")} if configs.is_dir() else set()
+    assert present <= set(PRIVATE_CONFIG_NAMES)
+
+
+def test_a_supported_model_keeps_the_default_processor_at_main(cache):
+    """Reading a supported model from Hugging Face must predict what its bundled config did: the main pin ignores
+    the repository's processor files, and an explicit revision still reads them."""
+    model = "moonshotai/Kimi-K3"
+    assert model in DefaultHFModels
+    raw = {"architectures": ["KimiK3ForConditionalGeneration"]}
+    processor = {"media_proc_cfg": {"in_patch_limit": 8192}}  # invented values
+    transport = FakeTransport(
+        files={(model, SHA_A, "preprocessor_config.json"): blob(processor)}, refs={(model, "main"): SHA_A}
+    )
+    at_main = hf.ModelFiles(model, transport=transport, cache=cache)
+    assert utils._attach_processor_config(raw, model, files=at_main) == raw
+    assert transport.reads == []
+
+    at_revision = hf.ModelFiles(model, SHA_A, transport=transport, cache=cache)
+    attached = utils._attach_processor_config(raw, model, files=at_revision)
+    assert attached["preprocessor_config"]["media_proc_cfg"] == processor["media_proc_cfg"]
+
+    other = "acme/Kimi-Finetune"  # not a model AISim lists: its processor files apply at main too
+    transport.refs[(other, "main")] = SHA_A
+    transport.files[(other, SHA_A, "preprocessor_config.json")] = blob(processor)
+    attached = utils._attach_processor_config(raw, other, files=hf.ModelFiles(other, transport=transport, cache=cache))
+    assert attached["preprocessor_config"]["media_proc_cfg"] == processor["media_proc_cfg"]
 
 
 @pytest.mark.parametrize("body", ["{", '{"models": "x"}', '{"models": ["../x"]}', '{"models": [1]}', "[]"])
@@ -1155,6 +1215,22 @@ def test_a_gated_model_error_explains_how_to_get_access():
     assert "accept its terms" in str(caught.value) and "`hf auth login`" in str(caught.value)
 
 
+@pytest.mark.parametrize(
+    "model", ["Qwen/Qwen3-32B-FP8-Static-PerTensor", "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-FP8"]
+)
+@pytest.mark.parametrize("status", [401, 403, 404])
+def test_an_unavailable_model_error_names_the_local_checkpoint_option(model, status, monkeypatch, cache):
+    network = FakeNetwork(http_error(status))
+    monkeypatch.setattr(hf, "make_transport", lambda: http(network))
+    with pytest.raises(hf.HuggingFaceHTTPError) as caught:
+        hf.load_model_json(model, "config.json", cache=cache)
+    message = str(caught.value)
+    assert caught.value.status == status
+    assert model in message and "local directory" in message
+    assert "config.json" in message and "hf_quant_config.json" in message
+    assert len(network.requests) == 1
+
+
 def test_a_missing_file_is_none_but_a_missing_repository_is_an_error():
     network = FakeNetwork(http_error(404, error_code="EntryNotFound"), http_error(404))
     transport = http(network)
@@ -1164,11 +1240,51 @@ def test_a_missing_file_is_none_but_a_missing_repository_is_an_error():
     assert caught.value.status == 404 and len(network.requests) == 2
 
 
-def test_a_connection_failure_is_a_download_error_without_retry():
+@pytest.mark.parametrize("revision", ["main", "release/v1", SHA_A])
+@pytest.mark.parametrize("stage", ["resolve", "file"])
+def test_a_connection_failure_is_a_download_error_without_retry(cache, revision, stage):
     network = FakeNetwork(urllib.error.URLError("no route to host"), b"{}")
-    with pytest.raises(hf.HuggingFaceDownloadError, match="no route to host"):
-        http(network).read_file(MODEL, SHA_A, "config.json")
+    if stage == "file":
+        cache.pin(MODEL, revision, SHA_A)
+    with pytest.raises(hf.HuggingFaceDownloadError, match="no route to host") as caught:
+        hf.load_model_json(MODEL, "config.json", revision=revision, transport=http(network), cache=cache)
+    message = str(caught.value)
+    assert f"aisim data fetch --category model-config --model {MODEL}" in message
+    if revision != "main":
+        assert f"--revision {revision}" in message
+    else:
+        assert "--revision" not in message
+    assert "AISIM_DATA_OFFLINE=1" in message
     assert len(network.requests) == 1
+
+
+@pytest.mark.parametrize("revision", ["main", "release/v1", SHA_A])
+def test_a_cold_file_failure_recovery_command_makes_the_requested_revision_available_offline(
+    tmp_path, monkeypatch, revision
+):
+    from aisim import data_cli
+    from aisim.data_parser import add_data_parser
+
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path))
+    cache = hf.ModelFileCache(tmp_path / "model-configs")
+    resolve = [] if revision == SHA_A else [blob({"sha": SHA_A})]
+    network = FakeNetwork(*resolve, urllib.error.URLError("connection dropped"))
+    with pytest.raises(hf.HuggingFaceDownloadError, match="connection dropped") as caught:
+        hf.load_model_json(MODEL, "config.json", revision=revision, transport=http(network), cache=cache)
+    assert cache.pinned(MODEL, revision) is None
+
+    command = str(caught.value).split("While online, run `", 1)[1].split("`", 1)[0]
+    # Follow the actual printed command through the CLI parser and fetch handler, including pin publication.
+    online = FakeTransport(refs={(MODEL, revision): SHA_A})
+    monkeypatch.setattr(hf, "make_transport", lambda: online)
+    parser = argparse.ArgumentParser()
+    add_data_parser(parser.add_subparsers(dest="command", required=True))
+    assert data_cli.run_data_command(parser.parse_args(shlex.split(command)[1:])) == 0
+
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    requests = len(online.calls)
+    assert hf.load_model_json(MODEL, "config.json", revision=revision, cache=cache) == CONFIG
+    assert len(online.calls) == requests
 
 
 def test_urls_revisions_and_the_token_header():
@@ -1226,10 +1342,13 @@ def test_a_repository_that_cannot_be_read_leaves_no_pin_behind(cache):
 
 @pytest.mark.parametrize("inline", [{}, {"max_patches": 0, "resize_to_max_canvas": False, "add_global_tile": True}])
 def test_prefetch_rejects_inline_llama4_processor_metadata_the_runtime_rejects(cache, inline):
-    raw = {**LLAMA4, "image_processor_config": inline}
+    raw = {**llama4_config(), "image_processor_config": inline}
     fake = FakeTransport(
         # A valid separate file is not read at the main pin, where the inline metadata wins.
-        files={(MODEL, SHA_A, "config.json"): blob(raw), (MODEL, SHA_A, "preprocessor_config.json"): blob(PROCESSOR)}
+        files={
+            (MODEL, SHA_A, "config.json"): blob(raw),
+            (MODEL, SHA_A, "preprocessor_config.json"): blob(llama4_processor()),
+        }
     )
     options = {"extra_files": utils.model_files_to_cache, "check_model": utils.validate_model_files}
     entry = hf.prefetch_model(MODEL, transport=fake, cache=cache, **options)

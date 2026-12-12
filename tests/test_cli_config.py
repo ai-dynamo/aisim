@@ -2142,6 +2142,69 @@ def test_sglang_swa_prefix_tails_follow_the_deepseek_v4_architecture(tmp_path) -
     assert "sglang" not in spec.decode_engine_args
 
 
+def test_sglang_swa_prefix_tails_download_a_supported_model_config_on_its_first_run(monkeypatch) -> None:
+    """AISim distributes no model config, so `auto` must not differ between a model's first run and its second."""
+    from aisim import compiler
+    from aisim_core.sdk.hf_model_files import ModelFileMissingError
+
+    downloaded = []
+
+    def download(model):
+        downloaded.append(model)
+        return {"architectures": ["DeepseekV4ForCausalLM"]}
+
+    def tails(model):
+        prefill = {"kv_cache": {}, "scheduler": {"max_sequences": 8}}
+        engine = CorePredictionConfig.model_validate(
+            {"engine": _disaggregated_engine("sglang", {}, prefill, model=model)}
+        ).engine
+        return compiler._swa_prefix_tails(engine, engine.workers.prefill, "prefill")
+
+    monkeypatch.setattr(compiler, "_load_available_hf_config", lambda model: None)
+    monkeypatch.setattr(compiler, "_download_hf_config", download)
+    assert tails("deepseek-ai/DeepSeek-V4-Flash") == 32
+    # A model AISim does not list is never downloaded for this.
+    assert tails("example/model") is None
+    assert downloaded == ["deepseek-ai/DeepSeek-V4-Flash"]
+
+    # What an earlier run or `aisim data fetch` cached is read without a download.
+    monkeypatch.setattr(compiler, "_load_available_hf_config", lambda model: {"architectures": ["Qwen3ForCausalLM"]})
+    assert tails("deepseek-ai/DeepSeek-V4-Flash") is None
+    assert downloaded == ["deepseek-ai/DeepSeek-V4-Flash"]
+
+    # Offline with nothing cached: `auto` stays off, and the run reports the missing config where it needs it.
+    def unavailable(model):
+        raise ModelFileMissingError(f"offline: {model}'s config.json is not in the AISim data cache")
+
+    monkeypatch.setattr(compiler, "_load_available_hf_config", lambda model: None)
+    monkeypatch.setattr(compiler, "_download_hf_config", unavailable)
+    assert tails("deepseek-ai/DeepSeek-V4-Flash") is None
+
+
+@pytest.mark.parametrize("failure", ["connection", 503, 404])
+def test_sglang_swa_prefix_tails_reports_config_download_failures(monkeypatch, failure) -> None:
+    from aisim import compiler
+    from aisim_core.sdk.hf_model_files import HuggingFaceDownloadError, HuggingFaceHTTPError
+
+    error = (
+        HuggingFaceDownloadError("connection failed")
+        if failure == "connection"
+        else HuggingFaceHTTPError(f"HTTP {failure}", failure)
+    )
+
+    def unavailable(model):
+        raise error
+
+    engine = CorePredictionConfig.model_validate(
+        {"engine": _disaggregated_engine("sglang", {}, {"kv_cache": {}}, model="deepseek-ai/DeepSeek-V4-Flash")}
+    ).engine
+    monkeypatch.setattr(compiler, "_load_available_hf_config", lambda model: None)
+    monkeypatch.setattr(compiler, "_download_hf_config", unavailable)
+    with pytest.raises(type(error)) as caught:
+        compiler._swa_prefix_tails(engine, engine.workers.prefill, "prefill")
+    assert caught.value is error
+
+
 @pytest.mark.parametrize(
     ("backend", "decode", "prefill", "engine", "needle"),
     [

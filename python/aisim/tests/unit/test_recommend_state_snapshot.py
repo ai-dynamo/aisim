@@ -28,6 +28,7 @@ from aisim.sweeper.state_snapshot import SnapshotRole, _validate_fitted
 from aisim_core.data.default_systems import default_systems_path
 from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel
 from aisim_core.sdk.perf_database import resolve_query_version
+from tests.private_configs import require_model_config
 
 pytestmark = pytest.mark.unit
 
@@ -958,6 +959,7 @@ def test_a_vllm_planner_snapshot_fitted_with_mtp_is_recommended_and_replayed_at_
 
 @pytest.mark.parametrize("saved", [{"nextn": 1}, {"speculation": {"kind": "mtp", "params": {"depth": 1}}}])
 def test_a_learned_snapshot_trained_on_mtp_is_recommended_and_replayed_at_its_depth(tmp_path, saved):
+    require_model_config("Qwen/Qwen3-0.6B")  # a child process loads it
     # A constant 5 ms forest trained on depth-1 MTP rounds, saved with either spelling of that depth.
     stump = {"left": [-1], "right": [-1], "feature": [-1], "threshold": [0.0], "value": [0.0]}
     artifact = tmp_path / "forest.json"

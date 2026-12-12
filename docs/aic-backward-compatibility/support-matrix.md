@@ -71,8 +71,8 @@ could not be exercised.
 
 ## Retired from default generation
 
-The following bundled configs remain usable explicitly but are superseded in
-the default matrix:
+The following models remain usable explicitly but are superseded in the
+default matrix:
 
 - GLM-5 and GLM-5.1 in BF16, FP8, and NVFP4; GLM-5.2 remains.
 - MiniMax-M2.5 in BF16 and NVFP4; MiniMax-M2.7 and MiniMax-M3 remain.
@@ -80,5 +80,8 @@ the default matrix:
   Nemotron-3 remains.
 
 The source of truth is `SupportMatrixHFModels` in
-`aisim_core.sdk.common`. `DefaultHFModels` remains the bundled config
-inventory for compatibility and offline loading.
+`aisim_core.sdk.common`. `DefaultHFModels` remains the list of supported
+model IDs for compatibility. AISim no longer bundles their configurations: it
+downloads a model's configuration from Hugging Face the first time a run needs
+it, and `aisim data fetch --category model-config` caches them for offline
+runs.

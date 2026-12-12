@@ -8,8 +8,8 @@ Collector V3 makes the collector finalize step the provenance authority
 provides the building blocks:
 
 - ``collector_hash``: a content hash over the collector source (see
-  ``_HASHED_SOURCES``). Every table collected from the same source carries the
-  same hash. Content-based, so it survives rebases.
+  ``_HASHED_SOURCES``) and the downloaded-model input records retained with
+  the collection. Content-based, so it survives rebases.
 - ``case_plan_hash``: a hash of the resolved/attested case-id set collected
   at run time (GPU needed to produce it — never recomputed in CI).
 - ``write_collection_meta``: renders the design-§5 YAML deterministically.
@@ -18,6 +18,9 @@ provides the building blocks:
 from __future__ import annotations
 
 import hashlib
+import json
+import os
+import tempfile
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -34,6 +37,7 @@ _HASHED_SOURCES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("src/aisim_core/sdk", (".py",)),
     ("src/aisim_core/model_configs", (".json",)),
 )
+MODEL_CONFIG_PROVENANCE_DIRNAME = "model_config_provenance"
 
 STATUS_COMPLETE = "complete"
 STATUS_PARTIAL = "partial"
@@ -87,12 +91,55 @@ def hashed_files(repo_root: str | Path) -> list[str]:
     )
 
 
-def collector_hash(repo_root: str | Path) -> str:
-    """Content hash over the collector source, the same for every table a source tree collects.
+def record_downloaded_model_config(model_id: str, directory: Path) -> None:
+    """Retain the selected immutable revision and file digests with the collection.
+
+    Logging sets the output location before planning/executing cases, and workers
+    inherit it. Records live beside the output tables, outside the temporary
+    materialization cache. Content addressing preserves all selections across
+    refreshes, concurrent workers and interrupted/resumed invocations without
+    copying the model configuration itself. Standalone plan queries do not write.
+    """
+    log_dir = os.environ.get("COLLECTOR_LOG_DIR")
+    if not log_dir:
+        return
+    files = {}
+    for filename in ("config.json", "hf_quant_config.json"):
+        path = directory / filename
+        if path.is_file():
+            files[filename] = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+        elif (directory / f"{filename}.absent").is_file():
+            files[filename] = None  # confirmed absent at this commit, never an unobserved cache miss
+    content = (
+        json.dumps({"repo_id": model_id, "commit": directory.name, "files": files}, sort_keys=True) + "\n"
+    ).encode()
+    records = Path(log_dir).parent / MODEL_CONFIG_PROVENANCE_DIRNAME
+    records.mkdir(parents=True, exist_ok=True)
+    target = records / f"{hashlib.sha256(content).hexdigest()}.json"
+    if target.exists():
+        if target.read_bytes() != content:
+            raise ValueError(f"Corrupt model configuration provenance: {target}")
+        return
+    fd, temporary = tempfile.mkstemp(prefix=".pending-", dir=records)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, target)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def collector_hash(repo_root: str | Path, *, model_config_provenance_dir: str | Path | None = None) -> str:
+    """Content hash over collector sources and retained downloaded-model input records.
 
     Sha256 over sorted (relpath, file-bytes) pairs of :func:`hashed_files`,
-    "sha256:<hex>" formatted. Content-based (never absolute paths or a commit
-    SHA), so it is stable across rebases and repo relocation.
+    followed by content-addressed model input records when supplied. These
+    records are cumulative for an output directory, just as the source hash
+    covers all restored configs, and must be retained with its tables. Never
+    re-read the mutable cache pin at finalization: it may already have refreshed.
+    Absolute paths are excluded, preserving stability across repo relocation.
     """
     root = Path(repo_root)
     digest = hashlib.sha256()
@@ -102,6 +149,15 @@ def collector_hash(repo_root: str | Path) -> str:
         digest.update(b"\0")
         digest.update(content)
         digest.update(b"\0")
+    if model_config_provenance_dir is not None:
+        for path in sorted(Path(model_config_provenance_dir).glob("*.json")):
+            content = path.read_bytes()
+            if path.stem != hashlib.sha256(content).hexdigest():
+                raise ValueError(f"Corrupt model configuration provenance: {path}")
+            digest.update(f"{MODEL_CONFIG_PROVENANCE_DIRNAME}/{path.name}".encode())
+            digest.update(b"\0")
+            digest.update(content)
+            digest.update(b"\0")
     return f"sha256:{digest.hexdigest()}"
 
 
