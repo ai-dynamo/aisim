@@ -800,6 +800,14 @@ def test_predict_afd_distinguishes_omitted_and_explicit_windows(window, expected
         ({"exclude": {"context_length": False}}, True),
         ({"exclude": {"context_length": {}}}, True),
         ({"include": {"context_length": False}}, True),
+        ({"include": {"__all__": True}}, True),
+        ({"include": {"__all__"}}, True),
+        ({"exclude": {"__all__": True}}, False),
+        ({"exclude": {"__all__": ...}}, False),
+        ({"exclude": {"__all__"}}, False),
+        ({"exclude": {"__all__": True, "context_length": False}}, True),
+        ({"exclude": {"__all__": True, "context_length": {}}}, True),
+        ({"exclude": {"__all__": {}, "context_length": True}}, False),
     ],
 )
 def test_afd_compact_dump_respects_context_field_selection(mode, roles, json_mode, selection, expected):
@@ -812,6 +820,8 @@ def test_afd_compact_dump_respects_context_field_selection(mode, roles, json_mod
         else engine.model_dump(exclude_defaults=True, **selection)
     )
     assert ("context_length" in dump) == expected
+    # Ordinary Pydantic serialization is the independent field-selection oracle.
+    assert ("context_length" in dump) == ("context_length" in engine.model_dump(**selection))
     if expected:
         assert dump["context_length"] == "max"
 
@@ -1016,7 +1026,11 @@ def test_native_afd_omitted_window_completes_full_outputs(mode, roles, input_tok
 
 @pytest.mark.usefixtures("raw_data_coordinates")
 @pytest.mark.parametrize("extra_bytes", [0, 1 << 20])
-def test_native_afd_omitted_window_checks_physical_kv_headroom(tmp_path, extra_bytes):
+@pytest.mark.parametrize("actual_output_tokens", [4, 128])
+@pytest.mark.parametrize("generated", [False, True])
+def test_native_afd_omitted_window_checks_physical_kv_headroom(tmp_path, extra_bytes, actual_output_tokens, generated):
+    from aisim import _runtime
+
     system = yaml.safe_load((PACKAGED_SYSTEMS_DIR / "h200_sxm.yaml").read_text())
     (tmp_path / "h200_sxm.yaml").write_text(yaml.safe_dump(system))
     # This A pool fits the 144-token reservation, but SGLang's two reserved
@@ -1031,22 +1045,25 @@ def test_native_afd_omitted_window_checks_physical_kv_headroom(tmp_path, extra_b
     raw["traffic"]["load"]["concurrency"] = 1
     raw["traffic"]["stop"]["requests"] = 1
     spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(raw))
-    runner = EngineReplayRunnerFactory(determinism="canonical_v1").create(0)
-    try:
-        if not extra_bytes:
-            with pytest.raises(RuntimeError, match="AFD KV capacity.*146"):
-                runner.run(spec)
-            return
-        report = runner.run(
-            spec, output_requirements=ReplayOutputRequirements(capture_per_request=True, include_raw_report=True)
-        )
-    finally:
-        runner.close()
-    assert report.metrics["completed_requests"] == 1
-    assert report.metrics["total_output_tokens"] == 128
-    native = report.metadata["native_report"]
+    wire = _materialize_engine_execution_spec(spec, trace_block_size=64, record_per_request=True)
+    # Only traffic changes: the AFD timing reference and reservation stay at
+    # 16+128. Native requests do not have to match the timing reference.
+    if generated:
+        wire["traffic"]["osl"] = actual_output_tokens
+    else:
+        wire.pop("traffic")
+        wire["spec"]["requests"] = [
+            {"id": "actual-request", "arrival_time_ms": 0.0, "input_tokens": 16, "output_tokens": actual_output_tokens}
+        ]
+    if not extra_bytes and actual_output_tokens == 128:
+        with pytest.raises(RuntimeError, match="AFD KV capacity.*146"):
+            _runtime.run_replay_json(json.dumps(wire))
+        return
+    native = json.loads(_runtime.run_replay_json(json.dumps(wire)))
+    assert native["completed_requests"] == 1
+    assert native["total_output_tokens"] == actual_output_tokens
     assert native["per_request"][0]["terminal_status"] == "completed"
-    assert native["per_request"][0]["output_length"] == 128
+    assert native["per_request"][0]["output_length"] == actual_output_tokens
     # Physical headroom must not inflate the reported workload reservation.
     expected_gib = 144 * (48 * 2 * 128 * 2) / (1 << 30)
     for phase in ("prefill", "decode"):

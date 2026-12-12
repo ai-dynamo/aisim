@@ -158,9 +158,11 @@ Prefill hands off after its first output token and need not reserve the full
 decode output. Smaller windows are rejected before replay instead of allowing
 the scheduler to truncate the requested output. An omitted window derives these
 role-specific scheduler limits without adding headroom to the KV reservation.
-The physical KV pool must still cover those required positions. An omitted-window
-deployment whose pool fits the reservation but lacks scheduler headroom fails
-preflight rather than reporting completion with fewer output tokens.
+The physical KV pool must still cover those required positions for each actual
+request. An omitted-window deployment whose pool fits the reservation but lacks
+scheduler headroom rejects the request before submission rather than reporting
+completion with fewer output tokens. Native traffic may differ from the timing
+provider's reference lengths; those references alone do not require a larger pool.
 Native prefill specs also retain `isl + osl` as a scheduler-limit floor, so
 traffic whose lengths differ from the provider's reference workload keeps its
 existing admission range.

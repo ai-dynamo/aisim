@@ -1755,23 +1755,29 @@ impl EngineConfig {
                 WorkerType::Prefill => required_window.max(isl + osl),
                 _ => required_window,
             };
-            // SGLang clamps the scheduler window to physical KV capacity
-            // before subtracting its reserved positions. A workload-sized
-            // reservation can fit while the resulting pool truncates outputs.
-            let kv_capacity = self
-                .num_gpu_blocks
-                .checked_mul(self.block_size)
-                .context("AFD KV capacity exceeds usize range")?;
-            ensure!(
-                u64::try_from(kv_capacity)? >= required_window,
-                "AFD KV capacity {kv_capacity} tokens cannot hold {required_window} required scheduler positions for {:?}",
-                self.worker_type
-            );
             self.max_model_len =
                 Some(usize::try_from(window).context("AFD scheduler window exceeds usize range")?);
         }
         self.validate()?;
         Ok(self)
+    }
+
+    /// Capture the omitted-window policy before resolving the runtime window.
+    /// Timing reference lengths need not describe the requests being replayed.
+    pub(crate) fn afd_request_kv_capacity(&self) -> Result<Option<usize>> {
+        if self.max_model_len.is_none()
+            && self.afd.is_some()
+            && matches!(&self.timing_model, TimingModelConfig::External { provider, .. }
+                if matches!(provider.as_str(), "afd" | "aic-afd"))
+        {
+            Ok(Some(
+                self.num_gpu_blocks
+                    .checked_mul(self.block_size)
+                    .context("AFD KV capacity exceeds usize range")?,
+            ))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Recognize legacy scheduler declarations, which omitted headroom.
