@@ -4,6 +4,7 @@
 import csv
 import json
 import math
+import warnings
 from dataclasses import dataclass, field
 from enum import Enum, StrEnum
 from functools import cache
@@ -591,14 +592,22 @@ def _iter_support_matrix_resources():
         yield legacy_matrix_resource
 
 
-@cache
-def get_support_matrix() -> list[dict[str, str]]:
-    """
-    Get the support matrix as a list of dictionaries.
+def _warn_legacy_support_matrix(function: str) -> None:
+    """Warn the caller of ``function`` that it reads the frozen legacy support matrix."""
+    warnings.warn(
+        f"aisim_core.sdk.common.{function}() reads the legacy support matrix "
+        "(aisim_core/systems/support_matrix/), which is frozen and is not updated. "
+        "AISim 0.16 is the first release that warns. The matrix and the functions that "
+        "read it are removed once the Dynamo profiler no longer calls check_support(). "
+        "Support queries have no replacement.",
+        DeprecationWarning,
+        stacklevel=3,
+    )
 
-    Returns:
-        list[dict[str, str]]: List of rows from the support matrix CSV files.
-    """
+
+@cache
+def _legacy_support_matrix_rows() -> list[dict[str, str]]:
+    """Read the rows of the legacy support matrix CSV files once."""
     results = []
     for csv_resource in _iter_support_matrix_resources():
         # Use as_file() context manager for proper package resource access.
@@ -607,6 +616,20 @@ def get_support_matrix() -> list[dict[str, str]]:
             for row in reader:
                 results.append(row)
     return results
+
+
+def get_support_matrix() -> list[dict[str, str]]:
+    """
+    Get the legacy support matrix as a list of dictionaries.
+
+    Deprecated: the legacy support matrix is frozen and is not updated. Each
+    call emits a ``DeprecationWarning``.
+
+    Returns:
+        list[dict[str, str]]: List of rows from the support matrix CSV files.
+    """
+    _warn_legacy_support_matrix("get_support_matrix")
+    return _legacy_support_matrix_rows()
 
 
 @dataclass
@@ -654,6 +677,9 @@ def check_support(
     matrix entries for that specific model. Otherwise, support is determined
     by a majority vote of PASS status for models sharing the same architecture.
 
+    Deprecated: the legacy support matrix is frozen and is not updated. Each
+    call emits a ``DeprecationWarning``.
+
     Args:
         model: HuggingFace model ID or local path.
         system: System/hardware name.
@@ -666,7 +692,8 @@ def check_support(
         SupportResult: Contains (agg_supported, disagg_supported) plus explanation details.
             Supports tuple unpacking for backward compatibility.
     """
-    matrix = get_support_matrix()
+    _warn_legacy_support_matrix("check_support")
+    matrix = _legacy_support_matrix_rows()
 
     @cache
     def _version_for_row_backend(row_backend: str, requested: str) -> str:
@@ -739,28 +766,34 @@ def check_support(
     )
 
 
-@cache
 def get_supported_architectures() -> set[str]:
     """
     Get the set of supported architectures from the support matrix CSV files.
 
+    Deprecated: the legacy support matrix is frozen and is not updated. Each
+    call emits a ``DeprecationWarning``.
+
     Returns:
         set[str]: Set of architecture names that have at least one PASSing configuration.
     """
-    matrix = get_support_matrix()
+    _warn_legacy_support_matrix("get_supported_architectures")
+    matrix = _legacy_support_matrix_rows()
     return {row["Architecture"] for row in matrix if _is_silicon_support_row(row)}
 
 
-@cache
 def get_default_models() -> set[str]:
     """
     Get the set of default HuggingFace model IDs.
+
+    Deprecated: the legacy support matrix is frozen and is not updated. Each
+    call emits a ``DeprecationWarning``.
 
     Returns:
         set[str]: Set of unique HuggingFace model IDs from the support matrix
             plus the supported default models.
     """
-    models = {row["HuggingFaceID"] for row in get_support_matrix()}
+    _warn_legacy_support_matrix("get_default_models")
+    models = {row["HuggingFaceID"] for row in _legacy_support_matrix_rows()}
     models.update(DefaultHFModels)
     return models
 
