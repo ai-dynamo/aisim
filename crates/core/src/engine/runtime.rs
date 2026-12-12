@@ -450,12 +450,14 @@ mod tests {
                     );
                     if capacity < 16 + reserve {
                         let error = result.unwrap_err();
-                        // The backend still rejects a prompt or configured
-                        // reserve that cannot fit, before taking ownership.
-                        assert!(
-                            format!("{error:#}").contains("destination prompt"),
-                            "{error:#}"
-                        );
+                        // AFD validates the prompt; the backend still checks
+                        // its configured reserve before taking ownership.
+                        let expected = if capacity < 16 {
+                            "AFD KV capacity"
+                        } else {
+                            "destination prompt"
+                        };
+                        assert!(format!("{error:#}").contains(expected), "{error:#}");
                     } else {
                         result.expect("zero output needs no generation headroom");
                         assert!(!engine.is_drained());
@@ -470,6 +472,71 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[rstest::rstest]
+    fn afd_zero_output_destination_enforces_per_replica_prompt_capacity(
+        #[values(
+            crate::engine::WorkerType::Decode,
+            crate::engine::WorkerType::Aggregated
+        )]
+        worker_type: crate::engine::WorkerType,
+        #[values(false, true)] exact_empty_plan: bool,
+    ) {
+        use crate::engine::generalized::SchedulerCommand;
+        use crate::engine::{Command, HandoffId, Request};
+
+        let timing = EngineConfig::default().built_in_timing_model().unwrap();
+        let mut declaration = afd_declaration(None);
+        declaration.worker_type = worker_type;
+        declaration.block_size = 1;
+        declaration.num_gpu_blocks = 32;
+        declaration.sglang.num_reserved_decode_tokens = 0;
+        let factory = EngineFactory::with_timing_model(declaration, timing)
+            .unwrap()
+            .with_afd_request_kv_capacity(16);
+        let mut engine = factory
+            .build(EngineIdentity::new(0), NonZeroU32::MIN)
+            .unwrap();
+        let handoff_id = HandoffId::new(uuid::Uuid::from_u128(2));
+        let mut request = Request {
+            request_id: uuid::Uuid::from_u128(1),
+            tokens: vec![1; 17],
+            max_output_tokens: if exact_empty_plan { 4 } else { 0 },
+            output_token_ids: exact_empty_plan.then(Vec::new),
+            session_id: None,
+            cache_salt: None,
+            images: Vec::new(),
+            kv_hint: None,
+        };
+        let reserve = |request| {
+            SchedulerCommand::new(
+                0,
+                Command::ReserveDestination {
+                    handoff_id,
+                    request,
+                },
+            )
+        };
+        let error = engine
+            .apply_command_effects(reserve(request.clone()), 0.0)
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("16 tokens cannot hold 17"),
+            "{error:#}"
+        );
+        assert!(engine.is_drained());
+        // Rejection must leave both IDs reusable; an exactly fitting prompt
+        // requires no generation headroom and can still be cancelled cleanly.
+        request.tokens.pop();
+        engine.apply_command_effects(reserve(request), 0.0).unwrap();
+        engine
+            .apply_command_effects(
+                SchedulerCommand::new(0, Command::CancelDestination { handoff_id }),
+                0.0,
+            )
+            .unwrap();
+        assert!(engine.is_drained());
     }
 
     #[rstest::rstest]
