@@ -1651,7 +1651,7 @@ def test_slurm_fixed_kv_capacity_reaches_the_bundle(backend, backend_version, tm
         assert engine_args["kv_cache_config"]["max_tokens"] == 16384
 
 
-def _fixed_capacity_target_request(deployment_target: str, backend_version: str):
+def _fixed_capacity_target_request(deployment_target: str, backend_version: str, extra_cli_args=()):
     request = from_sweeper_candidate(
         _agg_candidate(
             backend_version=backend_version,
@@ -1671,7 +1671,7 @@ def _fixed_capacity_target_request(deployment_target: str, backend_version: str)
     role = request.topology.roles["agg"]
     roles = {
         **request.topology.roles,
-        "agg": replace(role, extra={**role.extra, "extra_cli_args": ["--benchmark-mode", "agg"]}),
+        "agg": replace(role, extra={**role.extra, "extra_cli_args": ["--benchmark-mode", "agg", *extra_cli_args]}),
     }
     return replace(request, topology=replace(request.topology, roles=roles))
 
@@ -1704,6 +1704,24 @@ def test_fixed_kv_capacity_reaches_every_target(deployment_target):
 
     cli_args = _fpm_engine_argv(artifacts["run.sh"]) if deployment_target == "fpm" else artifacts["cli_args_agg"]
     assert _cli_flag_value(cli_args, "--num-gpu-blocks-override") == "256"
+
+
+@pytest.mark.parametrize("overrides", ["{\n}", "{}"], ids=["multiline", "single-line"])
+def test_fixed_kv_capacity_reads_a_multiline_fpm_engine_command(overrides):
+    # A quoted argument with a newline makes the engine_command assignment span several lines of run.sh.
+    request = _fixed_capacity_target_request("fpm", "0.20.1", ["--hf-overrides", overrides])
+
+    artifacts = generate_from_request(request)
+
+    assert f"--hf-overrides {shlex.quote(overrides)}" in artifacts["run.sh"]
+
+
+def test_fixed_kv_capacity_rejects_an_underscore_override_after_the_rendered_one():
+    # vLLM reads --num_gpu_blocks_override as --num-gpu-blocks-override and keeps the last value.
+    request = _fixed_capacity_target_request("fpm", "0.20.1", ["--num_gpu_blocks_override", "512"])
+
+    with pytest.raises(SweeperCandidateError, match=r"run\.sh has a fixed KV capacity of 512 instead of 256"):
+        generate_from_request(request)
 
 
 def test_fixed_kv_capacity_fails_closed_without_a_role_artifact():

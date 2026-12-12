@@ -145,12 +145,18 @@ def _fixed_kv_capacity_template(
 
 
 def _flag_value(args: list[str], flag: str) -> Any:
+    """Return the last value of ``flag``, matching ``--a_b`` like ``--a-b`` as vLLM's argument parser does."""
     value = None
     for index, arg in enumerate(args):
-        if arg == flag and index + 1 < len(args):
+        name, eq, inline = arg.partition("=")
+        if name.startswith("--"):
+            name = "--" + name[2:].replace("_", "-")
+        if name != flag:
+            continue
+        if eq:
+            value = inline
+        elif index + 1 < len(args):
             value = args[index + 1]
-        elif arg.startswith(f"{flag}="):
-            value = arg.split("=", 1)[1]
     return value
 
 
@@ -193,15 +199,35 @@ def _rendered_fixed_kv_capacity(backend: str, artifacts: Mapping[str, str], role
         # Every worker of a role must carry the same capacity; a worker without it counts as a missing capacity.
         return "deployment.json", values[0] if all(value == values[0] for value in values) else None
     if "run.sh" in artifacts:
-        # FPM replaces the role artifacts with a launch script whose ``engine_command=(...)`` line holds the argv.
-        import shlex
+        # FPM replaces the role artifacts with a launch script whose ``engine_command=(...)`` assignment holds the argv.
+        argv = _fpm_engine_argv(artifacts["run.sh"] or "")
+        return None if argv is None else ("run.sh", _flag_value(argv, flag))
+    return None
 
-        line = next(
-            (line for line in (artifacts["run.sh"] or "").splitlines() if line.startswith("engine_command=(")), None
-        )
-        if line is None or not line.endswith(")"):
+
+def _fpm_engine_argv(run_sh: str) -> list[str] | None:
+    """Return the argv of the ``engine_command=(...)`` array in an FPM ``run.sh``, without evaluating the script.
+
+    A quoted argument may hold newlines, so the assignment can span several physical lines; lines are joined until
+    the quotes balance and the array closes.
+    """
+    import shlex
+
+    prefix = "engine_command=("
+    lines = run_sh.splitlines()
+    start = next((index for index, line in enumerate(lines) if line.startswith(prefix)), None)
+    if start is None:
+        return None
+    text = lines[start][len(prefix) :]
+    for line in lines[start + 1 :] + [None]:
+        if text.endswith(")"):
+            try:
+                return shlex.split(text[:-1])
+            except ValueError:
+                pass
+        if line is None:
             return None
-        return "run.sh", _flag_value(shlex.split(line[len("engine_command=(") : -1]), flag)
+        text = f"{text}\n{line}"
     return None
 
 
