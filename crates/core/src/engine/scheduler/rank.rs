@@ -309,6 +309,13 @@ impl RankEngine for SchedulerRank {
                     .output_token_ids
                     .as_ref()
                     .map_or(request.max_output_tokens, Vec::len);
+                // Native output is a maximum: SGLang first caps it by the
+                // resolved context. Keep physical capacity out of that cap
+                // so genuine pool shortages still reject the request.
+                let output = match &self.core {
+                    EngineCore::Sglang(core) => output.min(core.context_output_limit(input)),
+                    EngineCore::Vllm(_) => output,
+                };
                 // Zero-output decode needs no generation headroom. SGLang's
                 // destination checks still validate the prompt and decode reserve.
                 if output > 0 || role != WorkerType::Decode {

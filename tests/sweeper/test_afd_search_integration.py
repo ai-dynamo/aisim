@@ -33,6 +33,27 @@ COMBINATIONS = [
 ]
 
 
+@pytest.fixture
+def local_moe_checkpoint(tmp_path):
+    # Authored tiny MoE metadata: no private checkpoint fixture or download.
+    model_config = {
+        "architectures": ["Qwen3MoeForCausalLM"],
+        "model_type": "qwen3_moe",
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "moe_intermediate_size": 32,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 8,
+        "num_key_value_heads": 8,
+        "num_experts": 16,
+        "num_experts_per_tok": 2,
+        "vocab_size": 128,
+        "max_position_embeddings": 2048,
+    }
+    (tmp_path / "config.json").write_text(json.dumps(model_config))
+    return tmp_path
+
+
 def prediction(mode="disaggregated", afd_roles=("prefill", "decode")):
     roles = ("aggregated",) if mode == "aggregated" else ("prefill", "decode")
     return {
@@ -776,39 +797,40 @@ def test_afd_compact_dump_respects_context_field_selection(mode, roles, json_mod
 @pytest.mark.usefixtures("raw_data_coordinates")
 @pytest.mark.parametrize("mode,roles", [COMBINATIONS[0], COMBINATIONS[-1]])
 @pytest.mark.parametrize("window", [None, "max"])
-@pytest.mark.parametrize("primary", [None, 64, -1, 0])
-def test_predict_afd_validates_primary_context_before_alias(mode, roles, window, primary, tmp_path):
-    # Authored tiny MoE metadata: no private checkpoint fixture or download.
-    model_config = {
-        "architectures": ["Qwen3MoeForCausalLM"],
-        "model_type": "qwen3_moe",
-        "hidden_size": 64,
-        "intermediate_size": 128,
-        "moe_intermediate_size": 32,
-        "num_hidden_layers": 2,
-        "num_attention_heads": 8,
-        "num_key_value_heads": 8,
-        "num_experts": 16,
-        "num_experts_per_tok": 2,
-        "vocab_size": 128,
-        "max_position_embeddings": primary,
-        "model_max_length": 128,
-    }
-    (tmp_path / "config.json").write_text(json.dumps(model_config))
+@pytest.mark.parametrize(
+    "primary",
+    [
+        {},
+        {"max_position_embeddings": None},
+        {"max_position_embeddings": 64},
+        {"max_position_embeddings": -1},
+        {"max_position_embeddings": 0},
+    ],
+)
+@pytest.mark.parametrize("alias", ["model_max_length", "max_sequence_length", "seq_length", "n_positions"])
+def test_predict_afd_validates_primary_context_before_alias(mode, roles, window, primary, alias, local_moe_checkpoint):
+    config_path = local_moe_checkpoint / "config.json"
+    model_config = json.loads(config_path.read_text())
+    model_config.pop("max_position_embeddings")
+    model_config.update(primary, **{alias: 128})
+    config_path.write_text(json.dumps(model_config))
     raw = prediction(mode, roles)
     raw["engine"].pop("context_length")
-    raw["engine"].update(model=str(tmp_path), database_mode="SOL", systems_paths=[str(PACKAGED_SYSTEMS_DIR)])
+    raw["engine"].update(
+        model=str(local_moe_checkpoint), database_mode="SOL", systems_paths=[str(PACKAGED_SYSTEMS_DIR)]
+    )
     if window is not None:
         raw["engine"]["context_length"] = window
     config = CorePredictionConfig.model_validate(raw)
-    if primary is not None and primary <= 0:
+    primary_context = primary.get("max_position_embeddings")
+    if primary_context is not None and primary_context <= 0:
         with pytest.raises(ValueError, match="max_position_embeddings must be a positive integer"):
             prediction_to_replay_spec(config)
     else:
         spec = prediction_to_replay_spec(config)
         for role in roles:
             metadata = spec.backend_deployment.performance_model_metadata[role]
-            expected = 128 if primary is None else primary
+            expected = 128 if primary_context is None else primary_context
             assert metadata["context_length"] == (None if window is None else expected)
             if window is None:
                 assert metadata["default_context_length"] == expected
@@ -1064,6 +1086,54 @@ def test_native_afd_omitted_window_checks_physical_kv_headroom(
             native["afd_memory"]["aggregated"]["pools"][phase]["attention"]["components_gib_per_gpu"]["kvcache"]
             == expected_gib
         )
+
+
+@pytest.mark.usefixtures("raw_data_coordinates")
+@pytest.mark.parametrize("mode,roles", [COMBINATIONS[0], COMBINATIONS[-1]])
+@pytest.mark.parametrize("window", [None, 146])
+@pytest.mark.parametrize("capacity", [145, 146, 200])
+@pytest.mark.parametrize("output_maximum,exact_output", [(256, None), (256, 4), (256, 256), (128, None), (4, None)])
+def test_native_afd_caps_output_by_context_before_checking_kv(
+    mode, roles, window, capacity, output_maximum, exact_output, local_moe_checkpoint
+):
+    from aisim import _runtime
+
+    raw = prediction(mode, roles)
+    raw["engine"].pop("context_length")
+    raw["engine"].update(
+        model=str(local_moe_checkpoint), database_mode="SOL", systems_paths=[str(PACKAGED_SYSTEMS_DIR)]
+    )
+    raw["traffic"]["source"].update(input_tokens=16, output_tokens=128)
+    spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(raw))
+    wire = _materialize_engine_execution_spec(spec, trace_block_size=1, record_per_request=True)
+    engine = wire["spec"]["engine"]
+    rank = engine["rank"] if mode == "aggregated" else engine["decode"]["rank"]
+    rank.update(max_model_len=window, block_size=1, num_gpu_blocks=capacity)
+    rank.setdefault("sglang", {})["num_reserved_decode_tokens"] = 0
+    wire.pop("traffic")
+    request = {"id": "context-capped", "arrival_time_ms": 0.0, "input_tokens": 16, "output_tokens": output_maximum}
+    if exact_output is not None:
+        request["output_token_ids"] = [2] * exact_output
+    wire["spec"]["requests"] = [request]
+    effective_output = min(exact_output if exact_output is not None else output_maximum, 128)
+    # The resolved window is 146: 16 input + 128 output + 2 scheduler
+    # positions. A physical shortage must still fail rather than truncate.
+    if window is None and capacity < 16 + effective_output + 2:
+        if mode == "aggregated":
+            with pytest.raises(RuntimeError, match="AFD KV capacity.*146"):
+                _runtime.run_replay_json(json.dumps(wire))
+        else:
+            report = json.loads(_runtime.run_replay_json(json.dumps(wire)))
+            assert report["completed_requests"] == 0
+            assert report["per_request"][0]["terminal_status"] == "failed"
+        return
+    report = json.loads(_runtime.run_replay_json(json.dumps(wire)))
+    expected = min(effective_output, capacity - 18)
+    assert report["completed_requests"] == 1
+    assert report["total_output_tokens"] == expected
+    assert len(report["per_request"]) == 1
+    assert report["per_request"][0]["terminal_status"] == "completed"
+    assert report["per_request"][0]["output_length"] == expected
 
 
 @pytest.mark.usefixtures("raw_data_coordinates")

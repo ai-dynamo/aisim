@@ -1469,7 +1469,9 @@ def _parse_hf_config_json(config: dict, *, include_vision: bool = True) -> dict:
     hidden_size = config["hidden_size"]
     n = config["num_attention_heads"]
     vocab = config["vocab_size"]
-    context = config["max_position_embeddings"]
+    # Missing and null primary keys both defer to the context-sensitive
+    # consumer's alias resolution and validation using raw_config.
+    context = config.get("max_position_embeddings")
 
     # Handle nullable fields (e.g., Nemotron has null for these)
     n_kv = config.get("num_key_value_heads") or 0
