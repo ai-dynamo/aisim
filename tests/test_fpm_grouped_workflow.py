@@ -6754,6 +6754,20 @@ _EARLIER_PEAK = 28 * 64
 _STARTUP_PEAK = 31 * 64
 
 
+def _commands_like_an_earlier_planner(monkeypatch):
+    from aisim.support import plan as plan_module
+
+    # These writers also predate --fpm-system-spec (see the pre-PR command
+    # writer at 582e54b5f). Keep the whole simulated historical presentation
+    # consistent, including commands.json and its generated-file hash.
+    commands = plan_module._commands
+
+    def earlier_commands(*args, **kwargs):
+        return commands(*args, **{**kwargs, "bind_hardware": False})
+
+    monkeypatch.setattr(plan_module, "_commands", earlier_commands)
+
+
 def _peak_like_an_earlier_planner(monkeypatch, peak=_EARLIER_PEAK):
     """Make the estimate of the planner give the peak bound that AISim gave before it counted vLLM's startup blocks."""
     from aisim_core.sdk import memory
@@ -6764,6 +6778,7 @@ def _peak_like_an_earlier_planner(monkeypatch, peak=_EARLIER_PEAK):
         return {**original(*args, **kwargs), "request_peak_cache_bytes": peak}
 
     monkeypatch.setattr(memory, "estimate_kv_cache", earlier)
+    _commands_like_an_earlier_planner(monkeypatch)
 
 
 def _set_saved_peak(plan, value):
@@ -6806,6 +6821,8 @@ def test_grouped_plan_saved_with_the_earlier_peak_bound_still_verifies(
             in capsys.readouterr().err
         )
         _peak_like_an_earlier_planner(monkeypatch)
+    else:
+        _commands_like_an_earlier_planner(monkeypatch)
     if case.endswith("cold"):
         # A plan saved cold before replay modeled grouped prefix caching, and with the earlier bound.
         monkeypatch.setattr(plan_module, "grouped_prefix_caching_requirements", _refuse_prefix_caching)

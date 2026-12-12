@@ -63,10 +63,12 @@ def _pre_rename_plan(root: Path, case: str) -> SupportRequest:
     return SupportRequest.from_yaml(root / "request.yaml")
 
 
-def test_legacy_sdk_hardware_plan_round_trip_offline(tmp_path, monkeypatch):
+@pytest.mark.parametrize("needs_override", [False, True])
+def test_legacy_sdk_hardware_plan_round_trip_offline(tmp_path, monkeypatch, needs_override):
     from aisim_core.sdk import perf_database
 
-    fixture = Path(__file__).parents[1] / "fixtures/legacy_onboarding/hardware-override-plan.json"
+    name = "hardware-override-required-plan.json" if needs_override else "hardware-override-plan.json"
+    fixture = Path(__file__).parents[1] / "fixtures/legacy_onboarding" / name
     frozen = json.loads(fixture.read_text())
     override = tmp_path / "hardware"
     override.mkdir()
@@ -95,6 +97,12 @@ def test_legacy_sdk_hardware_plan_round_trip_offline(tmp_path, monkeypatch):
     manifest.write_text(json.dumps(plan, indent=2, sort_keys=True) + "\n")
     before = {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
     request = SupportRequest.from_yaml(root / "request.yaml")
+    if needs_override:
+        # A fresh plan must still refuse the packaged capacity. Only an exact
+        # match to a historical rendering may preserve the older SDK budget.
+        assert plan["resources"]["total_kv_size_tokens"] > request.search.context_length
+        with pytest.raises(ValueError, match="insufficient rank-local KV capacity"):
+            create_plan(request, tmp_path / "new-campaign")
     check_plan(request, root)
     assert before == {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
     # The compatibility rendering must still reject edited saved evidence.
@@ -102,6 +110,12 @@ def test_legacy_sdk_hardware_plan_round_trip_offline(tmp_path, monkeypatch):
     manifest.write_text(json.dumps(plan))
     with pytest.raises(ValueError, match="modified"):
         check_plan(request, root)
+    if needs_override:
+        # When no rendering fits, report the capacity refusal rather than
+        # treating it as a successful legacy verification.
+        monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+        with pytest.raises(ValueError, match="insufficient rank-local KV capacity"):
+            check_plan(request, root)
 
 
 @pytest.mark.parametrize("case", ["aggregated", "prefill", "decode", "pending"])

@@ -59,7 +59,7 @@ class _PlannerVersion(IntEnum):
 
 
 class _PoolRefusal(ValueError):
-    """The planner's refusal of a pool that cannot hold the grouped cache peak of one request."""
+    """The planner's refusal of a cache pool that cannot hold one full-context request."""
 
 
 def audited_memory_release(version: str | None) -> str | None:
@@ -556,11 +556,11 @@ def _plan_documents(
         capacity = None
         if deployment.resources.memory_ready:
             if request.system_spec is None and planner <= _PlannerVersion.BEFORE_OFFLINE_HARDWARE:
-                from aisim_core.sdk.perf_database import hardware_systems_paths, load_system_spec
+                from aisim_core.sdk.perf_database import load_hardware_spec
 
                 # Older v2 plans priced active SDK hardware but saved the packaged YAML.
                 # Reproduce that presentation without initializing operation data.
-                spec = load_system_spec(request.identity.gpu, hardware_systems_paths())
+                spec = load_hardware_spec(request.identity.gpu)
             else:
                 spec = yaml.safe_load(
                     request.system_spec if request.system_spec is not None else source_spec.read_text()
@@ -629,11 +629,13 @@ def _plan_documents(
         elif deployment.resources.memory_source == "runtime":
             # vLLM starts when one full-context request fills the observed capacity exactly.
             if estimate["total_kv_size_tokens"] < request.search.context_length:
-                raise ValueError(
+                raise _PoolRefusal(
                     "observed FPM resources leave insufficient rank-local KV capacity for the runtime context"
                 )
         elif estimate["total_kv_size_tokens"] <= request.search.context_length:
-            raise ValueError("declared FPM resources leave insufficient rank-local KV capacity for the runtime context")
+            raise _PoolRefusal(
+                "declared FPM resources leave insufficient rank-local KV capacity for the runtime context"
+            )
         plan["resources"] = estimate
         plan["search"]["baseline_rule"] = (
             "Selected profile deployment; declared topology and rank-local resource bounds pass CPU admission. "
@@ -928,6 +930,8 @@ def check_plan(request: SupportRequest, root: Path, *, allow_missing: bool = Fal
         # hashes. Do not rewrite saved commands/evidence or ignore differing fields.
         # A plan saved before replay modeled grouped prefix caching keeps its
         # grouped replay cold until `onboard plan --overwrite` writes it again.
+        # A plan saved before hardware was priced from the saved YAML may need
+        # its original SDK capacity to fit even one full-context request.
         # A plan saved before the peak bound counted vLLM's startup blocks keeps
         # its value until `onboard plan --overwrite` writes it again. When its
         # pool is too small for the plan of this checkout, it keeps its value,

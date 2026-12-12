@@ -45,3 +45,14 @@ def test_empty_environment_root_is_rejected(monkeypatch):
     monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", "")
     with pytest.raises(ValueError, match="nonempty strings"):
         perf_database.hardware_systems_paths()
+
+
+def test_fresh_hardware_read_preserves_prediction_cache(tmp_path, monkeypatch):
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
+    path = tmp_path / "b200_sxm.yaml"
+    path.write_text("gpu: {mem_capacity: 200000000000}\nnode: {num_gpus_per_node: 8}\n")
+    prediction_spec = perf_database.load_system_spec("b200_sxm", [str(tmp_path)])
+    path.write_text("gpu: {mem_capacity: 200000000000}\nnode: {num_gpus_per_node: 4}\n")
+    assert perf_database.load_hardware_spec("b200_sxm")["node"]["num_gpus_per_node"] == 4
+    assert perf_database.load_system_spec("b200_sxm", [str(tmp_path)]) is prediction_spec
+    assert prediction_spec["node"]["num_gpus_per_node"] == 8

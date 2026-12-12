@@ -32,3 +32,14 @@ B200 YAML but prices memory with the SDK capacity. The test relocates paths and
 their file hashes only, verifies the unchanged saved plan without operation
 data, and rejects edited capacity evidence. These are synthetic declarations,
 not measured hardware or serving results.
+
+`hardware-override-required-plan.json` uses the same pre-PR plan and command
+writers and SDK override, with 173,945,500,000 declared weight bytes, 200 bytes
+of other non-KV memory, and 128 KV bytes per token. At the request's 90% memory
+fraction, packaged B200 capacity leaves 675,288 KV bytes (5,275 tokens), below
+the 16,384-token context. The original 200 GB override leaves 6,054,499,800 KV
+bytes (47,300,779 tokens). This fixture exercises legacy verification when the
+current rendering refuses capacity, while fresh plans still refuse that request
+and saved evidence must match exactly. It was generated and verified with the
+historical writers, without operation data; only paths and their hashes are
+rebound by the test.

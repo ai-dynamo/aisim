@@ -92,16 +92,21 @@ def _plan(profile, **overrides):
     return planner.build_collection_plan(**kwargs)
 
 
-def test_profile_plan_freezes_hardware_for_render_and_reload(tmp_path, monkeypatch, no_models_or_timing_data):
+@pytest.mark.parametrize("change", ["root", "add", "edit"])
+def test_profile_plan_freezes_hardware_for_render_and_reload(tmp_path, monkeypatch, no_models_or_timing_data, change):
     from collector.fpm_forward.repeatability import load_repeatability_source
     from collector.fpm_forward.runtime_memory import validate_saved_plan
 
     profile = _profile()
+    override = tmp_path / "override"
+    override.mkdir()
+    if change != "root":
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(override))
+    if change == "edit":
+        (override / "b200_sxm.yaml").write_text("gpu: {mem_capacity: 193273528320}\nnode: {num_gpus_per_node: 8}\n")
     packaged = _plan(profile)
     spec = packaged.system_spec
     assert spec["node"]["num_gpus_per_node"] == 8
-    override = tmp_path / "override"
-    override.mkdir()
     spec["node"]["num_gpus_per_node"] = 4
     (override / "b200_sxm.yaml").write_text(yaml.safe_dump(spec))
     monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(override))
@@ -129,6 +134,9 @@ def test_profile_plan_freezes_hardware_for_render_and_reload(tmp_path, monkeypat
         runner._render_cell(plan, plan.cells[0], cell_dir, {})
         rendered = list(yaml.safe_load_all((cell_dir / "k8s_deploy.yaml").read_text()))
         assert kind in {item["kind"] for item in rendered if item}
+    # A newly selected corrupt YAML must fail rather than reuse a cached spec.
+    with pytest.raises(yaml.YAMLError):
+        _plan(profile)
 
 
 def test_explicit_hardware_requires_profile(no_models_or_timing_data):

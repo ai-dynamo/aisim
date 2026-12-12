@@ -427,14 +427,27 @@ def resolve_query_version(
     )
 
 
-@functools.cache
-def _load_system_spec_from_paths(systems_paths: tuple[str, ...], system_name: str) -> dict:
+def _read_system_spec_from_paths(systems_paths: tuple[str, ...], system_name: str) -> dict:
     for systems_root in systems_paths:
         spec_path = os.path.join(systems_root, f"{system_name}.yaml")
         if os.path.exists(spec_path):
             with open(spec_path, encoding="utf-8") as f:
                 return yaml.safe_load(f) or {}
     return {}
+
+
+@functools.cache
+def _load_system_spec_from_paths(systems_paths: tuple[str, ...], system_name: str) -> dict:
+    return _read_system_spec_from_paths(systems_paths, system_name)
+
+
+def load_hardware_spec(system_name: str) -> dict:
+    """Read selected hardware afresh for a new plan, without initializing operation data.
+
+    Hardware roots may be populated or edited between plans. Prediction queries
+    keep using the cached ``load_system_spec`` path; a plan freezes its own copy.
+    """
+    return _read_system_spec_from_paths(tuple(hardware_systems_paths()), system_name)
 
 
 def load_system_spec(

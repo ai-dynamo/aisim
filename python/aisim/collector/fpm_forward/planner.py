@@ -1584,10 +1584,10 @@ def build_collection_plan(
             )
     system_spec_json = None
     if profile is not None:
-        from aisim_core.sdk.perf_database import hardware_systems_paths, load_system_spec
+        from aisim_core.sdk.perf_database import load_hardware_spec
 
         if system_spec is None:
-            system_spec = load_system_spec(system, hardware_systems_paths())
+            system_spec = load_hardware_spec(system)
         if not isinstance(system_spec, dict):
             raise ValueError(f"invalid hardware specification for system {system!r}")
         gpu = system_spec.get("gpu")
