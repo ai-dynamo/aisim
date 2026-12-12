@@ -2628,14 +2628,16 @@ def test_rootless_learned_roles_compare_hardware_policies_without_operation_tabl
             )
         )
 
-        monkeypatch.setattr("aisim_core.data.systems.PACKAGED_SYSTEMS_DIR", policy)
-
         def default_root():
             pytest.fail("policy lookup must not compose the default operation dataset")
 
     monkeypatch.setattr("aisim_core.sdk.rust_engine_step._default_systems_root", default_root)
     monkeypatch.setattr("aisim_core.data.default_systems.default_systems_path", default_root)
     monkeypatch.setattr("aisim_core.sdk.perf_database._SYSTEMS_PATHS", None)
+    if decode_system != "h200_sxm":
+        # Supply the synthetic policy as an SDK root. Unset roots use the
+        # selected default dataset, rather than the packaged-spec directory.
+        monkeypatch.setattr("aisim_core.sdk.perf_database._SYSTEMS_PATHS", [str(policy)])
     configs = spec.backend_deployment.performance_model_metadata
     if decode_version is None or decode_version == "2.0":
         message = (

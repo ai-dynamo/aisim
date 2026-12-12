@@ -231,17 +231,21 @@ def resolve_estimator_policy_alias(config: dict[str, Any], role: str) -> None:
         if pinned is not None:
             config["backend_version"] = pinned
             return
-    from aisim_core.data.default_systems import default_systems_path
-    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+    from aisim_core.data.default_systems import default_backend_version, default_systems_path
 
-    # An unset root has a packaged policy even on hosts with no operation
-    # dataset. Expand an explicit default only for this lookup, preserving
-    # the request token's precedence during dataset selection. Provenance's
-    # already resolved roots must not be reinterpreted as unset SDK defaults.
+    roots = config.get("systems_paths") or request_systems_paths(None)
+    if not roots:
+        # Match SDK discovery's effective fleet even before it initializes
+        # its roots. Only policy/catalog inputs are needed for fitted timings.
+        config["backend_version"] = default_backend_version(system, backend, alias)
+        return
+    # Expand an explicit default only for this lookup, preserving the request
+    # token's precedence during dataset selection. Provenance's already
+    # resolved roots must not be reinterpreted as unset SDK defaults.
     roots = [
         default_systems_path() if root.strip().lower() == "default" else os.path.abspath(os.path.expanduser(root))
-        for root in (config.get("systems_paths") or request_systems_paths(None))
-    ] or [str(PACKAGED_SYSTEMS_DIR)]
+        for root in roots
+    ]
     slots = get_version_slots(system, backend, roots, snapshot_backed=True) or {}
     if alias not in slots:
         raise ValueError(f"cannot resolve engine.backend_version={alias!r} for the {role} role on {system}")

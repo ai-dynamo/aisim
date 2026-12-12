@@ -561,6 +561,11 @@ def pinned_backend_version(system: str, backend: str, requested: str) -> str | N
 
         if _names_systems_paths({}):
             return None
+    return _backend_version_from_pin(pin, system, backend, requested)
+
+
+def _backend_version_from_pin(pin: DataPin, system: str, backend: str, requested: str) -> str:
+    """Resolve a fitted estimator's alias from verified policy/catalog inputs only."""
     pin, transport = _resolved_pin(pin, None)
     out = EnsuredData(config={"system": system, "backend": backend, "backend_version": requested})
     with _pin_download_budget(out, pin):
