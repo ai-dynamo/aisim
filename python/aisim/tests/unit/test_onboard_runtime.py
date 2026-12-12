@@ -313,6 +313,63 @@ def test_custom_hardware_probe_import_can_be_accepted_without_explicit_defaults(
     assert report(state, checkpoint)["configurations"]["tp2"]["profile_accepted"]
 
 
+@pytest.mark.parametrize("edit", [None, "equivalent", "capacity", "layout", "remove", "add"])
+def test_standalone_plan_binds_imported_probe_to_draft_hardware(tmp_path, capsys, monkeypatch, edit):
+    import yaml
+
+    from .collector.test_runtime_observations import _replace_launch
+
+    hardware = {"gpu": {"mem_capacity": 1000000000, "sm_version": 103}, "node": {"num_gpus_per_node": 8}}
+    original = observation_fixture
+
+    def with_hardware(*args, **kwargs):
+        index, launches = original(*args, **kwargs)
+        for name, launch in launches.items():
+            launch["system_spec"] = {"data_dir": f"data/{launch['identity']['gpu']}", **copy.deepcopy(hardware)}
+            launches[name] = normalize_probe_launch(launch)
+        _replace_launch(index, launches)
+        return index, launches
+
+    if edit != "add":
+        monkeypatch.setattr(sys.modules[__name__], "observation_fixture", with_hardware)
+    checkpoint, index, _ = _campaign(tmp_path, capacity_multiplier=10)
+    state = _load(checkpoint)
+    if edit != "add":
+        state.configurations["tp2"].draft_request["system_spec"] = yaml.safe_dump(hardware)
+        state, _ = save_checkpoint(
+            checkpoint,
+            patch={"configurations": {"tp2": {"draft_request": state.configurations["tp2"].draft_request}}},
+            expected_revision=state.revision,
+            accept=[],
+        )
+    assert _import(checkpoint, index, tmp_path / "drafts", configurations=["tp2"]) == 0
+    files = json.loads(capsys.readouterr().out)["configurations"]["tp2"]
+    request = SupportRequest.from_yaml(files["request"])
+    payload = request.model_dump(mode="json", exclude_none=True)
+    if edit == "capacity":
+        hardware["gpu"]["mem_capacity"] *= 2
+    elif edit == "layout":
+        hardware["node"]["num_gpus_per_node"] = 1
+    if edit == "remove":
+        payload.pop("system_spec")
+    elif edit is not None:
+        # The equivalent YAML omits data_dir and uses a different field order.
+        payload["system_spec"] = yaml.safe_dump(hardware, sort_keys=False)
+    config = tmp_path / "standalone.yaml"
+    _write(config, SupportRequest.model_validate(payload).model_dump(mode="json", exclude_none=True))
+    root = tmp_path / "collection"
+    command = ["onboard", "plan", "--config", str(config), "--output-dir", str(root)]
+    if edit in (None, "equivalent"):
+        assert cli.main(command) == 0
+        assert (root / "support-plan.json").is_file()
+    else:
+        with pytest.raises(SystemExit) as error:
+            cli.main(command)
+        assert error.value.code == 2
+        assert "runtime-affecting draft edits require a compatible fresh probe" in capsys.readouterr().err
+        assert not (root / "support-plan.json").exists()
+
+
 def test_legacy_memory_import_keeps_missing_cpu_policy_and_source_bytes(tmp_path, capsys):
     checkpoint, index, launch = _campaign(tmp_path, cpu_policy=False)
     preserved = {path: path.read_bytes() for path in index.parent.rglob("*") if path.is_file()}

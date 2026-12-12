@@ -3915,6 +3915,69 @@ def test_formal_context_requires_matching_completed_evidence(tmp_path, mutation)
         runtime_probe.load_collection_probe_context(path, "tp4")
 
 
+@pytest.mark.parametrize("drift", [False, True])
+@pytest.mark.parametrize("mutation", [None, "invalid", "topology", "checksum"])
+def test_probe_retries_failed_attempt_with_its_recorded_layout(tmp_path, monkeypatch, drift, mutation):
+    from collector.fpm_forward import runner, runtime_probe
+    from collector.fpm_forward.runtime_instrumentation import load_instrumentation
+
+    launch, manifest, _ = _inputs(tmp_path)
+    historical = copy.deepcopy(
+        runtime_probe.build_runtime_probe_plan("tp4", launch, load_instrumentation(manifest)).system_spec
+    )
+    historical["node"]["num_gpus_per_node"] = 2
+    executions = []
+    output = tmp_path / "probe"
+    with monkeypatch.context() as patch:
+        if drift:
+            patch.setattr(runtime_probe.RuntimeProbePlan, "system_spec", property(lambda self: historical))
+        patch.setattr(
+            runner, "_cell_runner", lambda p, c, m, d: _SyntheticExecutor(p, c, d, executions, fail_configuration="tp4")
+        )
+        result = runtime_probe.probe_runtime({"tp4": launch}, instrumentation=manifest, output_dir=output, execute=True)
+    assert result["status"] == "failed", result
+    index_path = output / "observations.json"
+    previous = json.loads(index_path.read_text())["configurations"]["tp4"]["attempts"][0]
+    for phase in previous["phases"].values():
+        assert phase["status"] == "failed"
+        saved = json.loads((output / phase["launch_manifest"]["path"]).read_text())
+        assert saved["node_layout"] == ({"nodes": 2, "gpus_per_node": 2} if drift else {"nodes": 1, "gpus_per_node": 4})
+
+    if mutation is not None:
+        phase = previous["phases"]["prefill"]
+        path = output / phase["launch_manifest"]["path"]
+        saved = json.loads(path.read_text())
+        saved["node_layout"] = {"nodes": True if mutation == "invalid" else 1, "gpus_per_node": 2}
+        path.write_text(json.dumps(saved))
+        if mutation != "checksum":
+            phase["launch_manifest"]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+            index = json.loads(index_path.read_text())
+            index["configurations"]["tp4"]["attempts"][0] = previous
+            index_path.write_text(json.dumps(index))
+    monkeypatch.setattr(runner, "_cell_runner", lambda p, c, m, d: _SyntheticExecutor(p, c, d, executions))
+    resumed = runtime_probe.probe_runtime(
+        {"tp4": launch}, instrumentation=manifest, output_dir=output, execute=True, resume=True
+    )
+    if mutation is not None:
+        assert resumed["status"] == "failed", resumed
+        message = {
+            "invalid": "invalid node layout evidence",
+            "topology": "node layout differs from its launch topology",
+            "checksum": "runtime artifact hash mismatch",
+        }[mutation]
+        assert message in str(resumed["configurations"]["tp4"]["diagnostics"])
+        assert executions == [("tp4", "prefill"), ("tp4", "decode")]
+        return
+    assert resumed["status"] == "completed", resumed
+    attempts = json.loads(index_path.read_text())["configurations"]["tp4"]["attempts"]
+    assert len(attempts) == 2 and attempts[0] == previous
+    assert attempts[0]["attempt_id"] != attempts[1]["attempt_id"]
+    for phase in attempts[1]["phases"].values():
+        current = json.loads((output / phase["launch_manifest"]["path"]).read_text())
+        assert current["node_layout"] == {"nodes": 1, "gpus_per_node": 4}
+    assert executions == [("tp4", "prefill"), ("tp4", "decode")] * 2
+
+
 @pytest.mark.parametrize("legacy", [False, True])
 @pytest.mark.parametrize("direct_receipt", [False, True])
 def test_probe_resume_cleans_retained_layout_and_starts_fresh_on_drift(tmp_path, monkeypatch, legacy, direct_receipt):

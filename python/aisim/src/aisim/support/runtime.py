@@ -763,6 +763,10 @@ def _request_launch(request: SupportRequest, launch: dict[str, Any]) -> dict[str
     else:
         result["worker_type"] = request.worker_type
     result["identity"] = request.identity.model_dump(mode="json", exclude_none=True)
+    if request.system_spec is None:
+        result.pop("system_spec", None)
+    else:
+        result["system_spec"] = normalize_system_spec(request.system_spec, request.identity)
     parallel = request.parallelism()
     result["topology"].update(
         tp=parallel["tensor"],

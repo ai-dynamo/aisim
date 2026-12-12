@@ -1335,9 +1335,18 @@ def _cleanup_previous_attempt(root: Path, plan, attempt: dict[str, Any], *, pers
                 saved_context=saved,
                 resource_manifest=manifest,
             )
-            if not pending and phase.get("status") != "failed":
-                layout = _retained_probe_node_layout(root, phase, cell.topology.total_gpus)
-                if "node_layout" in saved:
+            if not pending:
+                if phase.get("status") != "failed":
+                    layout = _retained_probe_node_layout(root, phase, cell.topology.total_gpus)
+                    if "node_layout" in saved:
+                        expected["node_layout"] = layout
+                elif "node_layout" in saved:
+                    # A terminal failure supplies no reusable measurements or
+                    # pending teardown. Validate its recorded placement; a new
+                    # attempt renders with today's hardware independently.
+                    layout = _checked_node_layout(saved["node_layout"])
+                    if layout["nodes"] * layout["gpus_per_node"] != cell.topology.total_gpus:
+                        raise ValueError("saved runtime probe node layout differs from its launch topology")
                     expected["node_layout"] = layout
             if saved != expected:
                 raise ValueError("saved runtime launch context does not match its attempt identity")
