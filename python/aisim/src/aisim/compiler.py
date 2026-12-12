@@ -16,6 +16,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from aisim_core._native import validate_afd_attention_tp, validate_afd_routing_location
+from aisim_core.decoder_config import decoder_config_key, decoder_config_problem, wrapper_key_problem
 from aisim_core.sdk.common import DefaultHFModels
 from aisim_core.sdk.hf_model_files import HuggingFaceDownloadError
 from aisim_core.sdk.rust_engine_step import UNKNOWN_IDENTITY
@@ -612,6 +613,26 @@ def _with_default_state_cache(engine: EnginePredictionConfig) -> tuple[EnginePre
         or architectures[0] not in _DEFAULT_STATE_ESTIMATE_ARCHITECTURES
     ):
         return engine, frozenset()
+    # Synthesized state bypasses native Replay's checkpoint check just like authored geometry.
+    # Preserve its decoder and architecture validation before making that declaration for the user.
+    try:
+        if (problem := wrapper_key_problem(raw)) is not None:
+            raise ValueError(problem)
+        key = decoder_config_key(raw)
+        decoder = raw.get(key) if key is not None else raw
+        if key is not None and (problem := decoder_config_problem(key, decoder)) is not None:
+            raise ValueError(problem)
+        for metadata in (raw, decoder):
+            names = metadata.get("architectures")
+            if names is not None and (
+                not isinstance(names, list)
+                or not names
+                or not all(isinstance(name, str) for name in names)
+                or not names[0].strip()
+            ):
+                raise ValueError("checkpoint architectures must contain a nonempty architecture list of strings")
+    except ValueError as error:
+        raise _default_state_cache_error(engine, error) from error
     # Validate what an authored `state_cache: {}` would have to pass. Only authored fields are
     # reloaded, because the compiler reads `model_fields_set` to tell them from defaults.
     raw = engine.model_dump(mode="python", exclude_unset=True)

@@ -80,8 +80,12 @@ The built-in engine opts in. Other runners keep ownership of missing geometry
 unless they opt in; explicit state still passes through capability validation.
 Saved prediction results retain the compiler's geometry and estimate warning,
 including when an opted-in runner reports only metrics.
-When a runner supplies `native_report.state_cache`, prediction output preserves
-its additional top-level and per-role fields. Compiler-resolved fields take
+When a runner supplies `ReplayReport.metadata["native_report"]["state_cache"]`,
+prediction output preserves its additional top-level and per-role fields if
+the native report is retained through raw-report or detail capture. With both
+disabled, runner-only native fields are omitted; compiler geometry and estimate
+warnings are still retained. Analytical EPD takes its top-level state diagnostics
+from `ReplayReport.metadata["state_cache"]` instead. Compiler-resolved fields take
 precedence within each role; the runner's original report is left unchanged.
 
 `supported_worker_types` defaults to `("monolithic",)`; a runner must explicitly

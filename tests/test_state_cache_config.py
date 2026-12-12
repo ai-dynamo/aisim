@@ -856,6 +856,55 @@ def local_k3_prediction(tmp_path):
     return raw
 
 
+@pytest.mark.parametrize("pd", [False, True])
+@pytest.mark.parametrize(
+    "decoder_update, error",
+    [
+        ({"text_config": {}}, "ambiguous nested text_config"),
+        ({"llm_config": {"hidden_size": 64}}, "ambiguous nested llm_config in text_config"),
+        ({"architectures": []}, "checkpoint architectures must contain a nonempty architecture"),
+        ({"architectures": [""]}, "checkpoint architectures must contain a nonempty architecture"),
+        ({"architectures": [" "]}, "checkpoint architectures must contain a nonempty architecture"),
+        ({"architectures": "KimiK3ForConditionalGeneration"}, "architectures"),
+        ({"architectures": ["KimiK3ForConditionalGeneration", None]}, "architectures|NoneType"),
+    ],
+)
+def test_default_state_estimate_preserves_native_checkpoint_validation(local_k3_prediction, pd, decoder_update, error):
+    from aisim.predict import run_prediction
+
+    checkpoint = Path(local_k3_prediction["engine"]["model"]) / "config.json"
+    document = json.loads(checkpoint.read_text())
+    document["text_config"].update(decoder_update)
+    checkpoint.write_text(json.dumps(document))
+    # An explicit context length avoids the independent context-lookup validation.
+    local_k3_prediction["engine"]["context_length"] = 2048
+    if pd:
+        _to_pd(local_k3_prediction)
+    config = CorePredictionConfig.model_validate(local_k3_prediction)
+    with pytest.raises(RuntimeError, match="cannot verify replay cache architecture"):
+        EngineReplayRunnerFactory().create(0).run(prediction_to_replay_spec(config))
+    with pytest.raises(ValueError, match=error):
+        run_prediction(config, stack="engine", runner_factory=EngineReplayRunnerFactory())
+
+
+@pytest.mark.parametrize("architectures", [None, ["KimiK3ForConditionalGeneration"]])
+def test_default_state_estimate_accepts_optional_decoder_architecture(local_k3_prediction, architectures):
+    from aisim.predict import run_prediction
+
+    checkpoint = Path(local_k3_prediction["engine"]["model"]) / "config.json"
+    document = json.loads(checkpoint.read_text())
+    document["text_config"]["architectures"] = architectures
+    checkpoint.write_text(json.dumps(document))
+    with pytest.warns(UserWarning, match="estimates state at"):
+        result = run_prediction(
+            CorePredictionConfig.model_validate(local_k3_prediction),
+            stack="engine",
+            runner_factory=EngineReplayRunnerFactory(),
+        )
+    assert (result.summary["completed_requests"], result.summary["total_output_tokens"]) == (2, 4)
+    assert result.native["state_cache"]["aggregated"]["source"] == "default_estimate"
+
+
 @pytest.mark.parametrize("supports_state_cache", [False, True])
 @pytest.mark.parametrize("state_mode", ["omitted_fixed", "omitted_default", "authored"])
 def test_prediction_preserves_runner_owned_state_geometry(
@@ -967,10 +1016,13 @@ def test_opted_in_runner_retains_default_state_estimate_in_saved_result(
 
 @pytest.mark.parametrize("pd", [False, True])
 @pytest.mark.parametrize("state_mode", ["manual", "inferred", "default_estimate"])
-def test_prediction_preserves_runner_state_report_fields(local_k3_prediction, tmp_path, pd, state_mode):
+@pytest.mark.parametrize("include_raw_report", [False, True])
+def test_prediction_preserves_runner_state_report_fields(
+    local_k3_prediction, tmp_path, pd, state_mode, include_raw_report
+):
     from aisim.output import write_prediction_report
     from aisim.predict import run_prediction
-    from aisim.sweeper.replay import ReplayReport, RunnerCapabilities
+    from aisim.sweeper.replay import ReplayOutputRequirements, ReplayReport, RunnerCapabilities
 
     if pd:
         _to_pd(local_k3_prediction)
@@ -1013,16 +1065,26 @@ def test_prediction_preserves_runner_state_report_fields(local_k3_prediction, tm
     )
     with warning:
         result = run_prediction(
-            CorePredictionConfig.model_validate(local_k3_prediction), stack="custom", runner_factory=Factory()
+            CorePredictionConfig.model_validate(local_k3_prediction),
+            stack="custom",
+            runner_factory=Factory(),
+            output_requirements=ReplayOutputRequirements(include_raw_report=include_raw_report),
         )
     write_prediction_report(tmp_path, result.native)
     saved = json.loads((tmp_path / "prediction.json").read_text())
-    assert saved["state_cache"]["runtime_totals"] == original["state_cache"]["runtime_totals"]
+    if include_raw_report:
+        assert saved["state_cache"]["runtime_totals"] == original["state_cache"]["runtime_totals"]
+    else:
+        assert "runtime_totals" not in saved["state_cache"]
     for role in roles:
         compiled = result.replay_spec.backend_deployment.performance_model_metadata[role]["state_cache"]
-        assert saved["state_cache"][role] == {**original["state_cache"][role], **compiled}
+        reported = original["state_cache"][role] if include_raw_report else {}
+        assert saved["state_cache"][role] == {**reported, **compiled}
     assert native == original
-    assert result.report.metadata["native_report"] == original
+    if include_raw_report:
+        assert result.report.metadata["native_report"] == original
+    else:
+        assert "native_report" not in result.report.metadata
 
 
 @pytest.mark.parametrize("scope", ["engine", "worker"])
