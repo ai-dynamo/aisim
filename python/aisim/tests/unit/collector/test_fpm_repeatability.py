@@ -3300,3 +3300,20 @@ def test_new_repeatability_freeze_binds_source_manifest_digest(legacy_campaign, 
     with pytest.raises(ValueError, match="source artifacts changed"):
         repeatability.run_repeatability(**kwargs, resume=True)
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize("missing", ["fpm_env.sh", "k8s_deploy.yaml"])
+def test_absent_archive_placement_remains_diagnostic_without_new_launches(campaign, tmp_path, monkeypatch, missing):
+    plan, source, checkpoint = campaign
+    (source / "cells" / plan.cells[0].cell_id / missing).unlink()
+    frozen = repeatability.freeze_repeatability_plan(plan, source, checkpoint, samples=2)
+    assert frozen["cells"][0]["execution"]["status"] == "incomplete"
+    assert "source placement evidence is unavailable" in frozen["cells"][0]["execution"]["missing_evidence"]
+    calls = _fake_collector(monkeypatch)
+    kwargs = _args(campaign, tmp_path, samples=2)
+    with pytest.raises(ValueError, match="launch requires retained source placement evidence"):
+        repeatability.run_repeatability(**kwargs)
+    assert not calls
+    report = json.loads((kwargs["output_dir"] / repeatability.REPORT_FILENAME).read_text())
+    result = repeatability.assess_repeatability(frozen, report, cv_threshold=0.05)
+    assert result["source_qualification"]["status"] != "qualified"

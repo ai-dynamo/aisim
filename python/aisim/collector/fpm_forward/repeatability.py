@@ -404,6 +404,20 @@ def freeze_repeatability_plan(
         )
         manifest = {"schema_version": 3, "prefill": [], "decode": []}
         manifest[cell.workload_kind] = [item["coordinates"] for item in selected]
+        placement = _freeze_source_placement(source_plan, cell, cell_dir) if bind_source_placement else None
+        execution = inspect_execution_evidence(
+            cell, cell_dir / "raw", collection, plan=source_plan, evidence_version=observation_evidence_version
+        )
+        if placement is not None and (placement["layout"] is None or placement["manifest"] is None):
+            # Archives may omit launch files outside their original evidence
+            # scope. Keep their diagnostics readable without qualifying or
+            # launching a new population on unverified placement.
+            execution["missing_evidence"] = [
+                *execution.get("missing_evidence", []),
+                "source placement evidence is unavailable",
+            ]
+            if execution["status"] == "qualified":
+                execution["status"] = "incomplete"
         cells.append(
             {
                 "cell_id": cell.cell_id,
@@ -428,14 +442,8 @@ def freeze_repeatability_plan(
                     name: file_evidence(cell_dir / name) if (cell_dir / name).is_file() else None
                     for name in _LAUNCH_FILES
                 },
-                **(
-                    {"source_placement": _freeze_source_placement(source_plan, cell, cell_dir)}
-                    if bind_source_placement
-                    else {}
-                ),
-                "execution": inspect_execution_evidence(
-                    cell, cell_dir / "raw", collection, plan=source_plan, evidence_version=observation_evidence_version
-                ),
+                **({"source_placement": placement} if bind_source_placement else {}),
+                "execution": execution,
             }
         )
     payload = {
@@ -614,18 +622,23 @@ def _source_node_layout(cell, directory):
 def _freeze_source_placement(plan, cell, directory):
     from .runtime_probe import _node_layout, _rendered_node_layout
 
-    layout = _source_node_layout(cell, directory)
+    layout = _source_node_layout(cell, directory) if (directory / "fpm_env.sh").is_file() else None
     manifest = directory / FPM_MANIFEST_FILENAME
-    if _rendered_node_layout(cell.topology.total_gpus, manifest) != layout or (
-        plan.system_spec is not None and _node_layout(cell.topology.total_gpus, plan.system_spec) != layout
+    rendered = _rendered_node_layout(cell.topology.total_gpus, manifest) if manifest.is_file() else None
+    if layout is not None and (
+        (rendered is not None and rendered != layout)
+        or (plan.system_spec is not None and _node_layout(cell.topology.total_gpus, plan.system_spec) != layout)
     ):
         raise ValueError("repeatability source manifest node layout differs from its frozen launcher or hardware")
-    return {"layout": layout, "manifest": file_evidence(manifest)}
+    return {"layout": layout, "manifest": file_evidence(manifest) if manifest.is_file() else None}
 
 
 def _verify_source_placement(plan, selected, source):
     cell = plan.cells[0]
     directory = source / "cells" / cell.cell_id
+    placement = selected.get("source_placement")
+    if placement is not None and (placement["layout"] is None or placement["manifest"] is None):
+        raise ValueError("repeatability launch requires retained source placement evidence")
     if file_evidence(directory / "fpm_env.sh") != selected["source_launch"]["fpm_env.sh"]:
         raise ValueError("repeatability source launcher changed")
     layout = _source_node_layout(cell, directory)
@@ -1531,6 +1544,7 @@ def run_repeatability(
                     "is unqualified for this campaign. Use the matching revision or collect a new source campaign. "
                     "Existing samples remain available for offline assessment."
                 )
+            source_layout = _verify_source_placement(plan, selected, source)
             if source_plan.system_spec is None:
                 # Legacy hashes did not freeze hardware. Check the actual sample
                 # render against the retained source before any worker is launched;
@@ -1543,7 +1557,6 @@ def run_repeatability(
                     # Bind the exact preview hardware to execution without changing
                     # the legacy serialized plan or its measurement identity.
                     plan = replace(plan, _execution_system_spec_json=json.dumps(load_hardware_spec(plan.system)))
-                source_layout = _verify_source_placement(plan, selected, source)
                 with tempfile.TemporaryDirectory(prefix="aisim-repeatability-placement-") as preview:
                     preview_dir = Path(preview)
                     _render_cell(plan, plan.cells[0], preview_dir, generator_overrides, resolve_environment=False)
