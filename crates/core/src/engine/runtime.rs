@@ -421,17 +421,23 @@ mod tests {
         }
     }
 
-    #[test]
-    fn afd_zero_output_destination_keeps_native_capacity_checks() {
+    #[rstest::rstest]
+    fn afd_zero_output_destination_keeps_native_capacity_checks(
+        #[values(
+            crate::engine::WorkerType::Decode,
+            crate::engine::WorkerType::Aggregated
+        )]
+        worker_type: crate::engine::WorkerType,
+    ) {
         use crate::engine::generalized::SchedulerCommand;
-        use crate::engine::{Command, HandoffId, Request, WorkerType};
+        use crate::engine::{Command, HandoffId, Request};
 
         let timing = EngineConfig::default().built_in_timing_model().unwrap();
         for exact_empty_plan in [false, true] {
             for reserve in [0, 1, 2] {
                 for capacity in [15, 16, 17, 18] {
                     let mut declaration = afd_declaration(None);
-                    declaration.worker_type = WorkerType::Decode;
+                    declaration.worker_type = worker_type;
                     declaration.block_size = 1;
                     declaration.num_gpu_blocks = capacity;
                     declaration.sglang.num_reserved_decode_tokens = reserve;
@@ -482,6 +488,109 @@ mod tests {
                     assert!(engine.is_drained());
                 }
             }
+        }
+    }
+
+    #[rstest::rstest]
+    fn afd_destination_uses_decode_headroom_and_rejection_allows_retry(
+        #[values(
+            crate::engine::WorkerType::Decode,
+            crate::engine::WorkerType::Aggregated
+        )]
+        worker_type: crate::engine::WorkerType,
+        #[values(false, true)] exact_output_plan: bool,
+        #[values(21, 22, 23)] capacity: usize,
+    ) {
+        use crate::engine::generalized::SchedulerCommand;
+        use crate::engine::{Command, CommandResult, HandoffId, Request};
+
+        let timing = EngineConfig::default().built_in_timing_model().unwrap();
+        let mut declaration = afd_declaration(None);
+        declaration.worker_type = worker_type;
+        declaration.block_size = 1;
+        declaration.num_gpu_blocks = capacity;
+        declaration.sglang.num_reserved_decode_tokens = 4;
+        let factory = EngineFactory::with_timing_model(declaration, timing).unwrap();
+        let mut engine = factory
+            .build(EngineIdentity::new(0), NonZeroU32::MIN)
+            .unwrap();
+        let handoff_id = HandoffId::new(uuid::Uuid::from_u128(2));
+        let mut request = Request {
+            request_id: uuid::Uuid::from_u128(1),
+            tokens: vec![1; 16],
+            max_output_tokens: if exact_output_plan { 128 } else { 4 },
+            output_token_ids: exact_output_plan.then(|| vec![2, 3, 4, 5]),
+            session_id: None,
+            cache_salt: None,
+            images: Vec::new(),
+            kv_hint: None,
+        };
+        let reserve = |request| {
+            SchedulerCommand::new(
+                0,
+                Command::ReserveDestination {
+                    handoff_id,
+                    request,
+                },
+            )
+        };
+        let result = engine.apply_command_effects(reserve(request.clone()), 0.0);
+        // Transferred KV skips prefill: 16 prompt + 4 output + 2 decode
+        // positions need 22 tokens, even when the rank can also prefill.
+        // The prefill floor (16 + 7 = 23) applies only to fresh submissions.
+        if capacity == 21 {
+            let error = result.unwrap_err();
+            assert!(
+                format!("{error:#}").contains("21 tokens cannot hold 22"),
+                "{error:#}"
+            );
+            assert!(engine.is_drained());
+            // Reuse the rejected request and handoff IDs with a fitting prompt.
+            request.tokens.pop();
+            engine
+                .apply_command_effects(reserve(request.clone()), 0.0)
+                .unwrap();
+        } else {
+            assert!(matches!(
+                result.unwrap().by_rank[0].effects.result,
+                CommandResult::DestinationAccepted { request_id } if request_id == request.request_id
+            ));
+        }
+        engine
+            .apply_command_effects(
+                SchedulerCommand::new(0, Command::ActivateDestination { handoff_id }),
+                0.0,
+            )
+            .unwrap();
+        let mut now_ms = 0.0;
+        let mut tokens = Vec::new();
+        let mut completed = 0;
+        for _ in 0..8 {
+            if engine.is_drained() {
+                break;
+            }
+            let pass = engine
+                .execute_pass(now_ms)
+                .unwrap()
+                .expect("activated destination must progress");
+            now_ms = pass.end_ms;
+            let done = engine.complete_pass(pass.pass_id, now_ms).unwrap();
+            for output in done
+                .effects
+                .by_rank
+                .into_iter()
+                .flat_map(|rank| rank.effects.outputs)
+            {
+                assert_eq!(output.request_id, request.request_id);
+                completed += usize::from(output.completed);
+                tokens.extend(output.token_id);
+            }
+        }
+        assert!(engine.is_drained());
+        assert_eq!(completed, 1);
+        assert_eq!(tokens.len(), 4);
+        if exact_output_plan {
+            assert_eq!(tokens, [2, 3, 4, 5]);
         }
     }
 

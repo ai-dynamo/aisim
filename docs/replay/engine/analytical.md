@@ -163,6 +163,15 @@ request. An omitted-window deployment whose pool fits the reservation but lacks
 scheduler headroom rejects the request before submission rather than reporting
 completion with fewer output tokens. Native traffic may differ from the timing
 provider's reference lengths; those references alone do not require a larger pool.
+
+Aggregated replay fails the run with an error naming the available KV capacity
+and required scheduler positions. Disaggregated replay marks the affected request
+as `terminal_status: failed` in the per-request report (when per-request capture is
+enabled); that report does not retain the capacity details. Other requests can
+still complete.
+
+`ReserveDestination` starts from transferred KV and uses the decode capacity rule,
+including on an aggregated rank, because it skips prefill.
 Decode requests with zero effective output tokens need no generation headroom;
 SGLang still checks that the prompt and configured decode reserve fit the pool.
 Native prefill specs also retain `isl + osl` as a scheduler-limit floor, so
