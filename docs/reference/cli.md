@@ -320,7 +320,7 @@ point them at it:
 ```python
 from aisim_core.data.default_systems import default_systems_path
 
-root = default_systems_path()  # then: export AISIM_SYSTEMS_PATH=$root
+root = default_systems_path()  # then: unset AICONFIGURATOR_SYSTEMS_PATH; export AISIM_SYSTEMS_PATH="$root"
 ```
 
 The root holds the packaged specs and support files plus copies of the verified pinned `data/` tables (never hard links,
@@ -331,7 +331,7 @@ so editing the root cannot change the cache); it never mixes in packaged tables.
 | Python predict/recommend/replay | Automatic on first use (above). |
 | Sweeper, planner, Python embedding of the Rust engine | Automatic through `get_systems_paths()`, or pass `systems_paths` / `AISIM_SYSTEMS_PATH`. |
 | Rust `perf_database` crate users | Same root as `systems_paths`/`DataRoots`; no Python at run time. |
-| Rust tests | `export AISIM_SYSTEMS_PATH="$(python scripts/ci/compose_systems_root.py)"` before `cargo test`; tests locate data through `crate::test_systems::path`. |
+| Rust tests | `unset AICONFIGURATOR_SYSTEMS_PATH; export AISIM_SYSTEMS_PATH="$(python scripts/ci/compose_systems_root.py)"` before `cargo test`; tests locate data through `crate::test_systems::path`. |
 | Air-gapped hosts | Prefetch once, copy the cache, run with `AISIM_DATA_OFFLINE=1`. |
 
 <a id="common-options"></a>
