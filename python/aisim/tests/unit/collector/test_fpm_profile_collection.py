@@ -200,6 +200,15 @@ def test_onboard_collection_uses_saved_hardware_despite_environment(
     cell_dir.mkdir()
     runner._render_cell(frozen, frozen.cells[0], cell_dir, {})
     assert "kind: Pod" in (cell_dir / "k8s_deploy.yaml").read_text()
+    execution = fpm_cli_args(request, output_dir=campaign, plan_only=False)
+    with pytest.raises(SystemExit):
+        _resolve_execution(execution, preview_request=request)
+    assert "in-memory preview inputs require --plan-only" in capsys.readouterr().err
+    hardware = campaign / "systems/b200_sxm.yaml"
+    hardware.unlink()
+    with pytest.raises(SystemExit):
+        _resolve_execution(execution)
+    assert str(hardware) in capsys.readouterr().err
 
 
 @pytest.fixture
@@ -687,7 +696,8 @@ def test_profile_admission_reports_a_missing_gpu_section(tmp_path, monkeypatch, 
         _plan(_profile())
 
 
-def test_onboard_collect_fpm_preview_offline(tmp_path, monkeypatch, capsys, no_models_or_timing_data):
+@pytest.mark.parametrize("plan_state", ["absent", "empty", "saved"])
+def test_onboard_collect_fpm_preview_offline(tmp_path, monkeypatch, capsys, no_models_or_timing_data, plan_state):
     from aisim.main import main
 
     profile = _profile()
@@ -712,10 +722,17 @@ def test_onboard_collect_fpm_preview_offline(tmp_path, monkeypatch, capsys, no_m
     monkeypatch.setenv("AISIM_DATA_CATEGORIES", "fpm")
     monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
     monkeypatch.setenv("AISIM_DATA_CACHE", str(cache))
-    assert main(["onboard", "plan", "-c", str(config), "--output-dir", str(tmp_path / "preview")]) == 0
+    root = tmp_path / "preview"
+    if plan_state == "saved":
+        assert main(["onboard", "plan", "-c", str(config), "--output-dir", str(root)]) == 0
+    elif plan_state == "empty":
+        root.mkdir()
+    before = {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
     capsys.readouterr()
-    assert main(["onboard", "collect-fpm", "-c", str(config), "--output-dir", str(tmp_path / "preview")]) == 0
+    assert main(["onboard", "collect-fpm", "-c", str(config), "--output-dir", str(root)]) == 0
     assert "--plan-only" in capsys.readouterr().out
+    assert before == {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+    assert root.exists() == (plan_state != "absent")
     assert not cache.exists()  # collection preview uses hardware, not performance data
 
 

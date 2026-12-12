@@ -13,7 +13,7 @@ from typing import Any
 
 import yaml
 
-from aisim_core.sdk.fpm_profile import load_fpm_profile
+from aisim_core.sdk.fpm_profile import FpmModelProfile, load_fpm_profile
 
 from .config import FPMCollectionOptions
 from .planner import FPMCollectionPlan, build_collection_plan
@@ -174,13 +174,6 @@ def _load_generator_overrides(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def resolve_inputs(args: argparse.Namespace, case_plan) -> ResolvedFPMInputs:
-    if case_plan is None or not case_plan.model_path:
-        raise ValueError("fpm_forward requires a resolved --model-path or single-model case plan")
-    if not args.gpu:
-        raise ValueError("fpm_forward requires --gpu to identify the target AIC system")
-
-    options = FPMCollectionOptions.from_args(args)
-    generator_overrides = copy.deepcopy(_load_generator_overrides(args))
     profile_path = getattr(args, "fpm_model_profile", None)
     fpm_profile = None
     if profile_path is not None:
@@ -188,6 +181,41 @@ def resolve_inputs(args: argparse.Namespace, case_plan) -> ResolvedFPMInputs:
         if not isinstance(payload, dict):
             raise ValueError("--fpm-model-profile must contain a JSON or YAML mapping")
         fpm_profile = load_fpm_profile(payload)
+    system_spec = None
+    if getattr(args, "fpm_system_spec", None) is not None:
+        system_spec = yaml.safe_load(Path(args.fpm_system_spec).expanduser().read_text(encoding="utf-8"))
+        if not isinstance(system_spec, dict):
+            raise ValueError("--fpm-system-spec must contain a hardware YAML mapping")
+    return _resolve_inputs(args, case_plan, fpm_profile=fpm_profile, system_spec=system_spec)
+
+
+def resolve_preview_inputs(
+    args: argparse.Namespace,
+    case_plan,
+    *,
+    fpm_profile: FpmModelProfile,
+    system_spec: dict[str, Any],
+) -> ResolvedFPMInputs:
+    """Validate an unsaved onboarding preview using its in-memory profile and hardware."""
+    if not args.plan_only or args.resume:
+        raise ValueError("in-memory preview inputs require --plan-only without --resume")
+    return _resolve_inputs(args, case_plan, fpm_profile=fpm_profile, system_spec=system_spec)
+
+
+def _resolve_inputs(
+    args: argparse.Namespace,
+    case_plan,
+    *,
+    fpm_profile: FpmModelProfile | None,
+    system_spec: dict[str, Any] | None,
+) -> ResolvedFPMInputs:
+    if case_plan is None or not case_plan.model_path:
+        raise ValueError("fpm_forward requires a resolved --model-path or single-model case plan")
+    if not args.gpu:
+        raise ValueError("fpm_forward requires --gpu to identify the target AIC system")
+
+    options = FPMCollectionOptions.from_args(args)
+    generator_overrides = copy.deepcopy(_load_generator_overrides(args))
     runtime_paths = tuple(
         getattr(args, name, None)
         for name in ("fpm_runtime_instrumentation", "fpm_runtime_launch", "fpm_runtime_configuration")
@@ -206,11 +234,6 @@ def resolve_inputs(args: argparse.Namespace, case_plan) -> ResolvedFPMInputs:
             "runtime_launch": load_collection_probe_context(Path(runtime_paths[1]).expanduser(), runtime_paths[2]),
             "runtime_configuration": runtime_paths[2],
         }
-    system_spec = None
-    if getattr(args, "fpm_system_spec", None) is not None:
-        system_spec = yaml.safe_load(Path(args.fpm_system_spec).expanduser().read_text(encoding="utf-8"))
-        if not isinstance(system_spec, dict):
-            raise ValueError("--fpm-system-spec must contain a hardware YAML mapping")
     plan = build_collection_plan(
         backend=args.backend,
         model_path=case_plan.model_path,

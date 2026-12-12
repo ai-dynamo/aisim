@@ -207,7 +207,7 @@ def _check_campaign_outputs(root: Path, *, smoke: bool, resume: bool, checkpoint
     # The collector remains responsible for the checkpoint schema and frozen-plan identity.
 
 
-def _resolve_execution(command: list[str]):
+def _resolve_execution(command: list[str], *, preview_request: SupportRequest | None = None):
     """Use the collector's public entry boundary, resolving the plan once."""
     from collector.fpm_forward.cli import _INPUT_ERRORS, _parser
     from collector.fpm_forward.entry import resolve_run_inputs
@@ -224,7 +224,22 @@ def _resolve_execution(command: list[str]):
             sm_version=args.sm,
             model_cases_path=args.model_cases,
         )
-        resolved = resolve_run_inputs(args, case_plan)
+        if preview_request is None:
+            resolved = resolve_run_inputs(args, case_plan)
+        else:
+            import yaml
+            from collector.fpm_forward.entry import resolve_preview_inputs
+
+            from .config_profile import packaged_hardware_path
+
+            # Match a newly saved onboarding plan without writing its profile
+            # or hardware files. Existing plans still resolve their saved inputs.
+            resolved = resolve_preview_inputs(
+                args,
+                case_plan,
+                fpm_profile=preview_request.fpm_profile,
+                system_spec=yaml.safe_load(packaged_hardware_path(preview_request.identity.gpu).read_text()),
+            )
     except _INPUT_ERRORS as error:
         parser.error(str(error))
     if args.smoke and args.limit is None:
@@ -342,7 +357,12 @@ def run_fpm(
             # A prediction profile can be valid for historical timings while
             # its precision is incompatible with a new native campaign.
             # External systems require their own launcher, not packaged collector admission.
-            _report_dropped_points(_resolve_execution(command)[1][0])
+            resolved = (
+                _resolve_execution(command, preview_request=request)
+                if hardware_path is None
+                else _resolve_execution(command)
+            )
+            _report_dropped_points(resolved[1][0])
         preview = list(command)
         for index, argument in enumerate(preview):
             if argument.startswith("K8sConfig.extra_env="):
