@@ -883,6 +883,16 @@ detokenizer placement and reporting. Exhaustive Rust struct literals must add
 an authored ID; it is separate from the replay-local request UUID. This is a
 Rust source API change; Mooncake input rows still accept an omitted ID.
 
+### Captured trace row ordering
+
+Native Mooncake and standard Dynamo trace loading now retain authored request
+IDs in captured per-request records. The `per_request` array and exported
+`requests.jsonl` sort by `request_id`: rows without an ID come first, followed
+by IDs in lexicographic order, with `arrival_time_ms` breaking ties. This also
+applies with detokenization disabled. For example, rows arriving as `z`, `a`,
+then a row without an ID are reported as anonymous, `a`, `z`. Sort by
+`arrival_time_ms` when chronological output is required.
+
 ### Rust AgentX snapshot options
 
 The snapshot-import extension changes the public Rust

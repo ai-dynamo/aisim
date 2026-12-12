@@ -302,11 +302,15 @@ output of the job when it ends.
   for it.
 - With more workers, the outputs of a pass are split over the servers and
   each server handles fewer of them.
-- Replay hashes the explicit request ID to select a detokenizer. Replaying a
-  Mooncake trace with the same IDs and server count gives the same assignments,
-  including when the trace specifies only output lengths. Repeated IDs share a
-  server and each row still runs as a separate request. Without an explicit ID,
-  replay selects the server using the runtime request UUID.
+- Native trace replay hashes the explicit request ID to select a detokenizer.
+  Replaying a Mooncake trace with the same IDs and server count gives the same
+  assignments, including when the trace specifies only output lengths. Repeated
+  IDs share a server and each row still runs as a separate request. Without an
+  explicit ID, native trace loading selects the server using the runtime request
+  UUID.
+- The static Python runner gives Mooncake rows without a source ID a generated
+  request `id` in the `ReplaySpec`, such as `trace-1`. Detokenizer placement
+  hashes that generated ID.
 - Agentic replay uses its deterministic runtime request UUID. Snapshot lanes
   can replay the same source request concurrently; their shared authored ID
   remains source correlation, while their distinct runtime UUIDs preserve
