@@ -21,6 +21,8 @@ QWEN = "Qwen/Qwen3-32B"
 # The bundled Qwen3-VL MoE config lets the KV sizing tests run offline.
 QWEN3_VL_MOE = "Qwen/Qwen3-VL-30B-A3B-Instruct"
 MAVERICK = "meta-llama/Llama-4-Maverick-17B-128E-Instruct"  # 40 attention heads
+DEEPSEEK_V41 = "deepseek-ai/DeepSeek-V4.1-Flash"  # no data-parallel attention contract
+GLM53_FLASH = "zai-org/GLM-5.3-Flash"  # attention TP 1/2/4/8 only, no data-parallel attention
 
 
 @pytest.mark.model(DEEPSEEK)
@@ -310,6 +312,60 @@ def test_tp_that_does_not_split_heads_is_skipped_not_fatal(caplog):
     assert {c.shape.tp for c in cfgs} <= {1, 2, 4, 8}
     assert "num_heads 40 should be divisible by tp_size 16" in caplog.text
     assert "tp=16 dp=1 moe_tp=1 moe_ep=16" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("model", "reason", "attention_tp"),
+    [
+        pytest.param(
+            DEEPSEEK_V41,
+            "DeepSeek-V4.1 text baseline requires attention_dp_size=1, pp_size=1 and cp_size=1",
+            {2, 4, 8},
+            marks=pytest.mark.model(DEEPSEEK_V41),
+            id="deepseek-v41-flash",
+        ),
+        pytest.param(
+            GLM53_FLASH,
+            "GLM-5.3-Flash requires TP1/2/4/8 attention with DP=PP=CP=1",
+            {2, 4, 8},
+            marks=pytest.mark.model(GLM53_FLASH),
+            id="glm-53-flash",
+        ),
+    ],
+)
+def test_shape_the_model_builder_refuses_is_skipped_not_fatal(caplog, model, reason, attention_tp):
+    # A 16-GPU budget enumerates data-parallel shapes and tp=16; the model builder refuses both.
+    caplog.set_level("WARNING", logger="aisim.sweeper.kv_estimate")
+    cfgs = parallel_configs_for(
+        model,
+        "gb300",
+        gpu_budget=16,
+        deployment_mode="agg",
+        backend="sglang",
+        max_seq_len=4096,
+    )
+    assert {c.shape.dp for c in cfgs} == {1}
+    assert {c.shape.tp for c in cfgs} == attention_tp
+    assert reason in caplog.text
+    assert "tp=1 dp=2 moe_tp=1 moe_ep=2" in caplog.text
+    assert "tp=16 dp=1 moe_tp=1 moe_ep=16" in caplog.text
+
+
+@pytest.mark.model(DEEPSEEK_V41)
+def test_pin_the_model_builder_refuses_keeps_its_own_error():
+    # Nothing shows that the model can be built in another shape, so the pin is reported, not skipped.
+    pin = ReplicaParallelConfig(ParallelShape(tp=1, dp=2, moe_tp=1, moe_ep=2), replicas=1)
+    with pytest.raises(ValueError, match="DeepSeek-V4.1 text baseline requires attention_dp_size=1") as excinfo:
+        parallel_configs_for(
+            DEEPSEEK_V41,
+            "gb300",
+            gpu_budget=4,
+            deployment_mode="agg",
+            backend="sglang",
+            max_seq_len=4096,
+            candidate_configs=[pin],
+        )
+    assert not isinstance(excinfo.value, NoViableParallelConfig)
 
 
 @pytest.mark.parametrize("tp", [0, 1])
