@@ -653,9 +653,19 @@ def from_sweeper_candidate(
         estimators = config.get("forward_pass_estimators") or {}
         implementations = set()
         for role in active_roles:
-            identity = (estimators.get(role) or {}).get("config") or {}
+            estimator = estimators.get(role) or {}
+            identity = estimator.get("config") or {}
             paths = identity.get("systems_paths") or config.get(f"{role}_systems_paths") or config.get("systems_paths")
-            implementations.add(msa_sparse_implementation(backend, model_path, hardware_sku, systems_paths=paths))
+            facts = estimator.get("hardware_facts")
+            implementations.add(
+                msa_sparse_implementation(
+                    backend,
+                    model_path,
+                    hardware_sku,
+                    system_spec={"gpu": facts} if facts is not None else None,
+                    systems_paths=paths,
+                )
+            )
         if len(implementations) != 1:
             raise SweeperCandidateError(
                 "candidate role hardware requires different sparse-attention implementations; "

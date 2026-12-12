@@ -1855,6 +1855,101 @@ def test_legacy_smoke_resume_checks_only_selected_cell_placement(
         assert json.loads(path.read_text())["cells"] == entries
 
 
+def test_profile_plan_rejects_duplicate_hardware_capacities(
+    tmp_path, monkeypatch, hardware_profile, no_models_or_timing_data
+):
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
+    (tmp_path / "b200_sxm.yaml").write_text(
+        "gpu:\n  mem_capacity: 180000000000\n  mem_capacity: 360000000000\n"
+        "  sm_version: 100\nnode: {num_gpus_per_node: 8}\n"
+    )
+    with pytest.raises(ValueError, match="duplicate YAML key.*mem_capacity"):
+        _plan(hardware_profile)
+
+
+def test_explicit_hardware_rejects_duplicate_capacities_before_planning(tmp_path, hardware_profile):
+    from collector.fpm_forward import entry
+
+    hardware = tmp_path / "hardware.yaml"
+    hardware.write_text("gpu:\n  mem_capacity: 180000000000\n  mem_capacity: 360000000000\n")
+    args = cli._parser().parse_args([*_argv(hardware_profile), "--fpm-system-spec", str(hardware)])
+    with pytest.raises(ValueError, match="--fpm-system-spec.*duplicate YAML key.*mem_capacity"):
+        entry.resolve_inputs(args, None)
+
+
+@pytest.mark.parametrize("retained_nodes", [1, 2, None])
+def test_legacy_partial_publication_checks_unselected_passed_placement(
+    tmp_path, monkeypatch, hardware_profile, no_models_or_timing_data, retained_nodes
+):
+    from collector.fpm_forward import database
+    from collector.fpm_forward.runtime_memory import saved_plan_sha256
+
+    current = _plan(hardware_profile)
+    saved = current.to_dict()
+    saved.pop("system_spec")
+    saved["sha256"] = saved_plan_sha256(saved)
+    artifacts = tmp_path / "artifacts"
+    campaign = artifacts / saved["sha256"][:16]
+    campaign.mkdir(parents=True)
+    (campaign / "collection-plan.json").write_text(json.dumps(saved))
+    checkpoint_dir = tmp_path / "checkpoints"
+    checkpoint_dir.mkdir()
+    checkpoint = checkpoint_dir / "fpm_forward.json"
+    entries = {cell.cell_id: {"status": "passed", "attempt_id": "retained"} for cell in current.cells[:2]}
+    checkpoint.write_text(
+        json.dumps({"schema": runner.CHECKPOINT_SCHEMA, "plan_sha256": saved["sha256"], "cells": entries})
+    )
+    previous_spec = current.system_spec
+    previous_spec["node"]["num_gpus_per_node"] = 4
+    previous_plan = replace(current, _system_spec_json=json.dumps(previous_spec))
+    for index, cell in enumerate(current.cells[:2]):
+        directory = campaign / "cells" / cell.cell_id
+        directory.mkdir(parents=True)
+        if index == 0 or retained_nodes is not None:
+            runner._render_cell(previous_plan if index == 1 and retained_nodes == 2 else current, cell, directory, {})
+            if index == 1 and retained_nodes == 2:
+                manifest = directory / runner.FPM_MANIFEST_FILENAME
+                assert runner._expected_nodes(manifest) == 2
+    monkeypatch.setattr(runner, "_cell_runner", lambda *a: pytest.fail("must not execute unselected cells"))
+    aggregated = []
+
+    def aggregate(plan, cell, *args, **kwargs):
+        aggregated.append(cell.cell_id)
+        return []
+
+    monkeypatch.setattr(database, "aggregate_cell", aggregate)
+    monkeypatch.setattr(
+        database, "write_formal_database", lambda *a, **k: (_ for _ in ()).throw(ValueError("test stop"))
+    )
+    before = checkpoint.read_bytes()
+    if retained_nodes != 1:
+        with pytest.raises(ValueError, match="retained.*node layout"):
+            runner.run_collection(
+                current,
+                generator_overrides={},
+                checkpoint_dir=str(checkpoint_dir),
+                artifact_root=str(artifacts),
+                resume=True,
+                retry_failed=False,
+                cell_limit=1,
+                publish_partial=True,
+            )
+        assert aggregated == []
+        assert checkpoint.read_bytes() == before
+    else:
+        runner.run_collection(
+            current,
+            generator_overrides={},
+            checkpoint_dir=str(checkpoint_dir),
+            artifact_root=str(artifacts),
+            resume=True,
+            retry_failed=False,
+            cell_limit=1,
+            publish_partial=True,
+        )
+        assert aggregated == [cell.cell_id for cell in current.cells[:2]]
+
+
 @pytest.mark.parametrize("observed_nodes", [None, 1, 2])
 def test_legacy_equal_capacity_hardware_uses_verified_probe_placement(
     tmp_path, monkeypatch, no_models_or_timing_data, observed_nodes

@@ -1001,6 +1001,25 @@ def test_probe_layout_parses_only_the_verified_context_snapshot(tmp_path, monkey
     assert runtime_probe.probe_node_layout(provenance, tmp_path, 4) == {"nodes": 1, "gpus_per_node": 4}
 
 
+def test_canonical_probe_context_parses_only_verified_bytes(tmp_path, monkeypatch):
+    from collector.fpm_forward import runtime_probe
+
+    path = tmp_path / "launch.json"
+    original = {"phase": "prefill", "launch": {"evaluated": True}}
+    path.write_text(json.dumps(original))
+    reference = {"path": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+    read_bytes = Path.read_bytes
+
+    def replace_after_read(self):
+        raw = read_bytes(self)
+        if self == path:
+            self.write_text(json.dumps({**original, "launch": {"evaluated": False}}))
+        return raw
+
+    monkeypatch.setattr(Path, "read_bytes", replace_after_read)
+    assert runtime_probe._canonical_probe_context(tmp_path, [reference], {}) == original
+
+
 @pytest.mark.parametrize("replace_after_verification", [False, True])
 @pytest.mark.parametrize("valid_digest", [False, True])
 def test_legacy_probe_layout_parses_only_the_verified_manifest_snapshot(
@@ -3943,9 +3962,12 @@ def test_probe_resume_cleans_retained_layout_and_starts_fresh_on_drift(tmp_path,
 
 
 @pytest.mark.parametrize("legacy", [False, True])
-@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("partial", [False, True, "cleanup_failed"])
+@pytest.mark.parametrize("direct_receipt", [False, True])
 @pytest.mark.parametrize("mutation", [None, "checksum", "layout", "missing-render"])
-def test_probe_resumes_completed_archive_without_direct_receipt(tmp_path, monkeypatch, legacy, partial, mutation):
+def test_probe_resumes_completed_archive_without_direct_receipt(
+    tmp_path, monkeypatch, legacy, partial, direct_receipt, mutation
+):
     from collector.fpm_forward import runner, runtime_probe
 
     launch, manifest, _ = _inputs(tmp_path)
@@ -3957,11 +3979,15 @@ def test_probe_resumes_completed_archive_without_direct_receipt(tmp_path, monkey
     index_path = output / "observations.json"
     index = json.loads(index_path.read_text())
     previous = index["configurations"]["tp4"]["attempts"][0]
-    if partial:
+    if partial == "cleanup_failed":
+        previous["phases"]["decode"]["status"] = "cleanup_failed"
+        previous["status"] = "cleanup_failed"
+    elif partial:
         previous["phases"].pop("decode")
         previous["status"] = "interrupted"
     for phase in previous["phases"].values():
-        phase.pop("resource_manifest")
+        if not direct_receipt and phase["status"] == "completed":
+            phase.pop("resource_manifest")
         context_path = output / phase["launch_manifest"]["path"]
         context = json.loads(context_path.read_text())
         if legacy:
@@ -3982,7 +4008,8 @@ def test_probe_resumes_completed_archive_without_direct_receipt(tmp_path, monkey
     index_path.write_text(json.dumps(index))
     # The unreferenced live render is not proof of the imported attempt.
     for phase in previous["phases"].values():
-        (output / phase["launch_manifest"]["path"]).with_name(runner.FPM_MANIFEST_FILENAME).unlink()
+        if phase["status"] == "completed":
+            (output / phase["launch_manifest"]["path"]).with_name(runner.FPM_MANIFEST_FILENAME).unlink()
     original_executions = list(executions)
     resumed = runtime_probe.probe_runtime(
         {"tp4": launch}, instrumentation=manifest, output_dir=output, execute=True, resume=True
@@ -3993,7 +4020,7 @@ def test_probe_resumes_completed_archive_without_direct_receipt(tmp_path, monkey
     else:
         assert resumed["status"] == "completed", resumed
         assert resumed["configurations"]["tp4"]["attempt_id"] == previous["attempt_id"]
-        assert executions == original_executions + ([("tp4", "decode")] if partial else [])
+        assert executions == original_executions + ([("tp4", "decode")] if partial is True else [])
 
 
 @pytest.mark.parametrize(

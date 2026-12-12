@@ -192,6 +192,69 @@ def test_m3_sizing_override_requires_sm_for_kernel_selection(tmp_path, monkeypat
 _RC29 = "1.3.0rc29"
 
 
+@pytest.mark.parametrize("sm_version", [90, 100, 103])
+@pytest.mark.parametrize("cache_change", ["edited", "evicted"])
+def test_saved_scored_m3_candidate_freezes_hardware_facts(tmp_path, monkeypatch, sm_version, cache_change):
+    import json
+    from dataclasses import asdict
+    from types import SimpleNamespace
+
+    from aisim.generator.api import generate_from_request
+    from aisim.generator.request import ModelFacts, from_sweeper_candidate
+    from aisim.sweeper.config import SearchSpace
+    from aisim.sweeper.forward_pass_estimator import ForwardPassEstimatorResolver
+    from aisim_core.sdk import RustForwardPassPerfModel
+
+    from .test_sweeper_request import _agg_candidate
+
+    hardware = tmp_path / "b200_sxm.yaml"
+    hardware.write_text(
+        yaml.safe_dump(
+            {"gpu": {"mem_capacity": 200000000000, "sm_version": sm_version}, "node": {"num_gpus_per_node": 8}}
+        )
+    )
+    monkeypatch.setattr(
+        "aisim_core.sdk.utils.get_model_config_from_model_path", lambda _: {"architecture": "MiniMaxM3ForCausalLM"}
+    )
+    candidate = _agg_candidate(
+        model_name="example/synthetic-m3", backend="trtllm", backend_version=_RC29, hardware_sku="b200_sxm", adapters={}
+    )
+    resolver = ForwardPassEstimatorResolver(
+        SearchSpace(
+            model_name="example/synthetic-m3", hardware_sku="b200_sxm", backend=["trtllm"], backend_version=_RC29
+        )
+    )
+    request = resolver._request(candidate["config"], "agg")
+    normalized = RustForwardPassPerfModel.normalize_config(request)
+    resolved = {**normalized, "systems_paths": [str(tmp_path)]}
+    diagnostics = {"readiness": "ready", "provenance": {"config": resolved, "selected_systems_root": str(tmp_path)}}
+    monkeypatch.setattr(
+        RustForwardPassPerfModel,
+        "best_available",
+        lambda _: SimpleNamespace(diagnostics=lambda: diagnostics, close=lambda: None),
+    )
+    estimator = resolver._resolve(request, "agg")
+    assert estimator.hardware_facts == {"sm_version": sm_version}
+    candidate["config"]["forward_pass_estimators"] = {"agg": asdict(estimator)}
+    # A serialized candidate is rendered in a later process, after its scoring cache changes.
+    candidate = json.loads(json.dumps(candidate))
+    if cache_change == "evicted":
+        hardware.unlink()
+    else:
+        hardware.write_text("gpu: {sm_version: 90}\n")
+    from aisim_core.sdk import perf_database
+
+    perf_database._load_system_spec_from_paths.cache_clear()
+    request = from_sweeper_candidate(
+        candidate,
+        workload={"isl": 4000, "osl": 1000},
+        model_facts=ModelFacts(is_moe=True, architecture="MiniMaxM3ForCausalLM"),
+        generator_overrides={"K8sConfig": {"k8s_image": "example/trtllm:1.3.0rc29"}},
+    )
+    expected = {"algorithm": "minimax_m3", **({"implementation": "msa"} if sm_version in (100, 103) else {})}
+    assert _engine_yaml(generate_from_request(request))["sparse_attention_config"] == expected
+
+
 @pytest.mark.parametrize("ambient_sm", [None, 90])
 def test_scored_m3_candidate_keeps_kernel_selection_with_ambient_hardware(tmp_path, monkeypatch, ambient_sm):
     from aisim.generator.api import generate_from_request

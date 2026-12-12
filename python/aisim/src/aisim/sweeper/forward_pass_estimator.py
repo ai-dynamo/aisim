@@ -325,10 +325,19 @@ class ForwardPassEstimatorResolver:
                     f"Core changed exact candidate field {field!r}: "
                     f"requested={request_payload.get(field)!r}, resolved={resolved_config.get(field)!r}"
                 )
+        hardware_facts = None
+        if selected_root:
+            from aisim_core.sdk.perf_database import load_system_spec
+
+            # Cache by the resolved roots, just as prediction preparation does.
+            # Never reopen a scoring cache during a later saved-candidate render.
+            hardware = load_system_spec(request.system, systems_paths=resolved_config["systems_paths"])
+            hardware_facts = {"sm_version": hardware.get("gpu", {}).get("sm_version")}
         spec = ForwardPassEstimatorSpec(
             config=resolved_config,
             options=None,
             diagnostics=diagnostics,
+            hardware_facts=hardware_facts,
         )
         self._resolved[cache_key] = deepcopy(spec)
         return spec

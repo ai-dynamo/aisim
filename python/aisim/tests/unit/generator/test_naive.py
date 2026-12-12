@@ -142,6 +142,32 @@ def test_generator_rejects_selected_hardware_without_valid_memory(tmp_path, monk
 
 
 @pytest.mark.unit
+def test_selected_hardware_rejects_duplicate_capacities(tmp_path, monkeypatch):
+    from aisim_core.sdk import perf_database
+
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(tmp_path)])
+    (tmp_path / "h100_sxm.yaml").write_text(
+        "gpu:\n  mem_capacity: 80000000000\n  mem_capacity: 160000000000\n"
+        "  sm_version: 90\nnode: {num_gpus_per_node: 8}\n"
+    )
+    with pytest.raises(ValueError, match="duplicate YAML key.*mem_capacity"):
+        build_naive_generator_params("synthetic/large", 8, "h100_sxm", "vllm")
+
+
+@pytest.mark.unit
+def test_hardware_yaml_preserves_merge_overrides_and_numeric_keys():
+    from aisim_core.sdk.system_spec import parse_system_spec_yaml
+
+    spec = parse_system_spec_yaml(
+        "defaults: &gpu {mem_capacity: 80000000000, sm_version: 90}\n"
+        "gpu: {<<: *gpu, mem_capacity: 160000000000}\n"
+        "misc: {nccl_mem: {1: 0, 2: 1234}}\n"
+    )
+    assert spec["gpu"] == {"mem_capacity": 160000000000, "sm_version": 90}
+    assert spec["misc"]["nccl_mem"] == {1: 0, 2: 1234}
+
+
+@pytest.mark.unit
 class TestSanitizeRfc1123:
     """Verify _sanitize_rfc1123 produces valid RFC 1123 subdomain labels."""
 

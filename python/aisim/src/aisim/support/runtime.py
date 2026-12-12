@@ -40,6 +40,7 @@ from .schema import (
     SearchProfile,
     SupportIdentity,
     SupportRequest,
+    normalize_system_spec,
 )
 
 LEGACY_PROVENANCE_SCHEMA = "aisimulate-onboarding-runtime-probe/v1"
@@ -251,9 +252,14 @@ def checkpoint_launch(
         if not isinstance(payload["system_spec"], str):
             raise ValueError("draft_request.system_spec must be a hardware YAML string")
         try:
-            hardware["system_spec"] = yaml.safe_load(payload["system_spec"])
+            hardware["system_spec"] = normalize_system_spec(payload["system_spec"], identity)
+            identity = identity.model_copy(update={"sm": hardware["system_spec"]["gpu"]["sm_version"]})
         except yaml.YAMLError as exc:
             raise ValueError("draft_request.system_spec contains invalid hardware YAML") from exc
+        except ValueError as exc:
+            if isinstance(exc.__cause__, yaml.YAMLError):
+                raise ValueError("draft_request.system_spec contains invalid hardware YAML") from exc
+            raise
     launch = normalize_probe_launch(
         {
             **({"worker_type": payload["worker_type"]} if payload.get("worker_type") is not None else {}),

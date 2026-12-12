@@ -917,8 +917,9 @@ def _collection_hardware_spec(
 ) -> dict[str, Any]:
     """Use the collector's owned JSON mapping and effective node size."""
     from aisim.generator.naive import _get_system_config
+    from aisim_core.sdk.system_spec import parse_system_spec_yaml
 
-    spec = json.loads(json.dumps(yaml.safe_load(hardware.read_text()) if system_spec is None else system_spec))
+    spec = json.loads(json.dumps(parse_system_spec_yaml(hardware.read_bytes()) if system_spec is None else system_spec))
     spec.setdefault("node", {})["num_gpus_per_node"] = _get_system_config(system, system_spec=spec)["gpus_per_node"]
     return spec
 

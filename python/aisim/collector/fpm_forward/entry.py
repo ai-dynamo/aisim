@@ -183,9 +183,11 @@ def resolve_inputs(args: argparse.Namespace, case_plan) -> ResolvedFPMInputs:
         fpm_profile = load_fpm_profile(payload)
     system_spec = None
     if getattr(args, "fpm_system_spec", None) is not None:
+        from aisim_core.sdk.system_spec import parse_system_spec_yaml
+
         try:
-            system_spec = yaml.safe_load(Path(args.fpm_system_spec).expanduser().read_text(encoding="utf-8"))
-        except yaml.YAMLError as error:
+            system_spec = parse_system_spec_yaml(Path(args.fpm_system_spec).expanduser().read_bytes())
+        except (ValueError, yaml.YAMLError) as error:
             raise ValueError(f"--fpm-system-spec {args.fpm_system_spec}: invalid hardware YAML: {error}") from error
         if not isinstance(system_spec, dict):
             raise ValueError("--fpm-system-spec must contain a hardware YAML mapping")
@@ -283,6 +285,7 @@ def resolve_run_inputs(args: argparse.Namespace, case_plan, *, smoke_all_cells: 
             smoke=args.smoke,
             generator_overrides=overrides,
             publish_database=True,
+            publish_partial=bool(getattr(args, "fpm_publish_partial", None)),
             placement_cell_ids={cell.cell_id for cell in _target_cells(plan, smoke=args.smoke, cell_limit=args.limit)},
         )
     return plan, overrides

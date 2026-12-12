@@ -2384,6 +2384,7 @@ def resume_legacy_profile_plan(
     smoke: bool,
     generator_overrides: dict[str, Any],
     publish_database: bool = False,
+    publish_partial: bool = False,
     placement_cell_ids: set[str] | None = None,
 ) -> FPMCollectionPlan:
     """Keep historical identity while binding the newly verified hardware and probe evidence."""
@@ -2442,7 +2443,17 @@ def resume_legacy_profile_plan(
                         # may have run with a different node count even when
                         # memory admission and every other plan input match.
                         for cell in historical.cells:
-                            if placement_cell_ids is not None and cell.cell_id not in placement_cell_ids:
+                            reused_for_publication = (
+                                publish_database
+                                and publish_partial
+                                and not smoke
+                                and previous.get("cells", {}).get(cell.cell_id, {}).get("status") == "passed"
+                            )
+                            if (
+                                placement_cell_ids is not None
+                                and cell.cell_id not in placement_cell_ids
+                                and not reused_for_publication
+                            ):
                                 continue
                             if cell.cell_id not in previous.get("cells", {}):
                                 continue
@@ -2937,6 +2948,7 @@ def _run_collection_impl(
             smoke=smoke,
             generator_overrides=generator_overrides,
             publish_database=publish_database,
+            publish_partial=publish_partial,
             placement_cell_ids={cell.cell_id for cell in _target_cells(plan, smoke=smoke, cell_limit=cell_limit)},
         )
         root = Path(artifact_root).expanduser().resolve() / plan.sha256[:16]

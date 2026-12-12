@@ -19,7 +19,7 @@ import yaml
 from aisim_core.sdk import common
 from aisim_core.sdk.common import PerfDataFilename
 from aisim_core.sdk.errors import PerfDataNotAvailableError
-from aisim_core.sdk.system_spec import SystemSpec
+from aisim_core.sdk.system_spec import SystemSpec, parse_system_spec_yaml
 
 databases_cache = defaultdict(lambda: defaultdict(lambda: defaultdict()))
 logger = logging.getLogger(__name__)
@@ -439,7 +439,7 @@ def _read_system_spec_from_paths(systems_paths: tuple[str, ...], system_name: st
         spec_path = os.path.join(systems_root, f"{system_name}.yaml")
         if os.path.exists(spec_path):
             with open(spec_path, encoding="utf-8") as f:
-                return yaml.safe_load(f) or {}
+                return parse_system_spec_yaml(f.read())
     return {}
 
 

@@ -838,7 +838,7 @@ def _canonical_probe_context(root: Path, references, launch) -> dict[str, Any]:
     """Retain one real phase context for a verified multi-phase attempt."""
     canonical_phase = collection_phases(launch.get("worker_type"))[0]
     for reference in references:
-        context = read_json(_verified_artifact(root, reference))
+        context = _read_probe_artifact(root, reference)
         if context.get("phase") == canonical_phase:
             return context
     raise ValueError("accepted runtime probe evidence is missing its canonical phase context")
@@ -919,9 +919,7 @@ def load_collection_probe_context(path: Path, configuration: str) -> dict[str, A
                     raise ValueError("accepted runtime probe evidence is incomplete: " + issue)
                 contexts.append(phase["launch_manifest"])
                 artifacts.extend(phase["artifacts"])
-                if phase.get("resource_manifest") is not None:
-                    artifacts.append(phase["resource_manifest"])
-        if not any(read_json(_verified_artifact(root, context)) == document for context in contexts):
+        if not any(_read_probe_artifact(root, context) == document for context in contexts):
             raise ValueError("accepted runtime probe context differs from retained evidence")
         # Verify the archived evidence itself. Rebuilding a probe here would
         # consult today's model files/hardware and reject valid imported contexts.
@@ -1129,8 +1127,6 @@ def _phase_capture_error(root: Path, phase, artifacts, *, expected_context=None)
 def _retained_probe_node_layout(root: Path, phase: dict[str, Any], total_gpus: int) -> dict[str, int]:
     """Recover completed placement from SHA-bound renders, including archive imports."""
     artifacts = list(phase["artifacts"])
-    if phase.get("resource_manifest") is not None:
-        artifacts.append(phase["resource_manifest"])
     context = _verified_artifact(root, phase["launch_manifest"])
     if not any(
         Path(artifact["path"]).name == runner.FPM_MANIFEST_FILENAME
@@ -1250,7 +1246,7 @@ def resolve_probe_cpu_policy(
                 if not references or any(not isinstance(reference, dict) for reference in references):
                     raise ValueError("saved CPU policy has no SHA-bound runtime launch context")
                 for reference in references:
-                    context = read_json(_verified_artifact(root, reference))
+                    context = _read_probe_artifact(root, reference)
                     if context.get("launch") != existing["launch"]:
                         raise ValueError("saved CPU policy differs from its archived runtime launch context")
             deployment.update(inherited)
@@ -1320,7 +1316,7 @@ def _cleanup_previous_attempt(root: Path, plan, attempt: dict[str, Any], *, pers
                 raise ValueError("saved runtime launch path does not belong to this attempt/phase")
             saved = _read_probe_artifact(root, reference)
             resource_reference = phase.get("resource_manifest")
-            if resource_reference is None and not pending:
+            if not pending:
                 # Older attempts could save the launch context before the resource
                 # receipt failed, before allocating any worker. A failed phase has
                 # no evidence to reuse or pending teardown. Verify its context even
@@ -1339,7 +1335,7 @@ def _cleanup_previous_attempt(root: Path, plan, attempt: dict[str, Any], *, pers
                 saved_context=saved,
                 resource_manifest=manifest,
             )
-            if resource_reference is None and phase.get("status") != "failed":
+            if not pending and phase.get("status") != "failed":
                 layout = _retained_probe_node_layout(root, phase, cell.topology.total_gpus)
                 if "node_layout" in saved:
                     expected["node_layout"] = layout

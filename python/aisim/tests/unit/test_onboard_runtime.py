@@ -274,6 +274,45 @@ def test_import_keeps_partial_results_and_memory_is_independent_of_timing(tmp_pa
     assert previous["draft_request"]["search"]["tensor_parallel"] == 2
 
 
+@pytest.mark.parametrize("declared_sm", [False, True])
+def test_custom_hardware_probe_import_can_be_accepted_without_explicit_defaults(tmp_path, capsys, declared_sm):
+    from aisim.support.runtime import checkpoint_launch
+
+    checkpoint, index, _ = _campaign(tmp_path)
+    state = _load(checkpoint)
+    draft = copy.deepcopy(state.configurations["tp2"].draft_request)
+    draft["system_spec"] = "gpu: {mem_capacity: 1000000000, sm_version: 103}\nnode: {num_gpus_per_node: 8}\n"
+    if not declared_sm:
+        draft["identity"].pop("sm")
+    state, _ = save_checkpoint(
+        checkpoint,
+        patch={"configurations": {"tp2": {"draft_request": draft}}},
+        expected_revision=state.revision,
+        accept=[],
+    )
+    _, launch, _ = checkpoint_launch(state, "tp2", checkpoint)
+    assert launch["system_spec"]["data_dir"] == "data/gb300"
+    assert launch["identity"]["sm"] == 103
+    document = json.loads(index.read_text())
+    document["configurations"]["tp2"]["launch"] = launch
+    for phase in document["configurations"]["tp2"]["attempts"][0]["phases"].values():
+        for reference in [phase["launch_manifest"], *phase["artifacts"]]:
+            path = index.parent / reference["path"]
+            value = json.loads(path.read_text())
+            if "launch" in value:
+                value["launch"] = launch
+                if "identity" in value:
+                    value["identity"] = launch["identity"]
+                _write(path, value)
+                reference["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    _write(index, document)
+    assert _import(checkpoint, index, tmp_path / "drafts", configurations=["tp2"]) == 0
+    capsys.readouterr()
+    state = _load(checkpoint)
+    state, _ = save_checkpoint(checkpoint, patch={}, expected_revision=state.revision, accept=["tp2"])
+    assert report(state, checkpoint)["configurations"]["tp2"]["profile_accepted"]
+
+
 def test_legacy_memory_import_keeps_missing_cpu_policy_and_source_bytes(tmp_path, capsys):
     checkpoint, index, launch = _campaign(tmp_path, cpu_policy=False)
     preserved = {path: path.read_bytes() for path in index.parent.rglob("*") if path.is_file()}
@@ -779,8 +818,15 @@ def test_public_probe_partial_resume_recovers_saved_policy_before_validation(
     [
         ({}, "hardware YAML string"),
         ("node: [", "invalid hardware YAML"),
-        ("null", "requires system_spec launch facts"),
-        ("gpu: {mem_capacity: 100}\nnode: {num_gpus_per_node: 0}\n", "invalid node.num_gpus_per_node"),
+        ("null", "requires gpu and node mappings"),
+        (
+            "gpu: {mem_capacity: 100, sm_version: 103}\nnode: {num_gpus_per_node: 0}\n",
+            "node.num_gpus_per_node must be a positive integer",
+        ),
+        (
+            "gpu: {mem_capacity: 200000000000, sm_version: 100}\nnode: {num_gpus_per_node: 1}\n",
+            "--sm differs from system_spec.gpu.sm_version",
+        ),
     ],
 )
 def test_probe_rejects_invalid_explicit_hardware(tmp_path, hardware, message):
@@ -804,7 +850,7 @@ def test_real_public_preview_parses_bundle_without_executing_python(tmp_path, ca
                 "configurations": {
                     "tp2": {
                         "draft_request": {
-                            "system_spec": "gpu: {mem_capacity: 200000000000, sm_version: 100}\n"
+                            "system_spec": "gpu: {mem_capacity: 200000000000, sm_version: 103}\n"
                             "node: {num_gpus_per_node: 1}\n"
                         }
                     }
