@@ -134,7 +134,7 @@ reason = "The Task bridge was retired; adapt relevant system selection coverage 
 
 [[manual]]
 source = "tests/unit/sdk/config_adapter"
-reason = "The shipped AIC adapter was retired; adapt relevant coverage to the released-adapter fixture or current AISim adapter tests."
+reason = "The shipped AIC adapter was retired; adapt relevant coverage to tests/test_e2e_accuracy_nightly.py or current AISim adapter tests. Keep the released-adapter test fixture frozen; do not add coverage to it."
 
 [[manual]]
 source = "tests/unit/sdk/picking"

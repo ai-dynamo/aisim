@@ -7,6 +7,7 @@ import json
 import logging
 import re
 import shlex
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -1572,3 +1573,34 @@ def test_minimax_m3_trtllm_candidate_renders_its_sparse_attention_keys(hardware_
     if implementation:
         expected["implementation"] = implementation
     assert yaml.safe_load(artifacts[name]).get("sparse_attention_config") == expected
+
+
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+def test_sglang_attention_backend_set_on_request_roles_reaches_each_command(mode):
+    """The migration guide's recipe for a caller of the removed Task bridge.
+
+    `from_sweeper_candidate` does not write a candidate's explicit SGLang attention backend to the launch
+    artifacts. A caller keeps the evaluated kernel by setting it on each active role of the request.
+    """
+    selection = {
+        "backend": "sglang",
+        "backend_version": "0.5.14",
+        "hardware_sku": "h200_sxm",
+        "attention_backend": "flashinfer",
+    }
+    if mode == "agg":
+        candidate = _agg_candidate(**selection)
+    else:
+        candidate = _disagg_candidate(**selection, model_name="Qwen/Qwen3-32B-FP8", adapters={})
+    request = from_sweeper_candidate(candidate, workload={"isl": 1024, "osl": 256}, deployment_target="dynamo-j2")
+    assert set(request.topology.roles) == ({"agg"} if mode == "agg" else {"prefill", "decode"})
+
+    roles = {
+        name: replace(sizing, extra={**sizing.extra, "attention_backend": "flashinfer"})
+        for name, sizing in request.topology.roles.items()
+    }
+    artifacts = generate_from_request(replace(request, topology=replace(request.topology, roles=roles)))
+
+    for name in roles:
+        args = shlex.split(artifacts[f"cli_args_{name}"])
+        assert args[args.index("--attention-backend") + 1] == "flashinfer"
