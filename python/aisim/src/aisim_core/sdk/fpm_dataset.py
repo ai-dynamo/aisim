@@ -189,8 +189,11 @@ def list_fpm_profiles(manifest_path: str | Path | None = None) -> list[dict]:
             if entry.get("admission_reason"):
                 record["admission_reason"] = entry["admission_reason"]
             # What the profile measured (model, system, backend version, parallelism, quantization): a key is a name.
-            if isinstance(entry.get("identity"), dict):
-                record["identity"] = entry["identity"]
+            identity = entry.get("identity")
+            if identity is not None:
+                if not isinstance(identity, dict):
+                    raise ValueError(f"FPM profile {key} identity must be an object, got {type(identity).__name__}")
+                record["identity"] = identity
             result.append(record)
     return result
 

@@ -366,6 +366,12 @@ def test_discovery_lists_what_each_profile_measured(dataset):
     assert record["identity"] == identity
     assert not calls and not cache.exists()
 
+    # A present identity that is not an object is a corrupt manifest, not a missing field.
+    manifest["profiles"]["gb300-full"]["identity"] = "example/model-flash"
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="gb300-full identity must be an object, got str"):
+        fpm_dataset.list_fpm_profiles(path)
+
 
 def test_packaged_manifest_materializes_by_id(dataset, packaged_dataset):
     path, _, _, calls, cache = dataset
