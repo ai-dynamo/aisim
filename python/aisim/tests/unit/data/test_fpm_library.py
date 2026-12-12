@@ -3540,7 +3540,7 @@ def test_a_malformed_timing_draft_leaves_the_previous_staging_intact(root, profi
     assert load(root, user_config(profile), tmp_path).kind == "library"  # a valid draft still loads for timing
 
 
-@pytest.mark.parametrize("active_source", ["none", "sdk", "env", "config"])
+@pytest.mark.parametrize("active_source", ["none", "sdk", "env", "env-default", "config"])
 @pytest.mark.parametrize("has_yaml", [True, False])
 def test_fpm_pin_uses_explicit_roots_and_packaged_hardware_offline(
     root, profile, tmp_path, monkeypatch, active_source, has_yaml
@@ -3554,7 +3554,7 @@ def test_fpm_pin_uses_explicit_roots_and_packaged_hardware_offline(
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
     monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
     monkeypatch.setattr(perf_database, "_default_systems_path", lambda: pytest.fail("opened the operation dataset"))
-    active = tmp_path / "active"
+    active = tmp_path / ("default" if active_source == "env-default" else "active")
     table = active / "data/h200_sxm/vllm/0.25.1/operation.txt"
     table.parent.mkdir(parents=True)
     table.write_text("only intentionally configured operation tables are staged")
@@ -3568,6 +3568,9 @@ def test_fpm_pin_uses_explicit_roots_and_packaged_hardware_offline(
         perf_database.set_systems_paths([str(active)])
     elif active_source == "env":
         monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(active))
+    elif active_source == "env-default":
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", "default")
     elif active_source == "config":
         config["systems_paths"] = [str(active)]
     pin = DataPin(local_root=root, categories=("fpm",), offline=True, cache_dir=tmp_path / "empty-cache")

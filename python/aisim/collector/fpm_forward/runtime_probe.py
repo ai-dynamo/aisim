@@ -94,6 +94,18 @@ class RuntimeProbePlan:
         return self.launch["identity"]["gpu"]
 
     @property
+    def system_spec(self) -> dict[str, Any]:
+        from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+        from aisim_core.sdk.perf_database import load_system_spec
+
+        # Guided onboarding saves packaged hardware for formal collection.
+        # The launch-only probe must use that same physical node layout even
+        # when the process has an SDK/environment hardware override.
+        # Use the collection plan's JSON representation and return an owned
+        # mapping so callers cannot mutate the shared packaged-spec cache.
+        return json.loads(json.dumps(load_system_spec(self.system, systems_paths=[str(PACKAGED_SYSTEMS_DIR)])))
+
+    @property
     def backend(self) -> str:
         return self.launch["identity"]["framework"]
 
@@ -460,10 +472,15 @@ def validate_collection_probe_launch(
     profile,
     generator_overrides,
     phases=None,
+    system_spec=None,
 ):
     """Bind optional formal instrumentation to the actual collection inputs."""
 
     expected = build_runtime_probe_plan("collection", launch, bundle)
+    if system_spec is not None and system_spec["node"]["num_gpus_per_node"] != expected.system_spec.get("node", {}).get(
+        "num_gpus_per_node", 8
+    ):
+        raise ValueError("formal collection hardware node layout differs from the accepted runtime probe")
     identity = launch["identity"]
     if (model_path, system, backend, backend_version) != (
         identity["model"],

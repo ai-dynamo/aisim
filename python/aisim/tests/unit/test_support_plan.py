@@ -63,11 +63,17 @@ def _pre_rename_plan(root: Path, case: str) -> SupportRequest:
     return SupportRequest.from_yaml(root / "request.yaml")
 
 
-@pytest.mark.parametrize("needs_override", [False, True])
-def test_legacy_sdk_hardware_plan_round_trip_offline(tmp_path, monkeypatch, needs_override):
+@pytest.mark.parametrize(
+    "name,refusal",
+    [
+        ("hardware-override-plan.json", None),
+        ("hardware-override-required-plan.json", "insufficient rank-local KV capacity"),
+        ("hardware-override-no-budget-plan.json", "no KV budget"),
+    ],
+)
+def test_legacy_sdk_hardware_plan_round_trip_offline(tmp_path, monkeypatch, name, refusal):
     from aisim_core.sdk import perf_database
 
-    name = "hardware-override-required-plan.json" if needs_override else "hardware-override-plan.json"
     fixture = Path(__file__).parents[1] / "fixtures/legacy_onboarding" / name
     frozen = json.loads(fixture.read_text())
     override = tmp_path / "hardware"
@@ -97,11 +103,11 @@ def test_legacy_sdk_hardware_plan_round_trip_offline(tmp_path, monkeypatch, need
     manifest.write_text(json.dumps(plan, indent=2, sort_keys=True) + "\n")
     before = {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
     request = SupportRequest.from_yaml(root / "request.yaml")
-    if needs_override:
+    if refusal is not None:
         # A fresh plan must still refuse the packaged capacity. Only an exact
         # match to a historical rendering may preserve the older SDK budget.
         assert plan["resources"]["total_kv_size_tokens"] > request.search.context_length
-        with pytest.raises(ValueError, match="insufficient rank-local KV capacity"):
+        with pytest.raises(ValueError, match=refusal):
             create_plan(request, tmp_path / "new-campaign")
     check_plan(request, root)
     assert before == {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
@@ -110,16 +116,19 @@ def test_legacy_sdk_hardware_plan_round_trip_offline(tmp_path, monkeypatch, need
     manifest.write_text(json.dumps(plan))
     with pytest.raises(ValueError, match="modified"):
         check_plan(request, root)
-    if needs_override:
+    if refusal is not None:
         # When no rendering fits, report the capacity refusal rather than
         # treating it as a successful legacy verification.
         monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
-        with pytest.raises(ValueError, match="insufficient rank-local KV capacity"):
+        with pytest.raises(ValueError, match=refusal):
             check_plan(request, root)
 
 
 @pytest.mark.parametrize("case", ["aggregated", "prefill", "decode", "pending"])
-def test_pre_rename_plan_is_verified_and_previewed_without_rewriting(tmp_path, capsys, monkeypatch, case):
+@pytest.mark.parametrize("ambient_override", [False, True])
+def test_pre_rename_plan_is_verified_and_previewed_without_rewriting(
+    tmp_path, capsys, monkeypatch, case, ambient_override
+):
     from aisim import main as cli
     from aisim.support import fpm
 
@@ -133,6 +142,14 @@ def test_pre_rename_plan_is_verified_and_previewed_without_rewriting(tmp_path, c
 
     root = (tmp_path / "campaign").resolve()
     request = _pre_rename_plan(root, case)
+    if ambient_override:
+        from aisim_core.sdk import perf_database
+
+        override = tmp_path / "hardware"
+        override.mkdir()
+        (override / "h200_sxm.yaml").write_text("gpu: {mem_capacity: 150000000000}\n")
+        monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(override))
     before = {str(path.relative_to(root)): path.read_bytes() for path in root.rglob("*") if path.is_file()}
     check_plan(request, root)
     assert (

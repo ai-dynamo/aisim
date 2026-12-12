@@ -62,6 +62,13 @@ class _PoolRefusal(ValueError):
     """The planner's refusal of a cache pool that cannot hold one full-context request."""
 
 
+def _pool_refusal(exc: ValueError) -> bool:
+    # The linear memory estimator refuses a non-positive budget before the
+    # planner can compare its token capacity. Other validation errors must not
+    # trigger compatibility retries.
+    return isinstance(exc, _PoolRefusal) or str(exc).startswith("no KV budget:")
+
+
 def audited_memory_release(version: str | None) -> str | None:
     """Return the audited release whose source a version stands for, or None."""
     if not isinstance(version, str):
@@ -556,11 +563,16 @@ def _plan_documents(
         capacity = None
         if deployment.resources.memory_ready:
             if request.system_spec is None and planner <= _PlannerVersion.BEFORE_OFFLINE_HARDWARE:
-                from aisim_core.sdk.perf_database import load_hardware_spec
+                from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+                from aisim_core.sdk.perf_database import explicit_systems_paths, load_system_spec
 
-                # Older v2 plans priced active SDK hardware but saved the packaged YAML.
-                # Reproduce that presentation without initializing operation data.
-                spec = load_hardware_spec(request.identity.gpu)
+                # Older v2 plans used SDK overrides or the composed default,
+                # whose hardware was packaged. The environment hardware root
+                # was not consulted. Reproduce that without composing op data.
+                roots = explicit_systems_paths()
+                spec = load_system_spec(
+                    request.identity.gpu, systems_paths=[str(PACKAGED_SYSTEMS_DIR)] if roots is None else roots
+                )
             else:
                 spec = yaml.safe_load(
                     request.system_spec if request.system_spec is not None else source_spec.read_text()
@@ -923,7 +935,9 @@ def check_plan(request: SupportRequest, root: Path, *, allow_missing: bool = Fal
     try:
         expected, documents = _plan_documents(saved, root, recorded_reason=recorded_reason)
         refusal, completed = None, True
-    except _PoolRefusal as exc:
+    except ValueError as exc:
+        if not _pool_refusal(exc):
+            raise
         expected, refusal, completed = None, exc, False
     if prior != expected:
         # Validate the entire original presentation, including its generated-file
@@ -941,7 +955,9 @@ def check_plan(request: SupportRequest, root: Path, *, allow_missing: bool = Fal
         for planner in reversed(tuple(_PlannerVersion)[:-1]):
             try:
                 expected, documents = _plan_documents(saved, root, planner=planner, recorded_reason=recorded_reason)
-            except _PoolRefusal:
+            except ValueError as exc:
+                if not _pool_refusal(exc):
+                    raise
                 continue
             completed = True
             if prior == expected:

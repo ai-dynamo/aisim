@@ -43,3 +43,12 @@ current rendering refuses capacity, while fresh plans still refuse that request
 and saved evidence must match exactly. It was generated and verified with the
 historical writers, without operation data; only paths and their hashes are
 rebound by the test.
+
+`hardware-override-no-budget-plan.json` was emitted by the same pre-PR plan
+and command writers at `582e54b5f85f628c25a6406e76ed1d139f8b76b5`, with
+175,000,000,000 declared weight bytes and the same 200 bytes of other non-KV
+memory. At 90%, packaged B200 leaves a negative KV budget
+(`193273528320 * 0.9 - 175000000200 = -1053824712` bytes). The historical
+200 GB SDK capacity leaves 4,999,999,800 bytes, or 39,062,498 whole 128-byte
+KV tokens. It verifies the estimator's early capacity refusal can still reach
+historical verification. It is synthetic declared evidence, not a measurement.

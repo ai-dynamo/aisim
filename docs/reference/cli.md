@@ -337,6 +337,9 @@ dataset, even after an earlier `get_systems_paths()` call. Profile-based collect
 the plan for admission and rendering. The low-level collector accepts `--fpm-system-spec PATH` to select that YAML
 explicitly; guided onboarding supplies its saved campaign spec, keeping later SDK/environment overrides from
 changing its memory budget or node layout.
+Launch-only runtime probes use the packaged hardware that guided onboarding
+saves, so their Slurm node count also agrees with formal collection in the
+presence of SDK or environment overrides.
 
 An FPM-only dataset pin also avoids composing the default operation dataset, online or offline. Staging overlays
 explicit `systems_paths`, then SDK or environment roots, and finally packaged hardware and lookup policies. Operation

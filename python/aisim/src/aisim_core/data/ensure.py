@@ -965,7 +965,13 @@ def _load(
                 env_root = os.environ.get("AICONFIGURATOR_SYSTEMS_PATH")
                 if active is None and env_root is not None and not env_root.strip():
                     raise ValueError("systems_paths entries must be nonempty strings")
-                sources.extend(active if active is not None else ([env_root] if env_root is not None else []))
+                # Environment roots are literal paths, unlike the SDK's
+                # opt-in `default` token. Normalize before staging expands it.
+                sources.extend(
+                    active
+                    if active is not None
+                    else ([os.path.abspath(os.path.expanduser(env_root))] if env_root is not None else [])
+                )
                 sources.append(os.fspath(PACKAGED_SYSTEMS_DIR))
             roots = tuple(
                 str(p) for p in _stageable_roots(sources, output_dir, include_active=False) if not _is_generated_root(p)

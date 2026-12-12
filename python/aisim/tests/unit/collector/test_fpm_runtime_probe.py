@@ -791,6 +791,72 @@ def _formal_cli_inputs(tmp_path):
     return argv, extra, launch
 
 
+@pytest.mark.parametrize("override_source", ["env", "sdk"])
+def test_guided_probe_and_collection_render_the_same_hardware(tmp_path, monkeypatch, override_source):
+    from collector.fpm_forward import cli, entry, runner, runtime_probe
+    from collector.fpm_forward.runtime_instrumentation import load_instrumentation
+    from collector.model_cases import build_collection_case_plan
+
+    from aisim.support.plan import create_plan
+    from aisim.support.schema import SupportRequest
+    from aisim_core.sdk import perf_database
+
+    argv, extra, launch = _formal_cli_inputs(tmp_path)
+    request = SupportRequest.model_validate(
+        {
+            "identity": launch["identity"],
+            "search": {
+                "tensor_parallel": 4,
+                "moe_tensor_parallel": 1,
+                "moe_expert_parallel": 4,
+                "context_length": 4096,
+            },
+            "collection": {
+                "max_num_tokens": 1024,
+                "max_batch_size": 64,
+                "gpu_memory_utilization": 0.85,
+                "prefill_cudagraph_policy": "runtime",
+            },
+            "fpm_profile": json.loads((tmp_path / "profile.json").read_text()),
+        }
+    )
+    campaign = tmp_path / "campaign"
+    create_plan(request, campaign)
+    hardware = campaign / "systems/gb200.yaml"
+    spec = yaml.safe_load(hardware.read_text())
+    assert spec["node"]["num_gpus_per_node"] == 4
+    override = tmp_path / "hardware"
+    override.mkdir()
+    spec["node"]["num_gpus_per_node"] = 2
+    (override / "gb200.yaml").write_text(yaml.safe_dump(spec))
+    if override_source == "sdk":
+        monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(override)])
+    else:
+        monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(override))
+
+    bundle = load_instrumentation(extra[1])
+    probe = runtime_probe.build_runtime_probe_plan("tp4", launch, bundle)
+    args = cli._parser().parse_args([*argv, *extra, "--fpm-system-spec", str(hardware)])
+    cases = build_collection_case_plan(backend="vllm", model_path=args.model_path, gpu_type=args.gpu)
+    collection, overrides = entry.resolve_inputs(args, cases)
+    for name, plan, settings in (("probe", probe, {}), ("collection", collection, overrides)):
+        cell_dir = tmp_path / name
+        cell_dir.mkdir()
+        runner._render_cell(plan, plan.cells[0], cell_dir, settings)
+        assert runner._expected_nodes(cell_dir / "k8s_deploy.yaml") == 1
+    # Both must fit the same one-node Slurm allocation, despite the ambient
+    # two-GPU layout that would require two nodes for this TP4 launch.
+    assert probe.system_spec == collection.system_spec
+    # Low-level formal collection with accepted probe facts also defaults to
+    # the probe's layout; an explicit incompatible layout must fail admission.
+    defaults = cli._parser().parse_args([*argv, *extra])
+    assert entry.resolve_inputs(defaults, cases)[0].system_spec == collection.system_spec
+    mismatch = cli._parser().parse_args([*argv, *extra, "--fpm-system-spec", str(override / "gb200.yaml")])
+    with pytest.raises(ValueError, match="hardware node layout differs"):
+        entry.resolve_inputs(mismatch, cases)
+
+
 def test_formal_collector_cli_requires_all_instrumentation_inputs(tmp_path, capsys, monkeypatch):
     from collector.fpm_forward import cli
 

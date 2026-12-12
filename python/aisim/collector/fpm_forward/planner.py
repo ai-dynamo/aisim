@@ -1587,7 +1587,14 @@ def build_collection_plan(
         from aisim_core.sdk.perf_database import load_hardware_spec
 
         if system_spec is None:
-            system_spec = load_hardware_spec(system)
+            if runtime_launch is not None:
+                from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+                from aisim_core.sdk.perf_database import load_system_spec
+
+                # Launch-only probes use onboarding's packaged node layout.
+                system_spec = load_system_spec(system, systems_paths=[str(PACKAGED_SYSTEMS_DIR)])
+            else:
+                system_spec = load_hardware_spec(system)
         if not isinstance(system_spec, dict):
             raise ValueError(f"invalid hardware specification for system {system!r}")
         gpu = system_spec.get("gpu")
@@ -1751,6 +1758,7 @@ def build_collection_plan(
             options=options,
             profile=profile,
             generator_overrides=generator_overrides or {},
+            system_spec=system_spec,
         )
         canonical["runtime_observation"] = {
             "manifest": str(bundle.manifest_path),
