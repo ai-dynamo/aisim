@@ -580,6 +580,32 @@ Confirm all three status contexts and strict branch currency in the effective
 rules. Maintainer access alone did not permit activation during rollout. Keep
 the trusted-copy Full CI backstop until enforcement is verified.
 
+A [merge queue](README.md#merge-queue) gives the same protection as strict
+branch currency without asking authors to update and retest their branches. Its
+additive [ruleset payload](../../.github/merge-queue-main.json) is a second
+ruleset that leaves the required checks as they are: squash merges, every entry
+must pass its own checks, up to three entries tested at once, and a 60-minute
+limit for the checks to report. Before applying it, an administrator must:
+
+1. Add `gh-readonly-queue/main/*` to the deployment branches of the
+   `pr-wheel-staging` environment. Queue entries build and read their test
+   wheel there, and the environment admits only `main`, `pull-request/*` and
+   `release/*` today.
+2. Confirm that the self-hosted `prod-aisim-default-*` pools admit
+   `merge_group` jobs from `gh-readonly-queue/main/*` refs.
+3. Size `max_entries_to_build` to those pools: each entry tested at once is one
+   more complete Full CI run.
+
+```bash
+gh api repos/ai-dynamo/aisim/rulesets --method POST \
+  --input .github/merge-queue-main.json
+gh api repos/ai-dynamo/aisim/rules/branches/main
+```
+
+Queue one harmless PR first and check that `Fast CI Success`, `codeowners` and
+`Full CI Success` all report on its entry. To turn the queue off again, set
+that ruleset's enforcement to `disabled`.
+
 Release staging has a separate control: `automated-release` must exist with
 required reviewers before use, and Artifactory credentials belong in that
 environment. A reference to a missing environment can create it without the

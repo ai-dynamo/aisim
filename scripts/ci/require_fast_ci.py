@@ -96,9 +96,10 @@ def github_api(endpoint: str, *, timeout: float = 60) -> list[dict]:
 
 
 def latest_run(pages: list[dict], sha: str, branch: str, event: str, repository: str) -> dict | None:
-    # A lifecycle push must use its own push validation. Manual Full CI may reuse
-    # a push on the same branch, or an explicitly dispatched standalone Fast run.
-    events = {"push"} if event == "push" else {"push", "workflow_dispatch"}
+    # A lifecycle push must use its own push validation, and a merge queue entry
+    # its own queue validation. Manual Full CI may reuse a push on the same
+    # branch, or an explicitly dispatched standalone Fast run.
+    events = {event} if event in {"push", "merge_group"} else {"push", "workflow_dispatch"}
     candidates = []
     for page in pages:
         for run in page["workflow_runs"]:
@@ -138,8 +139,8 @@ def require_fast_ci(
 ) -> dict:
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", repository) or not re.fullmatch(r"[0-9a-f]{40}", sha):
         raise GateError("Expected a repository owner/name and full lowercase commit SHA")
-    if event not in {"push", "workflow_dispatch"} or not ref.startswith("refs/heads/"):
-        raise GateError("Fast CI prerequisites are supported only for branch pushes and manual runs")
+    if event not in {"push", "merge_group", "workflow_dispatch"} or not ref.startswith("refs/heads/"):
+        raise GateError("Fast CI prerequisites are supported only for branch pushes, merge queue entries, manual runs")
     if not math.isfinite(timeout) or not math.isfinite(interval) or timeout < 0 or interval <= 0:
         raise GateError("Invalid prerequisite wait settings")
     branch = ref.removeprefix("refs/heads/")

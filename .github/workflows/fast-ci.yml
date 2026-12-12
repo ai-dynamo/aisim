@@ -3,6 +3,9 @@ name: Fast CI
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
+  # A merge queue requires `Fast CI Success` and `codeowners` on each entry's
+  # temporary gh-readonly-queue branch, and Full CI there reads this run.
+  merge_group:
   push:
     branches:
       - main
@@ -44,7 +47,7 @@ jobs:
     env:
       EXPECTED_SHA: ${{ inputs.expected_sha }}
       TARGET_SHA: ${{ inputs.expected_sha || github.event.pull_request.head.sha || github.sha }}
-      BASE_SHA: ${{ inputs.base_sha || github.event.pull_request.base.sha || github.event.before }}
+      BASE_SHA: ${{ inputs.base_sha || github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
       PR_MERGE_SHA: ${{ github.event_name == 'pull_request' && github.sha || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -177,7 +180,7 @@ jobs:
       pull-requests: read
     env:
       TARGET_SHA: ${{ inputs.expected_sha || github.event.pull_request.head.sha || github.sha }}
-      BASE_SHA: ${{ inputs.base_sha || github.event.pull_request.base.sha || github.event.before }}
+      BASE_SHA: ${{ inputs.base_sha || github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

@@ -104,8 +104,8 @@ Manual dispatches and site-change triggers are listed below.
 
 | Workflow | When it runs | Role |
 | --- | --- | --- |
-| [Fast CI](../../.github/workflows/fast-ci.yml) | PR open/update/reopen and ready-for-review; pushes to `main`, `release/*`, and trusted `pull-request/*`; manual dispatch with `expected_sha` | Quick checks and `Fast CI Success` |
-| [Full CI](../../.github/workflows/ci.yml) | Pushes to `main`, `release/*`, and trusted `pull-request/*`; manual dispatch with `expected_sha` | Selects and aggregates compiled validation |
+| [Fast CI](../../.github/workflows/fast-ci.yml) | PR open/update/reopen and ready-for-review; pushes to `main`, `release/*`, and trusted `pull-request/*`; merge queue entries; manual dispatch with `expected_sha` | Quick checks and `Fast CI Success` |
+| [Full CI](../../.github/workflows/ci.yml) | Pushes to `main`, `release/*`, and trusted `pull-request/*`; merge queue entries; manual dispatch with `expected_sha` | Selects and aggregates compiled validation |
 | [Full CI fail-fast](../../.github/workflows/full-ci-fail-fast.yml) | Full CI enters `in_progress`, including reruns | Cancels that attempt's remaining computation after a blocking job fails |
 | [Main branch nightly CI](../../.github/workflows/nightly-ci.yml) | Daily at 08:00 UTC; manual dispatch from `main` | Builds, stages, qualifies, and hands off artifacts for publication; skips unchanged scheduled `main` and requires approval for manual sources |
 | [Validate platform wheels](../../.github/workflows/validate-platform-wheels.yml) | Called by Full CI; manual dispatch | Linux x86-64/ARM64 and macOS ARM64 package validation |
@@ -255,7 +255,8 @@ prerequisite and scope selection.
 
 [The prerequisite checker](../../scripts/ci/require_fast_ci.py) waits up to ten minutes
 for the latest Fast run on the exact branch and SHA. A push requires a Fast push
-run on that branch; manual Full CI accepts a same-branch Fast push or manual run.
+run on that branch, and a merge queue entry requires the Fast run of that entry;
+manual Full CI accepts a same-branch Fast push or manual run.
 It verifies the current attempt and every job, rejects missing/failed/skipped or
 wrong-commit evidence, and rechecks for a newer run or attempt before succeeding.
 Temporary connection errors, rate limits, and transient HTTP errors restart
@@ -298,6 +299,8 @@ components and their consumer rationale; Fast CI checks this contract.
   merges; see [batched main validation](#batched-main-validation).
 - **Trusted PR copies:** components affected by the change. Documentation and
   review-policy-only changes can mark every expensive component N/A.
+- **Merge queue entries:** components affected by the entry's own diff against
+  the commit it is applied to; see [merge queue](#merge-queue).
 - **Unknown paths, shared dependency/test configuration, or CI execution
   changes:** conservative full coverage. Failed or incomplete change discovery
   must not produce a reduced green result.
@@ -356,10 +359,44 @@ comparison. If `main` cannot be read, the run selects the full scope and still
 requires a validated comparison ancestor. If earlier runs cannot be read,
 selection also fails.
 
-Release branches, trusted PR copies, and manual runs are not batched. Every main
-run starts its expensive jobs ten minutes later. Main runs keep unique
-concurrency groups: batching narrows a superseded run's scope and never cancels
-the run.
+Release branches, trusted PR copies, merge queue entries, and manual runs are
+not batched. Every main run starts its expensive jobs ten minutes later. Main
+runs keep unique concurrency groups: batching narrows a superseded run's scope
+and never cancels the run.
+
+### Merge queue
+
+A trusted PR copy holds the PR head, not its combination with what `main`
+gained after the branch point. Two PRs that each pass can therefore break
+`main` together without a text conflict, for example a new constructor in one
+and a new required field in the other. A merge queue closes that gap: GitHub
+applies each queued PR to the current target and to the entries ahead of it on a
+temporary `gh-readonly-queue/<target>/...` branch, and merges the PR only after
+the required checks pass on that commit.
+
+Fast CI and Full CI both run on the `merge_group` event, so the three required
+checks report for every entry:
+
+- **Fast CI** checks the entry commit. Whitespace and script-lock selection
+  compare it with the entry's base.
+- **Full CI** accepts only an entry for `main` or `release/<version>` and
+  requires the Fast run of that same entry. An entry is one commit on its
+  base (the target branch or the entry ahead), so the selector reads the
+  entry's own diff from Git: the PR as it will land. An entry of any other
+  shape, an empty diff, or an unreadable base selects every component.
+- **Comparisons** (prediction regression and license evidence) use the
+  entry's base. A missing base fails the run; it never falls back to a later
+  `main`.
+- **Wheels** are built and tested in the `preview` storage namespace under
+  `pr-wheel-staging`. An entry never stages a wheel; the push to `main` that
+  follows the merge still runs Full CI and stages it.
+- **[Full CI fail-fast](../../.github/workflows/full-ci-fail-fast.yml)**
+  cancels an entry's run after a blocking failure, and the queue then removes
+  the entry and retests the ones behind it.
+
+The workflows only make a queue possible. It stays off until a repository
+administrator applies the ruleset; see
+[required checks](release.md#required-checks-and-release-approval).
 
 ### Validation components
 
