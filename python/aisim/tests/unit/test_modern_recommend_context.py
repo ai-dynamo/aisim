@@ -146,7 +146,7 @@ def test_role_context_limits_work_without_shared_model_context(monkeypatch):
     monkeypatch.setattr(
         model_hw,
         "resolve_model_hardware",
-        lambda *args, **kwargs: SimpleNamespace(max_context=None, is_moe=False, enable_wideep=False),
+        lambda *args, **kwargs: SimpleNamespace(max_context=None, is_moe=False),
     )
     monkeypatch.setattr(model_hw, "enumerate_disagg_configs", lambda **kwargs: [parallel])
 

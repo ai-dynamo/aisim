@@ -260,7 +260,6 @@ def _mixed_budget_candidates(search_space, backend: str, custom_by_role) -> list
                 is_moe=mh.is_moe,
                 backend=backend,
                 gpus_per_worker=width,
-                enable_wideep=mh.enable_wideep,
             )
         ]
         if role in custom_by_role:

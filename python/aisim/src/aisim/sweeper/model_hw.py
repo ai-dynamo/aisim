@@ -7,7 +7,7 @@ and bound the parallel configs to shapes that actually hold the model.
 It directly reuses AIConfigurator:
 
 - ``check_is_moe``                  -> is_moe
-- ``_estimate_model_weight_bytes``  -> model weight size (-> wideEP heuristic)
+- ``_estimate_model_weight_bytes``  -> model weight size
 - ``load_system_spec``              -> the SKU's VRAM / GPUs-per-node
 
 Validity is **KV-cache based**: :func:`parallel_configs_for` enumerates shapes
@@ -79,7 +79,6 @@ class ModelHardware:
     backend: str
     is_moe: bool
     mla: bool  # non-GQA MoE marker retained for reporting/model facts
-    enable_wideep: bool
     weight_bytes: int
     vram_per_gpu: int
     gpus_per_node: int
@@ -94,7 +93,7 @@ def resolve_model_hardware(
     backend: str,
     systems_paths: list[str] | None = None,
 ) -> ModelHardware:
-    """Read the model weights + SKU spec (via AIC) to derive is_moe / mla / wideep
+    """Read the model weights + SKU spec (via AIC) to derive is_moe / mla
     and the model's max context length."""
     model_config = get_model_config_from_model_path(model_name)
     is_moe = check_is_moe(model_name)
@@ -115,16 +114,12 @@ def resolve_model_hardware(
     gpus_per_node = int(system_spec["node"]["num_gpus_per_node"])
     weight_bytes = _estimate_model_weight_bytes(model_name, backend=backend)
 
-    # Large MoE (a node can't hold ~2x the weights) auto-enables multi-node wideEP.
-    enable_wideep = is_moe and gpus_per_node * vram_per_gpu < 2 * weight_bytes
-
     return ModelHardware(
         model_name=model_name,
         hardware_sku=hardware_sku,
         backend=backend,
         is_moe=is_moe,
         mla=mla,
-        enable_wideep=enable_wideep,
         weight_bytes=weight_bytes,
         vram_per_gpu=vram_per_gpu,
         gpus_per_node=gpus_per_node,
@@ -232,7 +227,6 @@ def parallel_configs_for(
                         is_moe=mh.is_moe,
                         backend=backend,
                         gpus_per_worker=shape.gpus_per_worker,
-                        enable_wideep=mh.enable_wideep,
                         allow_hybrid=True,
                     )
             if all(shape_support[role.shape] for role in roles):
@@ -243,7 +237,6 @@ def parallel_configs_for(
             backend=backend,
             gpu_budget=gpu_budget,
             min_gpu_budget=min_gpu_budget,
-            enable_wideep=mh.enable_wideep,
             allow_moe_pure_tp=True,
         )
         if deployment_mode == "disagg":

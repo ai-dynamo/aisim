@@ -989,10 +989,16 @@ class TestAttentionOpKeys:
             "generation_attention",
         )
 
-    def test_deprecated_enable_wideep_keyword_alias_is_preserved(self):
-        with pytest.warns(DeprecationWarning, match="enable_wideep"):
-            old_keyword = attention_op_keys("DEEPSEEK", "sglang", enable_wideep=True)
-        assert old_keyword == attention_op_keys("DEEPSEEK", "sglang", is_large_ep=True)
+    @pytest.mark.parametrize("value", [True, False])
+    def test_removed_enable_wideep_keyword_names_its_replacement(self, value):
+        with pytest.raises(TypeError, match="pass 'is_large_ep' instead"):
+            attention_op_keys("DEEPSEEK", "sglang", enable_wideep=value)
+
+    def test_model_config_has_no_enable_wideep_flag(self):
+        """The regime follows ``moe_comm_backend``; the old switch is an error, not a silent no-op."""
+        with pytest.raises(TypeError, match="enable_wideep"):
+            config.ModelConfig(tp_size=1, enable_wideep=True)
+        assert not hasattr(config.ModelConfig(tp_size=1), "enable_wideep")
 
 
 if __name__ == "__main__":
