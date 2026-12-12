@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 from types import SimpleNamespace
 
 import pyarrow as pa
@@ -25,7 +24,6 @@ import pytest
 import yaml
 from tools.support_matrix.support_matrix import MatrixTask, a2a_covers_parallel, resolve_model_config_moe_comm
 
-import aisim_core
 from aisim_core.sdk import common
 from aisim_core.sdk.config import ModelConfig
 from aisim_core.sdk.models import get_model
@@ -37,6 +35,7 @@ from aisim_core.sdk.perf_database import (
     load_system_spec,
     set_systems_paths,
 )
+from aisim_core.sdk.utils import _get_model_config_path
 
 pytestmark = pytest.mark.unit
 
@@ -430,7 +429,7 @@ def test_sglang_deepseek_node1_substitution_restores_wideep_mla_defaults():
 
 def test_sglang_deepseek_node1_substitution_keeps_declared_nvfp4_kv(tmp_path):
     # The WideEP FP8 KV default must not hide a checkpoint's nvfp4 declaration.
-    bundled = Path(aisim_core.__file__).parent / "model_configs" / "deepseek-ai--DeepSeek-R1_config.json"
+    bundled = _get_model_config_path() / "deepseek-ai--DeepSeek-R1_config.json"
     raw = json.loads(bundled.read_text())
     raw["quantization_config"]["kv_cache_quant_algo"] = "NVFP4"
     (tmp_path / "config.json").write_text(json.dumps(raw))

@@ -757,6 +757,17 @@ def test_native_afd_topology_drives_both_timing_and_gpu_accounting():
     assert first["completed_requests"] == second["completed_requests"] == 4
 
 
+@pytest.mark.parametrize("window,expected", [(None, None), ("max", 40960), (1154, 1154)])
+def test_predict_afd_distinguishes_omitted_and_explicit_windows(window, expected, monkeypatch):
+    raw = prediction("aggregated", ("aggregated",))
+    raw["engine"].pop("context_length")
+    if window is not None:
+        raw["engine"]["context_length"] = window
+    monkeypatch.setattr("aisim.compiler.resolve_model_context_length", lambda model: 40960)
+    spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(raw))
+    assert spec.backend_deployment.performance_model_metadata["aggregated"]["context_length"] == expected
+
+
 def test_native_afd_backend_is_validated_before_model_loading():
     import json
 

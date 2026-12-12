@@ -28,6 +28,7 @@ from aisim.sweeper.state_snapshot import SnapshotRole, _validate_fitted
 from aisim_core.data.default_systems import default_systems_path
 from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel
 from aisim_core.sdk.perf_database import resolve_query_version
+from tests.private_configs import require_model_config
 
 pytestmark = pytest.mark.unit
 
@@ -715,6 +716,21 @@ def test_a_planner_regression_snapshot_times_its_role_in_its_explicit_shape(plan
     assert candidate.metrics["power_w"] is None
 
 
+def test_fitted_snapshot_export_preserves_explicit_hardware_root(planner_snapshots, tmp_path, monkeypatch):
+    system_dir = tmp_path / "systems"
+    system_dir.mkdir()
+    shutil.copy(Path(default_systems_path()) / f"{_SYSTEM}.yaml", system_dir)
+    raw = _planner_request(planner_snapshots["aggregated"], mode="aggregated")
+    raw["engine"]["workers"]["aggregated"]["timing"]["systems_paths"] = [str(system_dir)]
+    raw["engine"]["backend_version"] = "0.19.0"
+    [candidate] = _planner_run(raw).selected_candidates
+    timing = candidate.prediction_config["engine"]["workers"]["aggregated"]["timing"]
+    assert timing["systems_paths"] == [str(system_dir)]
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "empty"))
+    assert _replay(candidate.prediction_config).metrics["mean_ttft_ms"] == candidate.metrics["mean_ttft_ms"]
+
+
 def test_an_aggregated_planner_regression_prices_prefill_decode_and_mixed_passes(planner_snapshots, tmp_path):
     raw = _planner_request(planner_snapshots["aggregated"], mode="aggregated")
     result = _planner_run(raw)
@@ -958,6 +974,7 @@ def test_a_vllm_planner_snapshot_fitted_with_mtp_is_recommended_and_replayed_at_
 
 @pytest.mark.parametrize("saved", [{"nextn": 1}, {"speculation": {"kind": "mtp", "params": {"depth": 1}}}])
 def test_a_learned_snapshot_trained_on_mtp_is_recommended_and_replayed_at_its_depth(tmp_path, saved):
+    require_model_config("Qwen/Qwen3-0.6B")  # a child process loads it
     # A constant 5 ms forest trained on depth-1 MTP rounds, saved with either spelling of that depth.
     stump = {"left": [-1], "right": [-1], "feature": [-1], "threshold": [0.0], "value": [0.0]}
     artifact = tmp_path / "forest.json"

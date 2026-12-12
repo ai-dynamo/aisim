@@ -11,7 +11,7 @@ uses the pinned checkpoint configuration
 the FP8 release is the same geometry at
 [`236dfdf285828023ca3bcd3f37366c58a3469b13`](https://huggingface.co/Qwen/Qwen3.8-Flash-Next-FP8/blob/236dfdf285828023ca3bcd3f37366c58a3469b13/config.json).
 Both are multimodal: the decoder fields live under `text_config`, and the
-packaged [provenance note](../../../python/aisim/src/aisim_core/model_configs/QWEN38_FLASH_NEXT_PROVENANCE.md)
+packaged [provenance note](../../../python/aisim/src/aisim_core/sdk/models/QWEN38_FLASH_NEXT_PROVENANCE.md)
 records the upstream revisions and the serving facts read from the pinned
 runtimes.
 

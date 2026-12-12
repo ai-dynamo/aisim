@@ -2612,9 +2612,11 @@ class TestRustEngineStepFpmHybridParity:
 
 class TestRustEngineStepFpmParity:
     @pytest.mark.parametrize("database_mode", ["SILICON", "HYBRID"])
-    def test_auto_skips_absent_op_tables(self, fpm_systems_root, database_mode):
+    def test_auto_skips_absent_op_tables(self, fpm_systems_root, database_mode, needs_model_config):
         from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel
 
+        # Without the model's configuration the automatic mode moves on to the next estimator.
+        needs_model_config(_FPM_MODEL)
         cfg = ForwardPassPerfModelConfig(
             model=_FPM_MODEL,
             system="b200_sxm",
