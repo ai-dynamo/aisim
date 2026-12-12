@@ -209,6 +209,18 @@ Prepare on a connected machine, then move the cache; the disconnected machine ma
 network request. Pin the dataset to a full commit SHA, because a branch or tag cannot be
 resolved offline.
 
+AISim and its collectors download from huggingface.co in the places below. Without network access to the
+Hub, each needs the offline route in its row; none falls back to other data.
+
+| What | When it downloads | Offline route |
+|---|---|---|
+| Operation-latency tables (`ai-dynamo/aisim-data`, `data/op-latency/`) | The first default prediction, or `aisim init` / `aisim data fetch` | Prefetch, copy the cache, then set `AISIM_DATA_OFFLINE=1` (steps below, and [Default operation data](#default-operation-data)); or name a root with `--systems-paths` |
+| Model configs (`config.json` and companions) | A model the cache does not hold yet | `aisim data fetch --category model-config` or `aisim init --all` while connected ([Hugging Face model configs](#model-configs)) |
+| Published FPM profiles (`data/fpm/`) | Explicit materialization only | Materialize while connected, then `--local-files-only` with the same `--cache-dir` ([Reuse a published profile](../perf-model/fpm-self-service/README.md#reuse-a-published-profile)) |
+| Host-cost data (`data/host-cost/`) | Replay with [measured CPU overhead](../replay/engine/README.md#measured-cpu-overhead), an opt-in | Run it once while connected with the same `AISIM_DATA_CACHE`, then set `AISIM_DATA_OFFLINE=1` |
+| SGLang MoE text warm-up (ShareGPT) | Inside the pod of an SGLang MoE text cell | A file in the pod or a cache folder, through `DYN_BENCH_KV_WARMUP_DATASET` / `DYN_BENCH_KV_WARMUP_CACHE_DIR` ([MoE cells](../../python/aisim/collector/README.md#moe-cells)) |
+| Published native captures in the FPM examples | `hf download` in the recipe | Download once and copy the files |
+
 Historical full-SHA references to `nvidia/aisimulate-fpm-dataset` preserve their original repository and
 commit; they are never silently rewritten. Historical layouts without `catalog/dataset.json` are unsupported
 by `ensure_data` and the unified fetch planner, even when those commits and artifacts remain available.

@@ -60,7 +60,9 @@ The materializer verifies the pinned files and reuses a verified cache on later
 calls. This historical profile is marked `development`: the explicit
 `allow_unqualified=True` below permits this reproduction without granting serving
 admission. No Hugging Face login or additional download package is required for
-the public files.
+the public files, but the first run needs network access to huggingface.co; for an
+offline host, materialize once while connected and pass `local_files_only=True`
+with the same cache directory ([offline downloads](../../reference/cli.md#air-gapped-and-offline-use)).
 
 ```bash
 export FPM_RUN="$PWD/kimi-k3-fpm"
