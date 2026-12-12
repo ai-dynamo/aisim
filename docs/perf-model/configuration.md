@@ -1750,6 +1750,22 @@ Missing hardware metadata still follows the system-spec/data diagnostics.
 Serving runtimes may execute FP8 checkpoints through weight-only kernels such as
 Marlin on these GPUs; AISim does not model that path.
 
+A plain MXFP8 checkpoint (`quant_method: mxfp8`) uses the `fp8_block` GEMM and
+MoE modes, the same approximation as the MXFP8 layers of a mixed-precision
+checkpoint; FPM support profiles (`config_profile.py`) record the same
+`fp8_block` weight identity. Exclusions outside modeled quantized weights
+(`lm_head`, embeddings, vision/multimodal modules, and MoE router gates) are
+accepted, while exclusions covering modeled decoder projections or experts are
+refused. Its KV cache stays BF16 unless the checkpoint declares an FP8 KV
+cache. `fp8_block` timing is refused for such a checkpoint outside NVIDIA's
+SM100 family, including systems without an SM version: among NVIDIA GPUs, vLLM
+0.32.0 runs MXFP8 MoE layers on FP8 tensor cores only there and otherwise falls
+back to weight-only kernels with BF16 activations (on H100: Marlin in
+`vllm/vllm-openai:minimax-m3`, Humming in vLLM 0.32.0), and other backends have
+no verified MXFP8 mapping off SM100. For dense models, an explicit non-`fp8_block`
+GEMM override is accepted on non-SM100 GPUs without requiring an unused MoE
+override.
+
 ### KV precision and token capacity
 
 An explicit `engine.kvcache_quant_mode` or worker timing override takes precedence,

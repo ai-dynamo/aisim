@@ -169,6 +169,49 @@ def _apply_forward_model_fpm(model: BaseModel, backend_name: str = "vllm") -> Ba
     return model
 
 
+def _reject_unmodeled_mxfp8(
+    raw_config: dict,
+    model_config: config.ModelConfig,
+    backend_name: str,
+    database,
+    *,
+    check_gemm: bool = True,
+    is_moe: bool = True,
+    system_spec: dict | None = None,
+) -> None:
+    """Refuse fp8_block timing for a plain MXFP8 checkpoint outside the SM100 family.
+
+    fp8_block times FP8 tensor cores. vLLM 0.32.0 runs MXFP8 MoE on those
+    tensor cores only on SM100-family GPUs (FLASHINFER_TRTLLM and DEEPGEMM
+    check is_device_capability_family(100)); elsewhere it falls back to
+    weight-only kernels with BF16 activations, logged on H100 as Marlin
+    (vllm/vllm-openai:minimax-m3) and Humming (0.32.0). Other backends have no
+    verified MXFP8 mapping off SM100. A system without an SM version (b60) is
+    refused too; without a database or system spec the GPU is unknown and
+    nothing is checked. For dense models (``is_moe=False``) or AFD pools
+    executing only one half of the model (``check_gemm=False`` or
+    ``is_moe=False``), an unused inferred mode does not trigger the refusal.
+    """
+    fp8_block = (check_gemm and model_config.gemm_quant_mode == common.GEMMQuantMode.fp8_block) or (
+        is_moe and model_config.moe_quant_mode == common.MoEQuantMode.fp8_block
+    )
+    spec = database.system_spec if database is not None else system_spec
+    if raw_config.get("quant_algo") != "mxfp8" or spec is None or not fp8_block:
+        return
+    sm = spec.get("gpu", {}).get("sm_version")
+    if sm is not None and sm // 10 == 10:
+        return
+    if sm is None:
+        where, served = "a GPU without an SM version", "no MXFP8 kernel mapping is verified"
+    elif backend_name == "vllm":
+        where, served = f"SM{sm}", "vLLM serves it with weight-only kernels (BF16 activations)"
+    else:
+        where, served = f"SM{sm}", f"{backend_name} has no verified MXFP8 kernel mapping"
+    raise InvalidEngineConfigurationError(
+        f"a plain MXFP8 checkpoint is timed with the fp8_block profile only on SM100-family GPUs; on {where}, {served}"
+    )
+
+
 def get_model(
     model_path: str,
     model_config: config.ModelConfig,
@@ -177,6 +220,7 @@ def get_model(
     *,
     database: PerfDatabase | None = None,
     model_revision: str | None = None,
+    system_spec: dict | None = None,
 ) -> BaseModel:
     """Build a model from a HuggingFace model path.
 
@@ -239,6 +283,8 @@ def get_model(
         model_config.gemm_quant_mode is not None if gemm_explicit is None else gemm_explicit
     )
     _apply_model_quant_defaults(model_config, raw_config, architecture, backend_name)
+    is_moe = check_is_moe(model_path, model_info=model_info)
+    _reject_unmodeled_mxfp8(raw_config, model_config, backend_name, database, is_moe=is_moe, system_spec=system_spec)
     # vLLM (nvfp4_ds_mla) and TRT-LLM store FP4 MLA caches in their own layouts, which nvfp4 doesn't model.
     language = raw_config.get(common.MULTIMODAL_TEXT_CONFIG_KEY.get(architecture)) or raw_config
     if model_config.kvcache_quant_mode == common.KVCacheQuantMode.nvfp4 and (
@@ -248,7 +294,7 @@ def get_model(
             f"{architecture}: an nvfp4 KV cache is modeled only for standard K/V attention, "
             "not for an MLA latent or compressed cache"
         )
-    if check_is_moe(model_path, model_info=model_info):
+    if is_moe:
         try:
             model_config.resolve_moe_parallelism()
         except (ValueError, TypeError, KeyError) as exc:
