@@ -160,10 +160,13 @@ Prefill hands off after its first output token and need not reserve the full
 decode output. Smaller windows are rejected before replay instead of allowing
 the scheduler to truncate the requested output. An omitted window derives these
 role-specific scheduler limits without adding headroom to the KV reservation.
-The physical KV pool must still cover those required positions for each actual
-request. An omitted-window deployment whose pool fits the reservation but lacks
-scheduler headroom rejects the request before submission rather than reporting
-completion with fewer output tokens. Native traffic may differ from the timing
+With automatic KV sizing, each A replica must cover those required positions
+for an individual request; adding replicas cannot make an oversized request fit.
+The scheduler retains the summed pool capacity for concurrent requests. An
+explicit native `num_gpu_blocks` instead declares the logical scheduler's pool
+capacity and is checked against that supplied bound. An omitted-window deployment
+whose pool fits the reservation but lacks scheduler headroom rejects the request
+before submission rather than reporting completion with fewer output tokens. Native traffic may differ from the timing
 provider's reference lengths; those references alone do not require a larger pool.
 
 Native Rust callers must construct AFD ranks through `EngineFactory::build_rank`,

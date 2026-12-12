@@ -39,6 +39,14 @@ impl EngineFactory {
         &self.config
     }
 
+    /// Limit individual requests without changing the pooled scheduler budget.
+    pub(crate) fn with_afd_request_kv_capacity(mut self, capacity: usize) -> Self {
+        if let Some(tokens) = &mut self.afd_request_kv_capacity {
+            *tokens = (*tokens).min(capacity);
+        }
+        self
+    }
+
     /// Construct a factory for a built-in timing model.
     pub fn new(config: EngineConfig) -> Result<Self> {
         let afd_request_kv_capacity = config.afd_request_kv_capacity()?;
