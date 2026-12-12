@@ -56,7 +56,7 @@ def fpm_cli_args(
         from .plan import _collection_hardware_spec
 
         runtime_arguments, deployment = runtime_collection_inputs(
-            request, deployment, system_spec=_collection_hardware_spec(hardware_path)
+            request, deployment, system_spec=_collection_hardware_spec(hardware_path, request.identity.gpu)
         )
     scheduler = request.scheduler_limits()
     max_prefill_tokens = scheduler["max_batched_tokens"]

@@ -329,8 +329,6 @@ def assess_readiness(
             if plan.sha256 != sha or not _matches_request(request, plan):
                 raise ValueError("saved collection differs from the reviewed onboarding request")
             deployment = load_repeatability_deployment(campaign)
-            if expected_plan is not None:
-                _verify_plan_compatibility(expected_plan, plan, checkpoint_path, root, deployment, smoke=smoke)
             sources.append((plan, checkpoint_path, deployment, smoke))
             report.update(
                 plan_sha256=plan.sha256,
@@ -396,15 +394,19 @@ def assess_readiness(
         )
         if expected_plan is None:
             blockers.append("selected phase evidence belongs to different frozen runtime/launch plans")
-        else:
-            for plan, checkpoint_path, deployment, smoke in sources:
-                try:
-                    _verify_plan_compatibility(expected_plan, plan, checkpoint_path, root, deployment, smoke=smoke)
-                except (OSError, TypeError, ValueError, KeyError) as error:
-                    blockers.append(f"{'smoke' if smoke else 'formal'}: {error}")
-    # With an expected plan, every selected archive has already matched its
-    # immutable inputs and placement above. A legacy smoke hash can then qualify
-    # cells that an interrupted first formal run has not attempted yet.
+    if expected_plan is not None:
+        selected_sources = {(item["campaign"], item["plan_sha256"]) for item in selected.values()}
+        for plan, checkpoint_path, deployment, smoke in sources:
+            kind = "smoke" if smoke else "formal"
+            if (kind, plan.sha256) not in selected_sources:
+                continue
+            try:
+                _verify_plan_compatibility(expected_plan, plan, checkpoint_path, root, deployment, smoke=smoke)
+            except (OSError, TypeError, ValueError, KeyError) as error:
+                blockers.append(f"{kind}: {error}")
+    # Validate placement only for archives contributing selected cells. Formal
+    # attempts supersede smoke, whose deployment manifests may be reclaimed.
+    # Partial formal runs still require compatibility of the smoke they use.
     if expected_plan is not None and set(selected) != {cell.cell_id for cell in expected_plan.cells}:
         blockers.append("not every current planned cell has saved readiness evidence")
     if {item["cell"]["workload_kind"] for item in selected.values()} != set(request.collection_phases):

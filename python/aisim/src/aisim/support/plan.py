@@ -912,19 +912,19 @@ def _check_paths(root: Path) -> None:
             pending.extend(path.iterdir())
 
 
-def _collection_hardware_spec(hardware: Path, *, system_spec: dict[str, Any] | None = None) -> dict[str, Any]:
+def _collection_hardware_spec(
+    hardware: Path, system: str, *, system_spec: dict[str, Any] | None = None
+) -> dict[str, Any]:
     """Use the collector's owned JSON mapping and effective node size."""
     from aisim.generator.naive import _get_system_config
 
     spec = json.loads(json.dumps(yaml.safe_load(hardware.read_text()) if system_spec is None else system_spec))
-    spec.setdefault("node", {})["num_gpus_per_node"] = _get_system_config(hardware.stem, system_spec=spec)[
-        "gpus_per_node"
-    ]
+    spec.setdefault("node", {})["num_gpus_per_node"] = _get_system_config(system, system_spec=spec)["gpus_per_node"]
     return spec
 
 
 def _retained_collector_hardware_matches(
-    root: Path, hardware: Path, checkpoint_dir: Path, *, system_spec: dict[str, Any] | None = None
+    root: Path, hardware: Path, checkpoint_dir: Path, *, system: str, system_spec: dict[str, Any] | None = None
 ) -> bool | None:
     """Compare hardware with hashed collector admission and retained placement.
 
@@ -936,7 +936,7 @@ def _retained_collector_hardware_matches(
     from collector.fpm_forward.runner import CHECKPOINT_SCHEMA, FPM_MANIFEST_FILENAME, _validated_terminal_database
     from collector.fpm_forward.runtime_probe import _node_layout, _rendered_node_layout
 
-    spec = _collection_hardware_spec(hardware, system_spec=system_spec)
+    spec = _collection_hardware_spec(hardware, system, system_spec=system_spec)
     verified = False
     # A committed formal publication closes the campaign, including smoke.
     # Check it before asking for placement files that may already be pruned.
@@ -1130,11 +1130,11 @@ def check_plan(
                     from collector.fpm_forward.runtime_probe import _node_layout
 
                     try:
-                        _node_layout(saved.worker_gpus, _collection_hardware_spec(hardware))
+                        _node_layout(saved.worker_gpus, _collection_hardware_spec(hardware, saved.identity.gpu))
                     except ValueError:
                         continue  # A capacity match may still be impossible to place.
                     retained = _retained_collector_hardware_matches(
-                        root, hardware, checkpoint_dir or root / "fpm-checkpoint"
+                        root, hardware, checkpoint_dir or root / "fpm-checkpoint", system=saved.identity.gpu
                     )
                     if retained is False or (
                         retained is None
@@ -1148,7 +1148,10 @@ def check_plan(
             if len(candidates) == 1:
                 return candidates[0]
             if len(candidates) == 2:
-                layouts = [_node_layout(saved.worker_gpus, _collection_hardware_spec(path)) for path in candidates]
+                layouts = [
+                    _node_layout(saved.worker_gpus, _collection_hardware_spec(path, saved.identity.gpu))
+                    for path in candidates
+                ]
                 if layouts[0] != layouts[1]:
                     from collector.fpm_forward.runtime_probe import probe_node_layout
 
@@ -1232,7 +1235,11 @@ def create_plan(request: SupportRequest, output_dir: str | Path, *, overwrite: b
                     and has_archive
                     and any(
                         _retained_collector_hardware_matches(
-                            root, previous_hardware, checkpoint_dir, system_spec=yaml.safe_load(documents[hardware])
+                            root,
+                            previous_hardware,
+                            checkpoint_dir,
+                            system=request.identity.gpu,
+                            system_spec=yaml.safe_load(documents[hardware]),
                         )
                         is False
                         for checkpoint_dir in sorted(checkpoint_dirs)

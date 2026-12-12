@@ -185,6 +185,20 @@ def test_explicit_hardware_requires_profile(no_models_or_timing_data):
         _plan(_profile(), fpm_profile=None, system_spec={"gpu": {"mem_capacity": 180 << 30}})
 
 
+def test_malformed_explicit_hardware_is_a_cli_input_error(tmp_path, monkeypatch, capsys, hardware_profile):
+    hardware = tmp_path / "hardware.yaml"
+    hardware.write_text("gpu: [")
+    monkeypatch.setenv("COLLECTOR_MODEL_PATH", "")
+    monkeypatch.setattr(cli, "run_resolved", lambda *_: pytest.fail("collection execution started"))
+    with pytest.raises(SystemExit) as error:
+        cli.main([*_argv(hardware_profile), "--fpm-system-spec", str(hardware), "--plan-only"])
+    assert error.value.code == 2
+    diagnostic = capsys.readouterr().err
+    assert "--fpm-system-spec" in diagnostic
+    assert str(hardware) in diagnostic
+    assert "YAML" in diagnostic
+
+
 def test_onboard_collection_uses_saved_hardware_despite_environment(
     tmp_path, monkeypatch, no_models_or_timing_data, capsys
 ):
@@ -1941,7 +1955,7 @@ def test_legacy_terminal_publication_survives_pruned_cell_manifests(
         hardware.write_text(yaml.safe_dump(current.system_spec))
         # Guided collection selects hardware before reaching the runner. Smoke
         # and formal placement may both be pruned after the verified commit.
-        assert _retained_collector_hardware_matches(tmp_path, hardware, checkpoints) is True
+        assert _retained_collector_hardware_matches(tmp_path, hardware, checkpoints, system=current.system) is True
 
 
 @pytest.mark.parametrize("change", [None, "capacity", "placement", "bandwidth"])

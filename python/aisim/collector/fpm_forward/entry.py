@@ -183,7 +183,10 @@ def resolve_inputs(args: argparse.Namespace, case_plan) -> ResolvedFPMInputs:
         fpm_profile = load_fpm_profile(payload)
     system_spec = None
     if getattr(args, "fpm_system_spec", None) is not None:
-        system_spec = yaml.safe_load(Path(args.fpm_system_spec).expanduser().read_text(encoding="utf-8"))
+        try:
+            system_spec = yaml.safe_load(Path(args.fpm_system_spec).expanduser().read_text(encoding="utf-8"))
+        except yaml.YAMLError as error:
+            raise ValueError(f"--fpm-system-spec {args.fpm_system_spec}: invalid hardware YAML: {error}") from error
         if not isinstance(system_spec, dict):
             raise ValueError("--fpm-system-spec must contain a hardware YAML mapping")
     return _resolve_inputs(args, case_plan, fpm_profile=fpm_profile, system_spec=system_spec)

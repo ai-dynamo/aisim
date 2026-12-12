@@ -220,8 +220,9 @@ def test_packaged_historical_plan_collects_without_alternative_sdk_hardware(tmp_
 @pytest.mark.parametrize("planner_name", ["BEFORE_CLI_RENAME", "BEFORE_GROUPED_PREFIX_CACHING"])
 @pytest.mark.parametrize("sdk_gpus_per_node", [None, 1, 8])
 @pytest.mark.parametrize("tp", [2, 8])
+@pytest.mark.parametrize("symlink", [False, True])
 def test_pre_rename_hardware_candidates_use_verified_probe_placement(
-    tmp_path, monkeypatch, capsys, planner_name, sdk_gpus_per_node, tp
+    tmp_path, monkeypatch, capsys, planner_name, sdk_gpus_per_node, tp, symlink
 ):
     import yaml
     from collector.fpm_forward import runner
@@ -249,7 +250,10 @@ def test_pre_rename_hardware_candidates_use_verified_probe_placement(
     else:
         hardware["node"]["num_gpus_per_node"] = sdk_gpus_per_node
     sdk_hardware = sdk / "gb300.yaml"
-    sdk_hardware.write_text(yaml.safe_dump(hardware))
+    source = sdk / "shared-capacity.yaml" if symlink else sdk_hardware
+    source.write_text(yaml.safe_dump(hardware))
+    if symlink:
+        sdk_hardware.symlink_to(source.name)
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(sdk)])
     monkeypatch.setattr(perf_database, "_default_systems_path", lambda: pytest.fail("opened operation data"))
     root = tmp_path / "campaign"

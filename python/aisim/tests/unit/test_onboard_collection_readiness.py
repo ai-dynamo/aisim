@@ -500,6 +500,81 @@ def test_public_readiness_checks_mixed_legacy_and_current_plans_without_resoluti
     assert {path: path.read_bytes() for path in case["root"].rglob("*") if path.is_file()} == before
 
 
+@pytest.mark.parametrize("partial_formal", [False, True])
+@pytest.mark.parametrize("smoke_placement", ["missing", "different"])
+def test_guided_formal_resume_checks_only_selected_smoke_placement(
+    quality_case, monkeypatch, capsys, partial_formal, smoke_placement
+):
+    from collector.fpm_forward import repeatability
+    from collector.fpm_forward.runtime_memory import saved_plan_sha256
+
+    from .test_support_validation_workflow import _synthetic_campaign
+
+    case = quality_case
+    current = case["plan"]
+    overrides = repeatability.load_repeatability_deployment(case["campaign"])
+    saved = current.to_dict()
+    saved.pop("system_spec")
+    saved["sha256"] = saved_plan_sha256(saved)
+    historical = repeatability.load_repeatability_source(case["campaign"], saved_plan=saved)
+    smoke = case["root"] / "fpm-artifacts" / historical.sha256[:16] / "smoke"
+    smoke_checkpoint = case["checkpoint"].with_name("fpm_forward_smoke.json")
+    _synthetic_campaign(
+        smoke,
+        smoke_checkpoint,
+        historical,
+        attempt_id="old-smoke",
+        generator_overrides=overrides,
+    )
+    for manifest in smoke.rglob(runner.FPM_MANIFEST_FILENAME):
+        if smoke_placement == "missing":
+            manifest.unlink()
+        else:
+            # Two one-GPU nodes contradict the fixture's single-node TP2 launch.
+            manifest.write_text("kind: LeaderWorkerSet\nspec: {replicas: 1, leaderWorkerTemplate: {size: 2}}\n")
+    if partial_formal:
+        checkpoint = json.loads(case["checkpoint"].read_text())
+        checkpoint.pop("database", None)
+        del checkpoint["cells"][current.cells[-1].cell_id]
+        case["checkpoint"].write_text(json.dumps(checkpoint))
+    before = {path: path.read_bytes() for path in case["root"].rglob("*") if path.is_file()}
+    assert _read(case)["ready_for_full_collection"] == (not partial_formal)
+    assert {path: path.read_bytes() for path in before} == before
+    retained_smoke = {path: data for path, data in before.items() if path.is_relative_to(smoke)}
+    retained_smoke[smoke_checkpoint] = before[smoke_checkpoint]
+    args = (
+        __import__("collector.fpm_forward.cli", fromlist=["_parser"])
+        ._parser()
+        .parse_args(fpm.fpm_cli_args(case["request"], output_dir=case["root"], plan_only=False, resume=True)[3:])
+    )
+    # The fixture's bounded synthetic grid is already frozen and published.
+    monkeypatch.setattr(fpm, "_resolve_execution", lambda _: (args, (current, overrides)))
+    monkeypatch.setattr(runner, "_cell_runner", lambda *a, **kw: pytest.fail("must not launch workers"))
+    assert cli.main(
+        [
+            "onboard",
+            "collect-fpm",
+            "-c",
+            str(case["root"] / "request.yaml"),
+            "--output-dir",
+            str(case["root"]),
+            "--execute",
+            "--resume",
+        ]
+    ) == (1 if partial_formal else 0)
+    capsys.readouterr()
+    report = json.loads((case["root"] / "fpm-readiness.json").read_text())
+    assert report["ready_for_full_collection"] == (not partial_formal)
+    if partial_formal:
+        assert report["collector_exit_status"] is None
+        assert any("smoke:" in reason and "node layout" in reason for reason in report["blockers"])
+    else:
+        assert report["collector_exit_status"] == 0
+        assert report["recovery_only"]
+        assert all(item["campaign"] == "formal" for item in report["selected_cells"])
+    assert {path: path.read_bytes() for path in retained_smoke} == retained_smoke
+
+
 @pytest.mark.parametrize("publication", ["valid", "corrupt", "nonterminal"])
 @pytest.mark.parametrize("checkpoint_location", ["default", "selected"])
 def test_guided_legacy_terminal_resume_after_cell_reclamation(
