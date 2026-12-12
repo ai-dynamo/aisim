@@ -860,15 +860,58 @@ def load_collection_probe_context(path: Path, configuration: str) -> dict[str, A
 
         root = index_path.parent
         bundle = load_instrumentation(contained_file(root, attempt["bundle"]["manifest"]))
-        plan = build_runtime_probe_plan(configuration, entry["launch"], bundle)
-        if not _recorded_attempt_valid(root, attempt, plan, bundle, plan.options.workload_kinds, current_layout=False):
-            raise ValueError("accepted runtime probe evidence is incomplete or has different placement")
-        contexts = [_verified_artifact(root, phase["launch_manifest"]) for phase in attempt["phases"].values()]
-        if not any(read_json(context) == document for context in contexts):
+        launch = entry["launch"]
+        if "status" not in attempt:
+            # Historical imported indexes predate the aggregate attempt status.
+            # Their complete lifecycle/cache evidence must still pass the import
+            # validator; missing state alone cannot authorize a context.
+            from .runtime_observations import validate_observations
+
+            result = validate_observations(index_path, {configuration: launch})[configuration]
+            if result["status"] != "complete":
+                raise ValueError("accepted runtime probe evidence is incomplete: " + "; ".join(result["diagnostics"]))
+            contexts = result["provenance"]["launch_artifacts"]
+            artifacts = result["provenance"]["runtime_artifacts"]
+        else:
+            phases = attempt.get("phases", {})
+            if (
+                attempt.get("status") != "completed"
+                or attempt["bundle"]["sha256"] != bundle.sha256
+                or set(phases) != set(collection_phases(launch.get("worker_type")))
+            ):
+                raise ValueError("accepted runtime probe evidence is incomplete")
+            contexts, artifacts = [], []
+            for name, phase in phases.items():
+                if phase.get("status") != "completed":
+                    raise ValueError("accepted runtime probe evidence is incomplete")
+                for reference in phase["artifacts"]:
+                    _verified_artifact(root, reference)
+                issue = _phase_capture_error(
+                    root,
+                    phase,
+                    phase["artifacts"],
+                    expected_context={
+                        "attempt_id": active,
+                        "phase": name,
+                        "configuration": configuration,
+                        "launch": launch,
+                        "bundle_sha256": bundle.sha256,
+                    },
+                )
+                if issue:
+                    raise ValueError("accepted runtime probe evidence is incomplete: " + issue)
+                contexts.append(phase["launch_manifest"])
+                artifacts.extend(phase["artifacts"])
+                if phase.get("resource_manifest") is not None:
+                    artifacts.append(phase["resource_manifest"])
+        if not any(read_json(_verified_artifact(root, context)) == document for context in contexts):
             raise ValueError("accepted runtime probe context differs from retained evidence")
-        phase = attempt["phases"][document["phase"]]
-        layout = _rendered_node_layout(
-            plan.cells[0].topology.total_gpus, _verified_artifact(root, phase["resource_manifest"])
+        # Verify the archived evidence itself. Rebuilding a probe here would
+        # consult today's model files/hardware and reject valid imported contexts.
+        layout = probe_node_layout(
+            {"launch_artifacts": contexts, "runtime_artifacts": artifacts},
+            root,
+            ParallelTopology(**launch["topology"]).total_gpus,
         )
         return {**document, "node_layout": layout}
     from .runtime_observations import validate_observations
@@ -1071,7 +1114,6 @@ def _recorded_attempt_valid(
     phases: tuple[str, ...] = PHASES,
     *,
     partial: bool = False,
-    current_layout: bool = True,
 ) -> bool:
     from .runtime_instrumentation import load_instrumentation
 
@@ -1124,7 +1166,7 @@ def _recorded_attempt_valid(
         if retained_layout is not None and layout != retained_layout:
             raise ValueError("saved runtime probe has inconsistent node layout evidence")
         retained_layout = layout
-        if current_layout and layout != _node_layout(plan.cells[0].topology.total_gpus, plan.system_spec):
+        if layout != _node_layout(plan.cells[0].topology.total_gpus, plan.system_spec):
             return False
     return True
 

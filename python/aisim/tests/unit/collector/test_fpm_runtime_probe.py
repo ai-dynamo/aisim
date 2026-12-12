@@ -3809,3 +3809,16 @@ def test_formal_context_recovers_pre_layout_completed_evidence(tmp_path):
         reference["sha256"] = hashlib.sha256(context_path.read_bytes()).hexdigest()
     index_path.write_text(json.dumps(index))
     assert runtime_probe.load_collection_probe_context(path, "tp4")["node_layout"] == {"nodes": 1, "gpus_per_node": 4}
+
+
+def test_formal_context_accepts_verified_import_without_direct_resource_reference(tmp_path):
+    from collector.fpm_forward.runtime_observations import validate_observations
+    from collector.fpm_forward.runtime_probe import load_collection_probe_context
+
+    from .test_runtime_observations import observation_fixture
+
+    index, launches = observation_fixture(tmp_path)
+    assert validate_observations(index, launches)["tp2"]["status"] == "complete"
+    context_path = tmp_path / "prefill/launch.json"
+    context = json.loads(context_path.read_text())
+    assert load_collection_probe_context(context_path, "tp2") == context
