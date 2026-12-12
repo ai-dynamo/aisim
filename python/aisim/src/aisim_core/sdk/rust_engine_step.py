@@ -24,6 +24,7 @@ from collections import OrderedDict
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, fields
 from dataclasses import field as dataclass_field
+from functools import lru_cache
 from importlib import resources as pkg_resources
 from pathlib import Path
 from typing import Any
@@ -1060,6 +1061,36 @@ def _carries_state_snapshot(estimator_config: Any) -> bool:
 _FPM_ESTIMATION_MODES = frozenset({"fpm_interpolation", "fpm_regression", "fpm_learned"})
 
 
+@lru_cache(maxsize=128)
+def _learned_binding_version(path: str, source_digest: str | None, modified_ns: int, size: int, checkpoint: bool):
+    # Retain only one scalar per source revision, not a forest per candidate.
+    # Core independently checks the complete identity and source digest.
+    document = json.loads(Path(path).read_text())
+    identity = document.get("identity") if checkpoint else document.get("metadata", {}).get("identity")
+    return identity.get("backend_version") if isinstance(identity, dict) else None
+
+
+def _learned_bound_backend_version(config: ForwardPassPerfModelConfig | Mapping[str, Any]) -> str | None:
+    mode = config.estimation_mode if isinstance(config, ForwardPassPerfModelConfig) else config.get("estimation_mode")
+    if mode != "fpm_learned":
+        return None
+    controls = (
+        config.estimator_config
+        if isinstance(config, ForwardPassPerfModelConfig)
+        else config.get("estimator_config", {})
+    )
+    settings = controls.get("fpm_learned", {})
+    checkpoint = bool(settings.get("checkpoint_path"))
+    source = settings.get("checkpoint_path") or settings.get("artifact_path")
+    if source is None:
+        return None
+    path = Path(source) / "manifest.json" if checkpoint else Path(source)
+    stat = path.stat()
+    return _learned_binding_version(
+        str(path.absolute()), settings.get("source_sha256"), stat.st_mtime_ns, stat.st_size, checkpoint
+    )
+
+
 def _ensure_dataset(
     config: ForwardPassPerfModelConfig | Mapping[str, Any], pin: Any | None, *, op_latency_only: bool = False
 ):
@@ -1084,7 +1115,14 @@ def _ensure_dataset(
         return None
     if op_latency_only:
         return ensure_data(payload, pin, op_latency_only=True)
-    return ensure_data(payload, pin)
+    ensured = ensure_data(payload, pin)
+    authored = payload.get("backend_version")
+    if authored in {"current", "previous", "next"} and _learned_bound_backend_version(payload) == authored:
+        # Selection validates every pinned category using the concrete release.
+        # Every construction caller, including the compiler and replay, passes
+        # the artifact's immutable authored identity to Core instead.
+        ensured.config["backend_version"] = authored
+    return ensured
 
 
 def _names_systems_paths(config: ForwardPassPerfModelConfig | Mapping[str, Any]) -> bool:

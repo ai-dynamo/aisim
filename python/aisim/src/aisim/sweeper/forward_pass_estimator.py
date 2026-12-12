@@ -9,7 +9,6 @@ import json
 import os
 from copy import deepcopy
 from dataclasses import replace
-from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -216,6 +215,15 @@ def resolve_estimator_policy_alias(config: dict[str, Any], role: str) -> None:
     from aisim_core.sdk.perf_database import get_version_slots
 
     system, backend = config["system"], config["backend"]
+    from aisim_core.sdk.rust_engine_step import _carries_state_snapshot, _ensure_dataset
+
+    if config.get("estimation_mode") == "fpm_learned" and not _carries_state_snapshot(config.get("estimator_config")):
+        # An explicit operation pin governs ordinary learned companions even
+        # with named hardware roots. Snapshots retain their own role policy.
+        ensured = _ensure_dataset(config, None, op_latency_only=True)
+        if ensured is not None and ensured.config.get("backend_version") not in {None, "current", "previous", "next"}:
+            config["backend_version"] = ensured.config["backend_version"]
+            return
     if not config.get("systems_paths"):
         from aisim_core.data.ensure import pinned_backend_version
 
@@ -228,10 +236,11 @@ def resolve_estimator_policy_alias(config: dict[str, Any], role: str) -> None:
 
     # An unset root has a packaged policy even on hosts with no operation
     # dataset. Expand an explicit default only for this lookup, preserving
-    # the request token's precedence during dataset selection.
+    # the request token's precedence during dataset selection. Provenance's
+    # already resolved roots must not be reinterpreted as unset SDK defaults.
     roots = [
-        default_systems_path() if root == "default" else root
-        for root in request_systems_paths(config.get("systems_paths"))
+        default_systems_path() if root.strip().lower() == "default" else os.path.abspath(os.path.expanduser(root))
+        for root in (config.get("systems_paths") or request_systems_paths(None))
     ] or [str(PACKAGED_SYSTEMS_DIR)]
     slots = get_version_slots(system, backend, roots, snapshot_backed=True) or {}
     if alias not in slots:
@@ -289,16 +298,6 @@ def require_agreed_estimator_versions(
     return next(iter(versions.values()), None)
 
 
-@lru_cache(maxsize=128)
-def _learned_binding_version(path: str, source_digest: str | None, modified_ns: int, size: int, checkpoint: bool):
-    # Retain only one scalar per source revision, not a forest per candidate.
-    # The stat and normalized digest invalidate edits; Core checks the source
-    # digest again before trusting any of this artifact's identity or timings.
-    document = json.loads(Path(path).read_text())
-    identity = document.get("identity") if checkpoint else document.get("metadata", {}).get("identity")
-    return identity.get("backend_version") if isinstance(identity, dict) else None
-
-
 def prepare_snapshot_companion(config: dict[str, Any], role: str) -> dict[str, Any]:
     """Resolve a companion's release while retaining its immutable identity spelling."""
     if config.get("estimation_mode") != "fpm_learned" or config.get("backend_version") not in {
@@ -307,23 +306,14 @@ def prepare_snapshot_companion(config: dict[str, Any], role: str) -> dict[str, A
         "next",
     }:
         return config
-    from aisim_core.sdk.rust_engine_step import _carries_state_snapshot, _ensure_dataset
+    from aisim_core.sdk.rust_engine_step import _carries_state_snapshot, _ensure_dataset, _learned_bound_backend_version
 
     if _carries_state_snapshot(config.get("estimator_config")):
         return config
     authored = config["backend_version"]
-    settings = config.get("estimator_config", {}).get("fpm_learned", {})
     # Read only the binding's spelling. Core still validates the whole artifact,
     # including its normalized source digest and every other identity field.
-    checkpoint = bool(settings.get("checkpoint_path"))
-    source = settings.get("checkpoint_path") or settings.get("artifact_path")
-    bound = None
-    if source is not None:
-        path = Path(source) / "manifest.json" if checkpoint else Path(source)
-        stat = path.stat()
-        bound = _learned_binding_version(
-            str(path.absolute()), settings.get("source_sha256"), stat.st_mtime_ns, stat.st_size, checkpoint
-        )
+    bound = _learned_bound_backend_version(config)
     ensured = _ensure_dataset(config, None)
     config = dict(ensured.config if ensured is not None else config)
     resolve_estimator_policy_alias(config, role)
@@ -530,7 +520,9 @@ class ForwardPassEstimatorResolver:
             if self._search_space.snapshot_version_alias is not None or any(
                 self._search_space.state_snapshot_role(other) is not None for other in ("agg", "prefill", "decode")
             ):
-                construction = prepare_snapshot_companion(request_payload, role)
+                construction = prepare_snapshot_companion(
+                    {**request_payload, "systems_paths": list(request.systems_paths)}, role
+                )
             model = RustForwardPassPerfModel.best_available(construction)
             diagnostics = model.diagnostics()
             if (

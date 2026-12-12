@@ -709,6 +709,8 @@ def resolve_snapshot_version(alias, saved, *, system, backend, roots, role, conc
 
 
 def _pin_engine_identity(value: dict[str, Any], snapshots: list[SnapshotRole]) -> None:
+    from .forward_pass_estimator import require_agreed_backend_versions
+
     backend, owner = _agreed(snapshots, lambda snapshot: snapshot.identity["backend"])
     if "backend" in value:
         configured = value["backend"] if isinstance(value["backend"], list) else [value["backend"]]
@@ -721,9 +723,10 @@ def _pin_engine_identity(value: dict[str, Any], snapshots: list[SnapshotRole]) -
     aliases = {"current", "previous", "next"}
     known = [snapshot for snapshot in snapshots if snapshot.identity["backend_version"] != UNKNOWN]
     versions = {snapshot.role: snapshot.identity["backend_version"] for snapshot in known}
-    if len(set(versions.values())) > 1:
-        # Different saved spellings can describe one release. Compare under
-        # each role's policy; restoration still receives its authored spelling.
+    if known:
+        # Even identical saved aliases can name different releases. Compare
+        # every role's concrete release before choosing the engine identity;
+        # restoration still receives each role's authored spelling.
         for snapshot in known:
             controls = value["role_estimator_controls"][snapshot.role]
             versions[snapshot.role] = resolve_snapshot_version(
@@ -735,7 +738,7 @@ def _pin_engine_identity(value: dict[str, Any], snapshots: list[SnapshotRole]) -
                 role=snapshot.role,
                 concrete=True,
             )
-        _agreed(known, lambda snapshot: versions[snapshot.role])
+        require_agreed_backend_versions(versions)
     # Prefer a known literal for engine-wide sizing, preserving saved aliases
     # in the individual role requests rather than imposing it on restoration.
     owner = next((snapshot for snapshot in known if snapshot.identity["backend_version"] not in aliases), None)

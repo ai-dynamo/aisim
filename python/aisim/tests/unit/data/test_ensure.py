@@ -495,6 +495,42 @@ with data_download_budget(shared_path=sys.argv[1]):
             ensure_data(CONFIG, limited, transport=FakeTransport(files))
 
 
+def test_cached_unrelated_pin_does_not_wait_for_a_cold_pin_transfer(tmp_path, files):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from aisim_core.data.ensure import data_download_budget, shared_data_download_budget
+
+    cold = pin(tmp_path / "cold")
+    cached = pin(tmp_path / "cached")
+    ensure_data(CONFIG, cached, transport=FakeTransport(files))
+    started, release = Event(), Event()
+
+    class BlockingTransport(FakeTransport):
+        def open_file(self, repo, sha, path):
+            started.set()
+            assert release.wait(timeout=30)
+            yield from super().open_file(repo, sha, path)
+
+    def run(source, transport, ledger):
+        with data_download_budget(shared_path=ledger):
+            return ensure_data(CONFIG, source, transport=transport)
+
+    with data_download_budget():
+        ledger = shared_data_download_budget()
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            transferring = workers.submit(run, cold, BlockingTransport(files), ledger)
+            try:
+                assert started.wait(timeout=10)
+                warm = workers.submit(run, cached, FakeTransport(files), ledger).result(timeout=10)
+                assert warm.downloaded_bytes == 0
+            finally:
+                release.set()
+            downloaded = transferring.result(timeout=30).downloaded_bytes
+        spent = json.loads(Path(ledger).read_text())
+        assert sorted(spent.values()) == [0, downloaded]
+
+
 def test_ensure_guard_blocks_recursion(tmp_path, files):
     seen = []
     real = FpmLoader.load

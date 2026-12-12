@@ -2274,7 +2274,7 @@ def test_synthetic_snapshot_companion_validates_literal_learned_identity(tmp_pat
             _compile_alias_request(raw, command)
         return
     compiled = _compile_alias_request(raw, command)
-    assert compiled.backend_version == ("current" if saved_as_alias and command == "recommend" else saved)
+    assert compiled.backend_version == saved
     if command == "predict":
         perf = RustForwardPassPerfModel.best_available(compiled.decode_engine_args["timing_model"]["config"])
         try:
@@ -2351,7 +2351,8 @@ def test_compilation_preserves_a_snapshot_saved_with_an_alias(tmp_path, alias, c
         kv_cache={"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 4096}},
     )
     compiled = _compile_alias_request(raw, command)
-    assert compiled.backend_version == alias
+    release = "0.5.21" if alias == "previous" else "0.5.23"
+    assert compiled.backend_version == (release if command == "recommend" else alias)
     if command == "predict":
         config = compiled.decode_engine_args["timing_model"]["config"]
         assert config["backend_version"] == alias
@@ -2380,8 +2381,8 @@ def test_compilation_preserves_a_snapshot_saved_with_an_alias(tmp_path, alias, c
             runner.close()
     else:
         restored = SearchSpace.model_validate(compiled.model_dump(mode="json"))
-        assert restored.backend_version == alias
-        assert restored.snapshot_version_alias is None
+        assert restored.backend_version == release
+        assert restored.snapshot_version_alias == alias
         result = _planner_run(raw)
         assert result.counts.feasible == 1, [record.reason for record in result.candidates]
 
@@ -2468,6 +2469,35 @@ def test_mixed_snapshot_version_spellings_restore_each_identity(tmp_path, comman
     assert deployment.prefill_engine_args["timing_model"]["config"]["backend_version"] == "current"
     assert deployment.decode_engine_args["timing_model"]["config"]["backend_version"] == "1.0"
     assert _replay(payload).metrics["completed_requests"] == 8
+
+
+@pytest.mark.parametrize("matching", [False, True])
+def test_recommend_checks_identical_saved_aliases_under_every_role_policy(tmp_path, matching):
+    model = _synthetic_alias_model(tmp_path)
+    raw = _planner_request(None)
+    raw["engine"].update(model=model, backend_version="current")
+    for role in ("prefill", "decode"):
+        policy = _policy_root(tmp_path / f"{role}-policy", current="1.0" if role == "prefill" or matching else "2.0")
+        snapshot = _synthetic_alias_snapshot(tmp_path, model, role, "current", backend="vllm")
+        raw["engine"]["workers"][role].update(
+            parallelism=deepcopy(_DECODE_SHAPE),
+            timing={"systems_paths": [str(policy)], "estimator_config": {"state_snapshot": {"path": str(snapshot)}}},
+        )
+    if not matching:
+        with pytest.raises(ValueError, match="backend versions.*prefill.*1.0.*decode.*2.0"):
+            _space(raw)
+        return
+    space = _compile_alias_request(raw, "recommend")
+    assert space.requested_backend_version("vllm") == "1.0"
+    result = _planner_run(raw)
+    assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+    [candidate] = result.selected_candidates
+    deployment = prediction_to_replay_spec(
+        CorePredictionConfig.model_validate(candidate.prediction_config)
+    ).backend_deployment
+    for args in (deployment.prefill_engine_args, deployment.decode_engine_args):
+        assert args["timing_model"]["config"]["backend_version"] == "current"
+    assert _replay(candidate.prediction_config).metrics["completed_requests"] == 8
 
 
 def test_shared_g2_pool_uses_concrete_snapshot_release(tmp_path):
@@ -2796,7 +2826,12 @@ def test_explicit_literal_checks_every_alias_saved_snapshot(tmp_path, command):
         )
     # Both fitted identities use the same saved spelling, but decode's policy
     # disagrees with the caller's literal. Reject it before candidate search.
-    with pytest.raises(ValueError, match="1.0.*1.0.*decode snapshot records 'current'"):
+    message = (
+        "backend versions.*prefill.*1.0.*decode.*2.0"
+        if command == "recommend"
+        else "1.0.*1.0.*decode snapshot records 'current'"
+    )
+    with pytest.raises(ValueError, match=message):
         if command == "recommend":
             _space(raw)
         else:
@@ -2854,7 +2889,7 @@ def test_snapshot_companion_keeps_bound_spelling_and_validated_literal(tmp_path,
     bound["metadata"] = {"identity": RustForwardPassPerfModel.learned_identity(config)}
     artifact.write_text(json.dumps(bound))
     compiled = _compile_alias_request(raw, command)
-    assert compiled.backend_version == requested
+    assert compiled.backend_version == ("0.5.23" if command == "recommend" else requested)
     if command == "predict":
         assert compiled.decode_engine_args["timing_model"]["config"]["backend_version"] == requested
         assert compiled.prefill_engine_args["timing_model"]["config"]["backend_version"] == "current"

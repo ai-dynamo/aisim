@@ -157,29 +157,47 @@ def _budget_key(key) -> str:
 
 
 @contextmanager
-def _shared_pin_budget(path: str, key: tuple, cap: int):
+def _budget_lock(path: str):
     # SQLite supplies a process-safe OS lock on every supported host and drops
-    # it even when a timed-out worker is killed. The spend file is deliberately
-    # outside the transaction: reserve the remaining allowance before transfer,
-    # so abrupt termination cannot roll back bytes already received.
-    with closing(sqlite3.connect(path + ".lock", timeout=3600)) as lock:
+    # it even when a timed-out worker is killed.
+    with closing(sqlite3.connect(path, timeout=3600)) as lock:
         try:
             lock.execute("BEGIN EXCLUSIVE")
-            ledger = Path(path)
-            spent = json.loads(ledger.read_text())
-            name = _budget_key(key)
-            previous = spent.get(name, 0)
-
-            def save(value):
-                spent[name] = value
-                temporary = ledger.with_suffix(".tmp")
-                temporary.write_text(json.dumps(spent))
-                os.replace(temporary, ledger)
-
-            save(max(previous, cap))
-            yield previous, save
+            yield
         finally:
             lock.rollback()
+
+
+@contextmanager
+def _shared_budget_ledger(path: str):
+    with _budget_lock(path + ".lock"):
+        ledger = Path(path)
+        spent = json.loads(ledger.read_text())
+        yield spent
+        temporary = ledger.with_suffix(".tmp")
+        temporary.write_text(json.dumps(spent))
+        os.replace(temporary, ledger)
+
+
+@contextmanager
+def _shared_pin_budget(path: str, key: tuple, cap: int):
+    name = _budget_key(key)
+    # Serialize a pin's complete accounting interval, without blocking other
+    # pins during policy lookup, cache verification or transfer. Ledger locks
+    # cover only read-modify-write, always reloading other pins' latest spends.
+    pin_lock = path + "." + hashlib.sha256(name.encode()).hexdigest() + ".lock"
+    with _budget_lock(pin_lock):
+        with _shared_budget_ledger(path) as spent:
+            previous = spent.get(name, 0)
+            # The spend file is outside SQLite's transaction: termination must
+            # retain this reservation rather than roll back received bytes.
+            spent[name] = max(previous, cap)
+
+        def save(value):
+            with _shared_budget_ledger(path) as spent:
+                spent[name] = value
+
+        yield previous, save
 
 
 def resolved_data_revisions() -> tuple[tuple[str, str, str], ...] | None:
@@ -487,7 +505,7 @@ def ensure_data(
                 # The op tree uses the package's hardware definitions beside
                 # its verified tables. Learned preflight needs those same
                 # definitions, without composing or fetching any tables.
-                if op_latency_only:
+                if op_latency_only and not out.config.get("systems_paths"):
                     out.config["systems_paths"] = [str(PACKAGED_SYSTEMS_DIR)]
                 downloaded = policy_bytes + out.downloaded_bytes - catalog_start
                 out.datasets[category] = {

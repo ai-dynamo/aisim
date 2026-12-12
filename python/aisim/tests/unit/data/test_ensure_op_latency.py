@@ -1168,7 +1168,7 @@ def test_omitted_learned_version_without_operation_rows_needs_a_policy_candidate
     ],
 )
 @pytest.mark.parametrize("current", ["1.0", "2.0"])
-@pytest.mark.parametrize("companion", ["op_level", "fpm_learned"])
+@pytest.mark.parametrize("companion", ["op_level", "fpm_learned", "bound_learned"])
 def test_snapshot_companion_resolves_alias_using_the_pinned_dataset_policy(
     native_dataset, tmp_path, monkeypatch, command, current, categories, companion
 ):
@@ -1179,20 +1179,26 @@ def test_snapshot_companion_resolves_alias_using_the_pinned_dataset_policy(
         _policy_root,
         _request,
         _space,
+        _synthetic_alias_snapshot,
     )
 
     _, systems, config = native_dataset
     snapshot = tmp_path / "prefill-snapshot"
-    _planner(
-        "prefill",
-        kinds=("prefill",),
-        model=config.model,
-        system="h200_sxm",
-        backend_version="1.0",
-        tp=1,
-        pp=1,
-        attention_dp=1,
-    ).save_state_snapshot(snapshot)
+    if companion == "bound_learned":
+        # Exercise bound identities locally without the planner fixture's
+        # private-model prerequisite; Core produces this synthetic snapshot.
+        snapshot = _synthetic_alias_snapshot(tmp_path, config.model, "prefill", "1.0", backend="vllm")
+    else:
+        _planner(
+            "prefill",
+            kinds=("prefill",),
+            model=config.model,
+            system="h200_sxm",
+            backend_version="1.0",
+            tp=1,
+            pp=1,
+            attention_dp=1,
+        ).save_state_snapshot(snapshot)
     # Extend the prefill fixture with one synthetic decode cell so Predict
     # constructs the ordinary decode estimator through the real data loader.
     pq.write_table(
@@ -1241,16 +1247,25 @@ def test_snapshot_companion_resolves_alias_using_the_pinned_dataset_policy(
             "moe_expert": 1,
         }
         worker["kv_cache"] = {"block_size": 16, "capacity": {"type": "fixed", "blocks": 1024}}
-    if companion == "fpm_learned":
+    if companion != "op_level":
+        artifact = _frozen_forest(tmp_path / "forest.json", "decode")
         raw["engine"]["workers"]["decode"]["timing"] = {
             "estimation_mode": "fpm_learned",
             "estimator_config": {
                 "fpm_learned": {
-                    "artifact_path": str(_frozen_forest(tmp_path / "forest.json", "decode")),
+                    "artifact_path": str(artifact),
                     "adaptation": "frozen",
                 }
             },
         }
+        if companion == "bound_learned":
+            compiled = _compile_alias_request(raw, "predict")
+            identity = res.RustForwardPassPerfModel.learned_identity(
+                {**compiled.decode_engine_args["timing_model"]["config"], "backend_version": "current"}
+            )
+            document = json.loads(artifact.read_text())
+            document["metadata"] = {"identity": identity}
+            artifact.write_text(json.dumps(document))
     monkeypatch.setenv("AISIM_DATA_LOCAL", str(published))
     monkeypatch.setenv("AISIM_DATA_CATEGORIES", categories)
     monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "dataset-cache"))
@@ -1273,6 +1288,18 @@ def test_snapshot_companion_resolves_alias_using_the_pinned_dataset_policy(
             _compile_alias_request(raw, command)
     else:
         assert _compile_alias_request(raw, command).backend_version == "1.0"
+        if companion == "bound_learned":
+            from ..test_recommend_state_snapshot import _alias_prediction, _planner_run, _replay
+
+            if command == "recommend":
+                result = _planner_run(raw)
+                assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+                [candidate] = result.selected_candidates
+                assert candidate.config["forward_pass_estimators"]["decode"]["config"]["backend_version"] == "current"
+                payload = candidate.prediction_config
+            else:
+                payload = _alias_prediction(raw).model_dump(mode="json")
+            assert _replay(payload).metrics["completed_requests"] == 8
 
 
 @pytest.mark.parametrize("categories", ["op-latency,fpm", "fpm,op-latency"])
@@ -1289,6 +1316,71 @@ def test_multi_category_preflight_loads_only_operations(two_families, tmp_path, 
     # construction path must still require every category explicitly pinned.
     with pytest.raises(MissingDataError, match="fpm"):
         res._ensure_dataset(CONFIG, None)
+
+
+def test_snapshot_companion_keeps_explicit_default_from_the_real_composition_cache(
+    native_dataset, tmp_path, monkeypatch
+):
+    from aisim.sweeper.forward_pass_estimator import prepare_snapshot_companion
+    from aisim_core.data.default_systems import default_systems_path, resolved_default_systems_path
+    from aisim_core.sdk import perf_database
+    from tests.unit.test_recommend_state_snapshot import (
+        _alias_prediction,
+        _compile_alias_request,
+        _frozen_forest,
+        _planner_request,
+        _planner_run,
+        _replay,
+        _synthetic_alias_snapshot,
+    )
+
+    published, _, config = native_dataset
+    monkeypatch.delenv("AISIM_DATASET", raising=False)
+    monkeypatch.delenv("AISIM_DATA_LOCAL", raising=False)
+    monkeypatch.setenv("AISIM_OP_LATENCY_LOCAL", str(published))
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "default-cache"))
+    default = default_systems_path()
+    assert resolved_default_systems_path() == default
+    other = tmp_path / "ambient"
+    other.mkdir()
+    shutil.copyfile(PACKAGED_SYSTEMS_DIR / "h200_sxm.yaml", other / "h200_sxm.yaml")
+    (other / "query_versions.yaml").write_text("defaults: {vllm: {current: '9.0'}}\n")
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(other))
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+
+    snapshot = _synthetic_alias_snapshot(tmp_path, config.model, "prefill", "1.0", backend="vllm")
+    raw = _planner_request(None)
+    raw["engine"].update(model=config.model, backend_version="current")
+    for worker in raw["engine"]["workers"].values():
+        worker["parallelism"] = {"preset": False, "replicas": 1, "tensor": 1, "attention_data": 1}
+        worker["kv_cache"] = {"block_size": 16, "capacity": {"type": "fixed", "blocks": 1024}}
+    raw["engine"]["workers"]["prefill"]["timing"] = {
+        "systems_paths": ["default"],
+        "estimator_config": {"state_snapshot": {"path": str(snapshot)}},
+    }
+    raw["engine"]["workers"]["decode"]["timing"] = {
+        "systems_paths": ["default"],
+        "estimation_mode": "fpm_learned",
+        "estimator_config": {
+            "fpm_learned": {
+                "artifact_path": str(_frozen_forest(tmp_path / "forest.json", "decode")),
+                "adaptation": "frozen",
+            }
+        },
+    }
+    companion = _compile_alias_request(raw, "predict").decode_engine_args["timing_model"]["config"]
+    companion.update(backend_version="current", systems_paths=["default"])
+    prepared = prepare_snapshot_companion(companion, "decode")
+    assert prepared["systems_paths"] == ["default"]
+    assert prepared["backend_version"] == "1.0"
+    _compile_alias_request(raw, "recommend")
+    result = _planner_run(raw)
+    assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+    [candidate] = result.selected_candidates
+    resolved = candidate.config["forward_pass_estimators"]["decode"]["config"]
+    assert resolved["systems_paths"] == [default]
+    assert resolved["backend_version"] == "1.0"
+    assert _replay(_alias_prediction(raw).model_dump(mode="json")).metrics["completed_requests"] == 8
 
 
 @pytest.mark.parametrize("categories", [("op-latency", "fpm"), ("fpm", "op-latency")])
@@ -1580,8 +1672,9 @@ def test_snapshot_pin_policy_needs_no_operation_tables_for_its_hardware(native_d
 
 
 @pytest.mark.parametrize("command", ["predict", "recommend"])
+@pytest.mark.parametrize("custom_hardware", [False, True])
 def test_hardware_only_learned_companion_uses_pin_policy_without_operation_rows(
-    native_dataset, tmp_path, monkeypatch, command
+    native_dataset, tmp_path, monkeypatch, command, custom_hardware
 ):
     from tests.unit.test_recommend_state_snapshot import (
         _compile_alias_request,
@@ -1607,6 +1700,12 @@ def test_hardware_only_learned_companion_uses_pin_policy_without_operation_rows(
             },
         },
     )
+    if custom_hardware:
+        policy = tmp_path / "custom-hardware"
+        policy.mkdir()
+        shutil.copyfile(PACKAGED_SYSTEMS_DIR / "b200_sxm.yaml", policy / "custom_b200.yaml")
+        prefill["hardware"] = "custom_b200"
+        prefill["timing"]["systems_paths"] = [str(policy)]
     for worker in raw["engine"]["workers"].values():
         worker["parallelism"].update(tensor=1, attention_data=1)
         worker["kv_cache"]["capacity"] = {"type": "fixed", "blocks": 1024}

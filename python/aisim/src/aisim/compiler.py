@@ -1340,7 +1340,12 @@ def _worker_engine_args(
         # role that skips capacity materialization (an explicit state cache) builds from the compiled roots. Without
         # a pin both resolve to the same roots, so keep the expanded form existing consumers read.
         dataset_pinned = pin_from_environment() is not None
-        roots_for = request_systems_paths if dataset_pinned else resolve_systems_paths
+        # Keep an explicit default through construction: expanding it twice
+        # lets the SDK mistake the composed root for an unset-root expansion.
+        explicit_default = any(
+            root.strip().lower() == "default" for root in (timing.systems_paths or engine.systems_paths or ())
+        )
+        roots_for = request_systems_paths if dataset_pinned or explicit_default else resolve_systems_paths
         canonical = ForwardPassPerfModelConfig(
             model=engine.model,
             fpm_profile=engine.fpm_profile.model_dump(mode="json") if engine.fpm_profile is not None else None,
@@ -1382,7 +1387,9 @@ def _worker_engine_args(
             # A rank hosting the vision tower prices encoder calls through the same estimator.
             encoder_parallel=vision.encoder_parallel if vision is not None else None,
         )
-        timing_config = omit_inactive_moe_controls(canonical.to_dict(resolve_systems_paths=not dataset_pinned))
+        timing_config = omit_inactive_moe_controls(
+            canonical.to_dict(resolve_systems_paths=not (dataset_pinned or explicit_default))
+        )
         if saved:
             # Restoration compares the saved identity exactly, including how
             # it spells unset context parallelism, MoE and model controls.
