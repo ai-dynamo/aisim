@@ -259,6 +259,17 @@ class EngineReplayRunner:
         *,
         output_requirements: ReplayOutputRequirements | None = None,
     ) -> ReplayReport:
+        from aisim_core.data.ensure import data_download_budget
+
+        with data_download_budget(revisions=spec.data_revisions):
+            return self._run(spec, output_requirements=output_requirements)
+
+    def _run(
+        self,
+        spec: ReplaySpec,
+        *,
+        output_requirements: ReplayOutputRequirements | None = None,
+    ) -> ReplayReport:
         output_requirements = output_requirements or ReplayOutputRequirements()
         if self.determinism not in {"random", "canonical_v1"}:
             raise ValueError(f"unsupported replay determinism: {self.determinism!r}")
@@ -858,11 +869,35 @@ def _materialize_afd_engine_role(
     return {"rank": engine}
 
 
-def _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics):
+def _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics, resolved_backend_versions):
     if role in deployment.afd_roles:
         if "rank" in raw:
             raise InvalidRunnerError(f"AFD {role} requires flat role arguments, not a nested rank descriptor")
         return _materialize_afd_engine_role(deployment, spec, role)
+    from aisim_core.sdk.rust_engine_step import _names_systems_paths
+
+    identities = []
+    for args in (deployment.agg_engine_args, deployment.prefill_engine_args, deployment.decode_engine_args):
+        rank = (args or {}).get("rank") or args or {}
+        timing = rank.get("timing_model") if isinstance(rank, Mapping) else None
+        if isinstance(timing, Mapping) and timing.get("provider") == "aic":
+            identity = timing.get("config")
+            if isinstance(identity, Mapping):
+                identities.append(identity)
+    authored_version = (
+        bool(identities)
+        and not deployment.afd_roles
+        and len({identity.get("system") for identity in identities}) == 1
+        and all(
+            identity.get("estimation_mode") == "fpm_learned"
+            and identity.get("system") not in {None, UNKNOWN_IDENTITY}
+            and not identity.get("systems_paths")
+            and not _names_systems_paths(identity)
+            and not identity.get("estimator_config", {}).get("state_snapshot")
+            and identity.get("backend_version") == deployment.backend_version
+            for identity in identities
+        )
+    )
     return _materialize_engine_role(
         deployment.backend,
         deployment.backend_version,
@@ -870,6 +905,8 @@ def _materialize_deployment_role(deployment, spec, raw, role, memory_diagnostics
         raw,
         role,
         memory_diagnostics=memory_diagnostics,
+        resolved_backend_versions=resolved_backend_versions,
+        authored_version=authored_version,
     )
 
 
@@ -888,11 +925,14 @@ def _materialize_engine_execution_spec(
 
     deployment = spec.backend_deployment
     deployment_mode = deployment.deployment_mode
+    resolved_backend_versions = {}
     execution_model: str | None = None
     if deployment_mode == "agg":
         raw_engine_args = _required_engine_args(deployment.agg_engine_args, "aggregated")
         execution_model = _execution_target_model(deployment, "aggregated", raw_engine_args)
-        engine = _materialize_deployment_role(deployment, spec, raw_engine_args, "aggregated", memory_diagnostics)
+        engine = _materialize_deployment_role(
+            deployment, spec, raw_engine_args, "aggregated", memory_diagnostics, resolved_backend_versions
+        )
         _require_parallel_match(
             deployment.parallel_config,
             "replicas",
@@ -913,8 +953,12 @@ def _materialize_engine_execution_spec(
         for raw, role in ((raw_prefill, "prefill"), (raw_decode, "decode")):
             if role not in deployment.afd_roles:
                 _reject_role_pipeline_parallelism(deployment.parallel_config, raw, role, deployment.backend)
-        prefill = _materialize_deployment_role(deployment, spec, raw_prefill, "prefill", memory_diagnostics)
-        decode = _materialize_deployment_role(deployment, spec, raw_decode, "decode", memory_diagnostics)
+        prefill = _materialize_deployment_role(
+            deployment, spec, raw_prefill, "prefill", memory_diagnostics, resolved_backend_versions
+        )
+        decode = _materialize_deployment_role(
+            deployment, spec, raw_decode, "decode", memory_diagnostics, resolved_backend_versions
+        )
         _require_parallel_match(
             deployment.parallel_config,
             "prefill_replicas",
@@ -1439,6 +1483,8 @@ def _materialize_engine_role(
     role: str,
     *,
     memory_diagnostics: dict[str, Any] | None = None,
+    resolved_backend_versions: dict[str, str] | None = None,
+    authored_version: bool = False,
 ) -> dict[str, JSONValue]:
     """Materialize one single-rank or attention-DP generalized engine."""
 
@@ -1746,26 +1792,48 @@ def _materialize_engine_role(
             "rank.num_gpu_blocks explicitly or use AIC timing"
         )
     if deployment_backend_version:
+        identity = timing_model.get("config", {}) if isinstance(timing_model, dict) else {}
+        # Fitted estimators can bind an alias as immutable artifact/snapshot
+        # identity. Resolve it for deployment checks without rewriting the
+        # configuration that Core already validated.
+        fitted_timing = uses_aic_timing and identity.get("estimation_mode") in {
+            "fpm_learned",
+            "fpm_regression",
+        }
+        preserve_timing_alias = fitted_timing and identity.get("backend_version") in {"current", "previous", "next"}
+        resolved_versions = {}
 
         def resolved_version(value):
             if value not in {"current", "previous", "next"}:
                 return value
+            if authored_version and value == deployment_backend_version:
+                return value
+            if value in resolved_versions:
+                return resolved_versions[value]
             from aisim_core.sdk.perf_database import resolve_query_version
 
-            from .sweeper.forward_pass_estimator import resolve_systems_paths
+            from .sweeper.forward_pass_estimator import resolve_estimator_policy_alias, resolve_systems_paths
 
-            identity = timing_model.get("config", {}) if isinstance(timing_model, dict) else {}
             roots = identity.get("systems_paths")
             if roots is None and identity.get("systems_path") is not None:
                 roots = [identity["systems_path"]]
             if roots is None and aic_timing_overrides.get("systems_path") is not None:
                 roots = [aic_timing_overrides["systems_path"]]
-            return resolve_query_version(
-                identity.get("system", system),
-                backend,
-                value,
-                systems_paths=list(resolve_systems_paths(roots)),
-            )
+            if fitted_timing:
+                policy = {**identity, "backend_version": value, "systems_paths": roots}
+                if policy.get("system") == UNKNOWN_IDENTITY:
+                    policy["system"] = system
+                resolve_estimator_policy_alias(policy, role)
+                resolved = policy["backend_version"]
+            else:
+                resolved = resolve_query_version(
+                    identity.get("system", system),
+                    backend,
+                    value,
+                    systems_paths=list(resolve_systems_paths(roots)),
+                )
+            resolved_versions[value] = resolved
+            return resolved
 
         if uses_aic_timing:
             deployment_backend_version = resolved_version(deployment_backend_version)
@@ -1782,7 +1850,12 @@ def _materialize_engine_role(
             timing_config = timing_model.get("config") if isinstance(timing_model, dict) else None
             timing_backend_version = timing_config.get("backend_version") if isinstance(timing_config, dict) else None
             timing_backend_version = resolved_version(timing_backend_version)
-            if timing_backend_version is not None:
+            if resolved_backend_versions is not None and timing_backend_version != UNKNOWN_IDENTITY:
+                from .sweeper.forward_pass_estimator import require_agreed_backend_versions
+
+                resolved_backend_versions[role] = deployment_backend_version
+                require_agreed_backend_versions(resolved_backend_versions)
+            if timing_backend_version is not None and not preserve_timing_alias:
                 timing_model = {**timing_model, "config": {**timing_config, "backend_version": timing_backend_version}}
                 rank["timing_model"] = timing_model
             # A regression or learned identity may not know the version, which
@@ -1797,7 +1870,9 @@ def _materialize_engine_role(
                     f"{deployment_backend_version!r}"
                 )
             if timing_backend_version != UNKNOWN_IDENTITY:
-                aic_timing_overrides["backend_version"] = deployment_backend_version
+                aic_timing_overrides["backend_version"] = (
+                    timing_config["backend_version"] if preserve_timing_alias else deployment_backend_version
+                )
 
     # Identity and capacity inputs may coexist with a fixed/polynomial timing
     # model. They have already served their non-timing purposes and must not be
@@ -2026,7 +2101,10 @@ def _materialize_engine_role(
         and host_offload.get("scope") == "cluster_shared"
         and host_offload.get("kv_layout_id") is None
     ):
-        rank["native_host_offload"] = {**host_offload, "kv_layout_id": _kv_layout_id(rank, model, tensor_parallel_size)}
+        rank["native_host_offload"] = {
+            **host_offload,
+            "kv_layout_id": _kv_layout_id(rank, model, tensor_parallel_size, deployment_backend_version),
+        }
 
     timing = rank.get("timing_model", {})
     timing_config = timing.get("config", {}) if isinstance(timing, dict) and timing.get("provider") == "aic" else {}
@@ -2045,7 +2123,9 @@ def _materialize_engine_role(
     }
 
 
-def _kv_layout_id(rank: Mapping[str, JSONValue], model: JSONValue, tensor_parallel_size: int) -> str:
+def _kv_layout_id(
+    rank: Mapping[str, JSONValue], model: JSONValue, tensor_parallel_size: int, backend_version: str | None = None
+) -> str:
     """Identity of stored KV bytes: ranks may share a G2 pool only when equal.
 
     Uses the resolved timing identity, so per-worker quantization and attention
@@ -2064,6 +2144,8 @@ def _kv_layout_id(rank: Mapping[str, JSONValue], model: JSONValue, tensor_parall
             for name in ("backend_version", "pp", "dcp", "kvcache_quant_mode", "attention_backend")
         },
     }
+    if backend_version:
+        identity["backend_version"] = backend_version
     return json.dumps({k: v for k, v in identity.items() if v is not None}, sort_keys=True, separators=(",", ":"))
 
 

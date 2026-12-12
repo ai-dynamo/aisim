@@ -23,7 +23,16 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_serializer, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    TypeAdapter,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from aisim.config.traffic import AgenticProfileOptions, AgenticSnapshotOptions, WekaChatTemplate
 
@@ -633,6 +642,9 @@ class SearchSpace(BaseModel):
     fallback_policy: Literal["deny", "allow"] = "deny"
     estimator_config: dict[str, Any] = Field(default_factory=dict)
     role_estimator_controls: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    # The shared literal sizes candidates, but companions must first resolve
+    # the original request through their actual estimator and selected root.
+    snapshot_version_alias: Literal["current", "previous", "next"] | None = None
     # Another spelling of the estimator fields above. It is rewritten into them
     # before validation and is never dumped.
     # It is left out of repr() too, so the repr of an existing space stays what it was before this field.
@@ -752,6 +764,14 @@ class SearchSpace(BaseModel):
         if value.get("encoder") is not None:
             return value
         value = dict(value)
+        if value.get("systems_path") is not None:
+            path = TypeAdapter(SystemsPath).validate_python(value["systems_path"])
+            paths = [path]
+            configured = value.get("systems_paths")
+            if configured is not None and TypeAdapter(list[SystemsRoot]).validate_python(configured) != paths:
+                raise ValueError("systems_path conflicts with systems_paths")
+            value["systems_path"] = path
+            value["systems_paths"] = paths
         raw_controls = value.get("role_estimator_controls", {})
         if not isinstance(raw_controls, dict) or any(
             not isinstance(settings, dict) for settings in raw_controls.values()

@@ -46,9 +46,10 @@ import os
 import re
 import shlex
 import shutil
+import sqlite3
 import tempfile
 from collections.abc import Callable, Mapping
-from contextlib import contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -96,6 +97,139 @@ _FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 _ensuring: contextvars.ContextVar[bool] = contextvars.ContextVar("aisim_ensuring_data", default=False)
 
 
+@dataclass
+class _RequestData:
+    downloaded_bytes: dict[tuple, int] = field(default_factory=dict)
+    revisions: dict[tuple[str, str], str] = field(default_factory=dict)
+    shared_path: str | None = None
+    directory: tempfile.TemporaryDirectory | None = None
+
+
+_download_budgets: contextvars.ContextVar[_RequestData | None] = contextvars.ContextVar(
+    "aisim_download_budgets", default=None
+)
+
+
+@contextmanager
+def data_download_budget(*, revisions: tuple[tuple[str, str, str], ...] | None = None, shared_path: str | None = None):
+    """Share each pin's revision and allowance across preflight and construction.
+
+    Nested compilation reuses the request's accounting; an independent request
+    starts fresh and may reuse everything the earlier request cached.
+    """
+    request = _download_budgets.get()
+    pinned = {(repo, revision): sha for repo, revision, sha in revisions or ()}
+    if request is not None:
+        if shared_path is not None and shared_path != request.shared_path:
+            raise DataConflictError("conflicting request download ledgers")
+        for key, sha in pinned.items():
+            if key in request.revisions and request.revisions[key] != sha:
+                raise DataConflictError(f"conflicting resolved dataset revisions for {key[0]}@{key[1]}")
+        request.revisions.update(pinned)
+        yield
+        return
+    request = _RequestData(revisions=pinned, shared_path=shared_path)
+    token = _download_budgets.set(request)
+    try:
+        yield
+    finally:
+        _download_budgets.reset(token)
+        if request.directory is not None:
+            request.directory.cleanup()
+
+
+def shared_data_download_budget() -> str:
+    """Promote the active allowance for process workers; the request owns its lifetime."""
+    request = _download_budgets.get()
+    if request is None:
+        raise RuntimeError("sharing a download allowance requires an active request")
+    if request.shared_path is None:
+        request.directory = tempfile.TemporaryDirectory(prefix="aisim-download-budget-")
+        request.shared_path = str(Path(request.directory.name) / "spent.json")
+        Path(request.shared_path).write_text(
+            json.dumps({_budget_key(key): value for key, value in request.downloaded_bytes.items()})
+        )
+    return request.shared_path
+
+
+def _budget_key(key) -> str:
+    return json.dumps([None if value is None else str(value) for value in key])
+
+
+@contextmanager
+def _budget_lock(path: str):
+    # SQLite supplies a process-safe OS lock on every supported host and drops
+    # it even when a timed-out worker is killed.
+    with closing(sqlite3.connect(path, timeout=3600)) as lock:
+        try:
+            lock.execute("BEGIN EXCLUSIVE")
+            yield
+        finally:
+            lock.rollback()
+
+
+@contextmanager
+def _shared_budget_ledger(path: str):
+    with _budget_lock(path + ".lock"):
+        ledger = Path(path)
+        spent = json.loads(ledger.read_text())
+        yield spent
+        temporary = ledger.with_suffix(".tmp")
+        temporary.write_text(json.dumps(spent))
+        os.replace(temporary, ledger)
+
+
+@contextmanager
+def _shared_pin_budget(path: str, key: tuple, cap: int):
+    name = _budget_key(key)
+    # Serialize a pin's complete accounting interval, without blocking other
+    # pins during policy lookup, cache verification or transfer. Ledger locks
+    # cover only read-modify-write, always reloading other pins' latest spends.
+    pin_lock = path + "." + hashlib.sha256(name.encode()).hexdigest() + ".lock"
+    with _budget_lock(pin_lock):
+        with _shared_budget_ledger(path) as spent:
+            previous = spent.get(name, 0)
+            # The spend file is outside SQLite's transaction: termination must
+            # retain this reservation rather than roll back received bytes.
+            spent[name] = max(previous, cap)
+
+        def save(value):
+            with _shared_budget_ledger(path) as spent:
+                spent[name] = value
+
+        yield previous, save
+
+
+def resolved_data_revisions() -> tuple[tuple[str, str, str], ...] | None:
+    """Serializable immutable pins to carry from preparation into replay workers."""
+    request = _download_budgets.get()
+    if request is None:
+        return None
+    return tuple(sorted((repo, revision, sha) for (repo, revision), sha in request.revisions.items())) or None
+
+
+@contextmanager
+def _pin_download_budget(out, pin):
+    budgets = _download_budgets.get()
+    key = (pin.repo, pin.revision, pin.local_root, pin.cache_dir)
+    shared = (
+        _shared_pin_budget(budgets.shared_path, key, pin.max_bytes)
+        if budgets is not None and budgets.shared_path is not None
+        else nullcontext((0 if budgets is None else budgets.downloaded_bytes.get(key, 0), None))
+    )
+    with shared as (previous, save):
+        out.downloaded_bytes = previous
+        try:
+            yield
+        finally:
+            if save is not None:
+                save(out.downloaded_bytes)
+            elif budgets is not None:
+                budgets.downloaded_bytes[key] = out.downloaded_bytes
+            # Provenance still reports only what this ensure call downloaded.
+            out.downloaded_bytes -= previous
+
+
 # --------------------------------------------------------------------------- errors
 
 
@@ -124,7 +258,8 @@ class DataTooLargeError(DataFetchError):
 
     def __init__(self, uncached_bytes: int, max_bytes: int, command: str, already_downloaded: int = 0):
         done = (
-            f"{already_downloaded} bytes of this pin were already downloaded and cached; this selection is the rest. "
+            f"{already_downloaded} bytes of this pin were already charged to the download allowance, "
+            "including any interrupted transfers. "
             if already_downloaded
             else "Nothing was downloaded. "
         )
@@ -308,16 +443,91 @@ def ensure_data(
     pin: DataPin | None,
     *,
     transport: Transport | None = None,
+    op_latency_only: bool = False,
 ) -> EnsuredData:
     """Return ``config`` with verified dataset inputs wired in; no-op without a pin.
 
     Raises :class:`MissingDataError`, :class:`DataTooLargeError`,
     :class:`DataConflictError` or another :class:`DataFetchError`; never falls
     back to other data for a category the pin names.
+
+    ``op_latency_only`` prepares hardware/version/capacity preflight without
+    selecting FPM data before the candidate topology is known. Normal model
+    construction must still load and validate the complete pin. For a
+    multi-category pin, preflight applies a configuration ID only if the
+    operation index lists it; other IDs are validated during construction.
     """
     out = EnsuredData(config=copy.deepcopy(dict(config)))
-    if pin is None:
+    if pin is None or (op_latency_only and "op-latency" not in pin.categories):
         return out
+    pin, transport = _resolved_pin(pin, transport)
+    hardware_only = (
+        out.config.get("estimation_mode") == "fpm_learned" and out.config.get("fallback_policy", "deny") == "deny"
+    )
+    with _pin_download_budget(out, pin), _guard():
+        policy_start = out.downloaded_bytes
+        if "op-latency" in pin.categories:
+            _resolve_backend_version(out, pin, transport, snapshot_backed=hardware_only)
+        policy_bytes = out.downloaded_bytes - policy_start
+        if op_latency_only:
+            # Do not consult an FPM index before topology is known, including
+            # for ID ownership. A non-operation ID may belong to FPM or be
+            # invalid; full construction will distinguish those cases.
+            if (
+                pin.configuration_id is not None
+                and len(pin.categories) > 1
+                and pin.configuration_id not in _category_configuration_ids(pin, transport, "op-latency", out)
+            ):
+                pin = replace(pin, configuration_id=None)
+            owner = None
+        else:
+            owner = _configuration_owner(pin, transport, out)
+        # Operation data first: an FPM library staged after it must take operation tables from the pinned root alone.
+        categories = ("op-latency",) if op_latency_only else pin.categories
+        for category in sorted(categories, key=lambda name: name != "op-latency"):
+            if category == "op-latency" and hardware_only:
+                # These explicit estimators read no operation tables. The
+                # pinned policy above still governs their deployment release.
+                catalog_start = out.downloaded_bytes
+                if pin.local_root is not None:
+                    try:
+                        index = _op_latency_index(Path(pin.local_root))
+                    except (LoaderError, ValueError) as exc:
+                        raise MissingDataError(f"the op-latency catalog is unusable: {exc}") from exc
+                else:
+                    index = _remote_category_index(pin, transport, category, out)
+                if (
+                    pin.configuration_id is not None
+                    and owner in (None, category)
+                    and pin.configuration_id not in {entry.configuration_id for entry in index.entries}
+                ):
+                    raise MissingDataError(f"configuration {pin.configuration_id} is not in the op-latency catalog")
+                # The op tree uses the package's hardware definitions beside
+                # its verified tables. Learned preflight needs those same
+                # definitions, without composing or fetching any tables.
+                if op_latency_only and not out.config.get("systems_paths"):
+                    out.config["systems_paths"] = [str(PACKAGED_SYSTEMS_DIR)]
+                downloaded = policy_bytes + out.downloaded_bytes - catalog_start
+                out.datasets[category] = {
+                    "repo": pin.repo,
+                    "revision": f"local:{Path(pin.local_root).absolute()}"
+                    if pin.local_root is not None
+                    else pin.revision,
+                    "source": "local" if pin.local_root is not None else "hf-download" if downloaded else "hf-cache",
+                    "usage": "version-policy",
+                    "downloaded_bytes": downloaded,
+                }
+                continue
+            # A configuration ID names one entry of one category: it constrains only that category.
+            category_pin = pin if owner in (None, category) else replace(pin, configuration_id=None)
+            _ensure_category(out, category, category_pin, transport)
+        if "op-latency" in out.roots and "fpm" in out.roots:
+            _compose_pinned_roots(out)
+    return out
+
+
+def _resolved_pin(pin: DataPin, transport: Transport | None):
+    """Resolve one source against the request's immutable revision map."""
     if transport is None and pin.local_root is None and not pin.offline:
         from aisim_core.data.fetch import HfTransport
 
@@ -325,24 +535,42 @@ def ensure_data(
     if pin.local_root is None:
         repo, revision, transport = _resolve_source(pin.repo, pin.revision, transport)
         pin = replace(pin, repo=repo, revision=revision)
-        # One commit for the whole call: policy, primary and dependency fetches must read the same revision even if
-        # a branch moves meanwhile. A full SHA needs no network.
+        # Pin symbolic refs across every stage of the request, not just this
+        # call: a moving ref must not mix catalogs or refresh the allowance.
+        request = _download_budgets.get()
+        key = (pin.repo, pin.revision)
         try:
-            pin = replace(pin, revision=resolve_revision(transport, pin.repo, pin.revision, offline=pin.offline))
+            sha = None if request is None else request.revisions.get(key)
+            if sha is None:
+                sha = resolve_revision(transport, pin.repo, pin.revision, offline=pin.offline)
+                if request is not None:
+                    request.revisions[key] = sha
+            pin = replace(pin, revision=sha)
         except RevisionError as exc:
             raise MissingDataError(f"cannot resolve {pin.repo}@{pin.revision} to a commit: {exc}") from exc
-    with _guard():
-        if "op-latency" in pin.categories:
-            _resolve_backend_version(out, pin, transport)
-        owner = _configuration_owner(pin, transport, out)
-        # Operation data first: an FPM library staged after it must take operation tables from the pinned root alone.
-        for category in sorted(pin.categories, key=lambda name: name != "op-latency"):
-            # A configuration ID names one entry of one category: it constrains only that category.
-            category_pin = pin if owner in (None, category) else replace(pin, configuration_id=None)
-            _ensure_category(out, category, category_pin, transport)
-        if "op-latency" in out.roots and "fpm" in out.roots:
-            _compose_pinned_roots(out)
-    return out
+    return pin, transport
+
+
+def pinned_backend_version(system: str, backend: str, requested: str) -> str | None:
+    """Read an applicable dataset's policy without selecting or replacing snapshot timings."""
+    pin = pin_from_environment()
+    if pin is None or "op-latency" not in pin.categories:
+        return None
+    if pin.saved_source:
+        from aisim_core.sdk.rust_engine_step import _names_systems_paths
+
+        if _names_systems_paths({}):
+            return None
+    return _backend_version_from_pin(pin, system, backend, requested)
+
+
+def _backend_version_from_pin(pin: DataPin, system: str, backend: str, requested: str) -> str:
+    """Resolve a fitted estimator's alias from verified policy/catalog inputs only."""
+    pin, transport = _resolved_pin(pin, None)
+    out = EnsuredData(config={"system": system, "backend": backend, "backend_version": requested})
+    with _pin_download_budget(out, pin):
+        _resolve_backend_version(out, pin, transport, snapshot_backed=True)
+    return out.config["backend_version"]
 
 
 def _table_digests(root: Path) -> dict[str, str]:
@@ -430,7 +658,9 @@ def _remote_category_index(
 _SLOT_ALIASES = ("current", "previous", "next")
 
 
-def _resolve_backend_version(out: EnsuredData, pin: DataPin, transport: Transport | None) -> None:
+def _resolve_backend_version(
+    out: EnsuredData, pin: DataPin, transport: Transport | None, *, snapshot_backed: bool = False
+) -> None:
     """Turn an omitted backend version or a slot alias into the literal version of the pinned dataset's policy.
 
     Selection and identity checks compare literal versions, but a configuration may omit the version (its public
@@ -445,19 +675,55 @@ def _resolve_backend_version(out: EnsuredData, pin: DataPin, transport: Transpor
         return  # nothing to select; the category selection reports the missing field
     index, query_versions = _version_policy(pin, transport, out)
     versions = {(e.identity.hardware, e.identity.framework, e.identity.framework_version) for e in index.entries}
-    out.config["backend_version"] = _slot_version(system, backend, requested, versions, query_versions)
+    out.config["backend_version"] = _slot_version(
+        system, backend, requested, versions, query_versions, snapshot_backed=snapshot_backed
+    )
+
+
+class _CountingTransport:
+    """Account received bytes even if selection, verification or transfer fails."""
+
+    def __init__(self, transport):
+        self.transport = transport
+        self.downloaded_bytes = 0
+
+    def __getattr__(self, name):
+        return getattr(self.transport, name)
+
+    def open_file(self, repo, sha, path):
+        before = getattr(self.transport, "received_bytes", None)
+        yielded = charged = 0
+
+        def charge():
+            nonlocal charged
+            received = yielded if before is None else max(yielded, self.transport.received_bytes - before)
+            self.downloaded_bytes += received - charged
+            charged = received
+
+        try:
+            for chunk in self.transport.open_file(repo, sha, path):
+                yielded += len(chunk)
+                charge()
+                yield chunk
+        finally:
+            # Hub downloads may fail before yielding their first chunk.
+            charge()
 
 
 def _fetch_preselection(fetcher, category, pin, transport, out):
     """Charge policy and ownership reads to the same allowance as primary and dependency fetches."""
     spent = out.downloaded_bytes if out is not None else 0
     accounting = FetchPlan(repo=pin.repo, revision=pin.revision, requested_revision=pin.revision, offline=False)
+    # Select category-specific path rewriting before wrapping the transport:
+    # the fetch layer must still see and unwrap a retired FPM alias for ops.
+    _, _, transport = _resolve_source(pin.repo, pin.revision, transport, category)
+    counted = _CountingTransport(transport)
     try:
         return fetcher(
             category,
             repo=pin.repo,
             revision=pin.revision,
-            transport=transport,
+            transport=counted,
             cache=Cache(pin.cache_dir),
             max_bytes=max(pin.max_bytes - spent, 0),
             _accounting=accounting,
@@ -473,11 +739,11 @@ def _fetch_preselection(fetcher, category, pin, transport, out):
             spent + exc.plan.uncached_bytes + exc.plan.metadata_bytes,
             pin.max_bytes,
             _command(pin, selection),
-            already_downloaded=spent + accounting.metadata_bytes,
+            already_downloaded=spent + counted.downloaded_bytes,
         ) from exc
     finally:
         if out is not None:
-            out.downloaded_bytes += accounting.metadata_bytes
+            out.downloaded_bytes += counted.downloaded_bytes
 
 
 def _version_policy(pin: DataPin, transport: Transport | None, out: EnsuredData):
@@ -553,16 +819,24 @@ def _validate_version_policy(document: Any) -> None:
         entries(backends)
 
 
-def _slot_version(system: str, backend: str, requested: str | None, versions, document: Mapping[str, Any]) -> str:
+def _slot_version(
+    system: str,
+    backend: str,
+    requested: str | None,
+    versions,
+    document: Mapping[str, Any],
+    *,
+    snapshot_backed: bool = False,
+) -> str:
     from aisim_core.sdk.perf_database import _version_sort_tuple
 
     held = {v for hw, fw, v in versions if hw == system and fw == backend}
-    if not held:
+    if not held and not snapshot_backed:
         raise MissingDataError(f"the pinned dataset holds no {backend} operation data for {system}")
     overrides = (document.get("overrides") or {}).get(system, {}).get(backend)
     entry = overrides if overrides is not None else (document.get("defaults") or {}).get(backend)
     if not entry or not entry.get("current"):
-        if requested is None:  # no authored policy: the latest version the dataset holds
+        if requested is None and held:  # no authored policy: the latest version the dataset holds
             return max(held, key=_version_sort_tuple)
         raise MissingDataError(
             f"no queryable versions are defined for {backend} on {system}; cannot resolve {requested!r}"
@@ -830,24 +1104,26 @@ def _fetch_pinned(
         raise MissingDataError(
             f"{exc} ({_describe(selection)} in {where}){_categories_hint(pin)}", selection=selection, source=where
         ) from exc
+    _, _, transport = _resolve_source(pin.repo, pin.revision, transport, selection.category)
+    counted = _CountingTransport(transport)
     try:
         # The auto-download allowance belongs to the whole pin: a donor fetched after the primary selection gets only
         # what the earlier fetches left.
-        result = fetch(selection, transport=transport, max_bytes=max(pin.max_bytes - spent, 0), **common)
-        if out is not None:
-            out.downloaded_bytes += result.downloaded_bytes + result.plan.metadata_bytes
-        return result
+        return fetch(selection, transport=counted, max_bytes=max(pin.max_bytes - spent, 0), **common)
     except BudgetExceededError as exc:
         raise DataTooLargeError(
             spent + exc.plan.uncached_bytes + exc.plan.metadata_bytes,
             pin.max_bytes,
             _command(pin, selection),
-            already_downloaded=spent,
+            already_downloaded=spent + counted.downloaded_bytes,
         ) from exc
     except SelectionError as exc:
         raise MissingDataError(
             f"{exc} ({_describe(selection)} in {where}){_categories_hint(pin)}", selection=selection, source=where
         ) from exc
+    finally:
+        if out is not None:
+            out.downloaded_bytes += counted.downloaded_bytes
 
 
 def _materialization_is_intact(systems: Path, manifest) -> bool:

@@ -1633,6 +1633,69 @@ also apply to roles without a snapshot, and two snapshot roles must agree on
 them. A snapshot with `nextn > 0` needs `engine.nextn` set to the saved depth
 and `engine.nextn_accepted`, which a snapshot does not record.
 
+An explicit `backend_version` alias (`current`, `previous` or `next`) must
+resolve to a saved literal version under each known snapshot role's hardware and
+configured `systems_paths` policy. When roots are unset, an applicable dataset
+pin supplies the policy; otherwise the configured SDK roots or default fleet apply.
+Fitted snapshots that recorded an alias as their immutable identity retain that
+spelling for restoration. Two snapshots may save different spellings, such as
+`current` and its equivalent literal, when their role policies agree on the release.
+Predict also accepts the equivalent concrete deployment release emitted by Recommend
+and checks it under the snapshot role's policy. Standalone learned artifacts likewise
+retain their authored version in compiled configurations, provenance and exported
+predictions, including when another role uses an op-level estimator. Replay checks
+the resolved deployment version separately from that immutable timing identity and
+uses the concrete release in shared G2 layout identities. Policy resolution before
+artifact validation applies to learned companions of snapshots that record either
+a literal version or an alias. An alias-bound companion keeps that authored
+spelling when Core validates its artifact; release agreement is checked separately.
+A caller's validated literal stays the deployment version in both Predict and
+Recommend, while each snapshot restores with its saved spelling.
+Roles that retain an alias in a fitted identity must still agree on its concrete
+deployment release; matching alias strings alone do not establish agreement.
+Once standalone learned artifacts on the same hardware system are validated,
+one shared authored alias with no policy roots needs no further operation-data
+lookup for agreement or replay. Rootless learned roles on different systems
+resolve that alias under each system's policy and reject different releases;
+this policy lookup does not require operation tables.
+Without a pin or explicit roots it reads the packaged hardware/version policy.
+Packed snapshot data does not define this policy: it covers only the saved
+system and cannot establish the fleet-wide `next` slot. Ordinary roles must
+resolve the original alias to the same version through their actual estimator
+and its selected inputs before a candidate is accepted. An incomplete earlier
+operation root cannot substitute its policy for a later root selected by the
+estimator. A hardware-only learned companion uses its hardware policy without
+requiring operation tables. Dataset pins use the pinned catalog's policy even
+when the pin names additional categories such as FPM. Preflight loads only the
+operation category; model construction still validates every pinned category.
+For explicit learned estimators with fallback denied, an operation
+pin supplies version policy without staging operation tables; other pinned
+categories are still validated. Hardware preflight uses the same packaged hardware
+definitions as a composed operation root, without loading the default dataset.
+For a multi-category pin, preflight applies a configuration ID only when the
+operation index lists it. Other IDs are deferred to full construction, which
+checks their ownership across the pinned categories.
+Compilation and replay share one resolved dataset commit, including when replay
+runs in another process. Preflight and construction share one
+`AISIM_DATA_MAX_BYTES` download allowance per request;
+replay workers share the coordinator's allowance. If a worker is terminated
+during a transfer, its unreported reservation remains charged conservatively.
+Bytes already cached before the request do not count. AFD
+companions check both attention and FFN hardware under their worker's roots.
+An explicit composed-default root remains that root during both AFD validation
+and replay, even when `AICONFIGURATOR_SYSTEMS_PATH` names another directory.
+The original alias and emitted literal must select the same root for each AFD
+pool, including roots supplied through SDK discovery; narrow `systems_paths` to
+the intended root if earlier roots change that selection.
+Predict also resolves known snapshot versions, including aliases saved in fitted
+snapshots, before automatic KV-transfer and capacity sizing and resolves learned
+companions before validating artifact identity. A disagreement
+or an unavailable slot is an error; use a literal saved version when the alias
+policy cannot be established. Fitted roles whose saved version is `"unknown"`
+do not constrain that shared version; their estimator identity remains
+`"unknown"`. Automatic KV-transfer sizing uses the agreed known snapshot
+version for every role, including fixed timing and learned companions.
+
 The role takes every estimator control from the snapshot, so `timing` may
 name only the snapshot, plus `estimation_mode` equal to the saved mode,
 `fallback_policy: deny` and, for a snapshot saved without `include_perf_db`,
@@ -1697,7 +1760,7 @@ handled as follows:
 
 | Saved identity | Recommendation |
 | --- | --- |
-| `system: unknown` | The role runs on `engine.hardware` (or its own `hardware`) without a conflict. |
+| `system: unknown` | The role runs on `engine.hardware` (or its own `hardware`) without a conflict. Version aliases use that deployed hardware's policy; the saved timing identity keeps `system: unknown`. |
 | `backend_version`, a quantization mode or `attention_backend` `unknown` | Not pinned engine-wide; the caller's value applies to the other roles and the role's estimator identity stays `"unknown"`. |
 | `tp`, `pp`, `attention_dp`, `moe_tp_size` or `moe_ep_size` `unknown` | The role needs one explicit value for each unknown width, such as `parallelism: {preset: false, tensor: 1, pipeline: 1, attention_data: 1}`; known widths are still pinned. `tp * pp * attention_dp` must equal `deployment_limits.num_gpus` when known. |
 | `deployment_limits.max_kv_tokens` | Required. The role's KV capacity is fixed to that many tokens in whole `kv_block_size` blocks and KV memory is not searched; a different fixed capacity or a `memory_fraction` search is a conflict. |

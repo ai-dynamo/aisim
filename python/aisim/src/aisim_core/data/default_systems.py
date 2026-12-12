@@ -106,6 +106,22 @@ def default_systems_path(*, transport: Transport | None = None) -> str:
     return _resolved[key]
 
 
+def default_backend_version(system: str, backend: str, requested: str) -> str:
+    """Resolve a fitted estimator's alias from the default fleet without composing operation tables."""
+    from aisim_core.data.ensure import DataPin, _backend_version_from_pin
+
+    repo, revision, local, offline, cache_dir, max_bytes = _settings(os.environ)
+    pin = DataPin(
+        repo=repo,
+        revision=revision,
+        local_root=Path(local) if local is not None else None,
+        offline=offline,
+        cache_dir=Path(cache_dir) if cache_dir is not None else None,
+        max_bytes=max_bytes,
+    )
+    return _backend_version_from_pin(pin, system, backend, requested)
+
+
 def resolved_default_systems_path() -> str | None:
     """The default root if already composed in this process (never builds or downloads)."""
     try:

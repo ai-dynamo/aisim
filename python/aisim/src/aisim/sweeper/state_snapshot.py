@@ -236,15 +236,9 @@ def packed_systems_root(estimator_config: Any) -> str | None:
     saved configuration names the snapshot instead of this root.
     """
 
-    from aisim_core.sdk import RustForwardPassPerfModel
+    from aisim_core.sdk.rust_engine_step import _packed_snapshot_systems_root
 
-    reference = state_snapshot_reference({"estimator_config": estimator_config})
-    if not isinstance(reference, dict) or not isinstance(reference.get("path"), str):
-        return None
-    path = os.path.abspath(os.path.expanduser(reference["path"]))
-    root = os.path.join(path, "perf_db", "systems")
-    identity = RustForwardPassPerfModel.inspect_state_snapshot(path)["identity"]
-    return root if identity.get("systems_paths") == [root] else None
+    return _packed_snapshot_systems_root(estimator_config)
 
 
 def load_snapshot_role(role: str, reference: Any) -> SnapshotRole:
@@ -676,7 +670,41 @@ def _agreed(snapshots: list[SnapshotRole], read) -> tuple[Any, SnapshotRole]:
     return read(first), first
 
 
+def resolve_snapshot_version(alias, saved, *, system, backend, roots, role, concrete=False):
+    """Validate an alias against a snapshot, preserving an already saved alias."""
+    from .forward_pass_estimator import resolve_estimator_policy_alias
+
+    if saved in {None, UNKNOWN}:
+        return alias
+    if alias is None:
+        return saved
+    aliases = {"current", "previous", "next"}
+    if alias not in aliases and saved not in aliases:
+        return alias
+    if alias == saved and not concrete:
+        return saved
+
+    # Packed data covers only the saved system, so it cannot establish the
+    # fleet-wide `next` slot. Interpret aliases under the request's policy
+    # roots (or the default fleet), independently of the snapshot's timings.
+    def release(version):
+        policy = {"system": system, "backend": backend, "systems_paths": roots, "backend_version": version}
+        resolve_estimator_policy_alias(policy, role)
+        return policy["backend_version"]
+
+    requested = release(alias)
+    recorded = requested if alias == saved else release(saved)
+    if requested != recorded:
+        raise ValueError(
+            f"engine.backend_version={alias!r} resolves to {requested!r} for {system}/{backend}, "
+            f"but the {role} snapshot records {saved!r}"
+        )
+    return recorded if concrete else saved
+
+
 def _pin_engine_identity(value: dict[str, Any], snapshots: list[SnapshotRole]) -> None:
+    from .forward_pass_estimator import require_agreed_backend_versions
+
     backend, owner = _agreed(snapshots, lambda snapshot: snapshot.identity["backend"])
     if "backend" in value:
         configured = value["backend"] if isinstance(value["backend"], list) else [value["backend"]]
@@ -686,14 +714,80 @@ def _pin_engine_identity(value: dict[str, Any], snapshots: list[SnapshotRole]) -
 
     # A version or model control no snapshot knows stays the caller's for the
     # engine; each such role's estimator identity spells it unknown.
-    version, owner = _agreed(snapshots, lambda snapshot: snapshot.identity["backend_version"])
+    aliases = {"current", "previous", "next"}
+    known = [snapshot for snapshot in snapshots if snapshot.identity["backend_version"] != UNKNOWN]
+    versions = {snapshot.role: snapshot.identity["backend_version"] for snapshot in known}
+    if known:
+        # Even identical saved aliases can name different releases. Compare
+        # every role's concrete release before choosing the engine identity;
+        # restoration still receives each role's authored spelling.
+        for snapshot in known:
+            controls = value["role_estimator_controls"][snapshot.role]
+            versions[snapshot.role] = resolve_snapshot_version(
+                versions[snapshot.role],
+                versions[snapshot.role],
+                system=value.get(f"{snapshot.role}_hardware_sku") or value["hardware_sku"],
+                backend=backend,
+                roots=controls.get("systems_paths", value.get("systems_paths")),
+                role=snapshot.role,
+                concrete=True,
+            )
+        require_agreed_backend_versions(versions)
+    # Prefer a known literal for engine-wide sizing, preserving saved aliases
+    # in the individual role requests rather than imposing it on restoration.
+    owner = next((snapshot for snapshot in known if snapshot.identity["backend_version"] not in aliases), None)
+    owner = owner or (known[0] if known else snapshots[0])
+    version = versions.get(owner.role, owner.identity["backend_version"])
     current = value.get("backend_version")
     if isinstance(current, dict):
         current = current.get(backend)
     if version != UNKNOWN:
+        if current in aliases and current != version:
+            value["snapshot_version_alias"] = current
+            for snapshot in snapshots:
+                controls = value["role_estimator_controls"][snapshot.role]
+                resolve_snapshot_version(
+                    current,
+                    snapshot.identity["backend_version"],
+                    system=value.get(f"{snapshot.role}_hardware_sku") or value["hardware_sku"],
+                    backend=backend,
+                    roots=controls.get("systems_paths", value.get("systems_paths")),
+                    role=snapshot.role,
+                )
+            # Companion policies depend on concrete candidate topology and
+            # constructor root selection, including each AFD pool. Check the
+            # original alias in ForwardPassEstimatorResolver before replay.
+            if version in aliases:
+                controls = value["role_estimator_controls"][owner.role]
+                version = resolve_snapshot_version(
+                    current,
+                    version,
+                    system=value.get(f"{owner.role}_hardware_sku") or value["hardware_sku"],
+                    backend=backend,
+                    roots=controls.get("systems_paths", value.get("systems_paths")),
+                    role=owner.role,
+                    concrete=True,
+                )
+            current = version
         if current is not None and str(current).strip() != version:
-            raise _conflict(owner, "engine.backend_version", current, version)
-        value["backend_version"] = version
+            if version in aliases:
+                # Identical saved aliases can name different releases under
+                # each role's policy. Validate the literal before replacing it.
+                for snapshot in known:
+                    controls = value["role_estimator_controls"][snapshot.role]
+                    resolve_snapshot_version(
+                        current,
+                        snapshot.identity["backend_version"],
+                        system=value.get(f"{snapshot.role}_hardware_sku") or value["hardware_sku"],
+                        backend=backend,
+                        roots=controls.get("systems_paths", value.get("systems_paths")),
+                        role=snapshot.role,
+                    )
+            else:
+                raise _conflict(owner, "engine.backend_version", current, version)
+        # A validated literal belongs to the deployment. Restoration receives
+        # each snapshot's saved spelling separately, in its role request.
+        value["backend_version"] = current if current is not None else version
 
     for name in ENGINE_MODEL_CONTROL_FIELDS:
         saved, owner = _agreed(

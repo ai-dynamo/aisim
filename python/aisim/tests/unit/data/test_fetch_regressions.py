@@ -262,3 +262,39 @@ def test_an_oversized_cached_catalog_is_repaired_online_and_refused_offline(tmp_
     quiet = FakeTransport(files)
     load_category_index("fpm", repo=REPO, revision=SHA, transport=quiet, cache=cache)
     assert catalog not in quiet.opened
+
+
+@pytest.mark.parametrize("network_bytes", [80, 140])
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_hub_xet_counts_network_progress_without_reconstruction(monkeypatch, network_bytes, interrupted):
+    from pathlib import Path
+
+    from huggingface_hub.utils._xet_progress_reporting import XetDownloadProgressReporter
+
+    def download(*, local_dir, tqdm_class, **_):
+        with XetDownloadProgressReporter(
+            reconstruction_desc="Reconstructing", total=100, log_level=100, name="test.xet", tqdm_class=tqdm_class
+        ) as reporter:
+            reporter.update_progress(
+                SimpleNamespace(
+                    total_bytes_completed=100,
+                    total_transfer_bytes_completed=network_bytes,
+                    total_bytes_completion_rate=100,
+                    total_transfer_bytes_completion_rate=network_bytes,
+                    total_bytes=100,
+                )
+            )
+        if interrupted:
+            raise OSError("Xet interrupted before yield")
+        local = Path(local_dir) / "file"
+        local.write_bytes(b"x" * 100)
+        return str(local)
+
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", download)
+    transport = HfTransport(token=False)
+    if interrupted:
+        with pytest.raises(OSError, match="before yield"):
+            list(transport.open_file(REPO, SHA, "file"))
+    else:
+        assert b"".join(transport.open_file(REPO, SHA, "file")) == b"x" * 100
+    assert transport.received_bytes == network_bytes

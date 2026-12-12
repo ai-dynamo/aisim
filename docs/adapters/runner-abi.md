@@ -52,6 +52,13 @@ validate finer feature combinations.
 | `adapters` | Adapter-owned `AdapterReplaySpec` values |
 | `api_version` | Must equal the runner's replay-spec version |
 | `execution_mode` | `offline` by default; `online` only when advertised |
+| `data_revisions` | Optional `(repository, requested revision, resolved commit SHA)` triples captured during compilation; omitted from canonical JSON when unset |
+
+Preserve `data_revisions` across process handoff. The engine runner restores these
+pins while preparing capacity and timing, so a symbolic dataset revision cannot
+advance between compilation and execution. A runner that reconstructs Python
+performance models can use `aisim_core.data.ensure.data_download_budget(revisions=spec.data_revisions)`
+around that preparation. These pins do not replace snapshot timing inputs.
 
 `runtime_hooks` flattens adapter hook tuples in adapter insertion order.
 Each `RuntimeHookSpec` declares `(provider, kind, api_version, config)`.

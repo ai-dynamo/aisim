@@ -199,6 +199,10 @@ def _engine_args_payload(
         if forward_pass_estimator.performance_data_root:
             payload["systems_path"] = forward_pass_estimator.performance_data_root
         for key in tuple(payload):
+            if key == "aic_system" and forward_pass_estimator.config.get("system") == "unknown":
+                # Policy resolution needs deployed hardware even when the
+                # immutable fitted identity does not record it.
+                continue
             if key.startswith("aic_") and key != "aic_nextn":
                 payload.pop(key)
     if sample.get("enable_chunked_prefill") is not None and role != "decode":

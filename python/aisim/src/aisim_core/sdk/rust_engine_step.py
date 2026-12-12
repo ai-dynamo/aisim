@@ -24,6 +24,7 @@ from collections import OrderedDict
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, fields
 from dataclasses import field as dataclass_field
+from functools import lru_cache
 from importlib import resources as pkg_resources
 from pathlib import Path
 from typing import Any
@@ -279,7 +280,9 @@ class ForwardPassPerfModelConfig:
             self.estimation_mode not in {"fpm_regression", "fpm_learned"} or self.systems_paths
         ):
             payload["systems_paths"] = _resolve_forward_pass_systems_paths(
-                self.systems_paths, require_directories=not _carries_state_snapshot(self.estimator_config)
+                self.systems_paths,
+                require_directories=not _carries_state_snapshot(self.estimator_config),
+                estimator_config=self.estimator_config,
             )
         else:
             payload["systems_paths"] = list(self.systems_paths)  # the wire form is a list either way
@@ -1057,10 +1060,53 @@ def _carries_state_snapshot(estimator_config: Any) -> bool:
     return isinstance(estimator_config, Mapping) and estimator_config.get("state_snapshot") is not None
 
 
+def _packed_snapshot_systems_root(estimator_config: Any) -> str | None:
+    """The packed root in Core's inspected snapshot identity, if any."""
+    reference = estimator_config.get("state_snapshot") if isinstance(estimator_config, Mapping) else None
+    if not isinstance(reference, Mapping) or not isinstance(reference.get("path"), str):
+        return None
+    path = os.path.abspath(os.path.expanduser(reference["path"]))
+    root = os.path.join(path, "perf_db", "systems")
+    identity = RustForwardPassPerfModel.inspect_state_snapshot(path)["identity"]
+    return root if isinstance(identity, Mapping) and identity.get("systems_paths") == [root] else None
+
+
 _FPM_ESTIMATION_MODES = frozenset({"fpm_interpolation", "fpm_regression", "fpm_learned"})
 
 
-def _ensure_dataset(config: ForwardPassPerfModelConfig | Mapping[str, Any], pin: Any | None):
+@lru_cache(maxsize=128)
+def _learned_binding_version(path: str, source_digest: str | None, modified_ns: int, size: int, checkpoint: bool):
+    # Retain only one scalar per source revision, not a forest per candidate.
+    # Core independently checks the complete identity and source digest.
+    document = json.loads(Path(path).read_text())
+    identity = document.get("identity") if checkpoint else document.get("metadata", {}).get("identity")
+    return identity.get("backend_version") if isinstance(identity, dict) else None
+
+
+def _learned_bound_backend_version(config: ForwardPassPerfModelConfig | Mapping[str, Any]) -> str | None:
+    mode = config.estimation_mode if isinstance(config, ForwardPassPerfModelConfig) else config.get("estimation_mode")
+    if mode != "fpm_learned":
+        return None
+    controls = (
+        config.estimator_config
+        if isinstance(config, ForwardPassPerfModelConfig)
+        else config.get("estimator_config", {})
+    )
+    settings = controls.get("fpm_learned", {})
+    checkpoint = bool(settings.get("checkpoint_path"))
+    source = settings.get("checkpoint_path") or settings.get("artifact_path")
+    if source is None:
+        return None
+    path = Path(source) / "manifest.json" if checkpoint else Path(source)
+    stat = path.stat()
+    return _learned_binding_version(
+        str(path.absolute()), settings.get("source_sha256"), stat.st_mtime_ns, stat.st_size, checkpoint
+    )
+
+
+def _ensure_dataset(
+    config: ForwardPassPerfModelConfig | Mapping[str, Any], pin: Any | None, *, op_latency_only: bool = False
+):
     """Resolve and load pinned dataset inputs; ``None`` (a no-op) when no pin is configured."""
     from aisim_core.data.ensure import ensure_data, ensuring, pin_from_environment
 
@@ -1080,7 +1126,16 @@ def _ensure_dataset(config: ForwardPassPerfModelConfig | Mapping[str, Any], pin:
         # carry the FPM tables of these modes and of the FPM candidates of ``auto``. The saved source is a default
         # for runs that name no roots; only a source the caller or environment names overrides them.
         return None
-    return ensure_data(payload, pin)
+    if op_latency_only:
+        return ensure_data(payload, pin, op_latency_only=True)
+    ensured = ensure_data(payload, pin)
+    authored = payload.get("backend_version")
+    if authored in {"current", "previous", "next"} and _learned_bound_backend_version(payload) == authored:
+        # Selection validates every pinned category using the concrete release.
+        # Every construction caller, including the compiler and replay, passes
+        # the artifact's immutable authored identity to Core instead.
+        ensured.config["backend_version"] = authored
+    return ensured
 
 
 def _names_systems_paths(config: ForwardPassPerfModelConfig | Mapping[str, Any]) -> bool:
@@ -1122,6 +1177,7 @@ def _forward_pass_config_json(
             tuple(payload.get("systems_paths") or ()),
             require_directories=not _carries_state_snapshot(payload.get("estimator_config")),
             resolve_default=resolve_default_systems_paths,
+            estimator_config=payload.get("estimator_config"),
         )
     if "transfer_policy" in payload:
         payload["transfer_policy"] = _resolve_forward_pass_transfer_policy(payload["transfer_policy"])
@@ -1180,8 +1236,16 @@ def _is_default_systems_roots(roots: Iterable[str]) -> bool:
 
 
 def _resolve_forward_pass_systems_paths(
-    entries: tuple[str, ...], *, require_directories: bool = True, resolve_default: bool = True
+    entries: tuple[str, ...],
+    *,
+    require_directories: bool = True,
+    resolve_default: bool = True,
+    estimator_config: Mapping[str, Any] | None = None,
 ) -> list[str]:
+    if not entries and (packed := _packed_snapshot_systems_root(estimator_config)) is not None:
+        # Core restores this root before reading data. Unpacked snapshots still
+        # need the ordinary external-root resolution below.
+        return [packed]
     env_root = os.environ.get("AICONFIGURATOR_SYSTEMS_PATH")
     if not entries:
         from aisim_core.sdk import perf_database

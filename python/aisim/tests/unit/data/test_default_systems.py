@@ -123,6 +123,84 @@ def test_local_override_needs_no_network(published, monkeypatch):
     assert (root / "data/h200_sxm/gemm/vllm/1.0/gemm_perf.parquet").is_file()
 
 
+@pytest.mark.parametrize("discovered", [False, True])
+@pytest.mark.parametrize("source", ["local", "remote"])
+@pytest.mark.parametrize("alias,version", [("current", "1.0"), ("previous", "0.9"), ("next", "2.0")])
+def test_snapshot_alias_uses_default_fleet_policy_without_composing_tables(
+    tree, tmp_path, monkeypatch, discovered, source, alias, version
+):
+    from aisim_core.sdk import perf_database
+    from tests.unit.test_recommend_state_snapshot import (
+        _request,
+        _space,
+        _synthetic_alias_model,
+        _synthetic_alias_snapshot,
+    )
+
+    for name in ("AICONFIGURATOR_SYSTEMS_PATH", "AISIM_DATASET", "AISIM_DATA_LOCAL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    (tree / "query_versions.yaml").write_text(
+        'schema_version: 1\ndefaults: {vllm: {current: "1.0", previous: "0.9"}}\noverrides: {}\n'
+    )
+    published = tmp_path / "published"
+    _build(tree, published)
+    transport = DirTransport(published)
+    monkeypatch.setattr("aisim_core.data.fetch.HfTransport", lambda: transport)
+    if source == "local":
+        monkeypatch.setenv(ds.LOCAL_ENV, str(published))
+    if discovered:
+        assert perf_database.get_systems_paths() == [ds.default_systems_path()]
+
+    def no_composition(*args, **kwargs):
+        pytest.fail("snapshot alias validation must read policy/catalog without composing operation tables")
+
+    monkeypatch.setattr(ds, "_compose", no_composition)
+    model = _synthetic_alias_model(tmp_path)
+    snapshot = _synthetic_alias_snapshot(tmp_path, model, "aggregated", version, backend="vllm")
+    raw = _request(snapshot)
+    raw["engine"].update(model=model, backend_version=alias)
+    assert _space(raw).backend_version == version
+    # A mismatched request must still be rejected against the same fleet policy.
+    raw["engine"]["backend_version"] = "previous" if alias != "previous" else "current"
+    with pytest.raises(ValueError, match="snapshot records"):
+        _space(raw)
+    if not discovered:
+        assert perf_database.explicit_systems_paths() is None
+        assert not list((tmp_path / "cache").glob("systems/*"))
+        assert not any(path.endswith("_perf.parquet") for path in transport.opened)
+
+
+@pytest.mark.parametrize("override", ["role", "sdk", "environment", "pin"])
+def test_snapshot_alias_policy_overrides_precede_default_dataset(published, tmp_path, monkeypatch, override):
+    from aisim.sweeper.state_snapshot import resolve_snapshot_version
+    from aisim_core.sdk import perf_database
+    from tests.unit.test_recommend_state_snapshot import _policy_root
+
+    for name in ("AICONFIGURATOR_SYSTEMS_PATH", "AISIM_DATASET", "AISIM_DATA_LOCAL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.setenv(ds.LOCAL_ENV, str(tmp_path / "unusable-default"))
+    policy = str(_policy_root(tmp_path / "policy", current="9.0"))
+    roots, version = None, "9.0"
+    if override == "role":
+        roots = [policy]
+        # Explicit role roots also outrank an otherwise applicable pin.
+        monkeypatch.setenv("AISIM_DATA_LOCAL", str(published))
+    elif override == "sdk":
+        monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [policy])
+    elif override == "environment":
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", policy)
+    else:
+        monkeypatch.setenv("AISIM_DATA_LOCAL", str(published))
+        monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [policy])
+        version = "2.0"  # The published fixture's H200 override, ahead of the SDK root.
+    assert (
+        resolve_snapshot_version("current", version, system="h200_sxm", backend="vllm", roots=roots, role="agg")
+        == version
+    )
+
+
 def test_local_override_that_is_not_a_dataset_fails(tmp_path, monkeypatch):
     monkeypatch.setenv(ds.LOCAL_ENV, str(tmp_path))
     with pytest.raises(MissingDataError, match="dataset-layout"):

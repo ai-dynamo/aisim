@@ -41,14 +41,16 @@ from typing import Any
 
 from tqdm import tqdm
 
+from aisim_core.data.ensure import data_download_budget
+
 from ..aiperf_metrics import AIPerfMetric, NoSamplesError, metric_value
 from ..power import POWER_FIELDS, normalize_power_summary
 from ..resources import ResourceLimitError
 from .config import Candidate, OptimizationGoal, OptimizationTarget, SmartSearchConfig
-from .deploy import InfeasibleEngineSetting, build_backend_deployment
+from .deploy import InfeasibleEngineSetting, _role_hardware_sku, build_backend_deployment
 from .discovery import resolve_providers
 from .epd import add_encoder_choices, apply_encoder_overlay, language_replay_key, resolve_encoder_catalog
-from .forward_pass_estimator import ForwardPassEstimatorResolver
+from .forward_pass_estimator import ForwardPassEstimatorResolver, require_agreed_estimator_versions
 from .kv_estimate import resolve_backend_version
 from .kv_load import InfeasibleKVCapacity, check_grouped_window_startup, resolve_kv_load
 from .model_hw import FixedCapacityResolver
@@ -627,11 +629,25 @@ def _materialize_one(
         else:
             # A role whose regression or learned model does not know the version
             # leaves it to another role, or to the candidate's own resolution.
-            known_versions = [
-                spec.backend_version for spec in forward_pass_estimators.values() if spec.backend_version != "unknown"
-            ]
+            agreed_version = require_agreed_estimator_versions(
+                {role: spec.config for role, spec in forward_pass_estimators.items()},
+                hardware_by_role={role: _role_hardware_sku(sample, role) for role in forward_pass_estimators},
+            )
+            # An artifact validates its authored spelling exactly. Snapshots
+            # can restore through an equivalent literal, which also keeps an
+            # explicit dataset pin independent of the ambient alias policy.
+            artifact_alias = next(
+                (
+                    spec.backend_version
+                    for spec in forward_pass_estimators.values()
+                    if spec.backend_version in {"current", "previous", "next"}
+                    and spec.config.get("estimation_mode") == "fpm_learned"
+                    and not spec.config.get("estimator_config", {}).get("state_snapshot")
+                ),
+                None,
+            )
             backend_version = (
-                next(iter(known_versions), None)
+                artifact_alias or agreed_version
                 if forward_pass_estimators
                 else config.search_space.requested_backend_version(selection["backend"])
             )
@@ -744,12 +760,15 @@ def _materialize_one(
             # the return value so an adapter can safely reuse an output buffer
             # without mutating candidates already prepared in this round.
             adapter_specs[name] = deepcopy(adapter_spec)
+        from aisim_core.data.ensure import resolved_data_revisions
+
         replay_spec = ReplaySpec(
             backend_deployment=backend_deployment,
             workload=workload_payload,
             goal=goal.model_dump(mode="json"),
             concurrency=concurrency,
             adapters=adapter_specs,
+            data_revisions=resolved_data_revisions(),
         )
         runner_factory.capabilities().require_compatible(replay_spec)
         replay_spec = resolve_afd_replay_identity(replay_spec)
@@ -1241,19 +1260,22 @@ def _init_worker(
     runner_factory: RunnerFactory,
     *,
     output_requirements: ReplayOutputRequirements | None = None,
+    data_budget: str | None = None,
 ) -> None:
     identity = getattr(mp.current_process(), "_identity", ())
     worker_id = int(identity[0]) if identity else 0
-    runner = runner_factory.create(worker_id)
+    with data_download_budget(shared_path=data_budget):
+        runner = runner_factory.create(worker_id)
     # multiprocessing runs Finalize callbacks during a normal child-process
     # shutdown.  Unlike a plain atexit handler, this matches the ProcessPool
     # worker lifecycle and lets a runtime release worker-local resources.
     Finalize(None, runner.close, exitpriority=0)
-    _WORKER_CTX.update(runner=runner, output_requirements=output_requirements)
+    _WORKER_CTX.update(runner=runner, output_requirements=output_requirements, data_budget=data_budget)
 
 
 def _worker_eval(spec: ReplaySpec) -> _ReplayEvaluation:
-    return _run_replay_detailed(spec, _WORKER_CTX["runner"], _WORKER_CTX.get("output_requirements"))
+    with data_download_budget(revisions=spec.data_revisions, shared_path=_WORKER_CTX.get("data_budget")):
+        return _run_replay_detailed(spec, _WORKER_CTX["runner"], _WORKER_CTX.get("output_requirements"))
 
 
 def _in_suggestion_order(
@@ -1304,6 +1326,7 @@ class Sweeper:
         self._prediction_config_factory = prediction_config_factory
         self._fixed_capacity_resolver = fixed_capacity_resolver
 
+    @data_download_budget()
     def run(
         self,
         config: SmartSearchConfig,
@@ -1373,8 +1396,6 @@ class Sweeper:
                 output_requirements = replace(
                     output_requirements or ReplayOutputRequirements(), defer_encoder_overlay=True
                 )
-        worker_initializer = partial(_init_worker, output_requirements=output_requirements)
-
         # Preserve the legacy preflight order: reject an impossible backend/topology
         # search before adapters perform any potentially expensive preparation.
         branches = enumerate_branches(
@@ -1458,6 +1479,13 @@ class Sweeper:
             resource_aware
             or (sweep.parallel_evals > 1 and per_round > 1)
             or (sweep.max_trials is not None and sweep.max_eval_seconds is not None)
+        )
+        from aisim_core.data.ensure import shared_data_download_budget
+
+        worker_initializer = partial(
+            _init_worker,
+            output_requirements=output_requirements,
+            data_budget=shared_data_download_budget() if use_pool else None,
         )
         max_eval_seconds = sweep.max_eval_seconds
         worker_count = min(sweep.parallel_evals, per_round)

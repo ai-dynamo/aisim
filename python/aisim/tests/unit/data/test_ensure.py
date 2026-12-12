@@ -6,7 +6,9 @@
 import hashlib
 import json
 import shutil
+from contextlib import nullcontext
 from pathlib import Path
+from unittest.mock import create_autospec
 
 import pytest
 
@@ -101,6 +103,97 @@ def pin(tmp_path, **kw):
 def test_no_pin_is_a_noop():
     out = ensure_data(CONFIG, None)
     assert out.config == CONFIG and out.datasets == {}
+
+
+@pytest.mark.parametrize("failure", ["selection", "metadata", "artifact"])
+def test_failed_fetches_keep_the_request_download_allowance(tmp_path, files, failure):
+    from aisim_core.data.ensure import data_download_budget
+    from aisim_core.data.fetch import TransferError
+
+    total = ensure_data(CONFIG, pin(tmp_path / "measure"), transport=FakeTransport(files)).downloaded_bytes
+    target = "catalog/fpm.json" if failure == "metadata" else "fpm/m1/data.parquet"
+    partial = len(files[target]) // 2
+    cap = total + partial // 2 if failure == "artifact" else total - 1
+
+    class Interrupted(FakeTransport):
+        received = 0
+        interrupted = False
+
+        def open_file(self, repo, sha, path):
+            if failure != "selection" and path == target and not self.interrupted:
+                self.interrupted = True
+                self.received += partial
+                yield files[path][:partial]
+                raise TransferError("synthetic interrupted transfer")
+            for chunk in super().open_file(repo, sha, path):
+                self.received += len(chunk)
+                yield chunk
+
+    transport = Interrupted(files)
+    limited = pin(tmp_path / "limited", max_bytes=cap)
+    first = {**CONFIG, "model": "absent"} if failure == "selection" else CONFIG
+    with data_download_budget():
+        with pytest.raises(MissingDataError if failure == "selection" else TransferError):
+            ensure_data(first, limited, transport=transport)
+        consumed = transport.received
+        assert consumed > 0
+        with pytest.raises(DataTooLargeError) as error:
+            ensure_data(CONFIG, limited, transport=transport)
+        assert f"{transport.received} bytes of this pin were already charged" in str(error.value)
+        assert "downloaded and cached" not in str(error.value)
+        assert "selection is the rest" not in str(error.value)
+        assert transport.received <= cap
+    # A new independent request gets its own allowance and reuses valid files.
+    ensure_data(CONFIG, limited, transport=transport)
+
+
+@pytest.mark.parametrize("target", ["catalog/fpm.json", "fpm/m1/data.parquet"])
+def test_hub_failure_before_yield_keeps_the_request_download_allowance(tmp_path, files, monkeypatch, target):
+    from huggingface_hub import hf_hub_download
+
+    from aisim_core.data.ensure import data_download_budget
+    from aisim_core.data.fetch import HfTransport, TransferError
+
+    total = ensure_data(CONFIG, pin(tmp_path / "measure"), transport=FakeTransport(files)).downloaded_bytes
+    partial = len(files[target]) // 2
+    cap = total + partial // 2
+    received = 0
+    interrupted = False
+
+    def download(*, filename, local_dir, tqdm_class=None, **_):
+        nonlocal received, interrupted
+        # Hub reports received bytes before open_file can yield anything,
+        # including transfers that fail inside hf_hub_download.
+        with tqdm_class(total=len(files[filename]), disable=True) if tqdm_class else nullcontext() as progress:
+            if filename == target and not interrupted:
+                interrupted = True
+                received += partial
+                if progress is not None:
+                    progress.update(partial)
+                raise OSError("synthetic Hub connection failure before yielding")
+            received += len(files[filename])
+            if progress is not None:
+                progress.update(len(files[filename]))
+        path = Path(local_dir) / filename
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(files[filename])
+        return str(path)
+
+    # Bind against the installed Hub API so a permissive fake cannot hide an
+    # unsupported keyword, including at the declared minimum dependency.
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", create_autospec(hf_hub_download, side_effect=download))
+    monkeypatch.setattr(HfTransport, "file_size", lambda self, repo, sha, path: len(files[path]))
+    transport = HfTransport(token=False)
+    limited = pin(tmp_path / "limited", max_bytes=cap)
+    with data_download_budget():
+        with pytest.raises(TransferError if target.endswith(".parquet") else OSError, match="before yielding"):
+            ensure_data(CONFIG, limited, transport=transport)
+        with pytest.raises(DataTooLargeError) as error:
+            ensure_data(CONFIG, limited, transport=transport)
+        assert f"{received} bytes of this pin were already charged" in str(error.value)
+        assert received <= cap
+    # A new request can finish using the files verified before the failure.
+    ensure_data(CONFIG, limited, transport=transport)
 
 
 def test_cold_cache_downloads_wires_config_and_reports_revision(tmp_path, files):
@@ -246,6 +339,196 @@ def test_environment_successor_alias_keeps_mapping_through_ensure(tmp_path, file
     assert result.datasets["fpm"]["repo"] == PUBLIC_REPO
     assert any(path.startswith("data/fpm/") for path in transport.opened)
     assert Path(result.config["estimator_config"]["op_level"]["execution_profile"]["path"]).is_file()
+
+
+def test_symbolic_revision_is_pinned_across_nested_request_stages(tmp_path, files):
+    from aisim_core.data.ensure import data_download_budget
+
+    cap = ensure_data(CONFIG, pin(tmp_path / "measure"), transport=FakeTransport(files)).downloaded_bytes
+    later = "b" * 40
+
+    class Moving(FakeTransport):
+        def __init__(self):
+            super().__init__(files)
+            self.commits = []
+
+        def resolve_revision(self, repo, revision):
+            self.resolves += 1
+            return SHA if self.resolves == 1 else later
+
+        def open_file(self, repo, sha, path):
+            self.commits.append(sha)
+            yield from super().open_file(repo, sha, path)
+
+    transport = Moving()
+    symbolic = DataPin(repo=REPO, revision="main", categories=("fpm",), cache_dir=tmp_path / "cache", max_bytes=cap)
+    with data_download_budget():
+        first = ensure_data(CONFIG, symbolic, transport=transport)
+        with data_download_budget():
+            warm = ensure_data(CONFIG, symbolic, transport=transport)
+            assert warm.revisions == first.revisions == {"fpm": SHA}
+            assert warm.downloaded_bytes == 0
+            # Another model needs additional bytes. A moving ref must not
+            # refresh the request's allowance or change its catalog.
+            with pytest.raises(DataTooLargeError):
+                ensure_data({**CONFIG, "model": "m2"}, symbolic, transport=transport)
+    assert transport.resolves == 1
+    assert set(transport.commits) == {SHA}
+    assert sum(len(files[path]) for path in transport.opened) == cap
+    with data_download_budget():
+        assert ensure_data(CONFIG, symbolic, transport=transport).revisions == {"fpm": later}
+    assert transport.resolves == 2
+
+
+@pytest.mark.parametrize("enough", [False, True])
+@pytest.mark.parametrize("stage", ["init", "replay"])
+def test_replay_processes_share_preparation_download_allowance(tmp_path, files, enough, stage):
+    import pickle
+    import subprocess
+    import sys
+
+    from aisim_core.data.ensure import data_download_budget, shared_data_download_budget
+
+    measured = pin(tmp_path / "measure")
+    first = ensure_data(CONFIG, measured, transport=FakeTransport(files)).downloaded_bytes
+    extra = ensure_data({**CONFIG, "model": "m2"}, measured, transport=FakeTransport(files)).downloaded_bytes
+    assert first > 0 and extra > 0
+    limited = pin(tmp_path / "limited", max_bytes=first + extra - int(not enough))
+    payload = tmp_path / "worker.pkl"
+    # The child exercises the actual Sweeper worker entry point. Its runner
+    # deliberately discovers another model's artifact after preparation.
+    script = """
+import json, pickle, sys
+from types import SimpleNamespace
+from aisim.sweeper.search import _init_worker, _worker_eval
+from aisim_core.data.ensure import EnsuredData, _fetch_pinned, _pin_download_budget
+from aisim_core.data.fetch import Selection
+from tests.unit.data.test_fetch import FakeTransport
+
+pin, files, ledger = pickle.loads(open(sys.argv[1], 'rb').read())
+transport = FakeTransport(files)
+class Runner:
+    def close(self): pass
+    def prepare(self):
+        out = EnsuredData(config={})
+        with _pin_download_budget(out, pin):
+            selection = Selection(category='fpm', model='m2', hardware='h200',
+                                  framework='vllm', framework_version='0.1')
+            _fetch_pinned(selection, pin, transport, out)
+    def run(self, spec):
+        if sys.argv[2] == 'replay': self.prepare()
+        raise RuntimeError('artifact prepared')
+class Factory:
+    def create(self, worker_id):
+        runner = Runner()
+        if sys.argv[2] == 'init': runner.prepare()
+        return runner
+try:
+    _init_worker(Factory(), data_budget=ledger)
+    reason = _worker_eval(SimpleNamespace(data_revisions=None)).reason
+except Exception as exc:
+    reason = str(exc)
+print(json.dumps({'reason': reason, 'bytes': sum(len(files[p]) for p in transport.opened),
+                  'artifacts': [p for p in transport.opened if p.endswith('data.parquet')]}))
+"""
+    with data_download_budget():
+        ensure_data(CONFIG, limited, transport=FakeTransport(files))
+        ledger = shared_data_download_budget()
+        payload.write_bytes(pickle.dumps((limited, files, ledger)))
+        workers = [
+            subprocess.Popen(
+                [sys.executable, "-c", script, str(payload), stage],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            for _ in range(2)
+        ]
+        results = []
+        for worker in workers:
+            stdout, stderr = worker.communicate(timeout=60)
+            assert worker.returncode == 0, stderr
+            results.append(json.loads(stdout))
+        assert first + sum(result["bytes"] for result in results) <= limited.max_bytes
+        if enough:
+            assert all(result["reason"].endswith("RuntimeError: artifact prepared") for result in results), results
+            assert sum(result["bytes"] for result in results) == extra
+        else:
+            assert all("AISIM_DATA_MAX_BYTES" in result["reason"] for result in results), results
+            assert all(result["artifacts"] == [] for result in results)
+    assert not Path(ledger).exists()
+
+
+def test_killed_download_worker_keeps_its_reservation_and_releases_lock(tmp_path, files):
+    import subprocess
+    import sys
+
+    from aisim_core.data.ensure import data_download_budget, shared_data_download_budget
+
+    with data_download_budget():
+        ledger = shared_data_download_budget()
+        limited = pin(tmp_path, max_bytes=100)
+        # Abrupt exit skips Python finally blocks, as a replay timeout does.
+        child = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                """
+import os, sys
+from pathlib import Path
+from aisim_core.data.ensure import DataPin, EnsuredData, _pin_download_budget, data_download_budget
+with data_download_budget(shared_path=sys.argv[1]):
+    pin = DataPin(repo=sys.argv[2], revision=sys.argv[3], cache_dir=Path(sys.argv[4]),
+                  categories=('fpm',), max_bytes=100)
+    with _pin_download_budget(EnsuredData(config={}), pin):
+        os._exit(17)
+""",
+                ledger,
+                limited.repo,
+                limited.revision,
+                str(limited.cache_dir),
+            ],
+            timeout=60,
+        )
+        assert child.returncode == 17
+        with pytest.raises(DataTooLargeError, match="100 bytes of this pin were already charged"):
+            ensure_data(CONFIG, limited, transport=FakeTransport(files))
+
+
+def test_cached_unrelated_pin_does_not_wait_for_a_cold_pin_transfer(tmp_path, files):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from aisim_core.data.ensure import data_download_budget, shared_data_download_budget
+
+    cold = pin(tmp_path / "cold")
+    cached = pin(tmp_path / "cached")
+    ensure_data(CONFIG, cached, transport=FakeTransport(files))
+    started, release = Event(), Event()
+
+    class BlockingTransport(FakeTransport):
+        def open_file(self, repo, sha, path):
+            started.set()
+            assert release.wait(timeout=30)
+            yield from super().open_file(repo, sha, path)
+
+    def run(source, transport, ledger):
+        with data_download_budget(shared_path=ledger):
+            return ensure_data(CONFIG, source, transport=transport)
+
+    with data_download_budget():
+        ledger = shared_data_download_budget()
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            transferring = workers.submit(run, cold, BlockingTransport(files), ledger)
+            try:
+                assert started.wait(timeout=10)
+                warm = workers.submit(run, cached, FakeTransport(files), ledger).result(timeout=10)
+                assert warm.downloaded_bytes == 0
+            finally:
+                release.set()
+            downloaded = transferring.result(timeout=30).downloaded_bytes
+        spent = json.loads(Path(ledger).read_text())
+        assert sorted(spent.values()) == [0, downloaded]
 
 
 def test_ensure_guard_blocks_recursion(tmp_path, files):
@@ -408,7 +691,7 @@ def test_the_size_allowance_covers_the_whole_pin(tmp_path, files, monkeypatch):
     ensure_mod._fetch_pinned(Selection(category="fpm", model="m1", hardware="h200"), p, transport, out)
     assert out.downloaded_bytes > 0
     spent = out.downloaded_bytes
-    with pytest.raises(DataTooLargeError, match=f"{spent} bytes of this pin were already downloaded") as err:
+    with pytest.raises(DataTooLargeError, match=f"{spent} bytes of this pin were already charged") as err:
         ensure_mod._fetch_pinned(
             Selection(category="fpm", model="m2", hardware="h200"), pin(tmp_path, max_bytes=spent + 1), transport, out
         )
@@ -543,10 +826,14 @@ def test_an_entry_whose_manifest_belongs_to_another_model_is_refused(tmp_path):
 
 
 @pytest.mark.parametrize("categories", [("fpm", "op-latency"), ("op-latency", "fpm")])
-def test_a_configuration_id_constrains_only_the_category_that_lists_it(tmp_path, monkeypatch, categories):
+@pytest.mark.parametrize("op_latency_only", [False, True])
+def test_a_configuration_id_constrains_only_the_category_that_lists_it(
+    tmp_path, monkeypatch, categories, op_latency_only
+):
     seen = {}
 
     def fake_ids(pin_, transport, category, out=None):
+        assert not op_latency_only or category == "op-latency"
         return {"cfg-fpm": {"cfg-a", "cfg-b"}, "cfg-op": {"cfg-x"}}.get(
             {"fpm": "cfg-fpm", "op-latency": "cfg-op"}[category], set()
         )
@@ -556,13 +843,33 @@ def test_a_configuration_id_constrains_only_the_category_that_lists_it(tmp_path,
 
     monkeypatch.setattr(ensure_mod, "_category_configuration_ids", fake_ids)
     monkeypatch.setattr(ensure_mod, "_ensure_category", fake_ensure_category)
-    ensure_data(CONFIG, DataPin(local_root=tmp_path, categories=categories, configuration_id="cfg-b"))
-    assert seen == {"fpm": "cfg-b", "op-latency": None}
+    ensure_data(
+        CONFIG,
+        DataPin(local_root=tmp_path, categories=categories, configuration_id="cfg-b"),
+        op_latency_only=op_latency_only,
+    )
+    assert seen == ({"op-latency": None} if op_latency_only else {"fpm": "cfg-b", "op-latency": None})
     seen.clear()
-    ensure_data(CONFIG, DataPin(local_root=tmp_path, categories=categories, configuration_id="cfg-x"))
-    assert seen == {"fpm": None, "op-latency": "cfg-x"}
-    with pytest.raises(MissingDataError, match=r"cfg-nope is not in any category of the pin"):
-        ensure_data(CONFIG, DataPin(local_root=tmp_path, categories=categories, configuration_id="cfg-nope"))
+    ensure_data(
+        CONFIG,
+        DataPin(local_root=tmp_path, categories=categories, configuration_id="cfg-x"),
+        op_latency_only=op_latency_only,
+    )
+    assert seen == ({"op-latency": "cfg-x"} if op_latency_only else {"fpm": None, "op-latency": "cfg-x"})
+    if op_latency_only:
+        seen.clear()
+        ensure_data(
+            CONFIG,
+            DataPin(local_root=tmp_path, categories=categories, configuration_id="cfg-nope"),
+            op_latency_only=op_latency_only,
+        )
+        assert seen == {"op-latency": None}  # ownership validation waits for full construction
+    else:
+        with pytest.raises(MissingDataError, match=r"cfg-nope is not in any category of the pin"):
+            ensure_data(
+                CONFIG,
+                DataPin(local_root=tmp_path, categories=categories, configuration_id="cfg-nope"),
+            )
 
 
 def test_a_single_category_pin_keeps_its_plain_configuration_id_behavior(tmp_path, monkeypatch):
@@ -791,3 +1098,41 @@ def test_retired_pin_guidance_preserves_the_available_commit():
     assert resolve_ref(RETIRED_FPM_REPO, "main").repo == PUBLIC_REPO
     hint = retired_repo_hint(RETIRED_FPM_REPO)
     assert "unsupported by ensure_data" in hint and "commit and artifacts remain available" in hint
+
+
+def test_xet_reconstruction_does_not_exhaust_a_shared_exact_download_allowance(tmp_path, files, monkeypatch):
+    from types import SimpleNamespace
+
+    from huggingface_hub.utils._xet_progress_reporting import XetDownloadProgressReporter
+
+    from aisim_core.data.ensure import data_download_budget
+    from aisim_core.data.fetch import HfTransport
+
+    cap = sum(len(content) for content in files.values())
+
+    def download(*, filename, local_dir, tqdm_class, **_):
+        content = files[filename]
+        with XetDownloadProgressReporter(
+            reconstruction_desc=filename, total=len(content), log_level=100, name="test.xet", tqdm_class=tqdm_class
+        ) as reporter:
+            reporter.update_progress(
+                SimpleNamespace(
+                    total_bytes_completed=len(content),
+                    total_transfer_bytes_completed=4 * len(content) // 5,
+                    total_bytes_completion_rate=100,
+                    total_transfer_bytes_completion_rate=80,
+                    total_bytes=len(content),
+                )
+            )
+        path = Path(local_dir) / filename
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+        return str(path)
+
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", download)
+    monkeypatch.setattr(HfTransport, "file_size", lambda self, repo, sha, path: len(files[path]))
+    transport = HfTransport(token=False)
+    with data_download_budget():
+        first = ensure_data(CONFIG, pin(tmp_path, max_bytes=cap), transport=transport)
+        second = ensure_data({**CONFIG, "model": "m2"}, pin(tmp_path, max_bytes=cap), transport=transport)
+    assert first.downloaded_bytes + second.downloaded_bytes == cap
