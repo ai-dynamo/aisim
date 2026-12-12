@@ -2116,7 +2116,7 @@ def _kv_layout_id(
             for name in ("backend_version", "pp", "dcp", "kvcache_quant_mode", "attention_backend")
         },
     }
-    if backend_version is not None:
+    if backend_version:
         identity["backend_version"] = backend_version
     return json.dumps({k: v for k, v in identity.items() if v is not None}, sort_keys=True, separators=(",", ":"))
 

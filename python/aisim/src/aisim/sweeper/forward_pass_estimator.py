@@ -228,7 +228,7 @@ def require_agreed_estimator_versions(
 ) -> str | None:
     """Compare deployment releases without changing immutable fitted identities."""
     known = {role: config for role, config in configs.items() if config["backend_version"] != UNKNOWN_IDENTITY}
-    if len(known) < 2:
+    if len(configs) < 2:
         # Standalone fitted estimators need no additional data or policy.
         return next((config["backend_version"] for config in known.values()), None)
     versions = {}
@@ -240,7 +240,7 @@ def require_agreed_estimator_versions(
             resolve_estimator_policy_alias(config, role)
         versions[role] = config["backend_version"]
     require_agreed_backend_versions(versions)
-    return next(iter(versions.values()))
+    return next(iter(versions.values()), None)
 
 
 def prepare_snapshot_companion(config: dict[str, Any], role: str) -> dict[str, Any]:

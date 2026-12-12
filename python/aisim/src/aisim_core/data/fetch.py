@@ -70,6 +70,10 @@ class _AliasTransport:
         probe = getattr(self.transport, "file_size", None)
         return None if probe is None else probe(repo, sha, self.reference.path(path))
 
+    @property
+    def received_bytes(self):
+        return getattr(self.transport, "received_bytes", None)
+
 
 def _resolve_source(repo, revision, transport, category=None):
     # An ensure call can share the aliased transport across categories. Only FPM artifacts moved under data/fpm/.
@@ -170,6 +174,9 @@ class Transport(Protocol):
         A transport that cannot stop an oversized transfer while receiving it (it finishes the whole download before
         yielding) may also offer ``file_size(repo, sha, path) -> int | None``: the planner asks it for the size of a
         file that declares none, before any transfer starts.
+
+        A buffered transport may expose a monotonic ``received_bytes`` counter
+        to account for bytes received before yielding, including failed transfers.
         """
 
 
@@ -181,6 +188,7 @@ class HfTransport:
 
     def __init__(self, token: str | bool | None = None):
         self._token = token
+        self.received_bytes = 0
 
     def resolve_revision(self, repo: str, revision: str) -> str:
         from huggingface_hub import HfApi
@@ -200,6 +208,16 @@ class HfTransport:
 
     def open_file(self, repo: str, sha: str, path: str) -> Iterator[bytes]:
         from huggingface_hub import hf_hub_download
+        from huggingface_hub.utils import tqdm
+
+        transport = self
+
+        class TransferProgress(tqdm):
+            def update(self, n=1):
+                # Count before yielding, including retries and failures inside
+                # hf_hub_download. A progress reset does not refund traffic.
+                transport.received_bytes += max(n, 0)
+                return super().update(n)
 
         # hf_hub_download handles auth, retries and resumable transfer; the
         # temporary copy is streamed into our own cache and removed.
@@ -211,6 +229,7 @@ class HfTransport:
                 revision=sha,
                 token=self._token,
                 local_dir=scratch,
+                tqdm_class=TransferProgress,
             )
             with open(local, "rb") as stream:
                 while chunk := stream.read(_CHUNK):

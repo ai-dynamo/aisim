@@ -740,12 +740,12 @@ def _pin_engine_identity(value: dict[str, Any], snapshots: list[SnapshotRole]) -
     # in the individual role requests rather than imposing it on restoration.
     owner = next((snapshot for snapshot in known if snapshot.identity["backend_version"] not in aliases), None)
     owner = owner or (known[0] if known else snapshots[0])
-    version = owner.identity["backend_version"]
+    version = versions.get(owner.role, owner.identity["backend_version"])
     current = value.get("backend_version")
     if isinstance(current, dict):
         current = current.get(backend)
     if version != UNKNOWN:
-        if current in aliases and version not in aliases:
+        if current in aliases and current != version:
             value["snapshot_version_alias"] = current
             for snapshot in snapshots:
                 controls = value["role_estimator_controls"][snapshot.role]
@@ -760,6 +760,17 @@ def _pin_engine_identity(value: dict[str, Any], snapshots: list[SnapshotRole]) -
             # Companion policies depend on concrete candidate topology and
             # constructor root selection, including each AFD pool. Check the
             # original alias in ForwardPassEstimatorResolver before replay.
+            if version in aliases:
+                controls = value["role_estimator_controls"][owner.role]
+                version = resolve_snapshot_version(
+                    current,
+                    version,
+                    system=value.get(f"{owner.role}_hardware_sku") or value["hardware_sku"],
+                    backend=backend,
+                    roots=controls.get("systems_paths", value.get("systems_paths")),
+                    role=owner.role,
+                    concrete=True,
+                )
             current = version
         if current is not None and str(current).strip() != version:
             if version in aliases:

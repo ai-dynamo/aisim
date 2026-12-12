@@ -2359,6 +2359,96 @@ def test_shared_g2_pool_uses_concrete_snapshot_release(tmp_path):
 
 
 @pytest.mark.parametrize("command", ["predict", "recommend"])
+@pytest.mark.parametrize("companion", ["snapshot", "learned"])
+def test_original_alias_is_checked_on_every_snapshot_and_companion(tmp_path, command, companion):
+    model = _synthetic_alias_model(tmp_path)
+    raw = _planner_request(None)
+    raw["engine"].update(model=model, backend_version="next")
+    for role in ("prefill", "decode"):
+        policy = _policy_root(tmp_path / f"{role}-policy", current="1.0")
+        # `next` is fleet-wide within each policy root, including hardware
+        # other than the deployed SKU. Only decode has a newer release.
+        if role == "decode":
+            (policy / "other.yaml").write_text("data_dir: data/other\n")
+            newer = policy / "data" / "other" / "gemm" / "vllm" / "2.0"
+            newer.mkdir(parents=True)
+            (newer / "gemm.parquet").touch()
+        if role == "prefill" or companion == "snapshot":
+            snapshot = _synthetic_alias_snapshot(tmp_path, model, role, "current", backend="vllm")
+            timing = {"estimator_config": {"state_snapshot": {"path": str(snapshot)}}}
+        else:
+            artifact = _frozen_forest(tmp_path / "decode.json", role)
+            timing = {
+                "estimation_mode": "fpm_learned",
+                "estimator_config": {"fpm_learned": {"artifact_path": str(artifact), "adaptation": "frozen"}},
+            }
+        raw["engine"]["workers"][role].update(
+            parallelism=deepcopy(_DECODE_SHAPE),
+            timing={**timing, "systems_paths": [str(policy)]},
+            kv_cache={"block_size": _BLOCK, "capacity": {"type": "fixed", "blocks": 1024}},
+        )
+    if command == "predict" or companion == "snapshot":
+        with pytest.raises(ValueError, match="decode|inconsistent backend versions"):
+            _compile_alias_request(raw, command)
+    else:
+        result = _planner_run(raw)
+        assert result.counts.feasible == 0
+        assert any("backend versions" in record.reason for record in result.candidates)
+
+
+@pytest.mark.parametrize("decode_version", ["previous", "unknown"])
+def test_recommendation_replays_the_agreed_release_with_saved_role_spellings(tmp_path, decode_version):
+    model = _synthetic_alias_model(tmp_path)
+    raw = _planner_request(None)
+    raw["engine"]["model"] = model
+    for role, version in (("prefill", "current"), ("decode", decode_version)):
+        policy = _policy_root(
+            tmp_path / f"{role}-policy", current="1.0" if role == "prefill" else "2.0", previous="1.0"
+        )
+        if version == "unknown":
+            (policy / "query_versions.yaml").unlink()
+        snapshot = _synthetic_alias_snapshot(tmp_path, model, role, version, backend="vllm")
+        raw["engine"]["workers"][role].update(
+            parallelism=deepcopy(_DECODE_SHAPE),
+            timing={"systems_paths": [str(policy)], "estimator_config": {"state_snapshot": {"path": str(snapshot)}}},
+        )
+    result = _planner_run(raw)
+    assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+    [candidate] = result.selected_candidates
+    assert candidate.prediction_config["engine"]["backend_version"] == "1.0"
+    deployment = prediction_to_replay_spec(
+        CorePredictionConfig.model_validate(candidate.prediction_config)
+    ).backend_deployment
+    assert deployment.prefill_engine_args["timing_model"]["config"]["backend_version"] == "current"
+    assert deployment.decode_engine_args["timing_model"]["config"]["backend_version"] == decode_version
+    replayed = _replay(candidate.prediction_config)
+    assert replayed.metrics["completed_requests"] == 8
+    for metric in ("mean_ttft_ms", "mean_tpot_ms"):
+        assert replayed.metrics[metric] == candidate.metrics[metric]
+
+
+def test_shared_g2_pool_rejects_distinct_rank_versions_without_deployment_version(tmp_path):
+    model = _synthetic_alias_model(tmp_path)
+    raw = _planner_request(None)
+    raw["engine"]["model"] = model
+    for role, version in (("prefill", "1.0"), ("decode", "2.0")):
+        snapshot = _synthetic_alias_snapshot(tmp_path, model, role, version, backend="vllm")
+        raw["engine"]["workers"][role].update(
+            parallelism=deepcopy(_DECODE_SHAPE),
+            timing={"estimator_config": {"state_snapshot": {"path": str(snapshot)}}},
+            kv_cache={
+                "block_size": _BLOCK,
+                "bytes_per_token": 131072,
+                "host_offload": {"scope": "cluster_shared", "num_host_blocks": 4096},
+            },
+        )
+    prediction = _alias_prediction(raw)
+    assert prediction_to_replay_spec(prediction).backend_deployment.backend_version == ""
+    with pytest.raises(RuntimeError, match="cluster_shared host_offload participants are incompatible"):
+        _replay(prediction.model_dump(mode="json"))
+
+
+@pytest.mark.parametrize("command", ["predict", "recommend"])
 @pytest.mark.parametrize("mode", ["aggregated", "disaggregated"])
 def test_snapshot_alias_policy_uses_deployed_hardware_for_unknown_system(tmp_path, command, mode):
     model = _synthetic_alias_model(tmp_path)

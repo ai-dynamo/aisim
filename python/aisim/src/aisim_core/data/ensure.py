@@ -571,9 +571,23 @@ class _CountingTransport:
         return getattr(self.transport, name)
 
     def open_file(self, repo, sha, path):
-        for chunk in self.transport.open_file(repo, sha, path):
-            self.downloaded_bytes += len(chunk)
-            yield chunk
+        before = getattr(self.transport, "received_bytes", None)
+        yielded = charged = 0
+
+        def charge():
+            nonlocal charged
+            received = yielded if before is None else max(yielded, self.transport.received_bytes - before)
+            self.downloaded_bytes += received - charged
+            charged = received
+
+        try:
+            for chunk in self.transport.open_file(repo, sha, path):
+                yielded += len(chunk)
+                charge()
+                yield chunk
+        finally:
+            # Hub downloads may fail before yielding their first chunk.
+            charge()
 
 
 def _fetch_preselection(fetcher, category, pin, transport, out):

@@ -6,6 +6,7 @@
 import hashlib
 import json
 import shutil
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
@@ -142,6 +143,51 @@ def test_failed_fetches_keep_the_request_download_allowance(tmp_path, files, fai
         assert "selection is the rest" not in str(error.value)
         assert transport.received <= cap
     # A new independent request gets its own allowance and reuses valid files.
+    ensure_data(CONFIG, limited, transport=transport)
+
+
+@pytest.mark.parametrize("target", ["catalog/fpm.json", "fpm/m1/data.parquet"])
+def test_hub_failure_before_yield_keeps_the_request_download_allowance(tmp_path, files, monkeypatch, target):
+    from aisim_core.data.ensure import data_download_budget
+    from aisim_core.data.fetch import HfTransport, TransferError
+
+    total = ensure_data(CONFIG, pin(tmp_path / "measure"), transport=FakeTransport(files)).downloaded_bytes
+    partial = len(files[target]) // 2
+    cap = total + partial // 2
+    received = 0
+    interrupted = False
+
+    def download(*, filename, local_dir, tqdm_class=None, **_):
+        nonlocal received, interrupted
+        # Hub reports received bytes before open_file can yield anything,
+        # including transfers that fail inside hf_hub_download.
+        with tqdm_class(total=len(files[filename]), disable=True) if tqdm_class else nullcontext() as progress:
+            if filename == target and not interrupted:
+                interrupted = True
+                received += partial
+                if progress is not None:
+                    progress.update(partial)
+                raise OSError("synthetic Hub connection failure before yielding")
+            received += len(files[filename])
+            if progress is not None:
+                progress.update(len(files[filename]))
+        path = Path(local_dir) / filename
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(files[filename])
+        return str(path)
+
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", download)
+    monkeypatch.setattr(HfTransport, "file_size", lambda self, repo, sha, path: len(files[path]))
+    transport = HfTransport(token=False)
+    limited = pin(tmp_path / "limited", max_bytes=cap)
+    with data_download_budget():
+        with pytest.raises(TransferError if target.endswith(".parquet") else OSError, match="before yielding"):
+            ensure_data(CONFIG, limited, transport=transport)
+        with pytest.raises(DataTooLargeError) as error:
+            ensure_data(CONFIG, limited, transport=transport)
+        assert f"{received} bytes of this pin were already charged" in str(error.value)
+        assert received <= cap
+    # A new request can finish using the files verified before the failure.
     ensure_data(CONFIG, limited, transport=transport)
 
 

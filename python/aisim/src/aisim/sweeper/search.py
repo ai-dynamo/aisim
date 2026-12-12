@@ -47,10 +47,10 @@ from ..aiperf_metrics import AIPerfMetric, NoSamplesError, metric_value
 from ..power import POWER_FIELDS, normalize_power_summary
 from ..resources import ResourceLimitError
 from .config import Candidate, OptimizationGoal, OptimizationTarget, SmartSearchConfig
-from .deploy import InfeasibleEngineSetting, build_backend_deployment
+from .deploy import InfeasibleEngineSetting, _role_hardware_sku, build_backend_deployment
 from .discovery import resolve_providers
 from .epd import add_encoder_choices, apply_encoder_overlay, language_replay_key, resolve_encoder_catalog
-from .forward_pass_estimator import ForwardPassEstimatorResolver
+from .forward_pass_estimator import ForwardPassEstimatorResolver, require_agreed_estimator_versions
 from .kv_estimate import resolve_backend_version
 from .kv_load import InfeasibleKVCapacity, check_grouped_window_startup, resolve_kv_load
 from .model_hw import FixedCapacityResolver
@@ -629,9 +629,10 @@ def _materialize_one(
         else:
             # A role whose regression or learned model does not know the version
             # leaves it to another role, or to the candidate's own resolution.
-            known_versions = [
-                spec.backend_version for spec in forward_pass_estimators.values() if spec.backend_version != "unknown"
-            ]
+            agreed_version = require_agreed_estimator_versions(
+                {role: spec.config for role, spec in forward_pass_estimators.items()},
+                hardware_by_role={role: _role_hardware_sku(sample, role) for role in forward_pass_estimators},
+            )
             # An artifact validates its authored spelling exactly. Snapshots
             # can restore through an equivalent literal, which also keeps an
             # explicit dataset pin independent of the ambient alias policy.
@@ -646,11 +647,7 @@ def _materialize_one(
                 None,
             )
             backend_version = (
-                artifact_alias
-                or next(
-                    (version for version in known_versions if version not in {"current", "previous", "next"}),
-                    next(iter(known_versions), None),
-                )
+                artifact_alias or agreed_version
                 if forward_pass_estimators
                 else config.search_space.requested_backend_version(selection["backend"])
             )
