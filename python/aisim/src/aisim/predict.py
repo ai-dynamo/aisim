@@ -126,6 +126,8 @@ def run_prediction(
         config,
         adapter_specs=adapter_specs,
         execution_mode=execution_mode,
+        # A prediction of a recurrent-state model does not stop for missing state geometry.
+        estimate_missing_state_cache=True,
     )
     runner_factory.capabilities().require_compatible(spec)
     if output_requirements is None:

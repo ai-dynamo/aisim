@@ -58,7 +58,7 @@ All paths below are under `engine.workers.<role>.kv_cache`.
 | `hicache` | Unset (off) | Rejected | SGLang host KV cache for aggregated prediction; see [SGLang HiCache](#sglang-hicache). |
 | `g3_offload` | Unset (off) | Rejected | G3 block; see [G3 offload](#g3-offload). |
 | `kvcr` | Unset (off) | Rejected | KVCR block; see [KVCR peer fetch](#kvcr-peer-fetch). |
-| `state_cache` | Unset (off) | MTP depth search | Recurrent-state block; see [state cache](#state-cache). |
+| `state_cache` | Unset (off; a Kimi K3 prediction [estimates it](#default-estimate-for-kimi-k3)) | MTP depth search | Recurrent-state block; see [state cache](#state-cache). |
 | `prefix_match_unit` | Unset | Fixed with an MTP depth search and state cache | Prefix-matching granularity with `state_cache`. For a grouped FPM cache with prefix caching, it is the profile's `hash_block_size_tokens`: unset uses it, and a set value must equal it. See [grouped caches](#other-cache-modes). |
 
 The block-size defaults above are simulation defaults. When a Sweeper candidate's
@@ -963,6 +963,16 @@ from aisim_core.sdk import estimate_state_cache
 state = estimate_state_cache("moonshotai/Kimi-K3", tp_size=8, kvcache_quant_mode="fp8", block_size=128)
 ```
 
+With `parallelism.decode_context` above 1, `block_size` is the logical block.
+vLLM widens the page by the decode CP width, so each rank stores
+`block_size / decode_context` of a block's tokens. The inferred
+`bytes_per_token` is then the rank's rate, and a state pads to the rank's page.
+`block_size` must be a multiple of 16 tokens on every rank. For example, TP8
+with FP8 KV, `decode_context: 8` and `block_size: 12288` resolves to 1,728
+bytes per token and a 61,046,784-byte state: the bytes of a 1,536-token block
+without decode CP. A numeric `bytes_per_token` is already the rank's rate. The
+SDK takes the width as `dcp_size`.
+
 Kimi K3.1 requires explicit state accounting at the native Replay entry point,
 including fixed-capacity configurations and saved estimators. Supply manual
 `state_cache.bytes_per_request` with numeric token geometry under the vLLM G1
@@ -1088,6 +1098,41 @@ for requests without speculative decoding. A
 [grouped cache](#other-cache-modes) uses the processed token count on prefill
 and decode workers. Aggregated workers use the computed count for a state hit
 and scheduler steps for their working-state copies.
+
+### Default estimate for Kimi K3
+
+Native Replay refuses Kimi K3 without request-state geometry, because token KV
+capacity does not hold the KDA state. `aisim predict` therefore sizes the state
+itself when a Kimi K3 configuration sets no `state_cache`. The result is the
+one `state_cache: {}` resolves, and the same rules apply, such as fixed
+capacity. The prediction then:
+
+- prints a warning that names the estimated bytes per request per rank and the
+  blocks they take;
+- reports the geometry in `prediction.json` under `state_cache.<role>`, with
+  `source: default_estimate` and the warning text. An authored `state_cache: {}`
+  reports `source: inferred`, and authored bytes report `source: overridden`.
+
+The estimate comes from the checkpoint and vLLM's allocation rules, not from a
+measurement of the deployment. A timing profile, including a published FPM
+profile, does not record the state an engine allocated. Treat results that
+depend on cache capacity, such as the admitted concurrency of a full pool, as
+unverified. To replace the estimate, read the state allocation from the running
+engine and set `state_cache.bytes_per_request` with numeric `block_size` and
+`bytes_per_token`. Please contribute a measured allocation, with the deployment
+it came from, through an AISim issue or pull request
+([contributing](../../../CONTRIBUTING.md)), so that AISim can publish it with
+the profile.
+
+`fallback_policy` selects the timing estimator. It does not govern this memory
+estimate, which also applies under `fallback_policy: deny`.
+
+The default applies to the vLLM backend with the default timing model, on
+every replayed worker or on none. These cases keep the native check and need
+explicit geometry: Kimi K3.1, another backend, a custom timing model, a
+configuration with `engine.fpm_profile` (the profile's memory resources decide)
+and `aisim recommend`. A configuration that the estimate cannot size reports
+the rule it does not meet.
 
 ### State pool from recorded runtime memory
 

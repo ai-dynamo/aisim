@@ -539,6 +539,45 @@ def test_k3_state_estimator_resolves_attention_geometry(controls, block_size, to
     assert result["padding_bytes_per_request"] == state_bytes - 56171520
 
 
+def test_k3_state_estimator_pads_to_the_decode_cp_rank_page():
+    from aisim_core.sdk import estimate_state_cache
+
+    controls = {"tp_size": 8, "kvcache_quant_mode": "fp8"}
+    physical = estimate_state_cache("moonshotai/Kimi-K3", block_size=1536, **controls)
+    # vLLM widens the logical page by the DCP width: 12,288 logical tokens are 1,536 on each of 8 ranks.
+    logical = estimate_state_cache("moonshotai/Kimi-K3", block_size=12288, dcp_size=8, **controls)
+    assert (logical["block_size"], logical["kv_bytes_per_token"], logical["dcp_size"]) == (12288, 1728, 8)
+    assert logical["block_size"] * logical["kv_bytes_per_token"] == 1536 * physical["kv_bytes_per_token"]
+    for field in ("bytes_per_request", "raw_bytes_per_request", "padded_bytes_per_layer"):
+        assert logical[field] == physical[field]
+    assert logical["bytes_per_request"] == 61046784
+    # DCP1 keeps its report shape.
+    assert "dcp_size" not in physical
+    # An unset block size requests vLLM's 64 tokens on each rank.
+    unset = estimate_state_cache("moonshotai/Kimi-K3", dcp_size=8, **controls)
+    assert (unset["block_size"], unset["bytes_per_request"]) == (8 * 1472, 58503168)
+    # An authored token rate is already the rank's rate.
+    authored = estimate_state_cache(
+        "moonshotai/Kimi-K3", tp_size=8, block_size=12288, dcp_size=8, kv_bytes_per_token=1728
+    )
+    assert authored["bytes_per_request"] == 61046784
+
+
+@pytest.mark.parametrize(
+    "controls,error",
+    [
+        ({"dcp_size": 3}, "dcp_size must divide tp_size"),
+        ({"dcp_size": 0}, "dcp_size must be an integer"),
+        ({"dcp_size": 8, "block_size": 1600}, "multiple of 16 tokens on each of 8 decode context ranks"),
+    ],
+)
+def test_k3_state_estimator_rejects_unusable_decode_cp(controls, error):
+    from aisim_core.sdk import estimate_state_cache
+
+    with pytest.raises(ValueError, match=error):
+        estimate_state_cache("moonshotai/Kimi-K3", tp_size=8, kvcache_quant_mode="fp8", **controls)
+
+
 @pytest.mark.parametrize(
     "model,controls,row,token_bytes,state_bytes,raw_state_bytes",
     [
@@ -642,6 +681,123 @@ def test_auto_pd_state_resolves_each_role_and_transfer_bytes(auto_k3_payload, fo
     assert prefill_args["kv_transfer_bytes_per_token"] == decode_args["kv_transfer_bytes_per_token"] == 27648
     for role in ("prefill", "decode"):
         assert deployment.performance_model_metadata[role]["state_cache"]["source"] == "inferred"
+
+
+_FIXED_TIMING = {"type": "fixed", "prefill_ms": 1, "decode_ms": 1}
+
+
+@pytest.fixture
+def k3_without_state(auto_k3_payload):
+    """Kimi K3 under the timing model for which native Replay requires request state, with no state_cache."""
+    worker = auto_k3_payload["engine"]["workers"]["aggregated"]
+    del worker["kv_cache"]["state_cache"]
+    worker["kv_cache"]["capacity"] = {"type": "fixed", "blocks": 8}
+    worker["timing"] = {"type": "default"}
+    return auto_k3_payload
+
+
+def _default_estimate(payload):
+    with pytest.warns(UserWarning, match="No measurement of this deployment confirms the estimate"):
+        return prediction_to_replay_spec(
+            CorePredictionConfig.model_validate(payload), estimate_missing_state_cache=True
+        ).backend_deployment
+
+
+def test_prediction_estimates_missing_k3_state_and_reports_it(k3_without_state):
+    config = CorePredictionConfig.model_validate(k3_without_state)
+    # Only a prediction asks for the estimate; every other caller leaves the refusal to native Replay.
+    assert "state_cache" not in prediction_to_replay_spec(config).backend_deployment.agg_engine_args
+
+    deployment = _default_estimate(k3_without_state)
+    authored = copy.deepcopy(k3_without_state)
+    authored["engine"]["workers"]["aggregated"]["kv_cache"]["state_cache"] = {}
+    expected = prediction_to_replay_spec(CorePredictionConfig.model_validate(authored)).backend_deployment
+    # The estimate is the one an authored `state_cache: {}` resolves.
+    assert deployment.agg_engine_args == expected.agg_engine_args
+    assert deployment.agg_engine_args["state_cache"] == {"bytes_per_request": 61046784}
+    info = dict(deployment.performance_model_metadata["aggregated"]["state_cache"])
+    assert info.pop("source") == "default_estimate"
+    assert "61046784 bytes per request per rank (3 cache blocks)" in info.pop("warning")
+    inferred = dict(expected.performance_model_metadata["aggregated"]["state_cache"])
+    assert inferred.pop("source") == "inferred"
+    assert info == inferred
+
+
+def test_default_state_estimate_uses_the_decode_cp_rank_geometry(k3_without_state):
+    # The published Kimi K3 TP8+DCP8 profile: 2,175 usable blocks of 12,288 logical tokens, 1,536 on each rank.
+    worker = k3_without_state["engine"]["workers"]["aggregated"]
+    worker["parallelism"] = {"tensor": 8, "moe_tensor": 8, "moe_expert": 1, "decode_context": 8}
+    worker["kv_cache"].update(block_size=12288, capacity={"type": "fixed", "blocks": 2175})
+    worker["timing"] = {"type": "default", "kvcache_quant_mode": "fp8"}
+    deployment = _default_estimate(k3_without_state)
+    args = deployment.agg_engine_args
+    assert (args["block_size"], args["kv_cache_bytes_per_token"], args["num_gpu_blocks"]) == (12288, 1728, 2175)
+    assert args["state_cache"] == {"bytes_per_request": 61046784}
+    info = deployment.performance_model_metadata["aggregated"]["state_cache"]
+    assert (info["source"], info["state_blocks"], info["dcp_size"]) == ("default_estimate", 3, 8)
+
+
+def test_default_state_estimate_sizes_both_pd_roles(k3_without_state):
+    _to_pd(k3_without_state, kv_transfer={"bytes_per_token": "auto", "bandwidth_gb_per_second": 50})
+    with pytest.warns(UserWarning, match="worker sets no kv_cache.state_cache") as caught:
+        deployment = prediction_to_replay_spec(
+            CorePredictionConfig.model_validate(k3_without_state), estimate_missing_state_cache=True
+        ).backend_deployment
+    # One warning for each role, because each role sizes its own state.
+    assert sorted(str(warning.message).split(" worker sets no ")[0].rsplit(" ", 1)[1] for warning in caught) == [
+        "decode",
+        "prefill",
+    ]
+    for role, args in (("prefill", deployment.prefill_engine_args), ("decode", deployment.decode_engine_args)):
+        assert args["state_cache"] == {"bytes_per_request": 61046784}
+        assert deployment.performance_model_metadata[role]["state_cache"]["source"] == "default_estimate"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        # A user-defined timing model has no checkpoint identity, so native Replay asks for no state.
+        lambda engine: engine["workers"]["aggregated"].update(timing=_FIXED_TIMING),
+        # DeepSeek V4 replays without a state cache unless the configuration asks for one.
+        lambda engine: engine.update(model=FLASH),
+    ],
+)
+def test_default_state_estimate_leaves_other_configurations_unchanged(k3_without_state, change, recwarn):
+    change(k3_without_state["engine"])
+    config = CorePredictionConfig.model_validate(k3_without_state)
+    deployment = prediction_to_replay_spec(config, estimate_missing_state_cache=True).backend_deployment
+    assert "state_cache" not in deployment.agg_engine_args
+    assert "state_cache" not in deployment.performance_model_metadata["aggregated"]
+    assert deployment == prediction_to_replay_spec(config).backend_deployment
+    assert not [warning for warning in recwarn if "state_cache" in str(warning.message)]
+
+
+def test_default_state_estimate_names_the_rule_it_cannot_meet(k3_without_state):
+    # `state_cache: {}` needs a fixed pool, and so does the default that stands in for it.
+    k3_without_state["engine"]["workers"]["aggregated"]["kv_cache"]["capacity"] = {"type": "default"}
+    config = CorePredictionConfig.model_validate(k3_without_state)
+    with pytest.raises(
+        ValueError, match="default estimate.* does not apply to this configuration: state_cache requires fixed capacity"
+    ):
+        prediction_to_replay_spec(config, estimate_missing_state_cache=True)
+
+
+def test_run_prediction_replays_k3_natively_on_the_default_estimate(k3_without_state):
+    from aisim.predict import run_prediction
+
+    # Formula-only timing needs a runtime identity, not operation tables.
+    k3_without_state["engine"].update(hardware="gb300", backend_version="0.32.0", database_mode="SOL")
+    k3_without_state["engine"]["workers"]["aggregated"]["parallelism"] = {"tensor": 8, "moe_tensor": 1, "moe_expert": 8}
+    k3_without_state["traffic"]["source"]["output_tokens"] = 2
+    k3_without_state["traffic"]["stop"]["requests"] = 2
+    config = CorePredictionConfig.model_validate(k3_without_state)
+    # Native Replay refuses the token-only cache that every other caller still compiles.
+    with pytest.raises(RuntimeError, match="requires explicit state_cache geometry"):
+        EngineReplayRunnerFactory().create(0).run(prediction_to_replay_spec(config))
+    with pytest.warns(UserWarning, match="reserves an estimated 61046784 bytes per request per rank"):
+        result = run_prediction(config, stack="engine", runner_factory=EngineReplayRunnerFactory())
+    assert (result.summary["completed_requests"], result.summary["total_output_tokens"]) == (2, 4)
+    assert result.native["state_cache"]["aggregated"]["source"] == "default_estimate"
 
 
 @pytest.mark.parametrize("role", ["aggregated", "prefill"])

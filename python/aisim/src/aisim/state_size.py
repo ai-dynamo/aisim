@@ -46,6 +46,8 @@ def resolve_state_size(engine: EnginePredictionConfig, worker: WorkerPredictionC
             mamba_cache_dtype=sizing.mamba_cache_dtype,
             indexer_cache_dtype=sizing.indexer_cache_dtype,
             num_speculative_tokens=engine.speculation.num_speculative_tokens if engine.speculation else engine.nextn,
+            # Decode CP divides the automatic token rate; an authored bytes_per_token is already per rank.
+            dcp_size=worker.parallelism.decode_context or 1,
         )
     if sizing.retention_interval is not None:
         if "sliding_window_lookahead_tokens" not in result:

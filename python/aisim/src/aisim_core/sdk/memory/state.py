@@ -20,6 +20,7 @@ def estimate_state_cache(
     mamba_cache_dtype: str = "auto",
     indexer_cache_dtype: str = "auto",
     num_speculative_tokens: int = 0,
+    dcp_size: int = 1,
 ) -> dict[str, Any]:
     """Resolve the physical block size and ONE state copy per rank.
 
@@ -41,6 +42,12 @@ def estimate_state_cache(
 
     State bytes include per-layer page padding, before pool-block rounding.
     ``num_speculative_tokens`` is metadata: it does not change a KDA copy's shape.
+
+    ``dcp_size`` is the decode context parallel width, for Kimi K3 only. Decode
+    CP stripes token KV, so ``block_size`` is the logical block and each rank
+    stores ``block_size / dcp_size`` of its tokens. The automatic token byte
+    rate is then the per-rank rate, and a KDA state pads to that per-rank
+    page. DeepSeek V4 sizing does not model decode CP and ignores this width.
     """
     from ..models import _architecture_to_model_family, _get_model_info
     from .deepseek_v4 import BLOCK_SIZE, deepseek_v4_state_cache
@@ -60,6 +67,7 @@ def estimate_state_cache(
         ("tp_size", tp_size, 1),
         ("pp_size", pp_size, 1),
         ("num_speculative_tokens", num_speculative_tokens, 0),
+        ("dcp_size", dcp_size, 1),
     ):
         _integer(name, value, minimum)
     if family == "DEEPSEEKV4":
@@ -87,6 +95,7 @@ def estimate_state_cache(
         kvcache_quant_mode=kvcache_quant_mode,
         mamba_cache_dtype=mamba_cache_dtype,
         num_speculative_tokens=num_speculative_tokens,
+        dcp_size=dcp_size,
     )
 
 
