@@ -1682,3 +1682,27 @@ def test_packed_snapshot_records_concrete_release_and_checks_request_policy(
         assert runner.run(spec).metrics["completed_requests"] == 8
     finally:
         runner.close()
+
+
+@pytest.mark.parametrize("remote", [False, True])
+def test_learned_policy_only_pin_supplies_hardware_and_validates_configuration_id(two_families, tmp_path, remote):
+    from aisim_core.data.fetch import Cache
+    from tests.unit.data.test_fetch import REPO, SHA, FakeTransport
+
+    config = {**CONFIG, "backend_version": "current", "estimation_mode": "fpm_learned"}
+    index = json.loads((two_families / "catalog/op-latency.json").read_text())
+    identity = index["entries"][0]["configuration_id"]
+    files = {p.relative_to(two_families).as_posix(): p.read_bytes() for p in two_families.rglob("*") if p.is_file()}
+    transport = FakeTransport(files) if remote else None
+    source = {"repo": REPO, "revision": SHA} if remote else {"local_root": two_families}
+    kwargs = {**source, "categories": ("op-latency",), "cache_dir": tmp_path / "cache"}
+    out = ensure_data(config, DataPin(**kwargs, configuration_id=identity), transport=transport, op_latency_only=True)
+    assert out.config["backend_version"] == "2.0"
+    root = Path(out.config["systems_paths"][0])
+    assert (root / "h200_sxm.yaml").is_file()
+    assert (root / "b200_sxm.yaml").is_file()
+    assert not list(Cache(tmp_path / "cache").root.rglob("*_perf.parquet"))
+    if remote:
+        assert all("/gemm/" not in name and "/attention/" not in name for name in transport.opened)
+    with pytest.raises(MissingDataError, match="configuration cfg-missing.*op-latency catalog"):
+        ensure_data(config, DataPin(**kwargs, configuration_id="cfg-missing"), transport=transport)

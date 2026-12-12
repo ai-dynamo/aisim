@@ -788,7 +788,9 @@ def _pin_engine_identity(value: dict[str, Any], snapshots: list[SnapshotRole]) -
                     )
             else:
                 raise _conflict(owner, "engine.backend_version", current, version)
-        value["backend_version"] = version
+        # A validated literal belongs to the deployment. Restoration receives
+        # each snapshot's saved spelling separately, in its role request.
+        value["backend_version"] = current if current is not None else version
 
     for name in ENGINE_MODEL_CONTROL_FIELDS:
         saved, owner = _agreed(

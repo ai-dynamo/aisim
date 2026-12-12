@@ -1062,3 +1062,41 @@ def test_retired_pin_guidance_preserves_the_available_commit():
     assert resolve_ref(RETIRED_FPM_REPO, "main").repo == PUBLIC_REPO
     hint = retired_repo_hint(RETIRED_FPM_REPO)
     assert "unsupported by ensure_data" in hint and "commit and artifacts remain available" in hint
+
+
+def test_xet_reconstruction_does_not_exhaust_a_shared_exact_download_allowance(tmp_path, files, monkeypatch):
+    from types import SimpleNamespace
+
+    from huggingface_hub.utils._xet_progress_reporting import XetDownloadProgressReporter
+
+    from aisim_core.data.ensure import data_download_budget
+    from aisim_core.data.fetch import HfTransport
+
+    cap = sum(len(content) for content in files.values())
+
+    def download(*, filename, local_dir, tqdm_class, **_):
+        content = files[filename]
+        with XetDownloadProgressReporter(
+            reconstruction_desc=filename, total=len(content), log_level=100, name="test.xet", tqdm_class=tqdm_class
+        ) as reporter:
+            reporter.update_progress(
+                SimpleNamespace(
+                    total_bytes_completed=len(content),
+                    total_transfer_bytes_completed=4 * len(content) // 5,
+                    total_bytes_completion_rate=100,
+                    total_transfer_bytes_completion_rate=80,
+                    total_bytes=len(content),
+                )
+            )
+        path = Path(local_dir) / filename
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+        return str(path)
+
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", download)
+    monkeypatch.setattr(HfTransport, "file_size", lambda self, repo, sha, path: len(files[path]))
+    transport = HfTransport(token=False)
+    with data_download_budget():
+        first = ensure_data(CONFIG, pin(tmp_path, max_bytes=cap), transport=transport)
+        second = ensure_data({**CONFIG, "model": "m2"}, pin(tmp_path, max_bytes=cap), transport=transport)
+    assert first.downloaded_bytes + second.downloaded_bytes == cap

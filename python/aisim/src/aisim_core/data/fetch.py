@@ -211,26 +211,43 @@ class HfTransport:
         from huggingface_hub.utils import tqdm
 
         transport = self
+        progress_bytes = 0
+        has_transfer_progress = False
 
         class TransferProgress(tqdm):
             def update(self, n=1):
-                # Count before yielding, including retries and failures inside
-                # hf_hub_download. A progress reset does not refund traffic.
-                transport.received_bytes += max(n, 0)
+                nonlocal progress_bytes
+                progress_bytes += max(n, 0)
                 return super().update(n)
+
+            def update_transfer(self, n):
+                nonlocal has_transfer_progress
+                has_transfer_progress = True
+                transport.received_bytes += max(n, 0)
+
+            def set_transfer_postfix_str(self, value, refresh=True):
+                self.set_postfix_str(value, refresh=refresh)
 
         # hf_hub_download handles auth, retries and resumable transfer; the
         # temporary copy is streamed into our own cache and removed.
         with tempfile.TemporaryDirectory(prefix="aisim-hf-") as scratch:
-            local = hf_hub_download(
-                repo_id=repo,
-                filename=path,
-                repo_type="dataset",
-                revision=sha,
-                token=self._token,
-                local_dir=scratch,
-                tqdm_class=TransferProgress,
-            )
+            try:
+                local = hf_hub_download(
+                    repo_id=repo,
+                    filename=path,
+                    repo_type="dataset",
+                    revision=sha,
+                    token=self._token,
+                    local_dir=scratch,
+                    tqdm_class=TransferProgress,
+                )
+            finally:
+                # Xet reports reconstruction and network traffic separately.
+                # Plain HTTP (and older Hub clients) only report file progress.
+                # Count failed attempts too, without charging reconstruction
+                # again when Xet has already reported the network bytes.
+                if not has_transfer_progress:
+                    transport.received_bytes += progress_bytes
             with open(local, "rb") as stream:
                 while chunk := stream.read(_CHUNK):
                     yield chunk

@@ -9,6 +9,7 @@ import json
 import os
 from copy import deepcopy
 from dataclasses import replace
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -37,7 +38,11 @@ def resolve_systems_paths(
 ) -> tuple[str, ...]:
     """Expand and validate request-scoped system roots without setting globals."""
 
-    from aisim_core.sdk.rust_engine_step import _ensure_dataset, _resolve_forward_pass_systems_paths
+    from aisim_core.sdk.rust_engine_step import (
+        _carries_state_snapshot,
+        _ensure_dataset,
+        _resolve_forward_pass_systems_paths,
+    )
 
     if dataset_config is not None:
         from aisim_core.data.ensure import pin_from_environment
@@ -46,6 +51,15 @@ def resolve_systems_paths(
         # Hardware/version/capacity preflight precedes topology enumeration. An operation-data pin is already
         # fully specified at that point; FPM pins need the complete candidate identity at best_available().
         if pin is not None and "op-latency" in pin.categories:
+            if _carries_state_snapshot(dataset_config.get("estimator_config")):
+                # Snapshot restoration skips dataset selection, but preflight
+                # still needs hardware for every worker in the deployment.
+                dataset_config = {
+                    **dataset_config,
+                    "estimation_mode": "fpm_learned",
+                    "fallback_policy": "deny",
+                    "estimator_config": {},
+                }
             ensured = _ensure_dataset(
                 {**dataset_config, "systems_paths": request_systems_paths(configured)}, pin, op_latency_only=True
             )
@@ -209,7 +223,11 @@ def resolve_estimator_policy_alias(config: dict[str, Any], role: str) -> None:
         if pinned is not None:
             config["backend_version"] = pinned
             return
-    roots = list(resolve_systems_paths(config.get("systems_paths")))
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+
+    # An unset root has a packaged policy even on hosts with no operation
+    # dataset. Honor explicit SDK/environment roots without composing that dataset.
+    roots = list(request_systems_paths(config.get("systems_paths"))) or [str(PACKAGED_SYSTEMS_DIR)]
     slots = get_version_slots(system, backend, roots, snapshot_backed=True) or {}
     if alias not in slots:
         raise ValueError(f"cannot resolve engine.backend_version={alias!r} for the {role} role on {system}")
@@ -266,12 +284,18 @@ def require_agreed_estimator_versions(
     return next(iter(versions.values()), None)
 
 
-def prepare_snapshot_companion(config: dict[str, Any], role: str) -> dict[str, Any]:
-    """Pin a learned companion after dataset selection, before artifact validation.
+@lru_cache(maxsize=128)
+def _learned_binding_version(path: str, source_digest: str | None, modified_ns: int, size: int, checkpoint: bool):
+    # Retain only one scalar per source revision, not a forest per candidate.
+    # The stat and normalized digest invalidate edits; Core checks the source
+    # digest again before trusting any of this artifact's identity or timings.
+    document = json.loads(Path(path).read_text())
+    identity = document.get("identity") if checkpoint else document.get("metadata", {}).get("identity")
+    return identity.get("backend_version") if isinstance(identity, dict) else None
 
-    Standalone SDK learned identities retain their authored version spelling;
-    only a deployment sharing a snapshot needs a common concrete version.
-    """
+
+def prepare_snapshot_companion(config: dict[str, Any], role: str) -> dict[str, Any]:
+    """Resolve a companion's release while retaining its immutable identity spelling."""
     if config.get("estimation_mode") != "fpm_learned" or config.get("backend_version") not in {
         "current",
         "previous",
@@ -282,9 +306,24 @@ def prepare_snapshot_companion(config: dict[str, Any], role: str) -> dict[str, A
 
     if _carries_state_snapshot(config.get("estimator_config")):
         return config
+    authored = config["backend_version"]
+    settings = config.get("estimator_config", {}).get("fpm_learned", {})
+    # Read only the binding's spelling. Core still validates the whole artifact,
+    # including its normalized source digest and every other identity field.
+    checkpoint = bool(settings.get("checkpoint_path"))
+    source = settings.get("checkpoint_path") or settings.get("artifact_path")
+    bound = None
+    if source is not None:
+        path = Path(source) / "manifest.json" if checkpoint else Path(source)
+        stat = path.stat()
+        bound = _learned_binding_version(
+            str(path.absolute()), settings.get("source_sha256"), stat.st_mtime_ns, stat.st_size, checkpoint
+        )
     ensured = _ensure_dataset(config, None)
     config = dict(ensured.config if ensured is not None else config)
     resolve_estimator_policy_alias(config, role)
+    if bound == authored:
+        config["backend_version"] = authored
     return config
 
 

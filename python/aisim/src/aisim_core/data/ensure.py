@@ -473,11 +473,22 @@ def ensure_data(
                 catalog_start = out.downloaded_bytes
                 if pin.local_root is not None:
                     try:
-                        _op_latency_index(Path(pin.local_root))
+                        index = _op_latency_index(Path(pin.local_root))
                     except (LoaderError, ValueError) as exc:
                         raise MissingDataError(f"the op-latency catalog is unusable: {exc}") from exc
                 else:
-                    _remote_category_index(pin, transport, category, out)
+                    index = _remote_category_index(pin, transport, category, out)
+                if (
+                    pin.configuration_id is not None
+                    and owner in (None, category)
+                    and pin.configuration_id not in {entry.configuration_id for entry in index.entries}
+                ):
+                    raise MissingDataError(f"configuration {pin.configuration_id} is not in the op-latency catalog")
+                # The op tree uses the package's hardware definitions beside
+                # its verified tables. Learned preflight needs those same
+                # definitions, without composing or fetching any tables.
+                if op_latency_only:
+                    out.config["systems_paths"] = [str(PACKAGED_SYSTEMS_DIR)]
                 downloaded = policy_bytes + out.downloaded_bytes - catalog_start
                 out.datasets[category] = {
                     "repo": pin.repo,

@@ -294,6 +294,17 @@ def _pin_estimator_version_aliases(
     # concrete release whose agreement was just checked.
     if agreed is not None and len(versions) > 1:
         versions = {agreed}
+    if unversioned and agreed in {"current", "previous", "next"}:
+        from .sweeper.forward_pass_estimator import resolve_estimator_policy_alias
+
+        known_role, known_config = next(iter(role_configs.items()))
+        policy = dict(known_config)
+        if policy.get("system") == UNKNOWN_IDENTITY:
+            policy["system"] = getattr(engine.workers, known_role).hardware or engine.hardware
+        resolve_estimator_policy_alias(policy, known_role)
+        # Replay must not interpret the known role's alias under an unknown
+        # role's unrelated policy. Keep that role's timing identity unknown.
+        versions = {policy["backend_version"]}
     if len(versions) > 1:
         raise ValueError(
             f"estimator version alias resolves to different backend versions across roles: {sorted(versions)}"

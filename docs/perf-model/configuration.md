@@ -1635,7 +1635,10 @@ predictions, including when another role uses an op-level estimator. Replay chec
 the resolved deployment version separately from that immutable timing identity and
 uses the concrete release in shared G2 layout identities. Policy resolution before
 artifact validation applies to learned companions of snapshots that record either
-a literal version or an alias.
+a literal version or an alias. An alias-bound companion keeps that authored
+spelling when Core validates its artifact; release agreement is checked separately.
+A caller's validated literal stays the deployment version in both Predict and
+Recommend, while each snapshot restores with its saved spelling.
 Roles that retain an alias in a fitted identity must still agree on its concrete
 deployment release; matching alias strings alone do not establish agreement.
 Once standalone learned artifacts on the same hardware system are validated,
@@ -1643,6 +1646,7 @@ one shared authored alias with no policy roots needs no further operation-data
 lookup for agreement or replay. Rootless learned roles on different systems
 resolve that alias under each system's policy and reject different releases;
 this policy lookup does not require operation tables.
+Without a pin or explicit roots it reads the packaged hardware/version policy.
 Packed snapshot data does not define this policy: it covers only the saved
 system and cannot establish the fleet-wide `next` slot. Ordinary roles must
 resolve the original alias to the same version through their actual estimator
@@ -1654,7 +1658,8 @@ when the pin names additional categories such as FPM. Preflight loads only the
 operation category; model construction still validates every pinned category.
 For explicit learned estimators with fallback denied, an operation
 pin supplies version policy without staging operation tables; other pinned
-categories are still validated.
+categories are still validated. Hardware preflight uses the same packaged hardware
+definitions as a composed operation root, without loading the default dataset.
 For a multi-category pin, preflight applies a configuration ID only when the
 operation index lists it. Other IDs are deferred to full construction, which
 checks their ownership across the pinned categories.
