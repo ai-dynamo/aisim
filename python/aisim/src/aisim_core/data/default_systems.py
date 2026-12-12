@@ -221,7 +221,8 @@ def _download_marker() -> Iterator[None]:
 
 
 def _download(transport: Transport, cache: Cache, repo: str, sha: str, f: PlannedFile) -> None:
-    cache.discard(repo, sha, f.path)
+    # ``store`` verifies a temporary file and atomically replaces the destination, so a file another cold-cache
+    # process verified after this one planned it stays in place if this transfer fails (as in ``fetch``).
     cache.store(repo, sha, f.path, transport.open_file(repo, sha, f.path), f)
 
 

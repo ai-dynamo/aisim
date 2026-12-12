@@ -3,6 +3,7 @@
 
 """The default systems root is composed from the pinned dataset, never from packaged tables."""
 
+import hashlib
 import importlib.util
 import re
 import shutil
@@ -13,6 +14,7 @@ import pytest
 
 from aisim_core.data import default_systems as ds
 from aisim_core.data.ensure import MissingDataError
+from aisim_core.data.fetch import Cache, PlannedFile, TransferError
 
 pytestmark = pytest.mark.unit
 
@@ -145,6 +147,28 @@ def test_default_download_transport_is_a_base_dependency():
         for requirement in project["dependencies"]
     }
     assert "huggingface_hub" in base
+
+
+def test_a_failed_transfer_keeps_a_file_another_process_verified(published, tmp_path):
+    """Two cold caches can plan the same file; the transfer that fails must not delete the copy the other verified."""
+    ds.default_systems_path(transport=DirTransport(published))  # the process that finished first
+    cache = Cache(tmp_path / "cache")
+    commit = cache.commit_root("o/n", SHA)
+    target = sorted(commit.rglob("*.parquet"))[0]
+    before = target.read_bytes()
+    planned = PlannedFile(
+        target.relative_to(commit).as_posix(), len(before), hashlib.sha256(before).hexdigest(), "artifact", False
+    )
+
+    class Reset(DirTransport):
+        def open_file(self, repo, sha, path):
+            yield before[:16]
+            raise ConnectionResetError("connection reset by peer")
+
+    with pytest.raises(TransferError):
+        ds._download(Reset(published), cache, "o/n", SHA, planned)  # the process that planned it before
+    assert target.read_bytes() == before
+    assert cache.valid("o/n", SHA, planned.path, planned)
 
 
 def test_a_first_use_download_is_announced_and_marked_for_the_supervisor(published, tmp_path, monkeypatch, capsys):
