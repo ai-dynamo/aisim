@@ -3750,7 +3750,10 @@ def test_probe_resume_cleans_retained_layout_and_starts_fresh_on_drift(tmp_path,
     assert executions == [("tp4", "prefill"), ("tp4", "decode")] * 2
 
 
-def test_legacy_instrumented_plan_archives_observations_with_rendered_layout(tmp_path):
+@pytest.mark.parametrize(
+    "resume,context_change", [(False, None), (True, None), (True, "launch"), (True, "bundle"), (True, "placement")]
+)
+def test_legacy_instrumented_plan_archives_observations_with_rendered_layout(tmp_path, resume, context_change):
     from collector.fpm_forward import cli, entry, repeatability, runner, runtime_probe
     from collector.fpm_forward.runtime_memory import saved_plan_sha256
     from collector.model_cases import build_collection_case_plan
@@ -3761,12 +3764,52 @@ def test_legacy_instrumented_plan_archives_observations_with_rendered_layout(tmp
     plan, overrides = entry.resolve_inputs(args, cases)
     saved = plan.to_dict()
     saved.pop("system_spec")
+    saved["runtime_observation"].pop("probe_context")
     saved["sha256"] = saved_plan_sha256(saved)
-    root = tmp_path / "legacy-formal"
-    root.mkdir()
+    artifacts = tmp_path / "legacy-formal"
+    root = artifacts / saved["sha256"][:16]
+    root.mkdir(parents=True)
     (root / "collection-plan.json").write_text(json.dumps(saved))
-    plan = repeatability.load_repeatability_source(root)
-    assert plan.system_spec is None
+    checkpoint = tmp_path / "fpm_forward.json"
+    completed = {"status": "passed", "attempt_id": "historical"}
+    checkpoint.write_text(
+        json.dumps(
+            {
+                "schema": runner.CHECKPOINT_SCHEMA,
+                "plan_sha256": saved["sha256"],
+                "cells": {plan.cells[0].cell_id: completed},
+            }
+        )
+    )
+    assert repeatability.load_repeatability_source(root).system_spec is None
+    if context_change is not None:
+        from dataclasses import replace
+
+        observation = plan.to_dict()["runtime_observation"]
+        context = observation["probe_context"]
+        if context_change == "launch":
+            context["launch"]["identity"]["model_revision"] = "f" * 40
+        elif context_change == "bundle":
+            context["bundle_sha256"] = "f" * 64
+        else:
+            context["node_layout"] = {"nodes": 2, "gpus_per_node": 2}
+        plan = replace(plan, _runtime_observation_json=json.dumps(observation))
+        before = checkpoint.read_bytes()
+        with pytest.raises(ValueError, match="probe context|node layout"):
+            runner.resume_legacy_profile_plan(plan, checkpoint, artifacts, smoke=False, generator_overrides=overrides)
+        assert checkpoint.read_bytes() == before
+        return
+    current_spec = plan.system_spec
+    if resume:
+        args.resume = True
+        args.checkpoint_dir = str(tmp_path)
+        args.fpm_artifact_root = str(artifacts)
+        plan, overrides = entry.resolve_run_inputs(args, cases)
+    else:
+        plan = repeatability.load_repeatability_source(root)
+    assert plan.system_spec == (current_spec if resume else None)
+    assert plan.to_dict() == saved
+    assert runner._load_checkpoint(checkpoint, plan, True)["cells"][plan.cells[0].cell_id] == completed
     parent = "legacy-parent"
     runtime_probe.prepare_collection_observations(plan, root, parent)
     cell = plan.cells[0]

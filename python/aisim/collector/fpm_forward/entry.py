@@ -253,6 +253,7 @@ def resolve_run_inputs(args: argparse.Namespace, case_plan) -> ResolvedFPMInputs
             Path(args.checkpoint_dir).expanduser().resolve() / filename,
             args.fpm_artifact_root or "fpm_forward_artifacts",
             smoke=args.smoke,
+            generator_overrides=overrides,
         )
     return plan, overrides
 

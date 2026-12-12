@@ -2302,15 +2302,20 @@ def _runtime_collection_summary(
 
 
 def resume_legacy_profile_plan(
-    plan: FPMCollectionPlan, checkpoint_path: Path, artifact_root: str | Path, *, smoke: bool
+    plan: FPMCollectionPlan,
+    checkpoint_path: Path,
+    artifact_root: str | Path,
+    *,
+    smoke: bool,
+    generator_overrides: dict[str, Any],
 ) -> FPMCollectionPlan:
-    """Reuse a verified historical plan when only the additive hardware freeze differs."""
+    """Keep historical identity while binding the newly verified hardware and probe evidence."""
     if checkpoint_path.is_file():
         previous = json.loads(checkpoint_path.read_text())
         digest = previous.get("plan_sha256")
         if isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) and digest != plan.sha256:
-            # Only the additive hardware freeze may differ. Load and verify the
-            # original plan, keeping its hash, completed cells and artifact root.
+            # Only additive hardware and probe-context fields may differ. Verify
+            # the original plan, keeping its hash, completed cells and artifact root.
             archived = Path(artifact_root).expanduser().resolve() / digest[:16]
             if smoke:
                 archived /= "smoke"
@@ -2323,9 +2328,30 @@ def resume_legacy_profile_plan(
                     historical = load_repeatability_source(archived, saved_plan=saved)
                     candidate = plan.to_dict()
                     candidate.pop("system_spec", None)
+                    observation = candidate.get("runtime_observation")
+                    if isinstance(observation, dict) and "probe_context" not in saved.get("runtime_observation", {}):
+                        from .runtime_probe import validate_collection_probe_launch
+
+                        # The old plan did not serialize probe placement. Verify
+                        # the additive context against its unchanged collection
+                        # inputs before excluding it from the legacy comparison.
+                        validate_collection_probe_launch(
+                            plan.runtime_launch,
+                            plan.runtime_instrumentation,
+                            model_path=plan.model_path,
+                            system=plan.system,
+                            backend=plan.backend,
+                            backend_version=plan.capability.aic_database_version,
+                            cells=plan.cells,
+                            options=plan.options,
+                            profile=plan.fpm_profile,
+                            generator_overrides=generator_overrides,
+                            system_spec=plan.system_spec,
+                            probe_context=observation.pop("probe_context", None),
+                        )
                     candidate["sha256"] = digest
                     if candidate == saved:
-                        return historical
+                        return replace(historical, _execution_system_spec_json=json.dumps(plan.system_spec))
     return plan
 
 
@@ -2768,7 +2794,9 @@ def _run_collection_impl(
     checkpoint_name = "fpm_forward_smoke.json" if smoke else "fpm_forward.json"
     checkpoint_path = Path(checkpoint_dir).expanduser().resolve() / checkpoint_name
     if resume:
-        plan = resume_legacy_profile_plan(plan, checkpoint_path, artifact_root, smoke=smoke)
+        plan = resume_legacy_profile_plan(
+            plan, checkpoint_path, artifact_root, smoke=smoke, generator_overrides=generator_overrides
+        )
         root = Path(artifact_root).expanduser().resolve() / plan.sha256[:16]
         if smoke:
             root /= "smoke"

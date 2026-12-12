@@ -1296,7 +1296,7 @@ def test_runtime_index_path_resolution_preserves_binding_checks(split_collection
         runtime.verify_collection_runtime_bindings(request, bindings)
 
 
-@pytest.mark.parametrize("live_manifest", ["missing", "replaced"])
+@pytest.mark.parametrize("live_manifest", ["missing", "replaced", "different-retained-placement"])
 def test_legacy_binding_uses_attempt_snapshot_placement(split_collection, live_manifest):
     from collector.fpm_forward.runtime_memory import saved_plan_sha256
 
@@ -1321,5 +1321,29 @@ def test_legacy_binding_uses_attempt_snapshot_placement(split_collection, live_m
         else:
             live.parent.mkdir(parents=True, exist_ok=True)
             live.write_text("not the bound attempt's manifest")
+        if live_manifest == "different-retained-placement":
+            index = Path(binding["observations"]["path"])
+            document = json.loads(index.read_text())
+            phase = document["configurations"][plan.runtime_configuration]["attempts"][0]["phases"][binding["phase"]]
+            for ref in (phase["launch_manifest"], *phase["artifacts"]):
+                retained = index.parent / ref["path"]
+                if ref is phase["launch_manifest"]:
+                    context = json.loads(retained.read_text())
+                    context["node_layout"] = {"nodes": 2, "gpus_per_node": 1}
+                    _write(retained, context)
+                elif retained.name == "k8s_deploy.yaml":
+                    _write(
+                        retained,
+                        {"kind": "LeaderWorkerSet", "spec": {"replicas": 1, "leaderWorkerTemplate": {"size": 2}}},
+                    )
+                ref["sha256"] = _ref(retained)["sha256"]
+            _write(index, document)
+            binding["observations"] = _ref(index)
     _review(request, bindings)
+    planned = [{key: value for key, value in item.items() if key in {"phase", "plan", "review"}} for item in bindings]
+    assert runtime.verify_collection_runtime_plans(request, planned)["status"] == "verified"
+    if live_manifest == "different-retained-placement":
+        with pytest.raises(ValueError, match="node layout differs"):
+            runtime.verify_collection_runtime_bindings(request, bindings)
+        return
     assert runtime.verify_collection_runtime_bindings(request, bindings)["status"] == "complete"

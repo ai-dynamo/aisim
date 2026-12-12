@@ -232,25 +232,10 @@ def _plan(request: SupportRequest, binding: dict[str, Any], source: dict[str, An
     placement = probe_node_layout(source["provenance"], source_root, total_gpus)
     spec = plan.system_spec
     if spec is None:
-        # The bound attempt snapshot survives live-cell deletion or a retry.
-        # Verify its index and observations before using its retained render.
-        from collector.fpm_forward.runtime_observations import validate_observation_phase
-
-        index, document, index_bytes = _read(binding["observations"])
-        if not index.resolve().is_relative_to(path.parent.resolve()):
-            raise ValueError("runtime observation index escapes the frozen collection directory")
-        result = validate_observation_phase(
-            index,
-            plan.runtime_configuration,
-            launch,
-            phase=phase,
-            attempt_id=binding["attempt_id"],
-            _index_snapshot=(document, index_bytes),
-            expected_cell_id=cells[0].cell_id,
-            expected_collector_attempt_id=binding["collector_attempt_id"],
-        )
-        rendered = probe_node_layout(result["provenance"], index.parent, total_gpus)
-        spec = {"node": {"num_gpus_per_node": rendered["gpus_per_node"]}}
+        # Plan preflight precedes any collection attempt. Check its frozen
+        # settings against accepted placement here; completed binding verification
+        # must separately compare the attempt's retained render with that probe.
+        spec = {"node": {"num_gpus_per_node": placement["gpus_per_node"]}}
     validate_collection_probe_launch(
         launch,
         bundle,
@@ -385,6 +370,7 @@ def verify_collection_runtime_bindings(request: SupportRequest, bindings: list[d
     from collector.fpm_forward.runner import CHECKPOINT_SCHEMA
     from collector.fpm_forward.runtime_instrumentation import contained_file, read_json
     from collector.fpm_forward.runtime_observations import validate_observation_phase
+    from collector.fpm_forward.runtime_probe import probe_node_layout
 
     from .runtime import _resource_values, as_saved_resources, prefix_caching_evidence, runtime_probe_manifest
 
@@ -431,6 +417,13 @@ def verify_collection_runtime_bindings(request: SupportRequest, bindings: list[d
             )
             if result["provenance"]["bundle_sha256"] != bundle.sha256:
                 raise ValueError("runtime observation bundle differs from the frozen plan")
+            if plan.system_spec is None:
+                total_gpus = cell.topology.total_gpus
+                source_root = Path(source["provenance"]["observations_index"]["path"]).parent
+                if probe_node_layout(result["provenance"], index.parent, total_gpus) != probe_node_layout(
+                    source["provenance"], source_root, total_gpus
+                ):
+                    raise ValueError("formal collection hardware node layout differs from the accepted runtime probe")
             entry = document["configurations"][plan.runtime_configuration]
             attempt = next(value for value in entry["attempts"] if value["attempt_id"] == binding["attempt_id"])
             recorded = attempt["phases"][phase]

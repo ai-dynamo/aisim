@@ -641,10 +641,14 @@ class FPMCollectionPlan(CollectionEvidence):
     backend_version: str | None = None
     _legacy_runtime_memory_policy_json: str | None = field(default=None, repr=False)
     _system_spec_json: str | None = field(default=None, repr=False)
+    # A verified resume can bind hardware without rewriting a historical plan's identity.
+    _execution_system_spec_json: str | None = field(default=None, repr=False)
 
     @property
     def system_spec(self) -> dict[str, Any] | None:
-        return json.loads(self._system_spec_json) if self._system_spec_json is not None else None
+        """Frozen hardware, or verified execution hardware for a legacy resume."""
+        spec = self._system_spec_json if self._system_spec_json is not None else self._execution_system_spec_json
+        return json.loads(spec) if spec is not None else None
 
     def to_dict(self) -> dict[str, object]:
         prefill_sampling = self.options.prefill_sampling.to_dict()
@@ -740,9 +744,8 @@ class FPMCollectionPlan(CollectionEvidence):
             payload["runtime_backend_version"] = self.runtime_backend_version
         if self.backend_version is not None:
             payload["backend_version"] = self.backend_version
-        system_spec = self.system_spec
-        if system_spec is not None:
-            payload["system_spec"] = system_spec
+        if self._system_spec_json is not None:
+            payload["system_spec"] = json.loads(self._system_spec_json)
         return payload
 
 

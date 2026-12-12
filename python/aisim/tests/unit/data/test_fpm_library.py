@@ -4051,16 +4051,33 @@ def test_library_without_profile_builds_through_the_default_estimator_search(roo
     assert interpolation.config["estimator_config"]["fpm_interpolation"]["fpm_parquet_path"].endswith(".parquet")
 
 
-def test_programmatic_offline_pin_preflights_sidecar_resources_without_profile(root, profile, tmp_path, monkeypatch):
+@pytest.mark.parametrize("absent_fallback", [False, True])
+def test_programmatic_offline_pin_preflights_sidecar_resources_without_profile(
+    root, profile, tmp_path, monkeypatch, absent_fallback
+):
     from aisim_core.data.ensure import DataPin, ensure_data
     from aisim_core.sdk import perf_database
 
-    make_entry(root, profile, resources=RESOURCES)
+    make_entry(
+        root,
+        profile,
+        resources=RESOURCES,
+        sidecar_extra={"configuration_selector": {"tp": 4, "dp": 1, "moe_tp": 4}},
+    )
     _write_entry_catalog(root)
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
     monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    if absent_fallback:
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path / "unmounted-fallback"))
     monkeypatch.setattr(perf_database, "_default_systems_path", lambda: pytest.fail("opened operation dataset"))
     config = {**CONFIG, "estimation_mode": "auto"}
+    if absent_fallback:
+        from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+
+        explicit = tmp_path / "explicit-systems"
+        explicit.mkdir()
+        shutil.copyfile(PACKAGED_SYSTEMS_DIR / "h200_sxm.yaml", explicit / "h200_sxm.yaml")
+        config["systems_paths"] = [str(explicit)]
     result = ensure_data(
         config, DataPin(local_root=root, categories=("fpm",), offline=True, cache_dir=tmp_path / "cold")
     )

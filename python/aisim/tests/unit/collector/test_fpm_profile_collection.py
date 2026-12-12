@@ -1500,6 +1500,70 @@ def test_pre_hardware_profile_checkpoint_keeps_completed_cells(
         assert json.loads((campaign / "collection-plan.json").read_text()) == saved
 
 
+def test_legacy_resume_renders_pending_cells_with_verified_hardware(tmp_path, monkeypatch, no_models_or_timing_data):
+    from collector.fpm_forward.runtime_memory import saved_plan_sha256, validate_saved_plan
+
+    current = _plan(_profile())
+    saved = current.to_dict()
+    saved.pop("system_spec")
+    saved["sha256"] = saved_plan_sha256(saved)
+    artifacts = tmp_path / "artifacts"
+    campaign = artifacts / saved["sha256"][:16]
+    campaign.mkdir(parents=True)
+    plan_path = campaign / "collection-plan.json"
+    plan_path.write_text(json.dumps(saved))
+    checkpoint_dir = tmp_path / "checkpoints"
+    checkpoint_dir.mkdir()
+    checkpoint = checkpoint_dir / "fpm_forward.json"
+    completed = {"status": "passed", "attempt_id": "historical"}
+    checkpoint.write_text(
+        json.dumps(
+            {
+                "schema": runner.CHECKPOINT_SCHEMA,
+                "plan_sha256": saved["sha256"],
+                "cells": {current.cells[0].cell_id: completed},
+            }
+        )
+    )
+    # An equal-capacity ambient override must not change the explicit hardware
+    # already checked by the current planner. Eight GPUs still fit on one node.
+    override = tmp_path / "override"
+    override.mkdir()
+    spec = current.system_spec
+    spec["node"]["num_gpus_per_node"] = 4
+    (override / "b200_sxm.yaml").write_text(yaml.safe_dump(spec))
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(override))
+    rendered = []
+
+    def stop_after_render(plan, cell, manifest, directory):
+        rendered.append(cell.cell_id)
+        assert plan.system_spec == current.system_spec
+        assert "kind: Pod" in manifest.read_text()
+        assert "LeaderWorkerSet" not in manifest.read_text()
+        assert plan.to_dict() == saved
+        raise RuntimeError("synthetic stop before external execution")
+
+    monkeypatch.setattr(runner, "_cell_runner", stop_after_render)
+    errors = runner.run_collection(
+        current,
+        generator_overrides={},
+        checkpoint_dir=str(checkpoint_dir),
+        artifact_root=str(artifacts),
+        resume=True,
+        retry_failed=False,
+        publish_database=False,
+    )
+    assert rendered == [cell.cell_id for cell in current.cells[1:]]
+    assert len(errors) == len(rendered)
+    assert all(error["error_message"] == "synthetic stop before external execution" for error in errors)
+    result = json.loads(checkpoint.read_text())
+    assert result["plan_sha256"] == saved["sha256"]
+    assert result["cells"][current.cells[0].cell_id]["attempt_id"] == completed["attempt_id"]
+    assert result["cells"][current.cells[0].cell_id]["status"] == "passed"
+    assert json.loads(plan_path.read_text()) == saved
+    validate_saved_plan(json.loads(plan_path.read_text()))
+
+
 @pytest.mark.parametrize("observed_nodes", [None, 1, 2])
 def test_legacy_equal_capacity_hardware_uses_verified_probe_placement(
     tmp_path, monkeypatch, no_models_or_timing_data, observed_nodes
