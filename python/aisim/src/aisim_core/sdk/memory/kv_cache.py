@@ -2001,7 +2001,7 @@ class NaiveKVCacheEstimator:
         )
         fallback = isinstance(decoder, dict) and architecture not in ARCHITECTURE_TO_MODEL_FAMILY
         gemma_release = backend in ("sglang", "vllm") and gemma4 and gemma4_cache_requires_release(decoder, backend)
-        if gemma_release or (fallback and key is not None):
+        if gemma_release or (fallback and (key is not None or backend == "vllm")):
             backend_version = _config_only_backend_version(system, backend, backend_version, systems_paths)
         estimator = cls._from_resolved_hf_config(
             hf_config,

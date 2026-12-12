@@ -6938,6 +6938,54 @@ def test_auto_cache_precision_uses_the_hardware_version_slot(tmp_path, monkeypat
         )
 
 
+@pytest.mark.parametrize("selector,expected", [("current", 18_432), ("0.22.0", 18_432), ("previous", 36_864)])
+@pytest.mark.parametrize("entry", ["from_hf_config", "from_model_path", "compiled_transfer"])
+def test_flat_fallback_vllm_precision_resolves_version_slot(selector, expected, entry, tmp_path, monkeypatch):
+    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+
+    # Synthetic OPT geometry: 12 layers * K/V * 12 heads * 64 channels,
+    # at one FP8 byte in 0.22 or two BF16 bytes in the previous 0.20 release.
+    raw = dict(
+        architectures=["OPTForCausalLM"],
+        model_type="opt",
+        hidden_size=768,
+        num_attention_heads=12,
+        num_hidden_layers=12,
+        ffn_dim=3072,
+        vocab_size=50272,
+        max_position_embeddings=2048,
+        enable_bias=True,
+        word_embed_proj_dim=768,
+        activation_function="relu",
+        layer_norm_elementwise_affine=True,
+        do_layer_norm_before=True,
+        quantization_config={
+            "quant_method": "compressed-tensors",
+            "kv_cache_scheme": {"type": "float", "num_bits": 8, "strategy": "tensor", "symmetric": True},
+        },
+    )
+    path = _write_config(tmp_path, raw)
+    root = tmp_path / "systems"
+    root.mkdir()
+    (root / "h200_sxm.yaml").write_bytes((PACKAGED_SYSTEMS_DIR / "h200_sxm.yaml").read_bytes())
+    (root / "query_versions.yaml").write_text("defaults:\n  vllm:\n    current: 0.22.0\n    previous: 0.20.0\n")
+    for version in ("0.22.0", "0.20.0"):
+        (root / "data/h200_sxm/vllm" / version).mkdir(parents=True)
+    options = dict(
+        tp_size=1, pp_size=1, backend="vllm", backend_version=selector, system="h200_sxm", systems_paths=[str(root)]
+    )
+    if entry == "compiled_transfer":
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(root))
+        assert _compiled_vllm_transfer_widths(path, selector, hardware="h200_sxm") == (expected, expected)
+    elif entry == "from_model_path":
+        assert (
+            NaiveKVCacheEstimator.from_model_path(path, allow_hf_config_download=False, **options).kv_bytes_per_token()
+            == expected
+        )
+    else:
+        assert NaiveKVCacheEstimator.from_hf_config(raw, **options).kv_bytes_per_token() == expected
+
+
 def test_gemma3_implicit_layer_pattern_matches_its_explicit_physical_pool(tmp_path):
     raw = dict(
         model_type="gemma3_text",

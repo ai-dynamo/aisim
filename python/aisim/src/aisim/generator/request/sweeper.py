@@ -366,18 +366,28 @@ def _runtime_kv_cache_dtype(dtype: str | None, *, backend: str, backend_version:
 def _inferred_kv_cache_dtype(model_path: str, *, backend: str, role: str) -> str:
     """Reuse the checkpoint precision used by op models and FPM row identity."""
     from aisim_core.sdk.config import ModelConfig
-    from aisim_core.sdk.models.helpers import _apply_model_quant_defaults
-    from aisim_core.sdk.utils import _load_model_config_documents, _parse_hf_config_json
+    from aisim_core.sdk.models.helpers import _apply_model_quant_defaults, _get_model_info
+    from aisim_core.sdk.utils import _load_model_config_documents
 
     try:
-        # The document loader refreshes mutable local configs and sidecars;
-        # the parsed-model cache can still describe an earlier export here.
-        # KV inference needs only language metadata, without vision processors.
-        normalized, _ = _load_model_config_documents(model_path, include_processor=False)
-        info = _parse_hf_config_json(normalized, include_vision=False)
+        # Compilation uses the parsed-model cache. Infer from that same
+        # checkpoint, then reject a mutable serving checkpoint that has drifted.
+        # Refreshing only export would silently change the evaluated precision.
+        info = _get_model_info(model_path)
         resolved = ModelConfig()
-        _apply_model_quant_defaults(resolved, normalized, info["architecture"], backend)
+        _apply_model_quant_defaults(resolved, info["raw_config"], info["architecture"], backend)
+        normalized, _ = _load_model_config_documents(model_path, include_processor=False)
+        serving = ModelConfig()
+        _apply_model_quant_defaults(serving, normalized, info["architecture"], backend)
+        if serving.kvcache_quant_mode != resolved.kvcache_quant_mode:
+            raise SweeperCandidateError(
+                f"{role}: checkpoint KV-cache precision changed since timing metadata was parsed "
+                f"({resolved.kvcache_quant_mode.name} -> {serving.kvcache_quant_mode.name}); "
+                "reevaluate the candidate in a fresh process before exporting"
+            )
         return resolved.kvcache_quant_mode.name
+    except SweeperCandidateError:
+        raise
     except Exception as exc:
         raise SweeperCandidateError(
             f"{role}: could not resolve evaluated KV-cache precision for {model_path!r}; "
@@ -575,6 +585,9 @@ def _validate_sglang_architecture(
     hardware_sku: str,
     systems_paths: str | list[str] | None,
 ) -> None:
+    if attention_backend == "fa4" and role in {"agg", "prefill"} and dtype in {"fp8", "fp8_e4m3"}:
+        # FA4 prefill leaves Q in BF16, but requires Q and K to share a dtype.
+        raise SweeperCandidateError(f"{role}: SGLang FA4 prefill does not support FP8 KV")
     if (
         architecture == "Glm5NextForConditionalGeneration"
         and dtype in {"fp8", "fp8_e4m3"}
@@ -649,6 +662,20 @@ def _validate_sglang_page_geometry(
     systems_paths: str | list[str] | None,
     backend_version: str,
 ) -> None:
+    attention_backend = sizing.extra.get("attention_backend")
+    page = sizing.extra.get("tokens_per_block")
+    if attention_backend in {"trtllm_mla", "flashmla", "cutlass_mla"}:
+        # SGLang v0.5.14 server_args.py's startup compatibility checks:
+        # TRT-LLM MLA requires Blackwell; FlashMLA/Cutlass overwrite page size.
+        if attention_backend == "trtllm_mla":
+            sm = _deployment_sm_version(hardware_sku, systems_paths, role=role, family="SGLang trtllm_mla")
+            if sm // 10 not in {10, 12}:
+                raise SweeperCandidateError(f"{role}: SGLang trtllm_mla requires SM10x or SM12x; got SM{sm}")
+        supported = {"trtllm_mla": {32, 64}, "flashmla": {64}, "cutlass_mla": {128}}[attention_backend]
+        if page is not None and page not in supported:
+            raise SweeperCandidateError(
+                f"{role}: SGLang {attention_backend} requires a block size in {sorted(supported)}; evaluated {page}"
+            )
     if sizing.extra.get("attention_backend") != "trtllm_mha" or sizing.extra.get("tokens_per_block") != 128:
         return
     if Version(backend_version) < Version("0.5.17"):
@@ -1152,16 +1179,6 @@ def from_sweeper_candidate(
                 raise SweeperCandidateError(f"{role}: SGLang NVFP4 KV requires SM10x or SM12x; got SM{sm_version}")
         attention_backend = model_config.get("attention_backend")
         if (
-            backend == "sglang"
-            and attention_backend == "fa4"
-            and role in {"agg", "prefill"}
-            and evaluated_kv_dtype in {"fp8", "fp8_e4m3"}
-        ):
-            # Match collector/skips.py's attention_context restriction: FA4
-            # prefill leaves Q in BF16, but its kernel requires Q and K to
-            # share a dtype. Decode-only workers do not take that path.
-            raise SweeperCandidateError(f"{role}: SGLang FA4 prefill does not support FP8 KV")
-        if (
             backend == "vllm"
             and attention_backend in {"flashmla", "trtllm_mla"}
             and not resolved_model_facts.architecture
@@ -1264,6 +1281,15 @@ def from_sweeper_candidate(
             # serving path overrides have been applied by request lowering.
             vllm_bf16_systems_paths[role] = _role_systems_paths(config, model_config, role)
         if backend == "sglang":
+            if attention_backend in {"trtllm_mla", "flashmla", "cutlass_mla"}:
+                _validate_sglang_page_geometry(
+                    model_path,
+                    sizing=replace(sizing, extra={**sizing.extra, "attention_backend": attention_backend}),
+                    role=role,
+                    hardware_sku=hardware_sku,
+                    systems_paths=sglang_systems_paths[role],
+                    backend_version=runtime_version,
+                )
             _validate_sglang_fa4_page_size(
                 model_path,
                 sizing=replace(sizing, extra={**sizing.extra, "attention_backend": attention_backend}),
@@ -1312,15 +1338,7 @@ def from_sweeper_candidate(
         # precision KV transfer also require matching choices. An unset/auto
         # choice cannot establish compatibility with an explicit choice without
         # resolving the checkpoint and runtime.
-        kv_dtypes = {role: sizing.extra.get("kv_cache_dtype") or "auto" for role, sizing in roles.items()}
-        if backend == "sglang":
-            kv_dtypes = {role: "fp8_e4m3" if dtype == "fp8" else dtype for role, dtype in kv_dtypes.items()}
-        if len(set(kv_dtypes.values())) > 1:
-            runtime = {"sglang": "SGLang", "vllm": "vLLM NIXL", "trtllm": "TRT-LLM"}[backend]
-            raise SweeperCandidateError(
-                f"{runtime} disaggregated workers require matching KV-cache dtypes; "
-                f"got {kv_dtypes}. Use the saved prediction YAML for this candidate."
-            )
+        _validate_disaggregated_kv_dtypes(roles, backend)
 
     if backend == "sglang":
         # Keep the prefill ceiling separate from an explicitly evaluated chunk.
@@ -1428,6 +1446,20 @@ def from_sweeper_candidate(
     return request
 
 
+def _validate_disaggregated_kv_dtypes(roles: Mapping[str, RoleSizing], backend: str) -> None:
+    dtypes = {role: sizing.extra.get("kv_cache_dtype") or "auto" for role, sizing in roles.items()}
+    aliases = {"bf16": "bfloat16"}
+    if backend == "sglang":
+        aliases["fp8"] = "fp8_e4m3"
+    dtypes = {role: aliases.get(dtype, dtype) for role, dtype in dtypes.items()}
+    if len(set(dtypes.values())) > 1:
+        runtime = {"sglang": "SGLang", "vllm": "vLLM NIXL", "trtllm": "TRT-LLM"}[backend]
+        raise SweeperCandidateError(
+            f"{runtime} disaggregated workers require matching KV-cache dtypes; "
+            f"got {dtypes}. Use the saved prediction YAML for this candidate."
+        )
+
+
 def _validate_sweeper_deployment(
     request: GeneratorRequest, params: Mapping[str, Any], *, template_version: str | None = None
 ) -> None:
@@ -1438,6 +1470,8 @@ def _validate_sweeper_deployment(
     evaluated = raw.get("_sweeper_runtime_version")
     if evaluated is None:
         return
+    if request.topology.mode == "disagg" and request.backend.name in {"sglang", "vllm", "trtllm"}:
+        _validate_disaggregated_kv_dtypes(request.topology.roles, request.backend.name)
     evaluated_model = raw["_sweeper_model_path"]
     target = request.emit.deployment_target
     model_paths = [params["ServiceConfig"]["model_path"]]
@@ -1457,6 +1491,9 @@ def _validate_sweeper_deployment(
         # system variants that share a hardware profile (e.g. GB300/GB200).
         k8s = params.get("K8sConfig") or {}
         overlay = k8s.get("worker_extra_pod_spec") or {}
+        container = overlay.get("mainContainer") or {}
+        if "command" in container or "args" in container:
+            raise SweeperCandidateError("qualified worker overlay cannot replace mainContainer command or args")
         if "nodeSelector" in overlay:
             from ..facts.request_resolution import resolve_facts_for_request
 
@@ -1490,7 +1527,11 @@ def _validate_sweeper_deployment(
                 checkpoint_facts["architecture"] = architectures[0]
             checkpoint_facts["raw_config"] = checkpoint
         for role, sizing in request.topology.roles.items():
-            dtype = sizing.extra.get("kv_cache_dtype")
+            dtype = _runtime_kv_cache_dtype(
+                sizing.extra.get("kv_cache_dtype"), backend=request.backend.name, backend_version=evaluated, role=role
+            )
+            if dtype is not None:
+                params["params"][role]["kv_cache_dtype"] = dtype
             if request.backend.name == "vllm":
                 required = vllm_dsa_kv_cache_dtype("vllm", model_path, model_config=checkpoint_facts)
                 if required and dtype not in {None, "auto", "fp8", "fp8_e4m3"}:
@@ -1665,8 +1706,13 @@ def _validate_sweeper_deployment(
             image_version = (
                 resolve_backend_version_for_dynamo(release, image_backend) if match else str(Version(release))
             )
-        except (TypeError, ValueError):
-            continue  # An opaque release tag provides no known backend identity.
+        except (TypeError, ValueError) as exc:
+            if match:
+                raise SweeperCandidateError(
+                    f"official serving image {image!r} has no qualified {image_backend} runtime mapping "
+                    f"for Dynamo {release}: {exc}"
+                ) from exc
+            continue  # An opaque upstream tag provides no known backend identity.
         if Version(image_version) != Version(evaluated):
             raise SweeperCandidateError(
                 f"serving image for {'Dynamo ' + release if match else image!s} "

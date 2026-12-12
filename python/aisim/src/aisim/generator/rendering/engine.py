@@ -267,11 +267,25 @@ def _validate_preserved_trtllm_token_budgets(
                     f"differs from evaluated dtype {expected_dtype!r}"
                 )
         budget = limits.get("max_num_tokens") if isinstance(limits, dict) else None
+        nested = engine.get("build_config")
+        if (
+            isinstance(nested, dict)
+            and "max_num_tokens" in nested
+            and "max_num_tokens" in engine
+            and nested["max_num_tokens"] != engine["max_num_tokens"]
+        ):
+            raise ValueError(f"{role}: final TRT-LLM nested max_num_tokens conflicts with the top-level budget")
         if cli_args is not None:
-            budget = _last_int_flag(cli_args.get(role) or [], "--max-num-tokens")
+            direct_budget = _last_int_flag(cli_args.get(role) or [], "--max-num-tokens")
+            # Older engines use build_config; Dynamo translates that nested
+            # key as well as the direct flag. Neither may override the other.
+            if isinstance(nested, dict) and "max_num_tokens" in nested and nested["max_num_tokens"] != direct_budget:
+                raise ValueError(f"{role}: final TRT-LLM nested max_num_tokens conflicts with the direct flag")
+            budget = direct_budget
         roles[role] = {
             "max_num_tokens": budget,
             "tokens_per_block": kv_cache.get("tokens_per_block") if isinstance(kv_cache, dict) else None,
+            "kv_cache_max_tokens": kv_cache.get("max_tokens") if isinstance(kv_cache, dict) else None,
         }
     _align_token_budgets({"preserve_engine_limits": True, "params": roles}, "trtllm")
     for role, expected in (expected_limits or {}).items():
@@ -808,7 +822,7 @@ def render_backend_templates(
                 expected_limits={
                     role: {
                         key: (param_values.get("params", {}).get(role) or {}).get(key)
-                        for key in ("max_num_tokens", "tokens_per_block")
+                        for key in ("max_num_tokens", "tokens_per_block", "kv_cache_max_tokens")
                     }
                     for role in worker_plan
                 },

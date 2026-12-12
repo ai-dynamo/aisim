@@ -7,6 +7,7 @@ import copy
 import json
 import subprocess
 import sys
+from dataclasses import replace
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -18,6 +19,230 @@ from aisim.generator.request import ModelFacts, SweeperCandidateError, from_swee
 from .test_sweeper_request import _agg_candidate, _cli_flag_value, _disagg_candidate
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.mark.parametrize(
+    "backend,version,image_backend", [("sglang", "0.5.21", "sglang"), ("trtllm", "1.3.0rc29", "tensorrtllm")]
+)
+@pytest.mark.parametrize("release,accepted", [("1.6.0", True), ("1.2.0", False), ("1.4.0", False)])
+def test_official_image_requires_qualified_runtime_mapping(
+    backend, version, image_backend, release, accepted, tmp_path
+):
+    request = from_sweeper_candidate(
+        _agg_candidate(backend=backend, backend_version=version, adapters={}),
+        workload={"isl": 1024, "osl": 128},
+        generator_overrides={"K8sConfig.k8s_image": f"nvcr.io/nvidia/ai-dynamo/{image_backend}-runtime:{release}"},
+        output_dir=str(tmp_path / "generated"),
+    )
+    if accepted:
+        assert generate_from_request(request)["cli_args_agg"]
+    else:
+        with pytest.raises(SweeperCandidateError, match="no qualified.*runtime mapping|candidate was evaluated"):
+            generate_from_request(request)
+        assert not (tmp_path / "generated").exists()
+
+
+@pytest.mark.parametrize("field", ["args", "command", "scheduling"])
+@pytest.mark.parametrize("target", ["dynamo-j2", "fpm"])
+def test_qualified_worker_overlay_preserves_launch(field, target, tmp_path):
+    overlay = (
+        {"nodeSelector": {"topology.kubernetes.io/zone": "zone-a"}}
+        if field == "scheduling"
+        else {"mainContainer": {field: ["python", "-m", "dynamo.vllm", "--kv-cache-dtype", "bfloat16"]}}
+    )
+    request = from_sweeper_candidate(
+        _agg_candidate(kvcache_quant_mode="fp8", replicas=1, used_gpus=2, adapters={}),
+        workload={"isl": 1024, "osl": 128},
+        generator_overrides={"K8sConfig.k8s_image": "serving:test", "K8sConfig.worker_extra_pod_spec": overlay},
+        deployment_target=target,
+        output_dir=str(tmp_path / "generated"),
+    )
+    if target == "fpm":
+        sizing = request.topology.roles["agg"]
+        request = replace(
+            request,
+            topology=replace(
+                request.topology,
+                roles={"agg": replace(sizing, extra={**sizing.extra, "extra_cli_args": ["--benchmark-mode", "agg"]})},
+            ),
+        )
+    if field == "scheduling":
+        artifacts = generate_from_request(request)
+        assert "topology.kubernetes.io/zone: zone-a" in artifacts["k8s_deploy.yaml"]
+    else:
+        with pytest.raises(SweeperCandidateError, match="overlay cannot replace.*command or args"):
+            generate_from_request(request)
+        assert not (tmp_path / "generated").exists()
+
+
+@pytest.mark.parametrize("role", ["agg", "prefill", "decode"])
+def test_final_fa4_precision_keeps_decode_only_exception(role, packaged_systems_paths, tmp_path):
+    candidate = (_agg_candidate if role == "agg" else _disagg_candidate)(
+        model_name="Qwen/Qwen3-8B",
+        backend="sglang",
+        backend_version="0.5.20",
+        hardware_sku="gb200",
+        systems_paths=packaged_systems_paths,
+        kvcache_quant_mode="fp8",
+        adapters={},
+    )
+    request = from_sweeper_candidate(
+        candidate,
+        workload={"isl": 1024, "osl": 128},
+        generator_overrides={"K8sConfig.k8s_image": "serving:test"},
+        output_dir=str(tmp_path / "generated"),
+    )
+    sizing = request.topology.roles[role]
+    request = replace(
+        request,
+        topology=replace(
+            request.topology,
+            roles={
+                **request.topology.roles,
+                role: replace(sizing, extra={**sizing.extra, "attention_backend": "fa4", "tokens_per_block": 128}),
+            },
+        ),
+    )
+    if role == "decode":
+        artifacts = generate_from_request(request)
+        assert _cli_flag_value(artifacts["cli_args_decode"], "--attention-backend") == "fa4"
+    else:
+        with pytest.raises(SweeperCandidateError, match="FA4 prefill does not support FP8"):
+            generate_from_request(request)
+        assert not (tmp_path / "generated").exists()
+
+
+@pytest.mark.parametrize("backend,version", [("sglang", "0.5.21"), ("vllm", "0.26.0"), ("trtllm", "1.3.0rc29")])
+@pytest.mark.parametrize(
+    "choices,accepted",
+    [(("fp8", "bfloat16"), False), (("fp8", None), False), ((None, "auto"), True), (("bf16", "bfloat16"), True)],
+)
+def test_final_disaggregated_precision_is_compatible(backend, version, choices, accepted, tmp_path):
+    request = from_sweeper_candidate(
+        _disagg_candidate(
+            model_name="Qwen/Qwen3-8B", backend=backend, backend_version=version, kvcache_quant_mode="fp8", adapters={}
+        ),
+        workload={"isl": 1024, "osl": 128},
+        generator_overrides={"K8sConfig.k8s_image": "serving:test"},
+        output_dir=str(tmp_path / "generated"),
+    )
+    roles = {
+        role: replace(sizing, extra={**sizing.extra, "kv_cache_dtype": dtype})
+        for (role, sizing), dtype in zip(request.topology.roles.items(), choices, strict=True)
+    }
+    request = replace(request, topology=replace(request.topology, roles=roles))
+    if accepted:
+        assert generate_from_request(request)["cli_args_decode"]
+    else:
+        with pytest.raises(SweeperCandidateError, match="require matching KV-cache dtypes"):
+            generate_from_request(request)
+        assert not (tmp_path / "generated").exists()
+
+
+@pytest.mark.parametrize("stage", ["conversion", "final"])
+@pytest.mark.parametrize(
+    "selector,system,page,accepted",
+    [
+        ("trtllm_mla", "h200_sxm", 32, False),
+        ("trtllm_mla", "gb200", 32, True),
+        ("flashmla", "h200_sxm", 32, False),
+        ("flashmla", "h200_sxm", 64, True),
+        ("cutlass_mla", "h200_sxm", 64, False),
+        ("cutlass_mla", "h200_sxm", 128, True),
+    ],
+)
+def test_sglang_explicit_mla_preserves_startup_geometry(
+    stage, selector, system, page, accepted, packaged_systems_paths, tmp_path
+):
+    candidate = _agg_candidate(
+        model_name="deepseek-ai/DeepSeek-V3",
+        backend="sglang",
+        backend_version="0.5.14",
+        hardware_sku=system,
+        systems_paths=packaged_systems_paths,
+        kvcache_quant_mode="bfloat16",
+        agg_block_size=page,
+        attention_backend=selector if stage == "conversion" else None,
+        adapters={},
+    )
+
+    def export():
+        request = from_sweeper_candidate(
+            candidate,
+            workload={"isl": 1024, "osl": 128},
+            generator_overrides={"K8sConfig.k8s_image": "serving:test"},
+            output_dir=str(tmp_path / "generated"),
+        )
+        if stage == "final":
+            sizing = request.topology.roles["agg"]
+            request = replace(
+                request,
+                topology=replace(
+                    request.topology,
+                    roles={"agg": replace(sizing, extra={**sizing.extra, "attention_backend": selector})},
+                ),
+            )
+        return generate_from_request(request)
+
+    if accepted:
+        args = export()["cli_args_agg"]
+        assert _cli_flag_value(args, "--attention-backend") == selector
+        assert _cli_flag_value(args, "--page-size") == str(page)
+    else:
+        with pytest.raises(SweeperCandidateError, match="requires SM10x or SM12x|requires a block size"):
+            export()
+        assert not (tmp_path / "generated").exists()
+
+
+@pytest.mark.parametrize("version", ["1.1.0rc5", "1.3.0rc29"])
+@pytest.mark.parametrize("target", ["dynamo-j2", "dynamo-python"])
+@pytest.mark.parametrize(
+    "override,accepted",
+    [
+        ({"build_config": {"max_num_tokens": 4096}}, False),
+        ({"build_config": {"max_num_tokens": 8192}}, True),
+        ({"kv_cache_config": {"max_tokens": 4096}}, False),
+        ({"kv_cache_config": {"max_tokens": 32768}}, True),
+    ],
+)
+def test_trtllm_overrides_preserve_explicit_budget_and_capacity(
+    version, target, override, accepted, recording_dynamo_modifier, tmp_path
+):
+    # Old templates do not emit an explicit capacity on their own. Exercise
+    # their nested budget independently, leaving capacity to the runtime.
+    explicit_capacity = version != "1.1.0rc5" or "kv_cache_config" in override
+    candidate = _agg_candidate(
+        model_name="Qwen/Qwen3-8B",
+        backend="trtllm",
+        backend_version=version,
+        kvcache_quant_mode="fp8",
+        agg_block_size=128,
+        agg_num_gpu_blocks=256 if explicit_capacity else None,
+        agg_gpu_memory_utilization=None if explicit_capacity else 0.9,
+        adapters={},
+    )
+    request = from_sweeper_candidate(
+        candidate,
+        workload={"isl": 1024, "osl": 128},
+        deployment_target=target,
+        generator_overrides={"K8sConfig.k8s_image": "serving:test"},
+        output_dir=str(tmp_path / "generated"),
+    )
+    sizing = request.topology.roles["agg"]
+    request = replace(
+        request,
+        topology=replace(
+            request.topology, roles={"agg": replace(sizing, extra={**sizing.extra, "extra_engine_args": override})}
+        ),
+    )
+    if accepted:
+        engine = yaml.safe_load(generate_from_request(request)["extra_engine_args_agg.yaml"])
+        # Explicit: 256 evaluated blocks * 128 tokens. Otherwise delegated.
+        assert engine["kv_cache_config"].get("max_tokens") == (32768 if explicit_capacity else None)
+    else:
+        with pytest.raises(ValueError, match="final TRT-LLM.*max_num_tokens|final TRT-LLM kv_cache_max_tokens"):
+            generate_from_request(request)
+        assert not (tmp_path / "generated").exists()
 
 
 @pytest.mark.parametrize("source", ["external", "estimator"])
@@ -562,7 +787,8 @@ def test_vllm_nvfp4_unreadable_checkpoint_is_a_candidate_rejection(mode, problem
 @pytest.mark.usefixtures("raw_data_coordinates")
 def test_op_level_export_refreshes_local_kv_precision(mode, metadata, tmp_path):
     from aisim_core.sdk import RustForwardPassPerfModel
-    from aisim_core.sdk.utils import _load_pre_downloaded_hf_config
+    from aisim_core.sdk.models.helpers import _get_model_info
+    from aisim_core.sdk.utils import _load_pre_downloaded_hf_config, get_model_config_from_model_path
 
     raw = _load_pre_downloaded_hf_config("Qwen/Qwen3-0.6B")
     checkpoint = tmp_path / "checkpoint"
@@ -570,7 +796,24 @@ def test_op_level_export_refreshes_local_kv_precision(mode, metadata, tmp_path):
     config_path = checkpoint / "config.json"
     config_path.write_text(json.dumps(raw))
     roles = ("agg",) if mode == "agg" else ("prefill", "decode")
+    candidate = None
+    config = None
+    implicit_ms = None
+    query = dict(batch_size=4, input_tokens=4096, output_tokens=2, prefill=False)
     for index, dtype in enumerate(("bfloat16", "fp8", "bfloat16")):
+        if index:
+            # The previous native evaluation still owns the old parsed config.
+            # Export must reject drift instead of pricing BF16 and serving FP8
+            # (or vice versa). A fresh evaluation can then use the new metadata.
+            stale = RustForwardPassPerfModel.best_available(config)
+            try:
+                assert stale.static_phase_latency(**query) == pytest.approx(implicit_ms, rel=1e-12)
+            finally:
+                stale.close()
+            with pytest.raises(SweeperCandidateError, match="precision changed since timing metadata was parsed"):
+                from_sweeper_candidate(candidate, workload={"isl": 1024, "osl": 128})
+            get_model_config_from_model_path.cache_clear()
+            _get_model_info.cache_clear()
         candidate = (_agg_candidate if mode == "agg" else _disagg_candidate)(
             model_name=str(checkpoint), backend="vllm", backend_version="0.20.1", adapters={}
         )
@@ -590,6 +833,20 @@ def test_op_level_export_refreshes_local_kv_precision(mode, metadata, tmp_path):
                 diagnostics = model.diagnostics()
                 assert diagnostics["readiness"] == "ready"
                 assert diagnostics["provenance"]["selected_estimation_mode"] == "op_level"
+                # Exercise timing, not only readiness and exported flags. The
+                # implicit checkpoint choice must price the same iteration as
+                # the explicit precision that the deployment will receive.
+                implicit_ms = model.static_phase_latency(**query)
+                explicit = RustForwardPassPerfModel.best_available({**config, "kvcache_quant_mode": dtype})
+                other = RustForwardPassPerfModel.best_available(
+                    {**config, "kvcache_quant_mode": "fp8" if dtype == "bfloat16" else "bfloat16"}
+                )
+                try:
+                    assert implicit_ms == pytest.approx(explicit.static_phase_latency(**query), rel=1e-12)
+                    assert implicit_ms != pytest.approx(other.static_phase_latency(**query), rel=1e-6)
+                finally:
+                    explicit.close()
+                    other.close()
             finally:
                 model.close()
             candidate["config"].setdefault("forward_pass_estimators", {})[role] = {
