@@ -7923,7 +7923,8 @@ mod shared_g2_hold_tests {
 #[cfg(test)]
 mod g3_rank_progress_tests {
     //! A thrashing G3 restore counts rounds only while its rank schedules no
-    //! work and emits no output.
+    //! work and emits no output. A promotion that evicts G2 blocks repeats the
+    //! rank's waiting lookups at vLLM's next step.
 
     use super::*;
     use crate::engine::common::sequence::RequestSequence;
@@ -7940,6 +7941,10 @@ mod g3_rank_progress_tests {
     }
 
     fn core() -> (VllmCore, SharedG3Tier) {
+        core_reading_at(1.0)
+    }
+
+    fn core_reading_at(read_bandwidth_gbps: f64) -> (VllmCore, SharedG3Tier) {
         let args = MockEngineArgs::builder()
             .num_gpu_blocks(512)
             .block_size(BLOCK)
@@ -7955,7 +7960,7 @@ mod g3_rank_progress_tests {
                 scope: G3Scope::WorkerLocal,
                 num_g3_blocks: 64,
                 latency_to_first_byte_ms: 0.0,
-                read_bandwidth_gbps: 1.0,
+                read_bandwidth_gbps,
                 write_bandwidth_gbps: 1.0,
                 shared_read_bandwidth_gbps: 0.0,
                 shared_write_bandwidth_gbps: 0.0,
@@ -8096,5 +8101,33 @@ mod g3_rank_progress_tests {
         );
         assert_eq!(admitted, [(thrasher, 8.781_124_999_999_797)]);
         assert_eq!(g3_stats(&registry), (1, 1199 + 1024));
+    }
+
+    #[test]
+    fn an_empty_step_repeats_the_lookups_a_promotion_evicted_under() {
+        // A block takes 10 ms to read, ten of vLLM's empty steps.
+        let (mut core, registry) = core_reading_at(1e-4);
+        let thrasher = submit(&mut core, THRASHER, thrash_prompt(), 1);
+        let (_, admitted) = drive(&mut core, 1.0, |_| {}, |core| !waiting(core, thrasher));
+        // Every promotion evicts leading blocks of the prompt. The one staged
+        // at 62 ms takes the first block: a step later the lookup finds it
+        // gone and G2 full of promotions in flight, which is a miss in vLLM
+        // too, and the request is scheduled without waiting for a read.
+        assert_eq!(admitted, [(thrasher, 63.0)]);
+        assert_eq!(g3_stats(&registry), (0, 4));
+    }
+
+    #[test]
+    fn the_next_pass_repeats_the_lookups_a_promotion_evicted_under() {
+        let (mut core, registry) = core_reading_at(1e-4);
+        // The decode is scheduled in every pass, so no step is empty.
+        let decode = submit(&mut core, 2, (1000..1004).collect(), 1300);
+        let thrasher = submit(&mut core, THRASHER, thrash_prompt(), 1);
+        let (_, admitted) = drive(&mut core, 1.0, |_| {}, |core| !waiting(core, thrasher));
+        // The pass at 41.2 ms stages a promotion that evicts the first blocks
+        // and lands at 71.2 ms. The pass after it repeats the lookup: the
+        // first block is gone and G2 has no room to promote it.
+        assert_eq!(admitted, [(decode, 1.0), (thrasher, 47.183_618)]);
+        assert_eq!(g3_stats(&registry), (0, 2));
     }
 }
