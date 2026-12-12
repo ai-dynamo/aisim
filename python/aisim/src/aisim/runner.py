@@ -259,6 +259,17 @@ class EngineReplayRunner:
         *,
         output_requirements: ReplayOutputRequirements | None = None,
     ) -> ReplayReport:
+        from aisim_core.data.ensure import data_download_budget
+
+        with data_download_budget(revisions=spec.data_revisions):
+            return self._run(spec, output_requirements=output_requirements)
+
+    def _run(
+        self,
+        spec: ReplaySpec,
+        *,
+        output_requirements: ReplayOutputRequirements | None = None,
+    ) -> ReplayReport:
         output_requirements = output_requirements or ReplayOutputRequirements()
         if self.determinism not in {"random", "canonical_v1"}:
             raise ValueError(f"unsupported replay determinism: {self.determinism!r}")

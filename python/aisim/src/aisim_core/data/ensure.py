@@ -108,20 +108,34 @@ _download_budgets: contextvars.ContextVar[_RequestData | None] = contextvars.Con
 
 
 @contextmanager
-def data_download_budget():
+def data_download_budget(*, revisions: tuple[tuple[str, str, str], ...] | None = None):
     """Share each pin's revision and allowance across preflight and construction.
 
     Nested compilation reuses the request's accounting; an independent request
     starts fresh and may reuse everything the earlier request cached.
     """
-    if _download_budgets.get() is not None:
+    request = _download_budgets.get()
+    pinned = {(repo, revision): sha for repo, revision, sha in revisions or ()}
+    if request is not None:
+        for key, sha in pinned.items():
+            if key in request.revisions and request.revisions[key] != sha:
+                raise DataConflictError(f"conflicting resolved dataset revisions for {key[0]}@{key[1]}")
+        request.revisions.update(pinned)
         yield
         return
-    token = _download_budgets.set(_RequestData())
+    token = _download_budgets.set(_RequestData(revisions=pinned))
     try:
         yield
     finally:
         _download_budgets.reset(token)
+
+
+def resolved_data_revisions() -> tuple[tuple[str, str, str], ...] | None:
+    """Serializable immutable pins to carry from preparation into replay workers."""
+    request = _download_budgets.get()
+    if request is None:
+        return None
+    return tuple(sorted((repo, revision, sha) for (repo, revision), sha in request.revisions.items())) or None
 
 
 @contextmanager
@@ -369,26 +383,7 @@ def ensure_data(
     out = EnsuredData(config=copy.deepcopy(dict(config)))
     if pin is None or (op_latency_only and "op-latency" not in pin.categories):
         return out
-    if transport is None and pin.local_root is None and not pin.offline:
-        from aisim_core.data.fetch import HfTransport
-
-        transport = HfTransport()
-    if pin.local_root is None:
-        repo, revision, transport = _resolve_source(pin.repo, pin.revision, transport)
-        pin = replace(pin, repo=repo, revision=revision)
-        # Pin symbolic refs across every stage of the request, not just this
-        # call: a moving ref must not mix catalogs or refresh the allowance.
-        request = _download_budgets.get()
-        key = (pin.repo, pin.revision)
-        try:
-            sha = None if request is None else request.revisions.get(key)
-            if sha is None:
-                sha = resolve_revision(transport, pin.repo, pin.revision, offline=pin.offline)
-                if request is not None:
-                    request.revisions[key] = sha
-            pin = replace(pin, revision=sha)
-        except RevisionError as exc:
-            raise MissingDataError(f"cannot resolve {pin.repo}@{pin.revision} to a commit: {exc}") from exc
+    pin, transport = _resolved_pin(pin, transport)
     with _pin_download_budget(out, pin), _guard():
         if "op-latency" in pin.categories:
             _resolve_backend_version(out, pin, transport)
@@ -414,6 +409,48 @@ def ensure_data(
         if "op-latency" in out.roots and "fpm" in out.roots:
             _compose_pinned_roots(out)
     return out
+
+
+def _resolved_pin(pin: DataPin, transport: Transport | None):
+    """Resolve one source against the request's immutable revision map."""
+    if transport is None and pin.local_root is None and not pin.offline:
+        from aisim_core.data.fetch import HfTransport
+
+        transport = HfTransport()
+    if pin.local_root is None:
+        repo, revision, transport = _resolve_source(pin.repo, pin.revision, transport)
+        pin = replace(pin, repo=repo, revision=revision)
+        # Pin symbolic refs across every stage of the request, not just this
+        # call: a moving ref must not mix catalogs or refresh the allowance.
+        request = _download_budgets.get()
+        key = (pin.repo, pin.revision)
+        try:
+            sha = None if request is None else request.revisions.get(key)
+            if sha is None:
+                sha = resolve_revision(transport, pin.repo, pin.revision, offline=pin.offline)
+                if request is not None:
+                    request.revisions[key] = sha
+            pin = replace(pin, revision=sha)
+        except RevisionError as exc:
+            raise MissingDataError(f"cannot resolve {pin.repo}@{pin.revision} to a commit: {exc}") from exc
+    return pin, transport
+
+
+def pinned_backend_version(system: str, backend: str, requested: str) -> str | None:
+    """Read an applicable dataset's policy without selecting or replacing snapshot timings."""
+    pin = pin_from_environment()
+    if pin is None or "op-latency" not in pin.categories:
+        return None
+    if pin.saved_source:
+        from aisim_core.sdk.rust_engine_step import _names_systems_paths
+
+        if _names_systems_paths({}):
+            return None
+    pin, transport = _resolved_pin(pin, None)
+    out = EnsuredData(config={"system": system, "backend": backend, "backend_version": requested})
+    with _pin_download_budget(out, pin):
+        _resolve_backend_version(out, pin, transport, snapshot_backed=True)
+    return out.config["backend_version"]
 
 
 def _table_digests(root: Path) -> dict[str, str]:
@@ -501,7 +538,9 @@ def _remote_category_index(
 _SLOT_ALIASES = ("current", "previous", "next")
 
 
-def _resolve_backend_version(out: EnsuredData, pin: DataPin, transport: Transport | None) -> None:
+def _resolve_backend_version(
+    out: EnsuredData, pin: DataPin, transport: Transport | None, *, snapshot_backed: bool = False
+) -> None:
     """Turn an omitted backend version or a slot alias into the literal version of the pinned dataset's policy.
 
     Selection and identity checks compare literal versions, but a configuration may omit the version (its public
@@ -516,7 +555,9 @@ def _resolve_backend_version(out: EnsuredData, pin: DataPin, transport: Transpor
         return  # nothing to select; the category selection reports the missing field
     index, query_versions = _version_policy(pin, transport, out)
     versions = {(e.identity.hardware, e.identity.framework, e.identity.framework_version) for e in index.entries}
-    out.config["backend_version"] = _slot_version(system, backend, requested, versions, query_versions)
+    out.config["backend_version"] = _slot_version(
+        system, backend, requested, versions, query_versions, snapshot_backed=snapshot_backed
+    )
 
 
 class _CountingTransport:
@@ -644,11 +685,19 @@ def _validate_version_policy(document: Any) -> None:
         entries(backends)
 
 
-def _slot_version(system: str, backend: str, requested: str | None, versions, document: Mapping[str, Any]) -> str:
+def _slot_version(
+    system: str,
+    backend: str,
+    requested: str | None,
+    versions,
+    document: Mapping[str, Any],
+    *,
+    snapshot_backed: bool = False,
+) -> str:
     from aisim_core.sdk.perf_database import _version_sort_tuple
 
     held = {v for hw, fw, v in versions if hw == system and fw == backend}
-    if not held:
+    if not held and not snapshot_backed:
         raise MissingDataError(f"the pinned dataset holds no {backend} operation data for {system}")
     overrides = (document.get("overrides") or {}).get(system, {}).get(backend)
     entry = overrides if overrides is not None else (document.get("defaults") or {}).get(backend)

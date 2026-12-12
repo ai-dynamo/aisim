@@ -1871,9 +1871,11 @@ def _synthetic_alias_snapshot(tmp_path, model, role, version, *, backend="sglang
 
 
 @pytest.mark.parametrize("timing_type", ["fixed", "polynomial"])
-def test_snapshot_alias_sizes_default_custom_timing_capacity(tmp_path, timing_type):
+@pytest.mark.parametrize("saved_as_alias", [False, True])
+def test_snapshot_alias_sizes_default_custom_timing_capacity(tmp_path, timing_type, saved_as_alias):
     model = _synthetic_alias_model(tmp_path)
-    snapshot = _synthetic_alias_snapshot(tmp_path, model, "decode", "0.5.23")
+    saved = "previous" if saved_as_alias else "0.5.23"
+    snapshot = _synthetic_alias_snapshot(tmp_path, model, "decode", saved)
     policy = _policy_root(tmp_path / "capacity-policy", current="unused")
     (policy / "query_versions.yaml").write_text("defaults: {sglang: {current: '0.5.23', previous: '0.5.21'}}\n")
     (policy / "data").symlink_to(Path(default_systems_path()) / "data", target_is_directory=True)
@@ -1902,7 +1904,10 @@ def test_snapshot_alias_sizes_default_custom_timing_capacity(tmp_path, timing_ty
     # Two layers * 16 KV heads * width 128 * K/V * BF16 = 16 KiB/token.
     assert aliased.prefill_engine_args["kv_transfer_bytes_per_token"] == 16384
     assert aliased.prefill_engine_args["num_gpu_blocks"] == literal.prefill_engine_args["num_gpu_blocks"] > 0
-    assert aliased.backend_version == literal.backend_version == "0.5.23"
+    assert aliased.backend_version == ("previous" if saved_as_alias else "0.5.23")
+    assert literal.backend_version == "0.5.23"
+    assert aliased.decode_engine_args["timing_model"]["config"]["backend_version"] == saved
+    assert _replay(_alias_prediction(raw).model_dump(mode="json")).metrics["completed_requests"] == 8
 
 
 def test_sdk_snapshot_alias_accepts_singular_systems_path(tmp_path, monkeypatch):
@@ -2248,7 +2253,8 @@ def test_compilation_preserves_a_snapshot_saved_with_an_alias(tmp_path, alias, c
 
 
 @pytest.mark.parametrize("command", ["predict", "recommend"])
-def test_afd_snapshot_alias_rejects_a_literal_replay_root_switch(tmp_path, command):
+@pytest.mark.parametrize("discovered", [False, True])
+def test_afd_snapshot_alias_rejects_a_literal_replay_root_switch(tmp_path, monkeypatch, command, discovered):
     model = _synthetic_alias_model(tmp_path, moe=True)
     saved = "0.5.21"
     snapshot = _synthetic_alias_snapshot(tmp_path, model, "prefill", saved, block_size=1)
@@ -2275,6 +2281,12 @@ def test_afd_snapshot_alias_rejects_a_literal_replay_root_switch(tmp_path, comma
         "afd": {"tp_a": 1, "a_batch_size": 12, "num_microbatches": 3},
         "timing": {"systems_paths": roots},
     }
+    if discovered:
+        from aisim_core.sdk import perf_database
+
+        monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", perf_database.explicit_systems_paths())
+        perf_database.set_systems_paths(roots)
+        del raw["engine"]["workers"]["decode"]["timing"]["systems_paths"]
     raw["optimization"]["constraints"]["max_candidate_gpus"] = 32
     if command == "predict":
         raw["engine"]["workers"]["decode"]["afd"].update(n_a_nodes=1, n_f_nodes=1)

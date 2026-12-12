@@ -252,6 +252,8 @@ class ReplaySpec:
     adapters: dict[str, AdapterReplaySpec] = field(default_factory=dict)
     api_version: int = REPLAY_SPEC_API_VERSION
     execution_mode: str = "offline"
+    # Resolved symbolic dataset refs survive compilation and process handoff.
+    data_revisions: tuple[tuple[str, str, str], ...] | None = field(default=None, metadata={OMIT_IF_NONE: True})
 
     @property
     def runtime_hooks(self) -> tuple[RuntimeHookSpec, ...]:

@@ -632,8 +632,13 @@ def _materialize_one(
             known_versions = [
                 spec.backend_version for spec in forward_pass_estimators.values() if spec.backend_version != "unknown"
             ]
+            # resolve_candidate already checked concrete agreement. Prefer the
+            # ordinary role's literal over an immutable fitted alias.
             backend_version = (
-                next(iter(known_versions), None)
+                next(
+                    (version for version in known_versions if version not in {"current", "previous", "next"}),
+                    next(iter(known_versions), None),
+                )
                 if forward_pass_estimators
                 else config.search_space.requested_backend_version(selection["backend"])
             )
@@ -746,12 +751,15 @@ def _materialize_one(
             # the return value so an adapter can safely reuse an output buffer
             # without mutating candidates already prepared in this round.
             adapter_specs[name] = deepcopy(adapter_spec)
+        from aisim_core.data.ensure import resolved_data_revisions
+
         replay_spec = ReplaySpec(
             backend_deployment=backend_deployment,
             workload=workload_payload,
             goal=goal.model_dump(mode="json"),
             concurrency=concurrency,
             adapters=adapter_specs,
+            data_revisions=resolved_data_revisions(),
         )
         runner_factory.capabilities().require_compatible(replay_spec)
         replay_spec = resolve_afd_replay_identity(replay_spec)

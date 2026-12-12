@@ -13,7 +13,7 @@ from dataclasses import replace
 from typing import Any
 
 from aisim_core._native import validate_afd_attention_tp, validate_afd_routing_location
-from aisim_core.data.ensure import data_download_budget
+from aisim_core.data.ensure import data_download_budget, resolved_data_revisions
 from aisim_core.sdk.common import DefaultHFModels
 from aisim_core.sdk.hf_model_files import HuggingFaceDownloadError
 from aisim_core.sdk.rust_engine_step import UNKNOWN_IDENTITY
@@ -153,6 +153,7 @@ def prediction_to_replay_spec(
             execution_mode=execution_mode,
             concurrency=concurrency,
             adapters=dict(adapter_specs or {}),
+            data_revisions=resolved_data_revisions(),
         )
     )
 
@@ -194,6 +195,7 @@ def _snapshot_backend_version(
         backend=engine.backend,
         roots=worker.timing.systems_paths or engine.systems_paths,
         role=role,
+        concrete=True,
     )
 
 
@@ -283,7 +285,12 @@ def _pin_estimator_version_aliases(
                     systems_paths=list(resolve_systems_paths(worker.timing.systems_paths or engine.systems_paths)),
                 )
             )
-    require_agreed_estimator_versions(role_configs)
+    agreed = require_agreed_estimator_versions(role_configs)
+    # Preserve a shared authored alias for fitted-only deployments. Different
+    # spellings (for example an op-level literal and a saved alias) use the
+    # concrete release whose agreement was just checked.
+    if agreed is not None and len(versions) > 1:
+        versions = {agreed}
     if len(versions) > 1:
         raise ValueError(
             f"estimator version alias resolves to different backend versions across roles: {sorted(versions)}"
@@ -1353,7 +1360,11 @@ def _worker_engine_args(
             estimator_config=estimator_config,
             database_mode=timing.database_mode or engine.database_mode,
             transfer_policy=timing.transfer_policy if timing.transfer_policy is not None else engine.transfer_policy,
-            systems_paths=roots_for(timing.systems_paths or engine.systems_paths, require_directories=not snapshot),
+            systems_paths=(
+                tuple(timing.systems_paths or engine.systems_paths or ())
+                if saved and dataset_pinned
+                else roots_for(timing.systems_paths or engine.systems_paths, require_directories=not snapshot)
+            ),
             # A rank hosting the vision tower prices encoder calls through the same estimator.
             encoder_parallel=vision.encoder_parallel if vision is not None else None,
         )
@@ -1366,11 +1377,7 @@ def _worker_engine_args(
         # that says something else would be ignored, so it is an error. Compare
         # the requested identity: dataset selection may resolve a version alias.
         check_entry_identity(engine.ais_perf_model, role, timing_config)
-        if (
-            saved
-            and engine.backend_version in {"current", "previous", "next"}
-            and saved.get("backend_version") not in (None, UNKNOWN_IDENTITY)
-        ):
+        if saved and saved.get("backend_version") not in (None, UNKNOWN_IDENTITY):
             timing_config["backend_version"] = resolve_snapshot_version(
                 engine.backend_version,
                 saved["backend_version"],

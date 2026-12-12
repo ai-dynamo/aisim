@@ -173,7 +173,7 @@ def resolve_afd_pool_version(model, backend, requested, hardware, topology, meta
         replay_config = json.loads(payload)
         # A single effective root cannot switch; avoid reconstructing those
         # pools. Multi-root checks run once per cached pool configuration.
-        if requested != version and len(replay_config.get("systems_paths") or ()) > 1:
+        if requested != version and len(request_systems_paths(replay_config.get("systems_paths"))) != 1:
             literal = pool_diagnostics(json.dumps({**replay_config, "backend_version": version}))
             selected_root = diagnostics["provenance"]["selected_systems_root"]
             replay_root = literal["provenance"]["selected_systems_root"]
@@ -202,6 +202,13 @@ def resolve_estimator_policy_alias(config: dict[str, Any], role: str) -> None:
     from aisim_core.sdk.perf_database import get_version_slots
 
     system, backend = config["system"], config["backend"]
+    if not config.get("systems_paths"):
+        from aisim_core.data.ensure import pinned_backend_version
+
+        pinned = pinned_backend_version(system, backend, alias)
+        if pinned is not None:
+            config["backend_version"] = pinned
+            return
     roots = list(resolve_systems_paths(config.get("systems_paths")))
     slots = get_version_slots(system, backend, roots, snapshot_backed=True) or {}
     if alias not in slots:
@@ -216,11 +223,12 @@ def require_agreed_backend_versions(versions: dict[str, str]) -> None:
         raise ForwardPassEstimatorResolutionError(f"inconsistent backend versions across roles: {known}")
 
 
-def require_agreed_estimator_versions(configs: dict[str, dict[str, Any]]) -> None:
+def require_agreed_estimator_versions(configs: dict[str, dict[str, Any]]) -> str | None:
     """Compare deployment releases without changing immutable fitted identities."""
     known = {role: config for role, config in configs.items() if config["backend_version"] != UNKNOWN_IDENTITY}
     if len(known) < 2:
-        return  # standalone fitted estimators need no additional data or policy
+        # Standalone fitted estimators need no additional data or policy.
+        return next((config["backend_version"] for config in known.values()), None)
     versions = {}
     for role, config in known.items():
         config = dict(config)
@@ -228,6 +236,7 @@ def require_agreed_estimator_versions(configs: dict[str, dict[str, Any]]) -> Non
             resolve_estimator_policy_alias(config, role)
         versions[role] = config["backend_version"]
     require_agreed_backend_versions(versions)
+    return next(iter(versions.values()))
 
 
 def prepare_snapshot_companion(config: dict[str, Any], role: str) -> dict[str, Any]:
@@ -363,6 +372,8 @@ class ForwardPassEstimatorResolver:
         # A snapshot pins every estimator control; the candidate supplies the
         # engine identity, which restoration compares with the saved one.
         snapshot = self._search_space.state_snapshot_role(role)
+        from aisim_core.data.ensure import pin_from_environment
+
         pinned = snapshot.estimator_controls() if snapshot is not None else {}
         if snapshot is not None:
             controls, estimator_config = pinned, pinned["estimator_config"]
@@ -390,7 +401,11 @@ class ForwardPassEstimatorResolver:
             estimation_mode=controls.get("estimation_mode", self._search_space.estimation_mode),
             database_mode=controls.get("database_mode", self._search_space.database_mode),
             transfer_policy=controls.get("transfer_policy", transfer_policy),
-            systems_paths=request_systems_paths(self._search_space.systems_paths_for(role)),
+            systems_paths=(
+                tuple(self._search_space.systems_paths_for(role) or ())
+                if snapshot is not None and pin_from_environment() is not None
+                else request_systems_paths(self._search_space.systems_paths_for(role))
+            ),
             fallback_policy=controls.get("fallback_policy", self._search_space.fallback_policy),
             estimator_config=estimator_config,
             # A language worker hosting the vision tower prices encoder calls too.

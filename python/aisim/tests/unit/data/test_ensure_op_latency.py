@@ -1396,3 +1396,157 @@ def test_preflight_and_construction_share_one_download_allowance(two_families, t
         resolve_systems_paths(None, dataset_config=config)
         assert res._ensure_dataset(config, None).downloaded_bytes == 0
     assert staged.opened == []
+
+
+def _snapshot_replay_request(native_dataset, tmp_path, *, saved_version):
+    from tests.unit.test_recommend_state_snapshot import _planner_request, _synthetic_alias_snapshot
+
+    published, systems, config = native_dataset
+    snapshot = _synthetic_alias_snapshot(tmp_path, config.model, "decode", saved_version, backend="vllm")
+    raw = _planner_request(snapshot)
+    raw["engine"].update(model=config.model, backend="vllm", backend_version="current", context_length=128)
+    raw["engine"]["workers"]["prefill"]["parallelism"].update(tensor=1, attention_data=1)
+    raw["engine"]["workers"]["prefill"]["timing"] = {"estimation_mode": "op_level"}
+    raw["traffic"]["source"].update(input_tokens=4, output_tokens=4)
+    # One lane matches the fixture's measured batch=1 row, isolating the
+    # selected dataset from batching and recommendation scheduler choices.
+    raw["traffic"]["load"]["concurrency"] = 1
+    return raw
+
+
+@pytest.mark.parametrize("saved_version", ["current", "1.0"])
+@pytest.mark.parametrize("ambient_version", ["1.0", "2.0"])
+def test_snapshot_alias_recommendation_export_replays_with_the_explicit_pin(
+    native_dataset, tmp_path, monkeypatch, saved_version, ambient_version
+):
+    from aisim_core.sdk import perf_database
+    from tests.unit.test_recommend_state_snapshot import _alias_prediction, _planner_run, _replay
+
+    raw = _snapshot_replay_request(native_dataset, tmp_path, saved_version=saved_version)
+    published, systems, _ = native_dataset
+    # Test both matching policies and an ambient fleet that disagrees with the
+    # explicit dataset. Snapshot timing inputs must stay bound in either case.
+    (systems / "query_versions.yaml").write_text(f"defaults: {{vllm: {{current: '{ambient_version}'}}}}\n")
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(systems))
+    monkeypatch.setenv("AISIM_DATA_LOCAL", str(published))
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "cache"))
+    prediction = _alias_prediction(raw).model_dump(mode="json")
+    direct = _replay(prediction)
+    assert direct.metrics["completed_requests"] == 8
+    result = _planner_run(raw)
+    assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+    [candidate] = result.selected_candidates
+    assert candidate.prediction_config["engine"]["backend_version"] == "1.0"
+    exported = _replay(candidate.prediction_config)
+    assert exported.metrics["completed_requests"] == 8
+    assert exported.metrics["mean_ttft_ms"] == candidate.metrics["mean_ttft_ms"] == direct.metrics["mean_ttft_ms"]
+    assert exported.metrics["mean_tpot_ms"] == candidate.metrics["mean_tpot_ms"] == direct.metrics["mean_tpot_ms"]
+
+
+def test_compiled_dataset_revision_survives_replay_process_handoff(native_dataset, tmp_path, monkeypatch):
+    import pickle
+    import subprocess
+    import sys
+
+    from aisim.compiler import prediction_to_replay_spec
+    from aisim.runner import EngineReplayRunnerFactory
+    from aisim_core.data import fetch as fetch_module
+    from tests.unit.test_recommend_state_snapshot import _alias_prediction
+
+    from .test_fetch import SHA, SHA2, FakeTransport
+
+    raw = _snapshot_replay_request(native_dataset, tmp_path, saved_version="1.0")
+    raw["engine"]["backend_version"] = "1.0"
+    published, systems, _ = native_dataset
+    # Publish a second commit with a much slower prefill attention table.
+    first = _tree_files(published)
+    table_path = systems / "data/h200_sxm/attention/vllm/1.0/context_attention_perf.parquet"
+    table = pq.read_table(table_path)
+    pq.write_table(pa.Table.from_pylist([{**table.to_pylist()[0], "latency": 70.0}]), table_path)
+    newer = tmp_path / "newer"
+    _build(systems, newer)
+    second = _tree_files(newer)
+
+    class MovingTransport(FakeTransport):
+        def __init__(self):
+            super().__init__(first)
+            self.head = SHA
+
+        def resolve_revision(self, repo, revision):
+            self.resolves += 1
+            return self.head
+
+        def open_file(self, repo, sha, path):
+            self.files = first if sha == SHA else second
+            return super().open_file(repo, sha, path)
+
+    transport = MovingTransport()
+    monkeypatch.setattr(fetch_module, "HfTransport", lambda: transport)
+    monkeypatch.delenv("AISIM_DATA_LOCAL", raising=False)
+    monkeypatch.setenv("AISIM_DATASET", "org/dataset@main")
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "cache"))
+    spec = prediction_to_replay_spec(_alias_prediction(raw))
+    root = spec.backend_deployment.prefill_engine_args["timing_model"]["config"]["systems_paths"]
+    transport.head = SHA2
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        report = runner.run(spec)
+    finally:
+        runner.close()
+    assert report.metrics["completed_requests"] == 8
+    assert transport.resolves == 1
+    assert spec.data_revisions == (("org/dataset", "main", SHA),)
+    # A fresh interpreter has no ContextVar state. Only the serialized ReplaySpec
+    # can keep main pinned, and the first commit is already fully cached.
+    spec_path = tmp_path / "replay.pkl"
+    spec_path.write_bytes(pickle.dumps(spec))
+    child = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import json, pickle, sys
+from aisim.runner import EngineReplayRunnerFactory
+from aisim_core.data.fetch import HfTransport
+HfTransport.resolve_revision = lambda *args: (_ for _ in ()).throw(AssertionError("re-resolved symbolic pin"))
+spec = pickle.load(open(sys.argv[1], "rb"))
+runner = EngineReplayRunnerFactory().create(0)
+try:
+    result = runner.run(spec)
+    print(json.dumps(result.metrics))
+finally:
+    runner.close()
+""",
+            str(spec_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    metrics = json.loads(child.stdout)
+    assert metrics["completed_requests"] == 8
+    assert metrics["mean_ttft_ms"] == report.metrics["mean_ttft_ms"]
+    assert metrics["mean_tpot_ms"] == report.metrics["mean_tpot_ms"]
+    assert spec.backend_deployment.prefill_engine_args["timing_model"]["config"]["systems_paths"] == root
+    # A separate request may resolve the new commit. Its single prefill layer
+    # has one attention op: replacing 7 ms by 70 ms must add exactly 63 ms.
+    newer_spec = prediction_to_replay_spec(_alias_prediction(raw))
+    runner = EngineReplayRunnerFactory().create(0)
+    try:
+        slower = runner.run(newer_spec)
+    finally:
+        runner.close()
+    assert slower.metrics["completed_requests"] == 8
+    assert slower.metrics["mean_ttft_ms"] == pytest.approx(report.metrics["mean_ttft_ms"] + 63.0)
+
+
+def test_snapshot_pin_policy_needs_no_operation_tables_for_its_hardware(native_dataset, tmp_path, monkeypatch):
+    from aisim_core.data.ensure import pinned_backend_version
+
+    published, _, _ = native_dataset
+    monkeypatch.setenv("AISIM_DATA_LOCAL", str(published))
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "cache"))
+    assert pinned_backend_version("b200_sxm", "vllm", "current") == "1.0"
+    with pytest.raises(MissingDataError, match="no vllm operation data for b200_sxm"):
+        ensure_data({**CONFIG, "system": "b200_sxm", "backend_version": "current"}, _pin(published, tmp_path))

@@ -676,28 +676,36 @@ def _agreed(snapshots: list[SnapshotRole], read) -> tuple[Any, SnapshotRole]:
     return read(first), first
 
 
-def resolve_snapshot_version(alias, saved, *, system, backend, roots, role):
+def resolve_snapshot_version(alias, saved, *, system, backend, roots, role, concrete=False):
     """Validate an alias against a snapshot, preserving an already saved alias."""
-    from aisim_core.sdk.perf_database import get_version_slots
+    from .forward_pass_estimator import resolve_estimator_policy_alias
 
-    from .forward_pass_estimator import resolve_systems_paths
-
-    if alias not in {"current", "previous", "next"} or saved in {None, UNKNOWN, alias}:
+    if saved in {None, UNKNOWN}:
         return alias
+    if alias is None:
+        return saved
+    aliases = {"current", "previous", "next"}
+    if alias not in aliases and saved not in aliases:
+        return alias
+    if alias == saved and not concrete:
+        return saved
+
     # Packed data covers only the saved system, so it cannot establish the
     # fleet-wide `next` slot. Interpret aliases under the request's policy
     # roots (or the default fleet), independently of the snapshot's timings.
-    slots = get_version_slots(system, backend, list(resolve_systems_paths(roots)), snapshot_backed=True) or {}
-    if alias not in slots:
+    def release(version):
+        policy = {"system": system, "backend": backend, "systems_paths": roots, "backend_version": version}
+        resolve_estimator_policy_alias(policy, role)
+        return policy["backend_version"]
+
+    requested = release(alias)
+    recorded = requested if alias == saved else release(saved)
+    if requested != recorded:
         raise ValueError(
-            f"cannot resolve engine.backend_version={alias!r} for the {role} snapshot on {system}/{backend}"
-        )
-    if slots[alias] != saved:
-        raise ValueError(
-            f"engine.backend_version={alias!r} resolves to {slots[alias]!r} for {system}/{backend}, "
+            f"engine.backend_version={alias!r} resolves to {requested!r} for {system}/{backend}, "
             f"but the {role} snapshot records {saved!r}"
         )
-    return saved
+    return recorded if concrete else saved
 
 
 def _pin_engine_identity(value: dict[str, Any], snapshots: list[SnapshotRole]) -> None:
@@ -732,7 +740,18 @@ def _pin_engine_identity(value: dict[str, Any], snapshots: list[SnapshotRole]) -
             # original alias in ForwardPassEstimatorResolver before replay.
             current = version
         if current is not None and str(current).strip() != version:
-            raise _conflict(owner, "engine.backend_version", current, version)
+            if version in {"current", "previous", "next"}:
+                controls = value["role_estimator_controls"][owner.role]
+                resolve_snapshot_version(
+                    current,
+                    version,
+                    system=value.get(f"{owner.role}_hardware_sku") or value["hardware_sku"],
+                    backend=backend,
+                    roots=controls.get("systems_paths", value.get("systems_paths")),
+                    role=owner.role,
+                )
+            else:
+                raise _conflict(owner, "engine.backend_version", current, version)
         value["backend_version"] = version
 
     for name in ENGINE_MODEL_CONTROL_FIELDS:

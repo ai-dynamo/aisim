@@ -1623,10 +1623,12 @@ and `engine.nextn_accepted`, which a snapshot does not record.
 
 An explicit `backend_version` alias (`current`, `previous` or `next`) must
 resolve to a saved literal version under each known snapshot role's hardware and
-configured `systems_paths` policy, or the default fleet when roots are unset.
-Fitted snapshots that recorded an alias as their immutable identity instead
-require that exact spelling; restoration preserves it. Standalone learned
-artifacts likewise retain their authored version in compiled configurations
+configured `systems_paths` policy. When roots are unset, an applicable dataset
+pin supplies the policy; otherwise the configured SDK roots or default fleet apply.
+Fitted snapshots that recorded an alias as their immutable identity retain that
+spelling for restoration. Predict also accepts the equivalent concrete deployment
+release emitted by Recommend and checks it under the snapshot role's policy.
+Standalone learned artifacts likewise retain their authored version in compiled configurations
 and provenance. Replay checks the resolved deployment version separately from
 that immutable timing identity. Policy resolution before artifact validation applies to
 companions of snapshots that record a literal version.
@@ -1644,17 +1646,19 @@ operation category; model construction still validates every pinned category.
 For a multi-category pin, preflight applies a configuration ID only when the
 operation index lists it. Other IDs are deferred to full construction, which
 checks their ownership across the pinned categories.
-Both stages share one resolved dataset commit and one
+Compilation and replay share one resolved dataset commit, including when replay
+runs in another process. Preflight and construction share one
 `AISIM_DATA_MAX_BYTES` download allowance per request;
 bytes already cached before the request do not count. AFD
 companions check both attention and FFN hardware under their worker's roots.
 An explicit composed-default root remains that root during both AFD validation
 and replay, even when `AICONFIGURATOR_SYSTEMS_PATH` names another directory.
 The original alias and emitted literal must select the same root for each AFD
-pool; narrow `systems_paths` to the intended root if earlier roots change that
-selection.
-Predict also resolves known snapshot versions before automatic KV-transfer
-sizing and resolves learned companions before validating artifact identity. A disagreement
+pool, including roots supplied through SDK discovery; narrow `systems_paths` to
+the intended root if earlier roots change that selection.
+Predict also resolves known snapshot versions, including aliases saved in fitted
+snapshots, before automatic KV-transfer and capacity sizing and resolves learned
+companions before validating artifact identity. A disagreement
 or an unavailable slot is an error; use a literal saved version when the alias
 policy cannot be established. Fitted roles whose saved version is `"unknown"`
 do not constrain that shared version; their estimator identity remains
