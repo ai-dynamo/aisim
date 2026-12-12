@@ -6,12 +6,14 @@
 
 use std::collections::BTreeSet;
 use std::marker::PhantomData;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::engine::generalized::{PassId, SameTimestampRetry, SchedulerCommand};
 use crate::engine::{
-    Command, CommandResult, Engine, ForwardPassMetrics, HostOffloadObserver, KvHintSource, Metrics,
-    PassCompletionEffects, Request,
+    Command, CommandResult, Engine, ForwardPassMetrics, HostOffloadObserver, KvConnector,
+    KvHintSource, Metrics, PassCompletionEffects, Request,
 };
 use anyhow::{Context, Result, bail, ensure};
 use uuid::Uuid;
@@ -22,7 +24,7 @@ use super::super::core::{
 use super::super::events::{EnginePassCompletion, SimulationWorkerStage, WorkerCompletionPayload};
 use super::{
     EngineEffects, EnginePassMode, InternalEngineEffects, ObservedCommandEffects,
-    ReplayEngineObservation,
+    ReplayEngineObservation, ScheduledEngineCompletion,
 };
 use crate::replay::TraceCollector;
 use crate::replay::engine::ReplayRoleFactory;
@@ -45,6 +47,125 @@ struct PendingPass {
     committed_request_index: OnceLock<BTreeSet<Uuid>>,
     pass_id: PassId,
     started_at_ms: f64,
+    /// Connectors with a step in this pass; empty once its saves have started.
+    stepping: Vec<Arc<KvConnector>>,
+    /// Whether the step's loads have ended, which starts the modeled forward.
+    loaded: bool,
+    /// Whether the step moves no KV data, so the outputs held from the pass
+    /// before leave when its loads end.
+    releases_outputs: bool,
+    forward_ms: f64,
+}
+
+/// A connector step's loads or saves that finished on their thread.
+struct ConnectorIoDone {
+    worker_id: usize,
+    /// Wall-clock milliseconds since the run started.
+    at_ms: f64,
+    /// Whether the call's step moves KV data.
+    result: Result<bool>,
+    connectors: Vec<Arc<KvConnector>>,
+}
+
+/// Runs connector loads and saves off the replay loop, which they would
+/// otherwise stall for every worker.
+struct ConnectorIo {
+    origin: Instant,
+    sender: Sender<ConnectorIoDone>,
+    receiver: Receiver<ConnectorIoDone>,
+    /// Calls that finished after the instant the run has reached.
+    early: Vec<ConnectorIoDone>,
+    /// Calls the run has not consumed, running or finished.
+    in_flight: usize,
+}
+
+impl ConnectorIo {
+    fn new(origin: Instant) -> Self {
+        let (sender, receiver) = channel();
+        Self {
+            origin,
+            sender,
+            receiver,
+            early: Vec::new(),
+            in_flight: 0,
+        }
+    }
+
+    /// Run `call` on every connector at once and report when the slowest ends.
+    fn start(
+        &mut self,
+        worker_id: usize,
+        connectors: Vec<Arc<KvConnector>>,
+        call: fn(&KvConnector) -> Result<bool>,
+    ) {
+        let origin = self.origin;
+        let sender = self.sender.clone();
+        self.in_flight += 1;
+        std::thread::spawn(move || {
+            let result = std::thread::scope(|scope| {
+                let calls = connectors
+                    .iter()
+                    .map(|connector| scope.spawn(move || call(connector)))
+                    .collect::<Vec<_>>();
+                calls.into_iter().try_fold(false, |transfers, call| {
+                    let moved = call
+                        .join()
+                        .unwrap_or_else(|_| bail!("kv_connector call panicked"))?;
+                    Ok(transfers || moved)
+                })
+            });
+            // The run may have failed and gone.
+            let _ = sender.send(ConnectorIoDone {
+                worker_id,
+                at_ms: origin.elapsed().as_secs_f64() * 1_000.0,
+                result,
+                connectors,
+            });
+        });
+    }
+
+    /// The earliest call that finished by wall-clock `until_ms`, waiting
+    /// until then at most. A replay loop that is late finds calls that
+    /// finished after `until_ms`: they stay unfinished until the run reaches
+    /// them, so that what is scheduled before them, the run's end included,
+    /// comes first. Calls leave in the order they finished, not the order
+    /// their threads reported them.
+    fn wait(&mut self, until_ms: Option<f64>) -> Option<ConnectorIoDone> {
+        self.early.extend(self.receiver.try_iter());
+        let due = |done: &ConnectorIoDone| until_ms.is_none_or(|until_ms| done.at_ms <= until_ms);
+        loop {
+            let first = (0..self.early.len())
+                .min_by(|&a, &b| self.early[a].at_ms.total_cmp(&self.early[b].at_ms));
+            if let Some(first) = first.filter(|&first| due(&self.early[first])) {
+                self.in_flight -= 1;
+                return Some(self.early.swap_remove(first));
+            }
+            // Only a call still running can finish by `until_ms`.
+            if self.early.len() == self.in_flight {
+                return None;
+            }
+            let done = match until_ms {
+                None => self.receiver.recv().ok(),
+                Some(until_ms) => {
+                    let now_ms = self.origin.elapsed().as_secs_f64() * 1_000.0;
+                    // A wait too long for a `Duration` is as long as one can be.
+                    let wait = Duration::try_from_secs_f64((until_ms - now_ms).max(0.0) / 1_000.0)
+                        .unwrap_or(Duration::MAX);
+                    self.receiver.recv_timeout(wait).ok()
+                }
+            }?;
+            self.early.push(done);
+        }
+    }
+}
+
+/// One rank's completed pass, kept until vLLM would process its outputs.
+struct HeldCompletion {
+    scheduler_id: usize,
+    dp_rank: u32,
+    pass_started_at_ms: f64,
+    sampled_prompt_tokens: u64,
+    effects: PassCompletionEffects,
 }
 
 struct LogicalWorker {
@@ -61,6 +182,11 @@ struct LogicalWorker {
     /// accounting for cancellation before prefill completion.
     in_flight_by_rank: Vec<BTreeSet<Uuid>>,
     pending_pass: Option<PendingPass>,
+    /// Whether vLLM runs this worker's connector steps in the engine
+    /// process, which then processes a pass's outputs only after issuing
+    /// the next pass and running its connector step.
+    holds_completions: bool,
+    held_completions: Vec<HeldCompletion>,
     // SGLang's host loop observes this forward in the next pass.
     previous_forward_requests: Vec<Uuid>,
     consecutive_same_timestamp_retries: usize,
@@ -201,6 +327,12 @@ where
     pending_removal: BTreeSet<usize>,
     pending_startup: BTreeSet<usize>,
     factory: ReplayRoleFactory,
+    /// Set in a wall-clock run, the only one a KV connector runs in.
+    connector_io: Option<ConnectorIo>,
+    /// Workers that hold a completed pass's outputs.
+    holding_workers: BTreeSet<usize>,
+    /// Prefill tokens of completed passes with held outputs, not yet reported.
+    held_prefill_tokens: u64,
     startup_time_ms: Option<f64>,
     capture_artifact_kv_events: bool,
     capture_sglang_overlap: bool,
@@ -248,6 +380,9 @@ where
             pending_removal: BTreeSet::new(),
             pending_startup: BTreeSet::new(),
             factory,
+            connector_io: None,
+            holding_workers: BTreeSet::new(),
+            held_prefill_tokens: 0,
             startup_time_ms,
             capture_artifact_kv_events: false,
             capture_sglang_overlap: false,
@@ -480,12 +615,15 @@ where
                 })
                 .collect()
         });
+        let holds_completions = engine.kv_connector_runs_in_process();
         self.workers.push(Some(LogicalWorker {
             engine,
             scheduler_ids,
             telemetry,
             in_flight_by_rank: vec![BTreeSet::new(); dp_size],
             pending_pass: None,
+            holds_completions,
+            held_completions: Vec::new(),
             previous_forward_requests: Vec::new(),
             consecutive_same_timestamp_retries: 0,
             same_timestamp_countdown: None,
@@ -549,6 +687,14 @@ where
         }
         self.ready_workers.remove(&worker_id);
         self.deferred_ready_workers.remove(&worker_id);
+        // A drained worker's connector sessions end as they do after a run,
+        // while the worker is still there for a failed run to tell.
+        if self.connector_io.is_some() {
+            let connectors = self.required_worker(worker_id)?.engine.kv_connectors();
+            connectors
+                .iter()
+                .try_for_each(|connector| connector.close())?;
+        }
         self.workers
             .get_mut(worker_id)
             .context("worker disappeared during removal")?
@@ -953,6 +1099,13 @@ where
         now_ms: f64,
     ) -> Result<ObservedCommandEffects<Observation::Batch>> {
         let owner = self.scheduler_owner(scheduler_id)?;
+        let cancelled = match &command {
+            Command::CancelRequest {
+                request_id,
+                discard_pending_output,
+            } => Some((*request_id, *discard_pending_output)),
+            _ => None,
+        };
         let effects = self
             .required_worker_mut(owner.worker_id)?
             .engine
@@ -964,6 +1117,17 @@ where
             .context("addressed native command produced no rank effects")?
             .effects;
 
+        // vLLM drops the output of a request aborted before it processes
+        // that output, as a rank drops the output of a pass in flight.
+        if let Some((request_id, discard_on_noop)) = cancelled
+            && (effects.result != CommandResult::Noop || discard_on_noop)
+        {
+            for held in &mut self.required_worker_mut(owner.worker_id)?.held_completions {
+                if held.dp_rank == owner.dp_rank {
+                    held.effects.discard_request(request_id);
+                }
+            }
+        }
         let acquired = match effects.result {
             CommandResult::Submitted(request_id)
             | CommandResult::DestinationAccepted { request_id } => Some(request_id),
@@ -1058,6 +1222,19 @@ where
         for worker_id in deferred {
             self.refresh_worker(worker_id);
         }
+        // No pass follows at once on these workers, so their held outputs leave.
+        let idle = self.holding_workers.iter().copied().find(|&worker_id| {
+            !self.ready_workers.contains(&worker_id)
+                && self
+                    .required_worker(worker_id)
+                    .is_ok_and(|worker| worker.pending_pass.is_none())
+        });
+        if let Some(worker_id) = idle {
+            let effects = self.released_effects(worker_id)?;
+            if !effects.is_empty() {
+                return Ok(effects);
+            }
+        }
         while let Some(worker_id) = self.ready_workers.pop_first() {
             let started = {
                 let worker = self.required_worker_mut(worker_id)?;
@@ -1074,6 +1251,12 @@ where
             };
             let Some(started) = started else {
                 self.refresh_worker(worker_id);
+                if self.holding_workers.contains(&worker_id) {
+                    let effects = self.released_effects(worker_id)?;
+                    if !effects.is_empty() {
+                        return Ok(effects);
+                    }
+                }
                 continue;
             };
             if self.factory.can_hold_outputs() {
@@ -1087,12 +1270,48 @@ where
                     .note_pass(worker_id as u64, started.end_ms);
             }
 
+            // Loads and saves are real I/O, so a pass with a connector step
+            // leaves the modeled timeline: its forward starts when the slowest
+            // load ends and the pass completes when the slowest save ends.
+            let mut stepping = Vec::new();
+            if self.connector_io.is_some() {
+                for connector in self.required_worker(worker_id)?.engine.kv_connectors() {
+                    if connector.has_step()? {
+                        stepping.push(connector);
+                    }
+                }
+            }
+            let loading = !stepping.is_empty();
+            // An in-process worker issues this pass before it processes the
+            // previous pass's outputs. Issuing a pass without a step takes no
+            // time, so those outputs leave now; with a step they wait for it,
+            // or for its loads when the step moves no KV data.
+            let released = if loading || self.holding_workers.is_empty() {
+                Vec::new()
+            } else {
+                self.release_held_completions(worker_id)?
+            };
+            if let Some(io) = self.connector_io.as_mut().filter(|_| loading) {
+                // From here on the step is in flight for the run, whenever
+                // its thread starts.
+                stepping.iter().for_each(|connector| connector.defer());
+                io.start(worker_id, stepping.clone(), |connector| {
+                    connector.start_load_deferring()?;
+                    Ok(connector.step_transfers())
+                });
+            }
+            let end_ms = started.end_ms;
+
             let same_timestamp_retry = started.same_timestamp_retry;
             let mut pending = PendingPass {
                 committed_requests: Vec::new(),
                 committed_request_index: OnceLock::new(),
                 pass_id: started.pass_id,
                 started_at_ms: started.started_at_ms,
+                stepping,
+                loaded: false,
+                releases_outputs: false,
+                forward_ms: started.end_ms - now_ms,
             };
 
             let mut effects: EngineEffects<Observation::Batch> = EngineEffects::default();
@@ -1139,9 +1358,11 @@ where
             }
             self.required_worker_mut(worker_id)?.pending_pass = Some(pending);
 
-            if started.end_ms > now_ms {
+            if loading {
+                // `finish_connector_io` schedules the completion.
+            } else if end_ms > now_ms {
                 effects.schedule_completion(
-                    started.end_ms,
+                    end_ms,
                     EnginePassCompletion::new(self.stage, worker_id, started.pass_id),
                 );
             } else {
@@ -1161,16 +1382,21 @@ where
                     .filter(|payload| effects.should_retain_immediate_completion(payload.progress))
                     .collect();
             }
+            if !released.is_empty() {
+                // Held outputs leave before the outputs of the pass after them.
+                let completed = std::mem::replace(&mut effects.immediate_completions, released);
+                effects.immediate_completions.extend(completed);
+            }
             effects.progress.made_progress = !effects.admissions.is_empty()
                 || !effects.pressure_events.is_empty()
                 || !effects.pass_start_events.is_empty()
                 || effects.artifact_pass_start.is_some()
                 || !effects.immediate_completions.is_empty()
-                || effects.scheduled_completion.is_some();
+                || effects.scheduled_completion.is_some()
+                || loading;
 
-            let same_timestamp_candidate = started.end_ms == now_ms
-                && effects.is_empty()
-                && self.ready_workers.contains(&worker_id);
+            let same_timestamp_candidate =
+                end_ms == now_ms && effects.is_empty() && self.ready_workers.contains(&worker_id);
             if same_timestamp_candidate {
                 match same_timestamp_retry {
                     SameTimestampRetry::Countdown { remaining } => {
@@ -1252,6 +1478,195 @@ where
         }
     }
 
+    /// Start the wall clock connector loads and saves are timed against.
+    pub(crate) fn start_wall_clock(&mut self, origin: Instant) {
+        self.connector_io = Some(ConnectorIo::new(origin));
+    }
+
+    /// Whether a connector step's loads or saves are running.
+    pub(crate) fn connector_io_in_flight(&self) -> bool {
+        self.connector_io
+            .as_ref()
+            .is_some_and(|io| io.in_flight > 0)
+    }
+
+    /// Wait for a connector step's loads or saves, until wall-clock
+    /// `until_ms` at most. Returns the completions of the pass they belong
+    /// to: after its modeled forward when loads ended, at once when saves
+    /// did. Loads of a step that moves no KV data also complete at once, to
+    /// release the outputs held from the pass before.
+    pub(crate) fn finish_connector_io(
+        &mut self,
+        now_ms: f64,
+        until_ms: Option<f64>,
+    ) -> Result<Vec<ScheduledEngineCompletion<Observation::Batch>>> {
+        let Some(io) = self.connector_io.as_mut() else {
+            return Ok(Vec::new());
+        };
+        let Some(done) = io.wait(until_ms) else {
+            return Ok(Vec::new());
+        };
+        // The run has reached the reply, so the requests registered during
+        // the call follow it. A run that ends first writes none of them.
+        let transfers = done
+            .result
+            .and_then(|transfers| {
+                done.connectors
+                    .iter()
+                    .try_for_each(|connector| connector.flush_deferred())?;
+                Ok(transfers)
+            })
+            .with_context(|| format!("kv_connector step of worker {}", done.worker_id))?;
+        let stage = self.stage;
+        let holding = self.holding_workers.contains(&done.worker_id);
+        let pending = self
+            .required_worker_mut(done.worker_id)?
+            .pending_pass
+            .as_mut()
+            .context("a connector step finished on a worker with no pass in flight")?;
+        let at_ms = done.at_ms.max(now_ms);
+        let pass_id = pending.pass_id;
+        let complete_at = |at_ms| ScheduledEngineCompletion {
+            at_ms,
+            completion: EnginePassCompletion::new(stage, done.worker_id, pass_id),
+        };
+        let mut scheduled = Vec::with_capacity(2);
+        // The loads end first and start the forward; the saves end the pass.
+        if !pending.loaded {
+            pending.loaded = true;
+            if holding && !transfers {
+                pending.releases_outputs = true;
+                scheduled.push(complete_at(at_ms));
+            }
+            scheduled.push(complete_at(at_ms + pending.forward_ms));
+        } else {
+            scheduled.push(complete_at(at_ms));
+        }
+        Ok(scheduled)
+    }
+
+    /// Advance the connector step of `worker_id`'s pass at one of its
+    /// completions: release the outputs a step without KV data stopped
+    /// holding, or start the saves once the forward has ended. `None` when
+    /// the completion ends the pass.
+    pub(crate) fn advance_connector_step(
+        &mut self,
+        worker_id: usize,
+    ) -> Result<Option<Vec<WorkerCompletionPayload<Observation::Batch>>>> {
+        if self.connector_io.is_none() {
+            return Ok(None);
+        }
+        let pending = self
+            .required_worker_mut(worker_id)?
+            .pending_pass
+            .as_mut()
+            .context("a pass completed on a worker with no pass in flight")?;
+        if std::mem::take(&mut pending.releases_outputs) {
+            return self.release_held_completions(worker_id).map(Some);
+        }
+        // Empty without a step, and once the step's saves have started.
+        let stepping = std::mem::take(&mut pending.stepping);
+        if stepping.is_empty() {
+            return Ok(None);
+        }
+        if let Some(io) = &mut self.connector_io {
+            stepping.iter().for_each(|connector| connector.defer());
+            io.start(worker_id, stepping, |connector| {
+                connector.wait_for_save_deferring().map(|()| true)
+            });
+        }
+        Ok(Some(Vec::new()))
+    }
+
+    /// End every worker's connector session after a complete run, which
+    /// reports the last finished requests. Returns the first session that
+    /// did not end cleanly.
+    pub(crate) fn close_kv_connectors(&mut self) -> Result<()> {
+        let mut closed = Ok(());
+        for connector in self.kv_connectors() {
+            let result = connector.close();
+            if closed.is_ok() {
+                closed = result;
+            }
+        }
+        closed
+    }
+
+    /// End every worker's connector session with the run's `failure`.
+    pub(crate) fn fail_kv_connectors(&mut self, failure: &anyhow::Error) {
+        let failure = format!("{failure:#}");
+        for connector in self.kv_connectors() {
+            connector.close_failed(&failure);
+        }
+    }
+
+    /// Every worker's connectors; none outside a wall-clock run.
+    fn kv_connectors(&self) -> Vec<Arc<KvConnector>> {
+        if self.connector_io.is_none() {
+            return Vec::new();
+        }
+        self.workers
+            .iter()
+            .filter_map(Option::as_ref)
+            .flat_map(|worker| worker.engine.kv_connectors())
+            .collect()
+    }
+
+    /// The outputs `worker_id` held, as the completions they belong to.
+    fn release_held_completions(
+        &mut self,
+        worker_id: usize,
+    ) -> Result<Vec<WorkerCompletionPayload<Observation::Batch>>> {
+        self.holding_workers.remove(&worker_id);
+        let held = std::mem::take(&mut self.required_worker_mut(worker_id)?.held_completions);
+        let mut released = self.lower_completions(worker_id, held);
+        // An effect-free completion is not progress, held or not: reporting
+        // one would retry a blocked worker at the same timestamp for ever.
+        released.retain(|payload| payload.progress.made_progress);
+        Ok(released)
+    }
+
+    fn lower_completions(
+        &self,
+        worker_id: usize,
+        completions: Vec<HeldCompletion>,
+    ) -> Vec<WorkerCompletionPayload<Observation::Batch>> {
+        completions
+            .into_iter()
+            .map(|held| {
+                let mut payload = lower_completion::<Observation>(
+                    self.stage,
+                    worker_id,
+                    held.scheduler_id,
+                    held.dp_rank,
+                    held.pass_started_at_ms,
+                    self.capture_artifact_kv_events,
+                    held.effects,
+                );
+                payload.sampled_prompt_tokens = held.sampled_prompt_tokens;
+                payload.prefill_work_counted = true;
+                payload
+            })
+            .collect()
+    }
+
+    /// The prefill tokens of the passes that completed since the last call
+    /// and whose outputs a worker holds. A pass has run when it completes,
+    /// whenever its outputs leave.
+    pub(crate) fn take_held_prefill_tokens(&mut self) -> u64 {
+        std::mem::take(&mut self.held_prefill_tokens)
+    }
+
+    /// Release `worker_id`'s held outputs as a drive's effects.
+    fn released_effects(&mut self, worker_id: usize) -> Result<EngineEffects<Observation::Batch>> {
+        let mut effects = EngineEffects {
+            immediate_completions: self.release_held_completions(worker_id)?,
+            ..Default::default()
+        };
+        effects.progress.made_progress = !effects.immediate_completions.is_empty();
+        Ok(effects)
+    }
+
     pub(crate) fn on_scheduled_completion(
         &mut self,
         completion: EnginePassCompletion<Observation::Batch>,
@@ -1285,10 +1700,12 @@ where
             .engine
             .complete_pass(completion.pass_id, now_ms)
             .map_err(crate::replay::error::engine_boundary)?;
+        let holds_completions = worker.holds_completions;
         if capture_sglang_overlap {
             worker.previous_forward_requests = pending.committed_requests;
         }
         let mut payloads = Vec::with_capacity(completed.effects.by_rank.len());
+        let mut held = Vec::new();
         for rank in completed.effects.into_by_rank() {
             let worker = self.required_worker(completion.worker_id)?;
             let scheduler_id = worker
@@ -1321,6 +1738,17 @@ where
                 &completed_request_ids,
             )?;
             self.update_scheduler_metrics(scheduler_id, &rank.effects.metrics, true)?;
+            if holds_completions {
+                self.held_prefill_tokens += rank.effects.forward_pass_metrics.sum_prefill_tokens;
+                held.push(HeldCompletion {
+                    scheduler_id,
+                    dp_rank: rank.dp_rank,
+                    pass_started_at_ms: pending.started_at_ms,
+                    sampled_prompt_tokens,
+                    effects: rank.effects,
+                });
+                continue;
+            }
             let mut payload = lower_completion::<Observation>(
                 self.stage,
                 completion.worker_id,
@@ -1332,6 +1760,14 @@ where
             );
             payload.sampled_prompt_tokens = sampled_prompt_tokens;
             payloads.push(payload);
+        }
+        if holds_completions {
+            // The worker has run this pass's connector step by now, so the
+            // outputs it held leave and this pass's outputs take their place.
+            let worker = self.required_worker_mut(completion.worker_id)?;
+            let previous = std::mem::replace(&mut worker.held_completions, held);
+            self.holding_workers.insert(completion.worker_id);
+            payloads = self.lower_completions(completion.worker_id, previous);
         }
         self.refresh_worker(completion.worker_id);
         Ok(payloads)
@@ -1620,6 +2056,7 @@ fn lower_completion<Observation: ReplayEngineObservation>(
             had_raw_observations,
         },
         fpm: Some(native_fpm(dp_rank, effects.forward_pass_metrics)),
+        prefill_work_counted: false,
         sampled_prompt_tokens: 0,
         accept_length_output_tokens,
         accept_length_decode_forwards,
@@ -1654,6 +2091,28 @@ fn native_fpm(dp_rank: u32, fpm: ForwardPassMetrics) -> ForwardPassSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connector_calls_leave_in_the_order_they_finished_and_not_before_the_run_reaches_them() {
+        let mut io = ConnectorIo::new(Instant::now());
+        // The call that finished second reports first.
+        for at_ms in [220.0, 140.0] {
+            io.in_flight += 1;
+            let done = ConnectorIoDone {
+                worker_id: at_ms as usize,
+                at_ms,
+                result: Ok(true),
+                connectors: Vec::new(),
+            };
+            io.sender.send(done).unwrap();
+        }
+        let mut next = |until_ms| io.wait(until_ms).map(|done| done.worker_id);
+        assert_eq!(next(Some(100.0)), None);
+        assert_eq!(next(Some(200.0)), Some(140));
+        assert_eq!(next(Some(200.0)), None);
+        assert_eq!(next(None), Some(220));
+        assert_eq!(io.in_flight, 0);
+    }
     use crate::engine::{
         Backend, EngineConfig, FrontendConfig, FrontendStage, KvEvent, KvcrConfig,
         NativeHostOffloadConfig, SglangConfig, TimingModelConfig,
@@ -1723,6 +2182,86 @@ mod tests {
             startup_time_ms,
         )
         .unwrap()
+    }
+
+    #[rstest::rstest]
+    #[case::delivered(false)]
+    #[case::cancelled(true)]
+    fn a_cancellation_drops_the_outputs_an_in_process_connector_worker_holds(#[case] cancel: bool) {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("kv.sock");
+        let worker = crate::engine::kv_connector_tests::empty_worker(&socket);
+        let mut rank = EngineConfig::for_backend(Backend::Vllm);
+        rank.enable_prefix_caching = true;
+        rank.async_scheduling = Some(true);
+        rank.kv_connector = Some(crate::engine::KvConnectorConfig {
+            endpoint: socket.to_str().unwrap().into(),
+            timeout_ms: 30_000,
+        });
+        let mut factory = ReplayEngineFactory::new();
+        factory.set_wall_clock();
+        let config = ReplayEngineConfig {
+            rank,
+            ..Default::default()
+        };
+        let mut component: EngineComponent = EngineComponent::new_with_factory(
+            SimulationWorkerStage::Aggregated,
+            EnginePassMode::Visible,
+            factory
+                .role_factory(&config, WorkerStage::Aggregated, false)
+                .unwrap(),
+            1,
+            None,
+        )
+        .unwrap();
+        component.start_wall_clock(Instant::now());
+        let id = Uuid::from_u128(1);
+        let request = DirectRequest {
+            tokens: vec![1, 2, 3, 4],
+            max_output_tokens: 3,
+            uuid: Some(id),
+            ..Default::default()
+        };
+        component.dispatch(0, request, None, 0.0).unwrap();
+
+        // The first pass loads, runs and saves; the worker then holds its outputs.
+        component.drive_ready(0.0, None).unwrap();
+        let loaded = component
+            .finish_connector_io(0.0, None)
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(component.advance_connector_step(0).unwrap().is_some());
+        let saved = component
+            .finish_connector_io(loaded.at_ms, None)
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(
+            component
+                .on_scheduled_completion(saved.completion, saved.at_ms)
+                .unwrap()
+                .is_empty()
+        );
+        if cancel {
+            let command = Command::CancelRequest {
+                request_id: id,
+                discard_pending_output: true,
+            };
+            component.apply_command(0, command, saved.at_ms).unwrap();
+        }
+
+        let released = component
+            .drive_ready(saved.at_ms, None)
+            .unwrap()
+            .immediate_completions;
+        let outputs = released
+            .iter()
+            .map(|payload| payload.output_signals.len())
+            .sum::<usize>();
+        assert_eq!(outputs, usize::from(!cancel));
+        drop(component);
+        worker.join().unwrap();
     }
 
     #[rstest::rstest]

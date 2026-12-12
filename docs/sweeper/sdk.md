@@ -498,7 +498,14 @@ semantics belong to [Replay](../replay/workloads.md).
 for scalar, strict-SLA and Pareto behavior. With the historical SDK
 `sweep.max_trials: null`, `max_rounds` and `candidates_per_round` define barrier
 rounds. With a total `max_trials`, `algorithm` chooses the seeded Bayesian or
-random sampler. `parallel_evals` bounds replay-worker fan-out;
+random sampler. When a conservative bound on a finite branch's size fits in its
+first batch and allocated trial budget, `bayesian` uses the random sampler to
+visit every legal point without replacement and then signals exhaustion. The bound includes
+supported backend/topology pairs, integer and adapter choices, and conditional
+arms. Larger or continuous spaces keep adaptive Bayesian search.
+The first batch uses `candidates_per_round` (or `parallel_evals` when omitted),
+capped by the branch's share of `max_trials`.
+`parallel_evals` bounds replay-worker fan-out;
 `max_eval_seconds` bounds one candidate. Public CLI `optimizer` fields compile
 into this SDK representation and must not be copied verbatim under `sweep`.
 

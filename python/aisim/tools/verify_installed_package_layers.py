@@ -86,7 +86,6 @@ def _verify_payload() -> None:
             "aisim/sdk/config_adapter/schemas/estimate-request-v1.schema.json",
             "aisim_core/_native.py",
             "aisim_core/_native.pyi",
-            "aisim_core/model_configs/meta-llama--Meta-Llama-3.1-8B_config.json",
             "aisim_core/sdk/engine.py",
             "aisim_core/sdk/memory/kv_cache.py",
             "aisim_core/systems/h100_sxm.yaml",
@@ -111,12 +110,13 @@ def _verify_payload() -> None:
             "web/",
             "webapp/",
             ".agents/",
+            # AISim distributes no model configuration: a run downloads one or reads a local directory.
+            "/model_configs/",
         ),
     )
 
     resources = importlib.resources.files("aisim_core")
     required_resources = (
-        resources / "model_configs" / "meta-llama--Meta-Llama-3.1-8B_config.json",
         resources / "systems" / "h100_sxm.yaml",
         # Operation tables come from the pinned dataset; the wheel ships only the pin.
         resources / "data" / "op_latency_pin.json",
@@ -178,12 +178,12 @@ def _exercise_engine() -> None:
     from aisim_core.sdk.engine import EngineHandle
 
     engine = EngineHandle.compile(
-        "MiniMaxAI/MiniMax-M2.5",
+        "Qwen/Qwen3-30B-A3B",
         "b200_sxm",
         "vllm",
-        tp_size=8,
+        tp_size=4,
         moe_tp_size=1,
-        moe_ep_size=8,
+        moe_ep_size=4,
     )
     prefill_ms = engine.predict_prefill_latency(1, 1024, 0)
     decode_ms = engine.predict_decode_latency(1, 1024, 2)

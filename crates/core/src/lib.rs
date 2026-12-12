@@ -9,7 +9,9 @@
 //! lifecycle, placement/scaling composition, and report collection.
 //! [`perfmodel`] is the imported AIConfigurator latency and memory model. It is
 //! deliberately namespaced so its `EngineConfig` and compiled engine do not
-//! collide with the replay engine's public API.
+//! collide with the replay engine's public API. [`colocation`] reads
+//! measured share curves for engines on fractional GPUs; it is independent
+//! of the other three.
 //!
 //! The crate root exposes the stable, commonly used configuration and replay
 //! surface. Advanced engine and adapter contracts remain available through
@@ -21,6 +23,7 @@
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
+pub mod colocation;
 pub mod engine;
 // The mirror contains compatibility and diagnostics helpers that are reached
 // only from the optional Python surface or parity harnesses.

@@ -1739,6 +1739,55 @@ def test_duplicate_failure_cache_preserves_transient_retries(monkeypatch, capsys
     assert "Search coverage: 4/4 suggestions" in captured.out
 
 
+def test_budgeted_bayesian_search_finishes_a_nine_point_space_in_one_round(monkeypatch):
+    branch = _branch(_pc())
+    branch.knob_choices.update(agg_max_num_batched_tokens=[2048, 4096, 8192], agg_max_num_seqs=[32, 64, 128])
+    _stub(monkeypatch, branch)
+    runner = _FakeRunner()
+    result = Sweeper(runner_factory=_FakeRunnerFactory(runner), show_progress=False).run(
+        _config(max_trials=320, candidates_per_round=16, max_eval_seconds=None, algorithm="bayesian"),
+    )
+    assert runner.calls == result.counts.feasible == 9
+    assert result.counts.cache_hits == 0
+
+
+def test_budgeted_bayesian_search_finishes_mixed_backend_space_in_one_round(monkeypatch):
+    first, second, third = (_pc(tp=tp, replicas=1) for tp in (1, 2, 4))
+    branch = BranchSpace(
+        deployment_mode="agg",
+        parallel_configs=(first, second, third),
+        supported_backends={
+            first: frozenset({"vllm"}),
+            second: frozenset({"vllm"}),
+            third: frozenset({"vllm", "trtllm"}),
+        },
+        knob_choices={
+            "backend": ["vllm", "trtllm"],
+            "agg_max_num_batched_tokens": [8192],
+            "agg_max_num_seqs": [32, 64, 128],
+        },
+    )
+    _stub(monkeypatch, branch)
+    base = _config(max_trials=320, candidates_per_round=16, max_eval_seconds=None, algorithm="bayesian")
+    config = SmartSearchConfig(
+        search_space={
+            **base.search_space.model_dump(),
+            "model_name": "Qwen/Qwen3-30B-A3B",
+            "hardware_sku": "h200_sxm",
+            "backend": ["vllm", "trtllm"],
+        },
+        workload=base.workload,
+        sweep=base.sweep,
+        goal=base.goal,
+    )
+    runner = _FakeRunner()
+    result = Sweeper(runner_factory=_FakeRunnerFactory(runner), show_progress=False).run(config)
+    assert runner.calls == result.counts.feasible == 12
+    assert result.counts.cache_hits == 0
+    assert [spec.backend_deployment.backend for spec in runner.specs].count("vllm") == 9
+    assert [spec.backend_deployment.backend for spec in runner.specs].count("trtllm") == 3
+
+
 def test_random_retries_transient_failure_before_exhausting_space(monkeypatch):
     from dataclasses import replace
 

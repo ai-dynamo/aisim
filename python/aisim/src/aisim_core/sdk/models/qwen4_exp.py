@@ -41,7 +41,7 @@ gate), and the indexer is 4 query / 1 KV head at 128 dims (``index_qk_proj``
 640 = (4+1)*128).
 
 Modeling caveats that gate accuracy qualification (see
-``model_configs/QWEN38_FLASH_NEXT_PROVENANCE.md``):
+``QWEN38_FLASH_NEXT_PROVENANCE.md`` next to this file):
 
 * The MSA module op prices its own projections from a formula
   (Q, K+V, O, indexer-Q). Qwen4-Exp fuses two more halves into those
@@ -553,7 +553,7 @@ class Qwen4ExpModel(Qwen35Model):
         through UVA. The residency priced here (HBM, TP-sharded) is the
         ``cpu_offload=False`` case, which is what this project requires for the
         FPM execution identity; the collection launch must pin that flag. See
-        ``model_configs/QWEN38_FLASH_NEXT_PROVENANCE.md``.
+        ``QWEN38_FLASH_NEXT_PROVENANCE.md`` next to this file.
         """
         h = self._hidden_size
         hc_w = cfg.hc_count * h
