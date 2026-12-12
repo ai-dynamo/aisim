@@ -956,8 +956,9 @@ the place of each guided step of
 Read [SGLang cells](../../../python/aisim/collector/README.md#sglang-cells)
 before planning. It names the cells a plan can hold (the tensor-parallel cells
 of a dense model, and the one-GPU, pure TP, TEP and DEP cells of an MoE model,
-each on one node), the options an SGLang plan requires and refuses, and the
-scope of the decode rows. Complete
+each on one node), the options an SGLang plan requires and refuses, the
+[serving settings the launcher refuses](../../../python/aisim/collector/README.md#serving-settings-the-launcher-refuses)
+once the engine is up, and the scope of the decode rows. Complete
 [environment setup](implementation.md#prepare-the-environment) first; its
 `onboard` checks are not needed here.
 
