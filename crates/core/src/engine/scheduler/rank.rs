@@ -297,20 +297,26 @@ impl RankEngine for SchedulerRank {
                     .output_token_ids
                     .as_ref()
                     .map_or(request.max_output_tokens, Vec::len);
-                let required = match role {
-                    WorkerType::Prefill => input.checked_add(7),
-                    WorkerType::Decode => input.checked_add(output).and_then(|n| n.checked_add(2)),
-                    // max(input + 7, input + output + 2), without overflowing.
-                    WorkerType::Aggregated => input
-                        .checked_add(output.max(5))
-                        .and_then(|n| n.checked_add(2)),
+                // Zero-output decode needs no generation headroom. SGLang's
+                // destination checks still validate the prompt and decode reserve.
+                if output > 0 || role != WorkerType::Decode {
+                    let required = match role {
+                        WorkerType::Prefill => input.checked_add(7),
+                        WorkerType::Decode => {
+                            input.checked_add(output).and_then(|n| n.checked_add(2))
+                        }
+                        // max(input + 7, input + output + 2), without overflowing.
+                        WorkerType::Aggregated => input
+                            .checked_add(output.max(5))
+                            .and_then(|n| n.checked_add(2)),
+                    }
+                    .context("AFD request scheduler positions exceed usize range")?;
+                    // Reject before any scheduler, handoff or pending-pass mutation.
+                    ensure!(
+                        capacity >= required,
+                        "AFD KV capacity {capacity} tokens cannot hold {required} required scheduler positions for {role:?}"
+                    );
                 }
-                .context("AFD request scheduler positions exceed usize range")?;
-                // Reject before any scheduler, handoff or pending-pass mutation.
-                ensure!(
-                    capacity >= required,
-                    "AFD KV capacity {capacity} tokens cannot hold {required} required scheduler positions for {role:?}"
-                );
             }
             ensure!(
                 matches!(self.core, EngineCore::Sglang(_))

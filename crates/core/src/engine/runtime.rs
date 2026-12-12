@@ -316,6 +316,70 @@ mod tests {
     }
 
     #[test]
+    fn afd_zero_output_destination_keeps_native_capacity_checks() {
+        use crate::engine::generalized::SchedulerCommand;
+        use crate::engine::{Command, HandoffId, Request, WorkerType};
+
+        let timing = EngineConfig::default().built_in_timing_model().unwrap();
+        for exact_empty_plan in [false, true] {
+            for reserve in [0, 1, 2] {
+                for capacity in [15, 16, 17, 18] {
+                    let mut declaration = afd_declaration(None);
+                    declaration.worker_type = WorkerType::Decode;
+                    declaration.block_size = 1;
+                    declaration.num_gpu_blocks = capacity;
+                    declaration.sglang.num_reserved_decode_tokens = reserve;
+                    let factory =
+                        EngineFactory::with_timing_model(declaration, Arc::clone(&timing)).unwrap();
+                    let mut engine = factory
+                        .build(EngineIdentity::new(0), NonZeroU32::MIN)
+                        .unwrap();
+                    let handoff_id = HandoffId::new(uuid::Uuid::from_u128(2));
+                    let request = Request {
+                        request_id: uuid::Uuid::from_u128(1),
+                        tokens: vec![1; 16],
+                        max_output_tokens: if exact_empty_plan { 4 } else { 0 },
+                        output_token_ids: exact_empty_plan.then(Vec::new),
+                        session_id: None,
+                        cache_salt: None,
+                        images: Vec::new(),
+                        kv_hint: None,
+                    };
+                    let result = engine.apply_command_effects(
+                        SchedulerCommand::new(
+                            0,
+                            Command::ReserveDestination {
+                                handoff_id,
+                                request,
+                            },
+                        ),
+                        0.0,
+                    );
+                    if capacity < 16 + reserve {
+                        let error = result.unwrap_err();
+                        // The backend still rejects a prompt or configured
+                        // reserve that cannot fit, before taking ownership.
+                        assert!(
+                            format!("{error:#}").contains("destination prompt"),
+                            "{error:#}"
+                        );
+                    } else {
+                        result.expect("zero output needs no generation headroom");
+                        assert!(!engine.is_drained());
+                        engine
+                            .apply_command_effects(
+                                SchedulerCommand::new(0, Command::CancelDestination { handoff_id }),
+                                0.0,
+                            )
+                            .unwrap();
+                    }
+                    assert!(engine.is_drained());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn afd_kv_headroom_uses_actual_requests_and_rejection_allows_retry() {
         use crate::engine::generalized::SchedulerCommand;
         use crate::engine::{Command, Request};
