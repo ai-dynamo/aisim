@@ -28,19 +28,16 @@ the workflow; it does not establish the best possible deployment.
 | Version/identity | Choice |
 |---|---|
 | AISim | Your source checkout; retain `git rev-parse HEAD` and `uv.lock`. |
-| Prediction backend/data version | vLLM `0.24.0`, matching Dynamo `1.3.0`. |
+| Prediction backend/data version | The `current` vLLM data version; the recommendation records the version it resolved to. |
 | Generated backend configuration | That resolved vLLM version, taken from the selected candidate. |
 | Dynamo deployment target | `dynamo-j2`, Dynamo `1.3.0`. |
 | Serving image | `nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.3.0`; record the pulled digest. |
 
 The Dynamo/backend pair is recorded in the generator's
 [version matrix](../../python/aisim/src/aisim/generator/facts/runtimes/dynamo.yaml).
-That matrix pairs Dynamo `1.3.0` with vLLM `0.24.0`, the explicit data version
-in the recommendation YAML. Keep this pin when running the example; `current`
-can resolve to a newer version without a matching published Dynamo image.
-This historical version is outside the maintained queryable slots. The commands
-below explicitly opt into its retained data with `AIC_ALLOW_UNLISTED_VERSIONS=1`;
-that opt-in does not qualify its prediction accuracy for your workload.
+That matrix pairs Dynamo `1.3.0` with vLLM `0.24.0`, which is older than the
+`current` data version this example predicts on, and it lists no Dynamo release
+for the `current` version.
 These pins make the intended environment explicit; local artifact generation
 is not a GPU deployment qualification. Before serving, verify the image's
 actual versions and the target machine's driver/GPU requirements using the
@@ -57,11 +54,11 @@ From the AISim repository root with its virtual environment active:
 mkdir -p deployment-study
 git rev-parse HEAD > deployment-study/aisim-source-sha.txt
 uv pip freeze --python python/aisim/.venv/bin/python > deployment-study/python-packages.txt
-AIC_ALLOW_UNLISTED_VERSIONS=1 aisim recommend --stack engine \
+aisim recommend --stack engine \
   --config examples/cli/dynamo-deployment-recommend.yaml \
   --output-dir deployment-study/recommendation
 
-AIC_ALLOW_UNLISTED_VERSIONS=1 aisim predict --stack engine \
+aisim predict --stack engine \
   --config deployment-study/recommendation/recommendations/0001.yaml \
   --capture-per-request --output-dir deployment-study/prediction
 ```
@@ -132,145 +129,7 @@ print("Generated:", sorted(artifacts))
 ```
 
 The bridge preserves evaluated parallelism, worker counts, token limits, and
-supported cache settings. Each worker uses its resolved estimator's KV precision
-and explicit SGLang attention backend. When a role uses external AIC timing
-(`aic` or `ais`), its saved timing-model config supplies these settings and its FPM runtime version;
-roles without either evaluated config use the top-level selections.
-KV inference uses Replay's canonical timing mode, including legacy
-`forward_model: op_level` and the legacy default when both mode and worker type
-are omitted. An op-level timing model with a different checkpoint or backend
-from the deployment target is rejected when KV precision must be inferred;
-export cannot establish that the inferred serving precision is equivalent.
-When selection is `auto` or allows fallback, export uses the recorded estimator
-selection, or resolves it through the native model with the complete timing
-configuration. Native estimator diagnostics retain checkpoint-inferred KV
-precision in saved candidates. Export rejects a changed checkpoint precision
-even in a fresh process; reevaluate the candidate before exporting the changed
-checkpoint. Learned artifact and checkpoint settings are preserved.
-TRT-LLM's Hopper cache-layout selection reads the evaluated role's systems paths.
-If those paths cannot establish the GPU's SM version, DeepSeek V4 and DSA FP8 export
-raises `SweeperCandidateError`; restore the evaluated system specification before exporting.
-Snapshot `unknown` sentinels for KV precision and
-attention backend leave those runtime choices unset. Explicit SGLang attention
-backends require templates for 0.5.11 or newer; older templates omit the selector,
-so export rejects those candidates. SGLang BF16 KV uses the explicit `bf16` spelling
-(requires SGLang 0.5.4.post3 or newer), because `auto` can choose FP8 for DSA on
-Blackwell. Serving-version slots are resolved before selecting templates or
-checking these requirements.
-vLLM, SGLang and TRT-LLM candidates with INT8 KV are rejected before artifacts are written.
-Disaggregated exports also reject different KV dtypes, including a runtime-default
-choice paired with an explicit choice whose compatibility cannot be established.
-BF16's `bf16`/`bfloat16` aliases normalize to `bf16` for SGLang and `bfloat16`
-for vLLM and TRT-LLM before role comparison and rendering. SGLang also accepts
-equivalent `fp8`/`fp8_e4m3` aliases; vLLM NIXL requires identical literal dtype
-settings for its handshake after normalization.
-TRT-LLM also rejects mixed role dtypes before rendering; mixed-precision KV
-transfer is not qualified by this export path.
-Explicit KV precision on TRT-LLM requires templates for 1.0.0rc4 or newer;
-older templates omit the setting or cannot render request engine YAML, so export
-rejects those candidates.
-SGLang Kimi K3.1 exports reject analytical BF16 KV: the native runtime requires
-FP8. Explicit K3.1 attention layouts are also rejected: they require
-`--dsa-prefill-backend` and `--dsa-decode-backend`, which the current templates
-cannot express. Setting the global `--attention-backend` does not select the
-DSA cache layout and can deploy different latent-entry widths from the candidate.
-Matching default layouts on both roles remain exportable without checkpoint
-lookup when the caller supplies model facts. BF16 or explicit attention choices
-require architecture resolution when that fact is missing.
-GLM-5.3-Flash FP8 exports on SGLang/Hopper are rejected before writing files:
-they need both DSA selectors set to `tilelang`, which the templates cannot
-express. Blackwell exports retain their existing default layout. Hopper FP8
-requires an architecture from caller facts or checkpoint metadata; for an
-unavailable serving-host-only checkpoint, supply that fact explicitly.
-NVFP4 KV requires vLLM 0.21.0 or newer on an SM10x GPU, or SGLang 0.5.16 or newer.
-vLLM 0.20.0rc1 and 0.20.1 accept the dtype flag but cannot initialize its
-FlashInfer kernel, so those versions are rejected even on Blackwell.
-vLLM NVFP4 also requires readable checkpoint metadata or an explicit
-`ModelFacts.architecture` for the serving checkpoint to qualify standard K/V
-attention; an unavailable checkpoint with no architecture is rejected.
-SGLang NVFP4 also requires a GPU with compute-capability major 10 or 12;
-Hopper (SM90) and unavailable GPU specifications are rejected. Standard MHA
-NVFP4 requires `triton`, `torch_native`, `flex_attention`, or `trtllm_mha`;
-`flashinfer` is incompatible. On SM12x, supply an explicit compatible
-`attention_backend`, since the default may select FlashInfer. MLA uses a
-separate selector set: `cutlass_mla`, `flashinfer`, or `trtllm_mla`.
-Both roles may leave precision unset or `unknown`, retaining the same runtime
-default choice. A mixed default/explicit pair is rejected before writing artifacts.
-For NVFP4 DSA checkpoints on vLLM, it applies the existing explicit
-`fp8` dtype rule to avoid the sparse MLA backend's rejection of the checkpoint's
-automatic `fp8_e4m3` spelling. Both native timing spellings, `gemm_dtype` and
-`gemm_quant_mode`, supply that evaluated GEMM precision.
-An evaluated BF16 or other conflicting KV mode is rejected rather than replaced
-with FP8; matching FP8 and its `fp8_e4m3` alias keep the explicit `fp8` spelling.
-Checkpoint inference takes precedence over that prescription when bundled,
-local or cached metadata is available. Supplied model facts still allow offline
-export when the checkpoint exists only on the serving host.
-For `dynamo-python`, the service launch script and PVC worker share each role's
-KV flag. Export rejects checkpoints that require different spellings; use
-separate exports for those checkpoints.
-TRT-LLM DeepSeek V4 workers on Hopper translate logical FP8 to the required
-`fp8_ds_mla` cache layout, resolving missing architecture even when the caller
-supplies partial model facts.
-For explicit FP8 or BF16 KV, a different `ServiceConfig.model_path` or
-`dynamo-python` PVC checkpoint must have readable metadata to qualify its
-architecture-specific layout. Evaluated model facts describe the original
-checkpoint and cannot qualify an unreadable override; export rejects it before
-writing files.
-DeepSeek V4 FP8 requires an explicit block size of 128 or 256 when set; an
-unsupported evaluated size is rejected rather than resized. An unset size
-remains delegated to the runtime.
-Its BF16 spelling renders as `auto`, which retains checkpoint quantization.
-Export rejects a conflicting KV quantization declaration in bundled, local or
-cached checkpoint metadata, including ModelOpt sidecars. The sidecar replaces
-inline quantization metadata, following TRT-LLM's precedence; flat sidecars require
-the qualified reader in 1.3.0rc21 or newer. For an unquantized checkpoint, export
-also checks the effective model dtype: `text_config.dtype`, then
-`text_config.torch_dtype`, then top-level `dtype` or `torch_dtype`. A known
-non-BF16 dtype is rejected; a missing dtype uses TRT-LLM's BF16 default. BF16 candidates
-with supplied model facts and the original serving-host-only checkpoint remain exportable;
-verify that checkpoint's effective KV precision on the serving host.
-GPU layout checks use the same explicit, process and environment
-systems-root resolution as the serving-version lookup.
-Typed Dynamo worker pod overlays must retain the evaluated GPU product selector;
-unrelated selector labels may be added.
-DeepSeek V4 and DSA (DeepSeek V3.2 and GLM DSA) FP8 exports on SM120 are rejected
-before writing artifacts: that runtime also requires a packed layout, but its
-block geometry is not qualified by this exporter. Expanded sflow SGLang workers use the shared
-`KV_CACHE_DTYPE` override when all roles render the same dtype. Its initial value
-uses the CLI spelling, such as `fp8_e4m3`. Direct generator requests with different
-rendered choices bind role-specific `CTX_KV_CACHE_DTYPE` and `GEN_KV_CACHE_DTYPE` overrides,
-including runtime `auto` when the role leaves it unset. They omit the shared
-control when no worker uses it.
-
-Without an FPM profile, export uses the evaluated role's concrete `backend_version`
-when available. Any remaining `current`, `previous`, or `next` slot resolves
-against that role's timing system (or target system when omitted) and systems
-paths, as in replay. An unavailable slot is an export
-error; it cannot select an unversioned template instead. All roles must resolve
-to the same serving version; equivalent release spellings such as `0.29` and
-`0.29.0` compare equal.
-Explicit evaluated estimator or external timing-model paths take precedence,
-followed by the role's paths and then global paths. Fixed timing does not promote
-global paths ahead of role paths.
-
-For FPM candidates, capability checks and artifact templates use the selected
-deployment's `resources.runtime_memory.runtime_framework_version` when recorded,
-even when `backend_version` is a numeric dataset label. Historical profiles
-without this evidence use a literal release version from `backend_version`;
-an unparseable label requires recorded runtime evidence or export fails with
-`SweeperCandidateError`. All roles must use the same serving version.
-Profile lookup uses the evaluated role's model, system, backend, version, topology
-and worker type when present, falling back to the deployment target's fields.
-Replay's `model_path`, `tp_size`, `pp_size`, and `attention_dp_size` aliases are
-normalized before selection; supplying both names of a field is rejected.
-The selected timing identity must describe that target; export rejects a mismatch
-instead of switching to another profile row. Precision comes from that deployment, so external
-timing configs need not repeat its quantization fields. Conflicting precision
-overrides are rejected.
-FPM profiles currently have no decode-CP identity coordinate, so exports require
-target DCP=1 and reject a different timing-config `dcp`. Operator-level candidates
-retain their existing decode-CP support.
-Environment overrides must not silently replace
+supported cache settings. Environment overrides must not silently replace
 those choices. It rejects combinations it cannot lower, including analytical
 AFD/EPD and heterogeneous P/D hardware. AFD predictions instead produce their
 own analytical artifacts; see [AFD topology](../replay/engine/analytical.md#afd).
@@ -294,15 +153,6 @@ For preserved candidates, this check also runs after `extra_engine_args` has
 overridden the engine YAML. It uses the final KV geometry and deployed budget,
 including the direct CLI budget on `dynamo-python`, and rejects incompatible
 values before writing artifacts.
-TRT-LLM exports also preserve the evaluated KV-cache sizing mode: an
-`extra_engine_args.kv_cache_config` override cannot add a memory fraction to an
-evaluated token cap, or add a token cap to an evaluated memory fraction. The
-runtime uses the tighter constraint, so retaining the original value alone
-does not preserve capacity. Unrelated engine overrides remain valid.
-For SGLang candidates with an evaluated `num_gpu_blocks`, the final
-`kv_cache_max_tokens` must equal `num_gpu_blocks * tokens_per_block`, even when
-the attention backend is unset. After editing the page size in a request,
-update its token cap to match or export fails before writing artifacts.
 
 A trace workload has no fixed request length, so the bridge lowers it without
 ISL/OSL. It rejects lengths supplied for a trace, whether on the workload or
@@ -358,9 +208,49 @@ Pin the generated configuration version to the serving runtime. With vLLM
 0.11.0 and newer templates (including unversioned/`current`), an explicit `kv_cache_dtype: bfloat16` renders
 `--kv-cache-dtype bfloat16`, so checkpoint FP8 KV metadata cannot replace that
 selection through `auto`. Explicit `fp8` and `auto` remain unchanged.
-The 0.10.2 template retains the BF16-to-`auto` compatibility mapping because
-that runtime does not accept literal `bfloat16`. Verify the runtime's observed
-cache precision before collecting timings.
+CLI acceptance alone does not establish attention-backend support: dense CUDA
+FlashAttention supports literal BF16 starting with vLLM 0.15.0. When lowering
+Sweeper candidates for older releases, the generator uses `auto` only if the
+checkpoint declares BF16 and has no quantized KV metadata; otherwise it rejects
+the candidate because it cannot preserve the evaluated precision. Dtype resolution
+checks the root declaration before component configs. Inline
+`quantization_config` takes precedence over `hf_quant_config.json`; a KV
+prescription in the selected config, including a nested ModelOpt `quantization`
+block, prevents the BF16-to-`auto` fallback. DeepSeek-V3.2
+(`DeepseekV32ForCausalLM`) keeps the literal `bfloat16` flag on vLLM 0.11.0 and
+newer under the same checkpoint conditions: vLLM 0.11.0 turns `auto` into its
+`fp8_ds_mla` cache for that architecture, while its config hook maps literal
+BF16 to the BF16 cache before attention backend selection. The 0.10.2
+template also retains its BF16-to-`auto` compatibility mapping for direct calls.
+For newer releases, a float16 checkpoint with explicit BF16 KV cache is
+rejected: the generated command leaves model dtype selection to vLLM, and
+FlashInfer requires matching model and non-quantized cache dtypes. The generator
+does not silently change the checkpoint's model dtype to make it compatible.
+Verify the runtime's observed cache precision before collecting timings.
+
+NVFP4 deployment requires vLLM 0.21.0 or newer and an SM100-family GPU
+(B200/GB200 or B300/GB300) using FlashInfer MHA attention; MLA is unsupported.
+The checkpoint's attention head size must be 64, 128, or 256, as required
+by FlashInfer MHA.
+Each role must also use decode context-parallel size 1. Sweeper candidates
+with `dcp`, `prefill_dcp`, or `decode_dcp` greater than 1 are rejected because
+the FlashInfer DCP prefill path does not pass the block scales required by NVFP4.
+An explicit role block size must be a multiple of 16. FlashInfer uses kernel
+blocks of 16, 32, or 64 tokens; vLLM can split larger cache blocks (including
+128) into those kernel blocks. An unset block size delegates selection to vLLM.
+vLLM 0.20.x accepts the
+dtype flag but lacks the serving attention implementation, so these candidates
+are rejected. An explicitly evaluated incompatible attention backend or GPU
+is also rejected. With no attention backend prescribed, vLLM's CUDA selector
+chooses FlashInfer for NVFP4. This serving requirement is stricter than the SDK's
+NVFP4 memory-geometry version threshold.
+
+Resolved estimator precision takes precedence over the candidate's top-level
+selection. A fitted estimator's `unknown` precision leaves that selection or
+the runtime default in place. Disaggregated vLLM candidates must lower to
+matching prefill and decode cache dtype strings, including `auto`, because
+NIXL checks those strings during its compatibility handshake. Re-evaluate a
+candidate with matching dtypes if deployment generation rejects a mismatch.
 See the [FPM precision contract](../perf-model/fpm-self-service/implementation.md#plan-preview-and-explicitly-execute).
 
 ### SGLang CUDA graph versions
@@ -368,39 +258,13 @@ See the [FPM precision contract](../perf-model/fpm-self-service/implementation.m
 Pin `request.backend.generated_config_version` to the SGLang version installed
 in the serving image. For example, Dynamo 1.6.0's SGLang 0.5.21 image needs
 `generated_config_version="0.5.21"`. The image override alone does not select
-a backend template. For a Sweeper candidate, `backend_version: current`,
-`previous` or `next` is resolved against the evaluated role's systems paths
-before template selection. For example, `current` resolving to `0.5.18` emits
-`--cuda-graph-bs`, while a slot resolving to `0.5.21` emits
-`--cuda-graph-bs-decode`. Direct generator requests without a pinned version
-use the unversioned template.
-
-For Sweeper requests, rendering checks the effective worker images, including
-default images, llm-d overrides and separate sflow images, against the evaluated
-backend and version. Pins added after candidate conversion are checked too.
-Sweeper llm-d exports require the worker's own explicit image override; a
-matching sflow image does not qualify an absent worker pin. The generator does
-not use the templates' unversioned `latest` default for these exports.
-
-| Field | Sweeper llm-d requirement |
-|---|---|
-| `LlmdConfig.vllm_image` | Required for vLLM Helm and Kustomize exports; use the evaluated runtime version. |
-| `LlmdConfig.sglang_image` | Required for SGLang Helm exports; use the evaluated runtime version. |
-
-Template versions must match the evaluated version even with custom images.
-A known mismatch fails before files are written. Opaque custom image tags cannot be checked: the caller
-must supply an image containing the evaluated runtime. An explicit custom image
-takes precedence over the Dynamo release's default image.
-Plain release tags on the upstream `lmsysorg/sglang` and `vllm/vllm-openai`
-worker images are checked against the evaluated framework version too, including
-images qualified with `docker.io`.
-For FPM collection, Dynamo release metadata is provenance only and is cleared
-before checking the effective worker image; an explicit image override still applies.
+a backend template. A candidate with `backend_version: current` uses the
+unversioned template, which emits the current flag names below.
 
 | SGLang template version | `cuda_graph_batch_sizes` | `cuda_graph_max_batch_size` |
 |---|---|---|
 | Explicit supported versions before 0.5.20 | `--cuda-graph-bs` | `--cuda-graph-max-bs` |
-| 0.5.20 and newer, or unversioned | `--cuda-graph-bs-decode` | `--cuda-graph-max-bs-decode` |
+| 0.5.20 and newer, or unversioned/`current` | `--cuda-graph-bs-decode` | `--cuda-graph-max-bs-decode` |
 
 Both inputs retain their original **decode request-batch** meaning, including
 when benchmark rules set them on a prefill worker. SGLang's separate
@@ -408,8 +272,7 @@ when benchmark rules set them on a prefill worker. SGLang's separate
 leaves it at the runtime default instead of copying request batch sizes into it.
 Kubernetes, run scripts, sflow and Slurm use the same versioned CLI output.
 Expanded sflow preserves the graph capture maximum separately from the serving batch limit.
-For a fixed runtime image, use an explicit backend version so a later slot update
-cannot select flags for a different runtime.
+Older runtime images should use an explicit backend version rather than `current`.
 
 ## 4. Launch on the serving host
 

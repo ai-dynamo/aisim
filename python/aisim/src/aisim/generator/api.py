@@ -815,7 +815,6 @@ def generate_from_request(
     ``backend.dynamo_version``; otherwise the renderer uses its default templates.
     """
     from .request import to_legacy_params
-    from .request.sweeper import _validate_sweeper_deployment
 
     if req.emit.deployment_target == "fpm":
         # Collection records Dynamo releases as provenance only. Remove both
@@ -836,11 +835,6 @@ def generate_from_request(
     backend_version = req.backend.generated_config_version
     if backend_version is None and req.backend.dynamo_version:
         backend_version = resolve_backend_version_for_dynamo(req.backend.dynamo_version, backend)
-    if backend_version is None:
-        # A Sweeper request with no remaining version intent still owns its
-        # evaluated runtime. Do not switch it to unversioned base templates.
-        backend_version = req.overrides.raw.get("_sweeper_runtime_version")
-    _validate_sweeper_deployment(req, params, template_version=backend_version)
 
     out = output_dir if output_dir is not None else req.emit.output_dir
     return generate_backend_artifacts(

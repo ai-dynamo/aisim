@@ -730,7 +730,6 @@ fn native_select(
             selection_failures: Vec::new(),
             requested_database_mode: config.database_mode,
             selected_database_mode: None,
-            inferred_kvcache_quant_mode: None,
             config,
         });
         Ok(model)

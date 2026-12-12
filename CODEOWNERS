@@ -56,7 +56,6 @@
 /tests/test_fpm_profile_workflow.py                    @ai-dynamo/aisim-forward-pass-engine-codeowners
 /crates/core/parity_tests/perfmodel/                   @ai-dynamo/aisim-forward-pass-engine-codeowners
 /tests/test_spline_estimator_config.py                 @ai-dynamo/aisim-forward-pass-engine-codeowners
-/tests/test_sweeper_serving_defaults.py                @ai-dynamo/aisim-forward-pass-engine-codeowners
 
 # === sweeper  (@ai-dynamo/aisim-sweeper-codeowners) ===
 /tests/sweeper/                                        @ai-dynamo/aisim-sweeper-codeowners
@@ -312,7 +311,6 @@
 /.agents/skills/aisim-onboard-validate/                @ai-dynamo/aisim-forward-pass-engine-codeowners @ai-dynamo/aisim-replay-codeowners @ai-dynamo/aisim-infra-codeowners @ai-dynamo/access-aisim-maintain
 /.claude/skills/aisim-dev-replay-parity                @ai-dynamo/aisim-forward-pass-engine-codeowners @ai-dynamo/access-aisim-maintain
 /tests/test_output_adapter_discovery.py                @ai-dynamo/aisim-replay-codeowners @ai-dynamo/aisim-sweeper-codeowners @ai-dynamo/aisim-forward-pass-engine-codeowners @ai-dynamo/access-aisim-maintain
-/tests/test_sweeper_serving_defaults.py                @ai-dynamo/aisim-forward-pass-engine-codeowners @ai-dynamo/aisim-sweeper-codeowners @ai-dynamo/access-aisim-maintain
 /.agents/skills/aisim-dev-replay-parity/               @ai-dynamo/aisim-forward-pass-engine-codeowners @ai-dynamo/access-aisim-maintain
 /.claude/skills/aisim-onboard-model-code               @ai-dynamo/aisim-forward-pass-engine-codeowners @ai-dynamo/access-aisim-maintain
 /tests/fixtures/released_config_adapter/               @ai-dynamo/aisim-forward-pass-engine-codeowners @ai-dynamo/aisim-replay-codeowners @ai-dynamo/aisim-infra-codeowners @ai-dynamo/access-aisim-maintain

@@ -206,7 +206,6 @@ def test_vllm_agg_decode_cp_renders_flag_without_extra_gpus():
     candidate = _agg_candidate(tp=8, replicas=1, used_gpus=8, dcp=8)
     request = from_sweeper_candidate(
         candidate,
-        generator_overrides={"K8sConfig.k8s_image": "serving:test"},
         workload=_WORKLOAD,
         model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
     )
@@ -223,7 +222,6 @@ def test_vllm_agg_prefill_cp_multiplies_worker_gpus():
     candidate = _agg_candidate(tp=2, replicas=4, used_gpus=16, cp=2)
     request = from_sweeper_candidate(
         candidate,
-        generator_overrides={"K8sConfig.k8s_image": "serving:test"},
         workload=_WORKLOAD,
         model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
     )
@@ -276,7 +274,6 @@ def _sglang_dense_disagg(**overrides):
 def test_sglang_disagg_folds_prefill_cp_into_tp_and_stripes_decode():
     request = from_sweeper_candidate(
         _sglang_dense_disagg(),
-        generator_overrides={"K8sConfig.k8s_image": "serving:test"},
         workload=_WORKLOAD,
         model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
     )
@@ -319,7 +316,6 @@ def test_sglang_moe_prefill_cp_uses_moe_fold_and_interleave_for_dsa():
     )
     request = from_sweeper_candidate(
         candidate,
-        generator_overrides={"K8sConfig.k8s_image": "serving:test"},
         workload=_WORKLOAD,
         model_facts=ModelFacts(is_moe=True, architecture="DeepseekV32ForCausalLM"),
     )

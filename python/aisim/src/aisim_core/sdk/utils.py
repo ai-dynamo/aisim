@@ -2851,13 +2851,6 @@ def _load_resolved_model_documents(
 
     ``include_processor=False`` skips the multimodal processor files for callers that only need token geometry.
     """
-    # Local directories are mutable between exports. Only immutable bundled or
-    # Hub revisions may reuse the process-wide document/source caches.
-    if Path(model_path).is_absolute():
-        config, sidecar, files = _read_model_config_sources(model_path, model_revision)
-        return _assemble_model_config(
-            model_path, config, sidecar, files, include_processor, model_revision=model_revision
-        )
     key = (model_path, model_revision, include_processor)
     if key in _MODEL_CONFIG_DOCUMENTS:
         return _MODEL_CONFIG_DOCUMENTS[key]

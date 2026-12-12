@@ -116,10 +116,6 @@ pub struct ForwardPassPerfProvenance {
     /// Database mode of the selected native engine; `None` for estimators without one.
     #[serde(default)]
     pub selected_database_mode: Option<DatabaseMode>,
-    /// Checkpoint-inferred precision of the compiled native model. Persisted
-    /// independently of explicit overrides so exports can detect checkpoint drift.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inferred_kvcache_quant_mode: Option<crate::DataType>,
 }
 
 /// Prediction backend currently used by `ForwardPassPerfModel`.
@@ -972,7 +968,6 @@ impl ForwardPassPerfModel {
                     selection_failures: failures,
                     requested_database_mode,
                     selected_database_mode: None,
-                    inferred_kvcache_quant_mode: None,
                 });
                 return Ok(model);
             }
@@ -996,7 +991,6 @@ impl ForwardPassPerfModel {
                     selection_failures: failures,
                     requested_database_mode,
                     selected_database_mode: None,
-                    inferred_kvcache_quant_mode: None,
                 });
                 return Ok(model);
             }
@@ -1029,11 +1023,6 @@ impl ForwardPassPerfModel {
                             Some(transfer_policy_tokens(engine.database().transfer_policy));
                         candidate.systems_paths = vec![root.clone()];
                         candidate.fallback_policy = ForwardPassFallbackPolicy::Deny;
-                        let inferred_kvcache_quant_mode = candidate
-                            .kvcache_quant_mode
-                            .is_none()
-                            .then(|| engine.kv_cache_dtype.clone())
-                            .flatten();
                         let mut model = Self::from_engine(
                             Arc::new(engine),
                             candidate.estimator_config.correction_options(),
@@ -1055,7 +1044,6 @@ impl ForwardPassPerfModel {
                             selection_failures: failures,
                             requested_database_mode,
                             selected_database_mode,
-                            inferred_kvcache_quant_mode,
                         });
                         return Ok(model);
                     }

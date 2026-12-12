@@ -42,7 +42,6 @@ areas:
       - tests/test_fpm_profile_workflow.py
       - tests/test_fpm_grouped_workflow.py
       - tests/test_fpm_query_evidence.py
-      - tests/test_sweeper_serving_defaults.py
   - label: sweeper
     github_team: "@ai-dynamo/aisim-sweeper-codeowners"
     path_globs:
@@ -321,8 +320,6 @@ shared:
     owners: [forward-pass-engine, maintainers]
   - glob: tests/test_fpm_query_evidence.py
     owners: [forward-pass-engine, replay, maintainers]
-  - glob: tests/test_sweeper_serving_defaults.py
-    owners: [forward-pass-engine, sweeper, maintainers]
   - glob: python/aisim/src/aisim/sweeper/
     owners: [sweeper, maintainers]
   - glob: docs/sweeper/

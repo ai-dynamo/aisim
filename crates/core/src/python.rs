@@ -9246,7 +9246,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("config.json"),
-            r#"{"architectures": ["Qwen3ForCausalLM"], "test_missing_decoder": true}"#,
+            r#"{"architectures": ["Qwen3ForCausalLM"]}"#,
         )
         .unwrap();
         // Inject a helper/document disagreement at the Python boundary. Normal
@@ -9255,13 +9255,22 @@ mod tests {
             let module = py.import("aisim_core.decoder_config").unwrap();
             let original = module.getattr("decoder_config_key").unwrap();
             let namespace = PyDict::new(py);
+            let document = py
+                .import("aisim_core.sdk.utils")
+                .unwrap()
+                .call_method1(
+                    "_load_model_config_from_model_path",
+                    (dir.path().to_str().unwrap(),),
+                )
+                .unwrap();
+            namespace.set_item("target", document).unwrap();
             namespace.set_item("original", &original).unwrap();
             // Other embedded tests may run concurrently. Preserve their normal
-            // selection while matching this fixture even after a fresh file read.
+            // selection while injecting a failure only for this cached document.
             let inconsistent = py
                 .eval(
                     pyo3::ffi::c_str!(
-                        "lambda document: 'missing_decoder' if document.get('test_missing_decoder') is True else original(document)"
+                        "lambda document: 'missing_decoder' if document is target else original(document)"
                     ),
                     Some(&namespace),
                     None,

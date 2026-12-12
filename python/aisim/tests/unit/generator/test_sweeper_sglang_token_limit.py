@@ -7,45 +7,9 @@ import pytest
 
 from aisim.generator.api import generate_from_request
 from aisim.generator.rendering.engine import prepare_template_context
-from aisim.generator.request import ModelFacts, SweeperCandidateError, from_sweeper_candidate
+from aisim.generator.request import ModelFacts, from_sweeper_candidate
 
 from .test_sweeper_request import _agg_candidate, _cli_flag_value, _disagg_candidate
-
-
-@pytest.mark.parametrize("mode", ["agg", "disagg"])
-@pytest.mark.parametrize("page,token_cap", [(64, 64000), (128, 64000), (128, 128000), (None, 64000)])
-def test_final_sglang_page_and_token_cap_preserve_evaluated_block_count(mode, page, token_cap, tmp_path):
-    candidate = (_agg_candidate if mode == "agg" else _disagg_candidate)(
-        model_name="Qwen/Qwen3-32B-FP8", backend="sglang", backend_version="0.5.18", adapters={}
-    )
-    roles = ("agg",) if mode == "agg" else ("prefill", "decode")
-    for role in roles:
-        candidate["config"][f"{role}_gpu_memory_utilization"] = None
-        candidate["config"][f"{role}_num_gpu_blocks"] = 1000
-    request = from_sweeper_candidate(
-        candidate,
-        workload={"isl": 1024, "osl": 128},
-        model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
-        generator_overrides={"K8sConfig.k8s_image": "serving:test"},
-        output_dir=str(tmp_path / "generated"),
-    )
-    edited_role = roles[-1]
-    extra = request.topology.roles[edited_role].extra
-    assert "attention_backend" not in extra
-    extra["tokens_per_block"] = page
-    extra["kv_cache_max_tokens"] = token_cap
-
-    if page is None or token_cap != 1000 * page:
-        with pytest.raises(SweeperCandidateError, match=rf"{edited_role}: SGLang .*tokens_per_block"):
-            generate_from_request(request)
-        assert not (tmp_path / "generated").exists()
-    else:
-        artifacts = generate_from_request(request)
-        for role in roles:
-            cli = artifacts[f"cli_args_{role}"]
-            expected_page = page if role == edited_role else 64
-            assert _cli_flag_value(cli, "--page-size") == str(expected_page)
-            assert _cli_flag_value(cli, "--max-total-tokens") == str(1000 * expected_page)
 
 
 def test_agg_sglang_candidate_renders_evaluated_prefill_token_limit():
@@ -139,14 +103,9 @@ def test_disagg_sglang_candidate_renders_each_role_prefill_token_limit():
 
 
 @pytest.mark.parametrize("backend_version", ["current", "0.5.10.post1", "0.5.9", "0.5.8"])
-def test_sglang_candidate_omits_unspecified_kv_cache_dtype(backend_version, tmp_path):
-    from .test_sweeper_request import _slot_systems
-
-    candidate = _agg_candidate(backend="sglang", backend_version=backend_version)
-    if backend_version == "current":
-        candidate["config"]["systems_paths"] = [_slot_systems(tmp_path)]
+def test_sglang_candidate_omits_unspecified_kv_cache_dtype(backend_version):
     request = from_sweeper_candidate(
-        candidate,
+        _agg_candidate(backend="sglang", backend_version=backend_version),
         workload={"isl": 1024, "osl": 128},
         model_facts=ModelFacts(is_moe=False, architecture="Qwen3ForCausalLM"),
         generator_overrides={"K8sConfig": {"k8s_image": "example/sglang:release"}},

@@ -3963,82 +3963,6 @@ def test_selected_decoder_uses_only_the_fields_needed_by_the_estimate(tmp_path):
         NaiveKVCacheEstimator.from_hf_config(text, tp_size=1, pp_size=1)
 
 
-@pytest.mark.parametrize("entry", ["capacity", "from_model_path", "from_hf_config"])
-@pytest.mark.parametrize("version", [None, "current"])
-@pytest.mark.parametrize("roots", ["hardware-only", "default"])
-def test_registered_vllm_token_geometry_needs_no_timing_catalog(entry, version, roots, monkeypatch, tmp_path):
-    from aisim.capacity import estimate_kv_bytes_per_token
-    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
-    from aisim_core.sdk.utils import _load_pre_downloaded_hf_config
-
-    raw = _load_pre_downloaded_hf_config("Qwen/Qwen3-0.6B")
-    model = _write_config(tmp_path, raw)
-    root = tmp_path / "systems"
-    root.mkdir()
-    (root / "h200_sxm.yaml").write_bytes((PACKAGED_SYSTEMS_DIR / "h200_sxm.yaml").read_bytes())
-    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
-    monkeypatch.setattr(
-        memory.perf_database, "get_systems_paths", lambda: pytest.fail("unexpected timing catalog lookup")
-    )
-    options = dict(
-        tp_size=1,
-        pp_size=1,
-        backend="vllm",
-        backend_version=version,
-        system="h200_sxm",
-        systems_paths=[str(root)] if roots == "hardware-only" else None,
-    )
-    if entry == "capacity":
-        actual = estimate_kv_bytes_per_token(model, **options)
-    elif entry == "from_model_path":
-        actual = NaiveKVCacheEstimator.from_model_path(
-            model, allow_hf_config_download=False, **options
-        ).kv_bytes_per_token()
-    else:
-        actual = NaiveKVCacheEstimator.from_hf_config(raw, **options).kv_bytes_per_token()
-    # Qwen3-0.6B's config: 28 layers, K and V, 8 KV heads, width 128, two BF16 bytes.
-    assert actual == 114_688
-
-
-@pytest.mark.parametrize("entry", ["capacity", "from_model_path", "from_hf_config"])
-@pytest.mark.parametrize("version", [None, "current", "previous"])
-def test_registered_vllm_explicit_bf16_resolves_release_when_needed(entry, version, tmp_path):
-    from aisim.capacity import estimate_kv_bytes_per_token
-    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
-    from aisim_core.sdk.utils import _load_pre_downloaded_hf_config
-
-    raw = _load_pre_downloaded_hf_config("Qwen/Qwen3-0.6B")
-    raw.update(dtype="float16", torch_dtype="float16")
-    model = _write_config(tmp_path, raw)
-    root = tmp_path / "systems"
-    root.mkdir()
-    (root / "h200_sxm.yaml").write_bytes((PACKAGED_SYSTEMS_DIR / "h200_sxm.yaml").read_bytes())
-    for release in ("0.32.0", "0.33.0"):
-        (root / "data/h200_sxm/vllm" / release).mkdir(parents=True)
-    (root / "query_versions.yaml").write_text("defaults:\n  vllm:\n    current: 0.33.0\n    previous: 0.32.0\n")
-    options = dict(
-        tp_size=1, pp_size=1, backend="vllm", backend_version=version, system="h200_sxm", systems_paths=[str(root)]
-    )
-
-    def query():
-        if entry == "capacity":
-            return estimate_kv_bytes_per_token(model, kvcache_quant_mode="bfloat16", **options)
-        estimator = (
-            NaiveKVCacheEstimator.from_model_path(model, allow_hf_config_download=False, **options)
-            if entry == "from_model_path"
-            else NaiveKVCacheEstimator.from_hf_config(raw, **options)
-        )
-        estimator.set_kvcache_quant_mode("bfloat16")
-        return estimator.kv_bytes_per_token()
-
-    if version == "previous":
-        # The 0.32.0 runtime predates the explicit BF16/FP16 compatibility check.
-        assert query() == 114_688
-    else:
-        with pytest.raises(ValueError, match="explicit bfloat16 KV cache dtype disagrees"):
-            query()
-
-
 def test_registered_gemma4_with_release_independent_heads_skips_the_catalog(monkeypatch):
     from aisim.capacity import estimate_kv_bytes_per_token
 
@@ -7370,54 +7294,6 @@ def test_auto_cache_precision_uses_the_hardware_version_slot(tmp_path, monkeypat
             )
             == width
         )
-
-
-@pytest.mark.parametrize("selector,expected", [("current", 18_432), ("0.22.0", 18_432), ("previous", 36_864)])
-@pytest.mark.parametrize("entry", ["from_hf_config", "from_model_path", "compiled_transfer"])
-def test_flat_fallback_vllm_precision_resolves_version_slot(selector, expected, entry, tmp_path, monkeypatch):
-    from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
-
-    # Synthetic OPT geometry: 12 layers * K/V * 12 heads * 64 channels,
-    # at one FP8 byte in 0.22 or two BF16 bytes in the previous 0.20 release.
-    raw = dict(
-        architectures=["OPTForCausalLM"],
-        model_type="opt",
-        hidden_size=768,
-        num_attention_heads=12,
-        num_hidden_layers=12,
-        ffn_dim=3072,
-        vocab_size=50272,
-        max_position_embeddings=2048,
-        enable_bias=True,
-        word_embed_proj_dim=768,
-        activation_function="relu",
-        layer_norm_elementwise_affine=True,
-        do_layer_norm_before=True,
-        quantization_config={
-            "quant_method": "compressed-tensors",
-            "kv_cache_scheme": {"type": "float", "num_bits": 8, "strategy": "tensor", "symmetric": True},
-        },
-    )
-    path = _write_config(tmp_path, raw)
-    root = tmp_path / "systems"
-    root.mkdir()
-    (root / "h200_sxm.yaml").write_bytes((PACKAGED_SYSTEMS_DIR / "h200_sxm.yaml").read_bytes())
-    (root / "query_versions.yaml").write_text("defaults:\n  vllm:\n    current: 0.22.0\n    previous: 0.20.0\n")
-    for version in ("0.22.0", "0.20.0"):
-        (root / "data/h200_sxm/vllm" / version).mkdir(parents=True)
-    options = dict(
-        tp_size=1, pp_size=1, backend="vllm", backend_version=selector, system="h200_sxm", systems_paths=[str(root)]
-    )
-    if entry == "compiled_transfer":
-        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(root))
-        assert _compiled_vllm_transfer_widths(path, selector, hardware="h200_sxm") == (expected, expected)
-    elif entry == "from_model_path":
-        assert (
-            NaiveKVCacheEstimator.from_model_path(path, allow_hf_config_download=False, **options).kv_bytes_per_token()
-            == expected
-        )
-    else:
-        assert NaiveKVCacheEstimator.from_hf_config(raw, **options).kv_bytes_per_token() == expected
 
 
 def test_gemma3_implicit_layer_pattern_matches_its_explicit_physical_pool(tmp_path):

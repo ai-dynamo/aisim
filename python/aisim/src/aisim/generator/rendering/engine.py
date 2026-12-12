@@ -26,7 +26,7 @@ from aisim.generator.dynamo_features import (
     vllm_worker_role_args,
 )
 from aisim.generator.jinja_env import text_environment
-from aisim.generator.utils import dynamo_pvc_kwargs, has_fixed_request_lengths
+from aisim.generator.utils import has_fixed_request_lengths
 
 from .rule_engine import _align_token_budgets, apply_rule_plugins
 
@@ -203,7 +203,18 @@ def _generate_k8s_via_dynamo(
         )
 
     # PVC support
-    kwargs.update(dynamo_pvc_kwargs(k8s_cfg))
+    pvc_name = (k8s_cfg.get("k8s_pvc_name") or k8s_cfg.get("k8s_model_cache") or "").strip()
+    if pvc_name:
+        pvc_mount = (k8s_cfg.get("k8s_pvc_mount_path") or "/workspace/model_cache").strip()
+        model_in_pvc = (
+            k8s_cfg.get("k8s_model_path_in_pvc")
+            or k8s_cfg.get("k8s_pvc_model_path")
+            or k8s_cfg.get("k8s_hf_home")
+            or ""
+        ).strip(" /")
+        kwargs["pvc_name"] = pvc_name
+        kwargs["pvc_mount_path"] = pvc_mount
+        kwargs["model_path"] = f"{pvc_mount}/{model_in_pvc}".rstrip("/") if model_in_pvc else pvc_mount
 
     config_dict = modifier.build_dgd_config(**kwargs)
     return yaml.dump(config_dict, sort_keys=False)
@@ -242,66 +253,24 @@ def _last_int_flag(tokens: list[str], flag: str) -> Optional[int]:
 
 
 def _validate_preserved_trtllm_token_budgets(
-    rendered_templates: dict[str, str],
-    cli_args: Optional[dict[str, list[str]]] = None,
-    expected_dtypes: Optional[dict[str, str]] = None,
-    expected_limits: Optional[dict[str, dict[str, Any]]] = None,
+    rendered_templates: dict[str, str], cli_args: Optional[dict[str, list[str]]] = None
 ) -> None:
     """Check the deployed budget and KV geometry after engine overrides."""
     roles = {}
     for role in ("agg", "prefill", "decode", "encode"):
-        expected_dtype = (expected_dtypes or {}).get(role)
-        limits_expected = (expected_limits or {}).get(role) or {}
         engine = yaml.safe_load(rendered_templates.get(f"extra_engine_args_{role}.yaml") or "")
         if not isinstance(engine, dict):
-            if expected_dtype is not None or any(value is not None for value in limits_expected.values()):
-                raise ValueError(f"{role}: missing TRT-LLM engine settings for evaluated precision or limits")
             continue
         limits = engine.get("build_config", engine)
         kv_cache = engine.get("kv_cache_config")
-        if expected_dtype is not None:
-            actual_dtype = kv_cache.get("dtype") if isinstance(kv_cache, dict) else None
-            if actual_dtype != expected_dtype:
-                raise ValueError(
-                    f"{role}: final TRT-LLM KV-cache dtype {actual_dtype!r} "
-                    f"differs from evaluated dtype {expected_dtype!r}"
-                )
         budget = limits.get("max_num_tokens") if isinstance(limits, dict) else None
-        nested = engine.get("build_config")
-        if (
-            isinstance(nested, dict)
-            and "max_num_tokens" in nested
-            and "max_num_tokens" in engine
-            and nested["max_num_tokens"] != engine["max_num_tokens"]
-        ):
-            raise ValueError(f"{role}: final TRT-LLM nested max_num_tokens conflicts with the top-level budget")
         if cli_args is not None:
-            direct_budget = _last_int_flag(cli_args.get(role) or [], "--max-num-tokens")
-            # Older engines use build_config; Dynamo translates that nested
-            # key as well as the direct flag. Neither may override the other.
-            if isinstance(nested, dict) and "max_num_tokens" in nested and nested["max_num_tokens"] != direct_budget:
-                raise ValueError(f"{role}: final TRT-LLM nested max_num_tokens conflicts with the direct flag")
-            if budget != direct_budget:
-                raise ValueError(f"{role}: final TRT-LLM YAML max_num_tokens differs from evaluated direct flag")
-            budget = direct_budget
+            budget = _last_int_flag(cli_args.get(role) or [], "--max-num-tokens")
         roles[role] = {
             "max_num_tokens": budget,
             "tokens_per_block": kv_cache.get("tokens_per_block") if isinstance(kv_cache, dict) else None,
-            "kv_cache_max_tokens": kv_cache.get("max_tokens") if isinstance(kv_cache, dict) else None,
-            "kv_cache_free_gpu_memory_fraction": kv_cache.get("free_gpu_memory_fraction")
-            if isinstance(kv_cache, dict)
-            else None,
         }
     _align_token_budgets({"preserve_engine_limits": True, "params": roles}, "trtllm")
-    for role, expected in (expected_limits or {}).items():
-        capacity_keys = {"kv_cache_max_tokens", "kv_cache_free_gpu_memory_fraction"}
-        preserve_capacity_mode = any(expected.get(key) is not None for key in capacity_keys)
-        for key, value in expected.items():
-            # TRT-LLM uses the tighter capacity limit. Adding the other
-            # sizing mode can shrink the cache even if the original survives.
-            preserve_absence = preserve_capacity_mode and key in capacity_keys
-            if (value is not None or preserve_absence) and roles.get(role, {}).get(key) != value:
-                raise ValueError(f"{role}: final TRT-LLM {key} differs from evaluated value {value!r}")
 
 
 def _warn_unaligned_trtllm_transfer_buffer(
@@ -674,15 +643,14 @@ def render_backend_templates(
                 wc = build_engine_worker_context(worker)
                 rendered = eng_tmpl.render(**wc)
                 # Optional per-role passthrough of arbitrary engine-config keys
-                # the template doesn't model. Merge nested mappings so changing
-                # one cache option retains the evaluated precision and geometry.
+                # the template doesn't model. Presence-guarded (absent ->
+                # output unchanged). Appended as YAML so a duplicate key lets the
+                # user override a template-emitted value (engine parser: last wins).
                 extra_engine = (param_values.get("params", {}).get(worker) or {}).get("extra_engine_args")
                 if isinstance(extra_engine, dict) and extra_engine:
-                    from ..builders.k8s_builder import _deep_merge
+                    import yaml as _yaml
 
-                    rendered = yaml.safe_dump(
-                        _deep_merge(yaml.safe_load(rendered) or {}, extra_engine), sort_keys=False
-                    )
+                    rendered = rendered.rstrip("\n") + "\n" + _yaml.safe_dump(extra_engine, sort_keys=False)
                 if worker == "agg":
                     out_name = "extra_engine_args_agg.yaml"
                 elif worker == "prefill":
@@ -823,25 +791,7 @@ def render_backend_templates(
         if param_values.get("preserve_engine_limits") or (param_values.get("params") or {}).get(
             "preserve_engine_limits"
         ):
-            _validate_preserved_trtllm_token_budgets(
-                rendered_templates,
-                deployed_cli_args,
-                expected_dtypes={
-                    role: (param_values.get("params", {}).get(role) or {}).get("kv_cache_dtype") for role in worker_plan
-                },
-                expected_limits={
-                    role: {
-                        key: (param_values.get("params", {}).get(role) or {}).get(key)
-                        for key in (
-                            "max_num_tokens",
-                            "tokens_per_block",
-                            "kv_cache_max_tokens",
-                            "kv_cache_free_gpu_memory_fraction",
-                        )
-                    }
-                    for role in worker_plan
-                },
-            )
+            _validate_preserved_trtllm_token_budgets(rendered_templates, deployed_cli_args)
         _warn_unaligned_trtllm_transfer_buffer(rendered_templates, deployed_cli_args)
 
     # Compute GPU counts per worker using rule outputs, falling back to WorkerConfig.

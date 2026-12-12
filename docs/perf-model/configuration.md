@@ -197,10 +197,7 @@ The returned provenance records the requested and selected estimation and
 database modes, failed selection attempts, effective backend version, data
 policy, selected root, and complete estimator configuration. Its resolved
 config pins the selected mode with deny so saved replay input repeats that
-selection. Native estimators also record `inferred_kvcache_quant_mode` when
-KV precision came from checkpoint metadata. Saved Sweeper candidates retain
-that value so deployment export can reject checkpoint precision changes even
-in a fresh process.
+selection.
 
 ### Diagnostic source values
 

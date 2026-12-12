@@ -1216,8 +1216,6 @@ pub(crate) enum IterationDispatch {
 /// Parallelism / quant scalars do not enter the latency sum — they drive
 /// throughput and memory, which `StaticResult` omits — so they are not stored.
 pub struct Engine {
-    /// Resolved checkpoint KV precision, retained once at compilation for provenance.
-    pub(crate) kv_cache_dtype: Option<crate::DataType>,
     afd_plan: Option<AfdExecutionPlan>,
     /// Retain just the compiled parallel identity for AFD construction checks.
     parallelism: (u32, u32, u32, u32),
@@ -1420,7 +1418,6 @@ impl Engine {
         }
         let spec_sha256 = spec.content_sha256()?;
         Ok(Engine {
-            kv_cache_dtype: spec.engine.quantization.kv_cache_dtype.clone(),
             legacy_profile: spec.engine.extra.contains_key("execution_profile_phase")
                 && match spec
                     .engine
