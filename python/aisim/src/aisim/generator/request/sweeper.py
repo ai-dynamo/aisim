@@ -43,6 +43,21 @@ _DEFAULT_GPU_MEMORY_UTILIZATION = {
     "vllm": 0.9,
 }
 
+# The flag template family per backend and the context key whose rendering
+# emits a fixed KV capacity. Template selection is a floor match that falls back
+# to the unversioned template, so whether a version can render the capacity
+# depends on the template it selects, not on a single version floor: SGLang's
+# unversioned template (``current`` and versions older than every versioned
+# template) renders ``--max-total-tokens``, while vLLM's and TRT-LLM's do not.
+_FIXED_KV_CAPACITY_TEMPLATES = {
+    # cli_args.0.20.1.j2 and newer: --num-gpu-blocks-override
+    "vllm": ("cli_args", ".j2", "vllm['num-gpu-blocks-override']"),
+    # cli_args.j2 and cli_args.0.5.11.j2 and newer: --max-total-tokens
+    "sglang": ("cli_args", ".j2", "sglang['max-total-tokens']"),
+    # extra_engine_args.1.3.0rc14.yaml.j2 and newer: kv_cache_config.max_tokens
+    "trtllm": ("extra_engine_args", ".yaml.j2", "kv_cache_config.max_tokens }}"),
+}
+
 
 def _as_mapping(value: Any, *, label: str) -> dict[str, Any]:
     if value is None:
@@ -99,6 +114,166 @@ def _positive_float(value: Any, *, path: str) -> float:
     if not math.isfinite(normalized) or normalized <= 0:
         raise SweeperCandidateError(f"{path} must be a positive number")
     return normalized
+
+
+def _fixed_kv_capacity_template(
+    backend: str, backend_version: str | None, templates_dir: str | None
+) -> tuple[str | None, str | None]:
+    """Return the flag template ``backend_version`` selects and the first version whose template renders a capacity.
+
+    Only used to explain a rejection; the rendered artifact decides whether the capacity reached the deployment.
+    """
+    from pathlib import Path
+
+    from ..rendering.engine import _TEMPLATE_ROOT, _parse_template_version, _select_versioned_template
+
+    prefix, suffix, marker = _FIXED_KV_CAPACITY_TEMPLATES[backend]
+    root = Path(templates_dir) if templates_dir is not None else _TEMPLATE_ROOT / backend
+    candidates = sorted(root.glob(f"{prefix}*{suffix}"))
+    selected = _select_versioned_template(candidates, prefix, suffix, backend_version)
+    capable_versions = [
+        version
+        for version in (
+            _parse_template_version(path.name[len(prefix) + 1 : -len(suffix)])
+            for path in candidates
+            if marker in path.read_text(encoding="utf-8")
+        )
+        if version is not None
+    ]
+    first = str(min(capable_versions)) if capable_versions else None
+    return (selected.name if selected is not None else None), first
+
+
+def _flag_value(args: list[str], flag: str) -> Any:
+    """Return the last value of ``flag``, matching ``--a_b`` like ``--a-b`` as vLLM's argument parser does."""
+    value = None
+    for index, arg in enumerate(args):
+        name, eq, inline = arg.partition("=")
+        if name.startswith("--"):
+            name = "--" + name[2:].replace("_", "-")
+        if name != flag:
+            continue
+        if eq:
+            value = inline
+        elif index + 1 < len(args):
+            value = args[index + 1]
+    return value
+
+
+def _rendered_fixed_kv_capacity(backend: str, artifacts: Mapping[str, str], role: str) -> tuple[str, Any] | None:
+    """Return the artifact a role's fixed KV capacity renders into and the value found there.
+
+    A Slurm bundle replaces the role artifacts: the worker argv lands in ``deployment.json`` and the TRT-LLM engine
+    config in ``<role>_config.yaml``, so those are read instead; for FPM the engine argv is read from ``run.sh``.
+    ``None`` means no artifact carries the role's engine arguments, which the caller treats as a missing capacity.
+    """
+    if backend == "trtllm":
+        name = next(
+            (key for key in (f"extra_engine_args_{role}.yaml", f"{role}_config.yaml") if key in artifacts), None
+        )
+        if name is None:
+            return None
+        import yaml
+
+        engine = yaml.safe_load(artifacts[name] or "") or {}
+        kv_cache = engine.get("kv_cache_config") if isinstance(engine, Mapping) else None
+        return name, (kv_cache or {}).get("max_tokens") if isinstance(kv_cache, Mapping) else None
+    flag = "--num-gpu-blocks-override" if backend == "vllm" else "--max-total-tokens"
+    name = f"cli_args_{role}"
+    if name in artifacts:
+        import shlex
+
+        return name, _flag_value(shlex.split(artifacts[name] or ""), flag)
+    if "deployment.json" in artifacts:
+        import json
+
+        spec = json.loads(artifacts["deployment.json"] or "{}")
+        workers = [
+            worker
+            for worker in (spec.get("workers") or [] if isinstance(spec, Mapping) else [])
+            if isinstance(worker, Mapping) and str(worker.get("name", "")).startswith(f"{role}-")
+        ]
+        if not workers:
+            return None
+        values = [_flag_value([str(arg) for arg in worker.get("argv") or []], flag) for worker in workers]
+        # Every worker of a role must carry the same capacity; a worker without it counts as a missing capacity.
+        return "deployment.json", values[0] if all(value == values[0] for value in values) else None
+    if "run.sh" in artifacts:
+        # FPM replaces the role artifacts with a launch script whose ``engine_command=(...)`` assignment holds the argv.
+        argv = _fpm_engine_argv(artifacts["run.sh"] or "")
+        return None if argv is None else ("run.sh", _flag_value(argv, flag))
+    return None
+
+
+def _fpm_engine_argv(run_sh: str) -> list[str] | None:
+    """Return the argv of the ``engine_command=(...)`` array in an FPM ``run.sh``, without evaluating the script.
+
+    A quoted argument may hold newlines, so the assignment can span several physical lines; lines are joined until
+    the quotes balance and the array closes.
+    """
+    import shlex
+
+    prefix = "engine_command=("
+    lines = run_sh.splitlines()
+    start = next((index for index, line in enumerate(lines) if line.startswith(prefix)), None)
+    if start is None:
+        return None
+    text = lines[start][len(prefix) :]
+    for line in lines[start + 1 :] + [None]:
+        if text.endswith(")"):
+            try:
+                return shlex.split(text[:-1])
+            except ValueError:
+                pass
+        if line is None:
+            return None
+        text = f"{text}\n{line}"
+    return None
+
+
+def require_rendered_fixed_kv_capacity(
+    request: Any,
+    artifacts: Mapping[str, str],
+    *,
+    backend_version: str | None,
+    templates_dir: str | None = None,
+) -> None:
+    """Reject artifacts that dropped a role's fixed KV capacity.
+
+    Checked on what was rendered, so a custom ``templates_dir`` counts exactly as it renders: a template that emits
+    the capacity is accepted on any version, and one that leaves it out is rejected even on a version whose bundled
+    template would have emitted it. Without the line the deployment would fall back to the backend's default memory
+    sizing instead of the evaluated capacity.
+    """
+    backend = request.backend.name
+    for role, spec in request.topology.roles.items():
+        extra = spec.extra or {}
+        blocks = extra.get("num_gpu_blocks")
+        if blocks is None:
+            continue
+        path = f"{role}_num_gpu_blocks"
+        if backend not in _FIXED_KV_CAPACITY_TEMPLATES:
+            raise SweeperCandidateError(f"{path} cannot be rendered for backend {backend!r}")
+        rendered = _rendered_fixed_kv_capacity(backend, artifacts, role)
+        # Fail closed: when no artifact carries the role's engine arguments, nothing shows the capacity was rendered.
+        artifact, value = rendered if rendered is not None else (None, None)
+        expected = blocks if backend == "vllm" else extra.get("kv_cache_max_tokens")
+        if value is not None and str(value) == str(expected):
+            continue
+        template, first = _fixed_kv_capacity_template(backend, backend_version, templates_dir)
+        newer = f"{backend} >= {first}" if first else f"a newer {backend} backend_version"
+        source = f" in {templates_dir}" if templates_dir is not None else ""
+        found = "no fixed KV capacity" if value is None else f"a fixed KV capacity of {value}"
+        where = (
+            f"{artifact} has {found} instead of {expected}"
+            if artifact is not None
+            else f"no rendered artifact carries the {role} engine arguments to show a fixed KV capacity of {expected}"
+        )
+        raise SweeperCandidateError(
+            f"{path} requires a {backend} template that renders a fixed KV capacity; backend_version "
+            f"{backend_version!r} selects {template or 'no template'}{source}, and {where}, so the deployment would "
+            f"use the backend's default memory sizing instead. Use {newer} or a GPU memory utilization candidate"
+        )
 
 
 def _flatten_overrides(overrides: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -355,6 +530,8 @@ def _role_sizing(
                     f"to a token capacity for {backend}; the runtime block size is unknown"
                 )
             extra["kv_cache_max_tokens"] = num_gpu_blocks * tokens_per_block
+        if backend not in _FIXED_KV_CAPACITY_TEMPLATES:
+            raise SweeperCandidateError(f"{blocks_path} cannot be rendered for backend {backend!r}")
     else:
         if memory_value is None:
             memory_value = _DEFAULT_GPU_MEMORY_UTILIZATION.get(backend)
@@ -677,4 +854,4 @@ def from_sweeper_candidate(
     return request
 
 
-__all__ = ["SweeperCandidateError", "from_sweeper_candidate"]
+__all__ = ["SweeperCandidateError", "from_sweeper_candidate", "require_rendered_fixed_kv_capacity"]

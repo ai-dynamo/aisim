@@ -296,7 +296,6 @@ def generate_backend_artifacts(
     elif deployment_target is None:
         deployment_target = "dynamo-j2"
 
-    logger = logging.getLogger(__name__)
     artifacts = render_backend_templates(
         params,
         backend,
@@ -306,23 +305,29 @@ def generate_backend_artifacts(
     )
 
     if output_dir:
-        params_obj = params.get("params", {})
-        has_prefill = bool(params_obj.get("prefill"))
-        has_decode = bool(params_obj.get("decode"))
-        has_agg = bool(params_obj.get("agg"))
-        prefer_disagg = has_prefill and has_decode
-        writer = ArtifactWriter(
-            output_dir=os.path.abspath(output_dir),
-            prefer_disagg=prefer_disagg,
-            has_agg_role=has_agg,
-            preserve_run_sh=deployment_target == "fpm",
-        )
-        try:
-            writer.write(artifacts)
-        except OSError:
-            logger.exception("Failed to write artifacts")
+        _write_backend_artifacts(artifacts, params, output_dir, deployment_target)
 
     return artifacts
+
+
+def _write_backend_artifacts(
+    artifacts: dict[str, str], params: dict[str, Any], output_dir: str, deployment_target: str
+) -> None:
+    params_obj = params.get("params", {})
+    has_prefill = bool(params_obj.get("prefill"))
+    has_decode = bool(params_obj.get("decode"))
+    has_agg = bool(params_obj.get("agg"))
+    prefer_disagg = has_prefill and has_decode
+    writer = ArtifactWriter(
+        output_dir=os.path.abspath(output_dir),
+        prefer_disagg=prefer_disagg,
+        has_agg_role=has_agg,
+        preserve_run_sh=deployment_target == "fpm",
+    )
+    try:
+        writer.write(artifacts)
+    except OSError:
+        logging.getLogger(__name__).exception("Failed to write artifacts")
 
 
 # CLI Interface Functions
@@ -837,14 +842,24 @@ def generate_from_request(
         backend_version = resolve_backend_version_for_dynamo(req.backend.dynamo_version, backend)
 
     out = output_dir if output_dir is not None else req.emit.output_dir
-    return generate_backend_artifacts(
+    # A fixed KV capacity must survive the template the version selects (bundled or ``templates_dir``); check the
+    # rendered artifacts before anything is written so a rejected deployment leaves no files behind.
+    fixed_capacity = any((spec.extra or {}).get("num_gpu_blocks") is not None for spec in req.topology.roles.values())
+    artifacts = generate_backend_artifacts(
         params,
         backend,
         templates_dir=templates_dir,
-        output_dir=out,
+        output_dir=None if fixed_capacity else out,
         backend_version=backend_version,
         deployment_target=req.emit.deployment_target,
     )
+    if fixed_capacity:
+        from .request.sweeper import require_rendered_fixed_kv_capacity
+
+        require_rendered_fixed_kv_capacity(req, artifacts, backend_version=backend_version, templates_dir=templates_dir)
+        if out:
+            _write_backend_artifacts(artifacts, params, out, req.emit.deployment_target or "dynamo-j2")
+    return artifacts
 
 
 __all__ = [
