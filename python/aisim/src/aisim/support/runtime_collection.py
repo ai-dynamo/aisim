@@ -417,13 +417,12 @@ def verify_collection_runtime_bindings(request: SupportRequest, bindings: list[d
             )
             if result["provenance"]["bundle_sha256"] != bundle.sha256:
                 raise ValueError("runtime observation bundle differs from the frozen plan")
-            if plan.system_spec is None:
-                total_gpus = cell.topology.total_gpus
-                source_root = Path(source["provenance"]["observations_index"]["path"]).parent
-                if probe_node_layout(result["provenance"], index.parent, total_gpus) != probe_node_layout(
-                    source["provenance"], source_root, total_gpus
-                ):
-                    raise ValueError("formal collection hardware node layout differs from the accepted runtime probe")
+            total_gpus = cell.topology.total_gpus
+            source_root = Path(source["provenance"]["observations_index"]["path"]).parent
+            if probe_node_layout(result["provenance"], index.parent, total_gpus) != probe_node_layout(
+                source["provenance"], source_root, total_gpus
+            ):
+                raise ValueError("formal collection hardware node layout differs from the accepted runtime probe")
             entry = document["configurations"][plan.runtime_configuration]
             attempt = next(value for value in entry["attempts"] if value["attempt_id"] == binding["attempt_id"])
             recorded = attempt["phases"][phase]

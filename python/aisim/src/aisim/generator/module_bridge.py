@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from aisim.sdk.task_v2 import Task
 
 
-def _msa_sparse_implementation(task_config) -> str | None:
+def _msa_sparse_implementation(task_config, *, system_spec: dict[str, Any] | None = None) -> str | None:
     """Optimized-path wrapper over utils.msa_sparse_implementation (the
     single decision point shared with the naive generator entry point)."""
     from .utils import msa_sparse_implementation
@@ -30,6 +30,7 @@ def _msa_sparse_implementation(task_config) -> str | None:
         getattr(task_config, "primary_backend_name", None) or "",
         task_config.primary_model_path,
         task_config.primary_system_name,
+        system_spec=system_spec,
     )
 
 
@@ -278,20 +279,24 @@ def task_config_to_generator_config(
 
     backend_name = task_config.primary_backend_name
     prefix_tokens = _safe_int(_series_val(result_df, "prefix", task_config.prefix), task_config.prefix)
+    msa_algorithm = _msa_sparse_algorithm(task_config)
 
-    # Fetch num_gpus_per_node from system config (unless caller provided an override)
-    if num_gpus_per_node is None:
-        num_gpus_per_node = 8
+    # Kernel selection and node sizing must use the hardware that priced the
+    # task, even when an ambient hardware-only root names the same system.
+    system_spec = None
+    if num_gpus_per_node is None or msa_algorithm is not None:
         try:
             db = get_database(
                 system=task_config.primary_system_name,
                 backend=task_config.primary_backend_name,
                 version=task_config.primary_backend_version,
             )
-            if db and "node" in db.system_spec:
-                num_gpus_per_node = db.system_spec["node"].get("num_gpus_per_node", 8)
+            if db is not None:
+                system_spec = db.system_spec
         except Exception:
             pass
+    if num_gpus_per_node is None:
+        num_gpus_per_node = (system_spec or {}).get("node", {}).get("num_gpus_per_node", 8)
 
     service_cfg = {
         "model_path": task_config.primary_model_path,
@@ -307,8 +312,8 @@ def task_config_to_generator_config(
         "is_moe": task_config.is_moe,
         "nextn": task_config.nextn,
         "nextn_accepted": task_config.nextn_accepted if task_config.nextn else None,
-        "msa_sparse_implementation": _msa_sparse_implementation(task_config),
-        "msa_sparse_algorithm": _msa_sparse_algorithm(task_config),
+        "msa_sparse_implementation": _msa_sparse_implementation(task_config, system_spec=system_spec),
+        "msa_sparse_algorithm": msa_algorithm,
         # KDA linear-attention layers: vllm.rule caps the decode batch (see there)
         "has_kda": _model_has_kda(task_config.primary_model_path),
     }

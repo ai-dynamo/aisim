@@ -1107,6 +1107,23 @@ def _phase_capture_error(root: Path, phase, artifacts, *, expected_context=None)
     return "; ".join(rejections) or None
 
 
+def _retained_probe_node_layout(root: Path, phase: dict[str, Any], total_gpus: int) -> dict[str, int]:
+    """Recover completed placement from SHA-bound renders, including archive imports."""
+    artifacts = list(phase["artifacts"])
+    if phase.get("resource_manifest") is not None:
+        artifacts.append(phase["resource_manifest"])
+    context = _verified_artifact(root, phase["launch_manifest"])
+    if not any(
+        Path(artifact["path"]).name == runner.FPM_MANIFEST_FILENAME
+        and (root / artifact["path"]).is_relative_to(context.parent)
+        for artifact in artifacts
+    ):
+        raise ValueError("saved runtime probe has no retained resource manifest for node layout verification")
+    return probe_node_layout(
+        {"launch_artifacts": [phase["launch_manifest"]], "runtime_artifacts": artifacts}, root, total_gpus
+    )
+
+
 def _recorded_attempt_valid(
     root: Path,
     attempt: dict[str, Any],
@@ -1156,14 +1173,7 @@ def _recorded_attempt_valid(
     # retained phases, including contexts written before node_layout existed.
     retained_layout = None
     for phase in attempt["phases"].values():
-        reference = phase.get("resource_manifest")
-        if reference is None:
-            return False
-        manifest = _verified_artifact(root, reference)
-        layout = _rendered_node_layout(plan.cells[0].topology.total_gpus, manifest)
-        context = _read_probe_artifact(root, phase["launch_manifest"])
-        if "node_layout" in context and _checked_node_layout(context["node_layout"]) != layout:
-            raise ValueError("saved runtime probe has inconsistent node layout evidence")
+        layout = _retained_probe_node_layout(root, phase, plan.cells[0].topology.total_gpus)
         if retained_layout is not None and layout != retained_layout:
             raise ValueError("saved runtime probe has inconsistent node layout evidence")
         retained_layout = layout
@@ -1286,12 +1296,12 @@ def _cleanup_previous_attempt(root: Path, plan, attempt: dict[str, Any], *, pers
                 raise ValueError("saved runtime launch path does not belong to this attempt/phase")
             saved = _read_probe_artifact(root, reference)
             resource_reference = phase.get("resource_manifest")
-            if resource_reference is None and phase.get("status") == "failed":
+            if resource_reference is None and not pending:
                 # Older attempts could save the launch context before the resource
                 # receipt failed, before allocating any worker. A failed phase has
                 # no evidence to reuse or pending teardown. Verify its context even
-                # if the failed render is absent. Reuse and pending cleanup still
-                # require the saved receipt.
+                # if the failed render is absent. Completed archive imports may
+                # instead carry their render in the retained artifact list.
                 manifest = None
             else:
                 if not isinstance(resource_reference, dict):
@@ -1305,6 +1315,10 @@ def _cleanup_previous_attempt(root: Path, plan, attempt: dict[str, Any], *, pers
                 saved_context=saved,
                 resource_manifest=manifest,
             )
+            if resource_reference is None and phase.get("status") != "failed":
+                layout = _retained_probe_node_layout(root, phase, cell.topology.total_gpus)
+                if "node_layout" in saved:
+                    expected["node_layout"] = layout
             if saved != expected:
                 raise ValueError("saved runtime launch context does not match its attempt identity")
         elif phase.get("status") != "failed":

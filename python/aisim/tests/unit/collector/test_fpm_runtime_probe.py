@@ -3708,7 +3708,8 @@ def test_formal_context_requires_matching_completed_evidence(tmp_path, mutation)
 
 
 @pytest.mark.parametrize("legacy", [False, True])
-def test_probe_resume_cleans_retained_layout_and_starts_fresh_on_drift(tmp_path, monkeypatch, legacy):
+@pytest.mark.parametrize("direct_receipt", [False, True])
+def test_probe_resume_cleans_retained_layout_and_starts_fresh_on_drift(tmp_path, monkeypatch, legacy, direct_receipt):
     from collector.fpm_forward import runner, runtime_probe
 
     launch, manifest, _ = _inputs(tmp_path)
@@ -3731,6 +3732,8 @@ def test_probe_resume_cleans_retained_layout_and_starts_fresh_on_drift(tmp_path,
     # Retain only the completed prefill phase of an interrupted attempt.
     previous["phases"].pop("decode")
     previous["status"] = "interrupted"
+    if not direct_receipt:
+        previous["phases"]["prefill"].pop("resource_manifest")
     if legacy:
         phase = previous["phases"]["prefill"]
         context_path = output / phase["launch_manifest"]["path"]
@@ -3748,6 +3751,60 @@ def test_probe_resume_cleans_retained_layout_and_starts_fresh_on_drift(tmp_path,
     assert attempts[0]["attempt_id"] != attempts[1]["attempt_id"]
     assert set(attempts[0]["phases"]) == {"prefill"}
     assert executions == [("tp4", "prefill"), ("tp4", "decode")] * 2
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("mutation", [None, "checksum", "layout", "missing-render"])
+def test_probe_resumes_completed_archive_without_direct_receipt(tmp_path, monkeypatch, legacy, partial, mutation):
+    from collector.fpm_forward import runner, runtime_probe
+
+    launch, manifest, _ = _inputs(tmp_path)
+    executions = []
+    monkeypatch.setattr(runner, "_cell_runner", lambda p, c, m, d: _SyntheticExecutor(p, c, d, executions))
+    output = tmp_path / "probe"
+    result = runtime_probe.probe_runtime({"tp4": launch}, instrumentation=manifest, output_dir=output, execute=True)
+    assert result["status"] == "completed", result
+    index_path = output / "observations.json"
+    index = json.loads(index_path.read_text())
+    previous = index["configurations"]["tp4"]["attempts"][0]
+    if partial:
+        previous["phases"].pop("decode")
+        previous["status"] = "interrupted"
+    for phase in previous["phases"].values():
+        phase.pop("resource_manifest")
+        context_path = output / phase["launch_manifest"]["path"]
+        context = json.loads(context_path.read_text())
+        if legacy:
+            context.pop("node_layout")
+        elif mutation == "layout":
+            context["node_layout"] = {"nodes": 2, "gpus_per_node": 2}
+        context_path.write_text(json.dumps(context))
+        phase["launch_manifest"]["sha256"] = hashlib.sha256(context_path.read_bytes()).hexdigest()
+        render = next(ref for ref in phase["artifacts"] if Path(ref["path"]).name == runner.FPM_MANIFEST_FILENAME)
+        if mutation == "checksum":
+            (output / render["path"]).write_text("changed retained manifest")
+        elif mutation == "missing-render":
+            phase["artifacts"].remove(render)
+        elif mutation == "layout" and legacy:
+            # A retained render that cannot represent four GPUs on three nodes.
+            (output / render["path"]).write_text("kind: LeaderWorkerSet\nspec:\n  leaderWorkerTemplate:\n    size: 3\n")
+            render["sha256"] = hashlib.sha256((output / render["path"]).read_bytes()).hexdigest()
+    index_path.write_text(json.dumps(index))
+    # The unreferenced live render is not proof of the imported attempt.
+    for phase in previous["phases"].values():
+        (output / phase["launch_manifest"]["path"]).with_name(runner.FPM_MANIFEST_FILENAME).unlink()
+    original_executions = list(executions)
+    resumed = runtime_probe.probe_runtime(
+        {"tp4": launch}, instrumentation=manifest, output_dir=output, execute=True, resume=True
+    )
+    if mutation is not None:
+        assert resumed["status"] == "failed", resumed
+        assert executions == original_executions
+    else:
+        assert resumed["status"] == "completed", resumed
+        assert resumed["configurations"]["tp4"]["attempt_id"] == previous["attempt_id"]
+        assert executions == original_executions + ([("tp4", "decode")] if partial else [])
 
 
 @pytest.mark.parametrize(

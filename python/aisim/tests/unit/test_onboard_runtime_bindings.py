@@ -1297,14 +1297,17 @@ def test_runtime_index_path_resolution_preserves_binding_checks(split_collection
 
 
 @pytest.mark.parametrize("live_manifest", ["missing", "replaced", "different-retained-placement"])
-def test_legacy_binding_uses_attempt_snapshot_placement(split_collection, live_manifest):
+@pytest.mark.parametrize("frozen_spec", [False, True])
+def test_binding_uses_attempt_snapshot_placement(split_collection, live_manifest, frozen_spec):
     from collector.fpm_forward.runtime_memory import saved_plan_sha256
 
     request, bindings = split_collection
     for binding in bindings:
         path = Path(binding["plan"]["path"])
         saved = json.loads(path.read_text())
-        saved.pop("system_spec")
+        assert saved["system_spec"] is not None
+        if not frozen_spec:
+            saved.pop("system_spec")
         saved["sha256"] = saved_plan_sha256(saved)
         _write(path, saved)
         binding["plan"]["sha256"] = saved["sha256"]

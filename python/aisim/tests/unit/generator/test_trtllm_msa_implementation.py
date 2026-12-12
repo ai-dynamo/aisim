@@ -370,3 +370,44 @@ def test_m3_candidate_refuses_conflicting_role_implementations(tmp_path):
             workload={"isl": 4000, "osl": 1000},
             model_facts=ModelFacts(is_moe=True, architecture="MiniMaxM3ForCausalLM"),
         )
+
+
+@pytest.mark.parametrize("source", ["env", "sdk"])
+@pytest.mark.parametrize("sm_version", [90, None])
+@pytest.mark.parametrize("node_override", [None, 4])
+def test_task_bridge_renders_msa_from_scoring_database(tmp_path, monkeypatch, source, sm_version, node_override):
+    from aisim.generator.module_bridge import task_config_to_generator_config
+    from aisim_core.sdk import perf_database
+
+    from .test_module_bridge_recommend_gpus import _result_row, _task
+
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    scoring_root = perf_database.get_systems_paths()[0]
+    database = perf_database.get_database("b200_sxm", "trtllm", _RC29)
+    assert database.system_spec["gpu"]["sm_version"] == 100
+    assert database.system_spec["node"]["num_gpus_per_node"] == 8
+
+    # Synthetic hardware-only overlay: deliberately conflicts with the pinned
+    # B200 scoring database, or omits the fact needed for kernel selection.
+    spec = {"gpu": {"mem_capacity": 192 << 30}, "node": {"num_gpus_per_node": 2}}
+    if sm_version is not None:
+        spec["gpu"]["sm_version"] = sm_version
+    (tmp_path / "b200_sxm.yaml").write_text(yaml.safe_dump(spec))
+    if source == "env":
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path))
+    else:
+        monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(tmp_path), scoring_root])
+
+    task = _task(total_gpus=8)
+    task.primary_backend_name = "trtllm"
+    task.primary_backend_version = _RC29
+    task.primary_model_path = "MiniMaxAI/MiniMax-M3"
+    task.primary_system_name = task.system_name = "b200_sxm"
+    task.is_moe = True
+    params = task_config_to_generator_config(
+        task, _result_row(tp=8, moe_tp=1, moe_ep=8), num_gpus_per_node=node_override
+    )
+    assert params["NodeConfig"]["num_gpus_per_node"] == (node_override or 8)
+    engine = _engine_yaml(generate_backend_artifacts(backend="trtllm", backend_version=_RC29, params=params))
+    assert engine["sparse_attention_config"] == {"algorithm": "minimax_m3", "implementation": "msa"}
