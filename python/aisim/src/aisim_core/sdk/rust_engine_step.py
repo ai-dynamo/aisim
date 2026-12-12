@@ -788,6 +788,15 @@ class RustForwardPassPerfModel:
         """
         return json.loads(self._inner.readiness_report())
 
+    def gpu_sm_version(self) -> int | None:
+        """Return the GPU SM from the selected native estimator's hardware.
+
+        Reads the spec owned by the model, without reopening its systems root
+        or consulting Python's hardware cache. Returns ``None`` for non-native
+        estimators or hardware without an SM.
+        """
+        return self._inner.gpu_sm_version()
+
     def deployment_topology(self) -> dict[str, Any] | None:
         """Return the deployment topology of this model's canonical identity.
 

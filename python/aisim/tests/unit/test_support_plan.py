@@ -427,6 +427,9 @@ class _OfflinePerfModel:
     def close(self):
         pass
 
+    def gpu_sm_version(self):
+        return 90
+
 
 def _assert_estimator_requests(requests, systems_root, moe_tensor):
     expected = {

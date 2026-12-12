@@ -439,7 +439,10 @@ def _read_system_spec_from_paths(systems_paths: tuple[str, ...], system_name: st
         spec_path = os.path.join(systems_root, f"{system_name}.yaml")
         if os.path.exists(spec_path):
             with open(spec_path, encoding="utf-8") as f:
-                return parse_system_spec_yaml(f.read())
+                try:
+                    return parse_system_spec_yaml(f.read())
+                except (ValueError, yaml.YAMLError) as exc:
+                    raise ValueError(f"invalid hardware YAML {spec_path}: {exc}") from exc
     return {}
 
 

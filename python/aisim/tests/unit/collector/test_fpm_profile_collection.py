@@ -176,7 +176,7 @@ def test_profile_plan_freezes_hardware_for_render_and_reload(tmp_path, monkeypat
         rendered = list(yaml.safe_load_all((cell_dir / "k8s_deploy.yaml").read_text()))
         assert kind in {item["kind"] for item in rendered if item}
     # A newly selected corrupt YAML must fail rather than reuse a cached spec.
-    with pytest.raises(yaml.YAMLError):
+    with pytest.raises(ValueError, match="invalid hardware YAML.*b200_sxm.yaml"):
         _plan(profile)
 
 
@@ -197,6 +197,38 @@ def test_malformed_explicit_hardware_is_a_cli_input_error(tmp_path, monkeypatch,
     assert "--fpm-system-spec" in diagnostic
     assert str(hardware) in diagnostic
     assert "YAML" in diagnostic
+
+
+@pytest.mark.parametrize("source", ["sdk", "env"])
+@pytest.mark.parametrize("content", ["gpu: [", "gpu:\n\tmem_capacity: 1\n"])
+def test_malformed_selected_hardware_is_a_cli_input_error(
+    tmp_path, monkeypatch, capsys, hardware_profile, source, content
+):
+    from aisim_core.sdk import perf_database
+
+    empty = tmp_path / "empty"
+    selected = tmp_path / "selected"
+    empty.mkdir()
+    selected.mkdir()
+    hardware = selected / "b200_sxm.yaml"
+    hardware.write_text(content)
+    roots = [str(empty), str(selected)]
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", roots if source == "sdk" else None)
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    if source == "env":
+        monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(selected))
+    profile = tmp_path / "profile.json"
+    profile.write_text(json.dumps(hardware_profile))
+    monkeypatch.setenv("COLLECTOR_MODEL_PATH", "")
+    monkeypatch.setattr(cli, "run_resolved", lambda *_: pytest.fail("collection execution started"))
+    with pytest.raises(SystemExit) as error:
+        cli.main([*_argv(hardware_profile), "--fpm-model-profile", str(profile), "--plan-only"])
+    assert error.value.code == 2
+    output = capsys.readouterr()
+    assert str(hardware) in output.err
+    assert "YAML" in output.err
+    assert "Traceback" not in output.err
+    assert not output.out
 
 
 def test_onboard_collection_uses_saved_hardware_despite_environment(

@@ -263,6 +263,16 @@ class ForwardPassEstimatorResolver:
                 return deepcopy(cached)
             model = RustForwardPassPerfModel.best_available(request)
             diagnostics = model.diagnostics()
+            provenance = diagnostics.get("provenance")
+            hardware_facts = None
+            if (
+                diagnostics.get("readiness") == "ready"
+                and isinstance(provenance, dict)
+                and provenance.get("selected_systems_root")
+            ):
+                # Read the selected engine's owned hardware before closing it.
+                # Python's hardware cache can predate native model construction.
+                hardware_facts = {"sm_version": model.gpu_sm_version()}
             if (
                 warm_decode
                 and request_payload.get("fpm_profile") is not None
@@ -283,7 +293,6 @@ class ForwardPassEstimatorResolver:
             if model is not None:
                 model.close()
 
-        provenance = diagnostics.get("provenance")
         if not isinstance(provenance, dict) or not isinstance(provenance.get("config"), dict):
             raise ForwardPassEstimatorResolutionError(
                 f"Core returned no resolved provenance for {request.system}/{request.backend}/{role}"
@@ -325,14 +334,6 @@ class ForwardPassEstimatorResolver:
                     f"Core changed exact candidate field {field!r}: "
                     f"requested={request_payload.get(field)!r}, resolved={resolved_config.get(field)!r}"
                 )
-        hardware_facts = None
-        if selected_root:
-            from aisim_core.sdk.perf_database import load_system_spec
-
-            # Cache by the resolved roots, just as prediction preparation does.
-            # Never reopen a scoring cache during a later saved-candidate render.
-            hardware = load_system_spec(request.system, systems_paths=resolved_config["systems_paths"])
-            hardware_facts = {"sm_version": hardware.get("gpu", {}).get("sm_version")}
         spec = ForwardPassEstimatorSpec(
             config=resolved_config,
             options=None,

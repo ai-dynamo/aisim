@@ -231,7 +231,9 @@ def test_saved_scored_m3_candidate_freezes_hardware_facts(tmp_path, monkeypatch,
     monkeypatch.setattr(
         RustForwardPassPerfModel,
         "best_available",
-        lambda _: SimpleNamespace(diagnostics=lambda: diagnostics, close=lambda: None),
+        lambda _: SimpleNamespace(
+            diagnostics=lambda: diagnostics, gpu_sm_version=lambda: sm_version, close=lambda: None
+        ),
     )
     estimator = resolver._resolve(request, "agg")
     assert estimator.hardware_facts == {"sm_version": sm_version}
@@ -253,6 +255,92 @@ def test_saved_scored_m3_candidate_freezes_hardware_facts(tmp_path, monkeypatch,
     )
     expected = {"algorithm": "minimax_m3", **({"implementation": "msa"} if sm_version in (100, 103) else {})}
     assert _engine_yaml(generate_from_request(request))["sparse_attention_config"] == expected
+
+
+@pytest.mark.parametrize(("cached_sm", "selected_sm"), [(100, 90), (90, 100)])
+def test_saved_m3_candidate_uses_native_sm_despite_older_python_cache(tmp_path, cached_sm, selected_sm):
+    import json
+    from dataclasses import asdict
+    from pathlib import Path
+
+    from aisim.generator.api import generate_from_request
+    from aisim.generator.request import ModelFacts, from_sweeper_candidate
+    from aisim.sweeper.config import SearchSpace
+    from aisim.sweeper.forward_pass_estimator import ForwardPassEstimatorResolver
+    from aisim_core.sdk import RustForwardPassPerfModel, perf_database
+
+    from .test_sweeper_request import _agg_candidate
+
+    # Tiny synthetic geometry exercises native construction, not MiniMax accuracy.
+    model = tmp_path / "synthetic-m3"
+    model.mkdir()
+    (model / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["MiniMaxM3ForCausalLM"],
+                "torch_dtype": "bfloat16",
+                "num_hidden_layers": 1,
+                "hidden_size": 1024,
+                "intermediate_size": 2048,
+                "moe_intermediate_size": 256,
+                "vocab_size": 1024,
+                "num_attention_heads": 8,
+                "num_key_value_heads": 4,
+                "head_dim": 128,
+                "num_local_experts": 8,
+                "num_experts_per_tok": 2,
+                "max_position_embeddings": 8192,
+            }
+        )
+    )
+    hardware = tmp_path / "h100_sxm.yaml"
+    spec = yaml.safe_load((Path(perf_database.__file__).parents[1] / "systems/h100_sxm.yaml").read_text())
+    spec["gpu"]["sm_version"] = cached_sm
+    hardware.write_text(yaml.safe_dump(spec))
+    perf_database._load_system_spec_from_paths.cache_clear()
+    assert perf_database.load_system_spec("h100_sxm", systems_paths=[str(tmp_path)])["gpu"]["sm_version"] == cached_sm
+    spec["gpu"]["sm_version"] = selected_sm
+    hardware.write_text(yaml.safe_dump(spec))
+
+    space = SearchSpace(
+        model_name=str(model),
+        hardware_sku="h100_sxm",
+        backend=["trtllm"],
+        backend_version=_RC29,
+        systems_paths=[str(tmp_path)],
+        database_mode="SOL",
+        estimation_mode="op_level",
+    )
+    candidate = _agg_candidate(
+        model_name=str(model), backend="trtllm", backend_version=_RC29, hardware_sku="h100_sxm", moe_tp=2, adapters={}
+    )
+    resolver = ForwardPassEstimatorResolver(space)
+    request = resolver._request(candidate["config"], "agg")
+    native = RustForwardPassPerfModel.best_available(request)
+    try:
+        assert native.gpu_sm_version() == selected_sm
+        # The model's owned hardware must also survive edits after construction.
+        hardware.write_text("gpu: [")
+        assert native.gpu_sm_version() == selected_sm
+    finally:
+        native.close()
+    hardware.write_text(yaml.safe_dump(spec))
+    estimator = resolver.resolve_candidate(candidate["config"])["agg"]
+    assert estimator.hardware_facts == {"sm_version": selected_sm}
+    candidate["config"]["forward_pass_estimators"] = {"agg": asdict(estimator)}
+    candidate = json.loads(json.dumps(candidate))
+    hardware.unlink()
+    perf_database._load_system_spec_from_paths.cache_clear()
+    rendered = from_sweeper_candidate(
+        candidate,
+        workload={"isl": 4000, "osl": 1000},
+        model_facts=ModelFacts(is_moe=True, architecture="MiniMaxM3ForCausalLM"),
+        generator_overrides={"K8sConfig": {"k8s_image": "example/trtllm:1.3.0rc29"}},
+    )
+    expected = {"algorithm": "minimax_m3"}
+    if selected_sm == 100:
+        expected["implementation"] = "msa"
+    assert _engine_yaml(generate_from_request(rendered))["sparse_attention_config"] == expected
 
 
 @pytest.mark.parametrize("ambient_sm", [None, 90])
@@ -533,8 +621,9 @@ def test_legacy_m3_candidate_explicit_implementation_with_missing_hardware(tmp_p
         with pytest.raises(ValueError, match="requires gpu.sm_version"):
             request()
     elif hardware == "malformed-file":
-        with pytest.raises(yaml.YAMLError):
+        with pytest.raises(ValueError, match="invalid hardware YAML.*b200_sxm.yaml") as error:
             request()
+        assert isinstance(error.value.__cause__, yaml.YAMLError)
     elif hardware == "conflicting":
         with pytest.raises(SweeperCandidateError, match="different sparse-attention implementations"):
             request()
