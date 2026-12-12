@@ -747,6 +747,11 @@ def resolve_model_context_length_from_config(config: dict[str, Any], model_name:
         raise ValueError(f"Hugging Face config for {model_name!r}: {problem}")
     mappings = [decoder, config] if decoder is not None else [config]
     for mapping in mappings:
+        primary = mapping.get("max_position_embeddings")
+        if primary is not None and (not isinstance(primary, int) or isinstance(primary, bool) or primary <= 0):
+            raise ValueError(
+                f"Hugging Face config for {model_name!r}: max_position_embeddings must be a positive integer"
+            )
         for name in (
             "max_position_embeddings",
             "model_max_length",

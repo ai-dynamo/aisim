@@ -829,6 +829,47 @@ def test_afd_compact_dump_respects_context_field_selection(mode, roles, json_mod
 @pytest.mark.usefixtures("raw_data_coordinates")
 @pytest.mark.parametrize("mode,roles", [COMBINATIONS[0], COMBINATIONS[-1]])
 @pytest.mark.parametrize("window", [None, "max"])
+@pytest.mark.parametrize("primary", [None, 64, -1, 0])
+def test_predict_afd_validates_primary_context_before_alias(mode, roles, window, primary, tmp_path):
+    # Authored tiny MoE metadata: no private checkpoint fixture or download.
+    model_config = {
+        "architectures": ["Qwen3MoeForCausalLM"],
+        "model_type": "qwen3_moe",
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "moe_intermediate_size": 32,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 8,
+        "num_key_value_heads": 8,
+        "num_experts": 16,
+        "num_experts_per_tok": 2,
+        "vocab_size": 128,
+        "max_position_embeddings": primary,
+        "model_max_length": 128,
+    }
+    (tmp_path / "config.json").write_text(json.dumps(model_config))
+    raw = prediction(mode, roles)
+    raw["engine"].pop("context_length")
+    raw["engine"].update(model=str(tmp_path), database_mode="SOL", systems_paths=[str(PACKAGED_SYSTEMS_DIR)])
+    if window is not None:
+        raw["engine"]["context_length"] = window
+    config = CorePredictionConfig.model_validate(raw)
+    if primary is not None and primary <= 0:
+        with pytest.raises(ValueError, match="max_position_embeddings must be a positive integer"):
+            prediction_to_replay_spec(config)
+    else:
+        spec = prediction_to_replay_spec(config)
+        for role in roles:
+            metadata = spec.backend_deployment.performance_model_metadata[role]
+            expected = 128 if primary is None else primary
+            assert metadata["context_length"] == (None if window is None else expected)
+            if window is None:
+                assert metadata["default_context_length"] == expected
+
+
+@pytest.mark.usefixtures("raw_data_coordinates")
+@pytest.mark.parametrize("mode,roles", [COMBINATIONS[0], COMBINATIONS[-1]])
+@pytest.mark.parametrize("window", [None, "max"])
 @pytest.mark.parametrize("home_relative", [False, True])
 @pytest.mark.parametrize(
     "context_field", ["max_position_embeddings", "model_max_length", "max_sequence_length", "seq_length", "n_positions"]
