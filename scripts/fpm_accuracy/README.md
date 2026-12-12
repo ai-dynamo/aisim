@@ -416,6 +416,86 @@ python -m scripts.fpm_accuracy.score_sglang_steps merge --result a.json --result
   shard that no manifest lists once any manifest exists, a manifest that lists no step shard, and a listed shard that
   is missing on disk. The builder never overwrites a shard.
 
+## AgentX E2E records
+
+`write_e2e_eval_records.py` is the end-to-end counterpart of the step writer. It turns the AgentX serving accuracy of
+one serving configuration into two `aisim-eval/v1` records, one for TTFT (`ttft_ms`) and one for TPOT (`tpot_ms`).
+It needs the AISim runtime's data layer, not a GPU.
+
+```bash
+# full 40-hex revisions: the AISim commit the replay ran at, and the commit of this writer
+python -m scripts.fpm_accuracy.write_e2e_eval_records \
+    --point bundles/l4 replays/l4 --point bundles/l8 replays/l8 \
+    --code-version "$CODE_VERSION" --op-latency-pin op_latency_pin.json --host-cost-pin host_cost_pin.json \
+    --system-spec b300_sxm.yaml --evaluator-revision "$EVALUATOR_REVISION" --producer-name e2e-writer \
+    --gpu-time gpu-time.json --root dataset/
+```
+
+- Inputs, one `--point` per lane count of the configuration:
+  - an AgentX benchmark bundle directory (`manifest.json`, `configuration.json`, `workload.json`,
+    `observations.json`, `features.json`), read by `aisim_core.data.agentx_convert`. Every bundle must convert to
+    the same serving configuration;
+  - the engine replay of that point: the output directory of `scripts/e2e_accuracy/agentx_predict.py`
+    (`native.json`, `compiled-replay.json`, `config.json`, `outcome.json`), as `agentx_cache_points.py run` and
+    `run_agentx_accuracy.py run` write it.
+- Scoring reuses the AgentX implementation. `normalize_native` and `agentx_contract.score` pair the silicon and
+  replay requests; `agentx_metrics.request_metrics` gives each point's mean error (`e2e`) and quantile error over
+  p5 to p95 (`quantile`) with their bootstrap standard errors. They are stored per point under
+  `results.replay_coverage.points.<point>`, next to the scorer's request counts (`requests`).
+- Cases: every request of a point's official cohort (its profile phase, which must number the bundle's
+  `measured_requests`) is either a case or a counted entry of the `truth_drops` assumption. Nothing else is left
+  out, and no warm-up rule applies beyond the bundle's own phases. Cases with no usable measurement are dropped
+  and counted: failed or ambiguous measurements under the scorer's status, a missing value as
+  `silicon_<metric>_unavailable` (a one-token response has no TPOT), and a zero or negative value as
+  `silicon_<metric>_non_positive`. Silicon TPOT under 1 ms stays a case. The AgentX metric counts it in
+  `excluded`. Preparation-phase requests are outside the cohort and are counted as `preparation`.
+- `case_id` is `<point>:<request_id>`, where the point is `l<lanes>` and the request ID is the observation key the
+  replay uses. `inputs_json` holds `point`, `request_id`, `conversation_id`, `turn_index` (the request's outer index
+  in its source trace), `input_tokens`, `output_tokens`, `cached_tokens` and `queue_ms` (null, as AgentX does not
+  measure it). For TPOT on a replay that drafts tokens (`nextn`), it also holds `accept_len`: the profile-phase mean
+  of the bundle's acceptance series, because AgentX records no per-request acceptance.
+- The per-case Parquet (`aisim-eval-cases/v1`, the step writer's columns) holds `predicted` only for requests the
+  scorer matched (same key and output length). Other requests are exclusions with the reason
+  `prediction_error:<scorer status>`, for example `missing_prediction` or `output_length_mismatch`, or
+  `prediction_error:replay_no_<metric>`. A zero replay ITL is kept. `predicted_cached_tokens` is the replay's
+  first-admission prefix hit, and `predicted_queue_ms` its arrival-to-first-admission time, any modeled tokenization
+  included. `predicted_accept_len` (TPOT only) is the replay's `1 + nextn_accepted`.
+- Host CPU costs, from the compiled replay of each point (all points must agree):
+  - `host_cost_path`: `engine`, `frontend`, `host_profile` or `none`;
+  - `engine.tokenization`, `engine.extra_cpu_overhead` and `engine.detokenization`: the priced stage in the engine
+    configuration's units (`per_*_us`), or null when it was not priced;
+  - `host_cost_source`: `hand-entered` (the replay configuration set it), the `<repo>@<revision>` of
+    `--host-cost-pin` when the measured host-cost lookup filled it, or `none`.
+
+  A stage is `verified` only when the lookup supplied it for the stated serving CPU, which the record names in
+  `serving_cpu`. `--host-cost-pin` is required when the lookup was used.
+- Identity: the configuration identity of AISim's AgentX converter, with `offload_mode` `on` or `off` from the
+  bundle's `cache.g2` and `cache.g3` features. When the replay drafts `nextn` tokens, the cell must name
+  `speculative_algorithm` (taken from the bundle's speculation `algorithm` when it has one) and
+  `speculative_num_steps`, which must equal `nextn`. Give either one with `--identity-setting NAME=VALUE` (the value
+  is JSON, else text). A setting that contradicts the bundles is refused.
+- Prediction identity: `code_path` `engine_replay`, `code_version` `--code-version`, and the data pins `op` (the
+  SHA-256 of `--op-latency-pin`), `host_cost` (the SHA-256 of `--host-cost-pin`, when the lookup was used) and
+  `replay_config` (the replay configurations by point, with corpus paths replaced by the corpus SHA-256 that
+  `result.json` records or the file still has, else by the file name, which the `replay_corpus` assumption marks
+  `estimated`). A run that overrode the pinned data through `AISIM_OP_LATENCY_*` or `AISIM_HOST_COST_*` read other
+  data than these pins name. Do not export it.
+- Provenance: the runtime (`identity.framework_version`), the bundle's implementation identity, such as the image
+  digest and the framework commit (the `implementation` assumption), each bundle's SHA-256 and benchmark ID
+  (`silicon_points`), the replay's worker timing (`timing`), `gpu_time` from `--gpu-time` (an `aisim-gpu-time/v1`
+  document, bare or as the benchmark-collect helper prints it; `unknown` without it), `--snapshot-id`, and
+  `--frontend` (`none` or `dynamo`; null when not given). `code_version_check` says that the code version is the
+  producer's assertion, because the replay output does not name it.
+- Refusals: a replay directory without `native.json` per-request rows and `compiled-replay.json` (for example a
+  `cli_estimate` result), a replay that did not complete, a worker priced by anything but the op-level model with
+  `fallback_policy` `deny`, a replay of other hardware, backend, tensor parallel size or lane count than the bundle,
+  bundles of more than one configuration or two points with one lane count, and a profile phase that does not
+  number `measured_requests`.
+- The records are `submitted` tier. No predictor for `verify_record` is registered for `engine_replay`.
+  `tests/fpm_accuracy/test_write_e2e_eval_records.py` runs the written records through `load_record`, the
+  `aisim-eval/v1` JSON schema, `aisim_core.data.mirror.validate_tree` and the benchmark skill's
+  `check_eval_record.py`.
+
 ## Scenario comparison
 
 `run_fpm_accuracy.py --scenarios` evaluates the five data populations exposed by
