@@ -226,7 +226,7 @@ def _pin_estimator_version_aliases(
                 other.timing.estimator_config if other.timing.estimator_config is not None else engine.estimator_config
             )
         )
-        and saved.get("backend_version") not in {None, UNKNOWN_IDENTITY, "current", "previous", "next"}
+        and saved.get("backend_version") not in {None, UNKNOWN_IDENTITY}
         for other in (engine.workers.aggregated, engine.workers.prefill, engine.workers.decode)
     )
     for role, field in (
@@ -285,7 +285,10 @@ def _pin_estimator_version_aliases(
                     systems_paths=list(resolve_systems_paths(worker.timing.systems_paths or engine.systems_paths)),
                 )
             )
-    agreed = require_agreed_estimator_versions(role_configs)
+    agreed = require_agreed_estimator_versions(
+        role_configs,
+        hardware_by_role={role: getattr(engine.workers, role).hardware or engine.hardware for role in role_configs},
+    )
     # Preserve a shared authored alias for fitted-only deployments. Different
     # spellings (for example an op-level literal and a saved alias) use the
     # concrete release whose agreement was just checked.
@@ -1418,6 +1421,10 @@ def _worker_engine_args(
         payload["tensor_parallel_size"] = parallel.tensor
         payload["dp_size"] = parallel.attention_data
         for key in tuple(payload):
+            if key == "aic_system" and timing_config.get("system") == UNKNOWN_IDENTITY:
+                # Retain deployed hardware for policy checks without changing
+                # the snapshot's unknown timing identity.
+                continue
             if key.startswith("aic_") and key != "aic_nextn":
                 payload.pop(key)
     if engine.enable_chunked_prefill is not None and role != "decode":

@@ -1626,12 +1626,16 @@ resolve to a saved literal version under each known snapshot role's hardware and
 configured `systems_paths` policy. When roots are unset, an applicable dataset
 pin supplies the policy; otherwise the configured SDK roots or default fleet apply.
 Fitted snapshots that recorded an alias as their immutable identity retain that
-spelling for restoration. Predict also accepts the equivalent concrete deployment
-release emitted by Recommend and checks it under the snapshot role's policy.
-Standalone learned artifacts likewise retain their authored version in compiled configurations
-and provenance. Replay checks the resolved deployment version separately from
-that immutable timing identity. Policy resolution before artifact validation applies to
-companions of snapshots that record a literal version.
+spelling for restoration. Two snapshots may save different spellings, such as
+`current` and its equivalent literal, when their role policies agree on the release.
+Predict also accepts the equivalent concrete deployment release emitted by Recommend
+and checks it under the snapshot role's policy. Standalone learned artifacts likewise
+retain their authored version in compiled configurations, provenance and exported
+predictions, including when another role uses an op-level estimator. Replay checks
+the resolved deployment version separately from that immutable timing identity and
+uses the concrete release in shared G2 layout identities. Policy resolution before
+artifact validation applies to learned companions of snapshots that record either
+a literal version or an alias.
 Roles that retain an alias in a fitted identity must still agree on its concrete
 deployment release; matching alias strings alone do not establish agreement.
 Packed snapshot data does not define this policy: it covers only the saved
@@ -1729,7 +1733,7 @@ handled as follows:
 
 | Saved identity | Recommendation |
 | --- | --- |
-| `system: unknown` | The role runs on `engine.hardware` (or its own `hardware`) without a conflict. |
+| `system: unknown` | The role runs on `engine.hardware` (or its own `hardware`) without a conflict. Version aliases use that deployed hardware's policy; the saved timing identity keeps `system: unknown`. |
 | `backend_version`, a quantization mode or `attention_backend` `unknown` | Not pinned engine-wide; the caller's value applies to the other roles and the role's estimator identity stays `"unknown"`. |
 | `tp`, `pp`, `attention_dp`, `moe_tp_size` or `moe_ep_size` `unknown` | The role needs one explicit value for each unknown width, such as `parallelism: {preset: false, tensor: 1, pipeline: 1, attention_data: 1}`; known widths are still pinned. `tp * pp * attention_dp` must equal `deployment_limits.num_gpus` when known. |
 | `deployment_limits.max_kv_tokens` | Required. The role's KV capacity is fixed to that many tokens in whole `kv_block_size` blocks and KV memory is not searched; a different fixed capacity or a `memory_fraction` search is a conflict. |

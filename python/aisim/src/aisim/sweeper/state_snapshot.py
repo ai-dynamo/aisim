@@ -718,12 +718,34 @@ def _pin_engine_identity(value: dict[str, Any], snapshots: list[SnapshotRole]) -
 
     # A version or model control no snapshot knows stays the caller's for the
     # engine; each such role's estimator identity spells it unknown.
-    version, owner = _agreed(snapshots, lambda snapshot: snapshot.identity["backend_version"])
+    aliases = {"current", "previous", "next"}
+    known = [snapshot for snapshot in snapshots if snapshot.identity["backend_version"] != UNKNOWN]
+    versions = {snapshot.role: snapshot.identity["backend_version"] for snapshot in known}
+    if len(set(versions.values())) > 1:
+        # Different saved spellings can describe one release. Compare under
+        # each role's policy; restoration still receives its authored spelling.
+        for snapshot in known:
+            controls = value["role_estimator_controls"][snapshot.role]
+            versions[snapshot.role] = resolve_snapshot_version(
+                versions[snapshot.role],
+                versions[snapshot.role],
+                system=value.get(f"{snapshot.role}_hardware_sku") or value["hardware_sku"],
+                backend=backend,
+                roots=controls.get("systems_paths", value.get("systems_paths")),
+                role=snapshot.role,
+                concrete=True,
+            )
+        _agreed(known, lambda snapshot: versions[snapshot.role])
+    # Prefer a known literal for engine-wide sizing, preserving saved aliases
+    # in the individual role requests rather than imposing it on restoration.
+    owner = next((snapshot for snapshot in known if snapshot.identity["backend_version"] not in aliases), None)
+    owner = owner or (known[0] if known else snapshots[0])
+    version = owner.identity["backend_version"]
     current = value.get("backend_version")
     if isinstance(current, dict):
         current = current.get(backend)
     if version != UNKNOWN:
-        if current in {"current", "previous", "next"} and version not in {"current", "previous", "next"}:
+        if current in aliases and version not in aliases:
             value["snapshot_version_alias"] = current
             for snapshot in snapshots:
                 controls = value["role_estimator_controls"][snapshot.role]
@@ -740,7 +762,7 @@ def _pin_engine_identity(value: dict[str, Any], snapshots: list[SnapshotRole]) -
             # original alias in ForwardPassEstimatorResolver before replay.
             current = version
         if current is not None and str(current).strip() != version:
-            if version in {"current", "previous", "next"}:
+            if version in aliases:
                 controls = value["role_estimator_controls"][owner.role]
                 resolve_snapshot_version(
                     current,

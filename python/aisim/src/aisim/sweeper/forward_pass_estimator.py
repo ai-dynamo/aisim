@@ -223,7 +223,9 @@ def require_agreed_backend_versions(versions: dict[str, str]) -> None:
         raise ForwardPassEstimatorResolutionError(f"inconsistent backend versions across roles: {known}")
 
 
-def require_agreed_estimator_versions(configs: dict[str, dict[str, Any]]) -> str | None:
+def require_agreed_estimator_versions(
+    configs: dict[str, dict[str, Any]], *, hardware_by_role: dict[str, str] | None = None
+) -> str | None:
     """Compare deployment releases without changing immutable fitted identities."""
     known = {role: config for role, config in configs.items() if config["backend_version"] != UNKNOWN_IDENTITY}
     if len(known) < 2:
@@ -233,6 +235,8 @@ def require_agreed_estimator_versions(configs: dict[str, dict[str, Any]]) -> str
     for role, config in known.items():
         config = dict(config)
         if config.get("estimation_mode") in {"fpm_learned", "fpm_regression"}:
+            if config.get("system") == UNKNOWN_IDENTITY and hardware_by_role is not None:
+                config["system"] = hardware_by_role[role]
             resolve_estimator_policy_alias(config, role)
         versions[role] = config["backend_version"]
     require_agreed_backend_versions(versions)
@@ -281,10 +285,14 @@ class ForwardPassEstimatorResolver:
         space = self._search_space
         backend = sample["backend"]
         requested = space.snapshot_version_alias or space.requested_backend_version(backend)
-        if space.snapshot_version_alias is not None:
+        if space.snapshot_version_alias is not None or any(
+            space.state_snapshot_role(role) is not None for role in resolved
+        ):
             from ..afd_config import afd_worker_timing
 
-            versions = {space.requested_backend_version(backend)}
+            configs = {role: spec.config for role, spec in resolved.items()}
+            if space.snapshot_version_alias is not None:
+                configs["snapshot"] = {"backend_version": space.requested_backend_version(backend)}
             for role, topology in sample["afd_roles"].items():
                 settings = sample.get("afd_worker_settings", {}).get(role, {})
                 metadata = {
@@ -297,8 +305,8 @@ class ForwardPassEstimatorResolver:
                 # The sampler carries effective global estimator settings.
                 if space.systems_paths is not None:
                     metadata["estimator"].setdefault("systems_paths", space.systems_paths)
-                versions.add(
-                    resolve_afd_pool_version(
+                configs[role] = {
+                    "backend_version": resolve_afd_pool_version(
                         space.model_name,
                         backend,
                         requested,
@@ -307,15 +315,16 @@ class ForwardPassEstimatorResolver:
                         metadata,
                         cache=self._afd_versions,
                     )
+                }
+            try:
+                version = require_agreed_estimator_versions(
+                    configs, hardware_by_role={role: _role_hardware_sku(sample, role) for role in resolved}
                 )
-            versions.update(
-                spec.backend_version for spec in resolved.values() if spec.backend_version != UNKNOWN_IDENTITY
-            )
-            if len(versions) != 1:
+            except ForwardPassEstimatorResolutionError as exc:
                 raise ForwardPassEstimatorResolutionError(
                     "backend versions resolve differently across AFD/snapshot roles"
-                )
-            return versions.pop()
+                ) from exc
+            return version
         systems = set()
         roles = ("aggregated",) if sample["deployment_mode"] == "agg" else ("prefill", "decode")
         for role in roles:
@@ -383,8 +392,11 @@ class ForwardPassEstimatorResolver:
             system=_role_hardware_sku(sample, role),
             backend=backend,
             worker_type="aggregated" if role == "agg" else role,
-            backend_version=(self._search_space.snapshot_version_alias if snapshot is None else None)
-            or self._search_space.requested_backend_version(backend),
+            backend_version=(
+                snapshot.identity["backend_version"]
+                if snapshot is not None
+                else self._search_space.snapshot_version_alias or self._search_space.requested_backend_version(backend)
+            ),
             tp=int(sample[f"{prefix}tp"]),
             pp=int(sample[f"{prefix}pp"]),
             attention_dp=int(sample[f"{prefix}attention_dp"]),
@@ -448,7 +460,9 @@ class ForwardPassEstimatorResolver:
             if cached is not None:
                 return deepcopy(cached)
             construction = request
-            if self._search_space.snapshot_version_alias is not None:
+            if self._search_space.snapshot_version_alias is not None or any(
+                self._search_space.state_snapshot_role(other) is not None for other in ("agg", "prefill", "decode")
+            ):
                 construction = prepare_snapshot_companion(request_payload, role)
             model = RustForwardPassPerfModel.best_available(construction)
             diagnostics = model.diagnostics()
@@ -552,5 +566,7 @@ class ForwardPassEstimatorResolver:
             configs["snapshot"] = {
                 "backend_version": self._search_space.requested_backend_version(str(sample["backend"]))
             }
-        require_agreed_estimator_versions(configs)
+        require_agreed_estimator_versions(
+            configs, hardware_by_role={role: _role_hardware_sku(sample, role) for role in resolved}
+        )
         return resolved

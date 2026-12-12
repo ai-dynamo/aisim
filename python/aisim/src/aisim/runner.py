@@ -1770,15 +1770,11 @@ def _materialize_engine_role(
         # Fitted estimators can bind an alias as immutable artifact/snapshot
         # identity. Resolve it for deployment checks without rewriting the
         # configuration that Core already validated.
-        preserve_timing_alias = (
-            uses_aic_timing
-            and identity.get("estimation_mode")
-            in {
-                "fpm_learned",
-                "fpm_regression",
-            }
-            and identity.get("backend_version") in {"current", "previous", "next"}
-        )
+        fitted_timing = uses_aic_timing and identity.get("estimation_mode") in {
+            "fpm_learned",
+            "fpm_regression",
+        }
+        preserve_timing_alias = fitted_timing and identity.get("backend_version") in {"current", "previous", "next"}
         resolved_versions = {}
 
         def resolved_version(value):
@@ -1795,8 +1791,10 @@ def _materialize_engine_role(
                 roots = [identity["systems_path"]]
             if roots is None and aic_timing_overrides.get("systems_path") is not None:
                 roots = [aic_timing_overrides["systems_path"]]
-            if preserve_timing_alias:
+            if fitted_timing:
                 policy = {**identity, "backend_version": value, "systems_paths": roots}
+                if policy.get("system") == UNKNOWN_IDENTITY:
+                    policy["system"] = system
                 resolve_estimator_policy_alias(policy, role)
                 resolved = policy["backend_version"]
             else:
@@ -2075,7 +2073,10 @@ def _materialize_engine_role(
         and host_offload.get("scope") == "cluster_shared"
         and host_offload.get("kv_layout_id") is None
     ):
-        rank["native_host_offload"] = {**host_offload, "kv_layout_id": _kv_layout_id(rank, model, tensor_parallel_size)}
+        rank["native_host_offload"] = {
+            **host_offload,
+            "kv_layout_id": _kv_layout_id(rank, model, tensor_parallel_size, deployment_backend_version),
+        }
 
     timing = rank.get("timing_model", {})
     timing_config = timing.get("config", {}) if isinstance(timing, dict) and timing.get("provider") == "aic" else {}
@@ -2094,7 +2095,9 @@ def _materialize_engine_role(
     }
 
 
-def _kv_layout_id(rank: Mapping[str, JSONValue], model: JSONValue, tensor_parallel_size: int) -> str:
+def _kv_layout_id(
+    rank: Mapping[str, JSONValue], model: JSONValue, tensor_parallel_size: int, backend_version: str | None = None
+) -> str:
     """Identity of stored KV bytes: ranks may share a G2 pool only when equal.
 
     Uses the resolved timing identity, so per-worker quantization and attention
@@ -2113,6 +2116,8 @@ def _kv_layout_id(rank: Mapping[str, JSONValue], model: JSONValue, tensor_parall
             for name in ("backend_version", "pp", "dcp", "kvcache_quant_mode", "attention_backend")
         },
     }
+    if backend_version is not None:
+        identity["backend_version"] = backend_version
     return json.dumps({k: v for k, v in identity.items() if v is not None}, sort_keys=True, separators=(",", ":"))
 
 

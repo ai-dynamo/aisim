@@ -1545,6 +1545,7 @@ def test_predict_sizes_every_role_from_the_agreed_snapshot_version(tmp_path, pre
 
 
 def _frozen_forest(path: Path, role: str) -> Path:
+    kinds = ("pure_prefill", "pure_decode", "contains_locally_mixed") if role == "aggregated" else (f"pure_{role}",)
     path.write_text(
         json.dumps(
             {
@@ -1554,12 +1555,13 @@ def _frozen_forest(path: Path, role: str) -> Path:
                 "target": "ms",
                 "features": ["num_decode_requests"],
                 "stores": {
-                    f"pure_{role}": {
+                    kind: {
                         "baseline": 5.0,
                         "trees": [
                             {"left": [-1], "right": [-1], "feature": [-1], "threshold": [0.0], "value": [0.0]},
                         ],
                     }
+                    for kind in kinds
                 },
             }
         )
@@ -1847,12 +1849,12 @@ def _synthetic_alias_model(tmp_path, *, moe=False):
     return str(path)
 
 
-def _synthetic_alias_snapshot(tmp_path, model, role, version, *, backend="sglang", block_size=_BLOCK):
+def _synthetic_alias_snapshot(tmp_path, model, role, version, *, backend="sglang", block_size=_BLOCK, system=_SYSTEM):
     artifact = _frozen_forest(tmp_path / f"{role}-forest.json", role)
     perf = RustForwardPassPerfModel.best_available(
         ForwardPassPerfModelConfig(
             model=model,
-            system=_SYSTEM,
+            system=system,
             backend=backend,
             backend_version=version,
             worker_type=role,
@@ -2104,10 +2106,11 @@ def test_afd_snapshot_alias_checks_the_constructible_pool_roots(tmp_path, comman
 
 @pytest.mark.parametrize("command", ["predict", "recommend"])
 @pytest.mark.parametrize("matching", [True, False])
-def test_synthetic_snapshot_companion_validates_literal_learned_identity(tmp_path, command, matching):
+@pytest.mark.parametrize("saved_as_alias", [False, True])
+def test_synthetic_snapshot_companion_validates_literal_learned_identity(tmp_path, command, matching, saved_as_alias):
     model = _synthetic_alias_model(tmp_path)
     saved = "0.5.23"
-    snapshot = _synthetic_alias_snapshot(tmp_path, model, "prefill", saved)
+    snapshot = _synthetic_alias_snapshot(tmp_path, model, "prefill", "current" if saved_as_alias else saved)
     policy = _policy_root(tmp_path / "snapshot-policy", current="unused")
     (policy / "query_versions.yaml").write_text(f"defaults: {{sglang: {{current: '{saved}'}}}}\n")
     companion_policy = _policy_root(tmp_path / "companion-policy", current="unused")
@@ -2140,7 +2143,7 @@ def test_synthetic_snapshot_companion_validates_literal_learned_identity(tmp_pat
             _compile_alias_request(raw, command)
         return
     compiled = _compile_alias_request(raw, command)
-    assert compiled.backend_version == saved
+    assert compiled.backend_version == ("current" if saved_as_alias and command == "recommend" else saved)
     if command == "predict":
         perf = RustForwardPassPerfModel.best_available(compiled.decode_engine_args["timing_model"]["config"])
         try:
@@ -2304,3 +2307,138 @@ def test_afd_snapshot_alias_rejects_a_literal_replay_root_switch(tmp_path, monke
     else:
         result = _planner_run(raw)
         assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+
+
+@pytest.mark.parametrize("command", ["predict", "recommend"])
+@pytest.mark.parametrize("matching", [True, False])
+def test_mixed_snapshot_version_spellings_restore_each_identity(tmp_path, command, matching):
+    model = _synthetic_alias_model(tmp_path)
+    raw = _planner_request(None)
+    raw["engine"].update(model=model, backend_version="current")
+    policy = _policy_root(tmp_path / "policy", current="1.0")
+    for role, version in (("prefill", "current"), ("decode", "1.0" if matching else "2.0")):
+        snapshot = _synthetic_alias_snapshot(tmp_path, model, role, version, backend="vllm")
+        raw["engine"]["workers"][role].update(
+            parallelism=deepcopy(_DECODE_SHAPE),
+            timing={"systems_paths": [str(policy)], "estimator_config": {"state_snapshot": {"path": str(snapshot)}}},
+        )
+    if not matching:
+        with pytest.raises(ValueError, match="records|backend versions|engine-wide settings"):
+            _compile_alias_request(raw, command)
+        return
+    _compile_alias_request(raw, command)
+    if command == "recommend":
+        result = _planner_run(raw)
+        assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+        payload = result.selected_candidates[0].prediction_config
+    else:
+        payload = _alias_prediction(raw).model_dump(mode="json")
+    deployment = prediction_to_replay_spec(CorePredictionConfig.model_validate(payload)).backend_deployment
+    assert deployment.prefill_engine_args["timing_model"]["config"]["backend_version"] == "current"
+    assert deployment.decode_engine_args["timing_model"]["config"]["backend_version"] == "1.0"
+    assert _replay(payload).metrics["completed_requests"] == 8
+
+
+def test_shared_g2_pool_uses_concrete_snapshot_release(tmp_path):
+    model = _synthetic_alias_model(tmp_path)
+    raw = _planner_request(None)
+    raw["engine"].update(model=model, backend_version="current")
+    policy = _policy_root(tmp_path / "policy", current="1.0")
+    for role, version in (("prefill", "current"), ("decode", "1.0")):
+        snapshot = _synthetic_alias_snapshot(tmp_path, model, role, version, backend="vllm")
+        raw["engine"]["workers"][role].update(
+            parallelism=deepcopy(_DECODE_SHAPE),
+            timing={"systems_paths": [str(policy)], "estimator_config": {"state_snapshot": {"path": str(snapshot)}}},
+            kv_cache={
+                "block_size": _BLOCK,
+                "bytes_per_token": 131072,
+                "host_offload": {"scope": "cluster_shared", "num_host_blocks": 4096},
+            },
+        )
+    assert _replay(_alias_prediction(raw).model_dump(mode="json")).metrics["completed_requests"] == 8
+
+
+@pytest.mark.parametrize("command", ["predict", "recommend"])
+@pytest.mark.parametrize("mode", ["aggregated", "disaggregated"])
+def test_snapshot_alias_policy_uses_deployed_hardware_for_unknown_system(tmp_path, command, mode):
+    model = _synthetic_alias_model(tmp_path)
+    raw = _planner_request(None, mode=mode)
+    raw["engine"].update(model=model, backend_version="current")
+    policy = _policy_root(tmp_path / "policy", current="1.0")
+    for role, worker in raw["engine"]["workers"].items():
+        snapshot = _synthetic_alias_snapshot(
+            tmp_path, model, role, "current", backend="vllm", system=_SYSTEM if role == "prefill" else "unknown"
+        )
+        worker.update(
+            parallelism=deepcopy(_DECODE_SHAPE),
+            timing={"systems_paths": [str(policy)], "estimator_config": {"state_snapshot": {"path": str(snapshot)}}},
+        )
+    _compile_alias_request(raw, command)
+    if command == "recommend":
+        result = _planner_run(raw)
+        assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+        payload = result.selected_candidates[0].prediction_config
+    else:
+        payload = _alias_prediction(raw).model_dump(mode="json")
+    deployment = prediction_to_replay_spec(CorePredictionConfig.model_validate(payload)).backend_deployment
+    args = deployment.agg_engine_args if mode == "aggregated" else deployment.decode_engine_args
+    assert args["timing_model"]["config"]["system"] == "unknown"
+    assert args["timing_model"]["config"]["backend_version"] == "current"
+    assert _replay(payload).metrics["completed_requests"] == 8
+
+
+@pytest.mark.parametrize("command", ["predict", "recommend"])
+def test_afd_companion_agrees_with_alias_saved_snapshot(tmp_path, command):
+    raw, version = _snapshot_with_afd_companion(tmp_path)
+    model = raw["engine"]["model"]
+    # Replace the literal snapshot with an equivalent authored alias.
+    path = tmp_path / "prefill-snapshot"
+    shutil.rmtree(path)
+    snapshot = _synthetic_alias_snapshot(tmp_path, model, "prefill", "current")
+    raw["engine"]["workers"]["prefill"]["timing"]["estimator_config"]["state_snapshot"]["path"] = str(snapshot)
+    if command == "recommend":
+        raw["engine"]["workers"]["decode"]["afd"].pop("n_a_nodes")
+        raw["engine"]["workers"]["decode"]["afd"].pop("n_f_nodes")
+        raw["optimization"]["constraints"]["max_candidate_gpus"] = 17
+    _compile_alias_request(raw, command)
+    if command == "recommend":
+        result = _planner_run(raw)
+        assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+        payload = result.selected_candidates[0].prediction_config
+    else:
+        payload = _alias_prediction(raw).model_dump(mode="json")
+    assert _replay(payload).metrics["completed_requests"] == 8
+    assert resolve_query_version(_SYSTEM, "sglang", "current") == version
+
+
+def test_mixed_op_level_and_learned_recommendation_preserves_artifact_alias(tmp_path):
+    model = _synthetic_alias_model(tmp_path, moe=True)
+    version = resolve_query_version(_SYSTEM, "sglang", "current")
+    raw = _planner_request(None)
+    raw["engine"].update(model=model, backend="sglang", backend_version=version)
+    for worker in raw["engine"]["workers"].values():
+        worker.update(
+            parallelism=deepcopy(_DECODE_SHAPE),
+            kv_cache={"block_size": 1, "capacity": {"type": "fixed", "blocks": 4096}},
+        )
+    artifact = _frozen_forest(tmp_path / "decode.json", "decode")
+    raw["engine"]["workers"]["decode"]["timing"] = {
+        "estimation_mode": "fpm_learned",
+        "estimator_config": {"fpm_learned": {"artifact_path": str(artifact), "adaptation": "frozen"}},
+    }
+    literal = _compile_alias_request(raw, "predict")
+    config = {**literal.decode_engine_args["timing_model"]["config"], "backend_version": "current"}
+    artifact_data = json.loads(artifact.read_text())
+    artifact_data["metadata"] = {"identity": RustForwardPassPerfModel.learned_identity(config)}
+    artifact.write_text(json.dumps(artifact_data))
+    raw["engine"]["backend_version"] = "current"
+    original = _replay(_alias_prediction(raw).model_dump(mode="json"))
+    assert original.metrics["completed_requests"] == 8
+    result = _planner_run(raw)
+    assert result.counts.feasible == 1, [record.reason for record in result.candidates]
+    [candidate] = result.selected_candidates
+    assert candidate.prediction_config["engine"]["backend_version"] == "current"
+    replayed = _replay(candidate.prediction_config)
+    assert replayed.metrics["completed_requests"] == 8
+    assert replayed.metrics["mean_ttft_ms"] == candidate.metrics["mean_ttft_ms"]
+    assert replayed.metrics["mean_tpot_ms"] == candidate.metrics["mean_tpot_ms"]

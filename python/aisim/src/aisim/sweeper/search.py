@@ -632,10 +632,22 @@ def _materialize_one(
             known_versions = [
                 spec.backend_version for spec in forward_pass_estimators.values() if spec.backend_version != "unknown"
             ]
-            # resolve_candidate already checked concrete agreement. Prefer the
-            # ordinary role's literal over an immutable fitted alias.
+            # An artifact validates its authored spelling exactly. Snapshots
+            # can restore through an equivalent literal, which also keeps an
+            # explicit dataset pin independent of the ambient alias policy.
+            artifact_alias = next(
+                (
+                    spec.backend_version
+                    for spec in forward_pass_estimators.values()
+                    if spec.backend_version in {"current", "previous", "next"}
+                    and spec.config.get("estimation_mode") == "fpm_learned"
+                    and not spec.config.get("estimator_config", {}).get("state_snapshot")
+                ),
+                None,
+            )
             backend_version = (
-                next(
+                artifact_alias
+                or next(
                     (version for version in known_versions if version not in {"current", "previous", "next"}),
                     next(iter(known_versions), None),
                 )
