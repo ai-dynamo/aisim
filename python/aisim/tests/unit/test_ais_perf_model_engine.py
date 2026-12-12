@@ -39,7 +39,7 @@ from aisim.config.engine import (
 from aisim.recommend import recommendation_to_sweeper
 from aisim.sweeper.config import SearchSpace
 from aisim_core import ais_perf_model as loader
-from aisim_core.ais_perf_model import AisPerfModelDeprecationWarning, AisPerfModelError
+from aisim_core.ais_perf_model import AisPerfModelError
 from aisim_core.sdk import ForwardPassPerfModelConfig
 from aisim_core.sdk.common import TRANSFER_PRESETS, TransferKind, resolve_transfer_policy
 
@@ -837,7 +837,7 @@ def test_config_with_an_afd_worker_keeps_its_old_fields_and_they_are_not_reporte
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         stored = VALIDATE[kind](engine).engine.model_dump(mode="json", exclude_none=True)
-        rules.warn_old_keys({"engine": engine}, kind, source="afd.yaml")
+        rules.reject_old_keys({"engine": engine}, kind, source="afd.yaml")
 
     written = stored if place == "engine" else stored["workers"][place]["timing"]
     assert {name: written[name] for name in ("estimation_mode", "database_mode")} == {
@@ -2073,23 +2073,24 @@ def test_written_old_keys_asks_the_search_rules_for_a_search_config(monkeypatch)
         rules.written_old_keys({"engine": {}}, "replay")
 
 
-def _warnings_from(call) -> list[warnings.WarningMessage]:
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
+def _rejection(call) -> str:
+    """The message of the error that ``call`` raises for old estimator fields."""
+    with pytest.raises(AisPerfModelError) as caught:
         call()
-    return caught
+    return str(caught.value)
 
 
-def test_warn_old_keys_gives_one_summary_that_names_the_fields_and_the_fix():
+def test_reject_old_keys_gives_one_error_that_names_the_fields_and_the_fix():
     raw = {"engine": LEGACY}
+    before = copy.deepcopy(raw)
 
-    caught = _warnings_from(lambda: rules.warn_old_keys(raw, "predict", source="configs/predict.yaml"))
+    message = _rejection(lambda: rules.reject_old_keys(raw, "predict", source="configs/predict.yaml"))
 
-    assert [warning.category for warning in caught] == [AisPerfModelDeprecationWarning]
-    assert str(caught[0].message) == (
-        f"{loader.DEPRECATION_PREFIX}{', '.join(LEGACY_PATHS)} are deprecated and will be removed in the next release; "
+    assert message == (
+        f"{', '.join(LEGACY_PATHS)} are old estimator fields and are no longer accepted; "
         "use engine.ais_perf_model (run 'aisim perf-model migrate configs/predict.yaml' to convert the file)"
     )
+    assert raw == before
 
 
 @pytest.mark.parametrize(
@@ -2102,38 +2103,38 @@ def test_warn_old_keys_gives_one_summary_that_names_the_fields_and_the_fix():
     ],
     ids=["space", "quote", "shell syntax", "no file known"],
 )
-def test_warn_old_keys_names_the_file_so_that_a_shell_reads_the_command_as_written(source, named):
-    caught = _warnings_from(lambda: rules.warn_old_keys({"engine": LEGACY}, "predict", source=source))
+def test_reject_old_keys_names_the_file_so_that_a_shell_reads_the_command_as_written(source, named):
+    message = _rejection(lambda: rules.reject_old_keys({"engine": LEGACY}, "predict", source=source))
 
-    assert str(caught[0].message).endswith(f"(run 'aisim perf-model migrate {named}' to convert the file)")
+    assert message.endswith(f"(run 'aisim perf-model migrate {named}' to convert the file)")
 
 
-def test_warn_old_keys_points_at_an_override_when_the_file_has_no_old_field():
+def test_reject_old_keys_points_at_an_override_when_the_file_has_no_old_field():
     file_raw = {"engine": _engine("aggregated")}
     raw = {"engine": _engine("aggregated", estimation_mode="op_level")}
 
-    from_override = _warnings_from(lambda: rules.warn_old_keys(raw, "recommend", source="r.yaml", file_raw=file_raw))
-    from_file = _warnings_from(lambda: rules.warn_old_keys(raw, "recommend", source="r.yaml", file_raw=raw))
+    from_override = _rejection(lambda: rules.reject_old_keys(raw, "recommend", source="r.yaml", file_raw=file_raw))
+    from_file = _rejection(lambda: rules.reject_old_keys(raw, "recommend", source="r.yaml", file_raw=raw))
 
-    assert str(from_override[0].message).endswith(
-        "engine.estimation_mode is deprecated and will be removed in the next release; "
+    assert from_override == (
+        "engine.estimation_mode is an old estimator field and is no longer accepted; "
         "use engine.ais_perf_model (set engine.ais_perf_model.<key> with --set instead)"
     )
-    assert str(from_file[0].message).endswith("(run 'aisim perf-model migrate r.yaml' to convert the file)")
+    assert from_file.endswith("(run 'aisim perf-model migrate r.yaml' to convert the file)")
 
 
 @pytest.mark.parametrize("kind", ["predict", "recommend"])
-def test_warn_old_keys_says_to_remove_old_fields_that_repeat_the_key(kind):
+def test_reject_old_keys_says_to_remove_old_fields_that_repeat_the_key(kind):
     # migrate does not merge old fields into a key that is already set, so the hint must not send the author there.
     engine = {**_old_spelling("aggregated", {"estimation_mode": "op_level"}, {}), "ais_perf_model": EST}
     VALIDATE[kind](engine)
 
-    caught = _warnings_from(lambda: rules.warn_old_keys({"engine": engine}, kind, source="c.yaml"))
+    message = _rejection(lambda: rules.reject_old_keys({"engine": engine}, kind, source="c.yaml"))
 
-    assert [str(warning.message) for warning in caught] == [
-        f"{loader.DEPRECATION_PREFIX}engine.estimation_mode is deprecated and will be removed in the next release; "
+    assert message == (
+        "engine.estimation_mode is an old estimator field and is no longer accepted; "
         "use engine.ais_perf_model (it is already set, so remove the old fields)"
-    ]
+    )
 
 
 # One old field that repeats ``EST``, alone, next to the key, and next to a key that is null.
@@ -2165,21 +2166,25 @@ NULL_KEY_AND_OLD_FIELD = {**OLD_FIELD, "ais_perf_model": None}
         "the key in the file, replaced with an old field by overrides",
     ],
 )
-def test_warn_old_keys_ends_with_the_fix_for_where_the_key_is_set(in_file, in_run, hint):
+def test_reject_old_keys_ends_with_the_fix_for_where_the_key_is_set(in_file, in_run, hint):
     # migrate reads the file: it converts a file without the key and does not convert a file that sets the key.
     file_raw = {"engine": _engine("aggregated", **in_file)}
     raw = {"engine": _engine("aggregated", **in_run)}
     VALIDATE["predict"](raw["engine"])
 
-    caught = _warnings_from(lambda: rules.warn_old_keys(raw, "predict", source="c.yaml", file_raw=file_raw))
+    message = _rejection(lambda: rules.reject_old_keys(raw, "predict", source="c.yaml", file_raw=file_raw))
 
-    assert [str(warning.message) for warning in caught] == [
-        f"{loader.DEPRECATION_PREFIX}engine.estimation_mode is deprecated and will be removed in the next release; "
+    assert message == (
+        "engine.estimation_mode is an old estimator field and is no longer accepted; "
         f"use engine.ais_perf_model ({hint})"
-    ]
+    )
 
 
-ONBOARD_HINT = "'aisim onboard' wrote this file and rejects it once it is changed, so leave it as it is"
+# The fix names no file: the message is also shown where the path of the file is not wanted.
+ONBOARD_HINT = (
+    "'aisim onboard' wrote this file and rejects it once it is changed, so leave it as it is; "
+    "'aisim perf-model migrate' with --output <new file> writes a converted copy"
+)
 # Where onboarding records a replay config it wrote: the report, from the folder of the config, and the keys
 # that lead to the record. The first is replay validation, the second the matched workload of serving validation.
 ONBOARD_REPORTS = [
@@ -2189,7 +2194,7 @@ ONBOARD_REPORTS = [
 
 
 def _replay_config(folder: Path) -> Path:
-    """A file that stands for a replay config. The warning reads the mapping it is given, not this text."""
+    """A file that stands for a replay config. The check reads the mapping it is given, not this text."""
     folder.mkdir(parents=True)
     config = folder / "predict.yaml"
     config.write_text("engine: {estimation_mode: op_level}\n")
@@ -2209,13 +2214,13 @@ def _record(config: Path, report: str, keys: tuple[str, ...], **changes: Any) ->
 
 
 def _hint(source: Any) -> str:
-    """The text in brackets that ends the warning for old fields read from ``source``."""
-    (warning,) = _warnings_from(lambda: rules.warn_old_keys({"engine": LEGACY}, "predict", source=source))
-    return str(warning.message).split("use engine.ais_perf_model (", 1)[1].removesuffix(")")
+    """The text in brackets that ends the error for old fields read from ``source``."""
+    message = _rejection(lambda: rules.reject_old_keys({"engine": LEGACY}, "predict", source=source))
+    return message.split("use engine.ais_perf_model (", 1)[1].removesuffix(")")
 
 
 @pytest.mark.parametrize(("report", "keys"), ONBOARD_REPORTS)
-def test_warn_old_keys_says_to_leave_a_replay_config_that_onboarding_wrote(tmp_path, monkeypatch, report, keys):
+def test_reject_old_keys_says_to_leave_a_replay_config_that_onboarding_wrote(tmp_path, monkeypatch, report, keys):
     # Onboarding compares the file with its record later and rejects a converted file.
     config = _replay_config(tmp_path / "run" / "output")
     _record(config, report, keys)
@@ -2229,7 +2234,7 @@ def test_warn_old_keys_says_to_leave_a_replay_config_that_onboarding_wrote(tmp_p
 
 
 @pytest.mark.parametrize(("report", "keys"), ONBOARD_REPORTS)
-def test_warn_old_keys_names_migrate_for_a_file_that_onboarding_does_not_check(tmp_path, report, keys):
+def test_reject_old_keys_names_migrate_for_a_file_that_onboarding_does_not_check(tmp_path, report, keys):
     config = _replay_config(tmp_path / "run" / "output")
     migrate = f"run 'aisim perf-model migrate {config}' to convert the file"
     assert _hint(config) == migrate, "no report"
@@ -2257,7 +2262,7 @@ def test_warn_old_keys_names_migrate_for_a_file_that_onboarding_does_not_check(t
     assert _hint(tmp_path / "missing" / "predict.yaml").startswith("run 'aisim perf-model migrate ")
 
 
-def test_warn_old_keys_names_migrate_for_a_copy_of_a_replay_config_in_another_folder(tmp_path):
+def test_reject_old_keys_names_migrate_for_a_copy_of_a_replay_config_in_another_folder(tmp_path):
     config = _replay_config(tmp_path / "run")
     _record(config, "validation.json", ("prediction_config",))
     copy_of_it = _replay_config(tmp_path / "copy")
@@ -2267,7 +2272,7 @@ def test_warn_old_keys_names_migrate_for_a_copy_of_a_replay_config_in_another_fo
     assert _hint(copy_of_it) == f"run 'aisim perf-model migrate {copy_of_it}' to convert the file"
 
 
-def test_warn_old_keys_keeps_the_other_fixes_for_a_replay_config_that_onboarding_wrote(tmp_path):
+def test_reject_old_keys_keeps_the_other_fixes_for_a_replay_config_that_onboarding_wrote(tmp_path):
     # The record only replaces the advice to convert the file.
     config = _replay_config(tmp_path / "run")
     _record(config, "validation.json", ("prediction_config",))
@@ -2278,10 +2283,10 @@ def test_warn_old_keys_keeps_the_other_fixes_for_a_replay_config_that_onboarding
     )
 
     def ending(raw: dict[str, Any], file_raw: dict[str, Any]) -> str:
-        def warn() -> None:
-            rules.warn_old_keys({"engine": raw}, "predict", source=config, file_raw={"engine": file_raw})
+        def check() -> None:
+            rules.reject_old_keys({"engine": raw}, "predict", source=config, file_raw={"engine": file_raw})
 
-        return str(_warnings_from(warn)[0].message).rsplit("(", 1)[1]
+        return _rejection(check).rsplit("(", 1)[1]
 
     assert ending(old, old) == f"{ONBOARD_HINT})"
     assert ending(old, key) == "set engine.ais_perf_model.<key> with --set instead)"
@@ -2297,28 +2302,24 @@ def test_warn_old_keys_keeps_the_other_fixes_for_a_replay_config_that_onboarding
     ],
     ids=["no estimator field", "the key", "a config the key cannot describe"],
 )
-def test_warn_old_keys_is_silent_without_old_fields(engine):
-    assert _warnings_from(lambda: rules.warn_old_keys({"engine": engine}, "predict", source="p.yaml")) == []
+def test_reject_old_keys_accepts_a_config_without_old_fields(engine):
+    VALIDATE["predict"](copy.deepcopy(engine))
+
+    assert rules.reject_old_keys({"engine": engine}, "predict", source="p.yaml") is None
 
 
-def test_warning_points_at_the_caller_of_the_function_that_reads_the_config():
-    # A reader function calls warn_old_keys; the line to show is the one that called the reader.
-    reader = {"warn_old_keys": rules.warn_old_keys}
-    source = "def read_config(raw, **options):\n    warn_old_keys(raw, 'predict', **options)\n"
-    exec(compile(source, "config_reader.py", "exec"), reader)
-
-    by_default = _warnings_from(lambda: reader["read_config"]({"engine": LEGACY}))
-    in_reader = _warnings_from(lambda: reader["read_config"]({"engine": LEGACY}, stacklevel=1))
-
-    assert by_default[0].filename == __file__
-    assert in_reader[0].filename == "config_reader.py"
-
-
-def test_validating_a_config_never_warns():
+def test_validating_python_data_accepts_old_fields():
+    # A dump of a validated config lists the estimator fields, and it must validate again. Only a reader of a
+    # file or of a command line calls reject_old_keys.
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        _predict(copy.deepcopy(LEGACY))
+        config = _predict(copy.deepcopy(LEGACY))
         _recommend(_engine("both", ais_perf_model=EST))
+
+    assert config.engine.estimation_mode == "op_level"
+    assert rules.written_old_keys({"engine": LEGACY}, "predict") == LEGACY_PATHS
+    again = CorePredictionConfig.model_validate(config.model_dump(mode="python", exclude_none=True))
+    assert again.model_dump() == config.model_dump()
 
 
 # --- Rules shared with search configs ---------------------------------------------------------

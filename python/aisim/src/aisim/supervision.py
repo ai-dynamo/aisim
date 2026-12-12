@@ -528,7 +528,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 def _main(argv: Sequence[str] | None, cleanup: ExitStack) -> int:
     from .cli_args import _apply_overrides, _extract_output_configs, _load_mapping, build_parser
-    from .config.ais_perf_model import anchor_paths, warn_old_keys
+    from .config.ais_perf_model import anchor_paths, reject_old_keys
     from .config.cli import config_folder
     from .output import OutputDirectoryOwnership, prepare_output_directory
 
@@ -569,7 +569,7 @@ def _main(argv: Sequence[str] | None, cleanup: ExitStack) -> int:
         # A path written in the file starts at the file's folder. A path given
         # with --set starts at the working directory, so anchor before overrides.
         raw = anchor_paths(raw, config_folder(args.config), args.command)
-        # --set edits the mapping in place; the deprecation hint needs what the file itself said.
+        # --set edits the mapping in place; the message about old estimator fields needs what the file itself said.
         file_raw = copy.deepcopy(raw) if args.overrides else raw
         _apply_overrides(raw, args.overrides, command=args.command)
         policy = ResourceConfig.model_validate(raw.get("execution", {}).get("resources", {}))
@@ -622,13 +622,11 @@ def _main(argv: Sequence[str] | None, cleanup: ExitStack) -> int:
                     raise ValueError("analytical EPD cannot capture per-request records")
                 if args.command == "recommend" and (args.stack != "engine" or adapter_raw):
                     raise ValueError("encoder pools require --stack engine without adapters")
+            # Old estimator fields in the file or in --set are refused here, before --overwrite removes
+            # outputs. The check comes last, so a config with another mistake reports that mistake.
+            reject_old_keys(raw, args.command, source=args.config, file_raw=file_raw)
         except (ValueError, TypeError, AttributeError) as exc:
             parser.error(f"{args.config}: {exc}")
-    if raw is not None:
-        # Old estimator fields keep working and warn once, here in the process the
-        # user started. The call stays outside every try: when warnings are turned
-        # into errors, the warning must not be reported as a configuration error.
-        warn_old_keys(raw, args.command, source=args.config, file_raw=file_raw, stacklevel=3)
     # The output directory stays locked until the last report below is written.
     with OutputDirectoryOwnership() as ownership:
         event_output = None

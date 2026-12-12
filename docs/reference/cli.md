@@ -721,7 +721,7 @@ aisim perf-model fetch --list
 | Action | Purpose |
 |---|---|
 | `check` | Build every entry of a perf-model input and report the ones that fail. |
-| `migrate` | Convert the deprecated estimator fields of a configuration file to `ais_perf_model`. |
+| `migrate` | Convert the old estimator fields of a configuration file to `ais_perf_model`. |
 | `fetch` | List published FPM profiles, or download one to the local cache. |
 
 These actions run no simulation and do not take the common options above. Each
@@ -731,7 +731,7 @@ action accepts `--format table|json`; the default is `table`.
 |---:|---|
 | `0` | Success. `check`: every entry builds. `migrate`: the file converts, or has nothing to convert. `fetch`: the profile is in the cache, or the profiles are listed. |
 | `1` | The action ran and reports a failure. `check`: at least one entry fails. `migrate`: the file cannot be converted. `fetch`: the profile cannot be fetched. |
-| `2` | Wrong usage, or an input that cannot be read or parsed. `migrate`: also an output file that cannot be written. `fetch`: also an unknown manifest or profile. |
+| `2` | Wrong usage, or an input that cannot be read or parsed. `migrate`: also an output file that cannot be written, or that `aisim onboard` wrote and still accepts. `fetch`: also an unknown manifest or profile. |
 | `130` | Interrupted by the user. |
 
 ### `perf-model check`
@@ -799,15 +799,17 @@ aisim perf-model migrate prediction.yaml --output prediction.new.yaml
 aisim perf-model migrate prediction.yaml --output prediction.new.yaml --overwrite
 ```
 
-`migrate` converts the [deprecated estimator fields](../perf-model/configuration.md#old-estimator-fields)
+`migrate` converts the [old estimator fields](../perf-model/configuration.md#old-estimator-fields)
 of a `predict`, `recommend` or Sweeper search configuration to
-`engine.ais_perf_model` or `search_space.ais_perf_model`. It converts
-AISim configuration files only.
+`engine.ais_perf_model` or `search_space.ais_perf_model`. `predict`,
+`recommend` and the configuration loaders reject a file that states these
+fields, and `migrate` is how such a file is converted. It converts AISim
+configuration files only.
 
 | Option | Meaning |
 |---|---|
 | `--kind predict\|recommend\|search` | The kind of file. Detected when omitted: a top-level `search_space` means `search`; an `engine` section next to `optimization` or `optimizer` means `recommend`; any other file with an `engine` section means `predict`. When the kind cannot be detected, the command exits `2` and asks for this option. |
-| `--output FILE` | Write the converted config to `FILE`: as JSON when `FILE` ends with `.json`, as YAML otherwise. `FILE` may be the configuration file itself; another file that exists is replaced only with `--overwrite`. A write that fails leaves a file that exists as it was. Comments and formatting of the original file are not kept. |
+| `--output FILE` | Write the converted config to `FILE`: as JSON when `FILE` ends with `.json`, as YAML otherwise. `FILE` may be the configuration file itself; another file that exists is replaced only with `--overwrite`. A write that fails leaves a file that exists as it was. Comments and formatting of the original file are not kept. A file that `aisim onboard` wrote and still accepts is not replaced; see the end of this section. |
 | `--overwrite` | Let `--output` replace a file that exists and is not the configuration file itself. Without `--output` it has no effect. |
 
 Without `--output`, `migrate` prints the plan and writes nothing: the new
@@ -912,16 +914,28 @@ Without `--output`, `migrate` prints the plan and writes nothing: the new
   `cannot_convert`), the new `ais_perf_model` value, the `removed` fields,
   `notes`, `problems` and the `output` file.
 
-Do not migrate a replay configuration written by `aisim onboard`.
-`onboard` compares that file with the workload it reviewed, and rejects the
-converted file:
+`migrate` does not replace a configuration that `aisim onboard` wrote and
+still accepts: the `predict.yaml` of replay validation, the
+`matched/predict.yaml` of serving validation, and the configuration files of
+a saved plan. `onboard` compares each of them with what it recorded and
+rejects a changed file, for example:
 
 ```text
 replay configuration differs from the reviewed direct-FPM workload
 ```
 
-Reading the unchanged replay configuration back prints the deprecation
-warning without the `migrate` command; see
+With such a file as `FILE`, `migrate` writes nothing and exits `2`:
+
+```text
+'aisim onboard' wrote predict.yaml and rejects it once it is changed, so it is left as it is; name another file after --output
+```
+
+Name another file after `--output` to get a converted copy. The preview
+without `--output` works on these files as on any other. The files that
+`onboard` of AISim 0.15.0 or an earlier release wrote use the old fields:
+`onboard` still verifies them as they were saved, and
+`aisim onboard plan --overwrite` or `aisim onboard validate-fpm --overwrite`
+writes them again with the key; see
 [Limits in this release](../perf-model/configuration.md#limits-in-this-release).
 
 ### `perf-model fetch`

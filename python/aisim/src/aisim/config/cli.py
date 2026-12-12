@@ -12,7 +12,7 @@ from typing import Any
 
 from pydantic import Field, model_validator
 
-from .ais_perf_model import anchor_paths, reject_repeated_keys, warn_old_keys
+from .ais_perf_model import anchor_paths, reject_old_keys, reject_repeated_keys
 from .common import (
     Choices,
     EvaluationConfig,
@@ -85,13 +85,13 @@ class CorePredictionConfig(StrictModel):
 
         Relative paths inside ``engine.ais_perf_model`` start at the folder of
         the file. The key written twice, or a key written twice inside it, is
-        an error (see ``reject_repeated_keys``). Old estimator fields in the
-        file give one deprecation warning, raised only after the file
+        an error (see ``reject_repeated_keys``). So are old estimator fields
+        in the file (see ``reject_old_keys``), reported only after the file
         validated.
         """
         raw = _read_config_file(path, "predict")
         config = cls.model_validate(raw)
-        warn_old_keys(raw, "predict", source=path)
+        reject_old_keys(raw, "predict", source=path)
         return config
 
 
@@ -170,13 +170,13 @@ class CoreRecommendationConfig(StrictModel):
 
         Relative paths inside ``engine.ais_perf_model`` start at the folder of
         the file. The key written twice, or a key written twice inside it, is
-        an error (see ``reject_repeated_keys``). Old estimator fields in the
-        file give one deprecation warning, raised only after the file
+        an error (see ``reject_repeated_keys``). So are old estimator fields
+        in the file (see ``reject_old_keys``), reported only after the file
         validated.
         """
         raw = _read_config_file(path, "recommend")
         config = cls.model_validate(raw)
-        warn_old_keys(raw, "recommend", source=path)
+        reject_old_keys(raw, "recommend", source=path)
         return config
 
 

@@ -24,7 +24,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import warnings
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -36,7 +35,8 @@ import aisim.main as cli
 from aisim import supervision
 from aisim.config import CorePredictionConfig
 from aisim.config import ais_perf_model_migrate as migrate_module
-from aisim_core.ais_perf_model import AisPerfModelDeprecationWarning, load
+from aisim.config.common import load_config_with_text
+from aisim_core.ais_perf_model import AisPerfModelError, load
 from aisim_core.sdk import fpm_dataset
 
 from .sdk.test_dataset_contracts import dataset  # noqa: F401
@@ -97,6 +97,17 @@ def _predict(**engine_fields: Any) -> dict[str, Any]:
         **engine_fields,
     }
     return {"engine": engine, "traffic": TRAFFIC}
+
+
+def _original(config: Path | str) -> CorePredictionConfig:
+    """What a config file with old estimator fields means.
+
+    ``from_yaml`` refuses such a file, so its mapping is validated as Python
+    data, which may still state the fields. They start a relative path at the
+    working directory.
+    """
+    raw, _ = load_config_with_text(config)
+    return CorePredictionConfig.model_validate(raw)
 
 
 def _unsorted_predict() -> dict[str, Any]:
@@ -179,7 +190,8 @@ def test_migrate_help_says_what_to_know_before_converting_a_file(capsys):
     assert "as JSON when FILE ends with .json, as YAML otherwise" in text
     assert "another file that exists is replaced only with --overwrite" in text
     assert "Comments and formatting of the original file are not kept." in text
-    assert "Do not convert a replay config that 'aisim onboard' wrote" in text
+    assert "A config that 'aisim onboard' wrote, and that is still as onboard recorded it, is not replaced" in text
+    assert "Name another file after --output." in text
 
 
 def test_check_help_says_what_ok_not_ready_means(capsys):
@@ -509,12 +521,13 @@ def test_migrate_prints_the_plan_and_writes_nothing(tmp_path, monkeypatch, capsy
     assert list(tmp_path.iterdir()) == [config]
 
 
-def test_migrate_output_loads_without_the_deprecation_warning_and_means_the_same(tmp_path, capsys):
+def test_migrate_output_loads_where_the_original_is_refused_and_means_the_same(tmp_path, capsys):
     config = _write(tmp_path / "config.yaml", _predict(**OLD_FIELDS))
     text = config.read_text(encoding="utf-8")
     output = tmp_path / "converted.yaml"
-    with pytest.warns(AisPerfModelDeprecationWarning):
-        original = CorePredictionConfig.from_yaml(config)
+    with pytest.raises(AisPerfModelError, match="are old estimator fields and are no longer accepted"):
+        CorePredictionConfig.from_yaml(config)
+    original = _original(config)
 
     assert _run("migrate", config, "--output", output) == 0
 
@@ -522,9 +535,7 @@ def test_migrate_output_loads_without_the_deprecation_warning_and_means_the_same
     written = yaml.safe_load(output.read_text(encoding="utf-8"))
     assert written["engine"]["ais_perf_model"] == OLD_FIELDS
     assert not set(OLD_FIELDS) & set(written["engine"])
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        converted = CorePredictionConfig.from_yaml(output)
+    converted = CorePredictionConfig.from_yaml(output)
     assert converted.model_dump(mode="json") == original.model_dump(mode="json")
     assert config.read_text(encoding="utf-8") == text
 
@@ -542,6 +553,66 @@ def test_migrate_output_may_be_the_config_itself(tmp_path, capsys):
     last = capsys.readouterr().out.splitlines()[-1]
     assert last == "The config has no old estimator fields; there is nothing to convert."
     assert config.read_text(encoding="utf-8") == text
+
+
+def _recorded_by_onboard(config: Path) -> Path:
+    """Save the record ``aisim onboard validate-fpm`` keeps of its replay config: path, size and SHA-256."""
+    content = config.read_bytes()
+    record = {"path": str(config), "sha256": hashlib.sha256(content).hexdigest(), "size_bytes": len(content)}
+    report = config.parent / "validation.json"
+    report.write_text(json.dumps({"prediction_config": record}), encoding="utf-8")
+    return report
+
+
+@pytest.mark.parametrize("overwrite", [(), ("--overwrite",)], ids=["in place", "with --overwrite"])
+def test_migrate_does_not_replace_a_config_that_onboard_wrote(tmp_path, capsys, overwrite):
+    config = _write(tmp_path / "run" / "predict.yaml", _predict(**OLD_FIELDS))
+    _recorded_by_onboard(config)
+    text = config.read_text(encoding="utf-8")
+
+    # Onboarding compares the file with its record later and would reject the converted one.
+    assert _run("migrate", config, "--output", config, *overwrite) == 2
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.endswith(
+        f"aisim: error: 'aisim onboard' wrote {config} and rejects it once it is changed, "
+        "so it is left as it is; name another file after --output\n"
+    )
+    assert config.read_text(encoding="utf-8") == text
+    assert sorted(entry.name for entry in config.parent.iterdir()) == ["predict.yaml", "validation.json"]
+
+
+def test_migrate_writes_a_converted_copy_of_a_config_that_onboard_wrote(tmp_path, capsys):
+    config = _write(tmp_path / "run" / "predict.yaml", _predict(**OLD_FIELDS))
+    _recorded_by_onboard(config)
+    text = config.read_text(encoding="utf-8")
+    copy_of_it = tmp_path / "own" / "predict.yaml"
+    copy_of_it.parent.mkdir()
+    # The file is refused where it is, and the error names this way out.
+    with pytest.raises(AisPerfModelError, match="with --output <new file> writes a converted copy"):
+        CorePredictionConfig.from_yaml(config)
+
+    # The preview writes nothing and is allowed; so is a new file.
+    assert _run("migrate", config) == 0
+    assert _run("migrate", config, "--output", copy_of_it) == 0
+
+    assert capsys.readouterr().out.splitlines()[-1] == WROTE.format(copy_of_it)
+    assert config.read_text(encoding="utf-8") == text
+    converted = CorePredictionConfig.from_yaml(copy_of_it)
+    assert converted.model_dump(mode="json") == _original(config).model_dump(mode="json")
+
+
+def test_migrate_replaces_a_config_that_onboard_no_longer_accepts(tmp_path, capsys):
+    config = _write(tmp_path / "run" / "predict.yaml", _predict(**OLD_FIELDS))
+    _recorded_by_onboard(config)
+    # A changed file is one onboarding rejects already, so there is nothing left to protect.
+    config.write_text(config.read_text(encoding="utf-8") + "# edited\n", encoding="utf-8")
+
+    assert _run("migrate", config, "--output", config) == 0
+
+    assert capsys.readouterr().out.splitlines()[-1] == WROTE.format(config)
+    assert yaml.safe_load(config.read_text(encoding="utf-8"))["engine"]["ais_perf_model"] == OLD_FIELDS
 
 
 def test_migrate_keeps_the_order_of_the_keys_and_text_that_is_not_ascii(tmp_path, capsys):
@@ -566,8 +637,7 @@ def test_migrate_writes_json_to_a_file_whose_name_ends_with_json(tmp_path, capsy
     raw = _unsorted_predict()
     raw["engine"]["estimator_config"] = {"ridge": ridge}
     config.write_text(json.dumps(raw, indent=2, ensure_ascii=False), encoding="utf-8")
-    with pytest.warns(AisPerfModelDeprecationWarning):
-        original = CorePredictionConfig.from_yaml(config)
+    original = _original(config)
     assert _run("migrate", config, "--format", "json") == 0
     plan = json.loads(capsys.readouterr().out)
 
@@ -583,9 +653,7 @@ def test_migrate_writes_json_to_a_file_whose_name_ends_with_json(tmp_path, capsy
     assert list(written) == ["traffic", "engine"]
     assert [key for key in written["engine"] if key != "ais_perf_model"] == ENGINE_KEYS
     assert written["engine"]["ais_perf_model"] == OLD_FIELDS | {"estimator_config": {"ridge": ridge}}
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        converted = CorePredictionConfig.from_yaml(config)
+    converted = CorePredictionConfig.from_yaml(config)
     assert converted.model_dump(mode="json") == original.model_dump(mode="json")
 
 
@@ -1293,8 +1361,7 @@ def test_migrate_rewrites_a_relative_path_for_the_folder_of_the_output_file(tmp_
     # The output file is in another folder, at another depth, than the config.
     output = tmp_path / "converted" / "nightly" / "config.yaml"
     output.parent.mkdir(parents=True)
-    with pytest.warns(AisPerfModelDeprecationWarning):
-        original = CorePredictionConfig.from_yaml(config)
+    original = _original(config)
 
     assert _run("migrate", config, "--output", output) == 0
     capsys.readouterr()
@@ -1304,9 +1371,7 @@ def test_migrate_rewrites_a_relative_path_for_the_folder_of_the_output_file(tmp_
 
     # Read from any working directory, the file names the folder the old field named.
     monkeypatch.chdir(tmp_path)
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        converted = CorePredictionConfig.from_yaml(output)
+    converted = CorePredictionConfig.from_yaml(output)
     assert converted.engine.systems_paths == [str(run_folder / "data" / "systems")]
     assert converted.model_dump(mode="json") == original.model_dump(mode="json")
 
@@ -1346,8 +1411,7 @@ def test_migrate_through_a_link_in_another_folder_reads_the_same_folder_by_both_
     run_folder = _run_folder_with_a_linked_config(tmp_path)
     data = [str(run_folder / "data")]
     monkeypatch.chdir(run_folder)
-    with pytest.warns(AisPerfModelDeprecationWarning):
-        originals = [CorePredictionConfig.from_yaml(name) for name in ("configs/predict.yaml", "link.yaml")]
+    originals = [_original(name) for name in ("configs/predict.yaml", "link.yaml")]
     assert [original.engine.systems_paths for original in originals] == [data, data]
 
     assert _run("migrate", config, "--output", output) == 0
@@ -1361,9 +1425,7 @@ def test_migrate_through_a_link_in_another_folder_reads_the_same_folder_by_both_
     # Read by either name, from any working directory, the file names the folder the old field named.
     monkeypatch.chdir(tmp_path)
     for name in (link, file):
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
-            converted = CorePredictionConfig.from_yaml(name)
+        converted = CorePredictionConfig.from_yaml(name)
         assert converted.engine.systems_paths == data
         assert converted.model_dump(mode="json") == originals[0].model_dump(mode="json")
 

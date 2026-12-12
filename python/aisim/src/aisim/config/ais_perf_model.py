@@ -4,10 +4,13 @@
 """``ais_perf_model`` inside AISim config files.
 
 ``engine.ais_perf_model`` (predict and recommend configs) and
-``search_space.ais_perf_model`` (search configs) are another spelling of the
-estimator fields those configs already have. Lowering rewrites the raw mapping
-so the existing fields carry the meaning; everything downstream keeps reading
-the existing fields, and a dump never contains the key.
+``search_space.ais_perf_model`` (search configs) are how a config file states
+the estimator. The validated config stores it in the estimator fields those
+configs already have: lowering rewrites the raw mapping so the existing fields
+carry the meaning, everything downstream keeps reading the existing fields,
+and a dump never contains the key. A file or a command line that states one of
+those fields itself is rejected (``reject_old_keys``); Python data may state
+them, as a dump does.
 
 One entry describes one worker type. Its keys are of three kinds:
 
@@ -22,7 +25,7 @@ The first half of this module holds the rules both config families share. The
 second half is the engine side: ``lower_engine`` for the ``engine`` block, the
 identity check the compiler runs, and the helpers that work on a whole config
 file or mapping (``reject_repeated_keys``, ``anchor_paths``,
-``written_old_keys``, ``warn_old_keys``).
+``written_old_keys``, ``reject_old_keys``).
 
 When it is imported, this module imports the standard library and the loader,
 which itself imports only the standard library. The engine models import this
@@ -41,7 +44,7 @@ import shlex
 from collections.abc import Mapping, Sequence
 from typing import Any, NamedTuple
 
-from aisim_core.ais_perf_model import ESTIMATOR_KEYS, AisPerfModelError, expand_template, load, warn_deprecated
+from aisim_core.ais_perf_model import ESTIMATOR_KEYS, AisPerfModelError, expand_template, load
 
 __all__ = [
     "ESTIMATOR_KEYS",
@@ -62,13 +65,14 @@ __all__ = [
     "normalize_entries",
     "old_fields_conflict",
     "plan_estimator_keys",
+    "reject_old_keys",
     "reject_repeated_keys",
     "repeated_key_in",
     "require_stated_value",
     "same_setting",
     "uncovered_config",
     "uncovered_reason",
-    "warn_old_keys",
+    "written_by_onboard",
     "written_old_keys",
 ]
 
@@ -874,7 +878,7 @@ def _perf_model_defaults() -> dict[str, Any]:
     return defaults
 
 
-# --- Whole config files and mappings: repeated keys, paths and the deprecation warning -------
+# --- Whole config files and mappings: repeated keys, paths and old estimator fields ---------
 
 _YAML_MERGE_TAG = "tag:yaml.org,2002:merge"
 _YAML_TEXT_TAG = "tag:yaml.org,2002:str"
@@ -1183,7 +1187,7 @@ _ONBOARD_RECORDS = (
 )
 
 
-def _written_by_onboard(source: str | os.PathLike[str]) -> bool:
+def written_by_onboard(source: str | os.PathLike[str]) -> bool:
     """Whether ``source`` is a config that ``aisim onboard`` wrote and that is still as written.
 
     The file itself carries no mark. Onboarding records the path, the size and
@@ -1228,29 +1232,29 @@ def _written_by_onboard(source: str | os.PathLike[str]) -> bool:
     return False
 
 
-def warn_old_keys(
+def reject_old_keys(
     raw: Any,
     kind: str,
     *,
     source: str | os.PathLike[str] | None = None,
     file_raw: Any = None,
-    stacklevel: int = 2,
 ) -> None:
-    """Warn once when a config mapping states old estimator fields.
+    """Raise ``AisPerfModelError`` when a config mapping states old estimator fields.
 
     ``raw`` is the config mapping that was validated. ``source`` is the config
-    file, named in the hint. ``file_raw`` is the mapping as the file had it
-    when overrides were applied afterwards; it defaults to ``raw``. Old fields
-    in the file are fixed by converting the file; old fields that only an
-    override added are fixed by overriding the new key. Old fields next to a
-    key that is already set, in the run or in the file, are fixed by removing
-    them. A replay config that ``aisim onboard`` wrote is left as it is:
-    onboarding rejects the converted file.
+    file, named in the message. ``file_raw`` is the mapping as the file had it
+    when overrides were applied afterwards; it defaults to ``raw``. The
+    message names every old field and ends with what to do. Old fields in the
+    file are fixed by converting the file; old fields that only an override
+    added are fixed by overriding the new key. Old fields next to a key that
+    is already set, in the run or in the file, are fixed by removing them. A
+    config that ``aisim onboard`` wrote is left as it is, because onboarding
+    rejects the converted file: the message says how to get a converted copy.
 
-    Call this outside validation, and only where a person wrote the input: a
-    model validator must never warn. ``stacklevel`` counts as it does for
-    ``warnings.warn`` called in place of this function, so the default points
-    at the caller of the function that calls ``warn_old_keys``.
+    Call this where a file or a command line is read, after the mapping
+    validated, so that a config with another mistake reports that mistake. A
+    model validator must never call it: a dump of a validated config lists
+    the estimator fields, and Python data must validate again.
     """
     old = written_old_keys(raw, kind)
     if not old:
@@ -1264,12 +1268,16 @@ def warn_old_keys(
         # An override removed the key for this run only. migrate reads the file, and it does not convert a file
         # that sets the key.
         hint = "the file already sets it, so remove the old fields from the file"
-    elif in_file and source is not None and _written_by_onboard(source):
-        hint = "'aisim onboard' wrote this file and rejects it once it is changed, so leave it as it is"
+    elif in_file and source is not None and written_by_onboard(source):
+        hint = (
+            "'aisim onboard' wrote this file and rejects it once it is changed, so leave it as it is; "
+            "'aisim perf-model migrate' with --output <new file> writes a converted copy"
+        )
     elif in_file:
         # Quoted for a shell, so that the command also works as written for a path with spaces.
         target = "<config file>" if source is None else shlex.quote(os.fspath(source))
         hint = f"run 'aisim perf-model migrate {target}' to convert the file"
     else:
         hint = f"set {name}.<key> with --set instead"
-    warn_deprecated(old, f"{name} ({hint})", stacklevel=stacklevel + 1)
+    subject = "is an old estimator field and is" if len(old) == 1 else "are old estimator fields and are"
+    raise AisPerfModelError(f"{', '.join(old)} {subject} no longer accepted; use {name} ({hint})")
