@@ -804,7 +804,7 @@ def probe_node_layout(provenance, root: Path, total_gpus: int) -> dict[str, int]
         if recorded is not None:
             _checked_node_layout(recorded)
         manifests = [
-            _verified_artifact(root, artifact)
+            _verified_artifact_snapshot(root, artifact)
             for artifact in provenance["runtime_artifacts"]
             if Path(artifact["path"]).name == runner.FPM_MANIFEST_FILENAME
             and (root / artifact["path"]).is_relative_to(context_path.parent)
@@ -814,8 +814,8 @@ def probe_node_layout(provenance, root: Path, total_gpus: int) -> dict[str, int]
         if recorded is None and not manifests:
             raise ValueError("accepted runtime probe has no retained node layout; run a fresh probe")
         layouts = [] if recorded is None else [recorded]
-        for manifest in manifests:
-            layouts.append(_rendered_node_layout(total_gpus, manifest))
+        for manifest, raw in manifests:
+            layouts.append(_rendered_node_layout(total_gpus, manifest, raw=raw))
         if wanted is None:
             wanted = layouts[0]
         if any(layout != wanted for layout in layouts):
@@ -1183,11 +1183,16 @@ def _recorded_attempt_valid(
 
 
 def _verified_artifact(root: Path, reference: dict[str, Any]) -> Path:
+    return _verified_artifact_snapshot(root, reference)[0]
+
+
+def _verified_artifact_snapshot(root: Path, reference: dict[str, Any]) -> tuple[Path, bytes]:
     path = contained_file(root, reference["path"])
     digest = validate_sha256(reference.get("sha256"), "saved artifact")
-    if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != digest:
         raise ValueError(f"saved artifact SHA-256 mismatch: {reference['path']}")
-    return path
+    return path, raw
 
 
 def resolve_probe_cpu_policy(

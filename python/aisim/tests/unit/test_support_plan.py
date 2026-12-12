@@ -218,9 +218,10 @@ def test_packaged_historical_plan_collects_without_alternative_sdk_hardware(tmp_
 
 
 @pytest.mark.parametrize("planner_name", ["BEFORE_CLI_RENAME", "BEFORE_GROUPED_PREFIX_CACHING"])
-@pytest.mark.parametrize("sdk_gpus_per_node", [1, 8])
+@pytest.mark.parametrize("sdk_gpus_per_node", [None, 1, 8])
+@pytest.mark.parametrize("tp", [2, 8])
 def test_pre_rename_hardware_candidates_use_verified_probe_placement(
-    tmp_path, monkeypatch, capsys, planner_name, sdk_gpus_per_node
+    tmp_path, monkeypatch, capsys, planner_name, sdk_gpus_per_node, tp
 ):
     import yaml
     from collector.fpm_forward import runner
@@ -233,15 +234,20 @@ def test_pre_rename_hardware_candidates_use_verified_probe_placement(
 
     from .test_onboard_runtime import _imported
 
-    # Use the complete import path: two GB300 workers on one node, with
+    # Use the complete import path: GB300 workers on four-GPU nodes, with
     # SHA-bound launch context, rank observations and memory geometry.
-    _, _, request, _ = _imported(tmp_path, capsys, capacity_multiplier=10)
-    assert request.worker_gpus == 2 and request.identity.gpu == "gb300"
+    _, _, request, _ = _imported(tmp_path, capsys, capacity_multiplier=10, tp=tp)
+    assert request.worker_gpus == tp and request.identity.gpu == "gb300"
     verify_runtime_profile(request)
     hardware = yaml.safe_load((PACKAGED_SYSTEMS_DIR / "gb300.yaml").read_text())
     sdk = tmp_path / "sdk"
     sdk.mkdir()
-    hardware["node"]["num_gpus_per_node"] = sdk_gpus_per_node
+    if sdk_gpus_per_node is None:
+        # A distinct historical capacity makes the SDK source the only match;
+        # the packaged candidate cannot hide a preflight normalization error.
+        hardware = {"gpu": {"mem_capacity": 2 * hardware["gpu"]["mem_capacity"]}}
+    else:
+        hardware["node"]["num_gpus_per_node"] = sdk_gpus_per_node
     sdk_hardware = sdk / "gb300.yaml"
     sdk_hardware.write_text(yaml.safe_dump(hardware))
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", [str(sdk)])
@@ -256,8 +262,12 @@ def test_pre_rename_hardware_candidates_use_verified_probe_placement(
     check_plan(request, root)
     selected = check_plan(request, root, for_collection=True)
     campaign_hardware = root / "systems/gb300.yaml"
-    if sdk_gpus_per_node == 1:
+    expected_nodes = (tp + 3) // 4
+    mismatched = sdk_gpus_per_node is not None and (tp + sdk_gpus_per_node - 1) // sdk_gpus_per_node != expected_nodes
+    if mismatched:
         assert selected == campaign_hardware
+    elif sdk_gpus_per_node is None:
+        assert selected == sdk_hardware.resolve()
     else:
         # Identical capacity and effective placement need no source tie-break.
         assert selected in (campaign_hardware, sdk_hardware.resolve())
@@ -266,8 +276,8 @@ def test_pre_rename_hardware_candidates_use_verified_probe_placement(
     rendered = tmp_path / "verified-render"
     rendered.mkdir()
     runner._render_cell(collection, collection.cells[0], rendered, overrides)
-    assert runner._expected_nodes(rendered / runner.FPM_MANIFEST_FILENAME) == 1
-    if sdk_gpus_per_node == 1:
+    assert runner._expected_nodes(rendered / runner.FPM_MANIFEST_FILENAME) == expected_nodes
+    if mismatched:
         with pytest.raises(ValueError, match="hardware node layout differs"):
             fpm.fpm_cli_args(request, output_dir=root, plan_only=True, hardware_path=sdk_hardware)
     assert before == {path: path.read_bytes() for path in before}
@@ -1033,6 +1043,82 @@ def test_validation_refresh_keeps_collection_artifacts_and_updates_examples(tmp_
     assert prediction.traffic.load.concurrency == changed.workload.concurrency
     assert recommendation.optimizer.seed == changed.search.seed
     check_plan(changed, tmp_path)
+
+
+@pytest.mark.parametrize("smoke", [False, True])
+def test_profile_free_validation_refresh_preserves_unknown_capacity_archive(tmp_path, monkeypatch, smoke):
+    import yaml
+    from collector.fpm_forward import runner
+    from collector.fpm_forward.repeatability import load_repeatability_source
+
+    from aisim import main as cli
+    from aisim.support import fpm
+
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["LlamaForCausalLM"],
+                "model_type": "llama",
+                "torch_dtype": "bfloat16",
+                "max_position_embeddings": 4096,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 4,
+                "hidden_size": 128,
+                "intermediate_size": 256,
+                "vocab_size": 1024,
+            }
+        )
+    )
+
+    def unavailable(*_args, **_kwargs):
+        raise RuntimeError("model is not supported by the memory estimator")
+
+    monkeypatch.setattr("collector.fpm_forward.memory_admission.KVCacheEstimator.from_request", unavailable)
+    request = _request(
+        identity={"model": str(model), "model_kind": "dense"},
+        search={"tensor_parallel": 1, "context_length": 4096},
+    )
+    root = tmp_path / "campaign"
+    original = create_plan(request, root)
+    command = fpm.fpm_cli_args(request, output_dir=root, plan_only=True, smoke=smoke)
+    _, (collection, _) = fpm._resolve_execution(command)
+    assert collection.system_spec is None
+    assert {
+        estimate.gpu_capacity_bytes
+        for decision in collection.topology_memory_admission
+        for estimate in decision.estimates
+    } == {None}
+    archive = root / "fpm-artifacts" / collection.sha256[:16]
+    if smoke:
+        archive /= "smoke"
+    archive.mkdir(parents=True)
+    (archive / "collection-plan.json").write_text(json.dumps(collection.to_dict()))
+    assert load_repeatability_source(archive).sha256 == collection.sha256
+    checkpoints = root / "fpm-checkpoint"
+    checkpoints.mkdir()
+    checkpoint = checkpoints / ("fpm_forward_smoke.json" if smoke else "fpm_forward.json")
+    checkpoint.write_text(
+        json.dumps({"schema": runner.CHECKPOINT_SCHEMA, "plan_sha256": collection.sha256, "cells": {}})
+    )
+    retained = {
+        path: path.read_bytes() for base in (archive, checkpoints) for path in base.rglob("*") if path.is_file()
+    }
+    refreshed = _request(
+        identity={"model": str(model), "model_kind": "dense"},
+        search={"tensor_parallel": 1, "context_length": 4096, "seed": 7},
+    )
+    config = tmp_path / "refresh.yaml"
+    config.write_text(yaml.safe_dump(refreshed.model_dump(mode="json", exclude_none=True)))
+    assert cli.main(["onboard", "plan", "-c", str(config), "--output-dir", str(root), "--overwrite"]) == 0
+    updated = json.loads((root / "support-plan.json").read_text())
+    assert updated["request_id"] == original["request_id"]
+    assert updated["validation_id"] != original["validation_id"]
+    assert updated["fpm"] == original["fpm"]
+    assert retained == {path: path.read_bytes() for path in retained}
+    check_plan(refreshed, root)
 
 
 @pytest.mark.parametrize("relative", ["request.yaml", "predict/pilot.yaml", "commands.json", "support-plan.json"])

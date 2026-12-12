@@ -53,10 +53,10 @@ def fpm_cli_args(
     if hardware_path is None:
         runtime_arguments, deployment = runtime_collection_inputs(request, deployment)
     else:
-        import yaml
+        from .plan import _collection_hardware_spec
 
         runtime_arguments, deployment = runtime_collection_inputs(
-            request, deployment, system_spec=yaml.safe_load(hardware_path.read_text())
+            request, deployment, system_spec=_collection_hardware_spec(hardware_path)
         )
     scheduler = request.scheduler_limits()
     max_prefill_tokens = scheduler["max_batched_tokens"]

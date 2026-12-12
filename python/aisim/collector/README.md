@@ -236,8 +236,11 @@ Guided onboarding passes `systems/<gpu>.yaml` from its saved campaign, so a
 later environment override cannot change collection capacity or node placement.
 Launch-only runtime probes use packaged hardware too, matching the campaign's
 formal collection node count even when SDK or environment overrides are set.
-Low-level collection with accepted probe facts defaults to that same hardware
-and rejects an explicit spec with a different number of GPUs per node.
+Low-level collection with accepted probe facts still defaults to the active
+SDK/environment hardware roots, followed by packaged definitions. It rejects
+placement that differs from the accepted probe, including a conflicting active
+override. Pass `--fpm-system-spec PATH` with the saved campaign YAML explicitly
+to use its hardware binding.
 Rendering a frozen plan does not resolve hardware roots again. A selected
 hardware file must declare a positive integer `gpu.mem_capacity` in bytes;
 incomplete or corrupt overrides fail instead of using generic memory defaults.

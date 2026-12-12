@@ -1946,10 +1946,26 @@ def test_legacy_terminal_publication_survives_pruned_cell_manifests(
 
 @pytest.mark.parametrize("change", [None, "capacity", "placement", "bandwidth"])
 @pytest.mark.parametrize("memory_ready", [False, True])
-@pytest.mark.parametrize("checkpoint_name", ["fpm_forward.json", "fpm_forward_smoke.json"])
+@pytest.mark.parametrize(
+    "checkpoint_name,checkpoint_subdir",
+    [
+        ("fpm_forward.json", ""),
+        ("fpm_forward_smoke.json", ""),
+        ("fpm_forward.json", "selected/formal"),
+        ("fpm_forward_smoke.json", "selected/smoke"),
+    ],
+)
 @pytest.mark.parametrize("spec_bound", [False, True])
 def test_legacy_campaign_selects_retained_collector_hardware(
-    tmp_path, monkeypatch, no_models_or_timing_data, hardware_profile, change, memory_ready, checkpoint_name, spec_bound
+    tmp_path,
+    monkeypatch,
+    no_models_or_timing_data,
+    hardware_profile,
+    change,
+    memory_ready,
+    checkpoint_name,
+    checkpoint_subdir,
+    spec_bound,
 ):
     from collector.fpm_forward.repeatability import load_repeatability_source
     from collector.fpm_forward.runtime_memory import saved_plan_sha256
@@ -2021,7 +2037,8 @@ def test_legacy_campaign_selects_retained_collector_hardware(
     rendered = campaign / "cells" / cell.cell_id
     rendered.mkdir(parents=True)
     runner._render_cell(archived, cell, rendered, overrides)
-    checkpoint = root / "fpm-checkpoint" / checkpoint_name
+    checkpoints = root / "fpm-checkpoint" / checkpoint_subdir
+    checkpoint = checkpoints / checkpoint_name
     checkpoint.parent.mkdir(parents=True)
     checkpoint.write_text(
         json.dumps(
@@ -2046,7 +2063,7 @@ def test_legacy_campaign_selects_retained_collector_hardware(
         spec["node"]["inter_node_bw"] = 1
     hardware.write_text(yaml.safe_dump(spec))
     if change is None or (change == "bandwidth" and not spec_bound):
-        selected = plan.check_plan(request, root, for_collection=True)
+        selected = plan.check_plan(request, root, for_collection=True, checkpoint_dir=checkpoints)
         if change == "bandwidth" and memory_ready:
             assert selected in (hardware.resolve(), root / "systems/b200_sxm.yaml")
         else:
@@ -2063,10 +2080,13 @@ def test_legacy_campaign_selects_retained_collector_hardware(
     elif change == "bandwidth" and memory_ready:
         # Both candidates have identical capacity and layout. Only the entire
         # retained specification distinguishes the unchanged campaign YAML.
-        assert plan.check_plan(request, root, for_collection=True) == root / "systems/b200_sxm.yaml"
+        assert (
+            plan.check_plan(request, root, for_collection=True, checkpoint_dir=checkpoints)
+            == root / "systems/b200_sxm.yaml"
+        )
     else:
         with pytest.raises(ValueError, match="no hardware candidate matches"):
-            plan.check_plan(request, root, for_collection=True)
+            plan.check_plan(request, root, for_collection=True, checkpoint_dir=checkpoints)
     assert retained == {p: p.read_bytes() for p in retained}
 
 

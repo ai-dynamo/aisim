@@ -924,6 +924,42 @@ def test_probe_layout_parses_only_the_verified_context_snapshot(tmp_path, monkey
     assert runtime_probe.probe_node_layout(provenance, tmp_path, 4) == {"nodes": 1, "gpus_per_node": 4}
 
 
+@pytest.mark.parametrize("replace_after_verification", [False, True])
+@pytest.mark.parametrize("valid_digest", [False, True])
+def test_legacy_probe_layout_parses_only_the_verified_manifest_snapshot(
+    tmp_path, monkeypatch, replace_after_verification, valid_digest
+):
+    from collector.fpm_forward import runtime_probe
+
+    context = tmp_path / "launch.json"
+    context.write_text("{}")  # Old launch contexts did not record node_layout.
+    manifest = tmp_path / "k8s_deploy.yaml"
+    original = b"kind: Pod\nmetadata: {name: probe}\n"
+    manifest.write_bytes(original)
+    read_bytes = Path.read_bytes
+
+    def replace_after_read(self):
+        raw = read_bytes(self)
+        if self == manifest and replace_after_verification:
+            self.write_text(
+                "kind: LeaderWorkerSet\nmetadata: {name: probe}\nspec: {replicas: 1, leaderWorkerTemplate: {size: 2}}\n"
+            )
+        return raw
+
+    monkeypatch.setattr(Path, "read_bytes", replace_after_read)
+    provenance = {
+        "launch_artifacts": [{"path": context.name, "sha256": hashlib.sha256(context.read_bytes()).hexdigest()}],
+        "runtime_artifacts": [
+            {"path": manifest.name, "sha256": hashlib.sha256(original).hexdigest() if valid_digest else "0" * 64}
+        ],
+    }
+    if valid_digest:
+        assert runtime_probe.probe_node_layout(provenance, tmp_path, 4) == {"nodes": 1, "gpus_per_node": 4}
+    else:
+        with pytest.raises(ValueError, match="SHA-256 mismatch"):
+            runtime_probe.probe_node_layout(provenance, tmp_path, 4)
+
+
 def test_capacity_only_gb200_collection_renders_two_four_gpu_nodes(tmp_path, monkeypatch):
     from collector.fpm_forward import cli, entry, runner
     from collector.model_cases import build_collection_case_plan

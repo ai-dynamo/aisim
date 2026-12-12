@@ -912,6 +912,17 @@ def _check_paths(root: Path) -> None:
             pending.extend(path.iterdir())
 
 
+def _collection_hardware_spec(hardware: Path, *, system_spec: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Use the collector's owned JSON mapping and effective node size."""
+    from aisim.generator.naive import _get_system_config
+
+    spec = json.loads(json.dumps(yaml.safe_load(hardware.read_text()) if system_spec is None else system_spec))
+    spec.setdefault("node", {})["num_gpus_per_node"] = _get_system_config(hardware.stem, system_spec=spec)[
+        "gpus_per_node"
+    ]
+    return spec
+
+
 def _retained_collector_hardware_matches(
     root: Path, hardware: Path, checkpoint_dir: Path, *, system_spec: dict[str, Any] | None = None
 ) -> bool | None:
@@ -925,13 +936,7 @@ def _retained_collector_hardware_matches(
     from collector.fpm_forward.runner import CHECKPOINT_SCHEMA, FPM_MANIFEST_FILENAME, _validated_terminal_database
     from collector.fpm_forward.runtime_probe import _node_layout, _rendered_node_layout
 
-    # Match the collector's JSON normalization, including integer YAML mapping keys.
-    spec = json.loads(json.dumps(yaml.safe_load(hardware.read_text()) if system_spec is None else system_spec))
-    from aisim.generator.naive import _get_system_config
-
-    spec.setdefault("node", {})["num_gpus_per_node"] = _get_system_config(hardware.stem, system_spec=spec)[
-        "gpus_per_node"
-    ]
+    spec = _collection_hardware_spec(hardware, system_spec=system_spec)
     verified = False
     # A committed formal publication closes the campaign, including smoke.
     # Check it before asking for placement files that may already be pruned.
@@ -1125,7 +1130,7 @@ def check_plan(
                     from collector.fpm_forward.runtime_probe import _node_layout
 
                     try:
-                        _node_layout(saved.worker_gpus, yaml.safe_load(hardware.read_text()))
+                        _node_layout(saved.worker_gpus, _collection_hardware_spec(hardware))
                     except ValueError:
                         continue  # A capacity match may still be impossible to place.
                     retained = _retained_collector_hardware_matches(
@@ -1143,7 +1148,7 @@ def check_plan(
             if len(candidates) == 1:
                 return candidates[0]
             if len(candidates) == 2:
-                layouts = [_node_layout(saved.worker_gpus, yaml.safe_load(path.read_text())) for path in candidates]
+                layouts = [_node_layout(saved.worker_gpus, _collection_hardware_spec(path)) for path in candidates]
                 if layouts[0] != layouts[1]:
                     from collector.fpm_forward.runtime_probe import probe_node_layout
 
@@ -1199,7 +1204,13 @@ def create_plan(request: SupportRequest, output_dir: str | Path, *, overwrite: b
                 raise ValueError(f"output directory {root} is nonempty; use overwrite only for the same collection")
             check_plan(request, root, allow_missing=True)
             checkpoints = root / "fpm-checkpoint"
-            if any((checkpoints / name).is_file() for name in ("fpm_forward.json", "fpm_forward_smoke.json")):
+            checkpoint_dirs = {
+                checkpoint.parent
+                for name in ("fpm_forward.json", "fpm_forward_smoke.json")
+                for checkpoint in checkpoints.rglob(name)
+                if checkpoint.is_file()
+            }
+            if checkpoint_dirs:
                 prior_path = root / "support-plan.json"
                 prior = json.loads(prior_path.read_text()) if prior_path.is_file() else None
                 hardware = Path("systems") / f"{request.identity.gpu}.yaml"
@@ -1217,11 +1228,15 @@ def create_plan(request: SupportRequest, output_dir: str | Path, *, overwrite: b
                     archives.glob("*/smoke/collection-plan.json")
                 )
                 if (
-                    has_archive
-                    and _retained_collector_hardware_matches(
-                        root, previous_hardware, checkpoints, system_spec=yaml.safe_load(documents[hardware])
+                    request.fpm_profile is not None
+                    and has_archive
+                    and any(
+                        _retained_collector_hardware_matches(
+                            root, previous_hardware, checkpoint_dir, system_spec=yaml.safe_load(documents[hardware])
+                        )
+                        is False
+                        for checkpoint_dir in sorted(checkpoint_dirs)
                     )
-                    is False
                 ):
                     raise ValueError(
                         "overwrite would change the hardware binding of retained collection; "
