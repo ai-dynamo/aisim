@@ -489,11 +489,7 @@ where
                 );
                 self.requests.insert(
                     uuid,
-                    AggRequestState::new_running(
-                        input_length,
-                        output_length,
-                        placement.scheduler_id,
-                    ),
+                    AggRequestState::new_running(&request, placement.scheduler_id),
                 );
                 self.dispatch_to_worker(
                     request.into_direct_request(),
@@ -748,7 +744,11 @@ where
             .as_ref()
             .and_then(|_| self.engine.rank_identity(rank_id));
         for signal in output_signals {
-            let received_ms = receipt.received_ms(signal.uuid);
+            let received_ms = receipt.received_ms(signal.uuid, |id| {
+                self.requests
+                    .get(&id)
+                    .and_then(|state| state.authored_detokenizer_hash)
+            });
             self.process_output_signal(rank, signal, received_ms)?;
         }
         Ok(())
@@ -778,7 +778,11 @@ where
             .chunk_by(|left, right| left.uuid == right.uuid)
             .filter(|output| !output.iter().any(|signal| signal.rejected))
             .map(|output| output[0].uuid);
-        detokenization.receive_pass(worker_id, self.now_ms, outputs)
+        detokenization.receive_pass(worker_id, self.now_ms, outputs, |id| {
+            self.requests
+                .get(&id)
+                .and_then(|state| state.authored_detokenizer_hash)
+        })
     }
 
     /// Record every response the client has received by now and hand its

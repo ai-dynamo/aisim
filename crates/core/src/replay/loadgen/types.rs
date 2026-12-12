@@ -225,6 +225,8 @@ pub struct SessionTrace {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TurnTrace {
+    /// Explicit source identity, independent of the replay-local request UUID.
+    pub request_id: Option<String>,
     pub input_length: usize,
     pub max_output_tokens: usize,
     pub output_token_ids: Option<Vec<u32>>,

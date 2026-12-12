@@ -24,7 +24,7 @@ use super::types::{
 };
 use super::{SYNTHETIC_OUTPUT_SEED, planned_output_token_ids};
 use crate::engine::ImageSpec;
-use crate::replay::protocol::DirectRequest;
+use crate::replay::protocol::{DirectRequest, ReplayRequestContext};
 
 #[derive(Debug, Deserialize)]
 struct RawAppliedComputeAgenticRecord {
@@ -496,7 +496,10 @@ impl TurnTrace {
             priority: self.priority,
             strict_priority: self.strict_priority,
             policy_class: self.policy_class.clone(),
-            replay_context: None,
+            replay_context: self.request_id.as_ref().map(|id| ReplayRequestContext {
+                authored_id: id.clone(),
+                ..Default::default()
+            }),
             images: self.images.clone(),
         })
     }
@@ -651,6 +654,7 @@ impl MooncakeTraceBuilder {
         let hash_ids = self.hash_id_interner.intern_all(hash_ids)?;
 
         session.turns.push(TurnTrace {
+            request_id,
             input_length,
             max_output_tokens: output_length,
             output_token_ids,
