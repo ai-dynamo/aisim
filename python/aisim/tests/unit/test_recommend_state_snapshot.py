@@ -1344,8 +1344,63 @@ def test_predict_resolves_snapshot_alias_before_automatic_kv_transfer(tmp_path):
     assert aliased.backend_version == literal.backend_version == "0.32.0"
 
 
+def test_predict_sizes_unversioned_snapshot_from_the_agreed_companion_version(tmp_path):
+    from aisim_core.sdk.utils import _load_pre_downloaded_hf_config
+
+    text = _load_pre_downloaded_hf_config("google/gemma-4-26B-A4B")["text_config"]
+    text.update(
+        layer_types=["full_attention"] * 30,
+        head_dim=256,
+        num_key_value_heads=8,
+        global_head_dim=128,
+        num_global_key_value_heads=2,
+        attention_k_eq_v=False,
+        per_layer_config={str(i): {"head_dim": 128, "num_key_value_heads": 16} for i in range(30)},
+    )
+    checkpoint = tmp_path / "model"
+    checkpoint.mkdir()
+    (checkpoint / "config.json").write_text(json.dumps({"text_config": text}))
+    raw = _planner_request(None)
+    raw["engine"].update(
+        model=str(checkpoint), backend="sglang", backend_version="current", kv_transfer={"bandwidth_gb_per_second": 50}
+    )
+    for role, worker in raw["engine"]["workers"].items():
+        version = "unknown" if role == "prefill" else "0.5.23"
+        snapshot = tmp_path / role
+        _planner(
+            role,
+            kinds=(role,),
+            model=str(checkpoint),
+            backend="sglang",
+            system=_SYSTEM,
+            backend_version=version,
+            tp=1,
+            pp=1,
+            attention_dp=1,
+        ).save_state_snapshot(snapshot)
+        policy = _policy_root(tmp_path / f"{role}-policy", current="unused")
+        current = "0.5.21" if role == "prefill" else version
+        (policy / "query_versions.yaml").write_text(f"defaults: {{sglang: {{current: '{current}'}}}}\n")
+        (policy / "data").symlink_to(Path(default_systems_path()) / "data", target_is_directory=True)
+        worker.update(
+            parallelism=deepcopy(_DECODE_SHAPE),
+            timing={"systems_paths": [str(policy)], "estimator_config": {"state_snapshot": {"path": str(snapshot)}}},
+        )
+    aliased = _compile_alias_request(raw, "predict")
+    raw["engine"]["backend_version"] = "0.5.23"
+    literal = _compile_alias_request(raw, "predict")
+    # SGLang 0.5.23 uses the per-layer geometry: 30 layers, 16 KV heads,
+    # width 128, two K/V tensors, and BF16. Older policy yields 30,720.
+    expected = 30 * 16 * 128 * 2 * 2
+    assert aliased.prefill_engine_args["kv_transfer_bytes_per_token"] == expected == 245_760
+    assert literal.prefill_engine_args["kv_transfer_bytes_per_token"] == expected
+    assert aliased.backend_version == literal.backend_version == "0.5.23"
+    assert aliased.prefill_engine_args["timing_model"]["config"]["backend_version"] == "unknown"
+
+
 @pytest.mark.parametrize("current", ["0.30.0", "0.32.0"])
-def test_predict_compares_concrete_learned_companion_versions(tmp_path, current):
+@pytest.mark.parametrize("identity_bound", [False, True])
+def test_predict_compares_concrete_learned_companion_versions(tmp_path, current, identity_bound):
     saved = "0.30.0"
     snapshot = tmp_path / "prefill"
     _calibrate(_native("prefill", backend_version=saved), "prefill").save_state_snapshot(snapshot, include_perf_db=True)
@@ -1380,8 +1435,21 @@ def test_predict_compares_concrete_learned_companion_versions(tmp_path, current)
         "estimation_mode": "fpm_learned",
         "estimator_config": {"fpm_learned": {"artifact_path": str(artifact), "adaptation": "frozen"}},
     }
+    if identity_bound:
+        literal_request = deepcopy(raw)
+        literal_request["engine"]["backend_version"] = saved
+        literal = _compile_alias_request(literal_request, "predict")
+        config = dict(literal.decode_engine_args["timing_model"]["config"])
+        for name in ("gpu_memory_utilization", "cuda_graph_reserved_bytes"):
+            config.pop(name, None)
+        bound = json.loads(artifact.read_text())
+        bound["metadata"] = {"identity": RustForwardPassPerfModel.learned_identity(config)}
+        assert bound["metadata"]["identity"]["backend_version"] == saved
+        artifact.write_text(json.dumps(bound))
+        assert _compile_alias_request(literal_request, "predict").backend_version == saved
     if current != saved:
-        with pytest.raises(ValueError, match="different backend versions"):
+        message = "metadata.identity" if identity_bound else "different backend versions"
+        with pytest.raises(ValueError, match=message):
             _compile_alias_request(raw, "predict")
         return
     deployment = _compile_alias_request(raw, "predict")

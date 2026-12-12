@@ -1060,7 +1060,9 @@ def _carries_state_snapshot(estimator_config: Any) -> bool:
 _FPM_ESTIMATION_MODES = frozenset({"fpm_interpolation", "fpm_regression", "fpm_learned"})
 
 
-def _ensure_dataset(config: ForwardPassPerfModelConfig | Mapping[str, Any], pin: Any | None):
+def _ensure_dataset(
+    config: ForwardPassPerfModelConfig | Mapping[str, Any], pin: Any | None, *, op_latency_only: bool = False
+):
     """Resolve and load pinned dataset inputs; ``None`` (a no-op) when no pin is configured."""
     from aisim_core.data.ensure import ensure_data, ensuring, pin_from_environment
 
@@ -1080,6 +1082,8 @@ def _ensure_dataset(config: ForwardPassPerfModelConfig | Mapping[str, Any], pin:
         # carry the FPM tables of these modes and of the FPM candidates of ``auto``. The saved source is a default
         # for runs that name no roots; only a source the caller or environment names overrides them.
         return None
+    if op_latency_only:
+        return ensure_data(payload, pin, op_latency_only=True)
     return ensure_data(payload, pin)
 
 

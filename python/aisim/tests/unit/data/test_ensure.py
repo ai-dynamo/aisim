@@ -543,7 +543,10 @@ def test_an_entry_whose_manifest_belongs_to_another_model_is_refused(tmp_path):
 
 
 @pytest.mark.parametrize("categories", [("fpm", "op-latency"), ("op-latency", "fpm")])
-def test_a_configuration_id_constrains_only_the_category_that_lists_it(tmp_path, monkeypatch, categories):
+@pytest.mark.parametrize("op_latency_only", [False, True])
+def test_a_configuration_id_constrains_only_the_category_that_lists_it(
+    tmp_path, monkeypatch, categories, op_latency_only
+):
     seen = {}
 
     def fake_ids(pin_, transport, category, out=None):
@@ -556,13 +559,25 @@ def test_a_configuration_id_constrains_only_the_category_that_lists_it(tmp_path,
 
     monkeypatch.setattr(ensure_mod, "_category_configuration_ids", fake_ids)
     monkeypatch.setattr(ensure_mod, "_ensure_category", fake_ensure_category)
-    ensure_data(CONFIG, DataPin(local_root=tmp_path, categories=categories, configuration_id="cfg-b"))
-    assert seen == {"fpm": "cfg-b", "op-latency": None}
+    ensure_data(
+        CONFIG,
+        DataPin(local_root=tmp_path, categories=categories, configuration_id="cfg-b"),
+        op_latency_only=op_latency_only,
+    )
+    assert seen == ({"op-latency": None} if op_latency_only else {"fpm": "cfg-b", "op-latency": None})
     seen.clear()
-    ensure_data(CONFIG, DataPin(local_root=tmp_path, categories=categories, configuration_id="cfg-x"))
-    assert seen == {"fpm": None, "op-latency": "cfg-x"}
+    ensure_data(
+        CONFIG,
+        DataPin(local_root=tmp_path, categories=categories, configuration_id="cfg-x"),
+        op_latency_only=op_latency_only,
+    )
+    assert seen == ({"op-latency": "cfg-x"} if op_latency_only else {"fpm": None, "op-latency": "cfg-x"})
     with pytest.raises(MissingDataError, match=r"cfg-nope is not in any category of the pin"):
-        ensure_data(CONFIG, DataPin(local_root=tmp_path, categories=categories, configuration_id="cfg-nope"))
+        ensure_data(
+            CONFIG,
+            DataPin(local_root=tmp_path, categories=categories, configuration_id="cfg-nope"),
+            op_latency_only=op_latency_only,
+        )
 
 
 def test_a_single_category_pin_keeps_its_plain_configuration_id_behavior(tmp_path, monkeypatch):

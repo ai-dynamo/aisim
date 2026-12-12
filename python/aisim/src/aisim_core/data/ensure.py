@@ -308,15 +308,20 @@ def ensure_data(
     pin: DataPin | None,
     *,
     transport: Transport | None = None,
+    op_latency_only: bool = False,
 ) -> EnsuredData:
     """Return ``config`` with verified dataset inputs wired in; no-op without a pin.
 
     Raises :class:`MissingDataError`, :class:`DataTooLargeError`,
     :class:`DataConflictError` or another :class:`DataFetchError`; never falls
     back to other data for a category the pin names.
+
+    ``op_latency_only`` prepares hardware/version/capacity preflight without
+    selecting FPM data before the candidate topology is known. Normal model
+    construction must still load and validate the complete pin.
     """
     out = EnsuredData(config=copy.deepcopy(dict(config)))
-    if pin is None:
+    if pin is None or (op_latency_only and "op-latency" not in pin.categories):
         return out
     if transport is None and pin.local_root is None and not pin.offline:
         from aisim_core.data.fetch import HfTransport
@@ -336,7 +341,8 @@ def ensure_data(
             _resolve_backend_version(out, pin, transport)
         owner = _configuration_owner(pin, transport, out)
         # Operation data first: an FPM library staged after it must take operation tables from the pinned root alone.
-        for category in sorted(pin.categories, key=lambda name: name != "op-latency"):
+        categories = ("op-latency",) if op_latency_only else pin.categories
+        for category in sorted(categories, key=lambda name: name != "op-latency"):
             # A configuration ID names one entry of one category: it constrains only that category.
             category_pin = pin if owner in (None, category) else replace(pin, configuration_id=None)
             _ensure_category(out, category, category_pin, transport)

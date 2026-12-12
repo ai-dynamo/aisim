@@ -45,8 +45,10 @@ def resolve_systems_paths(
         pin = pin_from_environment()
         # Hardware/version/capacity preflight precedes topology enumeration. An operation-data pin is already
         # fully specified at that point; FPM pins need the complete candidate identity at best_available().
-        if pin is not None and pin.categories == ("op-latency",):
-            ensured = _ensure_dataset({**dataset_config, "systems_paths": request_systems_paths(configured)}, pin)
+        if pin is not None and "op-latency" in pin.categories:
+            ensured = _ensure_dataset(
+                {**dataset_config, "systems_paths": request_systems_paths(configured)}, pin, op_latency_only=True
+            )
             if ensured is not None:
                 configured = ensured.config["systems_paths"]
 

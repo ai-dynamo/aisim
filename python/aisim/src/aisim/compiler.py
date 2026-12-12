@@ -165,6 +165,22 @@ def _snapshot_backend_version(
         saved = saved_snapshot_config(controls if controls is not None else engine.estimator_config)
     if not saved:
         return version
+    if saved.get("backend_version") in (None, UNKNOWN_IDENTITY):
+        # An unversioned fitted role does not impose its own alias policy on
+        # the deployment. Size its KV transfers at the known snapshot version,
+        # while leaving the original request intact for every role's checks.
+        versions = set()
+        for other_role in ("aggregated", "prefill", "decode"):
+            other = getattr(engine.workers, other_role)
+            if other is None or other is worker or is_afd_worker(other) or other.timing.type != "default":
+                continue
+            controls = other.timing.estimator_config
+            other_saved = saved_snapshot_config(controls if controls is not None else engine.estimator_config)
+            if other_saved.get("backend_version") not in (None, UNKNOWN_IDENTITY):
+                versions.add(_snapshot_backend_version(engine, other, other_role, saved=other_saved))
+        if len(versions) > 1:
+            raise ValueError("estimator version alias resolves to different backend versions across snapshot roles")
+        return next(iter(versions), version)
     return resolve_snapshot_version(
         version,
         saved.get("backend_version"),
@@ -181,6 +197,22 @@ def _pin_estimator_version_aliases(
     if deployment.backend_version not in {"current", "previous", "next"}:
         return deployment
     from aisim_core.sdk import RustForwardPassPerfModel
+
+    def resolve_policy_alias(config, role):
+        if config["backend_version"] not in {"current", "previous", "next"}:
+            return
+        from aisim_core.sdk.perf_database import get_version_slots
+
+        from .sweeper.forward_pass_estimator import resolve_systems_paths
+
+        worker = getattr(engine.workers, role)
+        system = worker.hardware or engine.hardware
+        roots = list(resolve_systems_paths(config.get("systems_paths") or engine.systems_paths))
+        slots = get_version_slots(system, deployment.backend, roots, snapshot_backed=True) or {}
+        alias = config["backend_version"]
+        if alias not in slots:
+            raise ValueError(f"cannot resolve engine.backend_version={alias!r} for the {role} role on {system}")
+        config["backend_version"] = slots[alias]
 
     updates = {}
     metadata = dict(deployment.performance_model_metadata)
@@ -206,6 +238,11 @@ def _pin_estimator_version_aliases(
             )
             if name in config
         }
+        # Resolve before construction: a learned artifact may bind the exact
+        # deployment identity and reject a raw alias before diagnostics exist.
+        # Other estimators resolve through their own operation/profile inputs.
+        if config["estimation_mode"] == "fpm_learned":
+            resolve_policy_alias(config, role)
         model = RustForwardPassPerfModel.best_available(config)
         try:
             diagnostics = model.diagnostics()
@@ -214,22 +251,9 @@ def _pin_estimator_version_aliases(
         if diagnostics["readiness"] != "ready":
             raise ValueError(unready_estimator_message(diagnostics))
         resolved = diagnostics["provenance"]["config"]
-        # Learned models can retain the requested alias in provenance. Their
-        # timings are self-contained, so an authored hardware policy suffices
-        # even when the role has no operation tables.
-        if resolved["backend_version"] in {"current", "previous", "next"}:
-            from aisim_core.sdk.perf_database import get_version_slots
-
-            from .sweeper.forward_pass_estimator import resolve_systems_paths
-
-            worker = getattr(engine.workers, role)
-            system = worker.hardware or engine.hardware
-            roots = list(resolve_systems_paths(resolved.get("systems_paths") or engine.systems_paths))
-            slots = get_version_slots(system, deployment.backend, roots, snapshot_backed=True) or {}
-            alias = resolved["backend_version"]
-            if alias not in slots:
-                raise ValueError(f"cannot resolve engine.backend_version={alias!r} for the {role} role on {system}")
-            resolved["backend_version"] = slots[alias]
+        # Self-contained models may retain an alias in provenance. An authored
+        # hardware policy suffices even when the role has no operation tables.
+        resolve_policy_alias(resolved, role)
         # A regression or learned identity may not know its version; it then
         # neither resolves the alias nor conflicts with a role that does.
         if resolved["backend_version"] != UNKNOWN_IDENTITY:

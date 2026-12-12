@@ -1112,10 +1112,18 @@ def test_a_valid_policy_without_an_applicable_entry_keeps_the_latest_held_versio
     )
 
 
-@pytest.mark.parametrize("command", ["recommend", "predict"])
+@pytest.mark.parametrize(
+    "command,categories",
+    [
+        ("recommend", "op-latency"),
+        ("predict", "op-latency"),
+        ("recommend", "op-latency,fpm"),
+        ("recommend", "fpm,op-latency"),
+    ],
+)
 @pytest.mark.parametrize("current", ["1.0", "2.0"])
 def test_snapshot_companion_resolves_alias_using_the_pinned_dataset_policy(
-    native_dataset, tmp_path, monkeypatch, command, current
+    native_dataset, tmp_path, monkeypatch, command, current, categories
 ):
     from ..test_recommend_state_snapshot import _compile_alias_request, _planner, _policy_root, _request
 
@@ -1180,9 +1188,26 @@ def test_snapshot_companion_resolves_alias_using_the_pinned_dataset_policy(
         }
         worker["kv_cache"] = {"block_size": 16, "capacity": {"type": "fixed", "blocks": 1024}}
     monkeypatch.setenv("AISIM_DATA_LOCAL", str(published))
+    monkeypatch.setenv("AISIM_DATA_CATEGORIES", categories)
     monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "dataset-cache"))
     if current == "2.0":
         with pytest.raises(ValueError, match="(decode role.*snapshot records|different backend versions)"):
             _compile_alias_request(raw, command)
     else:
         assert _compile_alias_request(raw, command).backend_version == "1.0"
+
+
+@pytest.mark.parametrize("categories", ["op-latency,fpm", "fpm,op-latency"])
+def test_multi_category_preflight_loads_only_operations(two_families, tmp_path, monkeypatch, categories):
+    from aisim.sweeper.forward_pass_estimator import resolve_systems_paths
+
+    monkeypatch.setenv("AISIM_DATA_LOCAL", str(two_families))
+    monkeypatch.setenv("AISIM_DATA_CATEGORIES", categories)
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "preflight-cache"))
+    roots = resolve_systems_paths(None, dataset_config=CONFIG)
+    assert len(roots) == 1
+    assert (Path(roots[0]) / "data/h200_sxm/gemm/vllm/1.0/gemm_perf.parquet").is_file()
+    # Preflight has no candidate topology and defers FPM selection. The normal
+    # construction path must still require every category explicitly pinned.
+    with pytest.raises(MissingDataError, match="fpm"):
+        res._ensure_dataset(CONFIG, None)
