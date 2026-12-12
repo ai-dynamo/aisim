@@ -6121,7 +6121,9 @@ def _write_collector_provenance(
         if e.get("error_type") in {"ModuleCollectionFailure", "FullNodeCollectionFailure"}
     }
     checkpoint_root = _checkpoint_backend_root(checkpoint_dir, backend)
-    collector_hash = provenance.collector_hash(_REPO_ROOT)
+    collector_hash = provenance.collector_hash(
+        _REPO_ROOT, model_config_provenance_dir=output_root / provenance.MODEL_CONFIG_PROVENANCE_DIRNAME
+    )
     collector_ref = _git_collector_ref(_REPO_ROOT)
 
     runtime_meta = _runtime_metadata(provenance_ctx)

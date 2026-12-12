@@ -3,6 +3,13 @@
 
 """collection_meta.yaml provenance writer tests (Collector V3 design §5)."""
 
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -88,6 +95,185 @@ def test_collector_hash_stable_across_repo_relocation(tmp_path_factory):
 
 def test_real_repo_is_hashable():
     assert provenance.collector_hash(REPO_ROOT).startswith("sha256:")
+
+
+@pytest.fixture
+def downloaded_model(tmp_path, monkeypatch):
+    from collector import helper
+
+    from aisim_core.sdk.hf_model_files import ModelFileCache
+
+    cache = ModelFileCache(root=tmp_path / "download-cache" / "model-configs")
+    monkeypatch.setattr(helper, "_model_config_cache_root", lambda: cache.root)
+    monkeypatch.setattr(helper, "_AIC_MODEL_CONFIG_DIR", str(tmp_path / "checkout-configs"))
+    output = tmp_path / "output"
+    output.mkdir()
+    monkeypatch.setenv("COLLECTOR_LOG_DIR", str(output / "run-logs"))
+    return cache, output
+
+
+def _cache_model(cache, *, commit="a" * 40, config=b'{"model_type":"test"}', quant=b'{"quant_algo":"NVFP4"}'):
+    cache.write("org/model", commit, "config.json", config)
+    if quant is None:
+        cache.mark_absent("org/model", commit, "hf_quant_config.json")
+    else:
+        cache.write("org/model", commit, "hf_quant_config.json", quant)
+    cache.pin("org/model", "main", commit, replace=True)
+    return cache.repo_dir("org/model") / commit
+
+
+@pytest.mark.parametrize("quant", [b'{"quant_algo":"NVFP4"}', None], ids=["sidecar", "confirmed-absent"])
+def test_downloaded_inputs_record_the_selected_commit_and_exact_bytes(downloaded_model, quant):
+    from collector import helper
+
+    cache, output = downloaded_model
+    config = b'{ "model_type": "test", "auto_map": {} }\n'
+    selected = _cache_model(cache, config=config, quant=quant)
+    assert helper.model_config_path("org/model") == str(selected / "config.json")
+    records = list((output / provenance.MODEL_CONFIG_PROVENANCE_DIRNAME).glob("*.json"))
+    assert len(records) == 1
+    raw = records[0].read_bytes()
+    assert records[0].stem == hashlib.sha256(raw).hexdigest()
+    assert json.loads(raw) == {
+        "repo_id": "org/model",
+        "commit": "a" * 40,
+        "files": {
+            "config.json": "sha256:" + hashlib.sha256(config).hexdigest(),
+            "hf_quant_config.json": "sha256:" + hashlib.sha256(quant).hexdigest() if quant is not None else None,
+        },
+    }
+    # Records contain only identity/digests, never copied model configuration.
+    assert b"model_type" not in raw and b"NVFP4" not in raw
+
+
+@pytest.mark.parametrize("changed_file", ["config", "sidecar", "absence"])
+def test_refresh_is_hashed_only_after_selection_and_preserves_prior_inputs(
+    downloaded_model, tmp_path, monkeypatch, changed_file
+):
+    from collector import helper
+
+    cache, output = downloaded_model
+    _build_fake_repo(tmp_path / "source")
+    records = output / provenance.MODEL_CONFIG_PROVENANCE_DIRNAME
+
+    def source_hash():
+        return provenance.collector_hash(tmp_path / "source", model_config_provenance_dir=records)
+
+    source_only = source_hash()
+    _cache_model(cache)
+    helper.model_config_path("org/model")
+    original = source_hash()
+    assert original != source_only
+    before = {p.name: p.read_bytes() for p in records.glob("*.json")}
+    _cache_model(
+        cache,
+        commit="b" * 40,
+        config=b'{"model_type":"updated"}' if changed_file == "config" else b'{"model_type":"test"}',
+        quant=(
+            None
+            if changed_file == "absence"
+            else b'{"quant_algo":"FP8"}'
+            if changed_file == "sidecar"
+            else b'{"quant_algo":"NVFP4"}'
+        ),
+    )
+    assert source_hash() == original  # finalization must not hash an unselected refreshed pin
+    helper.model_config_path("org/model")
+    assert source_hash() != original
+    assert len(list(records.glob("*.json"))) == 2
+    assert all((records / name).read_bytes() == content for name, content in before.items())
+    # Repeated selection (including in a new run sharing the output) deduplicates.
+    monkeypatch.setenv("COLLECTOR_LOG_DIR", str(output / "resumed-run-logs"))
+    helper.model_config_path("org/model", "hf_quant_config")
+    assert len(list(records.glob("*.json"))) == 2
+    relocated = tmp_path / "relocated-records"
+    shutil.copytree(records, relocated)
+    assert provenance.collector_hash(tmp_path / "source", model_config_provenance_dir=relocated) == source_hash()
+
+
+def test_concurrent_workers_keep_one_complete_record(downloaded_model):
+    from collector import helper
+
+    cache, output = downloaded_model
+    selected = _cache_model(cache)
+    with ThreadPoolExecutor(max_workers=8) as workers:
+        results = list(workers.map(lambda _: helper.model_config_path("org/model"), range(32)))
+    assert set(results) == {str(selected / "config.json")}
+    records = list((output / provenance.MODEL_CONFIG_PROVENANCE_DIRNAME).iterdir())
+    assert len(records) == 1
+    assert json.loads(records[0].read_bytes())["commit"] == "a" * 40
+    provenance.collector_hash(REPO_ROOT, model_config_provenance_dir=records[0].parent)
+
+
+def test_spawned_workers_inherit_the_record_location(downloaded_model):
+    cache, output = downloaded_model
+    _cache_model(cache)
+    environment = {**os.environ, "AISIM_DATA_CACHE": str(cache.root.parent)}
+    script = (
+        "import sys; sys.path.insert(0, sys.argv[1]); "
+        "from collector.helper import model_config_path; model_config_path('org/model')"
+    )
+
+    def select_in_worker(_):
+        subprocess.run([sys.executable, "-c", script, str(REPO_ROOT)], env=environment, check=True)
+
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        list(workers.map(select_in_worker, range(4)))
+    records = list((output / provenance.MODEL_CONFIG_PROVENANCE_DIRNAME).iterdir())
+    assert len(records) == 1
+    assert json.loads(records[0].read_bytes())["commit"] == "a" * 40
+
+
+def test_plan_queries_do_not_write_model_provenance(downloaded_model, monkeypatch):
+    from collector import helper
+
+    cache, output = downloaded_model
+    monkeypatch.delenv("COLLECTOR_LOG_DIR")
+    selected = _cache_model(cache)
+    assert helper.model_config_path("org/model") == str(selected / "config.json")
+    assert not (output / provenance.MODEL_CONFIG_PROVENANCE_DIRNAME).exists()
+
+
+def test_unrecorded_sidecar_is_not_attested_as_absent(downloaded_model):
+    from collector import helper
+
+    cache, output = downloaded_model
+    cache.write("org/model", "a" * 40, "config.json", b"{}")
+    cache.pin("org/model", "main", "a" * 40)
+    helper.model_config_path("org/model")
+    record = next((output / provenance.MODEL_CONFIG_PROVENANCE_DIRNAME).glob("*.json"))
+    assert "hf_quant_config.json" not in json.loads(record.read_bytes())["files"]
+    with pytest.raises(FileNotFoundError, match="does not say whether"):
+        helper.model_config_path("org/model", "hf_quant_config")
+
+
+def test_model_provenance_write_failures_propagate(downloaded_model, monkeypatch):
+    from collector import helper
+
+    cache, _ = downloaded_model
+    _cache_model(cache)
+
+    def refuse_publication(*args):
+        raise OSError("provenance disk full")
+
+    monkeypatch.setattr(provenance.os, "replace", refuse_publication)
+    with pytest.raises(OSError, match="provenance disk full"):
+        helper.model_config_path("org/model")
+
+
+def test_corrupt_model_provenance_is_rejected_during_selection_and_hashing(downloaded_model):
+    from collector import helper
+
+    cache, output = downloaded_model
+    _cache_model(cache)
+    helper.model_config_path("org/model")
+    records = output / provenance.MODEL_CONFIG_PROVENANCE_DIRNAME
+    record = next(records.glob("*.json"))
+    record.write_bytes(b"corrupt")
+    with pytest.raises(ValueError, match="Corrupt model configuration provenance"):
+        helper.model_config_path("org/model")
+    with pytest.raises(ValueError, match="Corrupt model configuration provenance"):
+        provenance.collector_hash(REPO_ROOT, model_config_provenance_dir=records)
 
 
 # --------------------------------------------------------------------------
