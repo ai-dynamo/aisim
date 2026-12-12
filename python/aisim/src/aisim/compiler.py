@@ -224,6 +224,18 @@ def _pin_estimator_version_aliases(
     metadata = dict(deployment.performance_model_metadata)
     versions = set()
     unversioned = []
+    from .sweeper.forward_pass_estimator import prepare_snapshot_companion
+    from .sweeper.state_snapshot import saved_snapshot_config
+
+    snapshot_deployment = any(
+        other is not None
+        and not is_afd_worker(other)
+        and other.timing.type == "default"
+        and saved_snapshot_config(
+            other.timing.estimator_config if other.timing.estimator_config is not None else engine.estimator_config
+        )
+        for other in (engine.workers.aggregated, engine.workers.prefill, engine.workers.decode)
+    )
     for role, field in (
         ("aggregated", "agg_engine_args"),
         ("prefill", "prefill_engine_args"),
@@ -244,8 +256,8 @@ def _pin_estimator_version_aliases(
             )
             if name in config
         }
-        # The canonical constructor resolves learned aliases after dataset
-        # selection and before the artifact's identity checks.
+        if snapshot_deployment:
+            config = prepare_snapshot_companion(config, role)
         model = RustForwardPassPerfModel.best_available(config)
         try:
             diagnostics = model.diagnostics()
@@ -754,9 +766,36 @@ def _roles_with_afd_deployment(engine, *, workload):
 
     systems = set()
     snapshot_versions = set()
+    prepared_afd = {}
+    from .sweeper.state_snapshot import saved_snapshot_config
+
+    snapshot_alias = engine.backend_version in {"current", "previous", "next"} and any(
+        not is_afd_worker(worker := getattr(engine.workers, role))
+        and worker.timing.type == "default"
+        and saved_snapshot_config(
+            worker.timing.estimator_config if worker.timing.estimator_config is not None else engine.estimator_config
+        )
+        for role in roles
+    )
     for role in roles:
         worker = getattr(engine.workers, role)
         if is_afd_worker(worker):
+            if snapshot_alias:
+                from .sweeper.forward_pass_estimator import resolve_afd_pool_version
+
+                raw, meta, topology = _afd_role(engine, worker, role, workload)
+                prepared_afd[role] = (raw, meta, topology)
+                snapshot_versions.add(
+                    resolve_afd_pool_version(
+                        engine.model,
+                        engine.backend,
+                        engine.backend_version,
+                        engine.hardware,
+                        topology.provenance()["topology"],
+                        meta,
+                    )
+                )
+                continue
             role_paths = list(
                 resolve_systems_paths(
                     worker.timing.systems_paths
@@ -780,7 +819,12 @@ def _roles_with_afd_deployment(engine, *, workload):
                 continue  # the snapshot supplies timing data; no ordinary data gate applies
             role_paths = list(resolve_systems_paths(worker.timing.systems_paths or engine.systems_paths))
             systems.add((worker.hardware or engine.hardware, tuple(role_paths)))
-    version = resolve_afd_backend_version(engine.backend, engine.backend_version, tuple(sorted(systems)))
+    if systems:
+        version = resolve_afd_backend_version(engine.backend, engine.backend_version, tuple(sorted(systems)))
+    elif len(snapshot_versions) == 1:
+        version = next(iter(snapshot_versions))
+    else:
+        raise ValueError("backend versions resolve differently across AFD/snapshot roles")
     if snapshot_versions - {version}:
         raise ValueError("estimator version alias resolves to different backend versions across AFD/snapshot roles")
     # Literal-version availability is validated by each pool's canonical Rust
@@ -820,7 +864,7 @@ def _roles_with_afd_deployment(engine, *, workload):
     for role in roles:
         worker = getattr(engine.workers, role)
         if is_afd_worker(worker):
-            raw, meta, topology = _afd_role(engine, worker, role, workload)
+            raw, meta, topology = prepared_afd.get(role) or _afd_role(engine, worker, role, workload)
             metadata[role] = meta
             parallel[role] = {"type": "afd", **topology.provenance()}
             counts[role] = 1
@@ -1244,6 +1288,9 @@ def _worker_engine_args(
         payload["timing_model"] = {"type": "polynomial"}
     if worker.timing.type != "default":
         if capacity.type == "default" and cache.state_cache is None:
+            # Custom timing has no release policy of its own. Capacity uses
+            # the same agreed snapshot identity as automatic KV transfers.
+            payload["aic_backend_version"] = _kv_sizing_backend_version(engine, worker, role)
             payload = materialize_aic_num_gpu_blocks(payload)
         for name in (
             "systems_path",
@@ -1532,15 +1579,7 @@ def _kv_geometry_controls(engine, worker) -> dict[str, str | None]:
     return {name: control(name) for name in ("attention_backend", "kvcache_quant_mode")}
 
 
-def _resolve_kv_bytes_per_token(
-    engine: EnginePredictionConfig,
-    worker: WorkerPredictionConfig,
-    configured: int | str,
-    *,
-    role: str,
-) -> int:
-    if configured != "auto":
-        return configured
+def _kv_sizing_backend_version(engine, worker, role):
     # KV layout belongs to the shared engine version, including for custom
     # timing and hardware-only learned roles. Keep the original alias on the
     # engine so each estimator still checks its own effective policy.
@@ -1560,6 +1599,19 @@ def _resolve_kv_bytes_per_token(
         if len(versions) > 1:
             raise ValueError("estimator version alias resolves to different backend versions across snapshot roles")
         version = next(iter(versions)) if versions else _snapshot_backend_version(engine, worker, role)
+    return version
+
+
+def _resolve_kv_bytes_per_token(
+    engine: EnginePredictionConfig,
+    worker: WorkerPredictionConfig,
+    configured: int | str,
+    *,
+    role: str,
+) -> int:
+    if configured != "auto":
+        return configured
+    version = _kv_sizing_backend_version(engine, worker, role)
     paths = worker.timing.systems_paths or engine.systems_paths
     parallel = worker.parallelism
     sharded_moe = parallel.moe_tensor * parallel.moe_expert > 1

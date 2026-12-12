@@ -756,6 +756,12 @@ class SearchSpace(BaseModel):
         if value.get("encoder") is not None:
             return value
         value = dict(value)
+        if value.get("systems_path") is not None:
+            paths = [value["systems_path"]]
+            configured = value.get("systems_paths")
+            if configured is not None and (not isinstance(configured, (list, tuple)) or list(configured) != paths):
+                raise ValueError("systems_path conflicts with systems_paths")
+            value["systems_paths"] = paths
         raw_controls = value.get("role_estimator_controls", {})
         if not isinstance(raw_controls, dict) or any(
             not isinstance(settings, dict) for settings in raw_controls.values()

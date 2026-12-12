@@ -103,6 +103,45 @@ def test_no_pin_is_a_noop():
     assert out.config == CONFIG and out.datasets == {}
 
 
+@pytest.mark.parametrize("failure", ["selection", "metadata", "artifact"])
+def test_failed_fetches_keep_the_request_download_allowance(tmp_path, files, failure):
+    from aisim_core.data.ensure import data_download_budget
+    from aisim_core.data.fetch import TransferError
+
+    total = ensure_data(CONFIG, pin(tmp_path / "measure"), transport=FakeTransport(files)).downloaded_bytes
+    target = "catalog/fpm.json" if failure == "metadata" else "fpm/m1/data.parquet"
+    partial = len(files[target]) // 2
+    cap = total + partial // 2 if failure == "artifact" else total - 1
+
+    class Interrupted(FakeTransport):
+        received = 0
+        interrupted = False
+
+        def open_file(self, repo, sha, path):
+            if failure != "selection" and path == target and not self.interrupted:
+                self.interrupted = True
+                self.received += partial
+                yield files[path][:partial]
+                raise TransferError("synthetic interrupted transfer")
+            for chunk in super().open_file(repo, sha, path):
+                self.received += len(chunk)
+                yield chunk
+
+    transport = Interrupted(files)
+    limited = pin(tmp_path / "limited", max_bytes=cap)
+    first = {**CONFIG, "model": "absent"} if failure == "selection" else CONFIG
+    with data_download_budget():
+        with pytest.raises(MissingDataError if failure == "selection" else TransferError):
+            ensure_data(first, limited, transport=transport)
+        consumed = transport.received
+        assert consumed > 0
+        with pytest.raises(DataTooLargeError):
+            ensure_data(CONFIG, limited, transport=transport)
+        assert transport.received <= cap
+    # A new independent request gets its own allowance and reuses valid files.
+    ensure_data(CONFIG, limited, transport=transport)
+
+
 def test_cold_cache_downloads_wires_config_and_reports_revision(tmp_path, files):
     transport = FakeTransport(files)
     out = ensure_data(CONFIG, pin(tmp_path), transport=transport)

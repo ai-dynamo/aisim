@@ -115,6 +115,59 @@ def resolve_afd_backend_version(
 _DEFAULT_BLOCK_SIZE = {"vllm": 64, "sglang": 1, "trtllm": 32}
 
 
+def resolve_afd_pool_version(model, backend, requested, hardware, topology, metadata, *, cache=None):
+    """Resolve the original alias through each pool's canonical constructor.
+
+    Match the native AFD pool requests, including their partition and TP/EP
+    widths: the first catalog root need not be a constructible pool root.
+    """
+    import aisim_core
+    from aisim_core.sdk.rust_engine_step import _forward_pass_config_json
+
+    versions = set()
+    f_width = topology["n_f_nodes"] * topology.get("f_gpus_per_node", topology["gpus_per_node"])
+    for pool, width, ep in (("a", topology["a_tp_size"], 1), ("f", f_width, topology["f_moe_ep_size"])):
+        config = {
+            "model": model,
+            "system": topology.get(f"{pool}_system") or hardware,
+            "backend": backend,
+            "backend_version": requested,
+            "worker_type": "aggregated",
+            "tp": width,
+            "moe_tp_size": width // ep,
+            "moe_ep_size": ep,
+            "afd_pool_role": pool,
+            "afd_routing_location": topology["routing_location"],
+            "nextn": metadata.get("nextn") or 0,
+            **metadata.get("quant", {}),
+            **metadata.get("estimator", {}),
+            **{name: metadata[name] for name in ("attention_backend", "moe_kernel_source") if metadata.get(name)},
+        }
+        key = json.dumps(config, sort_keys=True)
+        if cache is not None and key in cache:
+            versions.add(cache[key])
+            continue
+        # Native AFD pools use their supplied roots directly, without the
+        # Python SDK's dataset-pin staging. Resolve through that same Rust
+        # constructor so an ambient pin cannot select a different policy.
+        perf = RustForwardPassPerfModel(
+            aisim_core.RustForwardPassPerfModel.best_available(_forward_pass_config_json(config))
+        )
+        try:
+            diagnostics = perf.diagnostics()
+        finally:
+            perf.close()
+        if diagnostics["provenance"]["selected_estimation_mode"] != "op_level" or diagnostics["readiness"] != "ready":
+            raise ForwardPassEstimatorResolutionError("AFD requires ready op-level pool estimators")
+        version = diagnostics["provenance"]["config"]["backend_version"]
+        if cache is not None:
+            cache[key] = version
+        versions.add(version)
+    if len(versions) != 1:
+        raise ForwardPassEstimatorResolutionError("backend versions resolve differently across AFD pools")
+    return versions.pop()
+
+
 def _role_prefix(role: str) -> str:
     return "" if role == "agg" else f"{role}_"
 
@@ -134,6 +187,28 @@ def resolve_estimator_policy_alias(config: dict[str, Any], role: str) -> None:
     config["backend_version"] = slots[alias]
 
 
+def prepare_snapshot_companion(config: dict[str, Any], role: str) -> dict[str, Any]:
+    """Pin a learned companion after dataset selection, before artifact validation.
+
+    Standalone SDK learned identities retain their authored version spelling;
+    only a deployment sharing a snapshot needs a common concrete version.
+    """
+    if config.get("estimation_mode") != "fpm_learned" or config.get("backend_version") not in {
+        "current",
+        "previous",
+        "next",
+    }:
+        return config
+    from aisim_core.sdk.rust_engine_step import _carries_state_snapshot, _ensure_dataset
+
+    if _carries_state_snapshot(config.get("estimator_config")):
+        return config
+    ensured = _ensure_dataset(config, None)
+    config = dict(ensured.config if ensured is not None else config)
+    resolve_estimator_policy_alias(config, role)
+    return config
+
+
 class ForwardPassEstimatorResolver:
     """Resolve and cache Core-owned estimator identities for concrete roles.
 
@@ -147,13 +222,47 @@ class ForwardPassEstimatorResolver:
     def __init__(self, search_space: SearchSpace) -> None:
         self._search_space = search_space
         self._resolved: dict[str, ForwardPassEstimatorSpec] = {}
-        self._afd_versions: dict[tuple, str] = {}
+        self._afd_versions: dict[tuple | str, str] = {}
 
     def resolve_afd_version(self, sample: dict[str, Any], resolved: dict[str, ForwardPassEstimatorSpec]) -> str:
         """Resolve pool aliases once per hardware/root identity, before replay."""
         space = self._search_space
         backend = sample["backend"]
-        requested = space.requested_backend_version(backend)
+        requested = space.snapshot_version_alias or space.requested_backend_version(backend)
+        if space.snapshot_version_alias is not None:
+            from ..afd_config import afd_worker_timing
+
+            versions = {space.requested_backend_version(backend)}
+            for role, topology in sample["afd_roles"].items():
+                settings = sample.get("afd_worker_settings", {}).get(role, {})
+                metadata = {
+                    "nextn": sample.get("aic_nextn") or 0,
+                    **{name: sample[name] for name in ("attention_backend", "moe_kernel_source") if sample.get(name)},
+                }
+                metadata.update(
+                    afd_worker_timing(settings, quant=sample.get("quant", {}), estimator=sample.get("estimator", {}))
+                )
+                # The sampler carries effective global estimator settings.
+                metadata["estimator"].setdefault("systems_paths", space.systems_paths)
+                versions.add(
+                    resolve_afd_pool_version(
+                        space.model_name,
+                        backend,
+                        requested,
+                        sample["hardware_sku"],
+                        topology,
+                        metadata,
+                        cache=self._afd_versions,
+                    )
+                )
+            versions.update(
+                spec.backend_version for spec in resolved.values() if spec.backend_version != UNKNOWN_IDENTITY
+            )
+            if len(versions) != 1:
+                raise ForwardPassEstimatorResolutionError(
+                    "backend versions resolve differently across AFD/snapshot roles"
+                )
+            return versions.pop()
         systems = set()
         roles = ("aggregated",) if sample["deployment_mode"] == "agg" else ("prefill", "decode")
         for role in roles:
@@ -279,7 +388,10 @@ class ForwardPassEstimatorResolver:
             cached = self._resolved.get(cache_key)
             if cached is not None:
                 return deepcopy(cached)
-            model = RustForwardPassPerfModel.best_available(request)
+            construction = request
+            if self._search_space.snapshot_version_alias is not None:
+                construction = prepare_snapshot_companion(request_payload, role)
+            model = RustForwardPassPerfModel.best_available(construction)
             diagnostics = model.diagnostics()
             if (
                 warm_decode

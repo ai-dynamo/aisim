@@ -216,6 +216,7 @@ def test_learned_construction_needs_no_operation_data_on_a_cold_offline_host(tmp
 
     monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
     monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "cold-cache"))
+    monkeypatch.delenv("AISIM_OP_LATENCY_LOCAL", raising=False)
     monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", "unset")
     monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH")
     monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)  # no set_systems_paths() override either
@@ -227,6 +228,52 @@ def test_learned_construction_needs_no_operation_data_on_a_cold_offline_host(tmp
 
     assert model.estimate_forward_pass_time_ms([_decode_fpm(1, 50, 0.0)]) == pytest.approx(10.0)
     assert "AICONFIGURATOR_SYSTEMS_PATH" not in os.environ
+
+
+@pytest.mark.parametrize("alias", ["current", "previous", "next"])
+@pytest.mark.parametrize("identity_bound", [False, True])
+def test_standalone_learned_alias_preserves_sdk_identity_offline(tmp_path, monkeypatch, alias, identity_bound):
+    from aisim_core.data.default_systems import clear_default_systems_cache
+    from aisim_core.sdk import RustForwardPassPerfModel, perf_database
+
+    monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
+    monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path / "cold-cache"))
+    monkeypatch.delenv("AICONFIGURATOR_SYSTEMS_PATH", raising=False)
+    monkeypatch.delenv("AISIM_OP_LATENCY_LOCAL", raising=False)
+    monkeypatch.setattr(perf_database, "_SYSTEMS_PATHS", None)
+    clear_default_systems_cache()
+    artifact = _stump_artifact()
+    path = tmp_path / "forest.json"
+    path.write_text(json.dumps(artifact))
+    config = {
+        "model": "synthetic-offline-model",
+        "system": "synthetic-system",
+        "backend": "vllm",
+        "backend_version": alias,
+        "worker_type": "decode",
+        "estimation_mode": "fpm_learned",
+        "estimator_config": {"fpm_learned": {"artifact_path": str(path), "adaptation": "frozen"}},
+    }
+    if identity_bound:
+        from aisim_core.data.systems import PACKAGED_SYSTEMS_DIR
+
+        policy = tmp_path / "policy"
+        policy.mkdir()
+        (policy / "h200_sxm.yaml").write_bytes((PACKAGED_SYSTEMS_DIR / "h200_sxm.yaml").read_bytes())
+        (policy / "query_versions.yaml").write_text("defaults: {vllm: {current: '0.32.0', previous: '0.30.0'}}\n")
+        config["system"] = "h200_sxm"
+        config["systems_paths"] = [str(policy)]
+        artifact["metadata"]["identity"] = RustForwardPassPerfModel.learned_identity(config)
+        assert artifact["metadata"]["identity"]["backend_version"] == alias
+    path.write_text(json.dumps(artifact))
+    model = RustForwardPassPerfModel.best_available(config)
+    try:
+        # The stump's left leaf is log(10 ms), independently of hardware policy.
+        assert model.estimate_forward_pass_time_ms([_decode_fpm(1, 50, 0.0)]) == pytest.approx(10.0)
+        assert model.diagnostics()["provenance"]["config"]["backend_version"] == alias
+    finally:
+        model.close()
+        clear_default_systems_cache()
 
 
 @pytest.mark.parametrize("enabled", [False, True, None], ids=["disabled", "enabled", "default_hybrid"])

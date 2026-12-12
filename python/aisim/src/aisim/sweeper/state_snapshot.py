@@ -727,44 +727,9 @@ def _pin_engine_identity(value: dict[str, Any], snapshots: list[SnapshotRole]) -
                     roots=controls.get("systems_paths", value.get("systems_paths")),
                     role=snapshot.role,
                 )
-            # AFD pool constructors receive the shared literal, so check their
-            # original policies here. Regular companions retain the alias for
-            # construction with the complete candidate topology below.
-            from aisim_core.sdk.perf_database import resolve_query_version
-
-            from .forward_pass_estimator import resolve_systems_paths
-
-            snapshot_roles = {snapshot.role for snapshot in snapshots}
-            for role in sorted(_active_roles(value) - snapshot_roles):
-                if value.get(f"{role}_timing_model") is not None:
-                    continue
-                public_role = _PUBLIC_ROLES[role]
-                afd = value.get("afd_roles", {}).get(public_role)
-                if afd is None:
-                    # Root order alone is not estimator selection. The exact
-                    # candidate may skip incomplete operation roots or use a
-                    # hardware-only learned model. Check its original alias in
-                    # ForwardPassEstimatorResolver before accepting the trial.
-                    continue
-                controls = afd.get("timing") or {}
-                topology = afd.get("afd") or {}
-                systems = [topology.get(name) or value["hardware_sku"] for name in ("a_system", "f_system")]
-                for system in dict.fromkeys(systems):
-                    resolved = resolve_query_version(
-                        system,
-                        backend,
-                        current,
-                        systems_paths=list(
-                            resolve_systems_paths(
-                                controls.get("systems_paths", value.get("systems_paths")),
-                            )
-                        ),
-                    )
-                    if resolved != version:
-                        raise ValueError(
-                            f"engine.backend_version={current!r} resolves to {resolved!r} for the {role} role "
-                            f"on {system}, but the {owner.role} snapshot records {version!r}"
-                        )
+            # Companion policies depend on concrete candidate topology and
+            # constructor root selection, including each AFD pool. Check the
+            # original alias in ForwardPassEstimatorResolver before replay.
             current = version
         if current is not None and str(current).strip() != version:
             raise _conflict(owner, "engine.backend_version", current, version)

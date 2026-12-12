@@ -487,16 +487,33 @@ def _resolve_backend_version(out: EnsuredData, pin: DataPin, transport: Transpor
     out.config["backend_version"] = _slot_version(system, backend, requested, versions, query_versions)
 
 
+class _CountingTransport:
+    """Account received bytes even if selection, verification or transfer fails."""
+
+    def __init__(self, transport):
+        self.transport = transport
+        self.downloaded_bytes = 0
+
+    def __getattr__(self, name):
+        return getattr(self.transport, name)
+
+    def open_file(self, repo, sha, path):
+        for chunk in self.transport.open_file(repo, sha, path):
+            self.downloaded_bytes += len(chunk)
+            yield chunk
+
+
 def _fetch_preselection(fetcher, category, pin, transport, out):
     """Charge policy and ownership reads to the same allowance as primary and dependency fetches."""
     spent = out.downloaded_bytes if out is not None else 0
     accounting = FetchPlan(repo=pin.repo, revision=pin.revision, requested_revision=pin.revision, offline=False)
+    counted = _CountingTransport(transport)
     try:
         return fetcher(
             category,
             repo=pin.repo,
             revision=pin.revision,
-            transport=transport,
+            transport=counted,
             cache=Cache(pin.cache_dir),
             max_bytes=max(pin.max_bytes - spent, 0),
             _accounting=accounting,
@@ -512,11 +529,11 @@ def _fetch_preselection(fetcher, category, pin, transport, out):
             spent + exc.plan.uncached_bytes + exc.plan.metadata_bytes,
             pin.max_bytes,
             _command(pin, selection),
-            already_downloaded=spent + accounting.metadata_bytes,
+            already_downloaded=spent + counted.downloaded_bytes,
         ) from exc
     finally:
         if out is not None:
-            out.downloaded_bytes += accounting.metadata_bytes
+            out.downloaded_bytes += counted.downloaded_bytes
 
 
 def _version_policy(pin: DataPin, transport: Transport | None, out: EnsuredData):
@@ -869,28 +886,25 @@ def _fetch_pinned(
         raise MissingDataError(
             f"{exc} ({_describe(selection)} in {where}){_categories_hint(pin)}", selection=selection, source=where
         ) from exc
+    counted = _CountingTransport(transport)
     try:
         # The auto-download allowance belongs to the whole pin: a donor fetched after the primary selection gets only
         # what the earlier fetches left.
-        result = fetch(selection, transport=transport, max_bytes=max(pin.max_bytes - spent, 0), **common)
-        if out is not None:
-            out.downloaded_bytes += result.downloaded_bytes + result.plan.metadata_bytes
-        return result
+        return fetch(selection, transport=counted, max_bytes=max(pin.max_bytes - spent, 0), **common)
     except BudgetExceededError as exc:
-        if out is not None:
-            # Planning may have fetched catalog/manifest metadata before
-            # rejecting the artifacts. A later candidate must pay for it too.
-            out.downloaded_bytes += exc.plan.metadata_bytes
         raise DataTooLargeError(
             spent + exc.plan.uncached_bytes + exc.plan.metadata_bytes,
             pin.max_bytes,
             _command(pin, selection),
-            already_downloaded=spent + exc.plan.metadata_bytes,
+            already_downloaded=spent + counted.downloaded_bytes,
         ) from exc
     except SelectionError as exc:
         raise MissingDataError(
             f"{exc} ({_describe(selection)} in {where}){_categories_hint(pin)}", selection=selection, source=where
         ) from exc
+    finally:
+        if out is not None:
+            out.downloaded_bytes += counted.downloaded_bytes
 
 
 def _materialization_is_intact(systems: Path, manifest) -> bool:
