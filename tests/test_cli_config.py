@@ -2181,6 +2181,30 @@ def test_sglang_swa_prefix_tails_download_a_supported_model_config_on_its_first_
     assert tails("deepseek-ai/DeepSeek-V4-Flash") is None
 
 
+@pytest.mark.parametrize("failure", ["connection", 503, 404])
+def test_sglang_swa_prefix_tails_reports_config_download_failures(monkeypatch, failure) -> None:
+    from aisim import compiler
+    from aisim_core.sdk.hf_model_files import HuggingFaceDownloadError, HuggingFaceHTTPError
+
+    error = (
+        HuggingFaceDownloadError("connection failed")
+        if failure == "connection"
+        else HuggingFaceHTTPError(f"HTTP {failure}", failure)
+    )
+
+    def unavailable(model):
+        raise error
+
+    engine = CorePredictionConfig.model_validate(
+        {"engine": _disaggregated_engine("sglang", {}, {"kv_cache": {}}, model="deepseek-ai/DeepSeek-V4-Flash")}
+    ).engine
+    monkeypatch.setattr(compiler, "_load_available_hf_config", lambda model: None)
+    monkeypatch.setattr(compiler, "_download_hf_config", unavailable)
+    with pytest.raises(type(error)) as caught:
+        compiler._swa_prefix_tails(engine, engine.workers.prefill, "prefill")
+    assert caught.value is error
+
+
 @pytest.mark.parametrize(
     ("backend", "decode", "prefill", "engine", "needle"),
     [

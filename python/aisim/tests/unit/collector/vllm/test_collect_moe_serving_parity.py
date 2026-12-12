@@ -7,6 +7,7 @@ autotune bucket wiring and the non-gated ckpt_names. Citations live in the
 collector."""
 
 import importlib.util
+import json
 import sys
 import types
 from pathlib import Path
@@ -36,6 +37,78 @@ def collect_moe(monkeypatch):
     monkeypatch.setitem(sys.modules, name, module)
     spec.loader.exec_module(module)
     return module
+
+
+def test_moe_case_keeps_routing_and_modelopt_config_on_one_commit(collect_moe, monkeypatch, tmp_path):
+    from collector import helper
+
+    model = "acme/Refreshable-MoE"
+    repository = tmp_path / "model-configs/acme/Refreshable-MoE"
+    ref = repository / "refs/main"
+    ref.parent.mkdir(parents=True)
+    commits = ["a" * 40, "b" * 40]
+    configs = []
+    for commit, scale, group_size in zip(commits, [2.5, 7.5], [16, 32], strict=True):
+        config = {
+            "text_config": {
+                "model_type": "glm5_next_text",
+                "n_group": 1,
+                "topk_group": 1,
+                "routed_scaling_factor": scale,
+                "quantization_config": None,
+            },
+            "quantization_config": {"quant_method": "modelopt", "quant_algo": "NVFP4", "group_size": group_size},
+        }
+        configs.append(config)
+        directory = repository / commit
+        directory.mkdir()
+        (directory / "config.json").write_text(json.dumps(config))
+    ref.write_text(commits[0])
+    monkeypatch.setattr(helper, "_model_config_cache_root", lambda: tmp_path / "model-configs")
+    monkeypatch.setattr(collect_moe, "_MODEL_CONFIG_ROOT", tmp_path / "no-restored-configs")
+    resolve_path = collect_moe.model_config_path
+
+    def refresh_after_resolution(*args, **kwargs):
+        path = resolve_path(*args, **kwargs)
+        ref.write_text(commits[1])
+        return path
+
+    resolve = MagicMock(side_effect=refresh_after_resolution)
+    monkeypatch.setattr(collect_moe, "model_config_path", resolve)
+    monkeypatch.setattr(collect_moe, "get_moe_quantization_module_config", lambda *args, **kwargs: {})
+    # Exercise the real case setup through its factory call; no GPU or vLLM is needed.
+    stubs = {}
+    for name in (
+        "collector.vllm.utils",
+        "vllm.config",
+        "vllm.forward_context",
+        "vllm.model_executor.layers.fused_moe.activation",
+        "vllm.model_executor.layers.fused_moe.experts.fallback",
+        "vllm.model_executor.layers.fused_moe.layer",
+        "vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors",
+        "vllm.model_executor.layers.quantization.fp8",
+        "vllm.model_executor.layers.quantization.modelopt",
+        "vllm.model_executor.layers.quantization.mxfp4",
+        "vllm.platforms",
+        "vllm.utils.flashinfer",
+        "vllm.v1.worker.workspace",
+    ):
+        stubs[name] = MagicMock()
+        monkeypatch.setitem(sys.modules, name, stubs[name])
+    factory = stubs["vllm.model_executor.layers.fused_moe.layer"].FusedMoEFactory
+    factory.side_effect = RuntimeError("reached factory")
+    modelopt = stubs["vllm.model_executor.layers.quantization.modelopt"].ModelOptNvFp4Config
+
+    for index, config in enumerate(configs, start=1):
+        with pytest.raises(RuntimeError, match="reached factory"):
+            collect_moe.run_moe_torch("nvfp4", [1], 4096, 2048, 1, 8, 1, 1, model, perf_filename="unused.csv")
+        assert resolve.call_count == index
+        modelopt.from_config.assert_called_with(config["quantization_config"])
+        assert modelopt.from_config.call_count == index
+        kwargs = factory.call_args.kwargs
+        assert kwargs["quant_config"] is modelopt.from_config.return_value
+        assert kwargs["routed_scaling_factor"] == config["text_config"]["routed_scaling_factor"]
+        assert kwargs["use_grouped_topk"] is True
 
 
 def test_kimi_k3_routes_with_sigmoid_and_native_situ(collect_moe):

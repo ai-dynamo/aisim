@@ -14,7 +14,7 @@ from typing import Any
 
 from aisim_core._native import validate_afd_attention_tp, validate_afd_routing_location
 from aisim_core.sdk.common import DefaultHFModels
-from aisim_core.sdk.hf_model_files import HuggingFaceDownloadError
+from aisim_core.sdk.hf_model_files import ModelFileMissingError
 from aisim_core.sdk.rust_engine_step import UNKNOWN_IDENTITY
 from aisim_core.sdk.utils import _download_hf_config, _load_available_hf_config, _load_local_config
 
@@ -1371,8 +1371,9 @@ def _swa_prefix_tails(engine: EnginePredictionConfig, worker: WorkerPredictionCo
     except json.JSONDecodeError as error:
         # A config that is present but corrupt is invalid input, not a model without SWA reuse.
         raise ValueError(f"{engine.model} config is not valid JSON: {error}") from error
-    except (OSError, ValueError, HuggingFaceDownloadError):
-        # A missing or unreadable config is not a DeepSeek-V4 checkpoint `auto` can recognize.
+    except (OSError, ValueError, ModelFileMissingError):
+        # A missing/unreadable local config or an offline cache miss leaves `auto` off.
+        # Other download failures must propagate instead of changing the simulation.
         return None
     if not isinstance(raw, dict):
         raise ValueError(f"{engine.model} config must be a JSON object")

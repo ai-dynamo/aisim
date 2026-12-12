@@ -149,11 +149,12 @@ def test_vllm_moe_resolves_glm_routing_without_touching_other_models(monkeypatch
 def test_vllm_nvfp4_uses_modelopt_only_for_the_glm53flash_checkpoint(monkeypatch):
     _install_vllm_stubs(monkeypatch)
     module = _load_collector(monkeypatch, "collector.vllm.collect_moe", "collector/vllm/collect_moe.py")
-    assert module._uses_modelopt_nvfp4_checkpoint(NVFP4) is True
-    assert module._uses_modelopt_nvfp4_checkpoint(FP8) is False
+    config = module._load_model_checkpoint_config(NVFP4)
+    assert module._uses_modelopt_nvfp4_checkpoint(config) is True
+    assert module._uses_modelopt_nvfp4_checkpoint(module._load_model_checkpoint_config(FP8)) is False
     # Other NVFP4 checkpoints keep the CompressedTensors construction.
-    assert module._uses_modelopt_nvfp4_checkpoint("nvidia/GLM-5.2-NVFP4") is False
-    qc = module._load_checkpoint_quantization_config(NVFP4)
+    assert module._uses_modelopt_nvfp4_checkpoint(module._load_model_checkpoint_config("nvidia/GLM-5.2-NVFP4")) is False
+    qc = config["quantization_config"]
     assert (qc["quant_method"], qc["quant_algo"]) == ("modelopt", "NVFP4")
 
 

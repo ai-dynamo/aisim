@@ -98,7 +98,7 @@ aic_debug = int(os.getenv("aic_moe_debug", "0"))  # noqa: SIM112
 _MODEL_CONFIG_ROOT = Path(__file__).resolve().parents[2] / "src/aisim_core/model_configs"
 
 
-def _load_model_moe_config(model_name: str) -> dict:
+def _load_model_checkpoint_config(model_name: str) -> dict:
     """Load the checked-in, or downloaded, HF config used to derive vLLM's FusedMoE args."""
     config_path = Path(model_config_path(model_name, directory=_MODEL_CONFIG_ROOT))
     if not config_path.exists():
@@ -107,27 +107,15 @@ def _load_model_moe_config(model_name: str) -> dict:
         )
 
     with config_path.open() as config_file:
-        config = json.load(config_file)
+        return json.load(config_file)
+
+
+def _load_model_moe_config(model_name: str) -> dict:
+    config = _load_model_checkpoint_config(model_name)
     return config.get("text_config", config)
 
 
-def _load_checkpoint_quantization_config(model_name: str) -> dict:
-    """Return the checked-in checkpoint's top-level ``quantization_config``.
-
-    ``_load_model_moe_config`` returns the text sub-config, whose
-    ``quantization_config`` is null for multimodal wrappers such as
-    GLM-5.3-Flash; vLLM reads the top-level one (weight_utils.py:224).
-    """
-    config_path = Path(model_config_path(model_name, directory=_MODEL_CONFIG_ROOT))
-    if not config_path.exists():
-        raise FileNotFoundError(
-            f"missing packaged model config for vLLM MoE case {model_name!r}: {config_path}. {MODEL_CONFIG_FETCH_HINT}"
-        )
-    with config_path.open() as config_file:
-        return json.load(config_file).get("quantization_config") or {}
-
-
-def _uses_modelopt_nvfp4_checkpoint(model_name: str) -> bool:
+def _uses_modelopt_nvfp4_checkpoint(checkpoint_config: dict) -> bool:
     """True when serving loads this model's NVFP4 experts via ModelOptNvFp4Config.
 
     Scoped to GLM-5.3-Flash so every other nvfp4 model keeps its existing
@@ -135,18 +123,21 @@ def _uses_modelopt_nvfp4_checkpoint(model_name: str) -> bool:
     quant_method "modelopt" + quant_algo "NVFP4" to modelopt_fp4
     (config/model.py:1349-1388, quantization/modelopt.py:756-763).
     """
-    if _load_model_moe_config(model_name).get("model_type") != "glm5_next_text":
+    if checkpoint_config.get("text_config", checkpoint_config).get("model_type") != "glm5_next_text":
         return False
-    checkpoint_qc = _load_checkpoint_quantization_config(model_name)
+    # vLLM reads the top-level quantization config, even when the text config's
+    # quantization_config is null (GLM-5.3-Flash; weight_utils.py:224).
+    checkpoint_qc = checkpoint_config.get("quantization_config") or {}
     return (
         str(checkpoint_qc.get("quant_method", "")).lower() == "modelopt"
         and str(checkpoint_qc.get("quant_algo", "")).upper() == "NVFP4"
     )
 
 
-def _resolve_moe_runtime_config(model_name: str, module_config: dict) -> dict:
+def _resolve_moe_runtime_config(model_name: str, module_config: dict, *, model_config: dict | None = None) -> dict:
     """Resolve the FusedMoEFactory arguments the model's vLLM code passes."""
-    model_config = _load_model_moe_config(model_name)
+    if model_config is None:
+        model_config = _load_model_moe_config(model_name)
     model_type = str(model_config.get("model_type", ""))
     activation = str(
         module_config.get("activation")
@@ -423,7 +414,11 @@ def run_moe_torch(
     torch.set_default_device(device)
 
     module_config = get_moe_quantization_module_config("vllm", moe_type, model_name=model_name)
-    runtime_config = _resolve_moe_runtime_config(model_name, module_config)
+    # Pin all metadata for this case to one document; a concurrent cache refresh
+    # may move refs/main, but must affect only later cases.
+    checkpoint_config = _load_model_checkpoint_config(model_name)
+    model_config = checkpoint_config.get("text_config", checkpoint_config)
+    runtime_config = _resolve_moe_runtime_config(model_name, module_config, model_config=model_config)
     if runtime_config["use_grouped_topk"]:
         num_expert_group = runtime_config["num_expert_group"]
         topk_group = runtime_config["topk_group"]
@@ -487,7 +482,7 @@ def run_moe_torch(
             weight_block_size=[128, 128],
         )
     elif moe_type == "w4a16_mxfp4":
-        checkpoint_qc = _load_model_moe_config(model_name).get("quantization_config") or {}
+        checkpoint_qc = model_config.get("quantization_config") or {}
         is_ct_mxfp4 = checkpoint_qc.get("quant_method") == "compressed-tensors" and "mxfp4" in str(
             checkpoint_qc.get("format", "")
         )
@@ -509,11 +504,10 @@ def run_moe_torch(
             # list (fused_moe/oracle/mxfp4.py:389-422, mxfp4.py:158), while
             # the generic Mxfp4Config resolves to Mxfp4MoEMethod's list
             # (oracle/mxfp4.py:425-449). Mirror the framework's own override.
-            model_cfg = _load_model_moe_config(model_name)
             quant_config = Mxfp4Config()
             if (
                 checkpoint_qc.get("quant_method") in ("mxfp4", "gpt_oss_mxfp4")
-                and model_cfg.get("model_type") == "gpt_oss"
+                and model_config.get("model_type") == "gpt_oss"
             ):
                 from vllm.model_executor.layers.quantization.mxfp4 import GptOssMxfp4Config
 
@@ -528,7 +522,7 @@ def run_moe_torch(
         # quantization_config (fp8-serialized, dynamic, 128x128 blocks).
         from vllm.models.deepseek_v4.quant_config import DeepseekV4FP8Config
 
-        expert_dtype = _load_model_moe_config(model_name).get("expert_dtype")
+        expert_dtype = model_config.get("expert_dtype")
         if expert_dtype != "fp4":
             raise ValueError(
                 f"vLLM MoE case {model_name!r} requests w4a8_mxfp4_mxfp8 but its packaged "
@@ -540,14 +534,14 @@ def run_moe_torch(
             activation_scheme="dynamic",
             weight_block_size=[128, 128],
         )
-    elif moe_type == "nvfp4" and _uses_modelopt_nvfp4_checkpoint(model_name):
+    elif moe_type == "nvfp4" and _uses_modelopt_nvfp4_checkpoint(checkpoint_config):
         # Serving loads this checkpoint with ModelOptNvFp4Config
         # (ModelOptNvFp4FusedMoE, modelopt.py:836-870). It shares the
         # CT method's backend selector and kernel builder, but constructing
         # the checkpoint's own config keeps the method identity exact.
         from vllm.model_executor.layers.quantization.modelopt import ModelOptNvFp4Config
 
-        quant_config = ModelOptNvFp4Config.from_config(_load_checkpoint_quantization_config(model_name))
+        quant_config = ModelOptNvFp4Config.from_config(checkpoint_config["quantization_config"])
     elif moe_type == "nvfp4":
         nvfp4_args = {
             "num_bits": 4,

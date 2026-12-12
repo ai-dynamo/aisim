@@ -49,12 +49,13 @@ def _bundled_config(name):
     return json.loads((_get_model_config_path() / f"{name}_config.json").read_text())
 
 
-# Real checkpoint metadata, so validation runs the model parser on what a run would read.
-QWEN_VL = _bundled_config("Qwen--Qwen3-VL-2B-Instruct")
-
-
-# AISim does not distribute the Llama 4 and Kimi configurations, so they may be absent. They are read on first use:
+# AISim does not distribute these configurations, so they may be absent. They are read on first use:
 # only the tests that need one are then skipped (tests/private_configs.py).
+@functools.cache
+def qwen_vl_config():
+    return _bundled_config("Qwen--Qwen3-VL-2B-Instruct")
+
+
 @functools.cache
 def _llama4_documents():
     config = _bundled_config("meta-llama--Llama-4-Scout-17B-16E-Instruct")
@@ -475,7 +476,7 @@ def test_a_load_pins_an_architecture_read_only_by_raw_config_consumers(transport
 
 def test_a_reused_session_follows_the_current_offline_setting(transport, monkeypatch, tmp_path):
     monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path))
-    transport.files[(MODEL, SHA_A, "config.json")] = blob(QWEN_VL)
+    transport.files[(MODEL, SHA_A, "config.json")] = blob(qwen_vl_config())
     utils._load_model_config_documents(MODEL, include_processor=False)  # online, reads no processor file
     transport.calls.clear()
     monkeypatch.setenv("AISIM_DATA_OFFLINE", "1")
@@ -486,14 +487,14 @@ def test_a_reused_session_follows_the_current_offline_setting(transport, monkeyp
 
 def test_a_rejected_unpublished_commit_is_resolved_again_on_the_next_load(transport, monkeypatch, tmp_path):
     monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path))
-    transport.files[(MODEL, SHA_A, "config.json")] = blob(QWEN_VL)
+    transport.files[(MODEL, SHA_A, "config.json")] = blob(qwen_vl_config())
     transport.files[(MODEL, SHA_A, "preprocessor_config.json")] = blob({"size": []})
     with pytest.raises(ValueError):
         utils.get_model_config_from_model_path(MODEL)
     assert hf.ModelFileCache().pinned(MODEL, "main") is None
     # main moves to a corrected commit; no cache is cleared.
     transport.refs[(MODEL, "main")] = SHA_B
-    transport.files[(MODEL, SHA_B, "config.json")] = blob(QWEN_VL)
+    transport.files[(MODEL, SHA_B, "config.json")] = blob(qwen_vl_config())
     transport.files[(MODEL, SHA_B, "preprocessor_config.json")] = blob({"min_pixels": 3136, "max_pixels": 12845056})
     parsed = utils.get_model_config_from_model_path(MODEL)
     assert parsed["raw_config"]["preprocessor_config"]["max_pixels"] == 12845056
@@ -502,13 +503,13 @@ def test_a_rejected_unpublished_commit_is_resolved_again_on_the_next_load(transp
 
 def test_a_commit_whose_processor_attachment_fails_is_resolved_again(transport, monkeypatch, tmp_path):
     monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path))
-    transport.files[(MODEL, SHA_A, "config.json")] = blob({**QWEN_VL, "preprocessor_config": []})
+    transport.files[(MODEL, SHA_A, "config.json")] = blob({**qwen_vl_config(), "preprocessor_config": []})
     with pytest.raises(ValueError, match="preprocessor_config must be an object"):
         utils.get_model_config_from_model_path(MODEL)
     # main moves to a corrected commit; no cache is cleared.
     transport.refs[(MODEL, "main")] = SHA_B
-    transport.files[(MODEL, SHA_B, "config.json")] = blob(QWEN_VL)
-    assert utils.get_model_config_from_model_path(MODEL)["architecture"] == QWEN_VL["architectures"][0]
+    transport.files[(MODEL, SHA_B, "config.json")] = blob(qwen_vl_config())
+    assert utils.get_model_config_from_model_path(MODEL)["architecture"] == qwen_vl_config()["architectures"][0]
     assert hf.ModelFileCache().pinned(MODEL, "main") == SHA_B
 
 
@@ -517,14 +518,14 @@ def test_a_commit_whose_quantization_assembly_fails_is_resolved_again(
     transport, monkeypatch, tmp_path, include_processor
 ):
     monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path))
-    transport.files[(MODEL, SHA_A, "config.json")] = blob(QWEN_VL)
+    transport.files[(MODEL, SHA_A, "config.json")] = blob(qwen_vl_config())
     transport.files[(MODEL, SHA_A, "hf_quant_config.json")] = blob(
         {"quantization": {"quant_algo": "FP8", "exclude_modules": ["visual*"]}}  # no producer.name=modelopt
     )
     with pytest.raises(ValueError, match="producer.name=modelopt"):
         utils._load_model_config_documents(MODEL, include_processor=include_processor)
     transport.refs[(MODEL, "main")] = SHA_B
-    transport.files[(MODEL, SHA_B, "config.json")] = blob(QWEN_VL)
+    transport.files[(MODEL, SHA_B, "config.json")] = blob(qwen_vl_config())
     config, _ = utils._load_model_config_documents(MODEL, include_processor=include_processor)
     assert "quantization_config" not in config
     assert ("read", MODEL, SHA_B, "hf_quant_config.json") in transport.calls
@@ -534,7 +535,7 @@ def test_naive_sizing_does_not_depend_on_kimi_or_qwen_vl_processor_files(transpo
     from aisim.generator.naive import _estimate_model_weight_bytes
 
     monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path))
-    transport.files[(MODEL, SHA_A, "config.json")] = blob(QWEN_VL)
+    transport.files[(MODEL, SHA_A, "config.json")] = blob(qwen_vl_config())
     transport.errors[(MODEL, "preprocessor_config.json")] = hf.HuggingFaceHTTPError("HTTP 503", 503)
     sized = _estimate_model_weight_bytes(MODEL)
     assert "preprocessor_config.json" not in transport.reads
@@ -542,13 +543,13 @@ def test_naive_sizing_does_not_depend_on_kimi_or_qwen_vl_processor_files(transpo
     utils._load_model_config_from_model_path.cache_clear()
     transport.errors.clear()
     transport.files[(MODEL, SHA_A, "preprocessor_config.json")] = blob({"min_pixels": 3136, "max_pixels": 12845056})
-    assert utils.get_model_config_from_model_path(MODEL)["architecture"] == QWEN_VL["architectures"][0]
+    assert utils.get_model_config_from_model_path(MODEL)["architecture"] == qwen_vl_config()["architectures"][0]
     utils._load_model_config_from_model_path.cache_clear()
     assert sized > 0 and _estimate_model_weight_bytes(MODEL) == sized  # the processor never changes the size
     # The same metadata as a local checkpoint, a path this cache does not change, gives the same size.
     local = tmp_path / "checkpoint"
     local.mkdir()
-    (local / "config.json").write_text(json.dumps(QWEN_VL))
+    (local / "config.json").write_text(json.dumps(qwen_vl_config()))
     assert _estimate_model_weight_bytes(str(local)) == sized
 
 
@@ -607,10 +608,10 @@ def test_an_explicit_revision_prefetch_caches_and_checks_the_llama4_processor_fi
 
 def test_config_only_loads_never_request_kimi_or_qwen_vl_processor_files(transport, monkeypatch, tmp_path):
     monkeypatch.setenv("AISIM_DATA_CACHE", str(tmp_path))
-    transport.files[(MODEL, SHA_A, "config.json")] = blob(QWEN_VL)
+    transport.files[(MODEL, SHA_A, "config.json")] = blob(qwen_vl_config())
     transport.errors[(MODEL, "preprocessor_config.json")] = hf.HuggingFaceHTTPError("HTTP 503", 503)
     raw = utils._load_model_config_from_model_path(MODEL)  # config-only sizing, as the naive generator does
-    assert raw["architectures"] == QWEN_VL["architectures"]
+    assert raw["architectures"] == qwen_vl_config()["architectures"]
     assert "preprocessor_config.json" not in transport.reads
     with pytest.raises(utils.HuggingFaceDownloadError, match="503"):
         utils.get_model_config_from_model_path(MODEL)  # a full model load still reports the download failure
@@ -837,9 +838,9 @@ def test_an_access_error_after_config_json_is_a_failed_fetch(cache, status):
 )
 def test_a_refresh_keeps_the_pin_unless_the_qwen_vl_processor_parses(cache, processor, accepted):
     options = {"extra_files": utils.model_files_to_cache, "check_model": utils.validate_model_files, "cache": cache}
-    first = FakeTransport(files={(MODEL, SHA_A, "config.json"): blob(QWEN_VL)})
+    first = FakeTransport(files={(MODEL, SHA_A, "config.json"): blob(qwen_vl_config())})
     assert hf.prefetch_model(MODEL, transport=first, **options).status == "fetched"
-    files = {(MODEL, SHA_B, "config.json"): blob(QWEN_VL)}
+    files = {(MODEL, SHA_B, "config.json"): blob(qwen_vl_config())}
     if processor is not None:
         files[(MODEL, SHA_B, "preprocessor_config.json")] = blob(processor)
     moved = FakeTransport(files=files, refs={(MODEL, "main"): SHA_B})
@@ -959,9 +960,9 @@ def test_only_a_confirmed_config_json_404_is_a_skipped_model(cache, error_code, 
 @pytest.mark.parametrize(("processor", "accepted"), [({"size": []}, False), (None, True)], ids=["bad size", "absent"])
 def test_a_refresh_keeps_the_pin_when_the_qwen_vl_processor_size_is_not_an_object(cache, processor, accepted):
     options = {"extra_files": utils.model_files_to_cache, "check_model": utils.validate_model_files, "cache": cache}
-    first = FakeTransport(files={(MODEL, SHA_A, "config.json"): blob(QWEN_VL)})
+    first = FakeTransport(files={(MODEL, SHA_A, "config.json"): blob(qwen_vl_config())})
     assert hf.prefetch_model(MODEL, transport=first, **options).status == "fetched"
-    files = {(MODEL, SHA_B, "config.json"): blob(QWEN_VL)}
+    files = {(MODEL, SHA_B, "config.json"): blob(qwen_vl_config())}
     if processor is not None:
         files[(MODEL, SHA_B, "preprocessor_config.json")] = blob(processor)
     moved = FakeTransport(files=files, refs={(MODEL, "main"): SHA_B})

@@ -309,8 +309,9 @@ SWA pages.
 request (`max_sequences`). It applies to a supported model or a local model
 directory whose config has architecture `DeepseekV4ForCausalLM` or
 `DeepseekV41ForCausalLM`. For a supported model, AISim reads the config from its
-data cache and downloads it on the first run; when it can do neither, as in an
-offline run before `aisim data fetch --category model-config`, `auto` is off.
+data cache and downloads it on the first run. In an offline run before
+`aisim data fetch --category model-config`, `auto` is off. Download failures,
+including HTTP 404 for a supported model's config, are reported as errors.
 Set a number to match a server that sized its SWA pool another way (for
 `swa_full_tokens_ratio`, the pool's tokens beyond 384 per running request,
 divided by 384), or `null` to match full KV at any page. These are modeling
