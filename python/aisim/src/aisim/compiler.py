@@ -586,12 +586,14 @@ def _afd_role(engine, worker, role, workload):
     ):
         raise ValueError("parallelism.attention_data conflicts with the AFD A-replica count")
     context_length = worker.context_length or engine.context_length
+    default_context_length = None
     if context_length == "max":
+        default_context_length = resolve_model_context_length(engine.model)
         fixed_workload = workload.get("source_type") == "synthetic" and workload.get("random_range_ratio", 1) == 1
         if fixed_workload and "context_length" not in engine.model_fields_set:
             context_length = None
         else:
-            context_length = resolve_model_context_length(engine.model)
+            context_length = default_context_length
     performance_metadata: dict[str, dict[str, JSONValue]] = {
         role: {
             "provider": "afd",
@@ -605,6 +607,9 @@ def _afd_role(engine, worker, role, workload):
             # An omitted fixed-workload window lets the native memory gate
             # reserve the measured request length separately from scheduler headroom.
             "context_length": context_length,
+            # Keep the public model ceiling and default batching budget even
+            # when the KV declaration is workload-sized.
+            **({"default_context_length": default_context_length} if context_length is None else {}),
             # Estimator policy passthrough for the afd provider: the
             # native path honors these verbatim.
             "estimator": {

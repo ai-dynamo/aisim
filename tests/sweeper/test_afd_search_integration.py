@@ -782,6 +782,100 @@ def test_predict_afd_distinguishes_omitted_and_explicit_windows(
 
 
 @pytest.mark.usefixtures("raw_data_coordinates")
+@pytest.mark.parametrize("chunk_size,initial_admissions", [(None, 4), (1024, 1)])
+def test_native_afd_omitted_window_preserves_cold_prefill_batching(chunk_size, initial_admissions):
+    raw = prediction("aggregated", ("aggregated",))
+    raw["engine"].pop("context_length")
+    raw["engine"].update(database_mode="SOL", systems_paths=[str(PACKAGED_SYSTEMS_DIR)])
+    raw["traffic"]["source"].update(input_tokens=1024, output_tokens=128)
+    raw["traffic"]["load"]["concurrency"] = 4
+    if chunk_size is not None:
+        raw["engine"]["workers"]["aggregated"]["afd"]["chunked_prefill_size"] = chunk_size
+    config = CorePredictionConfig.model_validate(raw)
+    restored = CorePredictionConfig.model_validate_json(config.model_dump_json())
+    spec = prediction_to_replay_spec(restored)
+    runner = EngineReplayRunnerFactory(determinism="canonical_v1").create(0)
+    try:
+        report = runner.run(
+            spec, output_requirements=ReplayOutputRequirements(capture_per_request=True, include_raw_report=True)
+        )
+    finally:
+        runner.close()
+    assert report.metrics["completed_requests"] == 4
+    assert report.metrics["total_output_tokens"] == 4 * 128
+    native = report.metadata["native_report"]
+    assert sum(record["first_admit_ms"] == 0 for record in native["per_request"]) == initial_admissions
+    # Restoring batching must keep the workload-sized reservation.
+    expected_gib = 18 * (1024 + 128) * (48 * 2 * 4 * 128 * 2) / (1 << 30)
+    for phase in ("prefill", "decode"):
+        memory = native["afd_memory"]["aggregated"]["pools"][phase]
+        assert memory["attention"]["components_gib_per_gpu"]["kvcache"] == expected_gib
+
+
+@pytest.mark.usefixtures("raw_data_coordinates")
+@pytest.mark.parametrize("role", ["aggregated", "prefill", "decode"])
+@pytest.mark.parametrize("at_limit", [False, True])
+def test_predict_afd_omitted_window_enforces_model_ceiling(role, at_limit):
+    # Qwen3-30B-A3B's bundled model maximum is 40960. Include SGLang's
+    # role-specific reserved positions when testing its public boundary.
+    input_tokens = 40953 if role != "decode" else 40957
+    raw = prediction("aggregated" if role == "aggregated" else "disaggregated", (role,))
+    raw["engine"].pop("context_length")
+    raw["engine"].update(database_mode="SOL", systems_paths=[str(PACKAGED_SYSTEMS_DIR)])
+    raw["traffic"]["source"].update(input_tokens=input_tokens + (not at_limit), output_tokens=1)
+    spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(raw))
+    if at_limit:
+        execution = _materialize_engine_execution_spec(spec, trace_block_size=1, record_per_request=False)
+        descriptor = execution["spec"]["engine"]
+        rank = (descriptor if role == "aggregated" else descriptor[role])["rank"]
+        assert rank["max_model_len"] is None
+    else:
+        with pytest.raises(InvalidRunnerError, match=f"AFD {role} context_length=40960 cannot hold"):
+            _materialize_engine_execution_spec(spec, trace_block_size=1, record_per_request=False)
+
+
+@pytest.mark.usefixtures("raw_data_coordinates")
+def test_native_afd_prefill_omitted_window_preserves_reference_admission_range():
+    import json
+
+    from aisim import _runtime
+
+    raw = prediction()
+    raw["engine"].pop("context_length")
+    raw["engine"].update(database_mode="SOL", systems_paths=[str(PACKAGED_SYSTEMS_DIR)])
+    raw["traffic"]["source"].update(input_tokens=32, output_tokens=4)
+    raw["traffic"]["load"]["concurrency"] = 1
+    raw["traffic"]["stop"]["requests"] = 1
+    spec = prediction_to_replay_spec(CorePredictionConfig.model_validate(raw))
+    execution = _materialize_engine_execution_spec(spec, trace_block_size=1, record_per_request=True)
+    rank = execution["spec"]["engine"]["prefill"]["rank"]
+    # A native spec may use traffic lengths independent of reference timing.
+    assert rank["max_model_len"] is None
+    rank["timing_model"]["config"].update(isl=16, osl=128)
+    report = json.loads(_runtime.run_replay_json(json.dumps(execution)))
+    assert report["completed_requests"] == 1
+    assert report["total_input_tokens"] == 32
+    assert report["total_output_tokens"] == 4
+    assert report["per_request"][0]["terminal_status"] == "completed"
+
+
+@pytest.mark.parametrize("mode", ["aggregated", "disaggregated"])
+def test_prediction_adapters_receive_default_context_length(mode):
+    from aisim.predict import compile_prediction_adapters
+    from aisim.sweeper.provider import AdapterReplaySpec
+
+    class Adapter:
+        def compile_prediction(self, raw, context):
+            return AdapterReplaySpec(config={"context_length": context.engine["context_length"]})
+
+    raw = prediction(mode, ())
+    raw["engine"].pop("context_length")
+    config = CorePredictionConfig.model_validate(raw)
+    replays = compile_prediction_adapters(config, {"router": {}}, {"test.router": Adapter()}, stack="test")
+    assert replays["test.router"].config["context_length"] == "max"
+
+
+@pytest.mark.usefixtures("raw_data_coordinates")
 @pytest.mark.parametrize("mode,roles", [COMBINATIONS[0], COMBINATIONS[-1]])
 @pytest.mark.parametrize("input_tokens,output_tokens", [(16, 1), (16, 4), (1024, 128)])
 def test_native_afd_omitted_window_completes_full_outputs(mode, roles, input_tokens, output_tokens):

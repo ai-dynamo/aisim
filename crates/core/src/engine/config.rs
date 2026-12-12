@@ -1745,7 +1745,9 @@ impl EngineConfig {
             // SGLang reserves positions for admission and generation. Keep
             // these runtime limits separate from workload-sized KV memory.
             let window = match self.worker_type {
-                WorkerType::Prefill => isl + 7,
+                // Native traffic can differ from the provider's reference
+                // lengths. Retain the previous isl+osl admission range.
+                WorkerType::Prefill => (isl + 7).max(isl + osl),
                 WorkerType::Decode => isl + osl + 2,
                 WorkerType::Aggregated => (isl + 7).max(isl + osl + 2),
             };

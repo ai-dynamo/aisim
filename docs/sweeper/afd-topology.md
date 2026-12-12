@@ -109,7 +109,7 @@ defines shared version selection and GPU accounting.
 Topology resides in `rank.afd`; the rank owns backend, MTP depth and context.
 Timing and GPU accounting share this immutable identity. Native `max_model_len`
 is an optional declared context window: when absent, the runtime derives a
-scheduler limit with SGLang headroom: `isl + 7` for prefill, `isl + osl + 2`
+scheduler limit with SGLang headroom: `max(isl + 7, isl + osl)` for prefill, `isl + osl + 2`
 for decode, and the larger of the two for aggregated workers. It does not
 serialize that derived value back.
 Memory preflight retains the declaration. Public memory behavior is documented
